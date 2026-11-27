@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace = "dev.pulse.chat"
+    namespace = "dev.hushpeer.app"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "dev.pulse.chat"
+        applicationId = "dev.hushpeer.app"
         minSdk = 26
         targetSdk = 36
         versionCode = 1
@@ -17,7 +17,7 @@ android {
             abiFilters += listOf("arm64-v8a")
         }
 
-        manifestPlaceholders["nativeLibraryName"] = "pulse_mobile"
+        manifestPlaceholders["nativeLibraryName"] = "hushpeer_mobile"
     }
 
     buildTypes {
@@ -49,7 +49,7 @@ android {
 
     packaging {
         jniLibs {
-            keepDebugSymbols += listOf("*/arm64-v8a/libpulse_mobile.so")
+            keepDebugSymbols += listOf("*/arm64-v8a/libhushpeer_mobile.so")
         }
     }
 

@@ -1,0 +1,32 @@
+<svg width="622" height="622" viewBox="0 0 622 622" fill="none" xmlns="http://www.w3.org/2000/svg">
+<rect width="621.496" height="621.496" rx="110" fill="#111111"/>
+<path d="M94.2816 182.068C94.2816 165.949 102.542 150.954 116.167 142.341L188.026 96.9116C219.321 77.1272 260.142 99.6142 260.142 136.639V430.747C260.142 446.172 252.573 460.615 239.89 469.393L168.03 519.13C136.858 540.706 94.2816 518.395 94.2816 480.484V182.068Z" fill="url(#paint0_linear_5_19)"/>
+<g filter="url(#filter0_g_5_19)">
+<path d="M352.284 182.068C352.284 165.949 360.544 150.954 374.169 142.341L446.026 96.9123C477.321 77.1276 518.142 99.6147 518.142 136.639V430.747C518.142 446.172 510.573 460.615 497.89 469.393L426.033 519.13C394.86 540.706 352.284 518.395 352.284 480.484V182.068Z" fill="url(#paint1_radial_5_19)"/>
+</g>
+<path d="M156.382 462.661C153.603 464.338 151.983 462.395 151.52 461.214C149.396 450.275 143.146 411.365 135.136 343.237C127.126 275.11 179.206 248.65 206.247 243.936L405.235 213.134C492.454 199.634 512.552 343.634 428.165 361.27L378.86 368.902L250.182 388.82C221.551 391.931 204.013 403.06 197.998 410.028C185.278 426.234 159.148 459.45 156.382 462.661Z" fill="white" stroke="black"/>
+<circle cx="227.718" cy="321.921" r="20.8317" fill="black"/>
+<circle cx="306.826" cy="309.676" r="20.8317" fill="black"/>
+<circle cx="385.934" cy="297.43" r="20.8317" fill="black"/>
+<defs>
+<filter id="filter0_g_5_19" x="352.284" y="89.5632" width="165.858" height="438.002" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"/>
+<feTurbulence type="fractalNoise" baseFrequency="0.1388888955116272 0.066225163638591766" numOctaves="3" seed="3302" />
+<feDisplacementMap in="shape" scale="0" xChannelSelector="R" yChannelSelector="G" result="displacedImage" width="100%" height="100%" />
+<feMerge result="effect1_texture_5_19">
+<feMergeNode in="displacedImage"/>
+</feMerge>
+</filter>
+<linearGradient id="paint0_linear_5_19" x1="324.332" y1="260.1" x2="-14.1685" y2="326.479" gradientUnits="userSpaceOnUse">
+<stop offset="0.110577" stop-color="#13C803"/>
+<stop offset="0.346154" stop-color="#114CEF"/>
+<stop offset="1" stop-color="#DD0D0D"/>
+</linearGradient>
+<radialGradient id="paint1_radial_5_19" cx="0" cy="0" r="1" gradientTransform="matrix(318.08 -180.227 146.778 390.568 336.962 482.655)" gradientUnits="userSpaceOnUse">
+<stop stop-color="#13C803"/>
+<stop offset="0.355769" stop-color="#D3A118"/>
+<stop offset="1" stop-color="#DD0D0D"/>
+</radialGradient>
+</defs>
+</svg>

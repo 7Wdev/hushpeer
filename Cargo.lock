@@ -3298,6 +3298,51 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "hushpeer-core"
+version = "0.1.0"
+
+[[package]]
+name = "hushpeer-desktop"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "gpui-kit",
+ "gpui-kit-material",
+ "gpui-pre",
+ "hushpeer-core",
+ "hushpeer-ui",
+ "log",
+]
+
+[[package]]
+name = "hushpeer-mobile"
+version = "0.1.0"
+dependencies = [
+ "android-activity",
+ "android_logger",
+ "gpui-kit",
+ "gpui-kit-material",
+ "gpui-pre",
+ "gpui-pre-mobile",
+ "hushpeer-core",
+ "hushpeer-ui",
+ "log",
+]
+
+[[package]]
+name = "hushpeer-ui"
+version = "0.1.0"
+dependencies = [
+ "gpui-base",
+ "gpui-kit",
+ "gpui-kit-material",
+ "gpui-kit-material-color",
+ "gpui-pre",
+ "hushpeer-core",
+ "log",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5406,50 +5451,6 @@ checksum = "4488a4a36b9a4ba6b9334a32a39971f77c1436ec82c38707bce707699cc3bbcb"
 dependencies = [
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "pulse-core"
-version = "0.1.0"
-
-[[package]]
-name = "pulse-desktop"
-version = "0.1.0"
-dependencies = [
- "gpui-kit",
- "gpui-kit-material",
- "gpui-pre",
- "log",
- "pulse-core",
- "pulse-ui",
-]
-
-[[package]]
-name = "pulse-mobile"
-version = "0.1.0"
-dependencies = [
- "android-activity",
- "android_logger",
- "gpui-kit",
- "gpui-kit-material",
- "gpui-pre",
- "gpui-pre-mobile",
- "log",
- "pulse-core",
- "pulse-ui",
-]
-
-[[package]]
-name = "pulse-ui"
-version = "0.1.0"
-dependencies = [
- "gpui-base",
- "gpui-kit",
- "gpui-kit-material",
- "gpui-kit-material-color",
- "gpui-pre",
- "log",
- "pulse-core",
 ]
 
 [[package]]

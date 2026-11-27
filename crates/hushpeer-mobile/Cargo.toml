@@ -1,0 +1,22 @@
+[package]
+name = "hushpeer-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "hushpeer_mobile"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+hushpeer-core.workspace = true
+hushpeer-ui.workspace = true
+gpui.workspace = true
+gpui-kit.workspace = true
+gpui-kit-material.workspace = true
+gpui-mobile.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+android-activity = { version = "0.6", features = ["native-activity"] }
