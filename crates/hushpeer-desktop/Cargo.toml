@@ -1,0 +1,25 @@
+[package]
+name = "hushpeer-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[features]
+default = []
+gui-subsystem = []
+
+[[bin]]
+name = "hushpeer-desktop"
+path = "src/main.rs"
+
+[dependencies]
+hushpeer-core.workspace = true
+hushpeer-ui.workspace = true
+gpui.workspace = true
+gpui-kit = { version = "0.11.0", features = ["component"] }
+gpui-kit-material.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3.0"

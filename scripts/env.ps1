@@ -1,4 +1,4 @@
-# Environment setup for Pulse Chat builds on Windows
+# Environment setup for Hushpeer builds on Windows
 $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\Users\ade21\AppData\Local\Android\Sdk\cmake\4.1.2\bin;" + $env:PATH
 $env:ANDROID_HOME = "C:\Users\ade21\AppData\Local\Android\Sdk"
 $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME

@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/pulse-core",
-    "crates/pulse-ui",
-    "crates/pulse-desktop",
-    "crates/pulse-mobile",
+    "crates/hushpeer-core",
+    "crates/hushpeer-ui",
+    "crates/hushpeer-desktop",
+    "crates/hushpeer-mobile",
 ]
 
 [workspace.package]
@@ -31,8 +31,8 @@ gpui-kit-material = { path = "vendor/gpui-kit-material/material", default-featur
 ] }
 gpui-kit-material-color = { path = "vendor/gpui-kit-material/color", default-features = false, features = ["dynamic"] }
 gpui-mobile = { package = "gpui-pre-mobile", path = "vendor/gpui-mobile", default-features = false }
-pulse-core = { path = "crates/pulse-core" }
-pulse-ui = { path = "crates/pulse-ui" }
+hushpeer-core = { path = "crates/hushpeer-core" }
+hushpeer-ui = { path = "crates/hushpeer-ui" }
 log = "0.4"
 
 [profile.release]
@@ -42,7 +42,7 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-[profile.release.package.pulse-core]
+[profile.release.package.hushpeer-core]
 opt-level = 3
 
 [profile.dev]

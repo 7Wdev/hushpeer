@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Hushpeer
+Comment=Unified GPU-accelerated Material 3 Expressive Chat
+Exec=hushpeer-desktop
+Icon=hushpeer
+Terminal=false
+Categories=Network;Chat;InstantMessaging;
+Keywords=chat;gpui;material;messaging;hushpeer;
+StartupWMClass=hushpeer-desktop

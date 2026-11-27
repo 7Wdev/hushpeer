@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "PulseChat"
+rootProject.name = "Hushpeer"
 include(":app")
