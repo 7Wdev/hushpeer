@@ -1277,9 +1277,6 @@ impl Render for HushpeerApp {
             let chat_el = show_chat.then(|| render_timeline_pane(self, true, wrap_w, window, cx));
             let info_el = show_info.then(|| render_info_drawer(self, true, window, cx));
 
-            let nav_h = (80.0 * (1.0 - chat_t)).clamp(0.0, 88.0);
-            let nav_alpha = (1.0 - chat_a).clamp(0.0, 1.0);
-
             let mut compact_root = div()
                 .relative()
                 .flex()
@@ -1310,7 +1307,7 @@ impl Render for HushpeerApp {
                 compact_root = compact_root.child(self.render_desktop_title_bar(cx));
             }
             return compact_root
-                // Animated Spring Stage: Chats Menu <-> Active Chat <-> Conversation Info
+                // Constant-Height Spring Stage: Pure horizontal Left <-> Right slide (zero vertical shift!)
                 .child(
                     div()
                         .relative()
@@ -1318,9 +1315,9 @@ impl Render for HushpeerApp {
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
-                        // Layer 1: Chats Menu (slides left with tactile parallax as chat enters)
+                        // Layer 1: Chats Menu + Bottom NavigationBar as one flush full-height screen
                         .when_some(list_el, |stage, el| {
-                            let shift_x = -vp_w * 0.22 * chat_t.clamp(0.0, 1.15);
+                            let shift_x = -vp_w * 0.24 * chat_t.clamp(0.0, 1.15);
                             stage.child(
                                 div()
                                     .absolute()
@@ -1328,11 +1325,34 @@ impl Render for HushpeerApp {
                                     .bottom_0()
                                     .left(px(shift_x))
                                     .w_full()
+                                    .flex()
+                                    .flex_col()
                                     .opacity((1.0 - 0.42 * chat_a).clamp(0.0, 1.0))
-                                    .child(el),
+                                    .child(div().flex_1().min_h_0().w_full().child(el))
+                                    .child(
+                                        NavigationBar::new("mobile-nav-bar", "Navigation")
+                                            .items(nav_items.clone())
+                                            .selected(selected_nav)
+                                            .on_change(cx.listener(
+                                                |this, val: &SharedString, _, cx| {
+                                                    if val.as_ref() == "settings" {
+                                                        this.settings_dialog_open = true;
+                                                    } else {
+                                                        this.settings_dialog_open = false;
+                                                        this.nav_tab = match val.as_ref() {
+                                                            "direct" => "direct",
+                                                            "groups" => "groups",
+                                                            _ => "all",
+                                                        };
+                                                        this.mobile_in_chat = false;
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    ),
                             )
                         })
-                        // Layer 2: Active Chat (springs in from right; parallaxes left when Info opens)
+                        // Layer 2: Active Chat (pure horizontal right -> left slide at constant full height!)
                         .when_some(chat_el, |stage, el| {
                             let enter_x = vp_w * (1.0 - chat_t);
                             let shift_info = -vp_w * 0.20 * info_t.clamp(0.0, 1.15);
@@ -1350,7 +1370,7 @@ impl Render for HushpeerApp {
                                     .child(el),
                             )
                         })
-                        // Layer 3: Conversation Info (springs in from right over the active chat)
+                        // Layer 3: Conversation Info (pure horizontal right -> left slide over active chat)
                         .when_some(info_el, |stage, el| {
                             let x = vp_w * (1.0 - info_t);
                             stage.child(
@@ -1365,35 +1385,6 @@ impl Render for HushpeerApp {
                             )
                         }),
                 )
-                // Spring-collapsing Bottom NavigationBar
-                .when(nav_h > 1.0, |d| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .h(px(nav_h))
-                            .overflow_hidden()
-                            .opacity(nav_alpha)
-                            .child(
-                                NavigationBar::new("mobile-nav-bar", "Navigation")
-                                    .items(nav_items.clone())
-                                    .selected(selected_nav)
-                                    .on_change(cx.listener(|this, val: &SharedString, _, cx| {
-                                        if val.as_ref() == "settings" {
-                                            this.settings_dialog_open = true;
-                                        } else {
-                                            this.settings_dialog_open = false;
-                                            this.nav_tab = match val.as_ref() {
-                                                "direct" => "direct",
-                                                "groups" => "groups",
-                                                _ => "all",
-                                            };
-                                            this.mobile_in_chat = false;
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                })
                 .child(render_new_chat_dialog(self, window, cx))
                 .child(render_settings_dialog(self, window, cx))
                 .into_any_element();
