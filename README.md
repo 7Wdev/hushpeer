@@ -2,7 +2,7 @@
   <img src="assets/logo.png" alt="Hushpeer Logo" width="140" />
 </p>
 
-# Hushpeer — Unified Multiplatform Material 3 Expressive GPU Chat
+# Hushpeer — Multiplatform Privacy Focused Communication App
 
 A single unified Rust UI built with **GPUI**, **Longbridge `gpui-kit`**, and **`gpui-kit-material`** (Material 3 Expressive), targeting **Windows, Linux, Android, macOS, and iOS**.
 
