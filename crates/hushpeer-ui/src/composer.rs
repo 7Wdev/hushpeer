@@ -301,12 +301,29 @@ pub fn render_floating_composer(
                 )
             },
         )
-        // Centered Floating Material 3 Expressive Toolbar + Paired FAB
-        .child(
-            div()
+        // Centered Floating Material 3 Expressive Toolbar + Paired FAB with elastic catapult recoil
+        .child({
+            let pulse_seq = app.send_pulse_seq;
+            let base = div()
+                .relative()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(toolbar_row),
-        )
+                .child(toolbar_row);
+            if pulse_seq > 0 {
+                base.with_animation(
+                    ("composer-send-recoil", pulse_seq),
+                    Animation::new(Duration::from_millis(420)),
+                    |el, t| {
+                        // Crisp damped spring recoil: dips 6.5px on launch, rebounds -2px upward, settles cleanly
+                        let env = (-5.2 * t).exp();
+                        let recoil = (t * std::f32::consts::TAU * 1.15).sin() * env * 8.5;
+                        el.top(px(recoil))
+                    },
+                )
+                .into_any_element()
+            } else {
+                base.into_any_element()
+            }
+        })
         .into_any_element()
 }
 
