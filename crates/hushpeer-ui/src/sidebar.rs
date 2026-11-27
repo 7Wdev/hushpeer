@@ -74,11 +74,7 @@ pub fn render_sidebar(
         .flex()
         .flex_col()
         .when(compact, |d| d.w_full())
-        .when(!compact, |d| {
-            d.w(px(332.0))
-                .rounded_tl(px(28.0))
-                .rounded_bl(px(28.0))
-        })
+        .when(!compact, |d| d.w(px(332.0)).rounded(px(26.0)))
         .h_full()
         .min_h_0()
         .bg(blend(
@@ -355,13 +351,14 @@ fn render_conv_row(
     let selected = app.active_conv == cid;
     let is_group = conv.is_group();
 
-    let sel_bar = motion::token_value(
-        ("conv-sel-bar", cid.0),
+    let sel_morph = motion::token_value(
+        ("conv-sel-morph", cid.0),
         if selected { 1.0 } else { 0.0 },
         MotionToken::FastSpatial,
         window,
         cx,
-    );
+    )
+    .clamp(0.0, 1.15);
     let sel_fade = motion::token_value(
         ("conv-sel-fade", cid.0),
         if selected { 1.0 } else { 0.0 },
@@ -433,6 +430,8 @@ fn render_conv_row(
         sel_fade,
     );
 
+    let row_radius = (14.0 + 10.0 * sel_morph).clamp(14.0, 26.0);
+
     div()
         .id(("conv-row", cid.0))
         .relative()
@@ -440,13 +439,10 @@ fn render_conv_row(
         .items_center()
         .w_full()
         .gap(px(12.0))
-        .pl(px(12.0))
-        .pr(px(10.0))
-        .py(px(9.0))
-        .rounded(px(18.0))
+        .px(px(11.0))
+        .py(px(9.5))
+        .rounded(px(row_radius))
         .bg(row_bg)
-        .border_1()
-        .border_color(color(ColorRole::PRIMARY).opacity(0.32 * sel_fade))
         .cursor_pointer()
         .hover(|s| {
             if !selected {
@@ -458,19 +454,6 @@ fn render_conv_row(
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_conversation(cid, window, cx);
         }))
-        // Expressive Spring Left Active Indicator Pill
-        .when(sel_bar > 0.02, |d| {
-            let h = (24.0 * sel_bar).clamp(2.0, 28.0);
-            d.child(
-                div()
-                    .absolute()
-                    .left(px(3.0))
-                    .w(px(3.5))
-                    .h(px(h))
-                    .rounded_full()
-                    .bg(color(ColorRole::PRIMARY).opacity(sel_fade)),
-            )
-        })
         // Avatar or 2x2 Group Collage
         .child(
             div()
@@ -543,12 +526,12 @@ fn render_conv_row(
                                     d.child(
                                         div()
                                             .text_size(px(11.0))
-                                            .font_weight(if unread > 0 {
+                                            .font_weight(if selected || unread > 0 {
                                                 FontWeight::BOLD
                                             } else {
                                                 FontWeight::MEDIUM
                                             })
-                                            .text_color(if unread > 0 {
+                                            .text_color(if selected || unread > 0 {
                                                 color(ColorRole::PRIMARY)
                                             } else {
                                                 sub_fg
