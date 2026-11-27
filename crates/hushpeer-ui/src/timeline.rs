@@ -204,8 +204,8 @@ pub fn render_timeline_pane(
         .child(
             div()
                 .absolute()
-                .left_0()
-                .right_0()
+                .left(px(26.0))
+                .right(px(26.0))
                 .bottom_0()
                 .h(px(72.0))
                 .bg(linear_gradient(
@@ -217,8 +217,8 @@ pub fn render_timeline_pane(
         .child(
             div()
                 .absolute()
-                .top(px(28.0))
-                .bottom(px(6.0))
+                .top(px(26.0))
+                .bottom(px(26.0))
                 .left_0()
                 .right_0()
                 .child(
@@ -330,6 +330,7 @@ pub fn render_timeline_pane(
             }),
         )
         .bg(header_bg)
+        .when(!compact, |d| d.rounded(px(26.0)))
         .overflow_hidden()
         // Tinted Expressive Crown Header (extends downward around the 30px rounded-top chat canvas!)
         .child(
@@ -585,7 +586,7 @@ pub fn render_timeline_pane(
                     ),
             )
         })
-        // Curved Top-Edge Chat Space Nested Inside the Header Frame
+        // Curved Chat Space Nested Inside the Floating Rounded Header Frame
         .child(
             div()
                 .relative()
@@ -595,8 +596,8 @@ pub fn render_timeline_pane(
                 .min_h_0()
                 .w_full()
                 .bg(surface_bg)
-                .rounded_tl(px(30.0))
-                .rounded_tr(px(30.0))
+                .when(compact, |d| d.rounded_tl(px(28.0)).rounded_tr(px(28.0)))
+                .when(!compact, |d| d.rounded(px(26.0)))
                 .overflow_hidden()
                 // Virtualized Timeline List with Interactive Material Vertical Scrollbar
                 .child(timeline_viewport)

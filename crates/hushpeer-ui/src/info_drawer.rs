@@ -77,11 +77,7 @@ pub fn render_info_drawer(
         .flex()
         .flex_col()
         .when(full_width, |d| d.w_full())
-        .when(!full_width, |d| {
-            d.w(px(344.0))
-                .rounded_tr(px(28.0))
-                .rounded_br(px(28.0))
-        })
+        .when(!full_width, |d| d.w(px(344.0)).rounded(px(26.0)))
         .h_full()
         .min_h_0()
         .bg(blend(
@@ -89,17 +85,6 @@ pub fn render_info_drawer(
             color(ColorRole::SURFACE_CONTAINER),
             0.4,
         ))
-        .when(!full_width, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(1.0))
-                    .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.32)),
-            )
-        })
         // Header bar
         .child(
             div()

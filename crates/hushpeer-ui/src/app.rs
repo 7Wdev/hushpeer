@@ -1336,11 +1336,23 @@ impl Render for HushpeerApp {
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .pr(px(8.0))
+                .pb(px(8.0))
                 .child(rail)
-                .child(render_sidebar(self, false, window, cx))
-                .child(render_timeline_pane(self, false, wrap_w, window, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .min_h_0()
+                        .gap(px(8.0))
+                        .child(render_sidebar(self, false, window, cx))
+                        .child(render_timeline_pane(self, false, wrap_w, window, cx)),
+                )
                 .when(drawer_t > 0.005 && expanded, |d| {
-                    let cur_w = (344.0 * drawer_t).clamp(0.0, 360.0);
+                    let cur_w = (352.0 * drawer_t).clamp(0.0, 368.0);
                     d.child(
                         div()
                             .w(px(cur_w))
@@ -1349,14 +1361,15 @@ impl Render for HushpeerApp {
                             .opacity(drawer_alpha)
                             .child(
                                 div()
-                                    .w(px(344.0))
+                                    .w(px(352.0))
                                     .h_full()
+                                    .pl(px(8.0))
                                     .child(render_info_drawer(self, false, window, cx)),
                             ),
                     )
                 })
                 .when(drawer_t > 0.005 && !expanded, |d| {
-                    let slide_x = ((1.0 - drawer_t) * 360.0).max(-12.0);
+                    let slide_x = ((1.0 - drawer_t) * 368.0).max(-12.0);
                     d.child(
                         div()
                             .id("drawer-scrim")
@@ -1371,11 +1384,10 @@ impl Render for HushpeerApp {
                                 div()
                                     .absolute()
                                     .top_0()
-                                    .right(px(-slide_x))
-                                    .bottom_0()
+                                    .right(px(8.0 - slide_x))
+                                    .bottom(px(8.0))
                                     .w(px(344.0))
-                                    .rounded_tr(px(28.0))
-                                    .rounded_br(px(28.0))
+                                    .rounded(px(26.0))
                                     .shadow_xl()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
