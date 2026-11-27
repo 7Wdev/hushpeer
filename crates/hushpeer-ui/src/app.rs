@@ -996,6 +996,15 @@ impl HushpeerApp {
         cx.notify();
     }
 
+    pub fn preview_theme_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let running = self.theme.advance(window, cx);
+        self.theme_animating = running;
+        if running {
+            self.schedule_theme_frame(window, cx);
+        }
+        cx.notify();
+    }
+
     fn schedule_theme_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
         let entity = cx.entity().downgrade();
         window.on_next_frame(move |window, cx| {
@@ -1011,6 +1020,150 @@ impl HushpeerApp {
 
     pub fn persist_now(&self) {
         let _ = save_state(&self.store, self.theme.to_prefs());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn render_desktop_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active_title: SharedString = self
+            .store
+            .conv(self.active_conv)
+            .map(|c| c.title.clone().into())
+            .unwrap_or_else(|| "Hushpeer".into());
+        let is_dark = self.theme.mode == ThemeMode::Dark;
+        let mode_symbol = if is_dark {
+            Symbol::named("light_mode").unwrap_or(Symbol::AUTO_AWESOME)
+        } else {
+            Symbol::named("dark_mode").unwrap_or(Symbol::AUTO_AWESOME)
+        };
+
+        let labels = CaptionLabels {
+            minimize: "Minimize".into(),
+            maximize: "Maximize".into(),
+            restore: "Restore".into(),
+            close: "Close".into(),
+        };
+
+        TitleBar::new("hushpeer-titlebar", px(crate::TITLE_BAR_HEIGHT), labels)
+            .w_full()
+            .bg(color(ColorRole::SURFACE_CONTAINER_LOWEST))
+            .gap(px(10.0))
+            // Left: Embedded Hushpeer logo + brand name
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(8.0))
+                    .child(
+                        img(crate::app_logo_image())
+                            .size(px(18.0))
+                            .rounded(px(5.0))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(color(ColorRole::ON_SURFACE))
+                            .child("Hushpeer"),
+                    ),
+            )
+            // Center: Discord-style active conversation indicator (remains natively draggable!)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .max_w(px(300.0))
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(color(ColorRole::SURFACE_CONTAINER_LOW).opacity(0.75))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(6.5))
+                                    .rounded_full()
+                                    .bg(color(ColorRole::PRIMARY)),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child(active_title),
+                            ),
+                    ),
+            )
+            // Right quick utility icons right beside Windows caption buttons
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(2.0))
+                    .child(title_bar_control(
+                        div()
+                            .id("tb-theme-toggle")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(26.0))
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(ColorRole::ON_SURFACE).opacity(0.08)))
+                            .active(|s| s.bg(color(ColorRole::ON_SURFACE).opacity(0.14)))
+                            .child(
+                                gpui_kit_material::icons::Icon::from(mode_symbol)
+                                    .size(px(15.5))
+                                    .color(color(ColorRole::ON_SURFACE_VARIANT)),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.theme.toggle_mode();
+                                this.start_theme_transition(window, cx);
+                            })),
+                    ))
+                    .child(title_bar_control(
+                        div()
+                            .id("tb-settings-btn")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(26.0))
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .when(self.settings_dialog_open, |d| {
+                                d.bg(color(ColorRole::SECONDARY_CONTAINER))
+                            })
+                            .hover(|s| s.bg(color(ColorRole::ON_SURFACE).opacity(0.08)))
+                            .active(|s| s.bg(color(ColorRole::ON_SURFACE).opacity(0.14)))
+                            .child(
+                                gpui_kit_material::icons::Icon::from(Symbol::SETTINGS)
+                                    .size(px(15.5))
+                                    .color(if self.settings_dialog_open {
+                                        color(ColorRole::ON_SECONDARY_CONTAINER)
+                                    } else {
+                                        color(ColorRole::ON_SURFACE_VARIANT)
+                                    }),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_dialog_open = !this.settings_dialog_open;
+                                cx.notify();
+                            })),
+                    )),
+            )
+            .into_any_element()
     }
 }
 
@@ -1070,12 +1223,17 @@ impl Render for HushpeerApp {
                 render_sidebar(self, true, window, cx)
             };
 
-            return div()
+            let mut compact_root = div()
                 .relative()
                 .flex()
                 .flex_col()
                 .size_full()
-                .bg(root_bg)
+                .bg(root_bg);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                compact_root = compact_root.child(self.render_desktop_title_bar(cx));
+            }
+            return compact_root
                 .child(div().flex_1().min_h_0().w_full().child(body))
                 .when(!self.mobile_in_chat, |d| {
                     d.child(
@@ -1144,10 +1302,10 @@ impl Render for HushpeerApp {
                 cx.notify();
             }));
 
-        div()
+        let mut root = div()
             .relative()
             .flex()
-            .flex_row()
+            .flex_col()
             .size_full()
             .bg(root_bg)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
@@ -1163,53 +1321,70 @@ impl Render for HushpeerApp {
                     this.voice_recording = None;
                     cx.notify();
                 }
-            }))
-            .child(rail)
-            .child(render_sidebar(self, false, window, cx))
-            .child(render_timeline_pane(self, false, wrap_w, window, cx))
-            .when(drawer_t > 0.005 && expanded, |d| {
-                let cur_w = (344.0 * drawer_t).clamp(0.0, 360.0);
-                d.child(
-                    div()
-                        .w(px(cur_w))
-                        .h_full()
-                        .overflow_hidden()
-                        .opacity(drawer_alpha)
-                        .child(
-                            div()
-                                .w(px(344.0))
-                                .h_full()
-                                .child(render_info_drawer(self, false, window, cx)),
-                        ),
-                )
-            })
-            .when(drawer_t > 0.005 && !expanded, |d| {
-                let slide_x = ((1.0 - drawer_t) * 360.0).max(-12.0);
-                d.child(
-                    div()
-                        .id("drawer-scrim")
-                        .absolute()
-                        .inset_0()
-                        .bg(gpui::black().opacity(0.28 * drawer_alpha))
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                            this.show_info_drawer = false;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .right(px(-slide_x))
-                                .bottom_0()
-                                .w(px(344.0))
-                                .shadow_xl()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(render_info_drawer(self, false, window, cx)),
-                        ),
-                )
-            })
-            .child(render_new_chat_dialog(self, window, cx))
-            .child(render_settings_dialog(self, window, cx))
-            .into_any_element()
+            }));
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            root = root.child(self.render_desktop_title_bar(cx));
+        }
+
+        root.child(
+            div()
+                .relative()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(rail)
+                .child(render_sidebar(self, false, window, cx))
+                .child(render_timeline_pane(self, false, wrap_w, window, cx))
+                .when(drawer_t > 0.005 && expanded, |d| {
+                    let cur_w = (344.0 * drawer_t).clamp(0.0, 360.0);
+                    d.child(
+                        div()
+                            .w(px(cur_w))
+                            .h_full()
+                            .overflow_hidden()
+                            .opacity(drawer_alpha)
+                            .child(
+                                div()
+                                    .w(px(344.0))
+                                    .h_full()
+                                    .child(render_info_drawer(self, false, window, cx)),
+                            ),
+                    )
+                })
+                .when(drawer_t > 0.005 && !expanded, |d| {
+                    let slide_x = ((1.0 - drawer_t) * 360.0).max(-12.0);
+                    d.child(
+                        div()
+                            .id("drawer-scrim")
+                            .absolute()
+                            .inset_0()
+                            .bg(gpui::black().opacity(0.28 * drawer_alpha))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.show_info_drawer = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right(px(-slide_x))
+                                    .bottom_0()
+                                    .w(px(344.0))
+                                    .shadow_xl()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(render_info_drawer(self, false, window, cx)),
+                            ),
+                    )
+                }),
+        )
+        .child(render_new_chat_dialog(self, window, cx))
+        .child(render_settings_dialog(self, window, cx))
+        .into_any_element()
     }
 }

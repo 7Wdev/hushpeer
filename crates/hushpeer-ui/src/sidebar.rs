@@ -76,8 +76,11 @@ pub fn render_sidebar(
         .when(compact, |d| d.w_full())
         .when(!compact, |d| {
             d.w(px(332.0))
+                .rounded_tl(px(18.0))
+                .border_t_1()
+                .border_l_1()
                 .border_r_1()
-                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
+                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
         })
         .h_full()
         .min_h_0()

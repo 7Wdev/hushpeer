@@ -16,14 +16,28 @@ pub use app::HushpeerApp;
 pub use gpui_kit_material::icons::Assets;
 pub use theme_state::ThemeController;
 
-use gpui::{App, SharedString};
+use gpui::{App, Image, ImageFormat, SharedString};
 use gpui_kit_material::theme;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+/// Height of the custom frameless desktop title bar (VS Code / Discord style).
+pub const TITLE_BAR_HEIGHT: f32 = 36.0;
 
 /// Compact static SIL OFL Ultra-Black Italic display font for M3 Expressive callouts ("NICE").
 pub const FUNKY_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Barlow-BlackItalic.ttf");
 
+/// Embedded Hushpeer PNG logo for crisp rendering inside the custom desktop title bar.
+const APP_LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo.png");
+
 static RESOLVED_FUNKY_FAMILY: OnceLock<SharedString> = OnceLock::new();
+static APP_LOGO_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+
+/// Returns a cached GPU-ready handle to the embedded Hushpeer app logo.
+pub fn app_logo_image() -> Arc<Image> {
+    APP_LOGO_IMAGE
+        .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, APP_LOGO_PNG.to_vec())))
+        .clone()
+}
 
 /// Returns the embedded Material Symbols asset source required by `HushpeerApp`.
 pub fn material_assets() -> Assets {
