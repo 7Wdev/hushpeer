@@ -7,6 +7,7 @@
 use crate::app::HushpeerApp;
 use crate::avatar::render_tonal_avatar;
 use gpui::{prelude::*, *};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::prelude::*;
@@ -16,6 +17,7 @@ use hushpeer_core::{ConvKind, summarize_message_preview};
 pub fn render_info_drawer(
     app: &HushpeerApp,
     full_width: bool,
+    _window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let conv = app.store.conv(app.active_conv).expect("active conv");
@@ -77,7 +79,7 @@ pub fn render_info_drawer(
         .when(!full_width, |d| {
             d.w(px(344.0))
                 .border_l_1()
-                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
+                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.45))
         })
         .h_full()
         .min_h_0()
@@ -108,17 +110,28 @@ pub fn render_info_drawer(
                     ),
                 ),
         )
-        // Scrollable details body
-        .child(
+        // Scrollable details body with subtle Material Scrollbar
+        .child({
+            let thumb_idle = color(ColorRole::ON_SURFACE_VARIANT).opacity(0.3);
+            let thumb_hover = color(ColorRole::PRIMARY).opacity(0.8);
             div()
-                .id("info-drawer-scroll")
-                .flex()
-                .flex_col()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .p(px(16.0))
-                .gap(px(14.0))
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("info-drawer-scroll")
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&app.info_drawer_scroll)
+                        .px(px(16.0))
+                        .pt(px(16.0))
+                        .pb(px(22.0))
+                        .gap(px(14.0))
                 .child(
                     MaterialCard::new("profile-card", CardVariant::Filled).child(
                         div()
@@ -405,6 +418,37 @@ pub fn render_info_drawer(
                         ),
                     )
                 }),
-        )
+                )
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&app.info_drawer_scroll)
+                            .id("info-drawer-scrollbar")
+                            .mode(ScrollbarMode::Hover)
+                            .viewport_from_layout()
+                            .styles(move |styles| {
+                                styles
+                                    .track(|s| s.width(px(8.0)).bg(gpui::transparent_black()))
+                                    .thumb(move |s| {
+                                        s.width(px(3.5))
+                                            .inset(px(2.0))
+                                            .radius(px(99.0))
+                                            .bg(thumb_idle)
+                                    })
+                                    .thumb_hover(move |s| {
+                                        s.width(px(5.0))
+                                            .inset(px(1.5))
+                                            .radius(px(99.0))
+                                            .bg(thumb_hover)
+                                    })
+                                    .thumb_active(move |s| {
+                                        s.width(px(5.0))
+                                            .inset(px(1.5))
+                                            .radius(px(99.0))
+                                            .bg(thumb_hover)
+                                    })
+                            }),
+                    ),
+                )
+        })
         .into_any_element()
 }

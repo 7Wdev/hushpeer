@@ -12,7 +12,11 @@ use hushpeer_ui::{HushpeerApp, ThemeController};
 use std::time::Duration;
 
 fn main() {
-    let smoke_test = std::env::args().any(|a| a == "--smoke-test");
+    let args: Vec<String> = std::env::args().collect();
+    let smoke_test = args.iter().any(|a| a == "--smoke-test");
+    let preview_menu = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--preview-menu=").map(str::to_string));
 
     gpui_kit::application()
         .with_assets(hushpeer_ui::material_assets())
@@ -34,6 +38,54 @@ fn main() {
                 |window, cx| cx.new(|cx| HushpeerApp::new(initial_theme, window, cx)),
             )
             .expect("failed to open Hushpeer desktop window");
+
+            if let Some(menu_kind) = preview_menu.clone() {
+                let win_handle = _win_handle;
+                let app_for_menu = app_entity.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    let _ = win_handle.update(cx, |_, window, cx| {
+                        let _ = app_for_menu.update(cx, |app, cx| match menu_kind.as_str() {
+                            "emoji" => {
+                                app.emoji_picker_open = true;
+                                cx.notify();
+                            }
+                            "attach" => {
+                                app.fx_tray_open = true;
+                                cx.notify();
+                            }
+                            "context" => {
+                                if let Some(mid) = app
+                                    .store
+                                    .conv(app.active_conv)
+                                    .and_then(|c| c.messages.last().map(|m| m.msg_id()))
+                                {
+                                    app.open_context_menu(
+                                        mid,
+                                        gpui::point(px(680.0), px(340.0)),
+                                        cx,
+                                    );
+                                }
+                            }
+                            "info" => {
+                                app.show_info_drawer = true;
+                                cx.notify();
+                            }
+                            "settings" => {
+                                app.settings_dialog_open = true;
+                                cx.notify();
+                            }
+                            "newchat" => {
+                                app.open_new_chat_dialog(window, cx);
+                            }
+                            _ => {}
+                        });
+                    });
+                })
+                .detach();
+            }
 
             if smoke_test {
                 let win_handle = _win_handle;

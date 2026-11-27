@@ -1,20 +1,24 @@
-//! Floating M3 Expressive Message Toolbar Composer & Live Voice Recorder:
+//! Floating M3 Expressive Message Toolbar Composer, Pro Emoji Studio & Live Voice Recorder:
 //! - Authentic `Toolbar` (`ToolbarConfiguration::Floating`, `ToolbarColor::Vibrant`) + paired `Fab`
-//! - Quick tools inside the floating pill: `+` Hub, Photo Camera, Document Attach, Expressive FX, Voice Waveform
-//! - Nested inner `Message` stadium pill with embedded Emoji selector toggle
-//! - Live interactive Voice Recording toolbar with dancing 24-bar waveform, tabular timer, Pause/Resume & Discard
-//! - M3 Expressive (`m3e`) FastSpatial spring reveal animations across sheets, voice mode, and attachment pills.
+//! - Pro-grade searchable Emoji Studio (250+ emojis, 8 categories, recents, live preview footer,
+//!   6-tone skin selector, custom vertical scrollbar, and gliding M3E category dock indicator)
+//! - Bi-directional open & close Material 3 Expressive (`DefaultSpatial` / `FastSpatial` / `FastEffects`)
+//!   spring animations across Emoji Studio, `+` Attach & FX Hub, Reply Banner, and Voice Recording mode.
 
 use crate::app::{HushpeerApp, VoiceRecordingState};
-use crate::emoji_data::EMOJI_CATEGORIES;
+use crate::emoji_data::{
+    EMOJI_CATEGORIES, SKIN_TONES, apply_skin_tone, lookup_emoji_name, search_emojis,
+};
 use crate::funky_font_family;
 use gpui::{prelude::*, *};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{Sizable as _, Size, input::Input};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::color;
+use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{AttachmentData, ComposerFxMode, summarize_message_preview};
 use std::time::Duration;
 
@@ -23,11 +27,11 @@ const FUNKY_SHOUTOUTS: [&str; 4] = ["NICE", "LET'S GO!", "BOOM!", "FIRE!"];
 pub fn render_floating_composer(
     app: &HushpeerApp,
     pane_w: f32,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let conv = app.store.conv(app.active_conv);
-    let reply_preview = app.reply_to.and_then(|rid| {
+    let active_reply = app.reply_to.and_then(|rid| {
         conv.and_then(|c| c.find_msg_index(rid).map(|idx| (c, idx)))
             .map(|(c, idx)| {
                 let m = &c.messages[idx];
@@ -42,6 +46,62 @@ pub fn render_floating_composer(
             })
     });
 
+    let reply_t = motion::token_value(
+        "reply-banner-t",
+        if active_reply.is_some() { 1.0 } else { 0.0 },
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
+    let reply_alpha = motion::token_value(
+        "reply-banner-a",
+        if active_reply.is_some() { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+    let reply_display = active_reply.or_else(|| {
+        if reply_t > 0.02 {
+            app.last_reply_preview.clone()
+        } else {
+            None
+        }
+    });
+
+    // Bi-directional spring channels for Emoji Studio & Attach Hub popovers
+    let emoji_t = motion::token_value(
+        "emoji-studio-t",
+        if app.emoji_picker_open { 1.0 } else { 0.0 },
+        MotionToken::DefaultSpatial,
+        window,
+        cx,
+    );
+    let emoji_alpha = motion::token_value(
+        "emoji-studio-a",
+        if app.emoji_picker_open { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+
+    let fx_t = motion::token_value(
+        "attach-hub-t",
+        if app.fx_tray_open { 1.0 } else { 0.0 },
+        MotionToken::DefaultSpatial,
+        window,
+        cx,
+    );
+    let fx_alpha = motion::token_value(
+        "attach-hub-a",
+        if app.fx_tray_open { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+
     let has_text = !app.composer_state.read(cx).value().trim().is_empty();
     let can_send = has_text || !app.staged_attachments.is_empty();
     let spatial = motion::curve(MotionToken::FastSpatial);
@@ -53,6 +113,10 @@ pub fn render_floating_composer(
         render_normal_floating_toolbar(app, pane_w, can_send, cx)
     };
 
+    let show_emoji = emoji_t > 0.015;
+    let show_fx = fx_t > 0.015;
+    let show_reply = reply_t > 0.015 && reply_display.is_some();
+
     div()
         .absolute()
         .left_0()
@@ -63,12 +127,9 @@ pub fn render_floating_composer(
         .flex_col()
         .items_center()
         .gap(px(8.0))
-        // Floating Popovers / Reply Banner / Staged Attachments Stack
+        // Floating Popover Stack above the Toolbar
         .when(
-            reply_preview.is_some()
-                || !app.staged_attachments.is_empty()
-                || app.emoji_picker_open
-                || app.fx_tray_open,
+            show_reply || !app.staged_attachments.is_empty() || show_emoji || show_fx,
             |outer| {
                 outer.child(
                     div()
@@ -77,63 +138,95 @@ pub fn render_floating_composer(
                         .w_full()
                         .max_w(px(stack_max_w))
                         .gap(px(8.0))
-                        // Spring-animated Reply Quote Banner
-                        .when_some(reply_preview, |d, (sender, snippet)| {
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // Pro Emoji Studio Popover (right-aligned above the trailing Emoji icon!)
+                        .when(show_emoji, |d| {
+                            let lift = ((1.0 - emoji_t) * 20.0).clamp(-10.0, 24.0);
                             d.child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
                                     .w_full()
-                                    .px(px(14.0))
-                                    .py(px(8.0))
-                                    .rounded(px(18.0))
-                                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
-                                    .border_1()
-                                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.5))
-                                    .border_l_4()
-                                    .border_color(color(ColorRole::PRIMARY))
-                                    .shadow_lg()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(color(ColorRole::PRIMARY))
-                                                    .child(format!("Replying to {sender}")),
+                                    .justify_end()
+                                    .opacity(emoji_alpha)
+                                    .mb(px(-lift))
+                                    .child(render_emoji_studio(app, pane_w, window, cx)),
+                            )
+                        })
+                        // Enhanced '+' Attach & Expressive Studio Hub
+                        .when(show_fx, |d| {
+                            let lift = ((1.0 - fx_t) * 20.0).clamp(-10.0, 24.0);
+                            d.child(
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .justify_start()
+                                    .opacity(fx_alpha)
+                                    .mb(px(-lift))
+                                    .child(render_attach_hub(app, pane_w, cx)),
+                            )
+                        })
+                        // Bi-Directional Spring Reply Quote Banner
+                        .when(show_reply, |d| {
+                            if let Some((sender, snippet)) = reply_display {
+                                let lift = ((1.0 - reply_t) * 14.0).clamp(-6.0, 18.0);
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .w_full()
+                                        .px(px(14.0))
+                                        .py(px(9.0))
+                                        .mb(px(-lift))
+                                        .opacity(reply_alpha)
+                                        .rounded(px(18.0))
+                                        .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                                        .border_1()
+                                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.5))
+                                        .border_l_4()
+                                        .border_color(color(ColorRole::PRIMARY))
+                                        .shadow(elevation::level(3))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(color(ColorRole::PRIMARY))
+                                                        .child(format!("Replying to {sender}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .text_size(px(12.5))
+                                                        .text_color(color(
+                                                            ColorRole::ON_SURFACE_VARIANT,
+                                                        ))
+                                                        .child(snippet),
+                                                ),
+                                        )
+                                        .child(
+                                            IconButton::new(
+                                                "cancel-reply",
+                                                Symbol::CLOSE,
+                                                "Cancel reply",
                                             )
-                                            .child(
-                                                div()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis()
-                                                    .text_size(px(12.5))
-                                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                                    .child(snippet),
-                                            ),
-                                    )
-                                    .child(
-                                        IconButton::new("cancel-reply", Symbol::CLOSE, "Cancel reply")
                                             .variant(IconButtonVariant::Standard)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.reply_to = None;
                                                 cx.notify();
                                             })),
-                                    )
-                                    .with_animation(
-                                        "reply-banner-enter",
-                                        Animation::new(spatial.duration()).with_easing(spatial.ease()),
-                                        |el, p| {
-                                            el.opacity(p.clamp(0.0, 1.0))
-                                                .pt(px((1.0 - p).max(0.0) * 8.0))
-                                        },
-                                    ),
-                            )
+                                        ),
+                                )
+                            } else {
+                                d
+                            }
                         })
                         // Staged Attachments Strip (Removable Pills)
                         .when(!app.staged_attachments.is_empty(), |d| {
@@ -144,415 +237,66 @@ pub fn render_floating_composer(
                                     .items_center()
                                     .gap(px(6.0))
                                     .px(px(4.0))
-                                    .children(app.staged_attachments.iter().enumerate().map(|(i, att)| {
-                                        div()
-                                            .id(("staged-att", i))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .px(px(11.0))
-                                            .py(px(6.0))
-                                            .rounded(px(14.0))
-                                            .bg(color(ColorRole::SECONDARY_CONTAINER))
-                                            .border_1()
-                                            .border_color(color(ColorRole::PRIMARY).opacity(0.35))
-                                            .shadow_md()
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(color(ColorRole::ON_SECONDARY_CONTAINER))
-                                                    .child(att.short_label()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(("rm-att", i))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .size(px(18.0))
-                                                    .rounded_full()
-                                                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                                                    .cursor_pointer()
-                                                    .child(
-                                                        gpui_kit_material::icons::Icon::from(Symbol::CLOSE)
+                                    .children(app.staged_attachments.iter().enumerate().map(
+                                        |(i, att)| {
+                                            div()
+                                                .id(("staged-att", i))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .rounded(px(14.0))
+                                                .bg(color(ColorRole::SECONDARY_CONTAINER))
+                                                .border_1()
+                                                .border_color(
+                                                    color(ColorRole::PRIMARY).opacity(0.35),
+                                                )
+                                                .shadow(elevation::level(2))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(color(
+                                                            ColorRole::ON_SECONDARY_CONTAINER,
+                                                        ))
+                                                        .child(att.short_label()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("rm-att", i))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .size(px(18.0))
+                                                        .rounded_full()
+                                                        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(color(ColorRole::ERROR_CONTAINER))
+                                                        })
+                                                        .child(
+                                                            gpui_kit_material::icons::Icon::from(
+                                                                Symbol::CLOSE,
+                                                            )
                                                             .size(px(12.0))
                                                             .color(color(ColorRole::ON_SURFACE)),
-                                                    )
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.remove_staged_attachment(i, cx);
-                                                    })),
-                                            )
-                                    }))
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.remove_staged_attachment(
+                                                                    i, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                        },
+                                    ))
                                     .with_animation(
                                         "staged-strip-in",
-                                        Animation::new(spatial.duration()).with_easing(spatial.ease()),
+                                        Animation::new(spatial.duration())
+                                            .with_easing(spatial.ease()),
                                         |el, p| el.opacity(p.clamp(0.0, 1.0)),
-                                    ),
-                            )
-                        })
-                        // Categorized Emoji Selector Popover (M3E Spring Reveal)
-                        .when(app.emoji_picker_open, |d| {
-                            let cat_idx = app.emoji_cat_idx.min(EMOJI_CATEGORIES.len() - 1);
-                            let cat = &EMOJI_CATEGORIES[cat_idx];
-
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .w_full()
-                                    .p(px(14.0))
-                                    .gap(px(12.0))
-                                    .rounded(px(24.0))
-                                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
-                                    .border_1()
-                                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.6))
-                                    .shadow_xl()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap(px(5.0))
-                                                    .children(EMOJI_CATEGORIES.iter().enumerate().map(|(i, c)| {
-                                                        let active = i == cat_idx;
-                                                        div()
-                                                            .id(("em-cat", i))
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(5.0))
-                                                            .px(px(11.0))
-                                                            .py(px(5.5))
-                                                            .rounded_full()
-                                                            .cursor_pointer()
-                                                            .bg(if active {
-                                                                color(ColorRole::PRIMARY_CONTAINER)
-                                                            } else {
-                                                                color(ColorRole::SURFACE_CONTAINER)
-                                                            })
-                                                            .border_1()
-                                                            .border_color(if active {
-                                                                color(ColorRole::PRIMARY)
-                                                            } else {
-                                                                color(ColorRole::OUTLINE_VARIANT).opacity(0.4)
-                                                            })
-                                                            .child(div().text_size(px(13.0)).child(c.icon))
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(11.5))
-                                                                    .font_weight(if active {
-                                                                        FontWeight::BOLD
-                                                                    } else {
-                                                                        FontWeight::MEDIUM
-                                                                    })
-                                                                    .text_color(if active {
-                                                                        color(ColorRole::ON_PRIMARY_CONTAINER)
-                                                                    } else {
-                                                                        color(ColorRole::ON_SURFACE_VARIANT)
-                                                                    })
-                                                                    .child(c.label),
-                                                            )
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.emoji_cat_idx = i;
-                                                                cx.notify();
-                                                            }))
-                                                    })),
-                                            )
-                                            .child(
-                                                IconButton::new("close-emoji-picker", Symbol::CLOSE, "Close emoji selector")
-                                                    .variant(IconButtonVariant::Standard)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.emoji_picker_open = false;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap(px(5.0))
-                                            .children(cat.emojis.iter().enumerate().map(|(ei, &emoji)| {
-                                                div()
-                                                    .id(("em-btn", cat_idx * 100 + ei))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .size(px(38.0))
-                                                    .rounded(px(12.0))
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(color(ColorRole::SECONDARY_CONTAINER)))
-                                                    .text_size(px(21.0))
-                                                    .child(emoji)
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.composer_state.update(cx, |s, cx| {
-                                                            s.insert(emoji, window, cx);
-                                                            s.focus(window, cx);
-                                                        });
-                                                        cx.notify();
-                                                    }))
-                                            })),
-                                    )
-                                    .with_animation(
-                                        "emoji-popover-in",
-                                        Animation::new(spatial.duration()).with_easing(spatial.ease()),
-                                        |el, p| {
-                                            el.opacity(p.clamp(0.0, 1.0))
-                                                .pt(px((1.0 - p).max(0.0) * 10.0))
-                                        },
-                                    ),
-                            )
-                        })
-                        // Rich '+' Attachment & Creative Hub Popover (M3E Spring Reveal)
-                        .when(app.fx_tray_open, |d| {
-                            let disp_font = funky_font_family();
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .w_full()
-                                    .p(px(16.0))
-                                    .gap(px(12.0))
-                                    .rounded(px(24.0))
-                                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
-                                    .border_1()
-                                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.6))
-                                    .shadow_xl()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(color(ColorRole::ON_SURFACE))
-                                                    .child("Attach & Expressive FX"),
-                                            )
-                                            .child(
-                                                IconButton::new("close-fx-tray", Symbol::CLOSE, "Close menu")
-                                                    .variant(IconButtonVariant::Standard)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.fx_tray_open = false;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .w_full()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .w_full()
-                                                    .gap(px(8.0))
-                                                    .child(attach_tile(
-                                                        "att-img",
-                                                        Symbol::IMAGE,
-                                                        "Photo / Image",
-                                                        "Pick image file",
-                                                        ColorRole::PRIMARY_CONTAINER,
-                                                        ColorRole::ON_PRIMARY_CONTAINER,
-                                                    )
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.pick_attachment_files(true, window, cx);
-                                                    })))
-                                                    .child(attach_tile(
-                                                        "att-doc",
-                                                        Symbol::DESCRIPTION,
-                                                        "Document",
-                                                        "PDF, ZIP, code",
-                                                        ColorRole::SECONDARY_CONTAINER,
-                                                        ColorRole::ON_SECONDARY_CONTAINER,
-                                                    )
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.pick_attachment_files(false, window, cx);
-                                                    })))
-                                                    .child(attach_tile(
-                                                        "att-sample-photo",
-                                                        Symbol::AUTO_AWESOME,
-                                                        "Stage Shot",
-                                                        "Sample photo card",
-                                                        ColorRole::TERTIARY_CONTAINER,
-                                                        ColorRole::ON_TERTIARY_CONTAINER,
-                                                    )
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.stage_attachment(
-                                                            AttachmentData::Image {
-                                                                path: String::new(),
-                                                                name: "Stage_Lights_Encore.jpg".into(),
-                                                                size_label: "1.8 MB".into(),
-                                                            },
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .w_full()
-                                                    .gap(px(8.0))
-                                                    .child(attach_tile(
-                                                        "att-voice",
-                                                        Symbol::MIC,
-                                                        "Voice Note",
-                                                        "Live waveform recorder",
-                                                        ColorRole::PRIMARY_CONTAINER,
-                                                        ColorRole::ON_PRIMARY_CONTAINER,
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.start_voice_recording(cx);
-                                                    })))
-                                                    .child(attach_tile(
-                                                        "att-loc",
-                                                        Symbol::LOCATION_ON,
-                                                        "Location",
-                                                        "Echoes Indie Hall",
-                                                        ColorRole::SECONDARY_CONTAINER,
-                                                        ColorRole::ON_SECONDARY_CONTAINER,
-                                                    )
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.stage_attachment(
-                                                            AttachmentData::Location {
-                                                                title: "Echoes Indie Hall".into(),
-                                                                subtitle: "245 Mercer St · 2 min away".into(),
-                                                            },
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    })))
-                                                    .child(attach_tile(
-                                                        "att-code",
-                                                        Symbol::CODE,
-                                                        "Code Snippet",
-                                                        "Monospace block",
-                                                        ColorRole::SURFACE_CONTAINER_HIGH,
-                                                        ColorRole::ON_SURFACE,
-                                                    )
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.composer_fx = ComposerFxMode::CodeSnippet;
-                                                        this.fx_tray_open = false;
-                                                        this.composer_state
-                                                            .update(cx, |s, cx| s.focus(window, cx));
-                                                        cx.notify();
-                                                    }))),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(1.0))
-                                            .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.35)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .flex_wrap()
-                                            .gap(px(10.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(10.5))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                                            .child("TEXT FX"),
-                                                    )
-                                                    .children(ComposerFxMode::ALL.into_iter().map(|mode| {
-                                                        let active = app.composer_fx == mode;
-                                                        div()
-                                                            .id(("fx-mode", mode as u32))
-                                                            .px(px(10.0))
-                                                            .py(px(4.5))
-                                                            .rounded_full()
-                                                            .cursor_pointer()
-                                                            .bg(if active {
-                                                                color(ColorRole::PRIMARY)
-                                                            } else {
-                                                                color(ColorRole::SURFACE_CONTAINER)
-                                                            })
-                                                            .border_1()
-                                                            .border_color(if active {
-                                                                color(ColorRole::PRIMARY)
-                                                            } else {
-                                                                color(ColorRole::OUTLINE_VARIANT).opacity(0.45)
-                                                            })
-                                                            .text_size(px(11.5))
-                                                            .font_weight(if active {
-                                                                FontWeight::BOLD
-                                                            } else {
-                                                                FontWeight::MEDIUM
-                                                            })
-                                                            .text_color(if active {
-                                                                color(ColorRole::ON_PRIMARY)
-                                                            } else {
-                                                                color(ColorRole::ON_SURFACE)
-                                                            })
-                                                            .child(mode.short_label())
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.composer_fx = mode;
-                                                                cx.notify();
-                                                            }))
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(5.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(10.5))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                                            .child("SHOUTOUTS"),
-                                                    )
-                                                    .children(FUNKY_SHOUTOUTS.into_iter().enumerate().map(
-                                                        |(i, word)| {
-                                                            div()
-                                                                .id(("shout", i))
-                                                                .px(px(11.0))
-                                                                .py(px(3.5))
-                                                                .rounded_full()
-                                                                .cursor_pointer()
-                                                                .bg(color(ColorRole::TERTIARY_CONTAINER))
-                                                                .font_family(disp_font.clone())
-                                                                .font_weight(FontWeight::BLACK)
-                                                                .italic()
-                                                                .text_size(px(13.5))
-                                                                .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
-                                                                .child(word)
-                                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                                    this.fx_tray_open = false;
-                                                                    this.send_quick_funky(word, window, cx);
-                                                                }))
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .with_animation(
-                                        "plus-sheet-in",
-                                        Animation::new(spatial.duration()).with_easing(spatial.ease()),
-                                        |el, p| {
-                                            el.opacity(p.clamp(0.0, 1.0))
-                                                .pt(px((1.0 - p).max(0.0) * 10.0))
-                                        },
                                     ),
                             )
                         }),
@@ -560,7 +304,789 @@ pub fn render_floating_composer(
             },
         )
         // Centered Floating Material 3 Expressive Toolbar + Paired FAB
-        .child(toolbar_row)
+        .child(
+            div()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(toolbar_row),
+        )
+        .into_any_element()
+}
+
+/// Studio-Grade Material 3 Expressive Emoji Picker Popover:
+/// - Search bar filtering 250+ emojis by name & keywords
+/// - Frequently Used strip + 8 curated categories in a crisp scrollable 8-column grid
+/// - Live hovered emoji preview footer + 6-dot Skin Tone selector
+/// - Bottom Material Symbol category dock with M3E spring-gliding active pill indicator
+fn render_emoji_studio(
+    app: &HushpeerApp,
+    pane_w: f32,
+    window: &mut Window,
+    cx: &mut Context<HushpeerApp>,
+) -> AnyElement {
+    let picker_w = (pane_w - 32.0).clamp(300.0, 396.0);
+    let cat_idx = app.emoji_cat_idx.min(EMOJI_CATEGORIES.len() - 1);
+    let cat = &EMOJI_CATEGORIES[cat_idx];
+    let query = app.emoji_search_state.read(cx).value().to_string();
+    let searching = !query.trim().is_empty();
+    let search_results = if searching {
+        search_emojis(&query)
+    } else {
+        Vec::new()
+    };
+    let tone = app.emoji_skin_tone;
+
+    // Smooth gliding category dock indicator
+    let smooth_cat = motion::token_value(
+        "emoji-dock-pos",
+        cat_idx as f32,
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
+    let cat_count = EMOJI_CATEGORIES.len() as f32;
+
+    let (preview_glyph, preview_name): (SharedString, SharedString) =
+        if let Some((g, n)) = &app.hovered_emoji {
+            (g.clone(), n.clone())
+        } else {
+            let def = &cat.emojis[0];
+            (
+                apply_skin_tone(def.glyph, def.supports_tone, tone).into(),
+                def.name.into(),
+            )
+        };
+
+    let thumb_idle = color(ColorRole::ON_SURFACE_VARIANT).opacity(0.32);
+    let thumb_hover = color(ColorRole::PRIMARY).opacity(0.8);
+
+    let scroll_body = div()
+        .id("emoji-studio-scroll")
+        .flex()
+        .flex_col()
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(&app.emoji_scroll)
+        .pl(px(10.0))
+        .pr(px(14.0))
+        .py(px(8.0))
+        .gap(px(8.0))
+        .when(searching, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(color(ColorRole::PRIMARY))
+                            .child("SEARCH RESULTS"),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(color(ColorRole::SECONDARY_CONTAINER))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(color(ColorRole::ON_SECONDARY_CONTAINER))
+                            .child(format!("{}", search_results.len())),
+                    ),
+            )
+            .when(search_results.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .py(px(46.0))
+                        .gap(px(8.0))
+                        .child(
+                            gpui_kit_material::icons::Icon::from(Symbol::MOOD)
+                                .size(px(32.0))
+                                .color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.55)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                .child("No matching emojis found"),
+                        ),
+                )
+            })
+            .when(!search_results.is_empty(), |d| {
+                d.child(
+                    div()
+                        .grid()
+                        .grid_cols(8)
+                        .w_full()
+                        .gap(px(2.0))
+                        .children(search_results.iter().enumerate().map(|(i, entry)| {
+                            let rendered = apply_skin_tone(entry.glyph, entry.supports_tone, tone);
+                            emoji_cell(("em-sr", i), rendered, entry.name, cx)
+                        })),
+                )
+            })
+        })
+        .when(!searching, |d| {
+            d.when(cat_idx == 0 && !app.recent_emojis.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                .child("RECENTLY USED"),
+                        )
+                        .child(
+                            div()
+                                .grid()
+                                .grid_cols(8)
+                                .w_full()
+                                .gap(px(2.0))
+                                .children(app.recent_emojis.iter().take(8).enumerate().map(
+                                    |(i, glyph)| {
+                                        let name = lookup_emoji_name(glyph.as_ref());
+                                        emoji_cell(
+                                            ("em-rec", i),
+                                            glyph.to_string(),
+                                            name,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(1.0))
+                                .mt(px(4.0))
+                                .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.32)),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(color(ColorRole::PRIMARY))
+                            .child(cat.label.to_uppercase()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                            .child(format!("{} emojis", cat.emojis.len())),
+                    ),
+            )
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(8)
+                    .w_full()
+                    .gap(px(2.0))
+                    .children(cat.emojis.iter().enumerate().map(|(ei, entry)| {
+                        let rendered = apply_skin_tone(entry.glyph, entry.supports_tone, tone);
+                        emoji_cell(("em-grid", cat_idx * 128 + ei), rendered, entry.name, cx)
+                    })),
+            )
+        });
+
+    let mut search_field = SearchField::new(&app.emoji_search_state)
+        .id("emoji-studio-search")
+        .density(SearchFieldDensity::Dense)
+        .field_style(SearchFieldStyle::Surface)
+        .leading(
+            gpui_kit_material::icons::Icon::from(Symbol::SEARCH)
+                .size(px(18.0))
+                .color(color(ColorRole::ON_SURFACE_VARIANT)),
+        );
+    if searching {
+        search_field = search_field.trailing(
+            div()
+                .id("clear-emoji-search")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(26.0))
+                .rounded_full()
+                .cursor_pointer()
+                .hover(|s| s.bg(color(ColorRole::ON_SURFACE).opacity(0.08)))
+                .child(
+                    gpui_kit_material::icons::Icon::from(Symbol::CLOSE)
+                        .size(px(15.0))
+                        .color(color(ColorRole::ON_SURFACE_VARIANT)),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.emoji_search_state
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    cx.notify();
+                })),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .w(px(picker_w))
+        .rounded(px(26.0))
+        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+        .border_1()
+        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.55))
+        .shadow(elevation::level(4))
+        .overflow_hidden()
+        // 1. Top Search & Close Strip
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(12.0))
+                .pt(px(12.0))
+                .pb(px(6.0))
+                .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                .child(div().flex_1().min_w_0().child(search_field))
+                .child(
+                    IconButton::new("close-emoji-picker", Symbol::CLOSE, "Close emoji picker")
+                        .variant(IconButtonVariant::Standard)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.emoji_picker_open = false;
+                            cx.notify();
+                        })),
+                ),
+        )
+        // 2. Scrollable 8-Column Emoji Canvas with Sleek Material Scrollbar
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(276.0))
+                .overflow_hidden()
+                .child(scroll_body)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(
+                            Scrollbar::vertical(&app.emoji_scroll)
+                                .id("emoji-studio-scrollbar")
+                                .mode(ScrollbarMode::Always)
+                                .viewport_from_layout()
+                                .styles(move |styles| {
+                                    styles
+                                        .track(|s| s.width(px(9.0)).bg(gpui::transparent_black()))
+                                        .thumb(move |s| {
+                                            s.width(px(4.0))
+                                                .inset(px(2.5))
+                                                .radius(px(99.0))
+                                                .min_length(px(32.0))
+                                                .bg(thumb_idle)
+                                        })
+                                        .thumb_hover(move |s| {
+                                            s.width(px(5.5))
+                                                .inset(px(1.5))
+                                                .radius(px(99.0))
+                                                .bg(thumb_hover)
+                                        })
+                                        .thumb_active(move |s| {
+                                            s.width(px(5.5))
+                                                .inset(px(1.5))
+                                                .radius(px(99.0))
+                                                .bg(thumb_hover)
+                                        })
+                                }),
+                        ),
+                ),
+        )
+        // 3. Live Preview & Skin Tone Selector Footer
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .px(px(14.0))
+                .py(px(8.0))
+                .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
+                .border_t_1()
+                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.0))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(32.0))
+                                .rounded(px(10.0))
+                                .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                                .text_size(px(20.0))
+                                .child(preview_glyph),
+                        )
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(ColorRole::ON_SURFACE))
+                                .child(preview_name),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap(px(5.0))
+                        .children(SKIN_TONES.iter().enumerate().map(|(ti, opt)| {
+                            let active = tone == ti;
+                            div()
+                                .id(("skin-tone", ti))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(18.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .when(active, |d| {
+                                    d.border_2().border_color(color(ColorRole::PRIMARY))
+                                })
+                                .child(
+                                    div()
+                                        .size(px(if active { 11.0 } else { 13.0 }))
+                                        .rounded_full()
+                                        .bg(rgb(opt.swatch_hex)),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.emoji_skin_tone = ti;
+                                    cx.notify();
+                                }))
+                        })),
+                ),
+        )
+        // 4. Bottom Material 3 Category Icon Dock with Spring-Gliding Pill Indicator
+        .child(
+            div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.0))
+                .bg(color(ColorRole::SURFACE_CONTAINER))
+                .border_t_1()
+                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .h(px(36.0))
+                        // Gliding active category pill
+                        .when(!searching, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(1.0))
+                                    .bottom(px(1.0))
+                                    .w(relative(1.0 / cat_count))
+                                    .left(relative((smooth_cat / cat_count).clamp(0.0, 1.0 - 1.0 / cat_count)))
+                                    .px(px(2.0))
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .rounded_full()
+                                            .bg(color(ColorRole::PRIMARY_CONTAINER)),
+                                    ),
+                            )
+                        })
+                        .children(EMOJI_CATEGORIES.iter().enumerate().map(|(i, c)| {
+                            let active = !searching && i == cat_idx;
+                            div()
+                                .id(("em-dock", i))
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_1()
+                                .h_full()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    if !active {
+                                        s.bg(color(ColorRole::ON_SURFACE).opacity(0.06))
+                                    } else {
+                                        s
+                                    }
+                                })
+                                .child(
+                                    gpui_kit_material::icons::Icon::from(c.symbol)
+                                        .size(px(19.0))
+                                        .color(if active {
+                                            color(ColorRole::ON_PRIMARY_CONTAINER)
+                                        } else {
+                                            color(ColorRole::ON_SURFACE_VARIANT)
+                                        }),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.emoji_cat_idx = i;
+                                    this.emoji_scroll.set_offset(point(px(0.0), px(0.0)));
+                                    if !this.emoji_search_state.read(cx).value().is_empty() {
+                                        this.emoji_search_state
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                    }
+                                    cx.notify();
+                                }))
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+fn emoji_cell(
+    id: impl Into<ElementId>,
+    glyph: String,
+    name: &'static str,
+    cx: &mut Context<HushpeerApp>,
+) -> Stateful<Div> {
+    let glyph_click = glyph.clone();
+    let glyph_hover: SharedString = glyph.clone().into();
+    let name_hover: SharedString = name.into();
+
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w_full()
+        .h(px(38.0))
+        .rounded(px(11.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
+        .active(|s| s.bg(color(ColorRole::SECONDARY_CONTAINER)))
+        .text_size(px(21.5))
+        .child(glyph)
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered {
+                this.hovered_emoji = Some((glyph_hover.clone(), name_hover.clone()));
+                cx.notify();
+            }
+        }))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.insert_emoji(glyph_click.clone(), window, cx);
+        }))
+}
+
+/// Enhanced '+' Attach & Expressive Studio Popover
+fn render_attach_hub(
+    app: &HushpeerApp,
+    pane_w: f32,
+    cx: &mut Context<HushpeerApp>,
+) -> AnyElement {
+    let disp_font = funky_font_family();
+    let hub_w = (pane_w - 32.0).clamp(290.0, 580.0);
+
+    div()
+        .flex()
+        .flex_col()
+        .w(px(hub_w))
+        .p(px(16.0))
+        .gap(px(12.0))
+        .rounded(px(26.0))
+        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+        .border_1()
+        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.55))
+        .shadow(elevation::level(4))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.0))
+                                .rounded(px(9.0))
+                                .bg(color(ColorRole::PRIMARY_CONTAINER))
+                                .child(
+                                    gpui_kit_material::icons::Icon::from(Symbol::AUTO_AWESOME)
+                                        .size(px(16.0))
+                                        .color(color(ColorRole::ON_PRIMARY_CONTAINER)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(color(ColorRole::ON_SURFACE))
+                                .child("Attach & Expressive Studio"),
+                        ),
+                )
+                .child(
+                    IconButton::new("close-fx-tray", Symbol::CLOSE, "Close menu")
+                        .variant(IconButtonVariant::Standard)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.fx_tray_open = false;
+                            cx.notify();
+                        })),
+                ),
+        )
+        // 3x2 Centered Expressive Attachment Grid (Zero Truncation on Any Width)
+        .child(
+            div()
+                .grid()
+                .grid_cols(3)
+                .w_full()
+                .gap(px(8.0))
+                .child(
+                    attach_tile(
+                        "att-img",
+                        Symbol::IMAGE,
+                        "Photo",
+                        "Pick image",
+                        ColorRole::PRIMARY_CONTAINER,
+                        ColorRole::ON_PRIMARY_CONTAINER,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.pick_attachment_files(true, window, cx);
+                    })),
+                )
+                .child(
+                    attach_tile(
+                        "att-doc",
+                        Symbol::DESCRIPTION,
+                        "Document",
+                        "PDF · ZIP",
+                        ColorRole::SECONDARY_CONTAINER,
+                        ColorRole::ON_SECONDARY_CONTAINER,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.pick_attachment_files(false, window, cx);
+                    })),
+                )
+                .child(
+                    attach_tile(
+                        "att-sample-photo",
+                        Symbol::PHOTO_CAMERA,
+                        "Stage Shot",
+                        "Demo photo",
+                        ColorRole::TERTIARY_CONTAINER,
+                        ColorRole::ON_TERTIARY_CONTAINER,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.stage_attachment(
+                            AttachmentData::Image {
+                                path: String::new(),
+                                name: "Stage_Lights_Encore.jpg".into(),
+                                size_label: "1.8 MB".into(),
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    attach_tile(
+                        "att-voice",
+                        Symbol::MIC,
+                        "Voice Note",
+                        "Live mic",
+                        ColorRole::PRIMARY_CONTAINER,
+                        ColorRole::ON_PRIMARY_CONTAINER,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_voice_recording(cx);
+                    })),
+                )
+                .child(
+                    attach_tile(
+                        "att-loc",
+                        Symbol::LOCATION_ON,
+                        "Location",
+                        "Map pin",
+                        ColorRole::SECONDARY_CONTAINER,
+                        ColorRole::ON_SECONDARY_CONTAINER,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.stage_attachment(
+                            AttachmentData::Location {
+                                title: "Echoes Indie Hall".into(),
+                                subtitle: "245 Mercer St · 2 min away".into(),
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    attach_tile(
+                        "att-code",
+                        Symbol::CODE,
+                        "Code Block",
+                        "Monospace",
+                        ColorRole::SURFACE_CONTAINER_HIGHEST,
+                        ColorRole::ON_SURFACE,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.composer_fx = ComposerFxMode::CodeSnippet;
+                        this.fx_tray_open = false;
+                        this.composer_state
+                            .update(cx, |s, cx| s.focus(window, cx));
+                        cx.notify();
+                    })),
+                ),
+        )
+        // Dedicated Expressive Typography & Shoutouts Card
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .p(px(12.0))
+                .gap(px(10.0))
+                .rounded(px(18.0))
+                .bg(color(ColorRole::SURFACE_CONTAINER))
+                .border_1()
+                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                .child("TEXT STYLE"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .children(ComposerFxMode::ALL.into_iter().map(|mode| {
+                                    let active = app.composer_fx == mode;
+                                    div()
+                                        .id(("fx-mode", mode as u32))
+                                        .px(px(11.0))
+                                        .py(px(4.5))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if active {
+                                            color(ColorRole::PRIMARY)
+                                        } else {
+                                            color(ColorRole::SURFACE_CONTAINER_HIGH)
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            color(ColorRole::PRIMARY)
+                                        } else {
+                                            color(ColorRole::OUTLINE_VARIANT).opacity(0.45)
+                                        })
+                                        .hover(|s| {
+                                            if !active {
+                                                s.bg(color(ColorRole::SECONDARY_CONTAINER))
+                                            } else {
+                                                s
+                                            }
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(if active {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if active {
+                                            color(ColorRole::ON_PRIMARY)
+                                        } else {
+                                            color(ColorRole::ON_SURFACE)
+                                        })
+                                        .child(mode.short_label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.composer_fx = mode;
+                                            cx.notify();
+                                        }))
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.24)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                .child("QUICK SHOUTOUTS"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .children(FUNKY_SHOUTOUTS.into_iter().enumerate().map(|(i, word)| {
+                                    div()
+                                        .id(("shout", i))
+                                        .px(px(12.0))
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(color(ColorRole::TERTIARY_CONTAINER))
+                                        .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
+                                        .font_family(disp_font.clone())
+                                        .font_weight(FontWeight::BLACK)
+                                        .italic()
+                                        .text_size(px(13.5))
+                                        .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
+                                        .child(word)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.fx_tray_open = false;
+                                            this.send_quick_funky(word, window, cx);
+                                        }))
+                                })),
+                        ),
+                ),
+        )
         .into_any_element()
 }
 
@@ -590,6 +1116,8 @@ fn render_normal_floating_toolbar(
         this.fx_tray_open = !this.fx_tray_open;
         if this.fx_tray_open {
             this.emoji_picker_open = false;
+            this.context_menu = None;
+            this.menu_open_seq = this.menu_open_seq.wrapping_add(1);
         }
         cx.notify();
     }));
@@ -625,6 +1153,9 @@ fn render_normal_floating_toolbar(
                     this.emoji_picker_open = on;
                     if on {
                         this.fx_tray_open = false;
+                        this.context_menu = None;
+                        this.hovered_emoji = None;
+                        this.menu_open_seq = this.menu_open_seq.wrapping_add(1);
                     }
                     cx.notify();
                 });
@@ -891,30 +1422,34 @@ fn attach_tile(
     div()
         .id(id)
         .flex()
+        .flex_col()
         .items_center()
-        .flex_1()
+        .justify_center()
+        .w_full()
         .min_w_0()
-        .gap(px(10.0))
-        .px(px(12.0))
-        .py(px(9.0))
-        .rounded(px(16.0))
+        .gap(px(7.0))
+        .px(px(8.0))
+        .py(px(12.0))
+        .rounded(px(18.0))
         .bg(color(ColorRole::SURFACE_CONTAINER))
         .border_1()
-        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.4))
+        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.38))
         .cursor_pointer()
-        .hover(|s| s.bg(color(ColorRole::SECONDARY_CONTAINER)))
+        .hover(|s| {
+            s.bg(color(ColorRole::SECONDARY_CONTAINER))
+                .border_color(color(ColorRole::PRIMARY).opacity(0.5))
+        })
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_center()
-                .flex_shrink_0()
-                .size(px(36.0))
-                .rounded(px(12.0))
+                .size(px(42.0))
+                .rounded(px(14.0))
                 .bg(color(bg_role))
                 .child(
                     gpui_kit_material::icons::Icon::from(symbol)
-                        .size(px(18.0))
+                        .size(px(21.0))
                         .color(color(fg_role)),
                 ),
         )
@@ -922,13 +1457,11 @@ fn attach_tile(
             div()
                 .flex()
                 .flex_col()
-                .flex_1()
-                .min_w_0()
+                .items_center()
+                .w_full()
+                .gap(px(1.5))
                 .child(
                     div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
                         .text_size(px(12.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(color(ColorRole::ON_SURFACE))
@@ -936,9 +1469,6 @@ fn attach_tile(
                 )
                 .child(
                     div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
                         .text_size(px(10.5))
                         .text_color(color(ColorRole::ON_SURFACE_VARIANT))
                         .child(subtitle),
