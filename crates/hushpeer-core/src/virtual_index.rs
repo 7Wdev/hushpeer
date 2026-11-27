@@ -207,38 +207,20 @@ pub fn estimate_row_height(
     }
 
     match msg.kind() {
-        MsgKind::FunkySlant | MsgKind::FunkyExtrude | MsgKind::FunkyWave => {
-            h += 74.0;
-            if is_group && !msg.is_outgoing() {
-                h += 18.0;
-            }
-            if msg.reply_to_id().is_some() {
-                h += 38.0;
-            }
-            if has_reactions {
-                h += 28.0;
-            }
-            h += 10.0;
-            return h.ceil() as u16;
-        }
         MsgKind::SystemEvent => {
             return (h + 34.0).ceil() as u16;
         }
         MsgKind::MediaAttachment => {
-            return (h + 186.0).ceil() as u16;
+            return (h + 196.0).ceil() as u16;
         }
         MsgKind::VoiceNote => {
-            return (h + 78.0).ceil() as u16;
+            return (h + 82.0).ceil() as u16;
         }
-        MsgKind::Regular | MsgKind::CodeSnippet => {}
+        MsgKind::Regular => {}
     }
 
     let max_bubble_w = (wrap_width_px * 0.72).clamp(180.0, 520.0) - 28.0;
-    let avg_char_w = if msg.kind() == MsgKind::CodeSnippet {
-        7.8
-    } else {
-        7.2
-    };
+    let avg_char_w = 7.2;
     let chars_per_line = (max_bubble_w / avg_char_w).floor().max(16.0) as usize;
 
     let mut lines = 0usize;
@@ -252,9 +234,6 @@ pub fn estimate_row_height(
     let text_h = (lines as f32) * 20.0 + 18.0;
     h += text_h;
 
-    if msg.kind() == MsgKind::CodeSnippet {
-        h += 16.0;
-    }
     if msg.reply_to_id().is_some() {
         h += 42.0;
     }

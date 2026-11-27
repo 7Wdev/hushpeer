@@ -2,14 +2,14 @@
 //! - Authentic `Toolbar` (`ToolbarConfiguration::Floating`, `ToolbarColor::Vibrant`) + paired `Fab`
 //! - Pro-grade searchable Emoji Studio (250+ emojis, 8 categories, recents, live preview footer,
 //!   6-tone skin selector, custom vertical scrollbar, and gliding M3E category dock indicator)
+//! - Clean 2x2 Media & Voice Hub strictly scoped to Photos, Videos, Audio Recording, and Voice Calls
 //! - Bi-directional open & close Material 3 Expressive (`DefaultSpatial` / `FastSpatial` / `FastEffects`)
-//!   spring animations across Emoji Studio, `+` Attach & FX Hub, Reply Banner, and Voice Recording mode.
+//!   spring animations across Emoji Studio, `+` Media & Voice Hub, Reply Banner, and Voice Recording mode.
 
 use crate::app::{HushpeerApp, VoiceRecordingState};
 use crate::emoji_data::{
     EMOJI_CATEGORIES, SKIN_TONES, apply_skin_tone, lookup_emoji_name, search_emojis,
 };
-use crate::funky_font_family;
 use gpui::{prelude::*, *};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{Sizable as _, Size, input::Input};
@@ -19,10 +19,8 @@ use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::color;
 use gpui_kit_material::tokens::elevation;
-use hushpeer_core::{AttachmentData, ComposerFxMode, summarize_message_preview};
+use hushpeer_core::summarize_message_preview;
 use std::time::Duration;
-
-const FUNKY_SHOUTOUTS: [&str; 4] = ["NICE", "LET'S GO!", "BOOM!", "FIRE!"];
 
 pub fn render_floating_composer(
     app: &HushpeerApp,
@@ -86,16 +84,16 @@ pub fn render_floating_composer(
     )
     .clamp(0.0, 1.0);
 
-    let fx_t = motion::token_value(
+    let media_t = motion::token_value(
         "attach-hub-t",
-        if app.fx_tray_open { 1.0 } else { 0.0 },
+        if app.media_tray_open { 1.0 } else { 0.0 },
         MotionToken::DefaultSpatial,
         window,
         cx,
     );
-    let fx_alpha = motion::token_value(
+    let media_alpha = motion::token_value(
         "attach-hub-a",
-        if app.fx_tray_open { 1.0 } else { 0.0 },
+        if app.media_tray_open { 1.0 } else { 0.0 },
         MotionToken::FastEffects,
         window,
         cx,
@@ -114,7 +112,7 @@ pub fn render_floating_composer(
     };
 
     let show_emoji = emoji_t > 0.015;
-    let show_fx = fx_t > 0.015;
+    let show_media = media_t > 0.015;
     let show_reply = reply_t > 0.015 && reply_display.is_some();
 
     div()
@@ -129,7 +127,7 @@ pub fn render_floating_composer(
         .gap(px(8.0))
         // Floating Popover Stack above the Toolbar
         .when(
-            show_reply || !app.staged_attachments.is_empty() || show_emoji || show_fx,
+            show_reply || !app.staged_attachments.is_empty() || show_emoji || show_media,
             |outer| {
                 outer.child(
                     div()
@@ -152,17 +150,17 @@ pub fn render_floating_composer(
                                     .child(render_emoji_studio(app, pane_w, window, cx)),
                             )
                         })
-                        // Enhanced '+' Attach & Expressive Studio Hub
-                        .when(show_fx, |d| {
-                            let lift = ((1.0 - fx_t) * 20.0).clamp(-10.0, 24.0);
+                        // Focused '+' Media & Voice Hub (Photos, Videos, Voice Note, Voice Call)
+                        .when(show_media, |d| {
+                            let lift = ((1.0 - media_t) * 20.0).clamp(-10.0, 24.0);
                             d.child(
                                 div()
                                     .flex()
                                     .w_full()
                                     .justify_start()
-                                    .opacity(fx_alpha)
+                                    .opacity(media_alpha)
                                     .mb(px(-lift))
-                                    .child(render_attach_hub(app, pane_w, cx)),
+                                    .child(render_media_hub(app, pane_w, cx)),
                             )
                         })
                         // Bi-Directional Spring Reply Quote Banner
@@ -808,14 +806,23 @@ fn emoji_cell(
         }))
 }
 
-/// Enhanced '+' Attach & Expressive Studio Popover
-fn render_attach_hub(
+/// Focused '+' Media & Voice Hub — strictly scoped to supported Hushpeer features:
+/// Photos, Videos, Audio Recordings, and Private / Group Voice Calls.
+fn render_media_hub(
     app: &HushpeerApp,
     pane_w: f32,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
-    let disp_font = funky_font_family();
-    let hub_w = (pane_w - 32.0).clamp(290.0, 580.0);
+    let hub_w = (pane_w - 32.0).clamp(280.0, 384.0);
+    let is_group = app
+        .store
+        .conv(app.active_conv)
+        .is_some_and(|c| c.is_group());
+    let call_subtitle = if is_group {
+        "Group voice call"
+    } else {
+        "Private voice call"
+    };
 
     div()
         .flex()
@@ -847,7 +854,7 @@ fn render_attach_hub(
                                 .rounded(px(9.0))
                                 .bg(color(ColorRole::PRIMARY_CONTAINER))
                                 .child(
-                                    gpui_kit_material::icons::Icon::from(Symbol::AUTO_AWESOME)
+                                    gpui_kit_material::icons::Icon::from(Symbol::PHOTO_CAMERA)
                                         .size(px(16.0))
                                         .color(color(ColorRole::ON_PRIMARY_CONTAINER)),
                                 ),
@@ -857,70 +864,49 @@ fn render_attach_hub(
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(color(ColorRole::ON_SURFACE))
-                                .child("Attach & Expressive Studio"),
+                                .child("Media & Voice"),
                         ),
                 )
                 .child(
-                    IconButton::new("close-fx-tray", Symbol::CLOSE, "Close menu")
+                    IconButton::new("close-media-tray", Symbol::CLOSE, "Close menu")
                         .variant(IconButtonVariant::Standard)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.fx_tray_open = false;
+                            this.media_tray_open = false;
                             cx.notify();
                         })),
                 ),
         )
-        // 3x2 Centered Expressive Attachment Grid (Zero Truncation on Any Width)
+        // Clean 2x2 Expressive Media & Voice Grid
         .child(
             div()
                 .grid()
-                .grid_cols(3)
+                .grid_cols(2)
                 .w_full()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .child(
                     attach_tile(
-                        "att-img",
+                        "att-photo",
                         Symbol::IMAGE,
                         "Photo",
-                        "Pick image",
+                        "PNG · JPG · WEBP",
                         ColorRole::PRIMARY_CONTAINER,
                         ColorRole::ON_PRIMARY_CONTAINER,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.pick_attachment_files(true, window, cx);
+                        this.pick_media_files(false, window, cx);
                     })),
                 )
                 .child(
                     attach_tile(
-                        "att-doc",
-                        Symbol::DESCRIPTION,
-                        "Document",
-                        "PDF · ZIP",
+                        "att-video",
+                        Symbol::VIDEOCAM,
+                        "Video",
+                        "MP4 · MOV · WEBM",
                         ColorRole::SECONDARY_CONTAINER,
                         ColorRole::ON_SECONDARY_CONTAINER,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.pick_attachment_files(false, window, cx);
-                    })),
-                )
-                .child(
-                    attach_tile(
-                        "att-sample-photo",
-                        Symbol::PHOTO_CAMERA,
-                        "Stage Shot",
-                        "Demo photo",
-                        ColorRole::TERTIARY_CONTAINER,
-                        ColorRole::ON_TERTIARY_CONTAINER,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.stage_attachment(
-                            AttachmentData::Image {
-                                path: String::new(),
-                                name: "Stage_Lights_Encore.jpg".into(),
-                                size_label: "1.8 MB".into(),
-                            },
-                            window,
-                            cx,
-                        );
+                        this.pick_media_files(true, window, cx);
                     })),
                 )
                 .child(
@@ -928,9 +914,9 @@ fn render_attach_hub(
                         "att-voice",
                         Symbol::MIC,
                         "Voice Note",
-                        "Live mic",
-                        ColorRole::PRIMARY_CONTAINER,
-                        ColorRole::ON_PRIMARY_CONTAINER,
+                        "Record audio",
+                        ColorRole::TERTIARY_CONTAINER,
+                        ColorRole::ON_TERTIARY_CONTAINER,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.start_voice_recording(cx);
@@ -938,162 +924,17 @@ fn render_attach_hub(
                 )
                 .child(
                     attach_tile(
-                        "att-loc",
-                        Symbol::LOCATION_ON,
-                        "Location",
-                        "Map pin",
-                        ColorRole::SECONDARY_CONTAINER,
-                        ColorRole::ON_SECONDARY_CONTAINER,
+                        "att-call",
+                        Symbol::CALL,
+                        "Voice Call",
+                        call_subtitle,
+                        ColorRole::PRIMARY_CONTAINER,
+                        ColorRole::ON_PRIMARY_CONTAINER,
                     )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.stage_attachment(
-                            AttachmentData::Location {
-                                title: "Echoes Indie Hall".into(),
-                                subtitle: "245 Mercer St · 2 min away".into(),
-                            },
-                            window,
-                            cx,
-                        );
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let cid = this.active_conv;
+                        this.start_voice_call(cid, cx);
                     })),
-                )
-                .child(
-                    attach_tile(
-                        "att-code",
-                        Symbol::CODE,
-                        "Code Block",
-                        "Monospace",
-                        ColorRole::SURFACE_CONTAINER_HIGHEST,
-                        ColorRole::ON_SURFACE,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.composer_fx = ComposerFxMode::CodeSnippet;
-                        this.fx_tray_open = false;
-                        this.composer_state
-                            .update(cx, |s, cx| s.focus(window, cx));
-                        cx.notify();
-                    })),
-                ),
-        )
-        // Dedicated Expressive Typography & Shoutouts Card
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .p(px(12.0))
-                .gap(px(10.0))
-                .rounded(px(18.0))
-                .bg(color(ColorRole::SURFACE_CONTAINER))
-                .border_1()
-                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                .child("TEXT STYLE"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .children(ComposerFxMode::ALL.into_iter().map(|mode| {
-                                    let active = app.composer_fx == mode;
-                                    div()
-                                        .id(("fx-mode", mode as u32))
-                                        .px(px(11.0))
-                                        .py(px(4.5))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(if active {
-                                            color(ColorRole::PRIMARY)
-                                        } else {
-                                            color(ColorRole::SURFACE_CONTAINER_HIGH)
-                                        })
-                                        .border_1()
-                                        .border_color(if active {
-                                            color(ColorRole::PRIMARY)
-                                        } else {
-                                            color(ColorRole::OUTLINE_VARIANT).opacity(0.45)
-                                        })
-                                        .hover(|s| {
-                                            if !active {
-                                                s.bg(color(ColorRole::SECONDARY_CONTAINER))
-                                            } else {
-                                                s
-                                            }
-                                        })
-                                        .text_size(px(11.5))
-                                        .font_weight(if active {
-                                            FontWeight::BOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if active {
-                                            color(ColorRole::ON_PRIMARY)
-                                        } else {
-                                            color(ColorRole::ON_SURFACE)
-                                        })
-                                        .child(mode.short_label())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.composer_fx = mode;
-                                            cx.notify();
-                                        }))
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(1.0))
-                        .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.24)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                .child("QUICK SHOUTOUTS"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .children(FUNKY_SHOUTOUTS.into_iter().enumerate().map(|(i, word)| {
-                                    div()
-                                        .id(("shout", i))
-                                        .px(px(12.0))
-                                        .py(px(4.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(color(ColorRole::TERTIARY_CONTAINER))
-                                        .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
-                                        .font_family(disp_font.clone())
-                                        .font_weight(FontWeight::BLACK)
-                                        .italic()
-                                        .text_size(px(13.5))
-                                        .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
-                                        .child(word)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.fx_tray_open = false;
-                                            this.send_quick_funky(word, window, cx);
-                                        }))
-                                })),
-                        ),
                 ),
         )
         .into_any_element()
@@ -1105,32 +946,32 @@ fn render_normal_floating_toolbar(
     can_send: bool,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
-    let wide_tools = pane_w >= 580.0;
-    let mid_tools = pane_w >= 430.0;
+    let wide_tools = pane_w >= 435.0;
+    let mid_tools = pane_w >= 370.0;
     let chrome_w = if wide_tools {
-        352.0
+        268.0
     } else if mid_tools {
-        256.0
+        220.0
     } else {
-        164.0
+        140.0
     };
-    let input_pill_w = (pane_w - 32.0 - chrome_w).clamp(118.0, 430.0);
+    let input_pill_w = (pane_w - 32.0 - chrome_w).clamp(118.0, 440.0);
 
     let plus_btn = ToolbarButton::icon(
         "tb-plus",
-        NavIcon::symbol(if app.fx_tray_open {
+        NavIcon::symbol(if app.media_tray_open {
             Symbol::CLOSE
         } else {
             Symbol::ADD
         }),
-        "Attachments & Effects",
+        "Photos, Videos & Voice",
     )
     .color(ToolbarColor::Vibrant)
     .toggle(true)
-    .selected(app.fx_tray_open)
+    .selected(app.media_tray_open)
     .on_click(cx.listener(|this, _, _, cx| {
-        this.fx_tray_open = !this.fx_tray_open;
-        if this.fx_tray_open {
+        this.media_tray_open = !this.media_tray_open;
+        if this.media_tray_open {
             this.emoji_picker_open = false;
             this.context_menu = None;
             this.menu_open_seq = this.menu_open_seq.wrapping_add(1);
@@ -1138,14 +979,24 @@ fn render_normal_floating_toolbar(
         cx.notify();
     }));
 
-    let camera_btn = ToolbarButton::icon(
-        "tb-camera",
-        NavIcon::symbol(Symbol::PHOTO_CAMERA),
-        "Attach photo or image",
+    let photo_btn = ToolbarButton::icon(
+        "tb-photo",
+        NavIcon::symbol(Symbol::IMAGE),
+        "Send photo",
     )
     .color(ToolbarColor::Vibrant)
     .on_click(cx.listener(|this, _, window, cx| {
-        this.pick_attachment_files(true, window, cx);
+        this.pick_media_files(false, window, cx);
+    }));
+
+    let video_btn = ToolbarButton::icon(
+        "tb-video",
+        NavIcon::symbol(Symbol::VIDEOCAM),
+        "Send video",
+    )
+    .color(ToolbarColor::Vibrant)
+    .on_click(cx.listener(|this, _, window, cx| {
+        this.pick_media_files(true, window, cx);
     }));
 
     let voice_wave_btn = ToolbarButton::icon(
@@ -1168,7 +1019,7 @@ fn render_normal_floating_toolbar(
                 view.update(cx, |this, cx| {
                     this.emoji_picker_open = on;
                     if on {
-                        this.fx_tray_open = false;
+                        this.media_tray_open = false;
                         this.context_menu = None;
                         this.hovered_emoji = None;
                         this.menu_open_seq = this.menu_open_seq.wrapping_add(1);
@@ -1202,28 +1053,6 @@ fn render_normal_floating_toolbar(
                         .p_0(),
                 ),
         )
-        .when(app.composer_fx != ComposerFxMode::Auto, |d| {
-            d.child(
-                div()
-                    .id("composer-fx-cycle")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .rounded_full()
-                    .bg(color(ColorRole::PRIMARY_CONTAINER))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
-                    .cursor_pointer()
-                    .child(app.composer_fx.short_label())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.composer_fx = this.composer_fx.cycle();
-                        cx.notify();
-                    })),
-            )
-        })
         .child(emoji_btn);
 
     let action_fab = if can_send {
@@ -1247,34 +1076,11 @@ fn render_normal_floating_toolbar(
         .item(plus_btn);
 
     if mid_tools {
-        toolbar = toolbar.item(camera_btn);
+        toolbar = toolbar.item(photo_btn);
     }
 
     if wide_tools {
-        let attach_btn = ToolbarButton::icon(
-            "tb-attach",
-            NavIcon::symbol(Symbol::ATTACH_FILE),
-            "Attach document",
-        )
-        .color(ToolbarColor::Vibrant)
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.pick_attachment_files(false, window, cx);
-        }));
-
-        let fx_btn = ToolbarButton::icon(
-            "tb-fx",
-            NavIcon::symbol(Symbol::AUTO_AWESOME),
-            "Cycle expressive text style",
-        )
-        .color(ToolbarColor::Vibrant)
-        .toggle(true)
-        .selected(app.composer_fx != ComposerFxMode::Auto)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.composer_fx = this.composer_fx.cycle();
-            cx.notify();
-        }));
-
-        toolbar = toolbar.item(attach_btn).item(fx_btn);
+        toolbar = toolbar.item(video_btn);
     }
 
     if mid_tools {

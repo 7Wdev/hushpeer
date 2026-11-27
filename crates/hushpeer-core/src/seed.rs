@@ -2,8 +2,8 @@
 
 use crate::arena::TextArena;
 use crate::model::{
-    ChatStore, ConvKind, Conversation, DeliveryState, GroupRole, MsgKind, ReactionEntry, User,
-    UserId,
+    AttachmentData, ChatStore, ConvKind, Conversation, DeliveryState, GroupRole, MsgKind,
+    ReactionEntry, User, UserId,
 };
 use crate::virtual_index::PrefixHeightIndex;
 use std::collections::BTreeMap;
@@ -174,11 +174,33 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         false,
         wrap_width_px,
     );
+    let (vid_kind, vid_payload) = AttachmentData::Video {
+        path: String::new(),
+        name: "Encore_Solo_4K.mp4".into(),
+        size_label: "14.2 MB".into(),
+        duration_sec: 24,
+    }
+    .encode("Front-row encore clip!");
     store.append_message(
         music_id,
         me,
-        "NICE",
-        MsgKind::FunkySlant,
+        &vid_payload,
+        vid_kind,
+        None,
+        DeliveryState::Read,
+        false,
+        wrap_width_px,
+    );
+    let (voice_kind, voice_payload) = AttachmentData::Voice {
+        duration_sec: 18,
+        bars: [5, 9, 14, 11, 7, 15, 13, 8, 6, 12, 16, 10, 8, 13, 9, 5],
+    }
+    .encode("");
+    store.append_message(
+        music_id,
+        jasmine,
+        &voice_payload,
+        voice_kind,
         None,
         DeliveryState::Read,
         false,
@@ -187,7 +209,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     if let Some(keepers_id) = store.append_message(
         music_id,
         jasmine,
-        "Oh I've got some keepers",
+        "Oh I've got some keepers 📸",
         MsgKind::Regular,
         None,
         DeliveryState::Read,
@@ -291,9 +313,24 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         elena_cid,
         me,
-        "YES!",
-        MsgKind::FunkyExtrude,
+        "Yes! Hop on a quick voice call whenever you're free 🎧",
+        MsgKind::Regular,
         m1,
+        DeliveryState::Read,
+        false,
+        wrap_width_px,
+    );
+    let (elena_v_kind, elena_v_payload) = AttachmentData::Voice {
+        duration_sec: 12,
+        bars: [4, 8, 12, 15, 10, 6, 11, 14, 9, 7, 13, 11, 8, 5, 9, 6],
+    }
+    .encode("");
+    store.append_message(
+        elena_cid,
+        elena,
+        &elena_v_payload,
+        elena_v_kind,
+        None,
         DeliveryState::Read,
         false,
         wrap_width_px,
@@ -351,7 +388,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         design_cid,
         marcus,
-        "GPU vector FunkyWordArt paints straight to wgpu/DirectX paths — 0 KB extra font assets.",
+        "Group voice calls + 2x voice note playback speed are feeling super crisp 🔥",
         MsgKind::Regular,
         None,
         DeliveryState::Read,
@@ -361,8 +398,8 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         design_cid,
         me,
-        "BOOM",
-        MsgKind::FunkyWave,
+        "Love how clean the media cards and voice waveforms look!",
+        MsgKind::Regular,
         None,
         DeliveryState::Read,
         false,
@@ -391,18 +428,8 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         marcus_cid,
         marcus,
-        "Check out this O(log N) prefix-sum virtualizer slice signature:",
+        "The O(log N) prefix-sum virtualizer slices 100k messages in under 50 nanoseconds.",
         MsgKind::Regular,
-        None,
-        DeliveryState::Read,
-        false,
-        wrap_width_px,
-    );
-    store.append_message(
-        marcus_cid,
-        marcus,
-        "let slice = conv.height_index.visible_range(scroll_y, viewport_h, 6);",
-        MsgKind::CodeSnippet,
         None,
         DeliveryState::Read,
         false,

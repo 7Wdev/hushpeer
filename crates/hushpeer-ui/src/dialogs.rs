@@ -2,7 +2,7 @@
 //! - `render_new_chat_dialog`: Full-width segmented DM/Group toggle, clean single-placeholder fields, tonal member picker
 //! - `render_settings_dialog`: Dedicated Settings modal with Appearance & Themes, Chat & Motion, and Engine & Storage tabs
 
-use crate::app::HushpeerApp;
+use crate::app::{HushpeerApp, VOICE_PLAYBACK_SPEEDS, voice_speed_label};
 use crate::avatar::render_tonal_avatar;
 use crate::theme_state::{
     FEATURED_WORLDS, ThemeController, human_theme_name, scheme_preview_swatches,
@@ -14,7 +14,6 @@ use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::color;
-use hushpeer_core::ComposerFxMode;
 
 pub fn render_new_chat_dialog(
     app: &HushpeerApp,
@@ -299,6 +298,13 @@ pub fn render_settings_dialog(
     let smooth_contrast = motion::token_value(
         "settings-contrast-pos",
         contrast_idx,
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
+    let smooth_voice_speed = motion::token_value(
+        "settings-voice-speed-pos",
+        (app.voice_playback_speed_idx % VOICE_PLAYBACK_SPEEDS.len()) as f32,
         MotionToken::FastSpatial,
         window,
         cx,
@@ -725,57 +731,105 @@ pub fn render_settings_dialog(
                                     .gap(px(8.0))
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(color(ColorRole::ON_SURFACE))
-                                            .child("Default Composer Effect"),
-                                    )
-                                    .child(
-                                        div()
                                             .flex()
-                                            .flex_wrap()
-                                            .gap(px(6.0))
-                                            .children(ComposerFxMode::ALL.into_iter().map(
-                                                |mode| {
-                                                    let active = app.composer_fx == mode;
-                                                    div()
-                                                        .id(("set-fx", mode as u32))
-                                                        .px(px(12.0))
-                                                        .py(px(6.0))
-                                                        .rounded_full()
-                                                        .cursor_pointer()
-                                                        .bg(if active {
-                                                            color(ColorRole::PRIMARY)
-                                                        } else {
-                                                            color(ColorRole::SURFACE_CONTAINER_HIGH)
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if active {
-                                                            color(ColorRole::PRIMARY)
-                                                        } else {
-                                                            color(ColorRole::OUTLINE_VARIANT)
-                                                                .opacity(0.45)
-                                                        })
-                                                        .text_size(px(12.0))
-                                                        .font_weight(if active {
-                                                            FontWeight::BOLD
-                                                        } else {
-                                                            FontWeight::MEDIUM
-                                                        })
-                                                        .text_color(if active {
-                                                            color(ColorRole::ON_PRIMARY)
-                                                        } else {
-                                                            color(ColorRole::ON_SURFACE)
-                                                        })
-                                                        .child(mode.short_label())
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.composer_fx = mode;
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                },
-                                            )),
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(color(ColorRole::ON_SURFACE))
+                                                            .child("Voice Note Playback Speed"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(color(
+                                                                ColorRole::ON_SURFACE_VARIANT,
+                                                            ))
+                                                            .child("Speed up audio listening to 1.5× or 2×."),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(186.0))
+                                                    .p(px(3.0))
+                                                    .rounded_full()
+                                                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .flex()
+                                                            .items_center()
+                                                            .w_full()
+                                                            .h(px(28.0))
+                                                            .child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .top_0()
+                                                                    .bottom_0()
+                                                                    .w(relative(1.0 / 3.0))
+                                                                    .left(relative(
+                                                                        (smooth_voice_speed / 3.0)
+                                                                            .clamp(0.0, 2.0 / 3.0),
+                                                                    ))
+                                                                    .rounded_full()
+                                                                    .bg(color(ColorRole::PRIMARY)),
+                                                            )
+                                                            .children(
+                                                                (0..VOICE_PLAYBACK_SPEEDS.len())
+                                                                    .map(|si| {
+                                                                        let selected = (app
+                                                                            .voice_playback_speed_idx
+                                                                            % VOICE_PLAYBACK_SPEEDS
+                                                                                .len())
+                                                                            == si;
+                                                                        div()
+                                                                            .id((
+                                                                                "set-voice-spd",
+                                                                                si,
+                                                                            ))
+                                                                            .relative()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .flex_1()
+                                                                            .h_full()
+                                                                            .rounded_full()
+                                                                            .cursor_pointer()
+                                                                            .text_size(px(11.5))
+                                                                            .font_weight(
+                                                                                if selected {
+                                                                                    FontWeight::BOLD
+                                                                                } else {
+                                                                                    FontWeight::MEDIUM
+                                                                                },
+                                                                            )
+                                                                            .text_color(
+                                                                                if selected {
+                                                                                    color(ColorRole::ON_PRIMARY)
+                                                                                } else {
+                                                                                    color(ColorRole::ON_SURFACE_VARIANT)
+                                                                                },
+                                                                            )
+                                                                            .child(voice_speed_label(
+                                                                                si,
+                                                                            ))
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.set_voice_speed(si, cx);
+                                                                                },
+                                                                            ))
+                                                                    }),
+                                                            ),
+                                                    ),
+                                            ),
                                     ),
                             ),
                     )

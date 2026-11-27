@@ -2,6 +2,7 @@
 //! 640..1040px NavigationRail + 2-pane, >=1040px NavigationRail + 3-pane)
 //! with M3 Expressive motion, attachments, emoji picker, and rich pointer gestures.
 
+use crate::call_ui::{render_minimized_call_bar, render_voice_call_overlay};
 use crate::dialogs::{render_new_chat_dialog, render_settings_dialog};
 use crate::info_drawer::render_info_drawer;
 use crate::lru_strings::SharedStringCache;
@@ -17,18 +18,29 @@ use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::color;
 use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{
-    AttachmentData, ChatFilter, ChatStore, ComposerFxMode, ConvId, ConvKind, DeliveryState, MsgId,
-    UserId, create_seeded_store, format_bytes, load_state, save_state, search_conversation,
+    AttachmentData, ChatFilter, ChatStore, ConvId, ConvKind, DeliveryState, MsgId, UserId,
+    create_seeded_store, format_bytes, load_state, save_state, search_conversation,
 };
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// Supported audio playback speeds (`1x`, `1.5x`, `2x`) for listening to voice recordings.
+pub const VOICE_PLAYBACK_SPEEDS: [f32; 3] = [1.0, 1.5, 2.0];
+
+pub fn voice_speed_label(idx: usize) -> &'static str {
+    match idx % VOICE_PLAYBACK_SPEEDS.len() {
+        1 => "1.5×",
+        2 => "2×",
+        _ => "1×",
+    }
+}
+
 const REPLY_VARIATIONS: [&str; 4] = [
     "Haha love that energy!! 🙌",
-    "Wait till you see the encore clip I got 🎶",
+    "Wait till you see the encore clip I got 🎬",
     "Absolute keeper honestly 📸",
-    "Sending the full-res set right after this!",
+    "Hop on voice whenever you're free 🎧",
 ];
 
 #[derive(Clone, Debug)]
@@ -54,6 +66,50 @@ impl VoiceRecordingState {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct VoicePlaybackState {
+    pub msg_id: MsgId,
+    pub duration_sec: u16,
+    pub elapsed_ms: f32,
+    pub playing: bool,
+    pub seq: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct CallParticipant {
+    pub user_id: UserId,
+    pub name: String,
+    pub initials: String,
+    pub tone_slot: u8,
+    pub muted: bool,
+    pub speaking: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveVoiceCall {
+    pub conv_id: ConvId,
+    pub title: String,
+    pub is_group: bool,
+    pub started_at: Instant,
+    pub connected: bool,
+    pub muted: bool,
+    pub speaker_on: bool,
+    pub minimized: bool,
+    pub participants: Vec<CallParticipant>,
+    pub tick: u64,
+    pub seq: u64,
+}
+
+impl ActiveVoiceCall {
+    pub fn elapsed_secs(&self) -> u64 {
+        if !self.connected {
+            0
+        } else {
+            self.started_at.elapsed().as_secs()
+        }
+    }
+}
+
 pub struct HushpeerApp {
     pub store: ChatStore,
     pub theme: ThemeController,
@@ -75,8 +131,7 @@ pub struct HushpeerApp {
     pub last_search_us: u64,
 
     pub composer_state: Entity<InputState>,
-    pub composer_fx: ComposerFxMode,
-    pub fx_tray_open: bool,
+    pub media_tray_open: bool,
     pub emoji_picker_open: bool,
     pub emoji_cat_idx: usize,
     pub emoji_search_state: Entity<InputState>,
@@ -97,9 +152,16 @@ pub struct HushpeerApp {
     pub active_swipe: Option<(MsgId, f32, f32)>,
     pub press_hold_seq: u64,
     pub active_press: Option<(u64, MsgId, Point<Pixels>)>,
-    pub playing_voice_msg: Option<MsgId>,
+
+    pub voice_playback: Option<VoicePlaybackState>,
+    pub voice_playback_speed_idx: usize,
+    pub voice_play_seq: u64,
+    pub playing_video_msg: Option<MsgId>,
     pub voice_recording: Option<VoiceRecordingState>,
     pub voice_rec_seq: u64,
+
+    pub active_call: Option<ActiveVoiceCall>,
+    pub call_seq: u64,
 
     pub timeline_list: ListState,
     pub sidebar_scroll: ScrollHandle,
@@ -245,8 +307,7 @@ impl HushpeerApp {
             search_cursor: 0,
             last_search_us: 0,
             composer_state,
-            composer_fx: ComposerFxMode::Auto,
-            fx_tray_open: false,
+            media_tray_open: false,
             emoji_picker_open: false,
             emoji_cat_idx: 0,
             emoji_search_state,
@@ -275,9 +336,14 @@ impl HushpeerApp {
             active_swipe: None,
             press_hold_seq: 0,
             active_press: None,
-            playing_voice_msg: None,
+            voice_playback: None,
+            voice_playback_speed_idx: 0,
+            voice_play_seq: 0,
+            playing_video_msg: None,
             voice_recording: None,
             voice_rec_seq: 0,
+            active_call: None,
+            call_seq: 0,
             timeline_list,
             sidebar_scroll: ScrollHandle::new(),
             info_drawer_scroll: ScrollHandle::new(),
@@ -324,7 +390,7 @@ impl HushpeerApp {
         self.reply_to = None;
         self.context_menu = None;
         self.emoji_picker_open = false;
-        self.fx_tray_open = false;
+        self.media_tray_open = false;
         self.active_swipe = None;
         self.search_hits.clear();
         self.string_cache.clear();
@@ -406,7 +472,7 @@ impl HushpeerApp {
         self.context_menu = Some((msg_id, pos));
         self.last_context_menu = Some((msg_id, pos, is_pinned));
         self.emoji_picker_open = false;
-        self.fx_tray_open = false;
+        self.media_tray_open = false;
         self.active_press = None;
         self.active_swipe = None;
         cx.notify();
@@ -485,9 +551,9 @@ impl HushpeerApp {
         }
     }
 
-    pub fn pick_attachment_files(
+    pub fn pick_media_files(
         &mut self,
-        images_only: bool,
+        video_mode: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -495,10 +561,10 @@ impl HushpeerApp {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(if images_only {
-                "Select images to attach".into()
+            prompt: Some(if video_mode {
+                "Select videos to send".into()
             } else {
-                "Select documents or files".into()
+                "Select photos to send".into()
             }),
         });
         cx.spawn(async move |this, cx| {
@@ -508,39 +574,54 @@ impl HushpeerApp {
                     let name = path
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .unwrap_or("file")
+                        .unwrap_or("media")
                         .to_string();
                     let ext = path
                         .extension()
                         .and_then(|e| e.to_str())
-                        .unwrap_or("FILE")
+                        .unwrap_or("")
                         .to_ascii_uppercase();
-                    let size_label = std::fs::metadata(&path)
-                        .map(|m| format_bytes(m.len()))
-                        .unwrap_or_else(|_| "File".into());
-                    let is_img = images_only
-                        || matches!(
+                    let byte_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    let size_label = if byte_len > 0 {
+                        format_bytes(byte_len)
+                    } else if video_mode {
+                        "Video".into()
+                    } else {
+                        "Photo".into()
+                    };
+                    let is_video = matches!(
+                        ext.as_str(),
+                        "MP4" | "MOV" | "WEBM" | "MKV" | "AVI" | "M4V"
+                    ) || (video_mode
+                        && !matches!(
                             ext.as_str(),
                             "PNG" | "JPG" | "JPEG" | "WEBP" | "GIF" | "BMP"
-                        );
-                    if is_img {
-                        picked.push(AttachmentData::Image {
+                        ));
+                    let is_photo = matches!(
+                        ext.as_str(),
+                        "PNG" | "JPG" | "JPEG" | "WEBP" | "GIF" | "BMP"
+                    ) || !video_mode;
+
+                    if is_video {
+                        let est_sec = ((byte_len / 550_000) as u16).clamp(6, 180);
+                        picked.push(AttachmentData::Video {
                             path: path.to_string_lossy().to_string(),
                             name,
                             size_label,
+                            duration_sec: est_sec,
                         });
-                    } else {
-                        picked.push(AttachmentData::Document {
+                    } else if is_photo {
+                        picked.push(AttachmentData::Photo {
+                            path: path.to_string_lossy().to_string(),
                             name,
                             size_label,
-                            ext,
                         });
                     }
                 }
                 if !picked.is_empty() {
                     let _ = this.update(cx, |this, cx| {
                         this.staged_attachments.extend(picked);
-                        this.fx_tray_open = false;
+                        this.media_tray_open = false;
                         cx.notify();
                     });
                 }
@@ -556,7 +637,7 @@ impl HushpeerApp {
         cx: &mut Context<Self>,
     ) {
         self.staged_attachments.push(att);
-        self.fx_tray_open = false;
+        self.media_tray_open = false;
         self.composer_state.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
@@ -569,7 +650,7 @@ impl HushpeerApp {
     }
 
     pub fn start_voice_recording(&mut self, cx: &mut Context<Self>) {
-        self.fx_tray_open = false;
+        self.media_tray_open = false;
         self.emoji_picker_open = false;
         self.voice_rec_seq = self.voice_rec_seq.wrapping_add(1);
         let seq = self.voice_rec_seq;
@@ -651,8 +732,81 @@ impl HushpeerApp {
         self.dispatch_outgoing(&encoded, kind, window, cx);
     }
 
-    pub fn toggle_voice_play(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
-        self.playing_voice_msg = if self.playing_voice_msg == Some(msg_id) {
+    pub fn toggle_voice_play(&mut self, msg_id: MsgId, duration_sec: u16, cx: &mut Context<Self>) {
+        if let Some(pb) = self.voice_playback.as_mut() {
+            if pb.msg_id == msg_id {
+                pb.playing = !pb.playing;
+                if pb.playing {
+                    self.voice_play_seq = self.voice_play_seq.wrapping_add(1);
+                    pb.seq = self.voice_play_seq;
+                    let seq = pb.seq;
+                    self.spawn_voice_playback_ticker(seq, cx);
+                }
+                cx.notify();
+                return;
+            }
+        }
+        self.voice_play_seq = self.voice_play_seq.wrapping_add(1);
+        let seq = self.voice_play_seq;
+        self.voice_playback = Some(VoicePlaybackState {
+            msg_id,
+            duration_sec: duration_sec.max(1),
+            elapsed_ms: 0.0,
+            playing: true,
+            seq,
+        });
+        self.spawn_voice_playback_ticker(seq, cx);
+        cx.notify();
+    }
+
+    fn spawn_voice_playback_ticker(&self, seq: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let speed = VOICE_PLAYBACK_SPEEDS
+                            [this.voice_playback_speed_idx % VOICE_PLAYBACK_SPEEDS.len()];
+                        let Some(pb) = this.voice_playback.as_mut() else {
+                            return false;
+                        };
+                        if pb.seq != seq || !pb.playing {
+                            return false;
+                        }
+                        pb.elapsed_ms += 80.0 * speed;
+                        let total_ms = (pb.duration_sec as f32) * 1000.0;
+                        if pb.elapsed_ms >= total_ms {
+                            this.voice_playback = None;
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn cycle_voice_speed(&mut self, cx: &mut Context<Self>) {
+        self.voice_playback_speed_idx =
+            (self.voice_playback_speed_idx + 1) % VOICE_PLAYBACK_SPEEDS.len();
+        cx.notify();
+    }
+
+    pub fn set_voice_speed(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.voice_playback_speed_idx = idx % VOICE_PLAYBACK_SPEEDS.len();
+        cx.notify();
+    }
+
+    pub fn toggle_video_play(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
+        self.playing_video_msg = if self.playing_video_msg == Some(msg_id) {
             None
         } else {
             Some(msg_id)
@@ -660,18 +814,210 @@ impl HushpeerApp {
         cx.notify();
     }
 
-    pub fn send_quick_funky(
-        &mut self,
-        word: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let kind = match self.composer_fx {
-            ComposerFxMode::FunkyExtrude => hushpeer_core::MsgKind::FunkyExtrude,
-            ComposerFxMode::FunkyWave => hushpeer_core::MsgKind::FunkyWave,
-            _ => hushpeer_core::MsgKind::FunkySlant,
+    pub fn start_voice_call(&mut self, conv_id: ConvId, cx: &mut Context<Self>) {
+        // If already in a call for this conversation, simply expand it
+        if let Some(call) = self.active_call.as_mut() {
+            if call.conv_id == conv_id {
+                call.minimized = false;
+                cx.notify();
+                return;
+            }
+        }
+        let Some(conv) = self.store.conv(conv_id) else {
+            return;
         };
-        self.dispatch_outgoing(word, kind, window, cx);
+        let is_group = conv.is_group();
+        let title = conv.title.clone();
+        let participants: Vec<CallParticipant> = match &conv.kind {
+            ConvKind::Direct { peer, .. } => {
+                let mut list = Vec::new();
+                if let Some(u) = self.store.user(*peer) {
+                    list.push(CallParticipant {
+                        user_id: u.id,
+                        name: u.name.clone(),
+                        initials: u.initials.clone(),
+                        tone_slot: u.tone_slot,
+                        muted: false,
+                        speaking: false,
+                    });
+                }
+                if let Some(me) = self.store.user(self.store.me) {
+                    list.push(CallParticipant {
+                        user_id: me.id,
+                        name: me.name.clone(),
+                        initials: me.initials.clone(),
+                        tone_slot: me.tone_slot,
+                        muted: false,
+                        speaking: false,
+                    });
+                }
+                list
+            }
+            ConvKind::Group { members, .. } => members
+                .iter()
+                .take(6)
+                .filter_map(|(uid, _)| {
+                    self.store.user(*uid).map(|u| CallParticipant {
+                        user_id: u.id,
+                        name: u.name.clone(),
+                        initials: u.initials.clone(),
+                        tone_slot: u.tone_slot,
+                        muted: false,
+                        speaking: false,
+                    })
+                })
+                .collect(),
+        };
+
+        self.media_tray_open = false;
+        self.emoji_picker_open = false;
+        self.context_menu = None;
+        self.call_seq = self.call_seq.wrapping_add(1);
+        let seq = self.call_seq;
+        self.active_call = Some(ActiveVoiceCall {
+            conv_id,
+            title,
+            is_group,
+            started_at: Instant::now(),
+            connected: false,
+            muted: false,
+            speaker_on: true,
+            minimized: false,
+            participants,
+            tick: 0,
+            seq,
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(950))
+                .await;
+            let still_active = this
+                .update(cx, |this, cx| {
+                    let Some(call) = this.active_call.as_mut() else {
+                        return false;
+                    };
+                    if call.seq != seq {
+                        return false;
+                    }
+                    call.connected = true;
+                    call.started_at = Instant::now();
+                    if let Some(first_peer) = call.participants.iter_mut().find(|p| p.name != "You")
+                    {
+                        first_peer.speaking = true;
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !still_active {
+                return;
+            }
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(650))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let Some(call) = this.active_call.as_mut() else {
+                            return false;
+                        };
+                        if call.seq != seq {
+                            return false;
+                        }
+                        call.tick = call.tick.wrapping_add(1);
+                        let p_len = call.participants.len();
+                        if p_len > 0 {
+                            let active_idx = (call.tick as usize) % p_len;
+                            for (i, p) in call.participants.iter_mut().enumerate() {
+                                p.speaking = i == active_idx && !p.muted && (call.tick % 4 != 3);
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_call_mute(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = self.active_call.as_mut() {
+            call.muted = !call.muted;
+            let muted = call.muted;
+            for p in &mut call.participants {
+                if p.user_id == self.store.me {
+                    p.muted = muted;
+                    if muted {
+                        p.speaking = false;
+                    }
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_call_speaker(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = self.active_call.as_mut() {
+            call.speaker_on = !call.speaker_on;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_call_minimize(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = self.active_call.as_mut() {
+            call.minimized = !call.minimized;
+            cx.notify();
+        }
+    }
+
+    pub fn end_voice_call(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(call) = self.active_call.take() else {
+            return;
+        };
+        let secs = call.elapsed_secs();
+        let summary = if !call.connected {
+            if call.is_group {
+                "Left group voice call".to_string()
+            } else {
+                "Cancelled voice call".to_string()
+            }
+        } else {
+            let m = secs / 60;
+            let s = secs % 60;
+            if call.is_group {
+                format!("Group voice call · {m}:{s:02}")
+            } else {
+                format!("Voice call · {m}:{s:02}")
+            }
+        };
+        let conv_id = call.conv_id;
+        let wrap_w = self.current_wrap_width();
+        let me = self.store.me;
+        let old_len = self.store.conv(conv_id).map_or(0, |c| c.messages.len());
+        self.store.append_message(
+            conv_id,
+            me,
+            &summary,
+            hushpeer_core::MsgKind::SystemEvent,
+            None,
+            DeliveryState::Read,
+            true,
+            wrap_w,
+        );
+        if self.active_conv == conv_id {
+            self.timeline_list.splice(old_len..old_len, 1);
+            if self.timeline_list.is_following_tail() {
+                self.timeline_list.scroll_to_end();
+            }
+        }
+        self.persist_now();
+        cx.notify();
     }
 
     pub fn send_current_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -683,13 +1029,12 @@ impl HushpeerApp {
             if trimmed.is_empty() {
                 return;
             }
-            let kind = self.composer_fx.resolve_kind(&trimmed);
             self.composer_state.update(cx, |s, cx| {
                 s.set_value("", window, cx);
             });
             self.emoji_picker_open = false;
-            self.fx_tray_open = false;
-            self.dispatch_outgoing(&trimmed, kind, window, cx);
+            self.media_tray_open = false;
+            self.dispatch_outgoing(&trimmed, hushpeer_core::MsgKind::Regular, window, cx);
             return;
         }
 
@@ -697,7 +1042,7 @@ impl HushpeerApp {
             s.set_value("", window, cx);
         });
         self.emoji_picker_open = false;
-        self.fx_tray_open = false;
+        self.media_tray_open = false;
         let last_idx = attachments.len() - 1;
         for (i, att) in attachments.into_iter().enumerate() {
             let cap = if i == last_idx { trimmed.as_str() } else { "" };
@@ -755,7 +1100,6 @@ impl HushpeerApp {
         };
 
         let reply_seed = text.to_string();
-        let is_funky = kind.is_funky();
         let is_media = matches!(
             kind,
             hushpeer_core::MsgKind::MediaAttachment | hushpeer_core::MsgKind::VoiceNote
@@ -785,27 +1129,12 @@ impl HushpeerApp {
                     let step = this.reply_variation_step;
                     this.reply_variation_step = step.wrapping_add(1);
 
-                    if is_funky && step % 2 == 0 {
-                        let emoji_idx = if step % 4 == 0 { 2 } else { 1 };
-                        this.store.toggle_reaction(conv_id, msg_id, emoji_idx, w);
-                        if this.active_conv == conv_id {
-                            if let Some(idx) = this
-                                .store
-                                .conv(conv_id)
-                                .and_then(|c| c.find_msg_index(msg_id))
-                            {
-                                this.timeline_list.remeasure_items(idx..(idx + 1));
-                            }
-                        }
-                        this.persist_now();
-                        cx.notify();
-                        return;
-                    }
-
                     let reply_text = if is_media {
                         "Received cleanly! Looks awesome on my screen 🔥"
-                    } else if reply_seed.to_lowercase().contains("photo") {
-                        "Uploading the full-res shots right now!"
+                    } else if reply_seed.to_lowercase().contains("photo")
+                        || reply_seed.to_lowercase().contains("video")
+                    {
+                        "Uploading the full-res clips right now!"
                     } else {
                         REPLY_VARIATIONS[step % REPLY_VARIATIONS.len()]
                     };
@@ -1285,14 +1614,21 @@ impl Render for HushpeerApp {
                 .bg(root_bg)
                 .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" {
+                        if let Some(call) = this.active_call.as_mut() {
+                            if !call.minimized {
+                                call.minimized = true;
+                                cx.notify();
+                                return;
+                            }
+                        }
                         if this.context_menu.is_some()
                             || this.emoji_picker_open
-                            || this.fx_tray_open
+                            || this.media_tray_open
                             || this.voice_recording.is_some()
                         {
                             this.context_menu = None;
                             this.emoji_picker_open = false;
-                            this.fx_tray_open = false;
+                            this.media_tray_open = false;
                             this.voice_recording = None;
                         } else if this.show_info_drawer {
                             this.show_info_drawer = false;
@@ -1307,6 +1643,7 @@ impl Render for HushpeerApp {
                 compact_root = compact_root.child(self.render_desktop_title_bar(cx));
             }
             return compact_root
+                .children(render_minimized_call_bar(self, cx))
                 // Constant-Height Spring Stage: Pure horizontal Left <-> Right slide (zero vertical shift!)
                 .child(
                     div()
@@ -1385,6 +1722,7 @@ impl Render for HushpeerApp {
                             )
                         }),
                 )
+                .children(render_voice_call_overlay(self, window, cx))
                 .child(render_new_chat_dialog(self, window, cx))
                 .child(render_settings_dialog(self, window, cx))
                 .into_any_element();
@@ -1438,17 +1776,25 @@ impl Render for HushpeerApp {
             .size_full()
             .bg(root_bg)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape"
-                    && (this.context_menu.is_some()
+                if e.keystroke.key == "escape" {
+                    if let Some(call) = this.active_call.as_mut() {
+                        if !call.minimized {
+                            call.minimized = true;
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    if this.context_menu.is_some()
                         || this.emoji_picker_open
-                        || this.fx_tray_open
-                        || this.voice_recording.is_some())
-                {
-                    this.context_menu = None;
-                    this.emoji_picker_open = false;
-                    this.fx_tray_open = false;
-                    this.voice_recording = None;
-                    cx.notify();
+                        || this.media_tray_open
+                        || this.voice_recording.is_some()
+                    {
+                        this.context_menu = None;
+                        this.emoji_picker_open = false;
+                        this.media_tray_open = false;
+                        this.voice_recording = None;
+                        cx.notify();
+                    }
                 }
             }));
 
@@ -1457,7 +1803,7 @@ impl Render for HushpeerApp {
             root = root.child(self.render_desktop_title_bar(cx));
         }
 
-        root.child(
+        root.children(render_minimized_call_bar(self, cx)).child(
             div()
                 .relative()
                 .flex()
@@ -1526,6 +1872,7 @@ impl Render for HushpeerApp {
                     )
                 }),
         )
+        .children(render_voice_call_overlay(self, window, cx))
         .child(render_new_chat_dialog(self, window, cx))
         .child(render_settings_dialog(self, window, cx))
         .into_any_element()

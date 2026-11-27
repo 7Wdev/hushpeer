@@ -1,14 +1,13 @@
 //! GPU-Virtualized M3 Expressive Chat Timeline:
-//! - True 2D scattered M3 constellation collage header ("Music night out")
+//! - True 2D scattered M3 constellation collage header ("Music night out") with Voice Call button
 //! - Native GPUI SumTree `gpui::list` (`ListAlignment::Bottom` + `FollowMode::Tail`)
-//! - Rich Photo/Image, Document, Location & playable Voice Note waveform cards
+//! - Rich Photo, Video (interactive preview), and playable Voice Note cards with 1x / 1.5x / 2x speed control
 //! - Multi-modal interactions: Double-click ❤️ burst, Right-click & 450ms Long-press Context Menu,
 //!   Horizontal Swipe-to-Reply with M3E spring snapback, Hover quick-actions pill
 //! - Authentic M3 Expressive (`m3e`) spring entrance animations on new messages, typing dots, and popovers.
 
-use crate::app::HushpeerApp;
+use crate::app::{HushpeerApp, VOICE_PLAYBACK_SPEEDS, voice_speed_label};
 use crate::avatar::{render_header_constellation, render_tonal_avatar};
-use crate::funky_type;
 use crate::sidebar::format_short_time;
 use crate::theme_state::member_bubble_colors;
 use gpui::{prelude::*, *};
@@ -151,8 +150,9 @@ pub fn render_timeline_pane(
     let pane_left = if compact { 0.0 } else { 88.0 + sb_w + 24.0 };
     let right_drawer = if drawer_inline { 352.0 } else { 0.0 };
     let pane_w = (app.last_viewport_w - pane_left - right_drawer).max(280.0);
-    let narrow_hdr = pane_w < 460.0;
-    let constellation_scale = if narrow_hdr { 1.0 } else { 1.24 };
+    let narrow_hdr = pane_w < 500.0;
+    let wide_hdr = !compact && pane_w >= 620.0;
+    let constellation_scale = if narrow_hdr { 0.94 } else { 1.24 };
 
     let has_extra_bars = app.reply_to.is_some() || !app.staged_attachments.is_empty();
     let bottom_pad = if has_extra_bars { px(156.0) } else { px(104.0) };
@@ -308,7 +308,7 @@ pub fn render_timeline_pane(
             None
         }
     });
-    let popover_backdrop_open = app.emoji_picker_open || app.fx_tray_open;
+    let popover_backdrop_open = app.emoji_picker_open || app.media_tray_open;
     let hdr_eff = motion::curve(MotionToken::FastEffects);
 
     div()
@@ -353,10 +353,10 @@ pub fn render_timeline_pane(
                         .flex_shrink_0()
                         .min_w(px(if compact {
                             44.0
-                        } else if narrow_hdr {
-                            0.0
+                        } else if wide_hdr {
+                            136.0
                         } else {
-                            92.0
+                            48.0
                         }))
                         .pt(px(4.0))
                         .gap(px(6.0))
@@ -474,6 +474,10 @@ pub fn render_timeline_pane(
                 .child({
                     let view_search = cx.entity();
                     let view_info = cx.entity();
+                    let call_active_here = app
+                        .active_call
+                        .as_ref()
+                        .is_some_and(|c| c.conv_id == conv_id);
                     let search_on = app.in_chat_search_open;
                     let info_on = app.show_info_drawer;
                     div()
@@ -481,9 +485,37 @@ pub fn render_timeline_pane(
                         .items_center()
                         .justify_end()
                         .flex_shrink_0()
-                        .min_w(px(if narrow_hdr { 80.0 } else { 92.0 }))
+                        .min_w(px(if narrow_hdr { 126.0 } else { 136.0 }))
                         .pt(px(4.0))
-                        .gap(px(if narrow_hdr { 5.0 } else { 8.0 }))
+                        .gap(px(if narrow_hdr { 4.0 } else { 6.0 }))
+                        .child(
+                            div()
+                                .rounded_full()
+                                .when(!call_active_here, |d| {
+                                    d.bg(surface_bg.opacity(0.62))
+                                        .border_1()
+                                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
+                                })
+                                .child(
+                                    IconButton::new(
+                                        "hdr-call",
+                                        Symbol::CALL,
+                                        if is_group {
+                                            "Start group voice call"
+                                        } else {
+                                            "Start private voice call"
+                                        },
+                                    )
+                                    .variant(if call_active_here {
+                                        IconButtonVariant::Filled
+                                    } else {
+                                        IconButtonVariant::Standard
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_voice_call(conv_id, cx);
+                                    })),
+                                ),
+                        )
                         .child(
                             div()
                                 .rounded_full()
@@ -785,7 +817,7 @@ pub fn render_timeline_pane(
                             .inset_0()
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                 this.emoji_picker_open = false;
-                                this.fx_tray_open = false;
+                                this.media_tray_open = false;
                                 cx.notify();
                             })),
                     )
@@ -854,7 +886,9 @@ fn render_message_item(
         should_animate_enter,
         swipe_target_dx,
         heart_burst_seq,
-        is_voice_playing,
+        voice_pb,
+        voice_speed_idx,
+        is_video_playing,
     ) = {
         let app = view.read(cx);
         let Some(conv) = app.store.conv(conv_id) else {
@@ -923,7 +957,18 @@ fn render_message_item(
             .quick_react_burst
             .filter(|(id, _)| *id == msg.msg_id())
             .map(|(_, seq)| seq);
-        let is_voice_playing = app.playing_voice_msg == Some(msg.msg_id());
+        let voice_pb = app
+            .voice_playback
+            .as_ref()
+            .filter(|pb| pb.msg_id == msg.msg_id())
+            .map(|pb| {
+                let total_ms = (pb.duration_sec.max(1) as f32) * 1000.0;
+                let progress = (pb.elapsed_ms / total_ms).clamp(0.0, 1.0);
+                let elapsed_sec = ((pb.elapsed_ms / 1000.0).floor() as u16).min(pb.duration_sec);
+                (pb.playing, progress, elapsed_sec)
+            });
+        let voice_speed_idx = app.voice_playback_speed_idx;
+        let is_video_playing = app.playing_video_msg == Some(msg.msg_id());
 
         (
             msg,
@@ -940,7 +985,9 @@ fn render_message_item(
             should_animate_enter,
             swipe_target_dx,
             heart_burst_seq,
-            is_voice_playing,
+            voice_pb,
+            voice_speed_idx,
+            is_video_playing,
         )
     };
 
@@ -1076,93 +1123,7 @@ fn render_message_item(
     let v_rdown = view.clone();
     let v_click = view.clone();
 
-    if kind.is_funky() {
-        let tint = if is_out {
-            Some(color(ColorRole::PRIMARY))
-        } else {
-            Some(color(ColorRole::TERTIARY))
-        };
-        let funky_row = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .pt(px(6.0))
-            .pb(px(10.0))
-            .when(smooth_dx > 0.0, |d| d.pl(px(smooth_dx)))
-            .when(smooth_dx < 0.0, |d| d.pr(px(-smooth_dx)))
-            .children(swipe_badge)
-            .when(show_sender_header, |d| {
-                d.child(
-                    div()
-                        .pl(px(38.0))
-                        .pb(px(2.0))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                        .child(sender_name.clone()),
-                )
-            })
-            .when_some(reply_snippet, |d, (ridx, rwho, rtxt)| {
-                let vr = view.clone();
-                d.child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .when(is_out, |x| x.justify_end())
-                        .pb(px(4.0))
-                        .child(render_reply_pill(ridx, rwho, rtxt, vr)),
-                )
-            })
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .w_full()
-                    .gap(px(8.0))
-                    .when(is_out, |d| d.justify_end())
-                    .child(
-                        div()
-                            .id(("funky-hit", msg.id))
-                            .relative()
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, move |e, _, cx| {
-                                v_down.update(cx, |this, cx| {
-                                    this.begin_message_press(msg_id, e.position, cx);
-                                });
-                            })
-                            .on_mouse_down(MouseButton::Right, move |e, _, cx| {
-                                cx.stop_propagation();
-                                v_rdown.update(cx, |this, cx| {
-                                    this.open_context_menu(msg_id, e.position, cx);
-                                });
-                            })
-                            .on_click(move |e: &ClickEvent, _, cx| {
-                                if e.click_count() >= 2 {
-                                    v_click.update(cx, |this, cx| {
-                                        this.trigger_double_tap_heart(msg_id, cx);
-                                    });
-                                }
-                            })
-                            .child(funky_type::render_funky_word(
-                                ("fw", msg.id),
-                                &raw_text,
-                                kind,
-                                is_out,
-                                tint,
-                            ))
-                            .children(burst_badge),
-                    ),
-            )
-            .when(!reactions.is_empty(), |d| {
-                d.child(render_reactions_row(msg_id, is_out, &reactions, view.clone()))
-            });
-
-        row = row.child(funky_row);
-        return maybe_animate_entrance(row, msg.id, should_animate_enter);
-    }
-
-    // Regular / CodeSnippet / MediaAttachment / VoiceNote M3 Expressive Bubble
+    // Regular / MediaAttachment / VoiceNote M3 Expressive Bubble
     let (bubble_bg, bubble_fg, accent_col) = if is_out {
         (
             color(ColorRole::PRIMARY),
@@ -1182,18 +1143,19 @@ fn render_message_item(
     let decoded_att = AttachmentData::decode(kind, &raw_text);
     let is_rich_card = decoded_att.is_some();
 
-    let bubble_surface_bg = if kind == MsgKind::CodeSnippet {
-        color(ColorRole::SURFACE_CONTAINER_HIGHEST)
-    } else if is_rich_card && !is_out {
+    let bubble_surface_bg = if is_rich_card && !is_out {
         color(ColorRole::SURFACE_CONTAINER_HIGH)
     } else {
         bubble_bg
     };
-    let bubble_text_fg = if kind == MsgKind::CodeSnippet || (is_rich_card && !is_out) {
+    let bubble_text_fg = if is_rich_card && !is_out {
         color(ColorRole::ON_SURFACE)
     } else {
         bubble_fg
     };
+
+    let bubble_max_w = (wrap_width_px * 0.78).clamp(240.0, 520.0);
+    let media_inner_w = (bubble_max_w - 30.0).clamp(210.0, 300.0);
 
     let body_content: AnyElement = if let Some((att, caption)) = decoded_att {
         render_attachment_body(
@@ -1201,13 +1163,16 @@ fn render_message_item(
             att,
             caption,
             is_out,
-            is_voice_playing,
+            voice_pb,
+            voice_speed_idx,
+            is_video_playing,
+            media_inner_w,
             bubble_text_fg,
             view.clone(),
         )
     } else {
         div()
-            .text_size(px(if kind == MsgKind::CodeSnippet { 12.5 } else { 14.0 }))
+            .text_size(px(14.0))
             .line_height(px(20.0))
             .whitespace_normal()
             .child(cached_text)
@@ -1219,7 +1184,7 @@ fn render_message_item(
         .relative()
         .flex()
         .flex_col()
-        .max_w(px((wrap_width_px * 0.72).clamp(210.0, 520.0)))
+        .max_w(px(bubble_max_w))
         .px(px(14.0))
         .py(px(9.0))
         .rounded_tl(tl)
@@ -1227,7 +1192,7 @@ fn render_message_item(
         .rounded_br(br)
         .rounded_bl(bl)
         .bg(bubble_surface_bg)
-        .when(kind == MsgKind::CodeSnippet || is_rich_card, |d| {
+        .when(is_rich_card, |d| {
             d.border_1()
                 .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.45))
         })
@@ -1287,16 +1252,6 @@ fn render_message_item(
                     ),
             )
         })
-        .when(kind == MsgKind::CodeSnippet, |d| {
-            d.child(
-                div()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(color(ColorRole::PRIMARY))
-                    .pb(px(3.0))
-                    .child("RUST / GPUI"),
-            )
-        })
         .child(body_content)
         .child(
             div()
@@ -1310,11 +1265,7 @@ fn render_message_item(
                     x.child(
                         gpui_kit_material::icons::Icon::from(Symbol::KEEP)
                             .size(px(11.0))
-                            .color(if kind == MsgKind::CodeSnippet {
-                                color(ColorRole::PRIMARY)
-                            } else {
-                                bubble_text_fg
-                            }),
+                            .color(bubble_text_fg),
                     )
                 })
                 .child(div().text_size(px(10.0)).child(time_str))
@@ -1404,12 +1355,16 @@ fn maybe_animate_entrance(row: Stateful<Div>, msg_id: u32, should_animate: bool)
     .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_attachment_body(
     msg_id: MsgId,
     att: AttachmentData,
     caption: &str,
     is_out: bool,
-    is_playing: bool,
+    voice_pb: Option<(bool, f32, u16)>,
+    voice_speed_idx: usize,
+    is_video_playing: bool,
+    media_inner_w: f32,
     fg: Rgba,
     view: Entity<HushpeerApp>,
 ) -> AnyElement {
@@ -1424,16 +1379,17 @@ fn render_attachment_body(
     });
 
     match att {
-        AttachmentData::Image {
+        AttachmentData::Photo {
             path,
             name,
             size_label,
         } => {
+            let card_w = media_inner_w.min(272.0);
             let has_real_file = !path.is_empty() && PathBuf::from(&path).exists();
             let media_box: AnyElement = if has_real_file {
                 img(PathBuf::from(path))
-                    .w(px(260.0))
-                    .h(px(164.0))
+                    .w(px(card_w))
+                    .h(px((card_w * 0.62).clamp(132.0, 172.0)))
                     .rounded(px(14.0))
                     .object_fit(ObjectFit::Cover)
                     .into_any_element()
@@ -1444,23 +1400,32 @@ fn render_attachment_body(
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .w(px(260.0))
-                    .h(px(146.0))
+                    .w(px(card_w))
+                    .h(px((card_w * 0.56).clamp(124.0, 154.0)))
                     .rounded(px(14.0))
                     .bg(color(ColorRole::TERTIARY_CONTAINER))
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
-                        MaterialShape::new(("img-art", msg_id.0), ShapeKind::Sunny)
-                            .size(52.0)
-                            .color(ColorRole::PRIMARY),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(48.0))
+                            .rounded(px(16.0))
+                            .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST).opacity(0.65))
+                            .child(
+                                gpui_kit_material::icons::Icon::from(Symbol::IMAGE)
+                                    .size(px(24.0))
+                                    .color(color(ColorRole::PRIMARY)),
+                            ),
                     )
                     .child(
                         div()
                             .px(px(10.0))
-                            .py(px(3.0))
+                            .py(px(3.5))
                             .rounded_full()
-                            .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST).opacity(0.85))
-                            .text_size(px(11.5))
+                            .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST).opacity(0.88))
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(color(ColorRole::ON_SURFACE))
                             .child(format!("{name} · {size_label}")),
@@ -1475,118 +1440,229 @@ fn render_attachment_body(
                 .children(caption_el)
                 .into_any_element()
         }
-        AttachmentData::Document {
+
+        AttachmentData::Video {
+            path: _,
             name,
             size_label,
-            ext,
-        } => div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .p(px(8.0))
-                    .rounded(px(12.0))
-                    .bg(color(ColorRole::SURFACE).opacity(if is_out { 0.18 } else { 0.55 }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(40.0))
-                            .rounded(px(10.0))
-                            .bg(color(ColorRole::TERTIARY_CONTAINER))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
-                            .child(ext.chars().take(4).collect::<String>()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(fg)
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .opacity(0.78)
-                                    .text_color(fg)
-                                    .child(size_label),
-                            ),
-                    ),
-            )
-            .children(caption_el)
-            .into_any_element(),
-
-        AttachmentData::Location { title, subtitle } => div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .w(px(236.0))
-                    .p(px(10.0))
-                    .rounded(px(12.0))
-                    .bg(color(ColorRole::SURFACE).opacity(if is_out { 0.18 } else { 0.55 }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(38.0))
-                            .rounded_full()
-                            .bg(color(ColorRole::TERTIARY_CONTAINER))
-                            .child(
-                                gpui_kit_material::icons::Icon::from(Symbol::LOCATION_ON)
-                                    .size(px(20.0))
-                                    .color(color(ColorRole::ON_TERTIARY_CONTAINER)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(fg)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .opacity(0.8)
-                                    .text_color(fg)
-                                    .child(subtitle),
-                            ),
-                    ),
-            )
-            .children(caption_el)
-            .into_any_element(),
+            duration_sec,
+        } => {
+            let v_vid = view;
+            let card_w = media_inner_w.min(276.0);
+            let card_h = (card_w * 0.58).clamp(134.0, 160.0);
+            let dur_label = format!("{:01}:{:02}", duration_sec / 60, duration_sec % 60);
+            let cinema_bg = blend(rgb(0x13111c), color(ColorRole::PRIMARY_CONTAINER), 0.16);
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id(("vid-card", msg_id.0))
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .w(px(card_w))
+                        .h(px(card_h))
+                        .p(px(10.0))
+                        .rounded(px(14.0))
+                        .bg(cinema_bg)
+                        .border_1()
+                        .border_color(color(ColorRole::PRIMARY).opacity(if is_video_playing {
+                            0.65
+                        } else {
+                            0.24
+                        }))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            v_vid.update(cx, |this, cx| {
+                                this.toggle_video_play(msg_id, cx);
+                            });
+                        })
+                        // Top metadata pills
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(gpui::black().opacity(0.55))
+                                        .child(
+                                            gpui_kit_material::icons::Icon::from(Symbol::VIDEOCAM)
+                                                .size(px(12.5))
+                                                .color(if is_video_playing {
+                                                    color(ColorRole::PRIMARY)
+                                                } else {
+                                                    rgb(0xf4f0ff)
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0xf4f0ff))
+                                                .child(if is_video_playing {
+                                                    format!("PLAYING · {dur_label}")
+                                                } else {
+                                                    format!("VIDEO · {dur_label}")
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.5))
+                                        .py(px(2.5))
+                                        .rounded_full()
+                                        .bg(gpui::black().opacity(0.5))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xd8d2e6))
+                                        .child(size_label),
+                                ),
+                        )
+                        // Center play/pause frosted trigger
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(46.0))
+                                        .rounded_full()
+                                        .bg(if is_video_playing {
+                                            color(ColorRole::PRIMARY)
+                                        } else {
+                                            rgb(0xffffff).opacity(0.22)
+                                        })
+                                        .border_1()
+                                        .border_color(gpui::white().opacity(0.35))
+                                        .child(
+                                            gpui_kit_material::icons::Icon::from(
+                                                if is_video_playing {
+                                                    Symbol::PAUSE
+                                                } else {
+                                                    Symbol::PLAY_ARROW
+                                                },
+                                            )
+                                            .size(px(26.0))
+                                            .color(if is_video_playing {
+                                                color(ColorRole::ON_PRIMARY)
+                                            } else {
+                                                rgb(0xffffff)
+                                            }),
+                                        ),
+                                ),
+                        )
+                        // Bottom filename & scrubber bar
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf4f0ff))
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(3.5))
+                                        .rounded_full()
+                                        .bg(gpui::white().opacity(0.22))
+                                        .overflow_hidden()
+                                        .when(is_video_playing, |d| {
+                                            d.child(
+                                                div()
+                                                    .h_full()
+                                                    .rounded_full()
+                                                    .bg(color(ColorRole::PRIMARY))
+                                                    .with_animation(
+                                                        ("vid-scrub", msg_id.0),
+                                                        Animation::new(Duration::from_secs(
+                                                            (duration_sec as u64).clamp(4, 30),
+                                                        ))
+                                                        .repeat(),
+                                                        |el, t| el.w(relative(t.clamp(0.05, 1.0))),
+                                                    ),
+                                            )
+                                        }),
+                                ),
+                        ),
+                )
+                .children(caption_el)
+                .into_any_element()
+        }
 
         AttachmentData::Voice { duration_sec, bars } => {
-            let v_play = view;
+            let v_play = view.clone();
+            let v_speed = view;
+            let is_playing = voice_pb.is_some_and(|(playing, _, _)| playing);
+            let progress = voice_pb.map_or(0.0, |(_, p, _)| p);
+            let elapsed_sec = voice_pb.map_or(0, |(_, _, e)| e);
+            let speed_idx = voice_speed_idx % VOICE_PLAYBACK_SPEEDS.len();
+            let speed_mult = VOICE_PLAYBACK_SPEEDS[speed_idx];
+            let speed_text = voice_speed_label(speed_idx);
+            let boosted = speed_idx > 0;
+
             let bar_color = if is_out {
                 fg
             } else {
                 color(ColorRole::PRIMARY)
             };
+            let dur_text = if voice_pb.is_some() {
+                format!(
+                    "{:01}:{:02} / {:01}:{:02}",
+                    elapsed_sec / 60,
+                    elapsed_sec % 60,
+                    duration_sec / 60,
+                    duration_sec % 60
+                )
+            } else {
+                format!("{:01}:{:02}", duration_sec / 60, duration_sec % 60)
+            };
+            let wave_period_ms = ((650.0 / speed_mult).round() as u64).clamp(260, 700);
+
+            let speed_pill_bg = if boosted {
+                if is_out {
+                    color(ColorRole::SURFACE).opacity(0.32)
+                } else {
+                    color(ColorRole::PRIMARY_CONTAINER)
+                }
+            } else if is_out {
+                color(ColorRole::SURFACE).opacity(0.18)
+            } else {
+                color(ColorRole::SURFACE_CONTAINER_HIGHEST)
+            };
+            let speed_pill_fg = if boosted && !is_out {
+                color(ColorRole::ON_PRIMARY_CONTAINER)
+            } else {
+                fg
+            };
+
+            let voice_w = media_inner_w.min(280.0);
             div()
                 .flex()
                 .flex_col()
@@ -1594,72 +1670,158 @@ fn render_attachment_body(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
-                        .w(px(228.0))
+                        .gap(px(9.0))
+                        .w(px(voice_w))
+                        // Play / Pause circle button
                         .child(
                             div()
                                 .id(("voice-play", msg_id.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .flex_shrink_0()
                                 .size(px(34.0))
                                 .rounded_full()
                                 .bg(color(ColorRole::SURFACE).opacity(if is_out { 0.25 } else { 0.7 }))
                                 .cursor_pointer()
+                                .hover(|s| s.opacity(0.88))
                                 .child(
                                     gpui_kit_material::icons::Icon::from(if is_playing {
                                         Symbol::PAUSE
                                     } else {
                                         Symbol::PLAY_ARROW
                                     })
-                                    .size(px(20.0))
+                                    .size(px(19.0))
                                     .color(fg),
                                 )
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     v_play.update(cx, |this, cx| {
-                                        this.toggle_voice_play(msg_id, cx);
+                                        this.toggle_voice_play(msg_id, duration_sec, cx);
                                     });
                                 }),
                         )
+                        // Waveform + elapsed/total duration stack
                         .child(
                             div()
                                 .flex()
-                                .items_center()
+                                .flex_col()
                                 .flex_1()
-                                .h(px(26.0))
+                                .min_w_0()
                                 .gap(px(3.0))
-                                .children(bars.into_iter().enumerate().map(|(bi, level)| {
-                                    let base_h = (level as f32 * 1.5).clamp(4.0, 24.0);
-                                    let bar = div()
-                                        .w(px(3.0))
-                                        .h(px(base_h))
-                                        .rounded_full()
-                                        .bg(bar_color.opacity(if bi % 2 == 0 { 0.92 } else { 0.68 }));
-                                    if is_playing {
-                                        bar.with_animation(
-                                            ("vbar", (msg_id.0 as usize) * 20 + bi),
-                                            Animation::new(Duration::from_millis(650)).repeat(),
-                                            move |el, t| {
-                                                let s = (((t + bi as f32 * 0.14) % 1.0)
-                                                    * std::f32::consts::TAU)
-                                                    .sin()
-                                                    .abs();
-                                                el.h(px((base_h * (0.45 + 0.7 * s)).clamp(4.0, 26.0)))
-                                            },
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .w_full()
+                                        .h(px(24.0))
+                                        .gap(px(2.0))
+                                        .overflow_hidden()
+                                        .children(bars.into_iter().enumerate().map(|(bi, level)| {
+                                            let base_h = (level as f32 * 1.45).clamp(4.0, 23.0);
+                                            let bar_frac = (bi as f32 + 0.5) / 16.0;
+                                            let played = voice_pb.is_some() && bar_frac <= progress;
+                                            let opacity = if voice_pb.is_some() {
+                                                if played { 0.98 } else { 0.34 }
+                                            } else if bi % 2 == 0 {
+                                                0.90
+                                            } else {
+                                                0.64
+                                            };
+                                            let bar = div()
+                                                .w(px(2.5))
+                                                .h(px(base_h))
+                                                .rounded_full()
+                                                .bg(bar_color.opacity(opacity));
+                                            if is_playing {
+                                                bar.with_animation(
+                                                    (
+                                                        "vbar",
+                                                        (msg_id.0 as usize) * 64
+                                                            + speed_idx * 20
+                                                            + bi,
+                                                    ),
+                                                    Animation::new(Duration::from_millis(
+                                                        wave_period_ms,
+                                                    ))
+                                                    .repeat(),
+                                                    move |el, t| {
+                                                        let s = (((t + bi as f32 * 0.14) % 1.0)
+                                                            * std::f32::consts::TAU)
+                                                            .sin()
+                                                            .abs();
+                                                        el.h(px(
+                                                            (base_h * (0.45 + 0.7 * s))
+                                                                .clamp(4.0, 24.0),
+                                                        ))
+                                                    },
+                                                )
+                                                .into_any_element()
+                                            } else {
+                                                bar.into_any_element()
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(fg.opacity(0.84))
+                                                .child(dur_text),
                                         )
-                                        .into_any_element()
-                                    } else {
-                                        bar.into_any_element()
-                                    }
-                                })),
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(fg.opacity(0.65))
+                                                .child(if is_playing {
+                                                    "Listening"
+                                                } else {
+                                                    "Voice note"
+                                                }),
+                                        ),
+                                ),
                         )
+                        // Interactive Playback Speed Toggle Pill (1× / 1.5× / 2×)
                         .child(
                             div()
+                                .id(("voice-spd", msg_id.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .min_w(px(36.0))
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded_full()
+                                .bg(speed_pill_bg)
+                                .border_1()
+                                .border_color(if boosted {
+                                    if is_out {
+                                        fg.opacity(0.55)
+                                    } else {
+                                        color(ColorRole::PRIMARY).opacity(0.6)
+                                    }
+                                } else {
+                                    fg.opacity(0.18)
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.88))
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(fg)
-                                .child(format!("{:01}:{:02}", duration_sec / 60, duration_sec % 60)),
+                                .text_color(speed_pill_fg)
+                                .child(speed_text)
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    v_speed.update(cx, |this, cx| {
+                                        this.cycle_voice_speed(cx);
+                                    });
+                                }),
                         ),
                 )
                 .children(caption_el)
@@ -1903,38 +2065,6 @@ fn ctx_item(
                     .child(h),
             )
         })
-}
-
-fn render_reply_pill(
-    ridx: usize,
-    rwho: String,
-    rtxt: String,
-    view: Entity<HushpeerApp>,
-) -> Stateful<Div> {
-    div()
-        .id(("f-reply", ridx))
-        .max_w(px(320.0))
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(12.0))
-        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-        .border_l_2()
-        .border_color(color(ColorRole::PRIMARY))
-        .cursor_pointer()
-        .on_click(move |_, _, cx| {
-            view.update(cx, |this, cx| {
-                this.jump_to_message_index(ridx, cx);
-            });
-        })
-        .child(
-            div()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(11.5))
-                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                .child(format!("{rwho}: {rtxt}")),
-        )
 }
 
 fn render_reactions_row(

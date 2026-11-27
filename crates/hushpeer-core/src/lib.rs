@@ -9,10 +9,9 @@ pub mod virtual_index;
 
 pub use arena::{TextArena, TextSpan};
 pub use model::{
-    AttachmentData, ChainPos, ChatFilter, ChatStore, CompactMessage, ComposerFxMode, ConvId,
-    ConvKind, Conversation, DeliveryState, GroupRole, MemoryStats, MsgId, MsgKind,
-    REACTION_EMOJIS, ReactionEntry, User, UserId, format_bytes, should_auto_funky,
-    summarize_message_preview,
+    AttachmentData, ChainPos, ChatFilter, ChatStore, CompactMessage, ConvId, ConvKind,
+    Conversation, DeliveryState, GroupRole, MemoryStats, MsgId, MsgKind, REACTION_EMOJIS,
+    ReactionEntry, User, UserId, format_bytes, summarize_message_preview,
 };
 pub use search::search_conversation;
 pub use seed::create_seeded_store;
@@ -27,17 +26,6 @@ mod tests {
     #[test]
     fn compact_message_is_exactly_24_bytes() {
         assert_eq!(std::mem::size_of::<CompactMessage>(), 24);
-    }
-
-    #[test]
-    fn funky_auto_detection_matches_expressive_hype_words() {
-        assert!(should_auto_funky("NICE"));
-        assert!(should_auto_funky("NICE!"));
-        assert!(should_auto_funky("LET'S GO!"));
-        assert!(should_auto_funky("BOOM"));
-        assert!(!should_auto_funky("Nice shot"));
-        assert!(!should_auto_funky("a"));
-        assert!(!should_auto_funky("THIS IS WAY TOO LONG FOR A DISPLAY CALLOUT"));
     }
 
     #[test]
@@ -102,8 +90,8 @@ mod tests {
         store.append_message(
             cid,
             store.me,
-            "NICE!",
-            MsgKind::FunkySlant,
+            "Ready for group voice call!",
+            MsgKind::Regular,
             None,
             DeliveryState::Sent,
             true,
@@ -123,12 +111,12 @@ mod tests {
         assert!(loaded
             .messages
             .iter()
-            .any(|m| fresh.arena.get(m.text_span()) == "NICE!"));
+            .any(|m| fresh.arena.get(m.text_span()) == "Ready for group voice call!"));
     }
 
     #[test]
     fn attachment_payload_round_trip() {
-        let img = AttachmentData::Image {
+        let img = AttachmentData::Photo {
             path: "C:/pics/encore.jpg".into(),
             name: "encore.jpg".into(),
             size_label: "1.4 MB".into(),
@@ -141,6 +129,22 @@ mod tests {
         assert_eq!(
             summarize_message_preview(kind, &encoded),
             "📷 encore.jpg — Front row view!"
+        );
+
+        let vid = AttachmentData::Video {
+            path: "C:/vids/encore.mp4".into(),
+            name: "encore.mp4".into(),
+            size_label: "14.2 MB".into(),
+            duration_sec: 24,
+        };
+        let (vdkind, vdencoded) = vid.encode("Live encore");
+        assert_eq!(vdkind, MsgKind::MediaAttachment);
+        let (vddecoded, vdcap) = AttachmentData::decode(vdkind, &vdencoded).unwrap();
+        assert_eq!(vddecoded, vid);
+        assert_eq!(vdcap, "Live encore");
+        assert_eq!(
+            summarize_message_preview(vdkind, &vdencoded),
+            "🎬 encore.mp4 (0:24) — Live encore"
         );
 
         let voice = AttachmentData::Voice {
