@@ -104,16 +104,9 @@ impl DeliveryState {
 pub enum MsgKind {
     Regular = 0,
     SystemEvent = 1,
-    CodeSnippet = 2,
-    /// Oversized slanted M3 Expressive display lettering (the giant "NICE" look).
-    FunkySlant = 3,
-    /// Giant 3D extruded tonal-shadow display lettering.
-    FunkyExtrude = 4,
-    /// Bouncy tilted two-tone display lettering.
-    FunkyWave = 5,
-    /// Image, document, or location attachment with optional caption.
+    /// Photo or video attachment with optional caption.
     MediaAttachment = 6,
-    /// Playable voice note with duration & 16-bar waveform levels.
+    /// Playable voice recording with duration & 16-bar waveform levels.
     VoiceNote = 7,
 }
 
@@ -122,51 +115,36 @@ impl MsgKind {
     pub const fn from_bits(bits: u8) -> Self {
         match bits & 0b111 {
             1 => Self::SystemEvent,
-            2 => Self::CodeSnippet,
-            3 => Self::FunkySlant,
-            4 => Self::FunkyExtrude,
-            5 => Self::FunkyWave,
             6 => Self::MediaAttachment,
             7 => Self::VoiceNote,
             _ => Self::Regular,
         }
     }
 
-    #[inline]
-    pub const fn is_funky(self) -> bool {
-        matches!(self, Self::FunkySlant | Self::FunkyExtrude | Self::FunkyWave)
-    }
-
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Regular => "Bubble",
+            Self::Regular => "Message",
             Self::SystemEvent => "Event",
-            Self::CodeSnippet => "Code",
-            Self::FunkySlant => "NICE Slant",
-            Self::FunkyExtrude => "3D Extrude",
-            Self::FunkyWave => "Wave Pop",
-            Self::MediaAttachment => "Attachment",
+            Self::MediaAttachment => "Media",
             Self::VoiceNote => "Voice Note",
         }
     }
 }
 
 /// Zero-bloat structured attachment payload packed cleanly inside `TextArena`.
+/// Strictly scoped to supported media types: Photos, Videos, and Audio Recordings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachmentData {
-    Image {
+    Photo {
         path: String,
         name: String,
         size_label: String,
     },
-    Document {
+    Video {
+        path: String,
         name: String,
         size_label: String,
-        ext: String,
-    },
-    Location {
-        title: String,
-        subtitle: String,
+        duration_sec: u16,
     },
     Voice {
         duration_sec: u16,
@@ -181,9 +159,14 @@ fn clean_field(s: &str) -> String {
 impl AttachmentData {
     pub fn short_label(&self) -> String {
         match self {
-            Self::Image { name, .. } => format!("📷 {name}"),
-            Self::Document { name, .. } => format!("📄 {name}"),
-            Self::Location { title, .. } => format!("📍 {title}"),
+            Self::Photo { name, .. } => format!("📷 {name}"),
+            Self::Video {
+                name, duration_sec, ..
+            } => format!(
+                "🎬 {name} ({:01}:{:02})",
+                duration_sec / 60,
+                duration_sec % 60
+            ),
             Self::Voice { duration_sec, .. } => {
                 format!("🎤 {:01}:{:02}", duration_sec / 60, duration_sec % 60)
             }
@@ -193,7 +176,7 @@ impl AttachmentData {
     pub fn encode(&self, caption: &str) -> (MsgKind, String) {
         let cap = caption.trim();
         let (kind, header) = match self {
-            Self::Image {
+            Self::Photo {
                 path,
                 name,
                 size_label,
@@ -206,22 +189,19 @@ impl AttachmentData {
                     clean_field(size_label)
                 ),
             ),
-            Self::Document {
+            Self::Video {
+                path,
                 name,
                 size_label,
-                ext,
+                duration_sec,
             } => (
                 MsgKind::MediaAttachment,
                 format!(
-                    "DOC|{}|{}|{}",
+                    "VID|{}|{}|{}|{duration_sec}",
+                    clean_field(path),
                     clean_field(name),
-                    clean_field(size_label),
-                    clean_field(ext)
+                    clean_field(size_label)
                 ),
-            ),
-            Self::Location { title, subtitle } => (
-                MsgKind::MediaAttachment,
-                format!("LOC|{}|{}", clean_field(title), clean_field(subtitle)),
             ),
             Self::Voice { duration_sec, bars } => {
                 let bars_str: String = bars
@@ -252,9 +232,9 @@ impl AttachmentData {
             "IMG" => {
                 let path = parts.next()?.to_string();
                 let name = parts.next()?.to_string();
-                let size_label = parts.next().unwrap_or("Image").to_string();
+                let size_label = parts.next().unwrap_or("Photo").to_string();
                 Some((
-                    Self::Image {
+                    Self::Photo {
                         path,
                         name,
                         size_label,
@@ -262,23 +242,20 @@ impl AttachmentData {
                     caption,
                 ))
             }
-            "DOC" => {
+            "VID" => {
+                let path = parts.next()?.to_string();
                 let name = parts.next()?.to_string();
-                let size_label = parts.next().unwrap_or("File").to_string();
-                let ext = parts.next().unwrap_or("FILE").to_string();
+                let size_label = parts.next().unwrap_or("Video").to_string();
+                let duration_sec = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(18);
                 Some((
-                    Self::Document {
+                    Self::Video {
+                        path,
                         name,
                         size_label,
-                        ext,
+                        duration_sec,
                     },
                     caption,
                 ))
-            }
-            "LOC" => {
-                let title = parts.next()?.to_string();
-                let subtitle = parts.next().unwrap_or("").to_string();
-                Some((Self::Location { title, subtitle }, caption))
             }
             "VOICE" => {
                 let duration_sec = parts.next()?.parse::<u16>().unwrap_or(14);
@@ -298,9 +275,6 @@ impl AttachmentData {
 
 /// Clean single-line preview for sidebar items, reply quotes, and pinned banners.
 pub fn summarize_message_preview(kind: MsgKind, raw: &str) -> String {
-    if kind.is_funky() {
-        return format!("✦ {raw}");
-    }
     if let Some((att, caption)) = AttachmentData::decode(kind, raw) {
         let base = att.short_label();
         if caption.is_empty() {
@@ -319,93 +293,6 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
-}
-
-/// Composer FX mode selected by the user.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ComposerFxMode {
-    /// Automatically upgrades short ALL-CAPS hype words (e.g. "NICE", "BOOM") to FunkySlant.
-    #[default]
-    Auto,
-    Bubble,
-    FunkySlant,
-    FunkyExtrude,
-    FunkyWave,
-    CodeSnippet,
-}
-
-impl ComposerFxMode {
-    pub const ALL: [Self; 6] = [
-        Self::Auto,
-        Self::Bubble,
-        Self::FunkySlant,
-        Self::FunkyExtrude,
-        Self::FunkyWave,
-        Self::CodeSnippet,
-    ];
-
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::Bubble => "Bubble",
-            Self::FunkySlant => "NICE Slant",
-            Self::FunkyExtrude => "3D Pop",
-            Self::FunkyWave => "Wave",
-            Self::CodeSnippet => "Code",
-        }
-    }
-
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Auto => Self::FunkySlant,
-            Self::FunkySlant => Self::FunkyExtrude,
-            Self::FunkyExtrude => Self::FunkyWave,
-            Self::FunkyWave => Self::CodeSnippet,
-            Self::CodeSnippet => Self::Bubble,
-            Self::Bubble => Self::Auto,
-        }
-    }
-
-    pub fn resolve_kind(self, text: &str) -> MsgKind {
-        match self {
-            Self::Auto => {
-                if should_auto_funky(text) {
-                    MsgKind::FunkySlant
-                } else {
-                    MsgKind::Regular
-                }
-            }
-            Self::Bubble => MsgKind::Regular,
-            Self::FunkySlant => MsgKind::FunkySlant,
-            Self::FunkyExtrude => MsgKind::FunkyExtrude,
-            Self::FunkyWave => MsgKind::FunkyWave,
-            Self::CodeSnippet => MsgKind::CodeSnippet,
-        }
-    }
-}
-
-/// Returns true if `text` is a short uppercase hype callout suitable for the giant
-/// frameless M3 Expressive display treatment (e.g. `"NICE"`, `"YOOO!"`, `"LET'S GO"`).
-pub fn should_auto_funky(text: &str) -> bool {
-    let t = text.trim();
-    if t.is_empty() || t.len() > 14 {
-        return false;
-    }
-    let mut upper_letters = 0usize;
-    for b in t.bytes() {
-        if b.is_ascii_lowercase() {
-            return false;
-        }
-        if b.is_ascii_uppercase() {
-            upper_letters += 1;
-            continue;
-        }
-        if matches!(b, b'0'..=b'9' | b' ' | b'!' | b'?' | b'\'' | b'-' | b'+') {
-            continue;
-        }
-        return false;
-    }
-    upper_letters >= 2
 }
 
 /// Bit layout in `CompactMessage::flags` (`u16`):
@@ -634,14 +521,13 @@ impl Conversation {
         }
         for i in 0..len {
             let cur = self.messages[i];
-            if cur.kind().is_funky() || cur.kind() == MsgKind::SystemEvent {
+            if cur.kind() == MsgKind::SystemEvent {
                 self.messages[i].set_chain(ChainPos::Single);
                 continue;
             }
             let same_prev = if i > 0 {
                 let prev = self.messages[i - 1];
-                !prev.kind().is_funky()
-                    && prev.kind() != MsgKind::SystemEvent
+                prev.kind() != MsgKind::SystemEvent
                     && prev.sender == cur.sender
                     && cur.timestamp_sec.saturating_sub(prev.timestamp_sec) <= 180
                     && date_day_bucket(prev.timestamp_sec) == date_day_bucket(cur.timestamp_sec)
@@ -650,8 +536,7 @@ impl Conversation {
             };
             let same_next = if i + 1 < len {
                 let next = self.messages[i + 1];
-                !next.kind().is_funky()
-                    && next.kind() != MsgKind::SystemEvent
+                next.kind() != MsgKind::SystemEvent
                     && next.sender == cur.sender
                     && next.timestamp_sec.saturating_sub(cur.timestamp_sec) <= 180
                     && date_day_bucket(next.timestamp_sec) == date_day_bucket(cur.timestamp_sec)
@@ -858,9 +743,7 @@ impl ChatStore {
         // Update chain relationship with the immediately preceding message in O(1).
         if let Some(p_idx) = prev_idx {
             let prev = conv.messages[p_idx];
-            let can_chain = !kind.is_funky()
-                && kind != MsgKind::SystemEvent
-                && !prev.kind().is_funky()
+            let can_chain = kind != MsgKind::SystemEvent
                 && prev.kind() != MsgKind::SystemEvent
                 && prev.sender == msg.sender
                 && ts.saturating_sub(prev.timestamp_sec) <= 180
@@ -1136,16 +1019,6 @@ impl ChatStore {
             true,
             520.0,
         );
-        self.append_message(
-            cid,
-            self.me,
-            "LET'S GO!",
-            MsgKind::FunkySlant,
-            None,
-            DeliveryState::Read,
-            true,
-            520.0,
-        );
         cid
     }
 
@@ -1230,17 +1103,7 @@ impl ChatStore {
             ts += if i % 5 == 0 { 90 } else { 15 };
             let sender = participants[i % participants.len()];
             let raw = SNIPPETS[i % SNIPPETS.len()];
-            let kind = if raw == "NICE" || raw == "BOOM" || raw == "EPIC!" {
-                if i % 3 == 0 {
-                    MsgKind::FunkyExtrude
-                } else {
-                    MsgKind::FunkySlant
-                }
-            } else if raw.starts_with("let ") {
-                MsgKind::CodeSnippet
-            } else {
-                MsgKind::Regular
-            };
+            let kind = MsgKind::Regular;
             let span = self.arena.alloc(raw);
             let msg = CompactMessage::new(
                 MsgId(start_msg_id + i as u32),

@@ -27,6 +27,10 @@ pub fn render_info_drawer(
     let conv_id = conv.id;
     let is_muted = conv.is_muted;
     let is_pinned_conv = conv.is_pinned_conv;
+    let call_active_here = app
+        .active_call
+        .as_ref()
+        .is_some_and(|c| c.conv_id == conv_id);
 
     let (subtitle, peer_slot, members_info) = match &conv.kind {
         ConvKind::Direct { peer, .. } => {
@@ -194,6 +198,28 @@ pub fn render_info_drawer(
                                     .text_size(px(12.5))
                                     .text_color(color(ColorRole::ON_SURFACE_VARIANT))
                                     .child(subtitle),
+                            )
+                            .child(
+                                div().pt(px(6.0)).child(
+                                    MaterialButton::new("info-voice-call-btn")
+                                        .variant(if call_active_here {
+                                            ButtonVariant::Filled
+                                        } else {
+                                            ButtonVariant::Tonal
+                                        })
+                                        .button_size(ButtonSize::Small)
+                                        .icon(Symbol::CALL)
+                                        .child(if call_active_here {
+                                            "Return to Active Call"
+                                        } else if is_group {
+                                            "Start Group Voice Call"
+                                        } else {
+                                            "Start Voice Call"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_voice_call(conv_id, cx);
+                                        })),
+                                ),
                             ),
                     ),
                 )

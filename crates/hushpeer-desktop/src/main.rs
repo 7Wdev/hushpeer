@@ -74,8 +74,32 @@ fn main() {
                                         cx.notify();
                                     }
                                     "attach" => {
-                                        app.fx_tray_open = true;
+                                        app.media_tray_open = true;
                                         cx.notify();
+                                    }
+                                    "call-group" => {
+                                        let cid = app.active_conv;
+                                        app.start_voice_call(cid, cx);
+                                    }
+                                    "call-private" => {
+                                        if let Some(dm_id) = app
+                                            .store
+                                            .convs
+                                            .iter()
+                                            .find(|c| !c.is_group())
+                                            .map(|c| c.id)
+                                        {
+                                            app.select_conversation(dm_id, window, cx);
+                                            app.start_voice_call(dm_id, cx);
+                                        }
+                                    }
+                                    "call-mini" => {
+                                        let cid = app.active_conv;
+                                        app.start_voice_call(cid, cx);
+                                        app.toggle_call_minimize(cx);
+                                    }
+                                    "voice-rec" => {
+                                        app.start_voice_recording(cx);
                                     }
                                     "context" => {
                                         if let Some(mid) = app
@@ -130,22 +154,31 @@ fn main() {
                             let stats = app.store.memory_stats();
                             let conv = app.store.conv(bench_cid).unwrap();
                             let slice = conv.height_index.visible_range(1_200_000.0, 760.0, 6);
-                            let funky_ok = app
+                            let has_voice = app
                                 .store
                                 .convs
                                 .first()
                                 .unwrap()
                                 .messages
                                 .iter()
-                                .any(|m| m.kind() == MsgKind::FunkySlant);
+                                .any(|m| m.kind() == MsgKind::VoiceNote);
+                            let has_media = app
+                                .store
+                                .convs
+                                .first()
+                                .unwrap()
+                                .messages
+                                .iter()
+                                .any(|m| m.kind() == MsgKind::MediaAttachment);
                             let line = format!(
-                                "HUSHPEER_SMOKE_OK msgs={} ram_kb={} slice={}..{} funky={} font={}",
+                                "HUSHPEER_SMOKE_OK msgs={} ram_kb={} slice={}..{} voice={} media={} font={}",
                                 stats.total_messages,
                                 stats.total_bytes / 1024,
                                 slice.range.start,
                                 slice.range.end,
-                                funky_ok,
-                                hushpeer_ui::funky_font_family()
+                                has_voice,
+                                has_media,
+                                hushpeer_ui::brand_font_family()
                             );
                             let _ = std::fs::write(
                                 std::env::temp_dir().join("hushpeer_smoke.txt"),
