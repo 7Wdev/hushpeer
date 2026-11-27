@@ -153,7 +153,7 @@ pub fn render_timeline_pane(
 
     let has_extra_bars = app.reply_to.is_some() || !app.staged_attachments.is_empty();
     let bottom_pad = if has_extra_bars { px(156.0) } else { px(104.0) };
-    let top_pad = if latest_pin.is_some() { px(68.0) } else { px(20.0) };
+    let top_pad = if latest_pin.is_some() { px(50.0) } else { px(20.0) };
 
     app.rendered_counter.set(0);
     let view = cx.entity();
@@ -187,14 +187,14 @@ pub fn render_timeline_pane(
         .w_full()
         .overflow_hidden()
         .child(message_list)
-        // Soft top fade veil (concentric with 30px top curves) so messages dissolve cleanly under the floating pinned pill
+        // Soft top fade veil (concentric with 30px top curves) so messages dissolve cleanly under the minimal pinned pill
         .child(
             div()
                 .absolute()
                 .left_0()
                 .right_0()
                 .top_0()
-                .h(px(52.0))
+                .h(px(38.0))
                 .rounded_tl(px(30.0))
                 .rounded_tr(px(30.0))
                 .bg(linear_gradient(
@@ -602,24 +602,19 @@ pub fn render_timeline_pane(
                 .overflow_hidden()
                 // Virtualized Timeline List with Interactive Material Vertical Scrollbar
                 .child(timeline_viewport)
-                // Sleek Floating M3 Expressive Pinned Message Capsule (top-center over timeline)
+                // Minimalist Whisper-Thin Floating Pinned Pill (single line, auto-sized)
                 .when_some(latest_pin, |d, (pin_idx, pin_text)| {
                     if pin_t <= 0.015 {
                         return d;
                     }
-                    let drop_y = ((1.0 - pin_t) * -12.0).clamp(-16.0, 4.0);
-                    let pill_bg = blend(
-                        color(ColorRole::SURFACE_CONTAINER_HIGHEST),
-                        color(ColorRole::PRIMARY_CONTAINER),
-                        0.16,
-                    );
+                    let drop_y = ((1.0 - pin_t) * -10.0).clamp(-14.0, 3.0);
                     d.child(
                         div()
                             .absolute()
-                            .top(px(12.0 + drop_y))
+                            .top(px(10.0 + drop_y))
                             .left_0()
                             .right_0()
-                            .px(px(20.0))
+                            .px(px(28.0))
                             .flex()
                             .justify_center()
                             .opacity(pin_alpha)
@@ -628,107 +623,58 @@ pub fn render_timeline_pane(
                                     .id("pinned-banner")
                                     .flex()
                                     .items_center()
-                                    .w_full()
-                                    .max_w(px(460.0))
-                                    .gap(px(10.0))
-                                    .pl(px(8.0))
-                                    .pr(px(8.0))
-                                    .py(px(6.5))
+                                    .max_w(px(380.0))
+                                    .gap(px(7.0))
+                                    .px(px(12.0))
+                                    .py(px(5.0))
                                     .rounded_full()
-                                    .bg(pill_bg)
+                                    .bg(color(ColorRole::SURFACE_CONTAINER_LOW).opacity(0.94))
                                     .border_1()
-                                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.42))
-                                    .shadow(elevation::level(2))
+                                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
+                                    .shadow(elevation::level(1))
                                     .cursor_pointer()
                                     .hover(|s| {
-                                        s.bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
-                                            .border_color(color(ColorRole::PRIMARY).opacity(0.55))
+                                        s.bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                                            .border_color(
+                                                color(ColorRole::OUTLINE_VARIANT).opacity(0.55),
+                                            )
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.jump_to_message_index(pin_idx, cx);
                                     }))
-                                    // Circular tonal pin emblem
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .flex_shrink_0()
-                                            .size(px(30.0))
-                                            .rounded_full()
-                                            .bg(color(ColorRole::PRIMARY_CONTAINER))
-                                            .child(
-                                                gpui_kit_material::icons::Icon::from(Symbol::KEEP)
-                                                    .size(px(15.0))
-                                                    .color(color(ColorRole::ON_PRIMARY_CONTAINER)),
-                                            ),
+                                        gpui_kit_material::icons::Icon::from(Symbol::KEEP)
+                                            .size(px(13.0))
+                                            .color(color(ColorRole::PRIMARY)),
                                     )
-                                    // Two-line compact label + message preview
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
                                             .flex_1()
                                             .min_w_0()
-                                            .gap(px(0.5))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(10.5))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(color(ColorRole::PRIMARY))
-                                                            .child("Pinned message"),
-                                                    )
-                                                    .when(pin_count > 1, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .px(px(6.0))
-                                                                .py(px(0.5))
-                                                                .rounded_full()
-                                                                .bg(color(
-                                                                    ColorRole::SECONDARY_CONTAINER,
-                                                                ))
-                                                                .text_size(px(9.5))
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(color(
-                                                                    ColorRole::ON_SECONDARY_CONTAINER,
-                                                                ))
-                                                                .child(format!("{pin_count}")),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(color(ColorRole::ON_SURFACE))
-                                                    .child(pin_text),
-                                            ),
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                            .child(pin_text),
                                     )
-                                    // Crisp circular jump-up chevron
+                                    .when(pin_count > 1, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(color(ColorRole::PRIMARY))
+                                                .child(format!("+{}", pin_count - 1)),
+                                        )
+                                    })
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .flex_shrink_0()
-                                            .size(px(28.0))
-                                            .rounded_full()
-                                            .bg(color(ColorRole::SECONDARY_CONTAINER))
-                                            .child(
-                                                gpui_kit_material::icons::Icon::from(
-                                                    Symbol::KEYBOARD_ARROW_UP,
-                                                )
-                                                .size(px(17.0))
-                                                .color(color(ColorRole::ON_SECONDARY_CONTAINER)),
-                                            ),
+                                        gpui_kit_material::icons::Icon::from(
+                                            Symbol::KEYBOARD_ARROW_UP,
+                                        )
+                                        .size(px(14.0))
+                                        .color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.6)),
                                     ),
                             ),
                     )

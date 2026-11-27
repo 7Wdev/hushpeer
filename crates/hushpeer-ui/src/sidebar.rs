@@ -76,18 +76,19 @@ pub fn render_sidebar(
         .when(compact, |d| d.w_full())
         .when(!compact, |d| {
             d.w(px(332.0))
-                .rounded_tl(px(18.0))
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
-                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
+                .rounded_tl(px(28.0))
+                .rounded_bl(px(28.0))
         })
         .h_full()
         .min_h_0()
-        .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
+        .bg(blend(
+            color(ColorRole::SURFACE_CONTAINER_LOW),
+            color(ColorRole::SURFACE_CONTAINER),
+            0.4,
+        ))
         .px(px(14.0))
-        .pt(px(14.0))
-        .pb(px(12.0))
+        .pt(px(16.0))
+        .pb(px(16.0))
         .gap(px(10.0))
         // Header row
         .child(
@@ -413,7 +414,11 @@ fn render_conv_row(
     let title: SharedString = conv.title.clone().into();
 
     let row_bg = blend(
-        color(ColorRole::SURFACE_CONTAINER_LOW),
+        blend(
+            color(ColorRole::SURFACE_CONTAINER_LOW),
+            color(ColorRole::SURFACE_CONTAINER),
+            0.4,
+        ),
         color(ColorRole::SECONDARY_CONTAINER),
         sel_fade,
     );
