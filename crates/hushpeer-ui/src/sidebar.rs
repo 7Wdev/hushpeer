@@ -4,13 +4,20 @@
 use crate::app::HushpeerApp;
 use crate::avatar::{render_group_sidebar_avatar, render_tonal_avatar};
 use gpui::{prelude::*, *};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
+use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
-use gpui_kit_material::theme::color;
+use gpui_kit_material::theme::{blend, color};
 use hushpeer_core::{ChatFilter, ConvId, ConvKind, summarize_message_preview};
 
-pub fn render_sidebar(app: &HushpeerApp, compact: bool, cx: &mut Context<HushpeerApp>) -> AnyElement {
+pub fn render_sidebar(
+    app: &HushpeerApp,
+    compact: bool,
+    window: &mut Window,
+    cx: &mut Context<HushpeerApp>,
+) -> AnyElement {
     let query = app
         .search_query_state
         .read(cx)
@@ -118,108 +125,208 @@ pub fn render_sidebar(app: &HushpeerApp, compact: bool, cx: &mut Context<Hushpee
                 ),
         )
         // M3 SearchField
-        .child(
-            SearchField::new(&app.search_query_state)
+        .child({
+            let mut sf = SearchField::new(&app.search_query_state)
                 .id("sidebar-search")
                 .density(SearchFieldDensity::Dense)
                 .field_style(SearchFieldStyle::Tonal)
-                .leading(Symbol::SEARCH.icon().component()),
-        )
-        // Crisp 3-pill segmented filter bar (never overflows horizontally)
-        .child(
+                .leading(
+                    gpui_kit_material::icons::Icon::from(Symbol::SEARCH)
+                        .size(px(19.0))
+                        .color(color(ColorRole::ON_SURFACE_VARIANT)),
+                );
+            if !query.is_empty() {
+                sf = sf.trailing(
+                    div()
+                        .id("clear-sidebar-search")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(ColorRole::ON_SURFACE).opacity(0.08)))
+                        .child(
+                            gpui_kit_material::icons::Icon::from(Symbol::CLOSE)
+                                .size(px(15.0))
+                                .color(color(ColorRole::ON_SURFACE_VARIANT)),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search_query_state
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            cx.notify();
+                        })),
+                );
+            }
+            sf
+        })
+        // Crisp 3-pill segmented filter bar with M3E gliding spring indicator
+        .child({
+            let active_idx = ChatFilter::SIDEBAR_PILLS
+                .iter()
+                .position(|&f| f == app.filter)
+                .unwrap_or(0) as f32;
+            let smooth_pos = motion::token_value(
+                "sb-filter-pos",
+                active_idx,
+                MotionToken::FastSpatial,
+                window,
+                cx,
+            );
+            let count = ChatFilter::SIDEBAR_PILLS.len() as f32;
+
             div()
-                .flex()
-                .items_center()
                 .w_full()
                 .p(px(3.0))
-                .gap(px(3.0))
                 .rounded_full()
                 .bg(color(ColorRole::SURFACE_CONTAINER))
                 .border_1()
                 .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.35))
-                .children(ChatFilter::SIDEBAR_PILLS.into_iter().map(|f| {
-                    let selected = app.filter == f;
+                .child(
                     div()
-                        .id(("sb-seg", f as u32))
+                        .relative()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .flex_1()
-                        .py(px(5.0))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .bg(if selected {
-                            color(ColorRole::SECONDARY_CONTAINER)
-                        } else {
-                            gpui::transparent_black().into()
-                        })
-                        .hover(|s| {
-                            if !selected {
-                                s.bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                            } else {
-                                s
-                            }
-                        })
-                        .text_size(px(12.0))
-                        .font_weight(if selected {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if selected {
-                            color(ColorRole::ON_SECONDARY_CONTAINER)
-                        } else {
-                            color(ColorRole::ON_SURFACE_VARIANT)
-                        })
-                        .child(f.label())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.filter = f;
-                            cx.notify();
-                        }))
-                })),
-        )
-        // Scrollable conversation list with Pinned + Recent sections
-        .child(
+                        .w_full()
+                        .h(px(28.0))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .w(relative(1.0 / count))
+                                .left(relative((smooth_pos / count).clamp(0.0, 1.0 - 1.0 / count)))
+                                .rounded_full()
+                                .bg(color(ColorRole::SECONDARY_CONTAINER)),
+                        )
+                        .children(ChatFilter::SIDEBAR_PILLS.into_iter().map(|f| {
+                            let selected = app.filter == f;
+                            div()
+                                .id(("sb-seg", f as u32))
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_1()
+                                .h_full()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    if !selected {
+                                        s.bg(color(ColorRole::ON_SURFACE).opacity(0.05))
+                                    } else {
+                                        s
+                                    }
+                                })
+                                .text_size(px(12.0))
+                                .font_weight(if selected {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if selected {
+                                    color(ColorRole::ON_SECONDARY_CONTAINER)
+                                } else {
+                                    color(ColorRole::ON_SURFACE_VARIANT)
+                                })
+                                .child(f.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.filter = f;
+                                    cx.notify();
+                                }))
+                        })),
+                )
+        })
+        // Scrollable conversation list with Pinned + Recent sections and sleek scrollbar
+        .child({
+            let sb_thumb = color(ColorRole::ON_SURFACE_VARIANT).opacity(0.28);
+            let sb_thumb_hover = color(ColorRole::PRIMARY).opacity(0.75);
             div()
-                .id("sidebar-conv-scroll")
-                .flex()
-                .flex_col()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&app.sidebar_scroll)
-                .gap(px(4.0))
-                .when(filtered_ids.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .py(px(36.0))
-                            .gap(px(6.0))
-                            .child(
-                                gpui_kit_material::icons::Icon::from(Symbol::FORUM)
-                                    .size(px(28.0))
-                                    .color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.6)),
-                            )
-                            .child(
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("sidebar-conv-scroll")
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&app.sidebar_scroll)
+                        .pr(px(4.0))
+                        .gap(px(4.0))
+                        .when(filtered_ids.is_empty(), |d| {
+                            d.child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                    .child("No matching conversations"),
-                            ),
-                    )
-                })
-                .when(!pinned_ids.is_empty(), |d| {
-                    d.child(section_header("PINNED"))
-                        .children(pinned_ids.into_iter().map(|cid| render_conv_row(app, cid, cx)))
-                })
-                .when(!recent_ids.is_empty(), |d| {
-                    d.child(section_header("RECENT"))
-                        .children(recent_ids.into_iter().map(|cid| render_conv_row(app, cid, cx)))
-                }),
-        )
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .py(px(36.0))
+                                    .gap(px(6.0))
+                                    .child(
+                                        gpui_kit_material::icons::Icon::from(Symbol::FORUM)
+                                            .size(px(28.0))
+                                            .color(
+                                                color(ColorRole::ON_SURFACE_VARIANT).opacity(0.6),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                            .child("No matching conversations"),
+                                    ),
+                            )
+                        })
+                        .when(!pinned_ids.is_empty(), |d| {
+                            d.child(section_header("PINNED")).children(
+                                pinned_ids
+                                    .into_iter()
+                                    .map(|cid| render_conv_row(app, cid, window, cx)),
+                            )
+                        })
+                        .when(!recent_ids.is_empty(), |d| {
+                            d.child(section_header("RECENT")).children(
+                                recent_ids
+                                    .into_iter()
+                                    .map(|cid| render_conv_row(app, cid, window, cx)),
+                            )
+                        }),
+                )
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&app.sidebar_scroll)
+                            .id("sidebar-scrollbar")
+                            .mode(ScrollbarMode::Hover)
+                            .viewport_from_layout()
+                            .styles(move |styles| {
+                                styles
+                                    .track(|s| s.width(px(8.0)).bg(gpui::transparent_black()))
+                                    .thumb(move |s| {
+                                        s.width(px(3.5))
+                                            .inset(px(2.0))
+                                            .radius(px(99.0))
+                                            .bg(sb_thumb)
+                                    })
+                                    .thumb_hover(move |s| {
+                                        s.width(px(5.0))
+                                            .inset(px(1.5))
+                                            .radius(px(99.0))
+                                            .bg(sb_thumb_hover)
+                                    })
+                                    .thumb_active(move |s| {
+                                        s.width(px(5.0))
+                                            .inset(px(1.5))
+                                            .radius(px(99.0))
+                                            .bg(sb_thumb_hover)
+                                    })
+                            }),
+                    ),
+                )
+        })
         .into_any_element()
 }
 
@@ -234,10 +341,31 @@ fn section_header(label: &'static str) -> Div {
         .child(label)
 }
 
-fn render_conv_row(app: &HushpeerApp, cid: ConvId, cx: &mut Context<HushpeerApp>) -> AnyElement {
+fn render_conv_row(
+    app: &HushpeerApp,
+    cid: ConvId,
+    window: &mut Window,
+    cx: &mut Context<HushpeerApp>,
+) -> AnyElement {
     let conv = app.store.conv(cid).expect("valid cid");
     let selected = app.active_conv == cid;
     let is_group = conv.is_group();
+
+    let sel_bar = motion::token_value(
+        ("conv-sel-bar", cid.0),
+        if selected { 1.0 } else { 0.0 },
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
+    let sel_fade = motion::token_value(
+        ("conv-sel-fade", cid.0),
+        if selected { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
 
     let (online, dm_slot) = match &conv.kind {
         ConvKind::Direct { peer, .. } => {
@@ -281,36 +409,36 @@ fn render_conv_row(app: &HushpeerApp, cid: ConvId, cx: &mut Context<HushpeerApp>
     let initials = hushpeer_core::model::make_initials(&conv.title);
     let title: SharedString = conv.title.clone().into();
 
-    let row_bg = if selected {
-        color(ColorRole::SECONDARY_CONTAINER)
-    } else {
-        color(ColorRole::SURFACE_CONTAINER_LOW)
-    };
-    let title_fg = if selected {
-        color(ColorRole::ON_SECONDARY_CONTAINER)
-    } else {
-        color(ColorRole::ON_SURFACE)
-    };
-    let sub_fg = if selected {
-        color(ColorRole::ON_SECONDARY_CONTAINER).opacity(0.85)
-    } else {
-        color(ColorRole::ON_SURFACE_VARIANT)
-    };
+    let row_bg = blend(
+        color(ColorRole::SURFACE_CONTAINER_LOW),
+        color(ColorRole::SECONDARY_CONTAINER),
+        sel_fade,
+    );
+    let title_fg = blend(
+        color(ColorRole::ON_SURFACE),
+        color(ColorRole::ON_SECONDARY_CONTAINER),
+        sel_fade,
+    );
+    let sub_fg = blend(
+        color(ColorRole::ON_SURFACE_VARIANT),
+        color(ColorRole::ON_SECONDARY_CONTAINER).opacity(0.85),
+        sel_fade,
+    );
 
     div()
         .id(("conv-row", cid.0))
+        .relative()
         .flex()
         .items_center()
         .w_full()
         .gap(px(12.0))
-        .px(px(10.0))
+        .pl(px(12.0))
+        .pr(px(10.0))
         .py(px(9.0))
         .rounded(px(18.0))
         .bg(row_bg)
-        .when(selected, |d| {
-            d.border_1()
-                .border_color(color(ColorRole::PRIMARY).opacity(0.35))
-        })
+        .border_1()
+        .border_color(color(ColorRole::PRIMARY).opacity(0.32 * sel_fade))
         .cursor_pointer()
         .hover(|s| {
             if !selected {
@@ -322,6 +450,19 @@ fn render_conv_row(app: &HushpeerApp, cid: ConvId, cx: &mut Context<HushpeerApp>
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_conversation(cid, window, cx);
         }))
+        // Expressive Spring Left Active Indicator Pill
+        .when(sel_bar > 0.02, |d| {
+            let h = (24.0 * sel_bar).clamp(2.0, 28.0);
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(3.0))
+                    .w(px(3.5))
+                    .h(px(h))
+                    .rounded_full()
+                    .bg(color(ColorRole::PRIMARY).opacity(sel_fade)),
+            )
+        })
         // Avatar or 2x2 Group Collage
         .child(
             div()

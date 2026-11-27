@@ -78,11 +78,20 @@ pub struct HushpeerApp {
     pub fx_tray_open: bool,
     pub emoji_picker_open: bool,
     pub emoji_cat_idx: usize,
+    pub emoji_search_state: Entity<InputState>,
+    pub emoji_scroll: ScrollHandle,
+    pub emoji_skin_tone: usize,
+    pub recent_emojis: Vec<SharedString>,
+    pub hovered_emoji: Option<(SharedString, SharedString)>,
     pub staged_attachments: Vec<AttachmentData>,
     pub reply_to: Option<MsgId>,
+    pub last_reply_preview: Option<(String, String)>,
 
     pub animated_after_msg_id: u32,
+    pub conv_switch_seq: u64,
+    pub menu_open_seq: u64,
     pub context_menu: Option<(MsgId, Point<Pixels>)>,
+    pub last_context_menu: Option<(MsgId, Point<Pixels>, bool)>,
     pub quick_react_burst: Option<(MsgId, u64)>,
     pub active_swipe: Option<(MsgId, f32, f32)>,
     pub press_hold_seq: u64,
@@ -93,6 +102,7 @@ pub struct HushpeerApp {
 
     pub timeline_list: ListState,
     pub sidebar_scroll: ScrollHandle,
+    pub info_drawer_scroll: ScrollHandle,
     pub string_cache: SharedStringCache,
     pub rendered_counter: Rc<Cell<usize>>,
     pub last_viewport_w: f32,
@@ -147,9 +157,18 @@ impl HushpeerApp {
         let in_chat_search_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search in conversation..."));
         let composer_state = cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
+        let emoji_search_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search emojis..."));
         let dialog_name_state = cx.new(|cx| InputState::new(window, cx));
         let dialog_desc_state = cx.new(|cx| InputState::new(window, cx));
         let add_member_state = cx.new(|cx| InputState::new(window, cx));
+
+        cx.subscribe_in(&emoji_search_state, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
 
         cx.subscribe_in(&add_member_state, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -221,10 +240,28 @@ impl HushpeerApp {
             fx_tray_open: false,
             emoji_picker_open: false,
             emoji_cat_idx: 0,
+            emoji_search_state,
+            emoji_scroll: ScrollHandle::new(),
+            emoji_skin_tone: 0,
+            recent_emojis: vec![
+                "❤️".into(),
+                "🔥".into(),
+                "😂".into(),
+                "🙌".into(),
+                "🥳".into(),
+                "✨".into(),
+                "👍".into(),
+                "🎉".into(),
+            ],
+            hovered_emoji: None,
             staged_attachments: Vec::new(),
             reply_to: None,
+            last_reply_preview: None,
             animated_after_msg_id,
+            conv_switch_seq: 0,
+            menu_open_seq: 0,
             context_menu: None,
+            last_context_menu: None,
             quick_react_burst: None,
             active_swipe: None,
             press_hold_seq: 0,
@@ -234,6 +271,7 @@ impl HushpeerApp {
             voice_rec_seq: 0,
             timeline_list,
             sidebar_scroll: ScrollHandle::new(),
+            info_drawer_scroll: ScrollHandle::new(),
             string_cache: SharedStringCache::with_default_capacity(),
             rendered_counter: Rc::new(Cell::new(0)),
             last_viewport_w: 1220.0,
@@ -271,9 +309,12 @@ impl HushpeerApp {
         cx: &mut Context<Self>,
     ) {
         self.active_conv = conv_id;
+        self.conv_switch_seq = self.conv_switch_seq.wrapping_add(1);
         self.store.mark_read(conv_id);
         self.reply_to = None;
         self.context_menu = None;
+        self.emoji_picker_open = false;
+        self.fx_tray_open = false;
         self.active_swipe = None;
         self.search_hits.clear();
         self.string_cache.clear();
@@ -286,7 +327,37 @@ impl HushpeerApp {
         cx.notify();
     }
 
+    pub fn insert_emoji(
+        &mut self,
+        glyph: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shared: SharedString = glyph.clone().into();
+        self.recent_emojis.retain(|e| e != &shared);
+        self.recent_emojis.insert(0, shared);
+        self.recent_emojis.truncate(16);
+        self.composer_state.update(cx, |s, cx| {
+            s.insert(&glyph, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     pub fn start_reply_to(&mut self, msg_id: MsgId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(conv) = self.store.conv(self.active_conv) {
+            if let Some(idx) = conv.find_msg_index(msg_id) {
+                let m = &conv.messages[idx];
+                let sender_name = self
+                    .store
+                    .user(m.sender_id())
+                    .map_or("Someone", |u| u.name.as_str())
+                    .to_string();
+                let raw = self.store.arena.get(m.text_span());
+                let snippet = hushpeer_core::summarize_message_preview(m.kind(), raw);
+                self.last_reply_preview = Some((sender_name, snippet));
+            }
+        }
         self.reply_to = Some(msg_id);
         self.context_menu = None;
         self.active_swipe = None;
@@ -313,7 +384,16 @@ impl HushpeerApp {
         pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        let is_pinned = self
+            .store
+            .conv(self.active_conv)
+            .and_then(|c| c.find_msg_index(msg_id).map(|i| c.messages[i].is_pinned()))
+            .unwrap_or(false);
+        self.menu_open_seq = self.menu_open_seq.wrapping_add(1);
         self.context_menu = Some((msg_id, pos));
+        self.last_context_menu = Some((msg_id, pos, is_pinned));
+        self.emoji_picker_open = false;
+        self.fx_tray_open = false;
         self.active_press = None;
         self.active_swipe = None;
         cx.notify();
@@ -982,12 +1062,12 @@ impl Render for HushpeerApp {
         if compact {
             let body: AnyElement = if self.mobile_in_chat {
                 if self.show_info_drawer {
-                    render_info_drawer(self, true, cx)
+                    render_info_drawer(self, true, window, cx)
                 } else {
                     render_timeline_pane(self, true, wrap_w, window, cx)
                 }
             } else {
-                render_sidebar(self, true, cx)
+                render_sidebar(self, true, window, cx)
             };
 
             return div()
@@ -1018,10 +1098,26 @@ impl Render for HushpeerApp {
                             })),
                     )
                 })
-                .child(render_new_chat_dialog(self, cx))
-                .child(render_settings_dialog(self, cx))
+                .child(render_new_chat_dialog(self, window, cx))
+                .child(render_settings_dialog(self, window, cx))
                 .into_any_element();
         }
+
+        let drawer_t = motion::token_value(
+            "info-drawer-open",
+            if self.show_info_drawer { 1.0 } else { 0.0 },
+            motion::MotionToken::DefaultSpatial,
+            window,
+            cx,
+        );
+        let drawer_alpha = motion::token_value(
+            "info-drawer-alpha",
+            if self.show_info_drawer { 1.0 } else { 0.0 },
+            motion::MotionToken::FastEffects,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
 
         let rail = NavigationRail::new("hushpeer-rail", "Main navigation")
             .container(ColorRole::SURFACE_CONTAINER_LOWEST)
@@ -1069,25 +1165,51 @@ impl Render for HushpeerApp {
                 }
             }))
             .child(rail)
-            .child(render_sidebar(self, false, cx))
+            .child(render_sidebar(self, false, window, cx))
             .child(render_timeline_pane(self, false, wrap_w, window, cx))
-            .when(self.show_info_drawer && expanded, |d| {
-                d.child(render_info_drawer(self, false, cx))
-            })
-            .when(self.show_info_drawer && !expanded, |d| {
+            .when(drawer_t > 0.005 && expanded, |d| {
+                let cur_w = (344.0 * drawer_t).clamp(0.0, 360.0);
                 d.child(
                     div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .bottom_0()
-                        .w(px(344.0))
-                        .shadow_lg()
-                        .child(render_info_drawer(self, false, cx)),
+                        .w(px(cur_w))
+                        .h_full()
+                        .overflow_hidden()
+                        .opacity(drawer_alpha)
+                        .child(
+                            div()
+                                .w(px(344.0))
+                                .h_full()
+                                .child(render_info_drawer(self, false, window, cx)),
+                        ),
                 )
             })
-            .child(render_new_chat_dialog(self, cx))
-            .child(render_settings_dialog(self, cx))
+            .when(drawer_t > 0.005 && !expanded, |d| {
+                let slide_x = ((1.0 - drawer_t) * 360.0).max(-12.0);
+                d.child(
+                    div()
+                        .id("drawer-scrim")
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::black().opacity(0.28 * drawer_alpha))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            this.show_info_drawer = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right(px(-slide_x))
+                                .bottom_0()
+                                .w(px(344.0))
+                                .shadow_xl()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(render_info_drawer(self, false, window, cx)),
+                        ),
+                )
+            })
+            .child(render_new_chat_dialog(self, window, cx))
+            .child(render_settings_dialog(self, window, cx))
             .into_any_element()
     }
 }

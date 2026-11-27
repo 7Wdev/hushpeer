@@ -11,12 +11,24 @@ use gpui::{prelude::*, *};
 use gpui_kit_material::color::themes::{Contrast, ThemeMode};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
+use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::color;
 use hushpeer_core::ComposerFxMode;
 
-pub fn render_new_chat_dialog(app: &HushpeerApp, cx: &mut Context<HushpeerApp>) -> AnyElement {
+pub fn render_new_chat_dialog(
+    app: &HushpeerApp,
+    window: &mut Window,
+    cx: &mut Context<HushpeerApp>,
+) -> AnyElement {
     let is_group = app.new_chat_is_group;
+    let mode_pos = motion::token_value(
+        "new-chat-mode-pos",
+        if is_group { 1.0 } else { 0.0 },
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
     let peers: Vec<_> = app
         .store
         .users
@@ -48,38 +60,60 @@ pub fn render_new_chat_dialog(app: &HushpeerApp, cx: &mut Context<HushpeerApp>) 
                 .flex()
                 .flex_col()
                 .w_full()
+                .px(px(24.0))
+                .pt(px(4.0))
+                .pb(px(8.0))
                 .gap(px(16.0))
-                // Full-width M3 segmented mode selector
+                // Full-width M3 segmented mode selector with gliding spring pill
                 .child(
                     div()
-                        .flex()
                         .w_full()
                         .p(px(4.0))
-                        .gap(px(4.0))
                         .rounded_full()
                         .bg(color(ColorRole::SURFACE_CONTAINER))
                         .border_1()
                         .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.35))
-                        .child(mode_pill(
-                            "mode-dm",
-                            Symbol::PERSON,
-                            "Direct Message",
-                            !is_group,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.new_chat_is_group = false;
-                            cx.notify();
-                        })))
-                        .child(mode_pill(
-                            "mode-group",
-                            Symbol::GROUPS,
-                            "Group Chat",
-                            is_group,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.new_chat_is_group = true;
-                            cx.notify();
-                        }))),
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .w_full()
+                                .h(px(36.0))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(relative(0.5))
+                                        .left(relative((mode_pos * 0.5).clamp(0.0, 0.5)))
+                                        .rounded_full()
+                                        .bg(color(ColorRole::SECONDARY_CONTAINER)),
+                                )
+                                .child(
+                                    mode_pill(
+                                        "mode-dm",
+                                        Symbol::PERSON,
+                                        "Direct Message",
+                                        !is_group,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_chat_is_group = false;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    mode_pill(
+                                        "mode-group",
+                                        Symbol::GROUPS,
+                                        "Group Chat",
+                                        is_group,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_chat_is_group = true;
+                                        cx.notify();
+                                    })),
+                                ),
+                        ),
                 )
                 .child(
                     TextField::new("dialog-name-input", &app.dialog_name_state)
@@ -251,8 +285,24 @@ pub fn render_new_chat_dialog(app: &HushpeerApp, cx: &mut Context<HushpeerApp>) 
         .into_any_element()
 }
 
-pub fn render_settings_dialog(app: &HushpeerApp, cx: &mut Context<HushpeerApp>) -> AnyElement {
+pub fn render_settings_dialog(
+    app: &HushpeerApp,
+    window: &mut Window,
+    cx: &mut Context<HushpeerApp>,
+) -> AnyElement {
     let active_tab = app.settings_tab.clone();
+    let contrast_idx = match app.theme.contrast {
+        Contrast::Standard => 0.0,
+        Contrast::Medium => 1.0,
+        Contrast::High => 2.0,
+    };
+    let smooth_contrast = motion::token_value(
+        "settings-contrast-pos",
+        contrast_idx,
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
     let stats = app.store.memory_stats();
     let total_mb = stats.total_bytes as f64 / (1024.0 * 1024.0);
     let arena_mb = stats.arena_used_bytes as f64 / (1024.0 * 1024.0);
@@ -368,6 +418,13 @@ pub fn render_settings_dialog(app: &HushpeerApp, cx: &mut Context<HushpeerApp>) 
         })
         .collect();
 
+    let tab_eff = motion::curve(MotionToken::FastEffects);
+    let tab_seq: u64 = match active_tab.as_ref() {
+        "chat" => 1,
+        "engine" => 2,
+        _ => 0,
+    };
+
     MaterialDialog::new("settings-dialog")
         .modal(app.settings_dialog_open)
         .size(DialogSize::Medium)
@@ -381,7 +438,6 @@ pub fn render_settings_dialog(app: &HushpeerApp, cx: &mut Context<HushpeerApp>) 
                 .flex()
                 .flex_col()
                 .w_full()
-                .gap(px(14.0))
                 .child(
                     MaterialTabs::new("settings-tabs", "Settings categories")
                         .variant(TabsVariant::Secondary)
@@ -397,7 +453,16 @@ pub fn render_settings_dialog(app: &HushpeerApp, cx: &mut Context<HushpeerApp>) 
                             cx.notify();
                         })),
                 )
-                .when(active_tab.as_ref() == "appearance", |d| {
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .px(px(24.0))
+                        .pt(px(16.0))
+                        .pb(px(18.0))
+                        .gap(px(14.0))
+                        .when(active_tab.as_ref() == "appearance", |d| {
                     d.child(
                         div()
                             .flex()
@@ -444,54 +509,75 @@ pub fn render_settings_dialog(app: &HushpeerApp, cx: &mut Context<HushpeerApp>) 
                                     )
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
+                                            .w(px(234.0))
                                             .p(px(3.0))
-                                            .gap(px(3.0))
                                             .rounded_full()
                                             .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                                            .children(
-                                                [
-                                                    (Contrast::Standard, "Standard"),
-                                                    (Contrast::Medium, "Medium"),
-                                                    (Contrast::High, "High"),
-                                                ]
-                                                .into_iter()
-                                                .enumerate()
-                                                .map(|(ci, (level, label))| {
-                                                    let selected = app.theme.contrast == level;
-                                                    div()
-                                                        .id(("set-contrast", ci))
-                                                        .px(px(10.0))
-                                                        .py(px(4.0))
-                                                        .rounded_full()
-                                                        .cursor_pointer()
-                                                        .bg(if selected {
-                                                            color(ColorRole::PRIMARY)
-                                                        } else {
-                                                            gpui::transparent_black().into()
-                                                        })
-                                                        .text_size(px(11.5))
-                                                        .font_weight(if selected {
-                                                            FontWeight::BOLD
-                                                        } else {
-                                                            FontWeight::MEDIUM
-                                                        })
-                                                        .text_color(if selected {
-                                                            color(ColorRole::ON_PRIMARY)
-                                                        } else {
-                                                            color(ColorRole::ON_SURFACE_VARIANT)
-                                                        })
-                                                        .child(label)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.theme.contrast = level;
-                                                                this.start_theme_transition(
-                                                                    window, cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                }),
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .flex()
+                                                    .items_center()
+                                                    .w_full()
+                                                    .h(px(28.0))
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top_0()
+                                                            .bottom_0()
+                                                            .w(relative(1.0 / 3.0))
+                                                            .left(relative(
+                                                                (smooth_contrast / 3.0)
+                                                                    .clamp(0.0, 2.0 / 3.0),
+                                                            ))
+                                                            .rounded_full()
+                                                            .bg(color(ColorRole::PRIMARY)),
+                                                    )
+                                                    .children(
+                                                        [
+                                                            (Contrast::Standard, "Standard"),
+                                                            (Contrast::Medium, "Medium"),
+                                                            (Contrast::High, "High"),
+                                                        ]
+                                                        .into_iter()
+                                                        .enumerate()
+                                                        .map(|(ci, (level, label))| {
+                                                            let selected =
+                                                                app.theme.contrast == level;
+                                                            div()
+                                                                .id(("set-contrast", ci))
+                                                                .relative()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .flex_1()
+                                                                .h_full()
+                                                                .rounded_full()
+                                                                .cursor_pointer()
+                                                                .text_size(px(11.5))
+                                                                .font_weight(if selected {
+                                                                    FontWeight::BOLD
+                                                                } else {
+                                                                    FontWeight::MEDIUM
+                                                                })
+                                                                .text_color(if selected {
+                                                                    color(ColorRole::ON_PRIMARY)
+                                                                } else {
+                                                                    color(
+                                                                        ColorRole::ON_SURFACE_VARIANT,
+                                                                    )
+                                                                })
+                                                                .child(label)
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.theme.contrast = level;
+                                                                        this.start_theme_transition(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                        }),
+                                                    ),
                                             ),
                                     ),
                             ),
@@ -756,7 +842,13 @@ pub fn render_settings_dialog(app: &HushpeerApp, cx: &mut Context<HushpeerApp>) 
                                 ),
                             ),
                     )
-                }),
+                })
+                        .with_animation(
+                            ("settings-tab-body", tab_seq),
+                            Animation::new(tab_eff.duration()).with_easing(tab_eff.ease()),
+                            |el, p| el.opacity((0.45 + 0.55 * p).clamp(0.0, 1.0)),
+                        ),
+                ),
         )
         .action(
             MaterialButton::new("settings-done")
@@ -792,22 +884,18 @@ fn mode_pill(
     };
     div()
         .id(id)
+        .relative()
         .flex()
         .items_center()
         .justify_center()
         .flex_1()
+        .h_full()
         .gap(px(7.0))
-        .py(px(8.0))
         .rounded_full()
         .cursor_pointer()
-        .bg(if selected {
-            color(ColorRole::SECONDARY_CONTAINER)
-        } else {
-            gpui::transparent_black().into()
-        })
         .hover(|s| {
             if !selected {
-                s.bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                s.bg(color(ColorRole::ON_SURFACE).opacity(0.05))
             } else {
                 s
             }

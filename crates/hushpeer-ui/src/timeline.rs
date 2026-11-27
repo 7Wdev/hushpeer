@@ -18,6 +18,7 @@ use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::color;
+use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{
     AttachmentData, ChainPos, ConvId, ConvKind, DeliveryState, MsgId, MsgKind, REACTION_EMOJIS,
     date_day_bucket, summarize_message_preview,
@@ -216,13 +217,56 @@ pub fn render_timeline_pane(
         );
 
     let shape_step = app.header_shape_step;
+    let switch_seq = app.conv_switch_seq;
+    let menu_open_seq = app.menu_open_seq;
 
-    let ctx_overlay = app.context_menu.and_then(|(mid, pos)| {
+    let search_t = motion::token_value(
+        "in-chat-search-t",
+        if app.in_chat_search_open { 1.0 } else { 0.0 },
+        MotionToken::DefaultSpatial,
+        window,
+        cx,
+    );
+    let search_alpha = motion::token_value(
+        "in-chat-search-a",
+        if app.in_chat_search_open { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+
+    let ctx_t = motion::token_value(
+        "ctx-menu-t",
+        if app.context_menu.is_some() { 1.0 } else { 0.0 },
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
+    let ctx_alpha = motion::token_value(
+        "ctx-menu-a",
+        if app.context_menu.is_some() { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+
+    let active_ctx = app.context_menu.and_then(|(mid, pos)| {
         let conv = app.store.conv(conv_id)?;
         let idx = conv.find_msg_index(mid)?;
         let is_pinned = conv.messages[idx].is_pinned();
         Some((mid, pos, is_pinned))
     });
+    let ctx_overlay = active_ctx.or_else(|| {
+        if ctx_t > 0.015 {
+            app.last_context_menu
+        } else {
+            None
+        }
+    });
+    let popover_backdrop_open = app.emoji_picker_open || app.fx_tray_open;
+    let hdr_eff = motion::curve(MotionToken::FastEffects);
 
     div()
         .relative()
@@ -338,6 +382,11 @@ pub fn render_timeline_pane(
                                     color(ColorRole::ON_SURFACE_VARIANT)
                                 })
                                 .child(typing_text),
+                        )
+                        .with_animation(
+                            ("hdr-swap", switch_seq),
+                            Animation::new(hdr_eff.duration()).with_easing(hdr_eff.ease()),
+                            |el, p| el.opacity((0.45 + 0.55 * p).clamp(0.0, 1.0)),
                         ),
                 )
                 .child({
@@ -383,51 +432,74 @@ pub fn render_timeline_pane(
                         )
                 }),
         )
-        // Collapsible In-Chat Search Bar
-        .when(app.in_chat_search_open, |d| {
+        // Spring-Animated Collapsible In-Chat Search Bar
+        .when(search_t > 0.015, |d| {
             let hit_count = app.search_hits.len();
             let cur_display = if hit_count == 0 {
                 0
             } else {
                 app.search_cursor + 1
             };
+            let h = (56.0 * search_t).clamp(0.0, 62.0);
             d.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(16.0))
-                    .py(px(8.0))
-                    .bg(color(ColorRole::SURFACE_CONTAINER))
-                    .border_b_1()
-                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.3))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            SearchField::new(&app.in_chat_search_state)
-                                .id("in-chat-search")
-                                .density(SearchFieldDensity::Dense)
-                                .field_style(SearchFieldStyle::Surface)
-                                .leading(Symbol::SEARCH.icon().component()),
-                        ),
-                    )
+                    .w_full()
+                    .h(px(h))
+                    .overflow_hidden()
+                    .opacity(search_alpha)
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                            .child(format!("{cur_display}/{hit_count} ({} us)", app.last_search_us)),
-                    )
-                    .child(
-                        IconButton::new("hit-prev", Symbol::KEYBOARD_ARROW_UP, "Previous match")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.step_search_hit(-1, cx);
-                            })),
-                    )
-                    .child(
-                        IconButton::new("hit-next", Symbol::KEYBOARD_ARROW_DOWN, "Next match")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.step_search_hit(1, cx);
-                            })),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .h(px(56.0))
+                            .px(px(16.0))
+                            .bg(color(ColorRole::SURFACE_CONTAINER))
+                            .border_b_1()
+                            .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.3))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    SearchField::new(&app.in_chat_search_state)
+                                        .id("in-chat-search")
+                                        .density(SearchFieldDensity::Dense)
+                                        .field_style(SearchFieldStyle::Surface)
+                                        .leading(
+                                            gpui_kit_material::icons::Icon::from(Symbol::SEARCH)
+                                                .size(px(18.0))
+                                                .color(color(ColorRole::ON_SURFACE_VARIANT)),
+                                        ),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child(format!(
+                                        "{cur_display}/{hit_count} ({} us)",
+                                        app.last_search_us
+                                    )),
+                            )
+                            .child(
+                                IconButton::new(
+                                    "hit-prev",
+                                    Symbol::KEYBOARD_ARROW_UP,
+                                    "Previous match",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step_search_hit(-1, cx);
+                                })),
+                            )
+                            .child(
+                                IconButton::new(
+                                    "hit-next",
+                                    Symbol::KEYBOARD_ARROW_DOWN,
+                                    "Next match",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step_search_hit(1, cx);
+                                })),
+                            ),
                     ),
             )
         })
@@ -560,11 +632,25 @@ pub fn render_timeline_pane(
                     ),
             )
         })
+        // Transparent click-outside backdrop to smoothly dismiss Emoji Studio / Attach Hub
+        .when(popover_backdrop_open, |d| {
+            d.child(
+                div()
+                    .id("composer-popover-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.emoji_picker_open = false;
+                        this.fx_tray_open = false;
+                        cx.notify();
+                    })),
+            )
+        })
         // Floating M3 Expressive Message Toolbar & Live Voice Recorder
         .child(crate::composer::render_floating_composer(
             app, pane_w, window, cx,
         ))
-        // Floating Right-Click / Long-Press / '...' M3 Expressive Context Menu Overlay
+        // Floating Right-Click / Long-Press M3 Expressive Context Menu Overlay (Bi-directional Spring)
         .when_some(ctx_overlay, |d, (mid, pos, is_pinned)| {
             d.child(render_context_menu_overlay(
                 app.last_viewport_w,
@@ -574,6 +660,9 @@ pub fn render_timeline_pane(
                 mid,
                 pos,
                 is_pinned,
+                ctx_t,
+                ctx_alpha,
+                menu_open_seq,
                 cx,
             ))
         })
@@ -1442,19 +1531,24 @@ fn render_context_menu_overlay(
     msg_id: MsgId,
     window_pos: Point<Pixels>,
     is_pinned: bool,
+    ctx_t: f32,
+    ctx_alpha: f32,
+    open_seq: u64,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let pane_left = if compact { 0.0 } else { 420.0 };
     let right_drawer = if drawer_open_inline { 344.0 } else { 0.0 };
     let pane_w = (vp_w - pane_left - right_drawer).max(280.0);
-    let px_x = (f32::from(window_pos.x) - pane_left).clamp(14.0, (pane_w - 268.0).max(14.0));
-    let px_y = f32::from(window_pos.y).clamp(68.0, (vp_h - 300.0).max(96.0));
+    let px_x = (f32::from(window_pos.x) - pane_left).clamp(14.0, (pane_w - 282.0).max(14.0));
+    let px_y = f32::from(window_pos.y).clamp(68.0, (vp_h - 320.0).max(96.0));
     let sp = motion::curve(MotionToken::FastSpatial);
+    let slide_y = ((1.0 - ctx_t) * 14.0).clamp(-6.0, 18.0);
 
     div()
         .id("ctx-menu-backdrop")
         .absolute()
         .inset_0()
+        .bg(gpui::black().opacity(0.10 * ctx_alpha))
         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
             this.context_menu = None;
             cx.notify();
@@ -1467,54 +1561,65 @@ fn render_context_menu_overlay(
             div()
                 .absolute()
                 .left(px(px_x))
-                .top(px(px_y))
-                .w(px(254.0))
+                .top(px(px_y + slide_y))
+                .w(px(268.0))
+                .opacity(ctx_alpha)
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                // Top quick-reaction bar
+                // Top quick-reaction pill with staggered spring wave
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .px(px(10.0))
-                        .py(px(6.0))
+                        .py(px(7.0))
                         .rounded_full()
                         .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
                         .border_1()
-                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.65))
-                        .shadow_xl()
+                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.6))
+                        .shadow(elevation::level(4))
                         .children(REACTION_EMOJIS.into_iter().enumerate().map(|(ei, emoji)| {
+                            let delay = Duration::from_millis((ei as u64) * 26);
                             div()
                                 .id(("ctx-rx", ei))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(34.0))
+                                .size(px(36.0))
                                 .rounded_full()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
-                                .text_size(px(17.0))
+                                .active(|s| s.bg(color(ColorRole::SECONDARY_CONTAINER)))
+                                .text_size(px(18.5))
                                 .child(emoji)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_reaction(msg_id, ei as u8, cx);
                                 }))
+                                .with_animation(
+                                    ("ctx-rx-wave", open_seq.wrapping_mul(16) + ei as u64),
+                                    Animation::new(sp.duration() + delay).with_easing(sp.ease()),
+                                    move |el, p| {
+                                        let lift = ((1.0 - p) * 6.0).clamp(-2.0, 8.0);
+                                        el.opacity(p.clamp(0.0, 1.0)).mt(px(lift))
+                                    },
+                                )
                         })),
                 )
-                // Main action list
+                // Main action sheet with tonal icon badges
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .p(px(8.0))
                         .gap(px(3.0))
-                        .rounded(px(20.0))
+                        .rounded(px(22.0))
                         .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
                         .border_1()
-                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.65))
-                        .shadow_xl()
+                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.6))
+                        .shadow(elevation::level(4))
                         .child(
                             ctx_item(
                                 "ctx-reply",
@@ -1531,7 +1636,11 @@ fn render_context_menu_overlay(
                             ctx_item(
                                 "ctx-pin",
                                 Symbol::KEEP,
-                                if is_pinned { "Unpin message" } else { "Pin message" },
+                                if is_pinned {
+                                    "Unpin message"
+                                } else {
+                                    "Pin message"
+                                },
                                 None,
                                 false,
                             )
@@ -1550,7 +1659,7 @@ fn render_context_menu_overlay(
                                 .w_full()
                                 .h(px(1.0))
                                 .my(px(4.0))
-                                .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.45)),
+                                .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.42)),
                         )
                         .child(
                             ctx_item("ctx-del", Symbol::DELETE, "Delete message", None, true)
@@ -1558,11 +1667,6 @@ fn render_context_menu_overlay(
                                     this.delete_message(msg_id, cx);
                                 })),
                         ),
-                )
-                .with_animation(
-                    ("ctx-pop", msg_id.0),
-                    Animation::new(sp.duration()).with_easing(sp.ease()),
-                    |el, p| el.opacity(p.clamp(0.0, 1.0)).pt(px((1.0 - p).max(0.0) * 10.0)),
                 ),
         )
         .into_any_element()
@@ -1580,13 +1684,24 @@ fn ctx_item(
     } else {
         color(ColorRole::ON_SURFACE)
     };
+    let badge_bg = if danger {
+        color(ColorRole::ERROR_CONTAINER)
+    } else {
+        color(ColorRole::SURFACE_CONTAINER_HIGH)
+    };
+    let badge_fg = if danger {
+        color(ColorRole::ON_ERROR_CONTAINER)
+    } else {
+        color(ColorRole::PRIMARY)
+    };
+
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_between()
-        .px(px(12.0))
-        .py(px(9.0))
+        .px(px(10.0))
+        .py(px(7.0))
         .rounded(px(14.0))
         .cursor_pointer()
         .hover(move |s| {
@@ -1600,16 +1715,25 @@ fn ctx_item(
             div()
                 .flex()
                 .items_center()
-                .gap(px(11.0))
+                .gap(px(10.0))
                 .child(
-                    gpui_kit_material::icons::Icon::from(symbol)
-                        .size(px(18.0))
-                        .color(fg),
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(30.0))
+                        .rounded(px(10.0))
+                        .bg(badge_bg)
+                        .child(
+                            gpui_kit_material::icons::Icon::from(symbol)
+                                .size(px(17.0))
+                                .color(badge_fg),
+                        ),
                 )
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
                         .child(label),
                 ),
@@ -1617,10 +1741,12 @@ fn ctx_item(
         .when_some(hint, |d, h| {
             d.child(
                 div()
-                    .px(px(7.0))
+                    .px(px(8.0))
                     .py(px(2.0))
                     .rounded_full()
                     .bg(color(ColorRole::SURFACE_CONTAINER))
+                    .border_1()
+                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.35))
                     .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color(ColorRole::ON_SURFACE_VARIANT))
@@ -1667,10 +1793,11 @@ fn render_reactions_row(
     reactions: &[(u8, u16, bool)],
     view: Entity<HushpeerApp>,
 ) -> Div {
+    let sp = motion::curve(MotionToken::FastSpatial);
     div()
         .flex()
         .flex_wrap()
-        .gap(px(4.0))
+        .gap(px(5.0))
         .pt(px(4.0))
         .when(is_out, |d| d.justify_end())
         .when(!is_out, |d| d.pl(px(38.0)))
@@ -1683,7 +1810,7 @@ fn render_reactions_row(
             div()
                 .id(("rx", (msg_id.0 as usize) * 8 + emoji_idx as usize))
                 .px(px(9.0))
-                .py(px(2.0))
+                .py(px(2.5))
                 .rounded_full()
                 .bg(if reacted_by_me {
                     color(ColorRole::SECONDARY_CONTAINER)
@@ -1696,8 +1823,9 @@ fn render_reactions_row(
                 } else {
                     color(ColorRole::OUTLINE_VARIANT).opacity(0.6)
                 })
+                .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
                 .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if reacted_by_me {
                     color(ColorRole::ON_SECONDARY_CONTAINER)
                 } else {
@@ -1710,6 +1838,14 @@ fn render_reactions_row(
                         this.toggle_reaction(msg_id, emoji_idx, cx);
                     });
                 })
+                .with_animation(
+                    (
+                        "rx-pop",
+                        (msg_id.0 as u64) * 256 + (emoji_idx as u64) * 32 + count as u64,
+                    ),
+                    Animation::new(sp.duration()).with_easing(sp.ease()),
+                    |el, p| el.opacity((0.4 + 0.6 * p).clamp(0.0, 1.0)).mt(px(((1.0 - p) * 4.0).clamp(-1.5, 5.0))),
+                )
         }))
 }
 
