@@ -187,16 +187,14 @@ pub fn render_timeline_pane(
         .w_full()
         .overflow_hidden()
         .child(message_list)
-        // Soft top fade veil (concentric with 30px top curves) so messages dissolve cleanly under the minimal pinned pill
+        // Soft top fade veil inset cleanly past the 30px top corners (zero corner double-arc!)
         .child(
             div()
                 .absolute()
-                .left_0()
-                .right_0()
+                .left(px(30.0))
+                .right(px(30.0))
                 .top_0()
-                .h(px(38.0))
-                .rounded_tl(px(30.0))
-                .rounded_tr(px(30.0))
+                .h(px(36.0))
                 .bg(linear_gradient(
                     180.,
                     linear_color_stop(surface_bg.opacity(0.92), 0.0),
@@ -602,12 +600,19 @@ pub fn render_timeline_pane(
                 .overflow_hidden()
                 // Virtualized Timeline List with Interactive Material Vertical Scrollbar
                 .child(timeline_viewport)
-                // Minimalist Whisper-Thin Floating Pinned Pill (single line, auto-sized)
+                // Minimalist Whisper-Thin Floating Pinned Pill (matched to Vibrant Toolbar fill)
                 .when_some(latest_pin, |d, (pin_idx, pin_text)| {
                     if pin_t <= 0.015 {
                         return d;
                     }
                     let drop_y = ((1.0 - pin_t) * -10.0).clamp(-14.0, 3.0);
+                    let pin_bg = color(ColorRole::PRIMARY_CONTAINER);
+                    let pin_hover = blend(
+                        color(ColorRole::PRIMARY_CONTAINER),
+                        color(ColorRole::PRIMARY),
+                        0.14,
+                    );
+                    let pin_fg = color(ColorRole::ON_PRIMARY_CONTAINER);
                     d.child(
                         div()
                             .absolute()
@@ -625,27 +630,20 @@ pub fn render_timeline_pane(
                                     .items_center()
                                     .max_w(px(380.0))
                                     .gap(px(7.0))
-                                    .px(px(12.0))
-                                    .py(px(5.0))
+                                    .px(px(13.0))
+                                    .py(px(5.5))
                                     .rounded_full()
-                                    .bg(color(ColorRole::SURFACE_CONTAINER_LOW).opacity(0.94))
-                                    .border_1()
-                                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
-                                    .shadow(elevation::level(1))
+                                    .bg(pin_bg)
+                                    .shadow(elevation::level(2))
                                     .cursor_pointer()
-                                    .hover(|s| {
-                                        s.bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                                            .border_color(
-                                                color(ColorRole::OUTLINE_VARIANT).opacity(0.55),
-                                            )
-                                    })
+                                    .hover(move |s| s.bg(pin_hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.jump_to_message_index(pin_idx, cx);
                                     }))
                                     .child(
                                         gpui_kit_material::icons::Icon::from(Symbol::KEEP)
-                                            .size(px(13.0))
-                                            .color(color(ColorRole::PRIMARY)),
+                                            .size(px(13.5))
+                                            .color(pin_fg),
                                     )
                                     .child(
                                         div()
@@ -656,7 +654,7 @@ pub fn render_timeline_pane(
                                             .text_ellipsis()
                                             .text_size(px(12.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                            .text_color(pin_fg)
                                             .child(pin_text),
                                     )
                                     .when(pin_count > 1, |d| {
@@ -664,8 +662,8 @@ pub fn render_timeline_pane(
                                             div()
                                                 .flex_shrink_0()
                                                 .text_size(px(10.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(color(ColorRole::PRIMARY))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(pin_fg.opacity(0.85))
                                                 .child(format!("+{}", pin_count - 1)),
                                         )
                                     })
@@ -673,8 +671,8 @@ pub fn render_timeline_pane(
                                         gpui_kit_material::icons::Icon::from(
                                             Symbol::KEYBOARD_ARROW_UP,
                                         )
-                                        .size(px(14.0))
-                                        .color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.6)),
+                                        .size(px(14.5))
+                                        .color(pin_fg.opacity(0.75)),
                                     ),
                             ),
                     )

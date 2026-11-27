@@ -11,7 +11,7 @@ use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::prelude::*;
-use gpui_kit_material::theme::color;
+use gpui_kit_material::theme::{blend, color};
 use hushpeer_core::{ConvKind, summarize_message_preview};
 
 pub fn render_info_drawer(
@@ -73,17 +73,33 @@ pub fn render_info_drawer(
         .collect();
 
     div()
+        .relative()
         .flex()
         .flex_col()
         .when(full_width, |d| d.w_full())
         .when(!full_width, |d| {
             d.w(px(344.0))
-                .border_l_1()
-                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.45))
+                .rounded_tr(px(28.0))
+                .rounded_br(px(28.0))
         })
         .h_full()
         .min_h_0()
-        .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
+        .bg(blend(
+            color(ColorRole::SURFACE_CONTAINER_LOW),
+            color(ColorRole::SURFACE_CONTAINER),
+            0.4,
+        ))
+        .when(!full_width, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(1.0))
+                    .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.32)),
+            )
+        })
         // Header bar
         .child(
             div()
@@ -420,8 +436,14 @@ pub fn render_info_drawer(
                 }),
                 )
                 .child(
-                    div().absolute().inset_0().child(
-                        Scrollbar::vertical(&app.info_drawer_scroll)
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .bottom(px(22.0))
+                        .left_0()
+                        .right_0()
+                        .child(
+                            Scrollbar::vertical(&app.info_drawer_scroll)
                             .id("info-drawer-scrollbar")
                             .mode(ScrollbarMode::Hover)
                             .viewport_from_layout()

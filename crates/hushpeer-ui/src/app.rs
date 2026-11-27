@@ -1374,6 +1374,8 @@ impl Render for HushpeerApp {
                                     .right(px(-slide_x))
                                     .bottom_0()
                                     .w(px(344.0))
+                                    .rounded_tr(px(28.0))
+                                    .rounded_br(px(28.0))
                                     .shadow_xl()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
