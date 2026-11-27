@@ -1,0 +1,58 @@
+name: PulseChat
+options:
+  bundleIdPrefix: dev.pulse
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+targets:
+  PulseChat:
+    type: application
+    platform: iOS
+    sources:
+      - path: PulseChat/AppDelegate.swift
+        type: file
+        buildPhase: sources
+      - path: PulseChat/gpui_ios.h
+        type: file
+        buildPhase: headers
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.pulse.chat
+        PRODUCT_NAME: PulseChat
+        INFOPLIST_FILE: PulseChat/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: "PulseChat/gpui_ios.h"
+        DEAD_CODE_STRIPPING: NO
+        OTHER_LDFLAGS:
+          - "-force_load"
+          - "$(PULSE_STATIC_LIB)"
+          - "-lc++"
+          - "-framework UIKit"
+          - "-framework Metal"
+          - "-framework MetalKit"
+          - "-framework QuartzCore"
+          - "-framework CoreGraphics"
+          - "-framework CoreText"
+          - "-framework CoreFoundation"
+          - "-framework Foundation"
+          - "-framework Security"
+          - "-ObjC"
+        "PULSE_STATIC_LIB[sdk=iphonesimulator*]": "$(PROJECT_DIR)/../target/aarch64-apple-ios-sim/release/libpulse_mobile.a"
+        "PULSE_STATIC_LIB[sdk=iphoneos*]": "$(PROJECT_DIR)/../target/aarch64-apple-ios/release/libpulse_mobile.a"
+    preBuildScripts:
+      - name: "Build Pulse Rust Static Library"
+        script: |
+          set -euo pipefail
+          cd "${PROJECT_DIR}/.."
+          if [ "${PLATFORM_NAME}" = "iphonesimulator" ]; then
+            RUST_TARGET="aarch64-apple-ios-sim"
+          else
+            RUST_TARGET="aarch64-apple-ios"
+          fi
+          cargo build -p pulse-mobile --lib --target "${RUST_TARGET}" --release
+        shell: /bin/bash
+        basedOnDependencyAnalysis: false

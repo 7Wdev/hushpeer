@@ -1,0 +1,1093 @@
+//! Root PulseApp view: adaptive multiplatform shell (<640px NavigationBar,
+//! 640..1040px NavigationRail + 2-pane, >=1040px NavigationRail + 3-pane)
+//! with M3 Expressive motion, attachments, emoji picker, and rich pointer gestures.
+
+use crate::dialogs::{render_new_chat_dialog, render_settings_dialog};
+use crate::info_drawer::render_info_drawer;
+use crate::lru_strings::SharedStringCache;
+use crate::sidebar::render_sidebar;
+use crate::theme_state::{FEATURED_WORLDS, ThemeController};
+use crate::timeline::render_timeline_pane;
+use gpui::{prelude::*, *};
+use gpui_kit::base::input::{InputEvent, InputState};
+use gpui_kit_material::color::ColorRole;
+use gpui_kit_material::icons::Symbol;
+use gpui_kit_material::motion::{self, MotionScheme};
+use gpui_kit_material::prelude::*;
+use gpui_kit_material::theme::color;
+use pulse_core::{
+    AttachmentData, ChatFilter, ChatStore, ComposerFxMode, ConvId, ConvKind, DeliveryState, MsgId,
+    UserId, create_seeded_store, format_bytes, load_state, save_state, search_conversation,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+const REPLY_VARIATIONS: [&str; 4] = [
+    "Haha love that energy!! 🙌",
+    "Wait till you see the encore clip I got 🎶",
+    "Absolute keeper honestly 📸",
+    "Sending the full-res set right after this!",
+];
+
+#[derive(Clone, Debug)]
+pub struct VoiceRecordingState {
+    pub started_at: Instant,
+    pub accumulated_ms: u64,
+    pub paused: bool,
+    pub tick: u64,
+    pub live_bars: [u8; 24],
+}
+
+impl VoiceRecordingState {
+    pub fn elapsed_ms(&self) -> u64 {
+        if self.paused {
+            self.accumulated_ms
+        } else {
+            self.accumulated_ms + self.started_at.elapsed().as_millis() as u64
+        }
+    }
+
+    pub fn elapsed_secs(&self) -> u16 {
+        (self.elapsed_ms() / 1000) as u16
+    }
+}
+
+pub struct PulseApp {
+    pub store: ChatStore,
+    pub theme: ThemeController,
+    pub theme_animating: bool,
+    pub active_conv: ConvId,
+    pub filter: ChatFilter,
+    pub nav_tab: &'static str,
+    pub show_info_drawer: bool,
+    pub settings_dialog_open: bool,
+    pub settings_tab: SharedString,
+    pub settings_scroll: ScrollHandle,
+    pub mobile_in_chat: bool,
+
+    pub search_query_state: Entity<InputState>,
+    pub in_chat_search_open: bool,
+    pub in_chat_search_state: Entity<InputState>,
+    pub search_hits: Vec<usize>,
+    pub search_cursor: usize,
+    pub last_search_us: u64,
+
+    pub composer_state: Entity<InputState>,
+    pub composer_fx: ComposerFxMode,
+    pub fx_tray_open: bool,
+    pub emoji_picker_open: bool,
+    pub emoji_cat_idx: usize,
+    pub staged_attachments: Vec<AttachmentData>,
+    pub reply_to: Option<MsgId>,
+
+    pub animated_after_msg_id: u32,
+    pub context_menu: Option<(MsgId, Point<Pixels>)>,
+    pub quick_react_burst: Option<(MsgId, u64)>,
+    pub active_swipe: Option<(MsgId, f32, f32)>,
+    pub press_hold_seq: u64,
+    pub active_press: Option<(u64, MsgId, Point<Pixels>)>,
+    pub playing_voice_msg: Option<MsgId>,
+    pub voice_recording: Option<VoiceRecordingState>,
+    pub voice_rec_seq: u64,
+
+    pub timeline_list: ListState,
+    pub sidebar_scroll: ScrollHandle,
+    pub string_cache: SharedStringCache,
+    pub rendered_counter: Rc<Cell<usize>>,
+    pub last_viewport_w: f32,
+    pub last_viewport_h: f32,
+
+    pub new_chat_dialog_open: bool,
+    pub new_chat_is_group: bool,
+    pub dialog_name_state: Entity<InputState>,
+    pub dialog_desc_state: Entity<InputState>,
+    pub dialog_selected_members: Vec<UserId>,
+
+    pub add_member_state: Entity<InputState>,
+    pub header_shape_step: usize,
+    pub featured_world_idx: usize,
+    pub auto_reply_enabled: bool,
+    pub reply_variation_step: usize,
+}
+
+impl PulseApp {
+    pub fn new(initial_theme: ThemeController, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut store = create_seeded_store(560.0);
+        let loaded_prefs = load_state(&mut store, 560.0);
+        let theme = loaded_prefs
+            .map(ThemeController::from_prefs)
+            .unwrap_or(initial_theme);
+
+        if loaded_prefs.is_some() {
+            gpui_kit_material::theme::advance_component_theme(
+                theme.scheme(),
+                theme.scale,
+                window,
+                cx,
+            );
+        }
+
+        let active_conv = store.convs.first().map(|c| c.id).unwrap_or(ConvId(1));
+        let initial_msg_count = store.conv(active_conv).map_or(0, |c| c.messages.len());
+        let animated_after_msg_id = store.max_msg_id();
+
+        let timeline_list = ListState::new(initial_msg_count, ListAlignment::Bottom, px(360.0))
+            .with_uniform_item_height(px(54.0));
+        timeline_list.set_follow_mode(FollowMode::Tail);
+        let weak_self = cx.weak_entity();
+        timeline_list.set_scroll_handler(move |_, _, cx| {
+            let weak_self = weak_self.clone();
+            cx.defer(move |cx| {
+                let _ = weak_self.update(cx, |_, cx| cx.notify());
+            });
+        });
+
+        let search_query_state = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+        let in_chat_search_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search in conversation..."));
+        let composer_state = cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
+        let dialog_name_state = cx.new(|cx| InputState::new(window, cx));
+        let dialog_desc_state = cx.new(|cx| InputState::new(window, cx));
+        let add_member_state = cx.new(|cx| InputState::new(window, cx));
+
+        cx.subscribe_in(&add_member_state, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_add_member(window, cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&dialog_name_state, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_new_chat_dialog(window, cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(&search_query_state, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe_in(
+            &in_chat_search_state,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    this.run_in_chat_search(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &composer_state,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.send_current_message(window, cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        Self {
+            store,
+            theme,
+            theme_animating: false,
+            active_conv,
+            filter: ChatFilter::All,
+            nav_tab: "all",
+            show_info_drawer: false,
+            settings_dialog_open: false,
+            settings_tab: "appearance".into(),
+            settings_scroll: ScrollHandle::new(),
+            mobile_in_chat: false,
+            search_query_state,
+            in_chat_search_open: false,
+            in_chat_search_state,
+            search_hits: Vec::new(),
+            search_cursor: 0,
+            last_search_us: 0,
+            composer_state,
+            composer_fx: ComposerFxMode::Auto,
+            fx_tray_open: false,
+            emoji_picker_open: false,
+            emoji_cat_idx: 0,
+            staged_attachments: Vec::new(),
+            reply_to: None,
+            animated_after_msg_id,
+            context_menu: None,
+            quick_react_burst: None,
+            active_swipe: None,
+            press_hold_seq: 0,
+            active_press: None,
+            playing_voice_msg: None,
+            voice_recording: None,
+            voice_rec_seq: 0,
+            timeline_list,
+            sidebar_scroll: ScrollHandle::new(),
+            string_cache: SharedStringCache::with_default_capacity(),
+            rendered_counter: Rc::new(Cell::new(0)),
+            last_viewport_w: 1220.0,
+            last_viewport_h: 800.0,
+            new_chat_dialog_open: false,
+            new_chat_is_group: false,
+            dialog_name_state,
+            dialog_desc_state,
+            dialog_selected_members: Vec::new(),
+            add_member_state,
+            header_shape_step: 0,
+            featured_world_idx: 0,
+            auto_reply_enabled: true,
+            reply_variation_step: 0,
+        }
+    }
+
+    pub fn current_wrap_width(&self) -> f32 {
+        if self.last_viewport_w < 640.0 {
+            (self.last_viewport_w - 48.0).max(240.0)
+        } else {
+            let drawer_w = if self.show_info_drawer && self.last_viewport_w >= 1040.0 {
+                344.0
+            } else {
+                0.0
+            };
+            (self.last_viewport_w - 88.0 - 332.0 - drawer_w - 64.0).max(280.0)
+        }
+    }
+
+    pub fn select_conversation(
+        &mut self,
+        conv_id: ConvId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_conv = conv_id;
+        self.store.mark_read(conv_id);
+        self.reply_to = None;
+        self.context_menu = None;
+        self.active_swipe = None;
+        self.search_hits.clear();
+        self.string_cache.clear();
+        self.mobile_in_chat = true;
+        let count = self.store.conv(conv_id).map_or(0, |c| c.messages.len());
+        self.timeline_list.reset_with_uniform_height(count, px(54.0));
+        self.timeline_list.set_follow_mode(FollowMode::Tail);
+        self.timeline_list.scroll_to_end();
+        let _ = window;
+        cx.notify();
+    }
+
+    pub fn start_reply_to(&mut self, msg_id: MsgId, window: &mut Window, cx: &mut Context<Self>) {
+        self.reply_to = Some(msg_id);
+        self.context_menu = None;
+        self.active_swipe = None;
+        self.composer_state.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn copy_message_text(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
+        if let Some(conv) = self.store.conv(self.active_conv) {
+            if let Some(idx) = conv.find_msg_index(msg_id) {
+                let m = &conv.messages[idx];
+                let raw = self.store.arena.get(m.text_span());
+                let text = pulse_core::summarize_message_preview(m.kind(), raw);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+        }
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    pub fn open_context_menu(
+        &mut self,
+        msg_id: MsgId,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some((msg_id, pos));
+        self.active_press = None;
+        self.active_swipe = None;
+        cx.notify();
+    }
+
+    pub fn trigger_double_tap_heart(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
+        self.press_hold_seq = self.press_hold_seq.wrapping_add(1);
+        self.quick_react_burst = Some((msg_id, self.press_hold_seq));
+        self.toggle_reaction(msg_id, 1, cx);
+    }
+
+    pub fn begin_message_press(
+        &mut self,
+        msg_id: MsgId,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.press_hold_seq = self.press_hold_seq.wrapping_add(1);
+        let seq = self.press_hold_seq;
+        self.active_press = Some((seq, msg_id, pos));
+        self.active_swipe = Some((msg_id, f32::from(pos.x), 0.0));
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(450))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some((cur_seq, cur_id, cur_pos)) = this.active_press {
+                    if cur_seq == seq {
+                        this.active_press = None;
+                        this.active_swipe = None;
+                        this.context_menu = Some((cur_id, cur_pos));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn update_pointer_move(
+        &mut self,
+        pos: Point<Pixels>,
+        pressed_left: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !pressed_left {
+            if self.active_swipe.is_some() || self.active_press.is_some() {
+                self.active_press = None;
+                self.active_swipe = None;
+                cx.notify();
+            }
+            return;
+        }
+        if let Some((msg_id, start_x, prev_dx)) = self.active_swipe {
+            let raw_dx = f32::from(pos.x) - start_x;
+            if raw_dx.abs() > 8.0 {
+                self.active_press = None;
+                let damped = (raw_dx * 0.65).clamp(-64.0, 64.0);
+                if (damped - prev_dx).abs() >= 1.5 {
+                    self.active_swipe = Some((msg_id, start_x, damped));
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub fn end_pointer_press(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_press = None;
+        if let Some((msg_id, _, dx)) = self.active_swipe.take() {
+            if dx.abs() >= 40.0 {
+                self.start_reply_to(msg_id, window, cx);
+                return;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn pick_attachment_files(
+        &mut self,
+        images_only: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(if images_only {
+                "Select images to attach".into()
+            } else {
+                "Select documents or files".into()
+            }),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let mut picked = Vec::new();
+                for path in paths {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("FILE")
+                        .to_ascii_uppercase();
+                    let size_label = std::fs::metadata(&path)
+                        .map(|m| format_bytes(m.len()))
+                        .unwrap_or_else(|_| "File".into());
+                    let is_img = images_only
+                        || matches!(
+                            ext.as_str(),
+                            "PNG" | "JPG" | "JPEG" | "WEBP" | "GIF" | "BMP"
+                        );
+                    if is_img {
+                        picked.push(AttachmentData::Image {
+                            path: path.to_string_lossy().to_string(),
+                            name,
+                            size_label,
+                        });
+                    } else {
+                        picked.push(AttachmentData::Document {
+                            name,
+                            size_label,
+                            ext,
+                        });
+                    }
+                }
+                if !picked.is_empty() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.staged_attachments.extend(picked);
+                        this.fx_tray_open = false;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn stage_attachment(
+        &mut self,
+        att: AttachmentData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.staged_attachments.push(att);
+        self.fx_tray_open = false;
+        self.composer_state.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn remove_staged_attachment(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.staged_attachments.len() {
+            self.staged_attachments.remove(idx);
+            cx.notify();
+        }
+    }
+
+    pub fn start_voice_recording(&mut self, cx: &mut Context<Self>) {
+        self.fx_tray_open = false;
+        self.emoji_picker_open = false;
+        self.voice_rec_seq = self.voice_rec_seq.wrapping_add(1);
+        let seq = self.voice_rec_seq;
+        self.voice_recording = Some(VoiceRecordingState {
+            started_at: Instant::now(),
+            accumulated_ms: 0,
+            paused: false,
+            tick: 0,
+            live_bars: [
+                6, 10, 14, 9, 5, 12, 16, 11, 7, 13, 15, 8, 6, 11, 14, 10, 7, 12, 15, 9, 6, 10, 13,
+                8,
+            ],
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(110))
+                    .await;
+                let keep_running = this
+                    .update(cx, |this, cx| {
+                        if this.voice_rec_seq != seq {
+                            return false;
+                        }
+                        let Some(rec) = this.voice_recording.as_mut() else {
+                            return false;
+                        };
+                        if !rec.paused {
+                            rec.tick = rec.tick.wrapping_add(1);
+                            rec.live_bars.rotate_left(1);
+                            let wave = ((rec.tick as f32) * 0.45).sin().abs();
+                            let raw_hash = ((rec.tick * 7 + 3).wrapping_mul(17) % 13) as f32;
+                            let next_bar = (4.0 + raw_hash * (0.45 + 0.55 * wave)).clamp(3.0, 16.0);
+                            rec.live_bars[23] = next_bar as u8;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_pause_voice_recording(&mut self, cx: &mut Context<Self>) {
+        if let Some(rec) = self.voice_recording.as_mut() {
+            if rec.paused {
+                rec.started_at = Instant::now();
+                rec.paused = false;
+            } else {
+                rec.accumulated_ms += rec.started_at.elapsed().as_millis() as u64;
+                rec.paused = true;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_voice_recording(&mut self, cx: &mut Context<Self>) {
+        self.voice_recording = None;
+        cx.notify();
+    }
+
+    pub fn finish_voice_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rec) = self.voice_recording.take() else {
+            return;
+        };
+        let duration_sec = rec.elapsed_secs().max(1);
+        let mut bars = [4u8; 16];
+        for (i, slot) in bars.iter_mut().enumerate() {
+            let src_idx = (i * rec.live_bars.len()) / 16;
+            *slot = rec.live_bars[src_idx].clamp(3, 16);
+        }
+        let voice = AttachmentData::Voice { duration_sec, bars };
+        let (kind, encoded) = voice.encode("");
+        self.dispatch_outgoing(&encoded, kind, window, cx);
+    }
+
+    pub fn toggle_voice_play(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
+        self.playing_voice_msg = if self.playing_voice_msg == Some(msg_id) {
+            None
+        } else {
+            Some(msg_id)
+        };
+        cx.notify();
+    }
+
+    pub fn send_quick_funky(
+        &mut self,
+        word: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = match self.composer_fx {
+            ComposerFxMode::FunkyExtrude => pulse_core::MsgKind::FunkyExtrude,
+            ComposerFxMode::FunkyWave => pulse_core::MsgKind::FunkyWave,
+            _ => pulse_core::MsgKind::FunkySlant,
+        };
+        self.dispatch_outgoing(word, kind, window, cx);
+    }
+
+    pub fn send_current_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.composer_state.read(cx).value().to_string();
+        let trimmed = raw.trim().to_string();
+        let attachments = std::mem::take(&mut self.staged_attachments);
+
+        if attachments.is_empty() {
+            if trimmed.is_empty() {
+                return;
+            }
+            let kind = self.composer_fx.resolve_kind(&trimmed);
+            self.composer_state.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+            });
+            self.emoji_picker_open = false;
+            self.fx_tray_open = false;
+            self.dispatch_outgoing(&trimmed, kind, window, cx);
+            return;
+        }
+
+        self.composer_state.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+        self.emoji_picker_open = false;
+        self.fx_tray_open = false;
+        let last_idx = attachments.len() - 1;
+        for (i, att) in attachments.into_iter().enumerate() {
+            let cap = if i == last_idx { trimmed.as_str() } else { "" };
+            let (kind, encoded) = att.encode(cap);
+            self.dispatch_outgoing(&encoded, kind, window, cx);
+        }
+    }
+
+    fn dispatch_outgoing(
+        &mut self,
+        text: &str,
+        kind: pulse_core::MsgKind,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let conv_id = self.active_conv;
+        let reply = self.reply_to.take();
+        let wrap_w = self.current_wrap_width();
+        let me = self.store.me;
+        let old_len = self.store.conv(conv_id).map_or(0, |c| c.messages.len());
+
+        let Some(msg_id) = self.store.append_message(
+            conv_id,
+            me,
+            text,
+            kind,
+            reply,
+            DeliveryState::Sent,
+            true,
+            wrap_w,
+        ) else {
+            return;
+        };
+
+        if old_len > 0 {
+            self.timeline_list.remeasure_items((old_len - 1)..old_len);
+        }
+        self.timeline_list.splice(old_len..old_len, 1);
+        self.timeline_list.set_follow_mode(FollowMode::Tail);
+        self.timeline_list.scroll_to_end();
+        self.persist_now();
+        cx.notify();
+
+        if !self.auto_reply_enabled {
+            return;
+        }
+
+        let responder = match self.store.conv(conv_id).map(|c| &c.kind) {
+            Some(ConvKind::Direct { peer, .. }) => Some(*peer),
+            Some(ConvKind::Group { members, .. }) => members
+                .iter()
+                .find(|(u, _)| *u != me)
+                .map(|(u, _)| *u),
+            None => None,
+        };
+
+        let reply_seed = text.to_string();
+        let is_funky = kind.is_funky();
+        let is_media = matches!(
+            kind,
+            pulse_core::MsgKind::MediaAttachment | pulse_core::MsgKind::VoiceNote
+        );
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(240))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.store
+                    .set_delivery(conv_id, msg_id, DeliveryState::Delivered);
+                if let Some(uid) = responder {
+                    this.store.set_typing(conv_id, uid, true);
+                }
+                cx.notify();
+            });
+
+            cx.background_executor()
+                .timer(Duration::from_millis(750))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.store.set_delivery(conv_id, msg_id, DeliveryState::Read);
+                if let Some(uid) = responder {
+                    this.store.set_typing(conv_id, uid, false);
+                    let w = this.current_wrap_width();
+                    let step = this.reply_variation_step;
+                    this.reply_variation_step = step.wrapping_add(1);
+
+                    if is_funky && step % 2 == 0 {
+                        let emoji_idx = if step % 4 == 0 { 2 } else { 1 };
+                        this.store.toggle_reaction(conv_id, msg_id, emoji_idx, w);
+                        if this.active_conv == conv_id {
+                            if let Some(idx) = this
+                                .store
+                                .conv(conv_id)
+                                .and_then(|c| c.find_msg_index(msg_id))
+                            {
+                                this.timeline_list.remeasure_items(idx..(idx + 1));
+                            }
+                        }
+                        this.persist_now();
+                        cx.notify();
+                        return;
+                    }
+
+                    let reply_text = if is_media {
+                        "Received cleanly! Looks awesome on my screen 🔥"
+                    } else if reply_seed.to_lowercase().contains("photo") {
+                        "Uploading the full-res shots right now!"
+                    } else {
+                        REPLY_VARIATIONS[step % REPLY_VARIATIONS.len()]
+                    };
+
+                    let old_r_len = this.store.conv(conv_id).map_or(0, |c| c.messages.len());
+                    this.store.append_message(
+                        conv_id,
+                        uid,
+                        reply_text,
+                        pulse_core::MsgKind::Regular,
+                        None,
+                        DeliveryState::Read,
+                        true,
+                        w,
+                    );
+                    if this.active_conv == conv_id {
+                        this.store.mark_read(conv_id);
+                        if old_r_len > 0 {
+                            this.timeline_list.remeasure_items((old_r_len - 1)..old_r_len);
+                        }
+                        this.timeline_list.splice(old_r_len..old_r_len, 1);
+                        if this.timeline_list.is_following_tail() {
+                            this.timeline_list.scroll_to_end();
+                        }
+                    }
+                    this.persist_now();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_reaction(&mut self, msg_id: MsgId, emoji_idx: u8, cx: &mut Context<Self>) {
+        let w = self.current_wrap_width();
+        self.store
+            .toggle_reaction(self.active_conv, msg_id, emoji_idx, w);
+        if let Some(idx) = self
+            .store
+            .conv(self.active_conv)
+            .and_then(|c| c.find_msg_index(msg_id))
+        {
+            self.timeline_list.remeasure_items(idx..(idx + 1));
+        }
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    pub fn toggle_pin_message(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
+        self.store.toggle_pin_message(self.active_conv, msg_id);
+        if let Some(idx) = self
+            .store
+            .conv(self.active_conv)
+            .and_then(|c| c.find_msg_index(msg_id))
+        {
+            self.timeline_list.remeasure_items(idx..(idx + 1));
+        }
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    pub fn delete_message(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
+        let w = self.current_wrap_width();
+        let idx = self
+            .store
+            .conv(self.active_conv)
+            .and_then(|c| c.find_msg_index(msg_id));
+        self.store.delete_message(self.active_conv, msg_id, w);
+        self.string_cache.invalidate(msg_id.0);
+        if let Some(ix) = idx {
+            let new_len = self
+                .store
+                .conv(self.active_conv)
+                .map_or(0, |c| c.messages.len());
+            self.timeline_list.splice(ix..(ix + 1), 0);
+            if new_len > 0 {
+                let start = ix.saturating_sub(1);
+                let end = (ix + 1).min(new_len);
+                self.timeline_list.remeasure_items(start..end);
+            }
+        }
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    pub fn run_in_chat_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.in_chat_search_state.read(cx).value().to_string();
+        let t0 = Instant::now();
+        if let Some(conv) = self.store.conv(self.active_conv) {
+            self.search_hits = search_conversation(&self.store.arena, &conv.messages, &query, 500);
+        } else {
+            self.search_hits.clear();
+        }
+        self.last_search_us = t0.elapsed().as_micros() as u64;
+        self.search_cursor = self.search_hits.len().saturating_sub(1);
+        if let Some(&idx) = self.search_hits.get(self.search_cursor) {
+            self.jump_to_message_index(idx, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn step_search_hit(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.search_hits.is_empty() {
+            return;
+        }
+        let len = self.search_hits.len() as isize;
+        let next = ((self.search_cursor as isize + delta).rem_euclid(len)) as usize;
+        self.search_cursor = next;
+        let idx = self.search_hits[next];
+        self.jump_to_message_index(idx, cx);
+    }
+
+    pub fn jump_to_message_index(&mut self, msg_idx: usize, cx: &mut Context<Self>) {
+        self.timeline_list.scroll_to_reveal_item(msg_idx);
+        cx.notify();
+    }
+
+    pub fn inject_50k_stress(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let w = self.current_wrap_width();
+        self.store
+            .inject_stress_messages(self.active_conv, 50_000, w);
+        self.string_cache.clear();
+        let new_len = self
+            .store
+            .conv(self.active_conv)
+            .map_or(0, |c| c.messages.len());
+        self.animated_after_msg_id = self.store.max_msg_id();
+        self.timeline_list.reset_with_uniform_height(new_len, px(54.0));
+        self.timeline_list.set_follow_mode(FollowMode::Tail);
+        self.timeline_list.scroll_to_end();
+        cx.notify();
+    }
+
+    pub fn open_new_chat_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_chat_dialog_open = true;
+        self.dialog_name_state
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.dialog_desc_state
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.dialog_selected_members.clear();
+        cx.notify();
+    }
+
+    pub fn submit_new_chat_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.dialog_name_state.read(cx).value().to_string();
+        let desc = self.dialog_desc_state.read(cx).value().to_string();
+        let members = std::mem::take(&mut self.dialog_selected_members);
+        let new_id = if self.new_chat_is_group {
+            self.store.create_group_chat(&name, &desc, members)
+        } else {
+            self.store.create_direct_chat(&name, &desc, true)
+        };
+        self.new_chat_dialog_open = false;
+        self.persist_now();
+        self.select_conversation(new_id, window, cx);
+    }
+
+    pub fn submit_add_member(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.add_member_state.read(cx).value().to_string();
+        if !name.trim().is_empty() {
+            let old_len = self
+                .store
+                .conv(self.active_conv)
+                .map_or(0, |c| c.messages.len());
+            self.store.add_group_member(self.active_conv, &name);
+            let new_len = self
+                .store
+                .conv(self.active_conv)
+                .map_or(0, |c| c.messages.len());
+            if new_len > old_len {
+                self.timeline_list.splice(old_len..old_len, new_len - old_len);
+                self.timeline_list.set_follow_mode(FollowMode::Tail);
+                self.timeline_list.scroll_to_end();
+            }
+            self.add_member_state
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+        }
+    }
+
+    pub fn cycle_featured_world(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.featured_world_idx = (self.featured_world_idx + 1) % FEATURED_WORLDS.len();
+        let (tid, _, dark) = FEATURED_WORLDS[self.featured_world_idx];
+        self.theme.theme_id = tid;
+        self.theme.mode = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        self.start_theme_transition(window, cx);
+    }
+
+    pub fn start_theme_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let running = self.theme.advance(window, cx);
+        self.theme_animating = running;
+        self.persist_now();
+        if running {
+            self.schedule_theme_frame(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn schedule_theme_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                let running = this.theme.advance(window, cx);
+                this.theme_animating = running;
+                if running {
+                    this.schedule_theme_frame(window, cx);
+                }
+            });
+        });
+    }
+
+    pub fn persist_now(&self) {
+        let _ = save_state(&self.store, self.theme.to_prefs());
+    }
+}
+
+impl Render for PulseApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        motion::set_motion_scheme(MotionScheme::Expressive);
+
+        let vp = window.viewport_size();
+        self.last_viewport_w = f32::from(vp.width).max(320.0);
+        self.last_viewport_h = f32::from(vp.height).max(400.0);
+
+        let compact = self.last_viewport_w < 640.0;
+        let expanded = self.last_viewport_w >= 1040.0;
+        let wrap_w = self.current_wrap_width();
+
+        let unread_all = self.store.total_unread();
+        let unread_dm = self.store.unread_direct();
+        let unread_grp = self.store.unread_groups();
+
+        let nav_items = vec![
+            NavItem::new("all", "All", NavIcon::symbol(Symbol::FORUM))
+                .badge(if unread_all > 0 {
+                    NavBadge::Large(format!("{unread_all}").into())
+                } else {
+                    NavBadge::None
+                }),
+            NavItem::new("direct", "Direct", NavIcon::symbol(Symbol::PERSON))
+                .badge(if unread_dm > 0 {
+                    NavBadge::Large(format!("{unread_dm}").into())
+                } else {
+                    NavBadge::None
+                }),
+            NavItem::new("groups", "Groups", NavIcon::symbol(Symbol::GROUPS))
+                .badge(if unread_grp > 0 {
+                    NavBadge::Large(format!("{unread_grp}").into())
+                } else {
+                    NavBadge::None
+                }),
+            NavItem::new("settings", "Settings", NavIcon::symbol(Symbol::SETTINGS)),
+        ];
+
+        let root_bg = color(ColorRole::SURFACE_CONTAINER_LOWEST);
+        let selected_nav = if self.settings_dialog_open {
+            "settings"
+        } else {
+            self.nav_tab
+        };
+
+        if compact {
+            let body: AnyElement = if self.mobile_in_chat {
+                if self.show_info_drawer {
+                    render_info_drawer(self, true, cx)
+                } else {
+                    render_timeline_pane(self, true, wrap_w, window, cx)
+                }
+            } else {
+                render_sidebar(self, true, cx)
+            };
+
+            return div()
+                .relative()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(root_bg)
+                .child(div().flex_1().min_h_0().w_full().child(body))
+                .when(!self.mobile_in_chat, |d| {
+                    d.child(
+                        NavigationBar::new("mobile-nav-bar", "Navigation")
+                            .items(nav_items.clone())
+                            .selected(selected_nav)
+                            .on_change(cx.listener(|this, val: &SharedString, _, cx| {
+                                if val.as_ref() == "settings" {
+                                    this.settings_dialog_open = true;
+                                } else {
+                                    this.settings_dialog_open = false;
+                                    this.nav_tab = match val.as_ref() {
+                                        "direct" => "direct",
+                                        "groups" => "groups",
+                                        _ => "all",
+                                    };
+                                    this.mobile_in_chat = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(render_new_chat_dialog(self, cx))
+                .child(render_settings_dialog(self, cx))
+                .into_any_element();
+        }
+
+        let rail = NavigationRail::new("pulse-rail", "Main navigation")
+            .container(ColorRole::SURFACE_CONTAINER_LOWEST)
+            .items(nav_items)
+            .selected(selected_nav)
+            .fab(
+                Fab::new("rail-new-fab", Symbol::ADD, "New chat")
+                    .color(FabColor::TertiaryContainer)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_new_chat_dialog(window, cx);
+                    })),
+            )
+            .on_change(cx.listener(|this, val: &SharedString, _, cx| {
+                if val.as_ref() == "settings" {
+                    this.settings_dialog_open = true;
+                } else {
+                    this.settings_dialog_open = false;
+                    this.nav_tab = match val.as_ref() {
+                        "direct" => "direct",
+                        "groups" => "groups",
+                        _ => "all",
+                    };
+                }
+                cx.notify();
+            }));
+
+        div()
+            .relative()
+            .flex()
+            .flex_row()
+            .size_full()
+            .bg(root_bg)
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape"
+                    && (this.context_menu.is_some()
+                        || this.emoji_picker_open
+                        || this.fx_tray_open
+                        || this.voice_recording.is_some())
+                {
+                    this.context_menu = None;
+                    this.emoji_picker_open = false;
+                    this.fx_tray_open = false;
+                    this.voice_recording = None;
+                    cx.notify();
+                }
+            }))
+            .child(rail)
+            .child(render_sidebar(self, false, cx))
+            .child(render_timeline_pane(self, false, wrap_w, window, cx))
+            .when(self.show_info_drawer && expanded, |d| {
+                d.child(render_info_drawer(self, false, cx))
+            })
+            .when(self.show_info_drawer && !expanded, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .bottom_0()
+                        .w(px(344.0))
+                        .shadow_lg()
+                        .child(render_info_drawer(self, false, cx)),
+                )
+            })
+            .child(render_new_chat_dialog(self, cx))
+            .child(render_settings_dialog(self, cx))
+            .into_any_element()
+    }
+}

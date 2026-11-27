@@ -1,0 +1,467 @@
+//! M3 Expressive conversation sidebar: SearchField, 3-pill segmented filter bar,
+//! Pinned / Recent section hierarchy, multi-tone avatars, and crisp right-aligned timestamps.
+
+use crate::app::PulseApp;
+use crate::avatar::{render_group_sidebar_avatar, render_tonal_avatar};
+use gpui::{prelude::*, *};
+use gpui_kit_material::color::ColorRole;
+use gpui_kit_material::icons::Symbol;
+use gpui_kit_material::prelude::*;
+use gpui_kit_material::theme::color;
+use pulse_core::{ChatFilter, ConvId, ConvKind, summarize_message_preview};
+
+pub fn render_sidebar(app: &PulseApp, compact: bool, cx: &mut Context<PulseApp>) -> AnyElement {
+    let query = app
+        .search_query_state
+        .read(cx)
+        .value()
+        .to_string()
+        .to_lowercase();
+
+    let filtered_ids: Vec<ConvId> = app
+        .store
+        .convs
+        .iter()
+        .filter(|c| match app.nav_tab {
+            "direct" => !c.is_group(),
+            "groups" => c.is_group(),
+            _ => true,
+        })
+        .filter(|c| match app.filter {
+            ChatFilter::All => true,
+            ChatFilter::Unread => c.unread_count > 0,
+            ChatFilter::Direct => !c.is_group(),
+            ChatFilter::Groups => c.is_group(),
+            ChatFilter::Pinned => c.is_pinned_conv,
+        })
+        .filter(|c| {
+            if query.is_empty() {
+                true
+            } else {
+                c.title.to_lowercase().contains(&query)
+            }
+        })
+        .map(|c| c.id)
+        .collect();
+
+    let pinned_ids: Vec<ConvId> = filtered_ids
+        .iter()
+        .copied()
+        .filter(|cid| {
+            app.store
+                .conv(*cid)
+                .is_some_and(|c| c.is_pinned_conv)
+        })
+        .collect();
+    let recent_ids: Vec<ConvId> = filtered_ids
+        .iter()
+        .copied()
+        .filter(|cid| {
+            app.store
+                .conv(*cid)
+                .is_some_and(|c| !c.is_pinned_conv)
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .when(compact, |d| d.w_full())
+        .when(!compact, |d| {
+            d.w(px(332.0))
+                .border_r_1()
+                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
+        })
+        .h_full()
+        .min_h_0()
+        .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
+        .px(px(14.0))
+        .pt(px(14.0))
+        .pb(px(12.0))
+        .gap(px(10.0))
+        // Header row
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(23.0))
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(color(ColorRole::ON_SURFACE))
+                        .child("Pulse"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            IconButton::new("sidebar-new-chat", Symbol::EDIT_SQUARE, "New chat or group")
+                                .variant(IconButtonVariant::Tonal)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_new_chat_dialog(window, cx);
+                                })),
+                        )
+                        .when(compact, |d| {
+                            d.child(
+                                IconButton::new("sidebar-settings", Symbol::SETTINGS, "Settings")
+                                    .variant(IconButtonVariant::Standard)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_dialog_open = true;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                ),
+        )
+        // M3 SearchField
+        .child(
+            SearchField::new(&app.search_query_state)
+                .id("sidebar-search")
+                .density(SearchFieldDensity::Dense)
+                .field_style(SearchFieldStyle::Tonal)
+                .leading(Symbol::SEARCH.icon().component()),
+        )
+        // Crisp 3-pill segmented filter bar (never overflows horizontally)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .p(px(3.0))
+                .gap(px(3.0))
+                .rounded_full()
+                .bg(color(ColorRole::SURFACE_CONTAINER))
+                .border_1()
+                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.35))
+                .children(ChatFilter::SIDEBAR_PILLS.into_iter().map(|f| {
+                    let selected = app.filter == f;
+                    div()
+                        .id(("sb-seg", f as u32))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_1()
+                        .py(px(5.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if selected {
+                            color(ColorRole::SECONDARY_CONTAINER)
+                        } else {
+                            gpui::transparent_black().into()
+                        })
+                        .hover(|s| {
+                            if !selected {
+                                s.bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                            } else {
+                                s
+                            }
+                        })
+                        .text_size(px(12.0))
+                        .font_weight(if selected {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if selected {
+                            color(ColorRole::ON_SECONDARY_CONTAINER)
+                        } else {
+                            color(ColorRole::ON_SURFACE_VARIANT)
+                        })
+                        .child(f.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.filter = f;
+                            cx.notify();
+                        }))
+                })),
+        )
+        // Scrollable conversation list with Pinned + Recent sections
+        .child(
+            div()
+                .id("sidebar-conv-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&app.sidebar_scroll)
+                .gap(px(4.0))
+                .when(filtered_ids.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .py(px(36.0))
+                            .gap(px(6.0))
+                            .child(
+                                gpui_kit_material::icons::Icon::from(Symbol::FORUM)
+                                    .size(px(28.0))
+                                    .color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.6)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child("No matching conversations"),
+                            ),
+                    )
+                })
+                .when(!pinned_ids.is_empty(), |d| {
+                    d.child(section_header("PINNED"))
+                        .children(pinned_ids.into_iter().map(|cid| render_conv_row(app, cid, cx)))
+                })
+                .when(!recent_ids.is_empty(), |d| {
+                    d.child(section_header("RECENT"))
+                        .children(recent_ids.into_iter().map(|cid| render_conv_row(app, cid, cx)))
+                }),
+        )
+        .into_any_element()
+}
+
+fn section_header(label: &'static str) -> Div {
+    div()
+        .px(px(10.0))
+        .pt(px(6.0))
+        .pb(px(2.0))
+        .text_size(px(10.5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.8))
+        .child(label)
+}
+
+fn render_conv_row(app: &PulseApp, cid: ConvId, cx: &mut Context<PulseApp>) -> AnyElement {
+    let conv = app.store.conv(cid).expect("valid cid");
+    let selected = app.active_conv == cid;
+    let is_group = conv.is_group();
+
+    let (online, dm_slot) = match &conv.kind {
+        ConvKind::Direct { peer, .. } => {
+            let u = app.store.user(*peer);
+            (u.is_some_and(|u| u.online), u.map_or(0, |u| u.tone_slot))
+        }
+        ConvKind::Group { .. } => (false, 1),
+    };
+
+    let group_members: Vec<(String, u8)> = match &conv.kind {
+        ConvKind::Group { members, .. } => members
+            .iter()
+            .filter(|(uid, _)| *uid != app.store.me)
+            .take(3)
+            .filter_map(|(uid, _)| app.store.user(*uid).map(|u| (u.initials.clone(), u.tone_slot)))
+            .collect(),
+        ConvKind::Direct { .. } => Vec::new(),
+    };
+
+    let (subtitle, time_label) = if let Some(last) = conv.last_message() {
+        let raw = app.store.arena.get(last.text_span());
+        let prefix = if last.is_outgoing() {
+            "You: ".to_string()
+        } else if is_group {
+            app.store
+                .user(last.sender_id())
+                .map(|u| format!("{}: ", u.name.split_whitespace().next().unwrap_or(&u.name)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let preview = summarize_message_preview(last.kind(), raw);
+        (format!("{prefix}{preview}"), format_short_time(last.timestamp_sec))
+    } else {
+        ("No messages yet".to_string(), "".to_string())
+    };
+
+    let msg_count = conv.messages.len();
+    let unread = conv.unread_count;
+    let muted = conv.is_muted;
+    let initials = pulse_core::model::make_initials(&conv.title);
+    let title: SharedString = conv.title.clone().into();
+
+    let row_bg = if selected {
+        color(ColorRole::SECONDARY_CONTAINER)
+    } else {
+        color(ColorRole::SURFACE_CONTAINER_LOW)
+    };
+    let title_fg = if selected {
+        color(ColorRole::ON_SECONDARY_CONTAINER)
+    } else {
+        color(ColorRole::ON_SURFACE)
+    };
+    let sub_fg = if selected {
+        color(ColorRole::ON_SECONDARY_CONTAINER).opacity(0.85)
+    } else {
+        color(ColorRole::ON_SURFACE_VARIANT)
+    };
+
+    div()
+        .id(("conv-row", cid.0))
+        .flex()
+        .items_center()
+        .w_full()
+        .gap(px(12.0))
+        .px(px(10.0))
+        .py(px(9.0))
+        .rounded(px(18.0))
+        .bg(row_bg)
+        .when(selected, |d| {
+            d.border_1()
+                .border_color(color(ColorRole::PRIMARY).opacity(0.35))
+        })
+        .cursor_pointer()
+        .hover(|s| {
+            if !selected {
+                s.bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+            } else {
+                s
+            }
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.select_conversation(cid, window, cx);
+        }))
+        // Avatar or 2x2 Group Collage
+        .child(
+            div()
+                .relative()
+                .flex_shrink_0()
+                .child(if is_group {
+                    render_group_sidebar_avatar(cid.0, &group_members, row_bg).into_any_element()
+                } else {
+                    render_tonal_avatar(("av-d", cid.0), initials, dm_slot, 44.0, None)
+                        .into_any_element()
+                })
+                .when(online, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom(px(0.0))
+                            .right(px(0.0))
+                            .size(px(12.0))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(row_bg)
+                            .bg(color(ColorRole::SUCCESS)),
+                    )
+                }),
+        )
+        // Title + Timestamp / Preview + Badge
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(14.5))
+                                .font_weight(if selected || unread > 0 {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::SEMIBOLD
+                                })
+                                .text_color(title_fg)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(4.0))
+                                .when(muted, |d| {
+                                    d.child(
+                                        gpui_kit_material::icons::Icon::from(Symbol::NOTIFICATIONS_OFF)
+                                            .size(px(12.0))
+                                            .color(sub_fg),
+                                    )
+                                })
+                                .when(!time_label.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(if unread > 0 {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if unread > 0 {
+                                                color(ColorRole::PRIMARY)
+                                            } else {
+                                                sub_fg
+                                            })
+                                            .child(time_label),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.5))
+                                .text_color(sub_fg)
+                                .child(subtitle),
+                        )
+                        .when(unread > 0, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(7.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(color(ColorRole::PRIMARY))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(color(ColorRole::ON_PRIMARY))
+                                    .child(format!("{unread}")),
+                            )
+                        })
+                        .when(unread == 0 && msg_count >= 1000, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(color(ColorRole::TERTIARY_CONTAINER))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
+                                    .child(format!("{}k", msg_count / 1000)),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+pub fn format_short_time(ts_sec: u32) -> String {
+    let mins_in_day = (ts_sec % 86_400) / 60;
+    let h = mins_in_day / 60;
+    let m = mins_in_day % 60;
+    format!("{h:02}:{m:02}")
+}

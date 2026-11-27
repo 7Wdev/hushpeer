@@ -1,0 +1,1299 @@
+//! Compact 24-byte message model, Direct & Group conversations, and ChatStore.
+
+use crate::arena::{TextArena, TextSpan};
+use crate::virtual_index::{PrefixHeightIndex, date_day_bucket};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct UserId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ConvId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MsgId(pub u32);
+
+pub const REACTION_EMOJIS: [&str; 6] = ["👍", "❤️", "🔥", "😂", "🎉", "👀"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct User {
+    pub id: UserId,
+    pub name: String,
+    pub handle: String,
+    pub initials: String,
+    /// M3 tonal bubble slot (0..=5) for distinct harmonious group member bubble colors.
+    pub tone_slot: u8,
+    pub online: bool,
+    pub status_text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupRole {
+    Owner,
+    Admin,
+    Member,
+}
+
+impl GroupRole {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Owner => "Owner",
+            Self::Admin => "Admin",
+            Self::Member => "Member",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConvKind {
+    Direct {
+        peer: UserId,
+        typing: bool,
+    },
+    Group {
+        description: String,
+        members: Vec<(UserId, GroupRole)>,
+        typing_users: Vec<UserId>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ChainPos {
+    Single = 0,
+    First = 1,
+    Middle = 2,
+    Last = 3,
+}
+
+impl ChainPos {
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b11 {
+            1 => Self::First,
+            2 => Self::Middle,
+            3 => Self::Last,
+            _ => Self::Single,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DeliveryState {
+    Sending = 0,
+    Sent = 1,
+    Delivered = 2,
+    Read = 3,
+}
+
+impl DeliveryState {
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b11 {
+            0 => Self::Sending,
+            1 => Self::Sent,
+            2 => Self::Delivered,
+            _ => Self::Read,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MsgKind {
+    Regular = 0,
+    SystemEvent = 1,
+    CodeSnippet = 2,
+    /// Oversized slanted M3 Expressive display lettering (the giant "NICE" look).
+    FunkySlant = 3,
+    /// Giant 3D extruded tonal-shadow display lettering.
+    FunkyExtrude = 4,
+    /// Bouncy tilted two-tone display lettering.
+    FunkyWave = 5,
+    /// Image, document, or location attachment with optional caption.
+    MediaAttachment = 6,
+    /// Playable voice note with duration & 16-bar waveform levels.
+    VoiceNote = 7,
+}
+
+impl MsgKind {
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b111 {
+            1 => Self::SystemEvent,
+            2 => Self::CodeSnippet,
+            3 => Self::FunkySlant,
+            4 => Self::FunkyExtrude,
+            5 => Self::FunkyWave,
+            6 => Self::MediaAttachment,
+            7 => Self::VoiceNote,
+            _ => Self::Regular,
+        }
+    }
+
+    #[inline]
+    pub const fn is_funky(self) -> bool {
+        matches!(self, Self::FunkySlant | Self::FunkyExtrude | Self::FunkyWave)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Regular => "Bubble",
+            Self::SystemEvent => "Event",
+            Self::CodeSnippet => "Code",
+            Self::FunkySlant => "NICE Slant",
+            Self::FunkyExtrude => "3D Extrude",
+            Self::FunkyWave => "Wave Pop",
+            Self::MediaAttachment => "Attachment",
+            Self::VoiceNote => "Voice Note",
+        }
+    }
+}
+
+/// Zero-bloat structured attachment payload packed cleanly inside `TextArena`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentData {
+    Image {
+        path: String,
+        name: String,
+        size_label: String,
+    },
+    Document {
+        name: String,
+        size_label: String,
+        ext: String,
+    },
+    Location {
+        title: String,
+        subtitle: String,
+    },
+    Voice {
+        duration_sec: u16,
+        bars: [u8; 16],
+    },
+}
+
+fn clean_field(s: &str) -> String {
+    s.replace(['|', '\n', '\r'], " ")
+}
+
+impl AttachmentData {
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::Image { name, .. } => format!("📷 {name}"),
+            Self::Document { name, .. } => format!("📄 {name}"),
+            Self::Location { title, .. } => format!("📍 {title}"),
+            Self::Voice { duration_sec, .. } => {
+                format!("🎤 {:01}:{:02}", duration_sec / 60, duration_sec % 60)
+            }
+        }
+    }
+
+    pub fn encode(&self, caption: &str) -> (MsgKind, String) {
+        let cap = caption.trim();
+        let (kind, header) = match self {
+            Self::Image {
+                path,
+                name,
+                size_label,
+            } => (
+                MsgKind::MediaAttachment,
+                format!(
+                    "IMG|{}|{}|{}",
+                    clean_field(path),
+                    clean_field(name),
+                    clean_field(size_label)
+                ),
+            ),
+            Self::Document {
+                name,
+                size_label,
+                ext,
+            } => (
+                MsgKind::MediaAttachment,
+                format!(
+                    "DOC|{}|{}|{}",
+                    clean_field(name),
+                    clean_field(size_label),
+                    clean_field(ext)
+                ),
+            ),
+            Self::Location { title, subtitle } => (
+                MsgKind::MediaAttachment,
+                format!("LOC|{}|{}", clean_field(title), clean_field(subtitle)),
+            ),
+            Self::Voice { duration_sec, bars } => {
+                let bars_str: String = bars
+                    .iter()
+                    .map(|b| b.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (MsgKind::VoiceNote, format!("VOICE|{duration_sec}|{bars_str}"))
+            }
+        };
+        if cap.is_empty() {
+            (kind, header)
+        } else {
+            (kind, format!("{header}\n{cap}"))
+        }
+    }
+
+    pub fn decode(kind: MsgKind, raw: &str) -> Option<(Self, &str)> {
+        if !matches!(kind, MsgKind::MediaAttachment | MsgKind::VoiceNote) {
+            return None;
+        }
+        let (header, caption) = match raw.split_once('\n') {
+            Some((h, c)) => (h, c.trim()),
+            None => (raw, ""),
+        };
+        let mut parts = header.split('|');
+        match parts.next()? {
+            "IMG" => {
+                let path = parts.next()?.to_string();
+                let name = parts.next()?.to_string();
+                let size_label = parts.next().unwrap_or("Image").to_string();
+                Some((
+                    Self::Image {
+                        path,
+                        name,
+                        size_label,
+                    },
+                    caption,
+                ))
+            }
+            "DOC" => {
+                let name = parts.next()?.to_string();
+                let size_label = parts.next().unwrap_or("File").to_string();
+                let ext = parts.next().unwrap_or("FILE").to_string();
+                Some((
+                    Self::Document {
+                        name,
+                        size_label,
+                        ext,
+                    },
+                    caption,
+                ))
+            }
+            "LOC" => {
+                let title = parts.next()?.to_string();
+                let subtitle = parts.next().unwrap_or("").to_string();
+                Some((Self::Location { title, subtitle }, caption))
+            }
+            "VOICE" => {
+                let duration_sec = parts.next()?.parse::<u16>().unwrap_or(14);
+                let bars_csv = parts.next().unwrap_or("");
+                let mut bars = [8u8; 16];
+                for (i, val) in bars_csv.split(',').take(16).enumerate() {
+                    if let Ok(v) = val.parse::<u8>() {
+                        bars[i] = v.clamp(2, 15);
+                    }
+                }
+                Some((Self::Voice { duration_sec, bars }, caption))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Clean single-line preview for sidebar items, reply quotes, and pinned banners.
+pub fn summarize_message_preview(kind: MsgKind, raw: &str) -> String {
+    if kind.is_funky() {
+        return format!("✦ {raw}");
+    }
+    if let Some((att, caption)) = AttachmentData::decode(kind, raw) {
+        let base = att.short_label();
+        if caption.is_empty() {
+            return base;
+        }
+        return format!("{base} — {caption}");
+    }
+    raw.to_string()
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Composer FX mode selected by the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ComposerFxMode {
+    /// Automatically upgrades short ALL-CAPS hype words (e.g. "NICE", "BOOM") to FunkySlant.
+    #[default]
+    Auto,
+    Bubble,
+    FunkySlant,
+    FunkyExtrude,
+    FunkyWave,
+    CodeSnippet,
+}
+
+impl ComposerFxMode {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Bubble,
+        Self::FunkySlant,
+        Self::FunkyExtrude,
+        Self::FunkyWave,
+        Self::CodeSnippet,
+    ];
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Bubble => "Bubble",
+            Self::FunkySlant => "NICE Slant",
+            Self::FunkyExtrude => "3D Pop",
+            Self::FunkyWave => "Wave",
+            Self::CodeSnippet => "Code",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Auto => Self::FunkySlant,
+            Self::FunkySlant => Self::FunkyExtrude,
+            Self::FunkyExtrude => Self::FunkyWave,
+            Self::FunkyWave => Self::CodeSnippet,
+            Self::CodeSnippet => Self::Bubble,
+            Self::Bubble => Self::Auto,
+        }
+    }
+
+    pub fn resolve_kind(self, text: &str) -> MsgKind {
+        match self {
+            Self::Auto => {
+                if should_auto_funky(text) {
+                    MsgKind::FunkySlant
+                } else {
+                    MsgKind::Regular
+                }
+            }
+            Self::Bubble => MsgKind::Regular,
+            Self::FunkySlant => MsgKind::FunkySlant,
+            Self::FunkyExtrude => MsgKind::FunkyExtrude,
+            Self::FunkyWave => MsgKind::FunkyWave,
+            Self::CodeSnippet => MsgKind::CodeSnippet,
+        }
+    }
+}
+
+/// Returns true if `text` is a short uppercase hype callout suitable for the giant
+/// frameless M3 Expressive display treatment (e.g. `"NICE"`, `"YOOO!"`, `"LET'S GO"`).
+pub fn should_auto_funky(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 14 {
+        return false;
+    }
+    let mut upper_letters = 0usize;
+    for b in t.bytes() {
+        if b.is_ascii_lowercase() {
+            return false;
+        }
+        if b.is_ascii_uppercase() {
+            upper_letters += 1;
+            continue;
+        }
+        if matches!(b, b'0'..=b'9' | b' ' | b'!' | b'?' | b'\'' | b'-' | b'+') {
+            continue;
+        }
+        return false;
+    }
+    upper_letters >= 2
+}
+
+/// Bit layout in `CompactMessage::flags` (`u16`):
+/// - bit 0: `is_outgoing`
+/// - bits 1..=2: `DeliveryState`
+/// - bits 3..=5: `MsgKind`
+/// - bits 6..=7: `ChainPos`
+/// - bit 8: `is_pinned`
+/// - bit 9: `is_edited`
+/// - bit 10: `has_reactions`
+/// - bit 11: `has_expressive_badge` (e.g. highlighted sticker/keeper badge)
+/// - bit 12: `is_user_created` (persisted across launches in compact binary store)
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct CompactMessage {
+    pub id: u32,
+    pub sender: u32,
+    pub timestamp_sec: u32,
+    pub reply_to: u32,
+    pub text_offset: u32,
+    pub text_len: u16,
+    pub flags: u16,
+}
+
+const FLAG_OUTGOING: u16 = 1 << 0;
+const SHIFT_DELIVERY: u16 = 1;
+const MASK_DELIVERY: u16 = 0b11 << SHIFT_DELIVERY;
+const SHIFT_KIND: u16 = 3;
+const MASK_KIND: u16 = 0b111 << SHIFT_KIND;
+const SHIFT_CHAIN: u16 = 6;
+const MASK_CHAIN: u16 = 0b11 << SHIFT_CHAIN;
+const FLAG_PINNED: u16 = 1 << 8;
+const FLAG_EDITED: u16 = 1 << 9;
+const FLAG_HAS_REACTIONS: u16 = 1 << 10;
+const FLAG_BADGE_HIGHLIGHT: u16 = 1 << 11;
+const FLAG_USER_CREATED: u16 = 1 << 12;
+
+impl CompactMessage {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: MsgId,
+        sender: UserId,
+        timestamp_sec: u32,
+        reply_to: Option<MsgId>,
+        text: TextSpan,
+        is_outgoing: bool,
+        delivery: DeliveryState,
+        kind: MsgKind,
+        chain: ChainPos,
+        user_created: bool,
+    ) -> Self {
+        let mut flags = 0u16;
+        if is_outgoing {
+            flags |= FLAG_OUTGOING;
+        }
+        flags |= ((delivery as u16) << SHIFT_DELIVERY) & MASK_DELIVERY;
+        flags |= ((kind as u16) << SHIFT_KIND) & MASK_KIND;
+        flags |= ((chain as u16) << SHIFT_CHAIN) & MASK_CHAIN;
+        if user_created {
+            flags |= FLAG_USER_CREATED;
+        }
+        Self {
+            id: id.0,
+            sender: sender.0,
+            timestamp_sec,
+            reply_to: reply_to.map_or(0, |r| r.0),
+            text_offset: text.offset,
+            text_len: text.len,
+            flags,
+        }
+    }
+
+    #[inline]
+    pub const fn msg_id(&self) -> MsgId {
+        MsgId(self.id)
+    }
+
+    #[inline]
+    pub const fn sender_id(&self) -> UserId {
+        UserId(self.sender)
+    }
+
+    #[inline]
+    pub const fn reply_to_id(&self) -> Option<MsgId> {
+        if self.reply_to == 0 {
+            None
+        } else {
+            Some(MsgId(self.reply_to))
+        }
+    }
+
+    #[inline]
+    pub const fn text_span(&self) -> TextSpan {
+        TextSpan {
+            offset: self.text_offset,
+            len: self.text_len,
+        }
+    }
+
+    #[inline]
+    pub const fn is_outgoing(&self) -> bool {
+        (self.flags & FLAG_OUTGOING) != 0
+    }
+
+    #[inline]
+    pub const fn delivery(&self) -> DeliveryState {
+        DeliveryState::from_bits(((self.flags & MASK_DELIVERY) >> SHIFT_DELIVERY) as u8)
+    }
+
+    #[inline]
+    pub fn set_delivery(&mut self, state: DeliveryState) {
+        self.flags = (self.flags & !MASK_DELIVERY) | (((state as u16) << SHIFT_DELIVERY) & MASK_DELIVERY);
+    }
+
+    #[inline]
+    pub const fn kind(&self) -> MsgKind {
+        MsgKind::from_bits(((self.flags & MASK_KIND) >> SHIFT_KIND) as u8)
+    }
+
+    #[inline]
+    pub const fn chain(&self) -> ChainPos {
+        ChainPos::from_bits(((self.flags & MASK_CHAIN) >> SHIFT_CHAIN) as u8)
+    }
+
+    #[inline]
+    pub fn set_chain(&mut self, pos: ChainPos) {
+        self.flags = (self.flags & !MASK_CHAIN) | (((pos as u16) << SHIFT_CHAIN) & MASK_CHAIN);
+    }
+
+    #[inline]
+    pub const fn is_pinned(&self) -> bool {
+        (self.flags & FLAG_PINNED) != 0
+    }
+
+    #[inline]
+    pub fn set_pinned(&mut self, pinned: bool) {
+        if pinned {
+            self.flags |= FLAG_PINNED;
+        } else {
+            self.flags &= !FLAG_PINNED;
+        }
+    }
+
+    #[inline]
+    pub const fn is_edited(&self) -> bool {
+        (self.flags & FLAG_EDITED) != 0
+    }
+
+    #[inline]
+    pub const fn has_reactions(&self) -> bool {
+        (self.flags & FLAG_HAS_REACTIONS) != 0
+    }
+
+    #[inline]
+    pub fn set_has_reactions(&mut self, has: bool) {
+        if has {
+            self.flags |= FLAG_HAS_REACTIONS;
+        } else {
+            self.flags &= !FLAG_HAS_REACTIONS;
+        }
+    }
+
+    #[inline]
+    pub const fn has_badge_highlight(&self) -> bool {
+        (self.flags & FLAG_BADGE_HIGHLIGHT) != 0
+    }
+
+    #[inline]
+    pub fn set_badge_highlight(&mut self, highlight: bool) {
+        if highlight {
+            self.flags |= FLAG_BADGE_HIGHLIGHT;
+        } else {
+            self.flags &= !FLAG_BADGE_HIGHLIGHT;
+        }
+    }
+
+    #[inline]
+    pub const fn is_user_created(&self) -> bool {
+        (self.flags & FLAG_USER_CREATED) != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReactionEntry {
+    pub emoji_idx: u8,
+    pub count: u16,
+    pub reacted_by_me: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Conversation {
+    pub id: ConvId,
+    pub title: String,
+    pub kind: ConvKind,
+    pub messages: Vec<CompactMessage>,
+    pub height_index: PrefixHeightIndex,
+    pub reactions: BTreeMap<u32, Vec<ReactionEntry>>,
+    pub pinned_msg_ids: Vec<u32>,
+    pub unread_count: u32,
+    pub is_pinned_conv: bool,
+    pub is_muted: bool,
+    pub user_created: bool,
+    pub draft: String,
+}
+
+impl Conversation {
+    pub fn is_group(&self) -> bool {
+        matches!(self.kind, ConvKind::Group { .. })
+    }
+
+    pub fn last_message(&self) -> Option<&CompactMessage> {
+        self.messages.last()
+    }
+
+    pub fn find_msg_index(&self, msg_id: MsgId) -> Option<usize> {
+        self.messages
+            .binary_search_by_key(&msg_id.0, |m| m.id)
+            .ok()
+            .or_else(|| self.messages.iter().position(|m| m.id == msg_id.0))
+    }
+
+    pub fn recompute_chains(&mut self) {
+        let len = self.messages.len();
+        if len == 0 {
+            return;
+        }
+        for i in 0..len {
+            let cur = self.messages[i];
+            if cur.kind().is_funky() || cur.kind() == MsgKind::SystemEvent {
+                self.messages[i].set_chain(ChainPos::Single);
+                continue;
+            }
+            let same_prev = if i > 0 {
+                let prev = self.messages[i - 1];
+                !prev.kind().is_funky()
+                    && prev.kind() != MsgKind::SystemEvent
+                    && prev.sender == cur.sender
+                    && cur.timestamp_sec.saturating_sub(prev.timestamp_sec) <= 180
+                    && date_day_bucket(prev.timestamp_sec) == date_day_bucket(cur.timestamp_sec)
+            } else {
+                false
+            };
+            let same_next = if i + 1 < len {
+                let next = self.messages[i + 1];
+                !next.kind().is_funky()
+                    && next.kind() != MsgKind::SystemEvent
+                    && next.sender == cur.sender
+                    && next.timestamp_sec.saturating_sub(cur.timestamp_sec) <= 180
+                    && date_day_bucket(next.timestamp_sec) == date_day_bucket(cur.timestamp_sec)
+            } else {
+                false
+            };
+            let chain = match (same_prev, same_next) {
+                (false, false) => ChainPos::Single,
+                (false, true) => ChainPos::First,
+                (true, true) => ChainPos::Middle,
+                (true, false) => ChainPos::Last,
+            };
+            self.messages[i].set_chain(chain);
+        }
+    }
+
+    /// Recomputes chain positions and rebuilds the prefix-sum virtualizer for `wrap_width_px`.
+    pub fn rebuild_index(&mut self, arena: &TextArena, wrap_width_px: f32) {
+        let is_group = self.is_group();
+        self.height_index
+            .rebuild(&self.messages, arena, is_group, wrap_width_px);
+    }
+
+    pub fn ensure_width(&mut self, arena: &TextArena, wrap_width_px: f32) {
+        let is_group = self.is_group();
+        self.height_index
+            .ensure_width(&self.messages, arena, is_group, wrap_width_px);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatFilter {
+    All,
+    Unread,
+    Direct,
+    Groups,
+    Pinned,
+}
+
+impl ChatFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Unread,
+        Self::Direct,
+        Self::Groups,
+        Self::Pinned,
+    ];
+
+    pub const SIDEBAR_PILLS: [Self; 3] = [Self::All, Self::Unread, Self::Pinned];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Unread => "Unread",
+            Self::Direct => "Direct",
+            Self::Groups => "Groups",
+            Self::Pinned => "Pinned",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryStats {
+    pub arena_used_bytes: usize,
+    pub arena_cap_bytes: usize,
+    pub messages_bytes: usize,
+    pub index_bytes: usize,
+    pub total_messages: usize,
+    pub total_bytes: usize,
+}
+
+pub struct ChatStore {
+    pub me: UserId,
+    pub users: Vec<User>,
+    pub convs: Vec<Conversation>,
+    pub arena: TextArena,
+    next_user_id: u32,
+    next_conv_id: u32,
+    next_msg_id: u32,
+    clock_sec: u32,
+}
+
+impl ChatStore {
+    pub fn new(me: UserId, users: Vec<User>, arena: TextArena) -> Self {
+        let max_u = users.iter().map(|u| u.id.0).max().unwrap_or(1);
+        Self {
+            me,
+            users,
+            convs: Vec::new(),
+            arena,
+            next_user_id: max_u + 1,
+            next_conv_id: 1,
+            next_msg_id: 1,
+            clock_sec: 1_764_250_000,
+        }
+    }
+
+    pub fn alloc_conv_id(&mut self) -> ConvId {
+        let id = ConvId(self.next_conv_id);
+        self.next_conv_id += 1;
+        id
+    }
+
+    pub fn alloc_msg_id(&mut self) -> MsgId {
+        let id = MsgId(self.next_msg_id);
+        self.next_msg_id += 1;
+        id
+    }
+
+    pub fn next_timestamp(&mut self, delta_sec: u32) -> u32 {
+        self.clock_sec += delta_sec;
+        self.clock_sec
+    }
+
+    pub fn current_clock(&self) -> u32 {
+        self.clock_sec
+    }
+
+    pub fn max_msg_id(&self) -> u32 {
+        self.next_msg_id.saturating_sub(1)
+    }
+
+    pub fn user(&self, id: UserId) -> Option<&User> {
+        self.users.iter().find(|u| u.id == id)
+    }
+
+    pub fn conv_index(&self, id: ConvId) -> Option<usize> {
+        self.convs.iter().position(|c| c.id == id)
+    }
+
+    pub fn conv(&self, id: ConvId) -> Option<&Conversation> {
+        self.convs.iter().find(|c| c.id == id)
+    }
+
+    pub fn conv_mut(&mut self, id: ConvId) -> Option<&mut Conversation> {
+        self.convs.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn total_unread(&self) -> u32 {
+        self.convs.iter().map(|c| c.unread_count).sum()
+    }
+
+    pub fn unread_direct(&self) -> u32 {
+        self.convs
+            .iter()
+            .filter(|c| !c.is_group())
+            .map(|c| c.unread_count)
+            .sum()
+    }
+
+    pub fn unread_groups(&self) -> u32 {
+        self.convs
+            .iter()
+            .filter(|c| c.is_group())
+            .map(|c| c.unread_count)
+            .sum()
+    }
+
+    pub fn mark_read(&mut self, conv_id: ConvId) {
+        if let Some(conv) = self.conv_mut(conv_id) {
+            conv.unread_count = 0;
+        }
+    }
+
+    pub fn append_message(
+        &mut self,
+        conv_id: ConvId,
+        sender: UserId,
+        text: &str,
+        kind: MsgKind,
+        reply_to: Option<MsgId>,
+        delivery: DeliveryState,
+        user_created: bool,
+        wrap_width_px: f32,
+    ) -> Option<MsgId> {
+        let Some(c_idx) = self.conv_index(conv_id) else {
+            return None;
+        };
+        let msg_id = self.alloc_msg_id();
+        let ts = self.next_timestamp(4);
+        let span = self.arena.alloc(text);
+        let is_outgoing = sender == self.me;
+
+        let conv = &mut self.convs[c_idx];
+        let is_group = conv.is_group();
+        let prev_idx = conv.messages.len().checked_sub(1);
+        let prev_day = prev_idx.map(|i| date_day_bucket(conv.messages[i].timestamp_sec));
+        let cur_day = date_day_bucket(ts);
+        let show_date_pill = prev_day != Some(cur_day);
+
+        let mut msg = CompactMessage::new(
+            msg_id,
+            sender,
+            ts,
+            reply_to,
+            span,
+            is_outgoing,
+            delivery,
+            kind,
+            ChainPos::Single,
+            user_created,
+        );
+
+        // Update chain relationship with the immediately preceding message in O(1).
+        if let Some(p_idx) = prev_idx {
+            let prev = conv.messages[p_idx];
+            let can_chain = !kind.is_funky()
+                && kind != MsgKind::SystemEvent
+                && !prev.kind().is_funky()
+                && prev.kind() != MsgKind::SystemEvent
+                && prev.sender == msg.sender
+                && ts.saturating_sub(prev.timestamp_sec) <= 180
+                && !show_date_pill;
+            if can_chain {
+                let next_prev_chain = match prev.chain() {
+                    ChainPos::Single => ChainPos::First,
+                    ChainPos::Last => ChainPos::Middle,
+                    other => other,
+                };
+                conv.messages[p_idx].set_chain(next_prev_chain);
+                msg.set_chain(ChainPos::Last);
+                let prev_show_date = p_idx == 0
+                    || date_day_bucket(conv.messages[p_idx - 1].timestamp_sec)
+                        != date_day_bucket(prev.timestamp_sec);
+                let prev_text = self.arena.get(conv.messages[p_idx].text_span());
+                let prev_has_rx = !conv
+                    .reactions
+                    .get(&prev.id)
+                    .map_or(true, |r| r.is_empty());
+                let updated_prev = conv.messages[p_idx];
+                conv.height_index.update_last(
+                    &updated_prev,
+                    prev_text,
+                    is_group,
+                    prev_show_date,
+                    prev_has_rx,
+                    wrap_width_px,
+                );
+            }
+        }
+
+        conv.messages.push(msg);
+        conv.height_index.push_message(
+            &msg,
+            self.arena.get(span),
+            is_group,
+            show_date_pill,
+            false,
+            wrap_width_px,
+        );
+        if !is_outgoing {
+            conv.unread_count = conv.unread_count.saturating_add(1);
+        }
+        Some(msg_id)
+    }
+
+    pub fn set_delivery(&mut self, conv_id: ConvId, msg_id: MsgId, state: DeliveryState) -> bool {
+        if let Some(conv) = self.conv_mut(conv_id) {
+            if let Some(idx) = conv.find_msg_index(msg_id) {
+                conv.messages[idx].set_delivery(state);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_typing(&mut self, conv_id: ConvId, who: UserId, typing: bool) {
+        if let Some(conv) = self.conv_mut(conv_id) {
+            match &mut conv.kind {
+                ConvKind::Direct { typing: t, .. } => *t = typing,
+                ConvKind::Group { typing_users, .. } => {
+                    if typing {
+                        if !typing_users.contains(&who) {
+                            typing_users.push(who);
+                        }
+                    } else {
+                        typing_users.retain(|u| *u != who);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn toggle_reaction(
+        &mut self,
+        conv_id: ConvId,
+        msg_id: MsgId,
+        emoji_idx: u8,
+        wrap_width_px: f32,
+    ) {
+        let Some(c_idx) = self.conv_index(conv_id) else {
+            return;
+        };
+        let conv = &mut self.convs[c_idx];
+        let Some(idx) = conv.find_msg_index(msg_id) else {
+            return;
+        };
+        let entry_list = conv.reactions.entry(msg_id.0).or_default();
+        if let Some(pos) = entry_list.iter().position(|e| e.emoji_idx == emoji_idx) {
+            if entry_list[pos].reacted_by_me {
+                if entry_list[pos].count <= 1 {
+                    entry_list.remove(pos);
+                } else {
+                    entry_list[pos].count -= 1;
+                    entry_list[pos].reacted_by_me = false;
+                }
+            } else {
+                entry_list[pos].count = entry_list[pos].count.saturating_add(1);
+                entry_list[pos].reacted_by_me = true;
+            }
+        } else {
+            entry_list.push(ReactionEntry {
+                emoji_idx,
+                count: 1,
+                reacted_by_me: true,
+            });
+        }
+        let has_rx = !entry_list.is_empty();
+        if !has_rx {
+            conv.reactions.remove(&msg_id.0);
+        }
+        conv.messages[idx].set_has_reactions(has_rx);
+        let is_group = conv.is_group();
+        conv.height_index
+            .rebuild(&conv.messages, &self.arena, is_group, wrap_width_px);
+    }
+
+    pub fn toggle_pin_message(&mut self, conv_id: ConvId, msg_id: MsgId) {
+        let Some(conv) = self.conv_mut(conv_id) else {
+            return;
+        };
+        let Some(idx) = conv.find_msg_index(msg_id) else {
+            return;
+        };
+        let next = !conv.messages[idx].is_pinned();
+        conv.messages[idx].set_pinned(next);
+        if next {
+            if !conv.pinned_msg_ids.contains(&msg_id.0) {
+                conv.pinned_msg_ids.push(msg_id.0);
+            }
+        } else {
+            conv.pinned_msg_ids.retain(|id| *id != msg_id.0);
+        }
+    }
+
+    pub fn delete_message(&mut self, conv_id: ConvId, msg_id: MsgId, wrap_width_px: f32) {
+        let Some(c_idx) = self.conv_index(conv_id) else {
+            return;
+        };
+        let conv = &mut self.convs[c_idx];
+        let Some(idx) = conv.find_msg_index(msg_id) else {
+            return;
+        };
+        conv.messages.remove(idx);
+        conv.reactions.remove(&msg_id.0);
+        conv.pinned_msg_ids.retain(|id| *id != msg_id.0);
+        conv.recompute_chains();
+        let is_group = conv.is_group();
+        conv.height_index
+            .rebuild(&conv.messages, &self.arena, is_group, wrap_width_px);
+    }
+
+    pub fn create_direct_chat(&mut self, name: &str, handle: &str, online: bool) -> ConvId {
+        let clean_name = if name.trim().is_empty() {
+            "New Contact"
+        } else {
+            name.trim()
+        };
+        let clean_handle = if handle.trim().is_empty() {
+            format!("@{}", clean_name.to_lowercase().replace(' ', "_"))
+        } else {
+            handle.trim().to_string()
+        };
+        let initials = make_initials(clean_name);
+        let uid = UserId(self.next_user_id);
+        self.next_user_id += 1;
+        let tone_slot = (uid.0 % 6) as u8;
+        self.users.push(User {
+            id: uid,
+            name: clean_name.to_string(),
+            handle: clean_handle,
+            initials,
+            tone_slot,
+            online,
+            status_text: "Connected via Pulse E2EE".to_string(),
+        });
+
+        let cid = self.alloc_conv_id();
+        let conv = Conversation {
+            id: cid,
+            title: clean_name.to_string(),
+            kind: ConvKind::Direct {
+                peer: uid,
+                typing: false,
+            },
+            messages: Vec::new(),
+            height_index: PrefixHeightIndex::default(),
+            reactions: BTreeMap::new(),
+            pinned_msg_ids: Vec::new(),
+            unread_count: 0,
+            is_pinned_conv: false,
+            is_muted: false,
+            user_created: true,
+            draft: String::new(),
+        };
+        self.convs.insert(0, conv);
+        self.append_message(
+            cid,
+            uid,
+            &format!("Hey! Glad we connected here on Pulse."),
+            MsgKind::Regular,
+            None,
+            DeliveryState::Read,
+            true,
+            520.0,
+        );
+        self.mark_read(cid);
+        cid
+    }
+
+    pub fn create_group_chat(
+        &mut self,
+        title: &str,
+        description: &str,
+        member_ids: Vec<UserId>,
+    ) -> ConvId {
+        let clean_title = if title.trim().is_empty() {
+            "New Expressive Group"
+        } else {
+            title.trim()
+        };
+        let clean_desc = if description.trim().is_empty() {
+            "Material 3 Expressive group space".to_string()
+        } else {
+            description.trim().to_string()
+        };
+
+        let mut members = vec![(self.me, GroupRole::Owner)];
+        for uid in member_ids {
+            if uid != self.me && !members.iter().any(|(id, _)| *id == uid) {
+                members.push((uid, GroupRole::Member));
+            }
+        }
+        if members.len() == 1 && self.users.len() > 1 {
+            for u in &self.users {
+                if u.id != self.me {
+                    members.push((u.id, GroupRole::Admin));
+                    if members.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let cid = self.alloc_conv_id();
+        let conv = Conversation {
+            id: cid,
+            title: clean_title.to_string(),
+            kind: ConvKind::Group {
+                description: clean_desc,
+                members: members.clone(),
+                typing_users: Vec::new(),
+            },
+            messages: Vec::new(),
+            height_index: PrefixHeightIndex::default(),
+            reactions: BTreeMap::new(),
+            pinned_msg_ids: Vec::new(),
+            unread_count: 0,
+            is_pinned_conv: false,
+            is_muted: false,
+            user_created: true,
+            draft: String::new(),
+        };
+        self.convs.insert(0, conv);
+        self.append_message(
+            cid,
+            self.me,
+            &format!("Created group \"{clean_title}\""),
+            MsgKind::SystemEvent,
+            None,
+            DeliveryState::Read,
+            true,
+            520.0,
+        );
+        self.append_message(
+            cid,
+            self.me,
+            "LET'S GO!",
+            MsgKind::FunkySlant,
+            None,
+            DeliveryState::Read,
+            true,
+            520.0,
+        );
+        cid
+    }
+
+    pub fn add_group_member(&mut self, conv_id: ConvId, name: &str) -> Option<UserId> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let uid = UserId(self.next_user_id);
+        self.next_user_id += 1;
+        self.users.push(User {
+            id: uid,
+            name: clean.to_string(),
+            handle: format!("@{}", clean.to_lowercase().replace(' ', "_")),
+            initials: make_initials(clean),
+            tone_slot: (uid.0 % 6) as u8,
+            online: true,
+            status_text: "Active now".to_string(),
+        });
+        if let Some(conv) = self.conv_mut(conv_id) {
+            if let ConvKind::Group { members, .. } = &mut conv.kind {
+                members.push((uid, GroupRole::Member));
+            }
+        }
+        self.append_message(
+            conv_id,
+            self.me,
+            &format!("{clean} joined the group"),
+            MsgKind::SystemEvent,
+            None,
+            DeliveryState::Read,
+            true,
+            520.0,
+        );
+        Some(uid)
+    }
+
+    /// Injects `count` synthetic messages into `conv_id` in one contiguous arena reservation
+    /// to test 50k–250k+ message timelines at 120 FPS with ultra-low RAM.
+    pub fn inject_stress_messages(&mut self, conv_id: ConvId, count: usize, wrap_width_px: f32) {
+        if count == 0 {
+            return;
+        }
+        const SNIPPETS: [&str; 12] = [
+            "GPUI quad batching kept frame time under 1.8 ms on Vulkan.",
+            "PrefixHeightIndex partition_point sliced 50k rows in 42 ns.",
+            "Material 3 Expressive chained corners look super crisp on OLED.",
+            "NICE",
+            "Contiguous TextArena uses zero per-message heap allocations!",
+            "Memory footprint stays tiny even past 100,000 messages.",
+            "Did you test the search scanner on 100k history? Sub-2 ms!",
+            "BOOM",
+            "Sharing the updated adaptive rail + bottom bar layout PR.",
+            "Vulkan swapchain + DirectWrite glyphs are buttery smooth.",
+            "let slice = index.visible_range(scroll_y, viewport_h, 6);",
+            "EPIC!",
+        ];
+
+        let Some(c_idx) = self.conv_index(conv_id) else {
+            return;
+        };
+        let avg_bytes_per_msg = 45usize;
+        self.arena.reserve_exact(count * avg_bytes_per_msg);
+        let me = self.me;
+        let participants: Vec<UserId> = match &self.convs[c_idx].kind {
+            ConvKind::Direct { peer, .. } => vec![me, *peer],
+            ConvKind::Group { members, .. } => members.iter().map(|(u, _)| *u).collect(),
+        };
+        if participants.is_empty() {
+            return;
+        }
+
+        let start_msg_id = self.next_msg_id;
+        self.next_msg_id += count as u32;
+        let mut ts = self.clock_sec;
+
+        let conv = &mut self.convs[c_idx];
+        let is_group = conv.is_group();
+        conv.messages.reserve_exact(count);
+
+        for i in 0..count {
+            ts += if i % 5 == 0 { 90 } else { 15 };
+            let sender = participants[i % participants.len()];
+            let raw = SNIPPETS[i % SNIPPETS.len()];
+            let kind = if raw == "NICE" || raw == "BOOM" || raw == "EPIC!" {
+                if i % 3 == 0 {
+                    MsgKind::FunkyExtrude
+                } else {
+                    MsgKind::FunkySlant
+                }
+            } else if raw.starts_with("let ") {
+                MsgKind::CodeSnippet
+            } else {
+                MsgKind::Regular
+            };
+            let span = self.arena.alloc(raw);
+            let msg = CompactMessage::new(
+                MsgId(start_msg_id + i as u32),
+                sender,
+                ts,
+                None,
+                span,
+                sender == me,
+                DeliveryState::Read,
+                kind,
+                ChainPos::Single,
+                false,
+            );
+            conv.messages.push(msg);
+        }
+        self.clock_sec = ts;
+        conv.recompute_chains();
+        conv.height_index
+            .rebuild(&conv.messages, &self.arena, is_group, wrap_width_px);
+    }
+
+    pub fn memory_stats(&self) -> MemoryStats {
+        let mut messages_bytes = 0usize;
+        let mut index_bytes = 0usize;
+        let mut total_messages = 0usize;
+        for c in &self.convs {
+            total_messages += c.messages.len();
+            messages_bytes += c.messages.capacity() * std::mem::size_of::<CompactMessage>();
+            index_bytes += c.height_index.heap_bytes();
+        }
+        let arena_used_bytes = self.arena.used_bytes();
+        let arena_cap_bytes = self.arena.heap_bytes();
+        let total_bytes = arena_cap_bytes + messages_bytes + index_bytes;
+        MemoryStats {
+            arena_used_bytes,
+            arena_cap_bytes,
+            messages_bytes,
+            index_bytes,
+            total_messages,
+            total_bytes,
+        }
+    }
+}
+
+pub fn make_initials(name: &str) -> String {
+    let mut out = String::new();
+    for part in name.split_whitespace().take(2) {
+        if let Some(ch) = part.chars().next() {
+            out.push(ch.to_ascii_uppercase());
+        }
+    }
+    if out.is_empty() {
+        out.push('?');
+    }
+    out
+}

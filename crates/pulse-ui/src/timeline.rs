@@ -1,0 +1,1741 @@
+//! GPU-Virtualized M3 Expressive Chat Timeline:
+//! - True 2D scattered M3 constellation collage header ("Music night out")
+//! - Native GPUI SumTree `gpui::list` (`ListAlignment::Bottom` + `FollowMode::Tail`)
+//! - Rich Photo/Image, Document, Location & playable Voice Note waveform cards
+//! - Multi-modal interactions: Double-click ❤️ burst, Right-click & 450ms Long-press Context Menu,
+//!   Horizontal Swipe-to-Reply with M3E spring snapback, Hover quick-actions pill
+//! - Authentic M3 Expressive (`m3e`) spring entrance animations on new messages, typing dots, and popovers.
+
+use crate::app::PulseApp;
+use crate::avatar::{render_header_constellation, render_tonal_avatar};
+use crate::funky_type;
+use crate::sidebar::format_short_time;
+use crate::theme_state::member_bubble_colors;
+use gpui::{prelude::*, *};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit_material::color::ColorRole;
+use gpui_kit_material::icons::Symbol;
+use gpui_kit_material::motion::{self, MotionToken};
+use gpui_kit_material::prelude::*;
+use gpui_kit_material::theme::color;
+use pulse_core::{
+    AttachmentData, ChainPos, ConvId, ConvKind, DeliveryState, MsgId, MsgKind, REACTION_EMOJIS,
+    date_day_bucket, summarize_message_preview,
+};
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub fn render_timeline_pane(
+    app: &mut PulseApp,
+    compact: bool,
+    wrap_width_px: f32,
+    window: &mut Window,
+    cx: &mut Context<PulseApp>,
+) -> AnyElement {
+    let conv_id = app.active_conv;
+
+    if let Some(c_idx) = app.store.conv_index(conv_id) {
+        let c = &mut app.store.convs[c_idx];
+        c.ensure_width(&app.store.arena, wrap_width_px);
+    }
+
+    let conv = app.store.conv(conv_id).expect("active conv");
+    let is_group = conv.is_group();
+    let msg_total = conv.messages.len();
+
+    let title: SharedString = conv.title.clone().into();
+    let (typing_text, is_typing, typer_info) = match &conv.kind {
+        ConvKind::Direct { peer, typing } => {
+            let u = app.store.user(*peer);
+            if *typing {
+                let info = u.map(|u| (u.initials.clone(), u.tone_slot, u.name.clone()));
+                (
+                    u.map_or_else(|| "Typing...".into(), |u| format!("{} is typing...", u.name)),
+                    true,
+                    info,
+                )
+            } else {
+                (
+                    u.map(|u| {
+                        if u.online {
+                            "Online · End-to-end encrypted".to_string()
+                        } else {
+                            u.status_text.clone()
+                        }
+                    })
+                    .unwrap_or_default(),
+                    false,
+                    None,
+                )
+            }
+        }
+        ConvKind::Group {
+            members,
+            typing_users,
+            ..
+        } => {
+            if let Some(first_typer) = typing_users.first().and_then(|uid| app.store.user(*uid)) {
+                (
+                    format!("{} is typing...", first_typer.name),
+                    true,
+                    Some((
+                        first_typer.initials.clone(),
+                        first_typer.tone_slot,
+                        first_typer.name.clone(),
+                    )),
+                )
+            } else {
+                let online_count = members
+                    .iter()
+                    .filter(|(uid, _)| app.store.user(*uid).is_some_and(|u| u.online))
+                    .count();
+                (
+                    format!("{online_count} online · {} members · {msg_total} msgs", members.len()),
+                    false,
+                    None,
+                )
+            }
+        }
+    };
+
+    let constellation_members: Vec<(String, u8)> = match &conv.kind {
+        ConvKind::Group { members, .. } => members
+            .iter()
+            .take(6)
+            .filter_map(|(uid, _)| app.store.user(*uid).map(|u| (u.initials.clone(), u.tone_slot)))
+            .collect(),
+        ConvKind::Direct { peer, .. } => app
+            .store
+            .user(*peer)
+            .map(|u| vec![(u.initials.clone(), u.tone_slot)])
+            .unwrap_or_default(),
+    };
+
+    let latest_pin = conv.pinned_msg_ids.last().and_then(|pid| {
+        conv.find_msg_index(MsgId(*pid)).map(|idx| {
+            let m = &conv.messages[idx];
+            let raw = app.store.arena.get(m.text_span());
+            (idx, summarize_message_preview(m.kind(), raw))
+        })
+    });
+
+    let show_jump_bottom = !app.timeline_list.is_following_tail() && msg_total > 10;
+    let jump_vis = motion::token_value(
+        "jump-fab-vis",
+        if show_jump_bottom { 1.0 } else { 0.0 },
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
+
+    let drawer_inline = app.show_info_drawer && app.last_viewport_w >= 1040.0;
+    let pane_left = if compact { 0.0 } else { 420.0 };
+    let right_drawer = if drawer_inline { 344.0 } else { 0.0 };
+    let pane_w = (app.last_viewport_w - pane_left - right_drawer).max(300.0);
+
+    let has_extra_bars = app.reply_to.is_some() || !app.staged_attachments.is_empty();
+    let bottom_pad = if has_extra_bars { px(156.0) } else { px(104.0) };
+
+    app.rendered_counter.set(0);
+    let view = cx.entity();
+    let counter = app.rendered_counter.clone();
+    let list_state = app.timeline_list.clone();
+
+    let message_list = list(list_state, move |idx, window, cx| {
+        counter.set(counter.get().saturating_add(1));
+        render_message_item(&view, conv_id, idx, wrap_width_px, window, cx)
+    })
+    .size_full()
+    .min_h_0()
+    .pt(px(14.0))
+    .pb(bottom_pad);
+
+    let surface_bg = color(ColorRole::SURFACE);
+    let thumb_idle = color(ColorRole::ON_SURFACE_VARIANT).opacity(0.38);
+    let thumb_hover = color(ColorRole::PRIMARY).opacity(0.85);
+    let thumb_active = color(ColorRole::PRIMARY);
+    let track_hover = Hsla::from(color(ColorRole::SURFACE_CONTAINER_HIGH).opacity(0.45));
+
+    let timeline_viewport = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .child(message_list)
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(72.0))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(surface_bg.opacity(0.0), 0.0),
+                    linear_color_stop(surface_bg.opacity(0.86), 1.0),
+                )),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    Scrollbar::vertical(&app.timeline_list)
+                        .id("chat-timeline-scrollbar")
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout()
+                        .styles(move |styles| {
+                            styles
+                                .track(|s| s.width(px(12.0)).bg(gpui::transparent_black()))
+                                .track_hover(move |s| s.width(px(12.0)).bg(track_hover))
+                                .track_active(move |s| s.width(px(12.0)).bg(track_hover))
+                                .thumb(move |s| {
+                                    s.width(px(5.0))
+                                        .inset(px(3.5))
+                                        .radius(px(99.0))
+                                        .min_length(px(40.0))
+                                        .bg(thumb_idle)
+                                })
+                                .thumb_hover(move |s| {
+                                    s.width(px(7.0))
+                                        .inset(px(2.5))
+                                        .radius(px(99.0))
+                                        .min_length(px(40.0))
+                                        .bg(thumb_hover)
+                                })
+                                .thumb_active(move |s| {
+                                    s.width(px(7.0))
+                                        .inset(px(2.5))
+                                        .radius(px(99.0))
+                                        .min_length(px(40.0))
+                                        .bg(thumb_active)
+                                })
+                        }),
+                ),
+        );
+
+    let shape_step = app.header_shape_step;
+
+    let ctx_overlay = app.context_menu.and_then(|(mid, pos)| {
+        let conv = app.store.conv(conv_id)?;
+        let idx = conv.find_msg_index(mid)?;
+        let is_pinned = conv.messages[idx].is_pinned();
+        Some((mid, pos, is_pinned))
+    });
+
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .min_h_0()
+        .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            this.update_pointer_move(
+                e.position,
+                e.pressed_button == Some(MouseButton::Left),
+                cx,
+            );
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.end_pointer_press(window, cx);
+            }),
+        )
+        .bg(surface_bg)
+        .overflow_hidden()
+        // Balanced 3-Column Expressive Header with 2D Scattered Constellation
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .w_full()
+                .px(px(18.0))
+                .pt(px(12.0))
+                .pb(px(10.0))
+                .bg(color(ColorRole::SURFACE_CONTAINER_LOW).opacity(0.65))
+                .border_b_1()
+                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_w(px(if compact { 48.0 } else { 92.0 }))
+                        .pt(px(4.0))
+                        .gap(px(6.0))
+                        .when(compact, |d| {
+                            d.child(
+                                IconButton::new("chat-back-btn", Symbol::ARROW_BACK, "Back to chats")
+                                    .variant(IconButtonVariant::Tonal)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mobile_in_chat = false;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("header-constellation")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(2.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.header_shape_step = this.header_shape_step.wrapping_add(1);
+                            cx.notify();
+                        }))
+                        .child(if is_group {
+                            render_header_constellation(&constellation_members, shape_step, surface_bg)
+                                .into_any_element()
+                        } else {
+                            let (initials, slot) = constellation_members
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| ("DM".into(), 1));
+                            div()
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .mb(px(2.0))
+                                .child(render_tonal_avatar("hdr-dm-av", initials, slot, 44.0, Some(surface_bg)))
+                                .child(
+                                    div().ml(px(-10.0)).mt(px(22.0)).child(
+                                        MaterialShape::new("hdr-dm-shape", ShapeKind::Sunny)
+                                            .size(18.0)
+                                            .color(ColorRole::PRIMARY)
+                                            .animated(true),
+                                    ),
+                                )
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .text_size(px(16.5))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(color(ColorRole::ON_SURFACE))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(if is_typing {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_typing {
+                                    color(ColorRole::PRIMARY)
+                                } else {
+                                    color(ColorRole::ON_SURFACE_VARIANT)
+                                })
+                                .child(typing_text),
+                        ),
+                )
+                .child({
+                    let view_search = cx.entity();
+                    let view_info = cx.entity();
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .min_w(px(if compact { 88.0 } else { 92.0 }))
+                        .pt(px(4.0))
+                        .gap(px(6.0))
+                        .child(
+                            IconButton::new("hdr-search", Symbol::SEARCH, "Search messages")
+                                .variant(IconButtonVariant::Tonal)
+                                .toggle(true)
+                                .selected(app.in_chat_search_open)
+                                .on_change(move |on, _, window, cx| {
+                                    view_search.update(cx, |this, cx| {
+                                        this.in_chat_search_open = on;
+                                        if on {
+                                            this.in_chat_search_state.update(cx, |s, cx| {
+                                                s.focus(window, cx);
+                                            });
+                                        } else {
+                                            this.search_hits.clear();
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            IconButton::new("hdr-info", Symbol::INFO, "Conversation details")
+                                .variant(IconButtonVariant::Tonal)
+                                .toggle(true)
+                                .selected(app.show_info_drawer)
+                                .on_change(move |on, _, _, cx| {
+                                    view_info.update(cx, |this, cx| {
+                                        this.show_info_drawer = on;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                }),
+        )
+        // Collapsible In-Chat Search Bar
+        .when(app.in_chat_search_open, |d| {
+            let hit_count = app.search_hits.len();
+            let cur_display = if hit_count == 0 {
+                0
+            } else {
+                app.search_cursor + 1
+            };
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .bg(color(ColorRole::SURFACE_CONTAINER))
+                    .border_b_1()
+                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.3))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            SearchField::new(&app.in_chat_search_state)
+                                .id("in-chat-search")
+                                .density(SearchFieldDensity::Dense)
+                                .field_style(SearchFieldStyle::Surface)
+                                .leading(Symbol::SEARCH.icon().component()),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                            .child(format!("{cur_display}/{hit_count} ({} us)", app.last_search_us)),
+                    )
+                    .child(
+                        IconButton::new("hit-prev", Symbol::KEYBOARD_ARROW_UP, "Previous match")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_search_hit(-1, cx);
+                            })),
+                    )
+                    .child(
+                        IconButton::new("hit-next", Symbol::KEYBOARD_ARROW_DOWN, "Next match")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_search_hit(1, cx);
+                            })),
+                    ),
+            )
+        })
+        // Inset Floating Pinned Message Card
+        .when_some(latest_pin, |d, (pin_idx, pin_text)| {
+            d.child(
+                div()
+                    .id("pinned-banner")
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .mx(px(20.0))
+                    .mt(px(8.0))
+                    .mb(px(2.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(14.0))
+                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                    .border_1()
+                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.45))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.jump_to_message_index(pin_idx, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(3.0))
+                            .h(px(18.0))
+                            .rounded_full()
+                            .bg(color(ColorRole::PRIMARY)),
+                    )
+                    .child(
+                        gpui_kit_material::icons::Icon::from(Symbol::KEEP)
+                            .size(px(15.0))
+                            .color(color(ColorRole::PRIMARY)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(color(ColorRole::PRIMARY))
+                            .child("Pinned"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(ColorRole::ON_SURFACE))
+                            .child(pin_text),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(color(ColorRole::SECONDARY_CONTAINER))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(ColorRole::ON_SECONDARY_CONTAINER))
+                            .child("Jump"),
+                    ),
+            )
+        })
+        // Virtualized Timeline List with Interactive Material Vertical Scrollbar
+        .child(timeline_viewport)
+        // Floating Animated M3 Expressive 3-Dot Typing Pill
+        .when_some(typer_info, |d, (initials, slot, name)| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(28.0))
+                    .bottom(px(88.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(render_tonal_avatar("typing-av", initials, slot, 26.0, None))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded_full()
+                            .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                            .border_1()
+                            .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.45))
+                            .shadow_md()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(typing_dot(0))
+                                    .child(typing_dot(1))
+                                    .child(typing_dot(2)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child(format!("{name} is replying")),
+                            ),
+                    ),
+            )
+        })
+        // Animated Floating Jump-to-Latest FAB
+        .when(jump_vis > 0.02, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom(px(88.0 + jump_vis * 10.0))
+                    .right(px(28.0))
+                    .opacity(jump_vis.clamp(0.0, 1.0))
+                    .child(
+                        Fab::new("jump-bottom-fab", Symbol::ARROW_DOWNWARD, "Jump to latest")
+                            .size(FabSize::Small)
+                            .color(FabColor::SecondaryContainer)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.timeline_list.set_follow_mode(FollowMode::Tail);
+                                this.timeline_list.scroll_to_end();
+                                cx.notify();
+                            })),
+                    ),
+            )
+        })
+        // Floating M3 Expressive Message Toolbar & Live Voice Recorder
+        .child(crate::composer::render_floating_composer(
+            app, pane_w, window, cx,
+        ))
+        // Floating Right-Click / Long-Press / '...' M3 Expressive Context Menu Overlay
+        .when_some(ctx_overlay, |d, (mid, pos, is_pinned)| {
+            d.child(render_context_menu_overlay(
+                app.last_viewport_w,
+                app.last_viewport_h,
+                compact,
+                drawer_inline,
+                mid,
+                pos,
+                is_pinned,
+                cx,
+            ))
+        })
+        .into_any_element()
+}
+
+fn typing_dot(idx: usize) -> AnyElement {
+    let phase = (idx as f32) * 0.33;
+    div()
+        .size(px(6.0))
+        .rounded_full()
+        .bg(color(ColorRole::PRIMARY))
+        .with_animation(
+            ("typing-dot", idx),
+            Animation::new(Duration::from_millis(900)).repeat(),
+            move |el, t| {
+                let s = (((t + phase) % 1.0) * std::f32::consts::TAU).sin().abs();
+                el.opacity(0.35 + 0.65 * s).mb(px(s * 3.5))
+            },
+        )
+        .into_any_element()
+}
+
+fn render_message_item(
+    view: &Entity<PulseApp>,
+    conv_id: ConvId,
+    idx: usize,
+    wrap_width_px: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let (
+        msg,
+        is_group,
+        show_date,
+        raw_text,
+        cached_text,
+        sender_name,
+        sender_initials,
+        tone_slot,
+        reply_snippet,
+        reactions,
+        is_search_hit,
+        should_animate_enter,
+        swipe_target_dx,
+        heart_burst_seq,
+        is_voice_playing,
+    ) = {
+        let app = view.read(cx);
+        let Some(conv) = app.store.conv(conv_id) else {
+            return div().into_any_element();
+        };
+        if idx >= conv.messages.len() {
+            return div().into_any_element();
+        }
+        let msg = conv.messages[idx];
+        let is_group = conv.is_group();
+        let show_date = idx == 0
+            || date_day_bucket(conv.messages[idx - 1].timestamp_sec)
+                != date_day_bucket(msg.timestamp_sec);
+
+        let raw = app.store.arena.get(msg.text_span()).to_string();
+        let cached_text: SharedString = raw.clone().into();
+
+        let sender_user = app.store.user(msg.sender_id());
+        let sender_name: SharedString = sender_user
+            .map(|u| {
+                u.name
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(&u.name)
+                    .to_string()
+                    .into()
+            })
+            .unwrap_or_else(|| "User".into());
+        let sender_initials: SharedString = sender_user
+            .map(|u| u.initials.clone().into())
+            .unwrap_or_else(|| "??".into());
+        let tone_slot = sender_user.map_or(0, |u| u.tone_slot);
+
+        let reply_snippet: Option<(usize, String, String)> = msg.reply_to_id().and_then(|rid| {
+            conv.find_msg_index(rid).map(|ridx| {
+                let rm = &conv.messages[ridx];
+                let rwho = app
+                    .store
+                    .user(rm.sender_id())
+                    .map_or("User", |u| u.name.as_str())
+                    .to_string();
+                let r_raw = app.store.arena.get(rm.text_span());
+                let rtxt = summarize_message_preview(rm.kind(), r_raw);
+                (ridx, rwho, rtxt)
+            })
+        });
+
+        let reactions: Vec<(u8, u16, bool)> = conv
+            .reactions
+            .get(&msg.id)
+            .map(|list| {
+                list.iter()
+                    .map(|r| (r.emoji_idx, r.count, r.reacted_by_me))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let is_search_hit = !app.search_hits.is_empty()
+            && app.search_hits.get(app.search_cursor).copied() == Some(idx);
+        let should_animate_enter = msg.id > app.animated_after_msg_id;
+        let swipe_target_dx = app
+            .active_swipe
+            .filter(|(id, _, _)| *id == msg.msg_id())
+            .map_or(0.0, |(_, _, dx)| dx);
+        let heart_burst_seq = app
+            .quick_react_burst
+            .filter(|(id, _)| *id == msg.msg_id())
+            .map(|(_, seq)| seq);
+        let is_voice_playing = app.playing_voice_msg == Some(msg.msg_id());
+
+        (
+            msg,
+            is_group,
+            show_date,
+            raw,
+            cached_text,
+            sender_name,
+            sender_initials,
+            tone_slot,
+            reply_snippet,
+            reactions,
+            is_search_hit,
+            should_animate_enter,
+            swipe_target_dx,
+            heart_burst_seq,
+            is_voice_playing,
+        )
+    };
+
+    let is_out = msg.is_outgoing();
+    let kind = msg.kind();
+    let chain = msg.chain();
+    let msg_id = msg.msg_id();
+
+    let show_sender_header =
+        is_group && !is_out && matches!(chain, ChainPos::Single | ChainPos::First);
+    let show_group_avatar =
+        is_group && !is_out && matches!(chain, ChainPos::Single | ChainPos::Last);
+
+    // M3E FastSpatial swipe-to-reply offset + smooth spring snapback
+    let smooth_dx = motion::token_value(
+        ("swipe-x", msg.id),
+        swipe_target_dx,
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
+    let swipe_active = smooth_dx.abs() > 2.0;
+    let swipe_triggered = smooth_dx.abs() >= 40.0;
+
+    let mut row = div()
+        .id(("msg-row", msg.id))
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .pl(px(22.0))
+        .pr(px(28.0))
+        .when(is_search_hit, |d| {
+            d.bg(color(ColorRole::TERTIARY_CONTAINER).opacity(0.3))
+                .rounded(px(14.0))
+        });
+
+    if show_date {
+        row = row.child(
+            div()
+                .flex()
+                .justify_center()
+                .py(px(10.0))
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                        .border_1()
+                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.35))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                        .child(format_day_pill(msg.timestamp_sec)),
+                ),
+        );
+    }
+
+    if kind == MsgKind::SystemEvent {
+        row = row.child(
+            div()
+                .flex()
+                .justify_center()
+                .py(px(6.0))
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(color(ColorRole::SURFACE_CONTAINER))
+                        .text_size(px(11.5))
+                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                        .child(cached_text),
+                ),
+        );
+        return maybe_animate_entrance(row, msg.id, should_animate_enter);
+    }
+
+    // Swipe-to-Reply spring indicator
+    let swipe_badge = swipe_active.then(|| {
+        let ratio = (smooth_dx.abs() / 42.0).clamp(0.2, 1.0);
+        let badge = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(28.0 * ratio.max(0.75)))
+            .rounded_full()
+            .bg(if swipe_triggered {
+                color(ColorRole::PRIMARY)
+            } else {
+                color(ColorRole::SECONDARY_CONTAINER)
+            })
+            .child(
+                gpui_kit_material::icons::Icon::from(Symbol::REPLY)
+                    .size(px(16.0))
+                    .color(if swipe_triggered {
+                        color(ColorRole::ON_PRIMARY)
+                    } else {
+                        color(ColorRole::ON_SECONDARY_CONTAINER)
+                    }),
+            );
+        if smooth_dx > 0.0 {
+            div().absolute().left(px(6.0)).top(px(14.0)).child(badge)
+        } else {
+            div().absolute().right(px(6.0)).top(px(14.0)).child(badge)
+        }
+    });
+
+    // Heart burst overlay when double-tapped / double-clicked
+    let burst_badge = heart_burst_seq.map(|seq| {
+        let sp = motion::curve(MotionToken::FastSpatial);
+        div()
+            .absolute()
+            .when(is_out, |d| d.right(px(12.0)))
+            .when(!is_out, |d| d.left(px(42.0)))
+            .top(px(-8.0))
+            .text_size(px(22.0))
+            .child("❤️")
+            .with_animation(
+                ("heart-burst", seq),
+                Animation::new(sp.duration()).with_easing(sp.ease()),
+                |el, p| {
+                    let s = p.clamp(0.0, 1.2);
+                    el.opacity((1.25 - p).clamp(0.0, 1.0))
+                        .mt(px(-14.0 * s))
+                },
+            )
+    });
+
+    // Helper closures for pointer interactions (click / double-click / right-click / long-press / drag)
+    let v_down = view.clone();
+    let v_rdown = view.clone();
+    let v_click = view.clone();
+
+    if kind.is_funky() {
+        let tint = if is_out {
+            Some(color(ColorRole::PRIMARY))
+        } else {
+            Some(color(ColorRole::TERTIARY))
+        };
+        let funky_row = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .pt(px(6.0))
+            .pb(px(10.0))
+            .when(smooth_dx > 0.0, |d| d.pl(px(smooth_dx)))
+            .when(smooth_dx < 0.0, |d| d.pr(px(-smooth_dx)))
+            .children(swipe_badge)
+            .when(show_sender_header, |d| {
+                d.child(
+                    div()
+                        .pl(px(38.0))
+                        .pb(px(2.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                        .child(sender_name.clone()),
+                )
+            })
+            .when_some(reply_snippet, |d, (ridx, rwho, rtxt)| {
+                let vr = view.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .when(is_out, |x| x.justify_end())
+                        .pb(px(4.0))
+                        .child(render_reply_pill(ridx, rwho, rtxt, vr)),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .gap(px(8.0))
+                    .when(is_out, |d| d.justify_end())
+                    .child(
+                        div()
+                            .id(("funky-hit", msg.id))
+                            .relative()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+                                v_down.update(cx, |this, cx| {
+                                    this.begin_message_press(msg_id, e.position, cx);
+                                });
+                            })
+                            .on_mouse_down(MouseButton::Right, move |e, _, cx| {
+                                cx.stop_propagation();
+                                v_rdown.update(cx, |this, cx| {
+                                    this.open_context_menu(msg_id, e.position, cx);
+                                });
+                            })
+                            .on_click(move |e: &ClickEvent, _, cx| {
+                                if e.click_count() >= 2 {
+                                    v_click.update(cx, |this, cx| {
+                                        this.trigger_double_tap_heart(msg_id, cx);
+                                    });
+                                }
+                            })
+                            .child(funky_type::render_funky_word(
+                                ("fw", msg.id),
+                                &raw_text,
+                                kind,
+                                is_out,
+                                tint,
+                            ))
+                            .children(burst_badge),
+                    ),
+            )
+            .when(!reactions.is_empty(), |d| {
+                d.child(render_reactions_row(msg_id, is_out, &reactions, view.clone()))
+            });
+
+        row = row.child(funky_row);
+        return maybe_animate_entrance(row, msg.id, should_animate_enter);
+    }
+
+    // Regular / CodeSnippet / MediaAttachment / VoiceNote M3 Expressive Bubble
+    let (bubble_bg, bubble_fg, accent_col) = if is_out {
+        (
+            color(ColorRole::PRIMARY),
+            color(ColorRole::ON_PRIMARY),
+            color(ColorRole::ON_PRIMARY),
+        )
+    } else {
+        member_bubble_colors(tone_slot)
+    };
+
+    let (tl, tr, br, bl) = bubble_radii(is_out, chain);
+    let bottom_gap = match chain {
+        ChainPos::First | ChainPos::Middle => px(3.0),
+        ChainPos::Single | ChainPos::Last => px(11.0),
+    };
+    let time_str = format_short_time(msg.timestamp_sec);
+    let decoded_att = AttachmentData::decode(kind, &raw_text);
+    let is_rich_card = decoded_att.is_some();
+
+    let bubble_surface_bg = if kind == MsgKind::CodeSnippet {
+        color(ColorRole::SURFACE_CONTAINER_HIGHEST)
+    } else if is_rich_card && !is_out {
+        color(ColorRole::SURFACE_CONTAINER_HIGH)
+    } else {
+        bubble_bg
+    };
+    let bubble_text_fg = if kind == MsgKind::CodeSnippet || (is_rich_card && !is_out) {
+        color(ColorRole::ON_SURFACE)
+    } else {
+        bubble_fg
+    };
+
+    let body_content: AnyElement = if let Some((att, caption)) = decoded_att {
+        render_attachment_body(
+            msg_id,
+            att,
+            caption,
+            is_out,
+            is_voice_playing,
+            bubble_text_fg,
+            view.clone(),
+        )
+    } else {
+        div()
+            .text_size(px(if kind == MsgKind::CodeSnippet { 12.5 } else { 14.0 }))
+            .line_height(px(20.0))
+            .whitespace_normal()
+            .child(cached_text)
+            .into_any_element()
+    };
+
+    let bubble = div()
+        .id(("bubble", msg.id))
+        .relative()
+        .flex()
+        .flex_col()
+        .max_w(px((wrap_width_px * 0.72).clamp(210.0, 520.0)))
+        .px(px(14.0))
+        .py(px(9.0))
+        .rounded_tl(tl)
+        .rounded_tr(tr)
+        .rounded_br(br)
+        .rounded_bl(bl)
+        .bg(bubble_surface_bg)
+        .when(kind == MsgKind::CodeSnippet || is_rich_card, |d| {
+            d.border_1()
+                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.45))
+        })
+        .text_color(bubble_text_fg)
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+            v_down.update(cx, |this, cx| {
+                this.begin_message_press(msg_id, e.position, cx);
+            });
+        })
+        .on_mouse_down(MouseButton::Right, move |e, _, cx| {
+            cx.stop_propagation();
+            v_rdown.update(cx, |this, cx| {
+                this.open_context_menu(msg_id, e.position, cx);
+            });
+        })
+        .on_click(move |e: &ClickEvent, _, cx| {
+            if e.click_count() >= 2 {
+                v_click.update(cx, |this, cx| {
+                    this.trigger_double_tap_heart(msg_id, cx);
+                });
+            }
+        })
+        .when_some(reply_snippet, |d, (ridx, rwho, rtxt)| {
+            let v_rep = view.clone();
+            d.child(
+                div()
+                    .id(("b-reply", msg.id))
+                    .mb(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(10.0))
+                    .bg(color(ColorRole::SURFACE).opacity(0.24))
+                    .border_l_2()
+                    .border_color(accent_col)
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        v_rep.update(cx, |this, cx| {
+                            this.jump_to_message_index(ridx, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(rwho),
+                    )
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.5))
+                            .opacity(0.88)
+                            .child(rtxt),
+                    ),
+            )
+        })
+        .when(kind == MsgKind::CodeSnippet, |d| {
+            d.child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(color(ColorRole::PRIMARY))
+                    .pb(px(3.0))
+                    .child("RUST / GPUI"),
+            )
+        })
+        .child(body_content)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(4.0))
+                .pt(px(3.0))
+                .opacity(0.75)
+                .when(msg.is_pinned(), |x| {
+                    x.child(
+                        gpui_kit_material::icons::Icon::from(Symbol::KEEP)
+                            .size(px(11.0))
+                            .color(if kind == MsgKind::CodeSnippet {
+                                color(ColorRole::PRIMARY)
+                            } else {
+                                bubble_text_fg
+                            }),
+                    )
+                })
+                .child(div().text_size(px(10.0)).child(time_str))
+                .when(is_out, |x| {
+                    let label = match msg.delivery() {
+                        DeliveryState::Sending => "·",
+                        DeliveryState::Sent => "✓",
+                        DeliveryState::Delivered | DeliveryState::Read => "✓✓",
+                    };
+                    x.child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(label),
+                    )
+                }),
+        )
+        .children(burst_badge);
+
+    let bubble_row = div()
+        .relative()
+        .flex()
+        .items_end()
+        .w_full()
+        .gap(px(8.0))
+        .when(smooth_dx > 0.0, |d| d.pl(px(smooth_dx)))
+        .when(smooth_dx < 0.0, |d| d.pr(px(-smooth_dx)))
+        .when(is_out, |d| d.justify_end())
+        .children(swipe_badge)
+        .when(is_group && !is_out, |d| {
+            d.child(if show_group_avatar {
+                render_tonal_avatar(("msg-av", msg.id), sender_initials, tone_slot, 30.0, None)
+                    .into_any_element()
+            } else if msg.has_badge_highlight() {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(30.0))
+                    .flex_shrink_0()
+                    .child(
+                        MaterialShape::new(("msg-shape", msg.id), ShapeKind::Sunny)
+                            .size(22.0)
+                            .color(ColorRole::TERTIARY),
+                    )
+                    .into_any_element()
+            } else {
+                div().w(px(30.0)).flex_shrink_0().into_any_element()
+            })
+        })
+        .child(bubble);
+
+    row = row
+        .pb(bottom_gap)
+        .when(show_sender_header, |d| {
+            d.child(
+                div()
+                    .pl(px(38.0))
+                    .pb(px(3.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                    .child(sender_name),
+            )
+        })
+        .child(bubble_row)
+        .when(!reactions.is_empty(), |d| {
+            d.child(render_reactions_row(msg_id, is_out, &reactions, view.clone()))
+        });
+
+    maybe_animate_entrance(row, msg.id, should_animate_enter)
+}
+
+fn maybe_animate_entrance(row: Stateful<Div>, msg_id: u32, should_animate: bool) -> AnyElement {
+    if !should_animate {
+        return row.into_any_element();
+    }
+    let sp = motion::curve(MotionToken::FastSpatial);
+    row.with_animation(
+        ("msg-m3e-in", msg_id),
+        Animation::new(sp.duration()).with_easing(sp.ease()),
+        |el, p| {
+            let offset = (1.0 - p).max(0.0) * 18.0;
+            el.opacity(p.clamp(0.0, 1.0)).pt(px(offset))
+        },
+    )
+    .into_any_element()
+}
+
+fn render_attachment_body(
+    msg_id: MsgId,
+    att: AttachmentData,
+    caption: &str,
+    is_out: bool,
+    is_playing: bool,
+    fg: Rgba,
+    view: Entity<PulseApp>,
+) -> AnyElement {
+    let caption_el = (!caption.is_empty()).then(|| {
+        div()
+            .pt(px(6.0))
+            .text_size(px(13.5))
+            .line_height(px(19.0))
+            .whitespace_normal()
+            .text_color(fg)
+            .child(caption.to_string())
+    });
+
+    match att {
+        AttachmentData::Image {
+            path,
+            name,
+            size_label,
+        } => {
+            let has_real_file = !path.is_empty() && PathBuf::from(&path).exists();
+            let media_box: AnyElement = if has_real_file {
+                img(PathBuf::from(path))
+                    .w(px(260.0))
+                    .h(px(164.0))
+                    .rounded(px(14.0))
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element()
+            } else {
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .w(px(260.0))
+                    .h(px(146.0))
+                    .rounded(px(14.0))
+                    .bg(color(ColorRole::TERTIARY_CONTAINER))
+                    .gap(px(6.0))
+                    .child(
+                        MaterialShape::new(("img-art", msg_id.0), ShapeKind::Sunny)
+                            .size(52.0)
+                            .color(ColorRole::PRIMARY),
+                    )
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST).opacity(0.85))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(color(ColorRole::ON_SURFACE))
+                            .child(format!("{name} · {size_label}")),
+                    )
+                    .into_any_element()
+            };
+
+            div()
+                .flex()
+                .flex_col()
+                .child(media_box)
+                .children(caption_el)
+                .into_any_element()
+        }
+        AttachmentData::Document {
+            name,
+            size_label,
+            ext,
+        } => div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .p(px(8.0))
+                    .rounded(px(12.0))
+                    .bg(color(ColorRole::SURFACE).opacity(if is_out { 0.18 } else { 0.55 }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(40.0))
+                            .rounded(px(10.0))
+                            .bg(color(ColorRole::TERTIARY_CONTAINER))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
+                            .child(ext.chars().take(4).collect::<String>()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(fg)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .opacity(0.78)
+                                    .text_color(fg)
+                                    .child(size_label),
+                            ),
+                    ),
+            )
+            .children(caption_el)
+            .into_any_element(),
+
+        AttachmentData::Location { title, subtitle } => div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .w(px(236.0))
+                    .p(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(color(ColorRole::SURFACE).opacity(if is_out { 0.18 } else { 0.55 }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(38.0))
+                            .rounded_full()
+                            .bg(color(ColorRole::TERTIARY_CONTAINER))
+                            .child(
+                                gpui_kit_material::icons::Icon::from(Symbol::LOCATION_ON)
+                                    .size(px(20.0))
+                                    .color(color(ColorRole::ON_TERTIARY_CONTAINER)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(fg)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .opacity(0.8)
+                                    .text_color(fg)
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .children(caption_el)
+            .into_any_element(),
+
+        AttachmentData::Voice { duration_sec, bars } => {
+            let v_play = view;
+            let bar_color = if is_out {
+                fg
+            } else {
+                color(ColorRole::PRIMARY)
+            };
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .w(px(228.0))
+                        .child(
+                            div()
+                                .id(("voice-play", msg_id.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(34.0))
+                                .rounded_full()
+                                .bg(color(ColorRole::SURFACE).opacity(if is_out { 0.25 } else { 0.7 }))
+                                .cursor_pointer()
+                                .child(
+                                    gpui_kit_material::icons::Icon::from(if is_playing {
+                                        Symbol::PAUSE
+                                    } else {
+                                        Symbol::PLAY_ARROW
+                                    })
+                                    .size(px(20.0))
+                                    .color(fg),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    v_play.update(cx, |this, cx| {
+                                        this.toggle_voice_play(msg_id, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .h(px(26.0))
+                                .gap(px(3.0))
+                                .children(bars.into_iter().enumerate().map(|(bi, level)| {
+                                    let base_h = (level as f32 * 1.5).clamp(4.0, 24.0);
+                                    let bar = div()
+                                        .w(px(3.0))
+                                        .h(px(base_h))
+                                        .rounded_full()
+                                        .bg(bar_color.opacity(if bi % 2 == 0 { 0.92 } else { 0.68 }));
+                                    if is_playing {
+                                        bar.with_animation(
+                                            ("vbar", (msg_id.0 as usize) * 20 + bi),
+                                            Animation::new(Duration::from_millis(650)).repeat(),
+                                            move |el, t| {
+                                                let s = (((t + bi as f32 * 0.14) % 1.0)
+                                                    * std::f32::consts::TAU)
+                                                    .sin()
+                                                    .abs();
+                                                el.h(px((base_h * (0.45 + 0.7 * s)).clamp(4.0, 26.0)))
+                                            },
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        bar.into_any_element()
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(fg)
+                                .child(format!("{:01}:{:02}", duration_sec / 60, duration_sec % 60)),
+                        ),
+                )
+                .children(caption_el)
+                .into_any_element()
+        }
+    }
+}
+
+fn render_context_menu_overlay(
+    vp_w: f32,
+    vp_h: f32,
+    compact: bool,
+    drawer_open_inline: bool,
+    msg_id: MsgId,
+    window_pos: Point<Pixels>,
+    is_pinned: bool,
+    cx: &mut Context<PulseApp>,
+) -> AnyElement {
+    let pane_left = if compact { 0.0 } else { 420.0 };
+    let right_drawer = if drawer_open_inline { 344.0 } else { 0.0 };
+    let pane_w = (vp_w - pane_left - right_drawer).max(280.0);
+    let px_x = (f32::from(window_pos.x) - pane_left).clamp(14.0, (pane_w - 268.0).max(14.0));
+    let px_y = f32::from(window_pos.y).clamp(68.0, (vp_h - 300.0).max(96.0));
+    let sp = motion::curve(MotionToken::FastSpatial);
+
+    div()
+        .id("ctx-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            this.context_menu = None;
+            cx.notify();
+        }))
+        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+            this.context_menu = None;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .absolute()
+                .left(px(px_x))
+                .top(px(px_y))
+                .w(px(254.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // Top quick-reaction bar
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded_full()
+                        .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                        .border_1()
+                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.65))
+                        .shadow_xl()
+                        .children(REACTION_EMOJIS.into_iter().enumerate().map(|(ei, emoji)| {
+                            div()
+                                .id(("ctx-rx", ei))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(34.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
+                                .text_size(px(17.0))
+                                .child(emoji)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_reaction(msg_id, ei as u8, cx);
+                                }))
+                        })),
+                )
+                // Main action list
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .p(px(8.0))
+                        .gap(px(3.0))
+                        .rounded(px(20.0))
+                        .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                        .border_1()
+                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.65))
+                        .shadow_xl()
+                        .child(
+                            ctx_item(
+                                "ctx-reply",
+                                Symbol::REPLY,
+                                "Reply",
+                                Some("Swipe"),
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_reply_to(msg_id, window, cx);
+                            })),
+                        )
+                        .child(
+                            ctx_item(
+                                "ctx-pin",
+                                Symbol::KEEP,
+                                if is_pinned { "Unpin message" } else { "Pin message" },
+                                None,
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_pin_message(msg_id, cx);
+                            })),
+                        )
+                        .child(
+                            ctx_item("ctx-copy", Symbol::CONTENT_COPY, "Copy text", None, false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_message_text(msg_id, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(1.0))
+                                .my(px(4.0))
+                                .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.45)),
+                        )
+                        .child(
+                            ctx_item("ctx-del", Symbol::DELETE, "Delete message", None, true)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_message(msg_id, cx);
+                                })),
+                        ),
+                )
+                .with_animation(
+                    ("ctx-pop", msg_id.0),
+                    Animation::new(sp.duration()).with_easing(sp.ease()),
+                    |el, p| el.opacity(p.clamp(0.0, 1.0)).pt(px((1.0 - p).max(0.0) * 10.0)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn ctx_item(
+    id: impl Into<ElementId>,
+    symbol: Symbol,
+    label: &'static str,
+    hint: Option<&'static str>,
+    danger: bool,
+) -> Stateful<Div> {
+    let fg = if danger {
+        color(ColorRole::ERROR)
+    } else {
+        color(ColorRole::ON_SURFACE)
+    };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(px(12.0))
+        .py(px(9.0))
+        .rounded(px(14.0))
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(if danger {
+                color(ColorRole::ERROR_CONTAINER)
+            } else {
+                color(ColorRole::SECONDARY_CONTAINER)
+            })
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(11.0))
+                .child(
+                    gpui_kit_material::icons::Icon::from(symbol)
+                        .size(px(18.0))
+                        .color(fg),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(label),
+                ),
+        )
+        .when_some(hint, |d, h| {
+            d.child(
+                div()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(color(ColorRole::SURFACE_CONTAINER))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                    .child(h),
+            )
+        })
+}
+
+fn render_reply_pill(
+    ridx: usize,
+    rwho: String,
+    rtxt: String,
+    view: Entity<PulseApp>,
+) -> Stateful<Div> {
+    div()
+        .id(("f-reply", ridx))
+        .max_w(px(320.0))
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(12.0))
+        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+        .border_l_2()
+        .border_color(color(ColorRole::PRIMARY))
+        .cursor_pointer()
+        .on_click(move |_, _, cx| {
+            view.update(cx, |this, cx| {
+                this.jump_to_message_index(ridx, cx);
+            });
+        })
+        .child(
+            div()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(11.5))
+                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                .child(format!("{rwho}: {rtxt}")),
+        )
+}
+
+fn render_reactions_row(
+    msg_id: MsgId,
+    is_out: bool,
+    reactions: &[(u8, u16, bool)],
+    view: Entity<PulseApp>,
+) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(4.0))
+        .pt(px(4.0))
+        .when(is_out, |d| d.justify_end())
+        .when(!is_out, |d| d.pl(px(38.0)))
+        .children(reactions.iter().map(|&(emoji_idx, count, reacted_by_me)| {
+            let emoji = REACTION_EMOJIS
+                .get(emoji_idx as usize)
+                .copied()
+                .unwrap_or("👍");
+            let v_rx = view.clone();
+            div()
+                .id(("rx", (msg_id.0 as usize) * 8 + emoji_idx as usize))
+                .px(px(9.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(if reacted_by_me {
+                    color(ColorRole::SECONDARY_CONTAINER)
+                } else {
+                    color(ColorRole::SURFACE_CONTAINER_HIGH)
+                })
+                .border_1()
+                .border_color(if reacted_by_me {
+                    color(ColorRole::PRIMARY)
+                } else {
+                    color(ColorRole::OUTLINE_VARIANT).opacity(0.6)
+                })
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if reacted_by_me {
+                    color(ColorRole::ON_SECONDARY_CONTAINER)
+                } else {
+                    color(ColorRole::ON_SURFACE_VARIANT)
+                })
+                .cursor_pointer()
+                .child(format!("{emoji} {count}"))
+                .on_click(move |_, _, cx| {
+                    v_rx.update(cx, |this, cx| {
+                        this.toggle_reaction(msg_id, emoji_idx, cx);
+                    });
+                })
+        }))
+}
+
+fn bubble_radii(is_out: bool, chain: ChainPos) -> (Pixels, Pixels, Pixels, Pixels) {
+    let big = px(20.0);
+    let tight = px(6.0);
+    match (is_out, chain) {
+        (_, ChainPos::Single) => (big, big, big, big),
+        (true, ChainPos::First) => (big, big, tight, big),
+        (true, ChainPos::Middle) => (big, tight, tight, big),
+        (true, ChainPos::Last) => (big, tight, big, big),
+        (false, ChainPos::First) => (big, big, big, tight),
+        (false, ChainPos::Middle) => (tight, big, big, tight),
+        (false, ChainPos::Last) => (tight, big, big, big),
+    }
+}
+
+fn format_day_pill(ts_sec: u32) -> SharedString {
+    let bucket = date_day_bucket(ts_sec);
+    let today_bucket = date_day_bucket(1_764_250_000);
+    if bucket >= today_bucket {
+        "Today".into()
+    } else if bucket + 1 == today_bucket {
+        "Yesterday".into()
+    } else {
+        let days_ago = today_bucket - bucket;
+        format!("{days_ago}d ago").into()
+    }
+}
