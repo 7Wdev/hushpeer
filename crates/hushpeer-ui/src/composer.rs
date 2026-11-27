@@ -1106,8 +1106,15 @@ fn render_normal_floating_toolbar(
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let wide_tools = pane_w >= 580.0;
-    let chrome_w = if wide_tools { 336.0 } else { 232.0 };
-    let input_pill_w = (pane_w - 36.0 - chrome_w).clamp(156.0, 430.0);
+    let mid_tools = pane_w >= 430.0;
+    let chrome_w = if wide_tools {
+        352.0
+    } else if mid_tools {
+        256.0
+    } else {
+        164.0
+    };
+    let input_pill_w = (pane_w - 32.0 - chrome_w).clamp(118.0, 430.0);
 
     let plus_btn = ToolbarButton::icon(
         "tb-plus",
@@ -1237,8 +1244,11 @@ fn render_normal_floating_toolbar(
         .configuration(ToolbarConfiguration::Floating)
         .color(ToolbarColor::Vibrant)
         .elevated(true)
-        .item(plus_btn)
-        .item(camera_btn);
+        .item(plus_btn);
+
+    if mid_tools {
+        toolbar = toolbar.item(camera_btn);
+    }
 
     if wide_tools {
         let attach_btn = ToolbarButton::icon(
@@ -1267,8 +1277,11 @@ fn render_normal_floating_toolbar(
         toolbar = toolbar.item(attach_btn).item(fx_btn);
     }
 
+    if mid_tools {
+        toolbar = toolbar.item(voice_wave_btn);
+    }
+
     toolbar
-        .item(voice_wave_btn)
         .item(nested_input_pill)
         .fab(action_fab)
         .into_any_element()

@@ -155,11 +155,12 @@ fn mini_dot(bg: Rgba, fg: Rgba, ch: SharedString, _ring: Rgba) -> Div {
 }
 
 /// True 2D Scattered M3 Expressive Constellation Collage for active group headers
-/// (matching the "Music night out" scattered shape + avatar cluster in the reference).
+/// (scalable so wide headers showcase larger expressive avatars while narrow headers stay clean).
 pub fn render_header_constellation(
     members: &[(String, u8)],
     shape_step: usize,
     surface_bg: Rgba,
+    scale: f32,
 ) -> Div {
     let pick_initials = |idx: usize, fallback: &'static str| -> SharedString {
         members
@@ -176,31 +177,32 @@ pub fn render_header_constellation(
     let s2 = CONSTELLATION_SHAPES[(shape_step + 2) % 5];
     let s3 = CONSTELLATION_SHAPES[(shape_step + 3) % 5];
     let s4 = CONSTELLATION_SHAPES[(shape_step + 4) % 5];
+    let k = scale.clamp(0.85, 1.4);
 
     div()
         .relative()
-        .w(px(176.0))
-        .h(px(68.0))
+        .w(px(176.0 * k))
+        .h(px(68.0 * k))
         .flex_shrink_0()
         // 1. Center hero circular avatar (member 0)
         .child(
-            div().absolute().left(px(66.0)).top(px(14.0)).child(
+            div().absolute().left(px(66.0 * k)).top(px(14.0 * k)).child(
                 render_tonal_avatar(
                     "hc-av-0",
                     pick_initials(0, "AX"),
                     pick_slot(0, 0),
-                    40.0,
+                    40.0 * k,
                     Some(surface_bg),
                 ),
             ),
         )
         // 2. Top-left scalloped M3 shape monogram (member 1)
         .child(
-            div().absolute().left(px(25.0)).top(px(2.0)).child(
+            div().absolute().left(px(25.0 * k)).top(px(2.0 * k)).child(
                 shape_monogram_badge(
                     "hc-sh-1",
                     s0,
-                    30.0,
+                    30.0 * k,
                     ColorRole::TERTIARY,
                     ColorRole::ON_TERTIARY,
                     Some(pick_initials(1, "JK")),
@@ -209,23 +211,23 @@ pub fn render_header_constellation(
         )
         // 3. Mid-left circular avatar (member 2)
         .child(
-            div().absolute().left(px(10.0)).top(px(32.0)).child(
+            div().absolute().left(px(10.0 * k)).top(px(32.0 * k)).child(
                 render_tonal_avatar(
                     "hc-av-2",
                     pick_initials(2, "MR"),
                     pick_slot(2, 2),
-                    26.0,
+                    26.0 * k,
                     Some(surface_bg),
                 ),
             ),
         )
         // 4. Bottom-left decorative M3 spark
         .child(
-            div().absolute().left(px(43.0)).top(px(46.0)).child(
+            div().absolute().left(px(43.0 * k)).top(px(46.0 * k)).child(
                 shape_monogram_badge(
                     "hc-sp-3",
                     s1,
-                    18.0,
+                    18.0 * k,
                     ColorRole::PRIMARY,
                     ColorRole::ON_PRIMARY,
                     None,
@@ -234,11 +236,11 @@ pub fn render_header_constellation(
         )
         // 5. Top-center small decorative clover
         .child(
-            div().absolute().left(px(60.0)).top(px(0.0)).child(
+            div().absolute().left(px(60.0 * k)).top(px(0.0)).child(
                 shape_monogram_badge(
                     "hc-sp-4",
                     s2,
-                    15.0,
+                    15.0 * k,
                     ColorRole::SECONDARY,
                     ColorRole::ON_SECONDARY,
                     None,
@@ -247,23 +249,23 @@ pub fn render_header_constellation(
         )
         // 6. Top-right circular avatar (member 3)
         .child(
-            div().absolute().left(px(105.0)).top(px(3.0)).child(
+            div().absolute().left(px(105.0 * k)).top(px(3.0 * k)).child(
                 render_tonal_avatar(
                     "hc-av-5",
                     pick_initials(3, "LO"),
                     pick_slot(3, 1),
-                    27.0,
+                    27.0 * k,
                     Some(surface_bg),
                 ),
             ),
         )
         // 7. Mid-right flower badge (member 4)
         .child(
-            div().absolute().left(px(111.0)).top(px(27.0)).child(
+            div().absolute().left(px(111.0 * k)).top(px(27.0 * k)).child(
                 shape_monogram_badge(
                     "hc-sh-6",
                     s4,
-                    33.0,
+                    33.0 * k,
                     ColorRole::PRIMARY_CONTAINER,
                     ColorRole::ON_PRIMARY_CONTAINER,
                     Some(pick_initials(4, "SK")),
@@ -272,23 +274,23 @@ pub fn render_header_constellation(
         )
         // 8. Bottom-right small circular avatar (member 5)
         .child(
-            div().absolute().left(px(93.0)).top(px(47.0)).child(
+            div().absolute().left(px(93.0 * k)).top(px(47.0 * k)).child(
                 render_tonal_avatar(
                     "hc-av-7",
                     pick_initials(5, "+"),
                     pick_slot(5, 4),
-                    21.0,
+                    21.0 * k,
                     Some(surface_bg),
                 ),
             ),
         )
         // 9. Far-right trailing burst
         .child(
-            div().absolute().left(px(147.0)).top(px(15.0)).child(
+            div().absolute().left(px(147.0 * k)).top(px(15.0 * k)).child(
                 shape_monogram_badge(
                     "hc-sp-8",
                     s3,
-                    16.0,
+                    16.0 * k,
                     ColorRole::TERTIARY,
                     ColorRole::ON_TERTIARY,
                     None,

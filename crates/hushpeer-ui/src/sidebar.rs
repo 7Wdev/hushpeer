@@ -70,11 +70,13 @@ pub fn render_sidebar(
         })
         .collect();
 
+    let sb_w = crate::app::sidebar_width_for(app.last_viewport_w);
+
     div()
         .flex()
         .flex_col()
         .when(compact, |d| d.w_full())
-        .when(!compact, |d| d.w(px(332.0)).rounded(px(26.0)))
+        .when(!compact, |d| d.w(px(sb_w)).rounded(px(26.0)))
         .h_full()
         .min_h_0()
         .bg(blend(
@@ -95,7 +97,8 @@ pub fn render_sidebar(
                 .px(px(4.0))
                 .child(
                     div()
-                        .text_size(px(23.0))
+                        .font_family(crate::brand_font_family())
+                        .text_size(px(27.0))
                         .font_weight(FontWeight::EXTRA_BOLD)
                         .text_color(color(ColorRole::ON_SURFACE))
                         .child("Hushpeer"),

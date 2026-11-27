@@ -183,8 +183,9 @@ pub fn render_info_drawer(
                             })
                             .child(
                                 div()
-                                    .text_size(px(17.0))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_family(crate::brand_font_family())
+                                    .text_size(px(19.5))
+                                    .font_weight(FontWeight::EXTRA_BOLD)
                                     .text_color(color(ColorRole::ON_SURFACE))
                                     .child(title),
                             )
