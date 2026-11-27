@@ -1,4 +1,8 @@
-# Pulse Chat — Unified Multiplatform Material 3 Expressive GPU Chat
+<p align="center">
+  <img src="assets/logo.png" alt="Hushpeer Logo" width="140" />
+</p>
+
+# Hushpeer (Pulse Chat) — Unified Multiplatform Material 3 Expressive GPU Chat
 
 A single unified Rust UI built with **GPUI**, **Longbridge `gpui-kit`**, and **`gpui-kit-material`** (Material 3 Expressive), targeting **Windows, Linux, Android, macOS, and iOS**.
 
