@@ -546,13 +546,12 @@ fn render_emoji_studio(
         .flex()
         .flex_col()
         .w(px(picker_w))
-        .rounded(px(26.0))
+        .rounded(px(28.0))
         .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
         .border_1()
-        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.55))
+        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.48))
         .shadow(elevation::level(4))
-        .overflow_hidden()
-        // 1. Top Search & Close Strip
+        // 1. Top Search & Close Strip (inherits outer rounded card bg so top corners never bleed)
         .child(
             div()
                 .flex()
@@ -561,7 +560,6 @@ fn render_emoji_studio(
                 .px(px(12.0))
                 .pt(px(12.0))
                 .pb(px(6.0))
-                .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
                 .child(div().flex_1().min_w_0().child(search_field))
                 .child(
                     IconButton::new("close-emoji-picker", Symbol::CLOSE, "Close emoji picker")
@@ -615,6 +613,13 @@ fn render_emoji_studio(
                         ),
                 ),
         )
+        // Hairline divider before preview footer
+        .child(
+            div()
+                .w_full()
+                .h(px(1.0))
+                .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.28)),
+        )
         // 3. Live Preview & Skin Tone Selector Footer
         .child(
             div()
@@ -625,8 +630,6 @@ fn render_emoji_studio(
                 .px(px(14.0))
                 .py(px(8.0))
                 .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
-                .border_t_1()
-                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
                 .child(
                     div()
                         .flex()
@@ -688,15 +691,21 @@ fn render_emoji_studio(
                         })),
                 ),
         )
-        // 4. Bottom Material 3 Category Icon Dock with Spring-Gliding Pill Indicator
+        // Hairline divider before bottom dock
         .child(
             div()
                 .w_full()
-                .px(px(8.0))
-                .py(px(6.0))
+                .h(px(1.0))
+                .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.28)),
+        )
+        // 4. Bottom Material 3 Category Icon Dock (concentric rounded_b matches outer 28px - 1px border)
+        .child(
+            div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded_b(px(27.0))
                 .bg(color(ColorRole::SURFACE_CONTAINER))
-                .border_t_1()
-                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
                 .child(
                     div()
                         .relative()
@@ -814,10 +823,10 @@ fn render_attach_hub(
         .w(px(hub_w))
         .p(px(16.0))
         .gap(px(12.0))
-        .rounded(px(26.0))
+        .rounded(px(28.0))
         .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
         .border_1()
-        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.55))
+        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.48))
         .shadow(elevation::level(4))
         .child(
             div()

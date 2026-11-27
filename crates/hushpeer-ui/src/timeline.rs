@@ -17,7 +17,7 @@ use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
-use gpui_kit_material::theme::color;
+use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{
     AttachmentData, ChainPos, ConvId, ConvKind, DeliveryState, MsgId, MsgKind, REACTION_EMOJIS,
@@ -112,6 +112,7 @@ pub fn render_timeline_pane(
             .unwrap_or_default(),
     };
 
+    let pin_count = conv.pinned_msg_ids.len();
     let latest_pin = conv.pinned_msg_ids.last().and_then(|pid| {
         conv.find_msg_index(MsgId(*pid)).map(|idx| {
             let m = &conv.messages[idx];
@@ -119,6 +120,22 @@ pub fn render_timeline_pane(
             (idx, summarize_message_preview(m.kind(), raw))
         })
     });
+
+    let pin_t = motion::token_value(
+        "pinned-pill-t",
+        if latest_pin.is_some() { 1.0 } else { 0.0 },
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
+    let pin_alpha = motion::token_value(
+        "pinned-pill-a",
+        if latest_pin.is_some() { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
 
     let show_jump_bottom = !app.timeline_list.is_following_tail() && msg_total > 10;
     let jump_vis = motion::token_value(
@@ -136,6 +153,7 @@ pub fn render_timeline_pane(
 
     let has_extra_bars = app.reply_to.is_some() || !app.staged_attachments.is_empty();
     let bottom_pad = if has_extra_bars { px(156.0) } else { px(104.0) };
+    let top_pad = if latest_pin.is_some() { px(68.0) } else { px(20.0) };
 
     app.rendered_counter.set(0);
     let view = cx.entity();
@@ -148,10 +166,15 @@ pub fn render_timeline_pane(
     })
     .size_full()
     .min_h_0()
-    .pt(px(14.0))
+    .pt(top_pad)
     .pb(bottom_pad);
 
     let surface_bg = color(ColorRole::SURFACE);
+    let header_bg = blend(
+        color(ColorRole::SURFACE_CONTAINER_HIGH),
+        color(ColorRole::SECONDARY_CONTAINER),
+        0.42,
+    );
     let thumb_idle = color(ColorRole::ON_SURFACE_VARIANT).opacity(0.38);
     let thumb_hover = color(ColorRole::PRIMARY).opacity(0.85);
     let thumb_active = color(ColorRole::PRIMARY);
@@ -164,6 +187,22 @@ pub fn render_timeline_pane(
         .w_full()
         .overflow_hidden()
         .child(message_list)
+        // Soft top fade veil (concentric with 30px top curves) so messages dissolve cleanly under the floating pinned pill
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top_0()
+                .h(px(52.0))
+                .rounded_tl(px(30.0))
+                .rounded_tr(px(30.0))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(surface_bg.opacity(0.92), 0.0),
+                    linear_color_stop(surface_bg.opacity(0.0), 1.0),
+                )),
+        )
         .child(
             div()
                 .absolute()
@@ -180,7 +219,10 @@ pub fn render_timeline_pane(
         .child(
             div()
                 .absolute()
-                .inset_0()
+                .top(px(28.0))
+                .bottom(px(6.0))
+                .left_0()
+                .right_0()
                 .child(
                     Scrollbar::vertical(&app.timeline_list)
                         .id("chat-timeline-scrollbar")
@@ -289,9 +331,9 @@ pub fn render_timeline_pane(
                 this.end_pointer_press(window, cx);
             }),
         )
-        .bg(surface_bg)
+        .bg(header_bg)
         .overflow_hidden()
-        // Balanced 3-Column Expressive Header with 2D Scattered Constellation
+        // Tinted Expressive Crown Header (extends downward around the 30px rounded-top chat canvas!)
         .child(
             div()
                 .flex()
@@ -300,25 +342,31 @@ pub fn render_timeline_pane(
                 .w_full()
                 .px(px(18.0))
                 .pt(px(12.0))
-                .pb(px(10.0))
-                .bg(color(ColorRole::SURFACE_CONTAINER_LOW).opacity(0.65))
-                .border_b_1()
-                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
+                .pb(px(14.0))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .min_w(px(if compact { 48.0 } else { 92.0 }))
+                        .min_w(px(if compact { 48.0 } else { 96.0 }))
                         .pt(px(4.0))
                         .gap(px(6.0))
                         .when(compact, |d| {
                             d.child(
-                                IconButton::new("chat-back-btn", Symbol::ARROW_BACK, "Back to chats")
-                                    .variant(IconButtonVariant::Tonal)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.mobile_in_chat = false;
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .rounded_full()
+                                    .bg(surface_bg.opacity(0.62))
+                                    .child(
+                                        IconButton::new(
+                                            "chat-back-btn",
+                                            Symbol::ARROW_BACK,
+                                            "Back to chats",
+                                        )
+                                        .variant(IconButtonVariant::Standard)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mobile_in_chat = false;
+                                            cx.notify();
+                                        })),
+                                    ),
                             )
                         }),
                 )
@@ -337,7 +385,7 @@ pub fn render_timeline_pane(
                             cx.notify();
                         }))
                         .child(if is_group {
-                            render_header_constellation(&constellation_members, shape_step, surface_bg)
+                            render_header_constellation(&constellation_members, shape_step, header_bg)
                                 .into_any_element()
                         } else {
                             let (initials, slot) = constellation_members
@@ -350,7 +398,13 @@ pub fn render_timeline_pane(
                                 .items_center()
                                 .justify_center()
                                 .mb(px(2.0))
-                                .child(render_tonal_avatar("hdr-dm-av", initials, slot, 44.0, Some(surface_bg)))
+                                .child(render_tonal_avatar(
+                                    "hdr-dm-av",
+                                    initials,
+                                    slot,
+                                    44.0,
+                                    Some(header_bg),
+                                ))
                                 .child(
                                     div().ml(px(-10.0)).mt(px(22.0)).child(
                                         MaterialShape::new("hdr-dm-shape", ShapeKind::Sunny)
@@ -392,47 +446,79 @@ pub fn render_timeline_pane(
                 .child({
                     let view_search = cx.entity();
                     let view_info = cx.entity();
+                    let search_on = app.in_chat_search_open;
+                    let info_on = app.show_info_drawer;
                     div()
                         .flex()
                         .items_center()
                         .justify_end()
-                        .min_w(px(if compact { 88.0 } else { 92.0 }))
+                        .min_w(px(if compact { 88.0 } else { 96.0 }))
                         .pt(px(4.0))
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .child(
-                            IconButton::new("hdr-search", Symbol::SEARCH, "Search messages")
-                                .variant(IconButtonVariant::Tonal)
-                                .toggle(true)
-                                .selected(app.in_chat_search_open)
-                                .on_change(move |on, _, window, cx| {
-                                    view_search.update(cx, |this, cx| {
-                                        this.in_chat_search_open = on;
-                                        if on {
-                                            this.in_chat_search_state.update(cx, |s, cx| {
-                                                s.focus(window, cx);
-                                            });
+                            div()
+                                .rounded_full()
+                                .when(!search_on, |d| {
+                                    d.bg(surface_bg.opacity(0.62))
+                                        .border_1()
+                                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
+                                })
+                                .child(
+                                    IconButton::new("hdr-search", Symbol::SEARCH, "Search messages")
+                                        .variant(if search_on {
+                                            IconButtonVariant::Filled
                                         } else {
-                                            this.search_hits.clear();
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
+                                            IconButtonVariant::Standard
+                                        })
+                                        .toggle(true)
+                                        .selected(search_on)
+                                        .on_change(move |on, _, window, cx| {
+                                            view_search.update(cx, |this, cx| {
+                                                this.in_chat_search_open = on;
+                                                if on {
+                                                    this.in_chat_search_state.update(cx, |s, cx| {
+                                                        s.focus(window, cx);
+                                                    });
+                                                } else {
+                                                    this.search_hits.clear();
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
                         )
                         .child(
-                            IconButton::new("hdr-info", Symbol::INFO, "Conversation details")
-                                .variant(IconButtonVariant::Tonal)
-                                .toggle(true)
-                                .selected(app.show_info_drawer)
-                                .on_change(move |on, _, _, cx| {
-                                    view_info.update(cx, |this, cx| {
-                                        this.show_info_drawer = on;
-                                        cx.notify();
-                                    });
-                                }),
+                            div()
+                                .rounded_full()
+                                .when(!info_on, |d| {
+                                    d.bg(surface_bg.opacity(0.62))
+                                        .border_1()
+                                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
+                                })
+                                .child(
+                                    IconButton::new(
+                                        "hdr-info",
+                                        Symbol::INFO,
+                                        "Conversation details",
+                                    )
+                                    .variant(if info_on {
+                                        IconButtonVariant::Filled
+                                    } else {
+                                        IconButtonVariant::Standard
+                                    })
+                                    .toggle(true)
+                                    .selected(info_on)
+                                    .on_change(move |on, _, _, cx| {
+                                        view_info.update(cx, |this, cx| {
+                                            this.show_info_drawer = on;
+                                            cx.notify();
+                                        });
+                                    }),
+                                ),
                         )
                 }),
         )
-        // Spring-Animated Collapsible In-Chat Search Bar
+        // Spring-Animated Collapsible In-Chat Search Bar inside the Tinted Header Crown
         .when(search_t > 0.015, |d| {
             let hit_count = app.search_hits.len();
             let cur_display = if hit_count == 0 {
@@ -454,9 +540,7 @@ pub fn render_timeline_pane(
                             .gap(px(8.0))
                             .h(px(56.0))
                             .px(px(16.0))
-                            .bg(color(ColorRole::SURFACE_CONTAINER))
-                            .border_b_1()
-                            .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.3))
+                            .pb(px(6.0))
                             .child(
                                 div().flex_1().min_w_0().child(
                                     SearchField::new(&app.in_chat_search_state)
@@ -503,153 +587,236 @@ pub fn render_timeline_pane(
                     ),
             )
         })
-        // Inset Floating Pinned Message Card
-        .when_some(latest_pin, |d, (pin_idx, pin_text)| {
-            d.child(
-                div()
-                    .id("pinned-banner")
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .mx(px(20.0))
-                    .mt(px(8.0))
-                    .mb(px(2.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(14.0))
-                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                    .border_1()
-                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.45))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.jump_to_message_index(pin_idx, cx);
-                    }))
-                    .child(
+        // Curved Top-Edge Chat Space Nested Inside the Header Frame
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(surface_bg)
+                .rounded_tl(px(30.0))
+                .rounded_tr(px(30.0))
+                .overflow_hidden()
+                // Virtualized Timeline List with Interactive Material Vertical Scrollbar
+                .child(timeline_viewport)
+                // Sleek Floating M3 Expressive Pinned Message Capsule (top-center over timeline)
+                .when_some(latest_pin, |d, (pin_idx, pin_text)| {
+                    if pin_t <= 0.015 {
+                        return d;
+                    }
+                    let drop_y = ((1.0 - pin_t) * -12.0).clamp(-16.0, 4.0);
+                    let pill_bg = blend(
+                        color(ColorRole::SURFACE_CONTAINER_HIGHEST),
+                        color(ColorRole::PRIMARY_CONTAINER),
+                        0.16,
+                    );
+                    d.child(
                         div()
-                            .w(px(3.0))
-                            .h(px(18.0))
-                            .rounded_full()
-                            .bg(color(ColorRole::PRIMARY)),
+                            .absolute()
+                            .top(px(12.0 + drop_y))
+                            .left_0()
+                            .right_0()
+                            .px(px(20.0))
+                            .flex()
+                            .justify_center()
+                            .opacity(pin_alpha)
+                            .child(
+                                div()
+                                    .id("pinned-banner")
+                                    .flex()
+                                    .items_center()
+                                    .w_full()
+                                    .max_w(px(460.0))
+                                    .gap(px(10.0))
+                                    .pl(px(8.0))
+                                    .pr(px(8.0))
+                                    .py(px(6.5))
+                                    .rounded_full()
+                                    .bg(pill_bg)
+                                    .border_1()
+                                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.42))
+                                    .shadow(elevation::level(2))
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                                            .border_color(color(ColorRole::PRIMARY).opacity(0.55))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.jump_to_message_index(pin_idx, cx);
+                                    }))
+                                    // Circular tonal pin emblem
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .size(px(30.0))
+                                            .rounded_full()
+                                            .bg(color(ColorRole::PRIMARY_CONTAINER))
+                                            .child(
+                                                gpui_kit_material::icons::Icon::from(Symbol::KEEP)
+                                                    .size(px(15.0))
+                                                    .color(color(ColorRole::ON_PRIMARY_CONTAINER)),
+                                            ),
+                                    )
+                                    // Two-line compact label + message preview
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(0.5))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(color(ColorRole::PRIMARY))
+                                                            .child("Pinned message"),
+                                                    )
+                                                    .when(pin_count > 1, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .px(px(6.0))
+                                                                .py(px(0.5))
+                                                                .rounded_full()
+                                                                .bg(color(
+                                                                    ColorRole::SECONDARY_CONTAINER,
+                                                                ))
+                                                                .text_size(px(9.5))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(color(
+                                                                    ColorRole::ON_SECONDARY_CONTAINER,
+                                                                ))
+                                                                .child(format!("{pin_count}")),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(color(ColorRole::ON_SURFACE))
+                                                    .child(pin_text),
+                                            ),
+                                    )
+                                    // Crisp circular jump-up chevron
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .size(px(28.0))
+                                            .rounded_full()
+                                            .bg(color(ColorRole::SECONDARY_CONTAINER))
+                                            .child(
+                                                gpui_kit_material::icons::Icon::from(
+                                                    Symbol::KEYBOARD_ARROW_UP,
+                                                )
+                                                .size(px(17.0))
+                                                .color(color(ColorRole::ON_SECONDARY_CONTAINER)),
+                                            ),
+                                    ),
+                            ),
                     )
-                    .child(
-                        gpui_kit_material::icons::Icon::from(Symbol::KEEP)
-                            .size(px(15.0))
-                            .color(color(ColorRole::PRIMARY)),
-                    )
-                    .child(
+                })
+                // Floating Animated M3 Expressive 3-Dot Typing Pill
+                .when_some(typer_info, |d, (initials, slot, name)| {
+                    d.child(
                         div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(color(ColorRole::PRIMARY))
-                            .child("Pinned"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(ColorRole::ON_SURFACE))
-                            .child(pin_text),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(color(ColorRole::SECONDARY_CONTAINER))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(ColorRole::ON_SECONDARY_CONTAINER))
-                            .child("Jump"),
-                    ),
-            )
-        })
-        // Virtualized Timeline List with Interactive Material Vertical Scrollbar
-        .child(timeline_viewport)
-        // Floating Animated M3 Expressive 3-Dot Typing Pill
-        .when_some(typer_info, |d, (initials, slot, name)| {
-            d.child(
-                div()
-                    .absolute()
-                    .left(px(28.0))
-                    .bottom(px(88.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(render_tonal_avatar("typing-av", initials, slot, 26.0, None))
-                    .child(
-                        div()
+                            .absolute()
+                            .left(px(28.0))
+                            .bottom(px(88.0))
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded_full()
-                            .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                            .border_1()
-                            .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.45))
-                            .shadow_md()
+                            .gap(px(8.0))
+                            .child(render_tonal_avatar("typing-av", initials, slot, 26.0, None))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .child(typing_dot(0))
-                                    .child(typing_dot(1))
-                                    .child(typing_dot(2)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                    .child(format!("{name} is replying")),
+                                    .gap(px(6.0))
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .rounded_full()
+                                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                                    .border_1()
+                                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.45))
+                                    .shadow_md()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(typing_dot(0))
+                                            .child(typing_dot(1))
+                                            .child(typing_dot(2)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                            .child(format!("{name} is replying")),
+                                    ),
                             ),
-                    ),
-            )
-        })
-        // Animated Floating Jump-to-Latest FAB
-        .when(jump_vis > 0.02, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .bottom(px(88.0 + jump_vis * 10.0))
-                    .right(px(28.0))
-                    .opacity(jump_vis.clamp(0.0, 1.0))
-                    .child(
-                        Fab::new("jump-bottom-fab", Symbol::ARROW_DOWNWARD, "Jump to latest")
-                            .size(FabSize::Small)
-                            .color(FabColor::SecondaryContainer)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.timeline_list.set_follow_mode(FollowMode::Tail);
-                                this.timeline_list.scroll_to_end();
+                    )
+                })
+                // Animated Floating Jump-to-Latest FAB
+                .when(jump_vis > 0.02, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom(px(88.0 + jump_vis * 10.0))
+                            .right(px(28.0))
+                            .opacity(jump_vis.clamp(0.0, 1.0))
+                            .child(
+                                Fab::new(
+                                    "jump-bottom-fab",
+                                    Symbol::ARROW_DOWNWARD,
+                                    "Jump to latest",
+                                )
+                                .size(FabSize::Small)
+                                .color(FabColor::SecondaryContainer)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.timeline_list.set_follow_mode(FollowMode::Tail);
+                                    this.timeline_list.scroll_to_end();
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                })
+                // Transparent click-outside backdrop to smoothly dismiss Emoji Studio / Attach Hub
+                .when(popover_backdrop_open, |d| {
+                    d.child(
+                        div()
+                            .id("composer-popover-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.emoji_picker_open = false;
+                                this.fx_tray_open = false;
                                 cx.notify();
                             })),
-                    ),
-            )
-        })
-        // Transparent click-outside backdrop to smoothly dismiss Emoji Studio / Attach Hub
-        .when(popover_backdrop_open, |d| {
-            d.child(
-                div()
-                    .id("composer-popover-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        this.emoji_picker_open = false;
-                        this.fx_tray_open = false;
-                        cx.notify();
-                    })),
-            )
-        })
-        // Floating M3 Expressive Message Toolbar & Live Voice Recorder
-        .child(crate::composer::render_floating_composer(
-            app, pane_w, window, cx,
-        ))
+                    )
+                })
+                // Floating M3 Expressive Message Toolbar & Live Voice Recorder
+                .child(crate::composer::render_floating_composer(
+                    app, pane_w, window, cx,
+                )),
+        )
         // Floating Right-Click / Long-Press M3 Expressive Context Menu Overlay (Bi-directional Spring)
         .when_some(ctx_overlay, |d, (mid, pos, is_pinned)| {
             d.child(render_context_menu_overlay(
@@ -1539,8 +1706,13 @@ fn render_context_menu_overlay(
     let pane_left = if compact { 0.0 } else { 420.0 };
     let right_drawer = if drawer_open_inline { 344.0 } else { 0.0 };
     let pane_w = (vp_w - pane_left - right_drawer).max(280.0);
+    let top_chrome = if cfg!(not(any(target_os = "android", target_os = "ios"))) {
+        crate::TITLE_BAR_HEIGHT
+    } else {
+        0.0
+    };
     let px_x = (f32::from(window_pos.x) - pane_left).clamp(14.0, (pane_w - 282.0).max(14.0));
-    let px_y = f32::from(window_pos.y).clamp(68.0, (vp_h - 320.0).max(96.0));
+    let px_y = (f32::from(window_pos.y) - top_chrome).clamp(68.0, (vp_h - top_chrome - 320.0).max(96.0));
     let sp = motion::curve(MotionToken::FastSpatial);
     let slide_y = ((1.0 - ctx_t) * 14.0).clamp(-6.0, 18.0);
 
@@ -1615,7 +1787,7 @@ fn render_context_menu_overlay(
                         .flex_col()
                         .p(px(8.0))
                         .gap(px(3.0))
-                        .rounded(px(22.0))
+                        .rounded(px(24.0))
                         .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
                         .border_1()
                         .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.6))

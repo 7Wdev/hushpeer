@@ -27,6 +27,7 @@ gpui-kit-material = { path = "vendor/gpui-kit-material/material", default-featur
     "navigation",
     "selection",
     "shapes",
+    "window-chrome",
     "embedded-symbols",
 ] }
 gpui-kit-material-color = { path = "vendor/gpui-kit-material/color", default-features = false, features = ["dynamic"] }

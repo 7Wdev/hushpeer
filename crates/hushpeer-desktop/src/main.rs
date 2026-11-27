@@ -5,8 +5,9 @@
     windows_subsystem = "windows"
 )]
 
-use gpui::{Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{px, size};
 use gpui_kit::prelude::*;
+use gpui_kit_material::components::title_bar_window_options;
 use hushpeer_core::MsgKind;
 use hushpeer_ui::{HushpeerApp, ThemeController};
 use std::time::Duration;
@@ -17,6 +18,9 @@ fn main() {
     let preview_menu = args
         .iter()
         .find_map(|a| a.strip_prefix("--preview-menu=").map(str::to_string));
+    let preview_theme = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--preview-theme=").map(str::to_string));
 
     gpui_kit::application()
         .with_assets(hushpeer_ui::material_assets())
@@ -24,63 +28,82 @@ fn main() {
             let initial_theme = ThemeController::default();
             hushpeer_ui::init_hushpeer(cx, initial_theme);
 
-            let bounds = Bounds::centered(None, size(px(1220.0), px(800.0)), cx);
+            let options = title_bar_window_options(
+                "Hushpeer",
+                px(hushpeer_ui::TITLE_BAR_HEIGHT),
+                size(px(1220.0), px(800.0)),
+                cx,
+            );
             let (_win_handle, app_entity) = gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("Hushpeer".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
+                options,
                 cx,
                 |window, cx| cx.new(|cx| HushpeerApp::new(initial_theme, window, cx)),
             )
             .expect("failed to open Hushpeer desktop window");
 
-            if let Some(menu_kind) = preview_menu.clone() {
+            if preview_menu.is_some() || preview_theme.is_some() {
                 let win_handle = _win_handle;
                 let app_for_menu = app_entity.clone();
+                let menu_opt = preview_menu.clone();
+                let theme_opt = preview_theme.clone();
                 cx.spawn(async move |cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(350))
                         .await;
                     let _ = win_handle.update(cx, |_, window, cx| {
-                        let _ = app_for_menu.update(cx, |app, cx| match menu_kind.as_str() {
-                            "emoji" => {
-                                app.emoji_picker_open = true;
-                                cx.notify();
+                        let _ = app_for_menu.update(cx, |app, cx| {
+                            if let Some(t) = theme_opt.as_deref() {
+                                use gpui_kit_material::color::themes::{ThemeId, ThemeMode};
+                                match t {
+                                    "light" => {
+                                        app.theme.theme_id = ThemeId::Baseline;
+                                        app.theme.mode = ThemeMode::Light;
+                                    }
+                                    "dark" => {
+                                        app.theme.theme_id = ThemeId::Expressive;
+                                        app.theme.mode = ThemeMode::Dark;
+                                    }
+                                    _ => {}
+                                }
+                                app.preview_theme_transition(window, cx);
                             }
-                            "attach" => {
-                                app.fx_tray_open = true;
-                                cx.notify();
-                            }
-                            "context" => {
-                                if let Some(mid) = app
-                                    .store
-                                    .conv(app.active_conv)
-                                    .and_then(|c| c.messages.last().map(|m| m.msg_id()))
-                                {
-                                    app.open_context_menu(
-                                        mid,
-                                        gpui::point(px(680.0), px(340.0)),
-                                        cx,
-                                    );
+                            if let Some(menu_kind) = menu_opt.as_deref() {
+                                match menu_kind {
+                                    "emoji" => {
+                                        app.emoji_picker_open = true;
+                                        cx.notify();
+                                    }
+                                    "attach" => {
+                                        app.fx_tray_open = true;
+                                        cx.notify();
+                                    }
+                                    "context" => {
+                                        if let Some(mid) = app
+                                            .store
+                                            .conv(app.active_conv)
+                                            .and_then(|c| c.messages.last().map(|m| m.msg_id()))
+                                        {
+                                            app.open_context_menu(
+                                                mid,
+                                                gpui::point(px(680.0), px(340.0)),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    "info" => {
+                                        app.show_info_drawer = true;
+                                        cx.notify();
+                                    }
+                                    "settings" => {
+                                        app.settings_dialog_open = true;
+                                        cx.notify();
+                                    }
+                                    "newchat" => {
+                                        app.open_new_chat_dialog(window, cx);
+                                    }
+                                    _ => {}
                                 }
                             }
-                            "info" => {
-                                app.show_info_drawer = true;
-                                cx.notify();
-                            }
-                            "settings" => {
-                                app.settings_dialog_open = true;
-                                cx.notify();
-                            }
-                            "newchat" => {
-                                app.open_new_chat_dialog(window, cx);
-                            }
-                            _ => {}
                         });
                     });
                 })
