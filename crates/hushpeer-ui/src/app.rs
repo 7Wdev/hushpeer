@@ -15,6 +15,7 @@ use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionScheme};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::color;
+use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{
     AttachmentData, ChatFilter, ChatStore, ComposerFxMode, ConvId, ConvKind, DeliveryState, MsgId,
     UserId, create_seeded_store, format_bytes, load_state, save_state, search_conversation,
@@ -119,6 +120,14 @@ pub struct HushpeerApp {
     pub featured_world_idx: usize,
     pub auto_reply_enabled: bool,
     pub reply_variation_step: usize,
+}
+
+/// Breakpoint below which Hushpeer switches to animated single-pane compact navigation.
+pub const COMPACT_BREAKPOINT_PX: f32 = 780.0;
+
+/// Fluid sidebar width for 2-pane / 3-pane desktop layouts so the chat pane always has generous room.
+pub fn sidebar_width_for(vp_w: f32) -> f32 {
+    if vp_w < 980.0 { 276.0 } else { 332.0 }
 }
 
 impl HushpeerApp {
@@ -290,15 +299,16 @@ impl HushpeerApp {
     }
 
     pub fn current_wrap_width(&self) -> f32 {
-        if self.last_viewport_w < 640.0 {
-            (self.last_viewport_w - 48.0).max(240.0)
+        if self.last_viewport_w < COMPACT_BREAKPOINT_PX {
+            (self.last_viewport_w - 64.0).max(240.0)
         } else {
-            let drawer_w = if self.show_info_drawer && self.last_viewport_w >= 1040.0 {
-                344.0
+            let sb_w = sidebar_width_for(self.last_viewport_w);
+            let drawer_w = if self.show_info_drawer && self.last_viewport_w >= 1100.0 {
+                352.0
             } else {
                 0.0
             };
-            (self.last_viewport_w - 88.0 - 332.0 - drawer_w - 64.0).max(280.0)
+            (self.last_viewport_w - 88.0 - sb_w - drawer_w - 72.0).max(280.0)
         }
     }
 
@@ -319,6 +329,9 @@ impl HushpeerApp {
         self.search_hits.clear();
         self.string_cache.clear();
         self.mobile_in_chat = true;
+        if self.last_viewport_w < COMPACT_BREAKPOINT_PX {
+            self.show_info_drawer = false;
+        }
         let count = self.store.conv(conv_id).map_or(0, |c| c.messages.len());
         self.timeline_list.reset_with_uniform_height(count, px(54.0));
         self.timeline_list.set_follow_mode(FollowMode::Tail);
@@ -1062,13 +1075,14 @@ impl HushpeerApp {
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::BOLD)
+                            .font_family(crate::brand_font_family())
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(color(ColorRole::ON_SURFACE))
                             .child("Hushpeer"),
                     ),
             )
-            // Center: Discord-style active conversation indicator (remains natively draggable!)
+            // Center: Discord-style active conversation indicator (auto-hides on ultra-narrow windows to stay crisp!)
             .child(
                 div()
                     .flex()
@@ -1076,35 +1090,37 @@ impl HushpeerApp {
                     .justify_center()
                     .flex_1()
                     .min_w_0()
-                    .px(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .max_w(px(300.0))
-                            .px(px(10.0))
-                            .py(px(3.0))
-                            .rounded_full()
-                            .bg(color(ColorRole::SURFACE_CONTAINER_LOW).opacity(0.75))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .size(px(6.5))
-                                    .rounded_full()
-                                    .bg(color(ColorRole::PRIMARY)),
-                            )
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                    .child(active_title),
-                            ),
-                    ),
+                    .px(px(10.0))
+                    .when(self.last_viewport_w >= 540.0, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .max_w(px(300.0))
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(color(ColorRole::SURFACE_CONTAINER_LOW).opacity(0.75))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .size(px(6.5))
+                                        .rounded_full()
+                                        .bg(color(ColorRole::PRIMARY)),
+                                )
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                        .child(active_title),
+                                ),
+                        )
+                    }),
             )
             // Right quick utility icons right beside Windows caption buttons
             .child(
@@ -1175,8 +1191,8 @@ impl Render for HushpeerApp {
         self.last_viewport_w = f32::from(vp.width).max(320.0);
         self.last_viewport_h = f32::from(vp.height).max(400.0);
 
-        let compact = self.last_viewport_w < 640.0;
-        let expanded = self.last_viewport_w >= 1040.0;
+        let compact = self.last_viewport_w < COMPACT_BREAKPOINT_PX;
+        let expanded = self.last_viewport_w >= 1100.0;
         let wrap_w = self.current_wrap_width();
 
         let unread_all = self.store.total_unread();
@@ -1213,47 +1229,169 @@ impl Render for HushpeerApp {
         };
 
         if compact {
-            let body: AnyElement = if self.mobile_in_chat {
-                if self.show_info_drawer {
-                    render_info_drawer(self, true, window, cx)
+            let vp_w = self.last_viewport_w;
+            let chat_t = motion::token_value(
+                "compact-chat-t",
+                if self.mobile_in_chat { 1.0 } else { 0.0 },
+                motion::MotionToken::DefaultSpatial,
+                window,
+                cx,
+            );
+            let chat_a = motion::token_value(
+                "compact-chat-a",
+                if self.mobile_in_chat { 1.0 } else { 0.0 },
+                motion::MotionToken::FastEffects,
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
+            let info_t = motion::token_value(
+                "compact-info-t",
+                if self.mobile_in_chat && self.show_info_drawer {
+                    1.0
                 } else {
-                    render_timeline_pane(self, true, wrap_w, window, cx)
-                }
-            } else {
-                render_sidebar(self, true, window, cx)
-            };
+                    0.0
+                },
+                motion::MotionToken::DefaultSpatial,
+                window,
+                cx,
+            );
+            let info_a = motion::token_value(
+                "compact-info-a",
+                if self.mobile_in_chat && self.show_info_drawer {
+                    1.0
+                } else {
+                    0.0
+                },
+                motion::MotionToken::FastEffects,
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
+
+            let show_list = chat_t < 0.995;
+            let show_chat = chat_t > 0.005;
+            let show_info = info_t > 0.005;
+
+            let list_el = show_list.then(|| render_sidebar(self, true, window, cx));
+            let chat_el = show_chat.then(|| render_timeline_pane(self, true, wrap_w, window, cx));
+            let info_el = show_info.then(|| render_info_drawer(self, true, window, cx));
+
+            let nav_h = (80.0 * (1.0 - chat_t)).clamp(0.0, 88.0);
+            let nav_alpha = (1.0 - chat_a).clamp(0.0, 1.0);
 
             let mut compact_root = div()
                 .relative()
                 .flex()
                 .flex_col()
                 .size_full()
-                .bg(root_bg);
+                .bg(root_bg)
+                .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "escape" {
+                        if this.context_menu.is_some()
+                            || this.emoji_picker_open
+                            || this.fx_tray_open
+                            || this.voice_recording.is_some()
+                        {
+                            this.context_menu = None;
+                            this.emoji_picker_open = false;
+                            this.fx_tray_open = false;
+                            this.voice_recording = None;
+                        } else if this.show_info_drawer {
+                            this.show_info_drawer = false;
+                        } else if this.mobile_in_chat {
+                            this.mobile_in_chat = false;
+                        }
+                        cx.notify();
+                    }
+                }));
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 compact_root = compact_root.child(self.render_desktop_title_bar(cx));
             }
             return compact_root
-                .child(div().flex_1().min_h_0().w_full().child(body))
-                .when(!self.mobile_in_chat, |d| {
+                // Animated Spring Stage: Chats Menu <-> Active Chat <-> Conversation Info
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        // Layer 1: Chats Menu (slides left with tactile parallax as chat enters)
+                        .when_some(list_el, |stage, el| {
+                            let shift_x = -vp_w * 0.22 * chat_t.clamp(0.0, 1.15);
+                            stage.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(shift_x))
+                                    .w_full()
+                                    .opacity((1.0 - 0.42 * chat_a).clamp(0.0, 1.0))
+                                    .child(el),
+                            )
+                        })
+                        // Layer 2: Active Chat (springs in from right; parallaxes left when Info opens)
+                        .when_some(chat_el, |stage, el| {
+                            let enter_x = vp_w * (1.0 - chat_t);
+                            let shift_info = -vp_w * 0.20 * info_t.clamp(0.0, 1.15);
+                            let x = enter_x + shift_info;
+                            let moving = chat_t < 0.99 || info_t > 0.01;
+                            stage.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(x))
+                                    .w_full()
+                                    .opacity((1.0 - 0.35 * info_a).clamp(0.0, 1.0))
+                                    .when(moving, |d| d.shadow(elevation::level(4)))
+                                    .child(el),
+                            )
+                        })
+                        // Layer 3: Conversation Info (springs in from right over the active chat)
+                        .when_some(info_el, |stage, el| {
+                            let x = vp_w * (1.0 - info_t);
+                            stage.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(x))
+                                    .w_full()
+                                    .shadow(elevation::level(4))
+                                    .child(el),
+                            )
+                        }),
+                )
+                // Spring-collapsing Bottom NavigationBar
+                .when(nav_h > 1.0, |d| {
                     d.child(
-                        NavigationBar::new("mobile-nav-bar", "Navigation")
-                            .items(nav_items.clone())
-                            .selected(selected_nav)
-                            .on_change(cx.listener(|this, val: &SharedString, _, cx| {
-                                if val.as_ref() == "settings" {
-                                    this.settings_dialog_open = true;
-                                } else {
-                                    this.settings_dialog_open = false;
-                                    this.nav_tab = match val.as_ref() {
-                                        "direct" => "direct",
-                                        "groups" => "groups",
-                                        _ => "all",
-                                    };
-                                    this.mobile_in_chat = false;
-                                }
-                                cx.notify();
-                            })),
+                        div()
+                            .w_full()
+                            .h(px(nav_h))
+                            .overflow_hidden()
+                            .opacity(nav_alpha)
+                            .child(
+                                NavigationBar::new("mobile-nav-bar", "Navigation")
+                                    .items(nav_items.clone())
+                                    .selected(selected_nav)
+                                    .on_change(cx.listener(|this, val: &SharedString, _, cx| {
+                                        if val.as_ref() == "settings" {
+                                            this.settings_dialog_open = true;
+                                        } else {
+                                            this.settings_dialog_open = false;
+                                            this.nav_tab = match val.as_ref() {
+                                                "direct" => "direct",
+                                                "groups" => "groups",
+                                                _ => "all",
+                                            };
+                                            this.mobile_in_chat = false;
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                 })
                 .child(render_new_chat_dialog(self, window, cx))

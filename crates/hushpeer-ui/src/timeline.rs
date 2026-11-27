@@ -146,10 +146,13 @@ pub fn render_timeline_pane(
         cx,
     );
 
-    let drawer_inline = app.show_info_drawer && app.last_viewport_w >= 1040.0;
-    let pane_left = if compact { 0.0 } else { 420.0 };
-    let right_drawer = if drawer_inline { 344.0 } else { 0.0 };
-    let pane_w = (app.last_viewport_w - pane_left - right_drawer).max(300.0);
+    let drawer_inline = app.show_info_drawer && app.last_viewport_w >= 1100.0;
+    let sb_w = crate::app::sidebar_width_for(app.last_viewport_w);
+    let pane_left = if compact { 0.0 } else { 88.0 + sb_w + 24.0 };
+    let right_drawer = if drawer_inline { 352.0 } else { 0.0 };
+    let pane_w = (app.last_viewport_w - pane_left - right_drawer).max(280.0);
+    let narrow_hdr = pane_w < 460.0;
+    let constellation_scale = if narrow_hdr { 1.0 } else { 1.24 };
 
     let has_extra_bars = app.reply_to.is_some() || !app.staged_attachments.is_empty();
     let bottom_pad = if has_extra_bars { px(156.0) } else { px(104.0) };
@@ -332,21 +335,29 @@ pub fn render_timeline_pane(
         .bg(header_bg)
         .when(!compact, |d| d.rounded(px(26.0)))
         .overflow_hidden()
-        // Tinted Expressive Crown Header (extends downward around the 30px rounded-top chat canvas!)
+        // Tinted Expressive Crown Header (extends downward around the curved chat canvas!)
         .child(
             div()
                 .flex()
                 .items_start()
                 .justify_between()
                 .w_full()
-                .px(px(18.0))
+                .px(px(if narrow_hdr { 12.0 } else { 18.0 }))
                 .pt(px(12.0))
-                .pb(px(14.0))
+                .pb(px(13.0))
+                .gap(px(6.0))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .min_w(px(if compact { 48.0 } else { 96.0 }))
+                        .flex_shrink_0()
+                        .min_w(px(if compact {
+                            44.0
+                        } else if narrow_hdr {
+                            0.0
+                        } else {
+                            92.0
+                        }))
                         .pt(px(4.0))
                         .gap(px(6.0))
                         .when(compact, |d| {
@@ -354,6 +365,8 @@ pub fn render_timeline_pane(
                                 div()
                                     .rounded_full()
                                     .bg(surface_bg.opacity(0.62))
+                                    .border_1()
+                                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
                                     .child(
                                         IconButton::new(
                                             "chat-back-btn",
@@ -363,6 +376,7 @@ pub fn render_timeline_pane(
                                         .variant(IconButtonVariant::Standard)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.mobile_in_chat = false;
+                                            this.show_info_drawer = false;
                                             cx.notify();
                                         })),
                                     ),
@@ -377,37 +391,43 @@ pub fn render_timeline_pane(
                         .flex_1()
                         .min_w_0()
                         .items_center()
-                        .gap(px(2.0))
+                        .gap(px(1.5))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.header_shape_step = this.header_shape_step.wrapping_add(1);
                             cx.notify();
                         }))
                         .child(if is_group {
-                            render_header_constellation(&constellation_members, shape_step, header_bg)
-                                .into_any_element()
+                            render_header_constellation(
+                                &constellation_members,
+                                shape_step,
+                                header_bg,
+                                constellation_scale,
+                            )
+                            .into_any_element()
                         } else {
                             let (initials, slot) = constellation_members
                                 .first()
                                 .cloned()
                                 .unwrap_or_else(|| ("DM".into(), 1));
+                            let dm_sz = if narrow_hdr { 48.0 } else { 56.0 };
                             div()
                                 .relative()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .mb(px(2.0))
+                                .mb(px(3.0))
                                 .child(render_tonal_avatar(
                                     "hdr-dm-av",
                                     initials,
                                     slot,
-                                    44.0,
+                                    dm_sz,
                                     Some(header_bg),
                                 ))
                                 .child(
-                                    div().ml(px(-10.0)).mt(px(22.0)).child(
+                                    div().ml(px(-12.0)).mt(px(28.0)).child(
                                         MaterialShape::new("hdr-dm-shape", ShapeKind::Sunny)
-                                            .size(18.0)
+                                            .size(20.0)
                                             .color(ColorRole::PRIMARY)
                                             .animated(true),
                                     ),
@@ -416,14 +436,23 @@ pub fn render_timeline_pane(
                         })
                         .child(
                             div()
-                                .text_size(px(16.5))
+                                .max_w_full()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font_family(crate::brand_font_family())
+                                .text_size(px(if narrow_hdr { 17.5 } else { 20.5 }))
                                 .font_weight(FontWeight::EXTRA_BOLD)
                                 .text_color(color(ColorRole::ON_SURFACE))
                                 .child(title),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .max_w_full()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(10.0))
                                 .font_weight(if is_typing {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -432,7 +461,7 @@ pub fn render_timeline_pane(
                                 .text_color(if is_typing {
                                     color(ColorRole::PRIMARY)
                                 } else {
-                                    color(ColorRole::ON_SURFACE_VARIANT)
+                                    color(ColorRole::ON_SURFACE_VARIANT).opacity(0.78)
                                 })
                                 .child(typing_text),
                         )
@@ -451,9 +480,10 @@ pub fn render_timeline_pane(
                         .flex()
                         .items_center()
                         .justify_end()
-                        .min_w(px(if compact { 88.0 } else { 96.0 }))
+                        .flex_shrink_0()
+                        .min_w(px(if narrow_hdr { 80.0 } else { 92.0 }))
                         .pt(px(4.0))
-                        .gap(px(8.0))
+                        .gap(px(if narrow_hdr { 5.0 } else { 8.0 }))
                         .child(
                             div()
                                 .rounded_full()
@@ -607,6 +637,7 @@ pub fn render_timeline_pane(
                         return d;
                     }
                     let drop_y = ((1.0 - pin_t) * -10.0).clamp(-14.0, 3.0);
+                    let pin_max_w = (pane_w - 44.0).clamp(180.0, 380.0);
                     let pin_bg = color(ColorRole::PRIMARY_CONTAINER);
                     let pin_hover = blend(
                         color(ColorRole::PRIMARY_CONTAINER),
@@ -620,7 +651,7 @@ pub fn render_timeline_pane(
                             .top(px(10.0 + drop_y))
                             .left_0()
                             .right_0()
-                            .px(px(28.0))
+                            .px(px(18.0))
                             .flex()
                             .justify_center()
                             .opacity(pin_alpha)
@@ -629,7 +660,9 @@ pub fn render_timeline_pane(
                                     .id("pinned-banner")
                                     .flex()
                                     .items_center()
-                                    .max_w(px(380.0))
+                                    .min_w_0()
+                                    .max_w(px(pin_max_w))
+                                    .overflow_hidden()
                                     .gap(px(7.0))
                                     .px(px(13.0))
                                     .py(px(5.5))
