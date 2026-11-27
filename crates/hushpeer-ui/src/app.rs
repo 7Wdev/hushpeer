@@ -146,6 +146,8 @@ pub struct HushpeerApp {
     pub animated_after_msg_id: u32,
     pub conv_switch_seq: u64,
     pub menu_open_seq: u64,
+    pub send_pulse_seq: u64,
+    pub last_typer_info: Option<(String, u8, String)>,
     pub context_menu: Option<(MsgId, Point<Pixels>)>,
     pub last_context_menu: Option<(MsgId, Point<Pixels>, bool)>,
     pub quick_react_burst: Option<(MsgId, u64)>,
@@ -330,6 +332,8 @@ impl HushpeerApp {
             animated_after_msg_id,
             conv_switch_seq: 0,
             menu_open_seq: 0,
+            send_pulse_seq: 0,
+            last_typer_info: None,
             context_menu: None,
             last_context_menu: None,
             quick_react_burst: None,
@@ -1080,6 +1084,7 @@ impl HushpeerApp {
         if old_len > 0 {
             self.timeline_list.remeasure_items((old_len - 1)..old_len);
         }
+        self.send_pulse_seq = self.send_pulse_seq.wrapping_add(1);
         self.timeline_list.splice(old_len..old_len, 1);
         self.timeline_list.set_follow_mode(FollowMode::Tail);
         self.timeline_list.scroll_to_end();
@@ -1107,7 +1112,7 @@ impl HushpeerApp {
 
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(240))
+                .timer(Duration::from_millis(280))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.store
@@ -1119,7 +1124,7 @@ impl HushpeerApp {
             });
 
             cx.background_executor()
-                .timer(Duration::from_millis(750))
+                .timer(Duration::from_millis(1350))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.store.set_delivery(conv_id, msg_id, DeliveryState::Read);

@@ -101,6 +101,27 @@ fn main() {
                                     "voice-rec" => {
                                         app.start_voice_recording(cx);
                                     }
+                                    "typing" => {
+                                        let cid = app.active_conv;
+                                        let peer = app
+                                            .store
+                                            .conv(cid)
+                                            .and_then(|c| match &c.kind {
+                                                hushpeer_core::ConvKind::Direct { peer, .. } => {
+                                                    Some(*peer)
+                                                }
+                                                hushpeer_core::ConvKind::Group {
+                                                    members, ..
+                                                } => members
+                                                    .iter()
+                                                    .find(|(u, _)| *u != app.store.me)
+                                                    .map(|(u, _)| *u),
+                                            });
+                                        if let Some(uid) = peer {
+                                            app.store.set_typing(cid, uid, true);
+                                            cx.notify();
+                                        }
+                                    }
                                     "context" => {
                                         if let Some(mid) = app
                                             .store

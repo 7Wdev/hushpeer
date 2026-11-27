@@ -14,7 +14,7 @@ use gpui::{prelude::*, *};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
-use gpui_kit_material::motion::{self, MotionToken};
+use gpui_kit_material::motion::{self, MotionToken, Spring};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
@@ -24,6 +24,24 @@ use hushpeer_core::{
 };
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// High-energy expressive underdamped spring for outgoing sent messages (~16.3% elastic overshoot).
+const MSG_SEND_SPRING: Spring = Spring {
+    damping: 0.50,
+    stiffness: 360.0,
+};
+
+/// Lush expressive underdamped spring for incoming received messages (~13.3% elastic overshoot).
+const MSG_RECV_SPRING: Spring = Spring {
+    damping: 0.54,
+    stiffness: 310.0,
+};
+
+/// Snappy bouncy pop spring for sender avatar arrival and delivery checkmark morphs (~19.5% overshoot).
+const MSG_AVATAR_SPRING: Spring = Spring {
+    damping: 0.46,
+    stiffness: 420.0,
+};
 
 pub fn render_timeline_pane(
     app: &mut HushpeerApp,
@@ -154,8 +172,36 @@ pub fn render_timeline_pane(
     let wide_hdr = !compact && pane_w >= 620.0;
     let constellation_scale = if narrow_hdr { 0.94 } else { 1.24 };
 
+    if typer_info.is_some() {
+        app.last_typer_info = typer_info.clone();
+    }
+
+    let typing_t = motion::token_value(
+        "typing-stage-t",
+        if is_typing { 1.0 } else { 0.0 },
+        MotionToken::DefaultSpatial,
+        window,
+        cx,
+    );
+    let typing_a = motion::token_value(
+        "typing-stage-a",
+        if is_typing { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+    let display_typer = typer_info.or_else(|| {
+        if typing_t > 0.015 {
+            app.last_typer_info.clone()
+        } else {
+            None
+        }
+    });
+
     let has_extra_bars = app.reply_to.is_some() || !app.staged_attachments.is_empty();
-    let bottom_pad = if has_extra_bars { px(156.0) } else { px(104.0) };
+    let typing_pad = typing_t.clamp(0.0, 1.0) * 52.0;
+    let bottom_pad = px((if has_extra_bars { 156.0 } else { 104.0 }) + typing_pad);
     let top_pad = if latest_pin.is_some() { px(50.0) } else { px(20.0) };
 
     app.rendered_counter.set(0);
@@ -743,43 +789,61 @@ pub fn render_timeline_pane(
                             ),
                     )
                 })
-                // Floating Animated M3 Expressive 3-Dot Typing Pill
-                .when_some(typer_info, |d, (initials, slot, name)| {
+                // Minimal, Fluid & Immersive Tailed Typing Bubble (GPU Liquid-Orbit Canvas, Zero Text Clutter)
+                .when_some(display_typer, |d, (initials, slot, _name)| {
+                    if typing_t <= 0.015 {
+                        return d;
+                    }
+                    let (member_bg, member_fg, _) = member_bubble_colors(slot);
+                    let typing_bg = blend(
+                        color(ColorRole::SURFACE_CONTAINER_HIGH),
+                        member_bg,
+                        0.68,
+                    );
+                    let orb_color = blend(member_fg, color(ColorRole::PRIMARY), 0.35);
+                    let base_bottom = if has_extra_bars { 142.0 } else { 88.0 };
+                    let rise_offset = ((1.0 - typing_t) * 24.0).clamp(-8.0, 28.0);
+                    let slide_x = ((1.0 - typing_t) * 18.0).clamp(-5.0, 22.0);
+
                     d.child(
                         div()
                             .absolute()
-                            .left(px(28.0))
-                            .bottom(px(88.0))
+                            .left(px(22.0 - slide_x))
+                            .bottom(px(base_bottom - rise_offset))
+                            .opacity(typing_a)
                             .flex()
-                            .items_center()
+                            .items_end()
                             .gap(px(8.0))
-                            .child(render_tonal_avatar("typing-av", initials, slot, 26.0, None))
+                            .child(render_tonal_avatar(
+                                "typing-av",
+                                initials,
+                                slot,
+                                30.0,
+                                None,
+                            ))
+                            // Minimal sculptural tailed bubble gently floating on a slow subharmonic tide
                             .child(
                                 div()
+                                    .relative()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .px(px(12.0))
-                                    .py(px(7.0))
-                                    .rounded_full()
-                                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                                    .border_1()
-                                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.45))
-                                    .shadow_md()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(typing_dot(0))
-                                            .child(typing_dot(1))
-                                            .child(typing_dot(2)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                            .child(format!("{name} is replying")),
+                                    .justify_center()
+                                    .px(px(13.0))
+                                    .py(px(9.0))
+                                    .rounded_tl(px(20.0))
+                                    .rounded_tr(px(20.0))
+                                    .rounded_br(px(20.0))
+                                    .rounded_bl(px(3.0))
+                                    .bg(typing_bg)
+                                    .child(render_bubble_tail(false, typing_bg))
+                                    .child(render_liquid_typing_canvas(orb_color))
+                                    .with_animation(
+                                        "typing-bubble-float",
+                                        Animation::new(Duration::from_millis(2600)).repeat(),
+                                        |el, t| {
+                                            let tide = (t * std::f32::consts::TAU).sin() * 1.15;
+                                            el.top(px(tide))
+                                        },
                                     ),
                             ),
                     )
@@ -846,19 +910,142 @@ pub fn render_timeline_pane(
         .into_any_element()
 }
 
-fn typing_dot(idx: usize) -> AnyElement {
-    let phase = (idx as f32) * 0.33;
+/// Fluid minimal GPU-painted liquid-orbit typing wave:
+/// Three organic droplets gliding on smooth coupled elliptical sine/cosine paths with soft
+/// concentric aura halos, continuous breathing radii, and zero hard mechanical stops.
+fn render_liquid_typing_canvas(orb_color: Rgba) -> AnyElement {
     div()
-        .size(px(6.0))
-        .rounded_full()
-        .bg(color(ColorRole::PRIMARY))
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(42.0))
+        .h(px(18.0))
         .with_animation(
-            ("typing-dot", idx),
-            Animation::new(Duration::from_millis(900)).repeat(),
+            "typing-liquid-wave",
+            Animation::new(Duration::from_millis(1320)).repeat(),
             move |el, t| {
-                let s = (((t + phase) % 1.0) * std::f32::consts::TAU).sin().abs();
-                el.opacity(0.35 + 0.65 * s).mb(px(s * 3.5))
+                let phase = t * std::f32::consts::TAU;
+                el.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let ox = f32::from(bounds.origin.x);
+                            let oy = f32::from(bounds.origin.y);
+                            let w = f32::from(bounds.size.width);
+                            let h = f32::from(bounds.size.height);
+                            let cy_base = oy + h * 0.54;
+                            let spacing = w / 3.0;
+
+                            for i in 0..3 {
+                                let theta = phase - (i as f32) * 0.96;
+                                // Continuous smooth fluid wave (0..1)
+                                let wave = (0.5 + 0.5 * theta.sin()).powf(1.65);
+                                // Coupled micro elliptical drift for organic liquid motion
+                                let cx = ox + spacing * (i as f32 + 0.5) + theta.cos() * 0.85;
+                                let cy = cy_base + 1.8 - wave * 5.2;
+                                let r = 2.85 + wave * 1.45;
+                                let alpha = 0.36 + 0.64 * wave;
+
+                                // Soft ambient glow halo behind the cresting droplet
+                                if wave > 0.2 {
+                                    if let Some(halo) = build_circle_path(cx, cy, r * 1.95) {
+                                        window.paint_path(
+                                            halo,
+                                            orb_color.opacity(0.16 * wave),
+                                        );
+                                    }
+                                }
+                                // Crisp anti-aliased liquid droplet
+                                if let Some(dot) = build_circle_path(cx, cy, r) {
+                                    window.paint_path(dot, orb_color.opacity(alpha));
+                                }
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
             },
+        )
+        .into_any_element()
+}
+
+/// Exact 4-segment cubic Bezier circle path (kappa = 0.55228475) for razor-sharp GPU rendering.
+fn build_circle_path(cx: f32, cy: f32, r: f32) -> Option<Path> {
+    const K: f32 = 0.552_284_75;
+    let kr = r * K;
+    let mut path = PathBuilder::fill();
+    path.move_to(point(px(cx), px(cy - r)));
+    path.cubic_bezier_to(
+        point(px(cx + r), px(cy)),
+        point(px(cx + kr), px(cy - r)),
+        point(px(cx + r), px(cy - kr)),
+    );
+    path.cubic_bezier_to(
+        point(px(cx), px(cy + r)),
+        point(px(cx + r), px(cy + kr)),
+        point(px(cx + kr), px(cy + r)),
+    );
+    path.cubic_bezier_to(
+        point(px(cx - r), px(cy)),
+        point(px(cx - kr), px(cy + r)),
+        point(px(cx - r), px(cy + kr)),
+    );
+    path.cubic_bezier_to(
+        point(px(cx), px(cy - r)),
+        point(px(cx - r), px(cy - kr)),
+        point(px(cx - kr), px(cy - r)),
+    );
+    path.close();
+    path.build().ok()
+}
+
+/// Compact, chubby-rounded GPU cubic Bezier bubble tail matching the exact Google Messages /
+/// M3 Expressive reference silhouette: straight vertical wall down to a tight concave neck,
+/// flaring only 4px outward into a plump, softly rounded little foot along the flat bottom edge.
+fn render_bubble_tail(is_out: bool, fill: Rgba) -> AnyElement {
+    let container = div()
+        .absolute()
+        .bottom_0()
+        .w(px(10.0))
+        .h(px(11.0))
+        .when(is_out, |d| d.right(px(-4.0)))
+        .when(!is_out, |d| d.left(px(-4.0)));
+
+    container
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let ox = bounds.origin.x;
+                    let oy = bounds.origin.y;
+                    let sx = f32::from(bounds.size.width) / 10.0;
+                    let sy = f32::from(bounds.size.height) / 11.0;
+                    let pt = |x: f32, y: f32| {
+                        let lx = if is_out { 10.0 - x } else { x };
+                        point(ox + px(lx * sx), oy + px(y * sy))
+                    };
+
+                    let mut path = PathBuilder::fill();
+                    // Interior overlap (x = 4..10) seals the 3px bubble corner with zero HiDPI seam
+                    path.move_to(pt(6.5, 0.0));
+                    path.line_to(pt(4.0, 0.0));
+                    path.line_to(pt(4.0, 2.2));
+                    // Snug concave neck flaring into the plump rounded upper shoulder of the foot
+                    path.cubic_bezier_to(pt(1.4, 6.2), pt(4.0, 4.7), pt(2.9, 5.7));
+                    // Plump, soft circular-like outer tip (radius ~2.4px)
+                    path.cubic_bezier_to(pt(0.0, 8.6), pt(0.45, 6.6), pt(0.0, 7.45));
+                    // Rounded bottom corner turning flush onto the flat bottom edge of the bubble
+                    path.cubic_bezier_to(pt(2.6, 11.0), pt(0.0, 10.0), pt(1.05, 11.0));
+                    path.line_to(pt(10.0, 11.0));
+                    path.line_to(pt(10.0, 0.0));
+                    path.close();
+
+                    if let Ok(built) = path.build() {
+                        window.paint_path(built, fill);
+                    }
+                },
+            )
+            .size_full(),
         )
         .into_any_element()
 }
@@ -1064,7 +1251,7 @@ fn render_message_item(
                         .child(cached_text),
                 ),
         );
-        return maybe_animate_entrance(row, msg.id, should_animate_enter);
+        return maybe_animate_entrance(row, msg.id, false, should_animate_enter);
     }
 
     // Swipe-to-Reply spring indicator
@@ -1134,6 +1321,7 @@ fn render_message_item(
         member_bubble_colors(tone_slot)
     };
 
+    let has_tail = matches!(chain, ChainPos::Single | ChainPos::Last);
     let (tl, tr, br, bl) = bubble_radii(is_out, chain);
     let bottom_gap = match chain {
         ChainPos::First | ChainPos::Middle => px(3.0),
@@ -1192,10 +1380,8 @@ fn render_message_item(
         .rounded_br(br)
         .rounded_bl(bl)
         .bg(bubble_surface_bg)
-        .when(is_rich_card, |d| {
-            d.border_1()
-                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.45))
-        })
+        .when(is_rich_card && !has_tail, |d| d.shadow(elevation::level(1)))
+        .when(has_tail, |d| d.child(render_bubble_tail(is_out, bubble_surface_bg)))
         .text_color(bubble_text_fg)
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |e, _, cx| {
@@ -1270,20 +1456,128 @@ fn render_message_item(
                 })
                 .child(div().text_size(px(10.0)).child(time_str))
                 .when(is_out, |x| {
-                    let label = match msg.delivery() {
+                    let delivery = msg.delivery();
+                    let label = match delivery {
                         DeliveryState::Sending => "·",
                         DeliveryState::Sent => "✓",
                         DeliveryState::Delivered | DeliveryState::Read => "✓✓",
                     };
-                    x.child(
-                        div()
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child(label),
-                    )
+                    let tick_el = div()
+                        .relative()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child(label);
+                    if should_animate_enter {
+                        let sp = MSG_AVATAR_SPRING;
+                        x.child(tick_el.with_animation(
+                            ("deliv-pop", (msg.id as u64) * 8 + delivery as u64),
+                            Animation::new(sp.duration()).with_easing(sp.ease()),
+                            |el, s| {
+                                el.top(px((1.0 - s) * 4.0))
+                                    .opacity(s.clamp(0.0, 1.0))
+                            },
+                        ))
+                    } else {
+                        x.child(tick_el)
+                    }
                 }),
         )
         .children(burst_badge);
+
+    let bubble_el: AnyElement = if should_animate_enter {
+        if is_out {
+            let sp = MSG_SEND_SPRING;
+            let glow_col = color(ColorRole::PRIMARY);
+            let tl_f = f32::from(tl);
+            let tr_f = f32::from(tr);
+            let br_f = f32::from(br);
+            let bl_f = f32::from(bl);
+            bubble
+                .with_animation(
+                    ("msg-send-spring", msg.id),
+                    Animation::new(sp.duration()),
+                    move |el, t| {
+                        let s = sp.ease()(t);
+                        let fade_u = (t * 4.2).clamp(0.0, 1.0);
+                        let fade = fade_u * fade_u * (3.0 - 2.0 * fade_u);
+                        // High-energy diagonal catapult from floating composer with juicy ~16% spring overshoot
+                        let dy = (1.0 - s) * 58.0;
+                        let dx = (1.0 - s) * 28.0;
+                        // Pill-to-bubble corner morph + subtle pneumatic squash & stretch
+                        let morph = (1.0 - s).clamp(-0.18, 1.0);
+                        let px_pad = (14.0 - morph * 3.0).clamp(10.5, 15.5);
+                        let py_pad = (9.0 - morph * 2.2).clamp(6.5, 10.2);
+                        let extra_r = morph.max(0.0) * 10.0;
+                        let glow_a = ((1.0 - t).powf(1.8) * 0.52).clamp(0.0, 0.52);
+                        el.top(px(dy))
+                            .left(px(dx))
+                            .px(px(px_pad))
+                            .py(px(py_pad))
+                            .rounded_tl(px(tl_f + extra_r))
+                            .rounded_tr(px(tr_f + extra_r))
+                            .rounded_br(px(br_f + extra_r * 0.6))
+                            .rounded_bl(px(bl_f + extra_r))
+                            .opacity(fade)
+                            .when(glow_a > 0.015, |d| {
+                                d.shadow(vec![BoxShadow {
+                                    color: glow_col.opacity(glow_a).into(),
+                                    offset: point(px(0.0), px(8.0 * (1.0 - t))),
+                                    blur_radius: px(24.0 * (1.0 - t * 0.45)),
+                                    spread_radius: px(1.5 * (1.0 - t)),
+                                    inset: false,
+                                }])
+                            })
+                    },
+                )
+                .into_any_element()
+        } else {
+            let sp = MSG_RECV_SPRING;
+            let glow_col = blend(bubble_surface_bg, color(ColorRole::PRIMARY), 0.45);
+            let tl_f = f32::from(tl);
+            let tr_f = f32::from(tr);
+            let br_f = f32::from(br);
+            let bl_f = f32::from(bl);
+            bubble
+                .with_animation(
+                    ("msg-recv-spring", msg.id),
+                    Animation::new(sp.duration()),
+                    move |el, t| {
+                        let s = sp.ease()(t);
+                        let fade_u = (t * 3.8).clamp(0.0, 1.0);
+                        let fade = fade_u * fade_u * (3.0 - 2.0 * fade_u);
+                        // Sweeping spring unfurl out from behind the sender's avatar (~13% overshoot)
+                        let dy = (1.0 - s) * 32.0;
+                        let dx = -(1.0 - s) * 40.0;
+                        let morph = (1.0 - s).clamp(-0.15, 1.0);
+                        let px_pad = (14.0 - morph * 3.0).clamp(10.5, 15.2);
+                        let py_pad = (9.0 - morph * 2.0).clamp(6.8, 10.0);
+                        let extra_r = morph.max(0.0) * 10.0;
+                        let glow_a = ((1.0 - t).powf(2.0) * 0.36).clamp(0.0, 0.36);
+                        el.top(px(dy))
+                            .left(px(dx))
+                            .px(px(px_pad))
+                            .py(px(py_pad))
+                            .rounded_tl(px(tl_f + extra_r))
+                            .rounded_tr(px(tr_f + extra_r))
+                            .rounded_br(px(br_f + extra_r))
+                            .rounded_bl(px(bl_f + extra_r * 0.6))
+                            .opacity(fade)
+                            .when(glow_a > 0.015, |d| {
+                                d.shadow(vec![BoxShadow {
+                                    color: glow_col.opacity(glow_a).into(),
+                                    offset: point(px(0.0), px(6.0 * (1.0 - t))),
+                                    blur_radius: px(18.0 * (1.0 - t * 0.5)),
+                                    spread_radius: px(1.0 * (1.0 - t)),
+                                    inset: false,
+                                }])
+                            })
+                    },
+                )
+                .into_any_element()
+        }
+    } else {
+        bubble.into_any_element()
+    };
 
     let bubble_row = div()
         .relative()
@@ -1297,8 +1591,26 @@ fn render_message_item(
         .children(swipe_badge)
         .when(is_group && !is_out, |d| {
             d.child(if show_group_avatar {
-                render_tonal_avatar(("msg-av", msg.id), sender_initials, tone_slot, 30.0, None)
-                    .into_any_element()
+                let av = render_tonal_avatar(("msg-av", msg.id), sender_initials, tone_slot, 30.0, None);
+                if should_animate_enter {
+                    let sp = MSG_AVATAR_SPRING;
+                    div()
+                        .relative()
+                        .flex_shrink_0()
+                        .child(av)
+                        .with_animation(
+                            ("msg-av-pop", msg.id),
+                            Animation::new(sp.duration()),
+                            move |el, t| {
+                                let s = sp.ease()(t);
+                                el.top(px((1.0 - s) * 26.0))
+                                    .opacity((t * 4.2).clamp(0.0, 1.0))
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    av.into_any_element()
+                }
             } else if msg.has_badge_highlight() {
                 div()
                     .flex()
@@ -1316,7 +1628,7 @@ fn render_message_item(
                 div().w(px(30.0)).flex_shrink_0().into_any_element()
             })
         })
-        .child(bubble);
+        .child(bubble_el);
 
     row = row
         .pb(bottom_gap)
@@ -1336,20 +1648,30 @@ fn render_message_item(
             d.child(render_reactions_row(msg_id, is_out, &reactions, view.clone()))
         });
 
-    maybe_animate_entrance(row, msg.id, should_animate_enter)
+    row.into_any_element()
 }
 
-fn maybe_animate_entrance(row: Stateful<Div>, msg_id: u32, should_animate: bool) -> AnyElement {
+fn maybe_animate_entrance(
+    row: Stateful<Div>,
+    msg_id: u32,
+    is_out: bool,
+    should_animate: bool,
+) -> AnyElement {
     if !should_animate {
         return row.into_any_element();
     }
-    let sp = motion::curve(MotionToken::FastSpatial);
+    let sp = if is_out {
+        MSG_SEND_SPRING
+    } else {
+        MSG_RECV_SPRING
+    };
     row.with_animation(
-        ("msg-m3e-in", msg_id),
-        Animation::new(sp.duration()).with_easing(sp.ease()),
-        |el, p| {
-            let offset = (1.0 - p).max(0.0) * 18.0;
-            el.opacity(p.clamp(0.0, 1.0)).pt(px(offset))
+        ("msg-sys-in", msg_id),
+        Animation::new(sp.duration()),
+        move |el, t| {
+            let s = sp.ease()(t);
+            let fade = (t * 3.0).clamp(0.0, 1.0);
+            el.top(px((1.0 - s) * 14.0)).opacity(fade)
         },
     )
     .into_any_element()
@@ -2131,15 +2453,17 @@ fn render_reactions_row(
 
 fn bubble_radii(is_out: bool, chain: ChainPos) -> (Pixels, Pixels, Pixels, Pixels) {
     let big = px(20.0);
-    let tight = px(6.0);
+    let tight = px(5.0);
+    let tail = px(3.0);
     match (is_out, chain) {
-        (_, ChainPos::Single) => (big, big, big, big),
+        (true, ChainPos::Single) => (big, big, tail, big),
         (true, ChainPos::First) => (big, big, tight, big),
         (true, ChainPos::Middle) => (big, tight, tight, big),
-        (true, ChainPos::Last) => (big, tight, big, big),
+        (true, ChainPos::Last) => (big, tight, tail, big),
+        (false, ChainPos::Single) => (big, big, big, tail),
         (false, ChainPos::First) => (big, big, big, tight),
         (false, ChainPos::Middle) => (tight, big, big, tight),
-        (false, ChainPos::Last) => (tight, big, big, big),
+        (false, ChainPos::Last) => (tight, big, big, tail),
     }
 }
 
