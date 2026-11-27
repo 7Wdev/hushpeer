@@ -18,8 +18,9 @@ use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::color;
 use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{
-    AttachmentData, ChatFilter, ChatStore, ConvId, ConvKind, DeliveryState, MsgId, UserId,
-    create_seeded_store, format_bytes, load_state, save_state, search_conversation,
+    AttachmentData, ChatFilter, ChatStore, ComposerFxMode, ConvId, ConvKind, DeliveryState, MsgId,
+    UserId, create_seeded_store, format_bytes, load_state, save_state, search_conversation,
+    should_auto_funky,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -117,6 +118,7 @@ pub struct HushpeerApp {
     pub active_conv: ConvId,
     pub filter: ChatFilter,
     pub nav_tab: &'static str,
+    pub chats_menu_open: bool,
     pub show_info_drawer: bool,
     pub settings_dialog_open: bool,
     pub settings_tab: SharedString,
@@ -131,6 +133,7 @@ pub struct HushpeerApp {
     pub last_search_us: u64,
 
     pub composer_state: Entity<InputState>,
+    pub composer_fx: ComposerFxMode,
     pub media_tray_open: bool,
     pub emoji_picker_open: bool,
     pub emoji_cat_idx: usize,
@@ -297,6 +300,7 @@ impl HushpeerApp {
             active_conv,
             filter: ChatFilter::All,
             nav_tab: "all",
+            chats_menu_open: true,
             show_info_drawer: false,
             settings_dialog_open: false,
             settings_tab: "appearance".into(),
@@ -309,6 +313,7 @@ impl HushpeerApp {
             search_cursor: 0,
             last_search_us: 0,
             composer_state,
+            composer_fx: ComposerFxMode::Auto,
             media_tray_open: false,
             emoji_picker_open: false,
             emoji_cat_idx: 0,
@@ -372,13 +377,17 @@ impl HushpeerApp {
         if self.last_viewport_w < COMPACT_BREAKPOINT_PX {
             (self.last_viewport_w - 64.0).max(240.0)
         } else {
-            let sb_w = sidebar_width_for(self.last_viewport_w);
+            let sb_w = if self.chats_menu_open {
+                sidebar_width_for(self.last_viewport_w) + 8.0
+            } else {
+                0.0
+            };
             let drawer_w = if self.show_info_drawer && self.last_viewport_w >= 1100.0 {
                 352.0
             } else {
                 0.0
             };
-            (self.last_viewport_w - 88.0 - sb_w - drawer_w - 72.0).max(280.0)
+            (self.last_viewport_w - 96.0 - sb_w - drawer_w - 64.0).max(280.0)
         }
     }
 
@@ -1033,12 +1042,21 @@ impl HushpeerApp {
             if trimmed.is_empty() {
                 return;
             }
+            let kind = match self.composer_fx {
+                ComposerFxMode::Auto => {
+                    should_auto_funky(&trimmed).unwrap_or(hushpeer_core::MsgKind::Regular)
+                }
+                ComposerFxMode::Plain => hushpeer_core::MsgKind::Regular,
+                ComposerFxMode::FunkySlant => hushpeer_core::MsgKind::FunkySlant,
+                ComposerFxMode::FunkyExtrude => hushpeer_core::MsgKind::FunkyExtrude,
+                ComposerFxMode::FunkyWave => hushpeer_core::MsgKind::FunkyWave,
+            };
             self.composer_state.update(cx, |s, cx| {
                 s.set_value("", window, cx);
             });
             self.emoji_picker_open = false;
             self.media_tray_open = false;
-            self.dispatch_outgoing(&trimmed, hushpeer_core::MsgKind::Regular, window, cx);
+            self.dispatch_outgoing(&trimmed, kind, window, cx);
             return;
         }
 
@@ -1053,6 +1071,15 @@ impl HushpeerApp {
             let (kind, encoded) = att.encode(cap);
             self.dispatch_outgoing(&encoded, kind, window, cx);
         }
+    }
+
+    pub fn send_quick_funky(&mut self, word: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = match word {
+            "NICE" => hushpeer_core::MsgKind::FunkySlant,
+            "BOOM!" => hushpeer_core::MsgKind::FunkyWave,
+            _ => hushpeer_core::MsgKind::FunkyExtrude,
+        };
+        self.dispatch_outgoing(word, kind, window, cx);
     }
 
     fn dispatch_outgoing(
@@ -1733,6 +1760,23 @@ impl Render for HushpeerApp {
                 .into_any_element();
         }
 
+        let sidebar_t = motion::token_value(
+            "chats-menu-open-t",
+            if self.chats_menu_open { 1.0 } else { 0.0 },
+            motion::MotionToken::DefaultSpatial,
+            window,
+            cx,
+        );
+        let sidebar_a = motion::token_value(
+            "chats-menu-open-a",
+            if self.chats_menu_open { 1.0 } else { 0.0 },
+            motion::MotionToken::FastEffects,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        let sb_full_w = sidebar_width_for(self.last_viewport_w);
+
         let drawer_t = motion::token_value(
             "info-drawer-open",
             if self.show_info_drawer { 1.0 } else { 0.0 },
@@ -1765,6 +1809,7 @@ impl Render for HushpeerApp {
                     this.settings_dialog_open = true;
                 } else {
                     this.settings_dialog_open = false;
+                    this.chats_menu_open = true;
                     this.nav_tab = match val.as_ref() {
                         "direct" => "direct",
                         "groups" => "groups",
@@ -1781,6 +1826,13 @@ impl Render for HushpeerApp {
             .size_full()
             .bg(root_bg)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
+                    && e.keystroke.key == "b"
+                {
+                    this.chats_menu_open = !this.chats_menu_open;
+                    cx.notify();
+                    return;
+                }
                 if e.keystroke.key == "escape" {
                     if let Some(call) = this.active_call.as_mut() {
                         if !call.minimized {
@@ -1827,8 +1879,30 @@ impl Render for HushpeerApp {
                         .min_w_0()
                         .h_full()
                         .min_h_0()
-                        .gap(px(8.0))
-                        .child(render_sidebar(self, false, window, cx))
+                        .when(sidebar_t > 0.005, |d| {
+                            let slot_w = ((sb_full_w + 8.0) * sidebar_t)
+                                .clamp(0.0, sb_full_w + 26.0);
+                            let slide_x = -((1.0 - sidebar_t) * 24.0).clamp(-10.0, 28.0);
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(slot_w))
+                                    .h_full()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .opacity(sidebar_a)
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .left(px(slide_x))
+                                            .w(px(sb_full_w + 8.0))
+                                            .h_full()
+                                            .min_h_0()
+                                            .pr(px(8.0))
+                                            .child(render_sidebar(self, false, window, cx)),
+                                    ),
+                            )
+                        })
                         .child(render_timeline_pane(self, false, wrap_w, window, cx)),
                 )
                 .when(drawer_t > 0.005 && expanded, |d| {

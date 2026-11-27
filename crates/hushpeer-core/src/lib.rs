@@ -9,9 +9,9 @@ pub mod virtual_index;
 
 pub use arena::{TextArena, TextSpan};
 pub use model::{
-    AttachmentData, ChainPos, ChatFilter, ChatStore, CompactMessage, ConvId, ConvKind,
-    Conversation, DeliveryState, GroupRole, MemoryStats, MsgId, MsgKind, REACTION_EMOJIS,
-    ReactionEntry, User, UserId, format_bytes, summarize_message_preview,
+    AttachmentData, ChainPos, ChatFilter, ChatStore, CompactMessage, ComposerFxMode, ConvId,
+    ConvKind, Conversation, DeliveryState, GroupRole, MemoryStats, MsgId, MsgKind, REACTION_EMOJIS,
+    ReactionEntry, User, UserId, format_bytes, should_auto_funky, summarize_message_preview,
 };
 pub use search::search_conversation;
 pub use seed::create_seeded_store;

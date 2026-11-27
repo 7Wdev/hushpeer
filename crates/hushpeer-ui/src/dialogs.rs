@@ -14,6 +14,7 @@ use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::color;
+use hushpeer_core::ComposerFxMode;
 
 pub fn render_new_chat_dialog(
     app: &HushpeerApp,
@@ -830,6 +831,72 @@ pub fn render_settings_dialog(
                                                             ),
                                                     ),
                                             ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(1.0))
+                                    .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.28)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(color(ColorRole::ON_SURFACE))
+                                            .child("Expressive Text Effect"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .children(ComposerFxMode::ALL.into_iter().map(
+                                                |mode| {
+                                                    let active = app.composer_fx == mode;
+                                                    div()
+                                                        .id(("set-fx", mode as u32))
+                                                        .px(px(12.0))
+                                                        .py(px(6.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(if active {
+                                                            color(ColorRole::PRIMARY)
+                                                        } else {
+                                                            color(ColorRole::SURFACE_CONTAINER_HIGH)
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            color(ColorRole::PRIMARY)
+                                                        } else {
+                                                            color(ColorRole::OUTLINE_VARIANT)
+                                                                .opacity(0.45)
+                                                        })
+                                                        .text_size(px(12.0))
+                                                        .font_weight(if active {
+                                                            FontWeight::BOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(if active {
+                                                            color(ColorRole::ON_PRIMARY)
+                                                        } else {
+                                                            color(ColorRole::ON_SURFACE)
+                                                        })
+                                                        .child(mode.short_label())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.composer_fx = mode;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                },
+                                            )),
                                     ),
                             ),
                     )
