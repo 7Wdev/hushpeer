@@ -8,6 +8,7 @@
 
 use crate::app::{HushpeerApp, VOICE_PLAYBACK_SPEEDS, voice_speed_label};
 use crate::avatar::{render_header_constellation, render_tonal_avatar};
+use crate::funky_type;
 use crate::sidebar::format_short_time;
 use crate::theme_state::member_bubble_colors;
 use gpui::{prelude::*, *};
@@ -164,8 +165,12 @@ pub fn render_timeline_pane(
     );
 
     let drawer_inline = app.show_info_drawer && app.last_viewport_w >= 1100.0;
-    let sb_w = crate::app::sidebar_width_for(app.last_viewport_w);
-    let pane_left = if compact { 0.0 } else { 88.0 + sb_w + 24.0 };
+    let sb_w = if app.chats_menu_open {
+        crate::app::sidebar_width_for(app.last_viewport_w) + 8.0
+    } else {
+        0.0
+    };
+    let pane_left = if compact { 0.0 } else { 96.0 + sb_w + 8.0 };
     let right_drawer = if drawer_inline { 352.0 } else { 0.0 };
     let pane_w = (app.last_viewport_w - pane_left - right_drawer).max(280.0);
     let narrow_hdr = pane_w < 500.0;
@@ -423,6 +428,29 @@ pub fn render_timeline_pane(
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.mobile_in_chat = false;
                                             this.show_info_drawer = false;
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                        })
+                        .when(!compact && !app.chats_menu_open, |d| {
+                            let open_sym = Symbol::named("left_panel_open")
+                                .unwrap_or(Symbol::MENU);
+                            d.child(
+                                div()
+                                    .rounded_full()
+                                    .bg(surface_bg.opacity(0.62))
+                                    .border_1()
+                                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
+                                    .child(
+                                        IconButton::new(
+                                            "hdr-open-chats",
+                                            open_sym,
+                                            "Show chats menu (Ctrl+B)",
+                                        )
+                                        .variant(IconButtonVariant::Standard)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.chats_menu_open = true;
                                             cx.notify();
                                         })),
                                     ),
@@ -896,7 +924,7 @@ pub fn render_timeline_pane(
             d.child(render_context_menu_overlay(
                 app.last_viewport_w,
                 app.last_viewport_h,
-                compact,
+                pane_left,
                 drawer_inline,
                 mid,
                 pos,
@@ -1309,6 +1337,118 @@ fn render_message_item(
     let v_down = view.clone();
     let v_rdown = view.clone();
     let v_click = view.clone();
+
+    if kind.is_funky() {
+        let tint = if is_out {
+            Some(color(ColorRole::PRIMARY))
+        } else {
+            Some(color(ColorRole::TERTIARY))
+        };
+        let word_el = div()
+            .id(("funky-hit", msg.id))
+            .relative()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+                v_down.update(cx, |this, cx| {
+                    this.begin_message_press(msg_id, e.position, cx);
+                });
+            })
+            .on_mouse_down(MouseButton::Right, move |e, _, cx| {
+                cx.stop_propagation();
+                v_rdown.update(cx, |this, cx| {
+                    this.open_context_menu(msg_id, e.position, cx);
+                });
+            })
+            .on_click(move |e: &ClickEvent, _, cx| {
+                if e.click_count() >= 2 {
+                    v_click.update(cx, |this, cx| {
+                        this.trigger_double_tap_heart(msg_id, cx);
+                    });
+                }
+            })
+            .child(funky_type::render_funky_word(
+                ("fw", msg.id),
+                &raw_text,
+                kind,
+                is_out,
+                tint,
+            ))
+            .children(burst_badge);
+
+        let animated_word: AnyElement = if should_animate_enter {
+            let sp = if is_out {
+                MSG_SEND_SPRING
+            } else {
+                MSG_RECV_SPRING
+            };
+            let dx_start = if is_out { 28.0 } else { -36.0 };
+            let dy_start = if is_out { 48.0 } else { 26.0 };
+            word_el
+                .with_animation(
+                    ("funky-spring-in", msg.id),
+                    Animation::new(sp.duration()),
+                    move |el, t| {
+                        let s = sp.ease()(t);
+                        let fade_u = (t * 4.0).clamp(0.0, 1.0);
+                        let fade = fade_u * fade_u * (3.0 - 2.0 * fade_u);
+                        el.top(px((1.0 - s) * dy_start))
+                            .left(px((1.0 - s) * dx_start))
+                            .opacity(fade)
+                    },
+                )
+                .into_any_element()
+        } else {
+            word_el.into_any_element()
+        };
+
+        let funky_row = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .pt(px(6.0))
+            .pb(px(10.0))
+            .when(smooth_dx > 0.0, |d| d.pl(px(smooth_dx)))
+            .when(smooth_dx < 0.0, |d| d.pr(px(-smooth_dx)))
+            .children(swipe_badge)
+            .when(show_sender_header, |d| {
+                d.child(
+                    div()
+                        .pl(px(38.0))
+                        .pb(px(2.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                        .child(sender_name.clone()),
+                )
+            })
+            .when_some(reply_snippet, |d, (ridx, rwho, rtxt)| {
+                let vr = view.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .when(is_out, |x| x.justify_end())
+                        .pb(px(4.0))
+                        .child(render_reply_pill(ridx, rwho, rtxt, vr)),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .gap(px(8.0))
+                    .when(is_out, |d| d.justify_end())
+                    .child(animated_word),
+            )
+            .when(!reactions.is_empty(), |d| {
+                d.child(render_reactions_row(msg_id, is_out, &reactions, view.clone()))
+            });
+
+        row = row.child(funky_row);
+        return row.into_any_element();
+    }
 
     // Regular / MediaAttachment / VoiceNote M3 Expressive Bubble
     let (bubble_bg, bubble_fg, accent_col) = if is_out {
@@ -2152,10 +2292,11 @@ fn render_attachment_body(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_context_menu_overlay(
     vp_w: f32,
     vp_h: f32,
-    compact: bool,
+    pane_left: f32,
     drawer_open_inline: bool,
     msg_id: MsgId,
     window_pos: Point<Pixels>,
@@ -2165,7 +2306,6 @@ fn render_context_menu_overlay(
     open_seq: u64,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
-    let pane_left = if compact { 0.0 } else { 420.0 };
     let right_drawer = if drawer_open_inline { 344.0 } else { 0.0 };
     let pane_w = (vp_w - pane_left - right_drawer).max(280.0);
     let top_chrome = if cfg!(not(any(target_os = "android", target_os = "ios"))) {
@@ -2387,6 +2527,38 @@ fn ctx_item(
                     .child(h),
             )
         })
+}
+
+fn render_reply_pill(
+    ridx: usize,
+    rwho: String,
+    rtxt: String,
+    view: Entity<HushpeerApp>,
+) -> Stateful<Div> {
+    div()
+        .id(("f-reply", ridx))
+        .max_w(px(320.0))
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(12.0))
+        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+        .border_l_2()
+        .border_color(color(ColorRole::PRIMARY))
+        .cursor_pointer()
+        .on_click(move |_, _, cx| {
+            view.update(cx, |this, cx| {
+                this.jump_to_message_index(ridx, cx);
+            });
+        })
+        .child(
+            div()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(11.5))
+                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                .child(format!("{rwho}: {rtxt}")),
+        )
 }
 
 fn render_reactions_row(

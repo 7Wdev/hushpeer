@@ -10,17 +10,22 @@ use crate::app::{HushpeerApp, VoiceRecordingState};
 use crate::emoji_data::{
     EMOJI_CATEGORIES, SKIN_TONES, apply_skin_tone, lookup_emoji_name, search_emojis,
 };
+use crate::funky_font_family;
 use gpui::{prelude::*, *};
+use gpui_base::{Easing, Transition, transition};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{Sizable as _, Size, input::Input};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
-use gpui_kit_material::motion::{self, MotionToken};
+use gpui_kit_material::motion::{self, MotionToken, Spring};
 use gpui_kit_material::prelude::*;
-use gpui_kit_material::theme::color;
+use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
-use hushpeer_core::summarize_message_preview;
+use hushpeer_core::{ComposerFxMode, summarize_message_preview};
+use std::f64::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
+
+const FUNKY_SHOUTOUTS: [&str; 4] = ["NICE", "LET'S GO!", "BOOM!", "FIRE!"];
 
 pub fn render_floating_composer(
     app: &HushpeerApp,
@@ -67,22 +72,40 @@ pub fn render_floating_composer(
         }
     });
 
-    // Bi-directional spring channels for Emoji Studio & Attach Hub popovers
-    let emoji_t = motion::token_value(
-        "emoji-studio-t",
+    // Slower, springy, heavily feathered WhatsApp-style bottom-right Radial Opacity Fill:
+    // - Smooth feathered radial sweep (`520ms` open / `320ms` close) across the full card
+    // - Paired expressive underdamped spring (`damping: 0.56, stiffness: 240.0`) for tactile bounce
+    const EMOJI_SPRING: Spring = Spring {
+        damping: 0.56,
+        stiffness: 240.0,
+    };
+    let emoji_easing = Easing::cubic_bezier(0.22, 0.86, 0.34, 1.0)
+        .unwrap_or(Easing::EaseOut);
+    let emoji_t = transition(
+        "emoji-radial-reveal",
         if app.emoji_picker_open { 1.0 } else { 0.0 },
-        MotionToken::DefaultSpatial,
-        window,
-        cx,
-    );
-    let emoji_alpha = motion::token_value(
-        "emoji-studio-a",
-        if app.emoji_picker_open { 1.0 } else { 0.0 },
-        MotionToken::FastEffects,
+        Transition::new(Duration::from_millis(if app.emoji_picker_open {
+            520
+        } else {
+            320
+        }))
+        .easing(emoji_easing),
         window,
         cx,
     )
     .clamp(0.0, 1.0);
+    let emoji_spring = transition(
+        "emoji-studio-spring",
+        if app.emoji_picker_open { 1.0 } else { 0.0 },
+        Transition::new(if app.emoji_picker_open {
+            EMOJI_SPRING.duration()
+        } else {
+            Duration::from_millis(320)
+        })
+        .ease(EMOJI_SPRING.ease()),
+        window,
+        cx,
+    );
 
     let media_t = motion::token_value(
         "attach-hub-t",
@@ -111,7 +134,7 @@ pub fn render_floating_composer(
         render_normal_floating_toolbar(app, pane_w, can_send, cx)
     };
 
-    let show_emoji = emoji_t > 0.015;
+    let show_emoji = emoji_t > 0.015 || emoji_spring > 0.015;
     let show_media = media_t > 0.015;
     let show_reply = reply_t > 0.015 && reply_display.is_some();
 
@@ -137,17 +160,26 @@ pub fn render_floating_composer(
                         .max_w(px(stack_max_w))
                         .gap(px(8.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        // Pro Emoji Studio Popover (right-aligned above the trailing Emoji icon!)
+                        // Pro Emoji Studio Popover (feathered bottom-right radial fill + elastic spring settle)
                         .when(show_emoji, |d| {
-                            let lift = ((1.0 - emoji_t) * 20.0).clamp(-10.0, 24.0);
+                            let spring_lift = (1.0 - emoji_spring) * 20.0;
+                            let spring_dx = (1.0 - emoji_spring) * 9.0;
                             d.child(
                                 div()
+                                    .relative()
                                     .flex()
                                     .w_full()
                                     .justify_end()
-                                    .opacity(emoji_alpha)
-                                    .mb(px(-lift))
-                                    .child(render_emoji_studio(app, pane_w, window, cx)),
+                                    .left(px(spring_dx))
+                                    .top(px(spring_lift))
+                                    .child(render_emoji_studio(
+                                        app,
+                                        pane_w,
+                                        emoji_t,
+                                        emoji_spring,
+                                        window,
+                                        cx,
+                                    )),
                             )
                         })
                         // Focused '+' Media & Voice Hub (Photos, Videos, Voice Note, Voice Call)
@@ -327,18 +359,53 @@ pub fn render_floating_composer(
         .into_any_element()
 }
 
+/// Ultra-wide feathered radial-wave opacity for an item at normalized coordinates `(nx, ny)` in
+/// `[0..1]` inside a card of width `card_w` × height `card_h` when the circular reveal blooms out
+/// from the bottom-right emoji button anchor `(card_w - 24, card_h - 22)`.
+#[inline]
+fn radial_wave_alpha(
+    nx: f32,
+    ny: f32,
+    card_w: f32,
+    card_h: f32,
+    reveal_t: f32,
+) -> f32 {
+    if reveal_t >= 0.995 {
+        return 1.0;
+    }
+    let ax = card_w - 24.0;
+    let ay = card_h - 22.0;
+    let px_pos = nx.clamp(0.0, 1.0) * card_w;
+    let py_pos = ny.clamp(0.0, 1.0) * card_h;
+    let d_px = (px_pos - ax).hypot(py_pos - ay);
+    let max_r = (card_w.hypot(card_h) / 0.42).max(960.0);
+    let radius = 14.0 + (max_r - 14.0) * reveal_t;
+    // Wide 240px+ feather gradient zone (`0.95*R` outer mist -> `0.42*R` dense core)
+    let start_r = d_px / 0.95;
+    let full_r = (d_px / 0.44).max(start_r + 170.0);
+    let u = ((radius - start_r) / (full_r - start_r)).clamp(0.0, 1.0);
+    let smooth = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+    let global = (reveal_t * 2.4).clamp(0.0, 1.0);
+    smooth * global
+}
+
 /// Studio-Grade Material 3 Expressive Emoji Picker Popover:
 /// - Search bar filtering 250+ emojis by name & keywords
 /// - Frequently Used strip + 8 curated categories in a crisp scrollable 8-column grid
 /// - Live hovered emoji preview footer + 6-dot Skin Tone selector
 /// - Bottom Material Symbol category dock with M3E spring-gliding active pill indicator
+/// - Heavily feathered springy bottom-right radial opacity fill (WhatsApp Android style)
 fn render_emoji_studio(
     app: &HushpeerApp,
     pane_w: f32,
+    reveal_t: f32,
+    spring_t: f32,
     window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let picker_w = (pane_w - 32.0).clamp(300.0, 396.0);
+    const PICKER_H: f32 = 430.0;
+    let settled = reveal_t >= 0.995 && (spring_t - 1.0).abs() < 0.005;
     let cat_idx = app.emoji_cat_idx.min(EMOJI_CATEGORIES.len() - 1);
     let cat = &EMOJI_CATEGORIES[cat_idx];
     let query = app.emoji_search_state.read(cx).value().to_string();
@@ -386,12 +453,14 @@ fn render_emoji_studio(
         .py(px(8.0))
         .gap(px(8.0))
         .when(searching, |d| {
+            let hdr_a = radial_wave_alpha(0.45, 0.16, picker_w, PICKER_H, reveal_t);
             d.child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .px(px(4.0))
+                    .opacity(hdr_a)
                     .child(
                         div()
                             .text_size(px(10.5))
@@ -420,6 +489,7 @@ fn render_emoji_studio(
                         .justify_center()
                         .py(px(46.0))
                         .gap(px(8.0))
+                        .opacity(radial_wave_alpha(0.5, 0.44, picker_w, PICKER_H, reveal_t))
                         .child(
                             gpui_kit_material::icons::Icon::from(Symbol::MOOD)
                                 .size(px(32.0))
@@ -442,14 +512,29 @@ fn render_emoji_studio(
                         .w_full()
                         .gap(px(2.0))
                         .children(search_results.iter().enumerate().map(|(i, entry)| {
+                            let col = (i % 8) as f32;
+                            let row = (i / 8).min(5) as f32;
+                            let cell_a = radial_wave_alpha(
+                                (col + 0.5) / 8.0,
+                                (0.20 + row * 0.092).min(0.72),
+                                picker_w,
+                                PICKER_H,
+                                reveal_t,
+                            );
                             let rendered = apply_skin_tone(entry.glyph, entry.supports_tone, tone);
-                            emoji_cell(("em-sr", i), rendered, entry.name, cx)
+                            emoji_cell(("em-sr", i), rendered, entry.name, cell_a, cx)
                         })),
                 )
             })
         })
         .when(!searching, |d| {
-            d.when(cat_idx == 0 && !app.recent_emojis.is_empty(), |d| {
+            let show_recents = cat_idx == 0 && !app.recent_emojis.is_empty();
+            let rec_hdr_a = radial_wave_alpha(0.30, 0.16, picker_w, PICKER_H, reveal_t);
+            let cat_hdr_y = if show_recents { 0.33 } else { 0.16 };
+            let cat_hdr_a = radial_wave_alpha(0.35, cat_hdr_y, picker_w, PICKER_H, reveal_t);
+            let grid_base_y = if show_recents { 0.39 } else { 0.21 };
+
+            d.when(show_recents, |d| {
                 d.child(
                     div()
                         .flex()
@@ -458,6 +543,7 @@ fn render_emoji_studio(
                         .child(
                             div()
                                 .px(px(4.0))
+                                .opacity(rec_hdr_a)
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(color(ColorRole::ON_SURFACE_VARIANT))
@@ -471,11 +557,19 @@ fn render_emoji_studio(
                                 .gap(px(2.0))
                                 .children(app.recent_emojis.iter().take(8).enumerate().map(
                                     |(i, glyph)| {
+                                        let cell_a = radial_wave_alpha(
+                                            (i as f32 + 0.5) / 8.0,
+                                            0.23,
+                                            picker_w,
+                                            PICKER_H,
+                                            reveal_t,
+                                        );
                                         let name = lookup_emoji_name(glyph.as_ref());
                                         emoji_cell(
                                             ("em-rec", i),
                                             glyph.to_string(),
                                             name,
+                                            cell_a,
                                             cx,
                                         )
                                     },
@@ -486,6 +580,7 @@ fn render_emoji_studio(
                                 .w_full()
                                 .h(px(1.0))
                                 .mt(px(4.0))
+                                .opacity(rec_hdr_a)
                                 .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.32)),
                         ),
                 )
@@ -496,6 +591,7 @@ fn render_emoji_studio(
                     .items_center()
                     .justify_between()
                     .px(px(4.0))
+                    .opacity(cat_hdr_a)
                     .child(
                         div()
                             .text_size(px(10.0))
@@ -518,8 +614,23 @@ fn render_emoji_studio(
                     .w_full()
                     .gap(px(2.0))
                     .children(cat.emojis.iter().enumerate().map(|(ei, entry)| {
+                        let col = (ei % 8) as f32;
+                        let row = (ei / 8).min(5) as f32;
+                        let cell_a = radial_wave_alpha(
+                            (col + 0.5) / 8.0,
+                            (grid_base_y + row * 0.092).min(0.74),
+                            picker_w,
+                            PICKER_H,
+                            reveal_t,
+                        );
                         let rendered = apply_skin_tone(entry.glyph, entry.supports_tone, tone);
-                        emoji_cell(("em-grid", cat_idx * 128 + ei), rendered, entry.name, cx)
+                        emoji_cell(
+                            ("em-grid", cat_idx * 128 + ei),
+                            rendered,
+                            entry.name,
+                            cell_a,
+                            cx,
+                        )
                     })),
             )
         });
@@ -557,16 +668,85 @@ fn render_emoji_studio(
         );
     }
 
-    div()
+    let search_bar_a = radial_wave_alpha(0.45, 0.07, picker_w, PICKER_H, reveal_t);
+    let close_btn_a = radial_wave_alpha(0.92, 0.07, picker_w, PICKER_H, reveal_t);
+    let scroll_bar_a = radial_wave_alpha(0.96, 0.48, picker_w, PICKER_H, reveal_t);
+    let preview_left_a = radial_wave_alpha(0.28, 0.82, picker_w, PICKER_H, reveal_t);
+    let preview_right_a = radial_wave_alpha(0.84, 0.82, picker_w, PICKER_H, reveal_t);
+    let div_mid_a = radial_wave_alpha(0.60, 0.77, picker_w, PICKER_H, reveal_t);
+    let div_bot_a = radial_wave_alpha(0.65, 0.88, picker_w, PICKER_H, reveal_t);
+    let dock_pill_a = radial_wave_alpha(
+        ((smooth_cat + 0.5) / cat_count).clamp(0.05, 0.95),
+        0.94,
+        picker_w,
+        PICKER_H,
+        reveal_t,
+    );
+
+    let card_bg = color(ColorRole::SURFACE_CONTAINER_HIGH);
+    let preview_bg = color(ColorRole::SURFACE_CONTAINER_LOW);
+    let dock_bg = color(ColorRole::SURFACE_CONTAINER);
+    let border_col = color(ColorRole::OUTLINE_VARIANT).opacity(0.48 * reveal_t);
+    let divider_col = color(ColorRole::OUTLINE_VARIANT).opacity(0.28);
+    let glow_col = color(ColorRole::PRIMARY);
+
+    let mut outer = div()
+        .relative()
         .flex()
         .flex_col()
         .w(px(picker_w))
-        .rounded(px(28.0))
-        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-        .border_1()
-        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.48))
-        .shadow(elevation::level(4))
-        // 1. Top Search & Close Strip (inherits outer rounded card bg so top corners never bleed)
+        .rounded(px(28.0));
+
+    if settled {
+        outer = outer
+            .bg(card_bg)
+            .border_1()
+            .border_color(border_col)
+            .shadow(elevation::level(4));
+    } else {
+        // Subtle radial elevation shadow fading in behind the circular reveal
+        let sh_a = (reveal_t * reveal_t).clamp(0.0, 1.0);
+        outer = outer
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(sh_a > 0.08, |d| {
+                d.shadow(vec![BoxShadow {
+                    color: gpui::black().opacity(0.24 * sh_a).into(),
+                    offset: point(px(0.0), px(8.0 * sh_a)),
+                    blur_radius: px(24.0 * sh_a),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }])
+            })
+            // Layer 0: GPU-painted multi-layer radial opacity fill emerging from bottom-right corner
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                paint_radial_emoji_reveal(
+                                    bounds,
+                                    reveal_t,
+                                    card_bg,
+                                    preview_bg,
+                                    dock_bg,
+                                    glow_col,
+                                    divider_col,
+                                    border_col,
+                                    window,
+                                );
+                            },
+                        )
+                        .size_full(),
+                    ),
+            );
+    }
+
+    outer
+        // 1. Top Search & Close Strip
         .child(
             div()
                 .flex()
@@ -575,14 +755,16 @@ fn render_emoji_studio(
                 .px(px(12.0))
                 .pt(px(12.0))
                 .pb(px(6.0))
-                .child(div().flex_1().min_w_0().child(search_field))
+                .child(div().flex_1().min_w_0().opacity(search_bar_a).child(search_field))
                 .child(
-                    IconButton::new("close-emoji-picker", Symbol::CLOSE, "Close emoji picker")
-                        .variant(IconButtonVariant::Standard)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.emoji_picker_open = false;
-                            cx.notify();
-                        })),
+                    div().opacity(close_btn_a).child(
+                        IconButton::new("close-emoji-picker", Symbol::CLOSE, "Close emoji picker")
+                            .variant(IconButtonVariant::Standard)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emoji_picker_open = false;
+                                cx.notify();
+                            })),
+                    ),
                 ),
         )
         // 2. Scrollable 8-Column Emoji Canvas with Sleek Material Scrollbar
@@ -597,6 +779,7 @@ fn render_emoji_studio(
                     div()
                         .absolute()
                         .inset_0()
+                        .opacity(scroll_bar_a)
                         .child(
                             Scrollbar::vertical(&app.emoji_scroll)
                                 .id("emoji-studio-scrollbar")
@@ -633,7 +816,8 @@ fn render_emoji_studio(
             div()
                 .w_full()
                 .h(px(1.0))
-                .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.28)),
+                .opacity(if settled { 1.0 } else { div_mid_a })
+                .bg(divider_col),
         )
         // 3. Live Preview & Skin Tone Selector Footer
         .child(
@@ -644,7 +828,7 @@ fn render_emoji_studio(
                 .w_full()
                 .px(px(14.0))
                 .py(px(8.0))
-                .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
+                .when(settled, |d| d.bg(preview_bg))
                 .child(
                     div()
                         .flex()
@@ -652,6 +836,7 @@ fn render_emoji_studio(
                         .gap(px(9.0))
                         .flex_1()
                         .min_w_0()
+                        .opacity(preview_left_a)
                         .child(
                             div()
                                 .flex()
@@ -659,7 +844,7 @@ fn render_emoji_studio(
                                 .justify_center()
                                 .size(px(32.0))
                                 .rounded(px(10.0))
-                                .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                                .bg(card_bg)
                                 .text_size(px(20.0))
                                 .child(preview_glyph),
                         )
@@ -680,6 +865,7 @@ fn render_emoji_studio(
                         .items_center()
                         .flex_shrink_0()
                         .gap(px(5.0))
+                        .opacity(preview_right_a)
                         .children(SKIN_TONES.iter().enumerate().map(|(ti, opt)| {
                             let active = tone == ti;
                             div()
@@ -711,7 +897,8 @@ fn render_emoji_studio(
             div()
                 .w_full()
                 .h(px(1.0))
-                .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.28)),
+                .opacity(if settled { 1.0 } else { div_bot_a })
+                .bg(divider_col),
         )
         // 4. Bottom Material 3 Category Icon Dock (concentric rounded_b matches outer 28px - 1px border)
         .child(
@@ -720,7 +907,7 @@ fn render_emoji_studio(
                 .px(px(10.0))
                 .py(px(7.0))
                 .rounded_b(px(27.0))
-                .bg(color(ColorRole::SURFACE_CONTAINER))
+                .when(settled, |d| d.bg(dock_bg))
                 .child(
                     div()
                         .relative()
@@ -738,6 +925,7 @@ fn render_emoji_studio(
                                     .w(relative(1.0 / cat_count))
                                     .left(relative((smooth_cat / cat_count).clamp(0.0, 1.0 - 1.0 / cat_count)))
                                     .px(px(2.0))
+                                    .opacity(dock_pill_a)
                                     .child(
                                         div()
                                             .size_full()
@@ -748,6 +936,13 @@ fn render_emoji_studio(
                         })
                         .children(EMOJI_CATEGORIES.iter().enumerate().map(|(i, c)| {
                             let active = !searching && i == cat_idx;
+                            let dock_item_a = radial_wave_alpha(
+                                (i as f32 + 0.5) / cat_count,
+                                0.94,
+                                picker_w,
+                                PICKER_H,
+                                reveal_t,
+                            );
                             div()
                                 .id(("em-dock", i))
                                 .relative()
@@ -757,6 +952,7 @@ fn render_emoji_studio(
                                 .flex_1()
                                 .h_full()
                                 .rounded_full()
+                                .opacity(dock_item_a)
                                 .cursor_pointer()
                                 .hover(|s| {
                                     if !active {
@@ -789,24 +985,141 @@ fn render_emoji_studio(
         .into_any_element()
 }
 
+/// Paints a lush 10-step feathered radial opacity fill expanding from the bottom-right corner anchor,
+/// mathematically intersected against the card's 28px rounded corners so zero pixels ever bleed.
+#[allow(clippy::too_many_arguments)]
+fn paint_radial_emoji_reveal(
+    bounds: Bounds<Pixels>,
+    reveal_t: f32,
+    card_bg: Rgba,
+    preview_bg: Rgba,
+    dock_bg: Rgba,
+    glow_col: Rgba,
+    _divider_col: Rgba,
+    _border_col: Rgba,
+    window: &mut Window,
+) {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 2.0 || h <= 2.0 || reveal_t <= 0.005 {
+        return;
+    }
+
+    let center = point(
+        bounds.origin.x + bounds.size.width - px(24.0),
+        bounds.origin.y + bounds.size.height - px(22.0),
+    );
+    let max_r = (w.hypot(h) / 0.42).max(960.0);
+    let radius = 14.0 + (max_r - 14.0) * reveal_t;
+    let global_a = (reveal_t * 2.4).clamp(0.0, 1.0);
+    let card_corners = Corners::all(px(28.0));
+
+    // Wide 10-stop heavily feathered circular opacity fill (`1.10R` outer mist -> `0.42R` solid core)
+    let card_rings = [
+        (1.10_f32, 0.05_f32),
+        (1.02_f32, 0.07_f32),
+        (0.94_f32, 0.10_f32),
+        (0.86_f32, 0.14_f32),
+        (0.78_f32, 0.19_f32),
+        (0.70_f32, 0.25_f32),
+        (0.62_f32, 0.34_f32),
+        (0.55_f32, 0.45_f32),
+        (0.48_f32, 0.62_f32),
+        (0.42_f32, 0.94_f32),
+    ];
+    for (scale, ring_a) in card_rings {
+        if let Some(path) =
+            intersect_circle_rounded_rect(bounds, card_corners, center, px(radius * scale))
+        {
+            window.paint_path(path, card_bg.opacity(ring_a * global_a));
+        }
+    }
+
+    // Soft diffused radial bloom haze sweeping across the feathered zone
+    let wave_bloom = (1.0 - reveal_t).clamp(0.0, 1.0) * global_a;
+    if wave_bloom > 0.01 {
+        let bloom_color = blend(card_bg, glow_col, 0.24);
+        for (scale, ha) in [(1.04_f32, 0.08_f32), (0.82_f32, 0.11_f32)] {
+            if let Some(path) =
+                intersect_circle_rounded_rect(bounds, card_corners, center, px(radius * scale))
+            {
+                window.paint_path(path, bloom_color.opacity(ha * wave_bloom));
+            }
+        }
+    }
+
+    // Preview footer band clipped cleanly inside both rounded card bounds AND the feathered circle
+    let preview_top = (h - 99.0).max(0.0);
+    let preview_bounds = Bounds::new(
+        point(bounds.origin.x, bounds.origin.y + px(preview_top)),
+        size(bounds.size.width, px(48.0)),
+    );
+    for (scale, ring_a) in [
+        (0.92_f32, 0.18_f32),
+        (0.76_f32, 0.32_f32),
+        (0.60_f32, 0.56_f32),
+        (0.46_f32, 0.88_f32),
+    ] {
+        if let Some(path) = intersect_circle_rounded_rect(
+            preview_bounds,
+            Corners::all(px(0.0)),
+            center,
+            px(radius * scale),
+        ) {
+            window.paint_path(path, preview_bg.opacity(ring_a * global_a));
+        }
+    }
+
+    // Bottom icon dock band with matching 28px bottom rounded corners, feathered inside circle
+    let dock_top = (h - 50.0).max(0.0);
+    let dock_bounds = Bounds::new(
+        point(bounds.origin.x, bounds.origin.y + px(dock_top)),
+        size(bounds.size.width, px(50.0)),
+    );
+    let dock_corners = Corners {
+        top_left: px(0.0),
+        top_right: px(0.0),
+        bottom_right: px(28.0),
+        bottom_left: px(28.0),
+    };
+    for (scale, ring_a) in [
+        (0.98_f32, 0.22_f32),
+        (0.82_f32, 0.36_f32),
+        (0.66_f32, 0.58_f32),
+        (0.50_f32, 0.92_f32),
+    ] {
+        if let Some(path) =
+            intersect_circle_rounded_rect(dock_bounds, dock_corners, center, px(radius * scale))
+        {
+            window.paint_path(path, dock_bg.opacity(ring_a * global_a));
+        }
+    }
+}
+
 fn emoji_cell(
     id: impl Into<ElementId>,
     glyph: String,
     name: &'static str,
+    cell_alpha: f32,
     cx: &mut Context<HushpeerApp>,
 ) -> Stateful<Div> {
     let glyph_click = glyph.clone();
     let glyph_hover: SharedString = glyph.clone().into();
     let name_hover: SharedString = name.into();
 
+    let float_dy = (1.0 - cell_alpha) * 5.0;
+
     div()
         .id(id)
+        .relative()
         .flex()
         .items_center()
         .justify_center()
         .w_full()
         .h(px(38.0))
         .rounded(px(11.0))
+        .top(px(float_dy))
+        .opacity(cell_alpha)
         .cursor_pointer()
         .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
         .active(|s| s.bg(color(ColorRole::SECONDARY_CONTAINER)))
@@ -823,14 +1136,15 @@ fn emoji_cell(
         }))
 }
 
-/// Focused '+' Media & Voice Hub — strictly scoped to supported Hushpeer features:
-/// Photos, Videos, Audio Recordings, and Private / Group Voice Calls.
+/// Focused '+' Media, Voice & Expressive Text Hub:
+/// Photos, Videos, Audio Recordings, Voice Calls, and Expressive Text Styles & Shoutouts.
 fn render_media_hub(
     app: &HushpeerApp,
     pane_w: f32,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
-    let hub_w = (pane_w - 32.0).clamp(280.0, 384.0);
+    let disp_font = funky_font_family();
+    let hub_w = (pane_w - 32.0).clamp(290.0, 440.0);
     let is_group = app
         .store
         .conv(app.active_conv)
@@ -871,7 +1185,7 @@ fn render_media_hub(
                                 .rounded(px(9.0))
                                 .bg(color(ColorRole::PRIMARY_CONTAINER))
                                 .child(
-                                    gpui_kit_material::icons::Icon::from(Symbol::PHOTO_CAMERA)
+                                    gpui_kit_material::icons::Icon::from(Symbol::AUTO_AWESOME)
                                         .size(px(16.0))
                                         .color(color(ColorRole::ON_PRIMARY_CONTAINER)),
                                 ),
@@ -881,7 +1195,7 @@ fn render_media_hub(
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(color(ColorRole::ON_SURFACE))
-                                .child("Media & Voice"),
+                                .child("Media, Voice & Text FX"),
                         ),
                 )
                 .child(
@@ -954,6 +1268,128 @@ fn render_media_hub(
                     })),
                 ),
         )
+        // Expressive Text Styles & Quick Shoutouts Card
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .p(px(12.0))
+                .gap(px(10.0))
+                .rounded(px(18.0))
+                .bg(color(ColorRole::SURFACE_CONTAINER))
+                .border_1()
+                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                .child("TEXT STYLE"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .children(ComposerFxMode::ALL.into_iter().map(|mode| {
+                                    let active = app.composer_fx == mode;
+                                    div()
+                                        .id(("fx-mode", mode as u32))
+                                        .px(px(11.0))
+                                        .py(px(4.5))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if active {
+                                            color(ColorRole::PRIMARY)
+                                        } else {
+                                            color(ColorRole::SURFACE_CONTAINER_HIGH)
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            color(ColorRole::PRIMARY)
+                                        } else {
+                                            color(ColorRole::OUTLINE_VARIANT).opacity(0.45)
+                                        })
+                                        .hover(|s| {
+                                            if !active {
+                                                s.bg(color(ColorRole::SECONDARY_CONTAINER))
+                                            } else {
+                                                s
+                                            }
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(if active {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if active {
+                                            color(ColorRole::ON_PRIMARY)
+                                        } else {
+                                            color(ColorRole::ON_SURFACE)
+                                        })
+                                        .child(mode.short_label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.composer_fx = mode;
+                                            cx.notify();
+                                        }))
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.24)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                .child("QUICK SHOUTOUTS"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .children(FUNKY_SHOUTOUTS.into_iter().enumerate().map(|(i, word)| {
+                                    div()
+                                        .id(("shout", i))
+                                        .px(px(12.0))
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(color(ColorRole::TERTIARY_CONTAINER))
+                                        .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
+                                        .font_family(disp_font.clone())
+                                        .font_weight(FontWeight::BLACK)
+                                        .italic()
+                                        .text_size(px(13.5))
+                                        .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
+                                        .child(word)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.media_tray_open = false;
+                                            this.send_quick_funky(word, window, cx);
+                                        }))
+                                })),
+                        ),
+                ),
+        )
         .into_any_element()
 }
 
@@ -963,9 +1399,12 @@ fn render_normal_floating_toolbar(
     can_send: bool,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
+    let extra_wide_tools = pane_w >= 540.0;
     let wide_tools = pane_w >= 435.0;
     let mid_tools = pane_w >= 370.0;
-    let chrome_w = if wide_tools {
+    let chrome_w = if extra_wide_tools {
+        312.0
+    } else if wide_tools {
         268.0
     } else if mid_tools {
         220.0
@@ -981,7 +1420,7 @@ fn render_normal_floating_toolbar(
         } else {
             Symbol::ADD
         }),
-        "Photos, Videos & Voice",
+        "Photos, Videos, Voice & Text FX",
     )
     .color(ToolbarColor::Vibrant)
     .toggle(true)
@@ -1070,6 +1509,28 @@ fn render_normal_floating_toolbar(
                         .p_0(),
                 ),
         )
+        .when(app.composer_fx != ComposerFxMode::Auto, |d| {
+            d.child(
+                div()
+                    .id("composer-fx-cycle")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(color(ColorRole::PRIMARY_CONTAINER))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
+                    .cursor_pointer()
+                    .child(app.composer_fx.short_label())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.composer_fx = this.composer_fx.cycle();
+                        cx.notify();
+                    })),
+            )
+        })
         .child(emoji_btn);
 
     let action_fab = if can_send {
@@ -1098,6 +1559,22 @@ fn render_normal_floating_toolbar(
 
     if wide_tools {
         toolbar = toolbar.item(video_btn);
+    }
+
+    if extra_wide_tools {
+        let fx_btn = ToolbarButton::icon(
+            "tb-fx",
+            NavIcon::symbol(Symbol::AUTO_AWESOME),
+            "Cycle expressive text style",
+        )
+        .color(ToolbarColor::Vibrant)
+        .toggle(true)
+        .selected(app.composer_fx != ComposerFxMode::Auto)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.composer_fx = this.composer_fx.cycle();
+            cx.notify();
+        }));
+        toolbar = toolbar.item(fx_btn);
     }
 
     if mid_tools {
@@ -1319,4 +1796,341 @@ fn attach_tile(
                         .child(subtitle),
                 ),
         )
+}
+
+// ============================================================================
+// Analytic Disk ∩ Rounded-Rect Intersection Path for Smooth Circular Reveals
+// ============================================================================
+
+const GEO_EPS: f64 = 1e-6;
+type GeoXY = [f64; 2];
+
+#[derive(Clone, Copy)]
+enum GeoEdge {
+    Line {
+        start: GeoXY,
+        end: GeoXY,
+    },
+    Arc {
+        center: GeoXY,
+        radius: f64,
+        start: f64,
+        sweep: f64,
+    },
+}
+
+#[inline]
+fn geo_dist(a: GeoXY, b: GeoXY) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+impl GeoEdge {
+    fn at(self, t: f64) -> GeoXY {
+        match self {
+            Self::Line { start, end } => [
+                start[0] + (end[0] - start[0]) * t,
+                start[1] + (end[1] - start[1]) * t,
+            ],
+            Self::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => {
+                let ang = start + sweep * t;
+                [center[0] + radius * ang.cos(), center[1] + radius * ang.sin()]
+            }
+        }
+    }
+
+    fn param(self, p: GeoXY) -> Option<f64> {
+        let t = match self {
+            Self::Line { start, end } => {
+                let dx = end[0] - start[0];
+                let dy = end[1] - start[1];
+                let l2 = dx * dx + dy * dy;
+                if l2 <= GEO_EPS * GEO_EPS {
+                    return None;
+                }
+                ((p[0] - start[0]) * dx + (p[1] - start[1]) * dy) / l2
+            }
+            Self::Arc {
+                center,
+                start,
+                sweep,
+                ..
+            } => {
+                let ang = (p[1] - center[1]).atan2(p[0] - center[0]);
+                let mut delta = (ang - start).rem_euclid(TAU);
+                if TAU - delta < GEO_EPS {
+                    delta = 0.0;
+                }
+                delta / sweep
+            }
+        };
+        (-GEO_EPS..=1.0 + GEO_EPS)
+            .contains(&t)
+            .then_some(t.clamp(0.0, 1.0))
+    }
+
+    fn slice(self, from: f64, to: f64) -> Self {
+        match self {
+            Self::Line { .. } => Self::Line {
+                start: self.at(from),
+                end: self.at(to),
+            },
+            Self::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => Self::Arc {
+                center,
+                radius,
+                start: start + sweep * from,
+                sweep: sweep * (to - from),
+            },
+        }
+    }
+}
+
+struct RoundedBox {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    radii: [f64; 4], // top-right, bottom-right, bottom-left, top-left
+}
+
+impl RoundedBox {
+    fn radius_at(&self, p: GeoXY) -> f64 {
+        let right = p[0] >= (self.left + self.right) * 0.5;
+        let bottom = p[1] >= (self.top + self.bottom) * 0.5;
+        self.radii[match (right, bottom) {
+            (true, false) => 0,
+            (true, true) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        }]
+    }
+
+    fn signed_dist(&self, p: GeoXY) -> f64 {
+        let r = self.radius_at(p);
+        let x = (p[0] - (self.left + self.right) * 0.5).abs()
+            - (self.right - self.left) * 0.5
+            + r;
+        let y = (p[1] - (self.top + self.bottom) * 0.5).abs()
+            - (self.bottom - self.top) * 0.5
+            + r;
+        x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) - r
+    }
+
+    fn edges(&self) -> Vec<GeoEdge> {
+        let [tr, br, bl, tl] = self.radii;
+        let corners = [
+            [self.right - tr, self.top + tr],
+            [self.right - br, self.bottom - br],
+            [self.left + bl, self.bottom - bl],
+            [self.left + tl, self.top + tl],
+        ];
+        let mut out = Vec::with_capacity(8);
+        for i in 0..4 {
+            let arc = GeoEdge::Arc {
+                center: corners[i],
+                radius: self.radii[i],
+                start: (i as f64 - 1.0) * FRAC_PI_2,
+                sweep: FRAC_PI_2,
+            };
+            let prev = GeoEdge::Arc {
+                center: corners[(i + 3) % 4],
+                radius: self.radii[(i + 3) % 4],
+                start: (i as f64 - 2.0) * FRAC_PI_2,
+                sweep: FRAC_PI_2,
+            };
+            let line = GeoEdge::Line {
+                start: prev.at(1.0),
+                end: arc.at(0.0),
+            };
+            if geo_dist(line.at(0.0), line.at(1.0)) > GEO_EPS {
+                out.push(line);
+            }
+            if self.radii[i] > GEO_EPS {
+                out.push(arc);
+            }
+        }
+        out
+    }
+}
+
+fn edge_circle_hits(edge: GeoEdge, c: GeoXY, r: f64) -> Vec<GeoXY> {
+    match edge {
+        GeoEdge::Line { start, end } => {
+            let d = [end[0] - start[0], end[1] - start[1]];
+            let f = [start[0] - c[0], start[1] - c[1]];
+            let a = d[0] * d[0] + d[1] * d[1];
+            if a <= GEO_EPS * GEO_EPS {
+                return vec![];
+            }
+            let b = f[0] * d[0] + f[1] * d[1];
+            let cc = f[0] * f[0] + f[1] * f[1] - r * r;
+            let disc = b * b - a * cc;
+            if disc < 0.0 {
+                return vec![];
+            }
+            let sq = disc.sqrt();
+            [(-b - sq) / a, (-b + sq) / a]
+                .into_iter()
+                .filter(|t| (0.0..=1.0).contains(t))
+                .map(|t| edge.at(t))
+                .collect()
+        }
+        GeoEdge::Arc {
+            center: other,
+            radius: r2,
+            ..
+        } => {
+            let d = geo_dist(c, other);
+            if d <= GEO_EPS || d > r + r2 || d < (r - r2).abs() {
+                return vec![];
+            }
+            let along = (r * r - r2 * r2 + d * d) / (2.0 * d);
+            let h = (r * r - along * along).max(0.0).sqrt();
+            let u = [(other[0] - c[0]) / d, (other[1] - c[1]) / d];
+            let base = [c[0] + along * u[0], c[1] + along * u[1]];
+            [-1.0, 1.0]
+                .into_iter()
+                .map(|s| [base[0] - s * h * u[1], base[1] + s * h * u[0]])
+                .filter(|p| edge.param(*p).is_some())
+                .collect()
+        }
+    }
+}
+
+fn intersect_circle_rounded_rect(
+    bounds: Bounds<Pixels>,
+    corners: Corners<Pixels>,
+    center: Point<Pixels>,
+    radius: Pixels,
+) -> Option<Path> {
+    let [left, top, width, height, cx, cy, r] = [
+        bounds.origin.x,
+        bounds.origin.y,
+        bounds.size.width,
+        bounds.size.height,
+        center.x,
+        center.y,
+        radius,
+    ]
+    .map(|v| f64::from(f32::from(v)));
+    if ![left, top, width, height, cx, cy, r]
+        .into_iter()
+        .all(f64::is_finite)
+        || width <= 0.0
+        || height <= 0.0
+        || r <= 0.0
+    {
+        return None;
+    }
+    let clamped = corners
+        .map(|cr| (*cr).max(px(0.0)))
+        .clamp_radii_for_quad_size(bounds.size);
+    let rbox = RoundedBox {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+        radii: [
+            clamped.top_right,
+            clamped.bottom_right,
+            clamped.bottom_left,
+            clamped.top_left,
+        ]
+        .map(|cr| f64::from(f32::from(cr))),
+    };
+    let c = [cx, cy];
+    if rbox.signed_dist(c) >= r {
+        return None;
+    }
+
+    let mut pieces = Vec::new();
+    let mut hits = Vec::new();
+    for edge in rbox.edges() {
+        let isects = edge_circle_hits(edge, c, r);
+        let mut cuts: Vec<f64> = isects.iter().filter_map(|p| edge.param(*p)).collect();
+        cuts.extend([0.0, 1.0]);
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() < GEO_EPS);
+        for w in cuts.windows(2) {
+            if w[1] - w[0] > GEO_EPS && geo_dist(edge.at((w[0] + w[1]) * 0.5), c) <= r + GEO_EPS {
+                pieces.push(edge.slice(w[0], w[1]));
+            }
+        }
+        hits.extend(isects);
+    }
+
+    for q in 0..4 {
+        let edge = GeoEdge::Arc {
+            center: c,
+            radius: r,
+            start: q as f64 * FRAC_PI_2,
+            sweep: FRAC_PI_2,
+        };
+        let mut cuts: Vec<f64> = hits.iter().filter_map(|p| edge.param(*p)).collect();
+        cuts.extend([0.0, 1.0]);
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() < GEO_EPS);
+        for w in cuts.windows(2) {
+            if w[1] - w[0] > GEO_EPS && rbox.signed_dist(edge.at((w[0] + w[1]) * 0.5)) < -GEO_EPS {
+                pieces.push(edge.slice(w[0], w[1]));
+            }
+        }
+    }
+
+    if pieces.is_empty() {
+        return None;
+    }
+
+    let avg = pieces
+        .iter()
+        .map(|e| e.at(0.5))
+        .fold([0.0, 0.0], |a, p| [a[0] + p[0], a[1] + p[1]])
+        .map(|v| v / pieces.len() as f64);
+    pieces.sort_by(|a, b| {
+        let ang = |e: &GeoEdge| {
+            let p = e.at(0.5);
+            (p[1] - avg[1]).atan2(p[0] - avg[0])
+        };
+        ang(a).total_cmp(&ang(b))
+    });
+
+    let to_pt = |p: GeoXY| point(px(p[0] as f32), px(p[1] as f32));
+    let mut builder = PathBuilder::fill();
+    builder.move_to(to_pt(pieces[0].at(0.0)));
+    for piece in pieces {
+        match piece {
+            GeoEdge::Line { end, .. } => builder.line_to(to_pt(end)),
+            GeoEdge::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => {
+                let steps = (sweep / (std::f64::consts::PI / 24.0))
+                    .ceil()
+                    .max(1.0) as usize;
+                let step = sweep / steps as f64;
+                let reach = radius / (step * 0.5).cos();
+                for i in 0..steps {
+                    let mid = start + step * (i as f64 + 0.5);
+                    let ctrl = [center[0] + reach * mid.cos(), center[1] + reach * mid.sin()];
+                    builder.curve_to(
+                        to_pt(piece.at((i + 1) as f64 / steps as f64)),
+                        to_pt(ctrl),
+                    );
+                }
+            }
+        }
+    }
+    builder.close();
+    builder.build().ok()
 }

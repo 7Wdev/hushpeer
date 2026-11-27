@@ -103,29 +103,45 @@ pub fn render_sidebar(
                         .text_color(color(ColorRole::ON_SURFACE))
                         .child("Hushpeer"),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            IconButton::new("sidebar-new-chat", Symbol::EDIT_SQUARE, "New chat or group")
+                .when(!compact, |d| {
+                    let close_sym = Symbol::named("left_panel_close")
+                        .unwrap_or(Symbol::MENU_OPEN);
+                    d.child(
+                        IconButton::new("sidebar-close-btn", close_sym, "Hide chats menu (Ctrl+B)")
+                            .variant(IconButtonVariant::Standard)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chats_menu_open = false;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(compact, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                IconButton::new(
+                                    "sidebar-new-chat",
+                                    Symbol::EDIT_SQUARE,
+                                    "New chat or group",
+                                )
                                 .variant(IconButtonVariant::Tonal)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_new_chat_dialog(window, cx);
                                 })),
-                        )
-                        .when(compact, |d| {
-                            d.child(
+                            )
+                            .child(
                                 IconButton::new("sidebar-settings", Symbol::SETTINGS, "Settings")
                                     .variant(IconButtonVariant::Standard)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.settings_dialog_open = true;
                                         cx.notify();
                                     })),
-                            )
-                        }),
-                ),
+                            ),
+                    )
+                }),
         )
         // M3 SearchField
         .child({

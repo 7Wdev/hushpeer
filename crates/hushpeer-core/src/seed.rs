@@ -174,6 +174,16 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         false,
         wrap_width_px,
     );
+    store.append_message(
+        music_id,
+        me,
+        "NICE",
+        MsgKind::FunkySlant,
+        None,
+        DeliveryState::Read,
+        false,
+        wrap_width_px,
+    );
     let (vid_kind, vid_payload) = AttachmentData::Video {
         path: String::new(),
         name: "Encore_Solo_4K.mp4".into(),
@@ -269,6 +279,16 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
             }
         }
     }
+    store.append_message(
+        music_id,
+        me,
+        "LET'S GO!",
+        MsgKind::FunkyExtrude,
+        None,
+        DeliveryState::Read,
+        false,
+        wrap_width_px,
+    );
     store.mark_read(music_id);
 
     // 2. Direct Chat: Elena Vance
@@ -398,8 +418,8 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         design_cid,
         me,
-        "Love how clean the media cards and voice waveforms look!",
-        MsgKind::Regular,
+        "BOOM",
+        MsgKind::FunkyWave,
         None,
         DeliveryState::Read,
         false,

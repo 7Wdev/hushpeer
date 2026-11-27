@@ -73,6 +73,10 @@ fn main() {
                                         app.emoji_picker_open = true;
                                         cx.notify();
                                     }
+                                    "emoji-mid" => {
+                                        app.emoji_picker_open = true;
+                                        cx.notify();
+                                    }
                                     "attach" => {
                                         app.media_tray_open = true;
                                         cx.notify();
@@ -121,6 +125,10 @@ fn main() {
                                             app.store.set_typing(cid, uid, true);
                                             cx.notify();
                                         }
+                                    }
+                                    "sidebar-closed" => {
+                                        app.chats_menu_open = false;
+                                        cx.notify();
                                     }
                                     "context" => {
                                         if let Some(mid) = app

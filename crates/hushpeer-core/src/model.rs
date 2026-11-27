@@ -104,6 +104,12 @@ impl DeliveryState {
 pub enum MsgKind {
     Regular = 0,
     SystemEvent = 1,
+    /// M3 Expressive oversized slanted display shoutout (e.g. "NICE").
+    FunkySlant = 3,
+    /// M3 Expressive 3D extruded poster shoutout (e.g. "LET'S GO!").
+    FunkyExtrude = 4,
+    /// M3 Expressive playful wavy kinetic display text (e.g. "BOOM!").
+    FunkyWave = 5,
     /// Photo or video attachment with optional caption.
     MediaAttachment = 6,
     /// Playable voice recording with duration & 16-bar waveform levels.
@@ -115,20 +121,115 @@ impl MsgKind {
     pub const fn from_bits(bits: u8) -> Self {
         match bits & 0b111 {
             1 => Self::SystemEvent,
+            3 => Self::FunkySlant,
+            4 => Self::FunkyExtrude,
+            5 => Self::FunkyWave,
             6 => Self::MediaAttachment,
             7 => Self::VoiceNote,
             _ => Self::Regular,
         }
     }
 
+    #[inline]
+    pub const fn is_funky(self) -> bool {
+        matches!(self, Self::FunkySlant | Self::FunkyExtrude | Self::FunkyWave)
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Regular => "Message",
             Self::SystemEvent => "Event",
+            Self::FunkySlant => "Slant",
+            Self::FunkyExtrude => "3D Pop",
+            Self::FunkyWave => "Wave",
             Self::MediaAttachment => "Media",
             Self::VoiceNote => "Voice Note",
         }
     }
+}
+
+/// Composer text effect mode (expressive display text styles for text messages).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ComposerFxMode {
+    #[default]
+    Auto,
+    Plain,
+    FunkySlant,
+    FunkyExtrude,
+    FunkyWave,
+}
+
+impl ComposerFxMode {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Plain,
+        Self::FunkySlant,
+        Self::FunkyExtrude,
+        Self::FunkyWave,
+    ];
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto FX",
+            Self::Plain => "Plain",
+            Self::FunkySlant => "Slant",
+            Self::FunkyExtrude => "3D Pop",
+            Self::FunkyWave => "Wave",
+        }
+    }
+
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Auto => Self::FunkySlant,
+            Self::FunkySlant => Self::FunkyExtrude,
+            Self::FunkyExtrude => Self::FunkyWave,
+            Self::FunkyWave => Self::Plain,
+            Self::Plain => Self::Auto,
+        }
+    }
+}
+
+/// Detects short punchy shoutouts when composer is in `Auto` FX mode.
+pub fn should_auto_funky(text: &str) -> Option<MsgKind> {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 14 || t.contains('\n') {
+        return None;
+    }
+    let upper = t.to_ascii_uppercase();
+    let letters: usize = t.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    if letters < 2 {
+        return None;
+    }
+    if matches!(
+        upper.as_str(),
+        "NICE" | "NICE!" | "WHOA" | "WHOA!" | "YES!" | "YAY!" | "SICK!" | "COOL!"
+    ) {
+        return Some(MsgKind::FunkySlant);
+    }
+    if matches!(
+        upper.as_str(),
+        "LET'S GO!" | "LETS GO!" | "LETS GO" | "LET'S GO" | "EPIC!" | "FIRE!" | "HYPE!"
+    ) {
+        return Some(MsgKind::FunkyExtrude);
+    }
+    if matches!(
+        upper.as_str(),
+        "BOOM" | "BOOM!" | "WOOT!" | "VIBE" | "VIBE!" | "GG!" | "GG" | "WOO!"
+    ) {
+        return Some(MsgKind::FunkyWave);
+    }
+    let all_caps = t
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .all(|c| c.is_ascii_uppercase());
+    if all_caps && letters >= 3 && t.len() <= 10 {
+        return Some(if t.ends_with('!') {
+            MsgKind::FunkyExtrude
+        } else {
+            MsgKind::FunkySlant
+        });
+    }
+    None
 }
 
 /// Zero-bloat structured attachment payload packed cleanly inside `TextArena`.
@@ -281,6 +382,9 @@ pub fn summarize_message_preview(kind: MsgKind, raw: &str) -> String {
             return base;
         }
         return format!("{base} — {caption}");
+    }
+    if kind.is_funky() {
+        return format!("✦ {raw}");
     }
     raw.to_string()
 }
