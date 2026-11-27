@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pulse Chat
+Comment=Unified GPU-accelerated Material 3 Expressive Chat
+Exec=pulse-desktop
+Terminal=false
+Categories=Network;Chat;InstantMessaging;
+Keywords=chat;gpui;material;messaging;
+StartupWMClass=pulse-desktop

@@ -1,0 +1,27 @@
+# Rust build & IDE artifacts
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+
+# Android / Gradle build outputs
+android/.gradle/
+android/app/build/
+android/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+local.properties
+
+# iOS / Xcode user state
+ios/**/xcuserdata/
+ios/**/DerivedData/
+
+# Runtime & OS files
+.DS_Store
+Thumbs.db
+*.bin
+*.log

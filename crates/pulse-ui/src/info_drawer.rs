@@ -1,0 +1,410 @@
+//! Clean Single-Purpose Right Conversation Info Drawer:
+//! - Group / Contact Profile Card
+//! - Pin & Mute Conversation Switches
+//! - Group Members List + Add Member Field
+//! - Pinned Messages Jump List
+
+use crate::app::PulseApp;
+use crate::avatar::render_tonal_avatar;
+use gpui::{prelude::*, *};
+use gpui_kit_material::color::ColorRole;
+use gpui_kit_material::icons::Symbol;
+use gpui_kit_material::prelude::*;
+use gpui_kit_material::theme::color;
+use pulse_core::{ConvKind, summarize_message_preview};
+
+pub fn render_info_drawer(
+    app: &PulseApp,
+    full_width: bool,
+    cx: &mut Context<PulseApp>,
+) -> AnyElement {
+    let conv = app.store.conv(app.active_conv).expect("active conv");
+    let is_group = conv.is_group();
+    let title: SharedString = conv.title.clone().into();
+    let initials = pulse_core::model::make_initials(&conv.title);
+    let conv_id = conv.id;
+    let is_muted = conv.is_muted;
+    let is_pinned_conv = conv.is_pinned_conv;
+
+    let (subtitle, peer_slot, members_info) = match &conv.kind {
+        ConvKind::Direct { peer, .. } => {
+            let u = app.store.user(*peer);
+            let sub = u
+                .map(|u| format!("{} · {}", u.handle, u.status_text))
+                .unwrap_or_else(|| "Direct Message".to_string());
+            (sub, u.map_or(0, |u| u.tone_slot), Vec::new())
+        }
+        ConvKind::Group {
+            description,
+            members,
+            ..
+        } => {
+            let list = members
+                .iter()
+                .filter_map(|(uid, role)| {
+                    app.store.user(*uid).map(|u| {
+                        (
+                            u.id,
+                            u.name.clone(),
+                            u.initials.clone(),
+                            u.tone_slot,
+                            u.online,
+                            *role,
+                        )
+                    })
+                })
+                .collect();
+            (description.clone(), 1, list)
+        }
+    };
+
+    let pinned_snippets: Vec<_> = conv
+        .pinned_msg_ids
+        .iter()
+        .filter_map(|pid| {
+            conv.find_msg_index(pulse_core::MsgId(*pid)).map(|idx| {
+                let m = &conv.messages[idx];
+                let raw = app.store.arena.get(m.text_span());
+                (idx, summarize_message_preview(m.kind(), raw))
+            })
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .when(full_width, |d| d.w_full())
+        .when(!full_width, |d| {
+            d.w(px(344.0))
+                .border_l_1()
+                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
+        })
+        .h_full()
+        .min_h_0()
+        .bg(color(ColorRole::SURFACE_CONTAINER_LOW))
+        // Header bar
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(18.0))
+                .py(px(14.0))
+                .border_b_1()
+                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(color(ColorRole::ON_SURFACE))
+                        .child("Conversation Info"),
+                )
+                .child(
+                    IconButton::new("close-drawer", Symbol::CLOSE, "Close details").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.show_info_drawer = false;
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        )
+        // Scrollable details body
+        .child(
+            div()
+                .id("info-drawer-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(16.0))
+                .gap(px(14.0))
+                .child(
+                    MaterialCard::new("profile-card", CardVariant::Filled).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .w_full()
+                            .p(px(18.0))
+                            .gap(px(8.0))
+                            .child(if is_group {
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(64.0))
+                                    .child(
+                                        MaterialShape::new(
+                                            "drawer-grp-shape",
+                                            ShapeKind::Cookie9Sided,
+                                        )
+                                        .size(64.0)
+                                        .color(ColorRole::PRIMARY_CONTAINER),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                gpui_kit_material::icons::Icon::from(Symbol::GROUPS)
+                                                    .size(px(28.0))
+                                                    .color(color(ColorRole::ON_PRIMARY_CONTAINER)),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                render_tonal_avatar(
+                                    ("info-av-d", conv_id.0),
+                                    initials,
+                                    peer_slot,
+                                    60.0,
+                                    None,
+                                )
+                                .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(17.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(color(ColorRole::ON_SURFACE))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child(subtitle),
+                            ),
+                    ),
+                )
+                .child(
+                    MaterialCard::new("conv-switches", CardVariant::Outlined).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .p(px(16.0))
+                            .gap(px(12.0))
+                            .child(
+                                MaterialSwitch::new("pin-conv-sw", "Pin conversation")
+                                    .show_label(true)
+                                    .checked(is_pinned_conv)
+                                    .icons(SwitchIcons::Selected)
+                                    .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                                        if let Some(c) = this.store.conv_mut(conv_id) {
+                                            c.is_pinned_conv = *on;
+                                        }
+                                        this.persist_now();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(1.0))
+                                    .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.25)),
+                            )
+                            .child(
+                                MaterialSwitch::new("mute-conv-sw", "Mute notifications")
+                                    .show_label(true)
+                                    .checked(is_muted)
+                                    .icons(SwitchIcons::Selected)
+                                    .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                                        if let Some(c) = this.store.conv_mut(conv_id) {
+                                            c.is_muted = *on;
+                                        }
+                                        this.persist_now();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+                )
+                .when(is_group, |d| {
+                    let count = members_info.len();
+                    d.child(
+                        MaterialCard::new("members-card", CardVariant::Outlined).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .p(px(16.0))
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(color(ColorRole::ON_SURFACE))
+                                                .child("Members"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(9.0))
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .bg(color(ColorRole::SECONDARY_CONTAINER))
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(color(ColorRole::ON_SECONDARY_CONTAINER))
+                                                .child(format!("{count}")),
+                                        ),
+                                )
+                                .children(members_info.into_iter().map(
+                                    |(uid, name, initials, slot, online, role)| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .py(px(2.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(render_tonal_avatar(
+                                                        ("mem-av", uid.0),
+                                                        initials,
+                                                        slot,
+                                                        32.0,
+                                                        None,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_ellipsis()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(color(ColorRole::ON_SURFACE))
+                                                            .child(name),
+                                                    )
+                                                    .when(online, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .size(px(7.0))
+                                                                .rounded_full()
+                                                                .bg(color(ColorRole::SUCCESS)),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(8.0))
+                                                    .py(px(2.5))
+                                                    .rounded_full()
+                                                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                                    .child(role.label()),
+                                            )
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(1.0))
+                                        .my(px(2.0))
+                                        .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.3)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .w_full()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                TextField::new("add-member-field", &app.add_member_state)
+                                                    .w_full()
+                                                    .outlined()
+                                                    .density(TextFieldDensity::Compact)
+                                                    .placeholder("Add member name"),
+                                            ),
+                                        )
+                                        .child(
+                                            IconButton::new(
+                                                "add-member-btn",
+                                                Symbol::PERSON_ADD,
+                                                "Add member",
+                                            )
+                                            .variant(IconButtonVariant::Tonal)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_add_member(window, cx);
+                                            })),
+                                        ),
+                                ),
+                        ),
+                    )
+                })
+                .when(!pinned_snippets.is_empty(), |d| {
+                    d.child(
+                        MaterialCard::new("pinned-card", CardVariant::Outlined).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .p(px(16.0))
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(color(ColorRole::ON_SURFACE))
+                                                .child("Pinned Messages"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .bg(color(ColorRole::SECONDARY_CONTAINER))
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(color(ColorRole::ON_SECONDARY_CONTAINER))
+                                                .child(format!("{}", pinned_snippets.len())),
+                                        ),
+                                )
+                                .children(pinned_snippets.into_iter().map(|(msg_idx, snippet)| {
+                                    div()
+                                        .id(("pin-jump", msg_idx))
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded(px(12.0))
+                                        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                                        .border_1()
+                                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.35))
+                                        .hover(|s| s.bg(color(ColorRole::SECONDARY_CONTAINER)))
+                                        .text_size(px(12.0))
+                                        .text_color(color(ColorRole::ON_SURFACE))
+                                        .cursor_pointer()
+                                        .child(snippet)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.jump_to_message_index(msg_idx, cx);
+                                        }))
+                                })),
+                        ),
+                    )
+                }),
+        )
+        .into_any_element()
+}

@@ -1,0 +1,20 @@
+[package]
+name = "gpui-kit-material-color"
+description = "Material 3 color roles, built-in palettes and scheme derivation for gpui-kit-material, without a GPUI dependency"
+version = "0.1.1"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT AND Apache-2.0"
+repository = "https://github.com/mizorewww/gpui-kit-material"
+authors = ["mizorewww"]
+keywords = ["material", "color", "theme", "gpui"]
+categories = ["gui"]
+readme = "README.md"
+
+[features]
+default = ["serde", "dynamic"]
+serde = ["dep:serde"]
+dynamic = []
+
+[dependencies]
+serde = { version = "1", optional = true }

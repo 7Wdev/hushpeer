@@ -1,0 +1,63 @@
+[package]
+name = "gpui-kit-material"
+description = "Material 3 design tokens, motion and component adapters for Longbridge GPUI Kit"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT AND Apache-2.0"
+repository = "https://github.com/mizorewww/gpui-kit-material"
+authors = ["mizorewww"]
+readme = "README.md"
+keywords = ["material", "material-design", "gpui", "ui", "desktop"]
+categories = ["gui"]
+
+[features]
+default = ["full", "serde", "embedded-symbols"]
+embedded-symbols = ["gpui-material-symbols/rounded"]
+serde = ["gpui-kit-material-color/serde"]
+gpui-fast = ["gpui-kit/gpui-fast", "dep:gpui-fast"]
+
+full = [
+    "adaptive",
+    "buttons",
+    "containment",
+    "dialogs",
+    "dynamic-color",
+    "feedback",
+    "inputs",
+    "loading",
+    "menus",
+    "navigation",
+    "pickers",
+    "progress",
+    "selection",
+    "shapes",
+    "window-chrome",
+]
+buttons = ["menus", "progress"]
+progress = []
+loading = ["progress", "shapes"]
+feedback = []
+selection = []
+inputs = []
+menus = []
+pickers = ["buttons", "dep:jiff", "inputs"]
+dialogs = []
+containment = ["selection"]
+navigation = ["adaptive", "dialogs", "feedback"]
+adaptive = []
+window-chrome = []
+shapes = []
+dynamic-color = ["gpui-kit-material-color/dynamic"]
+
+[dependencies]
+log = "0.4"
+gpui-kit-material-color = { path = "../color", version = "0.1.1", default-features = false }
+gpui-kit = { version = "0.11.0", default-features = false, features = ["component"] }
+gpui-material-symbols = { version = "0.3", default-features = false, features = ["gpui-kit"] }
+gpui-base = "0.11.0"
+gpui-fast = { version = "=0.1.19", default-features = false, optional = true }
+jiff = { version = "1.0", optional = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+web-time = "1"
