@@ -1,0 +1,55 @@
+# Hushpeer — instructions for coding agents
+
+Hushpeer is a serverless, post-quantum, mesh messenger in Rust. The UI prototype exists; everything below it is being built from `HLD.md`.
+
+## Read first
+
+1. `HLD.md` — the design. Section 1.1 lists the owner's decisions (D1–D20). They are final: do not reopen, weaken or "improve" them.
+2. `docs/ALGORITHMS.md` — how each decision is computed, with the measurements behind it. Implement these algorithms as written; if one seems wrong or slow, measure, report and ask before changing it.
+3. The brief for the milestone you were given, in `docs/briefs/`.
+4. The approved spec for that milestone in `docs/spec/`, if it exists yet.
+
+## How work proceeds
+
+Work one milestone at a time, in the order of HLD §16. For each milestone:
+
+1. **Spec.** Write `docs/spec/M<n>-<topic>.md`: exact byte layouts, state machines, error cases, test vectors to be produced. List any deviation from `HLD.md` at the top. Stop and wait for the owner's approval.
+2. **Build.** Implement against the approved spec. Tests are written with the code, not after.
+3. **Prove.** Run the milestone's acceptance tests from HLD §16 and report the actual output. If a target is missed, report the numbers; do not tune constants or loosen a test to pass.
+4. **Record.** Update `HLD.md` in the same change if the spec deviated from it.
+
+Stop and ask the owner when: the HLD is silent or contradicts itself; a decision would change user-visible behaviour, privacy, or a constant in HLD §17; a dependency has to be added that is not named in the HLD; an acceptance test cannot be met.
+
+## Hard rules
+
+- **Do not touch** `crates/hushpeer-ui`, `crates/hushpeer-desktop`, `crates/hushpeer-mobile`, `vendor/`, `android/`, `ios/` unless the brief says so. The only seam to the UI is the `hp-api` crate (HLD §15).
+- **No servers.** Nothing may depend on infrastructure operated by the project. Third-party infrastructure is limited to the Mainline DHT and Tor, as the HLD describes.
+- **Crypto.** Only the primitives and crates named in HLD §4. No custom primitives. Do not copy or link libsignal (AGPL); implement from the public specifications. `#![forbid(unsafe_code)]` in every `hp-*` crate except platform shims.
+- **Determinism.** Time comes from an injected `Clock`, randomness from an injected `Rng`. `hp-route`, `hp-session`, `hp-group`, `hp-mix`, `hp-media` never call the OS clock, network or filesystem directly. State machines are pure `step(state, input) -> (state, outputs)`.
+- **Parsing.** Reject trailing bytes, unknown versions and out-of-range lengths. No `unwrap`, `expect` or unchecked indexing on data that came from the network or disk. Every wire type has a round-trip test and a fuzz target.
+- **Secrets.** Secret types implement `Zeroize` and `ZeroizeOnDrop`, and are not `Clone` or `Debug`. Compare with `subtle`. Never log keys, tags, addresses or message content.
+- **Wire changes** require a version bump in `hp-wire` and regenerated golden vectors in the same commit.
+- **Constants** live only in `crates/hp-wire/src/consts.rs`, named as in HLD §17.
+- **Contribution is mandatory** (D17): never add a setting, flag or command that disables relaying, carrying or mailbox duty.
+
+## Workspace conventions
+
+- New crates go in `crates/hp-*`, `edition = "2024"`, `license = "MIT"`, added to the root `Cargo.toml` members and `[workspace.dependencies]`.
+- Keep the existing release profile. Add `[profile.release.package.<crate>] opt-level = 3` for `hp-crypto`, `hp-session`, `hp-media`.
+- Throw-away prototypes go in `spikes/<name>/` with their own `Cargo.toml`, outside the workspace. Results go in `docs/spikes/<name>.md`.
+- Commit only when the owner asks. One logical change per commit.
+
+## Commands
+
+`cargo` is at `~/.cargo/bin` and may not be on `PATH`.
+
+- All tests: `cargo test --workspace`
+- One crate: `cargo test -p hp-wire`
+- Lints: `cargo clippy --workspace --all-targets -- -D warnings`
+- Benchmarks: `cargo run --release -p hp-bench`
+- Fuzzing: `cargo +nightly fuzz run <target> -- -max_total_time=600` (from the crate's `fuzz/` directory; run in WSL or Linux if `cargo-fuzz` is unavailable on Windows)
+- Android cross-build of a test binary: target `aarch64-linux-android` is installed; NDK at `C:\AndroidSdk\ndk\28.2.13676358`; set `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`, `CC_aarch64_linux_android` and `AR_aarch64_linux_android` to the NDK's `aarch64-linux-android35-clang.cmd` and `llvm-ar.exe`. When driving `adb` from Git Bash, set `MSYS_NO_PATHCONV=1`. Remove anything pushed to the phone when done.
+
+## Reporting
+
+State what was built, what was run, and the real results. If something was skipped or is failing, say so first.
