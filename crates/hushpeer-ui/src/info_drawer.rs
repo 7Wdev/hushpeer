@@ -513,26 +513,45 @@ pub fn render_info_drawer(
                                                     )),
                                                 );
                                         }
-                                        group = group.item(
+                                        group = group.item({
+                                            let search_open = app.in_chat_search_open;
+                                            let view_s = cx.entity();
                                             IconButton::new(
                                                 "info-search-btn",
                                                 Symbol::SEARCH,
-                                                "Search in conversation",
+                                                if search_open {
+                                                    "Close search"
+                                                } else {
+                                                    "Search in conversation"
+                                                },
                                             )
-                                            .variant(if app.in_chat_search_open {
+                                            .variant(if search_open {
                                                 IconButtonVariant::Filled
                                             } else {
                                                 IconButtonVariant::Tonal
                                             })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.in_chat_search_open = true;
-                                                this.show_info_drawer = false;
-                                                this.in_chat_search_state.update(cx, |s, cx| {
-                                                    s.focus(window, cx);
+                                            .toggle(true)
+                                            .selected(search_open)
+                                            .on_change(move |on, _, window, cx| {
+                                                view_s.update(cx, |this, cx| {
+                                                    if on {
+                                                        this.in_chat_search_open = true;
+                                                        if this.last_viewport_w < 1100.0 {
+                                                            this.show_info_drawer = false;
+                                                        }
+                                                        this.in_chat_search_state.update(
+                                                            cx,
+                                                            |s, cx| {
+                                                                s.focus(window, cx);
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    } else {
+                                                        this.close_in_chat_search(window, cx);
+                                                    }
                                                 });
-                                                cx.notify();
-                                            })),
-                                        );
+                                            })
+                                        });
                                         div().pt(px(8.0)).child(group)
                                     }),
                             ),
