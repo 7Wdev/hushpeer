@@ -11,7 +11,7 @@ use crate::emoji_data::{
     EmojiEntry, SKIN_TONES, apply_skin_tone, emoji_categories, lookup_emoji_name, search_emojis,
 };
 use crate::frame_pace;
-use crate::funky_font_family;
+use crate::{flag_font_family, funky_font_family, is_flag_emoji_glyph};
 use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
 use gpui_base::{Easing, Transition, transition};
@@ -750,11 +750,17 @@ fn render_emoji_studio(
     let glow_col = color(ColorRole::PRIMARY);
 
     let mut outer = div()
+        .id("emoji-studio-card")
         .relative()
         .flex()
         .flex_col()
         .w(px(picker_w))
-        .rounded(px(28.0));
+        .rounded(px(28.0))
+        .when(app.emoji_picker_open, |d| {
+            d.occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+        });
 
     if settled {
         outer = outer
@@ -891,6 +897,9 @@ fn render_emoji_studio(
                                 .rounded(px(10.0))
                                 .bg(card_bg)
                                 .text_size(px(20.0))
+                                .when(is_flag_emoji_glyph(preview_glyph.as_ref()), |d| {
+                                    d.font_family(flag_font_family())
+                                })
                                 .child(preview_glyph),
                         )
                         .child(
@@ -1169,6 +1178,9 @@ fn emoji_cell(
         .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
         .active(|s| s.bg(color(ColorRole::SECONDARY_CONTAINER)))
         .text_size(px(21.5))
+        .when(is_flag_emoji_glyph(&glyph), |d| {
+            d.font_family(flag_font_family())
+        })
         .child(glyph)
         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             if *hovered {
@@ -1201,6 +1213,8 @@ fn render_media_hub(
     };
 
     div()
+        .id("media-hub-card")
+        .occlude()
         .flex()
         .flex_col()
         .w(px(hub_w))
@@ -1208,6 +1222,8 @@ fn render_media_hub(
         .gap(px(12.0))
         .rounded(px(28.0))
         .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .border_1()
         .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.48))
         .shadow(elevation::level(4))

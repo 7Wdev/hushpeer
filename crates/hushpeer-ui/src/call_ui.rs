@@ -268,6 +268,7 @@ pub fn render_voice_call_overlay(
     Some(
         div()
             .id("voice-call-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .flex()
@@ -276,6 +277,7 @@ pub fn render_voice_call_overlay(
             .px(px(16.0))
             .bg(gpui::black().opacity(0.48 * stage_a))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()

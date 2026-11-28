@@ -366,6 +366,7 @@ pub fn render_camera_overlay(
     Some(
         div()
             .id("camera-studio-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .flex()
@@ -373,6 +374,7 @@ pub fn render_camera_overlay(
             .justify_center()
             .px(px(16.0))
             .bg(gpui::black().opacity(0.54 * stage_a))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {

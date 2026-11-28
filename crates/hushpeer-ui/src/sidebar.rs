@@ -557,7 +557,7 @@ fn render_conv_row(
                                 .text_ellipsis()
                                 .text_size(px(12.5))
                                 .text_color(sub_fg)
-                                .child(subtitle),
+                                .child(crate::render_flag_text(subtitle)),
                         )
                         .when(unread > 0, |d| {
                             d.child(
