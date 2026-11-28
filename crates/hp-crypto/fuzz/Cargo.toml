@@ -1,0 +1,49 @@
+[package]
+name = "hp-crypto-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Outside the main workspace (spec §9.3).
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hp-crypto = { path = "..", features = ["test-rng"] }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "xwing_public_key"
+path = "fuzz_targets/xwing_public_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hybrid_verify"
+path = "fuzz_targets/hybrid_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bip39_decode"
+path = "fuzz_targets/bip39_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shamir_combine"
+path = "fuzz_targets/shamir_combine.rs"
+test = false
+doc = false
+bench = false
+

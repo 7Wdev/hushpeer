@@ -1,0 +1,36 @@
+[package]
+name = "hp-crypto"
+description = "Hushpeer cryptographic building blocks (HLD §4; docs/spec/M0-wire-and-crypto.md §2-§5)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Deterministic RNG for tests and benchmarks (spec §9.1). Never enabled in production builds.
+test-rng = []
+# Raw blinding factors, for test vectors only.
+test-vectors = []
+# Raw primitive calls for hp-bench only (src/bench_api.rs).
+bench = []
+
+[dependencies]
+libcrux-ml-kem = { workspace = true }
+libcrux-ml-dsa = { workspace = true }
+libcrux-sha3 = { workspace = true }
+x25519-dalek = { workspace = true }
+ed25519-dalek = { workspace = true }
+curve25519-dalek = { workspace = true }
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+blake3 = { workspace = true }
+argon2 = { workspace = true }
+rand_core = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+libcrux-ml-dsa = { workspace = true, features = ["acvp"] }
+hp-wire = { workspace = true }
+hp-crypto = { path = ".", features = ["test-rng", "test-vectors"] }

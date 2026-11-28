@@ -5,6 +5,9 @@ members = [
     "crates/hushpeer-ui",
     "crates/hushpeer-desktop",
     "crates/hushpeer-mobile",
+    "crates/hp-wire",
+    "crates/hp-crypto",
+    "crates/hp-bench",
 ]
 
 [workspace.package]
@@ -35,6 +38,24 @@ gpui-mobile = { package = "gpui-pre-mobile", path = "vendor/gpui-mobile", defaul
 hushpeer-core = { path = "crates/hushpeer-core" }
 hushpeer-ui = { path = "crates/hushpeer-ui" }
 log = "0.4"
+hp-wire = { path = "crates/hp-wire" }
+hp-crypto = { path = "crates/hp-crypto" }
+# Cryptographic and coding crates named in HLD §4 and T4 (versions: docs/spec/M0-wire-and-crypto.md §10).
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
+libcrux-sha3 = "=0.0.12"
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "hazmat", "signature", "zeroize"] }
+curve25519-dalek = { version = "5.0.0", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
+hkdf = "0.13.0"
+sha2 = "0.11.2"
+blake3 = "1.8.8"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+rand_core = "0.10.1"
+subtle = "2.6.1"
+zeroize = { version = "1.9.2", features = ["derive"] }
+raptorq = "2.0.2"
 
 [profile.release]
 opt-level = "z"
@@ -46,8 +67,68 @@ strip = "symbols"
 [profile.release.package.hushpeer-core]
 opt-level = 3
 
+# Every hp-* crate and the cryptographic dependencies at full optimisation (CLAUDE.md "Workspace
+# conventions"; M0 approval Q4 and the owner's answer to the M0 report). UI crates keep "z".
+[profile.release.package.hp-wire]
+opt-level = 3
+[profile.release.package.hp-crypto]
+opt-level = 3
+[profile.release.package.hp-bench]
+opt-level = 3
+[profile.release.package.libcrux-ml-kem]
+opt-level = 3
+[profile.release.package.libcrux-ml-dsa]
+opt-level = 3
+[profile.release.package.libcrux-sha3]
+opt-level = 3
+[profile.release.package.libcrux-intrinsics]
+opt-level = 3
+[profile.release.package.curve25519-dalek]
+opt-level = 3
+[profile.release.package.ed25519-dalek]
+opt-level = 3
+[profile.release.package.x25519-dalek]
+opt-level = 3
+[profile.release.package.chacha20]
+opt-level = 3
+[profile.release.package.poly1305]
+opt-level = 3
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.argon2]
+opt-level = 3
+[profile.release.package.blake2]
+opt-level = 3
+[profile.release.package.raptorq]
+opt-level = 3
+
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.dev.package.gpui-pre]
+opt-level = 3
+
+# Cryptographic dependencies optimised in debug builds too, so the known-answer and property
+# tests of hp-crypto run in seconds. Release settings are unaffected.
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3
+[profile.dev.package.libcrux-ml-dsa]
+opt-level = 3
+[profile.dev.package.libcrux-sha3]
+opt-level = 3
+[profile.dev.package.libcrux-intrinsics]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.blake3]
+opt-level = 3
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.sha2]
 opt-level = 3

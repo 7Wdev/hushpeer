@@ -1,0 +1,376 @@
+//! Every constant of HLD §17, under the names used there, plus the byte layout sizes of
+//! `docs/spec/M0-wire-and-crypto.md` §6.
+//!
+//! Naming (spec §11): a §17 name with `/` becomes one constant per part; a range becomes
+//! `_MIN` / `_MAX`; a value with variants gets one constant per variant. Sizes are bytes in
+//! binary units (KiB, MiB, GiB; M0 approval Q7). Rates are bits per second (decimal kilo).
+//! Ratios are `(numerator, denominator)` pairs; there are no floats.
+
+use core::time::Duration;
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+const GIB: u64 = 1024 * MIB;
+const MIN: u64 = 60;
+const HOUR: u64 = 60 * MIN;
+const DAY: u64 = 24 * HOUR;
+
+const fn secs(s: u64) -> Duration {
+    Duration::from_secs(s)
+}
+const fn millis(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+// ---------------------------------------------------------------------------------------------
+// HLD §17
+// ---------------------------------------------------------------------------------------------
+
+/// Small link frame, Bluetooth (HLD §7.1).
+pub const FRAME_S: usize = 512;
+/// Medium link frame, every other link (HLD §7.1).
+pub const FRAME_M: usize = 1024;
+/// Bundle size (HLD §8.3).
+pub const BUNDLE_LEN: usize = 480;
+/// Routing tag length (HLD §8.1).
+pub const TAG_LEN: usize = 8;
+/// Tag slots per bundle (HLD §8.3).
+pub const TAG_SLOTS: usize = 5;
+/// Tag epoch (HLD §8.1).
+pub const TAG_EPOCH: Duration = secs(DAY);
+/// Epochs a device listens for: current + 3 (HLD §8.1).
+pub const TAG_LISTEN_EPOCHS: u32 = 4;
+/// Maximum bundle lifetime on strangers' devices (HLD §7.4, §8.1).
+pub const BUNDLE_MAX_LIFETIME: Duration = secs(72 * HOUR);
+/// Maximum bundle lifetime in mailboxes (HLD §8.4).
+pub const BUNDLE_MAX_LIFETIME_MAILBOX: Duration = secs(30 * DAY);
+/// Initial spray copies (HLD §8.4, ALGORITHMS §4.2).
+pub const SPRAY_COPIES: u8 = 8;
+/// Initial spray copies for priority-0 bundles (HLD §8.4, ALGORITHMS §4.2).
+pub const SPRAY_COPIES_PRIORITY: u8 = 12;
+/// Live horizon in links (HLD §8.2, ALGORITHMS §5).
+pub const LIVE_HORIZON: u32 = 2;
+/// Interest filter size in bits (HLD §8.2, ALGORITHMS §1).
+pub const FILTER_BITS: u32 = 32_768;
+/// Positions per tag in the interest filter (ALGORITHMS §1).
+pub const FILTER_HASHES: u32 = 4;
+/// Public filter salt period (HLD §8.2, ALGORITHMS §1).
+pub const FILTER_SALT_PERIOD: Duration = secs(HOUR);
+/// Heard-sketch bucket size in bits (ALGORITHMS §2).
+pub const HEARD_BITS: u32 = 16_384;
+/// Heard-sketch bucket size on S (Bluetooth) links (ALGORITHMS §2).
+pub const HEARD_BITS_S: u32 = 8_192;
+/// Heard-sketch bucket length (ALGORITHMS §2).
+pub const HEARD_BUCKET: Duration = secs(30 * MIN);
+/// Heard-sketch bucket count (ALGORITHMS §2).
+pub const HEARD_BUCKET_COUNT: u32 = 4;
+/// Heard-sketch buckets that count as recent (ALGORITHMS §2).
+pub const HEARD_BUCKET_USEFUL: u32 = 2;
+/// Focus margin in buckets (ALGORITHMS §4.2).
+pub const FOCUS_MARGIN: u32 = 0;
+/// Fill above which a reachability filter is treated as unknown, percent (ALGORITHMS §5).
+pub const REACH_SATURATION: u8 = 50;
+/// Link identity rotation on radio links (HLD §7.1).
+pub const NODE_KEY_ROTATION_RADIO: Duration = secs(15 * MIN);
+/// Link identity rotation on internet links (HLD §7.1).
+pub const NODE_KEY_ROTATION_INTERNET: Duration = secs(DAY);
+/// HLink resumption ticket lifetime (HLD §7.1).
+pub const HLINK_TICKET_LIFETIME: Duration = secs(DAY);
+/// Postage bits for message-kind bundles (HLD §8.4).
+pub const POSTAGE_BITS_MSG: u8 = 22;
+/// Postage bits for symbol bundles (HLD §8.4).
+pub const POSTAGE_BITS_SYMBOL: u8 = 16;
+/// Default relay store size (HLD §8.4).
+pub const RELAY_STORE_DEFAULT: u64 = 200 * MIB;
+/// Maximum mailboxes per account (HLD §8.4).
+pub const MAILBOXES_MAX: u32 = 5;
+/// Mailbox tags per bundle (HLD §8.4).
+pub const MAILBOXES_PER_BUNDLE: u32 = 3;
+/// Mailbox storage per owner (HLD §8.4, D20).
+pub const MAILBOX_QUOTA_PER_OWNER: u64 = 100 * MIB;
+/// Total mailbox storage on a phone (HLD §8.4).
+pub const MAILBOX_TOTAL_CAP_PHONE: u64 = GIB;
+/// Total mailbox storage on a desktop (HLD §8.4).
+pub const MAILBOX_TOTAL_CAP_DESKTOP: u64 = 4 * GIB;
+/// Total mailbox storage never exceeds this share of free disk, percent (HLD §8.4).
+pub const MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT: u8 = 10;
+/// Largest attachment, images and video only (HLD §11, D19).
+pub const ATTACHMENT_MAX: u64 = 4 * GIB;
+/// Relay rate cap on metered networks, bit/s (HLD §7.4).
+pub const RELAY_RATE_CAP_METERED: u64 = 128_000;
+/// Relay daily cap on metered networks (HLD §7.4).
+pub const RELAY_DAILY_CAP_METERED: u64 = 300 * MIB;
+/// Relay rate cap, bit/s (HLD §7.4).
+pub const RELAY_RATE_CAP: u64 = 256_000;
+/// Relay daily cap (HLD §7.4).
+pub const RELAY_DAILY_CAP: u64 = 2 * GIB;
+/// Below this battery level, percent, contribution is reduced (HLD §7.4, ALGORITHMS §8).
+pub const CONTRIB_BATTERY_REDUCED: u8 = 50;
+/// Below this battery level, percent, contribution pauses (HLD §7.4, ALGORITHMS §8).
+pub const CONTRIB_BATTERY_PAUSED: u8 = 20;
+/// Edit window (HLD §6.5).
+pub const EDIT_WINDOW: Duration = secs(DAY);
+/// Largest link-preview fetch (HLD §6.5).
+pub const LINK_PREVIEW_MAX: u64 = MIB;
+/// Longest link-preview fetch (HLD §6.5).
+pub const LINK_PREVIEW_MAX_TIME: Duration = secs(5);
+/// Presence record epoch (HLD §7.2).
+pub const PRESENCE_EPOCH: Duration = secs(6 * HOUR);
+/// IPv6 addresses per presence record (HLD §7.2).
+pub const PRESENCE_MAX_IPV6: u8 = 3;
+/// Initial `hops_left` of a bundle; provisional until M2 (HLD §17).
+pub const BUNDLE_HOPS_INITIAL: u8 = 32;
+/// Devices per manifest (HLD §5.1).
+pub const MANIFEST_MAX_DEVICES: u8 = 8;
+/// Revoked entries per manifest (HLD §5.1).
+pub const MANIFEST_MAX_REVOKED: u8 = 32;
+/// Presence republish interval (HLD §7.2).
+pub const PRESENCE_REPUBLISH: Duration = secs(45 * MIN);
+/// DHT knock slot (HLD §7.3).
+pub const KNOCK_SLOT: Duration = secs(10 * MIN);
+/// DHT knock poll interval (HLD §7.3).
+pub const KNOCK_POLL: Duration = secs(30);
+/// Minimum anchors (HLD §7.4).
+pub const ANCHORS_MIN: u8 = 2;
+/// Maximum anchors (HLD §7.4).
+pub const ANCHORS_MAX: u8 = 3;
+/// Hole-punch window (HLD §7.3).
+pub const PUNCH_WINDOW: Duration = secs(5);
+/// Mix circuit hops (HLD §9.2).
+pub const CIRCUIT_HOPS: u8 = 3;
+/// Mix circuit lifetime (HLD §9.2).
+pub const CIRCUIT_LIFETIME: Duration = secs(10 * MIN);
+/// Mean mixing delay per hop (HLD §9.2).
+pub const MIX_DELAY_MEAN_PER_HOP: Duration = millis(500);
+/// Cover traffic rate, cells per second (HLD §9.2).
+pub const COVER_RATE: (u32, u32) = (1, 2);
+/// Guard lifetime (HLD §9.3).
+pub const GUARD_LIFETIME: Duration = secs(30 * DAY);
+/// Signed prekey rotation (HLD §5.1).
+pub const SPK_ROTATION: Duration = secs(7 * DAY);
+/// Group sender key rotation by time (HLD §10.2).
+pub const SENDER_KEY_ROTATION: Duration = secs(7 * DAY);
+/// Group sender key rotation by message count (HLD §10.2).
+pub const SENDER_KEY_ROTATION_MSGS: u32 = 1000;
+/// Skipped message keys kept per chain (HLD §6.2).
+pub const MAX_SKIPPED_KEYS: u32 = 2000;
+/// Group size cap (HLD §10, D4).
+pub const GROUP_MAX_MEMBERS: u32 = 250;
+/// PRM symbol size for layers up to 256 KiB (HLD §11).
+pub const PRM_SYMBOL_SMALL: usize = 320;
+/// PRM symbol size above that, fast links only (HLD §11).
+pub const PRM_SYMBOL_LARGE: usize = 960;
+/// PRM redundancy for L1 (HLD §11).
+pub const PRM_REDUNDANCY_L1: (u32, u32) = (1, 1);
+/// PRM redundancy for L2 (HLD §11).
+pub const PRM_REDUNDANCY_L2: (u32, u32) = (3, 10);
+/// Most that strangers' devices carry per message (HLD §11).
+pub const PRM_STRANGER_CAP: u64 = 256 * KIB;
+/// Promotion horizon (HLD §11, ALGORITHMS §12).
+pub const PRM_PROMOTE_HORIZON: Duration = secs(10 * MIN);
+/// Trusted-contact recovery delay (HLD §5.5).
+pub const RECOVERY_DELAY: Duration = secs(48 * HOUR);
+/// Default recovery threshold (HLD §5.5).
+pub const GUARDIANS_THRESHOLD: u8 = 3;
+/// Default number of guardians (HLD §5.5).
+pub const GUARDIANS_COUNT: u8 = 5;
+/// Single-use invite lifetime (HLD §5.3).
+pub const INVITE_LIFETIME: Duration = secs(7 * DAY);
+/// Holding quota per client at an anchor (HLD §7.4).
+pub const ANCHOR_HOLD_QUOTA: u64 = 256 * KIB;
+/// Reusable-link prekey rotation (HLD §5.3).
+pub const REUSABLE_PREKEY_ROTATION: Duration = secs(7 * DAY);
+/// Grace period for the previous reusable-link prekey (HLD §5.3).
+pub const REUSABLE_PREKEY_GRACE: Duration = secs(7 * DAY);
+/// Requests kept per reusable link on the inviter's device (HLD §5.3).
+pub const REQUEST_INBOX_MAX: u32 = 5000;
+/// Base request work level `w` (HLD §5.3). Argon2id parameters: `hp-crypto::params`.
+pub const REQUEST_WORK_BASE: u8 = 5;
+/// Maximum request work level (HLD §5.3).
+pub const REQUEST_WORK_MAX: u8 = 12;
+/// Cheap postage on requests, bits (HLD §5.3).
+pub const REQUEST_WORK_POSTAGE_BITS: u8 = 12;
+/// Unacknowledged requests are re-sent after this (HLD §5.3).
+pub const REQUEST_RETRY_ESCALATE: Duration = secs(6 * HOUR);
+/// Work level increase per re-send (HLD §5.3).
+pub const REQUEST_RETRY_ESCALATE_STEP: u8 = 1;
+/// Request quota per reserved invite tag (HLD §7.4).
+pub const INVITE_TAG_QUOTA: u64 = 128 * KIB;
+/// Mutual-contact tokens per request (HLD §5.3).
+pub const INTRO_TOKENS: u32 = 48;
+/// Length of one mutual-contact token (HLD §5.3).
+pub const INTRO_TOKEN_LEN: usize = 16;
+/// Flood threshold: requests in the window (HLD §5.3, ALGORITHMS §14).
+pub const FLOOD_THRESHOLD_COUNT: u32 = 20;
+/// Flood threshold window (HLD §5.3).
+pub const FLOOD_THRESHOLD_WINDOW: Duration = secs(DAY);
+/// Flood threshold relative to the trailing weekly mean (HLD §5.3).
+pub const FLOOD_THRESHOLD_FACTOR: u32 = 5;
+/// Work increase in protected mode (HLD §5.3).
+pub const PROTECTED_MODE_WORK_INCREASE: u8 = 3;
+/// Quiet period that ends protected mode (HLD §5.3).
+pub const PROTECTED_MODE_QUIET: Duration = secs(72 * HOUR);
+/// Most frequent address-key-set rotation (HLD §5.6).
+pub const KEY_ROTATION_BATCH: Duration = secs(HOUR);
+/// Default joins per hour through an open group link (HLD §10.5).
+pub const GROUP_LINK_JOINS_PER_HOUR: u32 = 10;
+/// Group name length (HLD §10.4).
+pub const GROUP_NAME_MAX: usize = 64;
+/// Group description length (HLD §10.4).
+pub const GROUP_DESC_MAX: usize = 512;
+/// Group links require approval by default (HLD §10.5).
+pub const GROUP_LINK_APPROVAL_REQUIRED: bool = true;
+/// Leg re-probe interval (HLD §7.6).
+pub const LEG_REPROBE: Duration = secs(30);
+/// Leg re-probe backoff limit (HLD §7.6).
+pub const LEG_REPROBE_MAX: Duration = secs(2 * MIN);
+/// Elective upgrade margin, relative part (ALGORITHMS §7).
+pub const LEG_UPGRADE_MARGIN_RATIO: (u32, u32) = (20, 100);
+/// Elective upgrade margin, absolute floor (ALGORITHMS §7).
+pub const LEG_UPGRADE_MARGIN_MIN: Duration = millis(30);
+/// Window in which elective switches double the margin (ALGORITHMS §7).
+pub const LEG_UPGRADE_MARGIN_WINDOW: Duration = secs(120);
+/// Largest margin multiplier (ALGORITHMS §7).
+pub const LEG_UPGRADE_MARGIN_MAX_FACTOR: u32 = 16;
+/// Probe duration (HLD §7.6).
+pub const LEG_PROBE: Duration = secs(2);
+/// Minimum overlap (HLD §7.6).
+pub const LEG_OVERLAP_MIN: Duration = secs(1);
+/// Overlap as a multiple of the jitter-buffer depth (HLD §7.6).
+pub const LEG_OVERLAP_JITTER_FACTOR: u32 = 2;
+/// Hold after an elective switch (ALGORITHMS §7).
+pub const LEG_HOLD_ELECTIVE: Duration = secs(10);
+/// Hold after an escape (ALGORITHMS §7).
+pub const LEG_HOLD_ESCAPE: Duration = secs(3);
+/// Slow estimator weight (ALGORITHMS §7).
+pub const LEG_EST_ALPHA_SLOW: (u32, u32) = (1, 32);
+/// Fast estimator weight (ALGORITHMS §7).
+pub const LEG_EST_ALPHA_FAST: (u32, u32) = (1, 4);
+/// Recovery time before returning to an escaped leg (ALGORITHMS §7).
+pub const LEG_RETURN_AFTER: Duration = secs(3);
+/// A leg is dead after this long without packets (HLD §7.6).
+pub const LEG_DEAD_AFTER: Duration = millis(300);
+/// A call without a leg ends after this (HLD §7.6).
+pub const CALL_RECONNECT_LIMIT: Duration = secs(30);
+/// Largest audio time-scaling when shortening the jitter buffer, percent (HLD §7.6).
+pub const JITTER_TIMESCALE_MAX: (u32, u32) = (12, 100);
+/// Call offer expiry (HLD §12).
+pub const CALL_RING_TIMEOUT: Duration = secs(45);
+/// Longest hold at an anchor (HLD §7.4).
+pub const ANCHOR_HOLD_MAX: Duration = secs(72 * HOUR);
+/// Longest hold at an anchor for reserved tags (HLD §7.4).
+pub const ANCHOR_HOLD_MAX_RESERVED: Duration = secs(7 * DAY);
+/// Display name length (HLD §5.3).
+pub const DISPLAY_NAME_MAX: usize = 64;
+
+// ---------------------------------------------------------------------------------------------
+// Layout (spec §6). Versions and sizes of the M0 wire types.
+// ---------------------------------------------------------------------------------------------
+
+/// `suite_id` of the cryptographic suite of HLD §4.
+pub const SUITE_V1: u8 = 0x01;
+/// Format version of every key-carrying object in M0.
+pub const OBJECT_FMT_V1: u8 = 0x01;
+/// `ver` of the link frame (spec §6.1).
+pub const FRAME_VER: u8 = 0x01;
+/// `ver` of the bundle (spec §6.2).
+pub const BUNDLE_VER: u8 = 0x01;
+/// `ver` of the symbol payload (spec §6.3).
+pub const SYMBOL_VER: u8 = 0x01;
+
+/// AEAD tag length on link frames.
+pub const AEAD_TAG_LEN: usize = 16;
+/// Link frame header: `ver ‖ type ‖ flags ‖ len`.
+pub const FRAME_HEADER_LEN: usize = 5;
+/// Body capacity of an S frame.
+pub const FRAME_S_CAP: usize = FRAME_S - FRAME_HEADER_LEN - AEAD_TAG_LEN;
+/// Body capacity of an M frame.
+pub const FRAME_M_CAP: usize = FRAME_M - FRAME_HEADER_LEN - AEAD_TAG_LEN;
+/// Plaintext length of an S frame (what `hp-wire` encodes).
+pub const FRAME_S_PLAIN: usize = FRAME_S - AEAD_TAG_LEN;
+/// Plaintext length of an M frame.
+pub const FRAME_M_PLAIN: usize = FRAME_M - AEAD_TAG_LEN;
+
+/// Bundle `bundle_id` length.
+pub const BUNDLE_ID_LEN: usize = 16;
+/// Bundle postage nonce length.
+pub const POSTAGE_NONCE_LEN: usize = 8;
+/// Offset of the bundle payload.
+pub const BUNDLE_PAYLOAD_OFFSET: usize = 72;
+/// Bundle payload length.
+pub const BUNDLE_PAYLOAD_LEN: usize = BUNDLE_LEN - BUNDLE_PAYLOAD_OFFSET;
+/// Highest bundle priority value (lowest priority).
+pub const BUNDLE_PRIORITY_MAX: u8 = 7;
+
+/// Symbol payload MAC length.
+pub const SYMBOL_MAC_LEN: usize = 12;
+/// Symbol payload object id length.
+pub const OBJECT_ID_LEN: usize = 16;
+/// Used part of the symbol payload: `ver ‖ object_id ‖ index ‖ symbol ‖ mac`.
+pub const SYMBOL_USED_LEN: usize = 1 + OBJECT_ID_LEN + 4 + PRM_SYMBOL_SMALL + SYMBOL_MAC_LEN;
+
+/// Account id length (HLD §5.1).
+pub const ACCOUNT_ID_LEN: usize = 32;
+/// Device id length (HLD §5.1).
+pub const DEVICE_ID_LEN: usize = 16;
+/// Hybrid verifying key length: Ed25519 (32) ‖ ML-DSA-65 (1952).
+pub const HYBRID_PUBLIC_KEY_LEN: usize = 1984;
+/// Hybrid signature length: Ed25519 (64) ‖ ML-DSA-65 (3309).
+pub const HYBRID_SIGNATURE_LEN: usize = 3373;
+/// X-Wing public key length.
+pub const XWING_PUBLIC_KEY_LEN: usize = 1216;
+/// One device entry of the manifest: `device_id ‖ dsk_pub ‖ dik_pub ‖ added_at`.
+pub const MANIFEST_DEVICE_ENTRY_LEN: usize =
+    DEVICE_ID_LEN + HYBRID_PUBLIC_KEY_LEN + XWING_PUBLIC_KEY_LEN + 8;
+/// Prekey record length.
+pub const PREKEY_RECORD_LEN: usize =
+    2 + DEVICE_ID_LEN + 4 + 8 + XWING_PUBLIC_KEY_LEN + HYBRID_SIGNATURE_LEN;
+
+/// Invite seed length (HLD §5.3).
+pub const INVITE_SEED_LEN: usize = 32;
+/// DHT nodes in an invite.
+pub const INVITE_MAX_NODES: u8 = 4;
+/// Hints in a QR payload.
+pub const INVITE_MAX_HINTS: u8 = 2;
+/// Address entry: 16-byte (IPv4-mapped) IPv6 address ‖ port.
+pub const ENDPOINT_LEN: usize = 18;
+/// Text prefix of an invite link.
+pub const INVITE_LINK_PREFIX: &str = "hushpeer://i/";
+/// Length of BLE service data in a QR hint (HLD §7.1).
+pub const BLE_SERVICE_DATA_LEN: usize = 8;
+
+/// Presence plaintext length (HLD §7.2).
+pub const PRESENCE_PLAIN_LEN: usize = 512;
+/// XChaCha20-Poly1305 nonce length.
+pub const XNONCE_LEN: usize = 24;
+/// Sealed presence record length: header ‖ nonce ‖ ciphertext ‖ tag.
+pub const PRESENCE_SEALED_LEN: usize = 2 + XNONCE_LEN + PRESENCE_PLAIN_LEN + AEAD_TAG_LEN;
+/// Anchor entry in a presence record: endpoint ‖ relay node key.
+pub const PRESENCE_ANCHOR_LEN: usize = ENDPOINT_LEN + 32;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_sums() {
+        assert_eq!(FRAME_HEADER_LEN + FRAME_S_CAP + AEAD_TAG_LEN, FRAME_S);
+        assert_eq!(FRAME_S_CAP, 491);
+        assert_eq!(FRAME_M_CAP, 1003);
+        assert_eq!(BUNDLE_PAYLOAD_LEN, 408);
+        assert_eq!(BUNDLE_PAYLOAD_OFFSET, 8 + BUNDLE_ID_LEN + POSTAGE_NONCE_LEN + TAG_SLOTS * TAG_LEN);
+        assert_eq!(SYMBOL_USED_LEN, 353);
+        assert_eq!(MANIFEST_DEVICE_ENTRY_LEN, 3224);
+        assert_eq!(PREKEY_RECORD_LEN, 4619);
+        assert_eq!(PRESENCE_SEALED_LEN, 554);
+        const { assert!(2 * BUNDLE_LEN <= FRAME_M_CAP) };
+        const { assert!(BUNDLE_LEN <= FRAME_S_CAP) };
+    }
+
+    #[test]
+    fn binary_units() {
+        assert_eq!(RELAY_STORE_DEFAULT, 200 * 1024 * 1024);
+        assert_eq!(PRM_STRANGER_CAP, 262_144);
+        assert_eq!(ATTACHMENT_MAX, 4 << 30);
+    }
+}

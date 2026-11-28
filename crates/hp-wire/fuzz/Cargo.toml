@@ -1,0 +1,98 @@
+[package]
+name = "hp-wire-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Outside the main workspace (spec §9.3).
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hp-wire = { path = ".." }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "frame_s"
+path = "fuzz_targets/frame_s.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame_m"
+path = "fuzz_targets/frame_m.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle"
+path = "fuzz_targets/bundle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "symbol_payload"
+path = "fuzz_targets/symbol_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "invite_payload"
+path = "fuzz_targets/invite_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "invite_link"
+path = "fuzz_targets/invite_link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "invite_qr"
+path = "fuzz_targets/invite_qr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prekey_record"
+path = "fuzz_targets/prekey_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "presence_plain"
+path = "fuzz_targets/presence_plain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "presence_sealed"
+path = "fuzz_targets/presence_sealed.rs"
+test = false
+doc = false
+bench = false
+
