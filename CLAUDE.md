@@ -21,6 +21,19 @@ Work one milestone at a time, in the order of HLD §16. For each milestone:
 
 Stop and ask the owner when: the HLD is silent or contradicts itself; a decision would change user-visible behaviour, privacy, or a constant in HLD §17; a dependency has to be added that is not named in the HLD; an acceptance test cannot be met.
 
+## Keep the handoff current
+
+`docs/HANDOFF.md` must always describe the real state of the project, so that anyone can continue from a fresh session with nothing but the repository. This applies to every agent, orchestrator and implementor alike.
+
+Update its "Current state", "Next action" and "Open items" sections, and its "Last updated" date:
+
+- every time you stop to wait for the owner (a spec ready for approval, a question, a blocker);
+- every time a step of a brief is finished, started or abandoned;
+- every time a decision, constant or document changes, or a new open item or risk appears;
+- before your final message of any working session, without exception.
+
+Write it so a reader with no chat history knows what is done, what is half-done (and which files hold it), what was tried and failed, and the exact next command or prompt. Never leave a statement there that is no longer true. If you answered or received questions that are not yet reflected in the spec or the HLD, say where the answers are recorded. Updating the handoff is part of the work, not optional cleanup: a session that ends with a stale handoff is not finished.
+
 ## Hard rules
 
 - **Do not touch** `crates/hushpeer-ui`, `crates/hushpeer-desktop`, `crates/hushpeer-mobile`, `vendor/`, `android/`, `ios/` unless the brief says so. The only seam to the UI is the `hp-api` crate (HLD §15).

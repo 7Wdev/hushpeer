@@ -1,6 +1,8 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-28. Keep this file current: whoever finishes a working session updates the "Current state" and "Next action" sections before stopping.
+Last updated: 2026-11-28.
+
+**This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
 ## What this project is
 
