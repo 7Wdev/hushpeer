@@ -517,6 +517,7 @@ fn render_emoji_studio(
         col_box.into_any_element()
     };
 
+    let emoji_view_id = cx.entity_id();
     let scroll_body = div()
         .id("emoji-studio-scroll")
         .relative()
@@ -537,7 +538,7 @@ fn render_emoji_studio(
                     let bucket = (y / EMOJI_ROW_H).floor() as usize;
                     if bucket != scroll_watch_row.get() {
                         scroll_watch_row.set(bucket);
-                        window.request_animation_frame();
+                        window.on_next_frame(move |_, cx| cx.notify(emoji_view_id));
                     }
                 },
                 |_, _, _, _| {},

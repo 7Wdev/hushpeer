@@ -54,7 +54,7 @@ pub fn render_timeline_pane(
     let conv_id = app.active_conv;
 
     // Advance display-Hz-native smooth scrolling (works identically on 60Hz/120Hz/144Hz/240Hz/360Hz+)
-    app.step_chat_smooth_scroll(window);
+    app.step_chat_smooth_scroll(window, cx);
 
     // Advance voice playback playhead at native display VSync refresh rate (zero 80ms timer stepping)
     if let Some(pb) = &app.voice_playback {
@@ -65,7 +65,8 @@ pub fn render_timeline_pane(
             if pb.live_elapsed_ms(speed) >= total_ms {
                 app.voice_playback = None;
             } else {
-                window.request_animation_frame();
+                let view_id = cx.entity_id();
+                window.on_next_frame(move |_, cx| cx.notify(view_id));
             }
         }
     }
