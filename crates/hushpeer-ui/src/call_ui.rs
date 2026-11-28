@@ -17,7 +17,13 @@ use std::time::Duration;
 
 fn format_call_timer(call: &ActiveVoiceCall) -> String {
     if !call.connected {
-        return if call.is_group {
+        return if call.is_video {
+            if call.is_group {
+                "Joining video...".into()
+            } else {
+                "Starting video...".into()
+            }
+        } else if call.is_group {
             "Joining voice...".into()
         } else {
             "Calling...".into()
@@ -39,7 +45,18 @@ pub fn render_minimized_call_bar(
         return None;
     }
     let timer = format_call_timer(call);
-    let label = if call.is_group {
+    let label = if call.is_video {
+        if call.is_group {
+            format!(
+                "Group video · {} ({}) · {}",
+                call.title,
+                call.participants.len(),
+                timer
+            )
+        } else {
+            format!("Video call · {} · {}", call.title, timer)
+        }
+    } else if call.is_group {
         format!(
             "Group voice · {} ({}) · {}",
             call.title,
@@ -48,6 +65,11 @@ pub fn render_minimized_call_bar(
         )
     } else {
         format!("Voice call · {} · {}", call.title, timer)
+    };
+    let call_icon = if call.is_video {
+        Symbol::VIDEOCAM
+    } else {
+        Symbol::CALL
     };
     let muted = call.muted;
     let fg = color(ColorRole::ON_PRIMARY_CONTAINER);
@@ -103,7 +125,7 @@ pub fn render_minimized_call_bar(
                                     ),
                             )
                             .child(
-                                gpui_kit_material::icons::Icon::from(Symbol::CALL)
+                                gpui_kit_material::icons::Icon::from(call_icon)
                                     .size(px(14.0))
                                     .color(fg),
                             )
@@ -214,13 +236,19 @@ pub fn render_voice_call_overlay(
     let call = app.active_call.as_ref()?;
     let lift_y = ((1.0 - stage_t) * 24.0).clamp(-10.0, 28.0);
     let timer = format_call_timer(call);
-    let card_w = if call.is_group {
-        (app.last_viewport_w - 32.0).clamp(300.0, 560.0)
+    let card_w = if call.is_group || call.is_video {
+        (app.last_viewport_w - 32.0).clamp(320.0, 580.0)
     } else {
         (app.last_viewport_w - 32.0).clamp(300.0, 420.0)
     };
 
-    let body: AnyElement = if call.is_group {
+    let body: AnyElement = if call.is_video {
+        if call.is_group {
+            render_group_video_body(call, &timer)
+        } else {
+            render_private_video_body(call, &timer)
+        }
+    } else if call.is_group {
         render_group_call_body(call, &timer)
     } else {
         render_private_call_body(call, &timer)
@@ -229,6 +257,8 @@ pub fn render_voice_call_overlay(
     let muted = call.muted;
     let speaker = call.speaker_on;
     let is_group = call.is_group;
+    let is_video = call.is_video;
+    let camera_on = call.camera_on;
 
     Some(
         div()
@@ -289,7 +319,16 @@ pub fn render_voice_call_overlay(
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
-                                            .child(if is_group {
+                                            .child(if is_video {
+                                                if is_group {
+                                                    format!(
+                                                        "GROUP VIDEO · {} IN CALL",
+                                                        call.participants.len()
+                                                    )
+                                                } else {
+                                                    "PRIVATE VIDEO CALL".to_string()
+                                                }
+                                            } else if is_group {
                                                 format!(
                                                     "GROUP VOICE · {} IN CALL",
                                                     call.participants.len()
@@ -351,6 +390,37 @@ pub fn render_voice_call_overlay(
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_call_mute(cx);
+                                        })),
+                                    )
+                                    // Camera toggle (video call or upgrade voice call to video)
+                                    .child(
+                                        call_action_btn(
+                                            "call-cam-btn",
+                                            if camera_on && is_video {
+                                                Symbol::VIDEOCAM
+                                            } else {
+                                                Symbol::named("videocam_off")
+                                                    .unwrap_or(Symbol::VIDEOCAM)
+                                            },
+                                            if camera_on && is_video {
+                                                "Camera"
+                                            } else {
+                                                "Cam Off"
+                                            },
+                                            if camera_on && is_video {
+                                                color(ColorRole::PRIMARY_CONTAINER)
+                                            } else {
+                                                color(ColorRole::SURFACE_CONTAINER_HIGHEST)
+                                            },
+                                            if camera_on && is_video {
+                                                color(ColorRole::ON_PRIMARY_CONTAINER)
+                                            } else {
+                                                color(ColorRole::ON_SURFACE)
+                                            },
+                                            52.0,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_call_camera(cx);
                                         })),
                                     )
                                     // Speaker toggle
@@ -687,6 +757,317 @@ fn render_group_call_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement {
                                             "Connected"
                                         }),
                                 ),
+                        )
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_private_video_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement {
+    let peer = call
+        .participants
+        .iter()
+        .find(|p| p.name != "You")
+        .or_else(|| call.participants.first());
+    let (initials, slot, speaking) = peer
+        .map(|p| (p.initials.clone(), p.tone_slot, p.speaking))
+        .unwrap_or_else(|| ("DM".into(), 1, false));
+    let connected = call.connected;
+    let tick = call.tick;
+    let cam_on = call.camera_on;
+
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .w_full()
+        .gap(px(12.0))
+        // 16:9 Live Video Stage with floating PiP self-camera tile
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .w_full()
+                .h(px(292.0))
+                .rounded(px(22.0))
+                .overflow_hidden()
+                .bg(color(ColorRole::SURFACE_CONTAINER_LOWEST))
+                .border_1()
+                .border_color(color(ColorRole::PRIMARY).opacity(if speaking { 0.65 } else { 0.28 }))
+                // Subtle ambient studio camera gradient orb
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-40.0))
+                        .left(px(-30.0))
+                        .size(px(240.0))
+                        .rounded_full()
+                        .bg(color(ColorRole::PRIMARY).opacity(0.14)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(-50.0))
+                        .right(px(-20.0))
+                        .size(px(220.0))
+                        .rounded_full()
+                        .bg(color(ColorRole::TERTIARY).opacity(0.12)),
+                )
+                // Top-left live HD status pill
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(12.0))
+                        .left(px(12.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(gpui::black().opacity(0.42))
+                        .child(
+                            gpui_kit_material::icons::Icon::from(Symbol::VIDEOCAM)
+                                .size(px(13.0))
+                                .color(color(ColorRole::PRIMARY)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(gpui::white())
+                                .child(if connected { "HD · E2EE" } else { "Connecting..." }),
+                        ),
+                )
+                // Remote participant center stage
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(render_tonal_avatar(
+                            "vid-call-av",
+                            initials,
+                            slot,
+                            88.0,
+                            Some(color(ColorRole::SURFACE_CONTAINER_LOWEST)),
+                        ))
+                        .child(
+                            div()
+                                .font_family(crate::brand_font_family())
+                                .text_size(px(21.0))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(color(ColorRole::ON_SURFACE))
+                                .child(call.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if connected {
+                                    color(ColorRole::PRIMARY)
+                                } else {
+                                    color(ColorRole::ON_SURFACE_VARIANT)
+                                })
+                                .child(timer.to_string()),
+                        ),
+                )
+                // Subtle audio activity visualizer along bottom-left
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(14.0))
+                        .bottom(px(14.0))
+                        .flex()
+                        .items_end()
+                        .gap(px(3.0))
+                        .h(px(20.0))
+                        .children((0..8).map(|i| {
+                            let phase = ((tick as f32) * 0.75 + (i as f32) * 0.65).sin().abs();
+                            let h = if connected && (speaking || !call.muted) {
+                                (4.0 + 14.0 * phase).clamp(4.0, 18.0)
+                            } else {
+                                4.0
+                            };
+                            div()
+                                .w(px(3.0))
+                                .h(px(h))
+                                .rounded_full()
+                                .bg(color(ColorRole::PRIMARY).opacity(0.85))
+                        })),
+                )
+                // Floating PiP Self-Camera preview in bottom-right
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(12.0))
+                        .bottom(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .w(px(112.0))
+                        .h(px(74.0))
+                        .rounded(px(14.0))
+                        .bg(if cam_on {
+                            color(ColorRole::SECONDARY_CONTAINER).opacity(0.92)
+                        } else {
+                            color(ColorRole::SURFACE_CONTAINER_HIGH)
+                        })
+                        .border_1()
+                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.55))
+                        .shadow(elevation::level(3))
+                        .gap(px(3.0))
+                        .child(
+                            gpui_kit_material::icons::Icon::from(if cam_on {
+                                Symbol::VIDEOCAM
+                            } else {
+                                Symbol::named("videocam_off").unwrap_or(Symbol::VIDEOCAM)
+                            })
+                            .size(px(18.0))
+                            .color(if cam_on {
+                                color(ColorRole::ON_SECONDARY_CONTAINER)
+                            } else {
+                                color(ColorRole::ON_SURFACE_VARIANT)
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if cam_on {
+                                    color(ColorRole::ON_SECONDARY_CONTAINER)
+                                } else {
+                                    color(ColorRole::ON_SURFACE_VARIANT)
+                                })
+                                .child(if cam_on { "You · Live" } else { "Camera off" }),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_group_video_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement {
+    let connected = call.connected;
+    let count = call.participants.len();
+    let self_cam = call.camera_on;
+
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .w_full()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .font_family(crate::brand_font_family())
+                        .text_size(px(20.5))
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(color(ColorRole::ON_SURFACE))
+                        .child(call.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if connected {
+                            color(ColorRole::PRIMARY)
+                        } else {
+                            color(ColorRole::ON_SURFACE_VARIANT)
+                        })
+                        .child(if connected {
+                            format!("{count} on video · {timer} · End-to-end encrypted")
+                        } else {
+                            timer.to_string()
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .grid()
+                .grid_cols(2)
+                .w_full()
+                .gap(px(10.0))
+                .children(call.participants.iter().take(4).enumerate().map(|(i, p)| {
+                    let is_speaking = connected && p.speaking && !p.muted;
+                    let is_me = p.name == "You";
+                    let cam_live = if is_me { self_cam } else { connected };
+                    div()
+                        .id(("grp-vid-p", i))
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .h(px(128.0))
+                        .rounded(px(18.0))
+                        .overflow_hidden()
+                        .bg(if cam_live {
+                            color(ColorRole::SURFACE_CONTAINER_LOWEST)
+                        } else {
+                            color(ColorRole::SURFACE_CONTAINER)
+                        })
+                        .border_2()
+                        .border_color(if is_speaking {
+                            color(ColorRole::PRIMARY)
+                        } else {
+                            color(ColorRole::OUTLINE_VARIANT).opacity(0.32)
+                        })
+                        .when(cam_live, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-22.0))
+                                    .right(px(-18.0))
+                                    .size(px(110.0))
+                                    .rounded_full()
+                                    .bg(color(ColorRole::PRIMARY).opacity(0.12)),
+                            )
+                        })
+                        .child(render_tonal_avatar(
+                            ("gv-av", p.user_id.0),
+                            p.initials.clone(),
+                            p.tone_slot,
+                            46.0,
+                            None,
+                        ))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(8.0))
+                                .bottom(px(8.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(gpui::black().opacity(0.45))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(gpui::white())
+                                        .child(p.name.clone()),
+                                )
+                                .when(p.muted, |d| {
+                                    d.child(
+                                        gpui_kit_material::icons::Icon::from(Symbol::MIC_OFF)
+                                            .size(px(11.0))
+                                            .color(color(ColorRole::ERROR)),
+                                    )
+                                }),
                         )
                 })),
         )

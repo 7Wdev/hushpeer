@@ -546,31 +546,30 @@ pub fn render_timeline_pane(
                         ),
                 )
                 .child({
-                    let view_search = cx.entity();
                     let view_info = cx.entity();
-                    let call_active_here = app
+                    let call_active_voice = app
                         .active_call
                         .as_ref()
-                        .is_some_and(|c| c.conv_id == conv_id);
-                    let search_on = app.in_chat_search_open;
+                        .is_some_and(|c| c.conv_id == conv_id && !c.is_video);
+                    let call_active_video = app
+                        .active_call
+                        .as_ref()
+                        .is_some_and(|c| c.conv_id == conv_id && c.is_video);
                     let info_on = app.show_info_drawer;
+                    let preview_press = app.preview_press_group;
                     div()
                         .flex()
                         .items_center()
                         .justify_end()
                         .flex_shrink_0()
-                        .min_w(px(if narrow_hdr { 126.0 } else { 136.0 }))
+                        .min_w(px(if narrow_hdr { 128.0 } else { 138.0 }))
                         .pt(px(4.0))
-                        .gap(px(if narrow_hdr { 4.0 } else { 6.0 }))
                         .child(
-                            div()
-                                .rounded_full()
-                                .when(!call_active_here, |d| {
-                                    d.bg(surface_bg.opacity(0.62))
-                                        .border_1()
-                                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
-                                })
-                                .child(
+                            ButtonGroup::new("hdr-actions", "Conversation actions")
+                                .button_size(ButtonSize::Small)
+                                .gap_px(if narrow_hdr { 4.0 } else { 6.0 })
+                                .expanded_ratio(0.26)
+                                .item(
                                     IconButton::new(
                                         "hdr-call",
                                         Symbol::CALL,
@@ -580,66 +579,47 @@ pub fn render_timeline_pane(
                                             "Start private voice call"
                                         },
                                     )
-                                    .variant(if call_active_here {
+                                    .variant(if call_active_voice {
                                         IconButtonVariant::Filled
                                     } else {
-                                        IconButtonVariant::Standard
+                                        IconButtonVariant::Tonal
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.start_voice_call(conv_id, cx);
                                     })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .rounded_full()
-                                .when(!search_on, |d| {
-                                    d.bg(surface_bg.opacity(0.62))
-                                        .border_1()
-                                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
-                                })
-                                .child(
-                                    IconButton::new("hdr-search", Symbol::SEARCH, "Search messages")
-                                        .variant(if search_on {
-                                            IconButtonVariant::Filled
+                                )
+                                .item(
+                                    IconButton::new(
+                                        "hdr-video-call",
+                                        Symbol::VIDEOCAM,
+                                        if is_group {
+                                            "Start group video call"
                                         } else {
-                                            IconButtonVariant::Standard
-                                        })
-                                        .toggle(true)
-                                        .selected(search_on)
-                                        .on_change(move |on, _, window, cx| {
-                                            view_search.update(cx, |this, cx| {
-                                                this.in_chat_search_open = on;
-                                                if on {
-                                                    this.in_chat_search_state.update(cx, |s, cx| {
-                                                        s.focus(window, cx);
-                                                    });
-                                                } else {
-                                                    this.search_hits.clear();
-                                                }
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .rounded_full()
-                                .when(!info_on, |d| {
-                                    d.bg(surface_bg.opacity(0.62))
-                                        .border_1()
-                                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.28))
-                                })
-                                .child(
+                                            "Start private video call"
+                                        },
+                                    )
+                                    .variant(if call_active_video {
+                                        IconButtonVariant::Filled
+                                    } else {
+                                        IconButtonVariant::Tonal
+                                    })
+                                    .when(preview_press, |b| {
+                                        b.preview_state(InteractionPreview::Pressed)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_video_call(conv_id, cx);
+                                    })),
+                                )
+                                .item(
                                     IconButton::new(
                                         "hdr-info",
-                                        Symbol::INFO,
-                                        "Conversation details",
+                                        Symbol::MORE_VERT,
+                                        "Conversation menu",
                                     )
                                     .variant(if info_on {
                                         IconButtonVariant::Filled
                                     } else {
-                                        IconButtonVariant::Standard
+                                        IconButtonVariant::Tonal
                                     })
                                     .toggle(true)
                                     .selected(info_on)

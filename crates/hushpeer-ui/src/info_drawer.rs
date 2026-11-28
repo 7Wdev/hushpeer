@@ -200,25 +200,69 @@ pub fn render_info_drawer(
                                     .child(subtitle),
                             )
                             .child(
-                                div().pt(px(6.0)).child(
-                                    MaterialButton::new("info-voice-call-btn")
-                                        .variant(if call_active_here {
-                                            ButtonVariant::Filled
-                                        } else {
-                                            ButtonVariant::Tonal
-                                        })
+                                div().pt(px(8.0)).child(
+                                    ButtonGroup::new("info-quick-actions", "Quick conversation actions")
                                         .button_size(ButtonSize::Small)
-                                        .icon(Symbol::CALL)
-                                        .child(if call_active_here {
-                                            "Return to Active Call"
-                                        } else if is_group {
-                                            "Start Group Voice Call"
-                                        } else {
-                                            "Start Voice Call"
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.start_voice_call(conv_id, cx);
-                                        })),
+                                        .gap_px(8.0)
+                                        .expanded_ratio(0.24)
+                                        .item(
+                                            IconButton::new(
+                                                "info-voice-call-btn",
+                                                Symbol::CALL,
+                                                if is_group {
+                                                    "Start group voice call"
+                                                } else {
+                                                    "Start voice call"
+                                                },
+                                            )
+                                            .variant(if call_active_here && app.active_call.as_ref().is_some_and(|c| !c.is_video) {
+                                                IconButtonVariant::Filled
+                                            } else {
+                                                IconButtonVariant::Tonal
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.start_voice_call(conv_id, cx);
+                                            })),
+                                        )
+                                        .item(
+                                            IconButton::new(
+                                                "info-video-call-btn",
+                                                Symbol::VIDEOCAM,
+                                                if is_group {
+                                                    "Start group video call"
+                                                } else {
+                                                    "Start video call"
+                                                },
+                                            )
+                                            .variant(if call_active_here && app.active_call.as_ref().is_some_and(|c| c.is_video) {
+                                                IconButtonVariant::Filled
+                                            } else {
+                                                IconButtonVariant::Tonal
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.start_video_call(conv_id, cx);
+                                            })),
+                                        )
+                                        .item(
+                                            IconButton::new(
+                                                "info-search-btn",
+                                                Symbol::SEARCH,
+                                                "Search in conversation",
+                                            )
+                                            .variant(if app.in_chat_search_open {
+                                                IconButtonVariant::Filled
+                                            } else {
+                                                IconButtonVariant::Tonal
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.in_chat_search_open = true;
+                                                this.show_info_drawer = false;
+                                                this.in_chat_search_state.update(cx, |s, cx| {
+                                                    s.focus(window, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                        ),
                                 ),
                             ),
                     ),

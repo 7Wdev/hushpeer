@@ -5,6 +5,7 @@
 pub mod app;
 pub mod avatar;
 pub mod call_ui;
+pub mod camera_ui;
 pub mod composer;
 pub mod dialogs;
 pub mod emoji_data;
