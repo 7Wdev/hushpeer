@@ -6,6 +6,7 @@
 
 use crate::app::{ActiveVoiceCall, HushpeerApp};
 use crate::avatar::render_tonal_avatar;
+use crate::frame_pace;
 use gpui::{prelude::*, *};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
@@ -234,6 +235,10 @@ pub fn render_voice_call_overlay(
         return None;
     }
     let call = app.active_call.as_ref()?;
+    // Keep live call audio equalizers animating continuously at native display VSync Hz
+    if call.connected && !call.minimized {
+        frame_pace::request_vsync_frame(window, cx);
+    }
     let lift_y = ((1.0 - stage_t) * 24.0).clamp(-10.0, 28.0);
     let timer = format_call_timer(call);
     let card_w = if call.is_group || call.is_video {
@@ -494,7 +499,7 @@ fn render_private_call_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement {
         .map(|p| (p.initials.clone(), p.tone_slot, p.speaking))
         .unwrap_or_else(|| ("DM".into(), 1, false));
     let connected = call.connected;
-    let tick = call.tick;
+    let elapsed_sec = call.started_at.elapsed().as_secs_f32();
 
     div()
         .flex()
@@ -596,7 +601,7 @@ fn render_private_call_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement {
                 .h(px(28.0))
                 .gap(px(4.0))
                 .children((0..12).map(|i| {
-                    let phase = ((tick as f32) * 0.7 + (i as f32) * 0.62).sin().abs();
+                    let phase = frame_pace::live_voice_bar_level(elapsed_sec, i, 12);
                     let h = if connected && (speaking || !call.muted) {
                         (5.0 + 19.0 * phase).clamp(5.0, 24.0)
                     } else {
@@ -773,7 +778,7 @@ fn render_private_video_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement 
         .map(|p| (p.initials.clone(), p.tone_slot, p.speaking))
         .unwrap_or_else(|| ("DM".into(), 1, false));
     let connected = call.connected;
-    let tick = call.tick;
+    let elapsed_sec = call.started_at.elapsed().as_secs_f32();
     let cam_on = call.camera_on;
 
     div()
@@ -888,7 +893,7 @@ fn render_private_video_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement 
                         .gap(px(3.0))
                         .h(px(20.0))
                         .children((0..8).map(|i| {
-                            let phase = ((tick as f32) * 0.75 + (i as f32) * 0.65).sin().abs();
+                            let phase = frame_pace::live_voice_bar_level(elapsed_sec, i, 8);
                             let h = if connected && (speaking || !call.muted) {
                                 (4.0 + 14.0 * phase).clamp(4.0, 18.0)
                             } else {

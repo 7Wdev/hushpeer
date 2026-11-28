@@ -5,6 +5,7 @@
 use crate::call_ui::{render_minimized_call_bar, render_voice_call_overlay};
 use crate::camera_ui::{CameraCaptureState, render_camera_overlay, write_live_snapshot_png};
 use crate::dialogs::{render_new_chat_dialog, render_settings_dialog};
+use crate::frame_pace;
 use crate::info_drawer::render_info_drawer;
 use crate::lru_strings::SharedStringCache;
 use crate::sidebar::render_sidebar;
@@ -51,8 +52,6 @@ pub struct VoiceRecordingState {
     pub started_at: Instant,
     pub accumulated_ms: u64,
     pub paused: bool,
-    pub tick: u64,
-    pub live_bars: [u8; 24],
 }
 
 impl VoiceRecordingState {
@@ -748,50 +747,14 @@ impl HushpeerApp {
         self.media_tray_open = false;
         self.emoji_picker_open = false;
         self.voice_rec_seq = self.voice_rec_seq.wrapping_add(1);
-        let seq = self.voice_rec_seq;
+        // Live timer & 24-bar waveform render continuously on native display VSync
+        // (60/120/144/240/360Hz+) inside `render_voice_recording_toolbar` — zero stepped timer!
         self.voice_recording = Some(VoiceRecordingState {
             started_at: Instant::now(),
             accumulated_ms: 0,
             paused: false,
-            tick: 0,
-            live_bars: [
-                6, 10, 14, 9, 5, 12, 16, 11, 7, 13, 15, 8, 6, 11, 14, 10, 7, 12, 15, 9, 6, 10, 13,
-                8,
-            ],
         });
         cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(110))
-                    .await;
-                let keep_running = this
-                    .update(cx, |this, cx| {
-                        if this.voice_rec_seq != seq {
-                            return false;
-                        }
-                        let Some(rec) = this.voice_recording.as_mut() else {
-                            return false;
-                        };
-                        if !rec.paused {
-                            rec.tick = rec.tick.wrapping_add(1);
-                            rec.live_bars.rotate_left(1);
-                            let wave = ((rec.tick as f32) * 0.45).sin().abs();
-                            let raw_hash = ((rec.tick * 7 + 3).wrapping_mul(17) % 13) as f32;
-                            let next_bar = (4.0 + raw_hash * (0.45 + 0.55 * wave)).clamp(3.0, 16.0);
-                            rec.live_bars[23] = next_bar as u8;
-                            cx.notify();
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_running {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     pub fn toggle_pause_voice_recording(&mut self, cx: &mut Context<Self>) {
@@ -816,11 +779,12 @@ impl HushpeerApp {
         let Some(rec) = self.voice_recording.take() else {
             return;
         };
+        let elapsed_sec = (rec.elapsed_ms() as f32) / 1000.0;
         let duration_sec = rec.elapsed_secs().max(1);
         let mut bars = [4u8; 16];
         for (i, slot) in bars.iter_mut().enumerate() {
-            let src_idx = (i * rec.live_bars.len()) / 16;
-            *slot = rec.live_bars[src_idx].clamp(3, 16);
+            let level = frame_pace::live_voice_bar_level(elapsed_sec, i, 16);
+            *slot = (3.0 + level * 13.0).round().clamp(3.0, 16.0) as u8;
         }
         let voice = AttachmentData::Voice { duration_sec, bars };
         let (kind, encoded) = voice.encode("");
@@ -1482,8 +1446,7 @@ impl HushpeerApp {
         if self.smooth_scroll.last_tick.is_none() {
             self.smooth_scroll.last_tick = Some(Instant::now());
         }
-        let view_id = cx.entity_id();
-        window.on_next_frame(move |_, cx| cx.notify(view_id));
+        frame_pace::request_vsync_frame(window, cx);
         cx.notify();
     }
 
@@ -1495,17 +1458,10 @@ impl HushpeerApp {
             self.smooth_scroll.last_tick = None;
             return;
         }
-        let now = Instant::now();
-        let dt = self
-            .smooth_scroll
-            .last_tick
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
-            .unwrap_or(1.0 / 240.0)
-            .clamp(0.0005, 0.05);
-        self.smooth_scroll.last_tick = Some(now);
+        let dt = frame_pace::sample_dt(&mut self.smooth_scroll.last_tick);
 
         let resp = self.smooth_scroll.responsiveness.max(10.0);
-        let alpha = 1.0 - (-resp * dt).exp();
+        let alpha = frame_pace::exp_decay_alpha(resp, dt);
         let step = if self.smooth_scroll.remaining_y.abs() < 0.35 {
             let rest = self.smooth_scroll.remaining_y;
             self.smooth_scroll.remaining_y = 0.0;
@@ -1557,8 +1513,7 @@ impl HushpeerApp {
         }
 
         if self.smooth_scroll.remaining_y.abs() >= 0.05 {
-            let view_id = cx.entity_id();
-            window.on_next_frame(move |_, cx| cx.notify(view_id));
+            frame_pace::request_vsync_frame(window, cx);
         } else {
             self.smooth_scroll.remaining_y = 0.0;
             self.smooth_scroll.last_tick = None;

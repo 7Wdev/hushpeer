@@ -6,6 +6,7 @@
 //! - Instant live preview via `img(path)` with Retake, Attach, and 1-click Send Photo actions.
 
 use crate::app::HushpeerApp;
+use crate::frame_pace;
 use gpui::{prelude::*, *};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
@@ -343,8 +344,7 @@ pub fn render_camera_overlay(
         })
         .unwrap_or(0.0);
     if shutter_flash_alpha > 0.01 {
-        let view_id = cx.entity_id();
-        window.on_next_frame(move |_, cx| cx.notify(view_id));
+        frame_pace::request_vsync_frame(window, cx);
     }
 
     let (vf_bg, orb1_col, orb2_col) = match filter {

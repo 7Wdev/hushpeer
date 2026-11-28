@@ -8,6 +8,7 @@
 
 use crate::app::{HushpeerApp, VOICE_PLAYBACK_SPEEDS, voice_speed_label};
 use crate::avatar::{render_header_constellation, render_tonal_avatar};
+use crate::frame_pace;
 use crate::funky_type;
 use crate::scrollbar::PrecisionScrollbar;
 use crate::sidebar::format_short_time;
@@ -17,6 +18,7 @@ use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken, Spring};
 use gpui_kit_material::prelude::*;
+use gpui_kit_material::shapes::morph_path;
 use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{
@@ -65,8 +67,7 @@ pub fn render_timeline_pane(
             if pb.live_elapsed_ms(speed) >= total_ms {
                 app.voice_playback = None;
             } else {
-                let view_id = cx.entity_id();
-                window.on_next_frame(move |_, cx| cx.notify(view_id));
+                frame_pace::request_vsync_frame(window, cx);
             }
         }
     }
@@ -889,15 +890,15 @@ pub fn render_timeline_pane(
                                 30.0,
                                 None,
                             ))
-                            // Minimal sculptural tailed bubble gently breathing with the fluid wave inside
+                            // Minimal sculptural tailed bubble gently breathing with morphing M3E shapes inside
                             .child(
                                 div()
                                     .relative()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .px(px(13.0))
-                                    .py(px(8.5))
+                                    .px(px(12.0))
+                                    .py(px(7.5))
                                     .rounded_tl(px(20.0))
                                     .rounded_tr(px(20.0))
                                     .rounded_br(px(20.0))
@@ -907,11 +908,11 @@ pub fn render_timeline_pane(
                                     .child(render_liquid_typing_canvas(orb_color))
                                     .with_animation(
                                         "typing-bubble-float",
-                                        Animation::new(Duration::from_millis(2240)).repeat(),
+                                        Animation::new(Duration::from_millis(2100)).repeat(),
                                         |el, t| {
                                             let phase = t * std::f32::consts::TAU;
-                                            let tide = phase.sin() * 1.3;
-                                            let corner_breathe = (phase * 2.0).sin() * 1.1;
+                                            let tide = phase.sin() * 1.25;
+                                            let corner_breathe = (phase * 2.0).sin() * 1.15;
                                             el.top(px(tide))
                                                 .rounded_tl(px(20.0 + corner_breathe))
                                                 .rounded_tr(px(20.0 - corner_breathe))
@@ -984,21 +985,43 @@ pub fn render_timeline_pane(
         .into_any_element()
 }
 
-/// Enhanced GPU-painted liquid-meniscus typing wave:
-/// Three organic squash-and-stretch droplets connected by a fluid surface-tension ribbon,
-/// traveling crest sheen, and delicate specular glass highlights on a silky 1120ms cycle.
+/// Morphing Material 3 Expressive typing canvas (display-Hz native):
+/// Three distinct M3E shapes ride a fluid surface-tension wave and smoothly morph
+/// through curated Material shape loops (`Cookie4Sided`, `Gem`, `Clover4Leaf`, `Pill`,
+/// `SoftBurst`, `Flower`, `PuffyDiamond`, `Sunny`, `Heart`, `Arch`, `Triangle`, `Pentagon`)
+/// using GPU cubic-Bezier `Morph` interpolation synced to every wave crest.
 fn render_liquid_typing_canvas(orb_color: Rgba) -> AnyElement {
+    const SLOT_SHAPES: [[ShapeKind; 4]; 3] = [
+        [
+            ShapeKind::Cookie4Sided,
+            ShapeKind::Gem,
+            ShapeKind::Clover4Leaf,
+            ShapeKind::Pill,
+        ],
+        [
+            ShapeKind::SoftBurst,
+            ShapeKind::Flower,
+            ShapeKind::PuffyDiamond,
+            ShapeKind::Sunny,
+        ],
+        [
+            ShapeKind::Heart,
+            ShapeKind::Arch,
+            ShapeKind::Triangle,
+            ShapeKind::Pentagon,
+        ],
+    ];
+
     div()
         .flex()
         .items_center()
         .justify_center()
-        .w(px(48.0))
-        .h(px(20.0))
+        .w(px(58.0))
+        .h(px(24.0))
         .with_animation(
-            "typing-liquid-wave",
-            Animation::new(Duration::from_millis(1120)).repeat(),
+            "typing-m3e-morph-wave",
+            Animation::new(Duration::from_millis(4200)).repeat(),
             move |el, t| {
-                let phase = t * std::f32::consts::TAU;
                 el.child(
                     canvas(
                         |_, _, _| {},
@@ -1010,58 +1033,96 @@ fn render_liquid_typing_canvas(orb_color: Rgba) -> AnyElement {
                             let cy_base = oy + h * 0.56;
                             let spacing = w / 3.0;
 
-                            let mut pts = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 3];
-                            for (i, slot) in pts.iter_mut().enumerate() {
-                                let theta = phase - (i as f32) * 0.98;
-                                let s = theta.sin();
-                                let c = theta.cos();
-                                // Asymmetric snappy-rise, liquid-glide crest (0..1)
-                                let wave = (0.5 + 0.5 * s).powf(1.85);
-                                let cx = ox + spacing * (i as f32 + 0.5) + c * 1.35;
-                                let cy = cy_base + 2.0 - wave * 6.2;
-                                let base_r = 2.85 + wave * 1.45;
-                                // Motion-graphics squash & stretch synced to instantaneous velocity
-                                let stretch = c.abs() * (0.5 + 0.5 * s).clamp(0.0, 1.0);
-                                let squash = (1.0 - wave).powi(2);
-                                let rx = base_r * (1.0 - stretch * 0.19 + squash * 0.15);
-                                let ry = base_r * (1.0 + stretch * 0.25 - squash * 0.13);
-                                *slot = (cx, cy, rx, ry, wave, base_r);
+                            let mut slots = [(
+                                0.0_f32,
+                                0.0_f32,
+                                0.0_f32,
+                                0.0_f32,
+                                0.0_f32,
+                                0.0_f32,
+                                ShapeKind::Circle,
+                                ShapeKind::Circle,
+                            ); 3];
+
+                            for (i, slot) in slots.iter_mut().enumerate() {
+                                // 4 seamless wave beats per 4200ms master cycle (1050ms/beat),
+                                // staggered across the 3 slots so all 3 shapes stay visually distinct.
+                                let u = (t * 4.0 - (i as f32) * 0.27).rem_euclid(4.0);
+                                let step = (u.floor() as usize) % 4;
+                                let next_step = (step + 1) % 4;
+                                let local = u - u.floor();
+
+                                let theta = local * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                                let wave = (0.5 + 0.5 * theta.sin()).powf(1.65);
+
+                                // Smooth morph synced to the wave arc (holds briefly in trough,
+                                // glides fluidly through the shape transition across the crest).
+                                let raw_m = ((local - 0.12) / 0.76).clamp(0.0, 1.0);
+                                let morph_u = raw_m * raw_m * (3.0 - 2.0 * raw_m);
+
+                                // 90 deg per beat * 4 beats = 360 deg -> mathematically seamless loop!
+                                let rot_deg = ((step as f32) + morph_u) * 90.0 + (i as f32) * 18.0;
+
+                                let cx = ox + spacing * (i as f32 + 0.5)
+                                    + (local * std::f32::consts::TAU).cos() * 1.15;
+                                let cy = cy_base + 2.2 - wave * 6.4;
+                                let side = 8.4 + wave * 3.4;
+
+                                *slot = (
+                                    cx,
+                                    cy,
+                                    side,
+                                    wave,
+                                    morph_u,
+                                    rot_deg,
+                                    SLOT_SHAPES[i][step],
+                                    SLOT_SHAPES[i][next_step],
+                                );
                             }
 
-                            // 1. Fluid surface-tension meniscus ribbon connecting the 3 droplets
+                            // 1. Soft liquid meniscus ribbon linking the three morphing shapes
                             if let Some(ribbon) = build_meniscus_ribbon(
-                                (pts[0].0, pts[0].1),
-                                (pts[1].0, pts[1].1),
-                                (pts[2].0, pts[2].1),
-                                1.55 + 0.55 * pts[1].4,
+                                (slots[0].0, slots[0].1),
+                                (slots[1].0, slots[1].1),
+                                (slots[2].0, slots[2].1),
+                                1.45 + 0.55 * slots[1].3,
                             ) {
-                                window.paint_path(ribbon, orb_color.opacity(0.17));
+                                window.paint_path(ribbon, orb_color.opacity(0.14));
                             }
 
-                            // 2. Traveling liquid droplets with soft diffused crest & glass specular dot
-                            for (cx, cy, rx, ry, wave, base_r) in pts {
-                                let alpha = 0.38 + 0.62 * wave;
-                                if wave > 0.18 {
-                                    if let Some(sheen) =
-                                        build_ellipse_path(cx, cy, rx * 1.65, ry * 1.65)
-                                    {
-                                        window.paint_path(sheen, orb_color.opacity(0.13 * wave));
+                            // 2. Three GPU cubic-Bezier morphing Material 3 Expressive shapes
+                            for (cx, cy, side, wave, morph_u, rot_deg, from_sh, to_sh) in slots {
+                                let center = point(px(cx), px(cy));
+                                let morph = from_sh.morph_to(to_sh);
+                                let alpha = 0.52 + 0.48 * wave;
+
+                                if wave > 0.16 {
+                                    if let Some(halo) = morph_path(
+                                        morph,
+                                        morph_u,
+                                        center,
+                                        side * 1.42,
+                                        rot_deg,
+                                    ) {
+                                        window.paint_path(halo, orb_color.opacity(0.13 * wave));
                                     }
                                 }
-                                if let Some(dot) = build_ellipse_path(cx, cy, rx, ry) {
-                                    window.paint_path(dot, orb_color.opacity(alpha));
+                                if let Some(shape_path) =
+                                    morph_path(morph, morph_u, center, side, rot_deg)
+                                {
+                                    window.paint_path(shape_path, orb_color.opacity(alpha));
                                 }
-                                if wave > 0.25 {
-                                    let spec_r = (base_r * 0.30).max(0.8);
+                                if wave > 0.30 {
+                                    let spec_r = (side * 0.115).max(0.85);
                                     if let Some(spec) = build_ellipse_path(
-                                        cx - rx * 0.28,
-                                        cy - ry * 0.28,
+                                        cx - side * 0.16,
+                                        cy - side * 0.16,
                                         spec_r,
                                         spec_r * 0.85,
                                     ) {
                                         window.paint_path(
                                             spec,
-                                            gpui::rgba(0xFFFFFFFF).opacity(0.34 * wave),
+                                            gpui::rgba(0xFFFFFFFF).opacity(0.30 * wave),
                                         );
                                     }
                                 }
@@ -1073,6 +1134,199 @@ fn render_liquid_typing_canvas(orb_color: Rgba) -> AnyElement {
             },
         )
         .into_any_element()
+}
+
+/// GPU cubic-Bezier jelly bubble shell + fused chubby tail:
+/// Applies area-preserving squash & stretch (`sx`, `sy`), phase-lagged horizontal gelatinous
+/// shear (`shear_px`), and outward-bowing sidewalls (`bulge_px`) anchored at the landing corner.
+/// At `(sx=1, sy=1, shear=0, bulge=0)` this matches GPUI's resting rounded-rect + tail to 0.00px.
+fn build_jelly_bubble_path(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    radii: (f32, f32, f32, f32),
+    is_out: bool,
+    sx: f32,
+    sy: f32,
+    shear_px: f32,
+    bulge_px: f32,
+    offset: (f32, f32),
+) -> Option<Path> {
+    if w <= 1.0 || h <= 1.0 {
+        return None;
+    }
+    const K: f32 = 0.552_284_75;
+    let max_r = (w.min(h) * 0.5).max(1.0);
+    let tl = radii.0.min(max_r);
+    let tr = radii.1.min(max_r);
+    let br = radii.2.min(max_r);
+    let bl = radii.3.min(max_r);
+
+    let ax = ox + if is_out { w } else { 0.0 };
+    let ay = oy + h;
+    // Scale gelatinous wall belly proportionally for both compact ("hi") and wide bubbles
+    let bulge_side = bulge_px * 0.65 * (h / 56.0).clamp(0.65, 1.3);
+    let bulge_top = bulge_px * 0.35 * (w / 110.0).clamp(0.55, 1.25);
+
+    // C-infinity smooth analytic jelly warp field applied uniformly to every anchor AND Bezier
+    // control point so corners and sidewalls stay 100% tangent-continuous (zero pinch/kink!).
+    let xf = |x: f32, y: f32| {
+        let u_top = ((h - y) / h).clamp(0.0, 1.0);
+        let u_mid = (u_top * std::f32::consts::PI).sin();
+        let u_x = (x / w).clamp(0.0, 1.0);
+        let nx = u_x * 2.0 - 1.0;
+        let belly_x = nx * bulge_side * u_mid;
+        let crown_y = bulge_top * u_top * (u_x * std::f32::consts::PI).sin();
+        // Smooth S-curve vertical shear profile (anchored at bottom, silky slosh at top)
+        let shear_curve = u_top * u_top * (1.5 - 0.5 * u_top);
+        let rx = x - if is_out { w } else { 0.0 };
+        let ry = y - h;
+        point(
+            px(ax + rx * sx + belly_x + shear_px * shear_curve + offset.0),
+            px(ay + ry * sy + crown_y + offset.1),
+        )
+    };
+
+    let top_span = (w - tl - tr).max(0.0);
+    let right_span = (h - tr - br).max(0.0);
+    let bot_span = (w - br - bl).max(0.0);
+    let left_span = (h - bl - tl).max(0.0);
+
+    let mut path = PathBuilder::fill();
+    path.move_to(xf(tl, 0.0));
+    // Top edge (subdivided via cubic Bezier so the warp field curves it organically)
+    path.cubic_bezier_to(
+        xf(w - tr, 0.0),
+        xf(tl + top_span * 0.33, 0.0),
+        xf(tl + top_span * 0.67, 0.0),
+    );
+    // Top-right corner
+    path.cubic_bezier_to(
+        xf(w, tr),
+        xf(w - tr + tr * K, 0.0),
+        xf(w, tr - tr * K),
+    );
+    // Right sidewall
+    path.cubic_bezier_to(
+        xf(w, h - br),
+        xf(w, tr + right_span * 0.33),
+        xf(w, tr + right_span * 0.67),
+    );
+    // Bottom-right corner
+    path.cubic_bezier_to(
+        xf(w - br, h),
+        xf(w, h - br + br * K),
+        xf(w - br + br * K, h),
+    );
+    // Bottom edge
+    path.cubic_bezier_to(
+        xf(bl, h),
+        xf(w - br - bot_span * 0.33, h),
+        xf(w - br - bot_span * 0.67, h),
+    );
+    // Bottom-left corner
+    path.cubic_bezier_to(
+        xf(0.0, h - bl),
+        xf(bl - bl * K, h),
+        xf(0.0, h - bl + bl * K),
+    );
+    // Left sidewall
+    path.cubic_bezier_to(
+        xf(0.0, tl),
+        xf(0.0, h - bl - left_span * 0.33),
+        xf(0.0, h - bl - left_span * 0.67),
+    );
+    // Top-left corner
+    path.cubic_bezier_to(
+        xf(tl, 0.0),
+        xf(0.0, tl - tl * K),
+        xf(tl - tl * K, 0.0),
+    );
+    path.close();
+    path.build().ok()
+}
+
+/// Builds the chubby bubble tail transformed by the exact same jelly physics so it
+/// stays seamlessly fused to the landing corner with zero gap.
+fn build_jelly_tail_path(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    is_out: bool,
+    sx: f32,
+    sy: f32,
+    shear_px: f32,
+    offset: (f32, f32),
+) -> Option<Path> {
+    let ax = ox + if is_out { w } else { 0.0 };
+    let ay = oy + h;
+    let base_x = if is_out { w - 6.0 } else { -4.0 };
+    let base_y = h - 11.0;
+
+    let pt = |tx: f32, ty: f32| {
+        let lx = base_x + if is_out { 10.0 - tx } else { tx };
+        let ly = base_y + ty;
+        let u_top = ((h - ly) / h).clamp(0.0, 1.0);
+        let shear_curve = u_top * u_top * (1.5 - 0.5 * u_top);
+        let rx = lx - if is_out { w } else { 0.0 };
+        let ry = ly - h;
+        point(
+            px(ax + rx * sx + shear_px * shear_curve + offset.0),
+            px(ay + ry * sy + offset.1),
+        )
+    };
+
+    let mut path = PathBuilder::fill();
+    path.move_to(pt(6.5, 0.0));
+    path.line_to(pt(4.0, 0.0));
+    path.line_to(pt(4.0, 2.2));
+    path.cubic_bezier_to(pt(1.4, 6.2), pt(4.0, 4.7), pt(2.9, 5.7));
+    path.cubic_bezier_to(pt(0.0, 8.6), pt(0.45, 6.6), pt(0.0, 7.45));
+    path.cubic_bezier_to(pt(2.6, 11.0), pt(0.0, 10.0), pt(1.05, 11.0));
+    path.line_to(pt(10.0, 11.0));
+    path.line_to(pt(10.0, 0.0));
+    path.close();
+    path.build().ok()
+}
+
+/// Evaluates the fast-launch + physical jelly-wobble landing state at normalized progress `t in 0..1`.
+/// Returns `(sx, sy, shear_px, bulge_px, blur_strength, jelly_osc, shear_osc)`.
+#[inline]
+fn eval_jelly_landing(t: f32, sp: Spring, is_out: bool) -> (f32, f32, f32, f32, f32, f32, f32) {
+    let dir = if is_out { 1.0_f32 } else { -1.0_f32 };
+    let s = sp.ease()(t);
+    let s_next = sp.ease()((t + 0.012).min(1.0));
+    let speed = ((s_next - s) / 0.012).abs();
+
+    // Directional shutter motion blur strictly during high-speed launch (zero glow halo!)
+    let blur = ((speed - 0.9) / 5.2).clamp(0.0, 1.0) * (1.0 - t).powf(1.65);
+
+    // Smooth zero-seam envelope guarantees exact identity transform at t = 1.0
+    let settle_env = if t > 0.86 {
+        let u = ((1.0 - t) / 0.14).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    } else {
+        1.0
+    };
+
+    // Phase 1: Flight anticipation stretch along launch vector (t = 0.00..0.18)
+    let launch = (1.0 - (t / 0.19).clamp(0.0, 1.0)).powf(1.25);
+
+    // Phase 2 & 3: Juicy underdamped gelatinous impact squash -> tall rebound -> soft jiggle
+    let u = ((t - 0.13) / 0.87).clamp(0.0, 1.0);
+    let jelly_osc = (-4.2 * u).exp() * (u * 19.5).sin() * settle_env;
+    // Quarter-cycle lagged horizontal slosh (top of jelly lags behind anchored base!)
+    let shear_osc = (-4.0 * u).exp() * (u * 19.5 - 0.95).sin() * settle_env;
+
+    // Area-preserving squash & stretch (sx * sy == 1.0)
+    let sx = (1.0 - 0.12 * launch + 0.185 * jelly_osc).clamp(0.82, 1.22);
+    let sy = (1.0 / sx).clamp(0.82, 1.22);
+    let shear_px = dir * (-5.5 * launch + 9.0 * shear_osc);
+    let bulge_px = (-2.6 * launch + 6.4 * jelly_osc) * settle_env;
+
+    (sx, sy, shear_px, bulge_px, blur, jelly_osc, shear_osc)
 }
 
 /// Exact 4-segment cubic Bezier ellipse path (kappa = 0.55228475) for smooth squash-and-stretch.
@@ -1641,6 +1895,17 @@ fn render_message_item(
             .into_any_element()
     };
 
+    let tl_f = f32::from(tl);
+    let tr_f = f32::from(tr);
+    let br_f = f32::from(br);
+    let bl_f = f32::from(bl);
+    let enter_spring = if is_out {
+        MSG_SEND_SPRING
+    } else {
+        MSG_RECV_SPRING
+    };
+    let enter_dur = Duration::from_millis(if is_out { 520 } else { 540 });
+
     let bubble = div()
         .id(("bubble", msg.id))
         .relative()
@@ -1653,9 +1918,96 @@ fn render_message_item(
         .rounded_tr(tr)
         .rounded_br(br)
         .rounded_bl(bl)
-        .bg(bubble_surface_bg)
-        .when(is_rich_card && !has_tail, |d| d.shadow(elevation::level(1)))
-        .when(has_tail, |d| d.child(render_bubble_tail(is_out, bubble_surface_bg)))
+        .when(!should_animate_enter, |d| {
+            d.bg(bubble_surface_bg)
+                .when(is_rich_card && !has_tail, |x| x.shadow(elevation::level(1)))
+                .when(has_tail, |x| {
+                    x.child(render_bubble_tail(is_out, bubble_surface_bg))
+                })
+        })
+        .when(should_animate_enter, |d| {
+            // Paint GPU elastic jelly bubble + fused tail STRICTLY BEHIND text/media content
+            d.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .with_animation(
+                        ("msg-jelly-shell", msg.id),
+                        Animation::new(enter_dur),
+                        move |el, t| {
+                            let (sx, sy, shear_px, bulge_px, blur, _, _) =
+                                eval_jelly_landing(t, enter_spring, is_out);
+                            let radii = (tl_f, tr_f, br_f, bl_f);
+                            el.child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _| {
+                                        let ox = f32::from(bounds.origin.x);
+                                        let oy = f32::from(bounds.origin.y);
+                                        let w = f32::from(bounds.size.width);
+                                        let h = f32::from(bounds.size.height);
+
+                                        // 1. Directional shutter motion blur during high-speed launch (zero glow)
+                                        if blur > 0.025 {
+                                            let (o1, o2) = if is_out {
+                                                ((4.5 * blur, 9.0 * blur), (8.5 * blur, 16.0 * blur))
+                                            } else {
+                                                ((-8.5 * blur, 4.5 * blur), (-15.0 * blur, 8.5 * blur))
+                                            };
+                                            for (off, alpha) in [(o2, 0.14 * blur), (o1, 0.28 * blur)] {
+                                                if let Some(ghost) = build_jelly_bubble_path(
+                                                    ox, oy, w, h, radii, is_out, sx, sy, shear_px,
+                                                    bulge_px, off,
+                                                ) {
+                                                    window.paint_path(
+                                                        ghost,
+                                                        bubble_surface_bg.opacity(alpha),
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        // 2. Main gelatinous squashing/stretching/bulging bubble body
+                                        if let Some(body_path) = build_jelly_bubble_path(
+                                            ox,
+                                            oy,
+                                            w,
+                                            h,
+                                            radii,
+                                            is_out,
+                                            sx,
+                                            sy,
+                                            shear_px,
+                                            bulge_px,
+                                            (0.0, 0.0),
+                                        ) {
+                                            window.paint_path(body_path, bubble_surface_bg);
+                                        }
+
+                                        // 3. Fused chubby tail wobbling identically with the bubble corner
+                                        if has_tail {
+                                            if let Some(tail_path) = build_jelly_tail_path(
+                                                ox,
+                                                oy,
+                                                w,
+                                                h,
+                                                is_out,
+                                                sx,
+                                                sy,
+                                                shear_px,
+                                                (0.0, 0.0),
+                                            ) {
+                                                window.paint_path(tail_path, bubble_surface_bg);
+                                            }
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            )
+                        },
+                    ),
+            )
+        })
         .text_color(bubble_text_fg)
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |e, _, cx| {
@@ -1759,108 +2111,27 @@ fn render_message_item(
         .children(burst_badge);
 
     let bubble_el: AnyElement = if should_animate_enter {
-        let tl_f = f32::from(tl);
-        let tr_f = f32::from(tr);
-        let br_f = f32::from(br);
-        let bl_f = f32::from(bl);
-        if is_out {
-            let sp = MSG_SEND_SPRING;
-            let dur = sp.duration().min(Duration::from_millis(400));
-            bubble
-                .with_animation(
-                    ("msg-send-spring", msg.id),
-                    Animation::new(dur),
-                    move |el, t| {
-                        let s = sp.ease()(t);
-                        let s_next = sp.ease()((t + 0.014).min(1.0));
-                        let speed = ((s_next - s) / 0.014).abs();
-                        // Instant silky fade-in (~55ms) so launch feels razor-fast, never sluggish
-                        let fade_u = (t * 7.5).clamp(0.0, 1.0);
-                        let fade = fade_u * fade_u * (3.0 - 2.0 * fade_u);
-                        // Velocity-coupled directional shutter motion blur (zero glow halo!)
-                        let blur = ((speed - 0.85) / 5.2).clamp(0.0, 1.0) * (1.0 - t).powf(1.35);
-                        // Elastic gelatinous bubble wobble on landing (zero padding reflow!)
-                        let wobble = (-7.2 * t).exp() * (t * 25.0).sin();
-                        let dy = (1.0 - s) * 38.0 + (-8.2 * t).exp() * (t * 25.0 - 0.85).sin() * 1.8;
-                        let dx = (1.0 - s) * 16.0 + wobble * 3.4;
-                        let r_wob = wobble * 4.4;
-                        el.top(px(dy))
-                            .left(px(dx))
-                            .rounded_tl(px((tl_f + r_wob).clamp(4.0, 26.0)))
-                            .rounded_tr(px((tr_f - r_wob).clamp(4.0, 26.0)))
-                            .rounded_br(px((br_f + r_wob * 0.55).clamp(2.5, 24.0)))
-                            .rounded_bl(px((bl_f - r_wob * 0.55).clamp(4.0, 26.0)))
-                            .opacity(fade)
-                            .when(blur > 0.025, |d| {
-                                d.shadow(vec![
-                                    BoxShadow {
-                                        color: bubble_surface_bg.opacity(0.36 * blur).into(),
-                                        offset: point(px(4.5 * blur), px(9.5 * blur)),
-                                        blur_radius: px(5.0 * blur),
-                                        spread_radius: px(-1.5),
-                                        inset: false,
-                                    },
-                                    BoxShadow {
-                                        color: bubble_surface_bg.opacity(0.18 * blur).into(),
-                                        offset: point(px(8.5 * blur), px(16.5 * blur)),
-                                        blur_radius: px(8.5 * blur),
-                                        spread_radius: px(-2.0),
-                                        inset: false,
-                                    },
-                                ])
-                            })
-                    },
-                )
-                .into_any_element()
+        let dir = if is_out { 1.0_f32 } else { -1.0_f32 };
+        let dy_start = if is_out { 38.0_f32 } else { 18.0_f32 };
+        let dx_start = if is_out { 16.0_f32 } else { -28.0_f32 };
+        let anim_key = if is_out {
+            ("msg-send-spring", msg.id)
         } else {
-            let sp = MSG_RECV_SPRING;
-            let dur = sp.duration().min(Duration::from_millis(430));
-            bubble
-                .with_animation(
-                    ("msg-recv-spring", msg.id),
-                    Animation::new(dur),
-                    move |el, t| {
-                        let s = sp.ease()(t);
-                        let s_next = sp.ease()((t + 0.014).min(1.0));
-                        let speed = ((s_next - s) / 0.014).abs();
-                        let fade_u = (t * 7.2).clamp(0.0, 1.0);
-                        let fade = fade_u * fade_u * (3.0 - 2.0 * fade_u);
-                        // Velocity-coupled directional shutter motion blur strictly trailing left-down
-                        let blur = ((speed - 0.85) / 5.2).clamp(0.0, 1.0) * (1.0 - t).powf(1.35);
-                        // Elastic bubble wobble (diagonal corner jiggle + micro horizontal slosh)
-                        let wobble = (-6.8 * t).exp() * (t * 24.0).sin();
-                        let dy = (1.0 - s) * 18.0 + (-7.8 * t).exp() * (t * 24.0 - 0.8).sin() * 1.6;
-                        let dx = -(1.0 - s) * 28.0 - wobble * 3.8;
-                        let r_wob = wobble * 4.4;
-                        el.top(px(dy))
-                            .left(px(dx))
-                            .rounded_tl(px((tl_f - r_wob).clamp(4.0, 26.0)))
-                            .rounded_tr(px((tr_f + r_wob).clamp(4.0, 26.0)))
-                            .rounded_br(px((br_f - r_wob * 0.55).clamp(4.0, 26.0)))
-                            .rounded_bl(px((bl_f + r_wob * 0.55).clamp(2.5, 24.0)))
-                            .opacity(fade)
-                            .when(blur > 0.025, |d| {
-                                d.shadow(vec![
-                                    BoxShadow {
-                                        color: bubble_surface_bg.opacity(0.36 * blur).into(),
-                                        offset: point(px(-9.0 * blur), px(5.0 * blur)),
-                                        blur_radius: px(5.0 * blur),
-                                        spread_radius: px(-1.5),
-                                        inset: false,
-                                    },
-                                    BoxShadow {
-                                        color: bubble_surface_bg.opacity(0.18 * blur).into(),
-                                        offset: point(px(-15.5 * blur), px(9.0 * blur)),
-                                        blur_radius: px(8.5 * blur),
-                                        spread_radius: px(-2.0),
-                                        inset: false,
-                                    },
-                                ])
-                            })
-                    },
-                )
-                .into_any_element()
-        }
+            ("msg-recv-spring", msg.id)
+        };
+        bubble
+            .with_animation(anim_key, Animation::new(enter_dur), move |el, t| {
+                let s = enter_spring.ease()(t);
+                let fade_u = (t * 8.5).clamp(0.0, 1.0);
+                let fade = fade_u * fade_u * (3.0 - 2.0 * fade_u);
+                let (_, _, _, _, _, jelly_osc, shear_osc) =
+                    eval_jelly_landing(t, enter_spring, is_out);
+                // Synchronized micro-bob so inner text rides smoothly with the jelly shell (zero reflow!)
+                let dy = (1.0 - s) * dy_start + jelly_osc * 2.1;
+                let dx = (1.0 - s) * dx_start + dir * shear_osc * 1.9;
+                el.top(px(dy)).left(px(dx)).opacity(fade)
+            })
+            .into_any_element()
     } else {
         bubble.into_any_element()
     };
@@ -1916,8 +2187,13 @@ fn render_message_item(
         })
         .child(bubble_el);
 
+    let final_pb = if idx + 1 == msg_total {
+        bottom_pad
+    } else {
+        bottom_gap
+    };
     row = row
-        .pb(bottom_gap)
+        .pb(final_pb)
         .when(show_sender_header, |d| {
             d.child(
                 div()
