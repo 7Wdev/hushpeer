@@ -342,23 +342,78 @@ pub fn render_timeline_pane(
                     .size_full(),
                 ),
         )
-        // Full-width soft top & bottom fade veils with exact matching canvas corner radii
-        // (zero hard vertical seam on left avatars / right bubbles AND zero corner bleed!)
-        .child(
+        // Full-width soft top & bottom fade veils with unclamped matching corner radii
+        // (`h=60px` > `2 * 28px` so GPUI never clamps the corner radius down to `h/2`!)
+        .child({
+            let top_r = if compact { 28.0_f32 } else { 26.0_f32 };
             div()
                 .absolute()
                 .left_0()
                 .right_0()
                 .top_0()
-                .h(px(36.0))
-                .when(compact, |d| d.rounded_tl(px(28.0)).rounded_tr(px(28.0)))
-                .when(!compact, |d| d.rounded_tl(px(26.0)).rounded_tr(px(26.0)))
+                .h(px(60.0))
+                .rounded_tl(px(top_r))
+                .rounded_tr(px(top_r))
                 .bg(linear_gradient(
                     180.,
                     linear_color_stop(surface_bg.opacity(0.92), 0.0),
-                    linear_color_stop(surface_bg.opacity(0.0), 1.0),
-                )),
-        )
+                    linear_color_stop(surface_bg.opacity(0.0), 0.62),
+                ))
+        })
+        // Exact GPU corner spandrel masks in `header_bg` so scrolled bubbles & the top fade veil
+        // follow one single razor-sharp `26px`/`28px` curve matching the header crown perfectly.
+        .child({
+            let top_r = if compact { 28.0_f32 } else { 26.0_f32 };
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top_0()
+                .h(px(top_r + 2.0))
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            const K: f32 = 0.552_284_75;
+                            let ox = f32::from(bounds.origin.x);
+                            let oy = f32::from(bounds.origin.y);
+                            let rx = ox + f32::from(bounds.size.width);
+                            let r = top_r;
+
+                            let mut tl = PathBuilder::fill();
+                            tl.move_to(point(px(ox - 0.5), px(oy - 0.5)));
+                            tl.line_to(point(px(ox + r), px(oy - 0.5)));
+                            tl.line_to(point(px(ox + r), px(oy)));
+                            tl.cubic_bezier_to(
+                                point(px(ox), px(oy + r)),
+                                point(px(ox + r * (1.0 - K)), px(oy)),
+                                point(px(ox), px(oy + r * (1.0 - K))),
+                            );
+                            tl.line_to(point(px(ox - 0.5), px(oy + r)));
+                            tl.close();
+                            if let Ok(path) = tl.build() {
+                                window.paint_path(path, header_bg);
+                            }
+
+                            let mut tr = PathBuilder::fill();
+                            tr.move_to(point(px(rx + 0.5), px(oy - 0.5)));
+                            tr.line_to(point(px(rx + 0.5), px(oy + r)));
+                            tr.line_to(point(px(rx), px(oy + r)));
+                            tr.cubic_bezier_to(
+                                point(px(rx - r), px(oy)),
+                                point(px(rx), px(oy + r * (1.0 - K))),
+                                point(px(rx - r * (1.0 - K)), px(oy)),
+                            );
+                            tr.line_to(point(px(rx - r), px(oy - 0.5)));
+                            tr.close();
+                            if let Ok(path) = tr.build() {
+                                window.paint_path(path, header_bg);
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+        })
         .child(
             div()
                 .absolute()
