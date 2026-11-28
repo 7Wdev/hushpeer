@@ -507,7 +507,6 @@ fn render_conv_row(
     let msg_count = conv.messages.len();
     let unread = conv.unread_count;
     let muted = conv.is_effectively_muted();
-    let mute_short = conv.mute_badge_short();
     let is_blocked = conv.is_blocked;
     let is_left = conv.is_left;
     let initials = hushpeer_core::model::make_initials(&conv.title);
@@ -652,62 +651,24 @@ fn render_conv_row(
                                 .text_color(title_fg)
                                 .child(title),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_shrink_0()
-                                .gap(px(5.0))
-                                .when_some(mute_short, |d, dur_tag| {
-                                    d.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.0))
-                                            .px(px(5.5))
-                                            .py(px(1.5))
-                                            .rounded_full()
-                                            .bg(mute_medallion_bg.opacity(0.85))
-                                            .border_1()
-                                            .border_color(
-                                                color(ColorRole::TERTIARY).opacity(0.32),
-                                            )
-                                            .child(
-                                                gpui_kit_material::icons::Icon::from(
-                                                    Symbol::NOTIFICATIONS_OFF,
-                                                )
-                                                .size(px(10.0))
-                                                .color(color(ColorRole::ON_TERTIARY_CONTAINER)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(9.5))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(color(
-                                                        ColorRole::ON_TERTIARY_CONTAINER,
-                                                    ))
-                                                    .child(dur_tag),
-                                            ),
-                                    )
-                                })
-                                .when(!time_label.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .font_weight(if selected || (unread > 0 && !muted) {
-                                                FontWeight::BOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if selected || (unread > 0 && !muted) {
-                                                color(ColorRole::PRIMARY)
-                                            } else {
-                                                sub_fg
-                                            })
-                                            .child(time_label),
-                                    )
-                                }),
-                        ),
+                        .when(!time_label.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .font_weight(if selected || (unread > 0 && !muted) {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if selected || (unread > 0 && !muted) {
+                                        color(ColorRole::PRIMARY)
+                                    } else {
+                                        sub_fg
+                                    })
+                                    .child(time_label),
+                            )
+                        }),
                 )
                 .child(
                     div()
