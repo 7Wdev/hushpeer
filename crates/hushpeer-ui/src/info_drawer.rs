@@ -6,7 +6,6 @@
 
 use crate::app::HushpeerApp;
 use crate::avatar::render_tonal_avatar;
-use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
@@ -15,11 +14,12 @@ use gpui_kit_material::theme::{blend, color};
 use hushpeer_core::{ConvKind, summarize_message_preview};
 
 pub fn render_info_drawer(
-    app: &HushpeerApp,
+    app: &mut HushpeerApp,
     full_width: bool,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
+    app.step_info_drawer_smooth_scroll(window, cx);
     let conv = app.store.conv(app.active_conv).expect("active conv");
     let is_group = conv.is_group();
     let title: SharedString = conv.title.clone().into();
@@ -118,10 +118,13 @@ pub fn render_info_drawer(
                     ),
                 ),
         )
-        // Scrollable details body with subtle Material Scrollbar
+        // Scrollable details body (display-Hz smooth scroll, no scrollbar)
         .child({
-            let thumb_idle = color(ColorRole::ON_SURFACE_VARIANT).opacity(0.3);
-            let thumb_hover = color(ColorRole::PRIMARY).opacity(0.8);
+            let info_wheel_allowed = !app.settings_dialog_open
+                && !app.new_chat_dialog_open
+                && app.camera_capture.is_none()
+                && app.active_call.as_ref().is_none_or(|c| c.minimized);
+            let view_info_wheel = cx.entity();
             div()
                 .relative()
                 .flex_1()
@@ -496,19 +499,32 @@ pub fn render_info_drawer(
                 )
                 .child(
                     div().absolute().inset_0().child(
-                        PrecisionScrollbar::handle("info-drawer-scrollbar", &app.info_drawer_scroll)
-                            .track_width(9.0)
-                            .thumb_widths(3.5, 5.0)
-                            .min_thumb_len(32.0)
-                            .vertical_insets(8.0, 14.0)
-                            .right_margin(2.0)
-                            .always_visible(false)
-                            .colors(
-                                thumb_idle,
-                                thumb_hover,
-                                thumb_hover,
-                                gpui::rgba(0x00000000),
-                            ),
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                if !info_wheel_allowed {
+                                    return;
+                                }
+                                let vw = view_info_wheel.clone();
+                                window.on_mouse_event(
+                                    move |event: &ScrollEvent, phase, window, cx| {
+                                        if phase == DispatchPhase::Capture
+                                            && bounds.contains(&event.position)
+                                        {
+                                            cx.stop_propagation();
+                                            vw.update(cx, |this, cx| {
+                                                this.enqueue_info_drawer_scroll(
+                                                    event.delta,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .size_full(),
                     ),
                 )
         })

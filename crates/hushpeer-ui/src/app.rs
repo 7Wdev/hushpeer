@@ -94,12 +94,102 @@ impl VoicePlaybackState {
 /// Display-Hz-independent smooth scroll integrator for both mouse wheels and precision trackpads.
 #[derive(Clone, Debug, Default)]
 pub struct SmoothScrollState {
-    /// Remaining scroll distance in pixels (+ = scroll down toward newer msgs, - = scroll up toward older msgs).
+    /// Remaining scroll distance in pixels (+ = scroll down, - = scroll up).
     pub remaining_y: f32,
     /// Wall-clock timestamp of the previous VSync step so speed is identical on 60Hz, 144Hz, 240Hz, or 360Hz+.
     pub last_tick: Option<Instant>,
-    /// Exponential decay responsiveness (1/s): ~16.5 for silky mouse wheel glide, ~52.0 for crisp trackpad micro-smoothing.
+    /// Exponential decay responsiveness (1/s): ~16.5 for silky mouse wheel glide, ~50.0 for crisp trackpad micro-smoothing.
     pub responsiveness: f32,
+}
+
+impl SmoothScrollState {
+    #[inline]
+    pub fn cancel(&mut self) {
+        self.remaining_y = 0.0;
+        self.last_tick = None;
+    }
+
+    /// Accumulates mouse wheel (`Lines`) or precision trackpad (`Pixels`) input and schedules next VSync frame.
+    pub fn enqueue<T: 'static>(
+        &mut self,
+        delta: ScrollDelta,
+        window: &mut Window,
+        cx: &mut Context<T>,
+    ) {
+        let (impulse_down, resp) = match delta {
+            ScrollDelta::Lines(d) => {
+                // High-res free-spin mice / fractional wheel touchpads send sub-line packets;
+                // standard detented mouse wheels send whole notches (typically ±3 lines on Windows).
+                let r = if d.y.abs() < 0.9 { 38.0_f32 } else { 16.5_f32 };
+                (-d.y * 36.0, r)
+            }
+            ScrollDelta::Pixels(d) => (-f32::from(d.y), 50.0_f32),
+        };
+        if impulse_down.abs() < 0.001 {
+            return;
+        }
+        // Instant snappy reversal when changing scroll direction mid-glide
+        if self.remaining_y != 0.0 && self.remaining_y.signum() != impulse_down.signum() {
+            self.remaining_y = 0.0;
+        }
+        self.remaining_y = (self.remaining_y + impulse_down).clamp(-2800.0, 2800.0);
+        self.responsiveness = resp;
+        if self.last_tick.is_none() {
+            self.last_tick = Some(Instant::now());
+        }
+        frame_pace::request_vsync_frame(window, cx);
+        cx.notify();
+    }
+
+    /// Advances a `ScrollHandle` smoothly by exact wall-clock `dt` at native display VSync Hz.
+    pub fn step_scroll_handle<T: 'static>(
+        &mut self,
+        handle: &ScrollHandle,
+        window: &mut Window,
+        cx: &Context<T>,
+    ) {
+        if self.remaining_y.abs() < 0.05 {
+            self.cancel();
+            return;
+        }
+        let dt = frame_pace::sample_dt(&mut self.last_tick);
+        let resp = self.responsiveness.max(10.0);
+        let alpha = frame_pace::exp_decay_alpha(resp, dt);
+        let step = if self.remaining_y.abs() < 0.35 {
+            let rest = self.remaining_y;
+            self.remaining_y = 0.0;
+            rest
+        } else {
+            let s = self.remaining_y * alpha;
+            self.remaining_y -= s;
+            s
+        };
+
+        let max_scroll = f32::from(handle.max_offset().y).max(0.0);
+        if max_scroll <= 0.5 {
+            self.cancel();
+            return;
+        }
+        let cur_x = handle.offset().x;
+        let cur_y = (-f32::from(handle.offset().y)).clamp(0.0, max_scroll);
+        let next_y = (cur_y + step).clamp(0.0, max_scroll);
+
+        if step < 0.0 && next_y <= 0.05 {
+            handle.set_offset(point(cur_x, px(0.0)));
+            self.remaining_y = 0.0;
+        } else if step > 0.0 && next_y >= max_scroll - 0.5 {
+            handle.set_offset(point(cur_x, px(-max_scroll)));
+            self.remaining_y = 0.0;
+        } else {
+            handle.set_offset(point(cur_x, px(-next_y)));
+        }
+
+        if self.remaining_y.abs() >= 0.05 {
+            frame_pace::request_vsync_frame(window, cx);
+        } else {
+            self.cancel();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +292,8 @@ pub struct HushpeerApp {
     pub timeline_list: ListState,
     pub timeline_lists: HashMap<ConvId, ListState>,
     pub smooth_scroll: SmoothScrollState,
+    pub sidebar_smooth_scroll: SmoothScrollState,
+    pub info_drawer_smooth_scroll: SmoothScrollState,
     pub last_timeline_pads: (f32, f32),
     pub sidebar_scroll: ScrollHandle,
     pub info_drawer_scroll: ScrollHandle,
@@ -387,6 +479,8 @@ impl HushpeerApp {
             timeline_list,
             timeline_lists,
             smooth_scroll: SmoothScrollState::default(),
+            sidebar_smooth_scroll: SmoothScrollState::default(),
+            info_drawer_smooth_scroll: SmoothScrollState::default(),
             last_timeline_pads: (0.0, 0.0),
             sidebar_scroll: ScrollHandle::new(),
             info_drawer_scroll: ScrollHandle::new(),
@@ -461,6 +555,8 @@ impl HushpeerApp {
         let switching = self.active_conv != conv_id;
         self.active_conv = conv_id;
         self.cancel_chat_smooth_scroll();
+        self.info_drawer_smooth_scroll.cancel();
+        self.info_drawer_scroll.set_offset(point(px(0.0), px(0.0)));
         self.last_timeline_pads = (0.0, 0.0);
         // Clear fresh-message animation timestamps so closing/reopening a chat never replays
         // entrance jumps on previously sent or received messages.
@@ -1410,44 +1506,46 @@ impl HushpeerApp {
     }
 
     pub fn cancel_chat_smooth_scroll(&mut self) {
-        self.smooth_scroll.remaining_y = 0.0;
-        self.smooth_scroll.last_tick = None;
+        self.smooth_scroll.cancel();
     }
 
     /// Accumulates mouse wheel (`Lines`) or precision trackpad (`Pixels`) scroll input into
-    /// our display-Hz-independent smooth scroll integrator.
+    /// our display-Hz-independent smooth scroll integrator for the chat timeline.
     pub fn enqueue_chat_scroll(
         &mut self,
         delta: ScrollDelta,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (impulse_down, resp) = match delta {
-            ScrollDelta::Lines(d) => {
-                // High-res free-spin mice / fractional wheel touchpads send sub-line packets;
-                // standard detented mouse wheels send whole notches (typically ±3 lines on Windows).
-                let r = if d.y.abs() < 0.9 { 38.0_f32 } else { 16.5_f32 };
-                (-d.y * 36.0, r)
-            }
-            ScrollDelta::Pixels(d) => (-f32::from(d.y), 50.0_f32),
-        };
-        if impulse_down.abs() < 0.001 {
-            return;
-        }
-        // Instant snappy reversal when changing scroll direction mid-glide
-        if self.smooth_scroll.remaining_y != 0.0
-            && self.smooth_scroll.remaining_y.signum() != impulse_down.signum()
-        {
-            self.smooth_scroll.remaining_y = 0.0;
-        }
-        self.smooth_scroll.remaining_y =
-            (self.smooth_scroll.remaining_y + impulse_down).clamp(-2800.0, 2800.0);
-        self.smooth_scroll.responsiveness = resp;
-        if self.smooth_scroll.last_tick.is_none() {
-            self.smooth_scroll.last_tick = Some(Instant::now());
-        }
-        frame_pace::request_vsync_frame(window, cx);
-        cx.notify();
+        self.smooth_scroll.enqueue(delta, window, cx);
+    }
+
+    pub fn enqueue_sidebar_scroll(
+        &mut self,
+        delta: ScrollDelta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_smooth_scroll.enqueue(delta, window, cx);
+    }
+
+    pub fn step_sidebar_smooth_scroll(&mut self, window: &mut Window, cx: &Context<Self>) {
+        self.sidebar_smooth_scroll
+            .step_scroll_handle(&self.sidebar_scroll, window, cx);
+    }
+
+    pub fn enqueue_info_drawer_scroll(
+        &mut self,
+        delta: ScrollDelta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.info_drawer_smooth_scroll.enqueue(delta, window, cx);
+    }
+
+    pub fn step_info_drawer_smooth_scroll(&mut self, window: &mut Window, cx: &Context<Self>) {
+        self.info_drawer_smooth_scroll
+            .step_scroll_handle(&self.info_drawer_scroll, window, cx);
     }
 
     /// Advances smooth chat scrolling by exact wall-clock `dt` on every native display VSync frame
@@ -2200,9 +2298,11 @@ impl Render for HushpeerApp {
                     d.child(
                         div()
                             .id("drawer-scrim")
+                            .occlude()
                             .absolute()
                             .inset_0()
                             .bg(gpui::black().opacity(0.28 * drawer_alpha))
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                 this.show_info_drawer = false;
                                 cx.notify();

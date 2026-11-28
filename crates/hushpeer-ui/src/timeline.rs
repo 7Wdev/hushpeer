@@ -1291,7 +1291,9 @@ fn build_jelly_tail_path(
     path.build().ok()
 }
 
-/// Evaluates the fast-launch + physical jelly-wobble landing state at normalized progress `t in 0..1`.
+/// Evaluates a refined Material 3 Expressive landing curve at normalized progress `t in 0..1`:
+/// sleek launch anticipation -> one soft, tactile cushiony gel squash -> one subtle whispered rebound ->
+/// crisp professional settle with zero restless multi-bounce jiggle.
 /// Returns `(sx, sy, shear_px, bulge_px, blur_strength, jelly_osc, shear_osc)`.
 #[inline]
 fn eval_jelly_landing(t: f32, sp: Spring, is_out: bool) -> (f32, f32, f32, f32, f32, f32, f32) {
@@ -1300,31 +1302,31 @@ fn eval_jelly_landing(t: f32, sp: Spring, is_out: bool) -> (f32, f32, f32, f32, 
     let s_next = sp.ease()((t + 0.012).min(1.0));
     let speed = ((s_next - s) / 0.012).abs();
 
-    // Directional shutter motion blur strictly during high-speed launch (zero glow halo!)
-    let blur = ((speed - 0.9) / 5.2).clamp(0.0, 1.0) * (1.0 - t).powf(1.65);
+    // Subtle velocity-coupled shutter motion blur strictly during launch (zero glow halo!)
+    let blur = ((speed - 1.05) / 5.4).clamp(0.0, 1.0) * (1.0 - t).powf(1.8);
 
     // Smooth zero-seam envelope guarantees exact identity transform at t = 1.0
-    let settle_env = if t > 0.86 {
-        let u = ((1.0 - t) / 0.14).clamp(0.0, 1.0);
+    let settle_env = if t > 0.84 {
+        let u = ((1.0 - t) / 0.16).clamp(0.0, 1.0);
         u * u * (3.0 - 2.0 * u)
     } else {
         1.0
     };
 
-    // Phase 1: Flight anticipation stretch along launch vector (t = 0.00..0.18)
-    let launch = (1.0 - (t / 0.19).clamp(0.0, 1.0)).powf(1.25);
+    // Phase 1: Sleek aerodynamic flight stretch along launch vector (t = 0.00..0.18)
+    let launch = (1.0 - (t / 0.18).clamp(0.0, 1.0)).powf(1.35);
 
-    // Phase 2 & 3: Juicy underdamped gelatinous impact squash -> tall rebound -> soft jiggle
-    let u = ((t - 0.13) / 0.87).clamp(0.0, 1.0);
-    let jelly_osc = (-4.2 * u).exp() * (u * 19.5).sin() * settle_env;
-    // Quarter-cycle lagged horizontal slosh (top of jelly lags behind anchored base!)
-    let shear_osc = (-4.0 * u).exp() * (u * 19.5 - 0.95).sin() * settle_env;
+    // Phase 2 & 3: M3 Expressive damped gel cushion (1 tactile squash + 1 subtle whispered rebound)
+    let u = ((t - 0.14) / 0.86).clamp(0.0, 1.0);
+    let jelly_osc = (-6.4 * u).exp() * (u * 14.0).sin() * settle_env;
+    // Quarter-cycle lagged micro-slosh (refined, never cartoon-rubbery)
+    let shear_osc = (-6.2 * u).exp() * (u * 14.0 - 0.90).sin() * settle_env;
 
-    // Area-preserving squash & stretch (sx * sy == 1.0)
-    let sx = (1.0 - 0.12 * launch + 0.185 * jelly_osc).clamp(0.82, 1.22);
-    let sy = (1.0 / sx).clamp(0.82, 1.22);
-    let shear_px = dir * (-5.5 * launch + 9.0 * shear_osc);
-    let bulge_px = (-2.6 * launch + 6.4 * jelly_osc) * settle_env;
+    // Area-preserving tactile squash & stretch (~4.3% peak impact cushion)
+    let sx = (1.0 - 0.055 * launch + 0.088 * jelly_osc).clamp(0.92, 1.08);
+    let sy = (1.0 / sx).clamp(0.92, 1.08);
+    let shear_px = dir * (-2.4 * launch + 3.4 * shear_osc);
+    let bulge_px = (-1.0 * launch + 2.6 * jelly_osc) * settle_env;
 
     (sx, sy, shear_px, bulge_px, blur, jelly_osc, shear_osc)
 }
@@ -1778,7 +1780,7 @@ fn render_message_item(
                         let s = sp.ease()(t);
                         let fade_u = (t * 7.5).clamp(0.0, 1.0);
                         let fade = fade_u * fade_u * (3.0 - 2.0 * fade_u);
-                        let wobble = (-7.2 * t).exp() * (t * 25.0).sin() * 3.8 * dir;
+                        let wobble = (-7.8 * t).exp() * (t * 17.0).sin() * 2.1 * dir;
                         el.top(px((1.0 - s) * dy_start))
                             .left(px((1.0 - s) * dx_start + wobble))
                             .opacity(fade)
@@ -1904,7 +1906,7 @@ fn render_message_item(
     } else {
         MSG_RECV_SPRING
     };
-    let enter_dur = Duration::from_millis(if is_out { 520 } else { 540 });
+    let enter_dur = Duration::from_millis(if is_out { 420 } else { 440 });
 
     let bubble = div()
         .id(("bubble", msg.id))
@@ -1950,11 +1952,11 @@ fn render_message_item(
                                         // 1. Directional shutter motion blur during high-speed launch (zero glow)
                                         if blur > 0.025 {
                                             let (o1, o2) = if is_out {
-                                                ((4.5 * blur, 9.0 * blur), (8.5 * blur, 16.0 * blur))
+                                                ((3.6 * blur, 7.2 * blur), (7.0 * blur, 13.5 * blur))
                                             } else {
-                                                ((-8.5 * blur, 4.5 * blur), (-15.0 * blur, 8.5 * blur))
+                                                ((-7.0 * blur, 3.6 * blur), (-12.5 * blur, 7.0 * blur))
                                             };
-                                            for (off, alpha) in [(o2, 0.14 * blur), (o1, 0.28 * blur)] {
+                                            for (off, alpha) in [(o2, 0.10 * blur), (o1, 0.22 * blur)] {
                                                 if let Some(ghost) = build_jelly_bubble_path(
                                                     ox, oy, w, h, radii, is_out, sx, sy, shear_px,
                                                     bulge_px, off,
@@ -2126,9 +2128,9 @@ fn render_message_item(
                 let fade = fade_u * fade_u * (3.0 - 2.0 * fade_u);
                 let (_, _, _, _, _, jelly_osc, shear_osc) =
                     eval_jelly_landing(t, enter_spring, is_out);
-                // Synchronized micro-bob so inner text rides smoothly with the jelly shell (zero reflow!)
-                let dy = (1.0 - s) * dy_start + jelly_osc * 2.1;
-                let dx = (1.0 - s) * dx_start + dir * shear_osc * 1.9;
+                // Subtle synchronized micro-follow so inner text rides smoothly with zero visual jitter
+                let dy = (1.0 - s) * dy_start + jelly_osc * 0.95;
+                let dx = (1.0 - s) * dx_start + dir * shear_osc * 0.75;
                 el.top(px(dy)).left(px(dx)).opacity(fade)
             })
             .into_any_element()
