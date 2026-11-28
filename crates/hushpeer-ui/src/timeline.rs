@@ -836,7 +836,7 @@ pub fn render_timeline_pane(
                                             .text_size(px(12.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pin_fg)
-                                            .child(pin_text),
+                                            .child(crate::render_flag_text(pin_text)),
                                     )
                                     .when(pin_count > 1, |d| {
                                         d.child(
@@ -1891,7 +1891,7 @@ fn render_message_item(
             .text_size(px(14.0))
             .line_height(px(20.0))
             .whitespace_normal()
-            .child(cached_text)
+            .child(crate::render_flag_text(cached_text))
             .into_any_element()
     };
 
@@ -2060,7 +2060,7 @@ fn render_message_item(
                             .text_ellipsis()
                             .text_size(px(11.5))
                             .opacity(0.88)
-                            .child(rtxt),
+                            .child(crate::render_flag_text(rtxt)),
                     ),
             )
         })
@@ -2742,9 +2742,11 @@ fn render_context_menu_overlay(
 
     div()
         .id("ctx-menu-backdrop")
+        .occlude()
         .absolute()
         .inset_0()
         .bg(gpui::black().opacity(0.10 * ctx_alpha))
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
             this.context_menu = None;
             cx.notify();
@@ -2979,7 +2981,7 @@ fn render_reply_pill(
                 .text_ellipsis()
                 .text_size(px(11.5))
                 .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                .child(format!("{rwho}: {rtxt}")),
+                .child(crate::render_flag_text(format!("{rwho}: {rtxt}"))),
         )
 }
 

@@ -140,6 +140,12 @@ fn main() {
                                         });
                                         app.send_current_message(window, cx);
                                     }
+                                    "send-flags" => {
+                                        app.composer_state.update(cx, |s, cx| {
+                                            s.set_value("Flags test 🇪🇬 🇺🇸 🇯🇵 🇵🇸 🏴󠁧󠁢󠁥󠁮󠁧󠁿", window, cx);
+                                        });
+                                        app.send_current_message(window, cx);
+                                    }
                                     "typing" => {
                                         let cid = app.active_conv;
                                         let peer = app

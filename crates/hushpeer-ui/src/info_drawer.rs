@@ -77,9 +77,12 @@ pub fn render_info_drawer(
         .collect();
 
     div()
+        .id("info-drawer-root")
+        .occlude()
         .relative()
         .flex()
         .flex_col()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .when(full_width, |d| d.w_full())
         .when(!full_width, |d| d.w(px(344.0)).rounded(px(26.0)))
         .h_full()
@@ -482,7 +485,7 @@ pub fn render_info_drawer(
                                         .text_size(px(12.0))
                                         .text_color(color(ColorRole::ON_SURFACE))
                                         .cursor_pointer()
-                                        .child(snippet)
+                                        .child(crate::render_flag_text(snippet))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.jump_to_message_index(msg_idx, cx);
                                         }))
