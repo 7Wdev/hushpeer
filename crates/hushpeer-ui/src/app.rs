@@ -8,7 +8,7 @@ use crate::dialogs::{render_new_chat_dialog, render_settings_dialog};
 use crate::frame_pace;
 use crate::info_drawer::render_info_drawer;
 use crate::lru_strings::SharedStringCache;
-use crate::sidebar::render_sidebar;
+use crate::sidebar::{render_chat_context_menu_overlay, render_sidebar};
 use crate::theme_state::{FEATURED_WORLDS, ThemeController};
 use crate::timeline::render_timeline_pane;
 use gpui::{prelude::*, *};
@@ -21,8 +21,8 @@ use gpui_kit_material::theme::color;
 use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{
     AttachmentData, ChatFilter, ChatStore, ComposerFxMode, ConvId, ConvKind, DeliveryState, MsgId,
-    UserId, create_seeded_store, format_bytes, load_state, save_state, search_conversation,
-    should_auto_funky,
+    MuteDuration, UserId, create_seeded_store, format_bytes, load_state, save_state,
+    search_conversation, should_auto_funky,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -272,6 +272,11 @@ pub struct HushpeerApp {
     pub last_typer_info: Option<(String, u8, String)>,
     pub context_menu: Option<(MsgId, Point<Pixels>)>,
     pub last_context_menu: Option<(MsgId, Point<Pixels>, bool)>,
+    pub chat_context_menu: Option<(ConvId, Point<Pixels>)>,
+    pub last_chat_context_menu: Option<(ConvId, Point<Pixels>)>,
+    pub chat_context_mute_expanded: bool,
+    pub chat_ctx_seq: u64,
+    pub info_media_tab: usize,
     pub quick_react_burst: Option<(MsgId, u64)>,
     pub active_swipe: Option<(MsgId, f32, f32)>,
     pub press_hold_seq: u64,
@@ -462,6 +467,11 @@ impl HushpeerApp {
             last_typer_info: None,
             context_menu: None,
             last_context_menu: None,
+            chat_context_menu: None,
+            last_chat_context_menu: None,
+            chat_context_mute_expanded: false,
+            chat_ctx_seq: 0,
+            info_media_tab: 0,
             quick_react_burst: None,
             active_swipe: None,
             press_hold_seq: 0,
@@ -565,6 +575,9 @@ impl HushpeerApp {
         self.store.mark_read(conv_id);
         self.reply_to = None;
         self.context_menu = None;
+        self.chat_context_menu = None;
+        self.chat_context_mute_expanded = false;
+        self.info_media_tab = 0;
         self.emoji_picker_open = false;
         self.media_tray_open = false;
         self.active_swipe = None;
@@ -1310,6 +1323,13 @@ impl HushpeerApp {
         cx: &mut Context<Self>,
     ) {
         let conv_id = self.active_conv;
+        if self
+            .store
+            .conv(conv_id)
+            .is_none_or(|c| c.is_blocked || c.is_left)
+        {
+            return;
+        }
         let reply = self.reply_to.take();
         let wrap_w = self.current_wrap_width();
         let me = self.store.me;
@@ -1621,6 +1641,9 @@ impl HushpeerApp {
     pub fn jump_to_message_index(&mut self, msg_idx: usize, cx: &mut Context<Self>) {
         self.cancel_chat_smooth_scroll();
         self.timeline_list.scroll_to_reveal_item(msg_idx);
+        if self.last_viewport_w < 1100.0 {
+            self.show_info_drawer = false;
+        }
         cx.notify();
     }
 
@@ -1736,6 +1759,177 @@ impl HushpeerApp {
                 }
             });
         });
+    }
+
+    pub fn open_chat_context_menu(
+        &mut self,
+        conv_id: ConvId,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_ctx_seq = self.chat_ctx_seq.wrapping_add(1);
+        self.chat_context_menu = Some((conv_id, pos));
+        self.last_chat_context_menu = Some((conv_id, pos));
+        self.chat_context_mute_expanded = false;
+        self.context_menu = None;
+        self.emoji_picker_open = false;
+        self.media_tray_open = false;
+        cx.notify();
+    }
+
+    pub fn close_chat_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.chat_context_menu = None;
+        self.chat_context_mute_expanded = false;
+        cx.notify();
+    }
+
+    pub fn mark_all_chats_read(&mut self, cx: &mut Context<Self>) {
+        self.store.mark_all_read();
+        self.chat_context_menu = None;
+        self.chat_context_mute_expanded = false;
+        self.persist_now();
+        cx.notify();
+    }
+
+    pub fn mark_conv_read(&mut self, conv_id: ConvId, cx: &mut Context<Self>) {
+        self.store.mark_read(conv_id);
+        self.chat_context_menu = None;
+        self.chat_context_mute_expanded = false;
+        self.persist_now();
+        cx.notify();
+    }
+
+    pub fn toggle_conv_pin(&mut self, conv_id: ConvId, cx: &mut Context<Self>) {
+        if let Some(c) = self.store.conv_mut(conv_id) {
+            c.is_pinned_conv = !c.is_pinned_conv;
+        }
+        self.chat_context_menu = None;
+        self.chat_context_mute_expanded = false;
+        self.persist_now();
+        cx.notify();
+    }
+
+    pub fn set_conv_mute(
+        &mut self,
+        conv_id: ConvId,
+        duration: Option<MuteDuration>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(c) = self.store.conv_mut(conv_id) {
+            c.set_mute(duration);
+        }
+        self.chat_context_menu = None;
+        self.chat_context_mute_expanded = false;
+        self.persist_now();
+        cx.notify();
+    }
+
+    pub fn clear_chat(&mut self, conv_id: ConvId, cx: &mut Context<Self>) {
+        let wrap_w = self.current_wrap_width();
+        if !self.store.clear_conversation(conv_id, wrap_w) {
+            return;
+        }
+        let fresh = Self::build_timeline_list(0, cx);
+        self.timeline_lists.insert(conv_id, fresh.clone());
+        if self.active_conv == conv_id {
+            self.timeline_list = fresh;
+            self.cancel_chat_smooth_scroll();
+            self.last_timeline_pads = (0.0, 0.0);
+            self.reply_to = None;
+            self.context_menu = None;
+            self.search_hits.clear();
+            self.fresh_msg_times.clear();
+            self.playing_video_msg = None;
+            self.voice_playback = None;
+        }
+        self.chat_context_menu = None;
+        self.chat_context_mute_expanded = false;
+        self.persist_now();
+        cx.notify();
+    }
+
+    pub fn delete_chat(&mut self, conv_id: ConvId, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_context_menu = None;
+        self.chat_context_mute_expanded = false;
+        if self
+            .active_call
+            .as_ref()
+            .is_some_and(|c| c.conv_id == conv_id)
+        {
+            self.active_call = None;
+        }
+        self.timeline_lists.remove(&conv_id);
+        let next = self.store.delete_conversation(conv_id);
+        if self.active_conv == conv_id {
+            if let Some(next_id) = next {
+                self.select_conversation(next_id, window, cx);
+            } else {
+                self.cancel_chat_smooth_scroll();
+                self.timeline_list = Self::build_timeline_list(0, cx);
+                self.last_timeline_pads = (0.0, 0.0);
+                self.show_info_drawer = false;
+                self.reply_to = None;
+                self.context_menu = None;
+                self.mobile_in_chat = false;
+                self.search_hits.clear();
+            }
+        }
+        self.persist_now();
+        cx.notify();
+    }
+
+    pub fn leave_group_chat(&mut self, conv_id: ConvId, cx: &mut Context<Self>) {
+        let wrap_w = self.current_wrap_width();
+        let old_len = self.store.conv(conv_id).map_or(0, |c| c.messages.len());
+        if let Some(sys_mid) = self.store.leave_group(conv_id, wrap_w) {
+            if self.active_conv == conv_id {
+                self.mark_fresh_message(sys_mid);
+                self.reply_to = None;
+                self.media_tray_open = false;
+                self.emoji_picker_open = false;
+            }
+            if let Some(ls) = self.timeline_lists.get(&conv_id).cloned() {
+                if old_len > 0 {
+                    ls.remeasure_items((old_len - 1)..old_len);
+                }
+                ls.splice(old_len..old_len, 1);
+                if ls.is_following_tail() {
+                    ls.scroll_to_end();
+                }
+            }
+            self.persist_now();
+        }
+        self.chat_context_menu = None;
+        self.chat_context_mute_expanded = false;
+        cx.notify();
+    }
+
+    pub fn toggle_block_contact(&mut self, conv_id: ConvId, cx: &mut Context<Self>) {
+        let wrap_w = self.current_wrap_width();
+        let old_len = self.store.conv(conv_id).map_or(0, |c| c.messages.len());
+        if let Some((now_blocked, sys_mid)) = self.store.toggle_block(conv_id, wrap_w) {
+            if self.active_conv == conv_id {
+                self.mark_fresh_message(sys_mid);
+                if now_blocked {
+                    self.reply_to = None;
+                    self.media_tray_open = false;
+                    self.emoji_picker_open = false;
+                }
+            }
+            if let Some(ls) = self.timeline_lists.get(&conv_id).cloned() {
+                if old_len > 0 {
+                    ls.remeasure_items((old_len - 1)..old_len);
+                }
+                ls.splice(old_len..old_len, 1);
+                if ls.is_following_tail() {
+                    ls.scroll_to_end();
+                }
+            }
+            self.persist_now();
+        }
+        self.chat_context_menu = None;
+        self.chat_context_mute_expanded = false;
+        cx.notify();
     }
 
     pub fn persist_now(&self) {
@@ -2005,11 +2199,14 @@ impl Render for HushpeerApp {
                             return;
                         }
                         if this.context_menu.is_some()
+                            || this.chat_context_menu.is_some()
                             || this.emoji_picker_open
                             || this.media_tray_open
                             || this.voice_recording.is_some()
                         {
                             this.context_menu = None;
+                            this.chat_context_menu = None;
+                            this.chat_context_mute_expanded = false;
                             this.emoji_picker_open = false;
                             this.media_tray_open = false;
                             this.voice_recording = None;
@@ -2105,6 +2302,7 @@ impl Render for HushpeerApp {
                             )
                         }),
                 )
+                .children(render_chat_context_menu_overlay(self, window, cx))
                 .children(render_voice_call_overlay(self, window, cx))
                 .children(render_camera_overlay(self, window, cx))
                 .child(render_new_chat_dialog(self, window, cx))
@@ -2213,11 +2411,14 @@ impl Render for HushpeerApp {
                         }
                     }
                     if this.context_menu.is_some()
+                        || this.chat_context_menu.is_some()
                         || this.emoji_picker_open
                         || this.media_tray_open
                         || this.voice_recording.is_some()
                     {
                         this.context_menu = None;
+                        this.chat_context_menu = None;
+                        this.chat_context_mute_expanded = false;
                         this.emoji_picker_open = false;
                         this.media_tray_open = false;
                         this.voice_recording = None;
@@ -2324,6 +2525,7 @@ impl Render for HushpeerApp {
                     )
                 }),
         )
+        .children(render_chat_context_menu_overlay(self, window, cx))
         .children(render_voice_call_overlay(self, window, cx))
         .children(render_camera_overlay(self, window, cx))
         .child(render_new_chat_dialog(self, window, cx))

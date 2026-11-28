@@ -37,6 +37,128 @@ pub fn render_floating_composer(
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let conv = app.store.conv(app.active_conv);
+    if let Some(c) = conv {
+        if c.is_blocked || c.is_left {
+            let cid = c.id;
+            let is_blocked = c.is_blocked;
+            let title = c.title.clone();
+            let guard_max_w = (pane_w - 32.0).clamp(260.0, 560.0);
+            let sym = if is_blocked {
+                Symbol::named("block").unwrap_or(Symbol::CLOSE)
+            } else {
+                Symbol::named("logout").unwrap_or(Symbol::CLOSE)
+            };
+            let msg = if is_blocked {
+                format!("You blocked {title}. Unblock to message again.")
+            } else {
+                "You left this group and can no longer send messages.".to_string()
+            };
+            return div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(14.0))
+                .px(px(16.0))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .max_w(px(guard_max_w))
+                        .gap(px(10.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded_full()
+                        .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                        .border_1()
+                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.5))
+                        .shadow(elevation::level(3))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(9.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .size(px(30.0))
+                                        .rounded_full()
+                                        .bg(color(ColorRole::ERROR_CONTAINER))
+                                        .child(
+                                            gpui_kit_material::icons::Icon::from(sym)
+                                                .size(px(16.0))
+                                                .color(color(ColorRole::ON_ERROR_CONTAINER)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                        .child(msg),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(6.0))
+                                .when(is_blocked, |d| {
+                                    d.child(
+                                        div()
+                                            .id("composer-unblock-btn")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded_full()
+                                            .bg(color(ColorRole::PRIMARY))
+                                            .hover(|s| s.opacity(0.9))
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(color(ColorRole::ON_PRIMARY))
+                                            .child("Unblock")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_block_contact(cid, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("composer-delete-chat-btn")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded_full()
+                                        .bg(color(ColorRole::ERROR_CONTAINER))
+                                        .hover(|s| s.opacity(0.9))
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(color(ColorRole::ON_ERROR_CONTAINER))
+                                        .child("Delete chat")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_chat(cid, window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        }
+    }
     let active_reply = app.reply_to.and_then(|rid| {
         conv.and_then(|c| c.find_msg_index(rid).map(|idx| (c, idx)))
             .map(|(c, idx)| {

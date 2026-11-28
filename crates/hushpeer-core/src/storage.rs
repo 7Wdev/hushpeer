@@ -1,6 +1,6 @@
 //! Compact CRC32-verified binary persistence (`HUSH02`) with zero SQLite/JSON bloat.
 
-use crate::model::{ChatStore, ConvId, ConvKind, DeliveryState, MsgKind, UserId};
+use crate::model::{ChatStore, ConvId, ConvKind, DeliveryState, MsgKind, MuteDuration, UserId};
 use std::fs;
 use std::path::PathBuf;
 
@@ -83,11 +83,19 @@ pub fn encode_state(store: &ChatStore, prefs: ThemePrefs) -> Vec<u8> {
         push_str(&mut body, store.arena.get(m.text_span()));
     }
 
-    // Save pin/mute flags per conversation title
+    // Save pin/mute/block/leave flags & mute duration tier per conversation title
     push_u32(&mut body, store.convs.len() as u32);
     for c in &store.convs {
         push_str(&mut body, &c.title);
-        let flags = (u8::from(c.is_pinned_conv)) | (u8::from(c.is_muted) << 1);
+        let dur_bits = c
+            .mute_duration
+            .map_or(0, MuteDuration::to_bits)
+            & 0x07;
+        let flags = (u8::from(c.is_pinned_conv))
+            | (u8::from(c.is_effectively_muted()) << 1)
+            | (u8::from(c.is_blocked) << 2)
+            | (u8::from(c.is_left) << 3)
+            | (dur_bits << 4);
         body.push(flags);
     }
 
@@ -184,7 +192,15 @@ pub fn decode_state(
         cur += 1;
         if let Some(c) = store.convs.iter_mut().find(|c| c.title == title) {
             c.is_pinned_conv = (flags & 1) != 0;
-            c.is_muted = (flags & 2) != 0;
+            let muted = (flags & 2) != 0;
+            let dur = MuteDuration::from_bits((flags >> 4) & 0x07);
+            if muted {
+                c.set_mute(Some(dur.unwrap_or(MuteDuration::Forever)));
+            } else {
+                c.set_mute(None);
+            }
+            c.is_blocked = (flags & 4) != 0;
+            c.is_left = (flags & 8) != 0;
         }
     }
 

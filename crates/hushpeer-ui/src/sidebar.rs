@@ -1,5 +1,6 @@
-//! M3 Expressive conversation sidebar: SearchField, 3-pill segmented filter bar,
-//! Pinned / Recent section hierarchy, multi-tone avatars, and crisp right-aligned timestamps.
+//! M3 Expressive conversation sidebar: SearchField, Mark All As Read action,
+//! 3-pill segmented filter bar, Pinned / Recent section hierarchy, multi-tone avatars,
+//! sculpted muted indicator badges, and right-click Chat Context Menu with Mute durations.
 
 use crate::app::HushpeerApp;
 use crate::avatar::{render_group_sidebar_avatar, render_tonal_avatar};
@@ -9,7 +10,8 @@ use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::{blend, color};
-use hushpeer_core::{ChatFilter, ConvId, ConvKind, summarize_message_preview};
+use gpui_kit_material::tokens::elevation;
+use hushpeer_core::{ChatFilter, ConvId, ConvKind, MuteDuration, summarize_message_preview};
 
 pub fn render_sidebar(
     app: &mut HushpeerApp,
@@ -71,6 +73,8 @@ pub fn render_sidebar(
         .collect();
 
     let sb_w = crate::app::sidebar_width_for(app.last_viewport_w);
+    let total_unread = app.store.total_unread();
+    let done_all_sym = Symbol::named("done_all").unwrap_or(Symbol::CHECK);
 
     div()
         .flex()
@@ -88,17 +92,18 @@ pub fn render_sidebar(
         .pt(px(16.0))
         .pb(px(16.0))
         .gap(px(10.0))
-        // Header row
+        // Header row with Brand Title + Mark All Read + Hide/Compact controls
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(6.0))
                 .px(px(4.0))
                 .child(
                     div()
                         .font_family(crate::brand_font_family())
-                        .text_size(px(27.0))
+                        .text_size(px(26.0))
                         .font_weight(FontWeight::EXTRA_BOLD)
                         .text_color(color(ColorRole::ON_SURFACE))
                         .child("Hushpeer"),
@@ -106,13 +111,69 @@ pub fn render_sidebar(
                 .when(!compact, |d| {
                     let close_sym = Symbol::named("left_panel_close")
                         .unwrap_or(Symbol::MENU_OPEN);
+                    let show_pill = total_unread > 0 && sb_w >= 304.0;
                     d.child(
-                        IconButton::new("sidebar-close-btn", close_sym, "Hide chats menu (Ctrl+B)")
-                            .variant(IconButtonVariant::Standard)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.chats_menu_open = false;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap(px(4.0))
+                            .child(if show_pill {
+                                div()
+                                    .id("sidebar-mark-all-read")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .h(px(32.0))
+                                    .px(px(11.0))
+                                    .rounded_full()
+                                    .bg(color(ColorRole::SECONDARY_CONTAINER))
+                                    .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
+                                    .cursor_pointer()
+                                    .child(
+                                        gpui_kit_material::icons::Icon::from(done_all_sym)
+                                            .size(px(15.5))
+                                            .color(color(ColorRole::ON_SECONDARY_CONTAINER)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(color(ColorRole::ON_SECONDARY_CONTAINER))
+                                            .child("Read all"),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mark_all_chats_read(cx);
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                IconButton::new(
+                                    "sidebar-mark-all-read",
+                                    done_all_sym,
+                                    "Mark all as read",
+                                )
+                                .variant(if total_unread > 0 {
+                                    IconButtonVariant::Tonal
+                                } else {
+                                    IconButtonVariant::Standard
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mark_all_chats_read(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .child(
+                                IconButton::new(
+                                    "sidebar-close-btn",
+                                    close_sym,
+                                    "Hide chats menu (Ctrl+B)",
+                                )
+                                .variant(IconButtonVariant::Standard)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.chats_menu_open = false;
+                                    cx.notify();
+                                })),
+                            ),
                     )
                 })
                 .when(compact, |d| {
@@ -121,6 +182,21 @@ pub fn render_sidebar(
                             .flex()
                             .items_center()
                             .gap(px(4.0))
+                            .child(
+                                IconButton::new(
+                                    "sidebar-mark-all-read",
+                                    done_all_sym,
+                                    "Mark all as read",
+                                )
+                                .variant(if total_unread > 0 {
+                                    IconButtonVariant::Tonal
+                                } else {
+                                    IconButtonVariant::Standard
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mark_all_chats_read(cx);
+                                })),
+                            )
                             .child(
                                 IconButton::new(
                                     "sidebar-new-chat",
@@ -262,6 +338,7 @@ pub fn render_sidebar(
                 && !app.new_chat_dialog_open
                 && app.camera_capture.is_none()
                 && app.context_menu.is_none()
+                && app.chat_context_menu.is_none()
                 && app.active_call.as_ref().is_none_or(|c| c.minimized);
             let view_sb_wheel = cx.entity();
             div()
@@ -371,6 +448,7 @@ fn render_conv_row(
 ) -> AnyElement {
     let conv = app.store.conv(cid).expect("valid cid");
     let selected = app.active_conv == cid;
+    let ctx_active = app.chat_context_menu.is_some_and(|(id, _)| id == cid);
     let is_group = conv.is_group();
 
     let sel_morph = motion::token_value(
@@ -428,7 +506,10 @@ fn render_conv_row(
 
     let msg_count = conv.messages.len();
     let unread = conv.unread_count;
-    let muted = conv.is_muted;
+    let muted = conv.is_effectively_muted();
+    let mute_short = conv.mute_badge_short();
+    let is_blocked = conv.is_blocked;
+    let is_left = conv.is_left;
     let initials = hushpeer_core::model::make_initials(&conv.title);
     let title: SharedString = conv.title.clone().into();
 
@@ -453,6 +534,11 @@ fn render_conv_row(
     );
 
     let row_radius = (14.0 + 10.0 * sel_morph).clamp(14.0, 26.0);
+    let mute_medallion_bg = blend(
+        color(ColorRole::TERTIARY_CONTAINER),
+        color(ColorRole::PRIMARY_CONTAINER),
+        0.32,
+    );
 
     div()
         .id(("conv-row", cid.0))
@@ -465,6 +551,12 @@ fn render_conv_row(
         .py(px(9.5))
         .rounded(px(row_radius))
         .bg(row_bg)
+        .border_1()
+        .border_color(if ctx_active {
+            color(ColorRole::PRIMARY).opacity(0.6)
+        } else {
+            color(ColorRole::PRIMARY).opacity(0.0)
+        })
         .cursor_pointer()
         .hover(|s| {
             if !selected {
@@ -476,7 +568,14 @@ fn render_conv_row(
         .on_click(cx.listener(move |this, _, window, cx| {
             this.select_conversation(cid, window, cx);
         }))
-        // Avatar or 2x2 Group Collage
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_chat_context_menu(cid, e.position, cx);
+            }),
+        )
+        // Avatar or 2x2 Group Collage + Sculpted Muted Medallion + Online Dot
         .child(
             div()
                 .relative()
@@ -487,7 +586,29 @@ fn render_conv_row(
                     render_tonal_avatar(("av-d", cid.0), initials, dm_slot, 44.0, None)
                         .into_any_element()
                 })
-                .when(online, |d| {
+                // Cool M3E cutout muted indicator medallion at top-right of avatar
+                .when(muted, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(-3.5))
+                            .right(px(-3.5))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(21.0))
+                            .rounded_full()
+                            .bg(mute_medallion_bg)
+                            .border_2()
+                            .border_color(row_bg)
+                            .child(
+                                gpui_kit_material::icons::Icon::from(Symbol::NOTIFICATIONS_OFF)
+                                    .size(px(11.5))
+                                    .color(color(ColorRole::ON_TERTIARY_CONTAINER)),
+                            ),
+                    )
+                })
+                .when(online && !is_blocked, |d| {
                     d.child(
                         div()
                             .absolute()
@@ -501,7 +622,7 @@ fn render_conv_row(
                     )
                 }),
         )
-        // Title + Timestamp / Preview + Badge
+        // Title + Muted Badge + Timestamp / Preview + Unread Pill
         .child(
             div()
                 .flex()
@@ -523,7 +644,7 @@ fn render_conv_row(
                                 .whitespace_nowrap()
                                 .text_ellipsis()
                                 .text_size(px(14.5))
-                                .font_weight(if selected || unread > 0 {
+                                .font_weight(if selected || (unread > 0 && !muted) {
                                     FontWeight::BOLD
                                 } else {
                                     FontWeight::SEMIBOLD
@@ -536,24 +657,49 @@ fn render_conv_row(
                                 .flex()
                                 .items_center()
                                 .flex_shrink_0()
-                                .gap(px(4.0))
-                                .when(muted, |d| {
+                                .gap(px(5.0))
+                                .when_some(mute_short, |d, dur_tag| {
                                     d.child(
-                                        gpui_kit_material::icons::Icon::from(Symbol::NOTIFICATIONS_OFF)
-                                            .size(px(12.0))
-                                            .color(sub_fg),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .px(px(5.5))
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(mute_medallion_bg.opacity(0.85))
+                                            .border_1()
+                                            .border_color(
+                                                color(ColorRole::TERTIARY).opacity(0.32),
+                                            )
+                                            .child(
+                                                gpui_kit_material::icons::Icon::from(
+                                                    Symbol::NOTIFICATIONS_OFF,
+                                                )
+                                                .size(px(10.0))
+                                                .color(color(ColorRole::ON_TERTIARY_CONTAINER)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(color(
+                                                        ColorRole::ON_TERTIARY_CONTAINER,
+                                                    ))
+                                                    .child(dur_tag),
+                                            ),
                                     )
                                 })
                                 .when(!time_label.is_empty(), |d| {
                                     d.child(
                                         div()
                                             .text_size(px(11.0))
-                                            .font_weight(if selected || unread > 0 {
+                                            .font_weight(if selected || (unread > 0 && !muted) {
                                                 FontWeight::BOLD
                                             } else {
                                                 FontWeight::MEDIUM
                                             })
-                                            .text_color(if selected || unread > 0 {
+                                            .text_color(if selected || (unread > 0 && !muted) {
                                                 color(ColorRole::PRIMARY)
                                             } else {
                                                 sub_fg
@@ -580,21 +726,61 @@ fn render_conv_row(
                                 .text_color(sub_fg)
                                 .child(crate::render_flag_text(subtitle)),
                         )
-                        .when(unread > 0, |d| {
+                        .when(is_blocked, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(color(ColorRole::ERROR_CONTAINER))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(color(ColorRole::ON_ERROR_CONTAINER))
+                                    .child("Blocked"),
+                            )
+                        })
+                        .when(!is_blocked && is_left, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child("Left"),
+                            )
+                        })
+                        .when(unread > 0 && !is_blocked && !is_left, |d| {
                             d.child(
                                 div()
                                     .flex_shrink_0()
                                     .px(px(7.0))
                                     .py(px(1.5))
                                     .rounded_full()
-                                    .bg(color(ColorRole::PRIMARY))
+                                    .bg(if muted {
+                                        color(ColorRole::SURFACE_CONTAINER_HIGHEST)
+                                    } else {
+                                        color(ColorRole::PRIMARY)
+                                    })
+                                    .when(muted, |pill| {
+                                        pill.border_1()
+                                            .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.45))
+                                    })
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(color(ColorRole::ON_PRIMARY))
+                                    .text_color(if muted {
+                                        color(ColorRole::ON_SURFACE_VARIANT)
+                                    } else {
+                                        color(ColorRole::ON_PRIMARY)
+                                    })
                                     .child(format!("{unread}")),
                             )
                         })
-                        .when(unread == 0 && msg_count >= 1000, |d| {
+                        .when(unread == 0 && !is_blocked && !is_left && msg_count >= 1000, |d| {
                             d.child(
                                 div()
                                     .flex_shrink_0()
@@ -611,6 +797,448 @@ fn render_conv_row(
                 ),
         )
         .into_any_element()
+}
+
+/// Floating Right-Click M3 Expressive Chat Context Menu:
+/// - Read all
+/// - Pin / Unpin chat
+/// - Mute chat (with expandable 4h / 1 day / 6 months / Forever + Unmute options)
+/// - Clear chat
+/// - Delete chat
+pub fn render_chat_context_menu_overlay(
+    app: &HushpeerApp,
+    window: &mut Window,
+    cx: &mut Context<HushpeerApp>,
+) -> Option<AnyElement> {
+    let ctx_t = motion::token_value(
+        "chat-ctx-menu-t",
+        if app.chat_context_menu.is_some() {
+            1.0
+        } else {
+            0.0
+        },
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
+    let ctx_alpha = motion::token_value(
+        "chat-ctx-menu-a",
+        if app.chat_context_menu.is_some() {
+            1.0
+        } else {
+            0.0
+        },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+
+    let (cid, pos) = app.chat_context_menu.or_else(|| {
+        if ctx_t > 0.015 {
+            app.last_chat_context_menu
+        } else {
+            None
+        }
+    })?;
+    if ctx_t <= 0.015 {
+        return None;
+    }
+
+    let conv = app.store.conv(cid)?;
+    let title = conv.title.clone();
+    let is_group = conv.is_group();
+    let is_pinned = conv.is_pinned_conv;
+    let is_muted = conv.is_effectively_muted();
+    let active_mute_dur = if is_muted {
+        Some(conv.mute_duration.unwrap_or(MuteDuration::Forever))
+    } else {
+        None
+    };
+    let mute_short = conv.mute_badge_short();
+    let unread = conv.unread_count;
+    let mute_expanded = app.chat_context_mute_expanded;
+
+    let menu_w = 252.0_f32;
+    let est_h = if mute_expanded {
+        if is_muted { 418.0_f32 } else { 378.0_f32 }
+    } else {
+        292.0_f32
+    };
+    let max_x = (app.last_viewport_w - menu_w - 12.0).max(12.0);
+    let max_y = (app.last_viewport_h - est_h - 12.0).max(46.0);
+    let left_x = f32::from(pos.x).clamp(12.0, max_x);
+    let top_y = f32::from(pos.y).clamp(46.0, max_y);
+    let rise = ((1.0 - ctx_t) * 10.0).clamp(-4.0, 14.0);
+
+    let done_all_sym = Symbol::named("done_all").unwrap_or(Symbol::CHECK);
+    let clear_sym = Symbol::named("cleaning_services").unwrap_or(Symbol::DELETE);
+    let chevron_sym = if mute_expanded {
+        Symbol::KEYBOARD_ARROW_DOWN
+    } else {
+        Symbol::named("chevron_right").unwrap_or(Symbol::KEYBOARD_ARROW_DOWN)
+    };
+    let unmute_sym = Symbol::named("notifications_active").unwrap_or(Symbol::NOTIFICATIONS_OFF);
+
+    let unread_hint: Option<String> = if unread > 0 {
+        Some(format!("{unread}"))
+    } else {
+        None
+    };
+
+    Some(
+        div()
+            .id("chat-ctx-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_chat_context_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_chat_context_menu(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("chat-ctx-card")
+                    .occlude()
+                    .absolute()
+                    .left(px(left_x))
+                    .top(px(top_y + rise))
+                    .w(px(menu_w))
+                    .opacity(ctx_alpha)
+                    .flex()
+                    .flex_col()
+                    .p(px(8.0))
+                    .gap(px(3.0))
+                    .rounded(px(24.0))
+                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                    .border_1()
+                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.6))
+                    .shadow(elevation::level(4))
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    // Header identifying target chat
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .pt(px(4.0))
+                            .pb(px(7.0))
+                            .border_b_1()
+                            .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(color(ColorRole::ON_SURFACE))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(7.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(color(ColorRole::SURFACE_CONTAINER))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child(if is_group { "Group" } else { "Direct" }),
+                            ),
+                    )
+                    // 1. Read all
+                    .child(
+                        chat_ctx_item(
+                            "chat-ctx-read-all",
+                            done_all_sym,
+                            "Read all",
+                            unread_hint,
+                            None,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if unread > 0 {
+                                this.mark_conv_read(cid, cx);
+                            } else {
+                                this.mark_all_chats_read(cx);
+                            }
+                        })),
+                    )
+                    // 2. Pin / Unpin
+                    .child(
+                        chat_ctx_item(
+                            "chat-ctx-pin",
+                            Symbol::KEEP,
+                            if is_pinned { "Unpin chat" } else { "Pin chat" },
+                            None,
+                            None,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_conv_pin(cid, cx);
+                        })),
+                    )
+                    // 3. Mute chat (expandable with 4h / 1 day / 6 months / Forever + Unmute)
+                    .child(
+                        chat_ctx_item(
+                            "chat-ctx-mute",
+                            Symbol::NOTIFICATIONS_OFF,
+                            "Mute chat",
+                            mute_short.map(str::to_string),
+                            Some(chevron_sym),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.chat_context_mute_expanded = !this.chat_context_mute_expanded;
+                            cx.notify();
+                        })),
+                    )
+                    .when(mute_expanded, |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .p(px(7.0))
+                                .my(px(2.0))
+                                .gap(px(6.0))
+                                .rounded(px(16.0))
+                                .bg(color(ColorRole::SURFACE_CONTAINER))
+                                .border_1()
+                                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.35))
+                                .child(
+                                    div()
+                                        .grid()
+                                        .grid_cols(2)
+                                        .w_full()
+                                        .gap(px(5.0))
+                                        .children(MuteDuration::ALL.into_iter().map(|dur| {
+                                            let sel = active_mute_dur == Some(dur);
+                                            let label = match dur {
+                                                MuteDuration::Hours4 => "4h",
+                                                MuteDuration::Day1 => "1 day",
+                                                MuteDuration::Months6 => "6 months",
+                                                MuteDuration::Forever => "Forever",
+                                            };
+                                            div()
+                                                .id(("ctx-mute-dur", dur.to_bits() as u32))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(4.0))
+                                                .py(px(6.0))
+                                                .px(px(8.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(if sel {
+                                                    color(ColorRole::PRIMARY)
+                                                } else {
+                                                    color(ColorRole::SURFACE_CONTAINER_HIGH)
+                                                })
+                                                .hover(move |s| {
+                                                    if !sel {
+                                                        s.bg(color(ColorRole::SECONDARY_CONTAINER))
+                                                    } else {
+                                                        s
+                                                    }
+                                                })
+                                                .text_size(px(11.5))
+                                                .font_weight(if sel {
+                                                    FontWeight::BOLD
+                                                } else {
+                                                    FontWeight::SEMIBOLD
+                                                })
+                                                .text_color(if sel {
+                                                    color(ColorRole::ON_PRIMARY)
+                                                } else {
+                                                    color(ColorRole::ON_SURFACE)
+                                                })
+                                                .child(label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_conv_mute(cid, Some(dur), cx);
+                                                }))
+                                        })),
+                                )
+                                .when(is_muted, |sub| {
+                                    sub.child(
+                                        div()
+                                            .id("ctx-mute-unmute")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .w_full()
+                                            .py(px(6.0))
+                                            .rounded_full()
+                                            .bg(color(ColorRole::SECONDARY_CONTAINER))
+                                            .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
+                                            .cursor_pointer()
+                                            .child(
+                                                gpui_kit_material::icons::Icon::from(unmute_sym)
+                                                    .size(px(14.0))
+                                                    .color(color(
+                                                        ColorRole::ON_SECONDARY_CONTAINER,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(color(
+                                                        ColorRole::ON_SECONDARY_CONTAINER,
+                                                    ))
+                                                    .child("Unmute notifications"),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_conv_mute(cid, None, cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(1.0))
+                            .my(px(3.0))
+                            .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.42)),
+                    )
+                    // 4. Clear chat
+                    .child(
+                        chat_ctx_item("chat-ctx-clear", clear_sym, "Clear chat", None, None, false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.clear_chat(cid, cx);
+                            })),
+                    )
+                    // 5. Delete chat
+                    .child(
+                        chat_ctx_item(
+                            "chat-ctx-delete",
+                            Symbol::DELETE,
+                            "Delete chat",
+                            None,
+                            None,
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.delete_chat(cid, window, cx);
+                        })),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+fn chat_ctx_item(
+    id: impl Into<ElementId>,
+    symbol: Symbol,
+    label: &'static str,
+    pill: Option<String>,
+    trailing_icon: Option<Symbol>,
+    danger: bool,
+) -> Stateful<Div> {
+    let fg = if danger {
+        color(ColorRole::ERROR)
+    } else {
+        color(ColorRole::ON_SURFACE)
+    };
+    let badge_bg = if danger {
+        color(ColorRole::ERROR_CONTAINER)
+    } else {
+        color(ColorRole::SURFACE_CONTAINER_HIGH)
+    };
+    let badge_fg = if danger {
+        color(ColorRole::ON_ERROR_CONTAINER)
+    } else {
+        color(ColorRole::PRIMARY)
+    };
+
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(px(9.0))
+        .py(px(6.5))
+        .rounded(px(14.0))
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(if danger {
+                color(ColorRole::ERROR_CONTAINER)
+            } else {
+                color(ColorRole::SECONDARY_CONTAINER)
+            })
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(29.0))
+                        .rounded(px(10.0))
+                        .bg(badge_bg)
+                        .child(
+                            gpui_kit_material::icons::Icon::from(symbol)
+                                .size(px(16.5))
+                                .color(badge_fg),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child(label),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .when_some(pill, |d, txt| {
+                    d.child(
+                        div()
+                            .px(px(7.5))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(color(ColorRole::TERTIARY_CONTAINER))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
+                            .child(txt),
+                    )
+                })
+                .when_some(trailing_icon, |d, sym| {
+                    d.child(
+                        gpui_kit_material::icons::Icon::from(sym)
+                            .size(px(16.0))
+                            .color(color(ColorRole::ON_SURFACE_VARIANT)),
+                    )
+                }),
+        )
 }
 
 pub fn format_short_time(ts_sec: u32) -> String {

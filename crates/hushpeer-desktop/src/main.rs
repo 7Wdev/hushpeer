@@ -184,9 +184,33 @@ fn main() {
                                             );
                                         }
                                     }
-                                    "info" => {
+                                    "info" | "info-group" => {
                                         app.show_info_drawer = true;
                                         cx.notify();
+                                    }
+                                    "info-dm" => {
+                                        if let Some(dm_id) = app
+                                            .store
+                                            .convs
+                                            .iter()
+                                            .find(|c| !c.is_group())
+                                            .map(|c| c.id)
+                                        {
+                                            app.select_conversation(dm_id, window, cx);
+                                            app.show_info_drawer = true;
+                                            cx.notify();
+                                        }
+                                    }
+                                    "chat-ctx" => {
+                                        if let Some(cid) = app.store.convs.first().map(|c| c.id) {
+                                            app.open_chat_context_menu(
+                                                cid,
+                                                gpui::point(px(210.0), px(230.0)),
+                                                cx,
+                                            );
+                                            app.chat_context_mute_expanded = true;
+                                            cx.notify();
+                                        }
                                     }
                                     "settings" => {
                                         app.settings_dialog_open = true;

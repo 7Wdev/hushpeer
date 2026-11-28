@@ -580,6 +580,70 @@ impl CompactMessage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuteDuration {
+    Hours4,
+    Day1,
+    Months6,
+    Forever,
+}
+
+impl MuteDuration {
+    pub const ALL: [Self; 4] = [Self::Hours4, Self::Day1, Self::Months6, Self::Forever];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hours4 => "4 hours",
+            Self::Day1 => "1 day",
+            Self::Months6 => "6 months",
+            Self::Forever => "Forever",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Hours4 => "4h",
+            Self::Day1 => "1d",
+            Self::Months6 => "6m",
+            Self::Forever => "∞",
+        }
+    }
+
+    pub const fn duration_secs(self) -> Option<u64> {
+        match self {
+            Self::Hours4 => Some(4 * 3600),
+            Self::Day1 => Some(24 * 3600),
+            Self::Months6 => Some(180 * 24 * 3600),
+            Self::Forever => None,
+        }
+    }
+
+    pub const fn to_bits(self) -> u8 {
+        match self {
+            Self::Hours4 => 1,
+            Self::Day1 => 2,
+            Self::Months6 => 3,
+            Self::Forever => 4,
+        }
+    }
+
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        match bits {
+            1 => Some(Self::Hours4),
+            2 => Some(Self::Day1),
+            3 => Some(Self::Months6),
+            4 => Some(Self::Forever),
+            _ => None,
+        }
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReactionEntry {
     pub emoji_idx: u8,
     pub count: u16,
@@ -598,6 +662,10 @@ pub struct Conversation {
     pub unread_count: u32,
     pub is_pinned_conv: bool,
     pub is_muted: bool,
+    pub mute_duration: Option<MuteDuration>,
+    pub mute_until_epoch_sec: Option<u64>,
+    pub is_blocked: bool,
+    pub is_left: bool,
     pub user_created: bool,
     pub draft: String,
 }
@@ -605,6 +673,56 @@ pub struct Conversation {
 impl Conversation {
     pub fn is_group(&self) -> bool {
         matches!(self.kind, ConvKind::Group { .. })
+    }
+
+    pub fn set_mute(&mut self, duration: Option<MuteDuration>) {
+        match duration {
+            Some(dur) => {
+                self.is_muted = true;
+                self.mute_duration = Some(dur);
+                self.mute_until_epoch_sec = dur
+                    .duration_secs()
+                    .map(|secs| now_epoch_secs().saturating_add(secs));
+            }
+            None => {
+                self.is_muted = false;
+                self.mute_duration = None;
+                self.mute_until_epoch_sec = None;
+            }
+        }
+    }
+
+    pub fn is_effectively_muted(&self) -> bool {
+        if !self.is_muted {
+            return false;
+        }
+        match self.mute_until_epoch_sec {
+            Some(until) => now_epoch_secs() < until,
+            None => true,
+        }
+    }
+
+    pub fn mute_badge_short(&self) -> Option<&'static str> {
+        if !self.is_effectively_muted() {
+            return None;
+        }
+        Some(
+            self.mute_duration
+                .unwrap_or(MuteDuration::Forever)
+                .short_label(),
+        )
+    }
+
+    pub fn mute_status_label(&self) -> String {
+        if !self.is_effectively_muted() {
+            return "Notifications on".to_string();
+        }
+        match self.mute_duration.unwrap_or(MuteDuration::Forever) {
+            MuteDuration::Hours4 => "Muted · 4 hours".to_string(),
+            MuteDuration::Day1 => "Muted · 1 day".to_string(),
+            MuteDuration::Months6 => "Muted · 6 months".to_string(),
+            MuteDuration::Forever => "Muted forever".to_string(),
+        }
     }
 
     pub fn last_message(&self) -> Option<&CompactMessage> {
@@ -803,6 +921,91 @@ impl ChatStore {
         if let Some(conv) = self.conv_mut(conv_id) {
             conv.unread_count = 0;
         }
+    }
+
+    pub fn mark_all_read(&mut self) {
+        for conv in &mut self.convs {
+            conv.unread_count = 0;
+        }
+    }
+
+    pub fn clear_conversation(&mut self, conv_id: ConvId, wrap_width_px: f32) -> bool {
+        let Some(c_idx) = self.conv_index(conv_id) else {
+            return false;
+        };
+        let conv = &mut self.convs[c_idx];
+        conv.messages.clear();
+        conv.reactions.clear();
+        conv.pinned_msg_ids.clear();
+        conv.unread_count = 0;
+        conv.rebuild_index(&self.arena, wrap_width_px);
+        true
+    }
+
+    pub fn delete_conversation(&mut self, conv_id: ConvId) -> Option<ConvId> {
+        let pos = self.conv_index(conv_id)?;
+        self.convs.remove(pos);
+        if self.convs.is_empty() {
+            None
+        } else {
+            let next_ix = pos.min(self.convs.len() - 1);
+            Some(self.convs[next_ix].id)
+        }
+    }
+
+    pub fn leave_group(&mut self, conv_id: ConvId, wrap_width_px: f32) -> Option<MsgId> {
+        let c_idx = self.conv_index(conv_id)?;
+        let me = self.me;
+        {
+            let conv = &mut self.convs[c_idx];
+            if !conv.is_group() || conv.is_left {
+                return None;
+            }
+            if let ConvKind::Group { members, .. } = &mut conv.kind {
+                members.retain(|(uid, _)| *uid != me);
+            }
+            conv.is_left = true;
+            conv.unread_count = 0;
+        }
+        self.append_message(
+            conv_id,
+            me,
+            "You left the group",
+            MsgKind::SystemEvent,
+            None,
+            DeliveryState::Read,
+            true,
+            wrap_width_px,
+        )
+    }
+
+    pub fn toggle_block(&mut self, conv_id: ConvId, wrap_width_px: f32) -> Option<(bool, MsgId)> {
+        let c_idx = self.conv_index(conv_id)?;
+        let me = self.me;
+        let (now_blocked, title) = {
+            let conv = &mut self.convs[c_idx];
+            if conv.is_group() {
+                return None;
+            }
+            conv.is_blocked = !conv.is_blocked;
+            (conv.is_blocked, conv.title.clone())
+        };
+        let note = if now_blocked {
+            format!("You blocked {title}")
+        } else {
+            format!("You unblocked {title}")
+        };
+        let mid = self.append_message(
+            conv_id,
+            me,
+            &note,
+            MsgKind::SystemEvent,
+            None,
+            DeliveryState::Read,
+            true,
+            wrap_width_px,
+        )?;
+        Some((now_blocked, mid))
     }
 
     pub fn append_message(
@@ -1041,6 +1244,10 @@ impl ChatStore {
             unread_count: 0,
             is_pinned_conv: false,
             is_muted: false,
+            mute_duration: None,
+            mute_until_epoch_sec: None,
+            is_blocked: false,
+            is_left: false,
             user_created: true,
             draft: String::new(),
         };
@@ -1109,6 +1316,10 @@ impl ChatStore {
             unread_count: 0,
             is_pinned_conv: false,
             is_muted: false,
+            mute_duration: None,
+            mute_until_epoch_sec: None,
+            is_blocked: false,
+            is_left: false,
             user_created: true,
             draft: String::new(),
         };

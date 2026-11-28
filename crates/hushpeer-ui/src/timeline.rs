@@ -77,61 +77,77 @@ pub fn render_timeline_pane(
         c.ensure_width(&app.store.arena, wrap_width_px);
     }
 
-    let conv = app.store.conv(conv_id).expect("active conv");
+    let Some(conv) = app.store.conv(conv_id) else {
+        return render_empty_timeline_pane(app, compact, cx);
+    };
     let is_group = conv.is_group();
     let msg_total = conv.messages.len();
+    let is_blocked = conv.is_blocked;
+    let is_left = conv.is_left;
+    let is_muted_now = conv.is_effectively_muted();
 
     let title: SharedString = conv.title.clone().into();
-    let (typing_text, is_typing, typer_info) = match &conv.kind {
-        ConvKind::Direct { peer, typing } => {
-            let u = app.store.user(*peer);
-            if *typing {
-                let info = u.map(|u| (u.initials.clone(), u.tone_slot, u.name.clone()));
-                (
-                    u.map_or_else(|| "Typing...".into(), |u| format!("{} is typing...", u.name)),
-                    true,
-                    info,
-                )
-            } else {
-                (
-                    u.map(|u| {
-                        if u.online {
-                            "Online · End-to-end encrypted".to_string()
-                        } else {
-                            u.status_text.clone()
-                        }
-                    })
-                    .unwrap_or_default(),
-                    false,
-                    None,
-                )
+    let (typing_text, is_typing, typer_info) = if is_blocked {
+        ("Blocked contact".to_string(), false, None)
+    } else if is_left {
+        ("You left this group".to_string(), false, None)
+    } else {
+        match &conv.kind {
+            ConvKind::Direct { peer, typing } => {
+                let u = app.store.user(*peer);
+                if *typing {
+                    let info = u.map(|u| (u.initials.clone(), u.tone_slot, u.name.clone()));
+                    (
+                        u.map_or_else(|| "Typing...".into(), |u| format!("{} is typing...", u.name)),
+                        true,
+                        info,
+                    )
+                } else {
+                    let mut sub = u
+                        .map(|u| {
+                            if u.online {
+                                "Online · End-to-end encrypted".to_string()
+                            } else {
+                                u.status_text.clone()
+                            }
+                        })
+                        .unwrap_or_default();
+                    if is_muted_now {
+                        sub.push_str(" · Muted");
+                    }
+                    (sub, false, None)
+                }
             }
-        }
-        ConvKind::Group {
-            members,
-            typing_users,
-            ..
-        } => {
-            if let Some(first_typer) = typing_users.first().and_then(|uid| app.store.user(*uid)) {
-                (
-                    format!("{} is typing...", first_typer.name),
-                    true,
-                    Some((
-                        first_typer.initials.clone(),
-                        first_typer.tone_slot,
-                        first_typer.name.clone(),
-                    )),
-                )
-            } else {
-                let online_count = members
-                    .iter()
-                    .filter(|(uid, _)| app.store.user(*uid).is_some_and(|u| u.online))
-                    .count();
-                (
-                    format!("{online_count} online · {} members · {msg_total} msgs", members.len()),
-                    false,
-                    None,
-                )
+            ConvKind::Group {
+                members,
+                typing_users,
+                ..
+            } => {
+                if let Some(first_typer) = typing_users.first().and_then(|uid| app.store.user(*uid))
+                {
+                    (
+                        format!("{} is typing...", first_typer.name),
+                        true,
+                        Some((
+                            first_typer.initials.clone(),
+                            first_typer.tone_slot,
+                            first_typer.name.clone(),
+                        )),
+                    )
+                } else {
+                    let online_count = members
+                        .iter()
+                        .filter(|(uid, _)| app.store.user(*uid).is_some_and(|u| u.online))
+                        .count();
+                    let mut sub = format!(
+                        "{online_count} online · {} members · {msg_total} msgs",
+                        members.len()
+                    );
+                    if is_muted_now {
+                        sub.push_str(" · Muted");
+                    }
+                    (sub, false, None)
+                }
             }
         }
     };
@@ -282,6 +298,7 @@ pub fn render_timeline_pane(
     let capture_wheel_allowed = !app.emoji_picker_open
         && !app.media_tray_open
         && app.context_menu.is_none()
+        && app.chat_context_menu.is_none()
         && app.camera_capture.is_none()
         && !(app.show_info_drawer && !drawer_inline)
         && !app.settings_dialog_open
@@ -3063,6 +3080,76 @@ fn bubble_radii(is_out: bool, chain: ChainPos) -> (Pixels, Pixels, Pixels, Pixel
         (false, ChainPos::Middle) => (tight, big, big, tight),
         (false, ChainPos::Last) => (tight, big, big, tail),
     }
+}
+
+fn render_empty_timeline_pane(
+    app: &HushpeerApp,
+    compact: bool,
+    cx: &mut Context<HushpeerApp>,
+) -> AnyElement {
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .min_h_0()
+        .items_center()
+        .justify_center()
+        .gap(px(14.0))
+        .bg(color(ColorRole::SURFACE))
+        .when(!compact, |d| d.rounded(px(26.0)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(64.0))
+                .rounded(px(22.0))
+                .bg(color(ColorRole::PRIMARY_CONTAINER))
+                .child(
+                    gpui_kit_material::icons::Icon::from(Symbol::FORUM)
+                        .size(px(30.0))
+                        .color(color(ColorRole::ON_PRIMARY_CONTAINER)),
+                ),
+        )
+        .child(
+            div()
+                .font_family(crate::brand_font_family())
+                .text_size(px(20.0))
+                .font_weight(FontWeight::EXTRA_BOLD)
+                .text_color(color(ColorRole::ON_SURFACE))
+                .child(if app.store.convs.is_empty() {
+                    "No conversations yet"
+                } else {
+                    "Select a conversation"
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                .child("Start a new direct message or group chat to begin."),
+        )
+        .child(
+            div()
+                .id("empty-new-chat-btn")
+                .px(px(18.0))
+                .py(px(10.0))
+                .rounded_full()
+                .bg(color(ColorRole::PRIMARY))
+                .hover(|s| s.opacity(0.9))
+                .cursor_pointer()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(color(ColorRole::ON_PRIMARY))
+                .child("Start new chat")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_new_chat_dialog(window, cx);
+                })),
+        )
+        .into_any_element()
 }
 
 fn format_day_pill(ts_sec: u32) -> SharedString {

@@ -130,6 +130,10 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         unread_count: 0,
         is_pinned_conv: true,
         is_muted: false,
+        mute_duration: None,
+        mute_until_epoch_sec: None,
+        is_blocked: false,
+        is_left: false,
         user_created: false,
         draft: String::new(),
     });
@@ -169,6 +173,48 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         jasmine,
         "Hang tight! I'm making a shared album now for everything",
         MsgKind::Regular,
+        None,
+        DeliveryState::Read,
+        false,
+        wrap_width_px,
+    );
+    store.append_message(
+        music_id,
+        jasmine,
+        "Shared album is live here: https://album.hushpeer.app/music-night-out",
+        MsgKind::Regular,
+        None,
+        DeliveryState::Read,
+        false,
+        wrap_width_px,
+    );
+    let (photo1_kind, photo1_payload) = AttachmentData::Photo {
+        path: String::new(),
+        name: "Stage_Lights.jpg".into(),
+        size_label: "2.1 MB".into(),
+    }
+    .encode("Crowd went wild during the opener ✨");
+    store.append_message(
+        music_id,
+        jasmine,
+        &photo1_payload,
+        photo1_kind,
+        None,
+        DeliveryState::Read,
+        false,
+        wrap_width_px,
+    );
+    let (photo2_kind, photo2_payload) = AttachmentData::Photo {
+        path: String::new(),
+        name: "Backstage_Synth.png".into(),
+        size_label: "1.6 MB".into(),
+    }
+    .encode("Right beside the synth rack");
+    store.append_message(
+        music_id,
+        mia,
+        &photo2_payload,
+        photo2_kind,
         None,
         DeliveryState::Read,
         false,
@@ -307,6 +353,10 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         unread_count: 0,
         is_pinned_conv: true,
         is_muted: false,
+        mute_duration: None,
+        mute_until_epoch_sec: None,
+        is_blocked: false,
+        is_left: false,
         user_created: false,
         draft: String::new(),
     });
@@ -355,6 +405,22 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         false,
         wrap_width_px,
     );
+    let (elena_p_kind, elena_p_payload) = AttachmentData::Photo {
+        path: String::new(),
+        name: "M3E_Spring_Sheet.png".into(),
+        size_label: "1.2 MB".into(),
+    }
+    .encode("Expressive spring damping tokens");
+    store.append_message(
+        elena_cid,
+        elena,
+        &elena_p_payload,
+        elena_p_kind,
+        None,
+        DeliveryState::Read,
+        false,
+        wrap_width_px,
+    );
     store.append_message(
         elena_cid,
         elena,
@@ -389,6 +455,10 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         unread_count: 0,
         is_pinned_conv: false,
         is_muted: false,
+        mute_duration: None,
+        mute_until_epoch_sec: None,
+        is_blocked: false,
+        is_left: false,
         user_created: false,
         draft: String::new(),
     });
@@ -442,6 +512,10 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         unread_count: 0,
         is_pinned_conv: false,
         is_muted: false,
+        mute_duration: None,
+        mute_until_epoch_sec: None,
+        is_blocked: false,
+        is_left: false,
         user_created: false,
         draft: String::new(),
     });
@@ -488,6 +562,10 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         unread_count: 0,
         is_pinned_conv: false,
         is_muted: false,
+        mute_duration: None,
+        mute_until_epoch_sec: None,
+        is_blocked: false,
+        is_left: false,
         user_created: false,
         draft: String::new(),
     });
@@ -535,6 +613,10 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         unread_count: 0,
         is_pinned_conv: false,
         is_muted: false,
+        mute_duration: None,
+        mute_until_epoch_sec: None,
+        is_blocked: false,
+        is_left: false,
         user_created: false,
         draft: String::new(),
     });
@@ -567,6 +649,10 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         unread_count: 0,
         is_pinned_conv: false,
         is_muted: false,
+        mute_duration: None,
+        mute_until_epoch_sec: None,
+        is_blocked: false,
+        is_left: false,
         user_created: false,
         draft: String::new(),
     });
@@ -597,6 +683,10 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         unread_count: 0,
         is_pinned_conv: false,
         is_muted: true,
+        mute_duration: Some(crate::model::MuteDuration::Forever),
+        mute_until_epoch_sec: None,
+        is_blocked: false,
+        is_left: false,
         user_created: false,
         draft: String::new(),
     });
@@ -610,7 +700,6 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         false,
         wrap_width_px,
     );
-    store.mark_read(devon_cid);
 
     store
 }
