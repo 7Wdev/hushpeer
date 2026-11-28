@@ -11,9 +11,9 @@ use crate::emoji_data::{
     EmojiEntry, SKIN_TONES, apply_skin_tone, emoji_categories, lookup_emoji_name, search_emojis,
 };
 use crate::funky_font_family;
+use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
 use gpui_base::{Easing, Transition, transition};
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{Sizable as _, Size, input::Input};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
@@ -537,7 +537,7 @@ fn render_emoji_studio(
                     let bucket = (y / EMOJI_ROW_H).floor() as usize;
                     if bucket != scroll_watch_row.get() {
                         scroll_watch_row.set(bucket);
-                        window.refresh();
+                        window.request_animation_frame();
                     }
                 },
                 |_, _, _, _| {},
@@ -838,33 +838,19 @@ fn render_emoji_studio(
                         .inset_0()
                         .opacity(scroll_bar_a)
                         .child(
-                            Scrollbar::vertical(&app.emoji_scroll)
-                                .id("emoji-studio-scrollbar")
-                                .mode(ScrollbarMode::Always)
-                                .viewport_from_layout()
-                                .styles(move |styles| {
-                                    styles
-                                        .track(|s| s.width(px(9.0)).bg(gpui::transparent_black()))
-                                        .thumb(move |s| {
-                                            s.width(px(4.0))
-                                                .inset(px(2.5))
-                                                .radius(px(99.0))
-                                                .min_length(px(32.0))
-                                                .bg(thumb_idle)
-                                        })
-                                        .thumb_hover(move |s| {
-                                            s.width(px(5.5))
-                                                .inset(px(1.5))
-                                                .radius(px(99.0))
-                                                .bg(thumb_hover)
-                                        })
-                                        .thumb_active(move |s| {
-                                            s.width(px(5.5))
-                                                .inset(px(1.5))
-                                                .radius(px(99.0))
-                                                .bg(thumb_hover)
-                                        })
-                                }),
+                            PrecisionScrollbar::handle("emoji-studio-scrollbar", &app.emoji_scroll)
+                                .track_width(10.0)
+                                .thumb_widths(4.0, 5.5)
+                                .min_thumb_len(32.0)
+                                .vertical_insets(4.0, 4.0)
+                                .right_margin(2.5)
+                                .always_visible(true)
+                                .colors(
+                                    thumb_idle,
+                                    thumb_hover,
+                                    thumb_hover,
+                                    gpui::rgba(0x00000000),
+                                ),
                         ),
                 ),
         )

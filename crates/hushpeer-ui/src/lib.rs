@@ -12,6 +12,7 @@ pub mod emoji_data;
 pub mod funky_type;
 pub mod info_drawer;
 pub mod lru_strings;
+pub mod scrollbar;
 pub mod sidebar;
 pub mod theme_state;
 pub mod timeline;
