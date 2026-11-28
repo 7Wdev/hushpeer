@@ -10,8 +10,9 @@ pub mod virtual_index;
 pub use arena::{TextArena, TextSpan};
 pub use model::{
     AttachmentData, ChainPos, ChatFilter, ChatStore, CompactMessage, ComposerFxMode, ConvId,
-    ConvKind, Conversation, DeliveryState, GroupRole, MemoryStats, MsgId, MsgKind, REACTION_EMOJIS,
-    ReactionEntry, User, UserId, format_bytes, should_auto_funky, summarize_message_preview,
+    ConvKind, Conversation, DeliveryState, GroupRole, MemoryStats, MsgId, MsgKind, MuteDuration,
+    REACTION_EMOJIS, ReactionEntry, User, UserId, format_bytes, should_auto_funky,
+    summarize_message_preview,
 };
 pub use search::search_conversation;
 pub use seed::create_seeded_store;
@@ -157,5 +158,76 @@ mod tests {
         assert_eq!(vdecoded, voice);
         assert_eq!(vcap, "");
         assert_eq!(summarize_message_preview(vkind, &vencoded), "🎤 0:14");
+    }
+
+    #[test]
+    fn chat_management_actions_and_persistence() {
+        let mut store = create_seeded_store(520.0);
+        let group_id = store.convs.iter().find(|c| c.is_group()).unwrap().id;
+        let dm_id = store.convs.iter().find(|c| !c.is_group()).unwrap().id;
+
+        // Mark all as read clears unread counts across every conversation
+        store.conv_mut(group_id).unwrap().unread_count = 3;
+        store.conv_mut(dm_id).unwrap().unread_count = 5;
+        assert!(store.total_unread() >= 8);
+        store.mark_all_read();
+        assert_eq!(store.total_unread(), 0);
+
+        // Mute durations (4h, 1 day, 6 months, Forever, and unmute)
+        for (dur, short) in [
+            (MuteDuration::Hours4, "4h"),
+            (MuteDuration::Day1, "1d"),
+            (MuteDuration::Months6, "6m"),
+            (MuteDuration::Forever, "∞"),
+        ] {
+            let c = store.conv_mut(dm_id).unwrap();
+            c.set_mute(Some(dur));
+            assert!(c.is_effectively_muted());
+            assert_eq!(c.mute_duration, Some(dur));
+            assert_eq!(c.mute_badge_short(), Some(short));
+        }
+        store.conv_mut(dm_id).unwrap().set_mute(Some(MuteDuration::Months6));
+
+        // Block DM & verify groups cannot be blocked
+        assert!(store.toggle_block(group_id, 520.0).is_none());
+        let (blocked, _) = store.toggle_block(dm_id, 520.0).expect("DM block");
+        assert!(blocked);
+        assert!(store.conv(dm_id).unwrap().is_blocked);
+
+        // Leave group removes `me` and flags `is_left`
+        let left_mid = store.leave_group(group_id, 520.0);
+        assert!(left_mid.is_some());
+        let g = store.conv(group_id).unwrap();
+        assert!(g.is_left);
+        if let ConvKind::Group { members, .. } = &g.kind {
+            assert!(!members.iter().any(|(u, _)| *u == store.me));
+        }
+
+        // Binary persistence round-trip preserves mute_duration, is_blocked, and is_left
+        let prefs = ThemePrefs {
+            theme_idx: 2,
+            dark_mode: true,
+            contrast_idx: 0,
+        };
+        let encoded = encode_state(&store, prefs);
+        let mut reloaded = create_seeded_store(520.0);
+        decode_state(&encoded, &mut reloaded, 520.0).expect("valid decode");
+        let r_dm = reloaded.conv(dm_id).unwrap();
+        assert!(r_dm.is_effectively_muted());
+        assert_eq!(r_dm.mute_duration, Some(MuteDuration::Months6));
+        assert!(r_dm.is_blocked);
+        let r_grp = reloaded.conv(group_id).unwrap();
+        assert!(r_grp.is_left);
+
+        // Clear chat & delete chat
+        assert!(store.clear_conversation(group_id, 520.0));
+        assert!(store.conv(group_id).unwrap().messages.is_empty());
+        assert!(store.conv(group_id).unwrap().pinned_msg_ids.is_empty());
+
+        let prev_len = store.convs.len();
+        let next_cid = store.delete_conversation(group_id);
+        assert!(next_cid.is_some());
+        assert_eq!(store.convs.len(), prev_len - 1);
+        assert!(store.conv(group_id).is_none());
     }
 }
