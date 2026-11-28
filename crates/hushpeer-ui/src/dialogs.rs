@@ -13,8 +13,8 @@ use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
-use gpui_kit_material::theme::color;
-use hushpeer_core::ComposerFxMode;
+use gpui_kit_material::theme::{blend, color};
+use hushpeer_core::{ComposerFxMode, ConvKind};
 
 pub fn render_new_chat_dialog(
     app: &HushpeerApp,
@@ -1069,4 +1069,362 @@ fn stat_row(label: &'static str, value: String) -> Div {
                 .text_color(color(ColorRole::ON_SURFACE))
                 .child(value),
         )
+}
+
+/// Material 3 Expressive Group Invite Link Dialog:
+/// Shows the group's shareable invite URL in a tonal container with one-click Copy and
+/// Admin/Owner-gated Reset link actions.
+pub fn render_invite_link_dialog(
+    app: &HushpeerApp,
+    cx: &mut Context<HushpeerApp>,
+) -> AnyElement {
+    let conv = app.store.conv(app.active_conv).filter(|c| c.is_group());
+    let group_title = conv.map_or_else(|| "this group".to_string(), |c| c.title.clone());
+    let invite_url = conv.map_or_else(String::new, |c| c.invite_link());
+    let can_reset = conv.is_some_and(|c| c.can_manage_group(app.store.me));
+    let copied = app.invite_link_copied;
+
+    let link_sym = Symbol::named("link").unwrap_or(Symbol::SEARCH);
+    let copy_sym = Symbol::named("content_copy").unwrap_or(Symbol::CHECK);
+    let refresh_sym = Symbol::named("refresh").unwrap_or(Symbol::CLOSE);
+
+    let mut dlg = MaterialDialog::new("invite-link-dialog")
+        .modal(app.invite_link_dialog_open)
+        .width(440.0)
+        .close_button("Close invite dialog")
+        .icon(gpui_kit_material::icons::Icon::from(link_sym))
+        .headline("Invite via link")
+        .supporting_text(format!(
+            "Anyone on Hushpeer with this link can join \"{group_title}\"."
+        ))
+        .content(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .px(px(24.0))
+                .pt(px(4.0))
+                .pb(px(10.0))
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .gap(px(12.0))
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .rounded(px(16.0))
+                        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                        .child(
+                            gpui_kit_material::icons::Icon::from(link_sym)
+                                .size(px(20.0))
+                                .color(color(ColorRole::PRIMARY)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(ColorRole::PRIMARY))
+                                .child(invite_url),
+                        ),
+                )
+                .when(copied, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(4.0))
+                            .child(
+                                gpui_kit_material::icons::Icon::from(Symbol::CHECK)
+                                    .size(px(15.0))
+                                    .color(color(ColorRole::PRIMARY)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(ColorRole::PRIMARY))
+                                    .child("Invite link copied to clipboard"),
+                            ),
+                    )
+                }),
+        );
+
+    if can_reset {
+        dlg = dlg.action(
+            MaterialButton::new("invite-reset-btn")
+                .variant(ButtonVariant::Text)
+                .icon(gpui_kit_material::icons::Icon::from(refresh_sym))
+                .child("Reset link")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.reset_active_invite_link(cx);
+                })),
+        );
+    }
+
+    dlg.action(
+        MaterialButton::new("invite-copy-btn")
+            .variant(ButtonVariant::Filled)
+            .icon(gpui_kit_material::icons::Icon::from(if copied {
+                Symbol::CHECK
+            } else {
+                copy_sym
+            }))
+            .child(if copied { "Copied" } else { "Copy link" })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.copy_active_invite_link(cx);
+            })),
+    )
+    .on_dismiss({
+        let view = cx.entity();
+        move |_, cx| {
+            view.update(cx, |this, cx| {
+                this.invite_link_dialog_open = false;
+                this.invite_link_copied = false;
+                cx.notify();
+            });
+        }
+    })
+    .into_any_element()
+}
+
+/// Material 3 Expressive Add from Contacts Dialog:
+/// Multi-select segmented contact list for adding existing Hushpeer contacts to the active group.
+pub fn render_add_contacts_dialog(
+    app: &HushpeerApp,
+    cx: &mut Context<HushpeerApp>,
+) -> AnyElement {
+    let conv = app.store.conv(app.active_conv).filter(|c| c.is_group());
+    let group_title = conv.map_or_else(|| "this group".to_string(), |c| c.title.clone());
+    let existing_members: Vec<_> = conv
+        .and_then(|c| match &c.kind {
+            ConvKind::Group { members, .. } => Some(members.iter().map(|(id, _)| *id).collect()),
+            ConvKind::Direct { .. } => None,
+        })
+        .unwrap_or_default();
+
+    let candidates: Vec<_> = app
+        .store
+        .users
+        .iter()
+        .filter(|u| u.id != app.store.me && !existing_members.contains(&u.id))
+        .collect();
+    let total = candidates.len();
+    let sel_count = app.add_contacts_selected.len();
+
+    let group_add_sym = Symbol::named("group_add").unwrap_or(Symbol::PERSON_ADD);
+    let check_circle_sym = Symbol::named("check_circle").unwrap_or(Symbol::CHECK);
+    let base_row = color(ColorRole::SURFACE_CONTAINER_HIGH);
+    let hover_row = blend(base_row, color(ColorRole::ON_SURFACE), 0.08);
+    let selected_row = color(ColorRole::PRIMARY_CONTAINER);
+
+    let list_body: AnyElement = if candidates.is_empty() {
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .py(px(24.0))
+            .px(px(16.0))
+            .gap(px(6.0))
+            .rounded(px(16.0))
+            .bg(color(ColorRole::SURFACE_CONTAINER))
+            .child(
+                gpui_kit_material::icons::Icon::from(Symbol::GROUPS)
+                    .size(px(26.0))
+                    .color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.6)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                    .child("All contacts are already in this group"),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(2.0))
+            .children(candidates.into_iter().enumerate().map(|(i, u)| {
+                let uid = u.id;
+                let selected = app.add_contacts_selected.contains(&uid);
+                let (r_tl, r_tr, r_bl, r_br) = if total <= 1 {
+                    (16.0, 16.0, 16.0, 16.0)
+                } else if i == 0 {
+                    (16.0, 16.0, 4.0, 4.0)
+                } else if i + 1 == total {
+                    (4.0, 4.0, 16.0, 16.0)
+                } else {
+                    (4.0, 4.0, 4.0, 4.0)
+                };
+                let bg = if selected { selected_row } else { base_row };
+                let name_fg = if selected {
+                    color(ColorRole::ON_PRIMARY_CONTAINER)
+                } else {
+                    color(ColorRole::ON_SURFACE)
+                };
+                let sub_fg = if selected {
+                    color(ColorRole::ON_PRIMARY_CONTAINER).opacity(0.8)
+                } else {
+                    color(ColorRole::ON_SURFACE_VARIANT)
+                };
+
+                div()
+                    .id(("add-contact-row", uid.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded_tl(px(r_tl))
+                    .rounded_tr(px(r_tr))
+                    .rounded_bl(px(r_bl))
+                    .rounded_br(px(r_br))
+                    .bg(bg)
+                    .cursor_pointer()
+                    .hover(move |s| if selected { s } else { s.bg(hover_row) })
+                    .active(|s| s.rounded(px(16.0)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_add_contact_selection(uid, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(12.0))
+                            .child(render_tonal_avatar(
+                                ("add-c-av", uid.0),
+                                u.initials.clone(),
+                                u.tone_slot,
+                                36.0,
+                                None,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(name_fg)
+                                                    .child(u.name.clone()),
+                                            )
+                                            .when(u.online, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .size(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(color(ColorRole::SUCCESS)),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(11.5))
+                                            .text_color(sub_fg)
+                                            .child(format!("{} · {}", u.handle, u.status_text)),
+                                    ),
+                            ),
+                    )
+                    .child(if selected {
+                        gpui_kit_material::icons::Icon::from(check_circle_sym)
+                            .size(px(20.0))
+                            .color(color(ColorRole::ON_PRIMARY_CONTAINER))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size(px(18.0))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(color(ColorRole::OUTLINE_VARIANT))
+                            .into_any_element()
+                    })
+            }))
+            .into_any_element()
+    };
+
+    let add_label = match sel_count {
+        0 => "Add members".to_string(),
+        1 => "Add 1 member".to_string(),
+        n => format!("Add {n} members"),
+    };
+
+    MaterialDialog::new("add-contacts-dialog")
+        .modal(app.add_contacts_dialog_open)
+        .width(440.0)
+        .close_button("Close contacts dialog")
+        .icon(gpui_kit_material::icons::Icon::from(group_add_sym))
+        .headline("Add from contacts")
+        .supporting_text(format!("Choose contacts to add to \"{group_title}\"."))
+        .content(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .px(px(24.0))
+                .pt(px(4.0))
+                .pb(px(10.0))
+                .child(list_body),
+        )
+        .action(
+            MaterialButton::new("add-contacts-cancel")
+                .variant(ButtonVariant::Text)
+                .child("Cancel")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.add_contacts_dialog_open = false;
+                    this.add_contacts_selected.clear();
+                    cx.notify();
+                })),
+        )
+        .action(
+            MaterialButton::new("add-contacts-submit")
+                .variant(ButtonVariant::Filled)
+                .disabled(sel_count == 0)
+                .child(add_label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_add_contacts(cx);
+                })),
+        )
+        .on_dismiss({
+            let view = cx.entity();
+            move |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.add_contacts_dialog_open = false;
+                    this.add_contacts_selected.clear();
+                    cx.notify();
+                });
+            }
+        })
+        .into_any_element()
 }

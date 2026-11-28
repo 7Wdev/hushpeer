@@ -4,7 +4,10 @@
 
 use crate::call_ui::{render_minimized_call_bar, render_voice_call_overlay};
 use crate::camera_ui::{CameraCaptureState, render_camera_overlay, write_live_snapshot_png};
-use crate::dialogs::{render_new_chat_dialog, render_settings_dialog};
+use crate::dialogs::{
+    render_add_contacts_dialog, render_invite_link_dialog, render_new_chat_dialog,
+    render_settings_dialog,
+};
 use crate::frame_pace;
 use crate::info_drawer::render_info_drawer;
 use crate::lru_strings::SharedStringCache;
@@ -313,7 +316,10 @@ pub struct HushpeerApp {
     pub dialog_desc_state: Entity<InputState>,
     pub dialog_selected_members: Vec<UserId>,
 
-    pub add_member_state: Entity<InputState>,
+    pub invite_link_dialog_open: bool,
+    pub invite_link_copied: bool,
+    pub add_contacts_dialog_open: bool,
+    pub add_contacts_selected: Vec<UserId>,
     pub header_shape_step: usize,
     pub constellation_anim_started: Option<Instant>,
     pub featured_world_idx: usize,
@@ -362,7 +368,6 @@ impl HushpeerApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search emojis..."));
         let dialog_name_state = cx.new(|cx| InputState::new(window, cx));
         let dialog_desc_state = cx.new(|cx| InputState::new(window, cx));
-        let add_member_state = cx.new(|cx| InputState::new(window, cx));
 
         cx.subscribe_in(&emoji_search_state, window, |this, state, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
@@ -372,13 +377,6 @@ impl HushpeerApp {
                 }
                 this.emoji_scroll.set_offset(point(px(0.0), px(0.0)));
                 cx.notify();
-            }
-        })
-        .detach();
-
-        cx.subscribe_in(&add_member_state, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit_add_member(window, cx);
             }
         })
         .detach();
@@ -522,7 +520,10 @@ impl HushpeerApp {
             dialog_name_state,
             dialog_desc_state,
             dialog_selected_members: Vec::new(),
-            add_member_state,
+            invite_link_dialog_open: false,
+            invite_link_copied: false,
+            add_contacts_dialog_open: false,
+            add_contacts_selected: Vec::new(),
             header_shape_step: 0,
             constellation_anim_started: None,
             featured_world_idx: 0,
@@ -599,6 +600,10 @@ impl HushpeerApp {
         self.chat_context_menu = None;
         self.chat_context_mute_expanded = false;
         self.info_media_tab = 0;
+        self.invite_link_dialog_open = false;
+        self.invite_link_copied = false;
+        self.add_contacts_dialog_open = false;
+        self.add_contacts_selected.clear();
         self.emoji_picker_open = false;
         self.media_tray_open = false;
         self.active_swipe = None;
@@ -1300,6 +1305,13 @@ impl HushpeerApp {
     }
 
     pub fn send_current_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .store
+            .conv(self.active_conv)
+            .is_some_and(|c| !c.can_user_send(self.store.me))
+        {
+            return;
+        }
         let raw_buf = self.composer_state.read(cx).value().to_string();
         let raw = crate::decode_emojis_from_input(&raw_buf).into_owned();
         let trimmed = raw.trim().to_string();
@@ -1737,19 +1749,87 @@ impl HushpeerApp {
         self.select_conversation(new_id, window, cx);
     }
 
-    pub fn submit_add_member(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = crate::decode_emojis_from_input(&self.add_member_state.read(cx).value())
-            .into_owned();
-        if !name.trim().is_empty() {
-            let old_len = self
-                .store
-                .conv(self.active_conv)
-                .map_or(0, |c| c.messages.len());
-            self.store.add_group_member(self.active_conv, &name);
-            let new_len = self
-                .store
-                .conv(self.active_conv)
-                .map_or(0, |c| c.messages.len());
+    pub fn set_group_read_only(
+        &mut self,
+        conv_id: ConvId,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let old_len = self.store.conv(conv_id).map_or(0, |c| c.messages.len());
+        if !self.store.set_group_read_only(conv_id, read_only) {
+            return;
+        }
+        let new_len = self.store.conv(conv_id).map_or(0, |c| c.messages.len());
+        if new_len > old_len {
+            if let Some(ls) = self.timeline_lists.get(&conv_id).cloned() {
+                if old_len > 0 {
+                    ls.remeasure_items((old_len - 1)..old_len);
+                }
+                ls.splice(old_len..old_len, new_len - old_len);
+                if ls.is_following_tail() {
+                    ls.scroll_to_end();
+                }
+            }
+        }
+        self.persist_now();
+        cx.notify();
+    }
+
+    pub fn open_invite_link_dialog(&mut self, cx: &mut Context<Self>) {
+        self.invite_link_copied = false;
+        self.add_contacts_dialog_open = false;
+        self.invite_link_dialog_open = true;
+        cx.notify();
+    }
+
+    pub fn copy_active_invite_link(&mut self, cx: &mut Context<Self>) {
+        if let Some(url) = self
+            .store
+            .conv(self.active_conv)
+            .filter(|c| c.is_group())
+            .map(|c| c.invite_link())
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(url));
+            self.invite_link_copied = true;
+            cx.notify();
+        }
+    }
+
+    pub fn reset_active_invite_link(&mut self, cx: &mut Context<Self>) {
+        if self.store.reset_group_invite_link(self.active_conv).is_some() {
+            self.invite_link_copied = false;
+            cx.notify();
+        }
+    }
+
+    pub fn open_add_contacts_dialog(&mut self, cx: &mut Context<Self>) {
+        self.add_contacts_selected.clear();
+        self.invite_link_dialog_open = false;
+        self.add_contacts_dialog_open = true;
+        cx.notify();
+    }
+
+    pub fn toggle_add_contact_selection(&mut self, uid: UserId, cx: &mut Context<Self>) {
+        if let Some(pos) = self.add_contacts_selected.iter().position(|id| *id == uid) {
+            self.add_contacts_selected.remove(pos);
+        } else {
+            self.add_contacts_selected.push(uid);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_add_contacts(&mut self, cx: &mut Context<Self>) {
+        let selected = std::mem::take(&mut self.add_contacts_selected);
+        self.add_contacts_dialog_open = false;
+        if selected.is_empty() {
+            cx.notify();
+            return;
+        }
+        let conv_id = self.active_conv;
+        let old_len = self.store.conv(conv_id).map_or(0, |c| c.messages.len());
+        let added = self.store.add_group_contacts(conv_id, &selected);
+        if added > 0 {
+            let new_len = self.store.conv(conv_id).map_or(0, |c| c.messages.len());
             if new_len > old_len {
                 if old_len > 0 {
                     self.timeline_list.remeasure_items((old_len - 1)..old_len);
@@ -1758,10 +1838,9 @@ impl HushpeerApp {
                 self.timeline_list.set_follow_mode(FollowMode::Tail);
                 self.timeline_list.scroll_to_end();
             }
-            self.add_member_state
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            cx.notify();
+            self.persist_now();
         }
+        cx.notify();
     }
 
     pub fn cycle_featured_world(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2357,6 +2436,8 @@ impl Render for HushpeerApp {
                 .children(render_voice_call_overlay(self, window, cx))
                 .children(render_camera_overlay(self, window, cx))
                 .child(render_new_chat_dialog(self, window, cx))
+                .child(render_invite_link_dialog(self, cx))
+                .child(render_add_contacts_dialog(self, cx))
                 .child(render_settings_dialog(self, window, cx))
                 .into_any_element();
         }
@@ -2584,6 +2665,8 @@ impl Render for HushpeerApp {
         .children(render_voice_call_overlay(self, window, cx))
         .children(render_camera_overlay(self, window, cx))
         .child(render_new_chat_dialog(self, window, cx))
+        .child(render_invite_link_dialog(self, cx))
+        .child(render_add_contacts_dialog(self, cx))
         .child(render_settings_dialog(self, window, cx))
         .into_any_element()
     }

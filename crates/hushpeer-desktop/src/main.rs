@@ -216,6 +216,23 @@ fn main() {
                                         app.show_info_drawer = true;
                                         cx.notify();
                                     }
+                                    "info-group-ro" => {
+                                        let cid = app.active_conv;
+                                        app.set_group_read_only(cid, true, cx);
+                                        app.show_info_drawer = true;
+                                        cx.notify();
+                                    }
+                                    "invite-link" => {
+                                        app.show_info_drawer = true;
+                                        app.open_invite_link_dialog(cx);
+                                    }
+                                    "add-contacts" => {
+                                        app.show_info_drawer = true;
+                                        app.open_add_contacts_dialog(cx);
+                                        if let Some(uid) = app.store.users.iter().find(|u| u.name == "Marcus Chen").map(|u| u.id) {
+                                            app.toggle_add_contact_selection(uid, cx);
+                                        }
+                                    }
                                     "info-muted" => {
                                         let cid = app.active_conv;
                                         if let Some(c) = app.store.conv_mut(cid) {

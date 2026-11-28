@@ -95,7 +95,8 @@ pub fn encode_state(store: &ChatStore, prefs: ThemePrefs) -> Vec<u8> {
             | (u8::from(c.is_effectively_muted()) << 1)
             | (u8::from(c.is_blocked) << 2)
             | (u8::from(c.is_left) << 3)
-            | (dur_bits << 4);
+            | (dur_bits << 4)
+            | (u8::from(c.is_read_only) << 7);
         body.push(flags);
     }
 
@@ -201,6 +202,7 @@ pub fn decode_state(
             }
             c.is_blocked = (flags & 4) != 0;
             c.is_left = (flags & 8) != 0;
+            c.is_read_only = (flags & 0x80) != 0;
         }
     }
 

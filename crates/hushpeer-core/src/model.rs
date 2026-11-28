@@ -666,6 +666,8 @@ pub struct Conversation {
     pub mute_until_epoch_sec: Option<u64>,
     pub is_blocked: bool,
     pub is_left: bool,
+    pub is_read_only: bool,
+    pub invite_rev: u32,
     pub user_created: bool,
     pub draft: String,
 }
@@ -673,6 +675,67 @@ pub struct Conversation {
 impl Conversation {
     pub fn is_group(&self) -> bool {
         matches!(self.kind, ConvKind::Group { .. })
+    }
+
+    /// Returns the role of `user` if this is a group conversation and `user` is a member.
+    pub fn user_role(&self, user: UserId) -> Option<GroupRole> {
+        match &self.kind {
+            ConvKind::Group { members, .. } => members
+                .iter()
+                .find(|(uid, _)| *uid == user)
+                .map(|(_, role)| *role),
+            ConvKind::Direct { .. } => None,
+        }
+    }
+
+    /// True if `user` is an Owner or Admin of this group conversation.
+    pub fn can_manage_group(&self, user: UserId) -> bool {
+        matches!(
+            self.user_role(user),
+            Some(GroupRole::Owner | GroupRole::Admin)
+        )
+    }
+
+    /// True if `user` is allowed to send messages in this conversation.
+    pub fn can_user_send(&self, user: UserId) -> bool {
+        if self.is_blocked || self.is_left {
+            return false;
+        }
+        if self.is_read_only && self.is_group() {
+            return self.can_manage_group(user);
+        }
+        true
+    }
+
+    /// Deterministic shareable invite link for group chats, rotating whenever `invite_rev` increments.
+    pub fn invite_link(&self) -> String {
+        let slug: String = self
+            .title
+            .chars()
+            .filter_map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    Some(c.to_ascii_lowercase())
+                } else if c == ' ' || c == '-' || c == '_' {
+                    Some('-')
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let clean_slug = slug.trim_matches('-');
+        let base = if clean_slug.is_empty() {
+            "group"
+        } else {
+            clean_slug
+        };
+        let mut h: u32 = 0x811C_9DC5;
+        for &b in base.as_bytes() {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        h ^= self.id.0.wrapping_mul(2654435761);
+        h ^= self.invite_rev.wrapping_mul(0x9E37_79B9);
+        format!("https://hushpeer.app/invite/{base}-{:06x}", h & 0x00FF_FFFF)
     }
 
     pub fn set_mute(&mut self, duration: Option<MuteDuration>) {
@@ -1248,6 +1311,8 @@ impl ChatStore {
             mute_until_epoch_sec: None,
             is_blocked: false,
             is_left: false,
+            is_read_only: false,
+            invite_rev: 1,
             user_created: true,
             draft: String::new(),
         };
@@ -1320,6 +1385,8 @@ impl ChatStore {
             mute_until_epoch_sec: None,
             is_blocked: false,
             is_left: false,
+            is_read_only: false,
+            invite_rev: 1,
             user_created: true,
             draft: String::new(),
         };
@@ -1369,6 +1436,99 @@ impl ChatStore {
             520.0,
         );
         Some(uid)
+    }
+
+    /// Adds existing contacts by `UserId` to a group conversation and appends a system event.
+    pub fn add_group_contacts(&mut self, conv_id: ConvId, user_ids: &[UserId]) -> usize {
+        let mut added_names: Vec<String> = Vec::new();
+        for &uid in user_ids {
+            if uid == self.me {
+                continue;
+            }
+            let Some(user_name) = self.user(uid).map(|u| u.name.clone()) else {
+                continue;
+            };
+            let inserted = if let Some(conv) = self.conv_mut(conv_id) {
+                if let ConvKind::Group { members, .. } = &mut conv.kind {
+                    if !members.iter().any(|(id, _)| *id == uid) {
+                        members.push((uid, GroupRole::Member));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if inserted {
+                added_names.push(user_name);
+            }
+        }
+        let count = added_names.len();
+        if count > 0 {
+            let text = match count {
+                1 => format!("You added {} to the group", added_names[0]),
+                2 => format!("You added {} and {} to the group", added_names[0], added_names[1]),
+                n => format!("You added {} and {} others to the group", added_names[0], n - 1),
+            };
+            self.append_message(
+                conv_id,
+                self.me,
+                &text,
+                MsgKind::SystemEvent,
+                None,
+                DeliveryState::Read,
+                true,
+                520.0,
+            );
+        }
+        count
+    }
+
+    /// Toggles read-only group mode (`Owner` / `Admin` only). Returns `true` if state changed.
+    pub fn set_group_read_only(&mut self, conv_id: ConvId, read_only: bool) -> bool {
+        let me = self.me;
+        let changed = {
+            let Some(conv) = self.conv_mut(conv_id) else {
+                return false;
+            };
+            if !conv.is_group() || !conv.can_manage_group(me) || conv.is_read_only == read_only {
+                return false;
+            }
+            conv.is_read_only = read_only;
+            true
+        };
+        if changed {
+            let text = if read_only {
+                "You turned on read-only mode — only admins and owner can send messages"
+            } else {
+                "You turned off read-only mode — all members can send messages"
+            };
+            self.append_message(
+                conv_id,
+                me,
+                text,
+                MsgKind::SystemEvent,
+                None,
+                DeliveryState::Read,
+                true,
+                520.0,
+            );
+        }
+        changed
+    }
+
+    /// Rotates a group's invite link token and returns the updated invite URL.
+    pub fn reset_group_invite_link(&mut self, conv_id: ConvId) -> Option<String> {
+        let me = self.me;
+        let conv = self.conv_mut(conv_id)?;
+        if !conv.is_group() || !conv.can_manage_group(me) {
+            return None;
+        }
+        conv.invite_rev = conv.invite_rev.wrapping_add(1).max(1);
+        Some(conv.invite_link())
     }
 
     /// Injects `count` synthetic messages into `conv_id` in one contiguous arena reservation
