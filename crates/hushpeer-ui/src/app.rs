@@ -595,7 +595,13 @@ impl HushpeerApp {
         }
         if switching {
             self.conv_switch_seq = self.conv_switch_seq.wrapping_add(1);
+            if self.in_chat_search_open {
+                self.in_chat_search_open = false;
+                self.in_chat_search_state
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
             self.search_hits.clear();
+            self.search_cursor = 0;
             self.string_cache.clear();
         }
 

@@ -591,12 +591,16 @@ pub fn render_info_drawer(
                                             )
                                             // Only reveal mute duration options when Mute notifications is enabled
                                             .when(mute_opts_t > 0.015, |col| {
-                                                let h = (108.0 * mute_opts_t).clamp(0.0, 118.0);
+                                                // Exact inner height: pt(10) + status(18) + gap(8) + 2*pill(32) + grid_gap(6) + pb(4) = 110px
+                                                let settled_open =
+                                                    is_muted && (mute_opts_t - 1.0).abs() < 0.005;
+                                                let h = (110.0 * mute_opts_t).clamp(0.0, 120.0);
                                                 col.child(
                                                     div()
                                                         .w_full()
-                                                        .h(px(h))
-                                                        .overflow_hidden()
+                                                        .when(!settled_open, |d| {
+                                                            d.h(px(h)).overflow_hidden()
+                                                        })
                                                         .opacity(mute_opts_a)
                                                         .child(
                                                             div()
@@ -604,11 +608,13 @@ pub fn render_info_drawer(
                                                                 .flex_col()
                                                                 .w_full()
                                                                 .pt(px(10.0))
-                                                                .gap(px(9.0))
+                                                                .pb(px(4.0))
+                                                                .gap(px(8.0))
                                                                 .child(
                                                                     div()
                                                                         .flex()
                                                                         .items_center()
+                                                                        .h(px(18.0))
                                                                         .gap(px(5.0))
                                                                         .child(
                                                                             gpui_kit_material::icons::Icon::from(
@@ -657,8 +663,8 @@ pub fn render_info_drawer(
                                                                                         .flex()
                                                                                         .items_center()
                                                                                         .justify_center()
+                                                                                        .h(px(32.0))
                                                                                         .gap(px(5.0))
-                                                                                        .py(px(6.5))
                                                                                         .px(px(10.0))
                                                                                         .rounded_full()
                                                                                         .cursor_pointer()
