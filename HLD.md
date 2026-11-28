@@ -68,6 +68,8 @@ All test code is in the session scratch directory, not in the repo; M0 re-create
 
 Sizes: ML-KEM-768 encapsulation key 1184 B, ciphertext 1088 B; ML-DSA-65 public key 1952 B, signature 3309 B.
 
+Correction from spike S4: ML-DSA signing time depends on the input, and the T1 sign figures timed a single input. Averaged over 2000 signatures, the RustCrypto crate takes about 1 ms on the phone's efficiency cores. With libcrux, the library the design uses, the averaged figures are: ML-KEM 10–14 µs per operation and ML-DSA sign 91 µs / verify 38 µs on desktop; ML-KEM 23–27 µs, sign 492 µs, verify 114 µs on the phone's efficiency cores. The conclusions below are unchanged.
+
 Conclusions: (a) CPU is never the bottleneck, including on phone efficiency cores. (b) **Bytes are the bottleneck**: a stateless post-quantum onion layer costs 1120 B per hop, 3360 B for three hops, against a 512 B Bluetooth frame. Therefore PQ key agreement happens once per link/circuit/session and per-packet work is symmetric only. (c) Hybrid signatures (3373 B) are used only on rare, long-lived objects, never per message.
 
 **T2. Delay-tolerant routing simulation** (200 devices, 8 communities on 2×2 km, 30 m radio range, community-biased random waypoint, 12 h, 400 messages, 3 seeds). "hush" is the scheme in §8.
@@ -162,14 +164,19 @@ The scheduler in `hp-node` picks, per item, the cheapest class and path that mee
 | AEAD | ChaCha20-Poly1305 (wire), XChaCha20-Poly1305 (at rest, random nonces) | |
 | KDF inside handshakes and ratchets | HKDF-SHA-256 | Matches the analysed Signal/Noise specifications. |
 | Hash, MAC, tags, proof-of-work, content IDs | BLAKE3 (keyed and derive-key modes) | |
-| Password hardening | Argon2id (64 MiB, t=3) | Recovery passphrase, PIN fallback. |
+| Password hardening | Argon2id, 64 MiB, t=3, p=4 (RFC 9106 second profile) | Recovery passphrase, PIN fallback. |
+| Request work puzzle (§5.3) | Argon2id, 64 MiB, t=1, p=1 per evaluation | |
 | Secret sharing | Shamir over GF(2⁸), per byte | Social recovery. |
 
 Rules:
 
-- Use **`libcrux-ml-kem` and `libcrux-ml-dsa`** (formally verified, the implementation Signal uses) for the lattice primitives; `x25519-dalek`, `ed25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `blake3`, `argon2` for the rest. T1 used the RustCrypto lattice crates; M0 re-runs the benchmark on libcrux and the build fails if any operation is more than 3× the T1 figure.
-- Every KDF call takes a unique ASCII label of the form `hushpeer/v1/<module>/<purpose>`. Labels are constants in `hp-crypto::labels`. No label is reused.
-- Every protocol object starts with a 1-byte `suite_id` (`0x01` = the table above) so algorithms can be replaced without a format break.
+- Use **`libcrux-ml-kem` and `libcrux-ml-dsa`** for the lattice primitives (pinned exactly; spike S4, `docs/spikes/libcrux-check.md`); `x25519-dalek`, `ed25519-dalek` (with `hazmat`) and `curve25519-dalek` (scalar arithmetic for key blinding, §7.2), `chacha20poly1305`, `hkdf`, `sha2`, `libcrux-sha3` (SHA3-256 and SHAKE256, needed by X-Wing), `blake3`, `argon2` for the rest.
+- **Verified code paths only.** libcrux's formal verification covers its portable and AVX2 implementations, not NEON. `hp-crypto` MUST call the portable implementation on ARM targets and may use AVX2 on x86-64. For ML-DSA the verification covers arithmetic and encoding, not the signing and verification procedures as a whole; ML-KEM is verified end to end.
+- **X-Wing** is built in `hp-crypto` from the current IETF draft (cite the revision in the spec; pass its appendix test vectors) on top of `libcrux-ml-kem`, `x25519-dalek` and `libcrux-sha3`. The `libcrux-kem` X-Wing is not used (older draft, different X25519).
+- `hp-bench --check` fails if any primitive is slower than 3× the libcrux figures recorded by spike S4.
+- Every KDF call takes a unique ASCII label of the form `hushpeer/v1/<module>/<purpose>`. Labels are constants in `hp-crypto::labels`. No label is reused. Exception: inside the Triple Ratchet (§6.2) the labels and info strings are exactly those of Signal's specifications, so that the analysed construction and its test vectors apply unchanged.
+- BLAKE3 derive-key is used for every derivation outside a handshake or ratchet (invite-seed derivations, `group_tag_key`, salts, tags); HKDF-SHA-256 inside them.
+- **Versioning.** Containers (link frame, bundle, symbol payload, cell) start with a 1-byte `ver`, which fixes both layout and suite. Objects that carry keys or signatures (manifest, prekey record, invite, invite bundle, presence record, group operation) start with `suite_id` (`0x01` = the table above) followed by a 1-byte format version.
 - All secret types implement `Zeroize` + `ZeroizeOnDrop`, are not `Clone`/`Debug`, and comparisons use `subtle`.
 - No custom primitives. No `unsafe` in `hp-crypto`, `hp-session`, `hp-wire`.
 
@@ -200,7 +207,9 @@ per account, random, shared with contacts over sessions:
 `tag_key`, `addr_key`, `intro_key` and the mailbox keys `mbox_key_i` (§8.4) are called the **address key set**. They are held by every device of the account, always rotate together, and the new set is sent to all remaining contacts in one message.
 
 - `account_id = BLAKE3(suite_id ‖ AIK_ed_pub ‖ AIK_mldsa_pub)`, 32 B. This is the only identifier. No phone number, e-mail, username or directory exists anywhere.
-- **Device manifest**: `{account_id, version: u64, devices: [{device_id: 16 B, DSK_pub, DIK_pub, SPK_pub, spk_sig, added_at}], revoked: [device_id], sig_AIK}`. Higher version wins. Manifests are distributed over existing sessions and are fetchable by content hash from any contact or group member.
+- **Device manifest**: `{account_id, AIK_pub (both keys), version: u64, devices: [{device_id: 16 B, DSK_pub, DIK_pub, added_at}], revoked: [device_id], sig_AIK}`. Higher version wins. It carries the AIK public keys so anyone, including a group member who is not a contact, can check it against `account_id`. At most 8 devices and 32 revoked entries. It changes only when a device is added or revoked, which is the only time the AIK is unlocked.
+- **Prekey record**, one per device, separate from the manifest: `{device_id, spk_id, SPK_pub, created_at, sig_DSK}`. Signed by the device's own DSK, so the weekly prekey rotation never needs the account key. The newest record by `created_at` wins; records for devices not in the current manifest are ignored.
+- Manifests and prekey records are distributed over existing sessions and are fetchable by content hash from any contact or group member.
 - The AIK private key is present on every linked device, wrapped separately and unwrapped only after user authentication (it is used only to add or revoke devices).
 
 ### 5.2 Key storage
@@ -292,7 +301,7 @@ Revoking a reusable link deletes its prekeys, cancels its reservations and remov
 
 **Account-state backup.** A compact encrypted blob (contact list with each contact's `account_id` and address key set; own address key set; group IDs and secrets; mailbox assignments; blocklist; reusable invite link seeds; settings; no messages), encrypted under `backup_key`, versioned, about 150 B per contact. It is replicated to the user's mailboxes (§8.4) and to guardians. A recovering device has only `root_seed`, so it cannot yet compute its old `tag_key` or find its mailboxes. Therefore a **recovery tag** and a **recovery DHT key** are derived from `root_seed` itself: mailboxes hold the blob addressed to the recovery tag (on radio links and through their anchors), and the recovering device listens for that tag and publishes a presence record under the recovery key so mailboxes can push the blob to it.
 
-**Trusted-contact recovery.** The user picks n guardians and a threshold t (default 3 of 5). `root_seed` is encrypted under `K = HKDF(K_shamir ‖ Argon2id(recovery_passphrase or empty))`; `K_shamir` is split with Shamir t-of-n; each guardian stores one share and the ciphertext. To recover, the new device creates a fresh temporary identity and asks guardians in person or over any channel; each guardian's app shows the request and, once the guardian approves, **starts a 48 h timer**, immediately notifies all devices and all contacts of the account, and releases the share only when the timer ends without a veto from an existing device. Limits, stated plainly: t colluding guardians with modified apps can skip the timer; the optional passphrase is then the only remaining barrier. The UI MUST say this when the feature is enabled.
+**Trusted-contact recovery.** The user picks n guardians and a threshold t (default 3 of 5). `root_seed` is encrypted under `K = BLAKE3_derive(label, K_shamir ‖ Argon2id(recovery_passphrase or empty))` (derive-key, per the §4 rule for derivations outside handshakes); `K_shamir` is split with Shamir t-of-n; each guardian stores one share and the ciphertext. To recover, the new device creates a fresh temporary identity and asks guardians in person or over any channel; each guardian's app shows the request and, once the guardian approves, **starts a 48 h timer**, immediately notifies all devices and all contacts of the account, and releases the share only when the timer ends without a veto from an existing device. Limits, stated plainly: t colluding guardians with modified apps can skip the timer; the optional passphrase is then the only remaining barrier. The UI MUST say this when the feature is enabled.
 
 ### 5.6 Blocking (D12)
 
@@ -397,8 +406,8 @@ BLE discovery: one 16-bit service UUID plus 8 B of service data = `BLAKE3-keyed(
 
 Each device publishes one BEP-44 mutable item per 6-hour epoch.
 
-- **Key blinding** (as in Tor v3 onion services): `pk_epoch = h · DSK_ed_pub`, `h = H(addr_key ‖ device_id ‖ epoch)`. Contacts, who hold `addr_key` and the manifest, compute `pk_epoch` and can look the item up; only the device can sign it; nobody else can link epochs or tell that the item belongs to Hushpeer.
-- **Value**, padded to 512 B, sealed with `HKDF(addr_key, epoch)`: reflexive IPv4 address and port (learned from DHT replies), IPv6 addresses, mapped port (UPnP / NAT-PMP / PCP), NAT behaviour class, current `node_key`, up to 3 anchor relays (§7.4), onion address if one is being hosted, timestamp.
+- **Key blinding** (as in Tor v3 onion services, rend-spec-v3 A.2): `pk_epoch = h · A`, where `A = DSK_ed_pub` and `h = H(label ‖ addr_key ‖ device_id ‖ A ‖ epoch)`, with the public key included in the hash as Tor does. Contacts, who hold `addr_key` and the manifest, compute `pk_epoch` and can look the item up; only the device can sign it; nobody else can link epochs or tell that the item belongs to Hushpeer.
+- **Value**, padded to 512 B, sealed with XChaCha20-Poly1305 under a key derived from `addr_key` and the epoch, with a fresh random 24 B nonce on every publication (the record is re-sealed many times per epoch under one key): reflexive IPv4 address and port (learned from DHT replies), up to 3 IPv6 addresses, mapped port (UPnP / NAT-PMP / PCP), NAT behaviour class, current `node_key`, up to 3 anchor relays (§7.4), onion address if one is being hosted, timestamp.
 - Republish on address change and every 45 minutes. T5: publish about 5 s, lookup about 0.2–0.3 s.
 
 **Privacy of lookups.** Storing nodes see the publisher's IP next to an opaque rotating key; that is unavoidable under D1. Lookups, which would otherwise reveal "IP X is interested in the record published by IP Y", are sent through a mix circuit's exit (§9.2, `DhtProxyGet`) whenever a circuit exists, and directly otherwise.
@@ -441,7 +450,7 @@ NAT behaviour is classified at start-up by comparing the reflexive ports reporte
 - Relays announce on `infohash = H("hushpeer/v1/relay" ‖ UTC day)`. Any node finds relays with `get_peers`.
 - A device that is not publicly reachable keeps 2–3 QUIC connections to relays, its **anchors**, preferring relays run by its own contacts, then relays of differing /16 (IPv4) or /32 (IPv6) prefixes. Keep-alive every 25 s on Wi-Fi, 55 s on mobile data.
 - Anchors provide: punch signalling (tier 3), data relay (tier 5), **tag delivery** (below), mix hops (§9), DHT proxying.
-- **Tag delivery.** A device registers its current internet tags (§8.1) with its anchors. Each anchor announces `infohash = H("hushpeer/v1/tag" ‖ tag)` for the tags it serves. Anyone holding a bundle (a contact, a mailbox, or a stranger's gateway phone that carried it out of an offline area) resolves a tag to an anchor with one `get_peers` and hands the bundle over; the anchor pushes it down the registered connection. A publicly reachable device is its own anchor.
+- **Tag delivery.** A device registers its current tags (§8.1) with its anchors. A publicly reachable device registers them with at least one relay other than itself and does not announce them from its own address, so that a tag lookup yields a relay's address, not the device's. Each anchor announces `infohash = H("hushpeer/v1/tag" ‖ tag)` for the tags it serves. Anyone holding a bundle (a contact, a mailbox, or a stranger's gateway phone that carried it out of an offline area) resolves a tag to an anchor with one `get_peers` and hands the bundle over; the anchor pushes it down the registered connection. A publicly reachable device is its own anchor.
 - **Holding for offline devices.** When a client disconnects, its anchor keeps the tag registrations and stores arriving bundles until each bundle's expiry, within a per-client quota (default 256 KB, enough for several hundred messages or contact requests). Ordinary bundles expire within 72 h; a client may reserve a longer hold, up to 7 days, for specific tags (used for `invite_tag` and `reply_tag`, §5.3), and the anchor then also serves the cached invite bundle for that tag. Each reserved invite tag has its own 128 KB quota, separate from the client's general quota, so contact requests can never displace held messages; when it is full the anchor verifies request work and evicts the lowest work level first, then the oldest. Mailboxes apply the same separate quota to invite tags.
 - **Holders announce.** Every node that holds bundles for a tag whose owner is not connected to it (an anchor after disconnect, a mailbox, a gateway that could not resolve the tag) announces `infohash = H("hushpeer/v1/held" ‖ tag)`. A device that comes online runs `get_peers` for the `held` infohash of each of its current and recent tags (0.2–0.3 s each, T5, batched), connects to the holders and collects. This is how a request left at one relay reaches a device that returns through a different relay, and how the "search" for an offline device is kept alive without either party being online. Mailboxes use the same mechanism, so internet delivery from mailboxes does not depend on the owner's presence record.
 - A device with internet that also has radio neighbours sets the `uplink` capability bit; neighbours hand it bundles whose tags were not found locally. This is how an offline device "uses a nearby device as a relay" (D1).
@@ -499,7 +508,7 @@ invite tag, reply tag   constant for the life of one invite (§5.3)
 recovery tag            derived from root_seed, used only during recovery (§5.5)
 ```
 
-Epoch = 24 hours. Only holders of the relevant key (A's contacts; a group's members) can compute a tag, so only they can address A, and nobody else can link tags across epochs. A device listens for its tags of the current and the previous 3 epochs (at least 72 h, the maximum bundle lifetime on strangers' devices). Exact derivation: `docs/ALGORITHMS.md` §1. Internet tags (`"inet"` variant) are a separate derivation so that radio observations and DHT observations cannot be joined.
+Epoch = 24 hours. Only holders of the relevant key (A's contacts; a group's members) can compute a tag, so only they can address A, and nobody else can link tags across epochs. A device listens for its tags of the current and the previous 3 epochs (at least 72 h, the maximum bundle lifetime on strangers' devices). Exact derivation: `docs/ALGORITHMS.md` §1. The same tags are used on radio links and for tag delivery over the internet (§7.4): a gateway that carried a bundle out of an offline area must be able to resolve the tags it sees, so a separate internet derivation is not possible. Consequence: whoever carries a bundle can look up which relay currently serves its tags.
 
 ### 8.2 Interest filters and the tag horizon
 
@@ -516,7 +525,7 @@ The algorithms and their measurements are in `docs/ALGORITHMS.md` §1, §2 and �
  0   1  ver
  1   1  class: priority (3 bits) | kind (msg, symbol, ack, control)
  2   1  hops_left            mutable
- 3   1  copies_log2          mutable (spray tokens)
+ 3   1  copies               mutable; spray tokens as a plain count (1..=255). Splitting gives floor(copies/2) and keeps the rest
  4   4  expiry               unix time / 60
  8  16  bundle_id            BLAKE3(bytes 0..2 ‖ 4..8 ‖ 32..480)[..16]   (everything except the two mutable bytes, itself and the nonce)
 24   8  postage_nonce        proof of work over bundle_id
@@ -726,7 +735,7 @@ T3: with independent carriers, coded delivery needs 1.03–1.06× the file size 
 |---|---|
 | Records all traffic today, has a quantum computer later | Learns no content: every key agreement is hybrid ML-KEM-768 + X25519, at link, circuit, session and ratchet level. |
 | Bluetooth/Wi-Fi eavesdropper nearby | Sees fixed-size encrypted frames between rotating identifiers. Learns that Hushpeer devices are present. |
-| Malicious mesh relay or mailbox | Cannot read, forge or attribute bundles. Can drop them (countered by multi-copy and multiple mailboxes), can learn which neighbour accepts a given tag for one epoch, can track a tag it has seen for up to 4 days, and can recognise a device it connects to twice within one hour by its interest filter. |
+| Malicious mesh relay or mailbox | Cannot read, forge or attribute bundles. Can drop them (countered by multi-copy and multiple mailboxes), can learn which neighbour accepts a given tag for one epoch, can track a tag it has seen for up to 4 days, and can recognise a device it connects to twice within one hour by its interest filter. A carrier can look up which relay serves a bundle's tags (not the recipient's own address). |
 | Malicious internet relay / anchor | Sees its clients' IPs and opaque tags; one hop of a circuit. Guard + exit collusion links sender and recipient. |
 | DHT observer | Sees IPs publishing and fetching opaque rotating keys. Can enumerate relay IPs (public by design). Cannot enumerate users or the social graph without `addr_key`s. |
 | A contact | Can learn your IP when a direct flow is used (unless "hide my IP"), can see your presence and can address you; can be cut off by rotating `tag_key`/`addr_key`. |
@@ -846,6 +855,9 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `RELAY_RATE_CAP_METERED` / `_DAILY_CAP_METERED` | 128 kbit/s / 300 MB | | |
 | `RELAY_RATE_CAP` / `_DAILY_CAP` | 256 kbit/s / 2 GB | `CONTRIB_BATTERY_REDUCED` / `_PAUSED` | < 50% / < 20% |
 | `EDIT_WINDOW` | 24 h | `LINK_PREVIEW_MAX` | 1 MB, 5 s |
+| `PRESENCE_EPOCH` | 6 h | `PRESENCE_MAX_IPV6` | 3 |
+| `BUNDLE_HOPS_INITIAL` | 32 (provisional; M2 measures the hop counts actually used and proposes a final value) | | |
+| `MANIFEST_MAX_DEVICES` | 8 | `MANIFEST_MAX_REVOKED` | 32 |
 | `PRESENCE_REPUBLISH` | 45 min | `KNOCK_SLOT` / poll | 10 min / 30 s |
 | `ANCHORS` | 2–3 | `PUNCH_WINDOW` | 5 s |
 | `CIRCUIT_HOPS` / lifetime | 3 / 10 min | `MIX_DELAY_MEAN_PER_HOP` | 0.5 s |

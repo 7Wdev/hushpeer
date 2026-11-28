@@ -1,0 +1,27 @@
+[package]
+name = "libcrux-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Spike S4 (HLD §16): do libcrux-ml-kem / libcrux-ml-dsa build, round-trip and meet the T1 bound?
+# Outside the workspace on purpose.
+
+[workspace]
+
+# No features: libcrux's build.rs enables its AVX2 (x86_64) and NEON (aarch64) backends on every
+# build of those architectures and picks one at runtime from CPU detection.
+
+[dependencies]
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768", "std"] }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65", "std"] }
+# The crates T1 was measured with, for a same-machine comparison and a cross-implementation check.
+ml-kem = { version = "=0.3.4", features = ["hazmat"] }
+ml-dsa = { version = "=0.1.2" }
+rand = "0.10"
+libcrux-platform = "=0.0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

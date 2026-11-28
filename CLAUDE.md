@@ -4,6 +4,7 @@ Hushpeer is a serverless, post-quantum, mesh messenger in Rust. The UI prototype
 
 ## Read first
 
+0. `docs/HANDOFF.md` — where the project stands right now and what to do next. If you were told only "continue", start there.
 1. `HLD.md` — the design. Section 1.1 lists the owner's decisions (D1–D20). They are final: do not reopen, weaken or "improve" them.
 2. `docs/ALGORITHMS.md` — how each decision is computed, with the measurements behind it. Implement these algorithms as written; if one seems wrong or slow, measure, report and ask before changing it.
 3. The brief for the milestone you were given, in `docs/briefs/`.
@@ -29,7 +30,7 @@ Stop and ask the owner when: the HLD is silent or contradicts itself; a decision
 - **Parsing.** Reject trailing bytes, unknown versions and out-of-range lengths. No `unwrap`, `expect` or unchecked indexing on data that came from the network or disk. Every wire type has a round-trip test and a fuzz target.
 - **Secrets.** Secret types implement `Zeroize` and `ZeroizeOnDrop`, and are not `Clone` or `Debug`. Compare with `subtle`. Never log keys, tags, addresses or message content.
 - **Wire changes** require a version bump in `hp-wire` and regenerated golden vectors in the same commit.
-- **Constants** live only in `crates/hp-wire/src/consts.rs`, named as in HLD §17.
+- **Constants** of HLD §17 live only in `crates/hp-wire/src/consts.rs`, named as there. Cryptographic parameters of HLD §4 (Argon2id profiles, key and ciphertext sizes) live only in `crates/hp-crypto/src/params.rs`, because `hp-crypto` does not depend on `hp-wire`.
 - **Contribution is mandatory** (D17): never add a setting, flag or command that disables relaying, carrying or mailbox duty.
 
 ## Workspace conventions
@@ -47,7 +48,7 @@ Stop and ask the owner when: the HLD is silent or contradicts itself; a decision
 - One crate: `cargo test -p hp-wire`
 - Lints: `cargo clippy --workspace --all-targets -- -D warnings`
 - Benchmarks: `cargo run --release -p hp-bench`
-- Fuzzing: `cargo +nightly fuzz run <target> -- -max_total_time=600` (from the crate's `fuzz/` directory; run in WSL or Linux if `cargo-fuzz` is unavailable on Windows)
+- Fuzzing: `cargo +nightly fuzz run <target> -- -max_total_time=600`, from the crate's `fuzz/` directory, **in WSL or Linux**. On Windows (MSVC) libFuzzer detects crashes but saves no reproducer, so Windows runs do not count for acceptance.
 - Android cross-build of a test binary: target `aarch64-linux-android` is installed; NDK at `C:\AndroidSdk\ndk\28.2.13676358`; set `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`, `CC_aarch64_linux_android` and `AR_aarch64_linux_android` to the NDK's `aarch64-linux-android35-clang.cmd` and `llvm-ar.exe`. When driving `adb` from Git Bash, set `MSYS_NO_PATHCONV=1`. Remove anything pushed to the phone when done.
 
 ## Reporting
