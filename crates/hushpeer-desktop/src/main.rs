@@ -78,6 +78,17 @@ fn main() {
                                         app.emoji_picker_open = true;
                                         cx.notify();
                                     }
+                                    "emoji-flags-bottom" => {
+                                        app.emoji_cat_idx = 9;
+                                        app.emoji_picker_open = true;
+                                        app.emoji_scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(-1400.0)));
+                                        cx.notify();
+                                    }
+                                    "emoji-symbols" => {
+                                        app.emoji_cat_idx = 8;
+                                        app.emoji_picker_open = true;
+                                        cx.notify();
+                                    }
                                     "emoji-smileys" => {
                                         app.emoji_cat_idx = 1;
                                         app.emoji_picker_open = true;
@@ -142,9 +153,26 @@ fn main() {
                                     }
                                     "send-flags" => {
                                         app.composer_state.update(cx, |s, cx| {
-                                            s.set_value("Flags test 🇪🇬 🇺🇸 🇯🇵 🇵🇸 🏴󠁧󠁢󠁥󠁮󠁧󠁿", window, cx);
+                                            s.set_value("Flags test 🇪🇬 🇺🇸 🇯🇵 🇵🇸 🏴󠁧󠁢󠁥󠁮󠁧󠁿 🏴󠁧󠁢󠁳󠁣󠁴󠁿 🏴󠁧󠁢󠁷󠁬󠁳󠁿", window, cx);
                                         });
                                         app.send_current_message(window, cx);
+                                    }
+                                    "emoji-input-chat" => {
+                                        let chat_msg = hushpeer_ui::encode_emojis_for_input(
+                                            "🇻🇦🇻🇨🇹🇿 🏴󠁧󠁢󠁥󠁮󠁧󠁿🏴󠁧󠁢󠁳󠁣󠁴󠁿🏴󠁧󠁢󠁷󠁬󠁳󠁿 🏴‍☠️ 🏳️‍🌈 1️⃣#️⃣♠️♥️©️ ✈️☀️⚠️ 🩷🫨🐦‍🔥🍋‍🟩🙂‍↔️👨‍👩‍👧‍👦",
+                                        )
+                                        .into_owned();
+                                        app.composer_state.update(cx, |s, cx| {
+                                            s.set_value(chat_msg, window, cx);
+                                        });
+                                        app.send_current_message(window, cx);
+                                        let draft_msg = hushpeer_ui::encode_emojis_for_input(
+                                            "🇻🇦🇻🇨🇹🇿 🏴󠁧󠁢󠁥󠁮󠁧󠁿🏴󠁧󠁢󠁳󠁣󠁴󠁿🏴󠁧󠁢󠁷󠁬󠁳󠁿 🏴‍☠️ 1️⃣#️⃣©️♠️ ✈️☀️ 🩷🫨🐦‍🔥 Hi 123",
+                                        )
+                                        .into_owned();
+                                        app.composer_state.update(cx, |s, cx| {
+                                            s.set_value(draft_msg, window, cx);
+                                        });
                                     }
                                     "typing" => {
                                         let cid = app.active_conv;

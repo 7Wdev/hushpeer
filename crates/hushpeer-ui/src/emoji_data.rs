@@ -68,25 +68,25 @@ pub fn emoji_categories() -> &'static [EmojiCategory] {
         },
         EmojiCategory {
             id: "people",
-            symbol: Symbol::WAVING_HAND,
+            symbol: Symbol::named("emoji_people").unwrap_or(Symbol::WAVING_HAND),
             label: "People & Body",
             emojis: CAT_PEOPLE_EMOJIS,
         },
         EmojiCategory {
             id: "nature",
-            symbol: Symbol::EMOJI_NATURE,
+            symbol: Symbol::named("pets").unwrap_or(Symbol::EMOJI_NATURE),
             label: "Animals & Nature",
             emojis: CAT_NATURE_EMOJIS,
         },
         EmojiCategory {
             id: "food",
-            symbol: Symbol::EMOJI_FOOD_BEVERAGE,
+            symbol: Symbol::named("fastfood").unwrap_or(Symbol::EMOJI_FOOD_BEVERAGE),
             label: "Food & Drink",
             emojis: CAT_FOOD_EMOJIS,
         },
         EmojiCategory {
             id: "travel",
-            symbol: Symbol::named("travel_explore").unwrap_or(Symbol::PUBLIC),
+            symbol: Symbol::named("directions_car").unwrap_or(Symbol::PUBLIC),
             label: "Travel & Places",
             emojis: CAT_TRAVEL_EMOJIS,
         },
@@ -104,7 +104,7 @@ pub fn emoji_categories() -> &'static [EmojiCategory] {
         },
         EmojiCategory {
             id: "symbols",
-            symbol: Symbol::FAVORITE,
+            symbol: Symbol::named("emoji_symbols").unwrap_or(Symbol::TAG),
             label: "Symbols",
             emojis: CAT_SYMBOLS_EMOJIS,
         },

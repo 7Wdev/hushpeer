@@ -24,6 +24,7 @@ pub use theme_state::ThemeController;
 
 use gpui::{AnyElement, App, HighlightStyle, Image, ImageFormat, IntoElement, SharedString, StyledText};
 use gpui_kit_material::theme;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -37,9 +38,10 @@ pub const FUNKY_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Barlow-Black
 pub const BRAND_FONT_BYTES: &[u8] =
     include_bytes!("../assets/fonts/BricolageGrotesque-ExtraBold.ttf");
 
-/// Bundled COLR/CPAL vector color flag font (`Twemoji Mozilla`) so all 260+ country & subdivision
-/// flags render in crisp full GPU vector color on Windows (where Segoe UI Emoji omits country flags).
-pub const FLAG_EMOJI_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Twemoji.Mozilla.ttf");
+/// Bundled flag-only COLR/CPAL vector color font (`Hushpeer Flags`, subsetted from Twemoji with
+/// UI-matched vertical metrics and zero BMP/ZWJ collisions) so all 260+ country & subdivision flags
+/// render in crisp full GPU vector color across text boxes, chat bubbles, and the Emoji Studio.
+pub const FLAG_EMOJI_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/HushpeerFlags.ttf");
 
 /// Embedded Hushpeer PNG logo for crisp rendering inside the custom desktop title bar.
 const APP_LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo.png");
@@ -47,6 +49,7 @@ const APP_LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo.png");
 static RESOLVED_FUNKY_FAMILY: OnceLock<SharedString> = OnceLock::new();
 static RESOLVED_BRAND_FAMILY: OnceLock<SharedString> = OnceLock::new();
 static RESOLVED_FLAG_FAMILY: OnceLock<SharedString> = OnceLock::new();
+static RESOLVED_COLOR_EMOJI_FAMILY: OnceLock<Option<SharedString>> = OnceLock::new();
 static APP_LOGO_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
 
 /// Returns a cached GPU-ready handle to the embedded Hushpeer app logo.
@@ -77,12 +80,22 @@ pub fn brand_font_family() -> SharedString {
         .unwrap_or_else(|| "Bricolage Grotesque".into())
 }
 
-/// Returns the resolved COLR/CPAL color emoji font family used for regional & subdivision flags.
+/// Returns the resolved flag-only COLR/CPAL color font family (`Hushpeer Flags`).
+/// Contains ONLY regional indicators and subdivision flag tag sequences with UI-matched vertical
+/// metrics, so it can safely be applied directly to text inputs (`Input` / `SearchField` /
+/// `TextField`) without intercepting Latin, digits, punctuation, or non-flag ZWJ emojis.
 pub fn flag_font_family() -> SharedString {
     RESOLVED_FLAG_FAMILY
         .get()
         .cloned()
-        .unwrap_or_else(|| "Twemoji Mozilla".into())
+        .unwrap_or_else(|| "Hushpeer Flags".into())
+}
+
+/// Returns the platform's native color emoji font family (e.g. `Segoe UI Emoji` on Windows),
+/// used to ensure VS16 BMP symbols and keycaps (`♠️`, `♥️`, `©️`, `#️⃣`, `1️⃣`, ...) render in
+/// full color rather than monochrome UI text glyphs.
+pub fn color_emoji_font_family() -> Option<SharedString> {
+    RESOLVED_COLOR_EMOJI_FAMILY.get().cloned().flatten()
 }
 
 #[inline]
@@ -90,57 +103,401 @@ fn is_regional_indicator(c: char) -> bool {
     ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
 }
 
-/// True for regional-indicator country flags (e.g. `🇺🇸`, `🇪🇬`, `🇵🇸`, `🇯🇵`) that Windows'
-/// `Segoe UI Emoji` omits and renders as plain two-letter codes. Standard flags (`🏁`, `🏳️‍🌈`)
-/// and subdivision flags (`🏴󠁧󠁢󠁥󠁮󠁧󠁿`, `🏴󠁧󠁢󠁳󠁣󠁴󠁿`, `🏴󠁧󠁢󠁷󠁬󠁳󠁿`) stay on Windows' native Fluent emoji font.
-pub fn is_flag_emoji_glyph(s: &str) -> bool {
-    let mut chars = s.chars();
-    matches!(
-        (chars.next(), chars.next()),
-        (Some(a), Some(b)) if is_regional_indicator(a) && is_regional_indicator(b)
-    )
+#[inline]
+fn is_tag_spec_char(c: char) -> bool {
+    ('\u{E0020}'..='\u{E007E}').contains(&c)
 }
 
-/// Returns sorted, non-overlapping UTF-8 byte ranges for every regional-indicator country flag in `s`.
-pub fn find_flag_emoji_ranges(s: &str) -> Vec<Range<usize>> {
-    // Fast-path: all regional indicators (U+1F1E6..U+1F1FF) begin with UTF-8 byte 0xF0.
-    if !s.as_bytes().contains(&0xF0) {
-        return Vec::new();
+#[inline]
+fn is_skin_tone_modifier(c: char) -> bool {
+    ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+}
+
+#[inline]
+fn is_direct_flag_pua(c: char) -> bool {
+    ('\u{F0001}'..='\u{F0003}').contains(&c)
+}
+
+/// Direct PUA glyph mappings baked into `HushpeerFlags.ttf` for the 3 ISO 3166-2 subdivision
+/// flags. Windows DirectWrite strips Default_Ignorable tag characters (`U+E0020..U+E007F`) before
+/// OpenType GSUB runs, so routing England/Scotland/Wales to direct COLR/CPAL PUA codepoints at
+/// display time guarantees crisp full-color flags while keeping standard Unicode on disk/clipboard.
+const SUBDIVISION_FLAG_MAP: [(&str, char); 3] = [
+    ("\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", '\u{F0001}'), // England
+    ("\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}", '\u{F0002}'), // Scotland
+    ("\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}", '\u{F0003}'), // Wales
+];
+
+/// Direct PUA glyph mappings baked into `HushpeerFlags.ttf` for the exact 25 Unicode 15.1
+/// VS16/keycap emojis whose base codepoint exists monochrome in Windows `Segoe UI`. Encoding
+/// standalone occurrences inside text boxes guarantees full-color rendering + single-backspace
+/// deletion while decoding right back to pure standard Unicode on send / search.
+const INPUT_DIRECT_EMOJI_MAP: [(&str, char); 25] = [
+    ("\u{2660}\u{FE0F}", '\u{F0010}'),          // ♠️
+    ("\u{2665}\u{FE0F}", '\u{F0011}'),          // ♥️
+    ("\u{2666}\u{FE0F}", '\u{F0012}'),          // ♦️
+    ("\u{2663}\u{FE0F}", '\u{F0013}'),          // ♣️
+    ("\u{2197}\u{FE0F}", '\u{F0014}'),          // ↗️
+    ("\u{2199}\u{FE0F}", '\u{F0015}'),          // ↙️
+    ("\u{2194}\u{FE0F}", '\u{F0016}'),          // ↔️
+    ("\u{203C}\u{FE0F}", '\u{F0017}'),          // ‼️
+    ("\u{00A9}\u{FE0F}", '\u{F0018}'),          // ©️
+    ("\u{00AE}\u{FE0F}", '\u{F0019}'),          // ®️
+    ("\u{2122}\u{FE0F}", '\u{F001A}'),          // ™️
+    ("#\u{FE0F}\u{20E3}", '\u{F001B}'),         // #️⃣
+    ("*\u{FE0F}\u{20E3}", '\u{F001C}'),         // *️⃣
+    ("0\u{FE0F}\u{20E3}", '\u{F001D}'),         // 0️⃣
+    ("1\u{FE0F}\u{20E3}", '\u{F001E}'),         // 1️⃣
+    ("2\u{FE0F}\u{20E3}", '\u{F001F}'),         // 2️⃣
+    ("3\u{FE0F}\u{20E3}", '\u{F0020}'),         // 3️⃣
+    ("4\u{FE0F}\u{20E3}", '\u{F0021}'),         // 4️⃣
+    ("5\u{FE0F}\u{20E3}", '\u{F0022}'),         // 5️⃣
+    ("6\u{FE0F}\u{20E3}", '\u{F0023}'),         // 6️⃣
+    ("7\u{FE0F}\u{20E3}", '\u{F0024}'),         // 7️⃣
+    ("8\u{FE0F}\u{20E3}", '\u{F0025}'),         // 8️⃣
+    ("9\u{FE0F}\u{20E3}", '\u{F0026}'),         // 9️⃣
+    ("\u{25AA}\u{FE0F}", '\u{F0027}'),          // ▪️
+    ("\u{25AB}\u{FE0F}", '\u{F0028}'),          // ▫️
+];
+
+/// Maps subdivision flag tag sequences to their direct PUA display glyphs in `HushpeerFlags.ttf`.
+/// All other emojis pass through borrowed with zero allocation.
+pub fn display_flag_glyph<'a>(glyph: &'a str) -> Cow<'a, str> {
+    if glyph.as_bytes().first() == Some(&0xF0) {
+        for &(seq, pua) in &SUBDIVISION_FLAG_MAP {
+            if glyph == seq {
+                return Cow::Owned(pua.to_string());
+            }
+        }
     }
-    let mut ranges = Vec::new();
-    let mut iter = s.char_indices().peekable();
-    while let Some((start, ch)) = iter.next() {
-        if is_regional_indicator(ch) {
-            if let Some(&(next_idx, next_ch)) = iter.peek() {
-                if is_regional_indicator(next_ch) {
-                    iter.next();
-                    ranges.push(start..(next_idx + next_ch.len_utf8()));
+    Cow::Borrowed(glyph)
+}
+
+/// Replaces subdivision flag tag sequences in `s` with their direct `HushpeerFlags.ttf` PUA
+/// codepoints for display in chat/UI elements. Zero-allocation fast-path when absent.
+fn map_subdivision_flags_for_display<'a>(s: &'a str) -> Cow<'a, str> {
+    if !s.contains('\u{E007F}') {
+        return Cow::Borrowed(s);
+    }
+    let mut out = s.to_string();
+    for &(seq, pua) in &SUBDIVISION_FLAG_MAP {
+        if out.contains(seq) {
+            let mut buf = [0u8; 4];
+            out = out.replace(seq, pua.encode_utf8(&mut buf));
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Encodes subdivision flags and standalone Segoe-UI-colliding VS16/keycap emojis to their direct
+/// `HushpeerFlags.ttf` PUA codepoints for live editing inside `Input` / `SearchField` / `TextField`.
+/// Never splits ZWJ sequences (e.g. `🙂‍↔️` stays completely untouched).
+pub fn encode_emojis_for_input<'a>(s: &'a str) -> Cow<'a, str> {
+    if s.is_ascii() {
+        return Cow::Borrowed(s);
+    }
+    let has_subdiv = s.contains('\u{E007F}');
+    let has_vs16 = s.contains('\u{FE0F}');
+    if !has_subdiv && !has_vs16 {
+        return Cow::Borrowed(s);
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut changed = false;
+    let mut idx = 0;
+    let bytes = s.as_bytes();
+    while idx < bytes.len() {
+        let rest = &s[idx..];
+        let mut matched = false;
+
+        if has_subdiv && rest.as_bytes().first() == Some(&0xF0) {
+            for &(seq, pua) in &SUBDIVISION_FLAG_MAP {
+                if rest.starts_with(seq) {
+                    out.push(pua);
+                    idx += seq.len();
+                    changed = true;
+                    matched = true;
+                    break;
                 }
             }
         }
+        if matched {
+            continue;
+        }
+
+        if has_vs16 {
+            let prev_is_zwj = s[..idx].ends_with('\u{200D}');
+            if !prev_is_zwj {
+                for &(seq, pua) in &INPUT_DIRECT_EMOJI_MAP {
+                    if rest.starts_with(seq) {
+                        let after = &rest[seq.len()..];
+                        if !after.starts_with('\u{200D}') {
+                            out.push(pua);
+                            idx += seq.len();
+                            changed = true;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// Decodes any internal `HushpeerFlags.ttf` display PUA codepoints back into 100% standard
+/// Unicode emoji sequences (for storage, sending, searching, and clipboard export).
+pub fn decode_emojis_from_input<'a>(s: &'a str) -> Cow<'a, str> {
+    // Fast-path: U+F0001..U+F0028 all begin with UTF-8 leading byte 0xF3.
+    if !s.as_bytes().contains(&0xF3) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut changed = false;
+    for ch in s.chars() {
+        if ('\u{F0001}'..='\u{F0028}').contains(&ch) {
+            if let Some(&(seq, _)) = SUBDIVISION_FLAG_MAP
+                .iter()
+                .chain(INPUT_DIRECT_EMOJI_MAP.iter())
+                .find(|&&(_, pua)| pua == ch)
+            {
+                out.push_str(seq);
+                changed = true;
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// True for regional-indicator country flags (e.g. `🇺🇸`, `🇻🇦`, `🇻🇨`, `🇹🇿`, `🇪🇬`, `🇵🇸`)
+/// and ISO 3166-2 subdivision tag-sequence flags (`🏴󠁧󠁢󠁥󠁮󠁧󠁿`, `🏴󠁧󠁢󠁳󠁣󠁴󠁿`, `🏴󠁧󠁢󠁷󠁬󠁳󠁿`) that Windows'
+/// `Segoe UI Emoji` omits or collapses into letters / plain black flags.
+pub fn is_flag_emoji_glyph(s: &str) -> bool {
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if is_direct_flag_pua(c) => true,
+        (Some(a), Some(b)) if is_regional_indicator(a) && is_regional_indicator(b) => true,
+        (Some('\u{1F3F4}'), Some(b)) if is_tag_spec_char(b) => {
+            for c in chars {
+                if c == '\u{E007F}' {
+                    return true;
+                }
+                if !is_tag_spec_char(c) {
+                    return false;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Returns sorted, non-overlapping UTF-8 byte ranges for every regional-indicator country flag
+/// and ISO 3166-2 subdivision flag tag sequence (`🏴󠁧󠁢󠁥󠁮󠁧󠁿`, `🏴󠁧󠁢󠁳󠁣󠁴󠁿`, `🏴󠁧󠁢󠁷󠁬󠁳󠁿`) in `s`.
+pub fn find_flag_emoji_ranges(s: &str) -> Vec<Range<usize>> {
+    // Fast-path: regional indicators & U+1F3F4 start with 0xF0; direct PUA flags start with 0xF3.
+    if !s.as_bytes().iter().any(|&b| b == 0xF0 || b == 0xF3) {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let (start, ch) = chars[i];
+        if is_direct_flag_pua(ch) {
+            ranges.push(start..(start + ch.len_utf8()));
+            i += 1;
+            continue;
+        }
+        if is_regional_indicator(ch)
+            && i + 1 < chars.len()
+            && is_regional_indicator(chars[i + 1].1)
+        {
+            let (next_idx, next_ch) = chars[i + 1];
+            ranges.push(start..(next_idx + next_ch.len_utf8()));
+            i += 2;
+            continue;
+        }
+        if ch == '\u{1F3F4}' && i + 1 < chars.len() && is_tag_spec_char(chars[i + 1].1) {
+            let mut j = i + 1;
+            while j < chars.len() && is_tag_spec_char(chars[j].1) {
+                j += 1;
+            }
+            if j < chars.len() && chars[j].1 == '\u{E007F}' {
+                let (end_idx, end_ch) = chars[j];
+                ranges.push(start..(end_idx + end_ch.len_utf8()));
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
     }
     ranges
 }
 
+/// Computes sorted, non-overlapping `(byte_range, font_family)` overrides so:
+/// - Country & subdivision flags route through `flag_font_family()` (`Hushpeer Flags`)
+/// - Keycaps (`#️⃣`, `*️⃣`, `0️⃣..9️⃣`) and BMP VS16 emojis (`♠️`, `♥️`, `©️`, `‼️`, `↗️`, ...) —
+///   including full ZWJ sequences containing VS16 (`🙂‍↔️`, `❤️‍🔥`, `🏴‍☠️`, `🏳️‍🌈`) — route intact
+///   through the native color emoji font (`Segoe UI Emoji`) so the UI text font never steals them.
+fn find_emoji_font_overrides(
+    s: &str,
+    flag_family: &SharedString,
+    color_emoji_family: Option<&SharedString>,
+) -> Vec<(Range<usize>, SharedString)> {
+    if s.is_ascii() {
+        return Vec::new();
+    }
+    let has_flag_lead = s.as_bytes().iter().any(|&b| b == 0xF0 || b == 0xF3);
+    let has_vs_or_keycap =
+        color_emoji_family.is_some() && (s.contains('\u{FE0F}') || s.contains('\u{20E3}'));
+    if !has_flag_lead && !has_vs_or_keycap {
+        return Vec::new();
+    }
+
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let (start, ch) = chars[i];
+
+        // 0. Direct PUA subdivision flag glyph (England/Scotland/Wales)
+        if has_flag_lead && is_direct_flag_pua(ch) {
+            out.push((start..(start + ch.len_utf8()), flag_family.clone()));
+            i += 1;
+            continue;
+        }
+
+        // 1. Regional indicator country flag (2-char pair)
+        if has_flag_lead
+            && is_regional_indicator(ch)
+            && i + 1 < chars.len()
+            && is_regional_indicator(chars[i + 1].1)
+        {
+            let (next_idx, next_ch) = chars[i + 1];
+            out.push((start..(next_idx + next_ch.len_utf8()), flag_family.clone()));
+            i += 2;
+            continue;
+        }
+
+        // 2. Unmapped subdivision tag-sequence flag (fallback for any future ISO-3166-2 flag)
+        if has_flag_lead
+            && ch == '\u{1F3F4}'
+            && i + 1 < chars.len()
+            && is_tag_spec_char(chars[i + 1].1)
+        {
+            let mut j = i + 1;
+            while j < chars.len() && is_tag_spec_char(chars[j].1) {
+                j += 1;
+            }
+            if j < chars.len() && chars[j].1 == '\u{E007F}' {
+                let (end_idx, end_ch) = chars[j];
+                out.push((start..(end_idx + end_ch.len_utf8()), flag_family.clone()));
+                i = j + 1;
+                continue;
+            }
+        }
+
+        // 3. Whole emoji cluster scan (keeps ZWJ sequences atomic & fixes BMP VS16 / keycaps)
+        if has_vs_or_keycap {
+            let mut j = i + 1;
+            let mut saw_vs16 = false;
+            let mut saw_keycap = false;
+            let mut saw_zwj = false;
+
+            if j < chars.len() && is_skin_tone_modifier(chars[j].1) {
+                j += 1;
+            }
+            if j < chars.len() && chars[j].1 == '\u{FE0F}' {
+                saw_vs16 = true;
+                j += 1;
+            }
+            if j < chars.len() && chars[j].1 == '\u{20E3}' {
+                saw_keycap = true;
+                j += 1;
+            }
+            while j < chars.len() && chars[j].1 == '\u{200D}' {
+                saw_zwj = true;
+                j += 1;
+                if j < chars.len() {
+                    j += 1; // joined base char
+                    if j < chars.len() && is_skin_tone_modifier(chars[j].1) {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j].1 == '\u{FE0F}' {
+                        saw_vs16 = true;
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j].1 == '\u{20E3}' {
+                        saw_keycap = true;
+                        j += 1;
+                    }
+                }
+            }
+
+            if saw_keycap || (saw_vs16 && (ch <= '\u{3299}' || saw_zwj)) {
+                if let Some(emoji_fam) = color_emoji_family {
+                    let end = if j < chars.len() { chars[j].0 } else { s.len() };
+                    out.push((start..end, emoji_fam.clone()));
+                }
+                i = j;
+                continue;
+            }
+            if saw_zwj {
+                // Skip past intact non-VS16 ZWJ sequence without splitting it.
+                i = j;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+    out
+}
+
 /// Renders text inheriting parent style while routing country & subdivision flag sequences
-/// through the bundled COLR/CPAL vector flag font (zero overhead fast-path when no flags exist).
+/// through the bundled flag-only COLR/CPAL font and VS16 BMP / keycap emojis through the native
+/// color emoji font (zero overhead fast-path for plain ASCII / standard text).
 pub fn render_flag_text(text: impl Into<SharedString>) -> AnyElement {
     let text: SharedString = text.into();
-    let ranges = find_flag_emoji_ranges(&text);
-    if ranges.is_empty() {
-        text.into_any_element()
+    let display: SharedString = match map_subdivision_flags_for_display(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(mapped) => mapped.into(),
+    };
+    let flag_family = flag_font_family();
+    let color_emoji = color_emoji_font_family();
+    let overrides = find_emoji_font_overrides(&display, &flag_family, color_emoji.as_ref());
+    if overrides.is_empty() {
+        display.into_any_element()
     } else {
-        let family = flag_font_family();
-        // `with_highlights` splits `TextRun` boundaries at each flag span so
-        // `with_font_family_overrides` switches only the flag runs to `Twemoji Mozilla`.
-        let split_highlights: Vec<_> = ranges
+        // `with_highlights` splits `TextRun` boundaries at each emoji span so
+        // `with_font_family_overrides` switches only those runs to their target color font.
+        let split_highlights: Vec<_> = overrides
             .iter()
-            .cloned()
-            .map(|r| (r, HighlightStyle::default()))
+            .map(|(r, _)| (r.clone(), HighlightStyle::default()))
             .collect();
-        StyledText::new(text)
+        StyledText::new(display)
             .with_highlights(split_highlights)
-            .with_font_family_overrides(ranges.into_iter().map(move |r| (r, family.clone())))
+            .with_font_family_overrides(overrides)
             .into_any_element()
     }
 }
@@ -169,11 +526,97 @@ pub fn init_hushpeer(cx: &mut App, controller: ThemeController) {
         .unwrap_or_else(|| "Bricolage Grotesque".to_string());
     let detected_flag = names
         .iter()
-        .find(|n| n.contains("Twemoji"))
+        .find(|n| n.contains("Hushpeer Flags"))
         .cloned()
-        .unwrap_or_else(|| "Twemoji Mozilla".to_string());
+        .unwrap_or_else(|| "Hushpeer Flags".to_string());
+    let detected_color_emoji = ["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"]
+        .into_iter()
+        .find_map(|preferred| {
+            names
+                .iter()
+                .find(|n| n.eq_ignore_ascii_case(preferred))
+                .cloned()
+                .map(SharedString::from)
+        });
     let _ = RESOLVED_FUNKY_FAMILY.set(detected_funky.into());
     let _ = RESOLVED_BRAND_FAMILY.set(detected_brand.into());
     let _ = RESOLVED_FLAG_FAMILY.set(detected_flag.into());
+    let _ = RESOLVED_COLOR_EMOJI_FAMILY.set(detected_color_emoji);
     theme::init_component_theme(controller.scheme(), controller.scale, cx);
+}
+
+#[cfg(test)]
+mod emoji_font_tests {
+    use super::*;
+
+    #[test]
+    fn detects_regional_and_subdivision_flags() {
+        assert!(is_flag_emoji_glyph("🇺🇸"));
+        assert!(is_flag_emoji_glyph("🇻🇦"));
+        assert!(is_flag_emoji_glyph("🏴󠁧󠁢󠁥󠁮󠁧󠁿"));
+        assert!(is_flag_emoji_glyph("🏴󠁧󠁢󠁳󠁣󠁴󠁿"));
+        assert!(is_flag_emoji_glyph("🏴󠁧󠁢󠁷󠁬󠁳󠁿"));
+        assert!(!is_flag_emoji_glyph("🏴"));
+        assert!(!is_flag_emoji_glyph("🏴‍☠️"));
+        assert!(!is_flag_emoji_glyph("🏳️‍🌈"));
+        assert!(!is_flag_emoji_glyph("😀"));
+    }
+
+    #[test]
+    fn finds_adjacent_country_and_subdivision_flag_ranges() {
+        let s = "Hi 🇻🇦🇻🇨🇹🇿 and 🏴󠁧󠁢󠁥󠁮󠁧󠁿🏴󠁧󠁢󠁳󠁣󠁴󠁿🏴󠁧󠁢󠁷󠁬󠁳󠁿 🏴‍☠️";
+        let ranges = find_flag_emoji_ranges(s);
+        let slices: Vec<&str> = ranges.iter().map(|r| &s[r.clone()]).collect();
+        assert_eq!(slices, vec!["🇻🇦", "🇻🇨", "🇹🇿", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "🏴󠁧󠁢󠁳󠁣󠁴󠁿", "🏴󠁧󠁢󠁷󠁬󠁳󠁿"]);
+    }
+
+    #[test]
+    fn overrides_keep_zwj_atomic_and_route_keycaps_and_flags() {
+        let flag_fam: SharedString = "Hushpeer Flags".into();
+        let emoji_fam: SharedString = "Segoe UI Emoji".into();
+        let s = "ok 🇻🇦 🏴󠁧󠁢󠁥󠁮󠁧󠁿 🏴‍☠️ 1️⃣ ©️ ♠️ 🙂‍↔️ ❤️‍🔥";
+        let ov = find_emoji_font_overrides(s, &flag_fam, Some(&emoji_fam));
+        let pairs: Vec<(&str, &str)> = ov
+            .iter()
+            .map(|(r, f)| (&s[r.clone()], f.as_ref()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("🇻🇦", "Hushpeer Flags"),
+                ("🏴󠁧󠁢󠁥󠁮󠁧󠁿", "Hushpeer Flags"),
+                ("🏴‍☠️", "Segoe UI Emoji"),
+                ("1️⃣", "Segoe UI Emoji"),
+                ("©️", "Segoe UI Emoji"),
+                ("♠️", "Segoe UI Emoji"),
+                ("🙂‍↔️", "Segoe UI Emoji"),
+                ("❤️‍🔥", "Segoe UI Emoji"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ascii_fast_path_returns_empty() {
+        let flag_fam: SharedString = "Hushpeer Flags".into();
+        let emoji_fam: SharedString = "Segoe UI Emoji".into();
+        assert!(find_emoji_font_overrides("Hello 123 #tag *bold*", &flag_fam, Some(&emoji_fam)).is_empty());
+        assert!(find_emoji_font_overrides("Copyright © 2026", &flag_fam, Some(&emoji_fam)).is_empty());
+    }
+
+    #[test]
+    fn input_emoji_roundtrip_preserves_zwj_and_standard_unicode() {
+        let raw = "Hi 123 © 🇻🇦 🏴󠁧󠁢󠁥󠁮󠁧󠁿🏴󠁧󠁢󠁳󠁣󠁴󠁿🏴󠁧󠁢󠁷󠁬󠁳󠁿 🏴‍☠️ 1️⃣#️⃣©️♠️ ↔️ 🙂‍↔️ 🩷";
+        let enc = encode_emojis_for_input(raw);
+        assert!(enc.contains('\u{F0001}'));
+        assert!(enc.contains('\u{F0002}'));
+        assert!(enc.contains('\u{F0003}'));
+        assert!(enc.contains('\u{F001E}')); // 1️⃣
+        assert!(enc.contains('\u{F0016}')); // standalone ↔️
+        assert!(enc.contains("🙂\u{200D}↔️")); // ZWJ 🙂‍↔️ untouched!
+        assert!(enc.contains("🏴\u{200D}☠️")); // Pirate flag untouched!
+        assert!(enc.contains("Hi 123 © ")); // Plain digits & © untouched!
+        assert_eq!(decode_emojis_from_input(&enc), raw);
+        // Idempotent re-encoding
+        assert!(matches!(encode_emojis_for_input(&enc), Cow::Borrowed(_)));
+    }
 }

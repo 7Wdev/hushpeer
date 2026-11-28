@@ -11,7 +11,10 @@ use crate::emoji_data::{
     EmojiEntry, SKIN_TONES, apply_skin_tone, emoji_categories, lookup_emoji_name, search_emojis,
 };
 use crate::frame_pace;
-use crate::{flag_font_family, funky_font_family, is_flag_emoji_glyph};
+use crate::{
+    color_emoji_font_family, decode_emojis_from_input, display_flag_glyph, flag_font_family,
+    funky_font_family, is_flag_emoji_glyph,
+};
 use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
 use gpui_base::{Easing, Transition, transition};
@@ -363,7 +366,7 @@ pub fn render_floating_composer(
                                                         .text_color(color(
                                                             ColorRole::ON_SURFACE_VARIANT,
                                                         ))
-                                                        .child(snippet),
+                                                        .child(crate::render_flag_text(snippet)),
                                                 ),
                                         )
                                         .child(
@@ -538,7 +541,7 @@ fn render_emoji_studio(
     let settled = reveal_t >= 0.995 && (spring_t - 1.0).abs() < 0.005;
     let cat_idx = app.emoji_cat_idx.min(categories.len().saturating_sub(1));
     let cat = &categories[cat_idx];
-    let query = app.emoji_search_state.read(cx).value().to_string();
+    let query = decode_emojis_from_input(&app.emoji_search_state.read(cx).value()).into_owned();
     let searching = !query.trim().is_empty();
     let search_results = if searching {
         search_emojis(&query)
@@ -942,7 +945,14 @@ fn render_emoji_studio(
                 .px(px(12.0))
                 .pt(px(12.0))
                 .pb(px(6.0))
-                .child(div().flex_1().min_w_0().opacity(search_bar_a).child(search_field))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(flag_font_family())
+                        .opacity(search_bar_a)
+                        .child(search_field),
+                )
                 .child(
                     div().opacity(close_btn_a).child(
                         IconButton::new("close-emoji-picker", Symbol::CLOSE, "Close emoji picker")
@@ -1019,10 +1029,16 @@ fn render_emoji_studio(
                                 .rounded(px(10.0))
                                 .bg(card_bg)
                                 .text_size(px(20.0))
-                                .when(is_flag_emoji_glyph(preview_glyph.as_ref()), |d| {
-                                    d.font_family(flag_font_family())
+                                .map(|d| {
+                                    if is_flag_emoji_glyph(preview_glyph.as_ref()) {
+                                        d.font_family(flag_font_family())
+                                    } else if let Some(emoji_fam) = color_emoji_font_family() {
+                                        d.font_family(emoji_fam)
+                                    } else {
+                                        d
+                                    }
                                 })
-                                .child(preview_glyph),
+                                .child(display_flag_glyph(preview_glyph.as_ref()).into_owned()),
                         )
                         .child(
                             div()
@@ -1148,6 +1164,7 @@ fn render_emoji_studio(
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.emoji_cat_idx = i;
+                                    this.hovered_emoji = None;
                                     this.emoji_scroll.set_offset(point(px(0.0), px(0.0)));
                                     if !this.emoji_search_state.read(cx).value().is_empty() {
                                         this.emoji_search_state
@@ -1281,6 +1298,7 @@ fn emoji_cell(
 ) -> Stateful<Div> {
     let glyph_click = glyph.clone();
     let glyph_hover: SharedString = glyph.clone().into();
+    let glyph_display = display_flag_glyph(&glyph).into_owned();
     let name_hover: SharedString = name.into();
 
     let float_dy = (1.0 - cell_alpha) * 5.0;
@@ -1300,10 +1318,16 @@ fn emoji_cell(
         .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
         .active(|s| s.bg(color(ColorRole::SECONDARY_CONTAINER)))
         .text_size(px(21.5))
-        .when(is_flag_emoji_glyph(&glyph), |d| {
-            d.font_family(flag_font_family())
+        .map(|d| {
+            if is_flag_emoji_glyph(&glyph) {
+                d.font_family(flag_font_family())
+            } else if let Some(emoji_fam) = color_emoji_font_family() {
+                d.font_family(emoji_fam)
+            } else {
+                d
+            }
         })
-        .child(glyph)
+        .child(glyph_display)
         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             if *hovered {
                 this.hovered_emoji = Some((glyph_hover.clone(), name_hover.clone()));
@@ -1691,6 +1715,7 @@ fn render_normal_floating_toolbar(
             div()
                 .flex_1()
                 .min_w_0()
+                .font_family(flag_font_family())
                 .text_color(color(ColorRole::ON_SURFACE))
                 .child(
                     Input::new(&app.composer_state)

@@ -364,8 +364,12 @@ impl HushpeerApp {
         let dialog_desc_state = cx.new(|cx| InputState::new(window, cx));
         let add_member_state = cx.new(|cx| InputState::new(window, cx));
 
-        cx.subscribe_in(&emoji_search_state, window, |this, _, event: &InputEvent, _, cx| {
+        cx.subscribe_in(&emoji_search_state, window, |this, state, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
+                let cur = state.read(cx).value().to_string();
+                if let std::borrow::Cow::Owned(enc) = crate::encode_emojis_for_input(&cur) {
+                    state.update(cx, |s, cx| s.set_value(enc, window, cx));
+                }
                 this.emoji_scroll.set_offset(point(px(0.0), px(0.0)));
                 cx.notify();
             }
@@ -386,8 +390,12 @@ impl HushpeerApp {
         })
         .detach();
 
-        cx.subscribe_in(&search_query_state, window, |_, _, event: &InputEvent, _, cx| {
+        cx.subscribe_in(&search_query_state, window, |_, state, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
+                let cur = state.read(cx).value().to_string();
+                if let std::borrow::Cow::Owned(enc) = crate::encode_emojis_for_input(&cur) {
+                    state.update(cx, |s, cx| s.set_value(enc, window, cx));
+                }
                 cx.notify();
             }
         })
@@ -396,8 +404,14 @@ impl HushpeerApp {
         cx.subscribe_in(
             &in_chat_search_state,
             window,
-            |this, _, event: &InputEvent, _, cx| {
+            |this, state, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    if matches!(event, InputEvent::Change) {
+                        let cur = state.read(cx).value().to_string();
+                        if let std::borrow::Cow::Owned(enc) = crate::encode_emojis_for_input(&cur) {
+                            state.update(cx, |s, cx| s.set_value(enc, window, cx));
+                        }
+                    }
                     this.run_in_chat_search(cx);
                 }
             },
@@ -407,11 +421,15 @@ impl HushpeerApp {
         cx.subscribe_in(
             &composer_state,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
+            |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => {
                     this.send_current_message(window, cx);
                 }
                 InputEvent::Change => {
+                    let cur = state.read(cx).value().to_string();
+                    if let std::borrow::Cow::Owned(enc) = crate::encode_emojis_for_input(&cur) {
+                        state.update(cx, |s, cx| s.set_value(enc, window, cx));
+                    }
                     cx.notify();
                 }
                 _ => {}
@@ -633,8 +651,9 @@ impl HushpeerApp {
         self.recent_emojis.retain(|e| e != &shared);
         self.recent_emojis.insert(0, shared);
         self.recent_emojis.truncate(16);
+        let inserted = crate::encode_emojis_for_input(&glyph).into_owned();
         self.composer_state.update(cx, |s, cx| {
-            s.insert(&glyph, window, cx);
+            s.insert(&inserted, window, cx);
             s.focus(window, cx);
         });
         cx.notify();
@@ -1281,7 +1300,8 @@ impl HushpeerApp {
     }
 
     pub fn send_current_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.composer_state.read(cx).value().to_string();
+        let raw_buf = self.composer_state.read(cx).value().to_string();
+        let raw = crate::decode_emojis_from_input(&raw_buf).into_owned();
         let trimmed = raw.trim().to_string();
         let attachments = std::mem::take(&mut self.staged_attachments);
 
@@ -1512,7 +1532,8 @@ impl HushpeerApp {
     }
 
     pub fn run_in_chat_search(&mut self, cx: &mut Context<Self>) {
-        let query = self.in_chat_search_state.read(cx).value().to_string();
+        let raw_q = self.in_chat_search_state.read(cx).value().to_string();
+        let query = crate::decode_emojis_from_input(&raw_q).into_owned();
         let t0 = Instant::now();
         if let Some(conv) = self.store.conv(self.active_conv) {
             self.search_hits = search_conversation(&self.store.arena, &conv.messages, &query, 500);
@@ -1701,8 +1722,10 @@ impl HushpeerApp {
     }
 
     pub fn submit_new_chat_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.dialog_name_state.read(cx).value().to_string();
-        let desc = self.dialog_desc_state.read(cx).value().to_string();
+        let name = crate::decode_emojis_from_input(&self.dialog_name_state.read(cx).value())
+            .into_owned();
+        let desc = crate::decode_emojis_from_input(&self.dialog_desc_state.read(cx).value())
+            .into_owned();
         let members = std::mem::take(&mut self.dialog_selected_members);
         let new_id = if self.new_chat_is_group {
             self.store.create_group_chat(&name, &desc, members)
@@ -1715,7 +1738,8 @@ impl HushpeerApp {
     }
 
     pub fn submit_add_member(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.add_member_state.read(cx).value().to_string();
+        let name = crate::decode_emojis_from_input(&self.add_member_state.read(cx).value())
+            .into_owned();
         if !name.trim().is_empty() {
             let old_len = self
                 .store

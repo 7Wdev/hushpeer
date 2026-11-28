@@ -1000,16 +1000,22 @@ pub fn render_info_drawer(
                                                     .items_center()
                                                     .w_full()
                                                     .gap(px(8.0))
-                                                    .child(div().flex_1().min_w_0().child(
-                                                        TextField::new(
-                                                            "add-member-field",
-                                                            &app.add_member_state,
-                                                        )
-                                                        .w_full()
-                                                        .outlined()
-                                                        .density(TextFieldDensity::Compact)
-                                                        .placeholder("Add member name"),
-                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .font_family(crate::flag_font_family())
+                                                            .child(
+                                                                TextField::new(
+                                                                    "add-member-field",
+                                                                    &app.add_member_state,
+                                                                )
+                                                                .w_full()
+                                                                .outlined()
+                                                                .density(TextFieldDensity::Compact)
+                                                                .placeholder("Add member name"),
+                                                            ),
+                                                    )
                                                     .child(
                                                         IconButton::new(
                                                             "add-member-btn",

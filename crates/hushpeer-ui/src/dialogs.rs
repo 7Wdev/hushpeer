@@ -116,30 +116,40 @@ pub fn render_new_chat_dialog(
                         ),
                 )
                 .child(
-                    TextField::new("dialog-name-input", &app.dialog_name_state)
+                    div()
                         .w_full()
-                        .outlined()
-                        .label(if is_group { "Group name" } else { "Contact name" })
-                        .placeholder(if is_group {
-                            "e.g. Late Night Vinyl"
-                        } else {
-                            "e.g. Jordan Lee"
-                        }),
+                        .font_family(crate::flag_font_family())
+                        .child(
+                            TextField::new("dialog-name-input", &app.dialog_name_state)
+                                .w_full()
+                                .outlined()
+                                .label(if is_group { "Group name" } else { "Contact name" })
+                                .placeholder(if is_group {
+                                    "e.g. Late Night Vinyl"
+                                } else {
+                                    "e.g. Jordan Lee"
+                                }),
+                        ),
                 )
                 .child(
-                    TextField::new("dialog-desc-input", &app.dialog_desc_state)
+                    div()
                         .w_full()
-                        .outlined()
-                        .label(if is_group {
-                            "Group description"
-                        } else {
-                            "Handle (optional)"
-                        })
-                        .placeholder(if is_group {
-                            "Shared photos, setlists & tracks"
-                        } else {
-                            "@jordan"
-                        }),
+                        .font_family(crate::flag_font_family())
+                        .child(
+                            TextField::new("dialog-desc-input", &app.dialog_desc_state)
+                                .w_full()
+                                .outlined()
+                                .label(if is_group {
+                                    "Group description"
+                                } else {
+                                    "Handle (optional)"
+                                })
+                                .placeholder(if is_group {
+                                    "Shared photos, setlists & tracks"
+                                } else {
+                                    "@jordan"
+                                }),
+                        ),
                 )
                 .when(is_group, |d| {
                     d.child(
