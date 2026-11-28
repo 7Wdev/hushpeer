@@ -1,6 +1,6 @@
 # Hushpeer — High-Level Design (HLD)
 
-Status: planning baseline, v1.0 (2026-11-28). Audience: the implementing agent and human reviewers.
+Status: planning baseline, v1.1 (2026-11-28; consistency pass after decisions D9–D20). Audience: the implementing agent and human reviewers. Implementation workflow: `CLAUDE.md` and `docs/briefs/`.
 Scope: everything below the UI. The existing GPUI crates (`hushpeer-ui`, `hushpeer-desktop`, `hushpeer-mobile`) are untouched by this design except for one integration seam (§15).
 
 Normative words: **MUST**, **MUST NOT**, **SHOULD** are requirements on the implementation. All constants are initial values, collected in §17, and live in one file (`hp-wire/src/consts.rs`).
@@ -27,9 +27,14 @@ A messenger (1:1 and group text, images, video, voice notes, voice/video calls) 
 | D10 | First contact while the inviter is offline | Must work. The data needed to start a conversation is cached when the invite is created, and requests are held by nodes until the inviter's device is next reachable (§5.3, §7.4, §7.5). |
 | D11 | Invite kinds | Both: single-use links (default; accepted automatically, no confirmation by the inviter) and reusable links (revocable; the inviter confirms each request). |
 | D12 | Blocking | Any account can be blocked: a contact, a group member or a requester (§5.6). |
+| D13 | Abuse of reusable links | Genuine requests must not be lost to a flood, and names chosen by unknown requesters must not be pushed at the inviter (§5.3). Mutual-contact proof is on by default. |
 | D14 | Group administration | Admin role. Admins can change the group picture, name and description, add admins, remove members, mute members, and make the group read-only for non-admins (§10.4). |
 | D15 | Joining groups | By direct add of a contact, and by group invite links (§10.5). |
-| D13 | Abuse of reusable links | Genuine requests must not be lost to a flood, and names chosen by unknown requesters must not be pushed at the inviter (§5.3). |
+| D16 | Path upgrade | A connection that started on a slower path must move to a faster one when it becomes available, without audible or visible interruption (§7.6). |
+| D17 | Contribution | Mandatory for every user: no switch to turn relaying, carrying or mailbox duty off. The app adapts automatically to battery, charging, heat and metered data (§7.4). |
+| D18 | Message features in v1 | Replies, reactions, edit, delete for everyone, forward, link previews built by the sending device, delivered and read receipts (read on by default, can be turned off), typing indicator on live paths only, disappearing messages off by default with a per-chat timer (§6.5). |
+| D19 | Attachments | Images, videos and voice notes only; no general files. Maximum 4 GB (§11). |
+| D20 | Mailboxes | Automatic and mutual with no prompts; 100 MB per owner (§8.4). |
 
 ### 1.2 Requirements that cannot be met exactly as stated
 
@@ -82,7 +87,7 @@ Conclusions: (a) CPU is never the bottleneck, including on phone efficiency core
 | | **hush** | **99.6%** | 34 min | 20.3 |
 | | epidemic flooding | 100% | 6 min | 92.6 |
 
-Conclusions: plain spray-and-wait is sufficient when people are close; it fails across communities. Contact mailboxes plus blinded-tag steering recover almost all of the gap to flooding at about a third of its cost and without exposing recipient identity. It is slower than PRoPHET; that is the price of not publishing encounter histories. The model is simplified (static online set, ideal radios, no buffer limits), so use the numbers as relative comparisons. `hp-sim` (M2) MUST reproduce this ordering.
+Conclusions: plain spray-and-wait is sufficient when people are close; it fails across communities. Contact mailboxes plus blinded-tag steering recover almost all of the gap to flooding at about a third of its cost and without exposing recipient identity. It is slower than PRoPHET; that is the price of not publishing encounter histories. The model is simplified (static online set, ideal radios, no buffer limits), so use the numbers as relative comparisons. T2 used idealised encounter timers; the mechanism actually specified (blinded filters and heard sketches) was simulated afterwards and matches it: 98.8% delivered at 25.9 transmissions per message with 0% online. That result, the parameter sweep, the per-contact decision cost on the phone (under 4 ms with a full relay store) and the path-selection tests are in `docs/ALGORITHMS.md` §0.1. `hp-sim` (M2) MUST reproduce them.
 
 **T3. Multi-carrier file delivery** (file split into K pieces, each carrier holds C pieces, carriers arrive at random).
 
@@ -183,14 +188,16 @@ root_seed (32 B, random; optionally shown as 24 BIP-39 words)
 per device (random, never leaves the device):
  ├─ DSK   device signing key         Ed25519 + ML-DSA-65   signs prekeys, group ops
  ├─ DIK   device identity KEM key    X-Wing                authenticates sessions
- ├─ SPK   signed prekey              X-Wing, rotated every 7 days
- └─ OPK   one-time prekeys           X25519, batch of 100, replenished through sessions
+ └─ SPK   signed prekey              X-Wing, rotated every 7 days, previous one kept 7 more days
+        (no one-time prekeys: with no server there is nowhere to publish and consume them)
 
 per account, random, shared with contacts over sessions:
  ├─ tag_key        derives routing tags (§8.1)            rotated when a contact is removed or blocked
  ├─ addr_key       derives DHT presence keys (§7.2)       rotated together with tag_key
  └─ intro_key      mutual-contact proofs (§5.3)           rotated together with tag_key
 ```
+
+`tag_key`, `addr_key`, `intro_key` and the mailbox keys `mbox_key_i` (§8.4) are called the **address key set**. They are held by every device of the account, always rotate together, and the new set is sent to all remaining contacts in one message.
 
 - `account_id = BLAKE3(suite_id ‖ AIK_ed_pub ‖ AIK_mldsa_pub)`, 32 B. This is the only identifier. No phone number, e-mail, username or directory exists anywhere.
 - **Device manifest**: `{account_id, version: u64, devices: [{device_id: 16 B, DSK_pub, DIK_pub, SPK_pub, spk_sig, added_at}], revoked: [device_id], sig_AIK}`. Higher version wins. Manifests are distributed over existing sessions and are fetchable by content hash from any contact or group member.
@@ -208,7 +215,7 @@ No contact can be reached without first exchanging an invite, so unsolicited mes
 
 | Method | Carried data | Verification |
 |---|---|---|
-| QR, in person, both scan | `account_id`, 16 B one-time invite token, link hints (BLE service data, LAN address) | Mutual scan = verified. |
+| QR, in person, both scan | Same content as an invite link (`kind`, `account_id`, `invite_seed`) plus link hints (BLE service data, LAN address) | Mutual scan = verified. A QR scanned by one side only, or a printed reusable QR, is treated exactly like a link. |
 | Invite link `hushpeer://i/…` sent over any other channel | `account_id`, 32 B `invite_seed`, expiry, up to 4 DHT node addresses | Unverified until a 6-word / 12-digit safety code is compared. |
 | Nearby | BLE discovery, then both users confirm the same 6-digit code (short authentication string over the handshake transcript) | Verified. |
 
@@ -245,7 +252,7 @@ The invitee fetches the bundle from whichever source answers first, runs the ses
 | Reply address | `reply_tag` derived from the seed | A random 8 B tag chosen by each requester and carried inside the sealed request, so requesters cannot observe each other |
 | Where the bundle is cached | Anchors, mailboxes, DHT | Anchors and mailboxes only; DHT only when it can be published through a mix-circuit exit |
 | Live connection during first contact | Yes (`invite_knock`, `invite_onion_key`) | No: requests travel only as held bundles (tag delivery, mailboxes, mesh) |
-| Request cost | 18-bit postage | Memory-hard work that escalates on retry (below) |
+| Request cost | 22-bit postage | Memory-hard work that escalates on retry (below) |
 
 Reasons for the reusable column: a reusable link may be public, so anyone holding it must not be able to learn the inviter's IP address. Therefore no knock announcement and no direct connection before acceptance, and a publicly reachable inviter MUST register a reusable `invite_tag` with a relay other than itself. Because the tag is long-lived, the inviter renews its hold reservations (maximum 7 days each) whenever it is online; if it stays offline longer than that, requesters' devices keep retrying and the link works again when it returns.
 
@@ -269,9 +276,9 @@ Revoking a reusable link deletes its prekeys, cancels its reservations and remov
 
 ### 5.4 Multi-device
 
-- Linking: the existing device shows a QR (ephemeral X-Wing public-key hash + LAN/BLE hints). The new device connects directly, runs HLink (§7.1) bound to that hash, generates its own device keys, and receives: a new manifest that includes it, the wrapped AIK and `root_seed`, `tag_key`, `addr_key`, contacts, groups, and (optionally) message history as a database snapshot sent as a flow.
+- Linking: the existing device shows a QR (ephemeral X-Wing public-key hash + LAN/BLE hints). The new device connects directly, runs HLink (§7.1) bound to that hash, generates its own device keys, and receives: a new manifest that includes it, the wrapped AIK and `root_seed`, the address key set, contacts, blocklist, groups, active invite links, settings, and (optionally) message history as a database snapshot sent as a flow.
 - Every device is its own ratchet endpoint. Senders encrypt to every device in the recipient's manifest and to their own other devices (§6.3).
-- Revocation: any device, after user authentication, publishes manifest `version+1` without the lost device and rotates `tag_key`/`addr_key`. Contacts drop sessions with the revoked device on receipt. Groups rotate sender keys (§10.2).
+- Revocation: any device, after user authentication, publishes manifest `version+1` without the lost device, rotates the address key set and re-issues active invite links' prekeys. Contacts drop sessions with the revoked device on receipt. Groups rotate sender keys (§10.2).
 - "Moving to a new phone" is linking followed by revoking the old device.
 
 ### 5.5 Recovery
@@ -283,7 +290,7 @@ Revoking a reusable link deletes its prekeys, cancels its reservations and remov
 | Old device lost, no phrase | Trusted-contact approval | As above, after a waiting period. |
 | Nothing enabled | — | Account is lost. New account; contacts see a new identity. |
 
-**Account-state backup.** A compact encrypted blob (contact list with their `account_id`, `tag_key`, `addr_key`; group IDs and secrets; own `tag_key`/`addr_key`; mailbox assignments; no messages), encrypted under `backup_key`, versioned, about 150 B per contact. It is replicated to the user's mailboxes (§8.4) and to guardians. A recovering device has only `root_seed`, so it cannot yet compute its old `tag_key` or find its mailboxes. Therefore a **recovery tag** and a **recovery DHT key** are derived from `root_seed` itself: mailboxes hold the blob addressed to the recovery tag (on radio links and through their anchors), and the recovering device listens for that tag and publishes a presence record under the recovery key so mailboxes can push the blob to it.
+**Account-state backup.** A compact encrypted blob (contact list with each contact's `account_id` and address key set; own address key set; group IDs and secrets; mailbox assignments; blocklist; reusable invite link seeds; settings; no messages), encrypted under `backup_key`, versioned, about 150 B per contact. It is replicated to the user's mailboxes (§8.4) and to guardians. A recovering device has only `root_seed`, so it cannot yet compute its old `tag_key` or find its mailboxes. Therefore a **recovery tag** and a **recovery DHT key** are derived from `root_seed` itself: mailboxes hold the blob addressed to the recovery tag (on radio links and through their anchors), and the recovering device listens for that tag and publishes a presence record under the recovery key so mailboxes can push the blob to it.
 
 **Trusted-contact recovery.** The user picks n guardians and a threshold t (default 3 of 5). `root_seed` is encrypted under `K = HKDF(K_shamir ‖ Argon2id(recovery_passphrase or empty))`; `K_shamir` is split with Shamir t-of-n; each guardian stores one share and the ciphertext. To recover, the new device creates a fresh temporary identity and asks guardians in person or over any channel; each guardian's app shows the request and, once the guardian approves, **starts a 48 h timer**, immediately notifies all devices and all contacts of the account, and releases the share only when the timer ends without a veto from an existing device. Limits, stated plainly: t colluding guardians with modified apps can skip the timer; the optional passphrase is then the only remaining barrier. The UI MUST say this when the feature is enabled.
 
@@ -313,12 +320,12 @@ Limit: a block binds an account, not a person. Someone blocked can create a new 
 A PQXDH-shaped handshake between two devices, using keys from manifests:
 
 ```
-A → B :  EK_A (X25519 eph), ct = XWing.Encaps(SPK_B), ct2 = XWing.Encaps(DIK_B), [OPK id], AEAD(first message)
-SK = HKDF( DH(EK_A, SPK_B.x25519) ‖ DH(EK_A, OPK_B) ‖ ss(ct) ‖ ss(ct2) ‖ DH(DIK_A.x25519, SPK_B.x25519) ‖ psk_invite? )
+A → B :  EK_A (X25519 eph), ct = XWing.Encaps(SPK_B), ct2 = XWing.Encaps(DIK_B), spk_id, AEAD(first message)
+SK = HKDF( DH(EK_A, SPK_B.x25519) ‖ ss(ct) ‖ ss(ct2) ‖ DH(DIK_A.x25519, SPK_B.x25519) ‖ psk_invite? )
      transcript-bound to both manifests' hashes
 ```
 
-B authenticates A through the DIK term and through A's manifest signature chain; A authenticates B through `ct2`. Authentication is KEM/DH-based (deniable), not signature-based. Because every relationship starts from an invite or a group, prekeys travel inside manifests; **there is no prekey server and none is needed**. The setup message is about 2.4 KB (five bundles on Bluetooth, once per device pair).
+B authenticates A through the DIK term and through A's manifest signature chain; A authenticates B through `ct2`. Authentication is KEM/DH-based (deniable), not signature-based. Because every relationship starts from an invite or a group, prekeys travel inside manifests; **there is no prekey server and none is needed**. There are no one-time prekeys, so the first message's forward secrecy is bounded by the prekey's lifetime until the first reply advances the ratchet. For first contact through an invite (§5.3) the invite prekey takes the place of `SPK_B`, the keys come from the invite bundle instead of a manifest, and `invite_psk` is mixed in. The setup message is about 2.4 KB (five bundles on Bluetooth, once per device pair).
 
 ### 6.2 Ratchet
 
@@ -335,6 +342,24 @@ libsignal's implementation is AGPL-3.0 and this workspace is MIT; do not copy or
 ### 6.4 Ordering and history
 
 Each conversation is a hash-linked causal graph: every message names up to 4 predecessor message IDs (8 B truncated hashes). This gives a consistent order after network splits merge, lets a device detect and request gaps from any device that has them (the peer's or its own), and is the basis of group state (§10).
+
+### 6.5 Message content and features (D18)
+
+Every item below is a typed message inside the ratchet (or the group sender-key channel), so it inherits encryption, ordering, multi-device fan-out and store-and-forward delivery.
+
+| Feature | Behaviour |
+|---|---|
+| Text, image, video, voice note | §11 for media. |
+| Reply | Carries the target `message_id` and a 64 B excerpt, so it renders even if the target has not arrived. |
+| Reaction | `{target message_id, emoji, add \| remove}`; one reaction per account per emoji per message; latest in causal order wins. |
+| Edit | `{target, new body}` from the original sender only, within 24 h of the original; receivers show "edited" and keep no earlier versions. An edit that arrives before its target is held until the target arrives. |
+| Delete for everyone | `{target}` from the original sender, or from a group admin for any message in that group. Receivers remove body and media and show a "deleted" marker. Best-effort: it cannot reach a device that never comes back, and a modified app can ignore it; the UI says so on first use. |
+| Forward | Re-sent as a new message. Media is re-encrypted under a new content key, so the two conversations share no identifier. No "forwarded from" identity is attached. |
+| Delivered receipt | Always sent: it is the acknowledgement that lets carriers and mailboxes purge copies (§8.4). |
+| Read receipt | On by default; a user can turn it off, and then also stops seeing others' read state. In groups, shown as a count with a per-member list. |
+| Typing indicator | Sent only when a live flow to the peer exists; never as a bundle. Follows the read-receipt setting. |
+| Disappearing messages | Off by default. Any party in a 1:1 chat, or an admin in a group, sets a timer from 1 hour to 4 weeks with a control message; the timer starts at read time on receivers and send time on the sender. Users can set a personal default for new chats. Best-effort in the same sense as delete. |
+| Link preview | **Built by the sending device** (owner decision). When the user enters a link, the sender's app fetches the page's title, description and one image, shows the preview in the composer where the user can remove it, and sends it inside the encrypted message: title and description as text, the image as a PRM L1 object (§11). A device that receives a message MUST NOT make any network request because of its content; it renders only what the message carries. Fetch rules on the sender: HTTPS only; no cookies, no scripts, generic user agent; at most 1 MB and 5 s; the target and every redirect must resolve to a public address (never loopback, private or link-local), so a pasted link cannot pull local-network content into a message. On by default; a setting turns it off. The website sees the sender's IP address, as it would if the sender opened the link. |
 
 ---
 
@@ -380,7 +405,7 @@ Each device publishes one BEP-44 mutable item per 6-hour epoch.
 
 ### 7.3 Connecting two devices: the race
 
-To open a flow to a contact device, start these in parallel and keep the first that completes the HLink/QUIC handshake; cancel the rest.
+To open a flow to a contact device, start these in parallel. The flow begins on the first that completes the HLink/QUIC handshake. The remaining attempts that could yield a better path are **not** cancelled: they continue, and the flow moves to a better path when one is established (§7.6).
 
 | Tier | Method | Expected time | Works when |
 |---|---|---|---|
@@ -398,7 +423,21 @@ NAT behaviour is classified at start-up by comparing the reflexive ports reporte
 
 ### 7.4 Anchors and the relay swarm
 
-- A device that is **publicly reachable** (open IPv6, successful port mapping, or full-cone NAT verified by an unsolicited probe from a peer) and on unmetered power/network offers the **relay role**. Desktops are the typical case. The role is on by default and has a bandwidth cap (default 256 kbit/s, 2 GB/day).
+- A device that is **publicly reachable** (open IPv6, successful port mapping, or full-cone NAT verified by an unsolicited probe from a peer) takes the **relay role**. Desktops are the typical case.
+- **Contribution is mandatory and automatic (D17).** There is no setting to turn relaying, carrying or mailbox duty off. The policy engine in `hp-node` decides how much a device contributes from its current state; the settings screen shows what the device is contributing and why, read-only.
+
+| Device state | Internet relaying for others (anchor, mix hop, data relay, holding) | Radio carriage (§8.4) | Mailbox duty |
+|---|---|---|---|
+| Charging, or battery ≥ 50%; unmetered network | Full, capped at 256 kbit/s and 2 GB/day (relay role only if publicly reachable) | Full | Full |
+| Battery 20–50%, not charging | Signalling and holding only; no data relay, no mix hop | Full | Full |
+| Battery < 20%, OS battery saver on, or thermal throttling | Paused | Paused; own traffic only | Hold what is stored; no transfers |
+| Metered network (mobile data, metered Wi-Fi) | Yes (owner decision): same duties as unmetered, under the metered caps (128 kbit/s, 300 MB/day), and marked `metered` to peers | Full (radio is free) | Full |
+| Roaming | Paused | Full | Hand-over over radio only |
+| Mobile OS has suspended the app | Whatever the OS permits (§1.2) | Bluetooth background mode only | — |
+
+  **Unmetered first.** Every device states in its link capabilities whether its internet path is metered. Wherever there is a choice (which neighbour's uplink carries a bundle to the internet, which relay becomes an anchor, a mix hop or a data relay, which mailbox hands over, which of a device's own interfaces carries relayed traffic), unmetered candidates are used first and a metered one is used only when no unmetered candidate is available at that moment. Cover traffic (§9.2) is never sent through or by a metered device. Exact rule: `docs/ALGORITHMS.md` §8.
+
+  Thresholds are constants (§17). The app's store listing and first-run screen MUST state that the app relays other users' encrypted traffic.
 - Relays announce on `infohash = H("hushpeer/v1/relay" ‖ UTC day)`. Any node finds relays with `get_peers`.
 - A device that is not publicly reachable keeps 2–3 QUIC connections to relays, its **anchors**, preferring relays run by its own contacts, then relays of differing /16 (IPv4) or /32 (IPv6) prefixes. Keep-alive every 25 s on Wi-Fi, 55 s on mobile data.
 - Anchors provide: punch signalling (tier 3), data relay (tier 5), **tag delivery** (below), mix hops (§9), DHT proxying.
@@ -423,6 +462,27 @@ Alice and Bob have just installed the app, are on different networks behind NAT,
 
 Limits: with no relays at all in the network and no mailboxes, the cached bundle exists only on the DHT and lapses about 2 hours after Alice goes offline; Bob's request then waits on his own device, and the two connect when both are online (his knock announcements persist while his app runs). Holding relays are other users' devices and may disappear; this is why the bundle and the request are placed on several.
 
+### 7.6 Path upgrade and failover (D16)
+
+A flow is not tied to the path it started on. A **flow** is an end-to-end object (`flow_id`, keys derived from the session, end-to-end sequence numbers); a **leg** is one concrete path carrying it (a direct QUIC connection, a peer-relay circuit, a Bluetooth live path, a Tor stream). A flow can have several legs at once. Every leg is bound to the flow by a proof of the flow key during its handshake, so a leg cannot be attached by anyone else.
+
+**Finding better legs.** After the first leg is up, the race of §7.3 keeps running for 30 s, then re-runs every 30 s (backing off to 2 min) and immediately on any network-change event from the OS (Wi-Fi joined or lost, mobile data up, address change, new Bluetooth or Wi-Fi Aware neighbour). Candidate addresses are exchanged over the existing leg. Only tiers permitted by the flow's privacy setting are tried ("hide my IP" excludes all direct tiers).
+
+**Ranking.** Each leg has a measured score from round-trip time, loss, jitter and available rate (per-leg congestion control), with fixed penalties for metered and battery-costly links. Static tier order is only the tie-break. Three rules decide switches (`docs/ALGORITHMS.md` §7, measured there): an *elective upgrade* needs the candidate to be better by 20% or 30 ms on a slow average for 2 s, with the required margin doubling after each recent switch; an *escape* leaves a leg that has gone silent for 300 ms or sharply worse than its own norm at once; a *return* goes back to the escaped leg when it has recovered for 3 s. In simulation this cut switches between two equal noisy paths from 13.5 to 1.4 per 10 minutes while still upgrading within 2 s when a clearly better path appeared.
+
+**Upgrade, make-before-break** (realtime flows: calls):
+
+1. *Probe* (1 s): the new leg carries duplicates of live media packets. This measures it under real load without risking the call.
+2. *Overlap* (at least 1 s and at least twice the current jitter-buffer depth): every packet is sent on both legs. The receiver plays whichever copy of each sequence number arrives first and drops the other. No packet depends on the old leg any more, and none has yet been entrusted only to the new one.
+3. *Switch*: the sender stops using the old leg. The receiver's jitter buffer now sees packets arriving earlier; it shortens its delay gradually by time-scaling audio (at most 12% faster, pitch preserved) and skipping no frames, so there is no audible jump. Video continues without a keyframe, because the packet sequence is unbroken; the sending rate starts at the old leg's rate and is raised by the new leg's congestion controller.
+4. *Standby*: the old leg is kept alive with keep-alives only, as long as it costs nothing significant (not on metered data unless it is the only alternative).
+
+**Failover.** If the active leg delivers nothing for 300 ms during media, the sender switches to the standby leg at once and re-runs the race for a replacement. With a standby the interruption is at most the detection time and is concealed by Opus loss concealment and DRED redundancy. With no standby the call shows "reconnecting", conceals up to 1 s of audio, and resumes when the race yields a leg; it ends after 30 s without one.
+
+**Reliable flows** (bulk media, device sync): no duplication. The transfer opens on the new leg with `ResumeAt{offset}`; the old leg finishes what is in flight and closes. PRM transfers (§11) need nothing at all: symbols are path-independent.
+
+**Limits.** An upgrade is seamless because both legs exist during the change. The sudden loss of the only path cannot be seamless; it is bounded as described under failover. Mixed message circuits (§9.2) are never "upgraded" to direct paths, since their purpose is to avoid them.
+
 ---
 
 ## 8. Routing (`hp-route`)
@@ -434,16 +494,21 @@ Routing never sees an account or device identifier. It sees 8-byte **tags**:
 ```
 device tag   = BLAKE3-keyed(tag_key_A,  "dev"  ‖ device_id ‖ epoch)[..8]
 mailbox tag  = BLAKE3-keyed(mbox_key_A_i, "mbox" ‖ epoch)[..8]          (i = mailbox index, §8.4)
-group tag    = BLAKE3-keyed(group_secret, "grp" ‖ epoch)[..8]
+group tag    = BLAKE3-keyed(group_tag_key, "grp" ‖ epoch)[..8]          group_tag_key = KDF(group_secret, "tag")
+invite tag, reply tag   constant for the life of one invite (§5.3)
+recovery tag            derived from root_seed, used only during recovery (§5.5)
 ```
 
-Epoch = 6 hours. Only holders of the relevant key (A's contacts; a group's members) can compute a tag, so only they can address A, and nobody else can link tags across epochs. A device listens for its tags of the current and the previous 12 epochs (72 h, the maximum bundle lifetime on strangers' devices). Internet tags (`"inet"` variant) are a separate derivation so that radio observations and DHT observations cannot be joined.
+Epoch = 24 hours. Only holders of the relevant key (A's contacts; a group's members) can compute a tag, so only they can address A, and nobody else can link tags across epochs. A device listens for its tags of the current and the previous 3 epochs (at least 72 h, the maximum bundle lifetime on strangers' devices). Exact derivation: `docs/ALGORITHMS.md` §1. Internet tags (`"inet"` variant) are a separate derivation so that radio observations and DHT observations cannot be joined.
 
 ### 8.2 Interest filters and the tag horizon
 
-- After link setup each side sends an **interest filter**: a Bloom filter (up to 3840 bits, 1% false positives, salted with a per-link random value) containing every tag it listens for: its own, those of contacts it serves as mailbox, its groups'. Because of the per-link salt, filters cannot be compared across links or time.
-- Each node also maintains a **horizon filter set**: for hop distance 1..4, the union of interest filters heard from neighbours at that distance, re-salted and aged out after 10 minutes. This is a bounded distance-vector table over blinded tags: "tag T is probably reachable through neighbour N in d hops", without anyone learning what T is.
-- For each tag seen in the last hour the node remembers `(last_heard, min_distance)`. This is the steering signal that replaced cleartext encounter histories in T2.
+The algorithms and their measurements are in `docs/ALGORITHMS.md` §1, §2 and §5; this is the summary.
+
+- After link setup each side sends an **interest filter**: a Bloom filter of 32 768 bits, 4 positions per tag, containing every tag it listens for: its own, those of contacts it serves as mailbox, its groups'. Positions are derived with a public salt that changes every hour, so filters can be combined across neighbours but cannot be compared across hours. It is sent as a compressed position list, about 390 B.
+- Each node keeps a **heard sketch**: four Bloom filters, one per half hour, each the union of the interest filters of the devices it met in that half hour. A carrier uses a neighbour's sketch to ask "were you recently near a device that listens for tag T?" without either side learning who that device is. This is the steering signal that replaces cleartext encounter histories. Knowledge is first-hand only; sketches are never merged from neighbours.
+- For live paths, each node also tells its neighbours the union of its current neighbours' interest filters, which gives a **live horizon of 2 links**.
+- Limit: because the salt is public and hourly, a node that connects to the same device twice within one hour can recognise it by its filter, even though the device's link identity rotated in between.
 
 ### 8.3 Bundle format (480 B, fixed)
 
@@ -453,35 +518,37 @@ Epoch = 6 hours. Only holders of the relevant key (A's contacts; a group's membe
  2   1  hops_left            mutable
  3   1  copies_log2          mutable (spray tokens)
  4   4  expiry               unix time / 60
- 8  16  bundle_id            BLAKE3(bytes 4..8 ‖ 32..480)[..16]
+ 8  16  bundle_id            BLAKE3(bytes 0..2 ‖ 4..8 ‖ 32..480)[..16]   (everything except the two mutable bytes, itself and the nonce)
 24   8  postage_nonce        proof of work over bundle_id
 32  40  5 × 8 B tags         unused slots are random
 72 408  sealed payload       (§6.3), padded
 ```
 
-Relays verify `bundle_id` and postage, deduplicate on `bundle_id`, and never learn anything else.
+Relays verify `bundle_id` and postage, deduplicate on `bundle_id`, and never learn anything else. The payload of `msg`, `ack` and `control` bundles is a sealed envelope (§6.3). The payload of a `symbol` bundle is `object_id (16) ‖ symbol_index (4) ‖ symbol (320) ‖ MAC (12)` plus padding (§11); it does not pass through the ratchet.
+
+Link framing: an S frame (512 B) is `type (1) ‖ flags (1) ‖ len (2) ‖ one bundle (480) ‖ padding (12) ‖ AEAD tag (16)`; an M frame (1024 B) is the same header with up to two bundles, or one circuit cell, or flow data.
 
 ### 8.4 HushRoute: delivery without a path
 
-For each bundle a carrier holds, on meeting neighbour N:
+For each bundle a carrier holds, on meeting neighbour N (exact decision order, contact procedure and transmit order: `docs/ALGORITHMS.md` §3–§4):
 
-1. **Deliver** if any bundle tag is in N's interest filter. Recipients acknowledge with an `ack` bundle that carriers use to purge copies (`ack_id = H(bundle_id ‖ secret in payload)`, so only the recipient can produce it).
-2. **Live path**: if a tag is in the horizon set at distance ≤ 4 through N, forward toward it (single copy, hop by hop).
-3. **Spray**: if `copies > 1`, give N half (binary spray, initial 8 copies).
-4. **Focus**: with one copy left, hand it over if N's `(last_heard, distance)` for any bundle tag is better than the carrier's by a margin (6 minutes or 1 hop).
-5. **Uplink**: if N advertises `uplink` and no tag was found locally, give N one copy for tag delivery over the internet (§7.4).
+1. **Deliver** if any bundle tag is in N's interest filter. Recipients acknowledge with an `ack` that carriers use to purge copies (`ack_id = H(bundle_id ‖ secret in payload)`, so only the recipient can produce it).
+2. **Live path**: if one of N's current neighbours listens for a tag, hand the bundle to N.
+3. **Uplink**: if N advertises `uplink` and no tag was found locally, give N one copy for tag delivery over the internet (§7.4), preferring an unmetered uplink.
+4. **Spray**: if `copies > 1`, give N half (binary spray, initial 8 copies, 12 for the highest priority).
+5. **Focus**: with one copy left, hand it over if N's heard sketch shows a more recent encounter with any of the bundle's tags than the carrier's own.
 
-**Mailboxes.** Each account designates up to 5 mailbox contacts (default: chosen automatically among contacts by encounter frequency and uptime, with consent prompts; the user can edit). The account gives each mailbox i a key `mbox_key_i` and gives all its contacts the list of `mbox_key`s. Senders put the device tag plus up to 3 mailbox tags (and for groups the group tag) in the bundle's 5 tag slots. A mailbox stores bundles for up to 30 days within a per-owner quota (default 50 MB), re-derives current tags, and hands over on encountering the owner by any link or over the internet. Carriers cannot tell mailbox tags from device tags. Senders choose **different mailboxes per copy** for redundancy (D5).
+**Mailboxes (D20).** Mailbox duty is automatic and mutual: being someone's contact means holding messages for them when asked, with no prompt on either side. Each account's app picks up to 5 mailbox contacts by uptime and encounter frequency and re-evaluates the choice daily; the user can exclude specific contacts from being their mailbox but cannot refuse to serve. A device stops accepting new owners when its total mailbox storage reaches `MAILBOX_TOTAL_CAP`; the asking account then picks another contact. The account gives each mailbox i a key `mbox_key_i` and gives all its contacts the list of `mbox_key`s. Senders put the device tag plus up to 3 mailbox tags (and for groups the group tag) in the bundle's 5 tag slots. A mailbox stores bundles for up to 30 days within a per-owner quota (100 MB), re-derives current tags, and hands over on encountering the owner by any link or over the internet. Carriers cannot tell mailbox tags from device tags. Senders choose **different mailboxes per copy** for redundancy (D5).
 
 **Budgets and abuse control.**
 
-- Relay store: default 200 MB, evict by (priority, remaining lifetime, postage bits). Per-neighbour token bucket. User-visible daily caps for relayed data on mobile and for battery.
-- **Postage**: `BLAKE3(bundle_id ‖ nonce)` must have at least 18 leading zero bits for message-kind bundles (about 0.25 s on a phone) and 12 for symbol bundles; more bits buy higher eviction priority. Bundles arriving over an authenticated contact session need none.
+- Relay store: 200 MB, evict by (priority, remaining lifetime, postage bits). Per-neighbour token bucket. How much a device carries follows the contribution policy of §7.4; there is no user switch.
+- **Postage**: `BLAKE3(bundle_id ‖ nonce)` must have at least 22 leading zero bits for message-kind bundles (about 0.3 s on a phone; 18 bits measured at 18 ms) and 16 for symbol bundles (about 5 ms); more bits buy higher eviction priority. Bundles arriving over an authenticated contact session need none.
 - Random forwarding delay 0.2–2 s and shuffled transmit order per contact event (§9.1).
 
 ### 8.5 Live paths on the local mesh
 
-When the horizon set shows a tag within 4 hops, the sender can open a **flow**: a `PathProbe` follows the horizon gradient, each hop installs a circuit entry (incoming link, 4 B circuit ID → outgoing link), the destination answers along the reverse path, and the endpoints run an end-to-end handshake over it. Used for voice over 1–2 Bluetooth hops, quick interactive chat, and symbol streaming. Paths are torn down after 30 s idle and re-probed on break.
+When a tag is within the live horizon (2 links), the sender can open a **flow**: a `PathProbe` follows it, each hop installs a circuit entry (incoming link, 4 B circuit ID → outgoing link), the destination answers along the reverse path, and the endpoints run an end-to-end handshake over it. Used for voice over 1–2 Bluetooth hops, quick interactive chat, and symbol streaming. Paths are torn down after 30 s idle and re-probed on break.
 
 ---
 
@@ -519,7 +586,8 @@ A group is a 32 B `group_id`, a `group_secret` (derives group tags and the state
 ### 10.2 Encryption: sender keys over pairwise PQ sessions
 
 - Each member device holds, per group, a **sender key**: a symmetric chain key (ratcheted per message for forward secrecy) and an Ed25519 signing key. It distributes them to every other member device through the pairwise Triple Ratchet sessions (about 100 B each, batched with other traffic).
-- A group message is encrypted once, signed once (64 B), and addressed with the group tag plus the sender's choice of mailbox tags. It costs one bundle regardless of group size.
+- A group message is encrypted once, signed once (64 B), and addressed with the group tag alone (the other tag slots are random). It costs one bundle regardless of group size.
+- **Offline members.** Each member gives its mailboxes the `group_tag_key` of each of its groups. This key derives tags only; it cannot decrypt anything. Mailboxes add those group tags to their interest filters and hold group bundles for their owner within the owner's quota. A mailbox therefore learns how much traffic its owner's groups carry, and nothing else.
 - **Removal or device revocation**: `RotateSecret` changes `group_secret`; every remaining device generates a new sender key lazily before its next send and distributes it to the remaining members only. Cost: n−1 small pairwise messages per active sender. For 250 members this is the dominant group cost and is why D4 caps the size.
 - **Post-compromise security**: sender keys also rotate every 7 days or 1000 messages.
 - New members receive current sender keys from each sender on that sender's next message, never past keys. Earlier history is not shared with newcomers (owner decision); no history-sharing feature is to be built.
@@ -594,11 +662,12 @@ Goal (D8): something useful arrives immediately on any path; quality keeps impro
 | Image | 28 B ThumbHash placeholder | AVIF, 256 px long edge, 4–8 KB | AVIF, 1280 px, 60–150 KB | Original bytes |
 | Voice note | waveform peaks, 64 B | Opus 6 kbit/s mono (0.75 KB/s) | Opus 16 kbit/s | — |
 | Video | ThumbHash | Poster AVIF + Opus 12 kbit/s audio | H.264 240p, about 150 kbit/s | H.264/HEVC 720p; original on request |
-| File | name, size | — | — | zstd-compressed bytes |
 | Text | zstd with a shipped dictionary (ID in header) before encryption, then padded to the bundle | | | |
 
+Attachments are images, videos and voice notes only (D19); there is no general file transfer. The largest attachment is 4 GB. Above the 256 KB stranger cap (item 6), data is carried only by the parties' contacts and mailboxes within their quotas and over live paths; a layer larger than 8 MB travels only over a live path between the two parties' own devices, so large media never burdens anyone else. Objects above 32 MB are split into RaptorQ source blocks; over a direct flow they are streamed uncoded (item 7) and resumed by offset.
+
 2. **Sealing.** Each layer is encrypted with XChaCha20-Poly1305 in 64 KiB segments under a key derived from the message's content key, giving `object_id = BLAKE3(ciphertext)[..16]`.
-3. **Rateless coding.** Each sealed layer is expanded with RaptorQ (RFC 6330) into an unbounded stream of symbols; any K (+0 to 2) distinct symbols rebuild it. Symbol size 320 B for layers up to 256 KB (one symbol per bundle), 960 B above (fast links only). Each symbol carries `object_id`, symbol index and a 12 B MAC keyed by the object key so receivers discard forged symbols before decoding; relays never re-code.
+3. **Rateless coding.** Each sealed layer is expanded with RaptorQ (RFC 6330) into an unbounded stream of symbols; any K (+0 to 2) distinct symbols rebuild it. Symbol size 320 B for layers up to 256 KB (one symbol per bundle), 960 B above (fast links only). Each symbol carries `object_id`, symbol index and a 12 B MAC keyed by the object key so receivers discard forged symbols before decoding; relays never re-code. `object_id` is visible to carriers, so a carrier can tell that several symbol bundles belong to one object and estimate its size; it learns nothing about content, sender or recipient.
 4. **Unequal protection and spreading.** The sender emits K·(1+ρ) symbols with ρ = 1.0 for L1 and 0.3 for L2, and deals them across different first-hop neighbours, mailboxes and paths. Lower layers get higher bundle priority, so under pressure relays shed the highest-quality data first.
 5. **Deficit feedback.** The receiver sends a 1-bundle report per object: symbols held, symbols needed. Any party holding symbols (the sender, a mailbox, the sender's other device) answers with *new* symbols only. Nothing is ever "retransmitted"; duplicates cannot occur by construction.
 6. **Adaptive promotion.** The sender starts the next layer over the mesh when `estimated_goodput_to_recipient × 10 min ≥ layer size` and its relay budget allows; otherwise the layer waits. The user can force it ("send full quality over mesh"), which shows the estimated time. Strangers' devices carry at most 256 KB per message; beyond that only contacts, mailboxes and live paths are used.
@@ -617,8 +686,12 @@ T3: with independent carriers, coded delivery needs 1.03–1.06× the file size 
 
 ## 12. Calls (`hp-call`)
 
-- **Signalling**: `Offer`, `Answer`, `Candidates`, `Hangup` as highest-priority messages over the existing session, sent on every available path at once. Ringing starts when the offer arrives; media starts when the §7.3 race yields a flow.
-- **Keys**: `call_key = HKDF(ratchet exporter, call_id)`; media packets use ChaCha20-Poly1305 with a 4 B truncated counter. Post-quantum because the session is.
+- **Signalling**: `Offer{call_id, media, expires_at}`, `Answer`, `Candidates`, `Cancel`, `Hangup`, `AnsweredElsewhere` as highest-priority messages over the existing sessions, sent on every available path at once. Ringing starts when the offer arrives; media starts when the §7.3 race yields a flow, and moves to better paths during the call (§7.6).
+- **Who can call**: offers are accepted only from contacts by default; a setting extends this to members of shared groups. Offers from blocked accounts and from anyone else are dropped without ringing and without any reply. Calls from a contact can be silenced per contact.
+- **Several devices**: the offer goes to every device of the callee, and all ring. The first `Answer` wins: the caller sends `Cancel` to the callee's other devices, and the answering device sends `AnsweredElsewhere` to them through own-device sync as a second route. The caller's other devices show "call in progress on another device". If both parties call each other at the same moment, the offer from the lower `account_id` stands and the other side answers it automatically.
+- **Ringing time and missed calls**: an offer expires 45 s after it was created. An offer that arrives after `expires_at` does not ring and is shown as a missed call. Independently, when a call is not answered the caller's device writes a *call attempt* entry into the conversation; it is an ordinary message, so it is stored, carried and delivered like one and reaches the callee even if the offer never did. Completed calls leave an entry with duration, synchronised to both parties' devices.
+- **Changing network mid-call**: handled by §7.6. An address change on the same link uses QUIC connection migration; a change of link (Wi-Fi to mobile data, or losing internet while a Bluetooth neighbour is in range) adds a new leg and overlaps before the old one is dropped when the old one is still alive, and fails over when it is not.
+- **Keys**: `call_key = HKDF(ratchet exporter, call_id)`; media packets use ChaCha20-Poly1305 with a 4 B truncated counter, which is also the flow's end-to-end sequence number used for de-duplication across legs (§7.6). Post-quantum because the session is.
 - **Audio**: Opus, 20 ms frames, 6–32 kbit/s adaptive, constant bitrate with fixed packet size (variable bitrate leaks speech content), in-band FEC and DRED redundancy for loss; adaptive jitter buffer; echo cancellation, noise suppression and gain control through platform voice-processing I/O on mobile and the WebRTC audio processing module on desktop.
 - **Video**: platform hardware encoders (H.264 baseline everywhere, HEVC when both sides support it), 180p–720p adaptive, only on paths above 300 kbit/s.
 - **Path policy**:
@@ -653,11 +726,12 @@ T3: with independent carriers, coded delivery needs 1.03–1.06× the file size 
 |---|---|
 | Records all traffic today, has a quantum computer later | Learns no content: every key agreement is hybrid ML-KEM-768 + X25519, at link, circuit, session and ratchet level. |
 | Bluetooth/Wi-Fi eavesdropper nearby | Sees fixed-size encrypted frames between rotating identifiers. Learns that Hushpeer devices are present. |
-| Malicious mesh relay or mailbox | Cannot read, forge or attribute bundles. Can drop them (countered by multi-copy and multiple mailboxes), can learn which neighbour accepts a given tag for one epoch, can track a tag it has seen for up to 72 h. |
+| Malicious mesh relay or mailbox | Cannot read, forge or attribute bundles. Can drop them (countered by multi-copy and multiple mailboxes), can learn which neighbour accepts a given tag for one epoch, can track a tag it has seen for up to 4 days, and can recognise a device it connects to twice within one hour by its interest filter. |
 | Malicious internet relay / anchor | Sees its clients' IPs and opaque tags; one hop of a circuit. Guard + exit collusion links sender and recipient. |
 | DHT observer | Sees IPs publishing and fetching opaque rotating keys. Can enumerate relay IPs (public by design). Cannot enumerate users or the social graph without `addr_key`s. |
 | A contact | Can learn your IP when a direct flow is used (unless "hide my IP"), can see your presence and can address you; can be cut off by rotating `tag_key`/`addr_key`. |
 | Holder of a reusable invite link | Cannot learn the inviter's IP, show the inviter any content, or flood the *Known* lane. Can delay unknown requesters on that link while the inviter is offline, at a compute cost that grows with every genuine retry; ends on revocation. |
+| A contact who sends a link to a site they control | Learns nothing: a receiving device never makes a network request because of message content (§6.5). The receiver contacts the site only by choosing to open the link. |
 | Blocked account | Loses the ability to address, locate or call the user after key rotation. Still receives the user's messages in shared groups. Can return only as a new, unknown account through a fresh invite. |
 | Thief with a locked device | Hardware-wrapped keys; database unreadable. |
 | Thief with an unlocked device | Full account access until another device revokes it. AIK use still needs re-authentication. |
@@ -694,7 +768,7 @@ New crates under `crates/` (all `edition = "2024"`, MIT, `#![forbid(unsafe_code)
 | `hp-cli` | api | Headless node for integration tests and for desktop relays. |
 | `hp-bench` | crypto, media | T1, T3, T4 as repeatable benchmarks. |
 
-**UI seam (`hp-api`).** `Node::start(config, platform) -> (CommandSender, EventReceiver)`. Commands (`CreateAccount`, `RestoreFromPhrase`, `LinkDevice`, `CreateInvite`, `AcceptInvite`, `SendText`, `SendAttachment`, `CreateGroup`, `StartCall`, …) are plain enums; events (`MessageReceived`, `MessageStateChanged{queued, carried, in_mailbox, delivered, read}`, `TransferProgress{layer, percent}`, `LinkStateChanged`, `CallState`, …) arrive on a channel the GPUI side drains on its own executor. No `hp-*` type other than `hp-api`'s crosses into UI crates, and no GPUI type enters `hp-*`.
+**UI seam (`hp-api`).** `Node::start(config, platform) -> (CommandSender, EventReceiver)`. Commands (`CreateAccount`, `RestoreFromPhrase`, `LinkDevice`, `RevokeDevice`, `CreateInvite{kind}`, `RevokeInvite`, `OpenInvite`, `AnswerRequest`, `Block`, `Unblock`, `SetProfile`, `SendText`, `SendAttachment`, `CreateGroup`, `GroupOp{…}`, `CreateGroupLink`, `StartCall`, `AnswerCall`, …) are plain enums; events (`MessageReceived`, `MessageStateChanged{queued, carried, in_mailbox, delivered, read}`, `TransferProgress{layer, percent}`, `ContactRequest{lane}`, `InviteFlood`, `GroupChanged`, `LinkStateChanged`, `CallState{…, leg_kind}`, …) arrive on a channel the GPUI side drains on its own executor. No `hp-*` type other than `hp-api`'s crosses into UI crates, and no GPUI type enters `hp-*`.
 
 **Engineering rules for the implementer.**
 
@@ -703,6 +777,8 @@ New crates under `crates/` (all `edition = "2024"`, MIT, `#![forbid(unsafe_code)
 3. Parsers reject trailing bytes, unknown versions and out-of-range lengths; no parser allocates more than its input length; no `unwrap`/`expect`/indexing on network-derived data.
 4. No logging of keys, tags, addresses or message content at any level in release builds.
 5. A wire-format change requires a `hp-wire` version bump and a golden-vector update in the same commit.
+6. **Specification first.** This document fixes behaviour and structure, not every byte. Before code for a milestone is written, its exact formats, state machines and error cases are written to `docs/spec/M<n>-<topic>.md` and approved by the owner. Where the spec has to deviate from this document, the deviation is listed at the top of the spec and this document is updated in the same change.
+7. Where this document is silent or contradicts itself, stop and ask; do not pick an interpretation silently.
 
 ---
 
@@ -714,17 +790,41 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 |---|---|---|
 | M0 | Workspace, `hp-wire`, `hp-crypto`, `hp-bench` | Known-answer tests for X-Wing, ML-DSA, HKDF, key blinding; round-trip + fuzz (10 min each, no crash) for every wire type; benchmark within 3× of T1. |
 | M1 | `hp-store`, `hp-identity`, `hp-session` | Two in-process accounts with 2 devices each exchange 10 000 messages with random loss, reordering and duplication; property tests for forward secrecy and post-compromise recovery (state snapshot at step i cannot decrypt step j outside the allowed window); Triple Ratchet spec vectors pass; phrase restore yields the same `account_id`. |
-| M2 | `hp-sim`, `hp-route` | Reproduce T2: in the cross-community scenario, delivery ≥ 95% at ≤ 50 transmissions/message with 0% online, and ≥ 98% with 30% online; relay store never exceeds quota; no account or device identifier appears in any frame (checked by a wire tap in the simulator). |
-| M3 | `hp-link` (QUIC + LAN), `hp-node`, `hp-api`, `hp-cli` | Two desktops on one LAN discover each other and chat through `hp-cli`; UI shows live messages through `hp-api`; captured traffic contains only fixed-size frames. |
+| M2 | `hp-sim`, `hp-route` | Reproduce measurement A1 of `docs/ALGORITHMS.md` with the production `hp-route` code, and run the six checks of its §16 (if a target is missed, report before tuning): in the cross-community scenario, delivery ≥ 97% at ≤ 35 transmissions/message with 0% online, and ≥ 98% at ≤ 25 with 30% online; relay store never exceeds quota; no account or device identifier appears in any frame (checked by a wire tap in the simulator). |
+| M3 | `hp-link` (QUIC + LAN), `hp-node`, `hp-api`, `hp-cli` | Two desktops on one LAN discover each other and chat through `hp-cli`; UI shows live messages through `hp-api`; captured traffic contains only fixed-size frames. Every row of §6.5 has a test, including: edit arriving before its target, edit after 24 h rejected, delete by a non-sender non-admin rejected, forward shares no identifier with the original, read receipts reciprocal, typing never emitted as a bundle; the sender's link-preview fetch refuses private, loopback and link-local targets, including by redirect; a network tap on a device receiving a message with a link and a preview records no outbound request caused by it. Contribution policy: each row of the §7.4 table is exercised with simulated power and network states, and no command exists that disables it. |
 | M4 | `hp-net`: presence, race, knock, anchors, tag delivery | Two machines behind different NATs connect with no manual configuration: via tier 3 with a relay present, via tier 4 with none (≤ 40 s); presence lookup ≤ 1 s warm; symmetric-NAT pair falls back to peer relay. Offline first contact (§7.5): A creates an invite and goes offline; B opens the link, sends a request and a message, goes offline; A returns through a different relay and receives both; B returns and receives A's reply. Same test with no relays and both online completes through tier 4. Invites: a second request on a single-use link is rejected; three accounts join through one reusable link, each needing confirmation; after revocation a fourth request fails; a wire tap confirms the inviter's address never appears to a reusable-link requester before acceptance. Abuse (sim): with 10 000 junk requests injected while the inviter is offline, a request with a mutual-contact proof is delivered on the inviter's return, and a stranger's request is delivered within its escalation schedule; held ordinary messages are unaffected; protected mode triggers. Blocking: after a block and key rotation, the blocked account's bundles are undeliverable and its presence lookups fail; the block survives phrase recovery. |
 | M5 | Multi-device, `hp-group` | Link, sync, revoke; 250-member simulated group with partitions that merge to identical state on every member; removed member cannot decrypt later messages; concurrent add/remove cases from §10.1 covered by tests. Roles (§10.4): every row of the permission table is tested for each role, including rejection of an admin's attempt to demote an admin; a muted member's message with a counter above the cut-off, and a back-dated one, are discarded by all members; read-only mode and reopening converge across a partition. Joining (§10.5): direct add under each "who can add me" setting; join through a group link handled by an admin other than the link's creator while the creator is offline; approval and open modes; `max_uses` and `joins_per_hour` enforced; revoked link rejects; "revoke and remove recent joiners" works. |
 | M6 | `hp-link-ble` on Android, Windows, Linux | Phone ↔ phone and phone ↔ desktop over BLE with Wi-Fi off; a 3-device line delivers a message end to end with the middle device a stranger; Android delivers with the app in background. |
 | M7 | `hp-media` | Sim: 150 KB image over 20 intermittent carriers reaches L1 before L2 and completes at ≤ 1.15× bytes received; real: photo over 2 BLE hops shows preview in < 5 s; switching Wi-Fi on mid-transfer completes without resending held symbols. |
 | M8 | `hp-mix` | 3-hop circuits between `hp-cli` relays; measured mean added latency 1.5 s ± 20%; a relay's view contains no end-to-end identifiers; cover traffic respects the power/metered policy. |
 | M9 | Tor link | Two nodes with UDP blocked exchange messages over onion services; onion hosting stops when another inbound path exists. |
-| M10 | `hp-call` | LAN call: one-way latency < 150 ms, intelligible at 5% loss; internet call across NATs; BLE 1-hop voice call; packet sizes constant on the wire. |
+| M10 | `hp-call` | LAN call: one-way latency < 150 ms, intelligible at 5% loss; internet call across NATs; BLE 1-hop voice call; packet sizes constant on the wire. Path upgrade (§7.6), with virtual links in `hp-sim` and on real devices: a call starts on a peer relay and a direct path appears 3 s later: the call moves to it with zero lost sequence numbers, zero concealed audio frames and no playout gap above 20 ms; two paths within the margin do not cause a switch; killing the active leg with a standby present interrupts audio for at most 400 ms; Wi-Fi switched off mid-call continues on mobile data. Multi-device: all callee devices ring, one answers, the rest stop within 1 s; simultaneous mutual calls merge into one. An expired offer shows as missed and does not ring; an unanswered call leaves a call-attempt entry on the callee after it was offline. Offers from blocked and unknown accounts never ring. |
 | M11 | iOS, macOS, Wi-Fi Aware | BLE interop iOS ↔ Android in foreground and iOS-background ↔ Android; Wi-Fi Aware upgrade Android ↔ Android; iOS ↔ Android attempted and result recorded. |
 | M12 | Recovery, hardening | Trusted-contact recovery end to end with veto; all fuzzers 24 h clean; `cargo deny` and `cargo audit` clean; threat-model review; package for external audit of `hp-crypto`, `hp-session`, `hp-identity`, `hp-wire`. |
+
+**Where each feature is built.**
+
+| Feature | Crate | Milestone |
+|---|---|---|
+| Account, device keys, manifests, phrase restore, profile and display-name rules | `hp-identity` | M1 |
+| Blocklist and address-key-set rotation | `hp-identity` (logic), `hp-node` (distribution) | M1 logic, M4 end to end |
+| Invite objects (single-use, reusable), request lanes, mutual-contact proof, access word, request work | `hp-identity` | M1 objects and validation, M4 caching, holding and flood handling |
+| Flows and legs, `ResumeAt` for reliable flows | `hp-net` | M4 |
+| Realtime path upgrade and failover | `hp-net`, `hp-call` | M10 |
+| Device linking, own-device sync | `hp-identity`, `hp-session`, `hp-node` | M5 |
+| Group log, roles, restrictions, group links | `hp-group` | M5 |
+| Message features of §6.5 | `hp-session` (content types), `hp-store`; sender-side link-preview builder in `hp-node` | M1 formats, M3 end to end |
+| Contribution policy (§7.4) | `hp-node` policy engine, `hp-platform::PowerState` | M3 engine with simulated power states, M6 on devices |
+| Trusted-contact recovery | `hp-identity` | M12 |
+
+**Risk spikes.** Throw-away prototypes outside the workspace (`spikes/`), run early because their results can change the design. Each ends with a one-page result in `docs/spikes/`.
+
+| Spike | Question | Needed before | If it fails |
+|---|---|---|---|
+| S1 | Does DHT-coordinated hole-punching (tier 4) work between real networks: home NAT ↔ home NAT, home ↔ mobile carrier, mobile ↔ mobile? Success rate and time over 50 attempts each. | M4 | Tier 4 becomes "works on some networks"; peer relays and Tor carry more; document the measured rate in §7.3. |
+| S2 | BLE both roles on Android and Windows (GATT fallback), then iOS foreground and background as seen from Android. Throughput and reconnect time. | M6 (Android, Windows), M11 (iOS) | Narrow the supported background behaviour on iOS in §1.2; adjust frame pacing. |
+| S3 | Arti onion-service hosting inside an Android app: start time, idle battery cost over 8 h. | M9 | Phones never host; Tor is outbound-only on mobile and desktops host. |
+| S4 | `libcrux` crates build and meet the T1 bound on all five targets. | M0 | Fall back to the RustCrypto crates used in T1. |
 
 ---
 
@@ -733,13 +833,19 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | Name | Value | Name | Value |
 |---|---|---|---|
 | `FRAME_S` / `FRAME_M` | 512 B / 1024 B | `BUNDLE_LEN` | 480 B |
-| `TAG_LEN` / `TAG_SLOTS` | 8 B / 5 | `TAG_EPOCH` | 6 h |
-| `TAG_LISTEN_EPOCHS` | 12 (72 h) | `BUNDLE_MAX_LIFETIME` | 72 h (30 d in mailboxes) |
-| `SPRAY_COPIES` | 8 | `HORIZON_HOPS` | 4 |
-| `FOCUS_MARGIN` | 6 min or 1 hop | `FILTER_BITS_MAX` / FP | 3840 / 1% |
+| `TAG_LEN` / `TAG_SLOTS` | 8 B / 5 | `TAG_EPOCH` | 24 h |
+| `TAG_LISTEN_EPOCHS` | 4 (current + 3) | `BUNDLE_MAX_LIFETIME` | 72 h (30 d in mailboxes) |
+| `SPRAY_COPIES` / `_PRIORITY` | 8 / 12 | `LIVE_HORIZON` | 2 links |
+| `FILTER_BITS` / `FILTER_HASHES` | 32 768 / 4 | `FILTER_SALT_PERIOD` | 1 h |
+| `HEARD_BITS` / on S links | 16 384 / 8 192 | `HEARD_BUCKET` / count / useful | 30 min / 4 / 2 |
+| `FOCUS_MARGIN` | 0 buckets | `REACH_SATURATION` | 50% fill |
 | `NODE_KEY_ROTATION` | 15 min radio, 24 h internet | `HLINK_TICKET_LIFETIME` | 24 h |
-| `POSTAGE_BITS_MSG` / `_SYMBOL` | 18 / 12 | `RELAY_STORE_DEFAULT` | 200 MB |
-| `MAILBOXES_MAX` / per bundle | 5 / 3 | `MAILBOX_QUOTA_PER_OWNER` | 50 MB |
+| `POSTAGE_BITS_MSG` / `_SYMBOL` | 22 / 16 | `RELAY_STORE_DEFAULT` | 200 MB |
+| `MAILBOXES_MAX` / per bundle | 5 / 3 | `MAILBOX_QUOTA_PER_OWNER` | 100 MB |
+| `MAILBOX_TOTAL_CAP` | 1 GB phone, 4 GB desktop, never above 10% of free disk | `ATTACHMENT_MAX` | 4 GB (images and video only) |
+| `RELAY_RATE_CAP_METERED` / `_DAILY_CAP_METERED` | 128 kbit/s / 300 MB | | |
+| `RELAY_RATE_CAP` / `_DAILY_CAP` | 256 kbit/s / 2 GB | `CONTRIB_BATTERY_REDUCED` / `_PAUSED` | < 50% / < 20% |
+| `EDIT_WINDOW` | 24 h | `LINK_PREVIEW_MAX` | 1 MB, 5 s |
 | `PRESENCE_REPUBLISH` | 45 min | `KNOCK_SLOT` / poll | 10 min / 30 s |
 | `ANCHORS` | 2–3 | `PUNCH_WINDOW` | 5 s |
 | `CIRCUIT_HOPS` / lifetime | 3 / 10 min | `MIX_DELAY_MEAN_PER_HOP` | 0.5 s |
@@ -756,6 +862,11 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `FLOOD_THRESHOLD` | 20 / 24 h or 5× weekly mean | `PROTECTED_MODE` | `min_work` + 3, ends after 72 quiet h |
 | `KEY_ROTATION_BATCH` | 1 h | `GROUP_LINK_JOINS_PER_HOUR` | 10 |
 | `GROUP_NAME_MAX` / `GROUP_DESC_MAX` | 64 B / 512 B | `GROUP_LINK_APPROVAL` default | required |
+| `LEG_REPROBE` | 30 s, backoff to 2 min, and on network change | `LEG_UPGRADE_MARGIN` | 20% or 30 ms, ×2 per elective switch in the last 120 s (max ×16) |
+| `LEG_PROBE` / `LEG_OVERLAP` | 2 s / max(1 s, 2× jitter buffer) | `LEG_HOLD` elective / escape | 10 s / 3 s |
+| `LEG_EST_ALPHA` slow / fast | 1/32 / 1/4 | `LEG_RETURN_AFTER` | 3 s |
+| `LEG_DEAD_AFTER` | 300 ms without packets | `CALL_RECONNECT_LIMIT` | 30 s |
+| `JITTER_TIMESCALE_MAX` | 12% | `CALL_RING_TIMEOUT` | 45 s |
 | `ANCHOR_HOLD_MAX` | 72 h (7 d for reserved tags) | `DISPLAY_NAME_MAX` | 64 B |
 
 ---
@@ -769,7 +880,7 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 5. **Sybil relays** against circuits and tag delivery (§9.4).
 6. **RaptorQ licensing** (§11.3).
 7. **Mainline DHT dependence**: networks that block it, and the public visibility of relay IPs.
-8. **Tag tracking window** of up to 72 h by a relay that has seen a tag; shortening `TAG_EPOCH` trades delivery for privacy and should be tuned in `hp-sim`.
+8. **Tracking windows**: up to 4 days for a relay that has seen a tag, and 1 hour for any node that reads a device's interest filter. Both follow from parameters chosen for filter size and delivery (`docs/ALGORITHMS.md` §0.1); shorter epochs and salt periods are possible at a measured cost.
 9. **Wi-Fi Aware iOS↔Android** interoperability is unproven; nothing depends on it.
 
 ---

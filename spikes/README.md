@@ -1,0 +1,7 @@
+# Spikes
+
+Throw-away programs behind the measurements in `docs/ALGORITHMS.md` section 0.1. Each has its own `Cargo.toml` and is not part of the workspace.
+
+- `route-sim`: routing simulator with the real filter and sketch mechanism (A1). `cargo run --release -- main|sweep|final`
+- `algo-bench`: cost of the per-contact decisions (A2). `cargo run --release`; cross-compile for the phone as described in `CLAUDE.md`.
+- `leg-sim`: path-selection rule against flapping scenarios (A3). `python legsim.py`
