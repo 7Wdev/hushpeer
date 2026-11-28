@@ -1,6 +1,6 @@
 # M0 spec — `hp-wire`, `hp-crypto`, `hp-bench`
 
-Status: **draft for owner approval** (2026-11-28). No crate code exists yet.
+Status: **approved** (2026-11-28) with the answers in `docs/spec/M0-approval.md`, which are applied below.
 Inputs: `HLD.md` v1.1 as amended 2026-11-28 (§4, §5.1, §7.2, §8.1, §8.3, §17), `docs/ALGORITHMS.md` §1, `docs/briefs/M0-foundation.md`, `docs/spikes/libcrux-check.md`.
 
 Conventions in this document: offsets and lengths are in bytes; all integers are **big-endian** and unsigned; `‖` is concatenation; `u64_be(x)` is the 8-byte big-endian encoding; "reject" means the decoder returns an error and produces no value.
@@ -9,7 +9,7 @@ Conventions in this document: offsets and lengths are in bytes; all integers are
 
 ## 0. Deviations from the HLD, and items needing an explicit yes
 
-### 0.1 Deviations (HLD text that this spec changes; HLD to be updated in the same change once approved)
+### 0.1 Deviations (HLD text that this spec changes; `HLD.md` §8.3 updated for V1 and V2)
 
 | # | HLD text | This spec | Reason |
 |---|---|---|---|
@@ -18,26 +18,27 @@ Conventions in this document: offsets and lengths are in bytes; all integers are
 | V3 | Brief: `kdf(label, ikm, info) -> [u8; N]` | Returns `SecretBytes<N>`, not a bare array. | CLAUDE.md: secrets are not `Clone`/`Debug` and are zeroized; a bare array is both. |
 | V4 | Brief step 1 item 5 lists the manifest but not the prekey record | The prekey record (HLD §5.1, amended) is specified and built as an M0 wire type. | The SPK moved out of the manifest into it (owner answer 5). |
 
-### 0.2 Decisions I need you to confirm or change (each is proposed below and marked ⚑)
+### 0.2 Questions asked and the owner's answers (`docs/spec/M0-approval.md`)
 
-| # | Question | Proposal |
+| # | Question | Answer |
 |---|---|---|
-| Q1 | V1 and V2 above. | Accept the `ver` byte as placed. |
-| Q2 | Key blinding of the signing secret needs Tor's prefix derivation `RH' = SHA-512("Derive temporary signing key hash input" ‖ RH)[0..32]`. That string is not a `hushpeer/v1/…` label. | Keep Tor's string verbatim so Tor's blinded-secret-key vectors apply, as an exception like Signal's ratchet labels. Alternative: label `hushpeer/v1/net/blind-prefix`, in which case only the public-key half can be checked against Tor's vectors. |
-| Q3 | Tor's blinding vectors (`src/test/ed25519_vectors.inc`, `ed25519_exts_ref.py`): `gitlab.torproject.org` refuses automated fetches (HTTP 403) and the GitHub mirror does not carry those paths. | You place the two files (or the tor source tarball) in the repo or scratch directory and I use them; otherwise the fallback the brief allows (self-consistency plus the algebraic identity), stated in the report. |
-| Q4 | The workspace release profile is `opt-level = "z"`. That applies to libcrux, curve25519-dalek, chacha20, poly1305, blake3, sha2, argon2 and raptorq, whose non-generic code is compiled in their own crates. S4 measured them at `opt-level = 3`; at `"z"` they will be slower and `--check` may fail. | Add `[profile.release.package.<crate>] opt-level = 3` for those dependency crates, alongside the ones CLAUDE.md already requires for `hp-crypto`, `hp-session` and `hp-media`. |
-| Q5 | The `--check` bound is "3× the S4 libcrux figures", but S4 measured only ML-KEM and ML-DSA. | ML-KEM and ML-DSA: 3× S4. X25519, Ed25519, ChaCha20-Poly1305 and the full handshake: 3× HLD T1 desktop (same crates as T1). X-Wing and BLAKE3: printed, not gated. On aarch64, `--check` uses the S4 cpu7 portable figures (run with `taskset 80`). |
-| Q6 | T1's "full hybrid handshake, both sides" (0.31 ms) has no stated composition. | Define it as the HLink exchange of HLD §7.1 (`→ e, xwing_pk` / `← e, ee, xwing_ct, s, es` / `→ s, se`), both sides, primitives only, static keys pre-generated: 2 X25519 ephemeral keygens; 6 X25519 DH (`ee`, `es`, `se` on each side); 1 X-Wing keygen, 1 encaps, 1 decaps; 8 HKDF calls (one per key-mixing step: `ee`, X-Wing secret, `es`, `se`, on each side); 4 ChaCha20-Poly1305 seal/open of the 32 B static keys. |
-| Q7 | Units: §17 says "KB", "MB", "GB"; T4 says KiB. | Binary units (KiB = 1024, MiB, GiB) for every §17 size. |
-| Q8 | CLAUDE.md: "Constants live only in `consts.rs`". HLD §15 gives `hp-crypto` no dependency on `hp-wire`, so the §4 algorithm parameters (Argon2id profiles, X-Wing sizes) cannot live in `hp-wire`. | §17 constants live in `hp-wire/src/consts.rs`. §4 algorithm parameters live in `hp-crypto/src/params.rs`, one place, with an HLD §4 citation on each. |
-| Q9 | KAT sources (ACVP, BLAKE3, Trezor) are JSON. Parsing them needs `serde_json`, which the HLD does not name. | Convert them once with a Python script checked in next to them (`tests/vectors/convert.py`) into a line-based hex format the tests read without a dependency. Alternative: `serde_json` as a dev-dependency. |
-| Q10 | Fuzzing on Windows (owner answer 11). Result of trying it: see §9.3. libFuzzer runs, but on a crash it writes **no reproducer file**. | Your call; I stop here as instructed. |
-| Q11 | T3 was produced by code that is not in the repo (HLD §2.1), and the carrier model of the "round-robin" column is not stated. | Models as defined in §8.2. If the reproduced numbers differ from T3, I report both; I do not tune the model to match. |
+| Q1 | `ver` byte in front of the link frame and the symbol payload (V1, V2). | Accepted. |
+| Q2 | Tor's prefix string `"Derive temporary signing key hash input"` in secret-key blinding is not a Hushpeer label. | Kept verbatim, as a listed exception (§5.4). |
+| Q3 | Tor's blinding vectors could not be downloaded. | None will be supplied. Fallback: self-consistency plus the algebraic identities of §4.3. "Check against Tor's vectors" is an open item for the external audit. |
+| Q4 | Release profile `opt-level = "z"` also applies to the crypto dependencies. | `opt-level = 3` overrides added for them (§1). After the M0 report (crypto inlined into a crate at `"z"` measured 1.1–1.6× slower): **every `hp-*` crate** also gets `opt-level = 3` (CLAUDE.md "Workspace conventions"). UI crates keep `"z"`. |
+| Q5 | `--check` bound for primitives S4 did not measure. | As proposed (§8.1): S4 for ML-KEM and ML-DSA, T1 for X25519, Ed25519, ChaCha20-Poly1305 and the handshake; X-Wing, BLAKE3, hybrid and ML-DSA keygen printed only. |
+| Q6 | Composition of "full hybrid handshake". | The HLink exchange of HLD §7.1, both sides, primitives only: 2 X25519 ephemeral keygens; 6 X25519 DH (`ee`, `es`, `se` on each side); 1 X-Wing keygen, encaps, decaps; 8 HKDF calls; 4 ChaCha20-Poly1305 seal/open of the 32 B static keys. |
+| Q7 | Units of §17 sizes. | Binary units (KiB, MiB, GiB) everywhere. |
+| Q8 | Where the §4 parameters live. | `hp-crypto/src/params.rs` (now in `CLAUDE.md`). |
+| Q9 | JSON KAT files. | Checked-in Python conversion script, converted files checked in with the original's provenance; no `serde_json`; tests need no Python at run time. |
+| Q10 | Fuzzing on Windows saves no reproducer. | Fuzz in WSL, as the last acceptance step. Also build and run the test suite for `x86_64-unknown-linux-gnu` in WSL. |
+| Q11 | T3 model not recorded. | The models of §8.2; differences from T3 reported, not tuned. |
 
-Two notes that need no decision for M0 but will come up later:
+The decisions marked ⚑ below were accepted as written. Notes from the review:
 
-- **N1.** HLD §5.5 still derives the recovery key with `HKDF(K_shamir ‖ Argon2id(…))`. The amended §4 rule says BLAKE3 derive-key outside handshakes and ratchets. This is M12 work; it should be aligned before then.
-- **N2.** §17 has no initial value for the bundle's `hops_left`. The M0 parser accepts any value; M2 needs a constant.
+- **N1** (recovery key derivation) is fixed in `HLD.md` §5.5: BLAKE3 derive-key.
+- **N2**: `BUNDLE_HOPS_INITIAL = 32`, provisional, in HLD §17. The M0 parser still accepts any `hops_left`.
+- The reuse of the X25519 half of an X-Wing key in session setup (HLD §6.1, §2.4 here) is not resolved in M0; it goes at the top of the M1 spec.
 
 ---
 
@@ -45,12 +46,14 @@ Two notes that need no decision for M0 but will come up later:
 
 In scope: `crates/hp-wire`, `crates/hp-crypto`, `crates/hp-bench`, and their tests, golden vectors and fuzz targets. Out of scope: sessions, ratchets, identity logic, storage, I/O, UI crates (brief).
 
-Platforms: tests and benchmarks run on `x86_64-pc-windows-msvc` and on the phone (`aarch64-linux-android`). **`x86_64-unknown-linux-gnu`, `aarch64-apple-ios` and `aarch64-apple-darwin` are type-checked only (`cargo check --target …`) in M0**, as accepted by the owner. They are not linked or run.
+Platforms: tests and benchmarks run on `x86_64-pc-windows-msvc` and on the phone (`aarch64-linux-android`); the test suite also runs on `x86_64-unknown-linux-gnu` in WSL, where fuzzing happens too (Q10). **`aarch64-apple-ios` and `aarch64-apple-darwin` were to be type-checked only; that is blocked** because `blake3`'s build script compiles C/NEON sources and needs a C compiler for the Apple target, which this Windows machine lacks. Accepted by the owner as an open item for the first build on a Mac; `blake3` stays on its default (not `pure`) features.
 
 Workspace changes:
 
 - Root `Cargo.toml`: add the three crates to `members` and to `[workspace.dependencies]`; add the third-party crates of §10 to `[workspace.dependencies]` with exact pins for libcrux.
-- `[profile.release.package.hp-crypto] opt-level = 3`, plus the dependency overrides of Q4 if approved. The rest of the release profile is unchanged.
+- `[profile.release.package.<crate>] opt-level = 3` for every `hp-*` crate (`hp-wire`, `hp-crypto`, `hp-bench`) and, per Q4, for the cryptographic dependency crates: `libcrux-ml-kem`, `libcrux-ml-dsa`, `libcrux-sha3`, `libcrux-intrinsics`, `curve25519-dalek`, `ed25519-dalek`, `x25519-dalek`, `chacha20`, `poly1305`, `chacha20poly1305`, `blake3`, `sha2`, `argon2`, `blake2`, `raptorq`. The rest of the release profile is unchanged.
+- `[profile.dev.package.<crate>] opt-level = 3` for `libcrux-ml-kem`, `libcrux-ml-dsa`, `libcrux-sha3`, `libcrux-intrinsics`, `curve25519-dalek`, `blake3`, `argon2`, `blake2`, `sha2`, so the known-answer and property tests run in seconds in debug builds (accepted after the build).
+- `hp-crypto` features, none enabled by production crates: `test-rng` (the deterministic `TestRng` of §9.1), `test-vectors` (`BlindingFactor::from_raw`, `hazmat_for_tests`), `bench` (§8.1). No app crate depends on `hp-crypto` in M0, so a release build of the app crates enables none of them.
 - Each crate: `edition = "2024"`, `license = "MIT"`, `#![forbid(unsafe_code)]`.
 
 Dependency direction: `hp-wire` → `blake3`, `zeroize`. `hp-crypto` → the crates of HLD §4 (no `hp-wire`). `hp-bench` → `hp-crypto`, `raptorq`.
@@ -66,7 +69,7 @@ Dependency direction: `hp-wire` → `blake3`, `zeroize`. `hp-crypto` → the cra
 - **Public types** are `Clone`, `Eq`, `Hash`; a `Debug` prints the type name and the first 4 bytes in hex. Public types of 32 bytes or less are also `Copy`; larger ones are not.
 - **Backends (owner answer 1).** A private module `backend` selects the lattice implementation: on `target_arch = "x86_64"` it uses libcrux's top-level functions (runtime AVX2 dispatch with a portable fallback); on every other architecture it uses `libcrux_ml_kem::mlkem768::portable` and `libcrux_ml_dsa::ml_dsa_65::portable` explicitly. libcrux-sha3's top-level `sha256` and `shake256` are portable on all targets (checked in its source).
 - **Residual.** libcrux, ed25519-dalek and x25519-dalek make internal copies of keys on the stack that `hp-crypto` cannot zeroize. `hp-crypto` keeps its own copies in zeroizing buffers and builds the libraries' key values only for the duration of a call.
-- **Errors.** One `CryptoError` enum, `#[non_exhaustive]`: `InvalidPublicKey`, `InvalidSignature`, `InvalidLength`, `AeadOpenFailed`, `CounterExhausted`, `NonContributoryDh`, `ShamirInvalidShares`, `ShamirInvalidParameters`, `Bip39UnknownWord`, `Bip39WrongWordCount`, `Bip39BadChecksum`, `PostageBitsOutOfRange`, `Argon2(…)`. No error carries secret data.
+- **Errors.** One `CryptoError` enum, `#[non_exhaustive]`: `InvalidPublicKey`, `InvalidSignature`, `InvalidLength`, `AeadOpenFailed`, `CounterExhausted`, `NonContributoryDh`, `ShamirInvalidShares`, `ShamirInvalidParameters`, `Bip39UnknownWord`, `Bip39WrongWordCount`, `Bip39BadChecksum`, `PostageBitsOutOfRange`, `Argon2`, `SigningFailed`. No error carries secret data.
 
 ### 2.2 Generic secret holders
 
@@ -99,7 +102,7 @@ Dependency direction: `hp-wire` → `blake3`, `zeroize`. `hp-crypto` → the cra
 - `XWingPublicKey::from_bytes(&[u8; 1216]) -> Result<Self, CryptoError>`: runs the FIPS 203 §7.2 encapsulation-key modulus check on `pk_M` (libcrux `validate_public_key`); `pk_X` is accepted as any 32 bytes, as in the draft. `as_bytes()`.
 - `XWingCiphertext::from_bytes(&[u8; 1120])`: infallible, any bytes. `as_bytes()`.
 
-X25519 on its own (HLink ephemeral keys, M3) is not exposed in M0 except for benchmarking via a `bench` feature; its API is part of the M3 spec. (Session setup's reuse of the X25519 half of an X-Wing key, HLD §6.1, is an M1 spec question and is not provided here.)
+X25519 on its own (HLink ephemeral keys, M3) is not exposed in M0 except to `hp-bench` through the `bench` feature (§8.1), which keeps the secret inside an opaque type; its API is part of the M3 spec. (Session setup's reuse of the X25519 half of an X-Wing key, HLD §6.1, is an M1 spec question and is not provided here.)
 
 ### 2.5 Hybrid signatures (format in §4)
 
@@ -113,7 +116,7 @@ X25519 on its own (HLink ephemeral keys, M3) is not exposed in M0 except for ben
 
 - `HybridSigningKey::generate(rng)`; `HybridSigningKey::from_seed(SecretBytes<64>)` with seed = `ed_seed ‖ ξ`.
 - `HybridSigningKey::verifying_key(&self) -> HybridVerifyingKey`.
-- `HybridSigningKey::sign(&self, label: &Label, msg: &[u8], rng) -> HybridSignature`.
+- `HybridSigningKey::sign(&self, label: &Label, msg: &[u8], rng) -> Result<HybridSignature, CryptoError>`. (Build clarification: libcrux's ML-DSA signing returns an error if rejection sampling gives up, which FIPS 204 permits, so `sign` reports it as `SigningFailed` instead of panicking.)
 - `HybridVerifyingKey::verify(&self, label: &Label, msg: &[u8], sig: &HybridSignature) -> Result<(), CryptoError>`.
 - `HybridVerifyingKey::from_bytes(&[u8; 1984])`: the Ed25519 half must decompress to a point that is not of small order; the ML-DSA half is any 1952 bytes (every bit pattern decodes). `as_bytes()`, `ed25519(&self) -> Ed25519PublicKey`.
 - `HybridSignature::from_bytes(&[u8; 3373])`: infallible. `as_bytes()`.
@@ -179,6 +182,7 @@ Use: HKDF inside handshakes and ratchets only; `derive_key` for everything else 
 ### 2.12 BIP-39 (English, 24 words)
 
 - `mnemonic_from_seed(seed: &SecretBytes<32>) -> Mnemonic`; `Mnemonic` is secret (`SecretVec` of the text), `words(&self) -> impl Iterator<Item = &str>`.
+- Word lookup in both directions scans the whole list with `subtle` comparisons, so timing does not depend on which word (only a word's length can influence it).
 - `seed_from_mnemonic(text: &str) -> Result<SecretBytes<32>, CryptoError>`: splits on ASCII whitespace; exactly 24 words; each must be a word of the English list in lowercase ASCII (no prefix matching or case folding: those are UI concerns); checksum = first 8 bits of SHA-256(entropy).
 - The 32 B seed is the BIP-39 entropy itself. BIP-39's PBKDF2 seed stretching is not used (HLD §5.1: the words show `root_seed`).
 - Word list: `bip-0039/english.txt` from `bitcoin/bips`, 2048 words, MIT licence (BIP-39 header: "License: MIT"), embedded with `include_str!`. A test checks its BLAKE3 hash and that it is sorted and unique.
@@ -268,7 +272,7 @@ s_h    = h interpreted little-endian, reduced mod ℓ
 Public:   A'  = s_h · A
 Secret:   (a, RH) = expanded Ed25519 secret key: SHA-512(seed) → a = clamp(first 32 B) as a scalar, RH = last 32 B
           a'  = s_h · a  mod ℓ
-          RH' = SHA-512("Derive temporary signing key hash input" ‖ RH)[0..32]      ⚑ Q2
+          RH' = SHA-512("Derive temporary signing key hash input" ‖ RH)[0..32]      (Tor's string, Q2)
 Sign:     standard RFC 8032 signing with the expanded key (a', RH') and public key A'
           (ed25519-dalek hazmat: ExpandedSecretKey { scalar: a', hash_prefix: RH' } + raw_sign::<Sha512>)
 Verify:   standard Ed25519 verification against A'
@@ -276,7 +280,7 @@ Verify:   standard Ed25519 verification against A'
 
 - `H` in the amended HLD §7.2 is BLAKE3 derive-key under the label above (owner answer 8: derive-key outside handshakes). Tor uses SHA3-256 with a different input layout; only the step "from h to A', a', RH'" follows Tor.
 - `A` is checked to be a valid, torsion-free point before blinding; otherwise `s_h · A` could leak or collide.
-- Tests (⚑ Q3): (a) Tor's vectors for "blind public key" and "blind secret key" given a raw parameter, via `BlindingFactor::from_raw`, if the files are supplied; (b) always: `verify(blind(A, h), msg, sign_blinded(sk, h, msg))` for 1000 random keys, factors and messages; `blind(A, h)` equals the public key of `blind_ed25519(sk, h)`; different epochs, device IDs or `addr_key`s give different `A'`; a signature under `A'` fails under `A` and under the `A'` of another epoch.
+- Tests (Q3: no Tor vectors; the fallback the brief allows):  `verify(blind(A, h), msg, sign_blinded(sk, h, msg))` for 1000 random keys, factors and messages; `blind(A, h)` equals the public key of `blind_ed25519(sk, h)`; different epochs, device IDs or `addr_key`s give different `A'`; a signature under `A'` fails under `A` and under the `A'` of another epoch.
 
 ---
 
@@ -333,7 +337,7 @@ Kept as written in the HLD or in external specifications; listed so the uniquene
 | `"dev"`, `"mbox"`, `"grp"` | tag kind codes, ALGORITHMS §1 | Fixed by ALGORITHMS. |
 | `"intro"` | mutual-contact token, HLD §5.3 item 2 | Fixed by HLD (M1). |
 | `5c2e2f2f5e5c` | X-Wing combiner | X-Wing draft. |
-| `"Derive temporary signing key hash input"` | blinding, §4.3 | Tor, ⚑ Q2. |
+| `"Derive temporary signing key hash input"` | blinding, §4.3 | Tor, kept verbatim (Q2). |
 
 ---
 
@@ -380,7 +384,7 @@ S frame: `cap = 491`, plaintext 496, total 512. M frame: `cap = 1003`, plaintext
 |---|---|---|---|
 | 0 | 1 | `ver` | `0x01` |
 | 1 | 1 | `class` | bits 7–5 `priority` (0 = highest … 7); bits 4–2 reserved, zero; bits 1–0 `kind`: 0 msg, 1 symbol, 2 ack, 3 control |
-| 2 | 1 | `hops_left` | mutable; any value (N2) |
+| 2 | 1 | `hops_left` | mutable; any value (N2); encoders default to `BUNDLE_HOPS_INITIAL` |
 | 3 | 1 | `copies` | mutable; `1..=255`, 0 rejected |
 | 4 | 4 | `expiry` | `u32` Unix minutes; not checked by the decoder (no clock) |
 | 8 | 16 | `bundle_id` | must equal `BLAKE3(b[0..2] ‖ b[4..8] ‖ b[32..480])[0..16]` |
@@ -418,7 +422,7 @@ Binary payload:
 | 71 | 1 | `node_count` | `0..=4` |
 | 72 | 18 × n | DHT nodes | each `addr (16) ‖ port (2)`; port ≠ 0; address not all-zero |
 | … | 1 | `hint_count` | link: must be `0`. QR: `0..=2` |
-| … | var | hints | each `type (1) ‖ len (1) ‖ value`; type `0x01` BLE service data, `len = 8`; type `0x02` LAN endpoint, `len = 18` (`addr ‖ port`, same rules as nodes); each type at most once; other types rejected |
+| … | var | hints | each `type (1) ‖ len (1) ‖ value`; type `0x01` BLE service data, `len = 8`; type `0x02` LAN endpoint, `len = 18` (`addr ‖ port`, same rules as nodes); types in strictly ascending order, so each at most once and the encoding canonical (build clarification: required for the fuzz targets' decode → encode identity); other types rejected |
 
 Sizes: link payload 73–145 B; QR payload at most 175 B. Both are under the HLD's 200 B.
 
@@ -534,11 +538,13 @@ Formulas in §2.9 and §5.2. They are functions, not wire types; covered by gold
 
 ### 8.1 Output and `--check`
 
-`cargo run --release -p hp-bench [-- --check]`. Prints a table per section with the target triple and, on x86-64, whether AVX2 was used.
+`cargo run --release -p hp-bench [-- --check | --no-gate] [--quick]`. Prints a table per section with the target and the lattice backend in use. `--check` exits 1 if a gated row exceeds 3× its reference; `--no-gate` prints the T1 table without references or pass/fail (for cores the references were not measured on, e.g. the phone's cores 0–1); `--quick` skips T3 and T4.
 
-**T1 rows** (µs per call; KEM and verification: median of 15 batches; ML-DSA sign: mean over 2000 signatures with distinct keys and randomness, as in S4): X25519 DH; ML-KEM-768 keygen / encaps / decaps; X-Wing keygen / encaps / decaps; Ed25519 sign / verify; ML-DSA-65 sign / verify; hybrid sign / verify; ChaCha20-Poly1305 seal and open of 1200 B; BLAKE3 of 480 B; full hybrid handshake, both sides (⚑ Q6). **Derived per-hop costs** printed under the table: X-Wing ciphertext bytes per hop and for 3 hops (1120 / 3360 B), against the 512 B S frame; symmetric cost per 1024 B cell per hop.
+Raw primitives are reached through `hp_crypto::bench_api` (feature `bench`, enabled only by `hp-bench`). The module and every item in it are `#[doc(hidden)]`, and nothing in it returns secret material: keys and DH outputs stay inside opaque types and are consumed with `black_box`; the HLink handshake is one function there, so its intermediate secrets never leave it.
 
-**Reference figures and gate** (⚑ Q5). Fail (exit code 1, listing the offending rows) if a gated row exceeds 3× its reference:
+**T1 rows** (µs per call; KEM and verification: median of 15 batches; ML-DSA sign: mean over 2000 signatures with distinct keys and randomness, as in S4): X25519 DH; ML-KEM-768 keygen / encaps / decaps; X-Wing keygen / encaps / decaps; Ed25519 sign / verify; ML-DSA-65 sign / verify; hybrid sign / verify; ChaCha20-Poly1305 seal and open of 1200 B; BLAKE3 of 480 B; full hybrid handshake, both sides (Q6). **Derived per-hop costs** printed under the table: X-Wing ciphertext bytes per hop and for 3 hops (1120 / 3360 B), against the 512 B S frame; symmetric cost per 1024 B cell per hop.
+
+**Reference figures and gate** (Q5). Fail (exit code 1, listing the offending rows) if a gated row exceeds 3× its reference:
 
 | Row | Reference on x86-64 (desktop) | Reference on aarch64 (phone, cpu7 portable) |
 |---|---|---|
@@ -552,7 +558,7 @@ Formulas in §2.9 and §5.2. They are functions, not wire types; covered by gold
 
 The reference figures live in `hp-bench`, each with its source (S4 table or HLD T1) in a comment.
 
-### 8.2 T3 — multi-carrier delivery (⚑ Q11)
+### 8.2 T3 — multi-carrier delivery (Q11)
 
 An object of `K` pieces; carriers arrive in random order; each carries `C` pieces; count carriers until the recipient can rebuild. 10 000 trials per cell, fixed seed; prints the median carriers and bytes received / object size. Cells `(K, C)` = (512, 32) and (2048, 64).
 
@@ -604,7 +610,7 @@ Cross-built as in CLAUDE.md, pushed to `/data/local/tmp`, run with `taskset 80` 
 
 ### 9.2 Known-answer tests
 
-Files in `crates/hp-crypto/tests/vectors/<source>/`, each with a `PROVENANCE.md` giving the URL, revision or commit, retrieval date, and licence; converted per ⚑ Q9.
+Files in `crates/hp-crypto/tests/vectors/<source>/*.kat`, with one `PROVENANCE.md` giving each source's URL, revision or commit, retrieval date, SHA-256 and licence; converted per Q9 by `convert.py`. Format: records separated by a blank line, one `name = value` per line, value lowercase hex, `int:<decimal>` or `text:<utf-8>`, `#` comments. The KATs run inside the crate (`src/kat_tests.rs`) so they exercise the private backend selection.
 
 | Primitive | Source | Subset |
 |---|---|---|
@@ -619,7 +625,7 @@ Files in `crates/hp-crypto/tests/vectors/<source>/`, each with a `PROVENANCE.md`
 | Argon2id | RFC 9106 §5.3 | |
 | BLAKE3 | official `test_vectors/test_vectors.json` (BLAKE3 repository) | hash, keyed_hash, derive_key at all listed input lengths |
 | BIP-39 | Trezor `python-mnemonic` `vectors.json` (MIT) | the English 24-word entries: entropy ↔ mnemonic |
-| Key blinding | Tor (⚑ Q3), plus the identities of §4.3 | |
+| Key blinding | self-consistency and the identities of §4.3 (Q3); Tor's vectors not checked, open item for the audit | |
 | Hybrid signature | §4.1 tests | |
 | Shamir | properties, below | |
 
@@ -628,6 +634,8 @@ Files in `crates/hp-crypto/tests/vectors/<source>/`, each with a `PROVENANCE.md`
 ### 9.3 Fuzz targets
 
 `crates/hp-wire/fuzz/` and `crates/hp-crypto/fuzz/`, each its own cargo-fuzz project outside the workspace. Each target: decode; if decoding succeeds, encode and assert the bytes are identical (canonical encoding). Each runs 10 minutes with no crash for acceptance.
+
+**Seeds and input size** (found in the first WSL run, where four targets never reached a valid input from an empty corpus within 10 minutes): each project has `make_seeds.py`, which fills `corpus/<target>/` from the checked-in golden vectors and KATs (valid frames, bundles, invites, manifests, prekey and presence records; X-Wing public keys; a valid hybrid signature; Trezor mnemonics; a Shamir share list). Acceptance runs use `-max_len=40000`, because a manifest is up to 31 705 bytes and libFuzzer's default limit is 4096. `hybrid_verify` checks under `SIG_PREKEY`, the label its seed signature was made with, so the success path is covered.
 
 | Crate | Target | Input |
 |---|---|---|
@@ -644,11 +652,7 @@ Files in `crates/hp-crypto/tests/vectors/<source>/`, each with a `PROVENANCE.md`
 | hp-crypto | `bip39_decode` | UTF-8 text |
 | hp-crypto | `shamir_combine` | bytes interpreted as a share list |
 
-**Fuzzing on this machine (⚑ Q10).** Result of trying it with nightly (rustc nightly, installed today) and `cargo-fuzz` 0.13.2 on `x86_64-pc-windows-msvc`, on a toy target with a planted panic:
-
-- `cargo +nightly fuzz run` builds, but the binary fails to start: `STATUS_DLL_NOT_FOUND`. The missing DLL is `clang_rt.asan_dynamic-x86_64.dll`, the AddressSanitizer runtime, which is installed with the MSVC Build Tools (`…\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\`) but not on `PATH`.
-- As a diagnostic only, with that directory on `PATH` for one run: libFuzzer starts, instruments the code (coverage counters loaded), mutates, and reached the planted panic after about 84 000 executions. **But it wrote no crash artifact**: the process exited on the panic and `artifacts/` stayed empty, so a crash is detected but nothing is saved to reproduce it.
-- I did not try further (for example `--sanitizer none`, or `-fork`), as instructed.
+**Where fuzzing runs (Q10).** In WSL (Linux, `x86_64-unknown-linux-gnu`), with nightly and `cargo-fuzz` installed there, as the last acceptance step. On Windows (MSVC) libFuzzer detects a crash but saves no reproducer (tried 2026-11-28: the ASan runtime `clang_rt.asan_dynamic-x86_64.dll` is not on `PATH`; with it added for one diagnostic run a planted panic was found after about 84 000 executions and no artifact was written), so Windows runs do not count.
 
 ---
 
@@ -679,15 +683,16 @@ All resolve together (checked with `cargo check` on a scratch crate): one `rand_
 
 ## 11. `consts.rs`
 
-Every §17 constant, same names. A name with `/` in §17 becomes one constant per part, with the suffix shown in §17 (`SPRAY_COPIES`, `SPRAY_COPIES_PRIORITY`; `HEARD_BITS`, `HEARD_BITS_S`; …); a range becomes `_MIN` / `_MAX` (`ANCHORS_MIN`, `ANCHORS_MAX`); a value with two variants gets one constant each (`NODE_KEY_ROTATION_RADIO`, `NODE_KEY_ROTATION_INTERNET`; `MAILBOX_TOTAL_CAP_PHONE`, `MAILBOX_TOTAL_CAP_DESKTOP`, `MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT`). Types: durations `core::time::Duration`; sizes `u64` bytes (binary units, ⚑ Q7); counts `u32` or `u8` as fits; rates `u64` bits per second; ratios as `(numerator, denominator)` integer pairs, no floats (`PRM_REDUNDANCY_L1 = (1, 1)`, `PRM_REDUNDANCY_L2 = (3, 10)`, `JITTER_TIMESCALE_MAX = (12, 100)`). Each has a doc comment citing its HLD section. A second section of `consts.rs`, headed "Layout", holds the per-type sizes of §6 (`FRAME_S_CAP = 491`, `MANIFEST_DEVICE_ENTRY_LEN = 3224`, …) and the container versions (`BUNDLE_VER = 1`, …). A test checks the layout sums (e.g. `5 + FRAME_S_CAP + 16 == FRAME_S`).
+Every §17 constant, same names. A name with `/` in §17 becomes one constant per part, with the suffix shown in §17 (`SPRAY_COPIES`, `SPRAY_COPIES_PRIORITY`; `HEARD_BITS`, `HEARD_BITS_S`; …); a range becomes `_MIN` / `_MAX` (`ANCHORS_MIN`, `ANCHORS_MAX`); a value with two variants gets one constant each (`NODE_KEY_ROTATION_RADIO`, `NODE_KEY_ROTATION_INTERNET`; `MAILBOX_TOTAL_CAP_PHONE`, `MAILBOX_TOTAL_CAP_DESKTOP`, `MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT`). Types: durations `core::time::Duration`; sizes `u64` bytes (binary units, Q7); counts `u32` or `u8` as fits; rates `u64` bits per second; ratios as `(numerator, denominator)` integer pairs, no floats (`PRM_REDUNDANCY_L1 = (1, 1)`, `PRM_REDUNDANCY_L2 = (3, 10)`, `JITTER_TIMESCALE_MAX = (12, 100)`). Each has a doc comment citing its HLD section. A second section of `consts.rs`, headed "Layout", holds the per-type sizes of §6 (`FRAME_S_CAP = 491`, `MANIFEST_DEVICE_ENTRY_LEN = 3224`, …) and the container versions (`BUNDLE_VER = 1`, …). A test checks the layout sums (e.g. `5 + FRAME_S_CAP + 16 == FRAME_S`).
 
 ---
 
 ## 12. Acceptance (brief step 3) — what will be run and reported
 
-1. `cargo test --workspace` (includes `hushpeer-core`) and `cargo clippy --workspace --all-targets -- -D warnings`.
+1. `cargo test --workspace --exclude gpui-kit-material-color --exclude gpui-kit-material --exclude gpui-pre-mobile` (includes `hushpeer-core`; the vendored crates' own tests do not compile, a pre-existing problem outside M0) and `cargo clippy -p <each hp-* crate> --all-targets --all-features -- -D warnings` (owner's scoping after the M0 report; `hushpeer-core` and `vendor/` have pre-existing lint findings and are not touched).
 2. The KATs of §9.2 and the golden vectors of §9.1, each listed with pass/fail.
 3. Every rejection case of §7.3.
-4. Fuzzing: each target of §9.3 for 10 minutes, subject to Q10.
+4. Fuzzing: each target of §9.3 for 10 minutes in WSL.
+7. `cargo test --workspace` for `x86_64-unknown-linux-gnu` in WSL.
 5. `cargo run --release -p hp-bench -- --check` on the desktop; the same binary on the phone, both core sets; tables reported next to S4 and T1.
-6. `cargo check` for the three type-check-only targets.
+6. `cargo check` for the two Apple targets: blocked by `blake3`'s build script (§1); recorded as an open item.

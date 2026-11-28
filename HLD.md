@@ -173,7 +173,7 @@ Rules:
 - Use **`libcrux-ml-kem` and `libcrux-ml-dsa`** for the lattice primitives (pinned exactly; spike S4, `docs/spikes/libcrux-check.md`); `x25519-dalek`, `ed25519-dalek` (with `hazmat`) and `curve25519-dalek` (scalar arithmetic for key blinding, §7.2), `chacha20poly1305`, `hkdf`, `sha2`, `libcrux-sha3` (SHA3-256 and SHAKE256, needed by X-Wing), `blake3`, `argon2` for the rest.
 - **Verified code paths only.** libcrux's formal verification covers its portable and AVX2 implementations, not NEON. `hp-crypto` MUST call the portable implementation on ARM targets and may use AVX2 on x86-64. For ML-DSA the verification covers arithmetic and encoding, not the signing and verification procedures as a whole; ML-KEM is verified end to end.
 - **X-Wing** is built in `hp-crypto` from the current IETF draft (cite the revision in the spec; pass its appendix test vectors) on top of `libcrux-ml-kem`, `x25519-dalek` and `libcrux-sha3`. The `libcrux-kem` X-Wing is not used (older draft, different X25519).
-- `hp-bench --check` fails if any primitive is slower than 3× the libcrux figures recorded by spike S4.
+- `hp-bench --check` fails if any gated primitive is slower than 3× its reference: the libcrux figures recorded by spike S4 for ML-KEM-768 and ML-DSA-65, and the T1 figures for X25519, Ed25519, ChaCha20-Poly1305 and the full handshake (the HLink exchange of §7.1). X-Wing, BLAKE3, hybrid signatures and ML-DSA keygen are printed, not gated (`docs/spec/M0-wire-and-crypto.md` §8.1).
 - Every KDF call takes a unique ASCII label of the form `hushpeer/v1/<module>/<purpose>`. Labels are constants in `hp-crypto::labels`. No label is reused. Exception: inside the Triple Ratchet (§6.2) the labels and info strings are exactly those of Signal's specifications, so that the analysed construction and its test vectors apply unchanged.
 - BLAKE3 derive-key is used for every derivation outside a handshake or ratchet (invite-seed derivations, `group_tag_key`, salts, tags); HKDF-SHA-256 inside them.
 - **Versioning.** Containers (link frame, bundle, symbol payload, cell) start with a 1-byte `ver`, which fixes both layout and suite. Objects that carry keys or signatures (manifest, prekey record, invite, invite bundle, presence record, group operation) start with `suite_id` (`0x01` = the table above) followed by a 1-byte format version.
@@ -407,7 +407,7 @@ BLE discovery: one 16-bit service UUID plus 8 B of service data = `BLAKE3-keyed(
 Each device publishes one BEP-44 mutable item per 6-hour epoch.
 
 - **Key blinding** (as in Tor v3 onion services, rend-spec-v3 A.2): `pk_epoch = h · A`, where `A = DSK_ed_pub` and `h = H(label ‖ addr_key ‖ device_id ‖ A ‖ epoch)`, with the public key included in the hash as Tor does. Contacts, who hold `addr_key` and the manifest, compute `pk_epoch` and can look the item up; only the device can sign it; nobody else can link epochs or tell that the item belongs to Hushpeer.
-- **Value**, padded to 512 B, sealed with XChaCha20-Poly1305 under a key derived from `addr_key` and the epoch, with a fresh random 24 B nonce on every publication (the record is re-sealed many times per epoch under one key): reflexive IPv4 address and port (learned from DHT replies), up to 3 IPv6 addresses, mapped port (UPnP / NAT-PMP / PCP), NAT behaviour class, current `node_key`, up to 3 anchor relays (§7.4), onion address if one is being hosted, timestamp.
+- **Value**, padded to 512 B, sealed with XChaCha20-Poly1305 under a key derived from `addr_key` and the epoch, with a fresh random 24 B nonce on every publication (the record is re-sealed many times per epoch under one key): reflexive IPv4 address and port (learned from DHT replies), up to 3 IPv6 addresses, mapped port (UPnP / NAT-PMP / PCP), NAT behaviour class (unknown, no NAT, full cone, address-restricted, port-restricted, symmetric), current `node_key`, up to 3 anchor relays (§7.4), each given as address, port and the relay's `node_key`, onion address if one is being hosted, timestamp. Byte layout: `docs/spec/M0-wire-and-crypto.md` §6.7.
 - Republish on address change and every 45 minutes. T5: publish about 5 s, lookup about 0.2–0.3 s.
 
 **Privacy of lookups.** Storing nodes see the publisher's IP next to an opaque rotating key; that is unavoidable under D1. Lookups, which would otherwise reveal "IP X is interested in the record published by IP Y", are sent through a mix circuit's exit (§9.2, `DhtProxyGet`) whenever a circuit exists, and directly otherwise.
@@ -533,9 +533,9 @@ The algorithms and their measurements are in `docs/ALGORITHMS.md` §1, §2 and �
 72 408  sealed payload       (§6.3), padded
 ```
 
-Relays verify `bundle_id` and postage, deduplicate on `bundle_id`, and never learn anything else. The payload of `msg`, `ack` and `control` bundles is a sealed envelope (§6.3). The payload of a `symbol` bundle is `object_id (16) ‖ symbol_index (4) ‖ symbol (320) ‖ MAC (12)` plus padding (§11); it does not pass through the ratchet.
+Relays verify `bundle_id` and postage, deduplicate on `bundle_id`, and never learn anything else. The payload of `msg`, `ack` and `control` bundles is a sealed envelope (§6.3). The payload of a `symbol` bundle is `ver (1) ‖ object_id (16) ‖ symbol_index (4) ‖ symbol (320) ‖ MAC (12)` plus 55 B of zero padding (§11); it does not pass through the ratchet.
 
-Link framing: an S frame (512 B) is `type (1) ‖ flags (1) ‖ len (2) ‖ one bundle (480) ‖ padding (12) ‖ AEAD tag (16)`; an M frame (1024 B) is the same header with up to two bundles, or one circuit cell, or flow data.
+Link framing: an S frame (512 B) is `ver (1) ‖ type (1) ‖ flags (1) ‖ len (2) ‖ body (491: one bundle of 480 plus 11 zero bytes) ‖ AEAD tag (16)`; an M frame (1024 B) is the same header with a 1003 B body holding up to two bundles, or one circuit cell, or flow data. The AEAD covers the header. Exact layout: `docs/spec/M0-wire-and-crypto.md` §6.1.
 
 ### 8.4 HushRoute: delivery without a path
 
