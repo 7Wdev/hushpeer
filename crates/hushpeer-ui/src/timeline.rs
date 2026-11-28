@@ -342,14 +342,17 @@ pub fn render_timeline_pane(
                     .size_full(),
                 ),
         )
-        // Soft top fade veil inset cleanly past the 30px top corners (zero corner double-arc!)
+        // Full-width soft top & bottom fade veils with exact matching canvas corner radii
+        // (zero hard vertical seam on left avatars / right bubbles AND zero corner bleed!)
         .child(
             div()
                 .absolute()
-                .left(px(30.0))
-                .right(px(30.0))
+                .left_0()
+                .right_0()
                 .top_0()
                 .h(px(36.0))
+                .when(compact, |d| d.rounded_tl(px(28.0)).rounded_tr(px(28.0)))
+                .when(!compact, |d| d.rounded_tl(px(26.0)).rounded_tr(px(26.0)))
                 .bg(linear_gradient(
                     180.,
                     linear_color_stop(surface_bg.opacity(0.92), 0.0),
@@ -359,10 +362,11 @@ pub fn render_timeline_pane(
         .child(
             div()
                 .absolute()
-                .left(px(26.0))
-                .right(px(26.0))
+                .left_0()
+                .right_0()
                 .bottom_0()
                 .h(px(72.0))
+                .when(!compact, |d| d.rounded_bl(px(26.0)).rounded_br(px(26.0)))
                 .bg(linear_gradient(
                     180.,
                     linear_color_stop(surface_bg.opacity(0.0), 0.0),
