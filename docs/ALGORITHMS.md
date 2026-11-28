@@ -80,7 +80,9 @@ A device with a full relay store decides everything about a new neighbour in und
 ## 1. Tags, filter positions, interest filter [tested]
 
 ```
-tag(key, kind, epoch)      = BLAKE3_keyed(key, kind ‖ u64_be(epoch))[0..8]        epoch = unix_time / 86400
+tag(key, kind, ctx, epoch) = BLAKE3_keyed(key, kind ‖ ctx ‖ u64_be(epoch))[0..8]  epoch = unix_time / 86400
+                             kind = "dev" (ctx = 16 B device_id) | "mbox" | "grp" (ctx empty), each a fixed-length ASCII code
+                             invite, reply and recovery tags are constants and do not use this function (HLD §5.3, §5.5)
 salt_key(period)           = BLAKE3_derive("hushpeer/v1/route/salt", u64_be(period))   period = unix_time / 3600
 positions(tag, period)     = let h = BLAKE3_keyed(salt_key(period), tag)
                              p[i] = u16_be(h[2i..2i+2]) & 0x7FFF      for i in 0..4      (15-bit positions)
