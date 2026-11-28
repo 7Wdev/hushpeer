@@ -542,7 +542,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         bench_cid,
         marcus,
-        "50,000 messages loaded into contiguous TextArena — scroll at 120 FPS or inject +50k more!",
+        "50,000 messages loaded into contiguous TextArena — scroll at native display Hz or inject +50k more!",
         MsgKind::Regular,
         None,
         DeliveryState::Read,

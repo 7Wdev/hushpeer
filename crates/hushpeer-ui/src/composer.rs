@@ -10,6 +10,7 @@ use crate::app::{HushpeerApp, VoiceRecordingState};
 use crate::emoji_data::{
     EmojiEntry, SKIN_TONES, apply_skin_tone, emoji_categories, lookup_emoji_name, search_emojis,
 };
+use crate::frame_pace;
 use crate::funky_font_family;
 use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
@@ -131,7 +132,7 @@ pub fn render_floating_composer(
     let stack_max_w = (pane_w - 32.0).clamp(260.0, 680.0);
 
     let toolbar_row: AnyElement = if let Some(rec) = &app.voice_recording {
-        render_voice_recording_toolbar(rec, pane_w, cx)
+        render_voice_recording_toolbar(rec, pane_w, window, cx)
     } else {
         render_normal_floating_toolbar(app, pane_w, can_send, cx)
     };
@@ -448,7 +449,7 @@ fn render_emoji_studio(
     let thumb_idle = color(ColorRole::ON_SURFACE_VARIANT).opacity(0.32);
     let thumb_hover = color(ColorRole::PRIMARY).opacity(0.8);
 
-    // Track visible virtualized row window inside `emoji_scroll` at 120fps (only ~11 rows rendered!)
+    // Track visible virtualized row window inside `emoji_scroll` at native display Hz (only ~11 rows rendered!)
     let scroll_y = (-f32::from(app.emoji_scroll.offset().y)).max(0.0);
     let scroll_watch_row = window
         .use_keyed_state("emoji-scroll-row", cx, |_, _| Rc::new(Cell::new(0usize)))
@@ -538,7 +539,7 @@ fn render_emoji_studio(
                     let bucket = (y / EMOJI_ROW_H).floor() as usize;
                     if bucket != scroll_watch_row.get() {
                         scroll_watch_row.set(bucket);
-                        window.on_next_frame(move |_, cx| cx.notify(emoji_view_id));
+                        frame_pace::request_vsync_frame_for(emoji_view_id, window);
                     }
                 },
                 |_, _, _, _| {},
@@ -1628,9 +1629,14 @@ fn render_normal_floating_toolbar(
 fn render_voice_recording_toolbar(
     rec: &VoiceRecordingState,
     pane_w: f32,
+    window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let elapsed_ms = rec.elapsed_ms();
+    let elapsed_sec = (elapsed_ms as f32) / 1000.0;
+    if !rec.paused {
+        frame_pace::request_vsync_frame(window, cx);
+    }
     let mins = elapsed_ms / 60_000;
     let secs = (elapsed_ms / 1000) % 60;
     let tenths = (elapsed_ms / 100) % 10;
@@ -1727,8 +1733,9 @@ fn render_voice_recording_toolbar(
                 .min_w_0()
                 .h(px(30.0))
                 .gap(px(2.5))
-                .children(rec.live_bars.into_iter().enumerate().map(|(i, bar)| {
-                    let h_px = (4.0 + (bar as f32) * 1.6).clamp(4.0, 29.0);
+                .children((0..24).map(|i| {
+                    let level = frame_pace::live_voice_bar_level(elapsed_sec, i, 24);
+                    let h_px = (4.0 + level * 25.0).clamp(4.0, 29.0);
                     let bar_color = if paused {
                         color(ColorRole::ON_SURFACE_VARIANT).opacity(0.5)
                     } else if i % 3 == 0 {

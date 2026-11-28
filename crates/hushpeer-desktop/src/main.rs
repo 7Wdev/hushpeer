@@ -134,6 +134,12 @@ fn main() {
                                     "voice-rec" => {
                                         app.start_voice_recording(cx);
                                     }
+                                    "send-jelly" => {
+                                        app.composer_state.update(cx, |s, cx| {
+                                            s.set_value("hi", window, cx);
+                                        });
+                                        app.send_current_message(window, cx);
+                                    }
                                     "typing" => {
                                         let cid = app.active_conv;
                                         let peer = app

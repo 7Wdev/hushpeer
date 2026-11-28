@@ -9,6 +9,7 @@ pub mod camera_ui;
 pub mod composer;
 pub mod dialogs;
 pub mod emoji_data;
+pub mod frame_pace;
 pub mod funky_type;
 pub mod info_drawer;
 pub mod lru_strings;

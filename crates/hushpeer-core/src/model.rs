@@ -1161,7 +1161,7 @@ impl ChatStore {
     }
 
     /// Injects `count` synthetic messages into `conv_id` in one contiguous arena reservation
-    /// to test 50k–250k+ message timelines at 120 FPS with ultra-low RAM.
+    /// to test 50k–250k+ message timelines at native display Hz with ultra-low RAM.
     pub fn inject_stress_messages(&mut self, conv_id: ConvId, count: usize, wrap_width_px: f32) {
         if count == 0 {
             return;
