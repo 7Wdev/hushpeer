@@ -1,0 +1,95 @@
+//! Decoder and encoder errors (spec §7.2). No error carries input bytes.
+
+use core::fmt;
+
+/// The field an error refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Field {
+    FrameType,
+    FrameLen,
+    Priority,
+    Copies,
+    Kind,
+    Expiry,
+    NodeCount,
+    Node,
+    HintCount,
+    Hint,
+    Version,
+    DeviceCount,
+    Device,
+    RevokedCount,
+    Revoked,
+    NatClass,
+    Ipv4,
+    MappedPort,
+    Ipv6Count,
+    Ipv6,
+    AnchorCount,
+    Anchor,
+    Onion,
+}
+
+/// What went wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Input ended before the field.
+    Truncated,
+    /// Bytes left after a complete value.
+    TrailingBytes,
+    /// Unknown container `ver`.
+    UnknownVersion,
+    /// Unknown `suite_id`.
+    UnknownSuite,
+    /// Unknown format version of a key-carrying object.
+    UnknownFormat,
+    /// Unknown type code.
+    UnknownType,
+    /// A reserved bit or byte is set.
+    ReservedNonZero,
+    /// Padding is not zero.
+    PaddingNonZero,
+    /// A value is outside its allowed range.
+    OutOfRange(Field),
+    /// A list holds the same entry twice.
+    Duplicate(Field),
+    /// A list is not in ascending order.
+    NotSorted(Field),
+    /// The bundle's `bundle_id` does not match its content.
+    BundleIdMismatch,
+    /// The invite text does not start with `hushpeer://i/`.
+    BadPrefix,
+    /// The invite text is not canonical base64url.
+    BadBase64,
+    /// Hints are not allowed in an invite link (only in a QR payload).
+    HintNotAllowed,
+    /// Input length is not the size of this frame type.
+    WrongFrameSize,
+    /// The output buffer does not have the encoded size.
+    WrongOutputSize,
+}
+
+/// A decode or encode error with the byte offset where it was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireError {
+    pub kind: ErrorKind,
+    pub offset: usize,
+}
+
+impl WireError {
+    pub(crate) const fn new(kind: ErrorKind, offset: usize) -> Self {
+        Self { kind, offset }
+    }
+}
+
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} at byte {}", self.kind, self.offset)
+    }
+}
+
+impl std::error::Error for WireError {}
+
+pub type Result<T> = core::result::Result<T, WireError>;

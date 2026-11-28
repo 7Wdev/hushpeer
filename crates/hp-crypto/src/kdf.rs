@@ -1,0 +1,91 @@
+//! HKDF-SHA-256, BLAKE3 modes and tag derivation (spec §2.8, §2.9).
+
+use hkdf::Hkdf;
+use sha2::Sha256;
+
+use crate::labels::{self, external, Label};
+use crate::secret::SecretBytes;
+
+/// HKDF-SHA-256 with the default salt (RFC 5869: HashLen zero bytes); Expand info is
+/// `u8(len(label)) ‖ label ‖ info`. For use inside handshakes and ratchets only (HLD §4).
+pub fn kdf<const N: usize>(label: &Label, ikm: &[u8], info: &[u8]) -> SecretBytes<N> {
+    kdf_inner(label, None, ikm, info)
+}
+
+/// As [`kdf`], with an explicit salt (chaining-key handshakes).
+pub fn kdf_salted<const N: usize>(label: &Label, salt: &[u8], ikm: &[u8], info: &[u8]) -> SecretBytes<N> {
+    kdf_inner(label, Some(salt), ikm, info)
+}
+
+fn kdf_inner<const N: usize>(label: &Label, salt: Option<&[u8]>, ikm: &[u8], info: &[u8]) -> SecretBytes<N> {
+    const { assert!(N > 0 && N <= 255 * 32, "HKDF-SHA-256 output must be 1..=8160 bytes") };
+    let hk = Hkdf::<Sha256>::new(salt, ikm);
+    let l = label.as_bytes();
+    let mut out = SecretBytes::<N>::zero();
+    // The length bound above makes `expand` infallible.
+    let _ = hk.expand_multi_info(&[&[l.len() as u8], l, info], out.as_mut());
+    out
+}
+
+/// BLAKE3 derive-key mode with the label as context, extended with the XOF for `N > 32`.
+pub fn derive_key<const N: usize>(label: &Label, material: &[u8]) -> SecretBytes<N> {
+    let mut h = blake3::Hasher::new_derive_key(label.as_str());
+    h.update(material);
+    let mut out = SecretBytes::<N>::zero();
+    h.finalize_xof().fill(out.as_mut());
+    out
+}
+
+/// BLAKE3 keyed hash. The output is not secret (tags, MACs).
+pub fn keyed_hash(key: &SecretBytes<32>, data: &[u8]) -> [u8; 32] {
+    *blake3::keyed_hash(key.expose_secret(), data).as_bytes()
+}
+
+/// BLAKE3 hash.
+pub fn hash(data: &[u8]) -> [u8; 32] {
+    *blake3::hash(data).as_bytes()
+}
+
+/// Tag kinds of ALGORITHMS §1.
+#[derive(Clone, Copy, Debug)]
+pub enum TagKind<'a> {
+    /// Device tag; `ctx` is the 16-byte `device_id`.
+    Device(&'a [u8; 16]),
+    Mailbox,
+    Group,
+}
+
+/// `BLAKE3_keyed(key, code ‖ ctx ‖ u64_be(epoch))[0..8]`, `epoch = unix_seconds / 86400`.
+pub fn tag(key: &SecretBytes<32>, kind: TagKind<'_>, epoch: u64) -> [u8; 8] {
+    let mut h = blake3::Hasher::new_keyed(key.expose_secret());
+    match kind {
+        TagKind::Device(id) => {
+            h.update(external::TAG_DEV);
+            h.update(id);
+        }
+        TagKind::Mailbox => {
+            h.update(external::TAG_MBOX);
+        }
+        TagKind::Group => {
+            h.update(external::TAG_GRP);
+        }
+    }
+    h.update(&epoch.to_be_bytes());
+    first8(h.finalize().as_bytes())
+}
+
+fn first8(b: &[u8; 32]) -> [u8; 8] {
+    let mut t = [0u8; 8];
+    t.copy_from_slice(&b[..8]);
+    t
+}
+
+/// `invite_tag = derive_key("hushpeer/v1/invite/tag", invite_seed)[0..8]` (HLD §5.3).
+pub fn invite_tag(seed: &SecretBytes<32>) -> [u8; 8] {
+    first8(derive_key::<32>(&labels::INVITE_TAG, seed.expose_secret()).expose_secret())
+}
+
+/// `reply_tag = derive_key("hushpeer/v1/invite/reply", invite_seed)[0..8]` (HLD §5.3).
+pub fn reply_tag(seed: &SecretBytes<32>) -> [u8; 8] {
+    first8(derive_key::<32>(&labels::INVITE_REPLY, seed.expose_secret()).expose_secret())
+}
