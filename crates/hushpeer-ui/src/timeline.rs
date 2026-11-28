@@ -9,10 +9,10 @@
 use crate::app::{HushpeerApp, VOICE_PLAYBACK_SPEEDS, voice_speed_label};
 use crate::avatar::{render_header_constellation, render_tonal_avatar};
 use crate::funky_type;
+use crate::scrollbar::PrecisionScrollbar;
 use crate::sidebar::format_short_time;
 use crate::theme_state::member_bubble_colors;
 use gpui::{prelude::*, *};
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken, Spring};
@@ -52,6 +52,23 @@ pub fn render_timeline_pane(
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let conv_id = app.active_conv;
+
+    // Advance display-Hz-native smooth scrolling (works identically on 60Hz/120Hz/144Hz/240Hz/360Hz+)
+    app.step_chat_smooth_scroll(window);
+
+    // Advance voice playback playhead at native display VSync refresh rate (zero 80ms timer stepping)
+    if let Some(pb) = &app.voice_playback {
+        if pb.playing {
+            let speed =
+                VOICE_PLAYBACK_SPEEDS[app.voice_playback_speed_idx % VOICE_PLAYBACK_SPEEDS.len()];
+            let total_ms = (pb.duration_sec.max(1) as f32) * 1000.0;
+            if pb.live_elapsed_ms(speed) >= total_ms {
+                app.voice_playback = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
+    }
 
     if let Some(c_idx) = app.store.conv_index(conv_id) {
         let c = &mut app.store.convs[c_idx];
@@ -206,8 +223,26 @@ pub fn render_timeline_pane(
 
     let has_extra_bars = app.reply_to.is_some() || !app.staged_attachments.is_empty();
     let typing_pad = typing_t.clamp(0.0, 1.0) * 52.0;
-    let bottom_pad = px((if has_extra_bars { 156.0 } else { 104.0 }) + typing_pad);
-    let top_pad = if latest_pin.is_some() { px(50.0) } else { px(20.0) };
+    let bottom_pad_f = (if has_extra_bars { 156.0 } else { 104.0 }) + typing_pad;
+    let top_pad_f = if latest_pin.is_some() { 50.0 } else { 20.0 };
+    let bottom_pad = px(bottom_pad_f);
+    let top_pad = px(top_pad_f);
+
+    // Top/bottom spacing lives on item 0 / last item (NOT CSS padding on `list`), so
+    // `ListState::max_scroll_offset()` matches wheel & scrollbar extents to 0.000px.
+    if msg_total > 0 {
+        let (prev_top, prev_bot) = app.last_timeline_pads;
+        if (top_pad_f - prev_top).abs() > 0.5 {
+            app.timeline_list.remeasure_items(0..1);
+        }
+        if (bottom_pad_f - prev_bot).abs() > 0.5 {
+            app.timeline_list.remeasure_items((msg_total - 1)..msg_total);
+            if app.timeline_list.is_following_tail() {
+                app.timeline_list.scroll_to_end();
+            }
+        }
+        app.last_timeline_pads = (top_pad_f, bottom_pad_f);
+    }
 
     app.rendered_counter.set(0);
     let view = cx.entity();
@@ -216,12 +251,20 @@ pub fn render_timeline_pane(
 
     let message_list = list(list_state, move |idx, window, cx| {
         counter.set(counter.get().saturating_add(1));
-        render_message_item(&view, conv_id, idx, wrap_width_px, window, cx)
+        render_message_item(
+            &view,
+            conv_id,
+            idx,
+            msg_total,
+            top_pad,
+            bottom_pad,
+            wrap_width_px,
+            window,
+            cx,
+        )
     })
     .size_full()
-    .min_h_0()
-    .pt(top_pad)
-    .pb(bottom_pad);
+    .min_h_0();
 
     let surface_bg = color(ColorRole::SURFACE);
     let header_bg = blend(
@@ -232,7 +275,18 @@ pub fn render_timeline_pane(
     let thumb_idle = color(ColorRole::ON_SURFACE_VARIANT).opacity(0.38);
     let thumb_hover = color(ColorRole::PRIMARY).opacity(0.85);
     let thumb_active = color(ColorRole::PRIMARY);
-    let track_hover = Hsla::from(color(ColorRole::SURFACE_CONTAINER_HIGH).opacity(0.45));
+    let track_hover = color(ColorRole::SURFACE_CONTAINER_HIGH).opacity(0.45);
+
+    let capture_wheel_allowed = !app.emoji_picker_open
+        && !app.media_tray_open
+        && app.context_menu.is_none()
+        && app.camera_capture.is_none()
+        && !(app.show_info_drawer && !drawer_inline)
+        && !app.settings_dialog_open
+        && !app.new_chat_dialog_open
+        && app.active_call.as_ref().is_none_or(|c| c.minimized);
+    let view_wheel = cx.entity();
+    let view_sb_cancel = cx.entity();
 
     let timeline_viewport = div()
         .relative()
@@ -241,6 +295,34 @@ pub fn render_timeline_pane(
         .w_full()
         .overflow_hidden()
         .child(message_list)
+        // Capture-phase wheel/trackpad smooth-scroll interceptor (zero hitbox blocking!)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            if !capture_wheel_allowed {
+                                return;
+                            }
+                            let vw = view_wheel.clone();
+                            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Capture
+                                    && bounds.contains(&event.position)
+                                {
+                                    cx.stop_propagation();
+                                    vw.update(cx, |this, cx| {
+                                        this.enqueue_chat_scroll(event.delta, window, cx);
+                                    });
+                                }
+                            });
+                        },
+                    )
+                    .size_full(),
+                ),
+        )
         // Soft top fade veil inset cleanly past the 30px top corners (zero corner double-arc!)
         .child(
             div()
@@ -269,45 +351,21 @@ pub fn render_timeline_pane(
                 )),
         )
         .child(
-            div()
-                .absolute()
-                .top(px(26.0))
-                .bottom(px(26.0))
-                .left_0()
-                .right_0()
-                .child(
-                    Scrollbar::vertical(&app.timeline_list)
-                        .id("chat-timeline-scrollbar")
-                        .mode(ScrollbarMode::Always)
-                        .viewport_from_layout()
-                        .styles(move |styles| {
-                            styles
-                                .track(|s| s.width(px(12.0)).bg(gpui::transparent_black()))
-                                .track_hover(move |s| s.width(px(12.0)).bg(track_hover))
-                                .track_active(move |s| s.width(px(12.0)).bg(track_hover))
-                                .thumb(move |s| {
-                                    s.width(px(5.0))
-                                        .inset(px(3.5))
-                                        .radius(px(99.0))
-                                        .min_length(px(40.0))
-                                        .bg(thumb_idle)
-                                })
-                                .thumb_hover(move |s| {
-                                    s.width(px(7.0))
-                                        .inset(px(2.5))
-                                        .radius(px(99.0))
-                                        .min_length(px(40.0))
-                                        .bg(thumb_hover)
-                                })
-                                .thumb_active(move |s| {
-                                    s.width(px(7.0))
-                                        .inset(px(2.5))
-                                        .radius(px(99.0))
-                                        .min_length(px(40.0))
-                                        .bg(thumb_active)
-                                })
-                        }),
-                ),
+            div().absolute().inset_0().child(
+                PrecisionScrollbar::list("chat-timeline-scrollbar", &app.timeline_list)
+                    .track_width(13.0)
+                    .thumb_widths(5.0, 7.5)
+                    .min_thumb_len(40.0)
+                    .vertical_insets(24.0, 24.0)
+                    .right_margin(3.0)
+                    .always_visible(true)
+                    .colors(thumb_idle, thumb_hover, thumb_active, track_hover)
+                    .on_interact(move |_, cx| {
+                        view_sb_cancel.update(cx, |this, _| {
+                            this.cancel_chat_smooth_scroll();
+                        });
+                    }),
+            ),
         );
 
     let shape_step = app.header_shape_step;
@@ -879,6 +937,7 @@ pub fn render_timeline_pane(
                                 .size(FabSize::Small)
                                 .color(FabColor::SecondaryContainer)
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_chat_smooth_scroll();
                                     this.timeline_list.set_follow_mode(FollowMode::Tail);
                                     this.timeline_list.scroll_to_end();
                                     cx.notify();
@@ -1138,6 +1197,9 @@ fn render_message_item(
     view: &Entity<HushpeerApp>,
     conv_id: ConvId,
     idx: usize,
+    msg_total: usize,
+    top_pad: Pixels,
+    bottom_pad: Pixels,
     wrap_width_px: f32,
     window: &mut Window,
     cx: &mut App,
@@ -1231,17 +1293,20 @@ fn render_message_item(
             .quick_react_burst
             .filter(|(id, _)| *id == msg.msg_id())
             .map(|(_, seq)| seq);
+        let voice_speed_idx = app.voice_playback_speed_idx;
+        let voice_speed =
+            VOICE_PLAYBACK_SPEEDS[voice_speed_idx % VOICE_PLAYBACK_SPEEDS.len()];
         let voice_pb = app
             .voice_playback
             .as_ref()
             .filter(|pb| pb.msg_id == msg.msg_id())
             .map(|pb| {
                 let total_ms = (pb.duration_sec.max(1) as f32) * 1000.0;
-                let progress = (pb.elapsed_ms / total_ms).clamp(0.0, 1.0);
-                let elapsed_sec = ((pb.elapsed_ms / 1000.0).floor() as u16).min(pb.duration_sec);
+                let elapsed_ms = pb.live_elapsed_ms(voice_speed);
+                let progress = (elapsed_ms / total_ms).clamp(0.0, 1.0);
+                let elapsed_sec = ((elapsed_ms / 1000.0).floor() as u16).min(pb.duration_sec);
                 (pb.playing, progress, elapsed_sec)
             });
-        let voice_speed_idx = app.voice_playback_speed_idx;
         let is_video_playing = app.playing_video_msg == Some(msg.msg_id());
 
         (
@@ -1294,6 +1359,8 @@ fn render_message_item(
         .w_full()
         .pl(px(22.0))
         .pr(px(28.0))
+        .when(idx == 0, |d| d.pt(top_pad))
+        .when(idx + 1 == msg_total, |d| d.pb(bottom_pad))
         .when(is_search_hit, |d| {
             d.bg(color(ColorRole::TERTIARY_CONTAINER).opacity(0.3))
                 .rounded(px(14.0))

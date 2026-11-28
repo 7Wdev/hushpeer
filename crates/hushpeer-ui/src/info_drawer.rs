@@ -6,8 +6,8 @@
 
 use crate::app::HushpeerApp;
 use crate::avatar::render_tonal_avatar;
+use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::prelude::*;
@@ -492,39 +492,20 @@ pub fn render_info_drawer(
                 }),
                 )
                 .child(
-                    div()
-                        .absolute()
-                        .top(px(8.0))
-                        .bottom(px(22.0))
-                        .left_0()
-                        .right_0()
-                        .child(
-                            Scrollbar::vertical(&app.info_drawer_scroll)
-                            .id("info-drawer-scrollbar")
-                            .mode(ScrollbarMode::Hover)
-                            .viewport_from_layout()
-                            .styles(move |styles| {
-                                styles
-                                    .track(|s| s.width(px(8.0)).bg(gpui::transparent_black()))
-                                    .thumb(move |s| {
-                                        s.width(px(3.5))
-                                            .inset(px(2.0))
-                                            .radius(px(99.0))
-                                            .bg(thumb_idle)
-                                    })
-                                    .thumb_hover(move |s| {
-                                        s.width(px(5.0))
-                                            .inset(px(1.5))
-                                            .radius(px(99.0))
-                                            .bg(thumb_hover)
-                                    })
-                                    .thumb_active(move |s| {
-                                        s.width(px(5.0))
-                                            .inset(px(1.5))
-                                            .radius(px(99.0))
-                                            .bg(thumb_hover)
-                                    })
-                            }),
+                    div().absolute().inset_0().child(
+                        PrecisionScrollbar::handle("info-drawer-scrollbar", &app.info_drawer_scroll)
+                            .track_width(9.0)
+                            .thumb_widths(3.5, 5.0)
+                            .min_thumb_len(32.0)
+                            .vertical_insets(8.0, 14.0)
+                            .right_margin(2.0)
+                            .always_visible(false)
+                            .colors(
+                                thumb_idle,
+                                thumb_hover,
+                                thumb_hover,
+                                gpui::rgba(0x00000000),
+                            ),
                     ),
                 )
         })

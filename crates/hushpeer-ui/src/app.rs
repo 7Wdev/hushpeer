@@ -73,9 +73,34 @@ impl VoiceRecordingState {
 pub struct VoicePlaybackState {
     pub msg_id: MsgId,
     pub duration_sec: u16,
-    pub elapsed_ms: f32,
+    pub base_elapsed_ms: f32,
+    pub last_started_at: Instant,
     pub playing: bool,
     pub seq: u64,
+}
+
+impl VoicePlaybackState {
+    /// Continuous wall-clock playback position for native display-Hz playhead rendering (60/120/240/360Hz+).
+    pub fn live_elapsed_ms(&self, speed: f32) -> f32 {
+        let total = (self.duration_sec.max(1) as f32) * 1000.0;
+        let ms = if self.playing {
+            self.base_elapsed_ms + (self.last_started_at.elapsed().as_secs_f32() * 1000.0 * speed)
+        } else {
+            self.base_elapsed_ms
+        };
+        ms.clamp(0.0, total)
+    }
+}
+
+/// Display-Hz-independent smooth scroll integrator for both mouse wheels and precision trackpads.
+#[derive(Clone, Debug, Default)]
+pub struct SmoothScrollState {
+    /// Remaining scroll distance in pixels (+ = scroll down toward newer msgs, - = scroll up toward older msgs).
+    pub remaining_y: f32,
+    /// Wall-clock timestamp of the previous VSync step so speed is identical on 60Hz, 144Hz, 240Hz, or 360Hz+.
+    pub last_tick: Option<Instant>,
+    /// Exponential decay responsiveness (1/s): ~16.5 for silky mouse wheel glide, ~52.0 for crisp trackpad micro-smoothing.
+    pub responsiveness: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +202,8 @@ pub struct HushpeerApp {
 
     pub timeline_list: ListState,
     pub timeline_lists: HashMap<ConvId, ListState>,
+    pub smooth_scroll: SmoothScrollState,
+    pub last_timeline_pads: (f32, f32),
     pub sidebar_scroll: ScrollHandle,
     pub info_drawer_scroll: ScrollHandle,
     pub string_cache: SharedStringCache,
@@ -360,6 +387,8 @@ impl HushpeerApp {
             preview_press_group: false,
             timeline_list,
             timeline_lists,
+            smooth_scroll: SmoothScrollState::default(),
+            last_timeline_pads: (0.0, 0.0),
             sidebar_scroll: ScrollHandle::new(),
             info_drawer_scroll: ScrollHandle::new(),
             string_cache: SharedStringCache::with_default_capacity(),
@@ -432,6 +461,8 @@ impl HushpeerApp {
     ) {
         let switching = self.active_conv != conv_id;
         self.active_conv = conv_id;
+        self.cancel_chat_smooth_scroll();
+        self.last_timeline_pads = (0.0, 0.0);
         // Clear fresh-message animation timestamps so closing/reopening a chat never replays
         // entrance jumps on previously sent or received messages.
         self.fresh_msg_times.clear();
@@ -797,14 +828,16 @@ impl HushpeerApp {
     }
 
     pub fn toggle_voice_play(&mut self, msg_id: MsgId, duration_sec: u16, cx: &mut Context<Self>) {
+        let speed =
+            VOICE_PLAYBACK_SPEEDS[self.voice_playback_speed_idx % VOICE_PLAYBACK_SPEEDS.len()];
         if let Some(pb) = self.voice_playback.as_mut() {
             if pb.msg_id == msg_id {
-                pb.playing = !pb.playing;
                 if pb.playing {
-                    self.voice_play_seq = self.voice_play_seq.wrapping_add(1);
-                    pb.seq = self.voice_play_seq;
-                    let seq = pb.seq;
-                    self.spawn_voice_playback_ticker(seq, cx);
+                    pb.base_elapsed_ms = pb.live_elapsed_ms(speed);
+                    pb.playing = false;
+                } else {
+                    pb.last_started_at = Instant::now();
+                    pb.playing = true;
                 }
                 cx.notify();
                 return;
@@ -815,56 +848,37 @@ impl HushpeerApp {
         self.voice_playback = Some(VoicePlaybackState {
             msg_id,
             duration_sec: duration_sec.max(1),
-            elapsed_ms: 0.0,
+            base_elapsed_ms: 0.0,
+            last_started_at: Instant::now(),
             playing: true,
             seq,
         });
-        self.spawn_voice_playback_ticker(seq, cx);
         cx.notify();
     }
 
-    fn spawn_voice_playback_ticker(&self, seq: u64, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                let keep = this
-                    .update(cx, |this, cx| {
-                        let speed = VOICE_PLAYBACK_SPEEDS
-                            [this.voice_playback_speed_idx % VOICE_PLAYBACK_SPEEDS.len()];
-                        let Some(pb) = this.voice_playback.as_mut() else {
-                            return false;
-                        };
-                        if pb.seq != seq || !pb.playing {
-                            return false;
-                        }
-                        pb.elapsed_ms += 80.0 * speed;
-                        let total_ms = (pb.duration_sec as f32) * 1000.0;
-                        if pb.elapsed_ms >= total_ms {
-                            this.voice_playback = None;
-                            cx.notify();
-                            return false;
-                        }
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
     pub fn cycle_voice_speed(&mut self, cx: &mut Context<Self>) {
+        let old_speed =
+            VOICE_PLAYBACK_SPEEDS[self.voice_playback_speed_idx % VOICE_PLAYBACK_SPEEDS.len()];
+        if let Some(pb) = self.voice_playback.as_mut() {
+            if pb.playing {
+                pb.base_elapsed_ms = pb.live_elapsed_ms(old_speed);
+                pb.last_started_at = Instant::now();
+            }
+        }
         self.voice_playback_speed_idx =
             (self.voice_playback_speed_idx + 1) % VOICE_PLAYBACK_SPEEDS.len();
         cx.notify();
     }
 
     pub fn set_voice_speed(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let old_speed =
+            VOICE_PLAYBACK_SPEEDS[self.voice_playback_speed_idx % VOICE_PLAYBACK_SPEEDS.len()];
+        if let Some(pb) = self.voice_playback.as_mut() {
+            if pb.playing {
+                pb.base_elapsed_ms = pb.live_elapsed_ms(old_speed);
+                pb.last_started_at = Instant::now();
+            }
+        }
         self.voice_playback_speed_idx = idx % VOICE_PLAYBACK_SPEEDS.len();
         cx.notify();
     }
@@ -1166,6 +1180,9 @@ impl HushpeerApp {
                 self.mark_fresh_message(sys_mid);
             }
             if let Some(ls) = self.timeline_lists.get(&conv_id).cloned() {
+                if old_len > 0 {
+                    ls.remeasure_items((old_len - 1)..old_len);
+                }
                 ls.splice(old_len..old_len, 1);
                 if ls.is_following_tail() {
                     ls.scroll_to_end();
@@ -1428,7 +1445,126 @@ impl HushpeerApp {
         self.jump_to_message_index(idx, cx);
     }
 
+    pub fn cancel_chat_smooth_scroll(&mut self) {
+        self.smooth_scroll.remaining_y = 0.0;
+        self.smooth_scroll.last_tick = None;
+    }
+
+    /// Accumulates mouse wheel (`Lines`) or precision trackpad (`Pixels`) scroll input into
+    /// our display-Hz-independent smooth scroll integrator.
+    pub fn enqueue_chat_scroll(
+        &mut self,
+        delta: ScrollDelta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (impulse_down, resp) = match delta {
+            ScrollDelta::Lines(d) => {
+                // High-res free-spin mice / fractional wheel touchpads send sub-line packets;
+                // standard detented mouse wheels send whole notches (typically ±3 lines on Windows).
+                let r = if d.y.abs() < 0.9 { 38.0_f32 } else { 16.5_f32 };
+                (-d.y * 36.0, r)
+            }
+            ScrollDelta::Pixels(d) => (-f32::from(d.y), 50.0_f32),
+        };
+        if impulse_down.abs() < 0.001 {
+            return;
+        }
+        // Instant snappy reversal when changing scroll direction mid-glide
+        if self.smooth_scroll.remaining_y != 0.0
+            && self.smooth_scroll.remaining_y.signum() != impulse_down.signum()
+        {
+            self.smooth_scroll.remaining_y = 0.0;
+        }
+        self.smooth_scroll.remaining_y =
+            (self.smooth_scroll.remaining_y + impulse_down).clamp(-2800.0, 2800.0);
+        self.smooth_scroll.responsiveness = resp;
+        if self.smooth_scroll.last_tick.is_none() {
+            self.smooth_scroll.last_tick = Some(Instant::now());
+        }
+        window.request_animation_frame();
+        cx.notify();
+    }
+
+    /// Advances smooth chat scrolling by exact wall-clock `dt` on every native display VSync frame
+    /// (works smoothly at 60Hz, 120Hz, 144Hz, 240Hz, 360Hz+ with zero FPS cap).
+    pub fn step_chat_smooth_scroll(&mut self, window: &mut Window) {
+        if self.smooth_scroll.remaining_y.abs() < 0.05 {
+            self.smooth_scroll.remaining_y = 0.0;
+            self.smooth_scroll.last_tick = None;
+            return;
+        }
+        let now = Instant::now();
+        let dt = self
+            .smooth_scroll
+            .last_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 240.0)
+            .clamp(0.0005, 0.05);
+        self.smooth_scroll.last_tick = Some(now);
+
+        let resp = self.smooth_scroll.responsiveness.max(10.0);
+        let alpha = 1.0 - (-resp * dt).exp();
+        let step = if self.smooth_scroll.remaining_y.abs() < 0.35 {
+            let rest = self.smooth_scroll.remaining_y;
+            self.smooth_scroll.remaining_y = 0.0;
+            rest
+        } else {
+            let s = self.smooth_scroll.remaining_y * alpha;
+            self.smooth_scroll.remaining_y -= s;
+            s
+        };
+
+        let max_scroll = f32::from(self.timeline_list.max_offset_for_scrollbar().y).max(0.0);
+        if max_scroll <= 0.5 {
+            self.smooth_scroll.remaining_y = 0.0;
+            self.smooth_scroll.last_tick = None;
+            return;
+        }
+        let cur_y = (-f32::from(self.timeline_list.scroll_px_offset_for_scrollbar().y))
+            .clamp(0.0, max_scroll);
+        let next_y = (cur_y + step).clamp(0.0, max_scroll);
+
+        if step < 0.0 && next_y <= 0.05 {
+            self.timeline_list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.0),
+            });
+            self.smooth_scroll.remaining_y = 0.0;
+        } else if step > 0.0 && next_y >= max_scroll - 0.5 {
+            self.timeline_list.set_follow_mode(FollowMode::Tail);
+            self.timeline_list.scroll_to_end();
+            self.smooth_scroll.remaining_y = 0.0;
+        } else if step < 0.0 && next_y > max_scroll - 1.15 {
+            // GPUI's `ListState` re-engages `FollowMode::Tail` whenever `scroll_offset >= max - 1.0px`.
+            // On 240Hz/360Hz+ displays, frame-1 upward sub-pixel steps can sit inside that 1px band;
+            // break cleanly past 1.15px while conserving exact total travel distance.
+            let target_end = cur_y + step + self.smooth_scroll.remaining_y;
+            if target_end <= max_scroll - 1.15 {
+                let break_y = (max_scroll - 1.15).max(0.0);
+                let extra_up = break_y - next_y; // negative
+                self.smooth_scroll.remaining_y -= extra_up;
+                self.timeline_list
+                    .set_offset_from_scrollbar(point(px(0.0), px(-break_y)));
+            } else {
+                // Sub-1.15px micro-impulse upward at the bottom: settle cleanly at tail
+                self.smooth_scroll.remaining_y = 0.0;
+            }
+        } else {
+            self.timeline_list
+                .set_offset_from_scrollbar(point(px(0.0), px(-next_y)));
+        }
+
+        if self.smooth_scroll.remaining_y.abs() >= 0.05 {
+            window.request_animation_frame();
+        } else {
+            self.smooth_scroll.remaining_y = 0.0;
+            self.smooth_scroll.last_tick = None;
+        }
+    }
+
     pub fn jump_to_message_index(&mut self, msg_idx: usize, cx: &mut Context<Self>) {
+        self.cancel_chat_smooth_scroll();
         self.timeline_list.scroll_to_reveal_item(msg_idx);
         cx.notify();
     }
@@ -1444,6 +1580,8 @@ impl HushpeerApp {
             .map_or(0, |c| c.messages.len());
         self.fresh_msg_times.clear();
         self.animated_after_msg_id = self.store.max_msg_id();
+        self.cancel_chat_smooth_scroll();
+        self.last_timeline_pads = (0.0, 0.0);
         let fresh_list = Self::build_timeline_list(new_len, cx);
         fresh_list.scroll_to_end();
         self.timeline_lists.insert(self.active_conv, fresh_list.clone());
@@ -1488,6 +1626,9 @@ impl HushpeerApp {
                 .conv(self.active_conv)
                 .map_or(0, |c| c.messages.len());
             if new_len > old_len {
+                if old_len > 0 {
+                    self.timeline_list.remeasure_items((old_len - 1)..old_len);
+                }
                 self.timeline_list.splice(old_len..old_len, new_len - old_len);
                 self.timeline_list.set_follow_mode(FollowMode::Tail);
                 self.timeline_list.scroll_to_end();
