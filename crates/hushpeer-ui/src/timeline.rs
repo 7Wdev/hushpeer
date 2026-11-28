@@ -26,22 +26,22 @@ use hushpeer_core::{
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// High-energy expressive underdamped spring for outgoing sent messages (~16.3% elastic overshoot).
+/// High-velocity snappy spring for outgoing sent messages (~10.5% elastic overshoot, crisp settle).
 const MSG_SEND_SPRING: Spring = Spring {
-    damping: 0.50,
-    stiffness: 360.0,
+    damping: 0.58,
+    stiffness: 680.0,
 };
 
-/// Lush expressive underdamped spring for incoming received messages (~13.3% elastic overshoot).
+/// Fast organic spring for incoming received messages (~9.5% elastic overshoot, silky settle).
 const MSG_RECV_SPRING: Spring = Spring {
-    damping: 0.54,
-    stiffness: 310.0,
+    damping: 0.60,
+    stiffness: 610.0,
 };
 
-/// Snappy bouncy pop spring for sender avatar arrival and delivery checkmark morphs (~19.5% overshoot).
+/// Snappy pop spring for sender avatar arrival and delivery checkmark morphs.
 const MSG_AVATAR_SPRING: Spring = Spring {
-    damping: 0.46,
-    stiffness: 420.0,
+    damping: 0.52,
+    stiffness: 740.0,
 };
 
 pub fn render_timeline_pane(
@@ -426,6 +426,7 @@ pub fn render_timeline_pane(
                                         )
                                         .variant(IconButtonVariant::Standard)
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            this.fresh_msg_times.clear();
                                             this.mobile_in_chat = false;
                                             this.show_info_drawer = false;
                                             cx.notify();
@@ -829,7 +830,7 @@ pub fn render_timeline_pane(
                                 30.0,
                                 None,
                             ))
-                            // Minimal sculptural tailed bubble gently floating on a slow subharmonic tide
+                            // Minimal sculptural tailed bubble gently breathing with the fluid wave inside
                             .child(
                                 div()
                                     .relative()
@@ -837,7 +838,7 @@ pub fn render_timeline_pane(
                                     .items_center()
                                     .justify_center()
                                     .px(px(13.0))
-                                    .py(px(9.0))
+                                    .py(px(8.5))
                                     .rounded_tl(px(20.0))
                                     .rounded_tr(px(20.0))
                                     .rounded_br(px(20.0))
@@ -847,10 +848,15 @@ pub fn render_timeline_pane(
                                     .child(render_liquid_typing_canvas(orb_color))
                                     .with_animation(
                                         "typing-bubble-float",
-                                        Animation::new(Duration::from_millis(2600)).repeat(),
+                                        Animation::new(Duration::from_millis(2240)).repeat(),
                                         |el, t| {
-                                            let tide = (t * std::f32::consts::TAU).sin() * 1.15;
+                                            let phase = t * std::f32::consts::TAU;
+                                            let tide = phase.sin() * 1.3;
+                                            let corner_breathe = (phase * 2.0).sin() * 1.1;
                                             el.top(px(tide))
+                                                .rounded_tl(px(20.0 + corner_breathe))
+                                                .rounded_tr(px(20.0 - corner_breathe))
+                                                .rounded_br(px(20.0 + corner_breathe * 0.6))
                                         },
                                     ),
                             ),
@@ -918,19 +924,19 @@ pub fn render_timeline_pane(
         .into_any_element()
 }
 
-/// Fluid minimal GPU-painted liquid-orbit typing wave:
-/// Three organic droplets gliding on smooth coupled elliptical sine/cosine paths with soft
-/// concentric aura halos, continuous breathing radii, and zero hard mechanical stops.
+/// Enhanced GPU-painted liquid-meniscus typing wave:
+/// Three organic squash-and-stretch droplets connected by a fluid surface-tension ribbon,
+/// traveling crest sheen, and delicate specular glass highlights on a silky 1120ms cycle.
 fn render_liquid_typing_canvas(orb_color: Rgba) -> AnyElement {
     div()
         .flex()
         .items_center()
         .justify_center()
-        .w(px(42.0))
-        .h(px(18.0))
+        .w(px(48.0))
+        .h(px(20.0))
         .with_animation(
             "typing-liquid-wave",
-            Animation::new(Duration::from_millis(1320)).repeat(),
+            Animation::new(Duration::from_millis(1120)).repeat(),
             move |el, t| {
                 let phase = t * std::f32::consts::TAU;
                 el.child(
@@ -941,31 +947,63 @@ fn render_liquid_typing_canvas(orb_color: Rgba) -> AnyElement {
                             let oy = f32::from(bounds.origin.y);
                             let w = f32::from(bounds.size.width);
                             let h = f32::from(bounds.size.height);
-                            let cy_base = oy + h * 0.54;
+                            let cy_base = oy + h * 0.56;
                             let spacing = w / 3.0;
 
-                            for i in 0..3 {
-                                let theta = phase - (i as f32) * 0.96;
-                                // Continuous smooth fluid wave (0..1)
-                                let wave = (0.5 + 0.5 * theta.sin()).powf(1.65);
-                                // Coupled micro elliptical drift for organic liquid motion
-                                let cx = ox + spacing * (i as f32 + 0.5) + theta.cos() * 0.85;
-                                let cy = cy_base + 1.8 - wave * 5.2;
-                                let r = 2.85 + wave * 1.45;
-                                let alpha = 0.36 + 0.64 * wave;
+                            let mut pts = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 3];
+                            for (i, slot) in pts.iter_mut().enumerate() {
+                                let theta = phase - (i as f32) * 0.98;
+                                let s = theta.sin();
+                                let c = theta.cos();
+                                // Asymmetric snappy-rise, liquid-glide crest (0..1)
+                                let wave = (0.5 + 0.5 * s).powf(1.85);
+                                let cx = ox + spacing * (i as f32 + 0.5) + c * 1.35;
+                                let cy = cy_base + 2.0 - wave * 6.2;
+                                let base_r = 2.85 + wave * 1.45;
+                                // Motion-graphics squash & stretch synced to instantaneous velocity
+                                let stretch = c.abs() * (0.5 + 0.5 * s).clamp(0.0, 1.0);
+                                let squash = (1.0 - wave).powi(2);
+                                let rx = base_r * (1.0 - stretch * 0.19 + squash * 0.15);
+                                let ry = base_r * (1.0 + stretch * 0.25 - squash * 0.13);
+                                *slot = (cx, cy, rx, ry, wave, base_r);
+                            }
 
-                                // Soft ambient glow halo behind the cresting droplet
-                                if wave > 0.2 {
-                                    if let Some(halo) = build_circle_path(cx, cy, r * 1.95) {
-                                        window.paint_path(
-                                            halo,
-                                            orb_color.opacity(0.16 * wave),
-                                        );
+                            // 1. Fluid surface-tension meniscus ribbon connecting the 3 droplets
+                            if let Some(ribbon) = build_meniscus_ribbon(
+                                (pts[0].0, pts[0].1),
+                                (pts[1].0, pts[1].1),
+                                (pts[2].0, pts[2].1),
+                                1.55 + 0.55 * pts[1].4,
+                            ) {
+                                window.paint_path(ribbon, orb_color.opacity(0.17));
+                            }
+
+                            // 2. Traveling liquid droplets with soft diffused crest & glass specular dot
+                            for (cx, cy, rx, ry, wave, base_r) in pts {
+                                let alpha = 0.38 + 0.62 * wave;
+                                if wave > 0.18 {
+                                    if let Some(sheen) =
+                                        build_ellipse_path(cx, cy, rx * 1.65, ry * 1.65)
+                                    {
+                                        window.paint_path(sheen, orb_color.opacity(0.13 * wave));
                                     }
                                 }
-                                // Crisp anti-aliased liquid droplet
-                                if let Some(dot) = build_circle_path(cx, cy, r) {
+                                if let Some(dot) = build_ellipse_path(cx, cy, rx, ry) {
                                     window.paint_path(dot, orb_color.opacity(alpha));
+                                }
+                                if wave > 0.25 {
+                                    let spec_r = (base_r * 0.30).max(0.8);
+                                    if let Some(spec) = build_ellipse_path(
+                                        cx - rx * 0.28,
+                                        cy - ry * 0.28,
+                                        spec_r,
+                                        spec_r * 0.85,
+                                    ) {
+                                        window.paint_path(
+                                            spec,
+                                            gpui::rgba(0xFFFFFFFF).opacity(0.34 * wave),
+                                        );
+                                    }
                                 }
                             }
                         },
@@ -977,31 +1015,69 @@ fn render_liquid_typing_canvas(orb_color: Rgba) -> AnyElement {
         .into_any_element()
 }
 
-/// Exact 4-segment cubic Bezier circle path (kappa = 0.55228475) for razor-sharp GPU rendering.
-fn build_circle_path(cx: f32, cy: f32, r: f32) -> Option<Path> {
+/// Exact 4-segment cubic Bezier ellipse path (kappa = 0.55228475) for smooth squash-and-stretch.
+fn build_ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Path> {
     const K: f32 = 0.552_284_75;
-    let kr = r * K;
+    let krx = rx * K;
+    let kry = ry * K;
     let mut path = PathBuilder::fill();
-    path.move_to(point(px(cx), px(cy - r)));
+    path.move_to(point(px(cx), px(cy - ry)));
     path.cubic_bezier_to(
-        point(px(cx + r), px(cy)),
-        point(px(cx + kr), px(cy - r)),
-        point(px(cx + r), px(cy - kr)),
+        point(px(cx + rx), px(cy)),
+        point(px(cx + krx), px(cy - ry)),
+        point(px(cx + rx), px(cy - kry)),
     );
     path.cubic_bezier_to(
-        point(px(cx), px(cy + r)),
-        point(px(cx + r), px(cy + kr)),
-        point(px(cx + kr), px(cy + r)),
+        point(px(cx), px(cy + ry)),
+        point(px(cx + rx), px(cy + kry)),
+        point(px(cx + krx), px(cy + ry)),
     );
     path.cubic_bezier_to(
-        point(px(cx - r), px(cy)),
-        point(px(cx - kr), px(cy + r)),
-        point(px(cx - r), px(cy + kr)),
+        point(px(cx - rx), px(cy)),
+        point(px(cx - krx), px(cy + ry)),
+        point(px(cx - rx), px(cy + kry)),
     );
     path.cubic_bezier_to(
-        point(px(cx), px(cy - r)),
-        point(px(cx - r), px(cy - kr)),
-        point(px(cx - kr), px(cy - r)),
+        point(px(cx), px(cy - ry)),
+        point(px(cx - rx), px(cy - kry)),
+        point(px(cx - krx), px(cy - ry)),
+    );
+    path.close();
+    path.build().ok()
+}
+
+/// Smooth tapered cubic-Bezier liquid bridge linking the three typing droplets.
+fn build_meniscus_ribbon(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    half_h: f32,
+) -> Option<Path> {
+    let mut path = PathBuilder::fill();
+    let mid01_x = (p0.0 + p1.0) * 0.5;
+    let mid12_x = (p1.0 + p2.0) * 0.5;
+    let waist = half_h * 0.52;
+    path.move_to(point(px(p0.0), px(p0.1 - half_h * 0.72)));
+    path.cubic_bezier_to(
+        point(px(p1.0), px(p1.1 - half_h)),
+        point(px(mid01_x), px(p0.1 - waist)),
+        point(px(mid01_x), px(p1.1 - waist)),
+    );
+    path.cubic_bezier_to(
+        point(px(p2.0), px(p2.1 - half_h * 0.72)),
+        point(px(mid12_x), px(p1.1 - waist)),
+        point(px(mid12_x), px(p2.1 - waist)),
+    );
+    path.line_to(point(px(p2.0), px(p2.1 + half_h * 0.72)));
+    path.cubic_bezier_to(
+        point(px(p1.0), px(p1.1 + half_h)),
+        point(px(mid12_x), px(p2.1 + waist)),
+        point(px(mid12_x), px(p1.1 + waist)),
+    );
+    path.cubic_bezier_to(
+        point(px(p0.0), px(p0.1 + half_h * 0.72)),
+        point(px(mid01_x), px(p1.1 + waist)),
+        point(px(mid01_x), px(p0.1 + waist)),
     );
     path.close();
     path.build().ok()
@@ -1143,7 +1219,10 @@ fn render_message_item(
 
         let is_search_hit = !app.search_hits.is_empty()
             && app.search_hits.get(app.search_cursor).copied() == Some(idx);
-        let should_animate_enter = msg.id > app.animated_after_msg_id;
+        let should_animate_enter = app
+            .fresh_msg_times
+            .get(&msg.id)
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(650));
         let swipe_target_dx = app
             .active_swipe
             .filter(|(id, _, _)| *id == msg.msg_id())
@@ -1361,18 +1440,25 @@ fn render_message_item(
             } else {
                 MSG_RECV_SPRING
             };
-            let dx_start = if is_out { 28.0 } else { -36.0 };
-            let dy_start = if is_out { 48.0 } else { 26.0 };
+            let dur = sp.duration().min(Duration::from_millis(if is_out {
+                390
+            } else {
+                420
+            }));
+            let dx_start = if is_out { 18.0 } else { -26.0 };
+            let dy_start = if is_out { 36.0 } else { 20.0 };
+            let dir = if is_out { 1.0_f32 } else { -1.0_f32 };
             word_el
                 .with_animation(
                     ("funky-spring-in", msg.id),
-                    Animation::new(sp.duration()),
+                    Animation::new(dur),
                     move |el, t| {
                         let s = sp.ease()(t);
-                        let fade_u = (t * 4.0).clamp(0.0, 1.0);
+                        let fade_u = (t * 7.5).clamp(0.0, 1.0);
                         let fade = fade_u * fade_u * (3.0 - 2.0 * fade_u);
+                        let wobble = (-7.2 * t).exp() * (t * 25.0).sin() * 3.8 * dir;
                         el.top(px((1.0 - s) * dy_start))
-                            .left(px((1.0 - s) * dx_start))
+                            .left(px((1.0 - s) * dx_start + wobble))
                             .opacity(fade)
                     },
                 )
@@ -1605,91 +1691,103 @@ fn render_message_item(
         .children(burst_badge);
 
     let bubble_el: AnyElement = if should_animate_enter {
+        let tl_f = f32::from(tl);
+        let tr_f = f32::from(tr);
+        let br_f = f32::from(br);
+        let bl_f = f32::from(bl);
         if is_out {
             let sp = MSG_SEND_SPRING;
-            let glow_col = color(ColorRole::PRIMARY);
-            let tl_f = f32::from(tl);
-            let tr_f = f32::from(tr);
-            let br_f = f32::from(br);
-            let bl_f = f32::from(bl);
+            let dur = sp.duration().min(Duration::from_millis(400));
             bubble
                 .with_animation(
                     ("msg-send-spring", msg.id),
-                    Animation::new(sp.duration()),
+                    Animation::new(dur),
                     move |el, t| {
                         let s = sp.ease()(t);
-                        let fade_u = (t * 4.2).clamp(0.0, 1.0);
+                        let s_next = sp.ease()((t + 0.014).min(1.0));
+                        let speed = ((s_next - s) / 0.014).abs();
+                        // Instant silky fade-in (~55ms) so launch feels razor-fast, never sluggish
+                        let fade_u = (t * 7.5).clamp(0.0, 1.0);
                         let fade = fade_u * fade_u * (3.0 - 2.0 * fade_u);
-                        // High-energy diagonal catapult from floating composer with juicy ~16% spring overshoot
-                        let dy = (1.0 - s) * 58.0;
-                        let dx = (1.0 - s) * 28.0;
-                        // Pill-to-bubble corner morph + subtle pneumatic squash & stretch
-                        let morph = (1.0 - s).clamp(-0.18, 1.0);
-                        let px_pad = (14.0 - morph * 3.0).clamp(10.5, 15.5);
-                        let py_pad = (9.0 - morph * 2.2).clamp(6.5, 10.2);
-                        let extra_r = morph.max(0.0) * 10.0;
-                        let glow_a = ((1.0 - t).powf(1.8) * 0.52).clamp(0.0, 0.52);
+                        // Velocity-coupled directional shutter motion blur (zero glow halo!)
+                        let blur = ((speed - 0.85) / 5.2).clamp(0.0, 1.0) * (1.0 - t).powf(1.35);
+                        // Elastic gelatinous bubble wobble on landing (zero padding reflow!)
+                        let wobble = (-7.2 * t).exp() * (t * 25.0).sin();
+                        let dy = (1.0 - s) * 38.0 + (-8.2 * t).exp() * (t * 25.0 - 0.85).sin() * 1.8;
+                        let dx = (1.0 - s) * 16.0 + wobble * 3.4;
+                        let r_wob = wobble * 4.4;
                         el.top(px(dy))
                             .left(px(dx))
-                            .px(px(px_pad))
-                            .py(px(py_pad))
-                            .rounded_tl(px(tl_f + extra_r))
-                            .rounded_tr(px(tr_f + extra_r))
-                            .rounded_br(px(br_f + extra_r * 0.6))
-                            .rounded_bl(px(bl_f + extra_r))
+                            .rounded_tl(px((tl_f + r_wob).clamp(4.0, 26.0)))
+                            .rounded_tr(px((tr_f - r_wob).clamp(4.0, 26.0)))
+                            .rounded_br(px((br_f + r_wob * 0.55).clamp(2.5, 24.0)))
+                            .rounded_bl(px((bl_f - r_wob * 0.55).clamp(4.0, 26.0)))
                             .opacity(fade)
-                            .when(glow_a > 0.015, |d| {
-                                d.shadow(vec![BoxShadow {
-                                    color: glow_col.opacity(glow_a).into(),
-                                    offset: point(px(0.0), px(8.0 * (1.0 - t))),
-                                    blur_radius: px(24.0 * (1.0 - t * 0.45)),
-                                    spread_radius: px(1.5 * (1.0 - t)),
-                                    inset: false,
-                                }])
+                            .when(blur > 0.025, |d| {
+                                d.shadow(vec![
+                                    BoxShadow {
+                                        color: bubble_surface_bg.opacity(0.36 * blur).into(),
+                                        offset: point(px(4.5 * blur), px(9.5 * blur)),
+                                        blur_radius: px(5.0 * blur),
+                                        spread_radius: px(-1.5),
+                                        inset: false,
+                                    },
+                                    BoxShadow {
+                                        color: bubble_surface_bg.opacity(0.18 * blur).into(),
+                                        offset: point(px(8.5 * blur), px(16.5 * blur)),
+                                        blur_radius: px(8.5 * blur),
+                                        spread_radius: px(-2.0),
+                                        inset: false,
+                                    },
+                                ])
                             })
                     },
                 )
                 .into_any_element()
         } else {
             let sp = MSG_RECV_SPRING;
-            let glow_col = blend(bubble_surface_bg, color(ColorRole::PRIMARY), 0.45);
-            let tl_f = f32::from(tl);
-            let tr_f = f32::from(tr);
-            let br_f = f32::from(br);
-            let bl_f = f32::from(bl);
+            let dur = sp.duration().min(Duration::from_millis(430));
             bubble
                 .with_animation(
                     ("msg-recv-spring", msg.id),
-                    Animation::new(sp.duration()),
+                    Animation::new(dur),
                     move |el, t| {
                         let s = sp.ease()(t);
-                        let fade_u = (t * 3.8).clamp(0.0, 1.0);
+                        let s_next = sp.ease()((t + 0.014).min(1.0));
+                        let speed = ((s_next - s) / 0.014).abs();
+                        let fade_u = (t * 7.2).clamp(0.0, 1.0);
                         let fade = fade_u * fade_u * (3.0 - 2.0 * fade_u);
-                        // Sweeping spring unfurl out from behind the sender's avatar (~13% overshoot)
-                        let dy = (1.0 - s) * 32.0;
-                        let dx = -(1.0 - s) * 40.0;
-                        let morph = (1.0 - s).clamp(-0.15, 1.0);
-                        let px_pad = (14.0 - morph * 3.0).clamp(10.5, 15.2);
-                        let py_pad = (9.0 - morph * 2.0).clamp(6.8, 10.0);
-                        let extra_r = morph.max(0.0) * 10.0;
-                        let glow_a = ((1.0 - t).powf(2.0) * 0.36).clamp(0.0, 0.36);
+                        // Velocity-coupled directional shutter motion blur strictly trailing left-down
+                        let blur = ((speed - 0.85) / 5.2).clamp(0.0, 1.0) * (1.0 - t).powf(1.35);
+                        // Elastic bubble wobble (diagonal corner jiggle + micro horizontal slosh)
+                        let wobble = (-6.8 * t).exp() * (t * 24.0).sin();
+                        let dy = (1.0 - s) * 18.0 + (-7.8 * t).exp() * (t * 24.0 - 0.8).sin() * 1.6;
+                        let dx = -(1.0 - s) * 28.0 - wobble * 3.8;
+                        let r_wob = wobble * 4.4;
                         el.top(px(dy))
                             .left(px(dx))
-                            .px(px(px_pad))
-                            .py(px(py_pad))
-                            .rounded_tl(px(tl_f + extra_r))
-                            .rounded_tr(px(tr_f + extra_r))
-                            .rounded_br(px(br_f + extra_r))
-                            .rounded_bl(px(bl_f + extra_r * 0.6))
+                            .rounded_tl(px((tl_f - r_wob).clamp(4.0, 26.0)))
+                            .rounded_tr(px((tr_f + r_wob).clamp(4.0, 26.0)))
+                            .rounded_br(px((br_f - r_wob * 0.55).clamp(4.0, 26.0)))
+                            .rounded_bl(px((bl_f + r_wob * 0.55).clamp(2.5, 24.0)))
                             .opacity(fade)
-                            .when(glow_a > 0.015, |d| {
-                                d.shadow(vec![BoxShadow {
-                                    color: glow_col.opacity(glow_a).into(),
-                                    offset: point(px(0.0), px(6.0 * (1.0 - t))),
-                                    blur_radius: px(18.0 * (1.0 - t * 0.5)),
-                                    spread_radius: px(1.0 * (1.0 - t)),
-                                    inset: false,
-                                }])
+                            .when(blur > 0.025, |d| {
+                                d.shadow(vec![
+                                    BoxShadow {
+                                        color: bubble_surface_bg.opacity(0.36 * blur).into(),
+                                        offset: point(px(-9.0 * blur), px(5.0 * blur)),
+                                        blur_radius: px(5.0 * blur),
+                                        spread_radius: px(-1.5),
+                                        inset: false,
+                                    },
+                                    BoxShadow {
+                                        color: bubble_surface_bg.opacity(0.18 * blur).into(),
+                                        offset: point(px(-15.5 * blur), px(9.0 * blur)),
+                                        blur_radius: px(8.5 * blur),
+                                        spread_radius: px(-2.0),
+                                        inset: false,
+                                    },
+                                ])
                             })
                     },
                 )

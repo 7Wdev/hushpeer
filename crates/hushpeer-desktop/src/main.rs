@@ -73,6 +73,16 @@ fn main() {
                                         app.emoji_picker_open = true;
                                         cx.notify();
                                     }
+                                    "emoji-flags" => {
+                                        app.emoji_cat_idx = 9;
+                                        app.emoji_picker_open = true;
+                                        cx.notify();
+                                    }
+                                    "emoji-smileys" => {
+                                        app.emoji_cat_idx = 1;
+                                        app.emoji_picker_open = true;
+                                        cx.notify();
+                                    }
                                     "emoji-mid" => {
                                         app.emoji_picker_open = true;
                                         cx.notify();
