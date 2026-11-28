@@ -765,26 +765,13 @@ pub fn render_info_drawer(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(8.0))
+                                                    .gap(px(9.0))
                                                     .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .size(px(26.0))
-                                                            .rounded(px(9.0))
-                                                            .bg(color(
-                                                                ColorRole::PRIMARY_CONTAINER,
-                                                            ))
-                                                            .child(
-                                                                gpui_kit_material::icons::Icon::from(
-                                                                    gallery_sym,
-                                                                )
-                                                                .size(px(15.0))
-                                                                .color(color(
-                                                                    ColorRole::ON_PRIMARY_CONTAINER,
-                                                                )),
-                                                            ),
+                                                        gpui_kit_material::icons::Icon::from(
+                                                            gallery_sym,
+                                                        )
+                                                        .size(px(20.0))
+                                                        .color(color(ColorRole::PRIMARY)),
                                                     )
                                                     .child(
                                                         div()
@@ -1110,94 +1097,103 @@ pub fn render_info_drawer(
                                 ),
                             )
                         })
-                        // 6. Chat Actions & Danger Zone Card (Clear, Leave Group / Block DM, Delete)
-                        .child(
-                            MaterialCard::new("conv-actions-card", CardVariant::Outlined).child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .w_full()
-                                    .p(px(10.0))
-                                    .gap(px(4.0))
-                                    .child(
-                                        info_action_row(
-                                            "info-clear-chat",
-                                            clear_sym,
-                                            "Clear chat".to_string(),
-                                            "Remove all messages in this chat".to_string(),
-                                            false,
-                                        )
-                                        .on_click(cx.listener(
-                                            move |this, _, _, cx| {
+                        // 6. M3 Expressive Segmented Action Groups:
+                        //    - Group A: Maintenance (Clear chat) + Caution/Exit (Leave group / Block)
+                        //      with 16dp outer corners, 4dp inner corners, 2dp gap, bare 20dp symbols
+                        //    - Group B (8dp gap below): Standalone destructive Delete chat (ERROR role)
+                        .child({
+                            let has_second_action = (is_group && !is_left) || !is_group;
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .gap(px(8.0))
+                                // Segmented group 1: Clear chat + Leave group / Block
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .w_full()
+                                        .gap(px(2.0))
+                                        .child(
+                                            info_action_row(
+                                                "info-clear-chat",
+                                                clear_sym,
+                                                "Clear chat".to_string(),
+                                                "Remove all messages in this chat".to_string(),
+                                                InfoActionTone::Neutral,
+                                                if has_second_action {
+                                                    SegmentPosition::First
+                                                } else {
+                                                    SegmentPosition::Solo
+                                                },
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.clear_chat(conv_id, cx);
-                                            },
-                                        )),
-                                    )
-                                    .when(is_group && !is_left, |card| {
-                                        card.child(
-                                            info_action_row(
-                                                "info-leave-group",
-                                                logout_sym,
-                                                "Leave group".to_string(),
-                                                "Exit and stop receiving messages".to_string(),
-                                                true,
-                                            )
-                                            .on_click(cx.listener(
-                                                move |this, _, _, cx| {
+                                            })),
+                                        )
+                                        .when(is_group && !is_left, |col| {
+                                            col.child(
+                                                info_action_row(
+                                                    "info-leave-group",
+                                                    logout_sym,
+                                                    "Leave group".to_string(),
+                                                    "Exit and stop receiving messages".to_string(),
+                                                    InfoActionTone::Caution,
+                                                    SegmentPosition::Last,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.leave_group_chat(conv_id, cx);
-                                                },
-                                            )),
-                                        )
-                                    })
-                                    .when(!is_group, |card| {
-                                        let label = if is_blocked {
-                                            format!("Unblock {title_str}")
-                                        } else {
-                                            format!("Block {title_str}")
-                                        };
-                                        let sub = if is_blocked {
-                                            "Allow messages and calls again".to_string()
-                                        } else {
-                                            "Stop messages and calls from this contact".to_string()
-                                        };
-                                        card.child(
-                                            info_action_row(
-                                                "info-block-dm",
-                                                block_sym,
-                                                label,
-                                                sub,
-                                                !is_blocked,
+                                                })),
                                             )
-                                            .on_click(cx.listener(
-                                                move |this, _, _, cx| {
+                                        })
+                                        .when(!is_group, |col| {
+                                            let label = if is_blocked {
+                                                format!("Unblock {title_str}")
+                                            } else {
+                                                format!("Block {title_str}")
+                                            };
+                                            let sub = if is_blocked {
+                                                "Allow messages and calls again".to_string()
+                                            } else {
+                                                "Stop messages and calls from this contact"
+                                                    .to_string()
+                                            };
+                                            let tone = if is_blocked {
+                                                InfoActionTone::Primary
+                                            } else {
+                                                InfoActionTone::Caution
+                                            };
+                                            col.child(
+                                                info_action_row(
+                                                    "info-block-dm",
+                                                    block_sym,
+                                                    label,
+                                                    sub,
+                                                    tone,
+                                                    SegmentPosition::Last,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.toggle_block_contact(conv_id, cx);
-                                                },
-                                            )),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(1.0))
-                                            .my(px(2.0))
-                                            .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.28)),
+                                                })),
+                                            )
+                                        }),
+                                )
+                                // Segmented group 2 (separated): Irreversible destructive Delete chat
+                                .child(
+                                    info_action_row(
+                                        "info-delete-chat",
+                                        Symbol::DELETE,
+                                        "Delete chat".to_string(),
+                                        "Permanently remove this conversation".to_string(),
+                                        InfoActionTone::Destructive,
+                                        SegmentPosition::Solo,
                                     )
-                                    .child(
-                                        info_action_row(
-                                            "info-delete-chat",
-                                            Symbol::DELETE,
-                                            "Delete chat".to_string(),
-                                            "Permanently remove this conversation".to_string(),
-                                            true,
-                                        )
-                                        .on_click(cx.listener(
-                                            move |this, _, window, cx| {
-                                                this.delete_chat(conv_id, window, cx);
-                                            },
-                                        )),
-                                    ),
-                            ),
-                        ),
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.delete_chat(conv_id, window, cx);
+                                    })),
+                                )
+                        }),
                 )
                 .child(
                     div().absolute().inset_0().child(
@@ -1720,27 +1716,73 @@ fn media_empty_state(sym: Symbol, message: &'static str) -> AnyElement {
         .into_any_element()
 }
 
+#[derive(Clone, Copy)]
+enum InfoActionTone {
+    /// Routine / maintenance action (`ON_SURFACE` text + `ON_SURFACE_VARIANT` bare icon).
+    Neutral,
+    /// Positive / restore action (`PRIMARY` text + bare icon).
+    Primary,
+    /// Reversible caution / exit / restriction (`WARNING` amber — visually distinct from Delete).
+    Caution,
+    /// Irreversible data destruction (`ERROR` crimson — reserved exclusively for permanent deletion).
+    Destructive,
+}
+
+#[derive(Clone, Copy)]
+enum SegmentPosition {
+    Solo,
+    First,
+    Last,
+}
+
+/// Authentic M3 Expressive Segmented List action row:
+/// - `16dp` outer corners, `4dp` inner corners (`2dp` gap between items), morphs to `16dp` on press
+/// - Clean bare `20dp` Material Symbol leading icon (zero boxed background clutter)
+/// - Tonal surface container + M3 semantic state-layer hover tint
 fn info_action_row(
     id: impl Into<ElementId>,
     symbol: Symbol,
     title: String,
     subtitle: String,
-    danger: bool,
+    tone: InfoActionTone,
+    pos: SegmentPosition,
 ) -> Stateful<Div> {
-    let fg = if danger {
-        color(ColorRole::ERROR)
-    } else {
-        color(ColorRole::ON_SURFACE)
+    let base_surface = color(ColorRole::SURFACE_CONTAINER_HIGH);
+    let (container_bg, hover_bg, icon_fg, title_fg, sub_fg) = match tone {
+        InfoActionTone::Neutral => (
+            base_surface,
+            blend(base_surface, color(ColorRole::ON_SURFACE), 0.08),
+            color(ColorRole::ON_SURFACE_VARIANT),
+            color(ColorRole::ON_SURFACE),
+            color(ColorRole::ON_SURFACE_VARIANT),
+        ),
+        InfoActionTone::Primary => (
+            base_surface,
+            blend(base_surface, color(ColorRole::PRIMARY), 0.12),
+            color(ColorRole::PRIMARY),
+            color(ColorRole::PRIMARY),
+            color(ColorRole::ON_SURFACE_VARIANT),
+        ),
+        InfoActionTone::Caution => (
+            base_surface,
+            color(ColorRole::WARNING_BG),
+            color(ColorRole::WARNING),
+            color(ColorRole::WARNING),
+            color(ColorRole::ON_SURFACE_VARIANT),
+        ),
+        InfoActionTone::Destructive => (
+            blend(base_surface, color(ColorRole::ERROR_CONTAINER), 0.24),
+            color(ColorRole::ERROR_CONTAINER),
+            color(ColorRole::ERROR),
+            color(ColorRole::ERROR),
+            color(ColorRole::ON_SURFACE_VARIANT),
+        ),
     };
-    let badge_bg = if danger {
-        color(ColorRole::ERROR_CONTAINER)
-    } else {
-        color(ColorRole::SURFACE_CONTAINER_HIGH)
-    };
-    let badge_fg = if danger {
-        color(ColorRole::ON_ERROR_CONTAINER)
-    } else {
-        color(ColorRole::PRIMARY)
+
+    let (r_tl, r_tr, r_bl, r_br) = match pos {
+        SegmentPosition::Solo => (16.0, 16.0, 16.0, 16.0),
+        SegmentPosition::First => (16.0, 16.0, 4.0, 4.0),
+        SegmentPosition::Last => (4.0, 4.0, 16.0, 16.0),
     };
 
     div()
@@ -1748,31 +1790,28 @@ fn info_action_row(
         .flex()
         .items_center()
         .w_full()
-        .gap(px(10.0))
-        .px(px(10.0))
-        .py(px(8.5))
-        .rounded(px(14.0))
+        .gap(px(14.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .rounded_tl(px(r_tl))
+        .rounded_tr(px(r_tr))
+        .rounded_bl(px(r_bl))
+        .rounded_br(px(r_br))
+        .bg(container_bg)
         .cursor_pointer()
-        .hover(move |s| {
-            s.bg(if danger {
-                color(ColorRole::ERROR_CONTAINER).opacity(0.65)
-            } else {
-                color(ColorRole::SECONDARY_CONTAINER).opacity(0.75)
-            })
-        })
+        .hover(move |s| s.bg(hover_bg))
+        .active(|s| s.rounded(px(16.0)))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
-                .size(px(34.0))
-                .rounded(px(11.0))
-                .bg(badge_bg)
+                .size(px(22.0))
                 .child(
                     gpui_kit_material::icons::Icon::from(symbol)
-                        .size(px(18.0))
-                        .color(badge_fg),
+                        .size(px(20.0))
+                        .color(icon_fg),
                 ),
         )
         .child(
@@ -1781,15 +1820,15 @@ fn info_action_row(
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap(px(1.0))
+                .gap(px(1.5))
                 .child(
                     div()
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg)
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(title_fg)
                         .child(title),
                 )
                 .child(
@@ -1797,8 +1836,8 @@ fn info_action_row(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(11.0))
-                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                        .text_size(px(11.5))
+                        .text_color(sub_fg)
                         .child(subtitle),
                 ),
         )

@@ -2978,20 +2978,21 @@ fn ctx_item(
     hint: Option<&'static str>,
     danger: bool,
 ) -> Stateful<Div> {
+    let surface = color(ColorRole::SURFACE_CONTAINER_HIGHEST);
     let fg = if danger {
         color(ColorRole::ERROR)
     } else {
         color(ColorRole::ON_SURFACE)
     };
-    let badge_bg = if danger {
+    let icon_fg = if danger {
+        color(ColorRole::ERROR)
+    } else {
+        color(ColorRole::ON_SURFACE_VARIANT)
+    };
+    let hover_bg = if danger {
         color(ColorRole::ERROR_CONTAINER)
     } else {
-        color(ColorRole::SURFACE_CONTAINER_HIGH)
-    };
-    let badge_fg = if danger {
-        color(ColorRole::ON_ERROR_CONTAINER)
-    } else {
-        color(ColorRole::PRIMARY)
+        blend(surface, color(ColorRole::ON_SURFACE), 0.08)
     };
 
     div()
@@ -2999,40 +3000,25 @@ fn ctx_item(
         .flex()
         .items_center()
         .justify_between()
-        .px(px(10.0))
-        .py(px(7.0))
-        .rounded(px(14.0))
+        .h(px(40.0))
+        .px(px(12.0))
+        .rounded(px(12.0))
         .cursor_pointer()
-        .hover(move |s| {
-            s.bg(if danger {
-                color(ColorRole::ERROR_CONTAINER)
-            } else {
-                color(ColorRole::SECONDARY_CONTAINER)
-            })
-        })
+        .hover(move |s| s.bg(hover_bg))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(12.0))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(30.0))
-                        .rounded(px(10.0))
-                        .bg(badge_bg)
-                        .child(
-                            gpui_kit_material::icons::Icon::from(symbol)
-                                .size(px(17.0))
-                                .color(badge_fg),
-                        ),
+                    gpui_kit_material::icons::Icon::from(symbol)
+                        .size(px(20.0))
+                        .color(icon_fg),
                 )
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
                         .child(label),
                 ),
@@ -3040,14 +3026,8 @@ fn ctx_item(
         .when_some(hint, |d, h| {
             d.child(
                 div()
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .rounded_full()
-                    .bg(color(ColorRole::SURFACE_CONTAINER))
-                    .border_1()
-                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.35))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(color(ColorRole::ON_SURFACE_VARIANT))
                     .child(h),
             )
