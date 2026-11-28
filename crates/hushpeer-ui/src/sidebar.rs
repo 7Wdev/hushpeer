@@ -1115,20 +1115,21 @@ fn chat_ctx_item(
     trailing_icon: Option<Symbol>,
     danger: bool,
 ) -> Stateful<Div> {
+    let surface = color(ColorRole::SURFACE_CONTAINER_HIGHEST);
     let fg = if danger {
         color(ColorRole::ERROR)
     } else {
         color(ColorRole::ON_SURFACE)
     };
-    let badge_bg = if danger {
+    let icon_fg = if danger {
+        color(ColorRole::ERROR)
+    } else {
+        color(ColorRole::ON_SURFACE_VARIANT)
+    };
+    let hover_bg = if danger {
         color(ColorRole::ERROR_CONTAINER)
     } else {
-        color(ColorRole::SURFACE_CONTAINER_HIGH)
-    };
-    let badge_fg = if danger {
-        color(ColorRole::ON_ERROR_CONTAINER)
-    } else {
-        color(ColorRole::PRIMARY)
+        blend(surface, color(ColorRole::ON_SURFACE), 0.08)
     };
 
     div()
@@ -1136,40 +1137,25 @@ fn chat_ctx_item(
         .flex()
         .items_center()
         .justify_between()
-        .px(px(9.0))
-        .py(px(6.5))
-        .rounded(px(14.0))
+        .h(px(40.0))
+        .px(px(12.0))
+        .rounded(px(12.0))
         .cursor_pointer()
-        .hover(move |s| {
-            s.bg(if danger {
-                color(ColorRole::ERROR_CONTAINER)
-            } else {
-                color(ColorRole::SECONDARY_CONTAINER)
-            })
-        })
+        .hover(move |s| s.bg(hover_bg))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(12.0))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(29.0))
-                        .rounded(px(10.0))
-                        .bg(badge_bg)
-                        .child(
-                            gpui_kit_material::icons::Icon::from(symbol)
-                                .size(px(16.5))
-                                .color(badge_fg),
-                        ),
+                    gpui_kit_material::icons::Icon::from(symbol)
+                        .size(px(20.0))
+                        .color(icon_fg),
                 )
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
                         .child(label),
                 ),
@@ -1195,7 +1181,7 @@ fn chat_ctx_item(
                 .when_some(trailing_icon, |d, sym| {
                     d.child(
                         gpui_kit_material::icons::Icon::from(sym)
-                            .size(px(16.0))
+                            .size(px(18.0))
                             .color(color(ColorRole::ON_SURFACE_VARIANT)),
                     )
                 }),
