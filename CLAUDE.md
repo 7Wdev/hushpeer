@@ -49,7 +49,7 @@ Write it so a reader with no chat history knows what is done, what is half-done 
 ## Workspace conventions
 
 - New crates go in `crates/hp-*`, `edition = "2024"`, `license = "MIT"`, added to the root `Cargo.toml` members and `[workspace.dependencies]`.
-- Keep the existing release profile. Add `[profile.release.package.<crate>] opt-level = 3` for `hp-crypto`, `hp-session`, `hp-media`.
+- Keep the existing release profile for the UI crates. Every `hp-*` crate gets `[profile.release.package.<crate>] opt-level = 3`, as do the cryptographic dependency crates: crypto code is inlined into whichever crate calls it, and at `opt-level = "z"` it measured 1.1–1.6× slower (M0 report).
 - Throw-away prototypes go in `spikes/<name>/` with their own `Cargo.toml`, outside the workspace. Results go in `docs/spikes/<name>.md`.
 - Commit only when the owner asks. One logical change per commit.
 
@@ -57,9 +57,9 @@ Write it so a reader with no chat history knows what is done, what is half-done 
 
 `cargo` is at `~/.cargo/bin` and may not be on `PATH`.
 
-- All tests: `cargo test --workspace`
+- All tests: `cargo test --workspace --exclude <the three vendor crates>`. The vendored crates' own tests do not compile (missing `serde_json` dev-dependency, present before M0) and are outside this work.
 - One crate: `cargo test -p hp-wire`
-- Lints: `cargo clippy --workspace --all-targets -- -D warnings`
+- Lints: `cargo clippy -p <each hp-* crate> --all-targets --all-features -- -D warnings`. Acceptance covers the `hp-*` crates only. `hushpeer-core` and `vendor/` have existing lint findings that belong to the UI owners; do not fix them, and do not add new ones.
 - Benchmarks: `cargo run --release -p hp-bench`
 - Fuzzing: `cargo +nightly fuzz run <target> -- -max_total_time=600`, from the crate's `fuzz/` directory, **in WSL or Linux**. On Windows (MSVC) libFuzzer detects crashes but saves no reproducer, so Windows runs do not count for acceptance.
 - Android cross-build of a test binary: target `aarch64-linux-android` is installed; NDK at `C:\AndroidSdk\ndk\28.2.13676358`; set `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`, `CC_aarch64_linux_android` and `AR_aarch64_linux_android` to the NDK's `aarch64-linux-android35-clang.cmd` and `llvm-ar.exe`. When driving `adb` from Git Bash, set `MSYS_NO_PATHCONV=1`. Remove anything pushed to the phone when done.
