@@ -343,7 +343,8 @@ pub fn render_camera_overlay(
         })
         .unwrap_or(0.0);
     if shutter_flash_alpha > 0.01 {
-        window.request_animation_frame();
+        let view_id = cx.entity_id();
+        window.on_next_frame(move |_, cx| cx.notify(view_id));
     }
 
     let (vf_bg, orb1_col, orb2_col) = match filter {

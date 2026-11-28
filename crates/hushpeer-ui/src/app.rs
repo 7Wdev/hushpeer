@@ -1482,13 +1482,14 @@ impl HushpeerApp {
         if self.smooth_scroll.last_tick.is_none() {
             self.smooth_scroll.last_tick = Some(Instant::now());
         }
-        window.request_animation_frame();
+        let view_id = cx.entity_id();
+        window.on_next_frame(move |_, cx| cx.notify(view_id));
         cx.notify();
     }
 
     /// Advances smooth chat scrolling by exact wall-clock `dt` on every native display VSync frame
     /// (works smoothly at 60Hz, 120Hz, 144Hz, 240Hz, 360Hz+ with zero FPS cap).
-    pub fn step_chat_smooth_scroll(&mut self, window: &mut Window) {
+    pub fn step_chat_smooth_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.smooth_scroll.remaining_y.abs() < 0.05 {
             self.smooth_scroll.remaining_y = 0.0;
             self.smooth_scroll.last_tick = None;
@@ -1556,7 +1557,8 @@ impl HushpeerApp {
         }
 
         if self.smooth_scroll.remaining_y.abs() >= 0.05 {
-            window.request_animation_frame();
+            let view_id = cx.entity_id();
+            window.on_next_frame(move |_, cx| cx.notify(view_id));
         } else {
             self.smooth_scroll.remaining_y = 0.0;
             self.smooth_scroll.last_tick = None;
