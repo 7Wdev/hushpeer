@@ -3,7 +3,6 @@
 
 use crate::app::HushpeerApp;
 use crate::avatar::{render_group_sidebar_avatar, render_tonal_avatar};
-use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
@@ -13,11 +12,12 @@ use gpui_kit_material::theme::{blend, color};
 use hushpeer_core::{ChatFilter, ConvId, ConvKind, summarize_message_preview};
 
 pub fn render_sidebar(
-    app: &HushpeerApp,
+    app: &mut HushpeerApp,
     compact: bool,
     window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
+    app.step_sidebar_smooth_scroll(window, cx);
     let query = app
         .search_query_state
         .read(cx)
@@ -256,10 +256,14 @@ pub fn render_sidebar(
                         })),
                 )
         })
-        // Scrollable conversation list with Pinned + Recent sections and sleek scrollbar
+        // Scrollable conversation list with Pinned + Recent sections (display-Hz smooth scroll, no scrollbar)
         .child({
-            let sb_thumb = color(ColorRole::ON_SURFACE_VARIANT).opacity(0.28);
-            let sb_thumb_hover = color(ColorRole::PRIMARY).opacity(0.75);
+            let sidebar_wheel_allowed = !app.settings_dialog_open
+                && !app.new_chat_dialog_open
+                && app.camera_capture.is_none()
+                && app.context_menu.is_none()
+                && app.active_call.as_ref().is_none_or(|c| c.minimized);
+            let view_sb_wheel = cx.entity();
             div()
                 .relative()
                 .flex_1()
@@ -274,7 +278,6 @@ pub fn render_sidebar(
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&app.sidebar_scroll)
-                        .pr(px(4.0))
                         .gap(px(4.0))
                         .when(filtered_ids.is_empty(), |d| {
                             d.child(
@@ -317,14 +320,32 @@ pub fn render_sidebar(
                 )
                 .child(
                     div().absolute().inset_0().child(
-                        PrecisionScrollbar::handle("sidebar-scrollbar", &app.sidebar_scroll)
-                            .track_width(9.0)
-                            .thumb_widths(3.5, 5.0)
-                            .min_thumb_len(32.0)
-                            .vertical_insets(6.0, 6.0)
-                            .right_margin(2.0)
-                            .always_visible(false)
-                            .colors(sb_thumb, sb_thumb_hover, sb_thumb_hover, gpui::rgba(0x00000000)),
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                if !sidebar_wheel_allowed {
+                                    return;
+                                }
+                                let vw = view_sb_wheel.clone();
+                                window.on_mouse_event(
+                                    move |event: &ScrollEvent, phase, window, cx| {
+                                        if phase == DispatchPhase::Capture
+                                            && bounds.contains(&event.position)
+                                        {
+                                            cx.stop_propagation();
+                                            vw.update(cx, |this, cx| {
+                                                this.enqueue_sidebar_scroll(
+                                                    event.delta,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .size_full(),
                     ),
                 )
         })
