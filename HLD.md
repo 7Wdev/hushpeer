@@ -23,6 +23,13 @@ A messenger (1:1 and group text, images, video, voice notes, voice/video calls) 
 | D6 | Mixnet level | Adaptive: 3 onion hops + small random delays for messages and media; dummy traffic only on unmetered power/network; calls bypass delays; Bluetooth mesh uses sealed fixed-size packets re-encrypted per hop, no extra hops. |
 | D7 | Networking core | Own routing/mixnet core on proven parts (QUIC, Mainline DHT crate, Arti, native radio shims). Not iroh, libp2p or Veilid. |
 | D8 | Media on slow links | Hybrid: preview first, then keep improving quality over the slow mesh when that is predicted to finish in reasonable time, and complete over a fast path when one appears. New coded-transfer scheme combining compression layers (§11). |
+| D9 | Finding people | No search of any kind: no display-name search, no handle lookup, no directory. Contacts are added only by QR, invite link or nearby. A display name travels inside encrypted messages to label the sender; it is not unique and is never published. |
+| D10 | First contact while the inviter is offline | Must work. The data needed to start a conversation is cached when the invite is created, and requests are held by nodes until the inviter's device is next reachable (§5.3, §7.4, §7.5). |
+| D11 | Invite kinds | Both: single-use links (default; accepted automatically, no confirmation by the inviter) and reusable links (revocable; the inviter confirms each request). |
+| D12 | Blocking | Any account can be blocked: a contact, a group member or a requester (§5.6). |
+| D14 | Group administration | Admin role. Admins can change the group picture, name and description, add admins, remove members, mute members, and make the group read-only for non-admins (§10.4). |
+| D15 | Joining groups | By direct add of a contact, and by group invite links (§10.5). |
+| D13 | Abuse of reusable links | Genuine requests must not be lost to a flood, and names chosen by unknown requesters must not be pushed at the inviter (§5.3). |
 
 ### 1.2 Requirements that cannot be met exactly as stated
 
@@ -30,7 +37,7 @@ These are physical or platform limits, not design choices. The design gets as cl
 
 1. **"No vulnerabilities or loopholes" cannot be guaranteed by design.** The design uses formally analysed constructions and verified primitive implementations, and §16 mandates fuzzing, property tests and an external audit before release. The custom parts (§7, §8, §11) have had no third-party review.
 2. **Bootstrapping uses other people's infrastructure once.** First contact with the Mainline DHT needs a public bootstrap node, and Tor needs its directory authorities. Mitigation: after first run the node caches its routing table; invite links and nearby peers also supply DHT nodes, so a device that joins through a contact never touches a public bootstrap host.
-3. **iOS cannot receive over the internet while the app is suspended.** Waking a suspended iOS app from the network requires Apple Push, which requires a server. On iOS, background delivery is limited to Bluetooth (CoreBluetooth background mode) and opportunistic background refresh; messages otherwise arrive when the app is opened (from mailboxes, typically within seconds). Android uses a foreground service and is reachable continuously.
+3. **iOS cannot receive over the internet while the app is suspended.** Waking a suspended iOS app from the network requires Apple Push, which requires a server. On iOS, background delivery is limited to Bluetooth (CoreBluetooth background mode) and opportunistic background refresh; messages otherwise arrive when the app is opened (from mailboxes and holding relays, typically within seconds). Android uses a foreground service and is reachable continuously. Nothing in the design requires two devices to be online at the same moment, including the very first contact (D10); the iOS limit only delays delivery until the app next runs. Calls are the exception: they need both sides live.
 4. **A mixnet protects only when there is enough traffic to mix.** With arrival rate λ and mean per-hop delay d, a Poisson mix holds λ·d messages on average. A 20-device neighbourhood sending one message every two minutes with d = 5 s holds 0.8 messages: no anonymity. Hence D6: mixing is used on the internet overlay with cover traffic, not on sparse radio meshes.
 5. **Sybil resistance without any authority is an open research problem.** An adversary can run many relays. Mitigations are in §9.4; the residual risk is stated in §14.
 6. **Calls cannot be both low-latency and mixed.** Calls get onion routing without delays at most.
@@ -181,7 +188,8 @@ per device (random, never leaves the device):
 
 per account, random, shared with contacts over sessions:
  ├─ tag_key        derives routing tags (§8.1)            rotated when a contact is removed or blocked
- └─ addr_key       derives DHT presence keys (§7.2)       rotated together with tag_key
+ ├─ addr_key       derives DHT presence keys (§7.2)       rotated together with tag_key
+ └─ intro_key      mutual-contact proofs (§5.3)           rotated together with tag_key
 ```
 
 - `account_id = BLAKE3(suite_id ‖ AIK_ed_pub ‖ AIK_mldsa_pub)`, 32 B. This is the only identifier. No phone number, e-mail, username or directory exists anywhere.
@@ -194,15 +202,70 @@ Secure hardware on phones cannot hold Ed25519, ML-DSA or ML-KEM keys. Therefore:
 
 ### 5.3 Adding contacts
 
-No contact can be reached without first exchanging an invite, so unsolicited messages are impossible by construction.
+No contact can be reached without first exchanging an invite, so unsolicited messages are impossible by construction. There is no search and no directory (D9).
+
+**Display names.** Each account has a profile (display name up to 64 UTF-8 bytes, optional avatar as a PRM object) sent to contacts and group members inside encrypted sessions and updated the same way. Names are not unique and prove nothing. The UI MUST distinguish verified from unverified contacts, MUST let the user set a local nickname, and in groups MUST disambiguate equal names (for example with a colour and 4 characters derived from `account_id`).
 
 | Method | Carried data | Verification |
 |---|---|---|
 | QR, in person, both scan | `account_id`, 16 B one-time invite token, link hints (BLE service data, LAN address) | Mutual scan = verified. |
-| Invite link `hushpeer://i/…` sent over any other channel | `account_id`, invite token, `knock` seed (§7.3), up to 4 DHT node addresses | Unverified until a 6-word / 12-digit safety code is compared. |
+| Invite link `hushpeer://i/…` sent over any other channel | `account_id`, 32 B `invite_seed`, expiry, up to 4 DHT node addresses | Unverified until a 6-word / 12-digit safety code is compared. |
 | Nearby | BLE discovery, then both users confirm the same 6-digit code (short authentication string over the handshake transcript) | Verified. |
 
-The QR and link are under 200 B: they carry no post-quantum keys. The manifest and prekeys are fetched over the first connection and checked against `account_id`. The contact handshake is the session setup of §6.1 with the invite token mixed in as a pre-shared key; the token is single-use and expires after 7 days.
+The QR and link are under 200 B: they carry no post-quantum keys. In the QR and nearby cases the manifest and prekeys are fetched over the local connection and checked against `account_id`.
+
+**Invite links work while the inviter is offline (D10).** Everything is derived from `invite_seed`, which only the two parties know:
+
+```
+invite_psk        = KDF(seed, "psk")        mixed into the session setup; single use
+invite_tag        = KDF(seed, "tag")[..8]   where requests for the inviter are sent; constant for the invite's life
+reply_tag         = KDF(seed, "reply")[..8] where the inviter's answer is sent
+invite_knock      = KDF(seed, "knock")      DHT infohash both sides announce on (§7.3 tier 4)
+invite_dht_key    = Ed25519 key from KDF(seed, "dht")   signs the cached bundle's DHT items
+invite_onion_key  = Ed25519 key from KDF(seed, "onion") onion service the inviter hosts if nothing else works
+bundle_key        = KDF(seed, "bundle")     seals the invite bundle
+```
+
+When the invite is created the inviter builds an **invite bundle**, about 4.5 KB, sealed with `bundle_key`: AIK public keys (so the invitee can check them against `account_id`), the inviting device's DIK public key, a fresh X-Wing **invite prekey** used only for this invite, display name, and the inviter's current mailbox tags if it has mailboxes. No signature is included: the seal under `bundle_key` authenticates it to exactly the degree the link itself is trusted, and the safety code covers a tampered link. The inviter then caches the bundle in every place available:
+
+1. on each of its anchors, together with a **hold reservation** for `invite_tag` (§7.4);
+2. on its mailboxes, if it has contacts already;
+3. on the DHT as BEP-44 items of at most 900 B under `invite_dht_key` with salts `0..n` (re-published while the inviter is online; items lapse roughly 2 hours after it goes offline).
+
+The invitee fetches the bundle from whichever source answers first, runs the session setup of §6.1 against the invite prekey and DIK with `invite_psk` mixed in, and sends a **contact request** (its own equivalent key bundle, display name, and optionally its first messages, already encrypted in the new session) addressed to `invite_tag` and the inviter's mailbox tags. The request is delivered at once if the inviter is reachable; otherwise it is held (§7.4) and also kept by the invitee's device, which retries until acknowledged. The inviter's device processes it when it is next reachable, replies to `reply_tag`, and both sides then exchange full manifests, `tag_key`, `addr_key` and mailbox lists inside the session. As with any prekey-based setup, the first messages have weaker forward secrecy until the inviter's first reply advances the ratchet.
+
+**Two kinds of invite (D11).** The link and QR carry a 1-byte `kind`.
+
+| | Single-use (default) | Reusable |
+|---|---|---|
+| Who can use it | The first valid request wins; later ones are rejected | Anyone holding it, until revoked |
+| Inviter confirmation | None: a valid request is accepted automatically | Required for every request; the prompt shows the requester's display name, marked unverified. First messages stay hidden until accepted. |
+| Lifetime | 7 days | Until revoked, or a user-chosen expiry |
+| Invite prekey | Deleted on use or expiry | Rotated every 7 days; the previous one is kept 7 more days for requests in flight. The cached bundle is rebuilt on each rotation. |
+| Reply address | `reply_tag` derived from the seed | A random 8 B tag chosen by each requester and carried inside the sealed request, so requesters cannot observe each other |
+| Where the bundle is cached | Anchors, mailboxes, DHT | Anchors and mailboxes only; DHT only when it can be published through a mix-circuit exit |
+| Live connection during first contact | Yes (`invite_knock`, `invite_onion_key`) | No: requests travel only as held bundles (tag delivery, mailboxes, mesh) |
+| Request cost | 18-bit postage | Memory-hard work that escalates on retry (below) |
+
+Reasons for the reusable column: a reusable link may be public, so anyone holding it must not be able to learn the inviter's IP address. Therefore no knock announcement and no direct connection before acceptance, and a publicly reachable inviter MUST register a reusable `invite_tag` with a relay other than itself. Because the tag is long-lived, the inviter renews its hold reservations (maximum 7 days each) whenever it is online; if it stays offline longer than that, requesters' devices keep retrying and the link works again when it returns.
+
+**Abuse resistance for reusable links (D13).** Accounts are free, so abuse cannot be prevented by identity. The design instead guarantees two properties: *a genuine request is delayed at worst, never lost*, and *nothing an unknown requester chose is shown to the inviter without the inviter asking for it*.
+
+1. **Three lanes.** Every request is sorted on the inviter's device into:
+   - *Known*: the requester proved a mutual contact (item 2) or supplied the link's access word (item 3). Notifies normally, shows the display name and the mutual contacts' names.
+   - *Others*: everything else. Never produces a per-request notification, only a count ("4 requests").
+   - *Blocked*: dropped silently (§5.6).
+   Lanes have separate storage, so *Others* can never displace *Known*.
+2. **Mutual-contact proof.** Each account has an `intro_key` shared with its contacts. A requester attaches 48 tokens of 16 B: `BLAKE3-keyed(intro_key_C, "intro" ‖ requester_id ‖ inviter_id)[..16]` for each of its contacts C that permits this (random subset if more than 48, random padding if fewer, shuffled). The inviter computes the same value for each of its own contacts and matches. A match proves the requester is a contact of that mutual contact; tokens for non-mutual contacts are indistinguishable from padding. A stranger cannot produce a match, so the *Known* lane cannot be flooded from outside the inviter's extended circle. This is on by default (owner decision); each user can turn off "let my contacts show me as a mutual contact".
+3. **Optional access word.** A short word set per link and shared separately. The request carries `BLAKE3-keyed(KDF(seed, word), requester_id)`; a match puts the request in *Known*.
+4. **Escalating memory-hard work.** A request carries a cheap 12-bit BLAKE3 postage (so verifiers can discard garbage for almost nothing) and an Argon2id puzzle (64 MiB per evaluation, which narrows the advantage of desktops and GPUs over phones) of level `w`: on average 2^w evaluations, about 3 s on a phone at the base level `w = 5`. Storage that is full evicts the lowest `w` first, then the oldest. A requester whose request has not been acknowledged within 6 hours re-sends it with `w + 1`, up to `w = 12` (about 5 minutes). A flood therefore has to outspend every patient genuine requester, in every slot, for as long as it lasts.
+5. **Large inbox on the device, small one at relays.** The inviter's device keeps up to 5000 requests per link (about 25 MB) in *Others*; relays hold a separate 128 KB per reserved invite tag (§7.4). Whenever the inviter's device is reachable it drains the relays, so a relay queue can only be saturated while the inviter is offline, and evicted requests are re-sent by their senders (item 4).
+6. **Flood detection, per link.** More than 20 *Others* requests in 24 hours, or more than 5 times the trailing weekly mean, puts that link into protected mode: the cached bundle is republished with `min_work` raised by 3 (8× the cost), and the UI offers "Revoke this link". Protected mode ends after 72 quiet hours. Because users can keep one link per place they shared it, the affected link also shows where the abuse comes from.
+7. **Names from unknown requesters.** In *Others*, the display name is hidden by default and shown as "Unknown · AB12" (4 characters from `account_id`) with a generated pattern avatar; one tap reveals it. All display names, everywhere, are NFKC-normalised, single-line, stripped of control, bidirectional-override and zero-width characters. If a requester's name has the same Unicode confusable skeleton (UTS #39) as the inviter's own name or an existing contact's name, the request is labelled "Same name as your contact … — this is a different account". Avatars and first messages of any requester are not fetched or shown before acceptance. Notifications never contain a name from the *Others* lane.
+
+What remains possible: someone with large computing resources can keep the relay-side *Others* queue of one link saturated while the inviter is offline, delaying unknown requesters until the inviter returns or revokes the link.
+
+Revoking a reusable link deletes its prekeys, cancels its reservations and removes the cached bundles; later requests cannot be decrypted. Contacts already made through it are unaffected. A user may have several reusable links at once (for example one per community) and revoke them independently.
 
 ### 5.4 Multi-device
 
@@ -223,6 +286,23 @@ The QR and link are under 200 B: they carry no post-quantum keys. The manifest a
 **Account-state backup.** A compact encrypted blob (contact list with their `account_id`, `tag_key`, `addr_key`; group IDs and secrets; own `tag_key`/`addr_key`; mailbox assignments; no messages), encrypted under `backup_key`, versioned, about 150 B per contact. It is replicated to the user's mailboxes (§8.4) and to guardians. A recovering device has only `root_seed`, so it cannot yet compute its old `tag_key` or find its mailboxes. Therefore a **recovery tag** and a **recovery DHT key** are derived from `root_seed` itself: mailboxes hold the blob addressed to the recovery tag (on radio links and through their anchors), and the recovering device listens for that tag and publishes a presence record under the recovery key so mailboxes can push the blob to it.
 
 **Trusted-contact recovery.** The user picks n guardians and a threshold t (default 3 of 5). `root_seed` is encrypted under `K = HKDF(K_shamir ‖ Argon2id(recovery_passphrase or empty))`; `K_shamir` is split with Shamir t-of-n; each guardian stores one share and the ciphertext. To recover, the new device creates a fresh temporary identity and asks guardians in person or over any channel; each guardian's app shows the request and, once the guardian approves, **starts a 48 h timer**, immediately notifies all devices and all contacts of the account, and releases the share only when the timer ends without a veto from an existing device. Limits, stated plainly: t colluding guardians with modified apps can skip the timer; the optional passphrase is then the only remaining barrier. The UI MUST say this when the feature is enabled.
+
+### 5.6 Blocking (D12)
+
+Blocking targets an `account_id` (all of its devices, present and future) and is available on a contact, a group member, or a pending request.
+
+| Effect | Mechanism |
+|---|---|
+| Their messages, calls, requests and group invitations never reach the user | Local blocklist checked after decryption and before anything is stored or shown; sessions with their devices are deleted. |
+| They can no longer address the user or locate the user's devices | `tag_key`, `addr_key`, `intro_key` and all `mbox_key`s are rotated and the new values sent to every remaining contact (one small message each). Rotations are batched: at most one per hour. Until the next tag epoch after rotation, the blocked account's packets may still arrive and are dropped. |
+| They are not told | No signal is sent. Their messages stay in the "sent" state. |
+| Applies on all the user's devices and survives recovery | The blocklist is synchronised between own devices and included in the account-state backup. |
+| Repeat requests through invite links | Requests from a blocked `account_id` are dropped in the *Blocked* lane. "Block and revoke link" is offered as one action. |
+| Shared groups | Their messages are collapsed locally and their calls ignored. They still receive the user's group messages; only removal by an admin or leaving the group stops that, and the UI says so at the time of blocking. A setting "who can add me to groups" (contacts only by default) prevents being pulled into new groups. |
+
+Unblocking removes the entry; the two accounts must exchange a new invite to talk again, because keys were rotated.
+
+Limit: a block binds an account, not a person. Someone blocked can create a new account, but cannot reach the user with it without a fresh invite link, and arrives as an unknown requester (§5.3).
 
 ---
 
@@ -323,8 +403,25 @@ NAT behaviour is classified at start-up by comparing the reflexive ports reporte
 - A device that is not publicly reachable keeps 2–3 QUIC connections to relays, its **anchors**, preferring relays run by its own contacts, then relays of differing /16 (IPv4) or /32 (IPv6) prefixes. Keep-alive every 25 s on Wi-Fi, 55 s on mobile data.
 - Anchors provide: punch signalling (tier 3), data relay (tier 5), **tag delivery** (below), mix hops (§9), DHT proxying.
 - **Tag delivery.** A device registers its current internet tags (§8.1) with its anchors. Each anchor announces `infohash = H("hushpeer/v1/tag" ‖ tag)` for the tags it serves. Anyone holding a bundle (a contact, a mailbox, or a stranger's gateway phone that carried it out of an offline area) resolves a tag to an anchor with one `get_peers` and hands the bundle over; the anchor pushes it down the registered connection. A publicly reachable device is its own anchor.
+- **Holding for offline devices.** When a client disconnects, its anchor keeps the tag registrations and stores arriving bundles until each bundle's expiry, within a per-client quota (default 256 KB, enough for several hundred messages or contact requests). Ordinary bundles expire within 72 h; a client may reserve a longer hold, up to 7 days, for specific tags (used for `invite_tag` and `reply_tag`, §5.3), and the anchor then also serves the cached invite bundle for that tag. Each reserved invite tag has its own 128 KB quota, separate from the client's general quota, so contact requests can never displace held messages; when it is full the anchor verifies request work and evicts the lowest work level first, then the oldest. Mailboxes apply the same separate quota to invite tags.
+- **Holders announce.** Every node that holds bundles for a tag whose owner is not connected to it (an anchor after disconnect, a mailbox, a gateway that could not resolve the tag) announces `infohash = H("hushpeer/v1/held" ‖ tag)`. A device that comes online runs `get_peers` for the `held` infohash of each of its current and recent tags (0.2–0.3 s each, T5, batched), connects to the holders and collects. This is how a request left at one relay reaches a device that returns through a different relay, and how the "search" for an offline device is kept alive without either party being online. Mailboxes use the same mechanism, so internet delivery from mailboxes does not depend on the owner's presence record.
 - A device with internet that also has radio neighbours sets the `uplink` capability bit; neighbours hand it bundles whose tags were not found locally. This is how an offline device "uses a nearby device as a relay" (D1).
 - Relay identities require a proof of work (Argon2id, about 30 s of CPU, bound to the relay key and the week) to make mass creation costly.
+
+### 7.5 First contact between two distant devices (walk-through)
+
+Alice and Bob have just installed the app, are on different networks behind NAT, and share nothing but an invite link.
+
+1. **Start-up, each device (about 4 s, T5).** Generate keys; join the DHT (from cached nodes, the nodes in an invite link, or public bootstrap hosts); learn own public address and NAT class; try IPv6 and port mapping; find relays in the relay swarm and connect to 2–3 as anchors if any exist.
+2. **Alice creates the invite.** Her device builds the invite bundle and caches it on her anchors (with a 7-day hold for `invite_tag`), on her mailboxes if any, and on the DHT; it announces on `invite_knock`. She sends the link over any channel.
+3. **Bob opens the link, possibly days later, Alice possibly offline.** His device fetches the invite bundle: `get_peers` on the `tag`/`held` infohash of `invite_tag` → an anchor or holder → bundle (about 1 s); or the DHT items directly (about 0.3 s each); or from Alice herself if step 4 connects first.
+4. **In parallel, Bob tries to reach Alice live** with the race of §7.3, using `invite_knock` for tier 4 and `invite_onion_key` for tier 6. If Alice is online this succeeds in 1–35 s depending on the tier and the rest happens over the direct flow.
+5. **Bob sends the contact request** (and any first messages) to `invite_tag`. If Alice is offline it is held by her anchors, by any relay that accepted it, and by mesh carriers; Bob's device also keeps it and re-sends until acknowledged. Bob registers `reply_tag` with a hold at his own anchors.
+6. **Alice's device becomes reachable** (Android: any time in the background; iOS: when the app is opened or a Bluetooth neighbour wakes it). It re-registers its tags, queries the `held` infohashes, collects Bob's request, validates `invite_psk`, creates the session and replies to `reply_tag`.
+7. **Bob's device collects the reply** the same way. Both now hold each other's `tag_key`, `addr_key` and mailbox lists; all later traffic uses presence records, mailboxes and the normal routing of §8.
+8. **Safety code.** The contact stays "unverified" until the users compare the code.
+
+Limits: with no relays at all in the network and no mailboxes, the cached bundle exists only on the DHT and lapses about 2 hours after Alice goes offline; Bob's request then waits on his own device, and the two connect when both are online (his knock announcements persist while his app runs). Holding relays are other users' devices and may disappear; this is why the bundle and the request are placed on several.
 
 ---
 
@@ -417,7 +514,7 @@ Protects the social graph and message timing from: individual relays, the user's
 
 ### 10.1 Model
 
-A group is a 32 B `group_id`, a `group_secret` (derives group tags and the state-encryption key), and a **membership log**: a hash-linked causal graph of operations (`Create`, `Add`, `Remove`, `SetRole`, `Rename`, `RotateSecret`), each carrying a hybrid signature from the acting device's DSK and the hashes of its predecessors. Any member can replay the log and reach the same state. Concurrent conflicting operations resolve deterministically: an operation by a member whose removal is concurrent is void; `Remove` beats `Add` of the same member; ties break by the lower operation hash. Operations are rare, so the 3.4 KB signature is acceptable.
+A group is a 32 B `group_id`, a `group_secret` (derives group tags and the state-encryption key), and a **membership log**: a hash-linked causal graph of operations (listed in §10.4), each carrying a hybrid signature from the acting device's DSK and the hashes of its predecessors. Any member can replay the log and reach the same state. An operation is valid only if its author held the required role in the state formed by the operation's own predecessors. Concurrent conflicting operations resolve deterministically: an operation by a member whose removal, demotion or mute is concurrent is void; `Remove` beats `Add` of the same member; ties break by the lower operation hash. Operations are rare, so the 3.4 KB signature is acceptable.
 
 ### 10.2 Encryption: sender keys over pairwise PQ sessions
 
@@ -425,7 +522,7 @@ A group is a 32 B `group_id`, a `group_secret` (derives group tags and the state
 - A group message is encrypted once, signed once (64 B), and addressed with the group tag plus the sender's choice of mailbox tags. It costs one bundle regardless of group size.
 - **Removal or device revocation**: `RotateSecret` changes `group_secret`; every remaining device generates a new sender key lazily before its next send and distributes it to the remaining members only. Cost: n−1 small pairwise messages per active sender. For 250 members this is the dominant group cost and is why D4 caps the size.
 - **Post-compromise security**: sender keys also rotate every 7 days or 1000 messages.
-- New members receive current sender keys from each sender on that sender's next message, never past keys; history sharing is an explicit, optional re-encryption by an existing member.
+- New members receive current sender keys from each sender on that sender's next message, never past keys. Earlier history is not shared with newcomers (owner decision); no history-sharing feature is to be built.
 - Pairwise sessions between group members who are not contacts are created from manifests exchanged through the group log.
 
 ### 10.3 Stated limits
@@ -433,6 +530,54 @@ A group is a 32 B `group_id`, a `group_secret` (derives group tags and the state
 - Authenticity between group members rests on Ed25519, so a future quantum-capable *member* could forge another member's group messages. Confidentiality is fully post-quantum. `suite_id` allows moving to a compact PQ signature when one is standardised and implemented.
 - Devices that share a group tag insert the same tag into their interest filters. Per-link salting hides this from passive observers; a relay that carries a group bundle and tests each neighbour's filter can learn which nearby devices listen for that tag during that epoch.
 - A removed member keeps everything received before removal.
+- Mute and read-only (§10.4) are enforced by every honest member's app, not by a server. A modified app can still transmit a forbidden message, but every other member's app discards it unseen; it cannot be forced onto anyone's screen.
+
+### 10.4 Roles, permissions and group settings (D14)
+
+Three roles: **owner** (the creator; exactly one), **admin**, **member**.
+
+| Action | Operation | Owner | Admin | Member |
+|---|---|---|---|---|
+| Change name (≤ 64 B), description (≤ 512 B), picture (a PRM object reference) | `SetProfile` | yes | yes | no |
+| Add a member directly | `Add` | yes | yes | only if `add_members = all` |
+| Remove a member | `Remove` (+ `RotateSecret`) | yes | yes | no |
+| Mute / unmute a member, optionally until a time | `Mute{member, until, cutoff}` / `Unmute` | yes | yes | no |
+| Make the group read-only for non-admins, or reopen it | `SetPolicy{send: all \| admins_only, cutoffs}` | yes | yes | no |
+| Choose who may add members | `SetPolicy{add_members: admins \| all}` | yes | yes | no |
+| Promote a member to admin | `SetRole` | yes | yes | no |
+| Demote or remove an admin | `SetRole` / `Remove` | yes | **no** | no |
+| Create or revoke a group invite link, approve join requests | `CreateLink` / `RevokeLink` / `Add` | yes | yes | no |
+| Transfer ownership | `TransferOwner` | yes | no | no |
+| Leave | `Leave` | after transferring ownership | yes | yes |
+
+Rules:
+
+- Only the owner can act against an admin. Admins therefore cannot remove each other, and no pair of concurrent operations can leave the roles in a cycle; the conflict rules of §10.1 are sufficient.
+- If the owner's account is lost for good, the group continues with its admins; nobody can then demote an admin. There is no automatic successor (owner decision); ownership changes only by an explicit `TransferOwner` from the current owner.
+- **Mute** means the member still receives everything but cannot post. **Read-only** means only the owner and admins can post. In both states the affected members' apps disable the composer, and may still send receipts and `Leave`.
+- **Cut-offs make restrictions exact and impossible to evade by back-dating.** `Mute` carries the muted member's last sender-chain counter seen by the acting admin; `SetPolicy{send: admins_only}` carries that counter for every non-admin member (about 6 B per member, at most 1.5 KB). Every receiver discards messages from a restricted sender whose counter is above the cut-off, until an `Unmute` or reopening operation, which carries the counters from which sending resumes. A message that was in flight when the restriction was issued and has a counter above the cut-off is discarded for everyone, and its sender's app marks it "not delivered: you were muted" or "group is read-only".
+- Restrictions need no key rotation. `Remove` does (§10.2).
+- A muted or removed member, and a non-admin in a read-only group, cannot be told apart by relays; relays never see roles.
+
+### 10.5 Joining a group (D15)
+
+**Direct add.** An authorised member issues `Add` for one of their own contacts and sends that contact a **welcome** over their pairwise session: `group_id`, `group_secret`, the log, the roster's manifest hashes. The added user's setting "who can add me to groups" applies: *contacts* (default; joins immediately), *contacts, ask me first* (the group appears as an invitation to accept or decline; declining emits `Leave`), or *nobody* (links only). Adds from blocked accounts are dropped.
+
+**Group invite link** `hushpeer://g/…`: carries `group_id`, a 32 B `ginvite_seed`, expiry and a few DHT nodes. It uses the reusable-link machinery of §5.3 with these differences:
+
+| Aspect | Group link |
+|---|---|
+| Created by | Owner or an admin, with a `CreateLink{link_id, approval: required \| none, max_uses, expiry, joins_per_hour}` operation in the log, so every member's app knows which links are valid. |
+| Who answers requests | **Any admin device**, not only the creator's. The link seed and the link's invite prekey are sent to all admin devices over pairwise sessions and re-sent when an admin is added; they are rotated when an admin is demoted or removed. All admin devices listen on the link's tag and hold reservations for it at their anchors, so a join works whenever any one admin is reachable, or is held until one is. |
+| Cached preview | Group name, picture placeholder (ThumbHash), member count, and whether approval is required. The creator can reduce this to the name only. |
+| Join request | The joiner's key bundle, display name, mutual-contact tokens (checked against the handling admin's contacts), optional access word, and escalating work, exactly as in §5.3. |
+| `approval: none` | The first admin device that receives a valid request issues `Add` and sends the welcome automatically, subject to `max_uses`, the 250-member cap and `joins_per_hour` (default 10; further requests wait). |
+| `approval: required` (default) | Requests appear in the group's "Join requests" for all admins with the *Known* / *Others* lanes and hidden names of §5.3; any one admin approves or rejects. Two admins approving the same request produce two identical `Add` operations, which merge. |
+| After joining | Each member's app sends the newcomer its sender key before its next message (§10.2). The newcomer sees messages from that point on, not earlier history. |
+| Revocation | `RevokeLink`; prekeys are deleted and reservations cancelled. Members who joined through the link stay. |
+| Abuse | Lanes, escalating work, per-link flood detection and protected mode as in §5.3. In addition, `joins_per_hour` and `max_uses` bound how fast an open link can fill a group, and "revoke link and remove everyone who joined through it in the last N hours" is offered as one admin action (each `Add` records its `link_id`). |
+
+As with reusable personal links, no live connection is made before acceptance, so holders of a group link cannot learn any admin's IP address. Group invite links never reveal the member list; a joiner learns the roster only from the welcome.
 
 ---
 
@@ -512,6 +657,8 @@ T3: with independent carriers, coded delivery needs 1.03–1.06× the file size 
 | Malicious internet relay / anchor | Sees its clients' IPs and opaque tags; one hop of a circuit. Guard + exit collusion links sender and recipient. |
 | DHT observer | Sees IPs publishing and fetching opaque rotating keys. Can enumerate relay IPs (public by design). Cannot enumerate users or the social graph without `addr_key`s. |
 | A contact | Can learn your IP when a direct flow is used (unless "hide my IP"), can see your presence and can address you; can be cut off by rotating `tag_key`/`addr_key`. |
+| Holder of a reusable invite link | Cannot learn the inviter's IP, show the inviter any content, or flood the *Known* lane. Can delay unknown requesters on that link while the inviter is offline, at a compute cost that grows with every genuine retry; ends on revocation. |
+| Blocked account | Loses the ability to address, locate or call the user after key rotation. Still receives the user's messages in shared groups. Can return only as a new, unknown account through a fresh invite. |
 | Thief with a locked device | Hardware-wrapped keys; database unreadable. |
 | Thief with an unlocked device | Full account access until another device revokes it. AIK use still needs re-authentication. |
 | Compromised device, later cleaned | Triple Ratchet restores secrecy for pairwise sessions; group sender keys heal at next rotation (≤ 7 days). |
@@ -569,8 +716,8 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | M1 | `hp-store`, `hp-identity`, `hp-session` | Two in-process accounts with 2 devices each exchange 10 000 messages with random loss, reordering and duplication; property tests for forward secrecy and post-compromise recovery (state snapshot at step i cannot decrypt step j outside the allowed window); Triple Ratchet spec vectors pass; phrase restore yields the same `account_id`. |
 | M2 | `hp-sim`, `hp-route` | Reproduce T2: in the cross-community scenario, delivery ≥ 95% at ≤ 50 transmissions/message with 0% online, and ≥ 98% with 30% online; relay store never exceeds quota; no account or device identifier appears in any frame (checked by a wire tap in the simulator). |
 | M3 | `hp-link` (QUIC + LAN), `hp-node`, `hp-api`, `hp-cli` | Two desktops on one LAN discover each other and chat through `hp-cli`; UI shows live messages through `hp-api`; captured traffic contains only fixed-size frames. |
-| M4 | `hp-net`: presence, race, knock, anchors, tag delivery | Two machines behind different NATs connect with no manual configuration: via tier 3 with a relay present, via tier 4 with none (≤ 40 s); presence lookup ≤ 1 s warm; symmetric-NAT pair falls back to peer relay. |
-| M5 | Multi-device, `hp-group` | Link, sync, revoke; 250-member simulated group with partitions that merge to identical state on every member; removed member cannot decrypt later messages; concurrent add/remove cases from §10.1 covered by tests. |
+| M4 | `hp-net`: presence, race, knock, anchors, tag delivery | Two machines behind different NATs connect with no manual configuration: via tier 3 with a relay present, via tier 4 with none (≤ 40 s); presence lookup ≤ 1 s warm; symmetric-NAT pair falls back to peer relay. Offline first contact (§7.5): A creates an invite and goes offline; B opens the link, sends a request and a message, goes offline; A returns through a different relay and receives both; B returns and receives A's reply. Same test with no relays and both online completes through tier 4. Invites: a second request on a single-use link is rejected; three accounts join through one reusable link, each needing confirmation; after revocation a fourth request fails; a wire tap confirms the inviter's address never appears to a reusable-link requester before acceptance. Abuse (sim): with 10 000 junk requests injected while the inviter is offline, a request with a mutual-contact proof is delivered on the inviter's return, and a stranger's request is delivered within its escalation schedule; held ordinary messages are unaffected; protected mode triggers. Blocking: after a block and key rotation, the blocked account's bundles are undeliverable and its presence lookups fail; the block survives phrase recovery. |
+| M5 | Multi-device, `hp-group` | Link, sync, revoke; 250-member simulated group with partitions that merge to identical state on every member; removed member cannot decrypt later messages; concurrent add/remove cases from §10.1 covered by tests. Roles (§10.4): every row of the permission table is tested for each role, including rejection of an admin's attempt to demote an admin; a muted member's message with a counter above the cut-off, and a back-dated one, are discarded by all members; read-only mode and reopening converge across a partition. Joining (§10.5): direct add under each "who can add me" setting; join through a group link handled by an admin other than the link's creator while the creator is offline; approval and open modes; `max_uses` and `joins_per_hour` enforced; revoked link rejects; "revoke and remove recent joiners" works. |
 | M6 | `hp-link-ble` on Android, Windows, Linux | Phone ↔ phone and phone ↔ desktop over BLE with Wi-Fi off; a 3-device line delivers a message end to end with the middle device a stranger; Android delivers with the app in background. |
 | M7 | `hp-media` | Sim: 150 KB image over 20 intermittent carriers reaches L1 before L2 and completes at ≤ 1.15× bytes received; real: photo over 2 BLE hops shows preview in < 5 s; switching Wi-Fi on mid-transfer completes without resending held symbols. |
 | M8 | `hp-mix` | 3-hop circuits between `hp-cli` relays; measured mean added latency 1.5 s ± 20%; a relay's view contains no end-to-end identifiers; cover traffic respects the power/metered policy. |
@@ -602,6 +749,14 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `PRM_SYMBOL_SMALL` / `_LARGE` | 320 B / 960 B | `PRM_REDUNDANCY_L1` / `_L2` | 1.0 / 0.3 |
 | `PRM_STRANGER_CAP` | 256 KB per message | `PRM_PROMOTE_HORIZON` | 10 min |
 | `RECOVERY_DELAY` | 48 h | `GUARDIANS` default | 3 of 5 |
+| `INVITE_LIFETIME` | 7 d | `ANCHOR_HOLD_QUOTA` | 256 KB per client |
+| `REUSABLE_PREKEY_ROTATION` | 7 d (+7 d grace) | `REQUEST_INBOX_MAX` | 5000 per link on device |
+| `REQUEST_WORK_BASE` / `_MAX` | w = 5 / 12, Argon2id 64 MiB, plus 12-bit postage | `REQUEST_RETRY_ESCALATE` | 6 h, w + 1 |
+| `INVITE_TAG_QUOTA` | 128 KB per reserved tag | `INTRO_TOKENS` | 48 × 16 B |
+| `FLOOD_THRESHOLD` | 20 / 24 h or 5× weekly mean | `PROTECTED_MODE` | `min_work` + 3, ends after 72 quiet h |
+| `KEY_ROTATION_BATCH` | 1 h | `GROUP_LINK_JOINS_PER_HOUR` | 10 |
+| `GROUP_NAME_MAX` / `GROUP_DESC_MAX` | 64 B / 512 B | `GROUP_LINK_APPROVAL` default | required |
+| `ANCHOR_HOLD_MAX` | 72 h (7 d for reserved tags) | `DISPLAY_NAME_MAX` | 64 B |
 
 ---
 
