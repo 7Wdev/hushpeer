@@ -307,8 +307,8 @@ pub use title_bar::{
 };
 #[cfg(feature = "navigation")]
 pub use toolbar::{
-    TOOLBAR_FAB_GAP, TOOLBAR_MARGIN, TOOLBAR_SIZE, Toolbar, ToolbarButton, ToolbarColor,
-    ToolbarConfiguration, ToolbarOrientation,
+    TOOLBAR_FAB_GAP, TOOLBAR_MARGIN, TOOLBAR_SIZE, Toolbar, ToolbarButton, ToolbarButtonGroup,
+    ToolbarColor, ToolbarConfiguration, ToolbarOrientation,
 };
 #[cfg(feature = "feedback")]
 pub use tooltip::{MaterialTooltip, PLAIN_TOOLTIP_MAX_WIDTH, RICH_TOOLTIP_WIDTH};

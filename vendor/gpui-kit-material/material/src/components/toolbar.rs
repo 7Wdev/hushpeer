@@ -36,7 +36,7 @@ use crate::tokens::{
     typography::{TypeRole, rem},
 };
 use gpui::{prelude::FluentBuilder as _, *};
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 /// Toolbar container height (horizontal) or width (vertical).
 pub const TOOLBAR_SIZE: f32 = 64.;
@@ -189,6 +189,10 @@ pub struct ToolbarButton {
     ink: Option<ColorRole>,
     preview: Option<InteractionPreview>,
     on_click: Option<ClickHandler>,
+    tonal_pill: bool,
+    compact_target: bool,
+    width_delta: f32,
+    press_probe: Option<Rc<Cell<bool>>>,
 }
 
 impl ToolbarButton {
@@ -211,6 +215,10 @@ impl ToolbarButton {
             ink: None,
             preview: None,
             on_click: None,
+            tonal_pill: false,
+            compact_target: false,
+            width_delta: 0.,
+            press_probe: None,
         }
     }
     /// A label button, optionally with a leading icon ([`Self::leading_icon`]).
@@ -228,6 +236,10 @@ impl ToolbarButton {
             ink: None,
             preview: None,
             on_click: None,
+            tonal_pill: false,
+            compact_target: false,
+            width_delta: 0.,
+            press_probe: None,
         }
     }
     pub fn leading_icon(mut self, icon: NavIcon) -> Self {
@@ -259,6 +271,12 @@ impl ToolbarButton {
         self.ink = Some(role);
         self
     }
+    /// Give unselected icon buttons a subtle tonal pill container so group
+    /// expansion and sibling compression read crisply inside a toolbar.
+    pub fn tonal_pill(mut self, tonal: bool) -> Self {
+        self.tonal_pill = tonal;
+        self
+    }
     /// Render a static specimen in one forced interaction state. See
     /// [`InteractionPreview`].
     pub fn preview_state(mut self, state: InteractionPreview) -> Self {
@@ -270,6 +288,20 @@ impl ToolbarButton {
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Rc::new(handler));
+        self
+    }
+    pub(crate) fn group_metrics(
+        mut self,
+        probe: Rc<Cell<bool>>,
+        width_delta: f32,
+        tonal_pill: bool,
+    ) -> Self {
+        self.press_probe = Some(probe);
+        self.width_delta = width_delta;
+        self.compact_target = true;
+        if tonal_pill {
+            self.tonal_pill = true;
+        }
         self
     }
 }
@@ -300,6 +332,12 @@ impl RenderOnce for ToolbarButton {
             Some(_) => false,
             None => live && held.read(cx).0,
         };
+        if let Some(probe) = &self.press_probe
+            && probe.get() != pressed
+        {
+            probe.set(pressed);
+            window.request_animation_frame();
+        }
         let press = motion::token_value(
             (self.id.clone(), "toolbar-press"),
             if pressed { 1. } else { 0. },
@@ -312,7 +350,17 @@ impl RenderOnce for ToolbarButton {
             paint.ink = color(role);
             paint.layer = paint.ink;
         }
-        let radius_px = PILL / 2. + (PRESSED_RADIUS - PILL / 2.) * press.clamp(0., 1.2);
+        if self.tonal_pill && !is_label && !disabled {
+            let subtle = paint.ink.opacity(0.11);
+            paint.container = blend(subtle, paint.container, fade.clamp(0., 1.));
+        }
+        let selected_corner_t = if self.tonal_pill && !is_label {
+            fade.clamp(0., 1.)
+        } else {
+            0.
+        };
+        let rest_radius = PILL / 2. + (12. - PILL / 2.) * selected_corner_t;
+        let radius_px = rest_radius + (PRESSED_RADIUS - rest_radius) * press.clamp(0., 1.2);
         #[cfg(test)]
         PAINTED.with(|painted| {
             painted
@@ -320,6 +368,9 @@ impl RenderOnce for ToolbarButton {
                 .insert(format!("{:?}", self.id), (paint, radius_px))
         });
         let radius = rem(radius_px);
+        let pill_w = (PILL + self.width_delta).max(24.);
+        let target_base = if self.compact_target { PILL + 2. } else { TARGET };
+        let target_w = (target_base + self.width_delta).max(26.);
         let focus = window
             .use_keyed_state((self.id.clone(), "toolbar-focus"), cx, |_, cx| {
                 cx.focus_handle()
@@ -372,7 +423,7 @@ impl RenderOnce for ToolbarButton {
                     })
                     .when(hovered_label, |pill| pill.shadow(elevation::level(1)))
             })
-            .when(!is_label, |pill| pill.w(rem(PILL)))
+            .when(!is_label, |pill| pill.w(rem(pill_w)))
             .rounded(radius)
             .bg(paint.container)
             .child(layer)
@@ -419,7 +470,8 @@ impl RenderOnce for ToolbarButton {
             .items_center()
             .justify_center()
             .h(rem(TARGET))
-            .min_w(rem(TARGET))
+            .when(is_label, |b| b.min_w(rem(TARGET)))
+            .when(!is_label, |b| b.w(rem(target_w)).min_w(px(0.)))
             .when(live, |button| {
                 button
                     .cursor_pointer()
@@ -695,6 +747,149 @@ impl RenderOnce for Toolbar {
                 .child(fab)
                 .into_any_element(),
         }
+    }
+}
+
+#[derive(Default)]
+struct ToolbarGroupState {
+    items: Vec<ToolbarGroupItemState>,
+}
+
+struct ToolbarGroupItemState {
+    id: ElementId,
+    pressed: Rc<Cell<bool>>,
+}
+
+/// M3 Expressive width deltas for toolbar icon buttons: while one item is held,
+/// it expands by `ratio` of its pill width and its immediate neighbours yield
+/// that exact width so the toolbar's total extent remains steady.
+fn toolbar_group_deltas(count: usize, pressed: Option<usize>, ratio: f32) -> Vec<f32> {
+    let mut deltas = vec![0.; count];
+    let Some(pressed) = pressed.filter(|&i| i < count) else {
+        return deltas;
+    };
+    let neighbours: Vec<usize> = [pressed.checked_sub(1), Some(pressed + 1)]
+        .into_iter()
+        .flatten()
+        .filter(|&i| i < count)
+        .collect();
+    if neighbours.is_empty() {
+        return deltas;
+    }
+    let max_give = (PILL - 26.).max(0.);
+    let wanted = (PILL * ratio.clamp(0., 0.45)).min(max_give * neighbours.len() as f32);
+    let share = wanted / neighbours.len() as f32;
+    for index in neighbours {
+        deltas[index] = -share;
+    }
+    deltas[pressed] = wanted;
+    deltas
+}
+
+/// An M3 Expressive standard button group for [`ToolbarButton`]s inside a [`Toolbar`].
+///
+/// While any button in the group is pressed, it expands horizontally and morphs
+/// its corner radius on `MotionToken::FastSpatial`, while its adjacent siblings
+/// smoothly compress to preserve the group's total width.
+#[derive(IntoElement)]
+pub struct ToolbarButtonGroup {
+    id: ElementId,
+    label: SharedString,
+    gap: f32,
+    expanded_ratio: f32,
+    tonal_pills: bool,
+    items: Vec<ToolbarButton>,
+}
+
+impl ToolbarButtonGroup {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            gap: FLOATING_GAP,
+            expanded_ratio: 0.26,
+            tonal_pills: true,
+            items: Vec::new(),
+        }
+    }
+    /// Gap between grouped toolbar buttons in design px.
+    pub fn gap(mut self, gap: f32) -> Self {
+        self.gap = gap.max(0.);
+        self
+    }
+    /// Expansion ratio for the pressed button (default `0.26`).
+    pub fn expanded_ratio(mut self, ratio: f32) -> Self {
+        self.expanded_ratio = ratio.clamp(0., 0.45);
+        self
+    }
+    /// Whether unselected buttons show a subtle tonal pill container (default `true`).
+    pub fn tonal_pills(mut self, tonal: bool) -> Self {
+        self.tonal_pills = tonal;
+        self
+    }
+    pub fn item(mut self, item: ToolbarButton) -> Self {
+        self.items.push(item);
+        self
+    }
+    pub fn items(mut self, items: impl IntoIterator<Item = ToolbarButton>) -> Self {
+        self.items.extend(items);
+        self
+    }
+}
+
+impl RenderOnce for ToolbarButtonGroup {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state((self.id.clone(), "toolbar-btn-group"), cx, |_, _| {
+            ToolbarGroupState::default()
+        });
+        let count = self.items.len();
+        let (probes, ids) = state.update(cx, |state, _| {
+            while state.items.len() < count {
+                let index = state.items.len();
+                state.items.push(ToolbarGroupItemState {
+                    id: ElementId::NamedChild(
+                        std::sync::Arc::new((self.id.clone(), "tb-group-delta").into()),
+                        index.to_string().into(),
+                    ),
+                    pressed: Rc::default(),
+                });
+            }
+            state.items.truncate(count);
+            (
+                state
+                    .items
+                    .iter()
+                    .map(|item| item.pressed.clone())
+                    .collect::<Vec<_>>(),
+                state
+                    .items
+                    .iter()
+                    .map(|item| item.id.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let pressed = probes.iter().position(|probe| probe.get());
+        let targets = toolbar_group_deltas(count, pressed, self.expanded_ratio);
+        let mut row = div()
+            .id(self.id)
+            .role(Role::Group)
+            .aria_label(self.label)
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap(rem(self.gap));
+        for (index, button) in self.items.into_iter().enumerate() {
+            let delta = motion::token_value(
+                ids[index].clone(),
+                targets[index],
+                MotionToken::FastSpatial,
+                window,
+                cx,
+            );
+            row = row.child(button.group_metrics(probes[index].clone(), delta, self.tonal_pills));
+        }
+        row
     }
 }
 

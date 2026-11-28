@@ -85,6 +85,25 @@ fn main() {
                                         let cid = app.active_conv;
                                         app.start_voice_call(cid, cx);
                                     }
+                                    "call-video" => {
+                                        if let Some(dm_id) = app
+                                            .store
+                                            .convs
+                                            .iter()
+                                            .find(|c| !c.is_group())
+                                            .map(|c| c.id)
+                                        {
+                                            app.select_conversation(dm_id, window, cx);
+                                            app.start_video_call(dm_id, cx);
+                                        }
+                                    }
+                                    "camera" => {
+                                        app.open_camera_capture(cx);
+                                    }
+                                    "btn-group-press" => {
+                                        app.preview_press_group = true;
+                                        cx.notify();
+                                    }
                                     "call-private" => {
                                         if let Some(dm_id) = app
                                             .store

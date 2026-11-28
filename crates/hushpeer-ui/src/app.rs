@@ -3,6 +3,7 @@
 //! with M3 Expressive motion, attachments, emoji picker, and rich pointer gestures.
 
 use crate::call_ui::{render_minimized_call_bar, render_voice_call_overlay};
+use crate::camera_ui::{CameraCaptureState, render_camera_overlay, write_live_snapshot_png};
 use crate::dialogs::{render_new_chat_dialog, render_settings_dialog};
 use crate::info_drawer::render_info_drawer;
 use crate::lru_strings::SharedStringCache;
@@ -91,6 +92,8 @@ pub struct ActiveVoiceCall {
     pub conv_id: ConvId,
     pub title: String,
     pub is_group: bool,
+    pub is_video: bool,
+    pub camera_on: bool,
     pub started_at: Instant,
     pub connected: bool,
     pub muted: bool,
@@ -167,6 +170,8 @@ pub struct HushpeerApp {
 
     pub active_call: Option<ActiveVoiceCall>,
     pub call_seq: u64,
+    pub camera_capture: Option<CameraCaptureState>,
+    pub preview_press_group: bool,
 
     pub timeline_list: ListState,
     pub sidebar_scroll: ScrollHandle,
@@ -353,6 +358,8 @@ impl HushpeerApp {
             voice_rec_seq: 0,
             active_call: None,
             call_seq: 0,
+            camera_capture: None,
+            preview_press_group: false,
             timeline_list,
             sidebar_scroll: ScrollHandle::new(),
             info_drawer_scroll: ScrollHandle::new(),
@@ -828,10 +835,22 @@ impl HushpeerApp {
     }
 
     pub fn start_voice_call(&mut self, conv_id: ConvId, cx: &mut Context<Self>) {
-        // If already in a call for this conversation, simply expand it
+        self.start_call(conv_id, false, cx);
+    }
+
+    pub fn start_video_call(&mut self, conv_id: ConvId, cx: &mut Context<Self>) {
+        self.start_call(conv_id, true, cx);
+    }
+
+    pub fn start_call(&mut self, conv_id: ConvId, is_video: bool, cx: &mut Context<Self>) {
+        // If already in a call for this conversation, simply expand it (or upgrade to video)
         if let Some(call) = self.active_call.as_mut() {
             if call.conv_id == conv_id {
                 call.minimized = false;
+                if is_video {
+                    call.is_video = true;
+                    call.camera_on = true;
+                }
                 cx.notify();
                 return;
             }
@@ -884,6 +903,7 @@ impl HushpeerApp {
 
         self.media_tray_open = false;
         self.emoji_picker_open = false;
+        self.camera_capture = None;
         self.context_menu = None;
         self.call_seq = self.call_seq.wrapping_add(1);
         let seq = self.call_seq;
@@ -891,6 +911,8 @@ impl HushpeerApp {
             conv_id,
             title,
             is_group,
+            is_video,
+            camera_on: is_video,
             started_at: Instant::now(),
             connected: false,
             muted: false,
@@ -982,6 +1004,18 @@ impl HushpeerApp {
         }
     }
 
+    pub fn toggle_call_camera(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = self.active_call.as_mut() {
+            if !call.is_video {
+                call.is_video = true;
+                call.camera_on = true;
+            } else {
+                call.camera_on = !call.camera_on;
+            }
+            cx.notify();
+        }
+    }
+
     pub fn toggle_call_minimize(&mut self, cx: &mut Context<Self>) {
         if let Some(call) = self.active_call.as_mut() {
             call.minimized = !call.minimized;
@@ -989,24 +1023,85 @@ impl HushpeerApp {
         }
     }
 
+    pub fn open_camera_capture(&mut self, cx: &mut Context<Self>) {
+        self.media_tray_open = false;
+        self.emoji_picker_open = false;
+        self.context_menu = None;
+        self.camera_capture = Some(CameraCaptureState::default());
+        cx.notify();
+    }
+
+    pub fn close_camera_capture(&mut self, cx: &mut Context<Self>) {
+        self.camera_capture = None;
+        cx.notify();
+    }
+
+    pub fn snap_live_camera_photo(&mut self, cx: &mut Context<Self>) {
+        let Some(cam) = self.camera_capture.as_mut() else {
+            return;
+        };
+        cam.shot_counter = cam.shot_counter.wrapping_add(1);
+        cam.last_shutter_at = Some(Instant::now());
+        if let Ok(photo) = write_live_snapshot_png(
+            cam.filter,
+            cam.zoom,
+            cam.front_camera,
+            cam.flash_on,
+            cam.shot_counter,
+        ) {
+            cam.captured = Some(photo);
+        }
+        cx.notify();
+    }
+
+    pub fn send_captured_camera_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(photo) = self.camera_capture.take().and_then(|c| c.captured) else {
+            return;
+        };
+        let att = AttachmentData::Photo {
+            path: photo.path.to_string_lossy().to_string(),
+            name: photo.name,
+            size_label: photo.size_label,
+        };
+        let (kind, encoded) = att.encode("");
+        self.dispatch_outgoing(&encoded, kind, window, cx);
+    }
+
+    pub fn attach_captured_camera_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(photo) = self.camera_capture.take().and_then(|c| c.captured) else {
+            return;
+        };
+        self.staged_attachments.push(AttachmentData::Photo {
+            path: photo.path.to_string_lossy().to_string(),
+            name: photo.name,
+            size_label: photo.size_label,
+        });
+        self.composer_state.update(cx, |s, cx| {
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     pub fn end_voice_call(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(call) = self.active_call.take() else {
             return;
         };
         let secs = call.elapsed_secs();
+        let kind_word = if call.is_video { "video" } else { "voice" };
+        let cap_word = if call.is_video { "Video" } else { "Voice" };
         let summary = if !call.connected {
             if call.is_group {
-                "Left group voice call".to_string()
+                format!("Left group {kind_word} call")
             } else {
-                "Cancelled voice call".to_string()
+                format!("Cancelled {kind_word} call")
             }
         } else {
             let m = secs / 60;
             let s = secs % 60;
             if call.is_group {
-                format!("Group voice call · {m}:{s:02}")
+                format!("Group {kind_word} call · {m}:{s:02}")
             } else {
-                format!("Voice call · {m}:{s:02}")
+                format!("{cap_word} call · {m}:{s:02}")
             }
         };
         let conv_id = call.conv_id;
@@ -1653,6 +1748,11 @@ impl Render for HushpeerApp {
                                 return;
                             }
                         }
+                        if this.camera_capture.is_some() {
+                            this.camera_capture = None;
+                            cx.notify();
+                            return;
+                        }
                         if this.context_menu.is_some()
                             || this.emoji_picker_open
                             || this.media_tray_open
@@ -1755,6 +1855,7 @@ impl Render for HushpeerApp {
                         }),
                 )
                 .children(render_voice_call_overlay(self, window, cx))
+                .children(render_camera_overlay(self, window, cx))
                 .child(render_new_chat_dialog(self, window, cx))
                 .child(render_settings_dialog(self, window, cx))
                 .into_any_element();
@@ -1825,7 +1926,7 @@ impl Render for HushpeerApp {
             .flex_col()
             .size_full()
             .bg(root_bg)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 if (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
                     && e.keystroke.key == "b"
                 {
@@ -1833,7 +1934,26 @@ impl Render for HushpeerApp {
                     cx.notify();
                     return;
                 }
+                if (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
+                    && e.keystroke.key == "f"
+                {
+                    this.in_chat_search_open = !this.in_chat_search_open;
+                    if this.in_chat_search_open {
+                        this.in_chat_search_state.update(cx, |s, cx| {
+                            s.focus(window, cx);
+                        });
+                    } else {
+                        this.search_hits.clear();
+                    }
+                    cx.notify();
+                    return;
+                }
                 if e.keystroke.key == "escape" {
+                    if this.camera_capture.is_some() {
+                        this.camera_capture = None;
+                        cx.notify();
+                        return;
+                    }
                     if let Some(call) = this.active_call.as_mut() {
                         if !call.minimized {
                             call.minimized = true;
@@ -1952,6 +2072,7 @@ impl Render for HushpeerApp {
                 }),
         )
         .children(render_voice_call_overlay(self, window, cx))
+        .children(render_camera_overlay(self, window, cx))
         .child(render_new_chat_dialog(self, window, cx))
         .child(render_settings_dialog(self, window, cx))
         .into_any_element()

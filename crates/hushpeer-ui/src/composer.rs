@@ -1399,19 +1399,20 @@ fn render_normal_floating_toolbar(
     can_send: bool,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
-    let extra_wide_tools = pane_w >= 540.0;
-    let wide_tools = pane_w >= 435.0;
-    let mid_tools = pane_w >= 370.0;
+    let extra_wide_tools = pane_w >= 460.0;
+    let wide_tools = pane_w >= 400.0;
+    let mid_tools = pane_w >= 340.0;
     let chrome_w = if extra_wide_tools {
-        312.0
+        282.0
     } else if wide_tools {
-        268.0
+        236.0
     } else if mid_tools {
-        220.0
+        192.0
     } else {
-        140.0
+        142.0
     };
-    let input_pill_w = (pane_w - 32.0 - chrome_w).clamp(118.0, 440.0);
+    let input_pill_w = (pane_w - 32.0 - chrome_w).clamp(118.0, 460.0);
+    let preview_press = app.preview_press_group;
 
     let plus_btn = ToolbarButton::icon(
         "tb-plus",
@@ -1438,31 +1439,37 @@ fn render_normal_floating_toolbar(
     let photo_btn = ToolbarButton::icon(
         "tb-photo",
         NavIcon::symbol(Symbol::IMAGE),
-        "Send photo",
+        "Send photo from gallery",
     )
     .color(ToolbarColor::Vibrant)
     .on_click(cx.listener(|this, _, window, cx| {
         this.pick_media_files(false, window, cx);
     }));
 
-    let video_btn = ToolbarButton::icon(
-        "tb-video",
-        NavIcon::symbol(Symbol::VIDEOCAM),
-        "Send video",
+    let camera_btn = ToolbarButton::icon(
+        "tb-camera",
+        NavIcon::symbol(Symbol::named("photo_camera").unwrap_or(Symbol::IMAGE)),
+        "Take live photo",
     )
     .color(ToolbarColor::Vibrant)
-    .on_click(cx.listener(|this, _, window, cx| {
-        this.pick_media_files(true, window, cx);
+    .when(preview_press, |b| {
+        b.preview_state(InteractionPreview::Pressed)
+    })
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.open_camera_capture(cx);
     }));
 
-    let voice_wave_btn = ToolbarButton::icon(
-        "tb-voice-wave",
-        NavIcon::symbol(Symbol::GRAPHIC_EQ),
-        "Record voice message",
+    let fx_btn = ToolbarButton::icon(
+        "tb-fx",
+        NavIcon::symbol(Symbol::AUTO_AWESOME),
+        "Cycle expressive text style",
     )
     .color(ToolbarColor::Vibrant)
+    .toggle(true)
+    .selected(app.composer_fx != ComposerFxMode::Auto)
     .on_click(cx.listener(|this, _, _, cx| {
-        this.start_voice_recording(cx);
+        this.composer_fx = this.composer_fx.cycle();
+        cx.notify();
     }));
 
     let emoji_btn = {
@@ -1547,41 +1554,28 @@ fn render_normal_floating_toolbar(
             }))
     };
 
-    let mut toolbar = Toolbar::new("chat-floating-toolbar", "Message composer")
-        .configuration(ToolbarConfiguration::Floating)
-        .color(ToolbarColor::Vibrant)
-        .elevated(true)
+    let mut tb_group = ToolbarButtonGroup::new("composer-tb-group", "Composer actions")
+        .gap(4.0)
+        .expanded_ratio(0.26)
         .item(plus_btn);
 
     if mid_tools {
-        toolbar = toolbar.item(photo_btn);
+        tb_group = tb_group.item(photo_btn);
     }
 
     if wide_tools {
-        toolbar = toolbar.item(video_btn);
+        tb_group = tb_group.item(camera_btn);
     }
 
     if extra_wide_tools {
-        let fx_btn = ToolbarButton::icon(
-            "tb-fx",
-            NavIcon::symbol(Symbol::AUTO_AWESOME),
-            "Cycle expressive text style",
-        )
+        tb_group = tb_group.item(fx_btn);
+    }
+
+    Toolbar::new("chat-floating-toolbar", "Message composer")
+        .configuration(ToolbarConfiguration::Floating)
         .color(ToolbarColor::Vibrant)
-        .toggle(true)
-        .selected(app.composer_fx != ComposerFxMode::Auto)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.composer_fx = this.composer_fx.cycle();
-            cx.notify();
-        }));
-        toolbar = toolbar.item(fx_btn);
-    }
-
-    if mid_tools {
-        toolbar = toolbar.item(voice_wave_btn);
-    }
-
-    toolbar
+        .elevated(true)
+        .item(tb_group)
         .item(nested_input_pill)
         .fab(action_fab)
         .into_any_element()

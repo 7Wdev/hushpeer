@@ -33,6 +33,15 @@ pub const fn standard_group_gap(size: ButtonSize) -> f32 {
 /// natural width: the pressed item gains `EXPANDED_RATIO` of its width and
 /// its neighbours share that loss. Unmeasured widths (0) change nothing.
 pub(crate) fn width_deltas(natural: &[f32], pressed: Option<usize>) -> Vec<f32> {
+    width_deltas_with_ratio(natural, pressed, EXPANDED_RATIO)
+}
+
+/// Like [`width_deltas`], with a custom expansion ratio for the pressed item.
+pub(crate) fn width_deltas_with_ratio(
+    natural: &[f32],
+    pressed: Option<usize>,
+    ratio: f32,
+) -> Vec<f32> {
     let mut deltas = vec![0.; natural.len()];
     let Some(pressed) = pressed.filter(|&index| natural.get(index).is_some_and(|&w| w > 0.)) else {
         return deltas;
@@ -47,7 +56,7 @@ pub(crate) fn width_deltas(natural: &[f32], pressed: Option<usize>) -> Vec<f32> 
     }
     // The neighbours pay evenly as far as each can, and the group's extent stays
     // put: the press gains only what they can give up.
-    let wanted = natural[pressed] * EXPANDED_RATIO;
+    let wanted = natural[pressed] * ratio.max(0.);
     let mut paying: Vec<usize> = neighbours;
     let mut left = wanted;
     while !paying.is_empty() && left > 0. {
@@ -132,6 +141,8 @@ pub struct ButtonGroup {
     vertical: bool,
     density: ButtonDensity,
     equal_widths: bool,
+    gap_override: Option<f32>,
+    expanded_ratio: f32,
     items: Vec<MaterialButton>,
 }
 
@@ -145,12 +156,24 @@ impl ButtonGroup {
             vertical: false,
             density: ButtonDensity::Default,
             equal_widths: false,
+            gap_override: None,
+            expanded_ratio: EXPANDED_RATIO,
             items: Vec::new(),
         }
     }
     /// The size of the group's buttons, which sets the gap between them.
     pub fn button_size(mut self, size: ButtonSize) -> Self {
         self.size = size;
+        self
+    }
+    /// Override the gap between items (in design px) instead of the size token default.
+    pub fn gap_px(mut self, gap: f32) -> Self {
+        self.gap_override = Some(gap.max(0.));
+        self
+    }
+    /// Override the pressed expansion share (default [`EXPANDED_RATIO`] = `0.15`).
+    pub fn expanded_ratio(mut self, ratio: f32) -> Self {
+        self.expanded_ratio = ratio.clamp(0., 0.5);
         self
     }
     /// Stack the buttons vertically; a pressed button then grows in height.
@@ -222,10 +245,14 @@ impl RenderOnce for ButtonGroup {
         let widest = natural.iter().copied().fold(0., f32::max);
         let shares = equal && !vertical && widest > 0.;
         let is_shrunk = shares && shrunk.get();
+        let ratio = self.expanded_ratio;
+        let gap_dp = self
+            .gap_override
+            .unwrap_or_else(|| standard_group_gap(self.size));
         let targets = if is_shrunk {
-            width_deltas(&vec![widest; natural.len()], pressed)
+            width_deltas_with_ratio(&vec![widest; natural.len()], pressed, ratio)
         } else {
-            width_deltas(&natural, pressed)
+            width_deltas_with_ratio(&natural, pressed, ratio)
         };
         let height = (self.size.height() + self.density.offset()).max(0.);
         let dense = self.density != ButtonDensity::Default;
@@ -244,7 +271,7 @@ impl RenderOnce for ButtonGroup {
             .map(|row| {
                 if is_shrunk {
                     // Its buttons no longer tell how wide it would like to be.
-                    let gap = rem(standard_group_gap(self.size)).to_pixels(window.rem_size());
+                    let gap = rem(gap_dp).to_pixels(window.rem_size());
                     let gaps = natural.len().saturating_sub(1) as f32;
                     row.w_full()
                         .min_w_0()
@@ -259,7 +286,7 @@ impl RenderOnce for ButtonGroup {
                 (true, true) => row.items_stretch(),
                 _ => row.items_center(),
             })
-            .gap(rem(standard_group_gap(self.size)));
+            .gap(rem(gap_dp));
         for (index, button) in self.items.into_iter().enumerate() {
             let delta = motion::token_value(
                 ids[index].clone(),
