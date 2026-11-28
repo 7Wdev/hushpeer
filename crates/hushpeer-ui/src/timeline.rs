@@ -807,17 +807,21 @@ pub fn render_timeline_pane(
                             .px(px(16.0))
                             .pb(px(6.0))
                             .child(
-                                div().flex_1().min_w_0().child(
-                                    SearchField::new(&app.in_chat_search_state)
-                                        .id("in-chat-search")
-                                        .density(SearchFieldDensity::Dense)
-                                        .field_style(SearchFieldStyle::Surface)
-                                        .leading(
-                                            gpui_kit_material::icons::Icon::from(Symbol::SEARCH)
-                                                .size(px(18.0))
-                                                .color(color(ColorRole::ON_SURFACE_VARIANT)),
-                                        ),
-                                ),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(crate::flag_font_family())
+                                    .child(
+                                        SearchField::new(&app.in_chat_search_state)
+                                            .id("in-chat-search")
+                                            .density(SearchFieldDensity::Dense)
+                                            .field_style(SearchFieldStyle::Surface)
+                                            .leading(
+                                                gpui_kit_material::icons::Icon::from(Symbol::SEARCH)
+                                                    .size(px(18.0))
+                                                    .color(color(ColorRole::ON_SURFACE_VARIANT)),
+                                            ),
+                                    ),
                             )
                             .child(
                                 div()
@@ -1758,7 +1762,7 @@ fn render_message_item(
                         .bg(color(ColorRole::SURFACE_CONTAINER))
                         .text_size(px(11.5))
                         .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                        .child(cached_text),
+                        .child(crate::render_flag_text(cached_text)),
                 ),
         );
         return maybe_animate_entrance(row, msg.id, false, should_animate_enter);
@@ -2360,7 +2364,7 @@ fn render_attachment_body(
             .line_height(px(19.0))
             .whitespace_normal()
             .text_color(fg)
-            .child(caption.to_string())
+            .child(crate::render_flag_text(caption.to_string()))
     });
 
     match att {
