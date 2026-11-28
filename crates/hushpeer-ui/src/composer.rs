@@ -8,7 +8,7 @@
 
 use crate::app::{HushpeerApp, VoiceRecordingState};
 use crate::emoji_data::{
-    EMOJI_CATEGORIES, SKIN_TONES, apply_skin_tone, lookup_emoji_name, search_emojis,
+    EmojiEntry, SKIN_TONES, apply_skin_tone, emoji_categories, lookup_emoji_name, search_emojis,
 };
 use crate::funky_font_family;
 use gpui::{prelude::*, *};
@@ -22,7 +22,9 @@ use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{ComposerFxMode, summarize_message_preview};
+use std::cell::Cell;
 use std::f64::consts::{FRAC_PI_2, TAU};
+use std::rc::Rc;
 use std::time::Duration;
 
 const FUNKY_SHOUTOUTS: [&str; 4] = ["NICE", "LET'S GO!", "BOOM!", "FIRE!"];
@@ -403,11 +405,16 @@ fn render_emoji_studio(
     window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
-    let picker_w = (pane_w - 32.0).clamp(300.0, 396.0);
+    let picker_w = (pane_w - 32.0).clamp(320.0, 416.0);
     const PICKER_H: f32 = 430.0;
+    const EMOJI_COLS: usize = 8;
+    const EMOJI_ROW_H: f32 = 40.0; // 38px cell + 2px row gap
+    const VIEWPORT_H: f32 = 276.0;
+
+    let categories = emoji_categories();
     let settled = reveal_t >= 0.995 && (spring_t - 1.0).abs() < 0.005;
-    let cat_idx = app.emoji_cat_idx.min(EMOJI_CATEGORIES.len() - 1);
-    let cat = &EMOJI_CATEGORIES[cat_idx];
+    let cat_idx = app.emoji_cat_idx.min(categories.len().saturating_sub(1));
+    let cat = &categories[cat_idx];
     let query = app.emoji_search_state.read(cx).value().to_string();
     let searching = !query.trim().is_empty();
     let search_results = if searching {
@@ -425,7 +432,7 @@ fn render_emoji_studio(
         window,
         cx,
     );
-    let cat_count = EMOJI_CATEGORIES.len() as f32;
+    let cat_count = categories.len() as f32;
 
     let (preview_glyph, preview_name): (SharedString, SharedString) =
         if let Some((g, n)) = &app.hovered_emoji {
@@ -441,8 +448,78 @@ fn render_emoji_studio(
     let thumb_idle = color(ColorRole::ON_SURFACE_VARIANT).opacity(0.32);
     let thumb_hover = color(ColorRole::PRIMARY).opacity(0.8);
 
+    // Track visible virtualized row window inside `emoji_scroll` at 120fps (only ~11 rows rendered!)
+    let scroll_y = (-f32::from(app.emoji_scroll.offset().y)).max(0.0);
+    let scroll_watch_row = window
+        .use_keyed_state("emoji-scroll-row", cx, |_, _| Rc::new(Cell::new(0usize)))
+        .read(cx)
+        .clone();
+    let scroll_handle_watch = app.emoji_scroll.clone();
+    let cur_scroll_bucket = (scroll_y / EMOJI_ROW_H).floor() as usize;
+    scroll_watch_row.set(cur_scroll_bucket);
+
+    // Helper closure for windowed 8-column virtualized emoji grid (O(1) elements regardless of 400+ emojis!)
+    let render_virtual_grid = |entries: &[&EmojiEntry],
+                               id_salt: usize,
+                               header_offset_px: f32,
+                               grid_base_y: f32,
+                               cx: &mut Context<HushpeerApp>|
+     -> AnyElement {
+        let total_rows = entries.len().div_ceil(EMOJI_COLS);
+        let rel_scroll = (scroll_y - header_offset_px).max(0.0);
+        let first_vis = (rel_scroll / EMOJI_ROW_H).floor() as usize;
+        let start_row = first_vis.saturating_sub(2);
+        let visible_rows = ((VIEWPORT_H / EMOJI_ROW_H).ceil() as usize) + 5;
+        let end_row = (start_row + visible_rows).min(total_rows);
+        let top_spacer_h = (start_row as f32) * EMOJI_ROW_H;
+        let bottom_spacer_h = (total_rows.saturating_sub(end_row) as f32) * EMOJI_ROW_H;
+
+        let mut col_box = div().flex().flex_col().w_full();
+        if top_spacer_h > 0.5 {
+            col_box = col_box.child(div().w_full().h(px(top_spacer_h)).flex_shrink_0());
+        }
+        for row_idx in start_row..end_row {
+            let row_start = row_idx * EMOJI_COLS;
+            let row_end = (row_start + EMOJI_COLS).min(entries.len());
+            let vis_row = row_idx.saturating_sub(first_vis).min(6) as f32;
+            let row_norm_y = (grid_base_y + vis_row * 0.092).min(0.75);
+            let mut row_div = div()
+                .grid()
+                .grid_cols(EMOJI_COLS as u16)
+                .w_full()
+                .h(px(EMOJI_ROW_H))
+                .pb(px(2.0))
+                .gap_x(px(2.0));
+            for col_idx in 0..(row_end - row_start) {
+                let ei = row_start + col_idx;
+                let entry = entries[ei];
+                let cell_a = radial_wave_alpha(
+                    (col_idx as f32 + 0.5) / (EMOJI_COLS as f32),
+                    row_norm_y,
+                    picker_w,
+                    PICKER_H,
+                    reveal_t,
+                );
+                let rendered = apply_skin_tone(entry.glyph, entry.supports_tone, tone);
+                row_div = row_div.child(emoji_cell(
+                    ("em-v", id_salt * 4096 + ei),
+                    rendered,
+                    entry.name,
+                    cell_a,
+                    cx,
+                ));
+            }
+            col_box = col_box.child(row_div);
+        }
+        if bottom_spacer_h > 0.5 {
+            col_box = col_box.child(div().w_full().h(px(bottom_spacer_h)).flex_shrink_0());
+        }
+        col_box.into_any_element()
+    };
+
     let scroll_body = div()
         .id("emoji-studio-scroll")
+        .relative()
         .flex()
         .flex_col()
         .size_full()
@@ -452,6 +529,22 @@ fn render_emoji_studio(
         .pr(px(14.0))
         .py(px(8.0))
         .gap(px(8.0))
+        // Zero-cost scroll observer: refreshes visible virtual row slice whenever user scrolls >= 1 row
+        .child(
+            canvas(
+                move |_, window, _| {
+                    let y = (-f32::from(scroll_handle_watch.offset().y)).max(0.0);
+                    let bucket = (y / EMOJI_ROW_H).floor() as usize;
+                    if bucket != scroll_watch_row.get() {
+                        scroll_watch_row.set(bucket);
+                        window.refresh();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size(px(0.0)),
+        )
         .when(searching, |d| {
             let hdr_a = radial_wave_alpha(0.45, 0.16, picker_w, PICKER_H, reveal_t);
             d.child(
@@ -505,26 +598,7 @@ fn render_emoji_studio(
                 )
             })
             .when(!search_results.is_empty(), |d| {
-                d.child(
-                    div()
-                        .grid()
-                        .grid_cols(8)
-                        .w_full()
-                        .gap(px(2.0))
-                        .children(search_results.iter().enumerate().map(|(i, entry)| {
-                            let col = (i % 8) as f32;
-                            let row = (i / 8).min(5) as f32;
-                            let cell_a = radial_wave_alpha(
-                                (col + 0.5) / 8.0,
-                                (0.20 + row * 0.092).min(0.72),
-                                picker_w,
-                                PICKER_H,
-                                reveal_t,
-                            );
-                            let rendered = apply_skin_tone(entry.glyph, entry.supports_tone, tone);
-                            emoji_cell(("em-sr", i), rendered, entry.name, cell_a, cx)
-                        })),
-                )
+                d.child(render_virtual_grid(&search_results, 99, 28.0, 0.20, cx))
             })
         })
         .when(!searching, |d| {
@@ -533,6 +607,8 @@ fn render_emoji_studio(
             let cat_hdr_y = if show_recents { 0.33 } else { 0.16 };
             let cat_hdr_a = radial_wave_alpha(0.35, cat_hdr_y, picker_w, PICKER_H, reveal_t);
             let grid_base_y = if show_recents { 0.39 } else { 0.21 };
+            let header_offset = if show_recents { 104.0 } else { 28.0 };
+            let cat_refs: Vec<&EmojiEntry> = cat.emojis.iter().collect();
 
             d.when(show_recents, |d| {
                 d.child(
@@ -607,32 +683,13 @@ fn render_emoji_studio(
                             .child(format!("{} emojis", cat.emojis.len())),
                     ),
             )
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(8)
-                    .w_full()
-                    .gap(px(2.0))
-                    .children(cat.emojis.iter().enumerate().map(|(ei, entry)| {
-                        let col = (ei % 8) as f32;
-                        let row = (ei / 8).min(5) as f32;
-                        let cell_a = radial_wave_alpha(
-                            (col + 0.5) / 8.0,
-                            (grid_base_y + row * 0.092).min(0.74),
-                            picker_w,
-                            PICKER_H,
-                            reveal_t,
-                        );
-                        let rendered = apply_skin_tone(entry.glyph, entry.supports_tone, tone);
-                        emoji_cell(
-                            ("em-grid", cat_idx * 128 + ei),
-                            rendered,
-                            entry.name,
-                            cell_a,
-                            cx,
-                        )
-                    })),
-            )
+            .child(render_virtual_grid(
+                &cat_refs,
+                cat_idx + 1,
+                header_offset,
+                grid_base_y,
+                cx,
+            ))
         });
 
     let mut search_field = SearchField::new(&app.emoji_search_state)
@@ -934,7 +991,7 @@ fn render_emoji_studio(
                                     ),
                             )
                         })
-                        .children(EMOJI_CATEGORIES.iter().enumerate().map(|(i, c)| {
+                        .children(categories.iter().enumerate().map(|(i, c)| {
                             let active = !searching && i == cat_idx;
                             let dock_item_a = radial_wave_alpha(
                                 (i as f32 + 0.5) / cat_count,
@@ -963,7 +1020,7 @@ fn render_emoji_studio(
                                 })
                                 .child(
                                     gpui_kit_material::icons::Icon::from(c.symbol)
-                                        .size(px(19.0))
+                                        .size(px(17.5))
                                         .color(if active {
                                             color(ColorRole::ON_PRIMARY_CONTAINER)
                                         } else {

@@ -24,6 +24,7 @@ use hushpeer_core::{
     should_auto_funky,
 };
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -150,6 +151,7 @@ pub struct HushpeerApp {
     pub last_reply_preview: Option<(String, String)>,
 
     pub animated_after_msg_id: u32,
+    pub fresh_msg_times: HashMap<u32, Instant>,
     pub conv_switch_seq: u64,
     pub menu_open_seq: u64,
     pub send_pulse_seq: u64,
@@ -174,6 +176,7 @@ pub struct HushpeerApp {
     pub preview_press_group: bool,
 
     pub timeline_list: ListState,
+    pub timeline_lists: HashMap<ConvId, ListState>,
     pub sidebar_scroll: ScrollHandle,
     pub info_drawer_scroll: ScrollHandle,
     pub string_cache: SharedStringCache,
@@ -223,16 +226,9 @@ impl HushpeerApp {
         let initial_msg_count = store.conv(active_conv).map_or(0, |c| c.messages.len());
         let animated_after_msg_id = store.max_msg_id();
 
-        let timeline_list = ListState::new(initial_msg_count, ListAlignment::Bottom, px(360.0))
-            .with_uniform_item_height(px(54.0));
-        timeline_list.set_follow_mode(FollowMode::Tail);
-        let weak_self = cx.weak_entity();
-        timeline_list.set_scroll_handler(move |_, _, cx| {
-            let weak_self = weak_self.clone();
-            cx.defer(move |cx| {
-                let _ = weak_self.update(cx, |_, cx| cx.notify());
-            });
-        });
+        let timeline_list = Self::build_timeline_list(initial_msg_count, cx);
+        let mut timeline_lists = HashMap::new();
+        timeline_lists.insert(active_conv, timeline_list.clone());
 
         let search_query_state = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
         let in_chat_search_state =
@@ -244,8 +240,9 @@ impl HushpeerApp {
         let dialog_desc_state = cx.new(|cx| InputState::new(window, cx));
         let add_member_state = cx.new(|cx| InputState::new(window, cx));
 
-        cx.subscribe_in(&emoji_search_state, window, |_, _, event: &InputEvent, _, cx| {
+        cx.subscribe_in(&emoji_search_state, window, |this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
+                this.emoji_scroll.set_offset(point(px(0.0), px(0.0)));
                 cx.notify();
             }
         })
@@ -340,6 +337,7 @@ impl HushpeerApp {
             reply_to: None,
             last_reply_preview: None,
             animated_after_msg_id,
+            fresh_msg_times: HashMap::new(),
             conv_switch_seq: 0,
             menu_open_seq: 0,
             send_pulse_seq: 0,
@@ -361,6 +359,7 @@ impl HushpeerApp {
             camera_capture: None,
             preview_press_group: false,
             timeline_list,
+            timeline_lists,
             sidebar_scroll: ScrollHandle::new(),
             info_drawer_scroll: ScrollHandle::new(),
             string_cache: SharedStringCache::with_default_capacity(),
@@ -398,30 +397,75 @@ impl HushpeerApp {
         }
     }
 
+    fn build_timeline_list(count: usize, cx: &mut Context<Self>) -> ListState {
+        let base = ListState::new(count, ListAlignment::Bottom, px(360.0));
+        // Measure all items upfront for normal chats (< 250 msgs) so tall media/voice cards
+        // never shift or jump after first paint; keep uniform hints for 50k stress chats.
+        let list_state = if count < 250 {
+            base.measure_all()
+        } else {
+            base.with_uniform_item_height(px(54.0))
+        };
+        list_state.set_follow_mode(FollowMode::Tail);
+        let weak_self = cx.weak_entity();
+        list_state.set_scroll_handler(move |_, _, cx| {
+            let weak_self = weak_self.clone();
+            cx.defer(move |cx| {
+                let _ = weak_self.update(cx, |_, cx| cx.notify());
+            });
+        });
+        list_state
+    }
+
+    fn mark_fresh_message(&mut self, msg_id: MsgId) {
+        let now = Instant::now();
+        self.fresh_msg_times
+            .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(2));
+        self.fresh_msg_times.insert(msg_id.0, now);
+    }
+
     pub fn select_conversation(
         &mut self,
         conv_id: ConvId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let switching = self.active_conv != conv_id;
         self.active_conv = conv_id;
-        self.conv_switch_seq = self.conv_switch_seq.wrapping_add(1);
+        // Clear fresh-message animation timestamps so closing/reopening a chat never replays
+        // entrance jumps on previously sent or received messages.
+        self.fresh_msg_times.clear();
+        self.animated_after_msg_id = self.store.max_msg_id();
         self.store.mark_read(conv_id);
         self.reply_to = None;
         self.context_menu = None;
         self.emoji_picker_open = false;
         self.media_tray_open = false;
         self.active_swipe = None;
-        self.search_hits.clear();
-        self.string_cache.clear();
         self.mobile_in_chat = true;
         if self.last_viewport_w < COMPACT_BREAKPOINT_PX {
             self.show_info_drawer = false;
         }
+        if switching {
+            self.conv_switch_seq = self.conv_switch_seq.wrapping_add(1);
+            self.search_hits.clear();
+            self.string_cache.clear();
+        }
+
         let count = self.store.conv(conv_id).map_or(0, |c| c.messages.len());
-        self.timeline_list.reset_with_uniform_height(count, px(54.0));
-        self.timeline_list.set_follow_mode(FollowMode::Tail);
-        self.timeline_list.scroll_to_end();
+        let needs_new = self
+            .timeline_lists
+            .get(&conv_id)
+            .is_none_or(|ls| ls.item_count() != count);
+        let target_list = if needs_new {
+            let fresh = Self::build_timeline_list(count, cx);
+            fresh.scroll_to_end();
+            self.timeline_lists.insert(conv_id, fresh.clone());
+            fresh
+        } else {
+            self.timeline_lists[&conv_id].clone()
+        };
+        self.timeline_list = target_list;
         let _ = window;
         cx.notify();
     }
@@ -1108,7 +1152,7 @@ impl HushpeerApp {
         let wrap_w = self.current_wrap_width();
         let me = self.store.me;
         let old_len = self.store.conv(conv_id).map_or(0, |c| c.messages.len());
-        self.store.append_message(
+        if let Some(sys_mid) = self.store.append_message(
             conv_id,
             me,
             &summary,
@@ -1117,11 +1161,15 @@ impl HushpeerApp {
             DeliveryState::Read,
             true,
             wrap_w,
-        );
-        if self.active_conv == conv_id {
-            self.timeline_list.splice(old_len..old_len, 1);
-            if self.timeline_list.is_following_tail() {
-                self.timeline_list.scroll_to_end();
+        ) {
+            if self.active_conv == conv_id {
+                self.mark_fresh_message(sys_mid);
+            }
+            if let Some(ls) = self.timeline_lists.get(&conv_id).cloned() {
+                ls.splice(old_len..old_len, 1);
+                if ls.is_following_tail() {
+                    ls.scroll_to_end();
+                }
             }
         }
         self.persist_now();
@@ -1206,6 +1254,7 @@ impl HushpeerApp {
         if old_len > 0 {
             self.timeline_list.remeasure_items((old_len - 1)..old_len);
         }
+        self.mark_fresh_message(msg_id);
         self.send_pulse_seq = self.send_pulse_seq.wrapping_add(1);
         self.timeline_list.splice(old_len..old_len, 1);
         self.timeline_list.set_follow_mode(FollowMode::Tail);
@@ -1267,7 +1316,7 @@ impl HushpeerApp {
                     };
 
                     let old_r_len = this.store.conv(conv_id).map_or(0, |c| c.messages.len());
-                    this.store.append_message(
+                    if let Some(reply_mid) = this.store.append_message(
                         conv_id,
                         uid,
                         reply_text,
@@ -1276,15 +1325,19 @@ impl HushpeerApp {
                         DeliveryState::Read,
                         true,
                         w,
-                    );
-                    if this.active_conv == conv_id {
-                        this.store.mark_read(conv_id);
-                        if old_r_len > 0 {
-                            this.timeline_list.remeasure_items((old_r_len - 1)..old_r_len);
+                    ) {
+                        if this.active_conv == conv_id {
+                            this.store.mark_read(conv_id);
+                            this.mark_fresh_message(reply_mid);
                         }
-                        this.timeline_list.splice(old_r_len..old_r_len, 1);
-                        if this.timeline_list.is_following_tail() {
-                            this.timeline_list.scroll_to_end();
+                        if let Some(ls) = this.timeline_lists.get(&conv_id).cloned() {
+                            if old_r_len > 0 {
+                                ls.remeasure_items((old_r_len - 1)..old_r_len);
+                            }
+                            ls.splice(old_r_len..old_r_len, 1);
+                            if ls.is_following_tail() {
+                                ls.scroll_to_end();
+                            }
                         }
                     }
                     this.persist_now();
@@ -1389,10 +1442,12 @@ impl HushpeerApp {
             .store
             .conv(self.active_conv)
             .map_or(0, |c| c.messages.len());
+        self.fresh_msg_times.clear();
         self.animated_after_msg_id = self.store.max_msg_id();
-        self.timeline_list.reset_with_uniform_height(new_len, px(54.0));
-        self.timeline_list.set_follow_mode(FollowMode::Tail);
-        self.timeline_list.scroll_to_end();
+        let fresh_list = Self::build_timeline_list(new_len, cx);
+        fresh_list.scroll_to_end();
+        self.timeline_lists.insert(self.active_conv, fresh_list.clone());
+        self.timeline_list = fresh_list;
         cx.notify();
     }
 
