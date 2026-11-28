@@ -231,7 +231,7 @@ fn main() {
                                         });
                                         cx.notify();
                                     }
-                                    "info-dm" => {
+                                    "info-dm" | "info-dm-voice" | "info-dm-links" => {
                                         if let Some(dm_id) = app
                                             .store
                                             .convs
@@ -240,6 +240,11 @@ fn main() {
                                             .map(|c| c.id)
                                         {
                                             app.select_conversation(dm_id, window, cx);
+                                            app.info_media_tab = match menu_kind {
+                                                "info-dm-voice" => 1,
+                                                "info-dm-links" => 2,
+                                                _ => 0,
+                                            };
                                             app.show_info_drawer = true;
                                             cx.notify();
                                         }

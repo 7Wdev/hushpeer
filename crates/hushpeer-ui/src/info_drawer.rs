@@ -23,11 +23,17 @@ enum SharedVisualItem {
         msg_idx: usize,
         path: String,
         name: String,
+        size_label: String,
+        sender: String,
+        time: String,
     },
     Video {
         msg_idx: usize,
         name: String,
+        size_label: String,
         duration_sec: u16,
+        sender: String,
+        time: String,
     },
 }
 
@@ -166,23 +172,36 @@ pub fn render_info_drawer(
         let time = format_short_time(m.timestamp_sec);
         if let Some((att, caption)) = AttachmentData::decode(m.kind(), raw) {
             match att {
-                AttachmentData::Photo { path, name, .. } => {
+                AttachmentData::Photo {
+                    path,
+                    name,
+                    size_label,
+                } => {
                     if visual_items.len() < 24 {
                         visual_items.push(SharedVisualItem::Photo {
                             msg_idx: idx,
                             path,
                             name,
+                            size_label,
+                            sender: sender.clone(),
+                            time: time.clone(),
                         });
                     }
                 }
                 AttachmentData::Video {
-                    name, duration_sec, ..
+                    name,
+                    size_label,
+                    duration_sec,
+                    ..
                 } => {
                     if visual_items.len() < 24 {
                         visual_items.push(SharedVisualItem::Video {
                             msg_idx: idx,
                             name,
+                            size_label,
                             duration_sec,
+                            sender: sender.clone(),
+                            time: time.clone(),
                         });
                     }
                 }
@@ -229,13 +248,6 @@ pub fn render_info_drawer(
 
     let total_shared = visual_items.len() + voice_items.len() + link_items.len();
     let media_tab = app.info_media_tab.min(2);
-    let smooth_media_tab = motion::token_value(
-        "info-media-tab-pos",
-        media_tab as f32,
-        MotionToken::FastSpatial,
-        window,
-        cx,
-    );
     let mute_opts_t = motion::token_value(
         ("info-mute-opts-t", conv_id.0),
         if is_muted { 1.0 } else { 0.0 },
@@ -274,6 +286,7 @@ pub fn render_info_drawer(
     let clear_sym = Symbol::named("cleaning_services").unwrap_or(Symbol::DELETE);
     let link_sym = Symbol::named("link").unwrap_or(Symbol::SEARCH);
     let gallery_sym = Symbol::named("photo_library").unwrap_or(Symbol::IMAGE);
+    let voice_eq_sym = Symbol::named("graphic_eq").unwrap_or(Symbol::MIC);
     let schedule_sym = Symbol::named("schedule").unwrap_or(Symbol::NOTIFICATIONS_OFF);
 
     div()
@@ -747,142 +760,175 @@ pub fn render_info_drawer(
                                     ),
                             ),
                         )
-                        // 3. Telegram / WhatsApp-style Shared Media Hub (Media / Voice / Links)
+                        // 3. M3 Expressive Shared Media Hub (Tonal Container + Connected Button Group)
                         .child(
-                            MaterialCard::new("shared-media-card", CardVariant::Outlined).child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .w_full()
-                                    .p(px(14.0))
-                                    .gap(px(11.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(9.0))
-                                                    .child(
-                                                        gpui_kit_material::icons::Icon::from(
-                                                            gallery_sym,
-                                                        )
-                                                        .size(px(20.0))
-                                                        .color(color(ColorRole::PRIMARY)),
+                            div()
+                                .id("shared-media-card")
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .p(px(14.0))
+                                .gap(px(12.0))
+                                .rounded(px(22.0))
+                                .bg(color(ColorRole::SURFACE_CONTAINER))
+                                // Expressive section header (bare leading icon + tonal item count)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(9.0))
+                                                .child(
+                                                    gpui_kit_material::icons::Icon::from(
+                                                        gallery_sym,
                                                     )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.5))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(color(ColorRole::ON_SURFACE))
-                                                            .child("Shared Media"),
-                                                    ),
-                                            )
-                                            .child(
+                                                    .size(px(19.0))
+                                                    .color(color(ColorRole::PRIMARY)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(color(ColorRole::ON_SURFACE))
+                                                        .child("Shared Media"),
+                                                ),
+                                        )
+                                        .when(total_shared > 0, |d| {
+                                            let count_text = if total_shared == 1 {
+                                                "1 item".to_string()
+                                            } else {
+                                                format!("{total_shared} items")
+                                            };
+                                            d.child(
                                                 div()
-                                                    .px(px(8.5))
-                                                    .py(px(2.0))
+                                                    .px(px(9.0))
+                                                    .py(px(2.5))
                                                     .rounded_full()
-                                                    .bg(color(ColorRole::SECONDARY_CONTAINER))
+                                                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
                                                     .text_size(px(10.5))
-                                                    .font_weight(FontWeight::BOLD)
+                                                    .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(color(
-                                                        ColorRole::ON_SECONDARY_CONTAINER,
+                                                        ColorRole::ON_SURFACE_VARIANT,
                                                     ))
-                                                    .child(format!("{total_shared}")),
-                                            ),
-                                    )
-                                    // Gliding M3E 3-tab bar: Media | Voice | Links
-                                    .child({
-                                        let tabs: [(usize, String); 3] = [
-                                            (0, format!("Media ({})", visual_items.len())),
-                                            (1, format!("Voice ({})", voice_items.len())),
-                                            (2, format!("Links ({})", link_items.len())),
-                                        ];
-                                        div()
-                                            .w_full()
-                                            .p(px(3.0))
-                                            .rounded_full()
-                                            .bg(color(ColorRole::SURFACE_CONTAINER))
-                                            .border_1()
-                                            .border_color(
-                                                color(ColorRole::OUTLINE_VARIANT).opacity(0.32),
+                                                    .child(count_text),
                                             )
-                                            .child(
+                                        }),
+                                )
+                                // M3 Expressive Connected Segment Switcher: Media | Voice | Links
+                                // Active segment morphs to full pill; idle segments use connected 18dp/6dp corners
+                                .child({
+                                    let tabs: [(usize, Symbol, &'static str, usize); 3] = [
+                                        (0, gallery_sym, "Media", visual_items.len()),
+                                        (1, voice_eq_sym, "Voice", voice_items.len()),
+                                        (2, link_sym, "Links", link_items.len()),
+                                    ];
+                                    let idle_bg = color(ColorRole::SURFACE_CONTAINER_HIGH);
+                                    let idle_hover = blend(idle_bg, color(ColorRole::ON_SURFACE), 0.08);
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .w_full()
+                                        .h(px(36.0))
+                                        .gap(px(2.0))
+                                        .children(tabs.into_iter().map(
+                                            |(t_idx, sym, label, count)| {
+                                                let sel = media_tab == t_idx;
+                                                let (tl, tr, bl, br) = if sel {
+                                                    (18.0, 18.0, 18.0, 18.0)
+                                                } else {
+                                                    match t_idx {
+                                                        0 => (18.0, 6.0, 18.0, 6.0),
+                                                        1 => (6.0, 6.0, 6.0, 6.0),
+                                                        _ => (6.0, 18.0, 6.0, 18.0),
+                                                    }
+                                                };
+                                                let fg = if sel {
+                                                    color(ColorRole::ON_PRIMARY_CONTAINER)
+                                                } else {
+                                                    color(ColorRole::ON_SURFACE_VARIANT)
+                                                };
                                                 div()
-                                                    .relative()
+                                                    .id(("info-med-tab", t_idx))
                                                     .flex()
                                                     .items_center()
-                                                    .w_full()
-                                                    .h(px(27.0))
+                                                    .justify_center()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h_full()
+                                                    .gap(px(4.5))
+                                                    .px(px(6.0))
+                                                    .rounded_tl(px(tl))
+                                                    .rounded_tr(px(tr))
+                                                    .rounded_bl(px(bl))
+                                                    .rounded_br(px(br))
+                                                    .bg(if sel {
+                                                        color(ColorRole::PRIMARY_CONTAINER)
+                                                    } else {
+                                                        idle_bg
+                                                    })
+                                                    .cursor_pointer()
+                                                    .hover(move |s| {
+                                                        if sel {
+                                                            s
+                                                        } else {
+                                                            s.bg(idle_hover)
+                                                        }
+                                                    })
+                                                    .active(|s| s.rounded(px(14.0)))
+                                                    .child(
+                                                        gpui_kit_material::icons::Icon::from(sym)
+                                                            .size(px(14.5))
+                                                            .color(fg),
+                                                    )
                                                     .child(
                                                         div()
-                                                            .absolute()
-                                                            .top_0()
-                                                            .bottom_0()
-                                                            .w(relative(1.0 / 3.0))
-                                                            .left(relative(
-                                                                (smooth_media_tab / 3.0)
-                                                                    .clamp(0.0, 2.0 / 3.0),
-                                                            ))
-                                                            .rounded_full()
-                                                            .bg(color(
-                                                                ColorRole::SECONDARY_CONTAINER,
-                                                            )),
+                                                            .text_size(px(11.5))
+                                                            .font_weight(if sel {
+                                                                FontWeight::BOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(fg)
+                                                            .child(label),
                                                     )
-                                                    .children(tabs.into_iter().map(
-                                                        |(t_idx, label)| {
-                                                            let sel = media_tab == t_idx;
+                                                    .when(count > 0, |d| {
+                                                        d.child(
                                                             div()
-                                                                .id(("info-med-tab", t_idx))
-                                                                .relative()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .flex_1()
-                                                                .h_full()
-                                                                .rounded_full()
-                                                                .cursor_pointer()
-                                                                .text_size(px(11.0))
-                                                                .font_weight(if sel {
-                                                                    FontWeight::BOLD
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(fg.opacity(if sel {
+                                                                    0.85
                                                                 } else {
-                                                                    FontWeight::MEDIUM
-                                                                })
-                                                                .text_color(if sel {
-                                                                    color(
-                                                                        ColorRole::ON_SECONDARY_CONTAINER,
-                                                                    )
-                                                                } else {
-                                                                    color(
-                                                                        ColorRole::ON_SURFACE_VARIANT,
-                                                                    )
-                                                                })
-                                                                .child(label)
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.info_media_tab = t_idx;
-                                                                        cx.notify();
-                                                                    },
-                                                                ))
+                                                                    0.65
+                                                                }))
+                                                                .child(format!("{count}")),
+                                                        )
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.info_media_tab = t_idx;
+                                                            cx.notify();
                                                         },
-                                                    )),
-                                            )
-                                    })
-                                    // Tab Content
-                                    .child(match media_tab {
-                                        0 => render_media_grid_tab(visual_items, cx),
-                                        1 => render_voice_list_tab(
-                                            voice_items,
-                                            active_voice_id,
-                                            cx,
-                                        ),
-                                        _ => render_links_list_tab(link_items, link_sym, cx),
-                                    }),
-                            ),
+                                                    ))
+                                            },
+                                        ))
+                                })
+                                // Tab Content
+                                .child(match media_tab {
+                                    0 => render_media_grid_tab(visual_items, cx),
+                                    1 => render_voice_list_tab(
+                                        voice_items,
+                                        active_voice_id,
+                                        voice_eq_sym,
+                                        cx,
+                                    ),
+                                    _ => render_links_list_tab(link_items, link_sym, cx),
+                                }),
                         )
                         // 4. Group Members Card
                         .when(is_group, |d| {
@@ -1258,249 +1304,447 @@ fn status_chip(symbol: Symbol, text: String, bg_role: ColorRole, fg_role: ColorR
         )
 }
 
+fn clean_media_stem(name: &str) -> String {
+    name.rsplit_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .replace('_', " ")
+}
+
+fn segment_pos(idx: usize, len: usize) -> SegmentPosition {
+    if len <= 1 {
+        SegmentPosition::Solo
+    } else if idx == 0 {
+        SegmentPosition::First
+    } else if idx + 1 == len {
+        SegmentPosition::Last
+    } else {
+        SegmentPosition::Middle
+    }
+}
+
+fn segment_radii(pos: SegmentPosition) -> (f32, f32, f32, f32) {
+    match pos {
+        SegmentPosition::Solo => (16.0, 16.0, 16.0, 16.0),
+        SegmentPosition::First => (16.0, 16.0, 4.0, 4.0),
+        SegmentPosition::Middle => (4.0, 4.0, 4.0, 4.0),
+        SegmentPosition::Last => (4.0, 4.0, 16.0, 16.0),
+    }
+}
+
+/// Adaptive M3 Expressive Media Gallery:
+/// - 1 item: full-width Hero Showcase card (`144dp`, `18dp` corners) with type & size badges,
+///   layered tonal art, smooth concentric gradient scrim (zero square corner bleed), and jump cue
+/// - 2 items: balanced 2-column feature grid (`116dp`, `16dp` corners)
+/// - 3+ items: crisp 3-column gallery (`90dp`, `14dp` corners)
 fn render_media_grid_tab(
     items: Vec<SharedVisualItem>,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     if items.is_empty() {
-        return media_empty_state(Symbol::IMAGE, "No photos or videos shared yet");
+        return media_empty_state(
+            Symbol::IMAGE,
+            "No photos or videos yet",
+            "Media shared in this chat appears here",
+        );
     }
-    div()
-        .grid()
-        .grid_cols(3)
-        .w_full()
-        .gap(px(6.0))
-        .children(items.into_iter().enumerate().map(|(i, item)| match item {
-            SharedVisualItem::Photo {
-                msg_idx,
-                path,
-                name,
-            } => {
-                let has_file = !path.is_empty() && PathBuf::from(&path).exists();
-                let (top_c, bot_c) = match i % 3 {
-                    0 => (
+
+    let arrow_sym = Symbol::named("arrow_outward").unwrap_or(Symbol::CHEVRON_RIGHT);
+    let video_sym = Symbol::named("videocam").unwrap_or(Symbol::PLAY_ARROW);
+    let count = items.len();
+    let is_hero = count == 1;
+    let is_pair = count == 2;
+    let tile_h = if is_hero {
+        144.0
+    } else if is_pair {
+        116.0
+    } else {
+        90.0
+    };
+    let radius = if is_hero {
+        18.0
+    } else if is_pair {
+        16.0
+    } else {
+        14.0
+    };
+
+    let render_tile = |i: usize, item: SharedVisualItem, cx: &mut Context<HushpeerApp>| -> AnyElement {
+        let (msg_idx, is_video, file_path, raw_name, size_label, duration_sec, sender, time) =
+            match item {
+                SharedVisualItem::Photo {
+                    msg_idx,
+                    path,
+                    name,
+                    size_label,
+                    sender,
+                    time,
+                } => (msg_idx, false, path, name, size_label, 0, sender, time),
+                SharedVisualItem::Video {
+                    msg_idx,
+                    name,
+                    size_label,
+                    duration_sec,
+                    sender,
+                    time,
+                } => (msg_idx, true, String::new(), name, size_label, duration_sec, sender, time),
+            };
+
+        let has_file = !is_video && !file_path.is_empty() && PathBuf::from(&file_path).exists();
+        let short_name = clean_media_stem(&raw_name);
+        let dur_label = format!("{:01}:{:02}", duration_sec / 60, duration_sec % 60);
+
+        // Rich theme-harmonized tonal backdrop directly on the rounded tile (zero square corner bleed!)
+        let (grad_a, grad_b) = if is_video {
+            (
+                blend(rgb(0x161326), color(ColorRole::PRIMARY_CONTAINER), 0.36),
+                blend(rgb(0x0f0d1a), color(ColorRole::TERTIARY_CONTAINER), 0.28),
+            )
+        } else {
+            match i % 3 {
+                0 => (
+                    blend(
                         color(ColorRole::PRIMARY_CONTAINER),
-                        color(ColorRole::TERTIARY_CONTAINER),
+                        color(ColorRole::SURFACE_CONTAINER_HIGHEST),
+                        0.12,
                     ),
-                    1 => (
+                    blend(
+                        color(ColorRole::TERTIARY_CONTAINER),
+                        color(ColorRole::SURFACE_CONTAINER_HIGH),
+                        0.16,
+                    ),
+                ),
+                1 => (
+                    blend(
                         color(ColorRole::SECONDARY_CONTAINER),
+                        color(ColorRole::SURFACE_CONTAINER_HIGHEST),
+                        0.12,
+                    ),
+                    blend(
                         color(ColorRole::PRIMARY_CONTAINER),
+                        color(ColorRole::SURFACE_CONTAINER_HIGH),
+                        0.16,
                     ),
-                    _ => (
+                ),
+                _ => (
+                    blend(
                         color(ColorRole::TERTIARY_CONTAINER),
-                        color(ColorRole::SECONDARY_CONTAINER),
+                        color(ColorRole::SURFACE_CONTAINER_HIGHEST),
+                        0.12,
                     ),
-                };
-                let short_name = name
-                    .rsplit_once('.')
-                    .map_or(name.as_str(), |(stem, _)| stem)
-                    .replace('_', " ");
-                div()
-                    .id(("info-media-tile", msg_idx))
-                    .relative()
-                    .h(px(86.0))
-                    .rounded(px(14.0))
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
-                    .hover(|s| s.border_color(color(ColorRole::PRIMARY)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.jump_to_message_index(msg_idx, cx);
-                    }))
-                    .child(if has_file {
-                        img(PathBuf::from(path))
-                            .size_full()
-                            .object_fit(ObjectFit::Cover)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .size_full()
-                            .bg(linear_gradient(
-                                135.,
-                                linear_color_stop(top_c, 0.0),
-                                linear_color_stop(bot_c, 1.0),
-                            ))
-                            .pb(px(14.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(34.0))
-                                    .rounded(px(11.0))
-                                    .bg(color(ColorRole::SURFACE).opacity(0.55))
-                                    .child(
-                                        gpui_kit_material::icons::Icon::from(Symbol::IMAGE)
-                                            .size(px(18.0))
-                                            .color(color(ColorRole::PRIMARY)),
-                                    ),
-                            )
-                            .into_any_element()
-                    })
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .px(px(6.0))
-                            .py(px(3.5))
-                            .bg(gpui::black().opacity(0.46))
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xffffff))
-                                    .child(short_name),
-                            ),
-                    )
-                    .into_any_element()
+                    blend(
+                        color(ColorRole::SECONDARY_CONTAINER),
+                        color(ColorRole::SURFACE_CONTAINER_HIGH),
+                        0.16,
+                    ),
+                ),
             }
-            SharedVisualItem::Video {
-                msg_idx,
-                name,
-                duration_sec,
-            } => {
-                let dur_label = format!("{:01}:{:02}", duration_sec / 60, duration_sec % 60);
-                let cinema_top = blend(rgb(0x161224), color(ColorRole::PRIMARY_CONTAINER), 0.24);
-                let cinema_bot = blend(rgb(0x0f0c18), color(ColorRole::TERTIARY_CONTAINER), 0.16);
-                let short_name = name
-                    .rsplit_once('.')
-                    .map_or(name.as_str(), |(stem, _)| stem)
-                    .replace('_', " ");
+        };
+
+        let mut card = div()
+            .id(("info-media-tile", msg_idx))
+            .relative()
+            .w_full()
+            .h(px(tile_h))
+            .rounded(px(radius))
+            .overflow_hidden()
+            .cursor_pointer()
+            .bg(linear_gradient(
+                138.,
+                linear_color_stop(grad_a, 0.0),
+                linear_color_stop(grad_b, 1.0),
+            ))
+            .hover(|s| s.opacity(0.94))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.jump_to_message_index(msg_idx, cx);
+            }));
+
+        if has_file {
+            card = card.child(
+                img(PathBuf::from(file_path))
+                    .size_full()
+                    .rounded(px(radius))
+                    .object_fit(ObjectFit::Cover),
+            );
+        } else {
+            // Clean centered focal emblem: circular frosted play control for Video, bare symbol for Photo
+            if is_video {
+                let play_sz = if is_hero { 42.0 } else if is_pair { 34.0 } else { 30.0 };
+                let icon_sz = if is_hero { 22.0 } else if is_pair { 18.0 } else { 16.0 };
+                card = card.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .pb(px(if is_hero { 20.0 } else { 14.0 }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(play_sz))
+                                .rounded_full()
+                                .bg(gpui::white().opacity(0.22))
+                                .border_1()
+                                .border_color(gpui::white().opacity(0.36))
+                                .child(
+                                    gpui_kit_material::icons::Icon::from(Symbol::PLAY_ARROW)
+                                        .size(px(icon_sz))
+                                        .color(rgb(0xffffff)),
+                                ),
+                        ),
+                );
+            } else {
+                let icon_sz = if is_hero { 30.0 } else if is_pair { 24.0 } else { 20.0 };
+                card = card.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .pb(px(if is_hero { 20.0 } else { 14.0 }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            gpui_kit_material::icons::Icon::from(Symbol::IMAGE)
+                                .size(px(icon_sz))
+                                .color(color(ColorRole::ON_PRIMARY_CONTAINER).opacity(0.86)),
+                        ),
+                );
+            }
+        }
+
+        // Top metadata pills (Hero: type + file size; Pair: type/duration; 3-col: video duration pill)
+        if is_hero {
+            let type_label = if is_video {
+                format!("Video · {dur_label}")
+            } else {
+                "Photo".to_string()
+            };
+            let type_sym = if is_video { video_sym } else { Symbol::IMAGE };
+            card = card.child(
                 div()
-                    .id(("info-video-tile", msg_idx))
-                    .relative()
-                    .h(px(86.0))
-                    .rounded(px(14.0))
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .bg(linear_gradient(
-                        145.,
-                        linear_color_stop(cinema_top, 0.0),
-                        linear_color_stop(cinema_bot, 1.0),
-                    ))
-                    .border_1()
-                    .border_color(color(ColorRole::PRIMARY).opacity(0.32))
-                    .hover(|s| s.border_color(color(ColorRole::PRIMARY)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.jump_to_message_index(msg_idx, cx);
-                    }))
-                    // Centered frosted play circle
+                    .absolute()
+                    .top(px(10.0))
+                    .left(px(10.0))
+                    .right(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .absolute()
-                            .inset_0()
-                            .pb(px(12.0))
                             .flex()
                             .items_center()
-                            .justify_center()
+                            .gap(px(4.5))
+                            .px(px(8.5))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(gpui::black().opacity(0.44))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(30.0))
-                                    .rounded_full()
-                                    .bg(rgb(0xffffff).opacity(0.24))
-                                    .border_1()
-                                    .border_color(gpui::white().opacity(0.4))
-                                    .child(
-                                        gpui_kit_material::icons::Icon::from(Symbol::PLAY_ARROW)
-                                            .size(px(17.0))
-                                            .color(rgb(0xffffff)),
-                                    ),
-                            ),
-                    )
-                    // Bottom duration + clip label
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(4.0))
-                            .px(px(5.0))
-                            .py(px(3.5))
-                            .bg(gpui::black().opacity(0.54))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(9.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xe8e2f8))
-                                    .child(short_name),
+                                gpui_kit_material::icons::Icon::from(type_sym)
+                                    .size(px(12.0))
+                                    .color(rgb(0xffffff)),
                             )
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .text_size(px(9.0))
+                                    .text_size(px(10.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0xffffff))
-                                    .child(dur_label),
+                                    .child(type_label),
                             ),
                     )
-                    .into_any_element()
-            }
-        }))
-        .into_any_element()
+                    .when(!size_label.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(gpui::black().opacity(0.44))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff).opacity(0.92))
+                                .child(size_label.clone()),
+                        )
+                    }),
+            );
+        } else if is_video {
+            card = card.child(
+                div()
+                    .absolute()
+                    .top(px(6.0))
+                    .right(px(6.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(gpui::black().opacity(0.56))
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xffffff))
+                    .child(dur_label),
+            );
+        }
+
+        // Smooth bottom gradient scrim strictly matching outer corner radius (zero square corner bleed!)
+        let scrim = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .rounded_b(px(radius))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(gpui::black().opacity(0.0), 0.0),
+                linear_color_stop(gpui::black().opacity(0.76), 1.0),
+            ));
+
+        if is_hero {
+            let meta = if sender.is_empty() {
+                time
+            } else {
+                format!("{sender} · {time}")
+            };
+            card = card.child(
+                scrim
+                    .pt(px(28.0))
+                    .pb(px(10.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.5))
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child(short_name),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xffffff).opacity(0.8))
+                                    .child(meta),
+                            ),
+                    )
+                    .child(
+                        gpui_kit_material::icons::Icon::from(arrow_sym)
+                            .size(px(16.0))
+                            .color(rgb(0xffffff).opacity(0.86)),
+                    ),
+            );
+        } else {
+            card = card.child(
+                scrim
+                    .pt(px(if is_pair { 22.0 } else { 18.0 }))
+                    .pb(px(if is_pair { 7.0 } else { 5.5 }))
+                    .px(px(if is_pair { 9.0 } else { 7.0 }))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(if is_pair { 11.0 } else { 9.5 }))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .child(short_name),
+                    ),
+            );
+        }
+
+        card.into_any_element()
+    };
+
+    if is_hero {
+        let only = items.into_iter().next().unwrap();
+        render_tile(0, only, cx)
+    } else if is_pair {
+        div()
+            .grid()
+            .grid_cols(2)
+            .w_full()
+            .gap(px(8.0))
+            .children(items.into_iter().enumerate().map(|(i, it)| render_tile(i, it, cx)))
+            .into_any_element()
+    } else {
+        div()
+            .grid()
+            .grid_cols(3)
+            .w_full()
+            .gap(px(6.0))
+            .children(items.into_iter().enumerate().map(|(i, it)| render_tile(i, it, cx)))
+            .into_any_element()
+    }
 }
 
+/// M3 Expressive Segmented Voice Note List (`16dp` outer / `4dp` inner corners, `2dp` gap,
+/// zero outline border clutter, circular hero play/pause toggle + 16-bar pill waveform).
 fn render_voice_list_tab(
     items: Vec<SharedVoiceItem>,
     active_voice_id: Option<MsgId>,
+    voice_eq_sym: Symbol,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     if items.is_empty() {
-        return media_empty_state(Symbol::MIC, "No voice notes shared yet");
+        return media_empty_state(
+            voice_eq_sym,
+            "No voice notes yet",
+            "Recorded audio messages appear here",
+        );
     }
+    let total = items.len();
+    let base_surface = color(ColorRole::SURFACE_CONTAINER_HIGH);
     div()
         .flex()
         .flex_col()
         .w_full()
-        .gap(px(6.0))
-        .children(items.into_iter().map(|v| {
+        .gap(px(2.0))
+        .children(items.into_iter().enumerate().map(|(i, v)| {
             let playing = active_voice_id == Some(v.msg_id);
             let dur_label = format!("{:01}:{:02}", v.duration_sec / 60, v.duration_sec % 60);
             let msg_id = v.msg_id;
             let dur_sec = v.duration_sec;
             let msg_idx = v.msg_idx;
+            let (r_tl, r_tr, r_bl, r_br) = segment_radii(segment_pos(i, total));
+            let row_bg = if playing {
+                blend(base_surface, color(ColorRole::PRIMARY_CONTAINER), 0.42)
+            } else {
+                base_surface
+            };
+            let row_hover = blend(row_bg, color(ColorRole::ON_SURFACE), 0.08);
+
             div()
                 .id(("info-voice-row", msg_idx))
                 .flex()
                 .items_center()
-                .gap(px(9.0))
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(14.0))
-                .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                .border_1()
-                .border_color(if playing {
-                    color(ColorRole::PRIMARY).opacity(0.6)
-                } else {
-                    color(ColorRole::OUTLINE_VARIANT).opacity(0.32)
-                })
-                .hover(|s| s.bg(color(ColorRole::SECONDARY_CONTAINER).opacity(0.65)))
+                .gap(px(12.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded_tl(px(r_tl))
+                .rounded_tr(px(r_tr))
+                .rounded_bl(px(r_bl))
+                .rounded_br(px(r_br))
+                .bg(row_bg)
+                .hover(move |s| s.bg(row_hover))
+                .active(|s| s.rounded(px(16.0)))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.jump_to_message_index(msg_idx, cx);
                 }))
+                // Hero circular Play / Pause control
                 .child(
                     div()
                         .id(("info-voice-play", msg_id.0))
@@ -1508,7 +1752,7 @@ fn render_voice_list_tab(
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .size(px(32.0))
+                        .size(px(36.0))
                         .rounded_full()
                         .bg(if playing {
                             color(ColorRole::PRIMARY)
@@ -1516,6 +1760,7 @@ fn render_voice_list_tab(
                             color(ColorRole::PRIMARY_CONTAINER)
                         })
                         .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.toggle_voice_play(msg_id, dur_sec, cx);
@@ -1526,7 +1771,7 @@ fn render_voice_list_tab(
                             } else {
                                 Symbol::PLAY_ARROW
                             })
-                            .size(px(17.0))
+                            .size(px(19.0))
                             .color(if playing {
                                 color(ColorRole::ON_PRIMARY)
                             } else {
@@ -1540,7 +1785,7 @@ fn render_voice_list_tab(
                         .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(3.0))
+                        .gap(px(5.0))
                         .child(
                             div()
                                 .flex()
@@ -1552,7 +1797,7 @@ fn render_voice_list_tab(
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
-                                        .text_size(px(12.0))
+                                        .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(color(ColorRole::ON_SURFACE))
                                         .child(v.sender),
@@ -1561,9 +1806,8 @@ fn render_voice_list_tab(
                                     div()
                                         .flex_shrink_0()
                                         .text_size(px(10.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(color(ColorRole::PRIMARY))
-                                        .child(dur_label),
+                                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                        .child(v.time),
                                 ),
                         )
                         .child(
@@ -1571,27 +1815,36 @@ fn render_voice_list_tab(
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(8.0))
                                 .child(
                                     div()
                                         .flex()
-                                        .items_end()
+                                        .items_center()
                                         .gap(px(2.5))
-                                        .h(px(12.0))
-                                        .children(v.bars.iter().take(12).map(|&b| {
-                                            let h = (3.0 + (b as f32 / 16.0) * 9.0).clamp(3.0, 12.0);
+                                        .h(px(14.0))
+                                        .children(v.bars.iter().enumerate().map(|(bi, &b)| {
+                                            let h = (3.5 + (b as f32 / 16.0) * 10.5).clamp(3.5, 14.0);
+                                            let bar_col = if playing && bi < 7 {
+                                                color(ColorRole::PRIMARY)
+                                            } else if playing {
+                                                color(ColorRole::PRIMARY).opacity(0.42)
+                                            } else {
+                                                color(ColorRole::PRIMARY).opacity(0.62)
+                                            };
                                             div()
                                                 .w(px(2.5))
                                                 .h(px(h))
                                                 .rounded_full()
-                                                .bg(color(ColorRole::PRIMARY).opacity(0.65))
+                                                .bg(bar_col)
                                         })),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                        .child(v.time),
+                                        .flex_shrink_0()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(color(ColorRole::PRIMARY))
+                                        .child(dur_label),
                                 ),
                         ),
                 )
@@ -1599,50 +1852,66 @@ fn render_voice_list_tab(
         .into_any_element()
 }
 
+/// M3 Expressive Segmented Links List:
+/// - Clean bare `20dp` leading symbol directly on the tonal row (zero icon box!)
+/// - `16dp` outer / `4dp` inner corners, `2dp` inter-row gap, morphs to `16dp` on press
+/// - Trailing bare `arrow_outward` jump affordance
 fn render_links_list_tab(
     items: Vec<SharedLinkItem>,
     link_sym: Symbol,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     if items.is_empty() {
-        return media_empty_state(link_sym, "No links shared yet");
+        return media_empty_state(
+            link_sym,
+            "No links shared yet",
+            "Web links from messages appear here",
+        );
     }
+    let globe_sym = Symbol::named("language").unwrap_or(link_sym);
+    let arrow_sym = Symbol::named("arrow_outward").unwrap_or(Symbol::CHEVRON_RIGHT);
+    let total = items.len();
+    let base_surface = color(ColorRole::SURFACE_CONTAINER_HIGH);
+    let hover_surface = blend(base_surface, color(ColorRole::ON_SURFACE), 0.08);
+
     div()
         .flex()
         .flex_col()
         .w_full()
-        .gap(px(6.0))
+        .gap(px(2.0))
         .children(items.into_iter().enumerate().map(|(i, item)| {
             let msg_idx = item.msg_idx;
+            let (r_tl, r_tr, r_bl, r_br) = segment_radii(segment_pos(i, total));
             div()
                 .id(("info-link-row", i))
                 .flex()
                 .items_center()
-                .gap(px(10.0))
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(14.0))
-                .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                .border_1()
-                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
-                .hover(|s| s.bg(color(ColorRole::SECONDARY_CONTAINER)))
+                .gap(px(12.0))
+                .px(px(14.0))
+                .py(px(11.0))
+                .rounded_tl(px(r_tl))
+                .rounded_tr(px(r_tr))
+                .rounded_bl(px(r_bl))
+                .rounded_br(px(r_br))
+                .bg(base_surface)
+                .hover(move |s| s.bg(hover_surface))
+                .active(|s| s.rounded(px(16.0)))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.jump_to_message_index(msg_idx, cx);
                 }))
+                // Bare 20dp leading globe icon (strictly following M3E Rules §1)
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .size(px(32.0))
-                        .rounded(px(10.0))
-                        .bg(color(ColorRole::TERTIARY_CONTAINER))
+                        .size(px(22.0))
                         .child(
-                            gpui_kit_material::icons::Icon::from(link_sym)
-                                .size(px(16.0))
-                                .color(color(ColorRole::ON_TERTIARY_CONTAINER)),
+                            gpui_kit_material::icons::Icon::from(globe_sym)
+                                .size(px(20.0))
+                                .color(color(ColorRole::PRIMARY)),
                         ),
                 )
                 .child(
@@ -1651,7 +1920,7 @@ fn render_links_list_tab(
                         .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(1.5))
+                        .gap(px(2.0))
                         .child(
                             div()
                                 .flex()
@@ -1663,8 +1932,8 @@ fn render_links_list_tab(
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::BOLD)
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(color(ColorRole::ON_SURFACE))
                                         .child(item.host),
                                 )
@@ -1682,42 +1951,59 @@ fn render_links_list_tab(
                                 .whitespace_nowrap()
                                 .text_ellipsis()
                                 .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(color(ColorRole::PRIMARY))
                                 .child(item.url),
                         )
                         .child(
                             div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(px(10.0))
                                 .text_color(color(ColorRole::ON_SURFACE_VARIANT))
                                 .child(format!("Shared by {}", item.sender)),
                         ),
                 )
+                .child(
+                    gpui_kit_material::icons::Icon::from(arrow_sym)
+                        .size(px(16.0))
+                        .color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.65)),
+                )
         }))
         .into_any_element()
 }
 
-fn media_empty_state(sym: Symbol, message: &'static str) -> AnyElement {
+fn media_empty_state(sym: Symbol, title: &'static str, hint: &'static str) -> AnyElement {
     div()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .w_full()
-        .py(px(18.0))
-        .gap(px(6.0))
-        .rounded(px(14.0))
-        .bg(color(ColorRole::SURFACE_CONTAINER))
+        .px(px(16.0))
+        .py(px(20.0))
+        .gap(px(4.0))
+        .rounded(px(16.0))
+        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH).opacity(0.65))
         .child(
             gpui_kit_material::icons::Icon::from(sym)
-                .size(px(22.0))
+                .size(px(24.0))
                 .color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.6)),
         )
         .child(
             div()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
+                .pt(px(2.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                .child(message),
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.75))
+                .child(hint),
         )
         .into_any_element()
 }
@@ -1738,6 +2024,7 @@ enum InfoActionTone {
 enum SegmentPosition {
     Solo,
     First,
+    Middle,
     Last,
 }
 
@@ -1785,11 +2072,7 @@ fn info_action_row(
         ),
     };
 
-    let (r_tl, r_tr, r_bl, r_br) = match pos {
-        SegmentPosition::Solo => (16.0, 16.0, 16.0, 16.0),
-        SegmentPosition::First => (16.0, 16.0, 4.0, 4.0),
-        SegmentPosition::Last => (4.0, 4.0, 16.0, 16.0),
-    };
+    let (r_tl, r_tr, r_bl, r_br) = segment_radii(pos);
 
     div()
         .id(id)
