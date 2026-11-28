@@ -236,6 +236,21 @@ pub fn render_info_drawer(
         window,
         cx,
     );
+    let mute_opts_t = motion::token_value(
+        ("info-mute-opts-t", conv_id.0),
+        if is_muted { 1.0 } else { 0.0 },
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
+    let mute_opts_a = motion::token_value(
+        ("info-mute-opts-a", conv_id.0),
+        if is_muted { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
     let active_voice_id = app
         .voice_playback
         .as_ref()
@@ -260,7 +275,6 @@ pub fn render_info_drawer(
     let link_sym = Symbol::named("link").unwrap_or(Symbol::SEARCH);
     let gallery_sym = Symbol::named("photo_library").unwrap_or(Symbol::IMAGE);
     let schedule_sym = Symbol::named("schedule").unwrap_or(Symbol::NOTIFICATIONS_OFF);
-    let unmute_sym = Symbol::named("notifications_active").unwrap_or(Symbol::NOTIFICATIONS_OFF);
 
     div()
         .id("info-drawer-root")
@@ -556,7 +570,6 @@ pub fn render_info_drawer(
                                             .flex()
                                             .flex_col()
                                             .w_full()
-                                            .gap(px(10.0))
                                             .child(
                                                 MaterialSwitch::new(
                                                     "mute-conv-sw",
@@ -576,182 +589,136 @@ pub fn render_info_drawer(
                                                     },
                                                 )),
                                             )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(5.0))
-                                                            .child(
-                                                                gpui_kit_material::icons::Icon::from(
-                                                                    schedule_sym,
-                                                                )
-                                                                .size(px(13.0))
-                                                                .color(color(
-                                                                    ColorRole::ON_SURFACE_VARIANT,
-                                                                )),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(11.0))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(color(
-                                                                        ColorRole::ON_SURFACE_VARIANT,
-                                                                    ))
-                                                                    .child(mute_status),
-                                                            ),
-                                                    )
-                                                    .when(is_muted, |row| {
-                                                        row.child(
+                                            // Only reveal mute duration options when Mute notifications is enabled
+                                            .when(mute_opts_t > 0.015, |col| {
+                                                let h = (108.0 * mute_opts_t).clamp(0.0, 118.0);
+                                                col.child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(h))
+                                                        .overflow_hidden()
+                                                        .opacity(mute_opts_a)
+                                                        .child(
                                                             div()
-                                                                .id("info-unmute-pill")
                                                                 .flex()
-                                                                .items_center()
-                                                                .gap(px(4.0))
-                                                                .px(px(8.0))
-                                                                .py(px(2.5))
-                                                                .rounded_full()
-                                                                .bg(color(
-                                                                    ColorRole::SECONDARY_CONTAINER,
-                                                                ))
-                                                                .hover(|s| {
-                                                                    s.bg(color(
-                                                                        ColorRole::PRIMARY_CONTAINER,
-                                                                    ))
-                                                                })
-                                                                .cursor_pointer()
-                                                                .child(
-                                                                    gpui_kit_material::icons::Icon::from(
-                                                                        unmute_sym,
-                                                                    )
-                                                                    .size(px(11.5))
-                                                                    .color(color(
-                                                                        ColorRole::ON_SECONDARY_CONTAINER,
-                                                                    )),
-                                                                )
+                                                                .flex_col()
+                                                                .w_full()
+                                                                .pt(px(10.0))
+                                                                .gap(px(9.0))
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(10.5))
-                                                                        .font_weight(
-                                                                            FontWeight::BOLD,
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(5.0))
+                                                                        .child(
+                                                                            gpui_kit_material::icons::Icon::from(
+                                                                                schedule_sym,
+                                                                            )
+                                                                            .size(px(13.0))
+                                                                            .color(color(
+                                                                                ColorRole::ON_SURFACE_VARIANT,
+                                                                            )),
                                                                         )
-                                                                        .text_color(color(
-                                                                            ColorRole::ON_SECONDARY_CONTAINER,
-                                                                        ))
-                                                                        .child("Unmute"),
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(px(11.0))
+                                                                                .font_weight(
+                                                                                    FontWeight::MEDIUM,
+                                                                                )
+                                                                                .text_color(color(
+                                                                                    ColorRole::ON_SURFACE_VARIANT,
+                                                                                ))
+                                                                                .child(mute_status),
+                                                                        ),
                                                                 )
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.set_conv_mute(
-                                                                            conv_id, None, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                        )
-                                                    }),
-                                            )
-                                            // 2x2 Mute duration pills (4h / 1 day / 6 months / Forever)
-                                            .child(
-                                                div()
-                                                    .grid()
-                                                    .grid_cols(2)
-                                                    .w_full()
-                                                    .gap(px(6.0))
-                                                    .children(MuteDuration::ALL.into_iter().map(
-                                                        |dur| {
-                                                            let selected =
-                                                                active_mute_dur == Some(dur);
-                                                            let pill_label = match dur {
-                                                                MuteDuration::Hours4 => "4h",
-                                                                MuteDuration::Day1 => "1 day",
-                                                                MuteDuration::Months6 => "6 months",
-                                                                MuteDuration::Forever => "Forever",
-                                                            };
-                                                            div()
-                                                                .id((
-                                                                    "info-mute-dur",
-                                                                    dur.to_bits() as u32,
-                                                                ))
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .gap(px(5.0))
-                                                                .py(px(6.5))
-                                                                .px(px(10.0))
-                                                                .rounded_full()
-                                                                .cursor_pointer()
-                                                                .bg(if selected {
-                                                                    color(ColorRole::PRIMARY)
-                                                                } else {
-                                                                    color(
-                                                                        ColorRole::SURFACE_CONTAINER_HIGH,
-                                                                    )
-                                                                })
-                                                                .border_1()
-                                                                .border_color(if selected {
-                                                                    color(ColorRole::PRIMARY)
-                                                                } else {
-                                                                    color(ColorRole::OUTLINE_VARIANT)
-                                                                        .opacity(0.4)
-                                                                })
-                                                                .hover(move |s| {
-                                                                    if !selected {
-                                                                        s.bg(color(
-                                                                            ColorRole::SECONDARY_CONTAINER,
-                                                                        ))
-                                                                    } else {
-                                                                        s
-                                                                    }
-                                                                })
-                                                                .when(selected, |d| {
-                                                                    d.child(
-                                                                        gpui_kit_material::icons::Icon::from(
-                                                                            Symbol::NOTIFICATIONS_OFF,
-                                                                        )
-                                                                        .size(px(12.5))
-                                                                        .color(color(
-                                                                            ColorRole::ON_PRIMARY,
-                                                                        )),
-                                                                    )
-                                                                })
+                                                                // 2x2 Mute duration pills (4h / 1 day / 6 months / Forever)
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(11.5))
-                                                                        .font_weight(if selected {
-                                                                            FontWeight::BOLD
-                                                                        } else {
-                                                                            FontWeight::SEMIBOLD
-                                                                        })
-                                                                        .text_color(if selected {
-                                                                            color(
-                                                                                ColorRole::ON_PRIMARY,
-                                                                            )
-                                                                        } else {
-                                                                            color(
-                                                                                ColorRole::ON_SURFACE,
-                                                                            )
-                                                                        })
-                                                                        .child(pill_label),
-                                                                )
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        let next = if selected {
-                                                                            None
-                                                                        } else {
-                                                                            Some(dur)
-                                                                        };
-                                                                        this.set_conv_mute(
-                                                                            conv_id, next, cx,
-                                                                        );
-                                                                    },
-                                                                ))
-                                                        },
-                                                    )),
-                                            ),
+                                                                        .grid()
+                                                                        .grid_cols(2)
+                                                                        .w_full()
+                                                                        .gap(px(6.0))
+                                                                        .children(
+                                                                            MuteDuration::ALL
+                                                                                .into_iter()
+                                                                                .map(|dur| {
+                                                                                    let selected = active_mute_dur == Some(dur);
+                                                                                    let pill_label = match dur {
+                                                                                        MuteDuration::Hours4 => "4h",
+                                                                                        MuteDuration::Day1 => "1 day",
+                                                                                        MuteDuration::Months6 => "6 months",
+                                                                                        MuteDuration::Forever => "Forever",
+                                                                                    };
+                                                                                    div()
+                                                                                        .id((
+                                                                                            "info-mute-dur",
+                                                                                            dur.to_bits() as u32,
+                                                                                        ))
+                                                                                        .flex()
+                                                                                        .items_center()
+                                                                                        .justify_center()
+                                                                                        .gap(px(5.0))
+                                                                                        .py(px(6.5))
+                                                                                        .px(px(10.0))
+                                                                                        .rounded_full()
+                                                                                        .cursor_pointer()
+                                                                                        .bg(if selected {
+                                                                                            color(ColorRole::PRIMARY)
+                                                                                        } else {
+                                                                                            color(ColorRole::SURFACE_CONTAINER_HIGH)
+                                                                                        })
+                                                                                        .border_1()
+                                                                                        .border_color(if selected {
+                                                                                            color(ColorRole::PRIMARY)
+                                                                                        } else {
+                                                                                            color(ColorRole::OUTLINE_VARIANT).opacity(0.4)
+                                                                                        })
+                                                                                        .hover(move |s| {
+                                                                                            if !selected {
+                                                                                                s.bg(color(ColorRole::SECONDARY_CONTAINER))
+                                                                                            } else {
+                                                                                                s
+                                                                                            }
+                                                                                        })
+                                                                                        .when(selected, |d| {
+                                                                                            d.child(
+                                                                                                gpui_kit_material::icons::Icon::from(
+                                                                                                    Symbol::NOTIFICATIONS_OFF,
+                                                                                                )
+                                                                                                .size(px(12.5))
+                                                                                                .color(color(ColorRole::ON_PRIMARY)),
+                                                                                            )
+                                                                                        })
+                                                                                        .child(
+                                                                                            div()
+                                                                                                .text_size(px(11.5))
+                                                                                                .font_weight(if selected {
+                                                                                                    FontWeight::BOLD
+                                                                                                } else {
+                                                                                                    FontWeight::SEMIBOLD
+                                                                                                })
+                                                                                                .text_color(if selected {
+                                                                                                    color(ColorRole::ON_PRIMARY)
+                                                                                                } else {
+                                                                                                    color(ColorRole::ON_SURFACE)
+                                                                                                })
+                                                                                                .child(pill_label),
+                                                                                        )
+                                                                                        .on_click(cx.listener(
+                                                                                            move |this, _, _, cx| {
+                                                                                                this.set_conv_mute(
+                                                                                                    conv_id,
+                                                                                                    Some(dur),
+                                                                                                    cx,
+                                                                                                );
+                                                                                            },
+                                                                                        ))
+                                                                                }),
+                                                                        ),
+                                                                ),
+                                                        ),
+                                                )
+                                            }),
                                     ),
                             ),
                         )

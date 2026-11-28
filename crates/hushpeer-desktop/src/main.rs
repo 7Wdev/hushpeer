@@ -188,6 +188,21 @@ fn main() {
                                         app.show_info_drawer = true;
                                         cx.notify();
                                     }
+                                    "info-muted" => {
+                                        let cid = app.active_conv;
+                                        if let Some(c) = app.store.conv_mut(cid) {
+                                            c.set_mute(Some(hushpeer_core::MuteDuration::Forever));
+                                        }
+                                        app.show_info_drawer = true;
+                                        cx.notify();
+                                    }
+                                    "in-chat-search" => {
+                                        app.in_chat_search_open = true;
+                                        app.in_chat_search_state.update(cx, |s, cx| {
+                                            s.focus(window, cx);
+                                        });
+                                        cx.notify();
+                                    }
                                     "info-dm" => {
                                         if let Some(dm_id) = app
                                             .store
