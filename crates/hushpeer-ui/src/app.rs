@@ -1522,6 +1522,15 @@ impl HushpeerApp {
         }
     }
 
+    pub fn close_in_chat_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.in_chat_search_open = false;
+        self.search_hits.clear();
+        self.search_cursor = 0;
+        self.in_chat_search_state
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
     pub fn step_search_hit(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.search_hits.is_empty() {
             return;
@@ -2192,7 +2201,7 @@ impl Render for HushpeerApp {
                 .flex_col()
                 .size_full()
                 .bg(root_bg)
-                .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                     if e.keystroke.key == "escape" {
                         if let Some(call) = this.active_call.as_mut() {
                             if !call.minimized {
@@ -2204,6 +2213,10 @@ impl Render for HushpeerApp {
                         if this.camera_capture.is_some() {
                             this.camera_capture = None;
                             cx.notify();
+                            return;
+                        }
+                        if this.in_chat_search_open {
+                            this.close_in_chat_search(window, cx);
                             return;
                         }
                         if this.context_menu.is_some()
@@ -2394,15 +2407,15 @@ impl Render for HushpeerApp {
                 if (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
                     && e.keystroke.key == "f"
                 {
-                    this.in_chat_search_open = !this.in_chat_search_open;
                     if this.in_chat_search_open {
+                        this.close_in_chat_search(window, cx);
+                    } else {
+                        this.in_chat_search_open = true;
                         this.in_chat_search_state.update(cx, |s, cx| {
                             s.focus(window, cx);
                         });
-                    } else {
-                        this.search_hits.clear();
+                        cx.notify();
                     }
-                    cx.notify();
                     return;
                 }
                 if e.keystroke.key == "escape" {
@@ -2417,6 +2430,10 @@ impl Render for HushpeerApp {
                             cx.notify();
                             return;
                         }
+                    }
+                    if this.in_chat_search_open {
+                        this.close_in_chat_search(window, cx);
+                        return;
                     }
                     if this.context_menu.is_some()
                         || this.chat_context_menu.is_some()

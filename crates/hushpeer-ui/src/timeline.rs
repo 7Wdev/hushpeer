@@ -848,6 +848,16 @@ pub fn render_timeline_pane(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.step_search_hit(1, cx);
                                 })),
+                            )
+                            .child(
+                                IconButton::new(
+                                    "close-in-chat-search",
+                                    Symbol::CLOSE,
+                                    "Close search (Esc)",
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_in_chat_search(window, cx);
+                                })),
                             ),
                     ),
             )
