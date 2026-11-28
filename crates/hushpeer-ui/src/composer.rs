@@ -41,20 +41,36 @@ pub fn render_floating_composer(
 ) -> AnyElement {
     let conv = app.store.conv(app.active_conv);
     if let Some(c) = conv {
-        if c.is_blocked || c.is_left {
+        if c.is_blocked || c.is_left || !c.can_user_send(app.store.me) {
             let cid = c.id;
             let is_blocked = c.is_blocked;
+            let is_left = c.is_left;
+            let is_ro_guard = !is_blocked && !is_left && c.is_read_only;
             let title = c.title.clone();
             let guard_max_w = (pane_w - 32.0).clamp(260.0, 560.0);
-            let sym = if is_blocked {
+            let sym = if is_ro_guard {
+                Symbol::named("lock").unwrap_or(Symbol::CLOSE)
+            } else if is_blocked {
                 Symbol::named("block").unwrap_or(Symbol::CLOSE)
             } else {
                 Symbol::named("logout").unwrap_or(Symbol::CLOSE)
             };
-            let msg = if is_blocked {
+            let msg = if is_ro_guard {
+                "Read-only group — only admins and owner can send messages.".to_string()
+            } else if is_blocked {
                 format!("You blocked {title}. Unblock to message again.")
             } else {
                 "You left this group and can no longer send messages.".to_string()
+            };
+            let badge_bg = if is_ro_guard {
+                color(ColorRole::SECONDARY_CONTAINER)
+            } else {
+                color(ColorRole::ERROR_CONTAINER)
+            };
+            let badge_fg = if is_ro_guard {
+                color(ColorRole::ON_SECONDARY_CONTAINER)
+            } else {
+                color(ColorRole::ON_ERROR_CONTAINER)
             };
             return div()
                 .absolute()
@@ -97,11 +113,11 @@ pub fn render_floating_composer(
                                         .flex_shrink_0()
                                         .size(px(30.0))
                                         .rounded_full()
-                                        .bg(color(ColorRole::ERROR_CONTAINER))
+                                        .bg(badge_bg)
                                         .child(
                                             gpui_kit_material::icons::Icon::from(sym)
                                                 .size(px(16.0))
-                                                .color(color(ColorRole::ON_ERROR_CONTAINER)),
+                                                .color(badge_fg),
                                         ),
                                 )
                                 .child(
@@ -115,49 +131,51 @@ pub fn render_floating_composer(
                                         .child(msg),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_shrink_0()
-                                .gap(px(6.0))
-                                .when(is_blocked, |d| {
-                                    d.child(
+                        .when(!is_ro_guard, |bar| {
+                            bar.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .gap(px(6.0))
+                                    .when(is_blocked, |d| {
+                                        d.child(
+                                            div()
+                                                .id("composer-unblock-btn")
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .rounded_full()
+                                                .bg(color(ColorRole::PRIMARY))
+                                                .hover(|s| s.opacity(0.9))
+                                                .cursor_pointer()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(color(ColorRole::ON_PRIMARY))
+                                                .child("Unblock")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_block_contact(cid, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
                                         div()
-                                            .id("composer-unblock-btn")
+                                            .id("composer-delete-chat-btn")
                                             .px(px(12.0))
                                             .py(px(6.0))
                                             .rounded_full()
-                                            .bg(color(ColorRole::PRIMARY))
+                                            .bg(color(ColorRole::ERROR_CONTAINER))
                                             .hover(|s| s.opacity(0.9))
                                             .cursor_pointer()
                                             .text_size(px(12.0))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(color(ColorRole::ON_PRIMARY))
-                                            .child("Unblock")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_block_contact(cid, cx);
+                                            .text_color(color(ColorRole::ON_ERROR_CONTAINER))
+                                            .child("Delete chat")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.delete_chat(cid, window, cx);
                                             })),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .id("composer-delete-chat-btn")
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded_full()
-                                        .bg(color(ColorRole::ERROR_CONTAINER))
-                                        .hover(|s| s.opacity(0.9))
-                                        .cursor_pointer()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(color(ColorRole::ON_ERROR_CONTAINER))
-                                        .child("Delete chat")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.delete_chat(cid, window, cx);
-                                        })),
-                                ),
-                        ),
+                                    ),
+                            )
+                        }),
                 )
                 .into_any_element();
         }

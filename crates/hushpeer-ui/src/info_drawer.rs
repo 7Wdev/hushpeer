@@ -121,6 +121,21 @@ pub fn render_info_drawer(
     let is_pinned_conv = conv.is_pinned_conv;
     let is_blocked = conv.is_blocked;
     let is_left = conv.is_left;
+    let is_read_only = conv.is_read_only;
+    let can_manage_group = is_group && !is_left && conv.can_manage_group(app.store.me);
+    let available_contacts_count = if is_group {
+        if let ConvKind::Group { members, .. } = &conv.kind {
+            app.store
+                .users
+                .iter()
+                .filter(|u| u.id != app.store.me && !members.iter().any(|(id, _)| *id == u.id))
+                .count()
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     let call_active_here = app
         .active_call
         .as_ref()
@@ -287,6 +302,7 @@ pub fn render_info_drawer(
     let link_sym = Symbol::named("link").unwrap_or(Symbol::SEARCH);
     let gallery_sym = Symbol::named("photo_library").unwrap_or(Symbol::IMAGE);
     let voice_eq_sym = Symbol::named("graphic_eq").unwrap_or(Symbol::MIC);
+    let lock_sym = Symbol::named("lock").unwrap_or(Symbol::CLOSE);
     let schedule_sym = Symbol::named("schedule").unwrap_or(Symbol::NOTIFICATIONS_OFF);
 
     div()
@@ -424,7 +440,7 @@ pub fn render_info_drawer(
                                             .text_color(color(ColorRole::ON_SURFACE_VARIANT))
                                             .child(subtitle),
                                     )
-                                    .when(is_blocked || is_left || is_muted, |d| {
+                                    .when(is_blocked || is_left || is_muted || (is_group && is_read_only), |d| {
                                         d.child(
                                             div()
                                                 .flex()
@@ -439,6 +455,14 @@ pub fn render_info_drawer(
                                                         mute_status.clone(),
                                                         ColorRole::TERTIARY_CONTAINER,
                                                         ColorRole::ON_TERTIARY_CONTAINER,
+                                                    ))
+                                                })
+                                                .when(is_group && is_read_only, |row| {
+                                                    row.child(status_chip(
+                                                        lock_sym,
+                                                        "Read-only".to_string(),
+                                                        ColorRole::SECONDARY_CONTAINER,
+                                                        ColorRole::ON_SECONDARY_CONTAINER,
                                                     ))
                                                 })
                                                 .when(is_blocked, |row| {
@@ -757,7 +781,75 @@ pub fn render_info_drawer(
                                                         ),
                                                 )
                                             }),
-                                    ),
+                                    )
+                                    // Admin / Owner only: Make read only toggle directly below Mute
+                                    .when(can_manage_group, |card| {
+                                        card.child(
+                                            div()
+                                                .w_full()
+                                                .h(px(1.0))
+                                                .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.25)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .w_full()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    MaterialSwitch::new(
+                                                        "read-only-conv-sw",
+                                                        "Make read only",
+                                                    )
+                                                    .show_label(true)
+                                                    .checked(is_read_only)
+                                                    .icons(SwitchIcons::Selected)
+                                                    .on_change(cx.listener(
+                                                        move |this, on: &bool, _, cx| {
+                                                            this.set_group_read_only(
+                                                                conv_id,
+                                                                *on,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .child(
+                                                            gpui_kit_material::icons::Icon::from(
+                                                                lock_sym,
+                                                            )
+                                                            .size(px(12.5))
+                                                            .color(if is_read_only {
+                                                                color(ColorRole::PRIMARY)
+                                                            } else {
+                                                                color(ColorRole::ON_SURFACE_VARIANT)
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(if is_read_only {
+                                                                    color(ColorRole::PRIMARY)
+                                                                } else {
+                                                                    color(
+                                                                        ColorRole::ON_SURFACE_VARIANT,
+                                                                    )
+                                                                })
+                                                                .child(if is_read_only {
+                                                                    "Only admins and owner can send messages"
+                                                                } else {
+                                                                    "Admins & owner only · Limit sending"
+                                                                }),
+                                                        ),
+                                                ),
+                                        )
+                                    }),
                             ),
                         )
                         // 3. M3 Expressive Shared Media Hub (Tonal Container + Connected Button Group)
@@ -1032,46 +1124,46 @@ pub fn render_info_drawer(
                                             },
                                         ))
                                         .when(!is_left, |card| {
+                                            let contacts_sub = if available_contacts_count == 0 {
+                                                "All contacts are already in this group".to_string()
+                                            } else if available_contacts_count == 1 {
+                                                "1 contact available to add".to_string()
+                                            } else {
+                                                format!("{available_contacts_count} contacts available to add")
+                                            };
                                             card.child(
                                                 div()
-                                                    .w_full()
-                                                    .h(px(1.0))
-                                                    .my(px(2.0))
-                                                    .bg(color(ColorRole::OUTLINE_VARIANT)
-                                                        .opacity(0.3)),
-                                            )
-                                            .child(
-                                                div()
                                                     .flex()
-                                                    .items_center()
+                                                    .flex_col()
                                                     .w_full()
-                                                    .gap(px(8.0))
+                                                    .pt(px(6.0))
+                                                    .gap(px(2.0))
                                                     .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .font_family(crate::flag_font_family())
-                                                            .child(
-                                                                TextField::new(
-                                                                    "add-member-field",
-                                                                    &app.add_member_state,
-                                                                )
-                                                                .w_full()
-                                                                .outlined()
-                                                                .density(TextFieldDensity::Compact)
-                                                                .placeholder("Add member name"),
-                                                            ),
+                                                        info_member_action_row(
+                                                            "info-invite-link-btn",
+                                                            link_sym,
+                                                            "Invite via link",
+                                                            "Share or copy a group invite link"
+                                                                .to_string(),
+                                                            SegmentPosition::First,
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, _, cx| {
+                                                                this.open_invite_link_dialog(cx);
+                                                            },
+                                                        )),
                                                     )
                                                     .child(
-                                                        IconButton::new(
-                                                            "add-member-btn",
+                                                        info_member_action_row(
+                                                            "info-add-contacts-btn",
                                                             Symbol::PERSON_ADD,
-                                                            "Add member",
+                                                            "Add from contacts",
+                                                            contacts_sub,
+                                                            SegmentPosition::Last,
                                                         )
-                                                        .variant(IconButtonVariant::Tonal)
                                                         .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.submit_add_member(window, cx);
+                                                            |this, _, _, cx| {
+                                                                this.open_add_contacts_dialog(cx);
                                                             },
                                                         )),
                                                     ),
@@ -2129,5 +2221,81 @@ fn info_action_row(
                         .text_color(sub_fg)
                         .child(subtitle),
                 ),
+        )
+}
+
+/// Compact M3 Expressive Segmented List action row for group member management
+/// (`Invite via link` / `Add from contacts`): bare `20dp` leading icon, zero icon boxes,
+/// `16dp` outer / `4dp` inner corners, trailing bare chevron, morphs to `16dp` on press.
+fn info_member_action_row(
+    id: impl Into<ElementId>,
+    symbol: Symbol,
+    title: &'static str,
+    subtitle: String,
+    pos: SegmentPosition,
+) -> Stateful<Div> {
+    let base_surface = color(ColorRole::SURFACE_CONTAINER_HIGH);
+    let hover_surface = blend(base_surface, color(ColorRole::ON_SURFACE), 0.08);
+    let (r_tl, r_tr, r_bl, r_br) = segment_radii(pos);
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .w_full()
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(10.5))
+        .rounded_tl(px(r_tl))
+        .rounded_tr(px(r_tr))
+        .rounded_bl(px(r_bl))
+        .rounded_br(px(r_br))
+        .bg(base_surface)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_surface))
+        .active(|s| s.rounded(px(16.0)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size(px(22.0))
+                .child(
+                    gpui_kit_material::icons::Icon::from(symbol)
+                        .size(px(20.0))
+                        .color(color(ColorRole::PRIMARY)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.5))
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(ColorRole::ON_SURFACE))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.0))
+                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                        .child(subtitle),
+                ),
+        )
+        .child(
+            gpui_kit_material::icons::Icon::from(Symbol::CHEVRON_RIGHT)
+                .size(px(18.0))
+                .color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.65)),
         )
 }

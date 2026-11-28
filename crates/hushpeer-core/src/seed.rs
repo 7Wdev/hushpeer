@@ -134,6 +134,8 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         mute_until_epoch_sec: None,
         is_blocked: false,
         is_left: false,
+        is_read_only: false,
+        invite_rev: 1,
         user_created: false,
         draft: String::new(),
     });
@@ -357,6 +359,8 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         mute_until_epoch_sec: None,
         is_blocked: false,
         is_left: false,
+        is_read_only: false,
+        invite_rev: 1,
         user_created: false,
         draft: String::new(),
     });
@@ -459,6 +463,8 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         mute_until_epoch_sec: None,
         is_blocked: false,
         is_left: false,
+        is_read_only: false,
+        invite_rev: 1,
         user_created: false,
         draft: String::new(),
     });
@@ -516,6 +522,8 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         mute_until_epoch_sec: None,
         is_blocked: false,
         is_left: false,
+        is_read_only: false,
+        invite_rev: 1,
         user_created: false,
         draft: String::new(),
     });
@@ -566,6 +574,8 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         mute_until_epoch_sec: None,
         is_blocked: false,
         is_left: false,
+        is_read_only: false,
+        invite_rev: 1,
         user_created: false,
         draft: String::new(),
     });
@@ -617,6 +627,8 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         mute_until_epoch_sec: None,
         is_blocked: false,
         is_left: false,
+        is_read_only: false,
+        invite_rev: 1,
         user_created: false,
         draft: String::new(),
     });
@@ -653,6 +665,8 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         mute_until_epoch_sec: None,
         is_blocked: false,
         is_left: false,
+        is_read_only: false,
+        invite_rev: 1,
         user_created: false,
         draft: String::new(),
     });
@@ -687,6 +701,8 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         mute_until_epoch_sec: None,
         is_blocked: false,
         is_left: false,
+        is_read_only: false,
+        invite_rev: 1,
         user_created: false,
         draft: String::new(),
     });
