@@ -26,7 +26,7 @@ use hushpeer_core::{
     date_day_bucket, summarize_message_preview,
 };
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// High-velocity snappy spring for outgoing sent messages (~10.5% elastic overshoot, crisp settle).
 const MSG_SEND_SPRING: Spring = Spring {
@@ -388,6 +388,18 @@ pub fn render_timeline_pane(
         );
 
     let shape_step = app.header_shape_step;
+    let constellation_elapsed = if is_group {
+        let started = *app
+            .constellation_anim_started
+            .get_or_insert_with(Instant::now);
+        let el = started.elapsed().as_secs_f32();
+        if el < crate::avatar::CONSTELLATION_INTRO_DURATION_SECS {
+            frame_pace::request_vsync_frame(window, cx);
+        }
+        el
+    } else {
+        crate::avatar::CONSTELLATION_INTRO_DURATION_SECS
+    };
     let switch_seq = app.conv_switch_seq;
     let menu_open_seq = app.menu_open_seq;
 
@@ -555,6 +567,7 @@ pub fn render_timeline_pane(
                                 shape_step,
                                 header_bg,
                                 constellation_scale,
+                                constellation_elapsed,
                             )
                             .into_any_element()
                         } else {

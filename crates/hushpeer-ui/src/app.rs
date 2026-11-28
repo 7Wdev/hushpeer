@@ -315,6 +315,7 @@ pub struct HushpeerApp {
 
     pub add_member_state: Entity<InputState>,
     pub header_shape_step: usize,
+    pub constellation_anim_started: Option<Instant>,
     pub featured_world_idx: usize,
     pub auto_reply_enabled: bool,
     pub reply_variation_step: usize,
@@ -505,6 +506,7 @@ impl HushpeerApp {
             dialog_selected_members: Vec::new(),
             add_member_state,
             header_shape_step: 0,
+            constellation_anim_started: None,
             featured_world_idx: 0,
             auto_reply_enabled: true,
             reply_variation_step: 0,
@@ -563,6 +565,7 @@ impl HushpeerApp {
         cx: &mut Context<Self>,
     ) {
         let switching = self.active_conv != conv_id;
+        let was_mobile_in_chat = self.mobile_in_chat;
         self.active_conv = conv_id;
         self.cancel_chat_smooth_scroll();
         self.info_drawer_smooth_scroll.cancel();
@@ -582,6 +585,11 @@ impl HushpeerApp {
         self.media_tray_open = false;
         self.active_swipe = None;
         self.mobile_in_chat = true;
+        if (switching || !was_mobile_in_chat)
+            && self.store.conv(conv_id).is_some_and(|c| c.is_group())
+        {
+            self.constellation_anim_started = None;
+        }
         if self.last_viewport_w < COMPACT_BREAKPOINT_PX {
             self.show_info_drawer = false;
         }
