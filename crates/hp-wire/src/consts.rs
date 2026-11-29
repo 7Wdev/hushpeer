@@ -212,6 +212,58 @@ pub const PROTECTED_MODE_WORK_INCREASE: u8 = 3;
 pub const PROTECTED_MODE_QUIET: Duration = secs(72 * HOUR);
 /// Most frequent address-key-set rotation (HLD §5.6).
 pub const KEY_ROTATION_BATCH: Duration = secs(HOUR);
+/// Grace period of the previous signed prekey (HLD §5.1; M1a spec §12).
+pub const SPK_GRACE: Duration = secs(7 * DAY);
+/// Requests kept in the *Known* lane per reusable link; never evicted (M1a spec §7.3, Q6).
+pub const REQUEST_KNOWN_MAX: u32 = 1000;
+/// Bytes kept in the *Others* lane per reusable link (HLD §5.3 "about 25 MB"; M1a spec §7.3).
+pub const REQUEST_INBOX_BYTES: u64 = 25 * MIB;
+/// Longest access word, bytes after NFKC and trimming (M1a spec §7.1).
+pub const ACCESS_WORD_MAX: usize = 32;
+/// Tag epochs a device keeps listening on its previous address key set (M1a spec §8.3).
+pub const AKS_OLD_LISTEN: u32 = TAG_LISTEN_EPOCHS;
+/// Accepted clock skew for a received prekey record's `created_at` (M1a spec §5.4).
+pub const PREKEY_FUTURE_SKEW: Duration = secs(10 * MIN);
+/// Longest session setup message inside a contact request (M1a spec §6.4).
+pub const SETUP_MAX_LEN: usize = 16 * 1024;
+/// Fixed per-item overhead charged to a relay-store quota (M1a spec §3.3).
+pub const RELAY_ITEM_OVERHEAD: u64 = 64;
+/// Longest wrapped key blob a key vault may return (M1a spec §2.3).
+pub const VAULT_BLOB_MAX: usize = 512;
+/// Epochs of mailbox tags carried in an invite bundle (M1a spec §6.3, C6).
+pub const INVITE_MBOX_EPOCHS: usize = 8;
+
+/// Lifetime of a skipped message key (HLD §6.2; M1b §14).
+pub const SKIPPED_KEY_LIFETIME: Duration = secs(30 * DAY);
+/// Skipped keys kept per session, both ratchets together (M1b §5.9).
+pub const SKIPPED_PER_SESSION_MAX: u32 = 4000;
+/// Unsealed post-quantum receive chains kept per session (M1b §5.9, R3).
+pub const PQ_UNSEALED_CHAINS_MAX: u32 = 8;
+/// Message numbers ahead of `Nr` covered by the hint index (M1b §6.3).
+pub const HINT_WINDOW: u32 = 32;
+/// Ratchet envelopes held per device while no session opens them (M1b §6.5); 72 h each.
+pub const HELD_ENVELOPES_MAX: u32 = 1000;
+/// Incomplete fragmented objects pending per device (M1b §6.4).
+pub const FRAGMENT_OBJECTS_MAX: u32 = 64;
+/// Data bytes per fragment (M1b §6.4).
+pub const FRAGMENT_DATA_LEN: usize = 393;
+/// Data bytes per content chunk (M1b §6.6).
+pub const CONTENT_CHUNK_DATA_LEN: usize = 370;
+/// Sessions kept per peer device (M1b §3.7).
+pub const SESSIONS_PER_PEER_DEVICE: u32 = 2;
+/// A session without a message for this long retires (M1b §3.7).
+pub const SESSION_RETIRE_AFTER: Duration = secs(7 * DAY);
+/// Minimum spacing of setup re-sends while a session is initiated (M1b §3.7).
+pub const SETUP_RESEND: Duration = secs(10 * MIN);
+/// Delay before a gap request (M1b §8).
+pub const GAP_REQUEST_DELAY: Duration = secs(60);
+/// Edits and deletes held per conversation while their target is missing (M1b §9.2).
+pub const PENDING_EDITS_MAX: u32 = 1000;
+/// Post-quantum piece size (step-0 answer A6).
+pub const PQ_PIECE_LEN: usize = 32;
+/// Most post-quantum pieces in one message (M1b §7.3).
+pub const PQ_PIECES_MAX: usize = 9;
+
 /// Default joins per hour through an open group link (HLD §10.5).
 pub const GROUP_LINK_JOINS_PER_HOUR: u32 = 10;
 /// Group name length (HLD §10.4).
@@ -348,6 +400,40 @@ pub const PRESENCE_SEALED_LEN: usize = 2 + XNONCE_LEN + PRESENCE_PLAIN_LEN + AEA
 /// Anchor entry in a presence record: endpoint ‖ relay node key.
 pub const PRESENCE_ANCHOR_LEN: usize = ENDPOINT_LEN + 32;
 
+/// Mailbox slots per epoch row of an invite bundle (`MAILBOXES_MAX`).
+pub const INVITE_MBOX_SLOTS: usize = MAILBOXES_MAX as usize;
+/// Invite bundle plaintext (M1a spec §6.3).
+pub const INVITE_BUNDLE_LEN: usize = 2 + 1 + ACCOUNT_ID_LEN + HYBRID_PUBLIC_KEY_LEN + DEVICE_ID_LEN
+    + XWING_PUBLIC_KEY_LEN + 4 + 8 + XWING_PUBLIC_KEY_LEN + 1 + 1 + DISPLAY_NAME_MAX + 1 + 4
+    + INVITE_MBOX_EPOCHS * INVITE_MBOX_SLOTS * TAG_LEN;
+/// Sealed invite bundle: header ‖ nonce ‖ ciphertext ‖ tag.
+pub const INVITE_BUNDLE_SEALED_LEN: usize = 2 + XNONCE_LEN + INVITE_BUNDLE_LEN + AEAD_TAG_LEN;
+/// Fixed part of a contact request before the setup message (M1a spec §6.4).
+pub const CONTACT_REQUEST_HEADER_LEN: usize = 2 + 1 + TAG_LEN + 1 + 8 + POSTAGE_NONCE_LEN + 2;
+/// Offset of `work_nonce` in a contact request.
+pub const CONTACT_REQUEST_WORK_NONCE_OFFSET: usize = 12;
+/// Offset of `postage_nonce` in a contact request.
+pub const CONTACT_REQUEST_POSTAGE_OFFSET: usize = 20;
+/// Request body (M1a spec §6.6, C1).
+pub const REQUEST_BODY_LEN: usize = 912;
+/// Address key set payload (M1a spec §8.4).
+pub const ADDRESS_KEY_SET_LEN: usize = 278;
+/// Wrapped-key blob of the software vaults (M1a spec §2.2).
+pub const VAULT_BLOB_LEN: usize = 92;
+/// Argon2id salt in a vault blob.
+pub const VAULT_SALT_LEN: usize = 16;
+
+/// Envelope: the payload of a `msg` bundle (M1b §6).
+pub const ENVELOPE_LEN: usize = BUNDLE_PAYLOAD_LEN;
+/// Ratchet header plaintext `H` (M1b §5.7, C1).
+pub const RATCHET_HEADER_LEN: usize = 60;
+/// Ratchet body plaintext `P` (M1b §5.7, C1).
+pub const RATCHET_BODY_LEN: usize = 306;
+/// Contact-mode setup message (M1b §3.3).
+pub const SETUP_CONTACT_LEN: usize = 2751;
+/// Invite-mode setup message (M1b §3.3, C2).
+pub const SETUP_INVITE_LEN: usize = 4847;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,6 +449,15 @@ mod tests {
         assert_eq!(MANIFEST_DEVICE_ENTRY_LEN, 3224);
         assert_eq!(PREKEY_RECORD_LEN, 4619);
         assert_eq!(PRESENCE_SEALED_LEN, 554);
+        assert_eq!(INVITE_BUNDLE_LEN, 4870);
+        assert_eq!(INVITE_BUNDLE_SEALED_LEN, 4912);
+        assert_eq!(CONTACT_REQUEST_HEADER_LEN, 30);
+        assert_eq!(REQUEST_BODY_LEN, 2 + ACCOUNT_ID_LEN + 1 + DISPLAY_NAME_MAX + 8 + 1 + 32 + 1 + INTRO_TOKENS as usize * INTRO_TOKEN_LEN + 3);
+        assert_eq!(ADDRESS_KEY_SET_LEN, 2 + 8 + 8 + 32 + 32 + 1 + 32 + 1 + INVITE_MBOX_SLOTS * 32 + 2);
+        assert_eq!(10 + RATCHET_HEADER_LEN + 16 + RATCHET_BODY_LEN + 16, ENVELOPE_LEN);
+        assert_eq!(15 + FRAGMENT_DATA_LEN, ENVELOPE_LEN);
+        assert_eq!(22 + CONTENT_CHUNK_DATA_LEN + 16, ENVELOPE_LEN);
+        assert_eq!(VAULT_BLOB_LEN, 4 + VAULT_SALT_LEN + XNONCE_LEN + 32 + AEAD_TAG_LEN);
         const { assert!(2 * BUNDLE_LEN <= FRAME_M_CAP) };
         const { assert!(BUNDLE_LEN <= FRAME_S_CAP) };
     }

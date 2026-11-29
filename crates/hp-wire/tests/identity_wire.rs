@@ -1,0 +1,299 @@
+//! M1a wire types (docs/spec/M1a-store-and-identity.md §2.2, §2.3, §6.3, §6.4, §6.6, §8.4):
+//! golden vectors, round trips, rejections.
+
+mod common;
+
+use common::*;
+use hp_wire::consts::*;
+use hp_wire::*;
+
+fn kind<T: core::fmt::Debug>(r: Result<T>) -> ErrorKind {
+    r.unwrap_err().kind
+}
+
+pub fn bundle(k: InviteKind, mailboxes: bool) -> InviteBundle {
+    let mut rows = Box::new([[[0u8; 8]; 5]; 8]);
+    let (mbox_count, mbox_first_epoch) = if mailboxes {
+        for (r, row) in rows.iter_mut().enumerate() {
+            for (s, slot) in row.iter_mut().enumerate().take(3) {
+                *slot = pat::<8>((r * 5 + s) as u8);
+            }
+        }
+        (3, 20_420)
+    } else {
+        (0, 0)
+    };
+    InviteBundle {
+        kind: k,
+        account_id: pat(1),
+        aik_pub: boxed(2),
+        device_id: pat(3),
+        dik_pub: boxed(4),
+        prekey_id: 1,
+        prekey_created_at: 1_764_000_000,
+        prekey_pub: boxed(5),
+        min_work: if k == InviteKind::Reusable { 5 } else { 0 },
+        name: "Alice ✓".as_bytes().to_vec(),
+        mbox_count,
+        mbox_first_epoch,
+        mbox_tags: rows,
+    }
+}
+
+pub fn request(k: InviteKind) -> ContactRequest {
+    ContactRequest {
+        kind: k,
+        invite_tag: pat(9),
+        work_level: if k == InviteKind::Reusable { 5 } else { 0 },
+        work_nonce: if k == InviteKind::Reusable { 17 } else { 0 },
+        postage_nonce: 123_456,
+        setup: pat::<300>(10).to_vec(),
+    }
+}
+
+pub fn body(k: InviteKind) -> RequestBody {
+    let reusable = k == InviteKind::Reusable;
+    RequestBody {
+        requester_id: pat(11),
+        name: b"Bob".to_vec(),
+        reply_tag: if reusable { pat(12) } else { [0; 8] },
+        access_mac: if reusable { Some(pat(13)) } else { None },
+        tokens: if reusable { (0..48).map(|i| pat::<16>(i as u8)).collect() } else { vec![] },
+    }
+}
+
+pub fn aks(mbox: usize, intro: bool) -> AddressKeySet {
+    AddressKeySet {
+        aks_version: 3,
+        effective_epoch: 20_420,
+        tag_key: SecretKey32::from_bytes(pat(20)),
+        addr_key: SecretKey32::from_bytes(pat(21)),
+        intro_key: if intro { Some(SecretKey32::from_bytes(pat(22))) } else { None },
+        mbox_keys: (0..mbox).map(|i| SecretKey32::from_bytes(pat(30 + i as u8))).collect(),
+    }
+}
+
+#[test]
+fn golden_invite_bundles() {
+    for (name, k, mb) in [("invite_bundle_single", InviteKind::SingleUse, false), ("invite_bundle_reusable", InviteKind::Reusable, true)] {
+        let b = bundle(k, mb);
+        let v = golden(name, &b.encode().unwrap());
+        assert_eq!(v.len(), 4870);
+        assert_eq!(InviteBundle::decode(&v).unwrap(), b);
+    }
+    let s = InviteBundleSealed { nonce: pat(40), ciphertext: boxed(41) };
+    let v = golden("invite_bundle_sealed", &s.encode());
+    assert_eq!(v.len(), 4912);
+    assert_eq!(InviteBundleSealed::decode(&v).unwrap(), s);
+}
+
+#[test]
+fn golden_requests() {
+    for (name, k) in [("contact_request_single", InviteKind::SingleUse), ("contact_request_reusable", InviteKind::Reusable)] {
+        let r = request(k);
+        let v = golden(name, &r.encode().unwrap());
+        assert_eq!(v.len(), 330);
+        assert_eq!(ContactRequest::decode(&v).unwrap(), r);
+    }
+    for (name, k) in [("request_body_single", InviteKind::SingleUse), ("request_body_reusable", InviteKind::Reusable)] {
+        let b = body(k);
+        let v = golden(name, &b.encode(k).unwrap());
+        assert_eq!(v.len(), 912);
+        assert_eq!(RequestBody::decode(&v, k).unwrap(), b);
+    }
+}
+
+#[test]
+fn golden_aks_and_vault() {
+    for (name, n, intro) in [("address_key_set_min", 0, false), ("address_key_set_max", 5, true)] {
+        let a = aks(n, intro);
+        let v = golden(name, &a.encode().unwrap());
+        assert_eq!(v.len(), 278);
+        assert_eq!(AddressKeySet::decode(&v).unwrap().encode().unwrap(), v);
+    }
+    let blob = VaultBlob { kind: VaultKind::Passphrase, slot: VaultSlot::Account, salt: pat(50), nonce: pat(51), sealed: pat(52) };
+    let v = golden("vault_blob", &blob.encode());
+    assert_eq!(v.len(), 92);
+    assert_eq!(VaultBlob::decode(&v).unwrap(), blob);
+    let f = VaultFile { device_blob: blob.encode(), account_blob: pat::<92>(53).to_vec() };
+    let v = golden("vault_file", &f.encode().unwrap());
+    assert_eq!(VaultFile::decode(&v).unwrap(), f);
+}
+
+#[test]
+fn request_id_and_puzzle_core_zero_the_nonces() {
+    let r = request(InviteKind::Reusable);
+    let mut r2 = r.clone();
+    r2.postage_nonce = 999;
+    assert_eq!(r.request_id().unwrap(), r2.request_id().unwrap());
+    r2.work_nonce = 5;
+    assert_ne!(r.request_id().unwrap(), r2.request_id().unwrap());
+    assert_eq!(r.puzzle_core().unwrap(), r2.puzzle_core().unwrap());
+    r2.work_level = 6;
+    assert_ne!(r.puzzle_core().unwrap(), r2.puzzle_core().unwrap());
+}
+
+/// Truncation and a trailing byte, plus wrong suite and format.
+fn common_rejections(good: &[u8], decode: &dyn Fn(&[u8]) -> Result<()>) {
+    decode(good).unwrap();
+    for n in [0, 1, good.len() / 2, good.len() - 1] {
+        assert!(decode(&good[..n]).is_err(), "truncated to {n}");
+    }
+    let mut long = good.to_vec();
+    long.push(0);
+    assert_eq!(kind(decode(&long)), ErrorKind::TrailingBytes);
+    let mut bad = good.to_vec();
+    bad[0] = 2;
+    assert_eq!(kind(decode(&bad)), ErrorKind::UnknownSuite);
+    let mut bad = good.to_vec();
+    bad[1] = 2;
+    assert_eq!(kind(decode(&bad)), ErrorKind::UnknownFormat);
+}
+
+#[test]
+fn rejects_invite_bundles() {
+    let good = bundle(InviteKind::Reusable, true).encode().unwrap();
+    common_rejections(&good, &|b| InviteBundle::decode(b).map(|_| ()));
+    let mutate = |off: usize, v: u8| {
+        let mut b = good.clone();
+        b[off] = v;
+        InviteBundle::decode(&b)
+    };
+    assert_eq!(kind(mutate(2, 3)), ErrorKind::OutOfRange(Field::Kind));
+    let mut b = good.clone();
+    b[3251..3255].fill(0);
+    assert_eq!(kind(InviteBundle::decode(&b)), ErrorKind::OutOfRange(Field::PrekeyId));
+    assert_eq!(kind(mutate(4479, 4)), ErrorKind::OutOfRange(Field::MinWork));
+    assert_eq!(kind(mutate(4479, 13)), ErrorKind::OutOfRange(Field::MinWork));
+    assert_eq!(kind(mutate(4480, 65)), ErrorKind::OutOfRange(Field::Name));
+    assert_eq!(kind(mutate(4481 + 63, 1)), ErrorKind::PaddingNonZero); // name padding
+    assert_eq!(kind(mutate(4545, 6)), ErrorKind::OutOfRange(Field::MailboxCount));
+    assert_eq!(kind(mutate(4550 + 3 * 8, 1)), ErrorKind::PaddingNonZero); // slot 3 of row 0 unused
+    // mbox_count 0 with a non-zero first epoch
+    let single = bundle(InviteKind::SingleUse, false).encode().unwrap();
+    let mut b = single.clone();
+    b[4549] = 1;
+    assert_eq!(kind(InviteBundle::decode(&b)), ErrorKind::OutOfRange(Field::MailboxEpoch));
+    let mut b = single;
+    b[4479] = 5;
+    assert_eq!(kind(InviteBundle::decode(&b)), ErrorKind::OutOfRange(Field::MinWork));
+    let sealed = InviteBundleSealed { nonce: pat(40), ciphertext: boxed(41) }.encode();
+    common_rejections(&sealed, &|b| InviteBundleSealed::decode(b).map(|_| ()));
+}
+
+#[test]
+fn rejects_requests() {
+    let good = request(InviteKind::Reusable).encode().unwrap();
+    common_rejections(&good, &|b| ContactRequest::decode(b).map(|_| ()));
+    let mutate = |off: usize, v: u8| {
+        let mut b = good.clone();
+        b[off] = v;
+        ContactRequest::decode(&b)
+    };
+    assert_eq!(kind(mutate(2, 0)), ErrorKind::OutOfRange(Field::Kind));
+    assert_eq!(kind(mutate(11, 4)), ErrorKind::OutOfRange(Field::WorkLevel));
+    assert_eq!(kind(mutate(11, 13)), ErrorKind::OutOfRange(Field::WorkLevel));
+    let mut b = good.clone();
+    b[28] = 0;
+    b[29] = 0;
+    assert_eq!(kind(ContactRequest::decode(&b[..30])), ErrorKind::OutOfRange(Field::SetupLen));
+    let mut b = good.clone();
+    b[28..30].copy_from_slice(&16385u16.to_be_bytes());
+    assert_eq!(kind(ContactRequest::decode(&b)), ErrorKind::OutOfRange(Field::SetupLen));
+    let single = request(InviteKind::SingleUse).encode().unwrap();
+    let mut b = single.clone();
+    b[11] = 5;
+    assert_eq!(kind(ContactRequest::decode(&b)), ErrorKind::OutOfRange(Field::WorkLevel));
+    let mut b = single;
+    b[19] = 1;
+    assert_eq!(kind(ContactRequest::decode(&b)), ErrorKind::OutOfRange(Field::WorkNonce));
+
+    for k in [InviteKind::SingleUse, InviteKind::Reusable] {
+        let good = body(k).encode(k).unwrap();
+        common_rejections(&good, &|b| RequestBody::decode(b, k).map(|_| ()));
+    }
+    let r = body(InviteKind::Reusable).encode(InviteKind::Reusable).unwrap();
+    let s = body(InviteKind::SingleUse).encode(InviteKind::SingleUse).unwrap();
+    // the body of one kind is not valid as the other
+    assert_eq!(kind(RequestBody::decode(&r, InviteKind::SingleUse)), ErrorKind::OutOfRange(Field::ReplyTag));
+    assert_eq!(kind(RequestBody::decode(&s, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::ReplyTag));
+    let m = |src: &[u8], off: usize, v: u8, k: InviteKind| {
+        let mut b = src.to_vec();
+        b[off] = v;
+        RequestBody::decode(&b, k)
+    };
+    assert_eq!(kind(m(&r, 34, 65, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::Name));
+    assert_eq!(kind(m(&r, 107, 2, InviteKind::Reusable)), ErrorKind::ReservedNonZero);
+    assert_eq!(kind(m(&s, 108, 1, InviteKind::SingleUse)), ErrorKind::PaddingNonZero); // mac without flag
+    assert_eq!(kind(m(&r, 140, 47, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::TokenCount));
+    assert_eq!(kind(m(&s, 141, 1, InviteKind::SingleUse)), ErrorKind::PaddingNonZero);
+    assert_eq!(kind(m(&s, 911, 1, InviteKind::SingleUse)), ErrorKind::PaddingNonZero);
+    // token count 0 on a reusable link
+    let mut b = r.clone();
+    b[140] = 0;
+    b[141..909].fill(0);
+    assert_eq!(kind(RequestBody::decode(&b, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::TokenCount));
+}
+
+#[test]
+fn rejects_aks_and_vault() {
+    let good = aks(2, true).encode().unwrap();
+    common_rejections(&good, &|b| AddressKeySet::decode(b).map(|_| ()));
+    let m = |off: usize, v: u8| {
+        let mut b = good.clone();
+        b[off] = v;
+        AddressKeySet::decode(&b).map(|_| ())
+    };
+    let mut b = good.clone();
+    b[2..10].fill(0);
+    assert_eq!(kind(AddressKeySet::decode(&b)), ErrorKind::OutOfRange(Field::AksVersion));
+    assert_eq!(kind(m(82, 2)), ErrorKind::ReservedNonZero);
+    assert_eq!(kind(m(82, 0)), ErrorKind::PaddingNonZero); // intro key present without the flag
+    assert_eq!(kind(m(115, 6)), ErrorKind::OutOfRange(Field::MailboxCount));
+    assert_eq!(kind(m(116 + 2 * 32, 1)), ErrorKind::PaddingNonZero);
+    assert_eq!(kind(m(277, 1)), ErrorKind::PaddingNonZero);
+    let mut b = aks(0, false).encode().unwrap();
+    b[82] = 1;
+    assert_eq!(kind(AddressKeySet::decode(&b)), ErrorKind::OutOfRange(Field::IntroKey));
+
+    let blob = VaultBlob { kind: VaultKind::InMemory, slot: VaultSlot::Device, salt: [0; 16], nonce: pat(1), sealed: pat(2) }.encode();
+    common_rejections(&blob, &|b| VaultBlob::decode(b).map(|_| ()));
+    let mut b = blob.clone();
+    b[2] = 3;
+    assert_eq!(kind(VaultBlob::decode(&b)), ErrorKind::OutOfRange(Field::VaultKind));
+    let mut b = blob.clone();
+    b[3] = 0;
+    assert_eq!(kind(VaultBlob::decode(&b)), ErrorKind::OutOfRange(Field::VaultSlot));
+    let f = VaultFile { device_blob: blob.clone(), account_blob: blob.clone() }.encode().unwrap();
+    common_rejections(&f, &|b| VaultFile::decode(b).map(|_| ()));
+    let mut b = f.clone();
+    b[2..4].copy_from_slice(&0u16.to_be_bytes());
+    assert_eq!(kind(VaultFile::decode(&b)), ErrorKind::OutOfRange(Field::VaultBlobLen));
+    assert!(VaultFile { device_blob: vec![1; 513], account_blob: vec![1] }.encode().is_err());
+}
+
+#[test]
+fn new_decoders_never_panic_on_noise() {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    for len in [0usize, 1, 2, 30, 92, 278, 330, 912, 4870, 4912] {
+        for _ in 0..200 {
+            let v: Vec<u8> = (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 32) as u8
+                })
+                .collect();
+            let _ = InviteBundle::decode(&v);
+            let _ = InviteBundleSealed::decode(&v);
+            let _ = ContactRequest::decode(&v);
+            let _ = RequestBody::decode(&v, InviteKind::SingleUse);
+            let _ = RequestBody::decode(&v, InviteKind::Reusable);
+            let _ = AddressKeySet::decode(&v);
+            let _ = VaultBlob::decode(&v);
+            let _ = VaultFile::decode(&v);
+        }
+    }
+    assert_eq!(CONTACT_REQUEST_HEADER_LEN, 30);
+}

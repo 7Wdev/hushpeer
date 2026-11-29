@@ -1,0 +1,21 @@
+[package]
+name = "hp-identity"
+description = "Hushpeer identity: accounts, devices, manifests, invites, requests, blocking (HLD §5; docs/spec/M1a-store-and-identity.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hp-crypto = { workspace = true }
+hp-wire = { workspace = true }
+hp-platform = { workspace = true }
+hp-store = { workspace = true }
+rand_core = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }
+unicode-normalization = { workspace = true }
+unicode-security = { workspace = true }
+
+[dev-dependencies]
+hp-crypto = { workspace = true, features = ["test-rng"] }

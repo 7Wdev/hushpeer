@@ -108,11 +108,18 @@ impl XWingSecretKey {
         self.pk.clone()
     }
 
+    /// The X25519 scalar `sk_X`; reached only through the narrow functions of `ratchet.rs`.
+    pub(crate) fn x25519_secret(&self) -> &[u8; 32] {
+        &self.sk_x
+    }
+
     /// Draft §5.5. Infallible: ML-KEM rejects implicitly.
     pub fn decapsulate(&self, ct: &XWingCiphertext) -> SharedSecret {
         let (ct_m, ct_x) = split::<MLKEM768_CIPHERTEXT_LEN, 32>(&ct.0[..]);
-        let sk = MlKem768PrivateKey::from(*self.sk_m);
+        let mut sk = MlKem768PrivateKey::from(*self.sk_m);
         let mut ss_m = mlkem::decapsulate(&sk, &MlKem768Ciphertext::from(ct_m));
+        // libcrux's key type has no `Drop` and no zeroize (M1a spec §0.2): wipe the temporary.
+        wipe_mlkem_sk(&mut sk);
         let mut ss_x = StaticSecret::from(self.sk_x).diffie_hellman(&X25519Public::from(ct_x)).to_bytes();
         let pk_x = self.pk.x25519();
         let ss = combiner(&ss_m, &ss_x, &ct_x, &pk_x);
@@ -149,6 +156,12 @@ impl XWingPublicKey {
         x
     }
 
+    /// The X25519 half `pk_X` (bytes 1184..1216), for session setup and the first ratchet key
+    /// (HLD §6.1; M1b §2.2).
+    pub fn x25519_public(&self) -> [u8; 32] {
+        self.x25519()
+    }
+
     pub fn encapsulate<R: CryptoRng + ?Sized>(&self, rng: &mut R) -> (XWingCiphertext, SharedSecret) {
         let mut eseed = SecretBytes::<64>::zero();
         rng.fill_bytes(eseed.as_mut());
@@ -181,5 +194,30 @@ impl XWingCiphertext {
     }
     pub fn as_bytes(&self) -> &[u8; XWING_CIPHERTEXT_LEN] {
         &self.0
+    }
+}
+
+/// Overwrites a libcrux ML-KEM private key value in place. libcrux 0.0.12 does not wipe it.
+pub(crate) fn wipe_mlkem_sk(sk: &mut MlKem768PrivateKey) {
+    sk[0..].zeroize();
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+
+    #[test]
+    fn mlkem_temporary_is_wiped() {
+        let mut sk = MlKem768PrivateKey::from([0xA5u8; MLKEM768_SECRET_KEY_LEN]);
+        wipe_mlkem_sk(&mut sk);
+        assert!(sk.as_slice().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn mldsa_temporary_is_wiped() {
+        use crate::backend::MLDSA65SigningKey;
+        let mut sk = MLDSA65SigningKey::new([0x5Au8; crate::params::MLDSA65_SECRET_KEY_LEN]);
+        sk.as_mut_slice().zeroize();
+        assert!(sk.as_slice().iter().all(|&b| b == 0));
     }
 }

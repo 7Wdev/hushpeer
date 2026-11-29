@@ -1,0 +1,36 @@
+[package]
+name = "hp-identity-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Outside the main workspace (M0 spec §9.3).
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hp-identity = { path = ".." }
+hp-crypto = { path = "../../hp-crypto", features = ["test-rng"] }
+hp-wire = { path = "../../hp-wire" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "normalize_name"
+path = "fuzz_targets/normalize_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "accept_manifest"
+path = "fuzz_targets/accept_manifest.rs"
+test = false
+doc = false
+bench = false

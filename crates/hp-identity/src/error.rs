@@ -1,0 +1,66 @@
+//! Identity errors. None carries key material.
+
+use hp_store::StoreError;
+use hp_wire::WireError;
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum IdentityError {
+    /// A wire object failed to decode.
+    Wire(WireError),
+    /// `account_id` does not match the AIK, or not the expected account.
+    WrongAccountId,
+    /// A signature does not verify.
+    BadSignature,
+    /// A key does not decode.
+    BadKey,
+    /// More than 8 devices.
+    TooManyDevices,
+    /// More than 32 revoked devices.
+    TooManyRevoked,
+    /// A received manifest has a lower version than the stored one.
+    StaleVersion { stored: u64 },
+    /// A received manifest lists a device the stored manifest revoked.
+    RevivedDevice,
+    /// A prekey record for a device not in the manifest (ignored, not an error to the sender).
+    UnknownDevice,
+    /// A prekey record dated too far in the future.
+    FromFuture,
+    /// A display name, access word or passphrase outside its bounds.
+    InvalidInput(&'static str),
+    /// The invite is unknown, used, expired or revoked.
+    InviteNotOpen,
+    /// The stored account or device state is missing or malformed.
+    Corrupt(&'static str),
+    /// No account in this store.
+    NoAccount,
+    /// Signing failed (ML-DSA rejection sampling gave up; retry).
+    SigningFailed,
+    Store(StoreError),
+}
+
+impl core::fmt::Display for IdentityError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for IdentityError {}
+
+impl From<WireError> for IdentityError {
+    fn from(e: WireError) -> Self {
+        Self::Wire(e)
+    }
+}
+impl From<StoreError> for IdentityError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+impl From<hp_store::sql::Error> for IdentityError {
+    fn from(e: hp_store::sql::Error) -> Self {
+        Self::Store(StoreError::from(e))
+    }
+}
+
+pub type Result<T> = core::result::Result<T, IdentityError>;

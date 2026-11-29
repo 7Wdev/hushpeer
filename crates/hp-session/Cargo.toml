@@ -1,0 +1,27 @@
+[package]
+name = "hp-session"
+description = "Hushpeer end-to-end sessions: setup, Triple Ratchet, envelopes, fan-out, graph (HLD §6; docs/spec/M1b-session.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Deterministic generator, script parser and transcript writer of M1b §13 (tests, harness).
+testkit = []
+# The invite-mode SetupOpener for hp-identity (M1a section 6.5). Optional so that the pure session layer
+# does not depend on the store.
+opener = ["dep:hp-identity"]
+
+[dependencies]
+hp-crypto = { workspace = true }
+hp-wire = { workspace = true }
+hp-identity = { workspace = true, optional = true }
+rand_core = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+hp-crypto = { workspace = true, features = ["test-rng"] }
+hp-platform = { workspace = true }
+hp-store = { workspace = true }
+hp-session = { path = ".", features = ["testkit", "opener"] }

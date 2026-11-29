@@ -24,7 +24,24 @@ SEEDS = {
     "prekey_record": ["prekey_record.hex"],
     "presence_plain": ["presence_plain_*.hex"],
     "presence_sealed": ["presence_sealed.hex"],
+    "invite_bundle": ["invite_bundle_single.hex", "invite_bundle_reusable.hex"],
+    "invite_bundle_sealed": ["invite_bundle_sealed.hex"],
+    "contact_request": ["contact_request_*.hex"],
+    "address_key_set": ["address_key_set_*.hex"],
+    "vault_blob": ["vault_blob.hex"],
+    "vault_file": ["vault_file.hex"],
+    "setup_message": ["setup_*.hex"],
+    "envelope": ["envelope_*.hex"],
+    "ratchet_header": ["ratchet_header.hex"],
+    "device_message": ["dm_*.hex"],
+    "content_object": ["content_*.hex"],
 }
+
+# ratchet_body: the target reads the piece count first.
+BODY_N_SEEDS = [("ratchet_body.hex", 3)]
+
+# request_body: the target reads a kind byte first (even = single-use, odd = reusable).
+BODY_SEEDS = [("request_body_single.hex", 0), ("request_body_reusable.hex", 1)]
 
 
 def main():
@@ -46,6 +63,22 @@ def main():
         print(f"{target}: {n} seeds")
         if n == 0:
             raise SystemExit(f"no seeds for {target}")
+    out = os.path.join(HERE, "corpus", "request_body")
+    os.makedirs(out, exist_ok=True)
+    for name, k in BODY_SEEDS:
+        with open(os.path.join(VEC, name), encoding="utf-8") as f:
+            data = bytes([k]) + bytes.fromhex("".join(f.read().split()))
+        with open(os.path.join(out, "seed-" + name), "wb") as f:
+            f.write(data)
+    print(f"request_body: {len(BODY_SEEDS)} seeds")
+    out = os.path.join(HERE, "corpus", "ratchet_body")
+    os.makedirs(out, exist_ok=True)
+    for name, k in BODY_N_SEEDS:
+        with open(os.path.join(VEC, name), encoding="utf-8") as f:
+            data = bytes([k]) + bytes.fromhex("".join(f.read().split()))
+        with open(os.path.join(out, "seed-" + name), "wb") as f:
+            f.write(data)
+    print(f"ratchet_body: {len(BODY_N_SEEDS)} seeds")
 
 
 if __name__ == "__main__":

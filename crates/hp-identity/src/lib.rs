@@ -1,0 +1,26 @@
+//! Hushpeer identity layer (HLD §5; `docs/spec/M1a-store-and-identity.md`).
+//!
+//! - [`keys`]: derivations from `root_seed`, random device keys.
+//! - [`manifest`], [`prekey`]: device manifests and signed prekeys.
+//! - [`invite`]: invite derivations, bundle, request work and postage.
+//! - [`lanes`]: tokens, access word, lanes, eviction, flood detection (pure, `now_ms`).
+//! - [`aks`]: address key sets and rotation batching.
+//! - [`names`], [`safety`]: display names and the safety code.
+//! - [`account`]: everything above persisted through `hp-store`.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+pub mod account;
+pub mod aks;
+pub mod error;
+pub mod invite;
+pub mod keys;
+pub mod lanes;
+pub mod manifest;
+pub mod names;
+pub mod prekey;
+pub mod safety;
+
+pub use account::{Account, IdentityEvent, OpenedSetup, RequestOutcome, SetupKeys, SetupOpener};
+pub use error::{IdentityError, Result};

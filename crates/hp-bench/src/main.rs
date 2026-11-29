@@ -2,9 +2,13 @@
 //! (`docs/spec/M0-wire-and-crypto.md` §8). `--check` exits 1 if a gated primitive is slower than
 //! 3× its reference (HLD §4; M0 approval Q5). `--no-gate` prints the T1 table without pass/fail
 //! (for runs on cores the references were not measured on, such as the phone's cores 0–1).
-//! `--quick` skips T3 and T4.
+//! `--quick` skips T3 and T4. `--m1a-only` runs only the M1a rows (identity and storage,
+//! `src/m1a.rs`), `--m1b-only` only the M1b rows (sessions, `src/m1b.rs`); `--dir <path>` sets their scratch directory (default: the OS temp directory).
 
 #![forbid(unsafe_code)]
+
+mod m1a;
+mod m1b;
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -292,6 +296,15 @@ fn main() {
     }
     let arm = cfg!(target_arch = "aarch64");
     println!("hp-bench  target {}-{}  lattice backend: {}", std::env::consts::ARCH, std::env::consts::OS, hp_crypto::lattice_backend());
+    let dir = args.iter().position(|a| a == "--dir").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    if args.iter().any(|a| a == "--m1a-only") {
+        m1a::run(&dir);
+        return;
+    }
+    if args.iter().any(|a| a == "--m1b-only") {
+        m1b::run(&dir);
+        return;
+    }
     println!();
     println!("T1  primitive costs, µs per call (single thread; median of 15 batches unless stated)");
     let rows = t1();
@@ -324,6 +337,8 @@ fn main() {
     println!("  stateless PQ onion layer: X-Wing ciphertext 1120 B per hop, 3360 B for 3 hops, against a 512 B S frame (491 B body)");
     println!("  = {} S frames per hop just for the KEM; hybrid signature 3373 B = {} S frames", 1120usize.div_ceil(491), 3373usize.div_ceil(491));
     println!("  symmetric per cell and hop (ChaCha20-Poly1305 over a 1024 B cell): {:.2} µs", us("ChaCha20-Poly1305 seal 1024 B cell"));
+    m1a::run(&dir);
+    m1b::run(&dir);
     if !quick {
         t3();
         t4();

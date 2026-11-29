@@ -1,0 +1,17 @@
+[package]
+name = "hp-platform"
+description = "Hushpeer OS-service traits (HLD §15); M1: KeyVault with in-memory and passphrase vaults (docs/spec/M1a-store-and-identity.md §2.2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hp-crypto = { workspace = true }
+hp-wire = { workspace = true }
+rand_core = { workspace = true }
+unicode-normalization = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+hp-crypto = { workspace = true, features = ["test-rng"] }

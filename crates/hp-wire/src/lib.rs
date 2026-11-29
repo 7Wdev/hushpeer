@@ -18,15 +18,18 @@ pub mod consts;
 pub mod endpoint;
 pub mod error;
 pub mod frame;
+pub mod identity;
 pub mod invite;
 pub mod manifest;
 pub mod presence;
+pub mod session;
 
 pub use bundle::{Bundle, BundleFields, BundleKind, Payload, SymbolPayload};
 pub use codec::{Reader, Writer};
 pub use endpoint::Endpoint;
 pub use error::{ErrorKind, Field, Result, WireError};
 pub use frame::{Frame, FrameSize};
+pub use identity::{AddressKeySet, ContactRequest, InviteBundle, InviteBundleSealed, MailboxRows, RequestBody, SecretKey32, VaultBlob, VaultFile, VaultKind, VaultSlot};
 pub use invite::{Hints, Invite, InviteKind, InviteSeed};
 pub use manifest::{DeviceEntry, Manifest, PrekeyRecord};
 pub use presence::{Anchor, NatClass, PresencePlain, PresenceSealed};

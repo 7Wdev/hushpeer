@@ -96,3 +96,94 @@ test = false
 doc = false
 bench = false
 
+
+[[bin]]
+name = "invite_bundle"
+path = "fuzz_targets/invite_bundle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "invite_bundle_sealed"
+path = "fuzz_targets/invite_bundle_sealed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "contact_request"
+path = "fuzz_targets/contact_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request_body"
+path = "fuzz_targets/request_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "address_key_set"
+path = "fuzz_targets/address_key_set.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vault_blob"
+path = "fuzz_targets/vault_blob.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vault_file"
+path = "fuzz_targets/vault_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "setup_message"
+path = "fuzz_targets/setup_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ratchet_header"
+path = "fuzz_targets/ratchet_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ratchet_body"
+path = "fuzz_targets/ratchet_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "device_message"
+path = "fuzz_targets/device_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "content_object"
+path = "fuzz_targets/content_object.rs"
+test = false
+doc = false
+bench = false
