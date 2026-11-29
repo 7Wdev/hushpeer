@@ -250,3 +250,114 @@ fn interest_filter_size() {
     assert!((170..=192).contains(&n), "{n} set positions for 48 tags");
     assert_eq!(r.listen_tags().len(), 48);
 }
+
+/// Sends route messages to `r` on `link` as link-control frames.
+fn feed(r: &mut Router, link: u64, msgs: Vec<hp_wire::route::RouteMsg>, seq0: u16, now: u64, rng: &mut TestRng) {
+    for (k, m) in msgs.into_iter().enumerate() {
+        for p in hp_wire::route::split(&m, seq0 + k as u16, FrameSize::S.cap()).unwrap() {
+            let pt = hp_wire::Frame::Control(p.encode().unwrap()).encode(FrameSize::S).unwrap();
+            r.step(Input::Frame { link, plaintext: pt }, now, rng);
+        }
+    }
+}
+
+#[test]
+fn junk_pushes_only_evict_gossip_entries() {
+    use hp_wire::route::{Hello, RouteMsg};
+    let mut rng = TestRng::seeded(8);
+    let mut a = node(1, vec![]);
+    // three real acks in the main table: own bundles acked by a verified secret
+    let secrets: Vec<[u8; 16]> = (0..3u8).map(|i| [100 + i; 16]).collect();
+    for (i, s) in secrets.iter().enumerate() {
+        let x = bundle([rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), commit_of(s)], i as u8, 8, 2, T0);
+        a.step(Input::Own { bundle: x, ack_secret: Some(*s) }, T0, &mut rng);
+        a.step(Input::OracleAck { ack_secret: *s }, T0, &mut rng);
+    }
+    assert_eq!(a.acks().len(), 3);
+    // one genuine gossip entry, then 25 000 junk secrets in pushes of 64
+    a.step(Input::LinkUp { link: 9, frame: FrameSize::S, link_secret: [9; 32], uplink: false, metered: false }, T0, &mut rng);
+    feed(&mut a, 9, vec![RouteMsg::Hello(Hello { period: T0 / 3_600_000, frame_m: false, uplink: false, metered: false, battery: 3, store_free_kib: 0 })], 0, T0, &mut rng);
+    let genuine = [7u8; 16];
+    feed(&mut a, 9, vec![RouteMsg::AckPush(vec![genuine])], 1, T0, &mut rng);
+    assert!(a.knows_ack(&commit_of(&genuine)), "a pushed secret enters the gossip table");
+    let mut seq = 2u16;
+    let mut x = 0u64;
+    for _ in 0..(25_000 / 64) {
+        let push: Vec<[u8; 16]> = (0..64).map(|_| {
+            x += 1;
+            let mut s = [0u8; 16];
+            s[..8].copy_from_slice(&x.to_be_bytes());
+            s
+        }).collect();
+        feed(&mut a, 9, vec![RouteMsg::AckPush(push)], seq, T0 + 1_000, &mut rng);
+        seq += 1;
+    }
+    assert_eq!(a.acks().len(), 3, "junk never touches the main table");
+    assert!(secrets.iter().all(|s| a.knows_ack(&commit_of(s))));
+    assert_eq!(a.gossip_len(), 20_000, "gossip table capped");
+    assert!(!a.knows_ack(&commit_of(&genuine)), "the oldest gossip entry was pushed out: the worst case of E1");
+    // a pushed secret that matches a held bundle purges it and goes to the main table
+    let s = [55u8; 16];
+    let y = bundle([rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&s)], 77, 8, 2, T0);
+    let yid = *y.bundle_id();
+    a.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+    assert!(a.holds(&yid));
+    feed(&mut a, 9, vec![RouteMsg::AckPush(vec![s])], seq, T0 + 2_000, &mut rng);
+    assert!(!a.holds(&yid), "purged");
+    assert_eq!(a.acks().len(), 4, "promoted to the main table");
+}
+
+#[test]
+fn a_copy_received_by_an_online_device_is_terminal_on_radio() {
+    let mut rng = TestRng::seeded(9);
+    let (mut a, mut b, mut c) = (node(1, vec![]), node(2, vec![]), node(3, vec![]));
+    let x = bundle([dev_tag(9, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 3, 8, 2, T0);
+    let id = *x.bundle_id();
+    a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    // B is online: its link-up announces uplink, so A's G (or R) hands it a copy
+    for (r, up) in [(&mut a, false), (&mut b, true)] {
+        r.step(Input::LinkUp { link: 1, frame: FrameSize::S, link_secret: [7; 32], uplink: up, metered: false }, T0, &mut rng);
+    }
+    for _ in 0..50 {
+        let mut any = false;
+        for side in 0..2 {
+            let (x, y) = if side == 0 { (&mut a, &mut b) } else { (&mut b, &mut a) };
+            for o in x.step(Input::Pull { link: 1, max_frames: 100 }, T0, &mut rng) {
+                if let Output::Frame { plaintext, .. } = o {
+                    any = true;
+                    y.step(Input::Frame { link: 1, plaintext }, T0, &mut rng);
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    assert!(b.holds(&id), "the online neighbour got a copy");
+    // B (online) meets C later: the copy never leaves B by radio (no spray, focus, L or G)
+    for (r, up) in [(&mut b, true), (&mut c, false)] {
+        r.step(Input::LinkDown { link: 1 }, T0 + 5_000, &mut rng);
+        r.step(Input::LinkUp { link: 2, frame: FrameSize::S, link_secret: [8; 32], uplink: up, metered: false }, T0 + 5_000, &mut rng);
+    }
+    let mut moved = false;
+    for _ in 0..50 {
+        let mut any = false;
+        for side in 0..2 {
+            let (x, y) = if side == 0 { (&mut b, &mut c) } else { (&mut c, &mut b) };
+            for o in x.step(Input::Pull { link: 2, max_frames: 100 }, T0 + 5_000, &mut rng) {
+                match o {
+                    Output::Frame { plaintext, .. } => {
+                        any = true;
+                        y.step(Input::Frame { link: 2, plaintext }, T0 + 5_000, &mut rng);
+                    }
+                    Output::Event(RouteEvent::Transfer { bundle_id, .. }) if bundle_id == id && side == 0 => moved = true,
+                    _ => {}
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    assert!(!moved, "a via-gateway copy is terminal on radio");
+}

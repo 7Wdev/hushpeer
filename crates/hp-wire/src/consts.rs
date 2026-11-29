@@ -277,6 +277,10 @@ pub const ACK_TABLE_MAX: u32 = 50_000;
 pub const ACK_OFFER_MAX: u32 = 400;
 /// Ack requests per contact (M2 §4.4).
 pub const ACK_REQUESTS_MAX: u32 = 64;
+/// Secrets in one `AckPush` (M2 run-1 answer E1).
+pub const ACK_PUSH_MAX: u32 = 64;
+/// Gossip ack table entries (E1); oldest arrival dropped first.
+pub const ACK_GOSSIP_MAX: u32 = 20_000;
 /// Bundle ids in a summary vector (M2 §3.6).
 pub const SUMMARY_MAX: u32 = 2_000;
 /// Bloom filters of ack offers and summary vectors (M2 §3.6).

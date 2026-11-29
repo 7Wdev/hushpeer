@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-29 (orchestrator: M2 first A1 run missed both gates; decisions E1–E4 in `docs/spec/M2-run1-answers.md` sent to the implementor; committed and pushed).
+Last updated: 2026-11-30 (orchestrator: M2 checkpoint 3: the tx gates pass, the delivery gates still miss by 1.6 and 0.1 points; decisions F1–F2 in `docs/spec/M2-run2-answers.md` sent to the implementor; M1 phone benchmarks done; committed and pushed).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -140,15 +140,13 @@ The human owner relays between the two and makes product decisions. When the imp
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-1. **Implementor, M2 build, in progress.** Spec approved with C1–C5 (`docs/spec/M2-approval.md`). `hp-route` and `hp-sim` are built (checkpoints 1 and 2 committed). **The first A1 run missed both gates:**
-   - 0% online: 95.5% delivered, 45.3 tx/msg (gossip acks 25.3);
-   - 30% online: 99.7% delivered at 259 tx/msg, from the gateway case running away.
-
-   The orchestrator's answers are in `docs/spec/M2-run1-answers.md`: verifiable ack gossip (E1), terminal gateway copies (E2), an oracle ack board (E3), and four sim-only diagnostics for the 0% gap (E4). Next: implement E1–E3, run E4, re-run A1, report to `orch`.
+1. **Implementor, M2 build, in progress.** Spec approved with C1–C5 (`docs/spec/M2-approval.md`) and amended by E1–E4 (`docs/spec/M2-run1-answers.md`).
+   - A1, run 2 (checkpoint 3): **the tx gates pass** (25.8 tx/msg at 0% online, 20.2 at 30%). **The delivery gates fail:** 95.4% against ≥ 97%, and 97.9% against ≥ 98%.
+   - Next (`docs/spec/M2-run2-answers.md`): F1 (an explicit `GatewayIds` message, so only gateway copies are terminal) and F2 (three more sim-only diagnostics). Their decision rule is fixed in advance; if nothing closes the gap, the owner decides on the gates.
 
 2. **Reference session:** idle.
 3. **Orchestrator** reviews the M2 report.
-4. **Phone benchmarks** (open item 10): when the phone is back on adb.
+4. Phone benchmarks of M1 (open item 10): done 2026-11-30; results in the implementor's M2 checkpoint 3 and to be copied into `docs/reports/M1.md`.
 
 ## Open items the next people must know
 

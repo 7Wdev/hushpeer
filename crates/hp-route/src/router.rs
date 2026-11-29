@@ -10,7 +10,7 @@ use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
 use crate::params::RouteParams;
-use crate::store::{Admit, AckTable, From, Held, Quotas, StoreKind, Stores};
+use crate::store::{Admit, AckTable, From, GossipTable, Held, Quotas, StoreKind, Stores};
 
 pub type LinkId = u64;
 
@@ -92,6 +92,7 @@ pub enum RouteEvent {
     Purged { bundle_id: [u8; 16] },
     AckRequests { n: usize },
     AckVerified { n: usize },
+    AckPushed { n: usize },
     MsgSent { msg_type: u8, bytes: usize },
 }
 
@@ -161,6 +162,10 @@ pub struct Router {
     now_ms: u64,
     /// Links whose transfer plan must be built at the next pull (it draws shuffle keys).
     plan_needed: BTreeSet<LinkId>,
+    /// E1: pushed acks that matched nothing held yet.
+    gossip: GossipTable,
+    /// E2: bundles this carrier has G'd, by `bundle_id` (once per carrier).
+    uplinked_ids: BTreeSet<[u8; 16]>,
 }
 
 fn epoch_of(ms: u64) -> u64 {
@@ -196,6 +201,8 @@ impl Router {
             salts: BTreeMap::new(),
             now_ms,
             plan_needed: BTreeSet::new(),
+            gossip: GossipTable::default(),
+            uplinked_ids: BTreeSet::new(),
         }
     }
 
@@ -211,6 +218,10 @@ impl Router {
     pub fn acks(&self) -> &AckTable {
         &self.acks
     }
+    /// Fill of the heard sketch's current bucket, percent.
+    pub fn sketch_fill_pct(&self) -> u32 {
+        self.sketch.buckets.first().map(|(_, f)| f.fill_pct()).unwrap_or(0)
+    }
     pub fn interest(&self) -> &BitFilter {
         &self.interest
     }
@@ -221,11 +232,21 @@ impl Router {
         self.stores.contains(id) || self.pending_session.contains_key(id)
     }
     pub fn knows_ack(&self, commit: &[u8; 8]) -> bool {
-        self.acks.contains(commit)
+        self.acks.contains(commit) || self.gossip.contains(commit)
+    }
+    pub fn gossip_len(&self) -> usize {
+        self.gossip.len()
+    }
+    /// E3: commits of the held bundles not yet acknowledged (for the oracle's ack board).
+    pub fn held_commits(&self) -> Vec<[u8; 8]> {
+        let mut v: Vec<[u8; 8]> = self.stores.held.values().map(|h| h.commit()).filter(|c| !self.acks.contains(c)).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
     /// The verified (or own produced) ack secret for `commit`, if held.
     pub fn ack_secret(&self, commit: &[u8; 8]) -> Option<[u8; 16]> {
-        self.acks.secret(commit)
+        self.acks.secret(commit).or_else(|| self.gossip.secret(commit))
     }
 
     fn salt(&mut self, period: u64) -> SecretBytes<32> {
@@ -295,7 +316,14 @@ impl Router {
     }
 
     fn rebuild_interest(&mut self, period: u64) {
-        let tags = self.listen_tags();
+        let mut tags = self.listen_tags();
+        if self.p.diag_no_account_in_filter
+            && let Some(own) = &self.own
+        {
+            let e = self.tags_epoch;
+            let acct: Vec<[u8; 8]> = (0..self.p.listen_epochs).map(|k| tag(&own.tag_key, TagKind::Account, e.saturating_sub(k))).collect();
+            tags.retain(|t| !acct.contains(t));
+        }
         let salt = self.salt(period);
         let mut f = BitFilter::new(15);
         for t in &tags {
@@ -383,6 +411,7 @@ impl Router {
         }
         let now_min = min_of(now_ms);
         self.acks.expire(now_min);
+        self.gossip.expire(now_ms, self.p.gossip_life_ms);
         // case P by expiry (stored expiry, C3)
         let expired: Vec<[u8; 16]> = self.stores.held.iter().filter(|(_, h)| h.stored_expiry_min <= now_min).map(|(id, _)| *id).collect();
         for id in expired {
@@ -480,7 +509,9 @@ impl Router {
 
     fn queue_offer(&mut self, link: LinkId) {
         let Some(k) = self.links.get(&link) else { return };
-        let commits = self.acks.newest(self.p.ack_offer_max);
+        let mut commits = self.acks.newest(self.p.ack_offer_max);
+        let room = self.p.ack_offer_max - commits.len();
+        commits.extend(self.gossip.newest(room).into_iter().map(|(c, _)| c));
         let b = bloom_build(&k.salt, commits.iter().map(|c| &c[..]));
         let v = self.acks.version;
         if let Some(k) = self.links.get_mut(&link) {
@@ -627,6 +658,33 @@ impl Router {
                     out.push(Output::Event(RouteEvent::AckRequests { n: want.len() }));
                     self.queue_msg(link, RouteMsg::AckRequest(want.into_iter().map(|(_, c)| c).collect()));
                 }
+                // E1: push the secrets the peer's offer lacks, newest first
+                let offer = self.links.get(&link).and_then(|k| k.peer.ack_offer.clone());
+                if let (Some(offer), Some(salt)) = (offer, self.links.get(&link).map(|k| SecretBytes::<32>::from_array(*k.salt.expose_secret()))) {
+                    let mut push: Vec<[u8; 16]> = Vec::new();
+                    for c in self.acks.newest(self.p.ack_table_max) {
+                        if push.len() >= self.p.ack_push_max {
+                            break;
+                        }
+                        if !bloom_test(&salt, &offer, &c)
+                            && let Some(s) = self.acks.secret(&c)
+                        {
+                            push.push(s);
+                        }
+                    }
+                    for (c, s) in self.gossip.newest(self.p.ack_gossip_max) {
+                        if push.len() >= self.p.ack_push_max {
+                            break;
+                        }
+                        if !bloom_test(&salt, &offer, &c) {
+                            push.push(s);
+                        }
+                    }
+                    if !push.is_empty() {
+                        out.push(Output::Event(RouteEvent::AckPushed { n: push.len() }));
+                        self.queue_msg(link, RouteMsg::AckPush(push));
+                    }
+                }
             }
             RouteMsg::AckRequest(cs) => {
                 let mut reply = Vec::new();
@@ -634,13 +692,29 @@ impl Router {
                     if !self.take_token(link, now_ms) {
                         break;
                     }
-                    if let Some(s) = self.acks.secret(&c) {
+                    if let Some(s) = self.acks.secret(&c).or_else(|| self.gossip.secret(&c)) {
                         reply.push(s);
                     }
                 }
                 if !reply.is_empty() {
                     self.queue_msg(link, RouteMsg::AckReply(reply));
                 }
+            }
+            RouteMsg::AckPush(ss) => {
+                // E1: a pushed secret proves itself (H(secret) = commit); unmatched ones go to the
+                // gossip table, never to the main table
+                let mut n = 0;
+                for s in ss {
+                    if self.verify_ack(s, out) {
+                        n += 1;
+                    } else {
+                        let c = commit_of(&s);
+                        if !self.acks.contains(&c) {
+                            self.gossip.insert(c, s, now_ms, self.p.ack_gossip_max);
+                        }
+                    }
+                }
+                out.push(Output::Event(RouteEvent::AckVerified { n }));
             }
             RouteMsg::AckReply(ss) => {
                 let mut n = 0;
@@ -677,6 +751,7 @@ impl Router {
         if ids.is_empty() && !own {
             return false;
         }
+        self.gossip.remove(&c);
         let exp = ids.iter().filter_map(|id| self.stores.held.get(id)).map(|h| h.stored_expiry_min.max(h.bundle.expiry())).max().unwrap_or(min_of(self.now_ms) + 72 * 60);
         self.acks.insert(c, s, exp, self.p.ack_table_max);
         for id in ids {
@@ -711,7 +786,7 @@ impl Router {
         }
         let seq = self.stores.next_seq();
         let pb = postage_bits(b.bundle_id(), b.postage_nonce()) as u8;
-        let h = Held { copies: b.copies(), store: StoreKind::Own, stored_expiry_min: b.expiry(), from: From::Own, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), bundle: b };
+        let h = Held { copies: b.copies(), store: StoreKind::Own, stored_expiry_min: b.expiry(), from: From::Own, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, bundle: b };
         let q = self.quotas();
         let mut ev = Vec::new();
         let _ = self.stores.admit(id, h, &q, &mut ev);
@@ -732,7 +807,7 @@ impl Router {
         if self.holds(&id) {
             return refuse(out, "duplicate");
         }
-        if self.acks.contains(&b.tags()[4]) {
+        if self.acks.contains(&b.tags()[4]) || self.gossip.contains(&b.tags()[4]) {
             return refuse(out, "acked");
         }
         out.push(Output::Event(RouteEvent::Received { bundle_id: id, link }));
@@ -744,7 +819,10 @@ impl Router {
             Some(l) => From::Link(l),
             None => From::Internet,
         };
-        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: b.expiry(), from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), bundle: b };
+        // E2: a foreign bundle received over radio by an online device is terminal on radio. The
+        // receiver cannot tell case G from the others on the wire, so every such bundle is.
+        let online = link.and_then(|l| self.links.get(&l)).is_some_and(|k| k.uplink);
+        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: b.expiry(), from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), via_gateway: online && mine.is_none(), bundle: b };
         match mine {
             Some(Mine::OwnDevice) | Some(Mine::OwnAccount) => {
                 // C3: to the session whatever the header expiry; stored only if it fails
@@ -791,10 +869,12 @@ impl Router {
     fn decide(&self, id: &[u8; 16], h: &Held, link: LinkId, d_only: bool) -> Option<Case> {
         let now = self.now_ms;
         let k = self.links.get(&link)?;
-        if self.acks.contains(&h.commit()) || h.stored_expiry_min <= min_of(now) {
+        if self.acks.contains(&h.commit()) || self.gossip.contains(&h.commit()) || h.stored_expiry_min <= min_of(now) {
             return None;
         }
-        if h.from == From::Link(link) || now < h.eligible_at_ms {
+        // received over this link: no case applies, except F under the E4 diagnostic
+        let from_here = h.from == From::Link(link);
+        if (from_here && !self.p.focus_no_received_skip) || now < h.eligible_at_ms {
             return None;
         }
         if !d_only && k.peer.summary.as_ref().is_some_and(|s| bloom_test(&k.salt, s, id)) {
@@ -809,7 +889,7 @@ impl Router {
             ts.iter().any(|t| f.contains(&positions_with(&salt, t)))
         };
         // D
-        if mine.is_none() && peer_i(&tags) {
+        if mine.is_none() && peer_i(&tags) && !from_here {
             return Some(Case::D);
         }
         // D' (C2)
@@ -827,8 +907,12 @@ impl Router {
                 }
             }
         }
-        if d_only || mine.is_some() || h.bundle.hops_left() == 0 {
+        if d_only || mine.is_some() || h.bundle.hops_left() == 0 || h.via_gateway {
             return None;
+        }
+        if from_here {
+            // E4 diagnostic: only focus may go back over the link it came from
+            return self.focus(h, k, &tags).then_some(Case::F);
         }
         // L
         if let Some(r) = &k.peer.reach
@@ -841,7 +925,7 @@ impl Router {
             }
         }
         // G
-        if k.peer.hello.as_ref().is_some_and(|hh| hh.uplink) && !h.uplinked {
+        if k.peer.hello.as_ref().is_some_and(|hh| hh.uplink) && !self.uplinked_ids.contains(id) {
             let any_local = self.links.iter().any(|(l, kk)| {
                 let di = kk.peer.interest.as_ref().is_some_and(|(p, f)| {
                     let s = salt_key(*p);
@@ -865,14 +949,20 @@ impl Router {
             return Some(Case::R);
         }
         // F
-        if let Some((sk, _)) = &k.peer.sketch {
-            let a = self.sketch.recency(&tags);
-            let b = crate::filter::recency(sk, &tags);
-            if b < self.p.useful && b + self.p.focus_margin < a {
-                return Some(Case::F);
-            }
+        if self.focus(h, k, &tags) {
+            return Some(Case::F);
         }
         None
+    }
+
+    fn focus(&self, h: &Held, k: &Link, tags: &[[u8; 8]]) -> bool {
+        if h.copies != 1 {
+            return false;
+        }
+        let Some((sk, _)) = &k.peer.sketch else { return false };
+        let a = self.sketch.recency(tags);
+        let b = crate::filter::recency(sk, tags);
+        b < self.p.useful && b + self.p.focus_margin < a
     }
 
     fn build_plan(&mut self, link: LinkId, rng: &mut dyn CryptoRng) {
@@ -981,6 +1071,9 @@ impl Router {
                 Case::G => h.uplinked = true,
                 Case::R => h.copies -= give,
             }
+        }
+        if case == Case::G {
+            self.uplinked_ids.insert(*id);
         }
         if delete {
             self.stores.remove(id);

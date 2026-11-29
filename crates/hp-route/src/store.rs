@@ -55,6 +55,9 @@ pub struct Held {
     pub postage_bits: u8,
     /// Owner devices a non-acked bundle was handed to by D' (C2).
     pub handed: BTreeSet<usize>,
+    /// E2: received from a radio neighbour while this device is online; terminal on radio
+    /// (oracle exchange and case D to its own recipient only).
+    pub via_gateway: bool,
 }
 
 impl Held {
@@ -269,5 +272,65 @@ impl AckTable {
     /// Every entry (simulator's gossip comparison only).
     pub fn entries(&self) -> Vec<([u8; 16], u32)> {
         self.by_commit.values().map(|e| (e.0, e.1)).collect()
+    }
+}
+
+/// The gossip ack table (run-1 answer E1): pushed secrets that matched nothing held yet.
+/// `commit → (secret, arrival_ms)`; the oldest arrival is dropped first; an entry with no match
+/// expires after `BUNDLE_MAX_LIFETIME`.
+#[derive(Debug, Default)]
+pub struct GossipTable {
+    by_commit: BTreeMap<[u8; 8], ([u8; 16], u64, u64)>,
+    by_seq: BTreeMap<u64, [u8; 8]>,
+    seq: u64,
+}
+
+impl GossipTable {
+    pub fn len(&self) -> usize {
+        self.by_commit.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.by_commit.is_empty()
+    }
+    pub fn contains(&self, c: &[u8; 8]) -> bool {
+        self.by_commit.contains_key(c)
+    }
+    pub fn secret(&self, c: &[u8; 8]) -> Option<[u8; 16]> {
+        self.by_commit.get(c).map(|e| e.0)
+    }
+    pub fn insert(&mut self, c: [u8; 8], s: [u8; 16], now_ms: u64, max: usize) {
+        if self.by_commit.contains_key(&c) {
+            return;
+        }
+        self.seq += 1;
+        self.by_commit.insert(c, (s, now_ms, self.seq));
+        self.by_seq.insert(self.seq, c);
+        while self.by_commit.len() > max {
+            let Some((&q, &oc)) = self.by_seq.iter().next() else { break };
+            self.by_seq.remove(&q);
+            self.by_commit.remove(&oc);
+        }
+    }
+    pub fn remove(&mut self, c: &[u8; 8]) {
+        if let Some((_, _, q)) = self.by_commit.remove(c) {
+            self.by_seq.remove(&q);
+        }
+    }
+    pub fn expire(&mut self, now_ms: u64, life_ms: u64) {
+        while let Some((&q, &c)) = self.by_seq.iter().next() {
+            let Some(&(_, at, _)) = self.by_commit.get(&c) else {
+                self.by_seq.remove(&q);
+                continue;
+            };
+            if now_ms.saturating_sub(at) <= life_ms {
+                break;
+            }
+            self.by_seq.remove(&q);
+            self.by_commit.remove(&c);
+        }
+    }
+    /// Newest first: `(commit, secret)`.
+    pub fn newest(&self, n: usize) -> Vec<([u8; 8], [u8; 16])> {
+        self.by_seq.values().rev().take(n).filter_map(|c| self.by_commit.get(c).map(|e| (*c, e.0))).collect()
     }
 }

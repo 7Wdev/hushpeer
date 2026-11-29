@@ -1,6 +1,6 @@
 # M2 spec — `hp-route` and `hp-sim`: blinded routing in a deterministic simulator
 
-Status: **approved with corrections C1–C5** (`docs/spec/M2-approval.md`, 2026-11-29); the corrections are applied below and marked *(C<n>)*. Q3–Q12 are approved as proposed. Brief: `docs/briefs/M2-route-sim.md`. Binding inputs: the brief's decisions 1–10, `docs/spec/M2-step0-answers.md` (A–D and the smaller points), `HLD.md` §6.3, §7.4, §8, §9.1, §16 (row M2), §17, and `docs/ALGORITHMS.md` §0.1, §1–§6 and §16. Step 0 is reported in `docs/reports/M2-step0.md`.
+Status: **approved with corrections C1–C5** (`docs/spec/M2-approval.md`, 2026-11-29); the corrections are applied below and marked *(C<n>)*. Q3–Q12 are approved as proposed. **Amended after the first A1 run by `docs/spec/M2-run1-answers.md` (E1–E4)**, marked *(E<n>)*; the amendments are collected in §16. Brief: `docs/briefs/M2-route-sim.md`. Binding inputs: the brief's decisions 1–10, `docs/spec/M2-step0-answers.md` (A–D and the smaller points), `HLD.md` §6.3, §7.4, §8, §9.1, §16 (row M2), §17, and `docs/ALGORITHMS.md` §0.1, §1–§6 and §16. Step 0 is reported in `docs/reports/M2-step0.md`.
 
 Items marked ⚑ are choices made here where those documents are silent; each needs an explicit yes. §0.3 collects the questions.
 
@@ -204,6 +204,8 @@ Both sides, symmetric. All of it is counted against the link's byte budget.
 3. Each side answers an `AckRequest` with `AckReply`: the secrets for the requested commits that it holds, in request order. Commits it has no secret for are omitted.
 4. The asker hashes each secret, purges the matching bundles, and creates entries by rule (b) or (c). A secret that matches nothing it holds is dropped; nothing unverified is stored.
 
+5. *(E1)* After the peer's `AckOffer`, each side also sends `AckPush`: up to `ACK_PUSH_MAX` (64) secrets from its main and gossip tables whose commits are not in the peer's offer, main table first, each newest first. A received pushed secret that matches a held bundle (or an own secret) is verified as in step 4 (rules b, c). Otherwise it goes to the **gossip table** (§16).
+
 The exchange repeats on a standing link when the ack table gained entries (§6.6).
 
 ---
@@ -270,6 +272,7 @@ The exchange repeats on a standing link when the ack table gained entries (§6.6
 | `0x07` | `SketchRequest` | empty | |
 | `0x08` | `SketchReply` | `4 × (period u64 ‖ PositionSet (b = 14, or 13 on S))` | newest first |
 | `0x09` | `Reach` (`R1`) | `period u64 ‖ PositionSet (b = 14)` | §9 |
+| `0x0A` | `AckPush` *(E1)* | `n u16 ‖ n × secret (16)` | `n ≤ ACK_PUSH_MAX` |
 | other | — | rejected | |
 
 Every decoder rejects trailing bytes, out-of-range counts, `m_bits` not a multiple of 8 or outside `64..=SUMMARY_MAX·10` rounded, and unknown versions.
@@ -333,8 +336,9 @@ D' mailbox   A holds x as mailbox for owner o, and (§7.6, C2):
 L  live      some tag ∈ B.R1, B.R1 not saturated (fill ≤ REACH_SATURATION), and not mine(x)
                → send x with all copies;  delete x
 G  gateway   B.uplink, no tag of x matched D or L on any current neighbour of A,
-             (B unmetered or no unmetered uplink neighbour is connected), not x.uplinked, not mine(x)
-               → send x with copies 1;  x.uplinked = true
+             (B unmetered or no unmetered uplink neighbour is connected), A has not G'd this
+             bundle_id before (E2: once per carrier, not per copy), not mine(x)
+               → send x with copies 1;  record bundle_id as uplinked
 R  spray     x.copies > 1  and not mine(x)
                → give = floor(x.copies / 2);  send x with copies = give;  x.copies −= give
 F  focus     x.copies = 1  and not mine(x)
@@ -343,6 +347,8 @@ F  focus     x.copies = 1  and not mine(x)
 H  hold      otherwise
 ```
 
+- **Terminal copies** *(E2)*: a foreign bundle received over radio by an online device (one whose link-up announced `uplink`) is flagged `via_gateway`. Such a copy takes part only in the oracle exchange (§12.6) and in case D; L, G, R and F never apply to it. *Reading:* the receiver cannot tell case G from the other cases on the wire, so every such bundle is flagged.
+- **P with gossip** *(E1)*: case P and admission also refuse a bundle whose commit is in the gossip table.
 - **`hops_left`**: a transfer by D, L, G, R or F sends `hops_left − 1`. A bundle with `hops_left = 0` is sent only by D and D'.
 - **Effect timing.** A case's effect on `copies`, deletion and flags happens when the bundle frame is sent within the budget (§6.5). A transfer still queued when the link drops has no effect.
 
@@ -558,6 +564,7 @@ hp-sim scale     [--devices 2000]
   - a mailbox `a` hands `x` only to the online owner's devices (§7.6).
 - **Case G.** A bundle received by an online device through case G enters this exchange in the same step.
 - **Counting.** Each hand-over is one transmission. A lookup that finds nothing is free; the holder waits.
+- **Ack board** *(E3)*: an online recipient posts each ack it produces to the oracle's ack board, keyed by commit. At each oracle exchange, every online device looks up the commits of the bundles it holds and purges every bundle whose secret comes back (rule b). Posts and lookups are counted separately and are not transmissions. Radio carriers learn those acks from online neighbours through E1.
 
 ### 12.7 Symbol bundles (check 4)
 
@@ -626,6 +633,8 @@ hp-sim scale     [--devices 2000]
 |---|---|---|
 | `ACK_SECRET_LEN` / `ACK_COMMIT_LEN` | 16 B / 8 B | §4 |
 | `MAILBOX_HOLD_EPOCHS` | 31 | §3.3, C4 |
+| `ACK_PUSH_MAX` | 64 | §4.4, E1 |
+| `ACK_GOSSIP_MAX` | 20 000 | §16, E1 |
 | `ACK_TABLE_MAX` | 50 000 | §4.3 (ALGORITHMS §6) |
 | `ACK_OFFER_MAX` | 400 | §4.4 |
 | `ACK_REQUESTS_MAX` | 64 per contact | §4.4 |
@@ -680,3 +689,28 @@ Sim-only values, which live in `hp-sim` and not in `consts.rs`: `SIM_BT_BYTES_PE
 3. `hp-route`: tags and filters, sketch, acks, stores, forwarding, contact procedure, `Router`.
 4. `hp-sim`: the run-setup port with its spike hash, links, oracle, metrics, wire tap, checks, binary.
 5. The acceptance runs of the brief, step 3.
+
+---
+
+## 16. Amendments after the first A1 run (`docs/spec/M2-run1-answers.md`)
+
+**E1. Verifiable ack gossip.**
+- `AckPush` (§6.2), sent after the two `AckOffer`s (§4.4 step 5).
+- **The gossip table** holds `commit → (secret, arrival)`, at most `ACK_GOSSIP_MAX` (20 000) entries, oldest arrival dropped first. An entry with no match expires after `BUNDLE_MAX_LIFETIME`. It serves case P, admission, the node's own offers (after the main table's entries, within `ACK_OFFER_MAX`), pushes and `AckReply`.
+- **Promotion.** An entry that matches a held bundle moves to the main table under rule (b), with that bundle's expiry.
+- **Junk** can push genuine gossip entries out, never main-table entries (tested). The request/reply exchange of §4.4 is unchanged.
+
+**E2. Copies received by G are terminal on radio** (§7.2):
+- the `via_gateway` flag, with the reading above;
+- `uplinked` per `bundle_id` at a carrier;
+- G is evaluated after S.
+
+**E3. The oracle's ack board** (§12.6).
+
+**E4. Sim-only diagnostics of the 0 %-online delivery gap**, each switchable separately (`RouteParams::with_diag`, sim feature only; production values unchanged):
+1. usefulness `b ≤ 2` (three buckets, as the spike's window);
+2. re-evaluation at every 10 s step;
+3. no mix delay;
+4. case F allowed back over the link the bundle came from (no `received_from` skip).
+
+Results are reported in `docs/reports/M2.md`. The production code changes only after the orchestrator's decision.

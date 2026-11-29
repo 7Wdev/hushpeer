@@ -60,11 +60,18 @@ pub struct Config {
     pub relay_quota: Option<u64>,
     /// Diagnostic: re-learn standing neighbours at each sketch rotation (off = production).
     pub relearn_standing: bool,
+    /// E4 diagnostics (off = production): usefulness `b ≤ 2`, re-evaluation every 10 s, no mix
+    /// delay, focus without the `received_from` skip.
+    pub diag_useful3: bool,
+    pub diag_reeval10: bool,
+    pub diag_no_mix: bool,
+    pub diag_focus_back: bool,
+    pub diag_no_account_filter: bool,
 }
 
 impl Config {
     pub fn a1(seed: u64, roam: f64, online: f64, mode: LinkMode, acks: AckRule) -> Self {
-        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false }
+        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false }
     }
 }
 
@@ -96,6 +103,14 @@ pub struct Metrics {
     /// Diagnostics of undelivered messages at the end: (messages, held by any node, held by one
     /// of its chosen mailboxes, total holders).
     pub undelivered_diag: (u64, u64, u64, u64),
+    /// E3: acks posted to the oracle's ack board, commit lookups, and purges they caused.
+    pub board_posts: u64,
+    pub board_lookups: u64,
+    pub board_hits: u64,
+    /// E1: secrets pushed.
+    pub acks_pushed: u64,
+    /// Mean fill of the heard sketch's current bucket at the end of each hour, percent.
+    pub sketch_fill: (f64, u64),
 }
 
 impl Metrics {
@@ -225,6 +240,8 @@ pub struct Sim {
     /// Diagnostic: first step at which each node received each message bundle.
     got_at: HashMap<(usize, usize), usize>,
     step: usize,
+    /// E3: the oracle's ack board, commit → secret.
+    board: HashMap<[u8; 8], [u8; 16]>,
 }
 
 fn now_of(true_ms: u64, off: i64) -> u64 {
@@ -260,7 +277,10 @@ impl Sim {
             .collect();
         // routers with their duties
         let mut params = RouteParams::production().with_min_postage(SIM_MIN_POSTAGE, SIM_MIN_POSTAGE);
-        params = params.with_relearn_standing(cfg.relearn_standing);
+        params = params.with_relearn_standing(cfg.relearn_standing).with_no_account_in_filter(cfg.diag_no_account_filter);
+        if cfg.diag_useful3 || cfg.diag_reeval10 || cfg.diag_no_mix || cfg.diag_focus_back {
+            params = params.with_diag(if cfg.diag_useful3 { 3 } else { 2 }, if cfg.diag_reeval10 { 10_000 } else { 30_000 }, if cfg.diag_no_mix { (0, 0) } else { (200, 2000) }, cfg.diag_focus_back);
+        }
         if let Some(q) = cfg.relay_quota {
             params = params.with_quotas(50 << 20, q, 100 << 20, 1 << 30);
         }
@@ -334,7 +354,7 @@ impl Sim {
             t
         });
         let msgs = setup.msgs.len();
-        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), step: 0 }
+        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), step: 0, board: HashMap::new() }
     }
 
     fn node_now(&self, i: usize, true_ms: u64) -> u64 {
@@ -414,6 +434,14 @@ impl Sim {
                             t.produced[j] = true;
                         }
                     }
+                    if ok
+                        && self.nodes[i].online
+                        && self.cfg.acks == AckRule::Production
+                        && let Some(a) = ack
+                    {
+                        self.board.insert(commit_of(&a), a);
+                        self.metrics.board_posts += 1;
+                    }
                     let input = if ok { Input::AckProduced { bundle_id, ack_secret: ack } } else { Input::DecryptFailed { bundle_id } };
                     let node = &mut self.nodes[i];
                     if let Some(r) = node.router.as_mut() {
@@ -459,6 +487,7 @@ impl Sim {
             RouteEvent::Refused { reason: "token bucket", .. } => self.metrics.token_refusals += 1,
             RouteEvent::AckRequests { n } => self.metrics.ack_requests += n as u64,
             RouteEvent::AckVerified { n } => self.metrics.acks_verified += n as u64,
+            RouteEvent::AckPushed { n } => self.metrics.acks_pushed += n as u64,
             _ => {}
         }
     }
@@ -541,6 +570,14 @@ impl Sim {
             // 6. oracle
             if self.cfg.online > 0.0 {
                 self.oracle(step_ms);
+            }
+            if t % 360 == 359 {
+                for n in &self.nodes {
+                    if let Some(r) = n.router.as_ref() {
+                        self.metrics.sketch_fill.0 += f64::from(r.sketch_fill_pct());
+                        self.metrics.sketch_fill.1 += 1;
+                    }
+                }
             }
             // 7. store invariant and fill
             for n in &self.nodes {
@@ -776,6 +813,20 @@ impl Sim {
                 continue;
             }
             let now = self.node_now(i, step_ms);
+            // E3: look up the commits of held bundles on the ack board; purge by rule (b)
+            if self.cfg.acks == AckRule::Production {
+                let commits = self.nodes[i].router.as_ref().map(|r| r.held_commits()).unwrap_or_default();
+                for c in commits {
+                    self.metrics.board_lookups += 1;
+                    if let Some(&s) = self.board.get(&c) {
+                        self.metrics.board_hits += 1;
+                        let node = &mut self.nodes[i];
+                        if let Some(r) = node.router.as_mut() {
+                            r.step(Input::OracleAck { ack_secret: s }, now, &mut node.rng);
+                        }
+                    }
+                }
+            }
             let Some(mut r) = self.nodes[i].router.take() else { continue };
             let handovers = {
                 let nodes = &self.nodes;
