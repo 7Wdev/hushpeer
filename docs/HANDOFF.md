@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-29 (orchestrator: M2 spec approved with corrections C1–C5 in `docs/spec/M2-approval.md`; build sent to the implementor; committed and pushed).
+Last updated: 2026-11-29 (orchestrator: M2 first A1 run missed both gates; decisions E1–E4 in `docs/spec/M2-run1-answers.md` sent to the implementor; committed and pushed).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -140,11 +140,11 @@ The human owner relays between the two and makes product decisions. When the imp
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-1. **Implementor, M2 build** (sent 2026-11-29): the spec `docs/spec/M2-route-sim.md` is approved with corrections C1–C5 (`docs/spec/M2-approval.md`). Apply them, mark the spec approved, build in the order of spec §15, run brief step 3, and report to `orch`.
+1. **Implementor, M2 build, in progress.** Spec approved with C1–C5 (`docs/spec/M2-approval.md`). `hp-route` and `hp-sim` are built (checkpoints 1 and 2 committed). **The first A1 run missed both gates:**
+   - 0% online: 95.5% delivered, 45.3 tx/msg (gossip acks 25.3);
+   - 30% online: 99.7% delivered at 259 tx/msg, from the gateway case running away.
 
-```
-The M2 spec is approved with corrections. Read docs/spec/M2-approval.md (C1-C5 and the answers), apply them to docs/spec/M2-route-sim.md and mark it approved. Then build in the order of spec §15 and run brief step 3 of docs/briefs/M2-route-sim.md. Report to the orchestrator: real output, failures first. Do not commit.
-```
+   The orchestrator's answers are in `docs/spec/M2-run1-answers.md`: verifiable ack gossip (E1), terminal gateway copies (E2), an oracle ack board (E3), and four sim-only diagnostics for the 0% gap (E4). Next: implement E1–E3, run E4, re-run A1, report to `orch`.
 
 2. **Reference session:** idle.
 3. **Orchestrator** reviews the M2 report.
