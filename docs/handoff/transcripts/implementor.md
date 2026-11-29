@@ -2855,3 +2855,238 @@ Starting with the repository state, since the orchestrator says my round-2 work 
 ## Assistant · 2026-11-29 18:12
 
 Up to date with `origin/main` (the untracked script isn't mine). Reading the new decisions:
+
+---
+
+## Assistant · 2026-11-29 18:15
+
+The benchmark already passes `&mut Device`, so it needs no change. Building and running the affected tests, with the device-blob vector regenerated for format `0x03`:
+
+---
+
+## Assistant · 2026-11-29 18:18
+
+The cap works as Q-R8 defines it. Now `transcripts.sha256`. First I regenerate the transcripts after these changes and take their checksums from the test:
+
+---
+
+## Assistant · 2026-11-29 18:19
+
+`sha256sum -c` confirms all 20 files. A stray `/tmp/x` from that command isn't needed; removing it. Then making the transcript test require the checksum file:
+
+---
+
+## Assistant · 2026-11-29 18:19
+
+The heredoc's escaping didn't match the file. Using the Edit tool instead:
+
+---
+
+## Assistant · 2026-11-29 18:19
+
+Folding D9, D10 and the Q-R8 implementation note into the spec (§11, §12 and §15):
+
+---
+
+## Assistant · 2026-11-29 18:20
+
+The exchange test's size line still talks about the graph and `seen_envelope` as parts of the blob, which is no longer true. Updating it to report the blob and the rows separately:
+
+---
+
+## Assistant · 2026-11-29 18:21
+
+The blob now stays between about 2 and 20 KB at 300, 1 000 and 3 000 messages. It varies with skipped keys and held items, and does not grow with the number of messages. Clippy next:
+
+---
+
+## Assistant · 2026-11-29 18:21
+
+Both are running in the background. Once they finish I'll run the desktop and phone benchmarks, update the report and the handoff, and message the orchestrator.
+
+---
+
+## Assistant · 2026-11-29 18:22
+
+I'm waiting on two background jobs. Telling the orchestrator, including the one thing I can't do:
+
+---
+
+## Assistant · 2026-11-29 18:22
+
+I sent the orchestrator a status update: D9 and D10 are built and pass locally, but the report isn't ready because two background jobs are still running.
+
+- **Windows:** the full test run, including the 13-minute crash test.
+- **WSL:** both session fuzz targets for 10 minutes each, then the phone build of the benchmark.
+
+Done so far:
+- **D9 (graph and `seen_envelope` out of `engine_state`):** both are now database rows. The blob stays at 2–20 KB at 300, 1 000 and 3 000 messages; the 10 000-message figure comes with the full run.
+- **D10 (wiping superseded keys):** the next tick at least 1 s later wipes them, and going to the background wipes at once. The test finds the old state inside the window and after a tick at +0.2 s, and not after a tick at +1 s or on background.
+- **Skipped-key cap:** the 4000-per-session cap (Q-R8) was missing from the Rust. It is now implemented and tested; no transcript changed.
+- **`transcripts.sha256`:** written from the Rust transcripts, and the transcript test now requires it and passes. All 20 hashes are the same as in round 2.
+- Clippy is clean.
+
+One thing I couldn't do: the orchestrator asked me to check that file against `reference/transcripts.sha256`. Your standing rule is not to read anything under `reference/`, and the permission check denied the read. I didn't work around it; I asked the orchestrator to run that comparison itself.
+
+Once the jobs finish I'll run the desktop and phone benchmarks, write Round 3 into `docs/reports/M1.md` and update `docs/HANDOFF.md`, then send the orchestrator the full report. Nothing is committed.
+
+---
+
+## Assistant · 2026-11-29 18:22
+
+The orchestrator confirms the two checksum files are identical, so there's nothing else to do until the jobs finish.
+
+---
+
+## User · 2026-11-29 18:32
+
+<task-notification>
+<task-id>bfdq9su7a</task-id>
+<tool-use-id>toolu_017ppGE7LyP2PvnxQFJr33SX</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bfdq9su7a.output</output-file>
+<status>completed</status>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m1-r3.sh &gt; ~/wsl-m1-r3.sh &amp;&amp; chmod +x ~/wsl-m1-r3.sh &amp;&amp; ~/wsl-m1-r3.sh'" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-29 18:32
+
+Both fuzz targets ran 601 s with no crash, and the phone binary is built (no NEON symbols). The phone run doesn't depend on the desktop's load, so running it now on core 7:
+
+---
+
+## Assistant · 2026-11-29 18:32
+
+No device is listed. Trying a reconnect once to the wireless-debugging address from the earlier runs:
+
+---
+
+## Assistant · 2026-11-29 18:33
+
+The phone is not reachable over adb (the connect attempt returned nothing and no device is listed). Wireless debugging probably changed its port. As instructed, I'm skipping the phone and will report that. Waiting for the Windows test run before the desktop benchmark.
+
+---
+
+## User · 2026-11-29 18:38
+
+<task-notification>
+<task-id>bxraqnl14</task-id>
+<tool-use-id>toolu_01CBXGsCiwGBUnZV8ZvFprVF</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bxraqnl14.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; export PATH="/c/Program Files/NASM:/c/Strawberry/perl/bin:$HOME/.cargo/bin:$PATH"; cargo test --release --no-fail-fast --workspace --exclude gpui-kit-material-color --exclude gpui-kit-material --exclude gpui-pre-mobile -- --nocapture 2&gt;&amp;1 | grep -E "Running|test result|FAILED|panicked|^error|healing|engine_state|persist points|crash runs|plaintext|secure_delete|transcripts" | grep -v "0 passed; 0 failed" | sed 's/(target[^)]*)//'; echo "exit ${PIPESTATUS[0]}"" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-29 18:38
+
+Everything passes. After 10 000 messages, `engine_state` is 2.3–19 KB per device, down from 2.85 MB. Now the desktop benchmark, on an idle machine:
+
+---
+
+## Assistant · 2026-11-29 18:42
+
+`session_state.hex` shows as modified again. Checking whether that's only line endings, as last time:
+
+---
+
+## Assistant · 2026-11-29 18:42
+
+Line endings only; restored, and the state tests pass. Sending the report to the orchestrator:
+
+---
+
+## Assistant · 2026-11-29 18:43
+
+Round 3 (D9 and D10) is done and reported to the orchestrator. The phone benchmark was skipped because the phone wasn't on adb, and nothing is committed.
+
+**Not done or changed:**
+- **Phone benchmark skipped.** `adb devices` lists nothing, and reconnecting to the earlier address (`10.0.0.22:41127`) fails. Wireless debugging has probably changed its port. The phone binary is built and can run as soon as the phone is back.
+- **Sending a text is slower than in round 1.** Encrypt plus database write takes about 1.9 ms on the desktop, against 1352 µs before.
+  - A send now takes two database commits: the step, then releasing its outgoing envelopes. Round 1's benchmark did both in one transaction, which a driver that only releases after the commit can't do.
+  - The release also opened a transaction when there was nothing to send. I fixed that, which brought receive plus write from 1994 µs back to about 1.22 ms.
+- **The skipped-key cap was missing from the Rust.** That is the limit of 4000 skipped keys per session (Q-R8). No script reaches it, which is why the transcripts agreed. I implemented and tested it; no transcript changed.
+- **The full crash test ran before that one-line release fix.** After the fix I re-ran every 10th persist point (82 runs), which passed.
+- **Linux tests were not re-run this round.**
+
+**Results:**
+- **D9 (graph out of the blob):** the graph and the duplicate-envelope list are now database rows. The per-device state blob is 2.3–19 KB after 10 000 messages (it was 2.85 MB), and it no longer grows with the number of messages.
+- **D10 (wiping superseded keys):** a commit inside the 1 s limit leaves the old state on disk. A tick 1 s later removes it, a tick at 0.2 s does not, and going to the background removes it at once. The raw chain key is in no file in any run.
+- **Checksums:** `docs/spec/m1-scripts/transcripts.sha256` is written, and the orchestrator confirmed it matches the reference's file. The transcript test now requires it and passes for all 20.
+- **Windows:** every test passes. The crash test ran 816 restarts, and the healing windows are as decided.
+- **Clippy:** clean on all seven `hp-*` crates.
+- **Fuzzing (WSL, 10 min each):** `receive_envelope` ran 291 495 inputs and `stored_state` 1 718 175, with no crash.
+- **Desktop benchmarks:** re-run. Apart from text sending, they match round 1; header decryption takes 3.85 ms for 2000 sessions, against the HLD's 4 ms.
+
+The orchestrator asked me to check `transcripts.sha256` against `reference/transcripts.sha256`. The permission check blocked that read under your rule against reading `reference/`, and I didn't work around it; the orchestrator did that comparison instead.
+
+The full write-up is the "Round 3" section of `docs/reports/M1.md`, and `docs/HANDOFF.md` is updated. Once the phone is reconnected, the benchmark can be run on its core 7.
+
+---
+
+## Assistant · 2026-11-29 18:43
+
+The tree is clean and up to date. Starting both runs: the full crash test on Windows and the Linux test run in WSL.
+
+---
+
+## Assistant · 2026-11-29 18:43
+
+Meanwhile, the handoff's open items: the two-commit send cost (accepted for M1) and the deferred phone benchmark.
+
+---
+
+## Assistant · 2026-11-29 18:44
+
+The handoff is updated. Waiting for the two runs.
+
+---
+
+## User · 2026-11-29 18:48
+
+<task-notification>
+<task-id>bl1dyows7</task-id>
+<tool-use-id>toolu_019cGvkQngeVX4WesTaTqXnK</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bl1dyows7.output</output-file>
+<status>completed</status>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m1-r4.sh &gt; ~/wsl-m1-r4.sh &amp;&amp; chmod +x ~/wsl-m1-r4.sh &amp;&amp; ~/wsl-m1-r4.sh'" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-29 18:49
+
+Linux passes completely, including a full 816-run crash test. Waiting for the Windows crash run.
+
+---
+
+## User · 2026-11-29 18:54
+
+<task-notification>
+<task-id>bn4bepjj7</task-id>
+<tool-use-id>toolu_01Y8v5Jvbg2XUysJS1d8xCQj</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bn4bepjj7.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; export PATH="/c/Program Files/NASM:/c/Strawberry/perl/bin:$HOME/.cargo/bin:$PATH"; git rev-parse --short HEAD; cargo test -p hp-session --release --test crash -- --nocapture 2&gt;&amp;1 | grep -E "persist points|crash runs|plaintext|panicked|test result|^error"" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-29 18:54
+
+Both pass. Recording them in the report and the handoff, then sending them to the orchestrator:
+
+---
+
+## Assistant · 2026-11-29 18:54
+
+Both re-runs the orchestrator asked for pass on the committed code (0de7104), and I've sent it the results for M1 acceptance.
+
+- **Full crash test (Windows):** passes. The test killed and restarted at all 408 save points, both before and after each commit (816 runs, 636 s). No message was lost, and no message text or key showed up in the database files.
+- **Linux tests (WSL):** every suite passes for the `hp-*` crates and `hushpeer-core`. That includes another full 816-run crash test and the check that all 20 transcripts match `transcripts.sha256`. The 10 000-message exchange reports the same state sizes as on Windows.
+
+The phone benchmarks are still deferred because the phone isn't on adb, and the handoff lists that as an open item. It also records that the two-commit cost of sending a text is accepted for M1, with batching left to `hp-node`.
+
+I added a "Final re-runs" section to `docs/reports/M1.md` and updated `docs/HANDOFF.md`. Those two doc edits are uncommitted; the orchestrator commits. M2 is not started.
