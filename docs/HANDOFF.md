@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-29 (orchestrator: M2 step 0 accepted and answered in `docs/spec/M2-step0-answers.md`; the implementor is writing the M2 spec; committed and pushed).
+Last updated: 2026-11-29 (orchestrator: M2 spec approved with corrections C1–C5 in `docs/spec/M2-approval.md`; build sent to the implementor; committed and pushed).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -129,22 +129,26 @@ The human owner relays between the two and makes product decisions. When the imp
       - ALGORITHMS §3 step 2's per-peer and Bloom-filter ack exchange cannot work with rotating link identities, and cannot carry verifiable acks.
     - Two gaps: an ack needs an expiry, and junk acks can flush the ack table.
     - The report proposes fixes. The spec waits for the orchestrator's decisions.
-  - Uncommitted: `spikes/route-sim/` (Cargo.toml, main.rs), `crates/hp-sim/`, `Cargo.toml`, `docs/reports/M2-step0.md`, this file.
+  - **Step 1 (spec): written; stopped for approval.** `docs/spec/M2-route-sim.md`, status "draft for approval".
+    - Deviations listed in its §0.1: mailbox tags per bundle rather than per copy (spray copies are identical bytes); the production heard sketch and positions differ from the spike's; cases L and G are new against the spike; acks by exchange, not gossip.
+    - Reading R1: the chunk device tag rotates by chunk index.
+    - Questions ⚑ Q1–Q12 in its §0.3, among them: the Bluetooth budget per link or per device; route messages in frame type 0x05 with a channel byte; `ack_secret` in the wire tap; the sim postage minimum; the eviction rank.
+    - No code beyond step 0 (`crates/hp-sim/src/model.rs`) is written.
 - **Git:** committed and pushed to `main` regularly by the orchestrator, including both sessions' work and this file. Transcript outputs are git-ignored (D5).
 
 ## Next action
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-1. **Implementor, M2 spec** (sent 2026-11-29): write `docs/spec/M2-route-sim.md` per brief step 1 with `docs/spec/M2-step0-answers.md`, then stop for the orchestrator's approval. The prompt that started step 0:
+1. **Implementor, M2 build** (sent 2026-11-29): the spec `docs/spec/M2-route-sim.md` is approved with corrections C1–C5 (`docs/spec/M2-approval.md`). Apply them, mark the spec approved, build in the order of spec §15, run brief step 3, and report to `orch`.
 
 ```
-M1 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M2-route-sim.md, and do step 0 of the brief. Report to the orchestrator (session "orch") before writing the spec. Do not commit; the orchestrator commits.
+The M2 spec is approved with corrections. Read docs/spec/M2-approval.md (C1-C5 and the answers), apply them to docs/spec/M2-route-sim.md and mark it approved. Then build in the order of spec §15 and run brief step 3 of docs/briefs/M2-route-sim.md. Report to the orchestrator: real output, failures first. Do not commit.
 ```
 
-2. **Reference session:** idle. M2 has no independent reference (its results are statistical).
-3. **Orchestrator** reviews the M2 spec.
-4. **Phone benchmarks** (open item 10): when the phone is back on adb, run the deferred M1b rows on core 7.
+2. **Reference session:** idle.
+3. **Orchestrator** reviews the M2 report.
+4. **Phone benchmarks** (open item 10): when the phone is back on adb.
 
 ## Open items the next people must know
 

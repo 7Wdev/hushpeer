@@ -81,7 +81,10 @@ A device with a full relay store decides everything about a new neighbour in und
 
 ```
 tag(key, kind, ctx, epoch) = BLAKE3_keyed(key, kind ‖ ctx ‖ u64_be(epoch))[0..8]  epoch = unix_time / 86400
-                             kind = "dev" (ctx = 16 B device_id) | "mbox" | "grp" (ctx empty), each a fixed-length ASCII code
+                             kind = "dev" (ctx = 16 B device_id) | "acct" | "mbox" | "grp" (ctx empty), each a fixed-length ASCII code
+                             "acct" is listened for by every device of the account; it carries only content chunks (M2 approval C1).
+                             Two devices of one account met within one salt hour share its 4 positions; they already share
+                             their mailbox-duty and group tags, so this links nothing new.
                              invite, reply and recovery tags are constants and do not use this function (HLD §5.3, §5.5)
 salt_key(period)           = BLAKE3_derive("hushpeer/v1/route/salt", u64_be(period))   period = unix_time / 3600
 positions(tag, period)     = let h = BLAKE3_keyed(salt_key(period), tag)
