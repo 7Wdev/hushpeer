@@ -39,6 +39,26 @@ pub const RECOVERY_DHT: Label = Label("hushpeer/v1/identity/recovery-dht");
 pub const SAFETY_CODE: Label = Label("hushpeer/v1/identity/safety-code");
 pub const SESSION_HINT: Label = Label("hushpeer/v1/session/hint");
 pub const SESSION_CONTENT: Label = Label("hushpeer/v1/session/content");
+// M1a spec §11.
+/// Main database key from the device master key.
+pub const STORE_DB_KEY: Label = Label("hushpeer/v1/store/db-key");
+/// Relay store key from the device master key.
+pub const STORE_RELAY_DB_KEY: Label = Label("hushpeer/v1/store/relay-db-key");
+/// Key of the sealed columns from the device master key.
+pub const STORE_COLUMN_KEY: Label = Label("hushpeer/v1/store/column-key");
+/// Challenge of the contact-request work puzzle.
+pub const REQUEST_PUZZLE: Label = Label("hushpeer/v1/invite/puzzle");
+// M1b spec §2.3.
+/// First-stage key of the setup's identity block (HKDF, M0 `kdf` convention).
+pub const SESSION_SETUP_ID: Label = Label("hushpeer/v1/session/setup-id");
+/// Message id (BLAKE3 derive-key).
+pub const SESSION_MESSAGE_ID: Label = Label("hushpeer/v1/session/message-id");
+/// Fragment object id.
+pub const SESSION_OBJECT_ID: Label = Label("hushpeer/v1/session/object-id");
+/// Content id from the content key (C4).
+pub const SESSION_CONTENT_ID: Label = Label("hushpeer/v1/session/content-id");
+/// Deterministic test generator of the M1 scripts (M1b §13.1). Test drivers only.
+pub const TEST_DRBG: Label = Label("hushpeer/v1/test/drbg");
 
 // HKDF labels, inside handshakes and ratchets (spec §5.3).
 pub const SESSION_SETUP: Label = Label("hushpeer/v1/session/setup");
@@ -65,8 +85,35 @@ pub const ALL: &[Label] = &[
     SAFETY_CODE,
     SESSION_HINT,
     SESSION_CONTENT,
+    STORE_DB_KEY,
+    STORE_RELAY_DB_KEY,
+    STORE_COLUMN_KEY,
+    REQUEST_PUZZLE,
+    SESSION_SETUP_ID,
+    SESSION_MESSAGE_ID,
+    SESSION_OBJECT_ID,
+    SESSION_CONTENT_ID,
+    TEST_DRBG,
     SESSION_SETUP,
 ];
+
+/// Triple Ratchet constants (M1b §2.3; step-0 answer A2): raw HKDF/HMAC info, no length prefix.
+pub mod ratchet {
+    pub const SPQR_PROTOCOL_INFO: &[u8] = b"hushpeer/v1/session/spqr";
+    pub const TR_PROTOCOL_INFO: &[u8] = b"hushpeer/v1/session/tr";
+    pub const BRAID_PROTOCOL_INFO: &[u8] = b"hushpeer/v1/session/braid_MLKEM768_SHA-256";
+    pub const RK_HE_INFO: &[u8] = b"hushpeer/v1/session/rk-he";
+    /// Signal's suffixes, verbatim (DR §7.2, Braid §2.2).
+    pub const CHAIN_START: &[u8] = b"Chain Start";
+    pub const CHAIN_ADD_EPOCH: &[u8] = b"Chain Add Epoch";
+    pub const SCKA_KEY: &[u8] = b":SCKA Key";
+    /// Hushpeer's suffix for KDF_SCKA_CK (A2).
+    pub const CHAIN_NEXT: &[u8] = b"Chain Next";
+    /// Hash-input domain prefixes of the setup transcript (M1b §3.2, §3.6); not KDF labels.
+    pub const TH1_PREFIX: &[u8] = b"hushpeer/v1/session/th1";
+    pub const TH_PREFIX: &[u8] = b"hushpeer/v1/session/th";
+    pub const SID_PREFIX: &[u8] = b"hushpeer/v1/session/sid";
+}
 
 /// Domain strings that are not Hushpeer labels (spec §5.4).
 pub mod external {

@@ -48,6 +48,13 @@ impl Ed25519PublicKey {
         &self.0
     }
 
+    /// The public key of the Ed25519 signing key with this 32-byte seed (RFC 8032 §5.1.5). Used
+    /// for keys derived from seeds: the recovery DHT key, the invite DHT and onion keys (M1a §4,
+    /// §6.1). Signing with them is M4.
+    pub fn from_seed(seed: &SecretBytes<32>) -> Self {
+        Self(SigningKey::from_bytes(seed.expose_secret()).verifying_key().to_bytes())
+    }
+
     /// RFC 8032 verification, strict variant (rejects small-order keys and `R`, non-canonical `S`).
     pub fn verify_strict(&self, msg: &[u8], sig: &Ed25519Signature) -> Result<(), CryptoError> {
         let vk = VerifyingKey::from_bytes(&self.0).map_err(|_| CryptoError::InvalidSignature)?;
@@ -263,9 +270,12 @@ impl HybridSigningKey {
         let ed_sig = self.ed.sign(&m).to_bytes();
         let mut rnd = [0u8; 32];
         rng.fill_bytes(&mut rnd);
-        let sk = MLDSA65SigningKey::new(*self.mldsa_sk);
-        let ml = mldsa::sign(&sk, &m, label.as_bytes(), rnd).map_err(|_| CryptoError::SigningFailed)?;
+        let mut sk = MLDSA65SigningKey::new(*self.mldsa_sk);
+        let ml = mldsa::sign(&sk, &m, label.as_bytes(), rnd);
+        // libcrux's key type has no `Drop` and no zeroize (M1a spec §0.2): wipe the temporary.
+        sk.as_mut_slice().zeroize();
         rnd.zeroize();
+        let ml = ml.map_err(|_| CryptoError::SigningFailed)?;
         let mut out = Box::new([0u8; HYBRID_SIGNATURE_LEN]);
         out[..ED25519_SIGNATURE_LEN].copy_from_slice(&ed_sig);
         out[ED25519_SIGNATURE_LEN..].copy_from_slice(ml.as_slice());

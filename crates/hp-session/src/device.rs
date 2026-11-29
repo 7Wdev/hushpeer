@@ -1,0 +1,667 @@
+//! One device's session layer (M1b §3.7, §6, §7, §8): its sessions, the hint index, held
+//! envelopes, fragments, content chunks and conversation graphs. Pure: time and randomness are
+//! passed in; output is a list of [`Event`]s in the order of M1b §13.5.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID, SESSION_OBJECT_ID};
+use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey};
+use hp_wire::consts::{
+    BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX, HINT_WINDOW, REQUEST_BODY_LEN, SETUP_RESEND,
+};
+use hp_wire::session::{ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode};
+use hp_wire::{ContactRequest, InviteKind, SecretKey32};
+use rand_core::CryptoRng;
+
+use crate::ec::HkKind;
+use crate::error::{SessionError, Trace};
+use crate::graph::{message_id, Graph, Node};
+use crate::session::{hint, Session, Status};
+use crate::setup::{self, SetupKeysB, SetupTo};
+
+/// A device known to this one (the M1 harness's verified contact list, C8; in the product, from
+/// verified manifests and prekey records).
+#[derive(Clone)]
+pub struct Known {
+    pub account: [u8; 32],
+    pub device_id: [u8; 16],
+    pub dik_pub: XWingPublicKey,
+    pub spk_id: u32,
+    pub spk_pub: XWingPublicKey,
+}
+
+/// Outputs and transcript records, in order. `Emit` carries the 408 B envelope inline: events
+/// are short-lived and boxing every envelope would cost an allocation per emitted message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum Event {
+    Key(String, Vec<u8>),
+    /// An envelope to release (`to = None`: for every recipient of the fan-out).
+    Emit { envelope: [u8; ENVELOPE_LEN], to: Option<[u8; 16]> },
+    Recv { tag: u64, result: &'static str },
+    Msg { conv: [u8; 32], id: [u8; 8], content: Vec<u8> },
+    NoSession { to: [u8; 16] },
+}
+
+struct Rec<'a>(&'a mut Vec<Event>);
+impl Trace for Rec<'_> {
+    fn key(&mut self, name: &str, v: &[u8]) {
+        self.0.push(Event::Key(name.to_string(), v.to_vec()));
+    }
+}
+
+pub(crate) struct FragState {
+    pub(crate) obj: u8,
+    pub(crate) count: u8,
+    pub(crate) total_len: u16,
+    pub(crate) parts: BTreeMap<u8, Box<[u8; FRAGMENT_DATA_LEN]>>,
+    pub(crate) arrived_ms: u64,
+    pub(crate) last_tag: u64,
+}
+
+pub(crate) struct PendingPointer {
+    pub(crate) ck: SecretBytes<32>,
+    pub(crate) content_hash: [u8; 32],
+    pub(crate) content_len: u32,
+    pub(crate) count: u16,
+    pub(crate) sender_account: [u8; 32],
+    pub(crate) sender_device: [u8; 16],
+    pub(crate) conv: [u8; 32],
+}
+
+pub struct Device {
+    pub account: [u8; 32],
+    pub device_id: [u8; 16],
+    pub(crate) dik: XWingSecretKey,
+    pub(crate) spk_id: u32,
+    pub(crate) spk: XWingSecretKey,
+    /// Invite pre-shared keys by prekey id (harness: invite mode uses the SPK as invite prekey).
+    pub psk: HashMap<u32, SecretBytes<32>>,
+    pub known: Vec<Known>,
+    pub sessions: Vec<Session>,
+    /// Setup bytes of sessions this device initiated, for re-sends (§3.7 rule 5).
+    pub(crate) setups: HashMap<[u8; 16], Vec<u8>>,
+    pub(crate) seen_env: BTreeSet<[u8; 16]>,
+    pub(crate) seen_setup: BTreeSet<[u8; 16]>,
+    pub(crate) hints: HashMap<[u8; 8], [u8; 16]>,
+    pub(crate) held: Vec<(u64, [u8; ENVELOPE_LEN], u64)>,
+    pub(crate) fragments: BTreeMap<[u8; 8], FragState>,
+    pub(crate) chunks: BTreeMap<[u8; 16], BTreeMap<u16, Box<[u8; CONTENT_CHUNK_DATA_LEN + 16]>>>,
+    pub(crate) pointers: BTreeMap<[u8; 16], PendingPointer>,
+    pub graphs: BTreeMap<[u8; 32], Graph>,
+    /// Conversations whose order changed since the last `take_changed`.
+    changed: BTreeSet<[u8; 32]>,
+    /// Envelopes decrypted (for statistics and tests).
+    pub decrypted: u64,
+    /// Blocked accounts (M1a §8.5): their messages are dropped after decryption and before
+    /// anything is stored.
+    pub blocked: BTreeSet<[u8; 32]>,
+    /// Messages dropped because of the blocklist.
+    pub dropped_blocked: u64,
+}
+
+fn object_id(obj: &[u8]) -> [u8; 8] {
+    *derive_key::<8>(&SESSION_OBJECT_ID, obj).expose_secret()
+}
+
+/// Splits an object into fragments (M1b §6.4).
+pub fn fragment(obj_type: u8, obj: &[u8]) -> Result<Vec<[u8; ENVELOPE_LEN]>, SessionError> {
+    let count = obj.len().div_ceil(FRAGMENT_DATA_LEN);
+    if count == 0 || count > 64 || obj.len() > u16::MAX as usize {
+        return Err(SessionError::TooLarge);
+    }
+    let id = object_id(obj);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut data = Box::new([0u8; FRAGMENT_DATA_LEN]);
+        let end = ((i + 1) * FRAGMENT_DATA_LEN).min(obj.len());
+        data[..end - i * FRAGMENT_DATA_LEN].copy_from_slice(&obj[i * FRAGMENT_DATA_LEN..end]);
+        let f = Fragment { obj: obj_type, object_id: id, index: i as u8, count: count as u8, total_len: obj.len() as u16, data };
+        out.push(Envelope::Fragment(f).encode()?);
+    }
+    Ok(out)
+}
+
+struct BKeys<'a> {
+    d: &'a Device,
+}
+impl SetupKeysB for BKeys<'_> {
+    fn prekey(&self, id: u32) -> Option<(XWingSecretKey, XWingPublicKey)> {
+        (id == self.d.spk_id).then(|| {
+            let s = XWingSecretKey::from_seed(SecretBytes::from_array(*self.d.spk.expose_seed()));
+            let p = s.public_key();
+            (s, p)
+        })
+    }
+    fn dik(&self) -> &XWingSecretKey {
+        &self.d.dik
+    }
+    fn initiator_dik(&self, account: &[u8; 32], device: &[u8; 16]) -> Option<XWingPublicKey> {
+        self.d.known.iter().find(|k| &k.account == account && &k.device_id == device).map(|k| k.dik_pub.clone())
+    }
+    fn own_account(&self) -> [u8; 32] {
+        self.d.account
+    }
+    fn own_device(&self) -> [u8; 16] {
+        self.d.device_id
+    }
+}
+
+impl Device {
+    pub fn new(account: [u8; 32], device_id: [u8; 16], dik: XWingSecretKey, spk_id: u32, spk: XWingSecretKey) -> Self {
+        Self {
+            account,
+            device_id,
+            dik,
+            spk_id,
+            spk,
+            psk: HashMap::new(),
+            known: Vec::new(),
+            sessions: Vec::new(),
+            setups: HashMap::new(),
+            seen_env: BTreeSet::new(),
+            seen_setup: BTreeSet::new(),
+            hints: HashMap::new(),
+            held: Vec::new(),
+            fragments: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            pointers: BTreeMap::new(),
+            graphs: BTreeMap::new(),
+            changed: BTreeSet::new(),
+            decrypted: 0,
+            blocked: BTreeSet::new(),
+            dropped_blocked: 0,
+        }
+    }
+
+    pub fn dik_public(&self) -> XWingPublicKey {
+        self.dik.public_key()
+    }
+    pub fn spk_public(&self) -> (u32, XWingPublicKey) {
+        (self.spk_id, self.spk.public_key())
+    }
+
+    /// `session_tick` (M1b §5.9): skipped keys past `SKIPPED_KEY_LIFETIME`, unsealed post-quantum
+    /// receive chains unused for that long, held envelopes and fragments past 72 h.
+    pub fn tick(&mut self, now_ms: u64) {
+        let life = hp_wire::consts::SKIPPED_KEY_LIFETIME.as_millis() as u64;
+        let ids: Vec<[u8; 16]> = self.sessions.iter().map(|s| s.id).collect();
+        for s in self.sessions.iter_mut() {
+            s.ec.skipped.retain(|_, (_, t)| now_ms < t.saturating_add(life));
+            s.spqr.skipped.retain(|_, (_, t)| now_ms < t.saturating_add(life));
+            let (re, se) = (s.spqr.receiving_epoch, s.spqr.sending_epoch);
+            for (e, c) in s.spqr.chains.iter_mut() {
+                if *e != re
+                    && *e != se
+                    && let Some(r) = &c.recv
+                    && now_ms >= r.last_used_ms.saturating_add(life)
+                {
+                    c.recv = None;
+                }
+            }
+        }
+        for id in ids {
+            self.reindex(id);
+        }
+        let held_life = BUNDLE_MAX_LIFETIME.as_millis() as u64;
+        self.held.retain(|(_, _, at)| now_ms < at.saturating_add(held_life));
+        self.fragments.retain(|_, f| now_ms < f.arrived_ms.saturating_add(held_life));
+    }
+
+    /// Blocks an account: its sessions are deleted and any later message from it is dropped
+    /// after decryption, before storage (M1a §8.5).
+    pub fn block(&mut self, account: [u8; 32]) {
+        self.blocked.insert(account);
+        let gone: Vec<[u8; 16]> = self.sessions.iter().filter(|s| s.peer_account == account).map(|s| s.id).collect();
+        self.sessions.retain(|s| s.peer_account != account);
+        self.hints.retain(|_, v| !gone.contains(v));
+    }
+
+    /// The session id this device would send in to a peer device (tests of §3.7, C5).
+    pub fn active_session(&self, account: &[u8; 32], device: &[u8; 16]) -> Option<[u8; 16]> {
+        self.active(account, device).map(|i| self.sessions[i].id)
+    }
+
+    /// Rebuilds the hint index of every session (after loading).
+    pub(crate) fn rebuild_hints(&mut self) {
+        let ids: Vec<[u8; 16]> = self.sessions.iter().map(|s| s.id).collect();
+        for id in ids {
+            self.reindex(id);
+        }
+    }
+
+    /// Adds an established session (benchmarks, tools); same rules as a setup that completed.
+    pub fn insert_session(&mut self, s: Session) {
+        self.add_session(s);
+    }
+
+    /// The session a hint points to (§6.3).
+    pub fn session_for_hint(&self, hint: &[u8; 8]) -> Option<[u8; 16]> {
+        self.hints.get(hint).copied()
+    }
+
+    /// Conversations whose order changed since the last call.
+    pub fn take_changed(&mut self) -> Vec<[u8; 32]> {
+        core::mem::take(&mut self.changed).into_iter().collect()
+    }
+
+    fn reindex(&mut self, sid: [u8; 16]) {
+        self.hints.retain(|_, v| *v != sid);
+        let Some(s) = self.sessions.iter().find(|s| s.id == sid) else { return };
+        let mut add = Vec::new();
+        if let Some(hk) = &s.ec.hkr {
+            for n in s.ec.nr..s.ec.nr.saturating_add(HINT_WINDOW) {
+                add.push(hint(hk, n));
+            }
+        }
+        if let Some(hk) = &s.ec.nhkr {
+            for n in 0..HINT_WINDOW {
+                add.push(hint(hk, n));
+            }
+        }
+        for (hk, n) in s.ec.skipped.keys() {
+            add.push(hint(&SecretBytes::from_array(*hk), *n));
+        }
+        for h in add {
+            self.hints.insert(h, sid);
+        }
+    }
+
+    fn add_session(&mut self, s: Session) {
+        let sid = s.id;
+        let (acc, dev) = (s.peer_account, s.peer_device);
+        self.sessions.push(s);
+        // a third session for the same peer device deletes the oldest retired (or oldest) one
+        let mut same: Vec<usize> = (0..self.sessions.len()).filter(|&i| self.sessions[i].peer_account == acc && self.sessions[i].peer_device == dev).collect();
+        if same.len() > hp_wire::consts::SESSIONS_PER_PEER_DEVICE as usize {
+            same.sort_by_key(|&i| (self.sessions[i].status != Status::Retired, self.sessions[i].created_ms, self.sessions[i].id));
+            let victim = self.sessions[same[0]].id;
+            self.sessions.retain(|s| s.id != victim);
+            self.hints.retain(|_, v| *v != victim);
+        }
+        self.reindex(sid);
+    }
+
+    /// The session used to send to a peer device (§3.7 rules 1 and 4, C5).
+    fn active(&self, acc: &[u8; 32], dev: &[u8; 16]) -> Option<usize> {
+        let cand: Vec<usize> = (0..self.sessions.len())
+            .filter(|&i| {
+                let s = &self.sessions[i];
+                &s.peer_account == acc && &s.peer_device == dev && s.status != Status::Retired && (s.ec.cks.is_some())
+            })
+            .collect();
+        let received: Vec<usize> = cand.iter().copied().filter(|&i| self.sessions[i].received_any).collect();
+        if received.len() >= 2 {
+            return received.into_iter().min_by_key(|&i| self.sessions[i].id);
+        }
+        if let Some(&i) = received.iter().max_by_key(|&&i| (self.sessions[i].last_recv_ms, self.sessions[i].id)) {
+            return Some(i);
+        }
+        cand.into_iter().max_by_key(|&i| (self.sessions[i].created_ms, self.sessions[i].id))
+    }
+
+    /// `setup D_from D_to` / `invite_setup` (M1b §3.2, §13.4).
+    pub fn setup(&mut self, to: &Known, invite: Option<(&SecretBytes<32>, &[u8; REQUEST_BODY_LEN])>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let mut ev = Vec::new();
+        let st = SetupTo {
+            mode: if invite.is_some() { SetupMode::Invite } else { SetupMode::Contact },
+            peer_account: to.account,
+            peer_device: to.device_id,
+            spk_id: to.spk_id,
+            spk: &to.spk_pub,
+            dik_b: &to.dik_pub,
+            psk: invite.map(|i| i.0),
+            body: invite.map(|i| i.1),
+        };
+        let (sess, bytes) = setup::initiate(&self.account, &self.device_id, &self.dik, &st, None, now_ms, rng, &mut Rec(&mut ev))?;
+        let (obj_type, obj) = match invite {
+            None => (0x01, bytes.clone()),
+            Some(_) => {
+                let r = ContactRequest { kind: InviteKind::SingleUse, invite_tag: [0u8; 8], work_level: 0, work_nonce: 0, postage_nonce: 0, setup: bytes.clone() };
+                (0x02, r.encode()?)
+            }
+        };
+        for f in fragment(obj_type, &obj)? {
+            ev.push(Event::Emit { envelope: f, to: Some(to.device_id) });
+        }
+        self.setups.insert(sess.id, [&[obj_type][..], &obj].concat());
+        self.add_session(sess);
+        Ok(ev)
+    }
+
+    /// `send` of a content object to an account (M1b §7.2).
+    pub fn send_content(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let mut ev = Vec::new();
+        let bytes = c.encode()?;
+        let id = message_id(&self.account, &self.device_id, &bytes);
+        let g = self.graphs.entry(*to_account).or_default();
+        if g.add(id, Node { sent_ms: c.sent_ms, parents: c.parents.clone(), sender_account: self.account, sender_device: self.device_id, content: bytes.clone() }) {
+            self.changed.insert(*to_account);
+        }
+        ev.push(Event::Msg { conv: *to_account, id, content: bytes.clone() });
+        // recipients: the peer account's devices, then own other devices, by (account, device)
+        let mut recips: Vec<([u8; 32], [u8; 16])> = self
+            .known
+            .iter()
+            .filter(|k| (&k.account == to_account || k.account == self.account) && k.device_id != self.device_id)
+            .map(|k| (k.account, k.device_id))
+            .collect();
+        recips.sort();
+        recips.dedup();
+        let me = self.account;
+        let dm_for = |acc: &[u8; 32], body: DmBody| -> DeviceMessage {
+            let self_sync = *acc == me && *to_account != me;
+            DeviceMessage { conv_peer: self_sync.then_some(*to_account), orig_device: None, body }
+        };
+        let mut with_session = Vec::new();
+        for (acc, dev) in &recips {
+            match self.active(acc, dev) {
+                Some(i) => with_session.push((*acc, *dev, self.sessions[i].id)),
+                None => ev.push(Event::NoSession { to: *dev }),
+            }
+        }
+        let inline_fits = with_session.iter().all(|(acc, _, sid)| {
+            let dm_len = dm_for(acc, DmBody::Inline(bytes.clone())).encode().map(|v| v.len()).unwrap_or(usize::MAX);
+            self.sessions.iter().find(|s| s.id == *sid).is_some_and(|s| s.fits(dm_len))
+        });
+        let pointer = if inline_fits || with_session.is_empty() {
+            None
+        } else {
+            let ck = SecretBytes::<32>::random(rng);
+            ev.push(Event::Key("ck".into(), ck.expose_secret().to_vec()));
+            let k_c: SecretBytes<32> = derive_key(&SESSION_CONTENT, ck.expose_secret());
+            let cid = *derive_key::<16>(&SESSION_CONTENT_ID, ck.expose_secret()).expose_secret();
+            let count = bytes.len().div_ceil(CONTENT_CHUNK_DATA_LEN);
+            if count > u16::MAX as usize {
+                return Err(SessionError::TooLarge);
+            }
+            for i in 0..count {
+                let mut data = vec![0u8; CONTENT_CHUNK_DATA_LEN];
+                let end = ((i + 1) * CONTENT_CHUNK_DATA_LEN).min(bytes.len());
+                data[..end - i * CONTENT_CHUNK_DATA_LEN].copy_from_slice(&bytes[i * CONTENT_CHUNK_DATA_LEN..end]);
+                let mut chunk = ContentChunk { content_id: cid, index: i as u16, count: count as u16, sealed: Box::new([0u8; CONTENT_CHUNK_DATA_LEN + 16]) };
+                let mut nonce = [0u8; 12];
+                nonce[8..].copy_from_slice(&(i as u32).to_be_bytes());
+                let sealed = aead_seal(&k_c, &nonce, &chunk.aad(), &data);
+                chunk.sealed.copy_from_slice(&sealed);
+                ev.push(Event::Emit { envelope: Envelope::Chunk(chunk).encode()?, to: None });
+            }
+            Some((ck, hash(&bytes), bytes.len() as u32, count as u16))
+        };
+        for (acc, dev, sid) in with_session {
+            let body = match &pointer {
+                None => DmBody::Inline(bytes.clone()),
+                Some((ck, h, len, count)) => DmBody::Pointer { ck: SecretKey32::from_bytes(*ck.expose_secret()), content_hash: *h, content_len: *len, count: *count },
+            };
+            let dm = dm_for(&acc, body).encode()?;
+            let Some(i) = self.sessions.iter().position(|s| s.id == sid) else { continue };
+            if self.sessions[i].status == Status::Initiated && now_ms >= self.sessions[i].setup_sent_ms.saturating_add(SETUP_RESEND.as_millis() as u64) {
+                if let Some(obj) = self.setups.get(&sid) {
+                    for f in fragment(obj[0], &obj[1..])? {
+                        ev.push(Event::Emit { envelope: f, to: Some(dev) });
+                    }
+                }
+                self.sessions[i].setup_sent_ms = now_ms;
+            }
+            let env = self.sessions[i].encrypt(&dm, now_ms, rng, &mut Rec(&mut ev))?;
+            ev.push(Event::Emit { envelope: env, to: Some(dev) });
+            self.reindex(sid);
+        }
+        Ok(ev)
+    }
+
+    /// `deliver` of one envelope (M1b §13.4). An envelope is added to `seen_envelope` only once it
+    /// was consumed (decrypted, held, or stored as a fragment or chunk); one that failed may be
+    /// delivered again (§6.3, build clarification).
+    pub fn deliver(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
+        let ev = self.deliver_inner(tag, env, now_ms, rng);
+        let consumed = ev.iter().any(|e| matches!(e, Event::Recv { tag: t, result } if *t == tag && matches!(*result, "ok" | "held")));
+        if consumed {
+            let mut h = [0u8; 16];
+            h.copy_from_slice(&hash(env)[..16]);
+            self.seen_env.insert(h);
+        }
+        ev
+    }
+
+    fn deliver_inner(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
+        let mut ev = Vec::new();
+        let mut h = [0u8; 16];
+        h.copy_from_slice(&hash(env)[..16]);
+        if self.seen_env.contains(&h) {
+            ev.push(Event::Recv { tag, result: "dup" });
+            return ev;
+        }
+        let Ok(e) = Envelope::decode(env) else {
+            ev.push(Event::Recv { tag, result: "Malformed" });
+            return ev;
+        };
+        match e {
+            Envelope::Fragment(f) => self.on_fragment(tag, f, now_ms, rng, &mut ev),
+            Envelope::Chunk(c) => {
+                self.chunks.entry(c.content_id).or_default().entry(c.index).or_insert(c.sealed);
+                ev.push(Event::Recv { tag, result: "held" });
+                self.try_content(c.content_id, &mut ev);
+            }
+            Envelope::Ratchet(_) => {
+                let mut a = [0u8; ENVELOPE_LEN];
+                a.copy_from_slice(env);
+                match self.on_ratchet(&a, now_ms, rng, &mut ev) {
+                    Ok(()) => ev.push(Event::Recv { tag, result: "ok" }),
+                    Err(SessionError::Undecryptable) | Err(SessionError::SkipLimit) | Err(SessionError::Braid(_)) | Err(SessionError::NonContributory) | Err(SessionError::Malformed) => {
+                        ev.push(Event::Recv { tag, result: "undecryptable" })
+                    }
+                    Err(_) => {
+                        // no session opened it: hold (§6.5)
+                        if self.held.len() < HELD_ENVELOPES_MAX as usize {
+                            self.held.push((tag, a, now_ms));
+                        }
+                        ev.push(Event::Recv { tag, result: "held" })
+                    }
+                }
+            }
+        }
+        ev
+    }
+
+    fn on_fragment(&mut self, tag: u64, f: Fragment, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) {
+        let lifetime = BUNDLE_MAX_LIFETIME.as_millis() as u64;
+        self.fragments.retain(|_, s| now_ms < s.arrived_ms.saturating_add(lifetime));
+        if !self.fragments.contains_key(&f.object_id) && self.fragments.len() >= FRAGMENT_OBJECTS_MAX as usize {
+            ev.push(Event::Recv { tag, result: "held" });
+            return;
+        }
+        let st = self.fragments.entry(f.object_id).or_insert(FragState { obj: f.obj, count: f.count, total_len: f.total_len, parts: BTreeMap::new(), arrived_ms: now_ms, last_tag: tag });
+        if st.obj != f.obj || st.count != f.count || st.total_len != f.total_len {
+            ev.push(Event::Recv { tag, result: "Malformed" });
+            return;
+        }
+        if let Some(existing) = st.parts.get(&f.index)
+            && existing != &f.data
+        {
+            ev.push(Event::Recv { tag, result: "Malformed" });
+            return;
+        }
+        st.parts.insert(f.index, f.data);
+        st.last_tag = tag;
+        if st.parts.len() < usize::from(st.count) {
+            ev.push(Event::Recv { tag, result: "held" });
+            return;
+        }
+        let Some(st) = self.fragments.remove(&f.object_id) else { return };
+        let mut obj: Vec<u8> = st.parts.values().flat_map(|p| p.iter().copied()).collect();
+        obj.truncate(usize::from(st.total_len));
+        if object_id(&obj) != f.object_id {
+            ev.push(Event::Recv { tag, result: "Malformed" });
+            return;
+        }
+        let (setup_bytes, psk) = if st.obj == 0x01 {
+            (obj, None)
+        } else {
+            match ContactRequest::decode(&obj) {
+                Ok(r) => {
+                    let pid = r.setup.get(3..7).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0);
+                    let psk = self.psk.get(&pid).map(|k| SecretBytes::from_array(*k.expose_secret()));
+                    (r.setup, psk)
+                }
+                Err(_) => {
+                    ev.push(Event::Recv { tag, result: "Malformed" });
+                    return;
+                }
+            }
+        };
+        let r = self.on_setup(&setup_bytes, psk.as_ref(), now_ms, rng, ev);
+        ev.push(Event::Recv { tag, result: r });
+        if r == "ok" {
+            self.retry_held(now_ms, rng, ev, tag);
+        }
+    }
+
+    fn on_setup(&mut self, setup: &[u8], psk: Option<&SecretBytes<32>>, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> &'static str {
+        let sid = setup::setup_id(setup);
+        if self.seen_setup.contains(&sid) || self.sessions.iter().any(|s| s.setup_id == sid) {
+            return "dup";
+        }
+        let mut rec = Vec::new();
+        let opened = setup::respond(setup, &BKeys { d: self }, psk, now_ms, rng, &mut Rec(&mut rec));
+        match opened {
+            Ok(o) => {
+                ev.extend(rec);
+                self.seen_setup.insert(sid);
+                let mut s = o.session;
+                if let Some(body) = &o.body {
+                    // invite mode: the claimed requester account (M1a §6.6)
+                    if let Some(b) = body.get(2..34) {
+                        s.peer_account.copy_from_slice(b);
+                    }
+                }
+                let (acc, dev) = (s.peer_account, s.peer_device);
+                self.decrypted += 1;
+                self.add_session(s);
+                self.on_dm(&o.first_dm, &acc, &dev, ev);
+                "ok"
+            }
+            Err(SessionError::NoPrekey) => "NoPrekey",
+            Err(SessionError::BadIdentityBlock) => "BadIdentityBlock",
+            Err(SessionError::UnknownInitiator) => "UnknownInitiator",
+            Err(SessionError::NonContributory) => "NonContributory",
+            Err(SessionError::KeyConfirmationFailed) => "KeyConfirmationFailed",
+            Err(_) => "Malformed",
+        }
+    }
+
+    fn retry_held(&mut self, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>, _cause: u64) {
+        let lifetime = BUNDLE_MAX_LIFETIME.as_millis() as u64;
+        let held = core::mem::take(&mut self.held);
+        for (tag, env, at) in held {
+            if now_ms >= at.saturating_add(lifetime) {
+                continue;
+            }
+            let mut tmp = Vec::new();
+            match self.on_ratchet(&env, now_ms, rng, &mut tmp) {
+                Ok(()) => {
+                    ev.extend(tmp);
+                    ev.push(Event::Recv { tag, result: "ok" });
+                }
+                Err(SessionError::UnknownInitiator) => self.held.push((tag, env, at)),
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Finds the session that opens a ratchet envelope and decrypts it.
+    fn on_ratchet(&mut self, env: &[u8; ENVELOPE_LEN], now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Result<(), SessionError> {
+        let Ok(Envelope::Ratchet(r)) = Envelope::decode(env) else { return Err(SessionError::Malformed) };
+        // lookup order (§6.3): the hinted session, then every session by last_recv_ms, newest first
+        let mut order: Vec<usize> = (0..self.sessions.len()).collect();
+        order.sort_by_key(|&i| (core::cmp::Reverse(self.sessions[i].last_recv_ms), self.sessions[i].id));
+        if let Some(sid) = self.hints.get(&r.hint)
+            && let Some(p) = order.iter().position(|&i| &self.sessions[i].id == sid)
+        {
+            let i = order.remove(p);
+            order.insert(0, i);
+        }
+        for i in order {
+            let Some((kind, h, hk)) = self.sessions[i].open_header(&r) else { continue };
+            let mut rec = Vec::new();
+            let (s, dm) = self.sessions[i].decrypt(&r, kind, &h, &hk, now_ms, rng, &mut Rec(&mut rec))?;
+            let _ = kind == HkKind::Current;
+            ev.extend(rec);
+            let (acc, dev, sid) = (s.peer_account, s.peer_device, s.id);
+            self.sessions[i] = s;
+            self.decrypted += 1;
+            self.reindex(sid);
+            self.on_dm(&dm, &acc, &dev, ev);
+            return Ok(());
+        }
+        Err(SessionError::UnknownInitiator)
+    }
+
+    fn on_dm(&mut self, dm: &[u8], acc: &[u8; 32], dev: &[u8; 16], ev: &mut Vec<Event>) {
+        if self.blocked.contains(acc) {
+            // after decryption, before anything is stored or shown (M1a §8.5)
+            self.dropped_blocked += 1;
+            return;
+        }
+        let Ok(m) = DeviceMessage::decode(dm) else { return };
+        let own = *acc == self.account;
+        let conv = match (own, m.conv_peer) {
+            (false, None) => *acc,
+            (true, Some(p)) => p,
+            _ => return,
+        };
+        let (sender_device, sender_account) = match m.orig_device {
+            Some(d) => (d, *acc), // C6: re-sent messages keep the original sender of the same account
+            None => (*dev, *acc),
+        };
+        match m.body {
+            DmBody::Inline(c) => self.deliver_content(conv, sender_account, sender_device, c, ev),
+            DmBody::Setup(Some(c)) => self.deliver_content(conv, sender_account, sender_device, c, ev),
+            DmBody::Pointer { ck, content_hash, content_len, count } => {
+                let k = SecretBytes::from_array(*ck.expose_secret());
+                let cid = *derive_key::<16>(&SESSION_CONTENT_ID, k.expose_secret()).expose_secret();
+                self.pointers.insert(cid, PendingPointer { ck: k, content_hash, content_len, count, sender_account, sender_device, conv });
+                self.try_content(cid, ev);
+            }
+            DmBody::Ack | DmBody::Setup(None) => {}
+        }
+    }
+
+    fn try_content(&mut self, cid: [u8; 16], ev: &mut Vec<Event>) {
+        let Some(p) = self.pointers.get(&cid) else { return };
+        let Some(parts) = self.chunks.get(&cid) else { return };
+        if parts.len() < usize::from(p.count) {
+            return;
+        }
+        let k_c: SecretBytes<32> = derive_key(&SESSION_CONTENT, p.ck.expose_secret());
+        let mut obj = Vec::with_capacity(usize::from(p.count) * CONTENT_CHUNK_DATA_LEN);
+        for i in 0..p.count {
+            let Some(sealed) = parts.get(&i) else { return };
+            let chunk = ContentChunk { content_id: cid, index: i, count: p.count, sealed: sealed.clone() };
+            let mut nonce = [0u8; 12];
+            nonce[8..].copy_from_slice(&u32::from(i).to_be_bytes());
+            let Ok(d) = aead_open(&k_c, &nonce, &chunk.aad(), &sealed[..]) else {
+                self.pointers.remove(&cid);
+                return;
+            };
+            obj.extend_from_slice(&d);
+        }
+        obj.truncate(p.content_len as usize);
+        let Some(p) = self.pointers.remove(&cid) else { return };
+        self.chunks.remove(&cid);
+        if hash(&obj) != p.content_hash {
+            return;
+        }
+        self.deliver_content(p.conv, p.sender_account, p.sender_device, obj, ev);
+    }
+
+    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: Vec<u8>, ev: &mut Vec<Event>) {
+        let Ok(obj) = ContentObject::decode(&c) else { return };
+        let id = message_id(&sender_account, &sender_device, &c);
+        let g = self.graphs.entry(conv).or_default();
+        if g.add(id, Node { sent_ms: obj.sent_ms, parents: obj.parents.clone(), sender_account, sender_device, content: c.clone() }) {
+            self.changed.insert(conv);
+            ev.push(Event::Msg { conv, id, content: c });
+        }
+    }
+}

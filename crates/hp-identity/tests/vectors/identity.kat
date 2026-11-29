@@ -1,0 +1,100 @@
+# hp-identity golden vectors (docs/spec/M1a-store-and-identity.md §13). key = value, blank line between records.
+
+# root_seed derivations (§4)
+mnemonic = abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art
+root_seed = 0000000000000000000000000000000000000000000000000000000000000000
+aik_pub_ed25519 = 7e5488ce1b1ecad8a9d259d1d612f85620a591e83040d390370df2ba784f6f3e
+aik_pub_blake3 = 29a51ed807481a3dfc328e388e32e59150e0f9ea98e5d9260bf6e0bbdeb2bf42
+account_id = c785576840025b89ed045efc730094dc6c69aaab371ea6b48a04244c99eba11f
+backup_key = a62569ff043a73708891adc5e4b8761d574f3dc4ea70b7e3ae1b95add7288aab
+recovery_tag = fe36051b357c19b0
+recovery_dht_public = e36a27f38d0aaad6af6dd75fbba81a565c6b44f20d2bbc97ebd8c7cf0f023aff
+fingerprint = 75687f44dcd9f6743d303566e9d80cd0
+fingerprint_words = install dumb spell rifle panda deliver
+fingerprint_digits = 45169866217656683728
+unknown_label = Unknown · RY2N
+
+# root_seed derivations (§4)
+mnemonic = legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title
+root_seed = 7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f
+aik_pub_ed25519 = 36f0ac09508547da08e2e427b00c80085a1967a9fe548472b98865b989197c2c
+aik_pub_blake3 = 864757d3e7162c203bd33c4100c4fa51652f9999d00968dd899eee6687b172cf
+account_id = 1d924a96b5cc2a55e58d79744f1342cf4a86e792d04e1387907660b226e1b72f
+backup_key = cad7674503e66ecf52fffe73daae6d6320d967501041874916cdc56eb49d72a1
+recovery_tag = 42fc427546270116
+recovery_dht_public = a0f8ba8c122194dc339f58aa58a9568201fc97ba625501a03a7e7cf9c4d56d68
+fingerprint = 9257828aa0de8f494ec932b6014746ad
+fingerprint_words = myself rose pencil double trophy pigeon
+fingerprint_digits = 87337836008681457325
+unknown_label = Unknown · 3P94
+
+# root_seed derivations (§4)
+mnemonic = letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic bless
+root_seed = 8080808080808080808080808080808080808080808080808080808080808080
+aik_pub_ed25519 = 931f0a0257d8e556a76b401f6b06fdca0b3e7a202e3e01d4af73e94310fb143a
+aik_pub_blake3 = 9472142ae1f7049fcc201e95cf05fd3abe892ce17b4776e3affdda15ba07a3c3
+account_id = 35c105dfbe421a6c2804659dedd892d3acf407f2d67680d10b3791196ac2233a
+backup_key = 7e9a7c248dcf32461fcf5d1ef7acb70f8b4007c19d0e15ff52a395273fb01679
+recovery_tag = 9b5e9e7c4887c652
+recovery_dht_public = a379e5e01bb1dbbf292d444578a3d1548e1df76d916c837c95f43ca09066a280
+fingerprint = e5a437704dfb19718173bff1a5de616a
+fingerprint_words = toss canvas swing orbit ranch rhythm
+fingerprint_digits = 55468950360708505962
+unknown_label = Unknown · 6Q0G
+
+# safety code of a pair (§10), lower account_id first
+id_a = c785576840025b89ed045efc730094dc6c69aaab371ea6b48a04244c99eba11f
+id_b = 1d924a96b5cc2a55e58d79744f1342cf4a86e792d04e1387907660b226e1b72f
+words = myself rose pencil double trophy pigeon install dumb spell rifle panda deliver
+digits = 8733 7836 0086 8145 7325 4516 9866 2176 5668 3728
+
+# safety code of a pair (§10), lower account_id first
+id_a = 1d924a96b5cc2a55e58d79744f1342cf4a86e792d04e1387907660b226e1b72f
+id_b = 35c105dfbe421a6c2804659dedd892d3acf407f2d67680d10b3791196ac2233a
+words = myself rose pencil double trophy pigeon toss canvas swing orbit ranch rhythm
+digits = 8733 7836 0086 8145 7325 5546 8950 3607 0850 5962
+
+# safety code of a pair (§10), lower account_id first
+id_a = 35c105dfbe421a6c2804659dedd892d3acf407f2d67680d10b3791196ac2233a
+id_b = c785576840025b89ed045efc730094dc6c69aaab371ea6b48a04244c99eba11f
+words = toss canvas swing orbit ranch rhythm install dumb spell rifle panda deliver
+digits = 5546 8950 3607 0850 5962 4516 9866 2176 5668 3728
+
+# invite derivations (§6.1)
+invite_seed = 0000000000000000000000000000000000000000000000000000000000000000
+invite_psk = e11ac48e4905dfa15308dcc5a41a7de3190ed206a1769bc253130a8ff3bb1f56
+invite_tag = 3eef1040a5bad5ed
+reply_tag = bf2f4437b9bdb1cf
+invite_knock = 2b96370fd04bc380723a4c0b170f07498ab258f4
+invite_dht_public = cfaeba33fc02add813b55ee563f6875b5bfb2094266d4b26ffff141332d12f1e
+invite_onion_public = cac17e1025509f1004eb808f11351066bf616c445007bac0d7f25aba0afc4fc8
+bundle_key = b5e1d244ee16e390b3b589295abd3888e9d0c987befc6c75478acbc60697a3c9
+access_word = sesame
+access_key = a99a8ba9619d9cf35d24377188381f87a977f613e641b6db2541aca5f39972cb
+access_mac_for_requester_11 = 5afbfd3194f769099dba6ebb14d5ffdf5f07e7256a0d41a297517e61c5b8b3a6
+
+# invite derivations (§6.1)
+invite_seed = 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a
+invite_psk = 5ed271153dafc3109e77ea06b959223293ff737fa6b50ab1d2ec5e16dfcdb1db
+invite_tag = 66bfdaf8a355ff69
+reply_tag = c35b45582b5fe1b1
+invite_knock = ff3edd5c7da1fdd243d160f6310461df778c6bdf
+invite_dht_public = 576584d1d3dd9b8bf146ac2f7436c57f1fdbcd82ef71ef65e0aabdd651677544
+invite_onion_public = ed9b46dc40e8e5581a679c719b958f369ce36705793835f16a5a6a24932e7960
+bundle_key = 9ffc6041589c97910dc95e93b1508c5ffaaf8e82bf467891067ae420cf05074a
+access_word = sesame
+access_key = 02074d0877686fac0ed484bd952707ae88d81facc52b28fa75a74e673a854ff5
+access_mac_for_requester_11 = 7bd90df7dfe3af6b056d2300b88d0a093e7aab898fe412240fea32a141fe131f
+
+# mutual-contact token (§7.2)
+intro_key = 3333333333333333333333333333333333333333333333333333333333333333
+requester_id = 1111111111111111111111111111111111111111111111111111111111111111
+inviter_id = 2222222222222222222222222222222222222222222222222222222222222222
+token = 6934e3f567c4549c907fe5d61ca0dd6e
+
+# work puzzle (§6.4), Argon2id 64 MiB t=1 p=1
+core_ascii = hp-identity puzzle vector core
+challenge = 8582742387100f5b4694c95d9317f0f4e17d8090afb02a04b79714160e9a5003
+level = 3
+first_valid_nonce = 4
+evaluations = 5

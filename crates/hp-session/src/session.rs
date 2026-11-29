@@ -1,0 +1,187 @@
+//! A Triple Ratchet session (M1b §4, §5.7, §5.8): classical ratchet with header encryption, SPQR
+//! with the Braid, `KDF_HYBRID`, one ratchet envelope per message.
+
+use hp_crypto::labels::SESSION_HINT;
+use hp_crypto::{aead_open, aead_seal, derive_key, SecretBytes};
+use hp_wire::consts::{ENVELOPE_LEN, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN};
+use hp_wire::session::{decode_body, encode_body, pq_type, Envelope, RatchetEnvelope, RatchetHeader};
+use rand_core::CryptoRng;
+
+use crate::braid::BraidMsg;
+use crate::ec::{Ec, HkKind};
+use crate::error::{SessionError, Trace};
+use crate::kdf::kdf_hybrid;
+use crate::spqr::Spqr;
+
+/// Session status (M1b §3.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Initiated = 1,
+    Established = 2,
+    Retired = 3,
+}
+
+pub struct Session {
+    pub id: [u8; 16],
+    pub setup_id: [u8; 16],
+    pub peer_account: [u8; 32],
+    pub peer_device: [u8; 16],
+    /// Alice (A2B) or Bob.
+    pub a2b: bool,
+    pub status: Status,
+    pub session_ad: [u8; 32],
+    pub created_ms: u64,
+    pub last_recv_ms: u64,
+    pub last_send_ms: u64,
+    /// At least one message decrypted in this session (C5).
+    pub received_any: bool,
+    /// When the setup was last emitted (Alice, while initiated; §3.7 rule 5).
+    pub setup_sent_ms: u64,
+    pub ec: Ec,
+    pub spqr: Spqr,
+}
+
+/// `hint = DERIVE(SESSION_HINT, hk ‖ u32(n_ec), 8)` (M1b §6.3).
+pub fn hint(hk: &SecretBytes<32>, n_ec: u32) -> [u8; 8] {
+    let mut m = [0u8; 36];
+    m[..32].copy_from_slice(hk.expose_secret());
+    m[32..].copy_from_slice(&n_ec.to_be_bytes());
+    *derive_key::<8>(&SESSION_HINT, &m).expose_secret()
+}
+
+/// Pieces that fit with a device message of `dm_len` bytes (M1b §7.3).
+pub fn pieces_for(next_type: u8, dm_len: usize) -> Option<usize> {
+    let free = RATCHET_BODY_LEN.checked_sub(2 + dm_len)?;
+    if pq_type::has_data(next_type) {
+        let n = (free / PQ_PIECE_LEN).min(PQ_PIECES_MAX);
+        if n == 0 { None } else { Some(n) }
+    } else {
+        Some(0)
+    }
+}
+
+impl Session {
+    pub fn snapshot(&self) -> Self {
+        Self {
+            id: self.id,
+            setup_id: self.setup_id,
+            peer_account: self.peer_account,
+            peer_device: self.peer_device,
+            a2b: self.a2b,
+            status: self.status,
+            session_ad: self.session_ad,
+            created_ms: self.created_ms,
+            last_recv_ms: self.last_recv_ms,
+            last_send_ms: self.last_send_ms,
+            received_any: self.received_any,
+            setup_sent_ms: self.setup_sent_ms,
+            ec: self.ec.snapshot(),
+            spqr: self.spqr.snapshot(),
+        }
+    }
+
+    /// Whether a device message of `dm_len` bytes fits inline (M1b §7.3).
+    pub fn fits(&self, dm_len: usize) -> bool {
+        pieces_for(self.spqr.braid.next_type(), dm_len).is_some()
+    }
+
+    /// Encrypts one device message (M1b §5.7).
+    pub fn encrypt(&mut self, dm: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, tr: &mut dyn Trace) -> Result<[u8; ENVELOPE_LEN], SessionError> {
+        let n = pieces_for(self.spqr.braid.next_type(), dm.len()).ok_or(SessionError::TooLarge)?;
+        let (msg, pq_pn, pq_n, pq_mk) = self.spqr.send_key(n, now_ms, rng, tr)?;
+        let ((dh, pn, ec_n), hk, ec_mk) = self.ec.send_key()?;
+        let mk = kdf_hybrid(&ec_mk, &pq_mk);
+        tr.key("ec_mk", ec_mk.expose_secret());
+        tr.key("pq_mk", pq_mk.expose_secret());
+        tr.key("mk", mk.expose_secret());
+        tr.key("hk", hk.expose_secret());
+        let h = RatchetHeader {
+            ec_dh: dh,
+            ec_pn: pn,
+            ec_n,
+            pq_epoch: msg.epoch,
+            pq_type: msg.kind,
+            pq_pn,
+            pq_n,
+            start: msg.start,
+            n: msg.pieces.len() as u8,
+        };
+        let hb = h.encode()?;
+        let p = encode_body(&msg.pieces, dm)?;
+        let mut ad = Vec::with_capacity(32 + hb.len());
+        ad.extend_from_slice(&self.session_ad);
+        ad.extend_from_slice(&hb);
+        let c_b = aead_seal(&mk, &[0u8; 12], &ad, &p);
+        let hint = hint(&hk, ec_n);
+        let mut env = RatchetEnvelope { hint, c_h: [0u8; 76], c_b: Box::new([0u8; 322]) };
+        env.c_b.copy_from_slice(&c_b);
+        let c_h = aead_seal(&hk, &env.header_nonce(), &env.prefix(), &hb);
+        env.c_h.copy_from_slice(&c_h);
+        self.last_send_ms = now_ms;
+        Ok(Envelope::Ratchet(env).encode()?)
+    }
+
+    /// Tries to open the header of `env` with this session's keys (M1b §5.3).
+    pub fn open_header(&self, env: &RatchetEnvelope) -> Option<(HkKind, RatchetHeader, SecretBytes<32>)> {
+        for (kind, hk) in self.ec.candidates() {
+            if let Ok(hb) = aead_open(&hk, &env.header_nonce(), &env.prefix(), &env.c_h) {
+                if let Ok(h) = RatchetHeader::decode(&hb) {
+                    // DR §4.6: skipped keys come first. A late message of the current chain opens
+                    // under HKr but must use its stored key (M1b §5.3, build correction).
+                    let kind = if self.ec.skipped.contains_key(&(*hk.expose_secret(), h.ec_n)) { HkKind::Skipped(*hk.expose_secret()) } else { kind };
+                    return Some((kind, h, hk));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Decrypts one ratchet envelope whose header opened with `kind` (M1b §5.8). On success the
+    /// returned session replaces this one; on failure nothing changed and nothing was drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decrypt(&self, env: &RatchetEnvelope, kind: HkKind, h: &RatchetHeader, hk: &SecretBytes<32>, now_ms: u64, rng: &mut dyn CryptoRng, tr: &mut dyn Trace) -> Result<(Session, Vec<u8>), SessionError> {
+        let mut copy = self.snapshot();
+        let mut pending: Vec<(String, Vec<u8>)> = Vec::new();
+        struct Buf<'a>(&'a mut Vec<(String, Vec<u8>)>);
+        impl Trace for Buf<'_> {
+            fn key(&mut self, name: &str, v: &[u8]) {
+                self.0.push((name.to_string(), v.to_vec()));
+            }
+        }
+        let mut buf = Buf(&mut pending);
+        let (ec_mk, followup) = copy.ec.receive_key(kind, h, now_ms, &mut buf)?;
+        let pq_mk = copy.spqr.receive_key(h.pq_epoch, h.pq_pn, h.pq_n, now_ms)?;
+        let mk = kdf_hybrid(&ec_mk, &pq_mk);
+        let hb = h.encode()?;
+        let mut ad = Vec::with_capacity(32 + hb.len());
+        ad.extend_from_slice(&copy.session_ad);
+        ad.extend_from_slice(&hb);
+        let p = aead_open(&mk, &[0u8; 12], &ad, &env.c_b[..]).map_err(|_| SessionError::Undecryptable)?;
+        let (pieces, dm) = decode_body(&p, h.n)?;
+        buf.key("ec_mk", ec_mk.expose_secret());
+        buf.key("pq_mk", pq_mk.expose_secret());
+        buf.key("mk", mk.expose_secret());
+        buf.key("hk", hk.expose_secret());
+        let msg = BraidMsg { epoch: h.pq_epoch, kind: h.pq_type, start: h.start, pieces };
+        // The braid's key, if any, must not belong to the epoch that keyed this message (C1).
+        let keyed = h.pq_epoch - 1;
+        // §5.8 step 6 before step 7, so a Braid error draws nothing.
+        let mut pq_rec: Vec<(String, Vec<u8>)> = Vec::new();
+        copy.spqr.receive_pieces(&msg, keyed, now_ms, &mut Buf(&mut pq_rec))?;
+        let mut rk_rec: Vec<(String, Vec<u8>)> = Vec::new();
+        if followup {
+            copy.ec.second_half(rng, &mut Buf(&mut rk_rec))?;
+        }
+        // Transcript order (M1b §13.5): first-half rk, the four keys, second-half rk, pq epoch key.
+        for (n, v) in pending.iter().chain(rk_rec.iter()).chain(pq_rec.iter()) {
+            tr.key(n, v);
+        }
+        copy.last_recv_ms = now_ms;
+        copy.received_any = true;
+        if copy.status == Status::Initiated {
+            copy.status = Status::Established;
+        }
+        Ok((copy, dm))
+    }
+}

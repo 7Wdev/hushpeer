@@ -1,0 +1,19 @@
+[package]
+name = "hp-store"
+description = "Hushpeer storage: SQLCipher databases, sealed columns, relay store with quotas (HLD §13; docs/spec/M1a-store-and-identity.md §2-§3)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+hp-crypto = { workspace = true }
+hp-wire = { workspace = true }
+hp-platform = { workspace = true }
+rusqlite = { workspace = true }
+rand_core = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+hp-crypto = { workspace = true, features = ["test-rng"] }

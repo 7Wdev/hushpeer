@@ -1,0 +1,9 @@
+# Build environment for every crate of the workspace (applies to build scripts too).
+
+[env]
+# libcrux: no NEON code in any build (HLD §4; docs/spikes/libcrux-check.md, addendum 2026-11-29).
+# Its four crates' build scripts read this; hp-crypto/build.rs refuses an aarch64 build without it.
+LIBCRUX_DISABLE_SIMD128 = "1"
+# SQLCipher: no default logging to stderr or logcat, and secure delete as the compiled default
+# (docs/spec/M1a-store-and-identity.md §2.5). Read by libsqlite3-sys's build script.
+LIBSQLITE3_FLAGS = "-DSQLCIPHER_OMIT_DEFAULT_LOGGING -DSQLITE_SECURE_DELETE"

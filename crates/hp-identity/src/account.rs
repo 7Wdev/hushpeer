@@ -1,0 +1,1111 @@
+//! The identity layer over `hp-store` (M1a spec §4–§8): account creation and restore, manifests,
+//! prekeys, invites, requests and lanes, provisional contacts, blocking and rotation.
+
+use std::path::Path;
+
+use hp_crypto::{hash, mnemonic_from_seed, seed_from_mnemonic, HybridVerifyingKey, Mnemonic, SecretBytes, XWingSecretKey};
+use hp_platform::{KeyVault, UserAuth};
+use hp_store::sql::{params, OptionalExtension, Transaction};
+use hp_store::{open_value, seal_value, ColumnSealer, Store};
+use hp_wire::consts::{
+    DEVICE_ID_LEN, INVITE_LIFETIME, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
+    REUSABLE_PREKEY_ROTATION, SPK_GRACE, SPK_ROTATION, XWING_PUBLIC_KEY_LEN,
+};
+use hp_wire::{AddressKeySet, ContactRequest, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
+use rand_core::CryptoRng;
+use zeroize::Zeroize;
+
+use crate::aks::{self, RotationState};
+use crate::error::{IdentityError, Result};
+use crate::invite::{check_postage, open_bundle, puzzle_verify, seal_bundle, InviteSecrets};
+use crate::keys::{AccountKeys, DeviceKeys};
+use crate::lanes::{self, classify, FloodEvent, FloodState, Lane, TokenMatcher};
+use crate::manifest::{build_manifest, decide, verify_manifest, ManifestDecision};
+use crate::names::{normalize_name, skeleton};
+use crate::prekey::{create_spk, rotation_due, verify_prekey, PrekeyOutcome};
+
+/// One transaction with the identity error type.
+fn txn<T>(store: &mut Store, f: impl FnOnce(&Transaction<'_>, &ColumnSealer) -> Result<T>) -> Result<T> {
+    store.transaction_with(f)
+}
+
+fn secs(ms: u64) -> u64 {
+    ms / 1000
+}
+fn ms_of(d: core::time::Duration) -> u64 {
+    d.as_millis() as u64
+}
+fn copy32(k: &SecretBytes<32>) -> SecretBytes<32> {
+    SecretBytes::from_array(*k.expose_secret())
+}
+fn dik_hash(dik_pub: &[u8]) -> [u8; 16] {
+    let h = hash(dik_pub);
+    let mut o = [0u8; 16];
+    o.copy_from_slice(&h[..16]);
+    o
+}
+fn arr<const N: usize>(v: &[u8], what: &'static str) -> Result<[u8; N]> {
+    v.try_into().map_err(|_| IdentityError::Corrupt(what))
+}
+
+/// The loaded account of one device.
+pub struct Account {
+    pub account_id: [u8; 32],
+    pub aik_pub: HybridVerifyingKey,
+    pub device: DeviceKeys,
+    pub display_name: String,
+}
+
+/// Events the identity layer raises (surfaced by `hp-api` in M3).
+#[derive(Debug, PartialEq, Eq)]
+pub enum IdentityEvent {
+    ManifestConflict { account_id: [u8; 32] },
+    RequestIdentityMismatch { claimed: [u8; 32] },
+    InviteFlood { invite_id: i64 },
+}
+
+impl Account {
+    /// The device entry of this device for a manifest.
+    pub fn device_entry(&self, added_at: u64) -> DeviceEntry {
+        DeviceEntry {
+            device_id: self.device.device_id,
+            dsk_pub: Box::new(*self.device.dsk.verifying_key().as_bytes()),
+            dik_pub: Box::new(*self.device.dik.public_key().as_bytes()),
+            added_at,
+        }
+    }
+
+    /// Creates an account (M1a §4): fresh `root_seed`, device keys, manifest, SPK 1, address key
+    /// set 1, all inside the temporary directory, renamed into place on success (C4).
+    pub fn create(dir: &Path, vault: &mut dyn KeyVault, auth: &mut dyn UserAuth, rng: &mut dyn CryptoRng, now_ms: u64, display_name: &str) -> Result<(Store, Account)> {
+        let root = SecretBytes::<32>::random(rng);
+        Self::create_from_seed(dir, vault, auth, rng, now_ms, display_name, root)
+    }
+
+    /// Restores from the 24 words (M1a §4): same `account_id` and AIK, new device keys.
+    pub fn restore(dir: &Path, words: &str, vault: &mut dyn KeyVault, auth: &mut dyn UserAuth, rng: &mut dyn CryptoRng, now_ms: u64, display_name: &str) -> Result<(Store, Account)> {
+        let root = seed_from_mnemonic(words).map_err(|_| IdentityError::InvalidInput("recovery phrase"))?;
+        Self::create_from_seed(dir, vault, auth, rng, now_ms, display_name, root)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_from_seed(dir: &Path, vault: &mut dyn KeyVault, auth: &mut dyn UserAuth, rng: &mut dyn CryptoRng, now_ms: u64, display_name: &str, root: SecretBytes<32>) -> Result<(Store, Account)> {
+        let name = normalize_name(display_name.as_bytes());
+        let mut pending = Store::create(dir, vault, auth, rng)?;
+        let keys = AccountKeys::derive(&root);
+        let device = DeviceKeys::generate(rng, &[]);
+        let account = Account { account_id: keys.account_id, aik_pub: keys.aik_pub.clone(), device, display_name: name.clone() };
+        let manifest = build_manifest(&keys.aik, vec![account.device_entry(secs(now_ms))], vec![], 0, secs(now_ms), rng)?;
+        let (spk_record, spk_seed) = create_spk(&account.device.dsk, account.device.device_id, 1, secs(now_ms), rng)?;
+        let aks1 = aks::generate(1, aks::tag_epoch(now_ms), true, 0, rng);
+        let auk = copy32(pending.auk());
+        let root_sealed = seal_value(&auk, rng, "account", "root_seed_sealed", &account.account_id, root.expose_secret())?;
+        let store = pending.store();
+        let mut seals = Vec::new();
+        {
+            let s = store.sealer();
+            seals.push(s.seal(rng, "device_self", "dsk_seed_sealed", &account.device.device_id, account.device.dsk_seed.expose_secret())?);
+            seals.push(s.seal(rng, "device_self", "dik_seed_sealed", &account.device.device_id, account.device.dik.expose_seed())?);
+            seals.push(s.seal(rng, "own_spk", "seed_sealed", &1u32.to_be_bytes(), spk_seed.expose_secret())?);
+            let mut a = aks1.encode()?;
+            seals.push(s.seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, 1), &a)?);
+            a.zeroize();
+        }
+        let mhash = hash(&manifest);
+        txn(store, |tx, _| {
+            tx.execute(
+                "INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+                params![&account.account_id[..], &account.aik_pub.as_bytes()[..], root_sealed, name, now_ms as i64],
+            )?;
+            tx.execute(
+                "INSERT INTO device_self (id, device_id, dsk_seed_sealed, dik_seed_sealed, created_ms) VALUES (1, ?1, ?2, ?3, ?4)",
+                params![&account.device.device_id[..], seals[0], seals[1], now_ms as i64],
+            )?;
+            tx.execute(
+                "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![&account.account_id[..], Manifest::decode(&manifest)?.version as i64, manifest, &mhash[..], now_ms as i64],
+            )?;
+            tx.execute("INSERT INTO own_spk (spk_id, created_s, record, seed_sealed) VALUES (1, ?1, ?2, ?3)", params![secs(now_ms) as i64, &spk_record[..], seals[2]])?;
+            tx.execute(
+                "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, 1, ?2, 1, ?3, ?4)",
+                params![&account.account_id[..], aks1.effective_epoch as i64, seals[3], now_ms as i64],
+            )?;
+            tx.execute("INSERT INTO rotation_state (id) VALUES (1)", [])?;
+            Ok(())
+        })?;
+        let store = pending.finalize()?;
+        Ok((store, account))
+    }
+
+    /// Loads the account of an open store.
+    pub fn load(store: &Store) -> Result<Account> {
+        let c = store.conn();
+        let (account_id, aik_pub, display_name): (Vec<u8>, Vec<u8>, String) = c
+            .query_row("SELECT account_id, aik_pub, display_name FROM account WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+            .ok_or(IdentityError::NoAccount)?;
+        let (device_id, dsk_s, dik_s): (Vec<u8>, Vec<u8>, Vec<u8>) =
+            c.query_row("SELECT device_id, dsk_seed_sealed, dik_seed_sealed FROM device_self WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let device_id: [u8; 16] = arr(&device_id, "device_id")?;
+        let s = store.sealer();
+        let dsk_seed = s.open_array::<64>("device_self", "dsk_seed_sealed", &device_id, &dsk_s)?;
+        let dik_seed = s.open_array::<32>("device_self", "dik_seed_sealed", &device_id, &dik_s)?;
+        let aik_pub = HybridVerifyingKey::from_bytes(&arr(&aik_pub, "aik_pub")?).map_err(|_| IdentityError::Corrupt("aik_pub"))?;
+        Ok(Account { account_id: arr(&account_id, "account_id")?, aik_pub, device: DeviceKeys::from_parts(device_id, dsk_seed, dik_seed), display_name })
+    }
+
+    /// `root_seed`, unsealed with the account unlock key (user authentication, HLD §5.2).
+    pub fn root_seed(&self, store: &Store, vault: &mut dyn KeyVault, auth: &mut dyn UserAuth) -> Result<SecretBytes<32>> {
+        let auk = store.unlock_account(vault, auth)?;
+        let sealed: Vec<u8> = store.conn().query_row("SELECT root_seed_sealed FROM account WHERE id = 1", [], |r| r.get(0))?;
+        let v = open_value(&auk, "account", "root_seed_sealed", &self.account_id, &sealed)?;
+        SecretBytes::from_slice(v.expose_secret()).ok_or(IdentityError::Corrupt("root_seed"))
+    }
+
+    /// The 24 words (needs authentication).
+    pub fn phrase(&self, store: &Store, vault: &mut dyn KeyVault, auth: &mut dyn UserAuth) -> Result<Mnemonic> {
+        Ok(mnemonic_from_seed(&self.root_seed(store, vault, auth)?))
+    }
+
+    /// The AIK (needs authentication; used only to change the manifest).
+    pub fn aik(&self, store: &Store, vault: &mut dyn KeyVault, auth: &mut dyn UserAuth) -> Result<AccountKeys> {
+        let keys = AccountKeys::derive(&self.root_seed(store, vault, auth)?);
+        if keys.account_id != self.account_id {
+            return Err(IdentityError::Corrupt("root_seed does not match the account"));
+        }
+        Ok(keys)
+    }
+}
+
+pub(crate) fn aks_row_key(account_id: &[u8; 32], version: u64) -> Vec<u8> {
+    let mut k = account_id.to_vec();
+    k.extend_from_slice(&version.to_be_bytes());
+    k
+}
+
+// ------------------------------------------------------------------------------------ manifests
+
+/// The stored manifest of `account_id`.
+pub fn load_manifest(store: &Store, account_id: &[u8; 32]) -> Result<Option<(Manifest, Vec<u8>)>> {
+    let b: Option<Vec<u8>> = store.conn().query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
+    match b {
+        None => Ok(None),
+        Some(b) => Ok(Some((Manifest::decode(&b)?, b))),
+    }
+}
+
+fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &[u8; DEVICE_ID_LEN]) -> Result<()> {
+    tx.execute("DELETE FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
+    tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND peer_device_id = ?2", params![&account_id[..], &device_id[..]])?;
+    Ok(())
+}
+
+/// Verifies and accepts a received (or own) manifest (M1a §5.2, §5.3).
+pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 32]>, now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
+    let m = verify_manifest(bytes, expected)?;
+    let stored = load_manifest(store, &m.account_id)?;
+    let d = decide(stored.as_ref().map(|(m, b)| (m, b.as_slice())), &m, bytes)?;
+    let mut event = None;
+    match &d {
+        ManifestDecision::Store { removed } => {
+            let h = hash(bytes);
+            txn(store, |tx, _| {
+                tx.execute(
+                    "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT (account_id) DO UPDATE SET version = excluded.version, bytes = excluded.bytes, hash = excluded.hash, received_ms = excluded.received_ms",
+                    params![&m.account_id[..], m.version as i64, bytes, &h[..], now_ms as i64],
+                )?;
+                for dev in removed {
+                    delete_device_state(tx, &m.account_id, dev)?;
+                }
+                Ok(())
+            })?;
+            if !removed.is_empty() {
+                store.note_key_deletion();
+            }
+        }
+        ManifestDecision::Duplicate => {}
+        ManifestDecision::Conflict => {
+            txn(store, |tx, _| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO manifest_conflict (account_id, version, bytes, received_ms) VALUES (?1, ?2, ?3, ?4)",
+                    params![&m.account_id[..], m.version as i64, bytes, now_ms as i64],
+                )?;
+                Ok(())
+            })?;
+            event = Some(IdentityEvent::ManifestConflict { account_id: m.account_id });
+        }
+    }
+    Ok((d, event))
+}
+
+// ------------------------------------------------------------------------------------- prekeys
+
+/// Own SPK rotation (M1a §5.4): rotates when due and deletes seeds past their grace. Returns the
+/// new record to distribute, if one was made.
+pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Option<Vec<u8>>> {
+    let newest: Option<(u32, u64)> =
+        store.conn().query_row("SELECT spk_id, created_s FROM own_spk ORDER BY spk_id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))).optional()?;
+    let mut out = None;
+    if let Some((id, created)) = newest
+        && rotation_due(created, secs(now_ms), SPK_ROTATION.as_secs()).rotate
+    {
+        {
+            let new_id = id.checked_add(1).ok_or(IdentityError::Corrupt("spk_id"))?;
+            let (rec, seed) = create_spk(&account.device.dsk, account.device.device_id, new_id, secs(now_ms), rng)?;
+            let sealed = store.sealer().seal(rng, "own_spk", "seed_sealed", &new_id.to_be_bytes(), seed.expose_secret())?;
+            txn(store, |tx, _| {
+                tx.execute(
+                    "UPDATE own_spk SET superseded_ms = ?1, delete_after_ms = ?2 WHERE spk_id = ?3",
+                    params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, id],
+                )?;
+                tx.execute("INSERT INTO own_spk (spk_id, created_s, record, seed_sealed) VALUES (?1, ?2, ?3, ?4)", params![new_id, secs(now_ms) as i64, &rec[..], sealed])?;
+                Ok(())
+            })?;
+            out = Some(rec.to_vec());
+        }
+    }
+    let n = txn(store, |tx, _| Ok(tx.execute("DELETE FROM own_spk WHERE delete_after_ms IS NOT NULL AND delete_after_ms <= ?1", [now_ms as i64])?))?;
+    if n > 0 {
+        store.note_key_deletion();
+    }
+    Ok(out)
+}
+
+/// The secret of own SPK `spk_id`, if it is still held (current or in grace).
+pub fn own_spk_secret(store: &Store, spk_id: u32) -> Result<Option<XWingSecretKey>> {
+    let s: Option<Vec<u8>> = store.conn().query_row("SELECT seed_sealed FROM own_spk WHERE spk_id = ?1", [spk_id], |r| r.get(0)).optional()?;
+    let Some(s) = s else { return Ok(None) };
+    Ok(Some(XWingSecretKey::from_seed(store.sealer().open_array::<32>("own_spk", "seed_sealed", &spk_id.to_be_bytes(), &s)?)))
+}
+
+/// The newest own prekey record.
+pub fn own_prekey_record(store: &Store) -> Result<Vec<u8>> {
+    Ok(store.conn().query_row("SELECT record FROM own_spk ORDER BY spk_id DESC LIMIT 1", [], |r| r.get(0))?)
+}
+
+/// Accepts a peer's prekey record (M1a §5.4).
+pub fn accept_prekey(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now_ms: u64) -> Result<PrekeyOutcome> {
+    let (m, _) = load_manifest(store, account_id)?.ok_or(IdentityError::UnknownDevice)?;
+    let dev = hp_wire::PrekeyRecord::decode(bytes)?.device_id;
+    let stored: Option<i64> = store
+        .conn()
+        .query_row("SELECT created_s FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &dev[..]], |r| r.get(0))
+        .optional()?;
+    let (rec, out) = verify_prekey(bytes, &m, stored.map(|s| s as u64), secs(now_ms))?;
+    if out == PrekeyOutcome::Store {
+        txn(store, |tx, _| {
+            tx.execute(
+                "INSERT INTO prekey (account_id, device_id, spk_id, created_s, record) VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT (account_id, device_id) DO UPDATE SET spk_id = excluded.spk_id, created_s = excluded.created_s, record = excluded.record",
+                params![&account_id[..], &rec.device_id[..], rec.spk_id, rec.created_at as i64, bytes],
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------------------------- invites
+
+/// Options of a new invite.
+#[derive(Default)]
+pub struct InviteOptions<'a> {
+    /// Reusable only: expiry in Unix minutes; 0 = none.
+    pub expiry_min: u32,
+    /// Reusable only.
+    pub access_word: Option<&'a str>,
+    pub label: Option<&'a str>,
+}
+
+fn load_seed(store: &Store, invite_id: i64) -> Result<SecretBytes<32>> {
+    let s: Vec<u8> = store.conn().query_row("SELECT seed_sealed FROM invite WHERE invite_id = ?1", [invite_id], |r| r.get(0))?;
+    Ok(store.sealer().open_array::<32>("invite", "seed_sealed", &(invite_id as u64).to_be_bytes(), &s)?)
+}
+
+fn build_bundle(account: &Account, kind: InviteKind, prekey_id: u32, prekey_created_s: u64, prekey_pub: &[u8; XWING_PUBLIC_KEY_LEN], min_work: u8) -> InviteBundle {
+    InviteBundle {
+        kind,
+        account_id: account.account_id,
+        aik_pub: Box::new(*account.aik_pub.as_bytes()),
+        device_id: account.device.device_id,
+        dik_pub: Box::new(*account.device.dik.public_key().as_bytes()),
+        prekey_id,
+        prekey_created_at: prekey_created_s,
+        prekey_pub: Box::new(*prekey_pub),
+        min_work,
+        name: account.display_name.as_bytes().to_vec(),
+        mbox_count: 0,
+        mbox_first_epoch: 0,
+        mbox_tags: Box::new([[[0u8; 8]; 5]; 8]),
+    }
+}
+
+/// Creates an invite (M1a §6.1). Returns its local id and the link payload.
+pub fn create_invite(store: &mut Store, account: &Account, kind: InviteKind, opts: InviteOptions<'_>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<(i64, Invite)> {
+    let seed = SecretBytes::<32>::random(rng);
+    let sec = InviteSecrets::derive(&seed);
+    let expiry_min = match kind {
+        InviteKind::SingleUse => u32::try_from((now_ms + ms_of(INVITE_LIFETIME)) / 60_000).map_err(|_| IdentityError::InvalidInput("time"))?,
+        InviteKind::Reusable => opts.expiry_min,
+    };
+    let min_work = if kind == InviteKind::Reusable { REQUEST_WORK_BASE } else { 0 };
+    let pk_seed = SecretBytes::<32>::random(rng);
+    let pk_pub = *XWingSecretKey::from_seed(copy32(&pk_seed)).public_key().as_bytes();
+    let bundle = build_bundle(account, kind, 1, secs(now_ms), &pk_pub, min_work);
+    let sealed_bundle = seal_bundle(&bundle, &sec.bundle_key, rng)?;
+    let access_key = match (kind, opts.access_word) {
+        (InviteKind::Reusable, Some(w)) => Some(lanes::access_key(&seed, w)?),
+        (InviteKind::SingleUse, Some(_)) => return Err(IdentityError::InvalidInput("access word on a single-use invite")),
+        _ => None,
+    };
+    let invite_id: i64 = {
+        let next: i64 = store.conn().query_row("SELECT coalesce(max(invite_id), 0) + 1 FROM invite", [], |r| r.get(0))?;
+        next
+    };
+    let rk = (invite_id as u64).to_be_bytes();
+    let s = store.sealer();
+    let seed_sealed = s.seal(rng, "invite", "seed_sealed", &rk, seed.expose_secret())?;
+    let ak_sealed = match &access_key {
+        Some(k) => Some(s.seal(rng, "invite", "access_key_sealed", &rk, k.expose_secret())?),
+        None => None,
+    };
+    let mut pk_rk = rk.to_vec();
+    pk_rk.extend_from_slice(&1u32.to_be_bytes());
+    let pk_sealed = s.seal(rng, "invite_prekey", "seed_sealed", &pk_rk, pk_seed.expose_secret())?;
+    txn(store, |tx, _| {
+        tx.execute(
+            "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)",
+            params![invite_id, kind as i64, seed_sealed, &sec.invite_tag[..], ak_sealed, opts.label, now_ms as i64, expiry_min, min_work, sealed_bundle],
+        )?;
+        tx.execute(
+            "INSERT INTO invite_prekey (invite_id, prekey_id, created_s, pub, seed_sealed) VALUES (?1, 1, ?2, ?3, ?4)",
+            params![invite_id, secs(now_ms) as i64, &pk_pub[..], pk_sealed],
+        )?;
+        if kind == InviteKind::Reusable {
+            tx.execute(
+                "INSERT INTO flood_state (invite_id, ring, ring_hour, protected, quiet_hours, min_work_prev, min_work_changed_ms) VALUES (?1, ?2, ?3, 0, 0, ?4, 0)",
+                params![invite_id, FloodState::new(now_ms).ring_bytes(), (now_ms / 3_600_000) as i64, min_work],
+            )?;
+        }
+        Ok(())
+    })?;
+    let link = Invite { kind, account_id: account.account_id, seed: InviteSeed::from_bytes(*seed.expose_secret()), expiry: expiry_min, nodes: vec![], hints: Default::default() };
+    Ok((invite_id, link))
+}
+
+/// The stored sealed bundle of an invite (cached in M4; handed over directly in tests).
+pub fn invite_bundle_sealed(store: &Store, invite_id: i64) -> Result<Vec<u8>> {
+    Ok(store.conn().query_row("SELECT bundle_sealed FROM invite WHERE invite_id = ?1", [invite_id], |r| r.get(0))?)
+}
+
+/// Re-seals an invite's bundle with a new prekey and/or `min_work`.
+fn reseal_bundle(store: &mut Store, account: &Account, invite_id: i64, rng: &mut dyn CryptoRng) -> Result<()> {
+    let seed = load_seed(store, invite_id)?;
+    let sec = InviteSecrets::derive(&seed);
+    let (kind, min_work): (i64, u8) = store.conn().query_row("SELECT kind, min_work FROM invite WHERE invite_id = ?1", [invite_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let kind = if kind == 1 { InviteKind::SingleUse } else { InviteKind::Reusable };
+    let (pid, created, pubk): (u32, i64, Vec<u8>) = store.conn().query_row(
+        "SELECT prekey_id, created_s, pub FROM invite_prekey WHERE invite_id = ?1 ORDER BY prekey_id DESC LIMIT 1",
+        [invite_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let b = build_bundle(account, kind, pid, created as u64, &arr(&pubk, "prekey pub")?, min_work);
+    let sealed = seal_bundle(&b, &sec.bundle_key, rng)?;
+    txn(store, |tx, _| Ok(tx.execute("UPDATE invite SET bundle_sealed = ?1 WHERE invite_id = ?2", params![sealed, invite_id])?))?;
+    Ok(())
+}
+
+/// Periodic invite work (M1a §6.2, §6.7): expiry of single-use invites, rotation and grace of
+/// reusable invites' prekeys, deletion of old `invite_used` rows.
+pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+    let now_min = now_ms / 60_000;
+    let expired = txn(store, |tx, _| {
+        let n = tx.execute(
+            "UPDATE invite SET state = 3, seed_sealed = x'', bundle_sealed = x'' WHERE kind = 1 AND state = 1 AND expiry_min <= ?1",
+            [now_min as i64],
+        )?;
+        tx.execute("DELETE FROM invite_prekey WHERE invite_id IN (SELECT invite_id FROM invite WHERE state IN (3, 4))", [])?;
+        // reusable links with an expiry behave like a revocation at that time
+        let r = tx.execute(
+            "UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'' WHERE kind = 2 AND state = 1 AND expiry_min != 0 AND expiry_min <= ?1",
+            [now_min as i64],
+        )?;
+        tx.execute("DELETE FROM invite_prekey WHERE invite_id IN (SELECT invite_id FROM invite WHERE state IN (3, 4))", [])?;
+        tx.execute("DELETE FROM invite_used WHERE used_ms + ?1 <= ?2", params![ms_of(INVITE_LIFETIME) as i64, now_ms as i64])?;
+        Ok(n + r)
+    })?;
+    let reusable: Vec<(i64, u32, i64)> = {
+        let mut st = store.conn().prepare(
+            "SELECT i.invite_id, p.prekey_id, p.created_s FROM invite i JOIN invite_prekey p ON p.invite_id = i.invite_id \
+             WHERE i.kind = 2 AND i.state = 1 AND p.prekey_id = (SELECT max(prekey_id) FROM invite_prekey q WHERE q.invite_id = i.invite_id)",
+        )?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    for (invite_id, pid, created) in reusable {
+        if rotation_due(created as u64, secs(now_ms), REUSABLE_PREKEY_ROTATION.as_secs()).rotate {
+            let new_id = pid + 1;
+            let seed = SecretBytes::<32>::random(rng);
+            let pubk = *XWingSecretKey::from_seed(copy32(&seed)).public_key().as_bytes();
+            let mut rk = (invite_id as u64).to_be_bytes().to_vec();
+            rk.extend_from_slice(&new_id.to_be_bytes());
+            let sealed = store.sealer().seal(rng, "invite_prekey", "seed_sealed", &rk, seed.expose_secret())?;
+            txn(store, |tx, _| {
+                tx.execute(
+                    "UPDATE invite_prekey SET superseded_ms = ?1, delete_after_ms = ?2 WHERE invite_id = ?3 AND prekey_id = ?4",
+                    params![now_ms as i64, (now_ms + ms_of(REUSABLE_PREKEY_GRACE)) as i64, invite_id, pid],
+                )?;
+                tx.execute(
+                    "INSERT INTO invite_prekey (invite_id, prekey_id, created_s, pub, seed_sealed) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![invite_id, new_id, secs(now_ms) as i64, &pubk[..], sealed],
+                )?;
+                Ok(())
+            })?;
+            reseal_bundle(store, account, invite_id, rng)?;
+        }
+    }
+    let graced = txn(store, |tx, _| Ok(tx.execute("DELETE FROM invite_prekey WHERE delete_after_ms IS NOT NULL AND delete_after_ms <= ?1", [now_ms as i64])?))?;
+    if expired + graced > 0 {
+        store.note_key_deletion();
+    }
+    Ok(())
+}
+
+/// Revokes a reusable invite (M1a §6.8): prekeys, seed, bundle and stored requests deleted.
+pub fn revoke_invite(store: &mut Store, invite_id: i64, now_ms: u64) -> Result<()> {
+    txn(store, |tx, _| {
+        tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [invite_id])?;
+        tx.execute("DELETE FROM request WHERE invite_id = ?1", [invite_id])?;
+        tx.execute("UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE invite_id = ?1", [invite_id])?;
+        Ok(())
+    })?;
+    store.note_key_deletion();
+    store.checkpoint(now_ms)?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------ requests
+
+/// Keys the session layer needs to open a request's setup message (M1b defines the opening).
+pub struct SetupKeys<'a> {
+    /// Invite prekeys still held, by `prekey_id` (current and in grace).
+    pub prekeys: &'a [(u32, XWingSecretKey)],
+    /// The inviting device's DIK.
+    pub dik: &'a XWingSecretKey,
+    /// `invite_psk`.
+    pub psk: &'a SecretBytes<32>,
+}
+
+/// What a successfully opened setup yields (authenticated by the setup, Q4).
+pub struct OpenedSetup {
+    pub device_id: [u8; DEVICE_ID_LEN],
+    pub dik_pub: Box<[u8; XWING_PUBLIC_KEY_LEN]>,
+    /// The request body (912 B).
+    pub body: Vec<u8>,
+    /// Serialised session state (M1b), sealed before storage.
+    pub session_state: Vec<u8>,
+    /// The session's first message to the requester (the acknowledgement, M1a §6.7).
+    pub ack: Vec<u8>,
+    /// `session_id` and `setup_id` derived from the setup (M1b §3.6, §12).
+    pub session_id: [u8; 16],
+    pub setup_id: [u8; 16],
+}
+
+/// The session layer's half of request processing (implemented by `hp-session` in M1b).
+pub trait SetupOpener {
+    fn open(&mut self, setup: &[u8], keys: &SetupKeys<'_>) -> Option<OpenedSetup>;
+}
+
+/// The result of processing a request (M1a §6.5).
+#[derive(Debug, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// Dropped silently (unknown tag, bad postage, duplicate, undecryptable, malformed, own id…).
+    Dropped(&'static str),
+    /// The claimed account is blocked (*Blocked* lane: counted, dropped).
+    Blocked,
+    /// Single-use, same request again: re-send this stored acknowledgement.
+    ResendAck(Vec<u8>),
+    /// Single-use, first valid request: provisional contact and session created; send `ack`.
+    AcceptedProvisional { requester_id: [u8; 32], session_id: [u8; 16], ack: Vec<u8> },
+    /// Reusable: stored in a lane (waits for the user).
+    Stored { lane: Lane, request_id: [u8; 16], evicted: bool, replaced: bool, matched: Vec<[u8; 32]> },
+    /// Reusable *Others*: below the work floor, failed verification, or lower than everything
+    /// stored in a full lane.
+    NotStored(&'static str),
+}
+
+fn invite_by_tag(store: &Store, tag: &[u8; 8]) -> Result<Option<(i64, i64, i64)>> {
+    Ok(store
+        .conn()
+        .query_row("SELECT invite_id, kind, state FROM invite WHERE invite_tag = ?1", [&tag[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?)
+}
+
+fn held_prekeys(store: &Store, invite_id: i64) -> Result<Vec<(u32, XWingSecretKey)>> {
+    let rows: Vec<(u32, Vec<u8>)> = {
+        let mut st = store.conn().prepare("SELECT prekey_id, seed_sealed FROM invite_prekey WHERE invite_id = ?1")?;
+        let it = st.query_map([invite_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, s) in rows {
+        let mut rk = (invite_id as u64).to_be_bytes().to_vec();
+        rk.extend_from_slice(&id.to_be_bytes());
+        out.push((id, XWingSecretKey::from_seed(store.sealer().open_array::<32>("invite_prekey", "seed_sealed", &rk, &s)?)));
+    }
+    Ok(out)
+}
+
+fn is_blocked(store: &Store, account_id: &[u8; 32]) -> Result<bool> {
+    let n: i64 = store.conn().query_row("SELECT count(*) FROM blocklist WHERE account_id = ?1", [&account_id[..]], |r| r.get(0))?;
+    Ok(n > 0)
+}
+
+/// Stored request material: `u16 len ‖ body ‖ device_id ‖ dik_pub ‖ session_id ‖ setup_id ‖ u32 len ‖ session_state`.
+fn pack_request(o: &OpenedSetup) -> Vec<u8> {
+    let mut v = Vec::with_capacity(2 + o.body.len() + 48 + XWING_PUBLIC_KEY_LEN + 4 + o.session_state.len());
+    v.extend_from_slice(&(o.body.len() as u16).to_be_bytes());
+    v.extend_from_slice(&o.body);
+    v.extend_from_slice(&o.device_id);
+    v.extend_from_slice(&o.dik_pub[..]);
+    v.extend_from_slice(&o.session_id);
+    v.extend_from_slice(&o.setup_id);
+    v.extend_from_slice(&(o.session_state.len() as u32).to_be_bytes());
+    v.extend_from_slice(&o.session_state);
+    v
+}
+
+struct Unpacked {
+    device_id: [u8; 16],
+    dik_pub: Vec<u8>,
+    ids: ([u8; 16], [u8; 16]),
+    session_state: Vec<u8>,
+}
+
+fn unpack_request(v: &[u8]) -> Result<Unpacked> {
+    let bad = || IdentityError::Corrupt("stored request");
+    let bl = usize::from(u16::from_be_bytes(arr(v.get(..2).ok_or_else(bad)?, "len")?));
+    let mut p = 2 + bl;
+    let device_id = arr(v.get(p..p + 16).ok_or_else(bad)?, "device_id")?;
+    p += 16;
+    let dik_pub = v.get(p..p + XWING_PUBLIC_KEY_LEN).ok_or_else(bad)?.to_vec();
+    p += XWING_PUBLIC_KEY_LEN;
+    let sid = arr(v.get(p..p + 16).ok_or_else(bad)?, "session_id")?;
+    let setup = arr(v.get(p + 16..p + 32).ok_or_else(bad)?, "setup_id")?;
+    p += 32;
+    let sl = u32::from_be_bytes(arr(v.get(p..p + 4).ok_or_else(bad)?, "len")?) as usize;
+    p += 4;
+    let session_state = v.get(p..p + sl).ok_or_else(bad)?.to_vec();
+    Ok(Unpacked { device_id, dik_pub, ids: (sid, setup), session_state })
+}
+
+/// Creates a provisional contact and its session in `tx` (M1a §6.9).
+#[allow(clippy::too_many_arguments)]
+fn create_provisional(tx: &Transaction<'_>, seal: &ColumnSealer, rng: &mut dyn CryptoRng, requester_id: &[u8; 32], name: &str, invite_id: i64, device_id: &[u8; 16], dik_pub: &[u8], ids: ([u8; 16], [u8; 16]), session_state: &[u8], now_ms: u64) -> Result<[u8; 16]> {
+    let (sid, setup_id) = ids;
+    tx.execute(
+        "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, origin_invite, added_ms) \
+         VALUES (?1, ?2, ?3, 0, 1, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT (account_id) DO NOTHING",
+        params![&requester_id[..], name, skeleton(name), (now_ms + ms_of(INVITE_LIFETIME)) as i64, &device_id[..], &dik_hash(dik_pub)[..], invite_id, now_ms as i64],
+    )?;
+    let sealed = seal.seal(rng, "session", "state_sealed", &sid, session_state)?;
+    tx.execute(
+        "INSERT INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, updated_ms) VALUES (?1, ?2, ?3, ?4, 2, 1, ?5, ?6)",
+        params![&sid[..], &setup_id[..], &requester_id[..], &device_id[..], sealed, now_ms as i64],
+    )?;
+    Ok(sid)
+}
+
+/// Inviter side of M1a §6.5–§6.8 and §7.
+pub fn process_request(store: &mut Store, account: &Account, request: &[u8], opener: &mut dyn SetupOpener, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<(RequestOutcome, Option<IdentityEvent>)> {
+    use RequestOutcome::*;
+    // 1. outer object and invite
+    let Ok(req) = ContactRequest::decode(request) else { return Ok((Dropped("malformed"), None)) };
+    let Some((invite_id, kind, state)) = invite_by_tag(store, &req.invite_tag)? else { return Ok((Dropped("unknown invite tag"), None)) };
+    let kind_ok = (kind == 1 && req.kind == InviteKind::SingleUse) || (kind == 2 && req.kind == InviteKind::Reusable);
+    if !kind_ok {
+        return Ok((Dropped("kind"), None));
+    }
+    // 2. postage, every request
+    if !check_postage(&req)? {
+        return Ok((Dropped("postage"), None));
+    }
+    let request_id = req.request_id()?;
+    // 3. duplicates
+    if req.kind == InviteKind::SingleUse {
+        let used: Option<(Vec<u8>, Vec<u8>)> = store
+            .conn()
+            .query_row("SELECT request_id, reply FROM invite_used WHERE invite_id = ?1", [invite_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((rid, reply)) = used {
+            return Ok((if rid == request_id { ResendAck(reply) } else { Dropped("single-use invite already used") }, None));
+        }
+        if state != 1 {
+            return Ok((Dropped("invite not open"), None));
+        }
+    } else {
+        if state != 1 {
+            return Ok((Dropped("invite not open"), None));
+        }
+        let dup: i64 = store.conn().query_row("SELECT count(*) FROM request WHERE request_id = ?1", [&request_id[..]], |r| r.get(0))?;
+        if dup > 0 {
+            return Ok((Dropped("duplicate request"), None));
+        }
+    }
+    // 4. open the setup (authenticates device_id and dik_pub)
+    let seed = load_seed(store, invite_id)?;
+    let sec = InviteSecrets::derive(&seed);
+    let prekeys = held_prekeys(store, invite_id)?;
+    let keys = SetupKeys { prekeys: &prekeys, dik: &account.device.dik, psk: &sec.psk };
+    let Some(opened) = opener.open(&req.setup, &keys) else { return Ok((Dropped("setup does not open"), None)) };
+    // 5. body; the requester id is a claim (C1)
+    let Ok(body) = RequestBody::decode(&opened.body, req.kind) else { return Ok((Dropped("malformed body"), None)) };
+    if body.requester_id == account.account_id {
+        return Ok((Dropped("own account"), None));
+    }
+    // 6. blocklist on the claim
+    if is_blocked(store, &body.requester_id)? {
+        return Ok((Blocked, None));
+    }
+    let name = normalize_name(&body.name);
+    let dh = dik_hash(&opened.dik_pub[..]);
+    // 7. single-use: first valid wins
+    if req.kind == InviteKind::SingleUse {
+        let sid = txn(store, |tx, seal| {
+            let sid = create_provisional(tx, seal, rng, &body.requester_id, &name, invite_id, &opened.device_id, &opened.dik_pub[..], (opened.session_id, opened.setup_id), &opened.session_state, now_ms)?;
+            tx.execute(
+                "INSERT INTO invite_used (invite_id, requester_id, dik_hash, request_id, reply, used_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![invite_id, &body.requester_id[..], &dh[..], &request_id[..], &opened.ack, now_ms as i64],
+            )?;
+            tx.execute("UPDATE invite SET state = 2 WHERE invite_id = ?1", [invite_id])?;
+            Ok(sid)
+        })?;
+        // after the commit: the prekey goes
+        txn(store, |tx, _| Ok(tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [invite_id])?))?;
+        store.note_key_deletion();
+        return Ok((AcceptedProvisional { requester_id: body.requester_id, session_id: sid, ack: opened.ack }, None));
+    }
+    // reusable: lanes (§7)
+    let access_key = {
+        let s: Option<Vec<u8>> = store.conn().query_row("SELECT access_key_sealed FROM invite WHERE invite_id = ?1", [invite_id], |r| r.get(0))?;
+        match s {
+            Some(s) => Some(store.sealer().open_array::<32>("invite", "access_key_sealed", &(invite_id as u64).to_be_bytes(), &s)?),
+            None => None,
+        }
+    };
+    let intro = contact_intro_keys(store, now_ms)?;
+    let refs: Vec<([u8; 32], &SecretBytes<32>)> = intro.iter().map(|(c, k)| (*c, k)).collect();
+    let matcher = TokenMatcher::new(&refs, &body.requester_id, &account.account_id);
+    let (mut lane, matched) = classify(&body, access_key.as_ref(), &matcher);
+    if lane == Lane::Known {
+        let n: i64 = store.conn().query_row("SELECT count(*) FROM request WHERE invite_id = ?1 AND lane = 1", [invite_id], |r| r.get(0))?;
+        if n >= i64::from(REQUEST_KNOWN_MAX) {
+            lane = Lane::Others;
+        }
+    }
+    let mut event = None;
+    let mut flood_ev = FloodEvent::None;
+    if lane == Lane::Others {
+        let (min_work, prev, changed): (u8, u8, i64) = store.conn().query_row(
+            "SELECT i.min_work, f.min_work_prev, f.min_work_changed_ms FROM invite i JOIN flood_state f ON f.invite_id = i.invite_id WHERE i.invite_id = ?1",
+            [invite_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if req.work_level < lanes::work_floor(min_work, prev, changed as u64, now_ms) {
+            return Ok((NotStored("below the work floor"), None));
+        }
+        if !puzzle_verify(&req.puzzle_core()?, req.work_level, req.work_nonce)? {
+            return Ok((NotStored("work does not verify"), None));
+        }
+    }
+    let packed = pack_request(&opened);
+    let size = packed.len() as i64 + 40;
+    // replacement: same claim and same authenticated device (C2)
+    let replaced_row: Option<(Vec<u8>, i64)> = store
+        .conn()
+        .query_row(
+            "SELECT request_id, work_level FROM request WHERE invite_id = ?1 AND requester_id = ?2 AND dik_hash = ?3",
+            params![invite_id, &body.requester_id[..], &dh[..]],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let work_level = i64::from(req.work_level).max(replaced_row.as_ref().map(|r| r.1).unwrap_or(0));
+    // eviction in Others
+    let mut evict: Option<Vec<u8>> = None;
+    if lane == Lane::Others && replaced_row.is_none() {
+        let (count, bytes): (i64, i64) =
+            store.conn().query_row("SELECT count(*), coalesce(sum(size), 0) FROM request WHERE invite_id = ?1 AND lane = 2", [invite_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if count >= i64::from(REQUEST_INBOX_MAX) || bytes + size > REQUEST_INBOX_BYTES as i64 {
+            let lowest: Option<(Vec<u8>, i64, i64)> = store
+                .conn()
+                .query_row(
+                    "SELECT request_id, work_level, arrival_ms FROM request WHERE invite_id = ?1 AND lane = 2 ORDER BY work_level, arrival_ms LIMIT 1",
+                    [invite_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            match lowest {
+                Some((rid, w, a)) if lanes::displaces((work_level as u8, now_ms), (w as u8, a as u64)) => evict = Some(rid),
+                _ => return Ok((NotStored("lane full of higher work"), None)),
+            }
+        }
+        // flood counting on admission to Others
+        let (ring, hour, prot, quiet): (Vec<u8>, i64, i64, i64) = store.conn().query_row(
+            "SELECT ring, ring_hour, protected, quiet_hours FROM flood_state WHERE invite_id = ?1",
+            [invite_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let mut f = FloodState::from_parts(&ring, hour as u64, prot != 0, quiet as u32).ok_or(IdentityError::Corrupt("flood ring"))?;
+        flood_ev = f.admit(now_ms);
+        txn(store, |tx, _| {
+            tx.execute(
+                "UPDATE flood_state SET ring = ?1, ring_hour = ?2, protected = ?3, quiet_hours = ?4 WHERE invite_id = ?5",
+                params![f.ring_bytes(), f.ring_hour as i64, i64::from(f.protected), f.quiet_hours, invite_id],
+            )?;
+            Ok(())
+        })?;
+    }
+    let body_sealed = store.sealer().seal(rng, "request", "body_sealed", &request_id, &packed)?;
+    let matched_blob: Vec<u8> = matched.iter().flatten().copied().collect();
+    txn(store, |tx, _| {
+        if let Some((old, _)) = &replaced_row {
+            tx.execute("DELETE FROM request WHERE request_id = ?1", [&old[..]])?;
+        }
+        if let Some(rid) = &evict {
+            tx.execute("DELETE FROM request WHERE request_id = ?1", [&rid[..]])?;
+        }
+        tx.execute(
+            "INSERT INTO request (request_id, invite_id, requester_id, dik_hash, lane, work_level, arrival_ms, size, display_name, name_skeleton, matched, body_sealed) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![&request_id[..], invite_id, &body.requester_id[..], &dh[..], lane as i64, work_level, now_ms as i64, size, name, skeleton(&name), matched_blob, body_sealed],
+        )?;
+        Ok(())
+    })?;
+    if flood_ev == FloodEvent::EnterProtected {
+        set_min_work(store, account, invite_id, lanes::FloodState::protected_min_work(), now_ms, rng)?;
+        event = Some(IdentityEvent::InviteFlood { invite_id });
+    }
+    Ok((Stored { lane, request_id, evicted: evict.is_some(), replaced: replaced_row.is_some(), matched }, event))
+}
+
+fn set_min_work(store: &mut Store, account: &Account, invite_id: i64, w: u8, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+    txn(store, |tx, _| {
+        tx.execute(
+            "UPDATE flood_state SET min_work_prev = (SELECT min_work FROM invite WHERE invite_id = ?1), min_work_changed_ms = ?2 WHERE invite_id = ?1",
+            params![invite_id, now_ms as i64],
+        )?;
+        tx.execute("UPDATE invite SET min_work = ?1 WHERE invite_id = ?2", params![w, invite_id])?;
+        Ok(())
+    })?;
+    reseal_bundle(store, account, invite_id, rng)
+}
+
+/// Time passing for the flood detectors (§7.6): leaves protected mode after 72 quiet hours.
+pub fn flood_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<IdentityEvent>> {
+    let rows: Vec<(i64, Vec<u8>, i64, i64, i64)> = {
+        let mut st = store.conn().prepare("SELECT f.invite_id, ring, ring_hour, protected, quiet_hours FROM flood_state f JOIN invite i ON i.invite_id = f.invite_id WHERE i.state = 1")?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut events = Vec::new();
+    for (id, ring, hour, prot, quiet) in rows {
+        let mut f = FloodState::from_parts(&ring, hour as u64, prot != 0, quiet as u32).ok_or(IdentityError::Corrupt("flood ring"))?;
+        let ev = f.tick(now_ms);
+        txn(store, |tx, _| {
+            tx.execute(
+                "UPDATE flood_state SET ring = ?1, ring_hour = ?2, protected = ?3, quiet_hours = ?4 WHERE invite_id = ?5",
+                params![f.ring_bytes(), f.ring_hour as i64, i64::from(f.protected), f.quiet_hours, id],
+            )?;
+            Ok(())
+        })?;
+        match ev {
+            FloodEvent::EnterProtected => {
+                set_min_work(store, account, id, FloodState::protected_min_work(), now_ms, rng)?;
+                events.push(IdentityEvent::InviteFlood { invite_id: id });
+            }
+            FloodEvent::LeaveProtected => set_min_work(store, account, id, REQUEST_WORK_BASE, now_ms, rng)?,
+            FloodEvent::None => {}
+        }
+    }
+    Ok(events)
+}
+
+/// Whether an invite is in protected mode, and its advertised `min_work`.
+pub fn invite_protection(store: &Store, invite_id: i64) -> Result<(bool, u8)> {
+    Ok(store.conn().query_row(
+        "SELECT f.protected, i.min_work FROM invite i JOIN flood_state f ON f.invite_id = i.invite_id WHERE i.invite_id = ?1",
+        [invite_id],
+        |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
+    )?)
+}
+
+/// The user accepts a stored request on a reusable link (§6.8): provisional contact and session.
+/// Returns the session id and the session state for the session layer to send the acknowledgement.
+pub fn accept_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<([u8; 32], [u8; 16], Vec<u8>)> {
+    let (invite_id, requester, name, sealed): (i64, Vec<u8>, String, Vec<u8>) = store.conn().query_row(
+        "SELECT invite_id, requester_id, display_name, body_sealed FROM request WHERE request_id = ?1",
+        [&request_id[..]],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let packed = store.sealer().open("request", "body_sealed", request_id, &sealed)?;
+    let u = unpack_request(packed.expose_secret())?;
+    let requester: [u8; 32] = arr(&requester, "requester_id")?;
+    let sid = txn(store, |tx, seal| {
+        let sid = create_provisional(tx, seal, rng, &requester, &name, invite_id, &u.device_id, &u.dik_pub, u.ids, &u.session_state, now_ms)?;
+        tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])?;
+        Ok(sid)
+    })?;
+    Ok((requester, sid, u.session_state))
+}
+
+/// The user declines a stored request.
+pub fn decline_request(store: &mut Store, request_id: &[u8; 16]) -> Result<()> {
+    txn(store, |tx, _| Ok(tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])?))?;
+    store.note_key_deletion();
+    Ok(())
+}
+
+// --------------------------------------------------------------------- provisional contacts (C1)
+
+/// Checks the requester's manifest against its claim (M1a §6.9). On success the contact is final
+/// and the manifest stored; on failure contact and sessions are deleted.
+pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes: &[u8], now_ms: u64) -> Result<core::result::Result<(), IdentityEvent>> {
+    let row: Option<(Vec<u8>, Vec<u8>)> = store
+        .conn()
+        .query_row("SELECT claimed_device_id, claimed_dik_hash FROM contact WHERE account_id = ?1 AND provisional = 1", [&claimed[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((dev, dh)) = row else { return Err(IdentityError::Corrupt("no provisional contact")) };
+    let ok = match verify_manifest(manifest_bytes, Some(claimed)) {
+        Ok(m) => m.devices.iter().any(|d| d.device_id[..] == dev[..] && dik_hash(&d.dik_pub[..])[..] == dh[..]),
+        Err(_) => false,
+    };
+    if ok {
+        accept_manifest(store, manifest_bytes, Some(claimed), now_ms)?;
+        txn(store, |tx, _| {
+            tx.execute(
+                "UPDATE contact SET provisional = 0, provisional_until_ms = NULL, claimed_device_id = NULL, claimed_dik_hash = NULL WHERE account_id = ?1",
+                [&claimed[..]],
+            )?;
+            Ok(())
+        })?;
+        Ok(Ok(()))
+    } else {
+        drop_contact(store, claimed)?;
+        Ok(Err(IdentityEvent::RequestIdentityMismatch { claimed: *claimed }))
+    }
+}
+
+fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
+    txn(store, |tx, _| {
+        tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
+        tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
+        tx.execute("DELETE FROM message WHERE sender_account_id = ?1", [&account_id[..]])?;
+        Ok(())
+    })?;
+    store.note_key_deletion();
+    Ok(())
+}
+
+/// Deletes provisional contacts past `INVITE_LIFETIME` (M1a §6.9).
+pub fn provisional_tick(store: &mut Store, now_ms: u64) -> Result<u32> {
+    let ids: Vec<Vec<u8>> = {
+        let mut st = store.conn().prepare("SELECT account_id FROM contact WHERE provisional = 1 AND provisional_until_ms <= ?1")?;
+        let it = st.query_map([now_ms as i64], |r| r.get(0))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    for id in &ids {
+        drop_contact(store, &arr(id, "account_id")?)?;
+    }
+    Ok(ids.len() as u32)
+}
+
+/// Whether `account_id` is a contact, and whether provisional.
+pub fn contact_state(store: &Store, account_id: &[u8; 32]) -> Result<Option<bool>> {
+    Ok(store
+        .conn()
+        .query_row("SELECT provisional FROM contact WHERE account_id = ?1", [&account_id[..]], |r| Ok(r.get::<_, i64>(0)? != 0))
+        .optional()?)
+}
+
+// ------------------------------------------------------------- contacts, address key sets, blocking
+
+/// Adds a final contact with its address key set (M1 harness and tests; in the product this follows
+/// the manifest exchange of §6.9 inside the session).
+pub fn add_contact(store: &mut Store, account_id: &[u8; 32], name: &str, set: &AddressKeySet, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+    let n = normalize_name(name.as_bytes());
+    let mut enc = set.encode()?;
+    let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(account_id, set.aks_version), &enc)?;
+    enc.zeroize();
+    txn(store, |tx, _| {
+        tx.execute(
+            "INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (account_id) DO NOTHING",
+            params![&account_id[..], n, skeleton(&n), now_ms as i64],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![&account_id[..], set.aks_version as i64, set.effective_epoch as i64, i64::from(set.intro_key.is_some()), sealed, now_ms as i64],
+        )?;
+        // keep the newest two versions of a contact's set (§8.3)
+        tx.execute(
+            "DELETE FROM address_key_set WHERE account_id = ?1 AND aks_version < (SELECT max(aks_version) - 1 FROM address_key_set WHERE account_id = ?1)",
+            [&account_id[..]],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Address key set `version` of `account_id`.
+pub fn load_aks(store: &Store, account_id: &[u8; 32], version: u64) -> Result<Option<AddressKeySet>> {
+    let s: Option<Vec<u8>> = store
+        .conn()
+        .query_row("SELECT keys_sealed FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2", params![&account_id[..], version as i64], |r| r.get(0))
+        .optional()?;
+    let Some(s) = s else { return Ok(None) };
+    let v = store.sealer().open("address_key_set", "keys_sealed", &aks_row_key(account_id, version), &s)?;
+    Ok(Some(AddressKeySet::decode(v.expose_secret())?))
+}
+
+/// The newest own address key set.
+pub fn own_aks(store: &Store, account: &Account) -> Result<AddressKeySet> {
+    let v: i64 = store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = ?1", [&account.account_id[..]], |r| r.get(0))?;
+    load_aks(store, &account.account_id, v as u64)?.ok_or(IdentityError::Corrupt("own address key set"))
+}
+
+/// Intro keys of every final contact that permits mutual-contact proofs (newest two versions).
+fn contact_intro_keys(store: &Store, _now_ms: u64) -> Result<Vec<([u8; 32], SecretBytes<32>)>> {
+    let rows: Vec<(Vec<u8>, i64)> = {
+        let mut st = store.conn().prepare(
+            "SELECT a.account_id, a.aks_version FROM address_key_set a JOIN contact c ON c.account_id = a.account_id WHERE c.provisional = 0 AND a.intro_permitted = 1",
+        )?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut out = Vec::new();
+    for (id, v) in rows {
+        let id: [u8; 32] = arr(&id, "account_id")?;
+        if let Some(set) = load_aks(store, &id, v as u64)?
+            && let Some(k) = &set.intro_key
+        {
+            out.push((id, SecretBytes::from_array(*k.expose_secret())));
+        }
+    }
+    Ok(out)
+}
+
+/// The requester side: intro keys of own contacts that permit it, for `make_tokens`.
+pub fn eligible_intro_keys(store: &Store) -> Result<Vec<SecretBytes<32>>> {
+    Ok(contact_intro_keys(store, 0)?.into_iter().map(|(_, k)| k).collect())
+}
+
+/// Blocks an account (M1a §8.5).
+pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
+    txn(store, |tx, _| {
+        tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
+        tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
+        tx.execute("DELETE FROM prekey WHERE account_id = ?1", [&account_id[..]])?;
+        tx.execute("DELETE FROM request WHERE requester_id = ?1", [&account_id[..]])?;
+        tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account_id[..]])?;
+        tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
+        tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
+        Ok(())
+    })?;
+    store.note_key_deletion();
+    Ok(())
+}
+
+pub fn unblock(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
+    txn(store, |tx, _| Ok(tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&account_id[..]])?))?;
+    Ok(())
+}
+
+pub fn blocked(store: &Store, account_id: &[u8; 32]) -> Result<bool> {
+    is_blocked(store, account_id)
+}
+
+/// A rotation that ran: the new set and who gets the notice (one per remaining contact account).
+pub struct Rotation {
+    pub aks: AddressKeySet,
+    pub notify: Vec<[u8; 32]>,
+}
+
+/// Address-key-set rotation with batching (M1a §8.2–§8.3).
+pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Option<Rotation>> {
+    let (last, pending): (Option<i64>, Option<i64>) =
+        store.conn().query_row("SELECT last_rotation_ms, pending_since_ms FROM rotation_state WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut st = RotationState { last_rotation_ms: last.map(|v| v as u64), pending_since_ms: pending.map(|v| v as u64) };
+    let epoch = aks::tag_epoch(now_ms);
+    // old own sets past their listening period lose their keys
+    let old = txn(store, |tx, _| {
+        Ok(tx.execute(
+            "DELETE FROM address_key_set WHERE account_id = ?1 AND listen_until_epoch IS NOT NULL AND listen_until_epoch < ?2",
+            params![&account.account_id[..], epoch as i64],
+        )?)
+    })?;
+    if old > 0 {
+        store.note_key_deletion();
+    }
+    if !st.tick(now_ms) {
+        return Ok(None);
+    }
+    let cur = own_aks(store, account)?;
+    let new = aks::generate(cur.aks_version + 1, epoch, cur.intro_key.is_some(), cur.mbox_keys.len(), rng);
+    let mut enc = new.encode()?;
+    let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, new.aks_version), &enc)?;
+    enc.zeroize();
+    let notify: Vec<[u8; 32]> = {
+        let mut s = store.conn().prepare("SELECT account_id FROM contact WHERE provisional = 0 AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY account_id")?;
+        let it = s.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let v: Vec<Vec<u8>> = it.collect::<core::result::Result<_, _>>()?;
+        v.iter().map(|b| arr(b, "account_id")).collect::<Result<_>>()?
+    };
+    txn(store, |tx, _| {
+        tx.execute(
+            "UPDATE address_key_set SET listen_until_epoch = ?1 WHERE account_id = ?2 AND aks_version = ?3",
+            params![aks::listen_until(epoch) as i64, &account.account_id[..], cur.aks_version as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![&account.account_id[..], new.aks_version as i64, epoch as i64, i64::from(new.intro_key.is_some()), sealed, now_ms as i64],
+        )?;
+        tx.execute(
+            "UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1",
+            params![st.last_rotation_ms.map(|v| v as i64)],
+        )?;
+        Ok(())
+    })?;
+    Ok(Some(Rotation { aks: new, notify }))
+}
+
+/// Same-name check of M1a §9.3: the contact (or own account) whose name or nickname has the same
+/// skeleton as `name`.
+pub fn same_name_as(store: &Store, own_name: &str, name: &str) -> Result<Option<SameName>> {
+    let sk = skeleton(&normalize_name(name.as_bytes()));
+    if sk.is_empty() {
+        return Ok(None);
+    }
+    if skeleton(own_name) == sk {
+        return Ok(Some(SameName::Own));
+    }
+    let hit: Option<Vec<u8>> = store
+        .conn()
+        .query_row("SELECT account_id FROM contact WHERE provisional = 0 AND (name_skeleton = ?1 OR nickname_skeleton = ?1) LIMIT 1", [&sk], |r| r.get(0))
+        .optional()?;
+    Ok(hit.map(|h| arr(&h, "account_id")).transpose()?.map(SameName::Contact))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SameName {
+    Own,
+    Contact([u8; 32]),
+}
+
+/// Requester side (M1a §6.3, §7.5): opens the bundle of a link.
+pub fn open_link_bundle(link: &Invite, sealed: &[u8], now_ms: u64) -> Result<crate::invite::OpenedBundle> {
+    let seed = SecretBytes::from_array(*link.seed.expose_secret());
+    let sec = InviteSecrets::derive(&seed);
+    open_bundle(sealed, link.kind, &link.account_id, link.expiry, &sec.bundle_key, now_ms)
+}

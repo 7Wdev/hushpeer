@@ -1,0 +1,53 @@
+//! Store errors. None carries key material or row contents.
+
+use hp_platform::VaultError;
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StoreError {
+    /// The database key does not open the file.
+    WrongKey,
+    /// A pragma did not read back the required value.
+    Config(&'static str),
+    /// The file was written by a newer schema than this code knows.
+    TooNew { found: u32, known: u32 },
+    /// A sealed value failed to open, or a stored value has the wrong shape.
+    Corrupt(&'static str),
+    /// Creating over an existing installation.
+    AlreadyExists,
+    /// No installation at the path.
+    NotFound,
+    /// A relay-store quota or the total cap was violated (invariant check).
+    Quota(&'static str),
+    Vault(VaultError),
+    Sql(rusqlite::Error),
+    Io(std::io::Error),
+}
+
+impl core::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Sql(e) => write!(f, "sql: {e}"),
+            Self::Io(e) => write!(f, "io: {e}"),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sql(e)
+    }
+}
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<VaultError> for StoreError {
+    fn from(e: VaultError) -> Self {
+        Self::Vault(e)
+    }
+}

@@ -1,0 +1,720 @@
+//! Byte layouts of M1b (`docs/spec/M1b-session.md`): setup message (§3.3), envelopes (§6),
+//! ratchet header and body plaintext (§5.7, C1), device message (§7.1), content object and
+//! content payloads (§9). Structure only; all cryptography is in `hp-session`.
+
+use crate::codec::{Reader, Writer};
+use crate::consts::{
+    CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, OBJECT_FMT_V1, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, RATCHET_HEADER_LEN, SUITE_V1,
+};
+use crate::error::{ErrorKind, Field, Result, WireError};
+use crate::identity::SecretKey32;
+
+fn oor(f: Field, at: usize) -> WireError {
+    WireError::new(ErrorKind::OutOfRange(f), at)
+}
+
+// ------------------------------------------------------------------------------ setup message
+
+/// Setup mode (M1b §3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupMode {
+    Contact = 0x01,
+    Invite = 0x02,
+}
+
+impl SetupMode {
+    /// Length of the encrypted identity block `E`.
+    pub const fn e_len(self) -> usize {
+        match self {
+            Self::Contact => 48 + 16,
+            Self::Invite => 2144 + 16,
+        }
+    }
+    /// Length of the whole setup message.
+    pub const fn total_len(self) -> usize {
+        7 + 32 + 1120 + 1120 + self.e_len() + ENVELOPE_LEN
+    }
+}
+
+/// Setup message (M1b §3.3): 2 751 B (contact) or 4 847 B (invite).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupMessage {
+    pub mode: SetupMode,
+    /// `spk_id` (contact) or `prekey_id` (invite), ≥ 1.
+    pub prekey_id: u32,
+    pub ek_a: [u8; 32],
+    pub ct_s: Box<[u8; 1120]>,
+    pub ct_d: Box<[u8; 1120]>,
+    /// Encrypted identity block, `mode.e_len()` bytes.
+    pub e: Vec<u8>,
+    /// Alice's first ratchet envelope.
+    pub f: Box<[u8; ENVELOPE_LEN]>,
+}
+
+impl SetupMessage {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.prekey_id == 0 {
+            return Err(oor(Field::PrekeyId, 3));
+        }
+        if self.e.len() != self.mode.e_len() {
+            return Err(oor(Field::SetupLen, 2279));
+        }
+        let mut out = vec![0u8; self.mode.total_len()];
+        let mut w = Writer::new(&mut out);
+        w.u8(SUITE_V1)?;
+        w.u8(OBJECT_FMT_V1)?;
+        w.u8(self.mode as u8)?;
+        w.u32(self.prekey_id)?;
+        w.bytes(&self.ek_a)?;
+        w.bytes(&self.ct_s[..])?;
+        w.bytes(&self.ct_d[..])?;
+        w.bytes(&self.e)?;
+        w.bytes(&self.f[..])?;
+        w.finish()?;
+        Ok(out)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(input);
+        if r.u8()? != SUITE_V1 {
+            return Err(WireError::new(ErrorKind::UnknownSuite, 0));
+        }
+        if r.u8()? != OBJECT_FMT_V1 {
+            return Err(WireError::new(ErrorKind::UnknownFormat, 1));
+        }
+        let mode = match r.u8()? {
+            0x01 => SetupMode::Contact,
+            0x02 => SetupMode::Invite,
+            _ => return Err(oor(Field::Kind, 2)),
+        };
+        if input.len() != mode.total_len() {
+            return Err(oor(Field::SetupLen, 0));
+        }
+        let prekey_id = r.u32()?;
+        if prekey_id == 0 {
+            return Err(oor(Field::PrekeyId, 3));
+        }
+        let ek_a = *r.array::<32>()?;
+        let ct_s = Box::new(*r.array::<1120>()?);
+        let ct_d = Box::new(*r.array::<1120>()?);
+        let e = r.bytes(mode.e_len())?.to_vec();
+        let f = Box::new(*r.array::<ENVELOPE_LEN>()?);
+        r.finish()?;
+        Ok(Self { mode, prekey_id, ek_a, ct_s, ct_d, e, f })
+    }
+}
+
+// ------------------------------------------------------------------------------------ envelopes
+
+pub const ENVELOPE_VER: u8 = 0x01;
+pub const ETYPE_RATCHET: u8 = 0x01;
+pub const ETYPE_CHUNK: u8 = 0x02;
+pub const ETYPE_FRAGMENT: u8 = 0x03;
+
+/// One 408 B envelope (M1b §6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Envelope {
+    Ratchet(RatchetEnvelope),
+    Chunk(ContentChunk),
+    Fragment(Fragment),
+}
+
+/// Ratchet envelope (§6.2, C1): `ver ‖ type ‖ hint (8) ‖ C_h (76) ‖ C_b (322)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RatchetEnvelope {
+    pub hint: [u8; 8],
+    pub c_h: [u8; RATCHET_HEADER_LEN + 16],
+    pub c_b: Box<[u8; RATCHET_BODY_LEN + 16]>,
+}
+
+impl RatchetEnvelope {
+    /// The 10-byte prefix, also the header AD.
+    pub fn prefix(&self) -> [u8; 10] {
+        let mut p = [0u8; 10];
+        p[0] = ENVELOPE_VER;
+        p[1] = ETYPE_RATCHET;
+        p[2..].copy_from_slice(&self.hint);
+        p
+    }
+    /// The header nonce: the last 12 bytes of the body tag (§5.7).
+    pub fn header_nonce(&self) -> [u8; 12] {
+        let mut n = [0u8; 12];
+        if let Some(s) = self.c_b.get(RATCHET_BODY_LEN + 4..) {
+            n.copy_from_slice(s);
+        }
+        n
+    }
+}
+
+/// Fragment (§6.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fragment {
+    /// `0x01` setup message, `0x02` contact request.
+    pub obj: u8,
+    pub object_id: [u8; 8],
+    pub index: u8,
+    pub count: u8,
+    pub total_len: u16,
+    pub data: Box<[u8; FRAGMENT_DATA_LEN]>,
+}
+
+/// Content chunk (§6.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentChunk {
+    pub content_id: [u8; 16],
+    pub index: u16,
+    pub count: u16,
+    /// AEAD ciphertext of 370 B ‖ tag.
+    pub sealed: Box<[u8; CONTENT_CHUNK_DATA_LEN + 16]>,
+}
+
+impl ContentChunk {
+    /// Bytes 0..22, the chunk AEAD's AD.
+    pub fn aad(&self) -> [u8; 22] {
+        let mut a = [0u8; 22];
+        a[0] = ENVELOPE_VER;
+        a[1] = ETYPE_CHUNK;
+        a[2..18].copy_from_slice(&self.content_id);
+        a[18..20].copy_from_slice(&self.index.to_be_bytes());
+        a[20..22].copy_from_slice(&self.count.to_be_bytes());
+        a
+    }
+}
+
+impl Envelope {
+    pub fn encode(&self) -> Result<[u8; ENVELOPE_LEN]> {
+        let mut out = [0u8; ENVELOPE_LEN];
+        let mut w = Writer::new(&mut out);
+        w.u8(ENVELOPE_VER)?;
+        match self {
+            Envelope::Ratchet(e) => {
+                w.u8(ETYPE_RATCHET)?;
+                w.bytes(&e.hint)?;
+                w.bytes(&e.c_h)?;
+                w.bytes(&e.c_b[..])?;
+            }
+            Envelope::Chunk(c) => {
+                if c.count == 0 || c.index >= c.count {
+                    return Err(oor(Field::Kind, 18));
+                }
+                w.u8(ETYPE_CHUNK)?;
+                w.bytes(&c.content_id)?;
+                w.u16(c.index)?;
+                w.u16(c.count)?;
+                w.bytes(&c.sealed[..])?;
+            }
+            Envelope::Fragment(f) => {
+                check_fragment(f)?;
+                w.u8(ETYPE_FRAGMENT)?;
+                w.u8(f.obj)?;
+                w.bytes(&f.object_id)?;
+                w.u8(f.index)?;
+                w.u8(f.count)?;
+                w.u16(f.total_len)?;
+                w.bytes(&f.data[..])?;
+            }
+        }
+        w.finish()?;
+        Ok(out)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        if input.len() != ENVELOPE_LEN {
+            return Err(WireError::new(ErrorKind::WrongFrameSize, 0));
+        }
+        let mut r = Reader::new(input);
+        if r.u8()? != ENVELOPE_VER {
+            return Err(WireError::new(ErrorKind::UnknownVersion, 0));
+        }
+        let e = match r.u8()? {
+            ETYPE_RATCHET => {
+                let hint = *r.array::<8>()?;
+                let c_h = *r.array::<{ RATCHET_HEADER_LEN + 16 }>()?;
+                let c_b = Box::new(*r.array::<{ RATCHET_BODY_LEN + 16 }>()?);
+                Envelope::Ratchet(RatchetEnvelope { hint, c_h, c_b })
+            }
+            ETYPE_CHUNK => {
+                let content_id = *r.array::<16>()?;
+                let index = r.u16()?;
+                let count = r.u16()?;
+                if count == 0 || index >= count {
+                    return Err(oor(Field::Kind, 18));
+                }
+                let sealed = Box::new(*r.array::<{ CONTENT_CHUNK_DATA_LEN + 16 }>()?);
+                Envelope::Chunk(ContentChunk { content_id, index, count, sealed })
+            }
+            ETYPE_FRAGMENT => {
+                let obj = r.u8()?;
+                let object_id = *r.array::<8>()?;
+                let index = r.u8()?;
+                let count = r.u8()?;
+                let total_len = r.u16()?;
+                let data = Box::new(*r.array::<FRAGMENT_DATA_LEN>()?);
+                let f = Fragment { obj, object_id, index, count, total_len, data };
+                check_fragment(&f)?;
+                Envelope::Fragment(f)
+            }
+            _ => return Err(WireError::new(ErrorKind::UnknownType, 1)),
+        };
+        r.finish()?;
+        Ok(e)
+    }
+}
+
+fn check_fragment(f: &Fragment) -> Result<()> {
+    if f.obj != 0x01 && f.obj != 0x02 {
+        return Err(oor(Field::Kind, 2));
+    }
+    if f.count == 0 || f.count > 64 || f.index >= f.count {
+        return Err(oor(Field::Kind, 11));
+    }
+    let tl = usize::from(f.total_len);
+    let c = usize::from(f.count);
+    if tl == 0 || tl > c * FRAGMENT_DATA_LEN || tl <= (c - 1) * FRAGMENT_DATA_LEN {
+        return Err(oor(Field::SetupLen, 13));
+    }
+    if f.index + 1 == f.count {
+        let used = tl - (c - 1) * FRAGMENT_DATA_LEN;
+        if f.data.get(used..).is_some_and(|s| s.iter().any(|&b| b != 0)) {
+            return Err(WireError::new(ErrorKind::PaddingNonZero, 15 + used));
+        }
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------- ratchet header and body
+
+/// Braid message types (M1b §5.5).
+pub mod pq_type {
+    pub const NONE: u8 = 0;
+    pub const HDR: u8 = 1;
+    pub const EK: u8 = 2;
+    pub const EK_CT1_ACK: u8 = 3;
+    pub const CT1_ACK: u8 = 4;
+    pub const CT1: u8 = 5;
+    pub const CT2: u8 = 6;
+    /// Whether the type carries pieces.
+    pub const fn has_data(t: u8) -> bool {
+        matches!(t, HDR | EK | EK_CT1_ACK | CT1 | CT2)
+    }
+}
+
+/// Ratchet header plaintext `H` (60 B, M1b §5.7, C1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RatchetHeader {
+    pub ec_dh: [u8; 32],
+    pub ec_pn: u32,
+    pub ec_n: u32,
+    pub pq_epoch: u64,
+    pub pq_type: u8,
+    pub pq_pn: u32,
+    pub pq_n: u32,
+    pub start: u16,
+    pub n: u8,
+}
+
+impl RatchetHeader {
+    fn validate(&self) -> Result<()> {
+        if self.pq_epoch == 0 {
+            return Err(oor(Field::Version, 40));
+        }
+        if self.pq_type > pq_type::CT2 {
+            return Err(oor(Field::Kind, 48));
+        }
+        if usize::from(self.n) > PQ_PIECES_MAX {
+            return Err(oor(Field::Kind, 59));
+        }
+        if pq_type::has_data(self.pq_type) {
+            if self.n == 0 {
+                return Err(oor(Field::Kind, 59));
+            }
+        } else if self.n != 0 || self.start != 0 {
+            return Err(oor(Field::Kind, 57));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<[u8; RATCHET_HEADER_LEN]> {
+        self.validate()?;
+        let mut out = [0u8; RATCHET_HEADER_LEN];
+        let mut w = Writer::new(&mut out);
+        w.bytes(&self.ec_dh)?;
+        w.u32(self.ec_pn)?;
+        w.u32(self.ec_n)?;
+        w.u64(self.pq_epoch)?;
+        w.u8(self.pq_type)?;
+        w.u32(self.pq_pn)?;
+        w.u32(self.pq_n)?;
+        w.u16(self.start)?;
+        w.u8(self.n)?;
+        w.finish()?;
+        Ok(out)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(input);
+        let h = Self {
+            ec_dh: *r.array::<32>()?,
+            ec_pn: r.u32()?,
+            ec_n: r.u32()?,
+            pq_epoch: r.u64()?,
+            pq_type: r.u8()?,
+            pq_pn: r.u32()?,
+            pq_n: r.u32()?,
+            start: r.u16()?,
+            n: r.u8()?,
+        };
+        r.finish()?;
+        h.validate()?;
+        Ok(h)
+    }
+}
+
+/// Body plaintext `P` (306 B): `pieces (32 n) ‖ u16 len ‖ dm ‖ zeros`.
+pub fn encode_body(pieces: &[[u8; PQ_PIECE_LEN]], dm: &[u8]) -> Result<[u8; RATCHET_BODY_LEN]> {
+    let used = pieces.len() * PQ_PIECE_LEN + 2 + dm.len();
+    if used > RATCHET_BODY_LEN || dm.len() > u16::MAX as usize {
+        return Err(oor(Field::SetupLen, 0));
+    }
+    let mut out = [0u8; RATCHET_BODY_LEN];
+    let mut w = Writer::new(&mut out);
+    for p in pieces {
+        w.bytes(p)?;
+    }
+    w.u16(dm.len() as u16)?;
+    w.bytes(dm)?;
+    w.zeros(RATCHET_BODY_LEN - used)?;
+    w.finish()?;
+    Ok(out)
+}
+
+/// Splits a body plaintext with `n` pieces.
+pub fn decode_body(input: &[u8], n: u8) -> Result<(Vec<[u8; PQ_PIECE_LEN]>, Vec<u8>)> {
+    if input.len() != RATCHET_BODY_LEN || usize::from(n) > PQ_PIECES_MAX {
+        return Err(WireError::new(ErrorKind::WrongOutputSize, 0));
+    }
+    let mut r = Reader::new(input);
+    let mut pieces = Vec::with_capacity(usize::from(n));
+    for _ in 0..n {
+        pieces.push(*r.array::<PQ_PIECE_LEN>()?);
+    }
+    let at = r.offset();
+    let len = usize::from(r.u16()?);
+    if len > r.remaining() {
+        return Err(oor(Field::SetupLen, at));
+    }
+    let dm = r.bytes(len)?.to_vec();
+    let pad = r.remaining();
+    r.zeros(pad, ErrorKind::PaddingNonZero)?;
+    r.finish()?;
+    Ok((pieces, dm))
+}
+
+// ------------------------------------------------------------------------------ device message
+
+/// Device message types (§7.1).
+pub mod dtype {
+    pub const INLINE: u8 = 0x01;
+    pub const POINTER: u8 = 0x02;
+    pub const ACK: u8 = 0x03;
+    pub const SETUP: u8 = 0x04;
+}
+
+/// The body of a device message.
+#[derive(Debug)]
+pub enum DmBody {
+    /// A content object's bytes.
+    Inline(Vec<u8>),
+    Pointer { ck: SecretKey32, content_hash: [u8; 32], content_len: u32, count: u16 },
+    Ack,
+    /// Empty, or a content object.
+    Setup(Option<Vec<u8>>),
+}
+
+/// Device message (§7.1, C4, C6).
+#[derive(Debug)]
+pub struct DeviceMessage {
+    /// Present iff `self_sync`.
+    pub conv_peer: Option<[u8; 32]>,
+    /// Present iff `resend`.
+    pub orig_device: Option<[u8; 16]>,
+    pub body: DmBody,
+}
+
+impl DeviceMessage {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut v = Vec::with_capacity(80);
+        let dt = match &self.body {
+            DmBody::Inline(_) => dtype::INLINE,
+            DmBody::Pointer { .. } => dtype::POINTER,
+            DmBody::Ack => dtype::ACK,
+            DmBody::Setup(_) => dtype::SETUP,
+        };
+        v.push(dt);
+        v.push(u8::from(self.conv_peer.is_some()) | (u8::from(self.orig_device.is_some()) << 1));
+        if let Some(p) = &self.conv_peer {
+            v.extend_from_slice(p);
+        }
+        if let Some(d) = &self.orig_device {
+            v.extend_from_slice(d);
+        }
+        match &self.body {
+            DmBody::Inline(c) => {
+                if c.is_empty() {
+                    return Err(oor(Field::SetupLen, v.len()));
+                }
+                v.extend_from_slice(c)
+            }
+            DmBody::Pointer { ck, content_hash, content_len, count } => {
+                if *content_len == 0 || *count == 0 {
+                    return Err(oor(Field::SetupLen, v.len()));
+                }
+                v.extend_from_slice(ck.expose_secret());
+                v.extend_from_slice(content_hash);
+                v.extend_from_slice(&content_len.to_be_bytes());
+                v.extend_from_slice(&count.to_be_bytes());
+            }
+            DmBody::Ack => {}
+            DmBody::Setup(c) => {
+                if let Some(c) = c {
+                    v.extend_from_slice(c)
+                }
+            }
+        }
+        Ok(v)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(input);
+        let dt = r.u8()?;
+        let flags = r.u8()?;
+        if flags & !3 != 0 {
+            return Err(WireError::new(ErrorKind::ReservedNonZero, 1));
+        }
+        let conv_peer = if flags & 1 != 0 { Some(*r.array::<32>()?) } else { None };
+        let orig_device = if flags & 2 != 0 { Some(*r.array::<16>()?) } else { None };
+        let at = r.offset();
+        let body = match dt {
+            dtype::INLINE => {
+                let rest = r.bytes(r.remaining())?;
+                if rest.is_empty() {
+                    return Err(oor(Field::SetupLen, at));
+                }
+                // the body is exactly one content object (self-delimiting: no trailing bytes)
+                ContentObject::decode(rest)?;
+                DmBody::Inline(rest.to_vec())
+            }
+            dtype::POINTER => {
+                let ck = SecretKey32::from_bytes(*r.array::<32>()?);
+                let content_hash = *r.array::<32>()?;
+                let content_len = r.u32()?;
+                let count = r.u16()?;
+                let need = (content_len as usize).div_ceil(CONTENT_CHUNK_DATA_LEN);
+                if content_len == 0 || usize::from(count) != need {
+                    return Err(oor(Field::SetupLen, at));
+                }
+                DmBody::Pointer { ck, content_hash, content_len, count }
+            }
+            dtype::ACK => DmBody::Ack,
+            dtype::SETUP => {
+                let rest = r.bytes(r.remaining())?;
+                if !rest.is_empty() {
+                    ContentObject::decode(rest)?;
+                }
+                DmBody::Setup(if rest.is_empty() { None } else { Some(rest.to_vec()) })
+            }
+            _ => return Err(WireError::new(ErrorKind::UnknownType, 0)),
+        };
+        r.finish()?;
+        if orig_device.is_some() && !matches!(body, DmBody::Inline(_) | DmBody::Pointer { .. }) {
+            return Err(oor(Field::Flags, 1));
+        }
+        Ok(Self { conv_peer, orig_device, body })
+    }
+}
+
+// ------------------------------------------------------------------------------ content object
+
+/// Content types (§9.2).
+pub mod ctype {
+    pub const TEXT: u8 = 0x01;
+    pub const REPLY: u8 = 0x02;
+    pub const REACTION: u8 = 0x03;
+    pub const EDIT: u8 = 0x04;
+    pub const DELETE: u8 = 0x05;
+    pub const DELIVERED: u8 = 0x06;
+    pub const READ: u8 = 0x07;
+    pub const DISAPPEARING: u8 = 0x08;
+    pub const GAP_REQUEST: u8 = 0x09;
+    pub const MANIFEST: u8 = 0x10;
+    pub const PREKEY: u8 = 0x11;
+    pub const ADDRESS_KEY_SET: u8 = 0x12;
+    pub const STALE_VERSION: u8 = 0x13;
+}
+
+/// Content object (§9.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentObject {
+    pub ctype: u8,
+    pub sent_ms: u64,
+    /// 0..=4, distinct.
+    pub parents: Vec<[u8; 8]>,
+    pub payload: Vec<u8>,
+}
+
+impl ContentObject {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.parents.len() > 4 || self.payload.len() > u16::MAX as usize {
+            return Err(oor(Field::SetupLen, 11));
+        }
+        for (i, p) in self.parents.iter().enumerate() {
+            if self.parents.iter().take(i).any(|q| q == p) {
+                return Err(WireError::new(ErrorKind::Duplicate(Field::Device), 12 + 8 * i));
+            }
+        }
+        let mut v = Vec::with_capacity(13 + 8 * self.parents.len() + self.payload.len());
+        v.push(0x01);
+        v.push(self.ctype);
+        v.extend_from_slice(&self.sent_ms.to_be_bytes());
+        v.push(self.parents.len() as u8);
+        for p in &self.parents {
+            v.extend_from_slice(p);
+        }
+        v.extend_from_slice(&(self.payload.len() as u16).to_be_bytes());
+        v.extend_from_slice(&self.payload);
+        Ok(v)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(input);
+        if r.u8()? != 0x01 {
+            return Err(WireError::new(ErrorKind::UnknownVersion, 0));
+        }
+        let ctype = r.u8()?;
+        let sent_ms = r.u64()?;
+        let pc = r.u8()?;
+        if pc > 4 {
+            return Err(oor(Field::DeviceCount, 10));
+        }
+        let mut parents: Vec<[u8; 8]> = Vec::with_capacity(usize::from(pc));
+        for i in 0..usize::from(pc) {
+            let p = *r.array::<8>()?;
+            if parents.contains(&p) {
+                return Err(WireError::new(ErrorKind::Duplicate(Field::Device), 11 + 8 * i));
+            }
+            parents.push(p);
+        }
+        let len = usize::from(r.u16()?);
+        let payload = r.bytes(len)?.to_vec();
+        r.finish()?;
+        let c = Self { ctype, sent_ms, parents, payload };
+        Content::parse(&c)?;
+        Ok(c)
+    }
+}
+
+/// Parsed content payloads (§9.2). Structural checks only; the receiver rules that need state
+/// (edit window, authorship) are in `hp-session`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Content {
+    Text(String),
+    Reply { target: [u8; 8], excerpt: String, text: String },
+    Reaction { target: [u8; 8], add: bool, emoji: String },
+    Edit { target: [u8; 8], text: String },
+    Delete { target: [u8; 8] },
+    Delivered(Vec<[u8; 8]>),
+    Read(Vec<[u8; 8]>),
+    Disappearing { seconds: u32 },
+    GapRequest(Vec<[u8; 8]>),
+    Manifest(Vec<u8>),
+    Prekey(Vec<u8>),
+    AddressKeySet(Vec<u8>),
+    StaleVersion(u64),
+}
+
+fn utf8(b: &[u8], at: usize) -> Result<String> {
+    String::from_utf8(b.to_vec()).map_err(|_| oor(Field::Name, at))
+}
+
+fn ids(r: &mut Reader<'_>, max: u8) -> Result<Vec<[u8; 8]>> {
+    let at = r.offset();
+    let n = r.u8()?;
+    if n == 0 || n > max {
+        return Err(oor(Field::DeviceCount, at));
+    }
+    let mut v = Vec::with_capacity(usize::from(n));
+    for _ in 0..n {
+        v.push(*r.array::<8>()?);
+    }
+    Ok(v)
+}
+
+impl Content {
+    pub fn parse(c: &ContentObject) -> Result<Self> {
+        let p = &c.payload;
+        let mut r = Reader::new(p);
+        let out = match c.ctype {
+            ctype::TEXT => {
+                if p.is_empty() {
+                    return Err(oor(Field::Name, 0));
+                }
+                let t = utf8(r.bytes(p.len())?, 0)?;
+                Content::Text(t)
+            }
+            ctype::REPLY => {
+                let target = *r.array::<8>()?;
+                let el = r.u8()?;
+                if el > 64 {
+                    return Err(oor(Field::Name, 8));
+                }
+                let excerpt = utf8(r.bytes(usize::from(el))?, 9)?;
+                let rest = r.remaining();
+                let text = utf8(r.bytes(rest)?, 9)?;
+                if text.is_empty() {
+                    return Err(oor(Field::Name, 9));
+                }
+                Content::Reply { target, excerpt, text }
+            }
+            ctype::REACTION => {
+                let target = *r.array::<8>()?;
+                let op = r.u8()?;
+                if op != 1 && op != 2 {
+                    return Err(oor(Field::Kind, 8));
+                }
+                let el = r.u8()?;
+                if el == 0 || el > 32 {
+                    return Err(oor(Field::Name, 9));
+                }
+                let emoji = utf8(r.bytes(usize::from(el))?, 10)?;
+                Content::Reaction { target, add: op == 1, emoji }
+            }
+            ctype::EDIT => {
+                let target = *r.array::<8>()?;
+                let rest = r.remaining();
+                let text = utf8(r.bytes(rest)?, 8)?;
+                if text.is_empty() {
+                    return Err(oor(Field::Name, 8));
+                }
+                Content::Edit { target, text }
+            }
+            ctype::DELETE => Content::Delete { target: *r.array::<8>()? },
+            ctype::DELIVERED => Content::Delivered(ids(&mut r, 50)?),
+            ctype::READ => Content::Read(ids(&mut r, 50)?),
+            ctype::DISAPPEARING => {
+                let s = r.u32()?;
+                if s != 0 && !(3600..=2_419_200).contains(&s) {
+                    return Err(oor(Field::Expiry, 0));
+                }
+                Content::Disappearing { seconds: s }
+            }
+            ctype::GAP_REQUEST => Content::GapRequest(ids(&mut r, 40)?),
+            ctype::MANIFEST => Content::Manifest(r.bytes(p.len())?.to_vec()),
+            ctype::PREKEY => Content::Prekey(r.bytes(p.len())?.to_vec()),
+            ctype::ADDRESS_KEY_SET => Content::AddressKeySet(r.bytes(p.len())?.to_vec()),
+            ctype::STALE_VERSION => Content::StaleVersion(r.u64()?),
+            _ => return Err(WireError::new(ErrorKind::UnknownType, 1)),
+        };
+        r.finish()?;
+        Ok(out)
+    }
+}

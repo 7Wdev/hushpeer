@@ -29,6 +29,25 @@ pub enum Field {
     AnchorCount,
     Anchor,
     Onion,
+    // M1a (docs/spec/M1a-store-and-identity.md)
+    PrekeyId,
+    MinWork,
+    Name,
+    MailboxCount,
+    MailboxEpoch,
+    Mailbox,
+    WorkLevel,
+    WorkNonce,
+    SetupLen,
+    ReplyTag,
+    Flags,
+    AccessMac,
+    TokenCount,
+    AksVersion,
+    IntroKey,
+    VaultKind,
+    VaultSlot,
+    VaultBlobLen,
 }
 
 /// What went wrong.

@@ -1,6 +1,6 @@
 [package]
 name = "hp-bench"
-description = "Reproduces HLD T1, T3 and T4 (docs/spec/M0-wire-and-crypto.md §8)"
+description = "Reproduces HLD T1, T3 and T4 (docs/spec/M0-wire-and-crypto.md §8) and times M1a and M1b (docs/spec/M1a-store-and-identity.md §13, docs/spec/M1b-session.md §15)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,11 @@ publish = false
 [dependencies]
 hp-crypto = { workspace = true, features = ["test-rng", "bench"] }
 raptorq = { workspace = true }
+hp-platform = { workspace = true }
+hp-store = { workspace = true }
+hp-identity = { workspace = true }
+hp-session = { workspace = true }
+hp-wire = { workspace = true }
 
 [dependencies.rand_core]
 workspace = true

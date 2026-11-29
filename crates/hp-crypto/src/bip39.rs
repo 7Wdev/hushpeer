@@ -18,6 +18,12 @@ fn words() -> impl Iterator<Item = &'static str> {
     LIST.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty())
 }
 
+/// The word at `index` (0..2048) of the English list, for public values such as the safety
+/// code (M1a spec §10). Not constant-time: do not use it for secrets.
+pub fn public_word(index: u16) -> Option<&'static str> {
+    words().nth(usize::from(index))
+}
+
 /// Longest word in the English list.
 const MAX_WORD: usize = 8;
 

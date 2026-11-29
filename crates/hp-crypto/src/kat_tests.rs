@@ -82,6 +82,45 @@ fn acvp_mlkem768_encap_decap() {
     assert!(v.iter().any(|r| text(r, "reason").contains("modified")), "includes implicit-rejection cases");
 }
 
+/// O2: the ACVP vectors through the incremental API (M1b §1), where the API allows. keyGen:
+/// `(d, z)` → `ek`; encapsulation: `(ek, m)` → `(c, k)` through `encaps1` + `encaps2`; and
+/// decapsulation of the keyGen keys through `decaps`. The ACVP decapsulation vectors give `dk`
+/// without its seed, which libcrux's incremental decapsulation cannot take.
+#[test]
+fn acvp_mlkem768_through_the_incremental_api() {
+    use crate::mlkem_incremental as inc;
+    for r in &load("acvp/mlkem768-keygen.kat") {
+        let mut dz = [0u8; 64];
+        dz[..32].copy_from_slice(&h(r, "d"));
+        dz[32..].copy_from_slice(&h(r, "z"));
+        let (dk, ek_seed, hek, ek_vector) = inc::keygen(SecretBytes::from_array(dz));
+        let ek = h(r, "ek");
+        assert_eq!(&ek[..1152], &ek_vector[..], "tc {}", int(r, "tcId"));
+        assert_eq!(&ek[1152..], &ek_seed[..]);
+        assert_eq!(crate::sha3_256(&ek), hek);
+        let (c, k) = mlkem::encapsulate(&MlKem768PublicKey::from(a::<1184>(r, "ek")), [int(r, "tcId") as u8; 32]);
+        let mut ct1 = [0u8; 960];
+        ct1.copy_from_slice(&c.as_slice()[..960]);
+        let mut ct2 = [0u8; 128];
+        ct2.copy_from_slice(&c.as_slice()[960..]);
+        assert_eq!(inc::decaps(&dk, &ct1, &ct2).unwrap().expose_secret(), &k[..]);
+    }
+    for r in &load("acvp/mlkem768-encap.kat") {
+        let ek = h(r, "ek");
+        let mut ek_seed = [0u8; 32];
+        ek_seed.copy_from_slice(&ek[1152..]);
+        let mut ek_vector = [0u8; 1152];
+        ek_vector.copy_from_slice(&ek[..1152]);
+        let hek = crate::sha3_256(&ek);
+        let (st, ct1, k) = inc::encaps1(&ek_seed, &hek, SecretBytes::from_array(a::<32>(r, "m"))).unwrap();
+        let ct2 = inc::encaps2(&st, &ek_vector);
+        let c = h(r, "c");
+        assert_eq!(&c[..960], &ct1[..], "tc {}", int(r, "tcId"));
+        assert_eq!(&c[960..], &ct2[..]);
+        assert_eq!(k.expose_secret(), &h(r, "k")[..]);
+    }
+}
+
 #[test]
 fn acvp_mlkem768_key_checks() {
     for r in &load("acvp/mlkem768-ekcheck.kat") {

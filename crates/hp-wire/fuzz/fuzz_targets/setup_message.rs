@@ -1,0 +1,6 @@
+#![no_main]
+libfuzzer_sys::fuzz_target!(|data: &[u8]| {
+    if let Ok(m) = hp_wire::session::SetupMessage::decode(data) {
+        assert_eq!(m.encode().unwrap(), data);
+    }
+});
