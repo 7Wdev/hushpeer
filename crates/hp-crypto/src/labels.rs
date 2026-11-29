@@ -59,6 +59,16 @@ pub const SESSION_OBJECT_ID: Label = Label("hushpeer/v1/session/object-id");
 pub const SESSION_CONTENT_ID: Label = Label("hushpeer/v1/session/content-id");
 /// Deterministic test generator of the M1 scripts (M1b §13.1). Test drivers only.
 pub const TEST_DRBG: Label = Label("hushpeer/v1/test/drbg");
+/// Routing ack secret of a ratchet message, from its message key (M2 spec §4.2).
+pub const SESSION_ACK: Label = Label("hushpeer/v1/session/ack");
+/// Routing ack secret of fragment `i` of a setup message, from the setup secret (M2 step-0 answers).
+pub const SESSION_ACK_FRAGMENT: Label = Label("hushpeer/v1/session/ack-fragment");
+/// Per-link salt of ack offers and summary vectors (M2 spec §3.6).
+pub const ROUTE_LINK_SALT: Label = Label("hushpeer/v1/route/link-salt");
+/// Simulator streams, identities and link keys (M2 spec §2.2, §12). Simulator only.
+pub const SIM_RNG: Label = Label("hushpeer/v1/sim/rng");
+pub const SIM_KEY: Label = Label("hushpeer/v1/sim/key");
+pub const SIM_LINK: Label = Label("hushpeer/v1/sim/link");
 
 // HKDF labels, inside handshakes and ratchets (spec §5.3).
 pub const SESSION_SETUP: Label = Label("hushpeer/v1/session/setup");
@@ -94,6 +104,12 @@ pub const ALL: &[Label] = &[
     SESSION_OBJECT_ID,
     SESSION_CONTENT_ID,
     TEST_DRBG,
+    SESSION_ACK,
+    SESSION_ACK_FRAGMENT,
+    ROUTE_LINK_SALT,
+    SIM_RNG,
+    SIM_KEY,
+    SIM_LINK,
     SESSION_SETUP,
 ];
 
@@ -121,6 +137,8 @@ pub mod external {
     pub const TAG_DEV: &[u8] = b"dev";
     pub const TAG_MBOX: &[u8] = b"mbox";
     pub const TAG_GRP: &[u8] = b"grp";
+    /// Account tag (M2 approval C1).
+    pub const TAG_ACCT: &[u8] = b"acct";
     /// Mutual-contact token prefix (HLD §5.3).
     pub const INTRO: &[u8] = b"intro";
     /// X-Wing combiner label (draft-connolly-cfrg-xwing-kem-11 §5.3): `\./` ‖ `/^\`.
@@ -128,7 +146,7 @@ pub mod external {
     /// Tor rend-spec-v3 A.2, blinded signing-key prefix (M0 approval Q2).
     pub const TOR_BLIND_PREFIX: &[u8] = b"Derive temporary signing key hash input";
 
-    pub const ALL: &[&[u8]] = &[TAG_DEV, TAG_MBOX, TAG_GRP, INTRO, XWING_LABEL, TOR_BLIND_PREFIX];
+    pub const ALL: &[&[u8]] = &[TAG_DEV, TAG_MBOX, TAG_GRP, TAG_ACCT, INTRO, XWING_LABEL, TOR_BLIND_PREFIX];
 }
 
 #[cfg(test)]

@@ -268,6 +268,8 @@ pub fn run(script: &Script) -> Result<String, String> {
                     Event::NoSession { to } => {
                         let _ = writeln!(out, "{line} {name} NOSESSION {}", name_of(&to));
                     }
+                    // routing acks (M2) are not transcript records
+                    Event::Ack { .. } | Event::FragmentAck { .. } => {}
                 }
             }
         };

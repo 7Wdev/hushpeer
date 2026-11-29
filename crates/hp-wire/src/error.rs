@@ -48,6 +48,16 @@ pub enum Field {
     VaultKind,
     VaultSlot,
     VaultBlobLen,
+    // M2 (docs/spec/M2-route-sim.md)
+    PositionForm,
+    PositionBits,
+    PositionCount,
+    Position,
+    BloomBits,
+    ItemCount,
+    RouteChannel,
+    RoutePart,
+    Battery,
 }
 
 /// What went wrong.

@@ -1,0 +1,273 @@
+//! The three bundle stores (spec §10) and the ack table (spec §4.3).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use hp_wire::consts::{BUNDLE_LEN, STORE_ITEM_OVERHEAD};
+use hp_wire::{Bundle, BundleKind};
+
+/// Where a bundle is charged (spec §10.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StoreKind {
+    Own,
+    /// Mailbox duty for owner index `o` (index into the router's duties).
+    Mailbox(usize),
+    Relay,
+}
+
+/// Where a held bundle came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum From {
+    Own,
+    Link(u64),
+    Internet,
+}
+
+/// Eviction key, lowest evicted first (spec §10.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EvictKey {
+    pub rank: u8,
+    pub postage_bits: u8,
+    /// `floor(stored_expiry_min / 60)`: the remaining-lifetime hour, as an absolute hour, so the
+    /// key does not change with time; its order equals the order of the remaining hours.
+    pub expiry_hour: u32,
+    pub arrival_seq: u64,
+}
+
+pub fn rank(b: &Bundle) -> u8 {
+    match b.kind() {
+        BundleKind::Symbol => 7 - b.priority(),
+        _ => 15 - b.priority(),
+    }
+}
+
+/// A held bundle (spec §7.1).
+#[derive(Clone, Debug)]
+pub struct Held {
+    pub bundle: Bundle,
+    pub copies: u8,
+    pub store: StoreKind,
+    /// The header expiry, or for a mailbox copy arrival + 30 d (C3). Unix minutes.
+    pub stored_expiry_min: u32,
+    pub from: From,
+    pub arrival_seq: u64,
+    pub eligible_at_ms: u64,
+    pub uplinked: bool,
+    pub postage_bits: u8,
+    /// Owner devices a non-acked bundle was handed to by D' (C2).
+    pub handed: BTreeSet<usize>,
+}
+
+impl Held {
+    pub fn key(&self) -> EvictKey {
+        EvictKey { rank: rank(&self.bundle), postage_bits: self.postage_bits, expiry_hour: self.stored_expiry_min / 60, arrival_seq: self.arrival_seq }
+    }
+    pub fn commit(&self) -> [u8; 8] {
+        self.bundle.tags()[4]
+    }
+}
+
+pub const ITEM_SIZE: u64 = BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD;
+
+/// Quotas (bytes).
+#[derive(Clone, Copy, Debug)]
+pub struct Quotas {
+    pub own: u64,
+    pub relay: u64,
+    pub mailbox_owner: u64,
+    pub mailbox_total: u64,
+}
+
+#[derive(Debug)]
+pub enum Admit {
+    Stored,
+    Refused(&'static str),
+}
+
+/// The stores.
+#[derive(Debug, Default)]
+pub struct Stores {
+    pub held: BTreeMap<[u8; 16], Held>,
+    by_commit: BTreeMap<[u8; 8], BTreeSet<[u8; 16]>>,
+    relay_keys: BTreeSet<(EvictKey, [u8; 16])>,
+    mailbox_keys: BTreeMap<usize, BTreeSet<(EvictKey, [u8; 16])>>,
+    pub used_own: u64,
+    pub used_relay: u64,
+    pub used_mailbox: BTreeMap<usize, u64>,
+    pub used_mailbox_total: u64,
+    next_seq: u64,
+}
+
+impl Stores {
+    pub fn next_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+    pub fn contains(&self, id: &[u8; 16]) -> bool {
+        self.held.contains_key(id)
+    }
+    pub fn ids_with_commit(&self, c: &[u8; 8]) -> Vec<[u8; 16]> {
+        self.by_commit.get(c).map(|s| s.iter().copied().collect()).unwrap_or_default()
+    }
+
+    fn index(&mut self, id: [u8; 16], h: &Held) {
+        self.by_commit.entry(h.commit()).or_default().insert(id);
+        match h.store {
+            StoreKind::Own => self.used_own += ITEM_SIZE,
+            StoreKind::Relay => {
+                self.used_relay += ITEM_SIZE;
+                self.relay_keys.insert((h.key(), id));
+            }
+            StoreKind::Mailbox(o) => {
+                *self.used_mailbox.entry(o).or_default() += ITEM_SIZE;
+                self.used_mailbox_total += ITEM_SIZE;
+                self.mailbox_keys.entry(o).or_default().insert((h.key(), id));
+            }
+        }
+    }
+
+    pub fn remove(&mut self, id: &[u8; 16]) -> Option<Held> {
+        let h = self.held.remove(id)?;
+        if let Some(s) = self.by_commit.get_mut(&h.commit()) {
+            s.remove(id);
+            if s.is_empty() {
+                self.by_commit.remove(&h.commit());
+            }
+        }
+        match h.store {
+            StoreKind::Own => self.used_own -= ITEM_SIZE,
+            StoreKind::Relay => {
+                self.used_relay -= ITEM_SIZE;
+                self.relay_keys.remove(&(h.key(), *id));
+            }
+            StoreKind::Mailbox(o) => {
+                if let Some(u) = self.used_mailbox.get_mut(&o) {
+                    *u -= ITEM_SIZE;
+                }
+                self.used_mailbox_total -= ITEM_SIZE;
+                if let Some(k) = self.mailbox_keys.get_mut(&o) {
+                    k.remove(&(h.key(), *id));
+                }
+            }
+        }
+        Some(h)
+    }
+
+    /// Admission with eviction (spec §10.3, the store part). Returns the evicted ids.
+    pub fn admit(&mut self, id: [u8; 16], h: Held, q: &Quotas, evicted: &mut Vec<[u8; 16]>) -> Admit {
+        let key = h.key();
+        match h.store {
+            StoreKind::Own => {
+                if self.used_own + ITEM_SIZE > q.own {
+                    return Admit::Refused("own store full");
+                }
+            }
+            StoreKind::Relay => {
+                while self.used_relay + ITEM_SIZE > q.relay {
+                    let Some(&(lk, lid)) = self.relay_keys.iter().next() else { return Admit::Refused("relay quota") };
+                    if key < lk {
+                        return Admit::Refused("lower than every stored bundle");
+                    }
+                    self.remove(&lid);
+                    evicted.push(lid);
+                }
+            }
+            StoreKind::Mailbox(o) => {
+                loop {
+                    let over_owner = self.used_mailbox.get(&o).copied().unwrap_or(0) + ITEM_SIZE > q.mailbox_owner;
+                    let over_total = self.used_mailbox_total + ITEM_SIZE > q.mailbox_total;
+                    if !over_owner && !over_total {
+                        break;
+                    }
+                    let victim = if over_owner {
+                        self.mailbox_keys.get(&o).and_then(|k| k.iter().next().copied())
+                    } else {
+                        self.mailbox_keys.values().filter_map(|k| k.iter().next().copied()).min()
+                    };
+                    let Some((lk, lid)) = victim else { return Admit::Refused("mailbox quota") };
+                    if key < lk {
+                        return Admit::Refused("lower than every stored bundle");
+                    }
+                    self.remove(&lid);
+                    evicted.push(lid);
+                }
+            }
+        }
+        self.index(id, &h);
+        self.held.insert(id, h);
+        Admit::Stored
+    }
+
+    /// `used ≤ quota` for every store (check 7).
+    pub fn within(&self, q: &Quotas) -> bool {
+        self.used_own <= q.own && self.used_relay <= q.relay && self.used_mailbox_total <= q.mailbox_total && self.used_mailbox.values().all(|&u| u <= q.mailbox_owner)
+    }
+}
+
+/// The ack table (spec §4.3): only verified acks, or own ones.
+#[derive(Debug, Default)]
+pub struct AckTable {
+    by_commit: BTreeMap<[u8; 8], ([u8; 16], u32, u64)>,
+    by_expiry: BTreeSet<(u32, [u8; 8])>,
+    by_age: BTreeMap<u64, [u8; 8]>,
+    seq: u64,
+    /// Incremented whenever an entry is added (contact step 2 is re-sent when it changes).
+    pub version: u64,
+}
+
+impl AckTable {
+    pub fn len(&self) -> usize {
+        self.by_commit.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.by_commit.is_empty()
+    }
+    pub fn contains(&self, c: &[u8; 8]) -> bool {
+        self.by_commit.contains_key(c)
+    }
+    pub fn secret(&self, c: &[u8; 8]) -> Option<[u8; 16]> {
+        self.by_commit.get(c).map(|e| e.0)
+    }
+    /// Inserts or extends an entry; drops the soonest expiry when over `max`.
+    pub fn insert(&mut self, commit: [u8; 8], secret: [u8; 16], expiry_min: u32, max: usize) {
+        if let Some(e) = self.by_commit.get_mut(&commit) {
+            if expiry_min > e.1 {
+                self.by_expiry.remove(&(e.1, commit));
+                e.1 = expiry_min;
+                self.by_expiry.insert((expiry_min, commit));
+            }
+            return;
+        }
+        self.seq += 1;
+        self.version += 1;
+        self.by_commit.insert(commit, (secret, expiry_min, self.seq));
+        self.by_expiry.insert((expiry_min, commit));
+        self.by_age.insert(self.seq, commit);
+        while self.by_commit.len() > max {
+            let Some(&(_, c)) = self.by_expiry.iter().next() else { break };
+            self.remove(&c);
+        }
+    }
+    fn remove(&mut self, c: &[u8; 8]) {
+        if let Some((_, exp, seq)) = self.by_commit.remove(c) {
+            self.by_expiry.remove(&(exp, *c));
+            self.by_age.remove(&seq);
+        }
+    }
+    /// Drops entries whose expiry has passed.
+    pub fn expire(&mut self, now_min: u32) {
+        while let Some(&(e, c)) = self.by_expiry.iter().next() {
+            if e > now_min {
+                break;
+            }
+            self.remove(&c);
+        }
+    }
+    /// The newest `n` commits (offer order, spec §4.4).
+    pub fn newest(&self, n: usize) -> Vec<[u8; 8]> {
+        self.by_age.values().rev().take(n).copied().collect()
+    }
+    /// Every entry (simulator's gossip comparison only).
+    pub fn entries(&self) -> Vec<([u8; 16], u32)> {
+        self.by_commit.values().map(|e| (e.0, e.1)).collect()
+    }
+}

@@ -1,7 +1,7 @@
 //! A Triple Ratchet session (M1b §4, §5.7, §5.8): classical ratchet with header encryption, SPQR
 //! with the Braid, `KDF_HYBRID`, one ratchet envelope per message.
 
-use hp_crypto::labels::SESSION_HINT;
+use hp_crypto::labels::{SESSION_ACK, SESSION_HINT};
 use hp_crypto::{aead_open, aead_seal, derive_key, SecretBytes};
 use hp_wire::consts::{ENVELOPE_LEN, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN};
 use hp_wire::session::{decode_body, encode_body, pq_type, Envelope, RatchetEnvelope, RatchetHeader};
@@ -87,6 +87,12 @@ impl Session {
 
     /// Encrypts one device message (M1b §5.7).
     pub fn encrypt(&mut self, dm: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, tr: &mut dyn Trace) -> Result<[u8; ENVELOPE_LEN], SessionError> {
+        self.encrypt_acked(dm, now_ms, rng, tr).map(|(e, _)| e)
+    }
+
+    /// As [`Session::encrypt`], also returning the envelope's routing `ack_secret`
+    /// (`DERIVE(SESSION_ACK, mk, 16)`, M2 spec §4.2).
+    pub fn encrypt_acked(&mut self, dm: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, tr: &mut dyn Trace) -> Result<([u8; ENVELOPE_LEN], [u8; 16]), SessionError> {
         let n = pieces_for(self.spqr.braid.next_type(), dm.len()).ok_or(SessionError::TooLarge)?;
         let (msg, pq_pn, pq_n, pq_mk) = self.spqr.send_key(n, now_ms, rng, tr)?;
         let ((dh, pn, ec_n), hk, ec_mk) = self.ec.send_key()?;
@@ -118,7 +124,7 @@ impl Session {
         let c_h = aead_seal(&hk, &env.header_nonce(), &env.prefix(), &hb);
         env.c_h.copy_from_slice(&c_h);
         self.last_send_ms = now_ms;
-        Ok(Envelope::Ratchet(env).encode()?)
+        Ok((Envelope::Ratchet(env).encode()?, ack_secret(&mk)))
     }
 
     /// Tries to open the header of `env` with this session's keys (M1b §5.3).
@@ -180,6 +186,12 @@ impl Session {
     /// returned session replaces this one; on failure nothing changed and nothing was drawn.
     #[allow(clippy::too_many_arguments)]
     pub fn decrypt(&self, env: &RatchetEnvelope, kind: HkKind, h: &RatchetHeader, hk: &SecretBytes<32>, now_ms: u64, rng: &mut dyn CryptoRng, tr: &mut dyn Trace) -> Result<(Session, Vec<u8>), SessionError> {
+        self.decrypt_acked(env, kind, h, hk, now_ms, rng, tr).map(|(s, dm, _)| (s, dm))
+    }
+
+    /// As [`Session::decrypt`], also returning the envelope's routing `ack_secret` (M2 spec §4.2).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn decrypt_acked(&self, env: &RatchetEnvelope, kind: HkKind, h: &RatchetHeader, hk: &SecretBytes<32>, now_ms: u64, rng: &mut dyn CryptoRng, tr: &mut dyn Trace) -> Result<(Session, Vec<u8>, [u8; 16]), SessionError> {
         let mut copy = self.snapshot();
         let mut pending: Vec<(String, Vec<u8>)> = Vec::new();
         struct Buf<'a>(&'a mut Vec<(String, Vec<u8>)>);
@@ -222,6 +234,12 @@ impl Session {
         if copy.status == Status::Initiated {
             copy.status = Status::Established;
         }
-        Ok((copy, dm))
+        let ack = ack_secret(&mk);
+        Ok((copy, dm, ack))
     }
+}
+
+/// Routing ack secret of a ratchet message: `DERIVE(SESSION_ACK, mk, 16)` (M2 spec §4.2).
+pub fn ack_secret(mk: &SecretBytes<32>) -> [u8; 16] {
+    *derive_key::<16>(&SESSION_ACK, mk.expose_secret()).expose_secret()
 }

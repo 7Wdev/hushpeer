@@ -22,6 +22,7 @@ pub mod identity;
 pub mod invite;
 pub mod manifest;
 pub mod presence;
+pub mod route;
 pub mod session;
 
 pub use bundle::{Bundle, BundleFields, BundleKind, Payload, SymbolPayload};

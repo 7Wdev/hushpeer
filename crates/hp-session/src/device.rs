@@ -41,6 +41,13 @@ pub enum Event {
     Recv { tag: u64, result: &'static str },
     Msg { conv: [u8; 32], id: [u8; 8], content: Vec<u8> },
     NoSession { to: [u8; 16] },
+    /// Routing ack secret of a ratchet envelope (M2 spec §4.2). `tag = None`: the envelope of the
+    /// preceding `Emit` (sender); `Some(t)`: the envelope delivered with tag `t` (recipient). Not a
+    /// transcript record.
+    Ack { tag: Option<u64>, ack: [u8; 16] },
+    /// Routing ack secret of fragment `index` of object `object_id` (both ends; M2 step-0 answers).
+    /// Not a transcript record.
+    FragmentAck { object_id: [u8; 8], index: u8, ack: [u8; 16] },
 }
 
 struct Rec<'a>(&'a mut Vec<Event>);
@@ -375,7 +382,7 @@ impl Device {
             psk: invite.map(|i| i.0),
             body: invite.map(|i| i.1),
         };
-        let (sess, bytes) = setup::initiate(&self.account, &self.device_id, &self.dik, &st, None, now_ms, rng, &mut Rec(&mut ev))?;
+        let (sess, bytes, setup_secret) = setup::initiate_full(&self.account, &self.device_id, &self.dik, &st, None, now_ms, rng, &mut Rec(&mut ev))?;
         let (obj_type, obj) = match invite {
             None => (0x01, bytes.clone()),
             Some(_) => {
@@ -383,8 +390,10 @@ impl Device {
                 (0x02, r.encode()?)
             }
         };
-        for f in fragment(obj_type, &obj)? {
+        let oid = object_id(&obj);
+        for (i, f) in fragment(obj_type, &obj)?.into_iter().enumerate() {
             ev.push(Event::Emit { envelope: f, to: Some(to.device_id) });
+            ev.push(Event::FragmentAck { object_id: oid, index: i as u8, ack: setup::fragment_ack(&setup_secret, i as u8) });
         }
         self.setups.insert(sess.id, [&[obj_type][..], &obj].concat());
         self.add_session(sess);
@@ -467,8 +476,9 @@ impl Device {
                 }
                 self.sessions[i].setup_sent_ms = now_ms;
             }
-            let env = self.sessions[i].encrypt(&dm, now_ms, rng, &mut Rec(&mut ev))?;
+            let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
             ev.push(Event::Emit { envelope: env, to: Some(dev) });
+            ev.push(Event::Ack { tag: None, ack });
             self.reindex(sid);
         }
         Ok(ev)
@@ -518,7 +528,7 @@ impl Device {
                 let mut a = [0u8; ENVELOPE_LEN];
                 a.copy_from_slice(env);
                 let mut tmp = Vec::new();
-                match self.on_ratchet(&a, now_ms, rng, &mut tmp) {
+                match self.on_ratchet(&a, tag, now_ms, rng, &mut tmp) {
                     Ok(()) => recv_then_msgs(&mut ev, tmp, Event::Recv { tag, result: "ok" }),
                     Err(SessionError::Undecryptable) | Err(SessionError::SkipLimit) | Err(SessionError::Braid(_)) | Err(SessionError::NonContributory) | Err(SessionError::Malformed) => {
                         ev.push(Event::Recv { tag, result: "undecryptable" })
@@ -581,14 +591,14 @@ impl Device {
             }
         };
         let mut tmp = Vec::new();
-        let r = self.on_setup(&setup_bytes, psk.as_ref(), now_ms, rng, &mut tmp);
+        let r = self.on_setup(&setup_bytes, psk.as_ref(), (f.object_id, st.count), now_ms, rng, &mut tmp);
         recv_then_msgs(ev, tmp, Event::Recv { tag, result: r });
         if r == "ok" {
             self.retry_held(now_ms, rng, ev, tag);
         }
     }
 
-    fn on_setup(&mut self, setup: &[u8], psk: Option<&SecretBytes<32>>, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> &'static str {
+    fn on_setup(&mut self, setup: &[u8], psk: Option<&SecretBytes<32>>, frags: ([u8; 8], u8), now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> &'static str {
         let sid = setup::setup_id(setup);
         if self.seen_setup.contains(&sid) || self.sessions.iter().any(|s| s.setup_id == sid) {
             return "dup";
@@ -598,6 +608,9 @@ impl Device {
         match opened {
             Ok(o) => {
                 ev.extend(rec);
+                for i in 0..frags.1 {
+                    ev.push(Event::FragmentAck { object_id: frags.0, index: i, ack: setup::fragment_ack(&o.setup_secret, i) });
+                }
                 self.seen_setup.insert(sid);
                 let mut s = o.session;
                 if let Some(body) = &o.body {
@@ -625,7 +638,7 @@ impl Device {
         let held = core::mem::take(&mut self.held);
         for (tag, env, at) in held {
             let mut tmp = Vec::new();
-            match self.on_ratchet(&env, now_ms, rng, &mut tmp) {
+            match self.on_ratchet(&env, tag, now_ms, rng, &mut tmp) {
                 Ok(()) => recv_then_msgs(ev, tmp, Event::Recv { tag, result: "ok" }),
                 Err(SessionError::UnknownInitiator) => self.held.push((tag, env, at)),
                 Err(_) => {}
@@ -634,7 +647,7 @@ impl Device {
     }
 
     /// Finds the session that opens a ratchet envelope and decrypts it.
-    fn on_ratchet(&mut self, env: &[u8; ENVELOPE_LEN], now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Result<(), SessionError> {
+    fn on_ratchet(&mut self, env: &[u8; ENVELOPE_LEN], tag: u64, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Result<(), SessionError> {
         let Ok(Envelope::Ratchet(r)) = Envelope::decode(env) else { return Err(SessionError::Malformed) };
         // lookup order (§6.3): the hinted session, then every session by last_recv_ms, newest first
         let mut order: Vec<usize> = (0..self.sessions.len()).collect();
@@ -648,9 +661,10 @@ impl Device {
         for i in order {
             let Some((kind, h, hk)) = self.sessions[i].open_header(&r) else { continue };
             let mut rec = Vec::new();
-            let (s, dm) = self.sessions[i].decrypt(&r, kind, &h, &hk, now_ms, rng, &mut Rec(&mut rec))?;
+            let (s, dm, ack) = self.sessions[i].decrypt_acked(&r, kind, &h, &hk, now_ms, rng, &mut Rec(&mut rec))?;
             let _ = kind == HkKind::Current;
             ev.extend(rec);
+            ev.push(Event::Ack { tag: Some(tag), ack });
             let (acc, dev, sid) = (s.peer_account, s.peer_device, s.id);
             self.sessions[i] = s;
             self.decrypted += 1;

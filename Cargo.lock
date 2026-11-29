@@ -3640,6 +3640,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hp-route"
+version = "0.1.0"
+dependencies = [
+ "hp-crypto",
+ "hp-route",
+ "hp-wire",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "hp-session"
 version = "0.1.0"
 dependencies = [

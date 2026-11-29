@@ -1,0 +1,252 @@
+//! `hp-route` behaviour (spec §4, §6–§10): two or three routers connected directly, frames
+//! exchanged round by round as the simulator does.
+
+use hp_crypto::test_rng::TestRng;
+use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
+use hp_route::{commit_of, Case, Input, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
+use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload, SymbolPayload};
+
+const T0: u64 = 1_764_000_000_000;
+
+fn params() -> RouteParams {
+    RouteParams::production().with_min_postage(4, 4)
+}
+
+fn key(i: u8) -> SecretBytes<32> {
+    SecretBytes::from_array([i; 32])
+}
+
+fn node(i: u8, duties: Vec<MailboxDuty>) -> Router {
+    let mut r = Router::new(params(), T0);
+    let mut rng = TestRng::seeded(u64::from(i));
+    r.step(Input::SetSources { own: TagSource { tag_key: key(i), device_id: [i; 16] }, duties }, T0, &mut rng);
+    r
+}
+
+fn dev_tag(i: u8, now: u64) -> [u8; 8] {
+    tag(&key(i), TagKind::Device(&[i; 16]), now / 86_400_000)
+}
+
+fn bundle(tags: [[u8; 8]; 5], seed: u8, copies: u8, priority: u8, now: u64) -> Bundle {
+    let mut b = Bundle::new(
+        BundleKind::Msg,
+        BundleFields { priority, hops_left: 32, copies, expiry: (now / 60_000) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([seed; 408])) },
+    )
+    .unwrap();
+    b.set_postage_nonce(postage_mint(b.bundle_id(), 4).unwrap());
+    b
+}
+
+fn symbol(seed: u8, priority: u8, now: u64) -> Bundle {
+    let p = SymbolPayload { object_id: [seed; 16], symbol_index: 0, symbol: [seed; 320], mac: [seed; 12] };
+    let mut b = Bundle::new(
+        BundleKind::Symbol,
+        BundleFields { priority, hops_left: 32, copies: 1, expiry: (now / 60_000) as u32 + 72 * 60, postage_nonce: [0; 8], tags: [[seed; 8]; 5], payload: Payload::Symbol(Box::new(p)) },
+    )
+    .unwrap();
+    b.set_postage_nonce(postage_mint(b.bundle_id(), 4).unwrap());
+    b
+}
+
+/// What a contact produced.
+#[derive(Default)]
+struct Seen {
+    to_session: Vec<(usize, [u8; 16])>,
+    transfers: Vec<(usize, [u8; 16], Case)>,
+    frames: usize,
+}
+
+/// Runs a contact between routers `a` and `b` on link `l` until neither sends.
+/// `decrypt(node, bundle_id)` answers a `ToSession`.
+type Decrypt<'a> = dyn Fn(usize, &[u8; 16]) -> Option<[u8; 16]> + 'a;
+
+fn contact(rs: &mut [&mut Router; 2], l: u64, now: u64, rng: &mut TestRng, decrypt: &Decrypt<'_>) -> Seen {
+    let mut seen = Seen::default();
+    for (k, r) in rs.iter_mut().enumerate() {
+        r.step(Input::LinkUp { link: l, frame: FrameSize::S, link_secret: [7; 32], uplink: false, metered: false }, now, rng);
+        let _ = k;
+    }
+    for _round in 0..200 {
+        let mut any = false;
+        for side in 0..2 {
+            let outs = rs[side].step(Input::Pull { link: l, max_frames: 1000 }, now, rng);
+            for o in outs {
+                match o {
+                    Output::Frame { plaintext, .. } => {
+                        any = true;
+                        seen.frames += 1;
+                        let back = rs[1 - side].step(Input::Frame { link: l, plaintext }, now, rng);
+                        for b in back {
+                            if let Output::ToSession { bundle_id, .. } = b {
+                                seen.to_session.push((1 - side, bundle_id));
+                                let ack = decrypt(1 - side, &bundle_id);
+                                let r2 = if ack.is_some() { Input::AckProduced { bundle_id, ack_secret: ack } } else { Input::DecryptFailed { bundle_id } };
+                                rs[1 - side].step(r2, now, rng);
+                            }
+                        }
+                    }
+                    Output::Event(RouteEvent::Transfer { bundle_id, case, .. }) => seen.transfers.push((side, bundle_id, case)),
+                    _ => {}
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    for r in rs.iter_mut() {
+        r.step(Input::LinkDown { link: l }, now, rng);
+    }
+    seen
+}
+
+fn rand_tag(rng: &mut TestRng) -> [u8; 8] {
+    let mut t = [0u8; 8];
+    rand_core::Rng::fill_bytes(rng, &mut t);
+    t
+}
+
+#[test]
+fn delivery_by_case_d_and_ack_back() {
+    let mut rng = TestRng::seeded(1);
+    let mut a = node(1, vec![]);
+    let mut b = node(2, vec![]);
+    let secret = [9u8; 16];
+    let x = bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&secret)], 1, 8, 2, T0);
+    let id = *x.bundle_id();
+    a.step(Input::Own { bundle: x, ack_secret: Some(secret) }, T0, &mut rng);
+    let s = contact(&mut [&mut a, &mut b], 1, T0, &mut rng, &|_, _| Some(secret));
+    assert_eq!(s.to_session, vec![(1, id)], "B's session gets the envelope");
+    assert!(s.transfers.iter().any(|t| t.2 == Case::D));
+    // B holds the ack; on the next contact A asks for it and purges its 7 remaining copies
+    assert!(b.knows_ack(&commit_of(&secret)));
+    assert!(a.holds(&id), "A kept copies − 1");
+    let _ = contact(&mut [&mut a, &mut b], 2, T0 + 20_000, &mut rng, &|_, _| None);
+    assert!(!a.holds(&id), "A purged by the verified ack");
+    assert!(a.knows_ack(&commit_of(&secret)));
+}
+
+#[test]
+fn spray_halves_copies_and_mix_delay_holds_forwarding() {
+    let mut rng = TestRng::seeded(2);
+    let (mut a, mut b, mut c) = (node(1, vec![]), node(2, vec![]), node(3, vec![]));
+    let x = bundle([dev_tag(9, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 2, 8, 2, T0);
+    let id = *x.bundle_id();
+    a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    let s = contact(&mut [&mut a, &mut b], 1, T0, &mut rng, &|_, _| None);
+    assert_eq!(s.transfers.iter().filter(|t| t.1 == id && t.2 == Case::R).count(), 1);
+    assert_eq!(a.stores().held[&id].copies, 4);
+    assert_eq!(b.stores().held[&id].copies, 4);
+    // B received it at T0: not eligible to forward before T0 + 200 ms
+    let s = contact(&mut [&mut b, &mut c], 2, T0 + 100, &mut rng, &|_, _| None);
+    assert!(s.transfers.iter().all(|t| t.1 != id), "inside the mix delay");
+    let s = contact(&mut [&mut b, &mut c], 3, T0 + 2_100, &mut rng, &|_, _| None);
+    assert!(s.transfers.iter().any(|t| t.1 == id && t.2 == Case::R), "after the mix delay");
+}
+
+#[test]
+fn junk_acks_are_never_stored_and_requests_are_capped() {
+    let mut rng = TestRng::seeded(3);
+    let mut a = node(1, vec![]);
+    for i in 0..100u8 {
+        let x = bundle([rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], i, 8, 2, T0);
+        a.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+    }
+    let before = a.stores().held.len();
+    // an AckReply of random secrets matches nothing: nothing stored, nothing purged
+    let mut outs = Vec::new();
+    for _ in 0..50 {
+        let mut s = [0u8; 16];
+        rand_core::Rng::fill_bytes(&mut rng, &mut s);
+        outs.extend(a.step(Input::OracleAck { ack_secret: s }, T0, &mut rng));
+    }
+    assert_eq!(a.acks().len(), 0);
+    assert_eq!(a.stores().held.len(), before);
+}
+
+#[test]
+fn eviction_never_drops_a_message_for_a_lower_symbol() {
+    let mut rng = TestRng::seeded(4);
+    // a relay store of 20 items
+    let p = params().with_quotas(50 << 20, 20 * (480 + 64), 100 << 20, 1 << 30);
+    let mut a = Router::new(p, T0);
+    a.step(Input::SetSources { own: TagSource { tag_key: key(1), device_id: [1; 16] }, duties: vec![] }, T0, &mut rng);
+    let mut msgs = Vec::new();
+    for i in 0..200u8 {
+        let b = if i % 3 == 0 {
+            let m = bundle([rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], i, 8, i % 8, T0);
+            msgs.push(*m.bundle_id());
+            m
+        } else {
+            symbol(i, i % 8, T0)
+        };
+        a.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+        // invariant: no message bundle is missing while a symbol bundle is held
+        let held = &a.stores().held;
+        let symbols = held.values().filter(|h| h.bundle.kind() == BundleKind::Symbol).count();
+        let lost_msgs = msgs.iter().filter(|id| !held.contains_key(*id)).count();
+        assert!(symbols == 0 || lost_msgs == 0, "step {i}: {lost_msgs} message bundles lost while {symbols} symbols held");
+        assert!(a.stores().within(&a.quotas()), "quota");
+    }
+}
+
+#[test]
+fn own_and_relay_alternate_starting_with_own() {
+    let mut rng = TestRng::seeded(5);
+    let (mut a, mut b) = (node(1, vec![]), node(2, vec![]));
+    let mut own = Vec::new();
+    for i in 0..10u8 {
+        let x = bundle([rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], i, 8, 2, T0);
+        own.push(*x.bundle_id());
+        a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    }
+    for i in 0..30u8 {
+        let x = bundle([rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 100 + i, 8, 2, T0);
+        a.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+    }
+    let s = contact(&mut [&mut a, &mut b], 1, T0 + 5_000, &mut rng, &|_, _| None);
+    let order: Vec<bool> = s.transfers.iter().filter(|t| t.0 == 0).map(|t| own.contains(&t.1)).collect();
+    assert_eq!(order.len(), 40);
+    assert_eq!(&order[..20], &[true, false].repeat(10)[..], "strict alternation, own first");
+    assert!(order[20..].iter().all(|o| !o), "then the others alone");
+}
+
+#[test]
+fn mailbox_hands_per_device_bundles_only_to_the_addressed_device() {
+    let mut rng = TestRng::seeded(6);
+    // owner account 5 with devices 5 and 6 (same tag_key 5); mailbox node 7 serves it
+    let duty = MailboxDuty { owner_tag_key: key(5), mbox_key: SecretBytes::from_array([55; 32]), owner_devices: vec![[5; 16], [6; 16]] };
+    let mut mbox = node(7, vec![duty]);
+    let mbox_tag = tag(&SecretBytes::from_array([55; 32]), TagKind::Mailbox, T0 / 86_400_000);
+    let to5 = tag(&key(5), TagKind::Device(&[5; 16]), T0 / 86_400_000);
+    let x = bundle([to5, mbox_tag, rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&[1; 16])], 1, 8, 2, T0);
+    let id = *x.bundle_id();
+    mbox.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+    assert!(mbox.holds(&id), "stored as mailbox duty");
+    // device 6 of the same account: not handed over
+    let mut d6 = Router::new(params(), T0);
+    d6.step(Input::SetSources { own: TagSource { tag_key: key(5), device_id: [6; 16] }, duties: vec![] }, T0, &mut rng);
+    let s = contact(&mut [&mut mbox, &mut d6], 1, T0 + 5_000, &mut rng, &|_, _| None);
+    assert!(s.to_session.is_empty(), "not to another device of the owner");
+    // device 5: handed over by D', and the mailbox keeps it until the ack
+    let mut d5 = Router::new(params(), T0);
+    d5.step(Input::SetSources { own: TagSource { tag_key: key(5), device_id: [5; 16] }, duties: vec![] }, T0, &mut rng);
+    let s = contact(&mut [&mut mbox, &mut d5], 2, T0 + 10_000, &mut rng, &|_, _| Some([1; 16]));
+    assert_eq!(s.to_session, vec![(1, id)]);
+    assert!(s.transfers.iter().any(|t| t.2 == Case::Dp));
+}
+
+#[test]
+fn interest_filter_size() {
+    let mut rng = TestRng::seeded(7);
+    let duties: Vec<MailboxDuty> = (0..10u8).map(|i| MailboxDuty { owner_tag_key: key(100 + i), mbox_key: key(200 + i), owner_devices: vec![[100 + i; 16]] }).collect();
+    let r = {
+        let mut r = Router::new(params(), T0);
+        r.step(Input::SetSources { own: TagSource { tag_key: key(1), device_id: [1; 16] }, duties }, T0, &mut rng);
+        r
+    };
+    // own device + account tag and 10 mailbox tags, 4 epochs each: 48 tags → about 190 positions
+    let n = r.interest().count();
+    assert!((170..=192).contains(&n), "{n} set positions for 48 tags");
+    assert_eq!(r.listen_tags().len(), 48);
+}

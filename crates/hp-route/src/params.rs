@@ -1,0 +1,127 @@
+//! `RouteParams` (spec §11.1). The production constructor reads `hp_wire::consts` only; other
+//! values can be set only with the `sim` feature (brief decision 6).
+
+use hp_wire::consts::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteParams {
+    pub(crate) min_postage_msg: u8,
+    pub(crate) min_postage_symbol: u8,
+    pub(crate) spray_copies: u8,
+    pub(crate) spray_copies_priority: u8,
+    pub(crate) hops_initial: u8,
+    pub(crate) heard_bits_log2: u8,
+    pub(crate) heard_bits_s_log2: u8,
+    pub(crate) bucket_s: u64,
+    pub(crate) buckets: usize,
+    pub(crate) useful: usize,
+    pub(crate) focus_margin: usize,
+    pub(crate) reach_saturation_pct: u32,
+    pub(crate) ack_offer_max: usize,
+    pub(crate) ack_requests_max: usize,
+    pub(crate) ack_table_max: usize,
+    pub(crate) summary_max: usize,
+    pub(crate) own_quota: u64,
+    pub(crate) relay_quota: u64,
+    pub(crate) mailbox_owner_quota: u64,
+    pub(crate) mailbox_total_quota: u64,
+    pub(crate) token_burst: u32,
+    pub(crate) token_rate_m: u32,
+    pub(crate) token_rate_s: u32,
+    pub(crate) mix_delay_min_ms: u64,
+    pub(crate) mix_delay_max_ms: u64,
+    pub(crate) reevaluate_ms: u64,
+    pub(crate) reach_min_interval_ms: u64,
+    pub(crate) sketch_cache_ms: u64,
+    pub(crate) listen_epochs: u64,
+    pub(crate) hold_epochs: u64,
+    pub(crate) mailbox_hold_ms: u64,
+}
+
+impl RouteParams {
+    /// The production values (spec §11): every field from `hp_wire::consts`.
+    pub fn production() -> Self {
+        Self {
+            min_postage_msg: POSTAGE_BITS_MSG,
+            min_postage_symbol: POSTAGE_BITS_SYMBOL,
+            spray_copies: SPRAY_COPIES,
+            spray_copies_priority: SPRAY_COPIES_PRIORITY,
+            hops_initial: BUNDLE_HOPS_INITIAL,
+            heard_bits_log2: HEARD_BITS.trailing_zeros() as u8,
+            heard_bits_s_log2: HEARD_BITS_S.trailing_zeros() as u8,
+            bucket_s: HEARD_BUCKET.as_secs(),
+            buckets: HEARD_BUCKET_COUNT as usize,
+            useful: HEARD_BUCKET_USEFUL as usize,
+            focus_margin: FOCUS_MARGIN as usize,
+            reach_saturation_pct: u32::from(REACH_SATURATION),
+            ack_offer_max: ACK_OFFER_MAX as usize,
+            ack_requests_max: ACK_REQUESTS_MAX as usize,
+            ack_table_max: ACK_TABLE_MAX as usize,
+            summary_max: SUMMARY_MAX as usize,
+            own_quota: OWN_STORE_MAX,
+            relay_quota: RELAY_STORE_DEFAULT,
+            mailbox_owner_quota: MAILBOX_QUOTA_PER_OWNER,
+            mailbox_total_quota: MAILBOX_TOTAL_CAP_PHONE,
+            token_burst: TOKEN_BURST,
+            token_rate_m: TOKEN_RATE_M,
+            token_rate_s: TOKEN_RATE_S,
+            mix_delay_min_ms: MIX_DELAY_MIN.as_millis() as u64,
+            mix_delay_max_ms: MIX_DELAY_MAX.as_millis() as u64,
+            reevaluate_ms: CONTACT_REEVALUATE.as_millis() as u64,
+            reach_min_interval_ms: REACH_MIN_INTERVAL.as_millis() as u64,
+            sketch_cache_ms: SKETCH_CACHE.as_millis() as u64,
+            listen_epochs: u64::from(TAG_LISTEN_EPOCHS),
+            hold_epochs: u64::from(MAILBOX_HOLD_EPOCHS),
+            mailbox_hold_ms: BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64,
+        }
+    }
+
+    pub fn min_postage(&self, symbol: bool) -> u8 {
+        if symbol { self.min_postage_symbol } else { self.min_postage_msg }
+    }
+    pub fn spray_copies(&self, priority: u8) -> u8 {
+        if priority == 0 { self.spray_copies_priority } else { self.spray_copies }
+    }
+    pub fn hops_initial(&self) -> u8 {
+        self.hops_initial
+    }
+
+    /// Simulator only: minimum postage bits (spec Q6).
+    #[cfg(feature = "sim")]
+    pub fn with_min_postage(mut self, msg: u8, symbol: u8) -> Self {
+        self.min_postage_msg = msg;
+        self.min_postage_symbol = symbol;
+        self
+    }
+    /// Simulator only: store quotas (spec Q8; checks 3, 4, 7).
+    #[cfg(feature = "sim")]
+    pub fn with_quotas(mut self, own: u64, relay: u64, mailbox_owner: u64, mailbox_total: u64) -> Self {
+        self.own_quota = own;
+        self.relay_quota = relay;
+        self.mailbox_owner_quota = mailbox_owner;
+        self.mailbox_total_quota = mailbox_total;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_values() {
+        let p = RouteParams::production();
+        assert_eq!((p.min_postage_msg, p.min_postage_symbol), (22, 16));
+        assert_eq!((p.spray_copies, p.spray_copies_priority, p.hops_initial), (8, 12, 32));
+        assert_eq!((p.heard_bits_log2, p.heard_bits_s_log2), (14, 13));
+        assert_eq!((p.bucket_s, p.buckets, p.useful, p.focus_margin), (1800, 4, 2, 0));
+        assert_eq!(p.reach_saturation_pct, 50);
+        assert_eq!((p.ack_offer_max, p.ack_requests_max, p.ack_table_max, p.summary_max), (400, 64, 50_000, 2000));
+        assert_eq!((p.own_quota, p.relay_quota, p.mailbox_owner_quota, p.mailbox_total_quota), (50 << 20, 200 << 20, 100 << 20, 1 << 30));
+        assert_eq!((p.token_burst, p.token_rate_m, p.token_rate_s), (64, 8, 2));
+        assert_eq!((p.mix_delay_min_ms, p.mix_delay_max_ms), (200, 2000));
+        assert_eq!((p.reevaluate_ms, p.reach_min_interval_ms, p.sketch_cache_ms), (30_000, 20_000, 300_000));
+        assert_eq!((p.listen_epochs, p.hold_epochs), (4, 31));
+        assert_eq!(p.mailbox_hold_ms, 30 * 86_400_000);
+    }
+}
