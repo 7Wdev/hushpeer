@@ -25,3 +25,11 @@ ios/**/DerivedData/
 Thumbs.db
 *.bin
 *.log
+
+# Python
+__pycache__/
+.venv/
+
+# M1 transcripts are regenerated, not committed (docs/spec/M1-review.md D5)
+crates/hp-session/tests/transcripts/
+reference/transcripts/
