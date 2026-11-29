@@ -104,6 +104,8 @@ impl DeliveryState {
 pub enum MsgKind {
     Regular = 0,
     SystemEvent = 1,
+    /// M3 Expressive extended funky / stylized display message (`FX|<code>|<text>` payload).
+    FunkyStyled = 2,
     /// M3 Expressive oversized slanted display shoutout (e.g. "NICE").
     FunkySlant = 3,
     /// M3 Expressive 3D extruded poster shoutout (e.g. "LET'S GO!").
@@ -121,6 +123,7 @@ impl MsgKind {
     pub const fn from_bits(bits: u8) -> Self {
         match bits & 0b111 {
             1 => Self::SystemEvent,
+            2 => Self::FunkyStyled,
             3 => Self::FunkySlant,
             4 => Self::FunkyExtrude,
             5 => Self::FunkyWave,
@@ -132,19 +135,247 @@ impl MsgKind {
 
     #[inline]
     pub const fn is_funky(self) -> bool {
-        matches!(self, Self::FunkySlant | Self::FunkyExtrude | Self::FunkyWave)
+        matches!(
+            self,
+            Self::FunkyStyled | Self::FunkySlant | Self::FunkyExtrude | Self::FunkyWave
+        )
     }
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Regular => "Message",
             Self::SystemEvent => "Event",
+            Self::FunkyStyled => "Styled FX",
             Self::FunkySlant => "Slant",
             Self::FunkyExtrude => "3D Pop",
             Self::FunkyWave => "Wave",
             Self::MediaAttachment => "Media",
             Self::VoiceNote => "Voice Note",
         }
+    }
+}
+
+/// 10 distinct expressive & artistic display typography styles supporting 40+ languages
+/// with dedicated first-class craft for English, Hebrew, and Arabic scripts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FunkyStyle {
+    /// Kinetic forward-leaning bold poster callout.
+    Slant,
+    /// Multi-layered 3D extruded isometric poster shadow.
+    Extrude,
+    /// Playful bouncy kinetic wave (word-safe for cursive Arabic/Indic/niqqud scripts).
+    Wave,
+    /// Luminous multi-halo glowing neon sign typography.
+    Neon,
+    /// Die-cut vinyl sticker outline pop with chunky playful lettering.
+    Sticker,
+    /// Hand-lettered calligraphic brush script (Diwani for Arabic, Yad-Brush for Hebrew, Script for Latin).
+    Brush,
+    /// High-contrast magazine & ceremonial serif (Andalus for Arabic, Hadassah/Frank for Hebrew, Georgia for Latin).
+    Editorial,
+    /// Tri-chromatic Y2K / festival stacked offset poster.
+    Retro,
+    /// Brutalist monospace cyber stamp with luminous accent brackets.
+    Mono,
+    /// M3 Expressive gradient-filled pill banner with sparkle ornaments.
+    Ribbon,
+}
+
+impl FunkyStyle {
+    pub const ALL: [Self; 10] = [
+        Self::Slant,
+        Self::Extrude,
+        Self::Wave,
+        Self::Neon,
+        Self::Sticker,
+        Self::Brush,
+        Self::Editorial,
+        Self::Retro,
+        Self::Mono,
+        Self::Ribbon,
+    ];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Slant => "slant",
+            Self::Extrude => "extrude",
+            Self::Wave => "wave",
+            Self::Neon => "neon",
+            Self::Sticker => "sticker",
+            Self::Brush => "brush",
+            Self::Editorial => "editorial",
+            Self::Retro => "retro",
+            Self::Mono => "mono",
+            Self::Ribbon => "ribbon",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s {
+            "slant" => Some(Self::Slant),
+            "extrude" => Some(Self::Extrude),
+            "wave" => Some(Self::Wave),
+            "neon" => Some(Self::Neon),
+            "sticker" => Some(Self::Sticker),
+            "brush" => Some(Self::Brush),
+            "editorial" => Some(Self::Editorial),
+            "retro" => Some(Self::Retro),
+            "mono" => Some(Self::Mono),
+            "ribbon" => Some(Self::Ribbon),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Slant => "Slant",
+            Self::Extrude => "3D Pop",
+            Self::Wave => "Wave",
+            Self::Neon => "Neon",
+            Self::Sticker => "Sticker",
+            Self::Brush => "Brush",
+            Self::Editorial => "Editorial",
+            Self::Retro => "Retro",
+            Self::Mono => "Mono",
+            Self::Ribbon => "Ribbon",
+        }
+    }
+
+    /// Encodes a styled display message for storage inside `CompactMessage` + `TextArena`
+    /// while preserving full backwards compatibility with legacy `FunkySlant/Extrude/Wave`.
+    pub fn encode(self, text: &str) -> (MsgKind, String) {
+        match self {
+            Self::Slant => (MsgKind::FunkySlant, text.to_string()),
+            Self::Extrude => (MsgKind::FunkyExtrude, text.to_string()),
+            Self::Wave => (MsgKind::FunkyWave, text.to_string()),
+            other => (MsgKind::FunkyStyled, format!("FX|{}|{text}", other.code())),
+        }
+    }
+
+    /// Decodes `(FunkyStyle, visible_text)` for any funky `MsgKind`.
+    pub fn decode(kind: MsgKind, raw: &str) -> Option<(Self, &str)> {
+        match kind {
+            MsgKind::FunkySlant => Some((Self::Slant, raw)),
+            MsgKind::FunkyExtrude => Some((Self::Extrude, raw)),
+            MsgKind::FunkyWave => Some((Self::Wave, raw)),
+            MsgKind::FunkyStyled => {
+                if let Some(rest) = raw.strip_prefix("FX|") {
+                    if let Some((code, body)) = rest.split_once('|') {
+                        if let Some(style) = Self::from_code(code) {
+                            return Some((style, body));
+                        }
+                    }
+                }
+                Some((Self::Neon, raw))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Dominant Unicode writing script detected for multilingual expressive font routing (40+ languages).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScriptKind {
+    /// English, Spanish, French, German, Italian, Portuguese, Dutch, Polish, Turkish, Vietnamese,
+    /// Swedish, Norwegian, Danish, Finnish, Czech, Slovak, Romanian, Hungarian, Indonesian, Malay,
+    /// Tagalog, Swahili, Croatian, Lithuanian, Latvian, Estonian, Catalan, Icelandic, Irish, Welsh, etc.
+    Latin,
+    /// Hebrew, Yiddish, Ladino (RTL).
+    Hebrew,
+    /// Arabic, Persian (Farsi), Urdu, Kurdish (Sorani), Pashto, Sindhi, Uyghur (RTL cursive).
+    Arabic,
+    /// Russian, Ukrainian, Bulgarian, Serbian, Belarusian, Kazakh, Kyrgyz, Macedonian, Mongolian.
+    Cyrillic,
+    /// Greek.
+    Greek,
+    /// Japanese, Chinese (Simplified & Traditional).
+    Cjk,
+    /// Korean.
+    Hangul,
+    /// Hindi, Marathi, Nepali, Bengali, Punjabi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam, Sinhala.
+    Indic,
+    /// Thai, Lao.
+    ThaiLao,
+    /// Burmese (Myanmar).
+    Myanmar,
+    /// Armenian, Georgian.
+    ArmenianGeorgian,
+    /// Amharic, Tigrinya (Ethiopic).
+    Ethiopic,
+}
+
+impl ScriptKind {
+    #[inline]
+    pub const fn is_rtl(self) -> bool {
+        matches!(self, Self::Hebrew | Self::Arabic)
+    }
+
+    /// True for cursive or complex-shaping scripts where splitting mid-word into per-character
+    /// elements would break glyph joining, ligatures, or vowel-sign positioning.
+    #[inline]
+    pub const fn is_cursive_or_complex(self) -> bool {
+        matches!(self, Self::Arabic | Self::Indic | Self::ThaiLao | Self::Myanmar)
+    }
+
+    #[inline]
+    pub const fn supports_uppercase(self) -> bool {
+        matches!(
+            self,
+            Self::Latin | Self::Cyrillic | Self::Greek | Self::ArmenianGeorgian
+        )
+    }
+}
+
+/// Detects the dominant script of `text` so every funky style selects an authentic,
+/// legible, script-native typeface and shaping direction (RTL / cursive-safe / LTR).
+pub fn detect_dominant_script(text: &str) -> ScriptKind {
+    let mut counts = [0u32; 12];
+    for ch in text.chars() {
+        let u = ch as u32;
+        let slot = match u {
+            0x0590..=0x05FF | 0xFB1D..=0xFB4F => 1, // Hebrew
+            0x0600..=0x06FF
+            | 0x0750..=0x077F
+            | 0x08A0..=0x08FF
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF => 2, // Arabic / Persian / Urdu / Kurdish
+            0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => 3, // Cyrillic
+            0x0370..=0x03FF | 0x1F00..=0x1FFF => 4, // Greek
+            0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF => 5, // CJK
+            0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => 6, // Hangul
+            0x0900..=0x0DFF => 7, // Indic (Devanagari..Sinhala)
+            0x0E00..=0x0EFF => 8, // Thai / Lao
+            0x1000..=0x109F => 9, // Myanmar
+            0x0530..=0x058F | 0x10A0..=0x10FF | 0x1C90..=0x1CBF => 10, // Armenian / Georgian
+            0x1200..=0x137F => 11, // Ethiopic
+            _ if ch.is_alphabetic() => 0, // Latin (ASCII + Extended)
+            _ => continue,
+        };
+        counts[slot] += 1;
+    }
+
+    // Prioritize non-Latin scripts if present even alongside Latin punctuation/words (e.g. "يلا GO!")
+    let mut best_idx = 0usize;
+    let mut best_count = counts[0];
+    for (idx, &cnt) in counts.iter().enumerate().skip(1) {
+        if cnt > best_count || (cnt > 0 && best_idx == 0 && cnt * 2 >= best_count) {
+            best_idx = idx;
+            best_count = cnt;
+        }
+    }
+    match best_idx {
+        1 => ScriptKind::Hebrew,
+        2 => ScriptKind::Arabic,
+        3 => ScriptKind::Cyrillic,
+        4 => ScriptKind::Greek,
+        5 => ScriptKind::Cjk,
+        6 => ScriptKind::Hangul,
+        7 => ScriptKind::Indic,
+        8 => ScriptKind::ThaiLao,
+        9 => ScriptKind::Myanmar,
+        10 => ScriptKind::ArmenianGeorgian,
+        11 => ScriptKind::Ethiopic,
+        _ => ScriptKind::Latin,
     }
 }
 
@@ -157,15 +388,29 @@ pub enum ComposerFxMode {
     FunkySlant,
     FunkyExtrude,
     FunkyWave,
+    FunkyNeon,
+    FunkySticker,
+    FunkyBrush,
+    FunkyEditorial,
+    FunkyRetro,
+    FunkyMono,
+    FunkyRibbon,
 }
 
 impl ComposerFxMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 12] = [
         Self::Auto,
         Self::Plain,
         Self::FunkySlant,
         Self::FunkyExtrude,
         Self::FunkyWave,
+        Self::FunkyNeon,
+        Self::FunkySticker,
+        Self::FunkyBrush,
+        Self::FunkyEditorial,
+        Self::FunkyRetro,
+        Self::FunkyMono,
+        Self::FunkyRibbon,
     ];
 
     pub const fn short_label(self) -> &'static str {
@@ -175,6 +420,45 @@ impl ComposerFxMode {
             Self::FunkySlant => "Slant",
             Self::FunkyExtrude => "3D Pop",
             Self::FunkyWave => "Wave",
+            Self::FunkyNeon => "Neon",
+            Self::FunkySticker => "Sticker",
+            Self::FunkyBrush => "Brush",
+            Self::FunkyEditorial => "Editorial",
+            Self::FunkyRetro => "Retro",
+            Self::FunkyMono => "Mono",
+            Self::FunkyRibbon => "Ribbon",
+        }
+    }
+
+    pub const fn funky_style(self) -> Option<FunkyStyle> {
+        match self {
+            Self::Auto | Self::Plain => None,
+            Self::FunkySlant => Some(FunkyStyle::Slant),
+            Self::FunkyExtrude => Some(FunkyStyle::Extrude),
+            Self::FunkyWave => Some(FunkyStyle::Wave),
+            Self::FunkyNeon => Some(FunkyStyle::Neon),
+            Self::FunkySticker => Some(FunkyStyle::Sticker),
+            Self::FunkyBrush => Some(FunkyStyle::Brush),
+            Self::FunkyEditorial => Some(FunkyStyle::Editorial),
+            Self::FunkyRetro => Some(FunkyStyle::Retro),
+            Self::FunkyMono => Some(FunkyStyle::Mono),
+            Self::FunkyRibbon => Some(FunkyStyle::Ribbon),
+        }
+    }
+
+    pub fn encode_outgoing(self, text: &str) -> (MsgKind, String) {
+        match self {
+            Self::Plain => (MsgKind::Regular, text.to_string()),
+            Self::Auto => {
+                if let Some(style) = should_auto_funky(text) {
+                    style.encode(text)
+                } else {
+                    (MsgKind::Regular, text.to_string())
+                }
+            }
+            explicit => explicit
+                .funky_style()
+                .map_or((MsgKind::Regular, text.to_string()), |st| st.encode(text)),
         }
     }
 
@@ -183,50 +467,148 @@ impl ComposerFxMode {
             Self::Auto => Self::FunkySlant,
             Self::FunkySlant => Self::FunkyExtrude,
             Self::FunkyExtrude => Self::FunkyWave,
-            Self::FunkyWave => Self::Plain,
+            Self::FunkyWave => Self::FunkyNeon,
+            Self::FunkyNeon => Self::FunkySticker,
+            Self::FunkySticker => Self::FunkyBrush,
+            Self::FunkyBrush => Self::FunkyEditorial,
+            Self::FunkyEditorial => Self::FunkyRetro,
+            Self::FunkyRetro => Self::FunkyMono,
+            Self::FunkyMono => Self::FunkyRibbon,
+            Self::FunkyRibbon => Self::Plain,
             Self::Plain => Self::Auto,
         }
     }
 }
 
-/// Detects short punchy shoutouts when composer is in `Auto` FX mode.
-pub fn should_auto_funky(text: &str) -> Option<MsgKind> {
+/// Detects short punchy shoutouts across 40+ languages (with dedicated English, Hebrew & Arabic
+/// libraries) when the composer is in `Auto FX` mode.
+pub fn should_auto_funky(text: &str) -> Option<FunkyStyle> {
     let t = text.trim();
-    if t.is_empty() || t.len() > 14 || t.contains('\n') {
+    let char_count = t.chars().count();
+    if t.is_empty() || char_count > 18 || t.contains('\n') {
         return None;
     }
-    let upper = t.to_ascii_uppercase();
-    let letters: usize = t.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let letters: usize = t.chars().filter(|c| c.is_alphabetic()).count();
     if letters < 2 {
         return None;
     }
+    let norm = t
+        .trim_matches(|c: char| matches!(c, '!' | '！' | '¡' | '?' | '؟' | '.' | '،' | ' '))
+        .to_uppercase();
+
+    // --- English & International Latin Shoutouts ---
     if matches!(
-        upper.as_str(),
-        "NICE" | "NICE!" | "WHOA" | "WHOA!" | "YES!" | "YAY!" | "SICK!" | "COOL!"
+        norm.as_str(),
+        "NICE" | "WHOA" | "YES" | "YAY" | "SICK" | "COOL" | "SLAY" | "DOPE" | "AWESOME"
+        // Spanish / French / German / Italian / Portuguese / Polish / Turkish / Dutch / Nordic / SE Asian
+        | "GENIAL" | "GÉNIAL" | "SUPER" | "SÜPER" | "GEIL" | "KRASS" | "LEKKER" | "GAAF"
+        | "GRYMT" | "FETT" | "FEDT" | "PARÁDA" | "PECKA" | "SZTOS" | "KIRÁLY" | "SZUPER"
+        | "MANTAP" | "KEREN" | "GOKIL" | "ASTIG" | "GALING" | "SAFI" | "POA" | "TOP"
     ) {
-        return Some(MsgKind::FunkySlant);
+        return Some(FunkyStyle::Slant);
     }
     if matches!(
-        upper.as_str(),
-        "LET'S GO!" | "LETS GO!" | "LETS GO" | "LET'S GO" | "EPIC!" | "FIRE!" | "HYPE!"
+        norm.as_str(),
+        "LET'S GO" | "LETS GO" | "EPIC" | "FIRE" | "HYPE" | "LEGEND" | "NO WAY" | "GOAT"
+        | "VAMOS" | "BRUTAL" | "FORZA" | "BORA" | "HAMMER" | "EFSANE" | "HARİKA" | "HARIKA"
+        | "MAHTAVAA" | "INCRÍVEL" | "INCROYABLE" | "TUYỆT VỜI" | "ĐỈNH" | "SUPERB" | "TARE"
     ) {
-        return Some(MsgKind::FunkyExtrude);
+        return Some(FunkyStyle::Extrude);
     }
     if matches!(
-        upper.as_str(),
-        "BOOM" | "BOOM!" | "WOOT!" | "VIBE" | "VIBE!" | "GG!" | "GG" | "WOO!"
+        norm.as_str(),
+        "BOOM" | "WOOT" | "VIBE" | "VIBES" | "GG" | "WOO" | "OMG" | "OLE" | "OLÉ" | "SHOW"
+        | "BRAVO" | "BRAWO" | "GRANDE" | "MITICO" | "MAGNIFIQUE" | "BELLISSIMO" | "HELAL"
     ) {
-        return Some(MsgKind::FunkyWave);
+        return Some(FunkyStyle::Wave);
     }
-    let all_caps = t
-        .chars()
-        .filter(|c| c.is_ascii_alphabetic())
-        .all(|c| c.is_ascii_uppercase());
-    if all_caps && letters >= 3 && t.len() <= 10 {
-        return Some(if t.ends_with('!') {
-            MsgKind::FunkyExtrude
-        } else {
-            MsgKind::FunkySlant
+    if matches!(norm.as_str(), "LOVE" | "LOVE IT" | "MAGIC" | "DREAM" | "GLOW" | "STAR") {
+        return Some(FunkyStyle::Neon);
+    }
+
+    // --- Hebrew (עברית) Expressive Shoutouts ---
+    if matches!(
+        norm.as_str(),
+        "יואו" | "וואו" | "מדהים" | "אש" | "מטורף" | "סבבה" | "אחלה" | "קול" | "מושלם" | "פצצה"
+    ) {
+        return Some(FunkyStyle::Extrude);
+    }
+    if matches!(
+        norm.as_str(),
+        "יאללה" | "אלוף" | "אלופה" | "מלך" | "מלכה" | "תותח" | "בום" | "בראבו" | "יש"
+    ) {
+        return Some(FunkyStyle::Sticker);
+    }
+    if matches!(
+        norm.as_str(),
+        "שלום" | "אהבה" | "מזל טוב" | "איזה כיף" | "תודה" | "חבל על הזמן" | "לחיים" | "בוקר טוב"
+    ) {
+        return Some(FunkyStyle::Brush);
+    }
+
+    // --- Arabic / Persian / Urdu (العربية / فارسی / اردو) Expressive Shoutouts ---
+    if matches!(
+        norm.as_str(),
+        "واو" | "رهيب" | "خرافي" | "أسطورة" | "اسطورة" | "نار" | "ولعت" | "جامد" | "ممتاز"
+        | "عالی" | "دمت گرم" | "زبردست" | "کمال"
+    ) {
+        return Some(FunkyStyle::Extrude);
+    }
+    if matches!(
+        norm.as_str(),
+        "يلا" | "يالله" | "كفو" | "عاش" | "برافو" | "تمام" | "ایول" | "شاباش" | "آفرین"
+    ) {
+        return Some(FunkyStyle::Sticker);
+    }
+    if matches!(
+        norm.as_str(),
+        "يا سلام" | "سلام" | "مرحبا" | "أهلا" | "أهلاً" | "مبروك" | "روعة" | "تحفة"
+        | "فنان" | "حلو" | "حبيبي" | "ماشاءالله" | "شكرا" | "شكراً" | "ما شاء الله"
+    ) {
+        return Some(FunkyStyle::Brush);
+    }
+
+    // --- Cyrillic, Greek, CJK, Hangul, Indic, Thai, Georgian, Armenian, Amharic, Burmese ---
+    if matches!(
+        norm.as_str(),
+        // Cyrillic (Russian, Ukrainian, Bulgarian, Serbian, Kazakh)
+        "УРА" | "СУПЕР" | "ОГОНЬ" | "КРУТО" | "ВАУ" | "КЛАСС" | "БРАВО" | "ВПЕРЁД" | "ВПЕРЕД"
+        | "ТОП" | "МОЩЬ" | "ЖАРАЙСЫҢ" | "ЧУДОВО"
+        // Greek
+        | "ΜΠΡΑΒΟ" | "ΤΕΛΕΙΟ" | "ΟΥΑΟΥ" | "ΦΟΒΕΡΟ"
+        // Japanese / Chinese / Korean
+        | "すごい" | "やった" | "最高" | "やばい" | "おお" | "太棒了" | "厉害" | "加油"
+        | "대박" | "최고" | "가자" | "와우" | "멋져"
+        // Hindi / Bengali / Tamil / Telugu / Punjabi
+        | "वाह" | "शानदार" | "ज़बरदस्त" | "बढ़िया" | "দারুণ" | "অসাধারণ"
+        | "சூப்பர்" | "அருமை" | "సూపర్" | "ਸ਼ਾਬਾਸ਼" | "ਬੱਲੇ"
+        // Thai / Georgian / Armenian / Amharic / Burmese
+        | "สุดยอด" | "เจ๋ง" | "ว้าว" | "ბრავო" | "მაგარია"
+        | "ԲՐԱՎՈ" | "ՀՐԱՇԱԼԻ" | "ጎበዝ" | "በጣም አሪፍ" | "အရမ်းကောင်း"
+    ) {
+        return Some(FunkyStyle::Ribbon);
+    }
+
+    // Generic fallback: short ALL-CAPS cased shoutout or short exclamation in any script
+    let script = detect_dominant_script(t);
+    let has_exclaim = t.ends_with('!') || t.ends_with('！');
+    if script.supports_uppercase() {
+        let all_caps = t
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .all(|c| !c.is_lowercase());
+        if all_caps && letters >= 3 && char_count <= 11 {
+            return Some(if has_exclaim {
+                FunkyStyle::Extrude
+            } else {
+                FunkyStyle::Slant
+            });
+        }
+    } else if has_exclaim && letters >= 2 && char_count <= 9 {
+        return Some(match script {
+            ScriptKind::Arabic => FunkyStyle::Brush,
+            ScriptKind::Hebrew => FunkyStyle::Slant,
+            _ => FunkyStyle::Ribbon,
         });
     }
     None
@@ -383,8 +765,8 @@ pub fn summarize_message_preview(kind: MsgKind, raw: &str) -> String {
         }
         return format!("{base} — {caption}");
     }
-    if kind.is_funky() {
-        return format!("✦ {raw}");
+    if let Some((_, body)) = FunkyStyle::decode(kind, raw) {
+        return format!("✦ {body}");
     }
     raw.to_string()
 }
@@ -583,6 +965,7 @@ impl CompactMessage {
             && matches!(
                 self.kind(),
                 MsgKind::Regular
+                    | MsgKind::FunkyStyled
                     | MsgKind::FunkySlant
                     | MsgKind::FunkyExtrude
                     | MsgKind::FunkyWave
@@ -1323,6 +1706,8 @@ impl ChatStore {
         let raw = self.arena.get(msg.text_span());
         if msg.kind() == MsgKind::MediaAttachment {
             AttachmentData::decode(msg.kind(), raw).map(|(_, caption)| caption.to_string())
+        } else if let Some((_, body)) = FunkyStyle::decode(msg.kind(), raw) {
+            Some(body.to_string())
         } else {
             Some(raw.to_string())
         }
@@ -1357,6 +1742,11 @@ impl ChatStore {
                 return false;
             }
             att.encode(trimmed).1
+        } else if let Some((style, old_body)) = FunkyStyle::decode(msg.kind(), self.arena.get(msg.text_span())) {
+            if trimmed.is_empty() || old_body == trimmed {
+                return false;
+            }
+            style.encode(trimmed).1
         } else {
             if trimmed.is_empty() || self.arena.get(msg.text_span()) == trimmed {
                 return false;

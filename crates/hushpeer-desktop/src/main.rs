@@ -99,7 +99,102 @@ fn main() {
                                         cx.notify();
                                     }
                                     "attach" => {
+                                        app.mobile_in_chat = true;
                                         app.media_tray_open = true;
+                                        cx.notify();
+                                    }
+                                    "attach-he" => {
+                                        app.mobile_in_chat = true;
+                                        app.shoutout_lang_idx = 1;
+                                        app.media_tray_open = true;
+                                        cx.notify();
+                                    }
+                                    "attach-ar" => {
+                                        app.mobile_in_chat = true;
+                                        app.shoutout_lang_idx = 2;
+                                        app.media_tray_open = true;
+                                        cx.notify();
+                                    }
+                                    "funky-showcase-en" | "funky-showcase-he" | "funky-showcase-ar" | "funky-showcase-global" => {
+                                        use hushpeer_core::{DeliveryState, FunkyStyle};
+                                        app.mobile_in_chat = true;
+                                        let cid = app.active_conv;
+                                        let wrap_w = app.current_wrap_width();
+                                        let me = app.store.me;
+                                        let peer = app
+                                            .store
+                                            .conv(cid)
+                                            .and_then(|c| match &c.kind {
+                                                hushpeer_core::ConvKind::Direct { peer, .. } => Some(*peer),
+                                                hushpeer_core::ConvKind::Group { members, .. } => {
+                                                    members.iter().find(|(u, _)| *u != me).map(|(u, _)| *u)
+                                                }
+                                            })
+                                            .unwrap_or(me);
+                                        let samples: &[(&str, FunkyStyle, bool)] = match menu_kind {
+                                            "funky-showcase-he" => &[
+                                                ("מדהים!", FunkyStyle::Extrude, true),
+                                                ("יאללה!", FunkyStyle::Sticker, false),
+                                                ("שלום ואהבה", FunkyStyle::Brush, true),
+                                                ("מזל טוב", FunkyStyle::Editorial, false),
+                                                ("אש לילה!", FunkyStyle::Neon, true),
+                                                ("מטורף!", FunkyStyle::Retro, false),
+                                                ("קוד נקי", FunkyStyle::Mono, true),
+                                                ("חבל על הזמן", FunkyStyle::Ribbon, false),
+                                            ],
+                                            "funky-showcase-ar" => &[
+                                                ("رهيب!", FunkyStyle::Extrude, true),
+                                                ("يلا بينا!", FunkyStyle::Sticker, false),
+                                                ("يا سلام عليك", FunkyStyle::Brush, true),
+                                                ("مبروك يا بطل", FunkyStyle::Editorial, false),
+                                                ("نار يا حبيبي", FunkyStyle::Neon, true),
+                                                ("ولعت الليلة", FunkyStyle::Wave, false),
+                                                ("خرافي!", FunkyStyle::Retro, true),
+                                                ("كفو والله", FunkyStyle::Ribbon, false),
+                                            ],
+                                            "funky-showcase-global" => &[
+                                                ("¡VAMOS!", FunkyStyle::Extrude, true),
+                                                ("УРА СУПЕР!", FunkyStyle::Retro, false),
+                                                ("すごい最高!", FunkyStyle::Ribbon, true),
+                                                ("대박!", FunkyStyle::Sticker, false),
+                                                ("शानदार वाह!", FunkyStyle::Brush, true),
+                                                ("ΜΠΡΑΒΟ!", FunkyStyle::Editorial, false),
+                                                ("สุดยอด!", FunkyStyle::Neon, true),
+                                                ("მაგარია!", FunkyStyle::Mono, false),
+                                            ],
+                                            _ => &[
+                                                ("NEON GLOW", FunkyStyle::Neon, true),
+                                                ("STICKER!", FunkyStyle::Sticker, false),
+                                                ("Midnight Vibes", FunkyStyle::Brush, true),
+                                                ("Editorial Issue", FunkyStyle::Editorial, false),
+                                                ("RETRO POP", FunkyStyle::Retro, true),
+                                                ("SYS::OK", FunkyStyle::Mono, false),
+                                                ("M3 Expressive", FunkyStyle::Ribbon, true),
+                                            ],
+                                        };
+                                        let old_len = app.store.conv(cid).map_or(0, |c| c.messages.len());
+                                        for &(txt, style, is_me) in samples {
+                                            let (k, enc) = style.encode(txt);
+                                            let sender = if is_me { me } else { peer };
+                                            let _ = app.store.append_message(
+                                                cid,
+                                                sender,
+                                                &enc,
+                                                k,
+                                                None,
+                                                DeliveryState::Read,
+                                                false,
+                                                wrap_w,
+                                            );
+                                        }
+                                        let new_len = app.store.conv(cid).map_or(0, |c| c.messages.len());
+                                        if new_len > old_len {
+                                            if old_len > 0 {
+                                                app.timeline_list.remeasure_items((old_len - 1)..old_len);
+                                            }
+                                            app.timeline_list.splice(old_len..old_len, new_len - old_len);
+                                            app.timeline_list.scroll_to_end();
+                                        }
                                         cx.notify();
                                     }
                                     "call-group" => {

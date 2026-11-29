@@ -13,7 +13,7 @@ use crate::emoji_data::{
 use crate::frame_pace;
 use crate::{
     color_emoji_font_family, decode_emojis_from_input, display_flag_glyph, flag_font_family,
-    funky_font_family, is_flag_emoji_glyph,
+    is_flag_emoji_glyph, resolve_funky_typography,
 };
 use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
@@ -25,13 +25,51 @@ use gpui_kit_material::motion::{self, MotionToken, Spring};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
-use hushpeer_core::{ComposerFxMode, summarize_message_preview};
+use hushpeer_core::{
+    ComposerFxMode, FunkyStyle, ScriptKind, detect_dominant_script, summarize_message_preview,
+};
 use std::cell::Cell;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::rc::Rc;
 use std::time::Duration;
 
-const FUNKY_SHOUTOUTS: [&str; 4] = ["NICE", "LET'S GO!", "BOOM!", "FIRE!"];
+const SHOUTOUT_LANGS: [&str; 4] = ["EN", "עברית", "العربية", "Global"];
+
+const FUNKY_SHOUTOUTS_EN: [(&str, FunkyStyle); 6] = [
+    ("LET'S GO!", FunkyStyle::Extrude),
+    ("NICE", FunkyStyle::Slant),
+    ("BOOM!", FunkyStyle::Wave),
+    ("Vibes", FunkyStyle::Brush),
+    ("Neon!", FunkyStyle::Neon),
+    ("FIRE!", FunkyStyle::Sticker),
+];
+
+const FUNKY_SHOUTOUTS_HE: [(&str, FunkyStyle); 6] = [
+    ("יאללה!", FunkyStyle::Sticker),
+    ("מדהים!", FunkyStyle::Extrude),
+    ("שלום!", FunkyStyle::Brush),
+    ("אש!", FunkyStyle::Neon),
+    ("מטורף!", FunkyStyle::Retro),
+    ("מזל טוב", FunkyStyle::Editorial),
+];
+
+const FUNKY_SHOUTOUTS_AR: [(&str, FunkyStyle); 6] = [
+    ("يا سلام!", FunkyStyle::Brush),
+    ("يلا!", FunkyStyle::Sticker),
+    ("رهيب!", FunkyStyle::Extrude),
+    ("نار!", FunkyStyle::Neon),
+    ("مبروك", FunkyStyle::Editorial),
+    ("كفو!", FunkyStyle::Ribbon),
+];
+
+const FUNKY_SHOUTOUTS_GLOBAL: [(&str, FunkyStyle); 6] = [
+    ("¡VAMOS!", FunkyStyle::Extrude),
+    ("УРА!", FunkyStyle::Retro),
+    ("すごい!", FunkyStyle::Ribbon),
+    ("대박!", FunkyStyle::Sticker),
+    ("वाह!", FunkyStyle::Brush),
+    ("ΜΠΡΑΒΟ!", FunkyStyle::Editorial),
+];
 
 pub fn render_floating_composer(
     app: &HushpeerApp,
@@ -1494,8 +1532,7 @@ fn render_media_hub(
     pane_w: f32,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
-    let disp_font = funky_font_family();
-    let hub_w = (pane_w - 32.0).clamp(290.0, 440.0);
+    let hub_w = (pane_w - 32.0).clamp(300.0, 456.0);
     let is_group = app
         .store
         .conv(app.active_conv)
@@ -1504,6 +1541,13 @@ fn render_media_hub(
         "Group voice call"
     } else {
         "Private voice call"
+    };
+    let lang_idx = app.shoutout_lang_idx % SHOUTOUT_LANGS.len();
+    let shoutouts: &[(&str, FunkyStyle)] = match lang_idx {
+        1 => &FUNKY_SHOUTOUTS_HE,
+        2 => &FUNKY_SHOUTOUTS_AR,
+        3 => &FUNKY_SHOUTOUTS_GLOBAL,
+        _ => &FUNKY_SHOUTOUTS_EN,
     };
 
     div()
@@ -1623,7 +1667,7 @@ fn render_media_hub(
                     })),
                 ),
         )
-        // Expressive Text Styles & Quick Shoutouts Card
+        // Expressive Text Styles & Multilingual Quick Shoutouts Card (40+ languages)
         .child(
             div()
                 .flex()
@@ -1631,90 +1675,159 @@ fn render_media_hub(
                 .w_full()
                 .p(px(12.0))
                 .gap(px(10.0))
-                .rounded(px(18.0))
+                .rounded(px(20.0))
                 .bg(color(ColorRole::SURFACE_CONTAINER))
-                .border_1()
-                .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.32))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(7.0))
                         .child(
                             div()
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                .child("TEXT STYLE"),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                        .child("TEXT STYLE"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .px(px(7.5))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(color(ColorRole::PRIMARY_CONTAINER).opacity(0.65))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
+                                        .child("40+ langs · EN · ")
+                                        .child(crate::render_flag_text("עב"))
+                                        .child(" · ")
+                                        .child(crate::render_flag_text("عر")),
+                                ),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .flex_wrap()
-                                .gap(px(6.0))
+                                .gap(px(5.5))
                                 .children(ComposerFxMode::ALL.into_iter().map(|mode| {
                                     let active = app.composer_fx == mode;
-                                    div()
+                                    let chip_hover = color(ColorRole::SECONDARY_CONTAINER);
+                                    let chip_base = color(ColorRole::SURFACE_CONTAINER_HIGH);
+                                    let mut chip = div()
                                         .id(("fx-mode", mode as u32))
-                                        .px(px(11.0))
+                                        .px(px(10.5))
                                         .py(px(4.5))
                                         .rounded_full()
                                         .cursor_pointer()
                                         .bg(if active {
                                             color(ColorRole::PRIMARY)
                                         } else {
-                                            color(ColorRole::SURFACE_CONTAINER_HIGH)
+                                            chip_base
                                         })
-                                        .border_1()
-                                        .border_color(if active {
-                                            color(ColorRole::PRIMARY)
-                                        } else {
-                                            color(ColorRole::OUTLINE_VARIANT).opacity(0.45)
-                                        })
-                                        .hover(|s| {
-                                            if !active {
-                                                s.bg(color(ColorRole::SECONDARY_CONTAINER))
-                                            } else {
-                                                s
-                                            }
-                                        })
+                                        .hover(move |s| if !active { s.bg(chip_hover) } else { s })
                                         .text_size(px(11.5))
-                                        .font_weight(if active {
-                                            FontWeight::BOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
                                         .text_color(if active {
                                             color(ColorRole::ON_PRIMARY)
                                         } else {
                                             color(ColorRole::ON_SURFACE)
-                                        })
-                                        .child(mode.short_label())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        });
+                                    // Give each explicit style chip its own live typographic hint
+                                    if let Some(style) = mode.funky_style() {
+                                        let (fam, _, is_it, _) =
+                                            resolve_funky_typography(style, ScriptKind::Latin);
+                                        chip = chip
+                                            .font_family(fam)
+                                            .font_weight(if active {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::SEMIBOLD
+                                            })
+                                            .when(is_it, |d| d.italic());
+                                    } else {
+                                        chip = chip.font_weight(if active {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        });
+                                    }
+                                    chip.child(mode.short_label()).on_click(cx.listener(
+                                        move |this, _, _, cx| {
                                             this.composer_fx = mode;
                                             cx.notify();
-                                        }))
+                                        },
+                                    ))
                                 })),
                         ),
                 )
                 .child(
                     div()
-                        .w_full()
-                        .h(px(1.0))
-                        .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.24)),
-                )
-                .child(
-                    div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(7.0))
+                        .pt(px(4.0))
                         .child(
                             div()
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                .child("QUICK SHOUTOUTS"),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                        .child("QUICK SHOUTOUTS"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .p(px(2.0))
+                                        .rounded_full()
+                                        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                                        .children(SHOUTOUT_LANGS.into_iter().enumerate().map(
+                                            |(li, label)| {
+                                                let sel = lang_idx == li;
+                                                div()
+                                                    .id(("shout-lang", li))
+                                                    .px(px(7.5))
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(if sel {
+                                                        color(ColorRole::SECONDARY_CONTAINER)
+                                                    } else {
+                                                        color(ColorRole::SURFACE_CONTAINER_HIGH)
+                                                    })
+                                                    .text_size(px(10.0))
+                                                    .font_weight(if sel {
+                                                        FontWeight::BOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if sel {
+                                                        color(ColorRole::ON_SECONDARY_CONTAINER)
+                                                    } else {
+                                                        color(ColorRole::ON_SURFACE_VARIANT)
+                                                    })
+                                                    .child(crate::render_flag_text(label))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.shoutout_lang_idx = li;
+                                                        cx.notify();
+                                                    }))
+                                            },
+                                        )),
+                                ),
                         )
                         .child(
                             div()
@@ -1722,24 +1835,28 @@ fn render_media_hub(
                                 .items_center()
                                 .flex_wrap()
                                 .gap(px(6.0))
-                                .children(FUNKY_SHOUTOUTS.into_iter().enumerate().map(|(i, word)| {
+                                .children(shoutouts.iter().enumerate().map(|(i, &(word, style))| {
+                                    let script = detect_dominant_script(word);
+                                    let (fam, wt, is_it, sc) =
+                                        resolve_funky_typography(style, script);
+                                    let pill_px = (13.0 * sc.clamp(0.92, 1.32)).clamp(12.0, 17.5);
                                     div()
-                                        .id(("shout", i))
+                                        .id(("shout", lang_idx * 16 + i))
                                         .px(px(12.0))
-                                        .py(px(4.0))
+                                        .py(px(4.5))
                                         .rounded_full()
                                         .cursor_pointer()
                                         .bg(color(ColorRole::TERTIARY_CONTAINER))
                                         .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
-                                        .font_family(disp_font.clone())
-                                        .font_weight(FontWeight::BLACK)
-                                        .italic()
-                                        .text_size(px(13.5))
+                                        .font_family(fam)
+                                        .font_weight(wt)
+                                        .when(is_it, |d| d.italic())
+                                        .text_size(px(pill_px))
                                         .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
-                                        .child(word)
+                                        .child(crate::render_flag_text(word))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.media_tray_open = false;
-                                            this.send_quick_funky(word, window, cx);
+                                            this.send_quick_funky(word, style, window, cx);
                                         }))
                                 })),
                         ),

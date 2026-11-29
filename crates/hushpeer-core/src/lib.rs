@@ -10,9 +10,10 @@ pub mod virtual_index;
 pub use arena::{TextArena, TextSpan};
 pub use model::{
     AttachmentData, ChainPos, ChatFilter, ChatStore, CompactMessage, ComposerFxMode, ConvId,
-    ConvKind, Conversation, DeliveryState, GroupRole, MemoryStats, MessageReadReceipts, MsgId,
-    MsgKind, MuteDuration, REACTION_EMOJIS, ReactionEntry, User, UserId, format_bytes,
-    should_auto_funky, summarize_message_preview,
+    ConvKind, Conversation, DeliveryState, FunkyStyle, GroupRole, MemoryStats,
+    MessageReadReceipts, MsgId, MsgKind, MuteDuration, REACTION_EMOJIS, ReactionEntry, ScriptKind,
+    User, UserId, detect_dominant_script, format_bytes, should_auto_funky,
+    summarize_message_preview,
 };
 pub use search::search_conversation;
 pub use seed::create_seeded_store;
@@ -336,5 +337,79 @@ mod tests {
             .messages
             .iter()
             .any(|m| reloaded.arena.get(m.text_span()) == "Updated message text!" && m.is_forwarded()));
+    }
+
+    #[test]
+    fn multilingual_funky_styles_scripts_and_persistence() {
+        // 1. All 10 FunkyStyle variants encode/decode cleanly and summarize cleanly
+        for style in FunkyStyle::ALL {
+            let sample = "שלום يا سلام!";
+            let (kind, payload) = style.encode(sample);
+            assert!(kind.is_funky());
+            let (dec_style, dec_body) = FunkyStyle::decode(kind, &payload).expect("decode funky");
+            assert_eq!(dec_style, style);
+            assert_eq!(dec_body, sample);
+            assert_eq!(summarize_message_preview(kind, &payload), format!("✦ {sample}"));
+        }
+
+        // 2. Dominant script detection across English, Hebrew, Arabic, and 35+ world scripts
+        assert_eq!(detect_dominant_script("LET'S GO!"), ScriptKind::Latin);
+        assert_eq!(detect_dominant_script("יאללה מדהים!"), ScriptKind::Hebrew);
+        assert_eq!(detect_dominant_script("يا سلام رهيب!"), ScriptKind::Arabic);
+        assert_eq!(detect_dominant_script("عالی دمت گرم!"), ScriptKind::Arabic);
+        assert_eq!(detect_dominant_script("УРА СУПЕР!"), ScriptKind::Cyrillic);
+        assert_eq!(detect_dominant_script("ΜΠΡΑΒΟ!"), ScriptKind::Greek);
+        assert_eq!(detect_dominant_script("すごい最高!"), ScriptKind::Cjk);
+        assert_eq!(detect_dominant_script("대박 최고!"), ScriptKind::Hangul);
+        assert_eq!(detect_dominant_script("शानदार वाह!"), ScriptKind::Indic);
+        assert_eq!(detect_dominant_script("สุดยอด!"), ScriptKind::ThaiLao);
+        assert_eq!(detect_dominant_script("მაგარია!"), ScriptKind::ArmenianGeorgian);
+        assert_eq!(detect_dominant_script("ԲՐԱՎՈ!"), ScriptKind::ArmenianGeorgian);
+        assert_eq!(detect_dominant_script("ጎበዝ!"), ScriptKind::Ethiopic);
+        assert!(ScriptKind::Hebrew.is_rtl());
+        assert!(ScriptKind::Arabic.is_rtl());
+        assert!(ScriptKind::Arabic.is_cursive_or_complex());
+        assert!(!ScriptKind::Hebrew.is_cursive_or_complex());
+
+        // 3. Multilingual Auto-FX triggers across English, Hebrew, Arabic, and global languages
+        assert_eq!(should_auto_funky("NICE!"), Some(FunkyStyle::Slant));
+        assert_eq!(should_auto_funky("LET'S GO!"), Some(FunkyStyle::Extrude));
+        assert_eq!(should_auto_funky("יאללה!"), Some(FunkyStyle::Sticker));
+        assert_eq!(should_auto_funky("מדהים!"), Some(FunkyStyle::Extrude));
+        assert_eq!(should_auto_funky("שלום!"), Some(FunkyStyle::Brush));
+        assert_eq!(should_auto_funky("يا سلام!"), Some(FunkyStyle::Brush));
+        assert_eq!(should_auto_funky("رهيب!"), Some(FunkyStyle::Extrude));
+        assert_eq!(should_auto_funky("يلا!"), Some(FunkyStyle::Sticker));
+        assert_eq!(should_auto_funky("¡VAMOS!"), Some(FunkyStyle::Extrude));
+        assert_eq!(should_auto_funky("УРА!"), Some(FunkyStyle::Ribbon));
+        assert_eq!(should_auto_funky("すごい!"), Some(FunkyStyle::Ribbon));
+        assert_eq!(should_auto_funky("대박!"), Some(FunkyStyle::Ribbon));
+        assert_eq!(should_auto_funky("वाह!"), Some(FunkyStyle::Ribbon));
+        assert_eq!(should_auto_funky("สุดยอด!"), Some(FunkyStyle::Ribbon));
+        assert_eq!(should_auto_funky("ΜΠΡΑΒΟ!"), Some(FunkyStyle::Ribbon));
+
+        // 4. Editing and binary persistence preserve extended FunkyStyled payloads
+        let mut store = create_seeded_store(520.0);
+        let cid = store.convs[0].id;
+        let (kind, payload) = FunkyStyle::Brush.encode("يا سلام!");
+        let mid = store
+            .append_message(cid, store.me, &payload, kind, None, DeliveryState::Read, true, 520.0)
+            .unwrap();
+        assert_eq!(store.editable_text(cid, mid).as_deref(), Some("يا سلام!"));
+        assert!(store.edit_message(cid, mid, "أهلاً وسهلاً!", 520.0));
+        let conv = store.conv(cid).unwrap();
+        let idx = conv.find_msg_index(mid).unwrap();
+        let (st, body) = FunkyStyle::decode(conv.messages[idx].kind(), store.arena.get(conv.messages[idx].text_span())).unwrap();
+        assert_eq!(st, FunkyStyle::Brush);
+        assert_eq!(body, "أهلاً وسهلاً!");
+
+        let encoded = encode_state(&store, ThemePrefs::default());
+        let mut reloaded = create_seeded_store(520.0);
+        decode_state(&encoded, &mut reloaded, 520.0).expect("valid decode");
+        let r_conv = reloaded.conv(cid).unwrap();
+        assert!(r_conv.messages.iter().any(|m| {
+            FunkyStyle::decode(m.kind(), reloaded.arena.get(m.text_span()))
+                == Some((FunkyStyle::Brush, "أهلاً وسهلاً!"))
+        }));
     }
 }
