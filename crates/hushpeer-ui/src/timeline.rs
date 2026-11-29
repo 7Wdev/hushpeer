@@ -25,7 +25,9 @@ use hushpeer_core::{
     AttachmentData, ChainPos, ConvId, ConvKind, DeliveryState, MsgId, MsgKind, REACTION_EMOJIS,
     date_day_bucket, summarize_message_preview,
 };
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// High-velocity snappy spring for outgoing sent messages (~10.5% elastic overshoot, crisp settle).
@@ -1664,7 +1666,7 @@ fn render_message_item(
                 let elapsed_ms = pb.live_elapsed_ms(voice_speed);
                 let progress = (elapsed_ms / total_ms).clamp(0.0, 1.0);
                 let elapsed_sec = ((elapsed_ms / 1000.0).floor() as u16).min(pb.duration_sec);
-                (pb.playing, progress, elapsed_sec)
+                (pb.playing, progress, elapsed_sec, elapsed_ms / 1000.0)
             });
         let is_video_playing = app.playing_video_msg == Some(msg.msg_id());
 
@@ -2007,6 +2009,18 @@ fn render_message_item(
     let time_str = format_short_time(msg.timestamp_sec);
     let decoded_att = AttachmentData::decode(kind, &raw_text);
     let is_rich_card = decoded_att.is_some();
+    let is_visual_media = matches!(
+        decoded_att.as_ref().map(|(a, _)| a),
+        Some(AttachmentData::Photo { .. } | AttachmentData::Video { .. })
+    );
+    let is_voice_card = matches!(
+        decoded_att.as_ref().map(|(a, _)| a),
+        Some(AttachmentData::Voice { .. })
+    );
+    let has_att_caption = decoded_att
+        .as_ref()
+        .is_some_and(|(_, cap)| !cap.trim().is_empty());
+    let embed_meta_in_attachment = is_voice_card || (is_visual_media && !has_att_caption);
 
     let bubble_surface_bg = if is_rich_card && !is_out {
         color(ColorRole::SURFACE_CONTAINER_HIGH)
@@ -2019,8 +2033,79 @@ fn render_message_item(
         bubble_fg
     };
 
-    let bubble_max_w = (wrap_width_px * 0.78).clamp(240.0, 520.0);
-    let media_inner_w = (bubble_max_w - 30.0).clamp(210.0, 300.0);
+    let bubble_max_w = (wrap_width_px * 0.78).clamp(248.0, 520.0);
+    let media_inner_w = if is_visual_media {
+        (bubble_max_w - 10.0).clamp(232.0, 326.0)
+    } else {
+        (bubble_max_w - 24.0).clamp(236.0, 312.0)
+    };
+
+    let meta_stamp_fg = if is_visual_media && !has_att_caption {
+        rgb(0xffffff).into()
+    } else {
+        bubble_text_fg
+    };
+    let build_meta_row = |fg_col: Rgba, animate_ticks: bool| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_color(fg_col)
+            .when(msg.is_pinned(), |x| {
+                x.child(
+                    gpui_kit_material::icons::Icon::from(Symbol::KEEP)
+                        .size(px(11.0))
+                        .color(fg_col),
+                )
+            })
+            .when(msg.is_edited(), |x| {
+                x.child(div().text_size(px(10.0)).italic().child("edited"))
+            })
+            .child(div().text_size(px(10.0)).child(time_str.clone()))
+            .when(is_out, |x| {
+                let delivery = msg.delivery();
+                let label = match delivery {
+                    DeliveryState::Sending => "·",
+                    DeliveryState::Sent => "✓",
+                    DeliveryState::Delivered | DeliveryState::Read => "✓✓",
+                };
+                let tick_el = div()
+                    .relative()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child(label);
+                if animate_ticks {
+                    let sp = MSG_AVATAR_SPRING;
+                    x.child(tick_el.with_animation(
+                        ("deliv-pop", (msg.id as u64) * 8 + delivery as u64),
+                        Animation::new(sp.duration()).with_easing(sp.ease()),
+                        |el, s| {
+                            el.top(px((1.0 - s) * 4.0))
+                                .opacity(s.clamp(0.0, 1.0))
+                        },
+                    ))
+                } else {
+                    x.child(tick_el)
+                }
+            })
+    };
+
+    let embedded_meta: Option<AnyElement> = embed_meta_in_attachment.then(|| {
+        if is_visual_media && !has_att_caption {
+            div()
+                .px(px(7.5))
+                .py(px(2.5))
+                .rounded_full()
+                .bg(gpui::black().opacity(0.56))
+                .child(build_meta_row(meta_stamp_fg, should_animate_enter))
+                .into_any_element()
+        } else {
+            div()
+                .opacity(0.76)
+                .child(build_meta_row(bubble_text_fg, should_animate_enter))
+                .into_any_element()
+        }
+    });
 
     let body_content: AnyElement = if let Some((att, caption)) = decoded_att {
         render_attachment_body(
@@ -2033,7 +2118,10 @@ fn render_message_item(
             is_video_playing,
             media_inner_w,
             bubble_text_fg,
+            embedded_meta,
             view.clone(),
+            window,
+            cx,
         )
     } else {
         div()
@@ -2055,14 +2143,22 @@ fn render_message_item(
     };
     let enter_dur = Duration::from_millis(if is_out { 420 } else { 440 });
 
+    let (pad_x, pad_y) = if is_visual_media {
+        (px(5.0), px(5.0))
+    } else if is_voice_card {
+        (px(12.0), px(10.0))
+    } else {
+        (px(14.0), px(9.0))
+    };
+
     let bubble = div()
         .id(("bubble", msg.id))
         .relative()
         .flex()
         .flex_col()
         .max_w(px(bubble_max_w))
-        .px(px(14.0))
-        .py(px(9.0))
+        .px(pad_x)
+        .py(pad_y)
         .rounded_tl(tl)
         .rounded_tr(tr)
         .rounded_br(br)
@@ -2184,6 +2280,7 @@ fn render_message_item(
                     .flex()
                     .items_center()
                     .gap(px(4.0))
+                    .when(is_visual_media, |x| x.px(px(8.0)).pt(px(4.0)))
                     .pb(px(3.0))
                     .opacity(0.78)
                     .child(
@@ -2202,16 +2299,48 @@ fn render_message_item(
         })
         .when_some(reply_snippet, |d, (ridx, rwho, rtxt)| {
             let v_rep = view.clone();
+            let quote_bg = if is_out {
+                blend(bubble_surface_bg, bubble_text_fg, 0.13)
+            } else {
+                blend(
+                    bubble_surface_bg,
+                    color(ColorRole::SURFACE_CONTAINER_LOWEST),
+                    0.36,
+                )
+            };
+            let quote_hover = if is_out {
+                blend(bubble_surface_bg, bubble_text_fg, 0.21)
+            } else {
+                blend(
+                    bubble_surface_bg,
+                    color(ColorRole::SURFACE_CONTAINER_LOWEST),
+                    0.50,
+                )
+            };
+            let bar_col = if is_out {
+                bubble_text_fg.opacity(0.86)
+            } else {
+                color(ColorRole::PRIMARY)
+            };
+            let who_col = if is_out {
+                bubble_text_fg
+            } else {
+                color(ColorRole::PRIMARY)
+            };
+            let _ = accent_col;
             d.child(
                 div()
                     .id(("b-reply", msg.id))
+                    .when(is_visual_media, |x| x.mx(px(4.0)).mt(px(3.0)))
                     .mb(px(6.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(10.0))
-                    .bg(color(ColorRole::SURFACE).opacity(0.24))
-                    .border_l_2()
-                    .border_color(accent_col)
+                    .flex()
+                    .items_stretch()
+                    .gap(px(9.0))
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(12.0))
+                    .bg(quote_bg)
+                    .hover(move |s| s.bg(quote_hover))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
@@ -2221,68 +2350,61 @@ fn render_message_item(
                     })
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child(rwho),
+                            .flex_shrink_0()
+                            .w(px(3.5))
+                            .rounded_full()
+                            .bg(bar_col),
                     )
                     .child(
                         div()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(11.5))
-                            .opacity(0.88)
-                            .child(crate::render_flag_text(rtxt)),
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.5))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        gpui_kit_material::icons::Icon::from(Symbol::REPLY)
+                                            .size(px(12.5))
+                                            .color(who_col.opacity(0.9)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(who_col)
+                                            .child(rwho),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.0))
+                                    .text_color(bubble_text_fg.opacity(0.84))
+                                    .child(crate::render_flag_text(rtxt)),
+                            ),
                     ),
             )
         })
         .child(body_content)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(4.0))
-                .pt(px(3.0))
-                .opacity(0.75)
-                .when(msg.is_pinned(), |x| {
-                    x.child(
-                        gpui_kit_material::icons::Icon::from(Symbol::KEEP)
-                            .size(px(11.0))
-                            .color(bubble_text_fg),
-                    )
-                })
-                .when(msg.is_edited(), |x| {
-                    x.child(div().text_size(px(10.0)).italic().child("edited"))
-                })
-                .child(div().text_size(px(10.0)).child(time_str))
-                .when(is_out, |x| {
-                    let delivery = msg.delivery();
-                    let label = match delivery {
-                        DeliveryState::Sending => "·",
-                        DeliveryState::Sent => "✓",
-                        DeliveryState::Delivered | DeliveryState::Read => "✓✓",
-                    };
-                    let tick_el = div()
-                        .relative()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::BOLD)
-                        .child(label);
-                    if should_animate_enter {
-                        let sp = MSG_AVATAR_SPRING;
-                        x.child(tick_el.with_animation(
-                            ("deliv-pop", (msg.id as u64) * 8 + delivery as u64),
-                            Animation::new(sp.duration()).with_easing(sp.ease()),
-                            |el, s| {
-                                el.top(px((1.0 - s) * 4.0))
-                                    .opacity(s.clamp(0.0, 1.0))
-                            },
-                        ))
-                    } else {
-                        x.child(tick_el)
-                    }
-                }),
-        )
+        .when(!embed_meta_in_attachment, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .when(is_visual_media, |x| x.px(px(9.0)).pb(px(3.0)))
+                    .pt(px(3.0))
+                    .opacity(0.76)
+                    .child(build_meta_row(bubble_text_fg, should_animate_enter)),
+            )
+        })
         .children(burst_badge);
 
     let bubble_el: AnyElement = if should_animate_enter {
@@ -2414,22 +2536,481 @@ fn maybe_animate_entrance(
     .into_any_element()
 }
 
+fn clean_media_title(raw_name: &str) -> String {
+    let base = raw_name
+        .rsplit_once('.')
+        .map_or(raw_name, |(stem, _)| stem);
+    let cleaned = base.replace(['_', '-'], " ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        raw_name.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Exact vertical `(top_y, bot_y)` interior bounds at horizontal offset `lx` inside
+/// a rounded rectangle `(w, h)` with corner radius `r`, ensuring zero GPU corner bleed.
+#[inline]
+fn rounded_rect_y_bounds(lx: f32, w: f32, h: f32, r: f32) -> (f32, f32) {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let dx = if lx < r {
+        r - lx
+    } else if lx > w - r {
+        lx - (w - r)
+    } else {
+        0.0
+    };
+    let dy = (r * r - dx * dx).max(0.0).sqrt();
+    (r - dy, h - r + dy)
+}
+
+/// Hardware-accelerated Material 3 Expressive editorial artwork canvas for illustrative photos:
+/// Soft layered tonal hills, glowing ambient horizon bloom, and a luminous spring-curve spline —
+/// 100% clipped to concentric `16dp` rounded corners with zero clunky icon-in-a-box placeholders.
+fn render_editorial_photo_canvas(msg_id: MsgId, is_out: bool) -> AnyElement {
+    let seed = msg_id.0;
+    let p_col = color(ColorRole::PRIMARY);
+    let t_col = color(ColorRole::TERTIARY);
+    let pc_col = color(ColorRole::PRIMARY_CONTAINER);
+    let tc_col = color(ColorRole::TERTIARY_CONTAINER);
+    let sc_col = color(ColorRole::SECONDARY_CONTAINER);
+
+    let (sky_top, sky_bot, hill_far, hill_near, glow_col, curve_col) = match seed % 3 {
+        0 => (
+            blend(tc_col, rgb(0x1b152a).into(), 0.35),
+            blend(pc_col, sc_col, 0.45),
+            blend(sc_col, p_col, 0.28),
+            blend(rgb(0x14111d).into(), tc_col, 0.42),
+            if is_out { t_col } else { p_col },
+            blend(rgb(0xffffff).into(), p_col, 0.35),
+        ),
+        1 => (
+            blend(pc_col, rgb(0x121b22).into(), 0.38),
+            blend(tc_col, sc_col, 0.5),
+            blend(pc_col, t_col, 0.32),
+            blend(rgb(0x12151f).into(), pc_col, 0.38),
+            t_col,
+            blend(rgb(0xffffff).into(), t_col, 0.35),
+        ),
+        _ => (
+            blend(sc_col, rgb(0x1c1424).into(), 0.32),
+            blend(tc_col, pc_col, 0.5),
+            blend(tc_col, p_col, 0.3),
+            blend(rgb(0x15111e).into(), sc_col, 0.4),
+            p_col,
+            blend(rgb(0xffffff).into(), p_col, 0.4),
+        ),
+    };
+    let phase = (seed as f32) * 0.85;
+
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(16.0))
+        .bg(linear_gradient(
+            145.0,
+            linear_color_stop(sky_top, 0.0),
+            linear_color_stop(sky_bot, 1.0),
+        ))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    if w <= 4.0 || h <= 4.0 {
+                        return;
+                    }
+                    let r = 16.0_f32;
+
+                    // 1. Silky multi-layered atmospheric radial glow bloom (zero hard stepped rings)
+                    let orb_x = ox + w * (0.28 + 0.44 * ((phase * 0.7).sin() * 0.5 + 0.5));
+                    let orb_y = oy + h * 0.36;
+                    for step in (0..10).rev() {
+                        let frac = (step as f32 + 1.0) / 10.0;
+                        let rad = 10.0 + frac * 44.0;
+                        let alpha = (1.0 - frac).powf(1.5) * 0.14 + 0.018;
+                        let d = rad * 2.0;
+                        window.paint_quad(
+                            fill(
+                                Bounds {
+                                    origin: point(px(orb_x - rad), px(orb_y - rad)),
+                                    size: size(px(d), px(d)),
+                                },
+                                glow_col.opacity(alpha),
+                            )
+                            .corner_radii(px(rad)),
+                        );
+                    }
+
+                    // 2. Two concentric organic M3E landscape ridges strictly clipped inside the 16dp frame
+                    let steps = 48usize;
+                    let paint_ridge = |base_frac: f32,
+                                       amp1: f32,
+                                       amp2: f32,
+                                       ph: f32,
+                                       col: Rgba,
+                                       window: &mut Window| {
+                        let mut b = PathBuilder::fill();
+                        let mut first = true;
+                        for i in 0..=steps {
+                            let u = (i as f32) / (steps as f32);
+                            let lx = u * w;
+                            let (top_y, bot_y) = rounded_rect_y_bounds(lx, w, h, r);
+                            let wave = (u * std::f32::consts::TAU * 0.85 + ph).sin() * amp1
+                                + (u * std::f32::consts::TAU * 1.65 - ph * 0.6).cos() * amp2;
+                            let lo = (top_y + 2.0).min(bot_y);
+                            let y = (h * base_frac + wave).clamp(lo, bot_y);
+                            let pt = point(px(ox + lx), px(oy + y));
+                            if first {
+                                b.move_to(pt);
+                                first = false;
+                            } else {
+                                b.line_to(pt);
+                            }
+                        }
+                        for i in (0..=steps).rev() {
+                            let u = (i as f32) / (steps as f32);
+                            let lx = u * w;
+                            let (_, bot_y) = rounded_rect_y_bounds(lx, w, h, r);
+                            b.line_to(point(px(ox + lx), px(oy + bot_y)));
+                        }
+                        b.close();
+                        if let Ok(path) = b.build() {
+                            window.paint_path(path, col);
+                        }
+                    };
+
+                    paint_ridge(0.58, 12.0, 6.0, phase, hill_far.opacity(0.62), window);
+                    paint_ridge(0.74, 9.0, 5.0, phase + 1.9, hill_near.opacity(0.78), window);
+
+                    // 3. Delicate luminous spring-damping accent ribbon floating across the sky
+                    let mut ribbon = PathBuilder::fill();
+                    let thickness = 2.2_f32;
+                    let mut started = false;
+                    for i in 0..=steps {
+                        let u = (i as f32) / (steps as f32);
+                        let lx = 14.0 + u * (w - 28.0);
+                        let env = (-2.6 * u).exp();
+                        let osc = (u * std::f32::consts::TAU * 2.1 + phase).sin() * env * 22.0;
+                        let y = h * 0.44 - osc;
+                        let pt = point(px(ox + lx), px(oy + y - thickness * 0.5));
+                        if !started {
+                            ribbon.move_to(pt);
+                            started = true;
+                        } else {
+                            ribbon.line_to(pt);
+                        }
+                    }
+                    for i in (0..=steps).rev() {
+                        let u = (i as f32) / (steps as f32);
+                        let lx = 14.0 + u * (w - 28.0);
+                        let env = (-2.6 * u).exp();
+                        let osc = (u * std::f32::consts::TAU * 2.1 + phase).sin() * env * 22.0;
+                        let y = h * 0.44 - osc;
+                        ribbon.line_to(point(px(ox + lx), px(oy + y + thickness * 0.5)));
+                    }
+                    ribbon.close();
+                    if let Ok(path) = ribbon.build() {
+                        window.paint_path(path, curve_col.opacity(0.42));
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// Atmospheric GPU-painted cinema stage backdrop for video bubbles (zero clunky outline box).
+fn render_cinema_video_canvas(msg_id: MsgId, is_playing: bool) -> AnyElement {
+    let p_col = color(ColorRole::PRIMARY);
+    let t_col = color(ColorRole::TERTIARY);
+    let bg_top = blend(rgb(0x0d0b15).into(), color(ColorRole::TERTIARY_CONTAINER), 0.16);
+    let bg_bot = blend(rgb(0x111520).into(), color(ColorRole::PRIMARY_CONTAINER), 0.20);
+    let seed = (msg_id.0 as f32) * 0.7;
+
+    let paint_stage = move |t: f32| {
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                if w <= 4.0 || h <= 4.0 {
+                    return;
+                }
+                let r = 16.0_f32;
+                let phase = if is_playing {
+                    t * std::f32::consts::TAU + seed
+                } else {
+                    seed
+                };
+
+                // Soft feathered volumetric concert/cinema bokeh blooms safely inset from rounded corners
+                let spots = [
+                    (0.30 + 0.04 * phase.sin(), 0.44, 38.0_f32, p_col, 0.14),
+                    (0.70 - 0.04 * phase.cos(), 0.40, 40.0_f32, t_col, 0.13),
+                    (0.50 + 0.05 * (phase * 0.7).sin(), 0.58, 42.0_f32, p_col, 0.10),
+                ];
+                for (fx, fy, max_rad, col, base_alpha) in spots {
+                    let cx = ox + w * fx;
+                    let cy = oy + h * fy;
+                    let boost = if is_playing { 1.35 } else { 1.0 };
+                    for step in (0..6).rev() {
+                        let frac = (step as f32 + 1.0) / 6.0;
+                        let rad = max_rad * (0.28 + 0.72 * frac);
+                        let alpha = base_alpha * boost * (1.0 - frac * 0.78) * 0.42;
+                        let d = rad * 2.0;
+                        window.paint_quad(
+                            fill(
+                                Bounds {
+                                    origin: point(px(cx - rad), px(cy - rad)),
+                                    size: size(px(d), px(d)),
+                                },
+                                col.opacity(alpha),
+                            )
+                            .corner_radii(px(rad)),
+                        );
+                    }
+                }
+
+                // Subtle glowing audio/light horizon wave along the lower third of the cinema frame
+                let steps = 44usize;
+                let mut b = PathBuilder::fill();
+                let mut first = true;
+                for i in 0..=steps {
+                    let u = (i as f32) / (steps as f32);
+                    let lx = u * w;
+                    let (top_y, bot_y) = rounded_rect_y_bounds(lx, w, h, r);
+                    let wave = (u * std::f32::consts::TAU * 1.4 + phase).sin() * 8.0
+                        + (u * std::f32::consts::TAU * 2.7 - phase * 1.3).cos() * 4.0;
+                    let lo = (top_y + 2.0).min(bot_y);
+                    let y = (h * 0.74 + wave).clamp(lo, bot_y);
+                    let pt = point(px(ox + lx), px(oy + y));
+                    if first {
+                        b.move_to(pt);
+                        first = false;
+                    } else {
+                        b.line_to(pt);
+                    }
+                }
+                for i in (0..=steps).rev() {
+                    let u = (i as f32) / (steps as f32);
+                    let lx = u * w;
+                    let (_, bot_y) = rounded_rect_y_bounds(lx, w, h, r);
+                    b.line_to(point(px(ox + lx), px(oy + bot_y)));
+                }
+                b.close();
+                if let Ok(path) = b.build() {
+                    window.paint_path(
+                        path,
+                        blend(p_col, t_col, 0.45).opacity(if is_playing { 0.24 } else { 0.15 }),
+                    );
+                }
+            },
+        )
+        .size_full()
+    };
+
+    let base = div()
+        .absolute()
+        .inset_0()
+        .rounded(px(16.0))
+        .bg(linear_gradient(
+            155.0,
+            linear_color_stop(bg_top, 0.0),
+            linear_color_stop(bg_bot, 1.0),
+        ));
+    if is_playing {
+        base.with_animation(
+            ("vid-stage-glow", msg_id.0),
+            Animation::new(Duration::from_millis(3600)).repeat(),
+            move |el, t| el.child(paint_stage(t)),
+        )
+        .into_any_element()
+    } else {
+        base.child(paint_stage(0.0)).into_any_element()
+    }
+}
+
+/// High-density 38-bar GPU-painted Material 3 Expressive audio waveform with
+/// Catmull-Rom smooth amplitude interpolation, glowing live playhead thumb,
+/// and interactive click-to-seek coordinate tracking.
+#[allow(clippy::too_many_arguments)]
+fn render_voice_waveform_canvas(
+    bars: [u8; 16],
+    is_out: bool,
+    is_active: bool,
+    is_playing: bool,
+    progress: f32,
+    live_elapsed_sec: f32,
+    speed_mult: f32,
+    fg: Rgba,
+    bounds_out: Rc<Cell<(f32, f32)>>,
+) -> AnyElement {
+    let active_col = if is_out {
+        fg
+    } else {
+        color(ColorRole::PRIMARY)
+    };
+    let accent_col = if is_out {
+        rgb(0xffffff).into()
+    } else {
+        color(ColorRole::TERTIARY)
+    };
+    let unplayed_col = if is_out {
+        fg.opacity(0.32)
+    } else {
+        color(ColorRole::ON_SURFACE_VARIANT).opacity(0.34)
+    };
+
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            bounds_out.set((ox, w));
+            if w <= 8.0 || h <= 4.0 {
+                return;
+            }
+
+            const BAR_COUNT: usize = 38;
+            let bar_w = 2.6_f32;
+            let usable_w = (w - bar_w).max(1.0);
+            let step_x = usable_w / ((BAR_COUNT - 1) as f32);
+            let cy = oy + h * 0.5;
+            let max_h = (h - 2.0).max(8.0);
+            let min_h = 3.5_f32;
+            let wave_time = live_elapsed_sec * (3.2 * speed_mult.clamp(1.0, 2.0));
+
+            for i in 0..BAR_COUNT {
+                let frac = (i as f32) / ((BAR_COUNT - 1) as f32);
+                // Smoothly interpolate the 16 stored amplitude samples into 38 dense bars
+                let sample_pos = frac * 15.0;
+                let idx0 = (sample_pos.floor() as usize).min(15);
+                let idx1 = (idx0 + 1).min(15);
+                let local_u = sample_pos - (idx0 as f32);
+                let smooth_u = local_u * local_u * (3.0 - 2.0 * local_u);
+                let s0 = (bars[idx0] as f32) / 16.0;
+                let s1 = (bars[idx1] as f32) / 16.0;
+                let mut amp = s0 + (s1 - s0) * smooth_u;
+
+                // Subtle organic edge taper + micro-variation so dense bars look sculpted & natural
+                let micro = 0.86 + 0.14 * ((i as f32) * 1.9 + s0 * 5.0).sin().abs();
+                let edge_taper = 0.72 + 0.28 * (frac * std::f32::consts::PI).sin().powf(0.35);
+                amp = (amp * micro * edge_taper).clamp(0.14, 1.0);
+
+                // Expressive harmonic pulse gliding with the active playhead during playback
+                let dist_to_head = (frac - progress).abs();
+                let near_head = if is_playing {
+                    (1.0 - (dist_to_head / 0.14)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if is_playing {
+                    let ripple = (wave_time * 2.4 - (i as f32) * 0.55).sin() * 0.5 + 0.5;
+                    let energy = 0.78 + 0.22 * ripple + 0.22 * near_head;
+                    amp = (amp * energy).clamp(0.14, 1.0);
+                }
+
+                let bar_h = (min_h + amp * (max_h - min_h)).clamp(min_h, max_h);
+                let bx = ox + (i as f32) * step_x;
+                let by = cy - bar_h * 0.5;
+
+                let bar_col = if is_active {
+                    if frac <= progress {
+                        if near_head > 0.25 {
+                            blend(active_col, accent_col, near_head * 0.45)
+                        } else {
+                            active_col
+                        }
+                    } else if near_head > 0.35 {
+                        blend(unplayed_col, active_col, near_head * 0.35)
+                    } else {
+                        unplayed_col
+                    }
+                } else {
+                    // Idle sculpted tonal gradient (vivid crest -> soft translucent edges)
+                    let idle_alpha = 0.58 + 0.40 * amp;
+                    active_col.opacity(idle_alpha)
+                };
+
+                window.paint_quad(
+                    fill(
+                        Bounds {
+                            origin: point(px(bx), px(by)),
+                            size: size(px(bar_w), px(bar_h)),
+                        },
+                        bar_col,
+                    )
+                    .corner_radii(px(bar_w * 0.5)),
+                );
+            }
+
+            // Crisp M3 Expressive glowing playhead pill thumb when playing or paused mid-track
+            if is_active {
+                let hx = ox + progress.clamp(0.0, 1.0) * usable_w + bar_w * 0.5;
+                let halo_w = 10.0_f32;
+                let halo_h = (max_h + 2.0).min(h);
+                window.paint_quad(
+                    fill(
+                        Bounds {
+                            origin: point(px(hx - halo_w * 0.5), px(cy - halo_h * 0.5)),
+                            size: size(px(halo_w), px(halo_h)),
+                        },
+                        active_col.opacity(if is_playing { 0.22 } else { 0.14 }),
+                    )
+                    .corner_radii(px(halo_w * 0.5)),
+                );
+                let thumb_w = 4.0_f32;
+                let thumb_h = (max_h * 0.88).clamp(16.0, h);
+                window.paint_quad(
+                    fill(
+                        Bounds {
+                            origin: point(px(hx - thumb_w * 0.5), px(cy - thumb_h * 0.5)),
+                            size: size(px(thumb_w), px(thumb_h)),
+                        },
+                        if is_out {
+                            rgb(0xffffff).into()
+                        } else {
+                            blend(active_col, rgb(0xffffff).into(), 0.28)
+                        },
+                    )
+                    .corner_radii(px(thumb_w * 0.5)),
+                );
+            }
+        },
+    )
+    .size_full()
+    .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_attachment_body(
     msg_id: MsgId,
     att: AttachmentData,
     caption: &str,
     is_out: bool,
-    voice_pb: Option<(bool, f32, u16)>,
+    voice_pb: Option<(bool, f32, u16, f32)>,
     voice_speed_idx: usize,
     is_video_playing: bool,
     media_inner_w: f32,
     fg: Rgba,
+    embedded_meta: Option<AnyElement>,
     view: Entity<HushpeerApp>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
-    let caption_el = (!caption.is_empty()).then(|| {
+    let caption_el = (!caption.trim().is_empty()).then(|| {
         div()
-            .pt(px(6.0))
+            .px(px(9.0))
+            .pt(px(7.0))
             .text_size(px(13.5))
             .line_height(px(19.0))
             .whitespace_normal()
@@ -2443,59 +3024,98 @@ fn render_attachment_body(
             name,
             size_label,
         } => {
-            let card_w = media_inner_w.min(272.0);
+            let card_w = media_inner_w.clamp(244.0, 316.0);
+            let card_h = (card_w * 0.62).clamp(152.0, 194.0);
             let has_real_file = !path.is_empty() && PathBuf::from(&path).exists();
-            let media_box: AnyElement = if has_real_file {
-                img(PathBuf::from(path))
-                    .w(px(card_w))
-                    .h(px((card_w * 0.62).clamp(132.0, 172.0)))
-                    .rounded(px(14.0))
-                    .object_fit(ObjectFit::Cover)
-                    .into_any_element()
-            } else {
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .w(px(card_w))
-                    .h(px((card_w * 0.56).clamp(124.0, 154.0)))
-                    .rounded(px(14.0))
-                    .bg(color(ColorRole::TERTIARY_CONTAINER))
-                    .gap(px(8.0))
-                    .child(
+            let title = clean_media_title(&name);
+            let has_caption = !caption.trim().is_empty();
+
+            let photo_frame = div()
+                .relative()
+                .w(px(card_w))
+                .h(px(card_h))
+                .rounded(px(16.0))
+                .overflow_hidden()
+                .child(if has_real_file {
+                    img(PathBuf::from(path))
+                        .w_full()
+                        .h_full()
+                        .rounded(px(16.0))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                } else {
+                    render_editorial_photo_canvas(msg_id, is_out)
+                })
+                // Subtle top-left frosted size capsule
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(9.0))
+                        .left(px(9.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(8.5))
+                        .py(px(3.5))
+                        .rounded_full()
+                        .bg(gpui::black().opacity(0.42))
+                        .child(
+                            gpui_kit_material::icons::Icon::from(Symbol::IMAGE)
+                                .size(px(12.5))
+                                .color(rgb(0xf4f0ff)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf4f0ff))
+                                .child(size_label),
+                        ),
+                )
+                // Concentric bottom gradient scrim with clean human title (and timestamp pill if captionless)
+                .when(!has_real_file || !has_caption, |d| {
+                    d.child(
                         div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(48.0))
+                            .rounded_b(px(16.0))
+                            .bg(linear_gradient(
+                                180.0,
+                                linear_color_stop(gpui::black().opacity(0.0), 0.0),
+                                linear_color_stop(gpui::black().opacity(0.66), 1.0),
+                            ))
+                            .px(px(11.0))
+                            .pb(px(9.0))
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(48.0))
-                            .rounded(px(16.0))
-                            .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST).opacity(0.65))
-                            .child(
-                                gpui_kit_material::icons::Icon::from(Symbol::IMAGE)
-                                    .size(px(24.0))
-                                    .color(color(ColorRole::PRIMARY)),
-                            ),
+                            .items_end()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(if !has_real_file {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child(title)
+                                    .into_any_element()
+                            } else {
+                                div().flex_1().into_any_element()
+                            })
+                            .children(embedded_meta),
                     )
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(3.5))
-                            .rounded_full()
-                            .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST).opacity(0.88))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(color(ColorRole::ON_SURFACE))
-                            .child(format!("{name} · {size_label}")),
-                    )
-                    .into_any_element()
-            };
+                });
 
             div()
                 .flex()
                 .flex_col()
-                .child(media_box)
+                .child(photo_frame)
                 .children(caption_el)
                 .into_any_element()
         }
@@ -2507,10 +3127,20 @@ fn render_attachment_body(
             duration_sec,
         } => {
             let v_vid = view;
-            let card_w = media_inner_w.min(276.0);
-            let card_h = (card_w * 0.58).clamp(134.0, 160.0);
+            let card_w = media_inner_w.clamp(254.0, 320.0);
+            let card_h = (card_w * 0.58).clamp(152.0, 186.0);
             let dur_label = format!("{:01}:{:02}", duration_sec / 60, duration_sec % 60);
-            let cinema_bg = blend(rgb(0x13111c), color(ColorRole::PRIMARY_CONTAINER), 0.16);
+            let title = clean_media_title(&name);
+            let play_morph = motion::token_value(
+                ("vid-play-morph", msg_id.0),
+                if is_video_playing { 1.0 } else { 0.0 },
+                MotionToken::FastSpatial,
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
+            let btn_radius = 26.0 - 10.0 * play_morph;
+
             div()
                 .flex()
                 .flex_col()
@@ -2518,20 +3148,9 @@ fn render_attachment_body(
                     div()
                         .id(("vid-card", msg_id.0))
                         .relative()
-                        .flex()
-                        .flex_col()
-                        .justify_between()
                         .w(px(card_w))
                         .h(px(card_h))
-                        .p(px(10.0))
-                        .rounded(px(14.0))
-                        .bg(cinema_bg)
-                        .border_1()
-                        .border_color(color(ColorRole::PRIMARY).opacity(if is_video_playing {
-                            0.65
-                        } else {
-                            0.24
-                        }))
+                        .rounded(px(16.0))
                         .overflow_hidden()
                         .cursor_pointer()
                         .on_click(move |_, _, cx| {
@@ -2540,76 +3159,87 @@ fn render_attachment_body(
                                 this.toggle_video_play(msg_id, cx);
                             });
                         })
+                        // Atmospheric GPU cinema canvas
+                        .child(render_cinema_video_canvas(msg_id, is_video_playing))
                         // Top metadata pills
                         .child(
                             div()
+                                .absolute()
+                                .top(px(9.0))
+                                .left(px(9.0))
+                                .right(px(9.0))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .w_full()
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.0))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
+                                        .gap(px(5.5))
+                                        .px(px(8.5))
+                                        .py(px(3.5))
                                         .rounded_full()
-                                        .bg(gpui::black().opacity(0.55))
-                                        .child(
+                                        .bg(gpui::black().opacity(0.48))
+                                        .child(if is_video_playing {
+                                            div()
+                                                .size(px(7.0))
+                                                .rounded_full()
+                                                .bg(color(ColorRole::PRIMARY))
+                                                .into_any_element()
+                                        } else {
                                             gpui_kit_material::icons::Icon::from(Symbol::VIDEOCAM)
-                                                .size(px(12.5))
-                                                .color(if is_video_playing {
-                                                    color(ColorRole::PRIMARY)
-                                                } else {
-                                                    rgb(0xf4f0ff)
-                                                }),
-                                        )
+                                                .size(px(13.0))
+                                                .color(rgb(0xf4f0ff))
+                                                .into_any_element()
+                                        })
                                         .child(
                                             div()
                                                 .text_size(px(10.5))
                                                 .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(0xf4f0ff))
-                                                .child(if is_video_playing {
-                                                    format!("PLAYING · {dur_label}")
-                                                } else {
-                                                    format!("VIDEO · {dur_label}")
-                                                }),
+                                                .text_color(rgb(0xffffff))
+                                                .child(dur_label),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .px(px(7.5))
-                                        .py(px(2.5))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
                                         .rounded_full()
-                                        .bg(gpui::black().opacity(0.5))
+                                        .bg(gpui::black().opacity(0.44))
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xd8d2e6))
+                                        .text_color(rgb(0xe8e2f5))
                                         .child(size_label),
                                 ),
                         )
-                        // Center play/pause frosted trigger
+                        // Center M3E Shape-Morphing Play/Pause button (Circle -> Squircle)
                         .child(
                             div()
+                                .absolute()
+                                .inset_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .w_full()
+                                .pb(px(12.0))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(46.0))
-                                        .rounded_full()
+                                        .size(px(52.0))
+                                        .rounded(px(btn_radius))
                                         .bg(if is_video_playing {
                                             color(ColorRole::PRIMARY)
                                         } else {
-                                            rgb(0xffffff).opacity(0.22)
+                                            rgb(0xffffff).opacity(0.20)
                                         })
                                         .border_1()
-                                        .border_color(gpui::white().opacity(0.35))
+                                        .border_color(if is_video_playing {
+                                            color(ColorRole::PRIMARY)
+                                        } else {
+                                            rgb(0xffffff).opacity(0.32)
+                                        })
+                                        .shadow(elevation::level(2))
                                         .child(
                                             gpui_kit_material::icons::Icon::from(
                                                 if is_video_playing {
@@ -2618,7 +3248,7 @@ fn render_attachment_body(
                                                     Symbol::PLAY_ARROW
                                                 },
                                             )
-                                            .size(px(26.0))
+                                            .size(px(28.0))
                                             .color(if is_video_playing {
                                                 color(ColorRole::ON_PRIMARY)
                                             } else {
@@ -2627,30 +3257,52 @@ fn render_attachment_body(
                                         ),
                                 ),
                         )
-                        // Bottom filename & scrubber bar
+                        // Concentric bottom cinema scrim with clean title, timestamp (if captionless), and scrub bar
                         .child(
                             div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .rounded_b(px(16.0))
+                                .bg(linear_gradient(
+                                    180.0,
+                                    linear_color_stop(gpui::black().opacity(0.0), 0.0),
+                                    linear_color_stop(gpui::black().opacity(0.74), 1.0),
+                                ))
+                                .px(px(11.0))
+                                .pt(px(16.0))
+                                .pb(px(9.0))
                                 .flex()
                                 .flex_col()
-                                .w_full()
-                                .gap(px(5.0))
+                                .gap(px(6.0))
                                 .child(
                                     div()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xf4f0ff))
-                                        .child(name),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff))
+                                                .child(title),
+                                        )
+                                        .children(embedded_meta),
                                 )
                                 .child(
                                     div()
                                         .relative()
                                         .w_full()
-                                        .h(px(3.5))
+                                        .h(px(4.0))
                                         .rounded_full()
-                                        .bg(gpui::white().opacity(0.22))
+                                        .bg(gpui::white().opacity(0.24))
                                         .overflow_hidden()
                                         .when(is_video_playing, |d| {
                                             d.child(
@@ -2677,21 +3329,19 @@ fn render_attachment_body(
 
         AttachmentData::Voice { duration_sec, bars } => {
             let v_play = view.clone();
+            let v_seek = view.clone();
             let v_speed = view;
-            let is_playing = voice_pb.is_some_and(|(playing, _, _)| playing);
-            let progress = voice_pb.map_or(0.0, |(_, p, _)| p);
-            let elapsed_sec = voice_pb.map_or(0, |(_, _, e)| e);
+            let is_active = voice_pb.is_some();
+            let is_playing = voice_pb.is_some_and(|(playing, _, _, _)| playing);
+            let progress = voice_pb.map_or(0.0, |(_, p, _, _)| p);
+            let elapsed_sec = voice_pb.map_or(0, |(_, _, e, _)| e);
+            let live_elapsed_sec = voice_pb.map_or(0.0, |(_, _, _, s)| s);
             let speed_idx = voice_speed_idx % VOICE_PLAYBACK_SPEEDS.len();
             let speed_mult = VOICE_PLAYBACK_SPEEDS[speed_idx];
             let speed_text = voice_speed_label(speed_idx);
             let boosted = speed_idx > 0;
 
-            let bar_color = if is_out {
-                fg
-            } else {
-                color(ColorRole::PRIMARY)
-            };
-            let dur_text = if voice_pb.is_some() {
+            let dur_text = if is_active {
                 format!(
                     "{:01}:{:02} / {:01}:{:02}",
                     elapsed_sec / 60,
@@ -2702,26 +3352,45 @@ fn render_attachment_body(
             } else {
                 format!("{:01}:{:02}", duration_sec / 60, duration_sec % 60)
             };
-            let wave_period_ms = ((650.0 / speed_mult).round() as u64).clamp(260, 700);
+
+            // Authentic M3E Shape Morphing on Play/Pause container: full pill -> expressive squircle!
+            let play_morph = motion::token_value(
+                ("voice-play-morph", msg_id.0),
+                if is_playing { 1.0 } else { 0.0 },
+                MotionToken::FastSpatial,
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
+            let play_radius = 21.0 - 8.0 * play_morph;
+
+            let (play_bg, play_fg) = if is_out {
+                (fg, color(ColorRole::PRIMARY))
+            } else {
+                (color(ColorRole::PRIMARY), color(ColorRole::ON_PRIMARY))
+            };
 
             let speed_pill_bg = if boosted {
                 if is_out {
-                    color(ColorRole::SURFACE).opacity(0.32)
+                    fg.opacity(0.24)
                 } else {
                     color(ColorRole::PRIMARY_CONTAINER)
                 }
             } else if is_out {
-                color(ColorRole::SURFACE).opacity(0.18)
+                fg.opacity(0.14)
             } else {
                 color(ColorRole::SURFACE_CONTAINER_HIGHEST)
             };
             let speed_pill_fg = if boosted && !is_out {
                 color(ColorRole::ON_PRIMARY_CONTAINER)
             } else {
-                fg
+                fg.opacity(0.92)
             };
 
-            let voice_w = media_inner_w.min(280.0);
+            let voice_w = media_inner_w.clamp(250.0, 304.0);
+            let wave_bounds = Rc::new(Cell::new((0.0_f32, 180.0_f32)));
+            let wave_bounds_click = wave_bounds.clone();
+
             div()
                 .flex()
                 .flex_col()
@@ -2729,9 +3398,9 @@ fn render_attachment_body(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(9.0))
+                        .gap(px(11.0))
                         .w(px(voice_w))
-                        // Play / Pause circle button
+                        // M3E Shape-Morphing Play / Pause focal button (42dp)
                         .child(
                             div()
                                 .id(("voice-play", msg_id.0))
@@ -2739,19 +3408,19 @@ fn render_attachment_body(
                                 .items_center()
                                 .justify_center()
                                 .flex_shrink_0()
-                                .size(px(34.0))
-                                .rounded_full()
-                                .bg(color(ColorRole::SURFACE).opacity(if is_out { 0.25 } else { 0.7 }))
+                                .size(px(42.0))
+                                .rounded(px(play_radius))
+                                .bg(play_bg)
                                 .cursor_pointer()
-                                .hover(|s| s.opacity(0.88))
+                                .hover(|s| s.opacity(0.9))
                                 .child(
                                     gpui_kit_material::icons::Icon::from(if is_playing {
                                         Symbol::PAUSE
                                     } else {
                                         Symbol::PLAY_ARROW
                                     })
-                                    .size(px(19.0))
-                                    .color(fg),
+                                    .size(px(23.0))
+                                    .color(play_fg),
                                 )
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
@@ -2760,127 +3429,107 @@ fn render_attachment_body(
                                     });
                                 }),
                         )
-                        // Waveform + elapsed/total duration stack
+                        // High-density seekable GPU waveform + compact metadata & speed strip
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(3.0))
+                                .gap(px(5.0))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
+                                        .id(("voice-wave", msg_id.0))
                                         .w_full()
-                                        .h(px(24.0))
-                                        .gap(px(2.0))
-                                        .overflow_hidden()
-                                        .children(bars.into_iter().enumerate().map(|(bi, level)| {
-                                            let base_h = (level as f32 * 1.45).clamp(4.0, 23.0);
-                                            let bar_frac = (bi as f32 + 0.5) / 16.0;
-                                            let played = voice_pb.is_some() && bar_frac <= progress;
-                                            let opacity = if voice_pb.is_some() {
-                                                if played { 0.98 } else { 0.34 }
-                                            } else if bi % 2 == 0 {
-                                                0.90
+                                        .h(px(30.0))
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+                                            cx.stop_propagation();
+                                            let (ox, w) = wave_bounds_click.get();
+                                            let frac = if w > 4.0 {
+                                                ((f32::from(e.position.x) - ox) / w)
+                                                    .clamp(0.0, 0.995)
                                             } else {
-                                                0.64
+                                                0.0
                                             };
-                                            let bar = div()
-                                                .w(px(2.5))
-                                                .h(px(base_h))
-                                                .rounded_full()
-                                                .bg(bar_color.opacity(opacity));
-                                            if is_playing {
-                                                bar.with_animation(
-                                                    (
-                                                        "vbar",
-                                                        (msg_id.0 as usize) * 64
-                                                            + speed_idx * 20
-                                                            + bi,
-                                                    ),
-                                                    Animation::new(Duration::from_millis(
-                                                        wave_period_ms,
-                                                    ))
-                                                    .repeat(),
-                                                    move |el, t| {
-                                                        let s = (((t + bi as f32 * 0.14) % 1.0)
-                                                            * std::f32::consts::TAU)
-                                                            .sin()
-                                                            .abs();
-                                                        el.h(px(
-                                                            (base_h * (0.45 + 0.7 * s))
-                                                                .clamp(4.0, 24.0),
-                                                        ))
-                                                    },
-                                                )
-                                                .into_any_element()
-                                            } else {
-                                                bar.into_any_element()
-                                            }
-                                        })),
+                                            v_seek.update(cx, |this, cx| {
+                                                this.seek_voice_playback(
+                                                    msg_id,
+                                                    duration_sec,
+                                                    frac,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child(render_voice_waveform_canvas(
+                                            bars,
+                                            is_out,
+                                            is_active,
+                                            is_playing,
+                                            progress,
+                                            live_elapsed_sec,
+                                            speed_mult,
+                                            fg,
+                                            wave_bounds,
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap(px(6.0))
                                         .child(
                                             div()
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(fg.opacity(0.84))
-                                                .child(dur_text),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .when(is_playing, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(if is_out {
+                                                                fg
+                                                            } else {
+                                                                color(ColorRole::PRIMARY)
+                                                            }),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(fg.opacity(0.86))
+                                                        .child(dur_text),
+                                                )
+                                                // Sleek borderless M3E tonal speed toggle pill
+                                                .child(
+                                                    div()
+                                                        .id(("voice-spd", msg_id.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .h(px(20.0))
+                                                        .px(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(speed_pill_bg)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.86))
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(speed_pill_fg)
+                                                        .child(speed_text)
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                            v_speed.update(cx, |this, cx| {
+                                                                this.cycle_voice_speed(cx);
+                                                            });
+                                                        }),
+                                                ),
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .text_color(fg.opacity(0.65))
-                                                .child(if is_playing {
-                                                    "Listening"
-                                                } else {
-                                                    "Voice note"
-                                                }),
-                                        ),
+                                        .children(embedded_meta),
                                 ),
-                        )
-                        // Interactive Playback Speed Toggle Pill (1× / 1.5× / 2×)
-                        .child(
-                            div()
-                                .id(("voice-spd", msg_id.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .min_w(px(36.0))
-                                .h(px(26.0))
-                                .px(px(8.0))
-                                .rounded_full()
-                                .bg(speed_pill_bg)
-                                .border_1()
-                                .border_color(if boosted {
-                                    if is_out {
-                                        fg.opacity(0.55)
-                                    } else {
-                                        color(ColorRole::PRIMARY).opacity(0.6)
-                                    }
-                                } else {
-                                    fg.opacity(0.18)
-                                })
-                                .cursor_pointer()
-                                .hover(|s| s.opacity(0.88))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(speed_pill_fg)
-                                .child(speed_text)
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    v_speed.update(cx, |this, cx| {
-                                        this.cycle_voice_speed(cx);
-                                    });
-                                }),
                         ),
                 )
                 .children(caption_el)
@@ -3151,15 +3800,19 @@ fn render_reply_pill(
     rtxt: String,
     view: Entity<HushpeerApp>,
 ) -> Stateful<Div> {
+    let base = color(ColorRole::SURFACE_CONTAINER_HIGH);
+    let hover_bg = color(ColorRole::SURFACE_CONTAINER_HIGHEST);
     div()
         .id(("f-reply", ridx))
         .max_w(px(320.0))
+        .flex()
+        .items_stretch()
+        .gap(px(8.0))
         .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(12.0))
-        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-        .border_l_2()
-        .border_color(color(ColorRole::PRIMARY))
+        .py(px(6.0))
+        .rounded(px(14.0))
+        .bg(base)
+        .hover(move |s| s.bg(hover_bg))
         .cursor_pointer()
         .on_click(move |_, _, cx| {
             view.update(cx, |this, cx| {
@@ -3168,12 +3821,45 @@ fn render_reply_pill(
         })
         .child(
             div()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(11.5))
-                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                .child(crate::render_flag_text(format!("{rwho}: {rtxt}"))),
+                .flex_shrink_0()
+                .w(px(3.5))
+                .rounded_full()
+                .bg(color(ColorRole::PRIMARY)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            gpui_kit_material::icons::Icon::from(Symbol::REPLY)
+                                .size(px(12.0))
+                                .color(color(ColorRole::PRIMARY)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(color(ColorRole::PRIMARY))
+                                .child(rwho),
+                        ),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.5))
+                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                        .child(crate::render_flag_text(rtxt)),
+                ),
         )
 }
 

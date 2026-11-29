@@ -143,7 +143,50 @@ fn main() {
                                         app.toggle_call_minimize(cx);
                                     }
                                     "voice-rec" => {
+                                        app.mobile_in_chat = true;
                                         app.start_voice_recording(cx);
+                                    }
+                                    "voice-playing" => {
+                                        app.mobile_in_chat = true;
+                                        if let Some((mid, dur)) = app
+                                            .store
+                                            .conv(app.active_conv)
+                                            .and_then(|c| {
+                                                c.messages
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|m| m.kind() == MsgKind::VoiceNote)
+                                                    .and_then(|m| {
+                                                        let raw = app.store.arena.get(m.text_span());
+                                                        hushpeer_core::AttachmentData::decode(
+                                                            m.kind(),
+                                                            raw,
+                                                        )
+                                                        .and_then(|(att, _)| match att {
+                                                            hushpeer_core::AttachmentData::Voice {
+                                                                duration_sec,
+                                                                ..
+                                                            } => Some((m.msg_id(), duration_sec)),
+                                                            _ => None,
+                                                        })
+                                                    })
+                                            })
+                                        {
+                                            app.seek_voice_playback(mid, dur, 0.44, cx);
+                                        }
+                                    }
+                                    "media-dm" => {
+                                        app.mobile_in_chat = true;
+                                        if let Some(dm_id) = app
+                                            .store
+                                            .convs
+                                            .iter()
+                                            .find(|c| c.title == "Elena Vance")
+                                            .or_else(|| app.store.convs.iter().find(|c| !c.is_group()))
+                                            .map(|c| c.id)
+                                        {
+                                            app.select_conversation(dm_id, window, cx);
+                                        }
                                     }
                                     "send-jelly" => {
                                         app.composer_state.update(cx, |s, cx| {
