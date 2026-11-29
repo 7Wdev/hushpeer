@@ -3668,6 +3668,10 @@ name = "hp-sim"
 version = "0.1.0"
 dependencies = [
  "hp-crypto",
+ "hp-route",
+ "hp-session",
+ "hp-wire",
+ "rand_core 0.10.1",
 ]
 
 [[package]]

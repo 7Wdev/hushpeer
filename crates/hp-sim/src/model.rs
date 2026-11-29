@@ -141,3 +141,117 @@ pub fn trace_hash(t: &Trace) -> [u8; 32] {
     }
     hp_crypto::hash(&v)
 }
+
+/// Friends per device (spike).
+pub const FRIENDS: usize = 8;
+/// Messages (A1).
+pub const MSGS: usize = 400;
+/// Messages are generated in the first `GEN_UNTIL` steps (6 h).
+pub const GEN_UNTIL: usize = 2160;
+/// Absolute start time, seconds (spike's `T0`).
+pub const T0_S: u64 = 300 * 86_400 + 5 * 3600 + 1234;
+
+/// One message of the A1 workload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Msg {
+    pub t: usize,
+    pub src: usize,
+    pub dst: usize,
+    /// The recipient's mailboxes chosen for this message (the spike's `mb`), at most 3.
+    pub mb: Vec<usize>,
+}
+
+/// The spike's run setup: online set, friends, mailboxes (up to 5 friends), messages.
+pub struct Setup {
+    pub online: Vec<bool>,
+    pub friends: Vec<Vec<usize>>,
+    pub mboxes: Vec<Vec<usize>>,
+    pub msgs: Vec<Msg>,
+}
+
+/// The spike's `run()` setup, ported exactly: the same stream `Rng(seed·104729 + 17)` and the
+/// same draws in the same order. `n_msgs` and `gen_until` are the spike's 400 and 2160 for A1.
+pub fn setup_sized(seed: u64, home: &[usize], online_frac: f64, n_msgs: usize, gen_until: usize) -> Setup {
+    let n = home.len();
+    let mut r = Rng(seed.wrapping_mul(104_729) + 17);
+    let mut online = vec![false; n];
+    {
+        let mut idx: Vec<usize> = (0..n).collect();
+        for i in 0..n {
+            let j = i + r.below(n - i);
+            idx.swap(i, j);
+        }
+        for &i in idx.iter().take((n as f64 * online_frac) as usize) {
+            online[i] = true;
+        }
+    }
+    let mut friends: Vec<Vec<usize>> = vec![vec![]; n];
+    for i in 0..n {
+        let same: Vec<usize> = (0..n).filter(|&j| j != i && home[j] == home[i]).collect();
+        let mut guard = 0;
+        while friends[i].len() < FRIENDS && guard < 1000 {
+            guard += 1;
+            let j = if r.f() < 0.7 && !same.is_empty() { same[r.below(same.len())] } else { r.below(n) };
+            if j != i && !friends[i].contains(&j) {
+                friends[i].push(j);
+                friends[j].push(i);
+            }
+        }
+    }
+    let mboxes: Vec<Vec<usize>> = (0..n)
+        .map(|i| {
+            let mut f = friends[i].clone();
+            for a in 0..f.len() {
+                let b = a + r.below(f.len() - a);
+                f.swap(a, b);
+            }
+            f.truncate(5);
+            f
+        })
+        .collect();
+    let mut msgs: Vec<Msg> = (0..n_msgs)
+        .map(|_| {
+            let s = r.below(n);
+            let cands: Vec<usize> = (0..n).filter(|&j| home[j] != home[s]).collect();
+            let d = cands[r.below(cands.len())];
+            let t = r.below(gen_until);
+            let mut mb = mboxes[d].clone();
+            for a in 0..mb.len() {
+                let b = a + r.below(mb.len() - a);
+                mb.swap(a, b);
+            }
+            mb.truncate(3);
+            Msg { t, src: s, dst: d, mb }
+        })
+        .collect();
+    msgs.sort_by_key(|m| m.t);
+    Setup { online, friends, mboxes, msgs }
+}
+
+pub fn setup(seed: u64, home: &[usize], online_frac: f64) -> Setup {
+    setup_sized(seed, home, online_frac, MSGS, GEN_UNTIL)
+}
+
+/// BLAKE3 of a setup, encoded as the spike's `setup-hash` mode does.
+pub fn setup_hash(s: &Setup) -> [u8; 32] {
+    let mut v = Vec::new();
+    for &o in &s.online {
+        v.push(u8::from(o));
+    }
+    for list in s.friends.iter().chain(s.mboxes.iter()) {
+        v.push(list.len() as u8);
+        for &x in list {
+            v.extend_from_slice(&(x as u16).to_be_bytes());
+        }
+    }
+    for m in &s.msgs {
+        v.extend_from_slice(&(m.t as u32).to_be_bytes());
+        v.extend_from_slice(&(m.src as u16).to_be_bytes());
+        v.extend_from_slice(&(m.dst as u16).to_be_bytes());
+        v.push(m.mb.len() as u8);
+        for &x in &m.mb {
+            v.extend_from_slice(&(x as u16).to_be_bytes());
+        }
+    }
+    hp_crypto::hash(&v)
+}

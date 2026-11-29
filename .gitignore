@@ -33,3 +33,6 @@ __pycache__/
 # M1 transcripts are regenerated, not committed (docs/spec/M1-review.md D5)
 crates/hp-session/tests/transcripts/
 reference/transcripts/
+
+# local diagnostic build output
+target-diag/

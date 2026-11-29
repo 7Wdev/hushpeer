@@ -1,10 +1,18 @@
 [package]
 name = "hp-sim"
-description = "Hushpeer deterministic routing simulator (HLD §16 row M2; docs/briefs/M2-route-sim.md)"
+description = "Hushpeer deterministic routing simulator (HLD §16 row M2; docs/spec/M2-route-sim.md §12)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
+[[bin]]
+name = "hp-sim"
+path = "src/main.rs"
+
 [dependencies]
 hp-crypto = { workspace = true }
+hp-wire = { workspace = true }
+hp-route = { workspace = true, features = ["sim"] }
+hp-session = { workspace = true, features = ["testkit"] }
+rand_core = { workspace = true }
