@@ -852,11 +852,13 @@ Overhead is `13 + 8 × parent_count` bytes.
 - **Crash before commit**: nothing happened. The user's message is still in the send queue, stored as `message.state = queued` before encryption, and is encrypted again with a new key. A received envelope that was not acknowledged is delivered again and decrypted against the unchanged state.
 - **No key is reused**: a message key exists only between `step` and its commit, and a new step derives a new one.
 - The M1 harness test kills the process at every persist point of a 200-message exchange (brief item 9).
-- **As built and accepted for M1** *(D8)*:
-  - the whole session layer of a device is one sealed `engine_state` row (sessions, skipped keys, held envelopes, fragments, chunks, pointers, graph, blocklist; `Device::save`, format `0x02`), written with the step's `outbox` rows in one transaction by `hp_session::store::commit`;
-  - every such commit deletes key material (the previous state), so it is followed by M1a §2.7's checkpoint: `note_key_deletion`, then `maybe_checkpoint`, at most once per second; the next commit or `close` catches up;
-  - the decapsulation key is stored as its 64 B seed;
-  - splitting the blob into the tables of §12 is deferred to `hp-node`.
+- **As built and accepted for M1** *(D8, D9, D10)*:
+  - **Rows** *(D9)*: the conversation graph is stored in `conversation`, `message` and `message_parent`, and `seen_envelope` in `seen_envelope` (§12). The pure machine records each change (a message entering a graph, an envelope hash added or purged); `hp_session::store::commit` writes exactly those changes. Gaps are derived from the parents on load (`graph_gap` is not written in M1). There is no pending-edit state in the M1 engine, since edits are graph messages like any other.
+  - **Blob**: the bounded rest of a device's session layer (sessions with their skipped keys, held envelopes, fragments, held chunks, pointers, initiated setups, `seen_setup`, the blocklist; `Device::save`, format `0x03`) is one sealed `engine_state` row. It does not grow with the number of messages.
+  - Rows, blob and the step's `outbox` rows are one transaction.
+  - **Checkpoint** *(D8, D10)*: every commit replaces `engine_state` and so deletes key material. It is followed by M1a §2.7's checkpoint (`note_key_deletion`, `maybe_checkpoint`, at most once per second). A checkpoint held back by that limit runs at the driver's next `tick` at least 1 s later (`hp_session::store::tick`). The driver checkpoints at once when the app goes to the background (`hp_session::store::background`) and on close.
+  - The decapsulation key is stored as its 64 B seed.
+  - Splitting the blob into per-session rows (the remaining tables of §12) is deferred to `hp-node`.
 
 ## 12. Amendments to M1a migration 1 (B3; no database exists yet)
 
@@ -876,6 +878,7 @@ Overhead is `13 + 8 × parent_count` bytes.
   - `pending_edit (conv_id BLOB, message_id BLOB, target BLOB, body BLOB, arrived_ms INTEGER, PRIMARY KEY (conv_id, message_id))`.
 - `skipped_key.epoch`: for classical keys it holds `u64(hk[0..8])` (§5.9).
 - M1a's `create_provisional` takes the `session_id` from the opener instead of drawing it.
+- *M1 build (D9)*: a one-to-one conversation's `conv_id` is `BLAKE3(peer account)[0..16]`, with the peer in `conversation.peer_account_id` (local only, never sent). `message.body` holds the whole content object (§9.1) and `message.state` is `1` ("in the graph"; the delivery states come with `hp-node`). `seen_envelope (hash, seen_ms)` is used as defined in M1a.
 
 ---
 
@@ -1031,7 +1034,9 @@ The agreed Rust/Python transcripts (§13) are the main vectors.
 - `receive_envelope`: arbitrary bytes into a receiving device with two established sessions (brief item 10);
 - `stored_state`: the stored `SessionState` and device blob (data from disk).
 
-**Deletion on disk** *(D8)*: on the unencrypted test store (M1a Q7), after a message is received and committed through `hp_session::store::commit`, the previous state — which holds the chain key the message consumed — is in no database, WAL or journal file. Control: the same commit within the 1 s checkpoint spacing, where the previous state must still be found. (The Q7 control with `secure_delete` off cannot show the bytes here: the replaced row's pages are reused at once by the new state.)
+**Deletion on disk** *(D8)*: on the unencrypted test store (M1a Q7), after a message is received and committed through `hp_session::store::commit`, the previous state — which holds the chain key the message consumed — is in no database, WAL or journal file. Control: the same commit within the 1 s checkpoint spacing, where the previous state must still be found. (The Q7 control with `secure_delete` off cannot show the bytes here: the replaced row's pages are reused at once by the new state.) *D10*: after such a held-back commit, a driver `tick` 1 s later removes the previous state, a `tick` 0.2 s later does not, and going to the background removes it at once.
+
+**Skipped-key cap** *(Q-R8)*: a test fills a session to 4000 skipped keys and adds two more; the two oldest (classical, lowest `n`) are gone and the rest still decrypt.
 
 **Benchmarks** (brief item 11), desktop and phone core 7 (cores 0–1 as well for the incremental ML-KEM rows, O2):
 

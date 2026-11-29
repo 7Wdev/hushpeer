@@ -169,11 +169,12 @@ fn run(seed: u64, messages: usize) {
     let dups: u64 = n.dup.iter().sum();
     assert!(dups > 0, "duplicates were injected");
     println!("seed {seed}: {messages} messages; ok per device {:?}; duplicates rejected {:?}", n.ok, n.dup);
-    // M1-review D8: the size of the engine state after the exchange (unsealed bytes per device)
+    // M1-review D8/D9: the engine_state blob (unsealed bytes per device) must not grow with the
+    // number of messages; the graph and seen_envelope are rows, counted separately
     let sizes: Vec<usize> = n.devs.iter().map(|d| d.save().len()).collect();
-    let graph: Vec<usize> = n.devs.iter().map(|d| d.graphs.values().map(|g| g.nodes.values().map(|x| x.content.len() + 56).sum::<usize>()).sum()).collect();
+    let msgs: Vec<usize> = n.devs.iter().map(|d| d.graphs.values().map(|g| g.nodes.len()).sum()).collect();
     let seen: Vec<usize> = n.devs.iter().map(|d| d.seen_envelopes()).collect();
-    println!("seed {seed}: engine_state per device {sizes:?} B; of which graph about {graph:?} B; seen_envelope entries {seen:?} (24 B each)");
+    println!("seed {seed}: engine_state per device {sizes:?} B; rows: messages {msgs:?}, seen_envelope {seen:?}");
 }
 
 #[test]

@@ -105,6 +105,21 @@ pub struct Device {
     pub blocked: BTreeSet<[u8; 32]>,
     /// Messages dropped because of the blocklist.
     pub dropped_blocked: u64,
+    /// Row changes not yet taken by the driver (M1-review D9): the graph and `seen_envelope` are
+    /// stored as rows, not in the `engine_state` blob. Not serialised.
+    pub(crate) rows: Vec<RowChange>,
+}
+
+/// A change to the row-stored part of the device (M1-review D9), taken by the driver with
+/// [`Device::take_rows`] and written in the same transaction as the engine state.
+#[derive(Debug)]
+pub enum RowChange {
+    /// A message entered the graph of the conversation with `conv` (a peer account).
+    Message { conv: [u8; 32], id: [u8; 8], node: Node },
+    /// An envelope hash entered `seen_envelope` at `at_ms`.
+    Seen { hash: [u8; 16], at_ms: u64 },
+    /// An envelope hash was purged from `seen_envelope` (`tick`).
+    SeenGone { hash: [u8; 16] },
 }
 
 /// §13.5 (D2): the records of one decryption, then its `RECV`, then the `MSG`s it delivered.
@@ -186,6 +201,7 @@ impl Device {
             decrypted: 0,
             blocked: BTreeSet::new(),
             dropped_blocked: 0,
+            rows: Vec::new(),
         }
     }
 
@@ -221,7 +237,11 @@ impl Device {
         for id in ids {
             self.reindex(id);
         }
-        self.seen_env.retain(|_, t| alive(*t, life));
+        let gone: Vec<[u8; 16]> = self.seen_env.iter().filter(|(_, t)| !alive(**t, life)).map(|(h, _)| *h).collect();
+        for h in gone {
+            self.seen_env.remove(&h);
+            self.rows.push(RowChange::SeenGone { hash: h });
+        }
         let held_life = BUNDLE_MAX_LIFETIME.as_millis() as u64;
         self.held.retain(|(_, _, at)| alive(*at, held_life));
         self.fragments.retain(|_, f| alive(f.arrived_ms, held_life));
@@ -253,6 +273,23 @@ impl Device {
     /// Adds an established session (benchmarks, tools); same rules as a setup that completed.
     pub fn insert_session(&mut self, s: Session) {
         self.add_session(s);
+    }
+
+    /// Takes the row changes made since the last call (D9). The driver writes them in the
+    /// transaction that also writes the engine state; if that transaction fails, the driver must
+    /// reload the device from the store.
+    pub fn take_rows(&mut self) -> Vec<RowChange> {
+        core::mem::take(&mut self.rows)
+    }
+
+    /// Restores a stored graph message (loading; records no row change).
+    pub fn restore_message(&mut self, conv: [u8; 32], id: [u8; 8], node: Node) {
+        self.graphs.entry(conv).or_default().add(id, node);
+    }
+
+    /// Restores a stored `seen_envelope` entry (loading; records no row change).
+    pub fn restore_seen(&mut self, hash: [u8; 16], at_ms: u64) {
+        self.seen_env.insert(hash, at_ms);
     }
 
     /// Number of `seen_envelope` entries (§6.3; statistics and tests).
@@ -360,8 +397,10 @@ impl Device {
         let bytes = c.encode()?;
         let id = message_id(&self.account, &self.device_id, &bytes);
         let g = self.graphs.entry(*to_account).or_default();
-        if g.add(id, Node { sent_ms: c.sent_ms, parents: c.parents.clone(), sender_account: self.account, sender_device: self.device_id, content: bytes.clone() }) {
+        let node = Node { sent_ms: c.sent_ms, parents: c.parents.clone(), sender_account: self.account, sender_device: self.device_id, content: bytes.clone() };
+        if g.add(id, node.clone()) {
             self.changed.insert(*to_account);
+            self.rows.push(RowChange::Message { conv: *to_account, id, node });
         }
         ev.push(Event::Msg { conv: *to_account, id, content: bytes.clone() });
         // recipients: the peer account's devices, then own other devices, by (account, device)
@@ -444,7 +483,10 @@ impl Device {
         if consumed {
             let mut h = [0u8; 16];
             h.copy_from_slice(&hash(env)[..16]);
-            self.seen_env.entry(h).or_insert(now_ms);
+            if let std::collections::btree_map::Entry::Vacant(v) = self.seen_env.entry(h) {
+                v.insert(now_ms);
+                self.rows.push(RowChange::Seen { hash: h, at_ms: now_ms });
+            }
         }
         ev
     }
@@ -687,7 +729,9 @@ impl Device {
         let Ok(obj) = ContentObject::decode(&c) else { return };
         let id = message_id(&sender_account, &sender_device, &c);
         let g = self.graphs.entry(conv).or_default();
-        if g.add(id, Node { sent_ms: obj.sent_ms, parents: obj.parents.clone(), sender_account, sender_device, content: c.clone() }) {
+        let node = Node { sent_ms: obj.sent_ms, parents: obj.parents.clone(), sender_account, sender_device, content: c.clone() };
+        if g.add(id, node.clone()) {
+            self.rows.push(RowChange::Message { conv, id, node });
             self.changed.insert(conv);
             ev.push(Event::Msg { conv, id, content: c });
         }

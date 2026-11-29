@@ -1,8 +1,8 @@
 //! M1b §13 and M1-review D5: runs every script of `docs/spec/m1-scripts/`, writes the transcripts
 //! to `tests/transcripts/` (git-ignored, regenerated on every run), and checks their SHA-256
-//! against `docs/spec/m1-scripts/transcripts.sha256` (`sha256sum` format). That file is written
-//! only once the Rust and the reference transcripts agree; until it exists the comparison is
-//! skipped and the checksums are printed. On a mismatch, run the reference and `diff`.
+//! against `docs/spec/m1-scripts/transcripts.sha256` (`sha256sum` format), the checksums of the
+//! transcripts both implementations agreed on (M1-review §2a). The file is required. On a
+//! mismatch, run the reference and `diff`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -64,8 +64,9 @@ fn all_scripts() {
     }
     println!("transcripts: {total} bytes in {}", out_dir.display());
     let agreed = scripts_dir().join("transcripts.sha256");
-    match std::fs::read_to_string(&agreed) {
-        Ok(stored) => assert_eq!(stored.replace("\r\n", "\n"), sums, "transcripts differ from the agreed checksums; run the reference and diff"),
-        Err(_) => println!("transcripts.sha256 not present yet (written once both sides agree); checksums:\n{sums}"),
+    let stored = std::fs::read_to_string(&agreed).unwrap_or_else(|_| panic!("missing {}: it holds the agreed checksums (M1-review D5)", agreed.display()));
+    if stored.replace("\r\n", "\n") != sums {
+        panic!("transcripts differ from the agreed checksums in {}; run the reference and diff. Now:\n{sums}", agreed.display());
     }
+    println!("all {} transcripts match docs/spec/m1-scripts/transcripts.sha256", sums.lines().count());
 }

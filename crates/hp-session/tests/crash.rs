@@ -60,7 +60,7 @@ impl Node {
     fn commit(&mut self, out: &[[u8; 408]], now: u64) {
         let mut r = TestRng::seeded(now);
         let s = self.store.as_mut().unwrap();
-        store::commit(s, &self.dev, out, now, &mut r).unwrap();
+        store::commit(s, &mut self.dev, out, now, &mut r).unwrap();
     }
 
     /// Takes everything committed to the outbox (released to the channel).
