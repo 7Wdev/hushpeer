@@ -39,8 +39,36 @@ fn line(name: &str, ms: &[Metrics], secs: f64) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("a1");
+    if cmd == "scale" {
+        // check 6: 2 000 devices at the A1 density (area scaled by √10), 4 000 messages
+        let devices: usize = arg(&args, "--devices").and_then(|s| s.parse().ok()).unwrap_or(2000);
+        let k = (devices as f64 / 200.0).sqrt();
+        let mut c = Config::a1(1, 0.05, 0.0, LinkMode::BtDevice, AckRule::Production);
+        c.devices = devices;
+        c.area = 2000.0 * k;
+        c.msgs = 400 * devices / 200;
+        c.wire_tap = !args.iter().any(|a| a == "--no-tap");
+        let t = Instant::now();
+        let m = Sim::new(c).run();
+        let secs = t.elapsed().as_secs_f64();
+        line(&format!("scale: {devices} devices, area {:.0} m, {} msgs", 2000.0 * k, 400 * devices / 200), &[m.clone()], secs);
+        println!(
+            "    contacts {}  mean B/contact {:.0}  p95 {}  interest mean {} B max {} B  sketch reply max {} B  sketch fill {:.1}%  undelivered {:?}",
+            m.contacts,
+            m.mean_contact_bytes(),
+            m.p95_contact_bytes(),
+            m.interest_bytes.0 / m.interest_bytes.1.max(1),
+            m.interest_bytes.2,
+            m.sketch_bytes.2,
+            m.sketch_fill.0 / m.sketch_fill.1.max(1) as f64,
+            m.undelivered_diag
+        );
+        let cases: Vec<String> = m.tx_by_case.iter().map(|(k, v)| format!("{k} {:.2}", *v as f64 / m.msgs as f64)).collect();
+        println!("    tx/case [{}]  run time {secs:.0} s", cases.join(", "));
+        return;
+    }
     if cmd != "a1" {
-        eprintln!("usage: hp-sim a1 [options]");
+        eprintln!("usage: hp-sim a1|scale [options]");
         std::process::exit(2);
     }
     let seeds: Vec<u64> = arg(&args, "--seeds").unwrap_or("1,2,3").split(',').filter_map(|s| s.parse().ok()).collect();
@@ -61,6 +89,11 @@ fn main() {
     let tap = !args.iter().any(|a| a == "--no-tap");
     let twice = args.iter().any(|a| a == "--twice");
     let relearn = args.iter().any(|a| a == "--diag-relearn");
+    let d_useful = args.iter().any(|a| a == "--diag-useful3");
+    let d_reeval = args.iter().any(|a| a == "--diag-reeval10");
+    let d_nomix = args.iter().any(|a| a == "--diag-nomix");
+    let d_back = args.iter().any(|a| a == "--diag-focus-back");
+    let d_noacct = args.iter().any(|a| a == "--diag-no-account-filter");
     println!(
         "{:<52} {:>7} {:>7} {:>7} {:>6} {:>8} {:>7} {:>6} {:>6} {:>6} {:>5} {:>6}",
         "scenario", "deliv", "med min", "tx/msg", "fp/msg", "B/cont", "p95 B", "fill", "tokref", "quota", "tap", "time"
@@ -75,13 +108,18 @@ fn main() {
                     c.clock_skew_ms = skew_min * 60_000;
                     c.wire_tap = tap;
                     c.relearn_standing = relearn;
+                    c.diag_useful3 = d_useful;
+                    c.diag_reeval10 = d_reeval;
+                    c.diag_no_mix = d_nomix;
+                    c.diag_focus_back = d_back;
+                    c.diag_no_account_filter = d_noacct;
                     Sim::new(c).run()
                 };
                 let ms: Vec<Metrics> = std::thread::scope(|sc| {
                     let hs: Vec<_> = seeds.iter().map(|&s| sc.spawn(move || run(s))).collect();
                     hs.into_iter().map(|h| h.join().expect("seed thread")).collect()
                 });
-                let name = format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" };
+                let name = format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" };
                 line(&name, &ms, t.elapsed().as_secs_f64());
                 for (s, m) in seeds.iter().zip(&ms) {
                     let cases: Vec<String> = m.tx_by_case.iter().map(|(k, v)| format!("{k} {:.2}", *v as f64 / m.msgs as f64)).collect();
@@ -103,7 +141,7 @@ fn main() {
                         &hex(&m.result_hash())[..16]
                     );
                     let u = m.undelivered_diag;
-                    println!("    seed {s}: undelivered {} (held by someone {}, by a chosen mailbox {}, holders {})", u.0, u.1, u.2, u.3);
+                    println!("    seed {s}: undelivered {} (held by someone {}, by a chosen mailbox {}, holders {})  acks pushed {}  board posts {} lookups {} hits {}  sketch fill {:.1}%", u.0, u.1, u.2, u.3, m.acks_pushed, m.board_posts, m.board_lookups, m.board_hits, m.sketch_fill.0 / m.sketch_fill.1.max(1) as f64);
                     for h in m.tap_hits.iter().take(3) {
                         println!("    TAP: {h}");
                     }

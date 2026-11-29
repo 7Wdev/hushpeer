@@ -2,7 +2,7 @@
 //! messages of the contact procedure, and their carriage in link-control frames.
 
 use crate::codec::Reader;
-use crate::consts::{ACK_COMMIT_LEN, ACK_OFFER_MAX, ACK_REQUESTS_MAX, ACK_SECRET_LEN, BLOOM_BITS_PER_ITEM, POSITION_SET_DENSE_MAX, ROUTE_MSG_PARTS_MAX, SUMMARY_MAX};
+use crate::consts::{ACK_COMMIT_LEN, ACK_OFFER_MAX, ACK_PUSH_MAX, ACK_REQUESTS_MAX, ACK_SECRET_LEN, BLOOM_BITS_PER_ITEM, POSITION_SET_DENSE_MAX, ROUTE_MSG_PARTS_MAX, SUMMARY_MAX};
 use crate::error::{ErrorKind, Field, Result, WireError};
 
 fn oor(f: Field, at: usize) -> WireError {
@@ -305,6 +305,8 @@ pub mod msg_type {
     pub const SKETCH_REQUEST: u8 = 0x07;
     pub const SKETCH_REPLY: u8 = 0x08;
     pub const REACH: u8 = 0x09;
+    /// E1: secrets the peer's offer lacks.
+    pub const ACK_PUSH: u8 = 0x0A;
 }
 
 /// `Hello` (spec §6.2), 16 B.
@@ -333,6 +335,8 @@ pub enum RouteMsg {
     /// Four buckets, newest first: `(period, set)`.
     SketchReply(Box<[(u64, PositionSet); 4]>),
     Reach { period: u64, set: PositionSet },
+    /// Verifiable ack gossip (run-1 answer E1): `n u16 ‖ n × secret (16)`.
+    AckPush(Vec<[u8; ACK_SECRET_LEN]>),
 }
 
 impl RouteMsg {
@@ -348,6 +352,7 @@ impl RouteMsg {
             Self::SketchRequest => SKETCH_REQUEST,
             Self::SketchReply(_) => SKETCH_REPLY,
             Self::Reach { .. } => REACH,
+            Self::AckPush(_) => ACK_PUSH,
         }
     }
 
@@ -410,6 +415,15 @@ impl RouteMsg {
                 v.extend_from_slice(&period.to_be_bytes());
                 v.extend_from_slice(&set.encode());
             }
+            Self::AckPush(s) => {
+                if s.len() > ACK_PUSH_MAX as usize {
+                    return Err(oor(Field::ItemCount, 0));
+                }
+                v.extend_from_slice(&(s.len() as u16).to_be_bytes());
+                for x in s {
+                    v.extend_from_slice(x);
+                }
+            }
             Self::SketchRequest => {}
             Self::SketchReply(b) => {
                 for (period, set) in b.iter() {
@@ -471,6 +485,13 @@ impl RouteMsg {
                     return Err(oor(Field::PositionBits, 9));
                 }
                 if msg_type == msg_type::INTEREST { Self::Interest { period, set } } else { Self::Reach { period, set } }
+            }
+            msg_type::ACK_PUSH => {
+                let n = r.u16()?;
+                if u32::from(n) > ACK_PUSH_MAX {
+                    return Err(oor(Field::ItemCount, 0));
+                }
+                Self::AckPush((0..n).map(|_| r.array::<ACK_SECRET_LEN>().copied()).collect::<Result<_>>()?)
             }
             msg_type::SKETCH_REQUEST => Self::SketchRequest,
             msg_type::SKETCH_REPLY => {

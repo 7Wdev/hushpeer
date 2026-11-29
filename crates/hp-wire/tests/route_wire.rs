@@ -31,6 +31,7 @@ fn msgs() -> Vec<(&'static str, RouteMsg)> {
         ("route_sketch_request", RouteMsg::SketchRequest),
         ("route_sketch_reply", RouteMsg::SketchReply(Box::new([(7_215_101, set(13, 900, 2)), (7_215_101, set(13, 500, 3)), (7_215_100, set(13, 0, 4)), (7_215_100, set(13, 7000, 5))]))),
         ("route_reach", RouteMsg::Reach { period: 7_215_101, set: set(14, 2000, 6) }),
+        ("route_ack_push", RouteMsg::AckPush((10..14u8).map(pat::<16>).collect())),
     ]
 }
 
@@ -105,7 +106,8 @@ fn route_messages() {
     }
     let Some((_, RouteMsg::Hello(h))) = msgs().into_iter().next() else { panic!() };
     assert_eq!(RouteMsg::Hello(h).encode().unwrap().len(), 16, "Hello is 16 B");
-    assert_eq!(RouteMsg::decode(0x0A, &[]).unwrap_err().kind, ErrorKind::UnknownType);
+    assert_eq!(RouteMsg::decode(0x0B, &[]).unwrap_err().kind, ErrorKind::UnknownType);
+    assert!(RouteMsg::AckPush(vec![[0; 16]; 65]).encode().is_err());
     // limits
     assert!(RouteMsg::AckRequest(vec![[0; 8]; 65]).encode().is_err());
     assert!(RouteMsg::AckOffer(Bloom { n: 401, bits: vec![0; Bloom::bits_for(401) / 8] }).encode().is_err());

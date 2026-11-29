@@ -39,6 +39,13 @@ pub struct RouteParams {
     /// Diagnostic, simulator only (off in production): at each heard-sketch rotation, re-learn
     /// the interest filters of neighbours still connected into the new bucket.
     pub(crate) relearn_standing: bool,
+    pub(crate) ack_push_max: usize,
+    pub(crate) ack_gossip_max: usize,
+    pub(crate) gossip_life_ms: u64,
+    /// E4 diagnostic, simulator only: no `received_from` skip for case F.
+    pub(crate) focus_no_received_skip: bool,
+    /// Diagnostic, simulator only: leave the account tag out of the interest filter.
+    pub(crate) diag_no_account_in_filter: bool,
 }
 
 impl RouteParams {
@@ -77,6 +84,11 @@ impl RouteParams {
             hold_epochs: u64::from(MAILBOX_HOLD_EPOCHS),
             mailbox_hold_ms: BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64,
             relearn_standing: false,
+            ack_push_max: ACK_PUSH_MAX as usize,
+            ack_gossip_max: ACK_GOSSIP_MAX as usize,
+            gossip_life_ms: BUNDLE_MAX_LIFETIME.as_millis() as u64,
+            focus_no_received_skip: false,
+            diag_no_account_in_filter: false,
         }
     }
 
@@ -101,6 +113,23 @@ impl RouteParams {
     #[cfg(feature = "sim")]
     pub fn with_relearn_standing(mut self, on: bool) -> Self {
         self.relearn_standing = on;
+        self
+    }
+    /// E4 diagnostics, simulator only: usefulness (buckets accepted, production 2), the
+    /// re-evaluation interval, the mix delay, and focus without the `received_from` skip.
+    #[cfg(feature = "sim")]
+    pub fn with_diag(mut self, useful: usize, reevaluate_ms: u64, mix_ms: (u64, u64), focus_no_received_skip: bool) -> Self {
+        self.useful = useful;
+        self.reevaluate_ms = reevaluate_ms;
+        self.mix_delay_min_ms = mix_ms.0;
+        self.mix_delay_max_ms = mix_ms.1;
+        self.focus_no_received_skip = focus_no_received_skip;
+        self
+    }
+    /// Diagnostic, simulator only: interest filter without the account tag.
+    #[cfg(feature = "sim")]
+    pub fn with_no_account_in_filter(mut self, on: bool) -> Self {
+        self.diag_no_account_in_filter = on;
         self
     }
     /// Simulator only: store quotas (spec Q8; checks 3, 4, 7).
@@ -133,6 +162,7 @@ mod tests {
         assert_eq!((p.reevaluate_ms, p.reach_min_interval_ms, p.sketch_cache_ms), (30_000, 20_000, 300_000));
         assert_eq!((p.listen_epochs, p.hold_epochs), (4, 31));
         assert_eq!(p.mailbox_hold_ms, 30 * 86_400_000);
-        assert!(!p.relearn_standing);
+        assert!(!p.relearn_standing && !p.focus_no_received_skip);
+        assert_eq!((p.ack_push_max, p.ack_gossip_max, p.gossip_life_ms), (64, 20_000, 72 * 3_600_000));
     }
 }
