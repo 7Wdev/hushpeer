@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (orchestrator: M2 checkpoint 3: the tx gates pass, the delivery gates still miss by 1.6 and 0.1 points; decisions F1–F2 in `docs/spec/M2-run2-answers.md` sent to the implementor; M1 phone benchmarks done; committed and pushed).
+Last updated: 2026-11-30 (orchestrator: M2 checkpoint 4 accepted: keep-last-copy case D closes the 0% gap (98.2% at 32.0 tx/msg); F1 GatewayIds built; pre-decided fallback F3 for the 30%-online tx gate; committed and pushed).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -142,7 +142,13 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
 
 1. **Implementor, M2 build, in progress.** Spec approved with C1–C5 (`docs/spec/M2-approval.md`) and amended by E1–E4 (`docs/spec/M2-run1-answers.md`).
    - A1, run 2 (checkpoint 3): **the tx gates pass** (25.8 tx/msg at 0% online, 20.2 at 30%). **The delivery gates fail:** 95.4% against ≥ 97%, and 97.9% against ≥ 98%.
-   - Next (`docs/spec/M2-run2-answers.md`): F1 (an explicit `GatewayIds` message, so only gateway copies are terminal) and F2 (three more sim-only diagnostics). Their decision rule is fixed in advance; if nothing closes the gap, the owner decides on the gates.
+   - Checkpoint 4: F1 is built. F2's option (7), where a carrier keeps its last copy after case D, is adopted: 98.2% delivered at 32.0 tx/msg at 0% online. At 30% online, before (7): 99.1% delivered at 25.4 tx/msg.
+   - Checks 2, 3, 4 and 9 pass; check 5 passed before the final rule.
+   - Pending:
+     - the A1 re-run with (7);
+     - F3, if 30% online is over 25 tx/msg (case G costs a spray token);
+     - checks 5 and 6 on the final rule;
+     - the fuzz re-runs, the A2 benchmarks, clippy, the Linux tests and `docs/reports/M2.md`.
 
 2. **Reference session:** idle.
 3. **Orchestrator** reviews the M2 report.
