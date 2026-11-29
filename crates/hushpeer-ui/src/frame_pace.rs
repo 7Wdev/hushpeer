@@ -66,3 +66,24 @@ pub fn live_voice_bar_level(elapsed_sec: f32, bar_index: usize, total_bars: usiz
     let raw = (0.48 * h1 + 0.34 * h2 + 0.18 * h3) * envelope * (0.72 + 0.28 * edge);
     raw.clamp(0.08, 1.0)
 }
+
+/// Continuous wall-clock multi-harmonic envelope in `0.0..=1.0` for the Google Rambler
+/// luminous dotted aurora wave (`nx` in `0.0..=1.0`), evaluated at native display VSync Hz.
+#[inline]
+pub fn rambler_wave_envelope(nx: f32, elapsed_sec: f32, paused: bool) -> f32 {
+    let u = nx.clamp(0.0, 1.0);
+    // Smooth arch weighting so crests bloom organically across the capsule while hugging pill ends cleanly
+    let arch = (u * std::f32::consts::PI).sin().powf(0.42);
+    if paused {
+        let calm = 0.24 + 0.08 * (u * std::f32::consts::TAU * 1.5).sin();
+        return (calm * (0.65 + 0.35 * arch)).clamp(0.14, 0.36);
+    }
+    let w1 = (u * std::f32::consts::TAU * 1.15 - elapsed_sec * 3.1).sin() * 0.5 + 0.5;
+    let w2 = (u * std::f32::consts::TAU * 2.35 + elapsed_sec * 4.4).cos() * 0.5 + 0.5;
+    let w3 = (u * std::f32::consts::TAU * 3.80 - elapsed_sec * 6.2).sin() * 0.5 + 0.5;
+    // Speech-cadence breathing surge so the luminous mist swells & ebbs like natural voice
+    let cadence = 0.68 + 0.32 * (elapsed_sec * 2.7 + u * 2.1).sin();
+    let blended = (0.46 * w1 + 0.34 * w2 + 0.20 * w3) * cadence;
+    let height = (0.30 + 0.68 * blended) * (0.58 + 0.42 * arch);
+    height.clamp(0.20, 1.0)
+}

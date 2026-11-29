@@ -1162,6 +1162,36 @@ impl HushpeerApp {
         cx.notify();
     }
 
+    pub fn seek_voice_playback(
+        &mut self,
+        msg_id: MsgId,
+        duration_sec: u16,
+        frac: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let dur = duration_sec.max(1);
+        let target_ms = (frac.clamp(0.0, 0.995) * (dur as f32) * 1000.0).max(0.0);
+        if let Some(pb) = self.voice_playback.as_mut() {
+            if pb.msg_id == msg_id {
+                pb.base_elapsed_ms = target_ms;
+                pb.last_started_at = Instant::now();
+                cx.notify();
+                return;
+            }
+        }
+        self.voice_play_seq = self.voice_play_seq.wrapping_add(1);
+        let seq = self.voice_play_seq;
+        self.voice_playback = Some(VoicePlaybackState {
+            msg_id,
+            duration_sec: dur,
+            base_elapsed_ms: target_ms,
+            last_started_at: Instant::now(),
+            playing: true,
+            seq,
+        });
+        cx.notify();
+    }
+
     pub fn cycle_voice_speed(&mut self, cx: &mut Context<Self>) {
         let old_speed =
             VOICE_PLAYBACK_SPEEDS[self.voice_playback_speed_idx % VOICE_PLAYBACK_SPEEDS.len()];
