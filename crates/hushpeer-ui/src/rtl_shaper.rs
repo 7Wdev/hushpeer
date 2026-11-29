@@ -363,10 +363,21 @@ fn reorder_line_visual(shaped_line: &str) -> String {
         runs.reverse();
     }
 
-    let mut out = String::with_capacity(shaped_line.len());
+    let mut out = String::with_capacity(shaped_line.len() + 8);
+    let mut prev_base_joins_left = false;
     for (_, vec) in runs {
         for piece in vec {
+            let first_ch = piece.chars().next();
+            let cur_base_joins_right = first_ch.is_some_and(joins_right);
+            // Prevent DirectWrite's OpenType Arabic shaper from falsely joining or
+            // ligating two adjacent isolated base U+06xx letters once reversed into
+            // visual LTR order (e.g., "مبروك" reverses و+ك -> ك+و which DirectWrite
+            // would otherwise shape into initial كـ + final ـو; "دال" -> ل+ا -> لا!).
+            if prev_base_joins_left && cur_base_joins_right {
+                out.push('\u{200C}');
+            }
             out.push_str(&piece);
+            prev_base_joins_left = first_ch.is_some_and(joins_left);
         }
     }
     out
@@ -440,5 +451,14 @@ mod tests {
         // Isolated Arabic letter keeps base U+06xx so Cairo/Dubai render natively
         let nar = shape_rtl_for_display("نار");
         assert_eq!(nar.as_ref(), "\u{0631}\u{FE8E}\u{FEE7}");
+
+        // Two adjacent isolated base Arabic letters reversed into visual order ("مبروك": و+ك -> ك+و)
+        // must be separated by ZWNJ so DirectWrite never falsely shapes ك+و into initial كـ + final ـو!
+        let mabrouk = shape_rtl_for_display("مبروك");
+        assert_eq!(mabrouk.as_ref(), "\u{0643}\u{200C}\u{0648}\u{FEAE}\u{FE92}\u{FEE3}");
+
+        // Prevent accidental reversed Lam-Alef ligature ("دال": د+ا+ل -> ل+ا+د)
+        let dal = shape_rtl_for_display("دال");
+        assert_eq!(dal.as_ref(), "\u{0644}\u{200C}\u{0627}\u{062F}");
     }
 }
