@@ -67,11 +67,17 @@ pub struct Config {
     pub diag_no_mix: bool,
     pub diag_focus_back: bool,
     pub diag_no_account_filter: bool,
+    /// F2 diagnostics: (5) the spike's sketch, (6) exact summary, (7) keep the last copy.
+    pub diag_tbf: bool,
+    pub diag_exact: bool,
+    pub diag_keep_last: bool,
+    /// Check 4: synthetic symbol bundles emitted per step (by random nodes).
+    pub symbols_per_step: usize,
 }
 
 impl Config {
     pub fn a1(seed: u64, roam: f64, online: f64, mode: LinkMode, acks: AckRule) -> Self {
-        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false }
+        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0 }
     }
 }
 
@@ -111,6 +117,11 @@ pub struct Metrics {
     pub acks_pushed: u64,
     /// Mean fill of the heard sketch's current bucket at the end of each hour, percent.
     pub sketch_fill: (f64, u64),
+    /// Check 4: evictions of message and symbol bundles, and message evictions while the node
+    /// held a symbol bundle (must be 0).
+    pub evicted_msgs: u64,
+    pub evicted_symbols: u64,
+    pub evict_violations: u64,
 }
 
 impl Metrics {
@@ -242,6 +253,7 @@ pub struct Sim {
     step: usize,
     /// E3: the oracle's ack board, commit → secret.
     board: HashMap<[u8; 8], [u8; 16]>,
+    sym_rng: Drbg,
 }
 
 fn now_of(true_ms: u64, off: i64) -> u64 {
@@ -277,7 +289,7 @@ impl Sim {
             .collect();
         // routers with their duties
         let mut params = RouteParams::production().with_min_postage(SIM_MIN_POSTAGE, SIM_MIN_POSTAGE);
-        params = params.with_relearn_standing(cfg.relearn_standing).with_no_account_in_filter(cfg.diag_no_account_filter);
+        params = params.with_relearn_standing(cfg.relearn_standing).with_no_account_in_filter(cfg.diag_no_account_filter).with_f2(cfg.diag_tbf, cfg.diag_exact, cfg.diag_keep_last);
         if cfg.diag_useful3 || cfg.diag_reeval10 || cfg.diag_no_mix || cfg.diag_focus_back {
             params = params.with_diag(if cfg.diag_useful3 { 3 } else { 2 }, if cfg.diag_reeval10 { 10_000 } else { 30_000 }, if cfg.diag_no_mix { (0, 0) } else { (200, 2000) }, cfg.diag_focus_back);
         }
@@ -354,7 +366,7 @@ impl Sim {
             t
         });
         let msgs = setup.msgs.len();
-        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), step: 0, board: HashMap::new() }
+        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), step: 0, board: HashMap::new(), sym_rng: rng_for(0, "symbols") }
     }
 
     fn node_now(&self, i: usize, true_ms: u64) -> u64 {
@@ -484,6 +496,17 @@ impl Sim {
                     self.got_at.entry((i, j)).or_insert(s);
                 }
             }
+            RouteEvent::Evicted { bundle_id } => {
+                if self.msg_of.contains_key(&bundle_id) {
+                    self.metrics.evicted_msgs += 1;
+                    let holds_symbol = self.nodes[i].router.as_ref().is_some_and(|r| r.stores().held.values().any(|h| h.bundle.kind() == BundleKind::Symbol));
+                    if holds_symbol {
+                        self.metrics.evict_violations += 1;
+                    }
+                } else {
+                    self.metrics.evicted_symbols += 1;
+                }
+            }
             RouteEvent::Refused { reason: "token bucket", .. } => self.metrics.token_refusals += 1,
             RouteEvent::AckRequests { n } => self.metrics.ack_requests += n as u64,
             RouteEvent::AckVerified { n } => self.metrics.acks_verified += n as u64,
@@ -515,6 +538,29 @@ impl Sim {
             while next_msg < self.setup.msgs.len() && self.setup.msgs[next_msg].t <= t {
                 self.send_message(next_msg, step_ms);
                 next_msg += 1;
+            }
+            // 2b. synthetic symbol bundles (check 4)
+            for _ in 0..self.cfg.symbols_per_step {
+                let src = (self.sym_rng.next_u32() as usize) % self.nodes.len();
+                let mut tags = [[0u8; 8]; 5];
+                for tg in tags.iter_mut() {
+                    self.sym_rng.fill_bytes(tg);
+                }
+                let mut sym = [0u8; 320];
+                self.sym_rng.fill_bytes(&mut sym);
+                let mut oid = [0u8; 16];
+                self.sym_rng.fill_bytes(&mut oid);
+                let prio = (self.sym_rng.next_u32() % 8) as u8;
+                let now = self.node_now(src, step_ms);
+                let p = hp_wire::SymbolPayload { object_id: oid, symbol_index: 0, symbol: sym, mac: [0; 12] };
+                let Ok(mut b) = Bundle::new(BundleKind::Symbol, BundleFields { priority: prio, hops_left: 32, copies: 8, expiry: (now / 60_000) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Symbol(Box::new(p)) }) else { continue };
+                if let Ok(n) = postage_mint(b.bundle_id(), SIM_MIN_POSTAGE) {
+                    b.set_postage_nonce(n);
+                }
+                let node = &mut self.nodes[src];
+                if let Some(r) = node.router.as_mut() {
+                    r.step(Input::Own { bundle: b, ack_secret: None }, now, &mut node.rng);
+                }
             }
             // 3. links
             let pairs: Vec<(u16, u16)> = self.trace.steps[t].clone();
@@ -674,6 +720,17 @@ impl Sim {
         let fbytes = if fsize == FrameSize::S { 512u64 } else { 1024 };
         let key = (a as u16, b as u16);
         let Some(link) = self.links.get(&key).map(|l| l.id) else { return };
+        if self.cfg.diag_tbf || self.cfg.diag_exact {
+            for (x, y) in [(a, b), (b, a)] {
+                let (tbf, ids) = {
+                    let r = self.nodes[y].router.as_ref();
+                    (if self.cfg.diag_tbf { r.map(|r| r.diag_tbf()) } else { None }, if self.cfg.diag_exact { r.map(|r| r.held_ids()) } else { None })
+                };
+                if let Some(r) = self.nodes[x].router.as_mut() {
+                    r.diag_set_peer(link, tbf, ids);
+                }
+            }
+        }
         let mode = self.cfg.mode;
         let mut link_left = [SIM_BT_BYTES_PER_STEP; 2];
         let mut dir_bytes = [0u64; 2];

@@ -67,8 +67,21 @@ fn main() {
         println!("    tx/case [{}]  run time {secs:.0} s", cases.join(", "));
         return;
     }
+    if cmd == "check4" {
+        // check 4: a small relay quota (64 bundles) and symbol sources; message bundles must never
+        // be evicted while a symbol bundle is held
+        let mut c = Config::a1(1, 0.05, 0.0, LinkMode::BtDevice, AckRule::Production);
+        c.relay_quota = Some(64 * 544);
+        c.symbols_per_step = 20;
+        c.wire_tap = false;
+        let t = Instant::now();
+        let m = Sim::new(c).run();
+        line("check 4: relay quota 64 bundles, 20 symbol bundles per step", &[m.clone()], t.elapsed().as_secs_f64());
+        println!("    evicted: {} message bundles, {} symbol bundles; message evictions while a symbol was held: {}; quota violations {}", m.evicted_msgs, m.evicted_symbols, m.evict_violations, m.quota_violations);
+        return;
+    }
     if cmd != "a1" {
-        eprintln!("usage: hp-sim a1|scale [options]");
+        eprintln!("usage: hp-sim a1|scale|check4 [options]");
         std::process::exit(2);
     }
     let seeds: Vec<u64> = arg(&args, "--seeds").unwrap_or("1,2,3").split(',').filter_map(|s| s.parse().ok()).collect();
@@ -94,6 +107,10 @@ fn main() {
     let d_nomix = args.iter().any(|a| a == "--diag-nomix");
     let d_back = args.iter().any(|a| a == "--diag-focus-back");
     let d_noacct = args.iter().any(|a| a == "--diag-no-account-filter");
+    let d_tbf = args.iter().any(|a| a == "--diag-tbf");
+    let d_exact = args.iter().any(|a| a == "--diag-exact-summary");
+    // case D keeps the last copy in production (F2 (7)); --diag-drop-last restores the old rule
+    let d_keep = !args.iter().any(|a| a == "--diag-drop-last");
     println!(
         "{:<52} {:>7} {:>7} {:>7} {:>6} {:>8} {:>7} {:>6} {:>6} {:>6} {:>5} {:>6}",
         "scenario", "deliv", "med min", "tx/msg", "fp/msg", "B/cont", "p95 B", "fill", "tokref", "quota", "tap", "time"
@@ -113,13 +130,16 @@ fn main() {
                     c.diag_no_mix = d_nomix;
                     c.diag_focus_back = d_back;
                     c.diag_no_account_filter = d_noacct;
+                    c.diag_tbf = d_tbf;
+                    c.diag_exact = d_exact;
+                    c.diag_keep_last = d_keep;
                     Sim::new(c).run()
                 };
                 let ms: Vec<Metrics> = std::thread::scope(|sc| {
                     let hs: Vec<_> = seeds.iter().map(|&s| sc.spawn(move || run(s))).collect();
                     hs.into_iter().map(|h| h.join().expect("seed thread")).collect()
                 });
-                let name = format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" };
+                let name = format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" };
                 line(&name, &ms, t.elapsed().as_secs_f64());
                 for (s, m) in seeds.iter().zip(&ms) {
                     let cases: Vec<String> = m.tx_by_case.iter().map(|(k, v)| format!("{k} {:.2}", *v as f64 / m.msgs as f64)).collect();

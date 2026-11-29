@@ -136,6 +136,12 @@ struct Link {
     ack_version: u64,
     wanted_sketch: bool,
     plan_pending: bool,
+    /// F1: bundle ids announced in `GatewayIds` on this link (sent), and received from the peer.
+    announced: BTreeSet<[u8; 16]>,
+    gateway_in: BTreeSet<[u8; 16]>,
+    /// F2 diagnostics: the peer's exact held ids, and its timestamped sketch (cur, prev).
+    diag_peer_ids: Option<std::collections::HashSet<[u8; 16]>>,
+    diag_peer_tbf: Option<(Vec<u16>, Vec<u16>)>,
 }
 
 pub struct Router {
@@ -164,6 +170,10 @@ pub struct Router {
     plan_needed: BTreeSet<LinkId>,
     /// E1: pushed acks that matched nothing held yet.
     gossip: GossipTable,
+    /// F2 (5) diagnostic: the spike's timestamped sketch, cur and prev per salt hour.
+    tbf_cur: Vec<u16>,
+    tbf_prev: Vec<u16>,
+    tbf_period: u64,
     /// E2: bundles this carrier has G'd, by `bundle_id` (once per carrier).
     uplinked_ids: BTreeSet<[u8; 16]>,
 }
@@ -202,6 +212,9 @@ impl Router {
             now_ms,
             plan_needed: BTreeSet::new(),
             gossip: GossipTable::default(),
+            tbf_cur: Vec::new(),
+            tbf_prev: Vec::new(),
+            tbf_period: u64::MAX,
             uplinked_ids: BTreeSet::new(),
         }
     }
@@ -400,6 +413,24 @@ impl Router {
                 self.queue_interest(l);
             }
         }
+        if self.p.diag_tbf {
+            if self.tbf_cur.is_empty() {
+                self.tbf_cur = vec![0; 1 << 14];
+                self.tbf_prev = vec![0; 1 << 14];
+            }
+            if period != self.tbf_period {
+                self.tbf_period = period;
+                core::mem::swap(&mut self.tbf_cur, &mut self.tbf_prev);
+                self.tbf_cur.iter_mut().for_each(|v| *v = 0);
+            }
+            let bkt = (now_ms / 1000 / self.p.bucket_s) as u16 + 1;
+            let peers: Vec<Vec<u16>> = self.links.values().filter_map(|k| k.peer.interest.as_ref().map(|(_, f)| f.iter().collect())).collect();
+            for ps in peers {
+                for q in ps {
+                    self.tbf_cur[usize::from(q & 0x3FFF)] = bkt;
+                }
+            }
+        }
         let before = self.sketch.current;
         self.sketch.rotate_to(now_ms / 1000);
         if self.p.relearn_standing && self.sketch.current != before {
@@ -478,6 +509,10 @@ impl Router {
             ack_version: u64::MAX,
             wanted_sketch: false,
             plan_pending: false,
+            announced: BTreeSet::new(),
+            gateway_in: BTreeSet::new(),
+            diag_peer_ids: None,
+            diag_peer_tbf: None,
         };
         self.links.insert(link, k);
         let free = self.p.relay_quota.saturating_sub(self.stores.used_relay) / 1024;
@@ -700,6 +735,11 @@ impl Router {
                     self.queue_msg(link, RouteMsg::AckReply(reply));
                 }
             }
+            RouteMsg::GatewayIds(ids) => {
+                if let Some(k) = self.links.get_mut(&link) {
+                    k.gateway_in.extend(ids);
+                }
+            }
             RouteMsg::AckPush(ss) => {
                 // E1: a pushed secret proves itself (H(secret) = commit); unmatched ones go to the
                 // gossip table, never to the main table
@@ -821,8 +861,9 @@ impl Router {
         };
         // E2: a foreign bundle received over radio by an online device is terminal on radio. The
         // receiver cannot tell case G from the others on the wire, so every such bundle is.
-        let online = link.and_then(|l| self.links.get(&l)).is_some_and(|k| k.uplink);
-        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: b.expiry(), from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), via_gateway: online && mine.is_none(), bundle: b };
+        // F1: a bundle is terminal only if the sender listed it in GatewayIds before sending it
+        let listed = link.and_then(|l| self.links.get_mut(&l)).is_some_and(|k| k.gateway_in.remove(&id));
+        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: b.expiry(), from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), via_gateway: listed && mine.is_none(), bundle: b };
         match mine {
             Some(Mine::OwnDevice) | Some(Mine::OwnAccount) => {
                 // C3: to the session whatever the header expiry; stored only if it fails
@@ -877,7 +918,11 @@ impl Router {
         if (from_here && !self.p.focus_no_received_skip) || now < h.eligible_at_ms {
             return None;
         }
-        if !d_only && k.peer.summary.as_ref().is_some_and(|s| bloom_test(&k.salt, s, id)) {
+        let in_summary = match &k.diag_peer_ids {
+            Some(set) if self.p.diag_exact_summary => set.contains(id),
+            _ => k.peer.summary.as_ref().is_some_and(|s| bloom_test(&k.salt, s, id)),
+        };
+        if !d_only && in_summary {
             return None;
         }
         let tags: Vec<[u8; 8]> = h.bundle.tags()[..4].to_vec();
@@ -959,10 +1004,54 @@ impl Router {
         if h.copies != 1 {
             return false;
         }
+        if self.p.diag_tbf {
+            let Some((pc, pp)) = &k.diag_peer_tbf else { return false };
+            let bkt = (self.now_ms / 1000 / self.p.bucket_s) as u16 + 1;
+            let sa = self.tbf_heard(&self.tbf_cur, &self.tbf_prev, tags, bkt);
+            let sb = self.tbf_heard(pc, pp, tags, bkt);
+            return sb > sa + self.p.focus_margin as u16;
+        }
         let Some((sk, _)) = &k.peer.sketch else { return false };
         let a = self.sketch.recency(tags);
         let b = crate::filter::recency(sk, tags);
         b < self.p.useful && b + self.p.focus_margin < a
+    }
+
+    /// The spike's `heard`: the best (latest) stamp over the tags, each tag's stamp the minimum
+    /// over its positions, cur with this period's salt and prev with the previous one; useful only
+    /// within the window of 2 buckets.
+    fn tbf_heard(&self, cur: &[u16], prev: &[u16], tags: &[[u8; 8]], bkt: u16) -> u16 {
+        if cur.is_empty() {
+            return 0;
+        }
+        let (sc, sp) = (salt_key(self.tbf_period), salt_key(self.tbf_period.saturating_sub(1)));
+        let mut best = 0u16;
+        for t in tags {
+            let a = positions_with(&sc, t).iter().map(|&p| cur[usize::from(p & 0x3FFF)]).min().unwrap_or(0);
+            let b = positions_with(&sp, t).iter().map(|&p| prev[usize::from(p & 0x3FFF)]).min().unwrap_or(0);
+            best = best.max(a).max(b);
+        }
+        if best + 2 >= bkt { best } else { 0 }
+    }
+
+    /// F2 (5) diagnostic: this router's timestamped sketch, for the simulator to hand to a peer.
+    pub fn diag_tbf(&self) -> (Vec<u16>, Vec<u16>) {
+        (self.tbf_cur.clone(), self.tbf_prev.clone())
+    }
+    /// F2 diagnostics: the peer's timestamped sketch and exact held ids on `link`.
+    pub fn diag_set_peer(&mut self, link: LinkId, tbf: Option<(Vec<u16>, Vec<u16>)>, ids: Option<std::collections::HashSet<[u8; 16]>>) {
+        if let Some(k) = self.links.get_mut(&link) {
+            if tbf.is_some() {
+                k.diag_peer_tbf = tbf;
+            }
+            if ids.is_some() {
+                k.diag_peer_ids = ids;
+            }
+        }
+    }
+    /// Ids of every held bundle (F2 (6) diagnostic).
+    pub fn held_ids(&self) -> std::collections::HashSet<[u8; 16]> {
+        self.stores.held.keys().copied().collect()
     }
 
     fn build_plan(&mut self, link: LinkId, rng: &mut dyn CryptoRng) {
@@ -980,6 +1069,14 @@ impl Router {
         }
         own.sort();
         oth.sort();
+        // F1: list the planned case-G bundles before they go
+        let gs: Vec<[u8; 16]> = own.iter().chain(oth.iter()).filter(|x| x.2 == Case::G).map(|x| x.1).filter(|id| !self.links.get(&link).is_some_and(|k| k.announced.contains(id))).collect();
+        for chunk in gs.chunks(hp_wire::consts::GATEWAY_IDS_MAX as usize) {
+            if let Some(k) = self.links.get_mut(&link) {
+                k.announced.extend(chunk.iter().copied());
+            }
+            self.queue_msg(link, RouteMsg::GatewayIds(chunk.to_vec()));
+        }
         if let Some(k) = self.links.get_mut(&link) {
             k.own_q = own.into_iter().map(|(_, id, c)| (id, c)).collect();
             k.oth_q = oth.into_iter().map(|(_, id, c)| (id, c)).collect();
@@ -1016,6 +1113,17 @@ impl Router {
                 }
             };
             let Some((id, d_only)) = next else { break };
+            let need_announce = self.stores.held.get(&id).is_some_and(|h| self.decide(&id, h, link, d_only) == Some(Case::G)) && !self.links.get(&link).is_some_and(|k| k.announced.contains(&id));
+            if need_announce {
+                if let Some(k) = self.links.get_mut(&link) {
+                    k.announced.insert(id);
+                }
+                self.queue_msg(link, RouteMsg::GatewayIds(vec![id]));
+                if let Some(pt) = self.links.get_mut(&link).and_then(|k| k.out.pop_front()) {
+                    out.push(Output::Frame { link, plaintext: pt });
+                    sent += 1;
+                }
+            }
             if let Some(pt) = self.send_bundle(link, &id, d_only, now_ms, out) {
                 out.push(Output::Frame { link, plaintext: pt });
                 sent += 1;
@@ -1049,7 +1157,7 @@ impl Router {
                 Case::D => {
                     if h.copies > 1 {
                         h.copies -= 1;
-                    } else {
+                    } else if !self.p.diag_keep_last {
                         delete = true;
                     }
                 }

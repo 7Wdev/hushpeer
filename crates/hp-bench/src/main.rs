@@ -9,6 +9,7 @@
 
 mod m1a;
 mod m1b;
+mod m2;
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -305,6 +306,10 @@ fn main() {
         m1b::run(&dir);
         return;
     }
+    if args.iter().any(|a| a == "--m2-only") {
+        m2::run();
+        return;
+    }
     println!();
     println!("T1  primitive costs, µs per call (single thread; median of 15 batches unless stated)");
     let rows = t1();
@@ -339,6 +344,7 @@ fn main() {
     println!("  symmetric per cell and hop (ChaCha20-Poly1305 over a 1024 B cell): {:.2} µs", us("ChaCha20-Poly1305 seal 1024 B cell"));
     m1a::run(&dir);
     m1b::run(&dir);
+    m2::run();
     if !quick {
         t3();
         t4();

@@ -46,6 +46,13 @@ pub struct RouteParams {
     pub(crate) focus_no_received_skip: bool,
     /// Diagnostic, simulator only: leave the account tag out of the interest filter.
     pub(crate) diag_no_account_in_filter: bool,
+    /// F2 diagnostics, simulator only: (5) the spike's timestamped sketch; (6) an exact summary
+    /// vector (supplied by the simulator).
+    pub(crate) diag_tbf: bool,
+    pub(crate) diag_exact_summary: bool,
+    /// Case D keeps the last copy until its ack or its expiry (F2 (7), adopted by the
+    /// run-2 decision rule). Production: on.
+    pub(crate) diag_keep_last: bool,
 }
 
 impl RouteParams {
@@ -89,6 +96,9 @@ impl RouteParams {
             gossip_life_ms: BUNDLE_MAX_LIFETIME.as_millis() as u64,
             focus_no_received_skip: false,
             diag_no_account_in_filter: false,
+            diag_tbf: false,
+            diag_exact_summary: false,
+            diag_keep_last: true,
         }
     }
 
@@ -132,6 +142,20 @@ impl RouteParams {
         self.diag_no_account_in_filter = on;
         self
     }
+    /// F2 diagnostics, simulator only.
+    #[cfg(feature = "sim")]
+    pub fn with_f2(mut self, tbf: bool, exact_summary: bool, keep_last: bool) -> Self {
+        self.diag_tbf = tbf;
+        self.diag_exact_summary = exact_summary;
+        self.diag_keep_last = keep_last;
+        self
+    }
+    pub fn diag_tbf(&self) -> bool {
+        self.diag_tbf
+    }
+    pub fn diag_exact_summary(&self) -> bool {
+        self.diag_exact_summary
+    }
     /// Simulator only: store quotas (spec Q8; checks 3, 4, 7).
     #[cfg(feature = "sim")]
     pub fn with_quotas(mut self, own: u64, relay: u64, mailbox_owner: u64, mailbox_total: u64) -> Self {
@@ -163,6 +187,7 @@ mod tests {
         assert_eq!((p.listen_epochs, p.hold_epochs), (4, 31));
         assert_eq!(p.mailbox_hold_ms, 30 * 86_400_000);
         assert!(!p.relearn_standing && !p.focus_no_received_skip);
+        assert!(p.diag_keep_last && !p.diag_tbf && !p.diag_exact_summary, "case D keeps the last copy (F2 (7))");
         assert_eq!((p.ack_push_max, p.ack_gossip_max, p.gossip_life_ms), (64, 20_000, 72 * 3_600_000));
     }
 }

@@ -142,7 +142,9 @@ P  purge     if A knows ack(x) or x.expiry ≤ now                    → delete
 S  skip      if x ∈ B.summary_vector or x.received_from == B        → nothing
 D  deliver   if any tag of x ∈ B.I and not mine(any tag of x)
                  send x to B with copies = 1
-                 if x.copies > 1: x.copies -= 1   else: delete x
+                 if x.copies > 1: x.copies -= 1   else: keep x (one copy) until its ack or expiry
+                 (keeping the last copy: M2 measurement, 95.5% → 98.2% delivered at 0% online for +6.7 tx/msg;
+                  a carrier cannot tell a mailbox from the recipient, so otherwise mailboxes absorb last copies)
 L  live      if some tag of x ∈ B.R1 (§5: one of B's neighbours listens for it) and B.R1 is not saturated
                  send x to B with all copies; delete x          (B then delivers by case D)
 G  gateway   if B.uplink and no tag of x matched D or L on any current neighbour
