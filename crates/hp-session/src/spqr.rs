@@ -150,11 +150,16 @@ impl Spqr {
                 }
             }
             self.receiving_epoch = r_e;
+            self.cap_unsealed();
         }
         if let Some((mk, _)) = self.skipped.remove(&(r_e, pq_n)) {
             return Ok(mk);
         }
-        if !self.chains.get(&r_e).is_some_and(|c| c.recv.is_some()) {
+        let Some(n) = self.chains.get(&r_e).and_then(|c| c.recv.as_ref()).map(|c| c.n) else {
+            return Err(SessionError::SkipLimit);
+        };
+        if pq_n <= n {
+            // Q-R10.5: already used and not skipped (a replay): fail at once, derive nothing
             return Err(SessionError::SkipLimit);
         }
         self.skip(r_e, pq_n - 1, now_ms)?;
@@ -168,6 +173,22 @@ impl Spqr {
         ch.ck = next;
         ch.last_used_ms = now_ms;
         Ok(mk)
+    }
+
+    /// §5.9 with Q-R2: "unsealed" receive chains are those of epochs below `receiving_epoch` that
+    /// still have `recv`; at most `PQ_UNSEALED_CHAINS_MAX` are kept, the lowest epochs dropped
+    /// first. Runs right after `receiving_epoch` advances.
+    fn cap_unsealed(&mut self) {
+        let max = hp_wire::consts::PQ_UNSEALED_CHAINS_MAX as usize;
+        let re = self.receiving_epoch;
+        let unsealed: Vec<u64> = self.chains.iter().filter(|(e, c)| **e < re && c.recv.is_some()).map(|(e, _)| *e).collect();
+        if unsealed.len() > max {
+            for e in &unsealed[..unsealed.len() - max] {
+                if let Some(c) = self.chains.get_mut(e) {
+                    c.recv = None;
+                }
+            }
+        }
     }
 
     /// `ReceivePieces(msg)` after the body opened (C1).

@@ -36,6 +36,12 @@ pub fn hmac_sha256(key: &SecretBytes<32>, data: &[u8]) -> SecretBytes<32> {
     SecretBytes::from_array(out)
 }
 
+/// SHA-256 (FIPS 180-4). Used for the transcript checksums of `docs/spec/m1-scripts/` (M1-review D5).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    Sha256::digest(data).into()
+}
+
 /// SHA3-256 (FIPS 202).
 pub fn sha3_256(data: &[u8]) -> [u8; 32] {
     libcrux_sha3::sha256(data)
@@ -144,6 +150,13 @@ mod tests {
     use super::*;
     use crate::test_rng::TestRng;
     use crate::xwing::XWingKeyPair;
+
+    #[test]
+    fn sha256_fips180_abc() {
+        let h = sha256(b"abc");
+        assert_eq!(h[..4], [0xba, 0x78, 0x16, 0xbf]);
+        assert_eq!(h[28..], [0xf2, 0x00, 0x15, 0xad]);
+    }
 
     #[test]
     fn x25519_halves_agree_and_zero_is_rejected() {

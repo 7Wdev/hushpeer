@@ -26,6 +26,8 @@ pub mod session;
 pub mod setup;
 pub mod spqr;
 pub mod state;
+#[cfg(feature = "store")]
+pub mod store;
 
 #[cfg(feature = "testkit")]
 pub mod testkit;

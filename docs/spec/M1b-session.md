@@ -1,6 +1,6 @@
 # M1b spec — `hp-session`: session setup, Triple Ratchet, envelopes, fan-out, graph, content
 
-Status: **approved with corrections C1–C8** (`docs/spec/M1b-approval.md`, 2026-11-29). The corrections and the answers are applied below; every ⚑ item not changed by the approval is accepted as written. Additions made while applying C8 (the harness behaviour and record order of §13.4–§13.5) are marked *(C8 detail)*. Brief: `docs/briefs/M1-identity-store-session.md` step 1b.
+Status: **approved with corrections C1–C8** (`docs/spec/M1b-approval.md`, 2026-11-29). The corrections and the answers are applied below; every ⚑ item not changed by the approval is accepted as written. Additions made while applying C8 (the harness behaviour and record order of §13.4–§13.5) are marked *(C8 detail)*; they and the four build corrections are confirmed (M1-review D7). **Amended by `docs/spec/M1-review.md` (D1–D8 and the answers Q-R1–Q-R10, 2026-11-29)**; each change is marked *(D<n>)* or *(Q-R<n>)*. Brief: `docs/briefs/M1-identity-store-session.md` step 1b.
 
 Binding inputs:
 
@@ -38,6 +38,18 @@ Items marked ⚑ are choices this spec makes where the HLD, the answers and Sign
 | R3 | DR §5.7 "PN" alternative: `assert receiving_epoch == state.receiving_epoch + 1` | A jump of more than one epoch is allowed. Intermediate receive chains stay **unsealed** until they expire (§5.6) ⚑ | A sender that sent nothing during an epoch never carries that epoch's `PN`. The assertion would then reject a legitimate message. |
 | R4 | DR §4.6 `TrySkippedMessageKeysHE` loops over every skipped `(hk, n)` | Each distinct skipped header key is tried once, then `(hk, n)` is looked up | Same result, at most a few AEAD attempts instead of up to 2000. |
 | R5 | Braid §2.4 authenticator | Removed entirely (A8): no `Authenticator`, no `KDF_AUTH`, no MACs. The header is 64 B, `ct2` 128 B. `InitAlice` and `InitBob` take no secret. | A8, Braid §3.3. |
+
+### 0.2a The reference questions (`docs/spec/M1-review.md` D3)
+
+Q-R1–Q-R7, Q-R10.2 and Q-R10.5 are folded in where they apply (marked). The remaining rules, stated here by the orchestrator (2026-11-29):
+
+- **Q-R8, per-session skipped-key cap (§5.9).** When a new skipped key would be the 4001st of its session, the oldest stored key is deleted first, one per new key. Keys stored by one message share a `stored_ms`; among them, storage order breaks the tie: classical keys before post-quantum ones (§5.8 step 4 order), each in ascending `n`.
+- **Q-R10.1, held envelope that fails (§6.5).** A held envelope retried against a newly established session that opens the header but then fails is removed from the held list, and nothing is written.
+- **Q-R10.3, `NOSESSION` placement (§13.4).** It is written inside the per-recipient loop, in recipient order, after any chunk `EMIT`s.
+- **Q-R10.4.** Not a rule: the reference fetched NIST's ACVP files directly instead of reading them from `crates/`.
+- **Q-R10.6, several conversations on one device (§13.4).** `ORDER` records of one device are written in ascending order of the conversation's peer account bytes.
+
+All 20 transcripts are byte-identical between the two implementations (2026-11-29). Q-R10.3 and Q-R10.6 are not exercised by any script.
 
 ### 0.3 Questions and the orchestrator's answers (`docs/spec/M1b-approval.md`)
 
@@ -492,8 +504,10 @@ if r_e > receiving_epoch:
         SkipMessageKeysPQ(r_e − 1, pq_pn) ; chains[r_e − 1].recv = none
     # chains before r_e − 1 that were never sealed stay unsealed until they expire (R3, §5.9)
     receiving_epoch = r_e
+    CapUnsealed()                          # Q-R2, §5.9
 if (r_e, pq_n) in MKSKIPPED_PQ: return MKSKIPPED_PQ.pop((r_e, pq_n))
 if chains[r_e] missing or chains[r_e].recv is none: fail
+if pq_n ≤ chains[r_e].recv.N: fail        # Q-R10.5: used and not skipped; no key is derived
 SkipMessageKeysPQ(r_e, pq_n − 1)           # R6: message n uses key n; keys are numbered from 1
 chains[r_e].recv.N += 1                    # now == pq_n
 chains[r_e].recv.CK, pq_mk = KDF_SCKA_CK(chains[r_e].recv.CK, pq_n)
@@ -539,18 +553,18 @@ Inputs: the device message `dm` (§7.1) and `n` (§7.3).
 6. C_b = AEAD(mk, nonce = 12 zero bytes, ad = session_ad ‖ H, P)         # 322 bytes
 7. hint = DERIVE(SESSION_HINT, hk ‖ u32(ec_header.n), 8)
 8. prefix = 0x01 ‖ 0x01 ‖ hint                                           # 10 bytes
-9. C_h = AEAD(hk, nonce = C_b[306 .. 318], ad = prefix, H)                # 76 bytes
+9. C_h = AEAD(hk, nonce = C_b[310 .. 322], ad = prefix, H)                # 76 bytes (D1)
 10. envelope = prefix ‖ C_h ‖ C_b                                        # 408 bytes
 ```
 
-- `start` is the index of the first piece (0 if `n = 0`). `C_b[306 .. 318]` are the last 12 bytes of its 16-byte tag.
+- `start` is the index of the first piece (0 if `n = 0`). `C_b[310 .. 322]` are the last 12 bytes of its 16-byte tag `C_b[306 .. 322]` *(D1: the first text said `[306 .. 318]`, the first 12 bytes of the tag; A8 and the Rust use the last 12)*.
 - Each `mk` encrypts exactly one message (A8). A debug assertion and a test check that a key is never used twice.
 - **Header nonce (A8).** It is the last 12 bytes of the body's Poly1305 tag. Since `mk` is new for every message, tags are pseudorandom. The chance that two messages under one `hk` share a nonce is about `q²/2⁹⁷` for `q` messages under that key, so no flaw was found.
 
 ### 5.8 Decrypting one ratchet envelope
 
 1. Parse: exactly 408 bytes, `ver = 0x01`, type `0x01`.
-2. Find `(session, hk_kind)` (§6.3), and open `C_h` with `nonce = C_b[306 .. 318]`, `ad = prefix`.
+2. Find `(session, hk_kind)` (§6.3), and open `C_h` with `nonce = C_b[310 .. 322]` *(D1)*, `ad = prefix`.
 3. Parse `H` (60 B). Reject if `pq_epoch = 0`, `pq_type > 6`, `n > 9`, or if a type without data (`None`, `Ct1Ack`) has `n ≠ 0` or `start ≠ 0`, or a type with data has `n = 0`.
 4. Work on a **copy** of the session state, from header fields only (C1):
    - `ec_mk, followup = RatchetReceiveKeyHE(copy.ec, hk_kind, H)`;
@@ -559,7 +573,7 @@ Inputs: the device message `dm` (§7.1) and `n` (§7.3).
 5. Open `C_b` with `mk`, `ad = session_ad ‖ H`. Parse `P`: the first `32 n` bytes are the pieces, then `u16` length, `dm`, and zero padding (non-zero padding or a length beyond `306 − 32 n − 2` → reject).
 6. `copy.spqr.ReceivePieces((pq_epoch, pq_type, start, pieces))` (§5.6).
 7. **Success**: run `followup` (§5.2; may draw 32), replace the state with the copy, return `dm`.
-8. **Any failure** in steps 3–6 (header parse, skip limit, AEAD, padding, Braid error, all-zero DH): discard the copy. The state is unchanged and nothing was drawn. The envelope counts as undecryptable for that session.
+8. **Any failure** in steps 3–6 (header parse, skip limit, AEAD, padding, Braid error, all-zero DH): discard the copy. The state is unchanged and nothing was drawn. The envelope counts as undecryptable for that session, and the transcript gets no `KEY` record for it *(Q-R1)*.
 
 ### 5.9 Skipped keys and expiry
 
@@ -567,7 +581,12 @@ Inputs: the device message `dm` (§7.1) and `n` (§7.3).
 - **Per call**: at most `MAX_SKIP` (2000) per skip call, per chain (HLD §17).
 - **Per session**: at most `SKIPPED_PER_SESSION_MAX` (4000 ⚑) in total; when a skip would exceed it, the oldest stored keys of that session are deleted first.
 - **Expiry**: keys past `expires_ms` are deleted by `session_tick(now_ms)`. Unsealed post-quantum receive chains (R3) whose `last_used_ms` is older than 30 d are deleted. A session keeps at most `PQ_UNSEALED_CHAINS_MAX` (8 ⚑) unsealed receive chains, oldest deleted first.
+- **Precisely** *(Q-R2, Q-R3)*:
+  - every time limit of this spec (skipped keys and unsealed chains, 30 d; `seen_envelope`, 30 d, §6.3; held envelopes, fragments and held chunks, 72 h, §6.4–§6.6) is applied by `session_tick` and only there, with no lazy check anywhere else. An entry is deleted when `now_ms − stored_ms > limit`;
+  - a receive chain is **unsealed** when its epoch is `< receiving_epoch` and its `recv` is still set. Its `last_used_ms` starts at the chain's creation;
+  - `CapUnsealed()` runs right after `receiving_epoch` advances (§5.6): while more than `PQ_UNSEALED_CHAINS_MAX` chains are unsealed, the one with the lowest epoch loses its `recv`.
 - Every deletion is secure (M1a §2.7).
+- *As built in M1 (D8):* skipped keys are kept inside the device's sealed `engine_state` blob, not in `skipped_key` rows (§11).
 
 ### 5.10 State serialisation (`hp-wire` type `SessionState`, sealed in `session.state_sealed`)
 
@@ -577,11 +596,11 @@ Version byte `0x01`, then fields in this order:
 - **Classical ratchet**: `DHRs.s 32`, `DHRr opt32`, `RK 32`, `CKs opt32`, `CKr opt32`, `Ns u32`, `Nr u32`, `PN u32`, `HKs opt32`, `HKr opt32`, `NHKs opt32`, `NHKr opt32`.
 - **Post-quantum ratchet**: `RK 32`, `epoch u64`, `sending_epoch u64`, `receiving_epoch u64`, `PN u32`, `chain_count u8`, then each chain: `epoch u64`, `send opt(CK 32 ‖ N u32)`, `recv opt(CK 32 ‖ N u32 ‖ last_used_ms u64)`.
 - **Braid**: `tag u8` (the 11 states in the order of §5.5, 0–10), `epoch u64`, then that state's fields in table order:
-  - fixed-size byte fields as is (`dk` as libcrux `KeyPairBytes`, `key_pair_len()` B; `encaps_state` `encaps_state_len()` B);
+  - fixed-size byte fields as is (`dk` as its 64 B key-generation seed, *D8*: the libcrux `KeyPairBytes` cannot be wiped, so it is rebuilt from the seed when needed; `encaps_state` `encaps_state_len()` B);
   - an encoder as `L u16 ‖ data L ‖ next u16`;
   - a decoder as `L u16 ‖ count u16 ‖ count × (index u16 ‖ piece 32)`.
 
-`optN` is `0x00`, or `0x01 ‖ N bytes`. Skipped keys are not in the blob: they are rows of `skipped_key`.
+`optN` is `0x00`, or `0x01 ‖ N bytes`. *As built (D8):* the classical and post-quantum skipped keys follow the chains inside the blob (`count u32`, then each key with its `stored_ms`), instead of rows of `skipped_key`. The exact layout is `crates/hp-session/src/state.rs`, version `0x01`, with the golden vector `crates/hp-session/tests/vectors/session_state.hex`.
 
 The serialisation is local to one implementation: the reference never persists. Its golden vector and its fuzz target are Rust-only.
 
@@ -629,7 +648,7 @@ Every ratchet envelope has this layout; neither the content length nor the state
   2. then trial decryption of the header with every session's candidate keys (§5.3), sessions in order of `last_recv_ms`, newest first.
 
   The first key that opens the header wins. HLD §6.3 measures 2 µs per attempt.
-- **Duplicates.** Before any of this, an envelope whose `BLAKE3(envelope)[0..16]` is in `seen_envelope` is dropped (`dup`). An envelope enters `seen_envelope` only once it was consumed: decrypted (`ok`), or stored as held, a fragment or a chunk (`held`). One that failed (`undecryptable`, a reason code) is not recorded and may be delivered again, for example after the skip limit has moved (build clarification, 2026-11-29). Entries are kept 30 days.
+- **Duplicates.** Before any of this, an envelope whose `BLAKE3(envelope)[0..16]` is in `seen_envelope` is dropped (`dup`). An envelope enters `seen_envelope` only once it was consumed: decrypted (`ok`), or stored as held, a fragment or a chunk (`held`). One that failed (`undecryptable`, a reason code) is not recorded and may be delivered again, for example after the skip limit has moved (build clarification, 2026-11-29). Each entry stores the time it was added. `session_tick` deletes entries with `now − added > 30 d`; there is no lazy check *(Q-R3)*. An envelope delivered again after its entry was purged is processed as new.
 
 ### 6.4 Fragments (setup messages and contact requests)
 
@@ -646,11 +665,13 @@ Every ratchet envelope has this layout; neither the content length nor the state
 
 - The receiver collects by `object_id`; fragments with an equal `(object_id, index)` and different data are dropped.
 - When all `count` are present, the object is reassembled, cut to `total_len`, and `object_id` is checked. It is then handed to §3.4 (`obj = 0x01`) or to M1a §6.5 (`obj = 0x02`).
-- Incomplete objects are dropped after `BUNDLE_MAX_LIFETIME` (72 h), and at most `FRAGMENT_OBJECTS_MAX` (64 ⚑) are pending.
+- A completed object's fragments are deleted, whatever the result *(Q-R4)*.
+- **Setup replay** *(Q-R5)*: the `seen_setup` check (§3.6) comes right after the setup message is decoded. A replay writes only `RECV <last fragment ref> dup`, and that fragment is not added to `seen_envelope`.
+- Incomplete objects are dropped by `session_tick` when `now − arrived > BUNDLE_MAX_LIFETIME` (72 h), `arrived` being the first fragment's arrival; there is no lazy check *(Q-R3)*. At most `FRAGMENT_OBJECTS_MAX` (64 ⚑) are pending.
 
 ### 6.5 Envelopes that match no session
 
-- A ratchet envelope that no session opens is **held**: at most `HELD_ENVELOPES_MAX` (1000 ⚑) per device, at most 72 h. It may belong to a session whose setup is still in flight (§3.7: Alice sends at once).
+- A ratchet envelope that no session opens is **held**: at most `HELD_ENVELOPES_MAX` (1000 ⚑) per device, at most 72 h (deleted by `session_tick`, Q-R3). It may belong to a session whose setup is still in flight (§3.7: Alice sends at once).
 - After each new session is established, held envelopes are retried against it, in arrival order.
 - A setup held as `UnknownInitiator` (contact mode, the initiator's manifest not yet known) is retried when a manifest arrives, under the same limits.
 - Nothing about a failed or held envelope is reported to anyone.
@@ -667,7 +688,7 @@ Every ratchet envelope has this layout; neither the content length nor the state
 | 22 | 386 | `AEAD(K_c, nonce = 8 zero bytes ‖ u32(index), ad = bytes 0..22, 370 B of data)` |
 
 - Each chunk carries 370 B of the content object.
-- Chunks arriving before their pointer are held under the §6.5 limits.
+- Chunks arriving before their pointer are held under the §6.5 limits: at most `HELD_ENVELOPES_MAX` chunks per device, and a content id's chunks are deleted by `session_tick` when `now − (first chunk's arrival) > 72 h` *(Q-R3)*.
 
 ---
 
@@ -720,6 +741,7 @@ The sender evaluates the Braid's next type before choosing Inline or Pointer.
 - An Inline or Pointer device message from a session with peer `(account, device)`:
   - comes from the peer account if `account` ≠ own; then `self_sync` must be 0, and the conversation is the 1:1 conversation with `account`;
   - or from an own device if `account` = own; then `self_sync` must be 1, and the conversation is the one with `conv_peer`.
+- A non-empty Setup body follows the same rule as Inline: from an own device it needs `self_sync = 1`. An empty Setup body (`F` between own devices) and an Ack carry nothing and need neither *(Q-R10.2)*.
 - The content goes to the graph (§8). The blocklist check of M1a §8.5 comes before anything is stored.
 
 ---
@@ -830,6 +852,11 @@ Overhead is `13 + 8 × parent_count` bytes.
 - **Crash before commit**: nothing happened. The user's message is still in the send queue, stored as `message.state = queued` before encryption, and is encrypted again with a new key. A received envelope that was not acknowledged is delivered again and decrypted against the unchanged state.
 - **No key is reused**: a message key exists only between `step` and its commit, and a new step derives a new one.
 - The M1 harness test kills the process at every persist point of a 200-message exchange (brief item 9).
+- **As built and accepted for M1** *(D8)*:
+  - the whole session layer of a device is one sealed `engine_state` row (sessions, skipped keys, held envelopes, fragments, chunks, pointers, graph, blocklist; `Device::save`, format `0x02`), written with the step's `outbox` rows in one transaction by `hp_session::store::commit`;
+  - every such commit deletes key material (the previous state), so it is followed by M1a §2.7's checkpoint: `note_key_deletion`, then `maybe_checkpoint`, at most once per second; the next commit or `close` catches up;
+  - the decapsulation key is stored as its 64 B seed;
+  - splitting the blob into the tables of §12 is deferred to `hp-node`.
 
 ## 12. Amendments to M1a migration 1 (B3; no database exists yet)
 
@@ -895,16 +922,20 @@ script <name> seed <u64>
 <line> <D> RECV <ref> <result>                       # result: ok | dup | held | undecryptable | <reason code of §3.5>
 <line> <D> NOSESSION <D_to>                          # C8
 <line> <D> MSG <message_id hex> <content object hex> # every content object delivered to the graph
-<line> <D> ORDER <conv peer hex> <id hex> <id hex> … # the display order after each script line that changed it
+<line> <D> ORDER <conv peer hex> <count> <h>         # after each script line that changed the order (D4)
+<last line> <D> FINAL <conv peer hex> <id hex> …     # after the last script line (D4)
 ```
+
+- **`ORDER`** *(D4)*: `count` (decimal) is the number of messages in the display order; `h` = `BLAKE3(id_1 ‖ id_2 ‖ … ‖ id_count)[0..16]`, the ids in display order.
+- **`FINAL`** *(D4)*: after the last script line, each device writes one record per conversation it holds, with the full display order. Devices are in script order, conversations ascending by peer account. `<last line>` is the line number of the last directive of the script.
 
 - `<line>` is the 1-based line number, in the script file (comments and blank lines counted), of the line that caused the record. Records appear in the order they occur. All hex is lowercase.
 - **Checkpoints** (`KEY` names):
   - at setup: `th1`, `k1`, `th`, `sk_ec`, `sk_scka`, `hk_a`, `nhk_b`;
-  - per ratchet message, sender and receiver: `ec_mk`, `pq_mk`, `mk`, `hk`;
-  - per post-quantum epoch key: `pq_epoch_<e>`;
+  - per ratchet message, sender and receiver: `ec_mk`, `pq_mk`, `mk`, `hk`, only for a decryption that succeeds; a failed one writes only `RECV <ref> undecryptable` *(Q-R1)*;
+  - per post-quantum epoch key: `pq_epoch_<e>`, `<e>` in decimal, the value being the Braid's output key after `KDF_OK` *(Q-R7)*;
   - per classical DH step: `rk_ec`;
-  - per pointer: `ck`.
+  - per pointer: `ck`, at the sender only *(Q-R6)*.
 
   Secret values appear only in test transcripts.
 
@@ -919,7 +950,7 @@ script <name> seed <u64>
   2. a fragment → stored; `RECV held` until the object completes, then the object is processed and the last fragment's `RECV` carries the result;
   3. a content chunk → `RECV held`; when its Pointer and all chunks are present, the content is delivered (`MSG`);
   4. a ratchet envelope → `ok`, `undecryptable`, or `held` (§6.5). Held ratchet envelopes are retried, in arrival order, right after any session is established on that device. Each success writes `RECV <ref> ok` with the line number of the delivery that established the session.
-- **`ORDER`** is written for each device and conversation whose order changed during the line, after all other records of that line, devices in script order.
+- **`ORDER`** is written for each device and conversation whose order changed during the line, after all other records of that line, devices in script order (conversations ascending by peer account). Its format is §13.3 *(D4)*. `FINAL` records follow the last line.
 
 ### 13.5 Record order within one operation *(C8 detail)*
 
@@ -942,14 +973,15 @@ script <name> seed <u64>
   3. `rk_ec` (second half, if any);
   4. `pq_epoch_<e>` (if `ReceivePieces` produced a key);
   5. `RECV`;
-  6. `MSG` (if the device message carried content).
+  6. `MSG` (if the device message carried content). *(D2: confirmed; this order holds for every delivery, including held envelopes retried after a setup and the receiver's side of a setup.)*
 - **Pointer** (sender): `ck` comes before the chunk envelopes' `EMIT`s.
 
 ### 13.6 Acceptance (HLD §16 row M1)
 
 - At least 20 scripts (brief M1-R).
 - Each implementation runs every script and writes a transcript.
-- The two transcripts must be byte-identical. The agreed ones are checked in as M1's golden vectors.
+- The two transcripts must be byte-identical.
+- *(D5)* The transcripts are not committed; both sides regenerate them in seconds, into git-ignored directories (`crates/hp-session/tests/transcripts/`, `reference/transcripts/`). Once they agree, `docs/spec/m1-scripts/transcripts.sha256` lists the SHA-256 of each, in `sha256sum` format; that file is M1's golden vector. A Rust test regenerates every transcript and compares it with that file. On a mismatch, run the reference and `diff`.
 
 ---
 
@@ -990,13 +1022,16 @@ The agreed Rust/Python transcripts (§13) are the main vectors.
 - **Exchange test**: 10 000 messages, 5 seeds.
 - **Simultaneous start (C5)**: both devices start a session at once and keep replying; both converge on the lower `session_id` and every message is decrypted once.
 - **Forward secrecy and post-compromise security**, stated as windows:
-  - classical: one round trip after the compromise (the next DH step);
+  - classical: one round trip after the compromise; two if the compromise is before the responder's first reply *(D6)*. Bob's first sending chain starts from his signed prekey, so a state stolen before Bob's first reply still opens that chain. The test asserts `(2, 1)` (messages to Bob, round trips) from any later point and at most `(3, 2)` at setup;
   - post-quantum: after the Braid completes one epoch, which is at least 2 + 36 + 30 + 4 piece-messages across both directions at one piece per message, fewer with more pieces. The test reports the measured messages and round trips for both ratchets.
 
 **Fuzz targets** (seeded, 10 min each in WSL):
 
 - one per new decoder;
-- `receive_envelope`: arbitrary bytes into a receiving device with two established sessions (brief item 10).
+- `receive_envelope`: arbitrary bytes into a receiving device with two established sessions (brief item 10);
+- `stored_state`: the stored `SessionState` and device blob (data from disk).
+
+**Deletion on disk** *(D8)*: on the unencrypted test store (M1a Q7), after a message is received and committed through `hp_session::store::commit`, the previous state — which holds the chain key the message consumed — is in no database, WAL or journal file. Control: the same commit within the 1 s checkpoint spacing, where the previous state must still be found. (The Q7 control with `secure_delete` off cannot show the bytes here: the replaced row's pages are reused at once by the new state.)
 
 **Benchmarks** (brief item 11), desktop and phone core 7 (cores 0–1 as well for the incremental ML-KEM rows, O2):
 

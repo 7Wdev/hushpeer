@@ -7,6 +7,11 @@ license.workspace = true
 publish = false
 build = "build.rs"
 
+[features]
+# Test-only unencrypted installation (M1a Q7). Enable from [dev-dependencies] only, never from
+# [dependencies]: the constructor must not exist in a non-test build.
+insecure-plain-for-tests = []
+
 [dependencies]
 hp-crypto = { workspace = true }
 hp-wire = { workspace = true }

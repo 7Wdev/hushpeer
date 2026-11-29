@@ -51,6 +51,18 @@ So the reference matched the spec text in all three places. The decisions below 
 - **Required before M1 is accepted:** wire the key-deletion checkpoint (M1a §2.7) after every commit that replaces `engine_state` or deletes keys. Add a test on the unencrypted test store (M1a Q7 method, with its control run): after a message is received and committed, an earlier chain key taken from the previous state is in no database, WAL or journal file.
 - Splitting the blob into the spec's tables is deferred to `hp-node`, and is listed as an open item. The blob must not grow without bound: report its size after 10 000 messages from the exchange test.
 
+## 2a. Round 2 (2026-11-29)
+
+**Result: all 20 transcripts are byte-identical** between Rust and Python (15.4 MB in total; `cmp` per file, Rust files regenerated with `FINAL` records). The ratchet, setup, envelopes, fan-out and graph agree on every byte. The remaining Q-R answers are written into M1b §0.2a.
+
+Two items from the implementor's round-2 report:
+
+**D9. Move the conversation graph and `seen_envelope` out of `engine_state` now (round-2 finding 1).** At 2.85 MB after 10 000 messages, rewritten on every commit, the blob fails D8 and would make every message cost megabytes of flash writes. Store graph messages, `graph_gap`, `pending_edit` and `seen_envelope` as rows (the M1a `message` table and M1b §12 tables, amended as needed; no database exists yet). `engine_state` keeps only what is per session and bounded: the ratchet states, skipped keys, held items and fragments. Report its size after the 10 000-message exchange; it must not grow with the number of messages. The remaining split (per-session rows) stays with `hp-node` (open item 3l).
+
+**D10. A deleted key reaches the wipe within 1 s (round-2 finding 2).** The driver remembers that a commit superseded key material while the 1 s checkpoint limit held it back, and runs that checkpoint on its next `tick` at least 1 s later. It also checkpoints at once on close and when the app goes to the background. Test: commit inside the window, find the old state (the control); advance the clock 1 s and `tick`; it is gone.
+
+Then: re-run the D8 test, the crash test, the exchange test, clippy, both session fuzz targets (the blob format changes again) and the M1b benchmarks (desktop and phone core 7). Write `docs/spec/m1-scripts/transcripts.sha256` from the agreed transcripts (the reference's `reference/transcripts.sha256` must match it), make the Rust test check it, and report.
+
 ## 3. Next
 
 - **Implementor:** fold D1–D8 into `docs/spec/M1b-session.md`; change the Rust (D2, Q-R3, Q-R10.2, Q-R10.5, D4, D5, D6, D8); regenerate the transcripts.

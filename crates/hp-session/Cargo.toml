@@ -12,16 +12,19 @@ testkit = []
 # The invite-mode SetupOpener for hp-identity (M1a section 6.5). Optional so that the pure session layer
 # does not depend on the store.
 opener = ["dep:hp-identity"]
+# Committing the session layer to hp-store with the key-deletion checkpoint (M1-review D8).
+store = ["dep:hp-store"]
 
 [dependencies]
 hp-crypto = { workspace = true }
 hp-wire = { workspace = true }
 hp-identity = { workspace = true, optional = true }
+hp-store = { workspace = true, optional = true }
 rand_core = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
 hp-crypto = { workspace = true, features = ["test-rng"] }
 hp-platform = { workspace = true }
-hp-store = { workspace = true }
-hp-session = { path = ".", features = ["testkit", "opener"] }
+hp-store = { workspace = true, features = ["insecure-plain-for-tests"] }
+hp-session = { path = ".", features = ["testkit", "opener", "store"] }

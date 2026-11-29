@@ -308,18 +308,36 @@ pub fn run(script: &Script) -> Result<String, String> {
                 devs[i].1.tick(*t);
             }
         }
-        // ORDER records, devices in script order (§13.4)
+        // ORDER records, devices in script order (§13.4); hashed (§13.3, M1-review D4)
         for (n, d, _) in devs.iter_mut() {
             let mut convs = d.take_changed();
             convs.sort();
             for c in convs {
                 let order = d.graphs.get(&c).map(|g| g.order()).unwrap_or_default();
-                let ids: Vec<String> = order.iter().map(|i| hex(i)).collect();
-                let _ = writeln!(out, "{line} {n} ORDER {} {}", hex(&c), ids.join(" "));
+                let _ = writeln!(out, "{line} {n} ORDER {} {} {}", hex(&c), order.len(), hex(&order_hash(&order)));
+            }
+        }
+    }
+    // FINAL records after the last script line: devices in script order, conversations ascending
+    // by peer account, the full display order (D4)
+    if let Some((last, _, _)) = script.ops.last() {
+        for (n, d, _) in &devs {
+            for (c, g) in &d.graphs {
+                let ids: Vec<String> = g.order().iter().map(|i| hex(i)).collect();
+                let _ = writeln!(out, "{last} {n} FINAL {} {}", hex(c), ids.join(" "));
             }
         }
     }
     Ok(out)
+}
+
+/// `BLAKE3(id_1 ‖ … ‖ id_count)[0..16]` of a display order (§13.3, D4).
+pub fn order_hash(order: &[[u8; 8]]) -> [u8; 16] {
+    let cat: Vec<u8> = order.iter().flat_map(|i| i.iter().copied()).collect();
+    let h = hp_crypto::hash(&cat);
+    let mut o = [0u8; 16];
+    o.copy_from_slice(&h[..16]);
+    o
 }
 
 #[cfg(test)]

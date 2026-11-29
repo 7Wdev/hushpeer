@@ -158,8 +158,12 @@ fn post_compromise_recovery_windows() {
     }
     println!("classical healing (messages to Bob, round trips): {classical:?}");
     println!("post-quantum healing (messages to Bob, round trips): {pq:?}");
-    // classical, as stated in M1b §15: healed one round trip after the compromise (the next DH step)
-    assert!(classical.iter().all(|&(_, rt)| rt <= 1), "classical healing window of M1b §15 missed: {classical:?}");
+    // classical, M1b §15 as amended by M1-review D6: one round trip after the compromise; two if
+    // the compromise is before the responder's first reply (Bob's first sending chain starts from
+    // his signed prekey). The first point is right after setup; the others are later.
+    let (at_setup, later) = classical.split_first().unwrap();
+    assert!(at_setup.0 <= 3 && at_setup.1 <= 2, "classical window at setup: {at_setup:?}, at most (3, 2)");
+    assert!(later.iter().all(|&w| w == (2, 1)), "classical window after the first reply: {later:?}, expected (2, 1)");
     // post-quantum: within the Braid epochs it takes to replace both of Bob's KEM secrets
     // (at most two epochs of 2 + 36 + 30 + 4 pieces, at 9 pieces per message both ways)
     assert!(pq.iter().all(|&(m, _)| m <= 40), "{pq:?}");

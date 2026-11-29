@@ -13,8 +13,7 @@ use hp_crypto::test_rng::TestRng;
 use hp_crypto::{SecretBytes, XWingSecretKey};
 use hp_platform::{InMemoryVault, NoAuth};
 use hp_session::testkit::Drbg;
-use hp_session::{Device, Event, Known};
-use hp_store::sql::params;
+use hp_session::{store, Device, Event, Known};
 use hp_store::Store;
 use hp_wire::session::{ctype, ContentObject};
 
@@ -56,45 +55,28 @@ impl Node {
         self.store.as_mut().unwrap()
     }
 
-    /// One transaction: the engine state and the outgoing envelopes.
+    /// One transaction: the engine state and the outgoing envelopes, then the checkpoint policy
+    /// (`hp_session::store::commit`, M1-review D8).
     fn commit(&mut self, out: &[[u8; 408]], now: u64) {
-        let blob = self.dev.save();
         let mut r = TestRng::seeded(now);
         let s = self.store.as_mut().unwrap();
-        let sealed = s.sealer().seal(&mut r, "engine_state", "blob_sealed", &[1], &blob).unwrap();
-        s.transaction(|tx, _| {
-            tx.execute("INSERT OR REPLACE INTO engine_state (id, blob_sealed, saved_ms) VALUES (1, ?1, ?2)", params![sealed, now as i64])?;
-            for e in out {
-                tx.execute("INSERT INTO outbox (envelope, created_ms) VALUES (?1, ?2)", params![&e[..], now as i64])?;
-            }
-            Ok(())
-        })
-        .unwrap();
+        store::commit(s, &self.dev, out, now, &mut r).unwrap();
     }
 
     /// Takes everything committed to the outbox (released to the channel).
     fn release(&mut self) -> Vec<[u8; 408]> {
-        let s = self.store();
-        let rows: Vec<(i64, Vec<u8>)> = {
-            let mut st = s.conn().prepare("SELECT out_id, envelope FROM outbox ORDER BY out_id").unwrap();
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
-        };
-        s.transaction(|tx, _| Ok(tx.execute("DELETE FROM outbox", [])?)).unwrap();
-        rows.into_iter().map(|(_, e)| e.try_into().unwrap()).collect()
+        store::release(self.store()).unwrap()
     }
 
     /// Kills the process and restarts it from the store.
     fn restart(&mut self, peers: &[Known]) {
         drop(self.store.take());
         let s = Store::open(&self.dir, &mut self.vault, &mut NoAuth).unwrap();
-        let sealed: Option<Vec<u8>> = s.conn().query_row("SELECT blob_sealed FROM engine_state WHERE id = 1", [], |r| r.get(0)).ok();
         let (dik, spk) = keys(self.dev.account[0]);
-        self.dev = match sealed {
-            Some(b) => {
-                let blob = s.sealer().open("engine_state", "blob_sealed", &[1], &b).unwrap();
-                Device::load(blob.expose_secret(), dik, 1, spk).unwrap()
-            }
-            None => Device::new(self.dev.account, self.dev.device_id, dik, 1, spk),
+        let (dik2, spk2) = keys(self.dev.account[0]);
+        self.dev = match store::load(&s, dik, 1, spk).unwrap() {
+            Some(d) => d,
+            None => Device::new(self.dev.account, self.dev.device_id, dik2, 1, spk2),
         };
         self.dev.known = peers.to_vec();
         self.store = Some(s);

@@ -42,7 +42,7 @@ pub use error::CryptoError;
 pub use kdf::{derive_key, hash, invite_tag, kdf, kdf_salted, keyed_hash, reply_tag, tag, TagKind};
 pub use labels::Label;
 pub use postage::{postage_bits, postage_mint, postage_verify};
-pub use ratchet::{aead_open, aead_seal, hkdf_sha256, hmac_sha256, sha3_256, X25519Secret};
+pub use ratchet::{aead_open, aead_seal, hkdf_sha256, hmac_sha256, sha256, sha3_256, X25519Secret};
 pub use secret::{SecretBytes, SecretVec};
 pub use shamir::Share;
 pub use sig::{BlindedSigningKey, BlindingFactor, Ed25519PublicKey, Ed25519Signature, HybridSignature, HybridSigningKey, HybridVerifyingKey};

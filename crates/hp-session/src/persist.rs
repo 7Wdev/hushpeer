@@ -1,6 +1,6 @@
 //! Persistence of a device's session layer (M1b §11). M1 stores the whole engine as one sealed
 //! blob per device (deviation recorded in the M1 report; per-table rows come with `hp-node`).
-//! Format version `0x01`: the fields of [`Device`] in declaration order, sessions as
+//! Format version `0x02` (`0x01` lacked the times of `seen_envelope` entries and held chunks): the fields of [`Device`] in declaration order, sessions as
 //! [`crate::state`] blobs. The hint index is rebuilt on load.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -9,12 +9,12 @@ use hp_crypto::{SecretBytes, XWingSecretKey};
 use hp_wire::consts::{CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN};
 use hp_wire::Reader;
 
-use crate::device::{Device, FragState, PendingPointer};
+use crate::device::{Device, FragState, HeldChunks, PendingPointer};
 use crate::error::SessionError;
 use crate::graph::{Graph, Node};
 use crate::state;
 
-const VER: u8 = 0x01;
+const VER: u8 = 0x02;
 
 fn put_bytes(v: &mut Vec<u8>, b: &[u8]) {
     v.extend_from_slice(&(b.len() as u32).to_be_bytes());
@@ -50,11 +50,14 @@ impl Device {
             v.extend_from_slice(k);
             put_bytes(&mut v, b);
         }
-        for set in [&self.seen_env, &self.seen_setup] {
-            v.extend_from_slice(&(set.len() as u32).to_be_bytes());
-            for h in set.iter() {
-                v.extend_from_slice(h);
-            }
+        v.extend_from_slice(&(self.seen_env.len() as u32).to_be_bytes());
+        for (h, at) in &self.seen_env {
+            v.extend_from_slice(h);
+            v.extend_from_slice(&at.to_be_bytes());
+        }
+        v.extend_from_slice(&(self.seen_setup.len() as u32).to_be_bytes());
+        for h in &self.seen_setup {
+            v.extend_from_slice(h);
         }
         v.extend_from_slice(&(self.held.len() as u32).to_be_bytes());
         for (tag, env, at) in &self.held {
@@ -77,10 +80,11 @@ impl Device {
             }
         }
         v.extend_from_slice(&(self.chunks.len() as u32).to_be_bytes());
-        for (cid, parts) in &self.chunks {
+        for (cid, held) in &self.chunks {
             v.extend_from_slice(cid);
-            v.extend_from_slice(&(parts.len() as u32).to_be_bytes());
-            for (i, s) in parts {
+            v.extend_from_slice(&held.arrived_ms.to_be_bytes());
+            v.extend_from_slice(&(held.parts.len() as u32).to_be_bytes());
+            for (i, s) in &held.parts {
                 v.extend_from_slice(&i.to_be_bytes());
                 v.extend_from_slice(&s[..]);
             }
@@ -143,18 +147,19 @@ impl Device {
             let b = get_bytes(&mut r)?;
             d.setups.insert(k, b);
         }
-        for which in 0..2 {
-            let n = r.u32()?;
-            let mut set = BTreeSet::new();
-            for _ in 0..n {
-                set.insert(*r.array::<16>()?);
-            }
-            if which == 0 {
-                d.seen_env = set;
-            } else {
-                d.seen_setup = set;
-            }
+        let n = r.u32()?;
+        let mut seen = BTreeMap::new();
+        for _ in 0..n {
+            let h = *r.array::<16>()?;
+            seen.insert(h, r.u64()?);
         }
+        d.seen_env = seen;
+        let n = r.u32()?;
+        let mut set = BTreeSet::new();
+        for _ in 0..n {
+            set.insert(*r.array::<16>()?);
+        }
+        d.seen_setup = set;
         let n = r.u32()?;
         for _ in 0..n {
             let tag = r.u64()?;
@@ -181,13 +186,14 @@ impl Device {
         let n = r.u32()?;
         for _ in 0..n {
             let cid = *r.array::<16>()?;
+            let arrived_ms = r.u64()?;
             let np = r.u32()?;
             let mut parts = BTreeMap::new();
             for _ in 0..np {
                 let i = r.u16()?;
                 parts.insert(i, Box::new(*r.array::<{ CONTENT_CHUNK_DATA_LEN + 16 }>()?));
             }
-            d.chunks.insert(cid, parts);
+            d.chunks.insert(cid, HeldChunks { arrived_ms, parts });
         }
         let n = r.u32()?;
         for _ in 0..n {

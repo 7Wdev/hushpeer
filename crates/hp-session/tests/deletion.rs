@@ -1,0 +1,117 @@
+//! M1-review D8 (M1a §2.7, Q7 method with its control run): after a message is received and
+//! committed through `hp_session::store::commit`, the previous state — which holds the receive
+//! chain key that the message consumed — is in no database, WAL or journal file.
+//!
+//! The store is the unencrypted test store, so page contents are visible to the scan. The
+//! `engine_state` column itself is still sealed: the raw chain key is never written in plaintext
+//! (checked in every run). The marker for "the previous state" is therefore its sealed bytes.
+//!
+//! Runs:
+//! 1. `secure_delete = ON` (the store's setting), commit more than 1 s after the last checkpoint:
+//!    the commit checkpoints, and the previous state must be gone.
+//! 2. Control: the same, but the commit comes within the 1 s rate limit of M1a §2.7, so no
+//!    checkpoint runs; the previous state must still be found (in the main file, while the WAL
+//!    holds the new one). This shows the scan can see it.
+//! 3. `secure_delete = OFF`, as the Q7 control: reported, not asserted. Replacing the one
+//!    `engine_state` row frees the old blob's pages and the new blob reuses them at once, so the
+//!    old bytes are overwritten either way; this control cannot show them.
+
+use std::path::Path;
+
+use hp_crypto::test_rng::TestRng;
+use hp_crypto::{SecretBytes, XWingSecretKey};
+use hp_session::testkit::Drbg;
+use hp_session::{store, Device, Event, Known};
+use hp_store::Store;
+use hp_wire::session::{ctype, ContentObject};
+
+const T0: u64 = 1_764_000_000_000;
+
+fn dev(i: u8) -> Device {
+    Device::new([i; 32], [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i; 32])), 1, XWingSecretKey::from_seed(SecretBytes::from_array([!i; 32])))
+}
+fn known(d: &Device) -> Known {
+    let (spk_id, spk_pub) = d.spk_public();
+    Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
+}
+fn emits(ev: Vec<Event>) -> Vec<[u8; 408]> {
+    ev.into_iter().filter_map(|e| if let Event::Emit { envelope, .. } = e { Some(envelope) } else { None }).collect()
+}
+fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        if n.starts_with("hushpeer.db") {
+            v.push((n, std::fs::read(e.path()).unwrap()));
+        }
+    }
+    v
+}
+fn found(files: &[(String, Vec<u8>)], marker: &[u8]) -> Vec<String> {
+    files.iter().filter(|(_, b)| b.windows(marker.len()).any(|w| w == marker)).map(|(n, _)| n.clone()).collect()
+}
+
+/// Returns (raw previous chain key found in, previous sealed state found in).
+fn run(secure: bool, gap_ms: u64) -> (Vec<String>, Vec<String>, usize) {
+    let dir = std::env::temp_dir().join(format!("hp-session-deletion-{secure}-{gap_ms}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut rng = TestRng::seeded(11);
+    let mut st = Store::create_plain_for_test(&dir, &mut rng).unwrap();
+    if !secure {
+        st.conn().execute_batch("PRAGMA secure_delete = OFF;").unwrap();
+    }
+    let (mut a, mut b) = (dev(1), dev(2));
+    a.known = vec![known(&b)];
+    b.known = vec![known(&a)];
+    let (mut ra, mut rb) = (Drbg::new(1, "A"), Drbg::new(1, "B"));
+    let mut now = T0;
+    let mut tag = 0;
+    for e in emits(a.setup(&known(&b), None, now, &mut ra).unwrap()) {
+        tag += 1;
+        b.deliver(tag, &e, now, &mut rb);
+    }
+    store::commit(&mut st, &b, &[], now, &mut rng).unwrap();
+    // message 1: B's state now holds the receive chain key that message 2 will consume
+    now += 2000;
+    let send = |a: &mut Device, ra: &mut Drbg, t: u64| {
+        let parents = a.graphs.get(&[2u8; 32]).map(|g| g.parents_for_new()).unwrap_or_default();
+        let c = ContentObject { ctype: ctype::TEXT, sent_ms: t, parents, payload: format!("text {t}").into_bytes() };
+        emits(a.send_content(&[2u8; 32], &c, t, ra).unwrap())
+    };
+    for e in send(&mut a, &mut ra, now) {
+        tag += 1;
+        b.deliver(tag, &e, now, &mut rb);
+    }
+    store::commit(&mut st, &b, &[], now, &mut rng).unwrap();
+    let ckr = b.sessions[0].ec.ckr.as_ref().map(|k| k.expose_secret().to_vec()).expect("a receive chain");
+    let sealed_prev: Vec<u8> = st.conn().query_row("SELECT blob_sealed FROM engine_state WHERE id = 1", [], |r| r.get(0)).unwrap();
+    let marker = sealed_prev[sealed_prev.len() / 2..sealed_prev.len() / 2 + 64].to_vec();
+    // message 2 consumes that chain key; commit `gap_ms` later
+    now += gap_ms;
+    for e in send(&mut a, &mut ra, now) {
+        tag += 1;
+        b.deliver(tag, &e, now, &mut rb);
+    }
+    assert_ne!(b.sessions[0].ec.ckr.as_ref().map(|k| k.expose_secret().to_vec()), Some(ckr.clone()), "the chain advanced");
+    store::commit(&mut st, &b, &[], now, &mut rng).unwrap();
+    let f = files(&dir);
+    let wal = f.iter().find(|(n, _)| n.ends_with("-wal")).map(|(_, b)| b.len()).unwrap_or(0);
+    let out = (found(&f, &ckr), found(&f, &marker), wal);
+    drop(st);
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+#[test]
+fn previous_state_is_gone_after_commit_and_checkpoint() {
+    let (raw1, sealed1, wal1) = run(true, 2000);
+    let (raw2, sealed2, wal2) = run(true, 500);
+    let (raw3, sealed3, wal3) = run(false, 2000);
+    println!("1 secure_delete on,  checkpoint:     raw chain key in {raw1:?}, previous sealed state in {sealed1:?}, WAL {wal1} B");
+    println!("2 secure_delete on,  no checkpoint:  raw chain key in {raw2:?}, previous sealed state in {sealed2:?}, WAL {wal2} B");
+    println!("3 secure_delete off, checkpoint:     raw chain key in {raw3:?}, previous sealed state in {sealed3:?}, WAL {wal3} B");
+    assert!(raw1.is_empty() && raw2.is_empty() && raw3.is_empty(), "a raw chain key reached a file");
+    assert!(!sealed2.is_empty() && wal2 > 0, "control: without a checkpoint the old state must still be visible");
+    assert_eq!(wal1, 0, "the commit's checkpoint truncated the WAL");
+    assert!(sealed1.is_empty(), "the previous state is still in {sealed1:?}");
+}

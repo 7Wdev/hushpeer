@@ -1,20 +1,25 @@
-//! M1b §13: runs every script of `docs/spec/m1-scripts/` and checks the transcripts against the
-//! stored ones in `tests/transcripts/` (regenerate with `HP_SESSION_REGEN_TRANSCRIPTS=1`). The
-//! reference implementation writes its own transcripts from the same scripts; the orchestrator
-//! compares them (HLD §16 row M1).
+//! M1b §13 and M1-review D5: runs every script of `docs/spec/m1-scripts/`, writes the transcripts
+//! to `tests/transcripts/` (git-ignored, regenerated on every run), and checks their SHA-256
+//! against `docs/spec/m1-scripts/transcripts.sha256` (`sha256sum` format). That file is written
+//! only once the Rust and the reference transcripts agree; until it exists the comparison is
+//! skipped and the checksums are printed. On a mismatch, run the reference and `diff`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use hp_session::testkit::{run, Script};
+use hp_crypto::sha256;
+use hp_session::testkit::{hex, run, Script};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+fn scripts_dir() -> PathBuf {
+    root().join("../../docs/spec/m1-scripts")
+}
+
 fn scripts() -> Vec<PathBuf> {
-    let dir = root().join("../../docs/spec/m1-scripts");
-    let mut v: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "hps")).collect();
+    let mut v: Vec<PathBuf> = std::fs::read_dir(scripts_dir()).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "hps")).collect();
     v.sort();
     v
 }
@@ -38,26 +43,29 @@ fn summary(t: &str) -> BTreeMap<String, usize> {
 fn all_scripts() {
     let out_dir = root().join("tests/transcripts");
     std::fs::create_dir_all(&out_dir).unwrap();
-    let regen = std::env::var_os("HP_SESSION_REGEN_TRANSCRIPTS").is_some();
     let list = scripts();
     assert!(list.len() >= 20, "at least 20 scripts");
+    let mut sums = String::new();
+    let mut total = 0usize;
     for p in list {
         let s = Script::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
         let t = run(&s).unwrap_or_else(|e| panic!("{}: {e}", s.name));
         let sum = summary(&t);
         println!("{:<26} {:?}", s.name, sum);
-        // every script ends with all devices' graphs equal where both hold the same messages;
-        // the generator never loses setups except in setup_resend, so no setup failures appear
         for k in sum.keys() {
             assert!(!k.contains("KeyConfirmationFailed") && !k.contains("BadIdentityBlock") && !k.contains("Malformed"), "{}: {k}", s.name);
         }
-        let f = out_dir.join(format!("{}.hpt", s.name));
-        if regen {
-            std::fs::write(&f, &t).unwrap();
-        }
-        let stored = std::fs::read_to_string(&f).unwrap_or_else(|_| panic!("missing {}; run with HP_SESSION_REGEN_TRANSCRIPTS=1", f.display()));
-        assert_eq!(stored.replace("\r\n", "\n"), t, "transcript {} changed", s.name);
         // determinism: a second run is identical
-        assert_eq!(run(&s).unwrap(), t);
+        assert_eq!(run(&s).unwrap(), t, "{} is not deterministic", s.name);
+        let name = format!("{}.hpt", s.name);
+        std::fs::write(out_dir.join(&name), &t).unwrap();
+        total += t.len();
+        sums.push_str(&format!("{}  {name}\n", hex(&sha256(t.as_bytes()))));
+    }
+    println!("transcripts: {total} bytes in {}", out_dir.display());
+    let agreed = scripts_dir().join("transcripts.sha256");
+    match std::fs::read_to_string(&agreed) {
+        Ok(stored) => assert_eq!(stored.replace("\r\n", "\n"), sums, "transcripts differ from the agreed checksums; run the reference and diff"),
+        Err(_) => println!("transcripts.sha256 not present yet (written once both sides agree); checksums:\n{sums}"),
     }
 }

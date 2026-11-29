@@ -2,19 +2,40 @@
 
 Date: 2026-11-29. Brief: `docs/briefs/M1-reference.md`. Session: the reference implementor, not the `hp-session` implementor.
 
-## First: what is not done or not settled
+## Update after the orchestrator's review (`docs/spec/M1-review.md`, 2026-11-29)
 
-- **The byte-for-byte comparison with the Rust transcripts has not been run.** This session may not read `crates/`, where the Rust transcripts are. The orchestrator compares `reference/transcripts/*.hpt` with `crates/hp-session/tests/transcripts/*.hpt`.
-- **Ten spec questions are open** (`reference/QUESTIONS.md`, Q-R1 to Q-R10). None blocked the work. For each one the reference took a reading and lists the transcripts it affects:
-  - Q-R7 (what `pq_epoch_<e>` holds) affects every transcript.
-  - Q-R1 to Q-R5 affect `skip_limit` and `skipped_expiry`.
-  - Q-R6 affects `pointer_content`.
-  - Q-R8 changes no transcript byte.
-  - Q-R9 is the transcript size.
-  - Q-R10 lists smaller points that no script exercises.
+**Applied to `reference/session/`:**
+
+| Decision | Change | Where |
+|---|---|---|
+| D1 | The header nonce is `C_b[310..322]`, the last 12 bytes of the body tag. It was `C_b[306..318]`, as the spec text said. | `ratchet.py` `encrypt`, `open_header` |
+| D3, Q-R10.5 | When `pq_n ≤ chains[r_e].recv.N` and the key is not in `MKSKIPPED_PQ`, `ReceiveKey` now fails at once instead of deriving a wrong key. | `ratchet.py` `spqr_receive_key` |
+| D3, other answers | Each one confirms the reading the reference already had. Q-R10.2 (a non-empty Setup body to an own device needs `self_sync = 1`) was already enforced on receipt, and the harness never sends one. No other code change. | — |
+| D4 | `ORDER` is now `<line> <D> ORDER <conv peer hex> <count> <BLAKE3(ids in display order)[0..16] hex>`. | `harness.py` `write_orders` |
+| D4 | After the last script line, each device writes `<last line> <D> FINAL <conv peer hex> <ids…>`, devices in script order and conversations ascending. `<last line>` is the line number of the last directive. In every script that is also the file's last line. | `harness.py` `run` |
+
+**Re-run:**
+
+- `kat.py`: still 0 failures.
+- `run_all.py`: all 20 transcripts regenerated. Two consecutive runs gave identical SHA-256 for every file; the list is in `reference/transcripts.sha256`.
+- Every `RECV` outcome is the same as before the change, for every script. Each script gained only its `FINAL` records: 2 per script, 4 in `multi_device_fanout`.
+- **Size: 15.4 MB** for the 20 transcripts (15 382 957 bytes; `skip_limit.hpt` is 2.8 MB), down from 106 MiB.
+
+**Still not done:**
+
+- This session has not compared its output with the Rust transcripts, because it may not read `crates/`. The orchestrator compares.
+- No script produces a `NOSESSION` record, so that path is untested on both sides.
+- The ACVP vectors were fetched from NIST rather than read from `crates/` (Q-R10.4, confirmed).
+
+Everything from the next heading down describes the first run. Its tables of `RECV` outcomes still hold. Its statements that the ten questions are open, and its 106 MiB size, are superseded by this section. `docs/spec/M1-review.md` answers all ten questions.
+
+## First run: what was not done or not settled
+
+- **The byte-for-byte comparison with the Rust transcripts had not been run.** This session may not read `crates/`, where the Rust transcripts are.
+- **Ten spec questions were open** (`reference/QUESTIONS.md`, Q-R1 to Q-R10); `docs/spec/M1-review.md` D3 now answers all of them.
 - **The brief's allowance to read the ACVP files in `crates/hp-crypto/tests/vectors/` was not used**, because this session's instruction was never to read `crates/`. The same NIST files were fetched from the ACVP-Server repository instead (Q-R10.4).
-- **No script produces a `NOSESSION` record** (C8), so that path is untested on both sides. Several harness paths are not implemented because the harness never reaches them; they are listed at the end of `reference/session/README.md`.
-- Transcript size: **106 MiB** for the 20 transcripts (`skip_limit.hpt` is 35 MiB), almost all of it `ORDER` records (Q-R9).
+- **No script produces a `NOSESSION` record** (C8). Several harness paths are not implemented because the harness never reaches them; they are listed at the end of `reference/session/README.md`.
+- Transcript size at the first run: 106 MiB, almost all of it the full `ORDER` lists (Q-R9; replaced by D4).
 
 ## What was built
 

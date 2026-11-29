@@ -12,7 +12,7 @@ raptorq = { workspace = true }
 hp-platform = { workspace = true }
 hp-store = { workspace = true }
 hp-identity = { workspace = true }
-hp-session = { workspace = true }
+hp-session = { workspace = true, features = ["store"] }
 hp-wire = { workspace = true }
 
 [dependencies.rand_core]

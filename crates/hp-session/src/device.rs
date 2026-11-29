@@ -59,6 +59,11 @@ pub(crate) struct FragState {
     pub(crate) last_tag: u64,
 }
 
+pub(crate) struct HeldChunks {
+    pub(crate) arrived_ms: u64,
+    pub(crate) parts: BTreeMap<u16, Box<[u8; CONTENT_CHUNK_DATA_LEN + 16]>>,
+}
+
 pub(crate) struct PendingPointer {
     pub(crate) ck: SecretBytes<32>,
     pub(crate) content_hash: [u8; 32],
@@ -81,12 +86,14 @@ pub struct Device {
     pub sessions: Vec<Session>,
     /// Setup bytes of sessions this device initiated, for re-sends (§3.7 rule 5).
     pub(crate) setups: HashMap<[u8; 16], Vec<u8>>,
-    pub(crate) seen_env: BTreeSet<[u8; 16]>,
+    /// `BLAKE3(envelope)[0..16]` → time it was consumed (§6.3; purged at `tick`, Q-R3).
+    pub(crate) seen_env: BTreeMap<[u8; 16], u64>,
     pub(crate) seen_setup: BTreeSet<[u8; 16]>,
     pub(crate) hints: HashMap<[u8; 8], [u8; 16]>,
     pub(crate) held: Vec<(u64, [u8; ENVELOPE_LEN], u64)>,
     pub(crate) fragments: BTreeMap<[u8; 8], FragState>,
-    pub(crate) chunks: BTreeMap<[u8; 16], BTreeMap<u16, Box<[u8; CONTENT_CHUNK_DATA_LEN + 16]>>>,
+    /// Held content chunks by `content_id`: arrival of the first chunk, and the chunks (§6.6).
+    pub(crate) chunks: BTreeMap<[u8; 16], HeldChunks>,
     pub(crate) pointers: BTreeMap<[u8; 16], PendingPointer>,
     pub graphs: BTreeMap<[u8; 32], Graph>,
     /// Conversations whose order changed since the last `take_changed`.
@@ -98,6 +105,14 @@ pub struct Device {
     pub blocked: BTreeSet<[u8; 32]>,
     /// Messages dropped because of the blocklist.
     pub dropped_blocked: u64,
+}
+
+/// §13.5 (D2): the records of one decryption, then its `RECV`, then the `MSG`s it delivered.
+fn recv_then_msgs(ev: &mut Vec<Event>, tmp: Vec<Event>, recv: Event) {
+    let (msgs, rest): (Vec<Event>, Vec<Event>) = tmp.into_iter().partition(|e| matches!(e, Event::Msg { .. }));
+    ev.extend(rest);
+    ev.push(recv);
+    ev.extend(msgs);
 }
 
 fn object_id(obj: &[u8]) -> [u8; 8] {
@@ -159,7 +174,7 @@ impl Device {
             known: Vec::new(),
             sessions: Vec::new(),
             setups: HashMap::new(),
-            seen_env: BTreeSet::new(),
+            seen_env: BTreeMap::new(),
             seen_setup: BTreeSet::new(),
             hints: HashMap::new(),
             held: Vec::new(),
@@ -181,20 +196,23 @@ impl Device {
         (self.spk_id, self.spk.public_key())
     }
 
-    /// `session_tick` (M1b §5.9): skipped keys past `SKIPPED_KEY_LIFETIME`, unsealed post-quantum
-    /// receive chains unused for that long, held envelopes and fragments past 72 h.
+    /// `session_tick` (M1b §5.9, §6.3–§6.6, Q-R3). Every time limit is applied here and only here
+    /// (no lazy check elsewhere); an entry goes when `now − stored > limit`:
+    /// skipped keys and unsealed post-quantum receive chains (30 d), `seen_envelope` entries
+    /// (30 d), held envelopes, fragments and held chunks (72 h).
     pub fn tick(&mut self, now_ms: u64) {
         let life = hp_wire::consts::SKIPPED_KEY_LIFETIME.as_millis() as u64;
+        let alive = |t: u64, limit: u64| now_ms.saturating_sub(t) <= limit;
         let ids: Vec<[u8; 16]> = self.sessions.iter().map(|s| s.id).collect();
         for s in self.sessions.iter_mut() {
-            s.ec.skipped.retain(|_, (_, t)| now_ms < t.saturating_add(life));
-            s.spqr.skipped.retain(|_, (_, t)| now_ms < t.saturating_add(life));
+            s.ec.skipped.retain(|_, (_, t)| alive(*t, life));
+            s.spqr.skipped.retain(|_, (_, t)| alive(*t, life));
             let (re, se) = (s.spqr.receiving_epoch, s.spqr.sending_epoch);
             for (e, c) in s.spqr.chains.iter_mut() {
                 if *e != re
                     && *e != se
                     && let Some(r) = &c.recv
-                    && now_ms >= r.last_used_ms.saturating_add(life)
+                    && !alive(r.last_used_ms, life)
                 {
                     c.recv = None;
                 }
@@ -203,9 +221,11 @@ impl Device {
         for id in ids {
             self.reindex(id);
         }
+        self.seen_env.retain(|_, t| alive(*t, life));
         let held_life = BUNDLE_MAX_LIFETIME.as_millis() as u64;
-        self.held.retain(|(_, _, at)| now_ms < at.saturating_add(held_life));
-        self.fragments.retain(|_, f| now_ms < f.arrived_ms.saturating_add(held_life));
+        self.held.retain(|(_, _, at)| alive(*at, held_life));
+        self.fragments.retain(|_, f| alive(f.arrived_ms, held_life));
+        self.chunks.retain(|_, c| alive(c.arrived_ms, held_life));
     }
 
     /// Blocks an account: its sessions are deleted and any later message from it is dropped
@@ -233,6 +253,11 @@ impl Device {
     /// Adds an established session (benchmarks, tools); same rules as a setup that completed.
     pub fn insert_session(&mut self, s: Session) {
         self.add_session(s);
+    }
+
+    /// Number of `seen_envelope` entries (§6.3; statistics and tests).
+    pub fn seen_envelopes(&self) -> usize {
+        self.seen_env.len()
     }
 
     /// The session a hint points to (§6.3).
@@ -419,7 +444,7 @@ impl Device {
         if consumed {
             let mut h = [0u8; 16];
             h.copy_from_slice(&hash(env)[..16]);
-            self.seen_env.insert(h);
+            self.seen_env.entry(h).or_insert(now_ms);
         }
         ev
     }
@@ -428,7 +453,7 @@ impl Device {
         let mut ev = Vec::new();
         let mut h = [0u8; 16];
         h.copy_from_slice(&hash(env)[..16]);
-        if self.seen_env.contains(&h) {
+        if self.seen_env.contains_key(&h) {
             ev.push(Event::Recv { tag, result: "dup" });
             return ev;
         }
@@ -439,15 +464,20 @@ impl Device {
         match e {
             Envelope::Fragment(f) => self.on_fragment(tag, f, now_ms, rng, &mut ev),
             Envelope::Chunk(c) => {
-                self.chunks.entry(c.content_id).or_default().entry(c.index).or_insert(c.sealed);
+                // held under the §6.5 limits (§6.6): at most HELD_ENVELOPES_MAX chunks, 72 h (tick)
+                let held: usize = self.chunks.values().map(|h| h.parts.len()).sum();
+                if held < HELD_ENVELOPES_MAX as usize {
+                    self.chunks.entry(c.content_id).or_insert_with(|| HeldChunks { arrived_ms: now_ms, parts: BTreeMap::new() }).parts.entry(c.index).or_insert(c.sealed);
+                }
                 ev.push(Event::Recv { tag, result: "held" });
                 self.try_content(c.content_id, &mut ev);
             }
             Envelope::Ratchet(_) => {
                 let mut a = [0u8; ENVELOPE_LEN];
                 a.copy_from_slice(env);
-                match self.on_ratchet(&a, now_ms, rng, &mut ev) {
-                    Ok(()) => ev.push(Event::Recv { tag, result: "ok" }),
+                let mut tmp = Vec::new();
+                match self.on_ratchet(&a, now_ms, rng, &mut tmp) {
+                    Ok(()) => recv_then_msgs(&mut ev, tmp, Event::Recv { tag, result: "ok" }),
                     Err(SessionError::Undecryptable) | Err(SessionError::SkipLimit) | Err(SessionError::Braid(_)) | Err(SessionError::NonContributory) | Err(SessionError::Malformed) => {
                         ev.push(Event::Recv { tag, result: "undecryptable" })
                     }
@@ -465,8 +495,6 @@ impl Device {
     }
 
     fn on_fragment(&mut self, tag: u64, f: Fragment, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) {
-        let lifetime = BUNDLE_MAX_LIFETIME.as_millis() as u64;
-        self.fragments.retain(|_, s| now_ms < s.arrived_ms.saturating_add(lifetime));
         if !self.fragments.contains_key(&f.object_id) && self.fragments.len() >= FRAGMENT_OBJECTS_MAX as usize {
             ev.push(Event::Recv { tag, result: "held" });
             return;
@@ -510,8 +538,9 @@ impl Device {
                 }
             }
         };
-        let r = self.on_setup(&setup_bytes, psk.as_ref(), now_ms, rng, ev);
-        ev.push(Event::Recv { tag, result: r });
+        let mut tmp = Vec::new();
+        let r = self.on_setup(&setup_bytes, psk.as_ref(), now_ms, rng, &mut tmp);
+        recv_then_msgs(ev, tmp, Event::Recv { tag, result: r });
         if r == "ok" {
             self.retry_held(now_ms, rng, ev, tag);
         }
@@ -551,18 +580,11 @@ impl Device {
     }
 
     fn retry_held(&mut self, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>, _cause: u64) {
-        let lifetime = BUNDLE_MAX_LIFETIME.as_millis() as u64;
         let held = core::mem::take(&mut self.held);
         for (tag, env, at) in held {
-            if now_ms >= at.saturating_add(lifetime) {
-                continue;
-            }
             let mut tmp = Vec::new();
             match self.on_ratchet(&env, now_ms, rng, &mut tmp) {
-                Ok(()) => {
-                    ev.extend(tmp);
-                    ev.push(Event::Recv { tag, result: "ok" });
-                }
+                Ok(()) => recv_then_msgs(ev, tmp, Event::Recv { tag, result: "ok" }),
                 Err(SessionError::UnknownInitiator) => self.held.push((tag, env, at)),
                 Err(_) => {}
             }
@@ -605,6 +627,12 @@ impl Device {
         }
         let Ok(m) = DeviceMessage::decode(dm) else { return };
         let own = *acc == self.account;
+        // §7.4 with Q-R10.2: content from an own device needs `self_sync = 1` (Inline, Pointer,
+        // and a non-empty Setup body); content from a peer needs `self_sync = 0`. An empty Setup
+        // body or an Ack carries nothing and needs neither.
+        if matches!(m.body, DmBody::Ack | DmBody::Setup(None)) {
+            return;
+        }
         let conv = match (own, m.conv_peer) {
             (false, None) => *acc,
             (true, Some(p)) => p,
@@ -629,7 +657,7 @@ impl Device {
 
     fn try_content(&mut self, cid: [u8; 16], ev: &mut Vec<Event>) {
         let Some(p) = self.pointers.get(&cid) else { return };
-        let Some(parts) = self.chunks.get(&cid) else { return };
+        let Some(parts) = self.chunks.get(&cid).map(|h| &h.parts) else { return };
         if parts.len() < usize::from(p.count) {
             return;
         }
