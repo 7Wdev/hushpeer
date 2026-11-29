@@ -210,7 +210,10 @@ pub fn estimate_row_height(
         MsgKind::SystemEvent => {
             return (h + 34.0).ceil() as u16;
         }
-        MsgKind::FunkySlant | MsgKind::FunkyExtrude | MsgKind::FunkyWave => {
+        MsgKind::FunkyStyled
+        | MsgKind::FunkySlant
+        | MsgKind::FunkyExtrude
+        | MsgKind::FunkyWave => {
             let mut funky_h = if has_reactions { 102.0 } else { 90.0 };
             if is_group && !msg.is_outgoing() && matches!(msg.chain(), ChainPos::Single | ChainPos::First) {
                 funky_h += 18.0;

@@ -859,10 +859,22 @@ pub fn render_settings_dialog(
                                     .gap(px(8.0))
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(color(ColorRole::ON_SURFACE))
-                                            .child("Expressive Text Effect"),
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(color(ColorRole::ON_SURFACE))
+                                                    .child("Expressive Text Effect"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                                    .child("10 display styles with native typography across 40+ languages (English, Hebrew, Arabic & more)"),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -872,10 +884,10 @@ pub fn render_settings_dialog(
                                             .children(ComposerFxMode::ALL.into_iter().map(
                                                 |mode| {
                                                     let active = app.composer_fx == mode;
-                                                    div()
+                                                    let mut chip = div()
                                                         .id(("set-fx", mode as u32))
-                                                        .px(px(12.0))
-                                                        .py(px(6.0))
+                                                        .px(px(11.5))
+                                                        .py(px(5.5))
                                                         .rounded_full()
                                                         .cursor_pointer()
                                                         .bg(if active {
@@ -883,31 +895,46 @@ pub fn render_settings_dialog(
                                                         } else {
                                                             color(ColorRole::SURFACE_CONTAINER_HIGH)
                                                         })
-                                                        .border_1()
-                                                        .border_color(if active {
-                                                            color(ColorRole::PRIMARY)
-                                                        } else {
-                                                            color(ColorRole::OUTLINE_VARIANT)
-                                                                .opacity(0.45)
+                                                        .hover(|s| {
+                                                            if !active {
+                                                                s.bg(color(ColorRole::SECONDARY_CONTAINER))
+                                                            } else {
+                                                                s
+                                                            }
                                                         })
-                                                        .text_size(px(12.0))
-                                                        .font_weight(if active {
-                                                            FontWeight::BOLD
-                                                        } else {
-                                                            FontWeight::MEDIUM
-                                                        })
+                                                        .text_size(px(11.5))
                                                         .text_color(if active {
                                                             color(ColorRole::ON_PRIMARY)
                                                         } else {
                                                             color(ColorRole::ON_SURFACE)
-                                                        })
-                                                        .child(mode.short_label())
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.composer_fx = mode;
-                                                                cx.notify();
-                                                            },
-                                                        ))
+                                                        });
+                                                    if let Some(style) = mode.funky_style() {
+                                                        let (fam, _, is_it, _) =
+                                                            crate::resolve_funky_typography(
+                                                                style,
+                                                                hushpeer_core::ScriptKind::Latin,
+                                                            );
+                                                        chip = chip
+                                                            .font_family(fam)
+                                                            .font_weight(if active {
+                                                                FontWeight::BOLD
+                                                            } else {
+                                                                FontWeight::SEMIBOLD
+                                                            })
+                                                            .when(is_it, |d| d.italic());
+                                                    } else {
+                                                        chip = chip.font_weight(if active {
+                                                            FontWeight::BOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        });
+                                                    }
+                                                    chip.child(mode.short_label()).on_click(
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.composer_fx = mode;
+                                                            cx.notify();
+                                                        }),
+                                                    )
                                                 },
                                             )),
                                     ),

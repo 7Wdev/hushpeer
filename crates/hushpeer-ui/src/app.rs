@@ -23,9 +23,9 @@ use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::color;
 use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{
-    AttachmentData, ChatFilter, ChatStore, ComposerFxMode, ConvId, ConvKind, DeliveryState, MsgId,
-    MuteDuration, UserId, create_seeded_store, format_bytes, load_state, save_state,
-    search_conversation, should_auto_funky,
+    AttachmentData, ChatFilter, ChatStore, ComposerFxMode, ConvId, ConvKind, DeliveryState,
+    FunkyStyle, MsgId, MuteDuration, UserId, create_seeded_store, format_bytes, load_state,
+    save_state, search_conversation,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -266,6 +266,7 @@ pub struct HushpeerApp {
 
     pub composer_state: Entity<InputState>,
     pub composer_fx: ComposerFxMode,
+    pub shoutout_lang_idx: usize,
     pub media_tray_open: bool,
     pub emoji_picker_open: bool,
     pub emoji_cat_idx: usize,
@@ -472,6 +473,7 @@ impl HushpeerApp {
             last_search_us: 0,
             composer_state,
             composer_fx: ComposerFxMode::Auto,
+            shoutout_lang_idx: 0,
             media_tray_open: false,
             emoji_picker_open: false,
             emoji_cat_idx: 0,
@@ -1581,21 +1583,13 @@ impl HushpeerApp {
             if trimmed.is_empty() {
                 return;
             }
-            let kind = match self.composer_fx {
-                ComposerFxMode::Auto => {
-                    should_auto_funky(&trimmed).unwrap_or(hushpeer_core::MsgKind::Regular)
-                }
-                ComposerFxMode::Plain => hushpeer_core::MsgKind::Regular,
-                ComposerFxMode::FunkySlant => hushpeer_core::MsgKind::FunkySlant,
-                ComposerFxMode::FunkyExtrude => hushpeer_core::MsgKind::FunkyExtrude,
-                ComposerFxMode::FunkyWave => hushpeer_core::MsgKind::FunkyWave,
-            };
+            let (kind, payload) = self.composer_fx.encode_outgoing(&trimmed);
             self.composer_state.update(cx, |s, cx| {
                 s.set_value("", window, cx);
             });
             self.emoji_picker_open = false;
             self.media_tray_open = false;
-            self.dispatch_outgoing(&trimmed, kind, window, cx);
+            self.dispatch_outgoing(&payload, kind, window, cx);
             return;
         }
 
@@ -1612,13 +1606,15 @@ impl HushpeerApp {
         }
     }
 
-    pub fn send_quick_funky(&mut self, word: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = match word {
-            "NICE" => hushpeer_core::MsgKind::FunkySlant,
-            "BOOM!" => hushpeer_core::MsgKind::FunkyWave,
-            _ => hushpeer_core::MsgKind::FunkyExtrude,
-        };
-        self.dispatch_outgoing(word, kind, window, cx);
+    pub fn send_quick_funky(
+        &mut self,
+        word: &str,
+        style: FunkyStyle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (kind, payload) = style.encode(word);
+        self.dispatch_outgoing(&payload, kind, window, cx);
     }
 
     fn dispatch_outgoing(

@@ -73,7 +73,7 @@ pub fn live_voice_bar_level(elapsed_sec: f32, bar_index: usize, total_bars: usiz
 pub fn rambler_wave_envelope(nx: f32, elapsed_sec: f32, paused: bool) -> f32 {
     let u = nx.clamp(0.0, 1.0);
     // Smooth arch weighting so crests bloom organically across the capsule while hugging pill ends cleanly
-    let arch = (u * std::f32::consts::PI).sin().powf(0.42);
+    let arch = (u * std::f32::consts::PI).sin().max(0.0).powf(0.42);
     if paused {
         let calm = 0.24 + 0.08 * (u * std::f32::consts::TAU * 1.5).sin();
         return (calm * (0.65 + 0.35 * arch)).clamp(0.14, 0.36);

@@ -13,6 +13,7 @@ pub mod frame_pace;
 pub mod funky_type;
 pub mod info_drawer;
 pub mod lru_strings;
+pub mod rtl_shaper;
 pub mod scrollbar;
 pub mod sidebar;
 pub mod theme_state;
@@ -22,8 +23,9 @@ pub use app::HushpeerApp;
 pub use gpui_kit_material::icons::Assets;
 pub use theme_state::ThemeController;
 
-use gpui::{AnyElement, App, HighlightStyle, Image, ImageFormat, IntoElement, SharedString, StyledText};
+use gpui::{AnyElement, App, FontWeight, HighlightStyle, Image, ImageFormat, IntoElement, SharedString, StyledText};
 use gpui_kit_material::theme;
+use hushpeer_core::{FunkyStyle, ScriptKind};
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -50,7 +52,210 @@ static RESOLVED_FUNKY_FAMILY: OnceLock<SharedString> = OnceLock::new();
 static RESOLVED_BRAND_FAMILY: OnceLock<SharedString> = OnceLock::new();
 static RESOLVED_FLAG_FAMILY: OnceLock<SharedString> = OnceLock::new();
 static RESOLVED_COLOR_EMOJI_FAMILY: OnceLock<Option<SharedString>> = OnceLock::new();
+static MULTILINGUAL_FONTS: OnceLock<MultilingualFontBank> = OnceLock::new();
 static APP_LOGO_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+
+/// Resolved script-native display, brush/calligraphy, editorial serif, retro, and monospace
+/// font families discovered at startup for English/Latin, Hebrew, Arabic, and 35+ global languages.
+#[derive(Clone, Debug)]
+pub struct MultilingualFontBank {
+    pub latin_poster: SharedString,
+    pub latin_display: SharedString,
+    pub latin_chunky: SharedString,
+    pub latin_brush: SharedString,
+    pub latin_editorial: SharedString,
+    pub latin_retro: SharedString,
+    pub latin_mono: SharedString,
+
+    pub hebrew_poster: SharedString,
+    pub hebrew_condensed: SharedString,
+    pub hebrew_brush: SharedString,
+    pub hebrew_editorial: SharedString,
+    pub hebrew_modern: SharedString,
+    pub hebrew_mono: SharedString,
+
+    pub arabic_poster: SharedString,
+    pub arabic_modern: SharedString,
+    pub arabic_brush: SharedString,
+    pub arabic_editorial: SharedString,
+    pub arabic_mono: SharedString,
+
+    pub cyrillic_greek_poster: SharedString,
+    pub cyrillic_greek_brush: SharedString,
+    pub cyrillic_greek_editorial: SharedString,
+    pub cyrillic_greek_mono: SharedString,
+
+    pub cjk_display: SharedString,
+    pub hangul_display: SharedString,
+    pub indic_display: SharedString,
+    pub thai_display: SharedString,
+    pub myanmar_display: SharedString,
+    pub arm_geo_display: SharedString,
+    pub ethiopic_display: SharedString,
+}
+
+impl Default for MultilingualFontBank {
+    fn default() -> Self {
+        Self {
+            latin_poster: "Barlow".into(),
+            latin_display: "Bricolage Grotesque".into(),
+            latin_chunky: "Bricolage Grotesque".into(),
+            latin_brush: "Segoe Script".into(),
+            latin_editorial: "Georgia".into(),
+            latin_retro: "Barlow".into(),
+            latin_mono: "Consolas".into(),
+            hebrew_poster: "Segoe UI".into(),
+            hebrew_condensed: "Segoe UI".into(),
+            hebrew_brush: "Segoe UI".into(),
+            hebrew_editorial: "David".into(),
+            hebrew_modern: "Segoe UI".into(),
+            hebrew_mono: "Courier New".into(),
+            arabic_poster: "Segoe UI".into(),
+            arabic_modern: "Segoe UI".into(),
+            arabic_brush: "Segoe UI".into(),
+            arabic_editorial: "Segoe UI".into(),
+            arabic_mono: "Courier New".into(),
+            cyrillic_greek_poster: "Segoe UI".into(),
+            cyrillic_greek_brush: "Georgia".into(),
+            cyrillic_greek_editorial: "Georgia".into(),
+            cyrillic_greek_mono: "Consolas".into(),
+            cjk_display: "Segoe UI".into(),
+            hangul_display: "Segoe UI".into(),
+            indic_display: "Segoe UI".into(),
+            thai_display: "Segoe UI".into(),
+            myanmar_display: "Segoe UI".into(),
+            arm_geo_display: "Segoe UI".into(),
+            ethiopic_display: "Segoe UI".into(),
+        }
+    }
+}
+
+fn pick_system_font(names: &[String], candidates: &[&str], fallback: &str) -> SharedString {
+    for cand in candidates {
+        if let Some(found) = names.iter().find(|n| n.eq_ignore_ascii_case(cand)) {
+            return found.clone().into();
+        }
+    }
+    for cand in candidates {
+        let lower = cand.to_ascii_lowercase();
+        if let Some(found) = names
+            .iter()
+            .find(|n| n.to_ascii_lowercase().contains(&lower))
+        {
+            return found.clone().into();
+        }
+    }
+    fallback.to_string().into()
+}
+
+/// Returns `(font_family, weight, italic, visual_size_scale)` tailored to both the requested
+/// [`FunkyStyle`] and the detected [`ScriptKind`] (English/Latin, Hebrew, Arabic, and 35+ scripts).
+pub fn resolve_funky_typography(
+    style: FunkyStyle,
+    script: ScriptKind,
+) -> (SharedString, FontWeight, bool, f32) {
+    let bank = MULTILINGUAL_FONTS
+        .get()
+        .cloned()
+        .unwrap_or_default();
+
+    let is_aldhabi = |f: &SharedString| f.eq_ignore_ascii_case("Aldhabi");
+    let is_andalus_like = |f: &SharedString| {
+        let l = f.to_ascii_lowercase();
+        l.contains("andalus")
+            || l.contains("arabic typesetting")
+            || l.contains("traditional arabic")
+            || l.contains("gabriola")
+            || l.contains("yad")
+            || l.contains("stam")
+    };
+
+    match script {
+        ScriptKind::Hebrew => match style {
+            FunkyStyle::Slant => (bank.hebrew_poster, FontWeight::BLACK, false, 1.02),
+            FunkyStyle::Extrude => (bank.hebrew_poster, FontWeight::BLACK, false, 1.04),
+            FunkyStyle::Wave => (bank.hebrew_modern, FontWeight::EXTRA_BOLD, false, 1.00),
+            FunkyStyle::Neon => (bank.hebrew_modern, FontWeight::BOLD, false, 0.98),
+            FunkyStyle::Sticker => (bank.hebrew_poster, FontWeight::BLACK, false, 1.02),
+            FunkyStyle::Brush => {
+                let scale = if is_andalus_like(&bank.hebrew_brush) { 1.16 } else { 1.05 };
+                (bank.hebrew_brush, FontWeight::BOLD, false, scale)
+            }
+            FunkyStyle::Editorial => {
+                let scale = if is_andalus_like(&bank.hebrew_editorial) { 1.12 } else { 1.06 };
+                (bank.hebrew_editorial, FontWeight::BOLD, false, scale)
+            }
+            FunkyStyle::Retro => (bank.hebrew_condensed, FontWeight::BLACK, false, 1.08),
+            FunkyStyle::Mono => (bank.hebrew_mono, FontWeight::BOLD, false, 0.88),
+            FunkyStyle::Ribbon => (bank.hebrew_modern, FontWeight::EXTRA_BOLD, false, 0.96),
+        },
+        ScriptKind::Arabic => match style {
+            FunkyStyle::Slant => (bank.arabic_poster, FontWeight::BLACK, false, 1.04),
+            FunkyStyle::Extrude => (bank.arabic_poster, FontWeight::BLACK, false, 1.06),
+            FunkyStyle::Wave => (bank.arabic_modern, FontWeight::EXTRA_BOLD, false, 1.04),
+            FunkyStyle::Neon => (bank.arabic_modern, FontWeight::BOLD, false, 1.02),
+            FunkyStyle::Sticker => (bank.arabic_poster, FontWeight::BLACK, false, 1.06),
+            FunkyStyle::Brush => {
+                let scale = if is_aldhabi(&bank.arabic_brush) {
+                    1.50
+                } else if is_andalus_like(&bank.arabic_brush) {
+                    1.26
+                } else {
+                    1.12
+                };
+                (bank.arabic_brush, FontWeight::NORMAL, false, scale)
+            }
+            FunkyStyle::Editorial => {
+                let scale = if is_andalus_like(&bank.arabic_editorial) {
+                    1.26
+                } else {
+                    1.10
+                };
+                (bank.arabic_editorial, FontWeight::BOLD, false, scale)
+            }
+            FunkyStyle::Retro => (bank.arabic_poster, FontWeight::BLACK, false, 1.06),
+            FunkyStyle::Mono => (bank.arabic_mono, FontWeight::BOLD, false, 0.94),
+            FunkyStyle::Ribbon => (bank.arabic_modern, FontWeight::BOLD, false, 1.02),
+        },
+        ScriptKind::Latin => match style {
+            FunkyStyle::Slant => (bank.latin_poster, FontWeight::BLACK, true, 1.00),
+            FunkyStyle::Extrude => (bank.latin_poster, FontWeight::BLACK, true, 1.00),
+            FunkyStyle::Wave => (bank.latin_poster, FontWeight::BLACK, true, 0.96),
+            FunkyStyle::Neon => (bank.latin_display, FontWeight::EXTRA_BOLD, false, 0.92),
+            FunkyStyle::Sticker => (bank.latin_chunky, FontWeight::BLACK, false, 0.92),
+            FunkyStyle::Brush => {
+                let scale = if is_andalus_like(&bank.latin_brush) { 1.24 } else { 1.04 };
+                (bank.latin_brush, FontWeight::BOLD, false, scale)
+            }
+            FunkyStyle::Editorial => (bank.latin_editorial, FontWeight::BOLD, true, 0.96),
+            FunkyStyle::Retro => (bank.latin_retro, FontWeight::BLACK, false, 1.02),
+            FunkyStyle::Mono => (bank.latin_mono, FontWeight::EXTRA_BOLD, false, 0.78),
+            FunkyStyle::Ribbon => (bank.latin_display, FontWeight::EXTRA_BOLD, false, 0.88),
+        },
+        ScriptKind::Cyrillic | ScriptKind::Greek => match style {
+            FunkyStyle::Slant => (bank.cyrillic_greek_poster, FontWeight::BLACK, true, 0.92),
+            FunkyStyle::Extrude => (bank.cyrillic_greek_poster, FontWeight::BLACK, true, 0.94),
+            FunkyStyle::Wave => (bank.cyrillic_greek_poster, FontWeight::BLACK, true, 0.90),
+            FunkyStyle::Neon => (bank.cyrillic_greek_poster, FontWeight::BOLD, false, 0.90),
+            FunkyStyle::Sticker => (bank.cyrillic_greek_poster, FontWeight::BLACK, false, 0.92),
+            FunkyStyle::Brush => {
+                let scale = if is_andalus_like(&bank.cyrillic_greek_brush) { 1.28 } else { 1.05 };
+                (bank.cyrillic_greek_brush, FontWeight::BOLD, false, scale)
+            }
+            FunkyStyle::Editorial => (bank.cyrillic_greek_editorial, FontWeight::BOLD, true, 0.96),
+            FunkyStyle::Retro => (bank.cyrillic_greek_poster, FontWeight::BLACK, false, 0.94),
+            FunkyStyle::Mono => (bank.cyrillic_greek_mono, FontWeight::BOLD, false, 0.78),
+            FunkyStyle::Ribbon => (bank.cyrillic_greek_poster, FontWeight::EXTRA_BOLD, false, 0.86),
+        },
+        ScriptKind::Cjk => (bank.cjk_display, FontWeight::EXTRA_BOLD, false, 0.88),
+        ScriptKind::Hangul => (bank.hangul_display, FontWeight::EXTRA_BOLD, false, 0.88),
+        ScriptKind::Indic => (bank.indic_display, FontWeight::BOLD, false, 0.94),
+        ScriptKind::ThaiLao => (bank.thai_display, FontWeight::BOLD, false, 0.96),
+        ScriptKind::Myanmar => (bank.myanmar_display, FontWeight::BOLD, false, 0.92),
+        ScriptKind::ArmenianGeorgian => (bank.arm_geo_display, FontWeight::BOLD, false, 0.94),
+        ScriptKind::Ethiopic => (bank.ethiopic_display, FontWeight::BOLD, false, 0.94),
+    }
+}
 
 /// Returns a cached GPU-ready handle to the embedded Hushpeer app logo.
 pub fn app_logo_image() -> Arc<Image> {
@@ -479,9 +684,13 @@ fn find_emoji_font_overrides(
 /// color emoji font (zero overhead fast-path for plain ASCII / standard text).
 pub fn render_flag_text(text: impl Into<SharedString>) -> AnyElement {
     let text: SharedString = text.into();
-    let display: SharedString = match map_subdivision_flags_for_display(&text) {
+    let after_flags: SharedString = match map_subdivision_flags_for_display(&text) {
         Cow::Borrowed(_) => text,
         Cow::Owned(mapped) => mapped.into(),
+    };
+    let display: SharedString = match rtl_shaper::shape_rtl_for_display(&after_flags) {
+        Cow::Borrowed(_) => after_flags,
+        Cow::Owned(shaped) => shaped.into(),
     };
     let flag_family = flag_font_family();
     let color_emoji = color_emoji_font_family();
@@ -538,6 +747,122 @@ pub fn init_hushpeer(cx: &mut App, controller: ThemeController) {
                 .cloned()
                 .map(SharedString::from)
         });
+    let bank = MultilingualFontBank {
+        latin_poster: detected_funky.clone().into(),
+        latin_display: detected_brand.clone().into(),
+        latin_chunky: pick_system_font(
+            &names,
+            &["Cooper Black", "Showcard Gothic", "Segoe UI Black"],
+            &detected_brand,
+        ),
+        latin_brush: pick_system_font(
+            &names,
+            &["Segoe Script", "Brush Script MT", "Gabriola", "Ink Free"],
+            &detected_brand,
+        ),
+        latin_editorial: pick_system_font(
+            &names,
+            &["Georgia", "Sitka Display", "Palatino Linotype", "Garamond", "Times New Roman"],
+            "Georgia",
+        ),
+        latin_retro: pick_system_font(
+            &names,
+            &["Impact", "Arial Black", "Haettenschweiler"],
+            &detected_funky,
+        ),
+        latin_mono: pick_system_font(
+            &names,
+            &["Cascadia Mono", "JetBrainsMono NF", "Consolas", "Ubuntu Mono", "Courier New"],
+            "Consolas",
+        ),
+        hebrew_poster: pick_system_font(
+            &names,
+            &["Guttman Haim", "Aharoni", "Gisha", "Arial Black", "Segoe UI"],
+            "Segoe UI",
+        ),
+        hebrew_condensed: pick_system_font(
+            &names,
+            &["Guttman Haim-Condensed", "Guttman Haim", "Aharoni", "Gisha"],
+            "Segoe UI",
+        ),
+        hebrew_brush: pick_system_font(
+            &names,
+            &["Guttman Yad-Brush", "Guttman Yad", "Guttman Stam", "FrankRuehl", "David"],
+            "Segoe UI",
+        ),
+        hebrew_editorial: pick_system_font(
+            &names,
+            &["Hadassah Friedlaender", "Guttman Stam", "FrankRuehl", "David", "Narkisim"],
+            "David",
+        ),
+        hebrew_modern: pick_system_font(
+            &names,
+            &["Gisha", "Levenim MT", "Guttman Kav", "Aharoni", "Segoe UI"],
+            "Segoe UI",
+        ),
+        hebrew_mono: pick_system_font(
+            &names,
+            &["Miriam Fixed", "Guttman-CourMir", "Rod", "Courier New"],
+            "Courier New",
+        ),
+        arabic_poster: pick_system_font(
+            &names,
+            &["Cairo Black", "Cairo ExtraBold", "Cairo", "Dubai", "Segoe UI"],
+            "Segoe UI",
+        ),
+        arabic_modern: pick_system_font(
+            &names,
+            &["Dubai", "Cairo", "Sakkal Majalla", "Segoe UI"],
+            "Segoe UI",
+        ),
+        arabic_brush: pick_system_font(
+            &names,
+            &["Andalus", "Sakkal Majalla", "Traditional Arabic", "Arabic Typesetting", "Cairo"],
+            "Segoe UI",
+        ),
+        arabic_editorial: pick_system_font(
+            &names,
+            &["Traditional Arabic", "Andalus", "Sakkal Majalla", "Arabic Typesetting", "Dubai"],
+            "Segoe UI",
+        ),
+        arabic_mono: pick_system_font(
+            &names,
+            &["Simplified Arabic Fixed", "Cairo", "Courier New"],
+            "Courier New",
+        ),
+        cyrillic_greek_poster: pick_system_font(
+            &names,
+            &["Segoe UI Black", "Impact", "Arial Black", "Segoe UI"],
+            "Segoe UI",
+        ),
+        cyrillic_greek_brush: pick_system_font(
+            &names,
+            &["Gabriola", "Segoe Print", "Segoe Script", "Georgia"],
+            "Georgia",
+        ),
+        cyrillic_greek_editorial: pick_system_font(
+            &names,
+            &["Georgia", "Sitka Display", "Palatino Linotype", "Times New Roman"],
+            "Georgia",
+        ),
+        cyrillic_greek_mono: pick_system_font(
+            &names,
+            &["Cascadia Mono", "JetBrainsMono NF", "Consolas", "Courier New"],
+            "Consolas",
+        ),
+        cjk_display: pick_system_font(
+            &names,
+            &["Microsoft YaHei UI", "Yu Gothic UI", "Microsoft YaHei", "Yu Gothic", "MS Gothic"],
+            "Segoe UI",
+        ),
+        hangul_display: pick_system_font(&names, &["Malgun Gothic", "Segoe UI"], "Segoe UI"),
+        indic_display: pick_system_font(&names, &["Nirmala UI", "Nirmala Text"], "Segoe UI"),
+        thai_display: pick_system_font(&names, &["Leelawadee UI", "Leelawadee", "Tahoma"], "Segoe UI"),
+        myanmar_display: pick_system_font(&names, &["Myanmar Text", "Segoe UI"], "Segoe UI"),
+        arm_geo_display: pick_system_font(&names, &["Sylfaen", "Segoe UI"], "Segoe UI"),
+        ethiopic_display: pick_system_font(&names, &["Ebrima", "Nyala", "Segoe UI"], "Segoe UI"),
+    };
+    let _ = MULTILINGUAL_FONTS.set(bank);
     let _ = RESOLVED_FUNKY_FAMILY.set(detected_funky.into());
     let _ = RESOLVED_BRAND_FAMILY.set(detected_brand.into());
     let _ = RESOLVED_FLAG_FAMILY.set(detected_flag.into());
