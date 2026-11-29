@@ -1,0 +1,1008 @@
+# M1b spec — `hp-session`: session setup, Triple Ratchet, envelopes, fan-out, graph, content
+
+Status: **approved with corrections C1–C8** (`docs/spec/M1b-approval.md`, 2026-11-29). The corrections and the answers are applied below; every ⚑ item not changed by the approval is accepted as written. Additions made while applying C8 (the harness behaviour and record order of §13.4–§13.5) are marked *(C8 detail)*. Brief: `docs/briefs/M1-identity-store-session.md` step 1b.
+
+Binding inputs:
+
+- `docs/spec/M1-step0-answers.md`; the answers are cited as "A2", "A3", …
+- `docs/spec/M1a-approval.md`;
+- `docs/spec/M1a-store-and-identity.md` (cited "M1a §n");
+- `docs/spec/M0-wire-and-crypto.md` (cited "M0 §n");
+- Signal's specifications as recorded in `docs/spec/M1-sources.md`. They are cited "DR §n" (Double Ratchet rev. 4), "Braid §n" (ML-KEM Braid rev. 1) and "PQXDH §n".
+
+**This document must be implementable without the Rust code** (owner decision O1). An independent Python implementation (`docs/briefs/M1-reference.md`) is written from it and Signal's texts, and both must produce identical transcripts (§13).
+
+Anything below that reads "as the code does" is a spec defect. Every computation is given as bytes in a fixed order. Every random draw is listed, in order (§2.4).
+
+Items marked ⚑ are choices this spec makes where the HLD, the answers and Signal's text are silent; each needs an explicit yes. §0.3 collects the questions.
+
+---
+
+## 0. Deviations, clarifications, questions
+
+### 0.1 Deviations from `HLD.md` and earlier specs
+
+| # | Text | This spec | Reason |
+|---|---|---|---|
+| B1 | HLD §6.1 setup message "about 2.4 KB (five bundles on Bluetooth)" | **2 751 B, 7 fragment bundles** (contact setup, §3.3); 4 847 B for the invite variant, a 4 877 B contact request of 13 bundles (§10). HLD §6.1 updated. | The encrypted initiator identity (A4/Q4) and the mandatory first ratchet message are included (§3.2). Five bundles assumed 2 400 B / 480 B without fragment headers. |
+| B2 | A3: "Body AD = session AD ‖ encrypted header", with the header nonce taken from the body tag (A8) | Body AD = session AD ‖ **header plaintext** (§5.7) ⚑, Q1 | The two rules are circular: the header nonce needs the body tag, and the body tag needs the encrypted header. With the header plaintext in the body AD the binding is the same and the order is well defined. |
+| B3 | M1a §3.2 `session.hint_cur`, `hint_next`; `outbox.bytes` 480 B; `create_provisional` draws a random `session_id` | Amended in M1a migration 1 (§12): no hint columns (the hint index lives in memory); the outbox holds 408 B envelopes with their destination device; `session_id` derived from the setup (§3.6) | No database exists yet (M1a §3.2 allows amending migration 1 before deployment). Determinism for the reference. |
+| B4 | M1a §6.6 "the request body is M1b's first AEAD payload" | The request body travels inside the encrypted identity block of the invite-variant setup (§3.4) | One AEAD for identity and body. It is key-confirmed by the embedded first ratchet message. |
+
+### 0.2 Clarifications of Signal's text (each is a reading, flagged for the orchestrator)
+
+| # | Signal's text | Reading here | Why |
+|---|---|---|---|
+| R1 | Braid §2.1, §2.5: `hek = SHA3-256(ek_seed ‖ ek_vector)` | **`hek = SHA3-256(ek_vector ‖ ek_seed)`**, which is FIPS 203's `H(ek)` with `ek = ek_vector ‖ ek_seed` ⚑ | `Encaps1` must derive `(K, r) = G(m ‖ H(ek))` as FIPS 203 does, or the incremental and one-shot ciphertexts differ. The M1 step-0 spike checked that libcrux's `pk1 = ρ ‖ H(ek)` reproduces one-shot ML-KEM on 1000 seeds. Signal's order would not. |
+| R2 | Braid §2.5 `Receive` returns `receiving_epoch = state.epoch − 1`, the receiver's own state | **`receiving_epoch = msg.epoch − 1`** ⚑ | SPQR §5.1 defines `receiving_epoch` as the sender's `sending_epoch`, which is always `msg.epoch − 1` (every `Send` returns `sending_epoch = state.epoch − 1` with `msg.epoch = state.epoch`). The two agree when delivery is in order. Under the reordering this network has, a late message from an older epoch would otherwise be looked up in the wrong chain. |
+| R3 | DR §5.7 "PN" alternative: `assert receiving_epoch == state.receiving_epoch + 1` | A jump of more than one epoch is allowed. Intermediate receive chains stay **unsealed** until they expire (§5.6) ⚑ | A sender that sent nothing during an epoch never carries that epoch's `PN`. The assertion would then reject a legitimate message. |
+| R4 | DR §4.6 `TrySkippedMessageKeysHE` loops over every skipped `(hk, n)` | Each distinct skipped header key is tried once, then `(hk, n)` is looked up | Same result, at most a few AEAD attempts instead of up to 2000. |
+| R5 | Braid §2.4 authenticator | Removed entirely (A8): no `Authenticator`, no `KDF_AUTH`, no MACs. The header is 64 B, `ct2` 128 B. `InitAlice` and `InitBob` take no secret. | A8, Braid §3.3. |
+
+### 0.3 Questions and the orchestrator's answers (`docs/spec/M1b-approval.md`)
+
+| # | Question (short) | Answer, as applied |
+|---|---|---|
+| Q1 | A3/A8 circularity | Body AD = `session_ad ‖ H` (header plaintext). |
+| Q2 | `n` visible in the envelope | Replaced by C1: the pieces travel in the encrypted body, and `n` is inside the encrypted header. Every ratchet envelope has the same layout (§6.2). |
+| Q3 | Envelope type in clear | Accepted for M1; listed in HLD §14 (the relay sees the envelope type, and for content chunks the object size to 370 B). M2 revisits it. |
+| Q4 | First-stage key | Approved: X-Wing secrets and `invite_psk` only; both DH outputs enter only the setup KDF. |
+| Q5 | Simultaneous start | Approved with C5: the lower `session_id` wins once both sessions have received (§3.7). |
+| Q6 | Envelopes, not bundles, in the M1 harness | Approved. |
+| Q7 | New limits | Approved, except `SETUP_REPLAY_WINDOW` (dropped, C3). |
+| R1–R6 | Readings of Signal's text | Accepted; R2 with `pq_epoch ≥ 1` (C1), R3 with C7. |
+
+Corrections applied: C1 (§5.6, §5.7, §5.8, §6.2, §10), C2 (§3.1–§3.3, §10, §13; M1a §6.3), C3 (§3.6, §14), C4 (§2.3, §6.6, §7.1–§7.3, §12), C5 (§3.7, §15), C6 (§7.1, §8), C7 (§5.6), C8 (§9.2, §13).
+
+---
+
+## 1. Scope
+
+New crate `hp-session` (pure: no I/O, no clock, no global RNG; `step(state, input, now_ms, rng) → (state, outputs)`). It contains:
+
+- setup (§3);
+- the Triple Ratchet with the ML-KEM Braid and the Reed-Solomon code (§4, §5);
+- envelopes (§6);
+- fan-out (§7);
+- the conversation graph (§8);
+- content types (§9);
+- the persistence contract (§11).
+
+It depends on `hp-crypto`, `hp-wire` and `hp-identity` (for manifests and the `SetupOpener` trait of M1a).
+
+Additions to `hp-crypto`, all small, each with tests:
+
+1. **X25519 narrow functions** (brief decision 1):
+   - `XWingSecretKey::x25519_dh(&self, peer: &[u8; 32]) -> Result<SharedSecret, CryptoError>`: uses the X25519 half of the X-Wing key and rejects an all-zero output (`NonContributoryDh`).
+   - `X25519Ephemeral::generate(rng)`, with `public()` and `dh(&self, peer: &[u8; 32]) -> Result<SharedSecret, CryptoError>` under the same rule.
+   - `X25519Ephemeral::from_seed(SecretBytes<32>)`, for the ratchet's stored keys.
+2. **Raw HKDF and HMAC** for Signal's KDFs:
+   - `hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8]) -> SecretBytes<N>`: RFC 5869 with the info exactly as given, **no** length prefix.
+   - `hmac_sha256(key: &SecretBytes<32>, data: &[u8]) -> SecretBytes<32>`.
+   - Both are used only by `hp-session`. The labels they take are constants in `hp_crypto::labels::ratchet` (§2.3).
+3. **Incremental ML-KEM-768** (O2), one module `hp_crypto::mlkem_incremental` wrapping libcrux 0.0.12's `incremental` feature. It provides `keygen(seed64)` returning `(dk, ek_seed, ek_vector, hek)`, `encaps1(ek_seed, hek, m32)` returning `(encaps_state, ct1, ss)`, `encaps2(encaps_state, ek_vector)` returning `ct2`, `decaps(dk, ct1, ct2)` returning `ss`, and `validate(ek_seed, ek_vector)`.
+   - Cross-checked against one-shot ML-KEM: for random seeds, `ct1 ‖ ct2` and `ss` equal `Encaps(ek, m)`, and the ACVP decapsulation vectors pass through `decaps`.
+   - `KeyPairBytes` cannot be wiped (M1a §0.4). It is dropped at transition 5 (§5.5), the earliest point the Braid allows.
+
+Reed-Solomon over GF(2¹⁶) is a self-contained module `hp_session::rs` (§5.4), with its own golden vectors.
+
+## 2. Conventions
+
+### 2.1 Bytes
+
+Big-endian integers (`u8`, `u16`, `u32`, `u64`). `‖` is concatenation. `x[a..b]` is bytes `a` to `b − 1`. ASCII strings are written `"…"`; their bytes are the ASCII codes, with no terminator.
+
+### 2.2 Primitives
+
+| Name | Definition |
+|---|---|
+| `X25519(k, P)` | RFC 7748. A secret key is 32 random bytes, clamped by the function. An all-zero output is an error wherever it is used (`NonContributoryDh`). |
+| `XW.Encaps(pk, eseed64)`, `XW.Decaps(sk, ct)` | X-Wing, draft-connolly-cfrg-xwing-kem-11, as in M0 §3. A secret key is a 32 B seed. `XW.x25519_pub(pk) = pk[1184..1216]`, `XW.x25519_sk(sk)` = bytes 64..96 of SHAKE256(seed, 96). |
+| ML-KEM-768 | FIPS 203. `ek = ek_vector (1152) ‖ ek_seed (32)` (`t̂` encoded, then `ρ`). `hek = H(ek) = SHA3-256(ek)` (R1). `KeyGen(d ‖ z)` is `ML-KEM.KeyGen_internal(d, z)`. |
+| Incremental ML-KEM | `Encaps1(ek_seed, hek, m)` gives `ct1` = the first 960 B (`c1`, the compressed `u`) of `ML-KEM.Encaps_internal(ek, m)`'s ciphertext, and `ss` = its `K`; `c1` and `K` depend only on `ρ`, `H(ek)` and `m`. `Encaps2(…, ek_vector)` gives `ct2` = the last 128 B (`c2`) of the same ciphertext. `Decaps(dk, ct1, ct2) = ML-KEM.Decaps_internal(dk, ct1 ‖ ct2)`. |
+| `HKDF(salt, ikm, info, L)` | HKDF-SHA-256, RFC 5869, info used as given. |
+| `KDF_M0(label, ikm, info, L)` | M0 §2.8's `kdf`: HKDF-SHA-256, salt = 32 zero bytes, info = `u8(len(label)) ‖ label ‖ info`. |
+| `HMAC(k, d)` | HMAC-SHA-256. |
+| `AEAD(k, n, ad, p)` | ChaCha20-Poly1305, RFC 8439; 12 B nonce; output `ciphertext ‖ tag (16)`. |
+| `BLAKE3(x)`, `DERIVE(label, x, L)` | BLAKE3 hash; BLAKE3 derive-key mode, context = label, `L` bytes (M0 §2.8). |
+| `SHA3-256` | FIPS 202. |
+
+### 2.3 Labels and info strings
+
+Hushpeer labels (`hp_crypto::labels`; M0 rules: unique, `hushpeer/v1/<module>/<purpose>`):
+
+| Constant | Label | Use |
+|---|---|---|
+| `SESSION_SETUP` (exists) | `hushpeer/v1/session/setup` | the one setup HKDF (§3.2) |
+| `SESSION_SETUP_ID` (new) | `hushpeer/v1/session/setup-id` | first-stage key for the identity block (§3.2) |
+| `SESSION_HINT` (exists) | `hushpeer/v1/session/hint` | the 8 B hint (§6.3) |
+| `SESSION_CONTENT` (exists) | `hushpeer/v1/session/content` | content-chunk key from `CK` (§7) |
+| `SESSION_CONTENT_ID` (new, C4) | `hushpeer/v1/session/content-id` | `content_id` from `CK` (§7.1) |
+| `SESSION_MESSAGE_ID` (new) | `hushpeer/v1/session/message-id` | message id (§8.1) |
+| `SESSION_OBJECT_ID` (new) | `hushpeer/v1/session/object-id` | fragment object id (§6.4) |
+| `TEST_DRBG` (new, test builds only) | `hushpeer/v1/test/drbg` | deterministic RNG (§2.4) |
+
+Triple Ratchet constants (A2). These are used as raw HKDF/HMAC info, **with no length prefix**:
+
+| Name | Bytes |
+|---|---|
+| `SPQR_PROTOCOL_INFO` | `"hushpeer/v1/session/spqr"` |
+| `TR_PROTOCOL_INFO` | `"hushpeer/v1/session/tr"` |
+| `BRAID_PROTOCOL_INFO` | `"hushpeer/v1/session/braid_MLKEM768_SHA-256"` |
+| `RK_HE_INFO` | `"hushpeer/v1/session/rk-he"` |
+| Signal's suffixes, verbatim | `"Chain Start"`, `"Chain Add Epoch"`, `":SCKA Key"` |
+| Our suffix (A2) | `"Chain Next"` |
+
+### 2.4 Randomness and its order
+
+All randomness comes from the `rng` passed in. Every operation below lists its draws in order. Implementations must draw exactly those bytes, in that order, and nothing else.
+
+- The test driver's generator (§13) is a ChaCha20 keystream.
+- In production any CSPRNG is used, but the order rule still applies: it is what makes transcripts reproducible.
+
+| Operation | Draws, in order |
+|---|---|
+| `GENERATE_DH()` | 32 B secret key |
+| Braid `KeyGen` | 64 B (`d ‖ z`) |
+| Braid `Encaps1` | 32 B `m` |
+| `XW.Encaps` | 64 B `eseed` |
+| Pointer message | 32 B `CK` (§7.2) |
+
+Nothing else draws: padding is zero; nonces are derived; local ids are derived.
+
+---
+
+## 3. Session setup (HLD §6.1)
+
+Alice is the initiating device; Bob is the responding device.
+
+### 3.1 Inputs
+
+| Input | Contact mode (mode `0x01`) | Invite mode (mode `0x02`) |
+|---|---|---|
+| Bob's prekey | `SPK_B` from Bob's newest verified prekey record, with its `spk_id` | the invite prekey from the bundle, with its `prekey_id` |
+| Bob's identity key | `DIK_B` from Bob's verified manifest | `dik_pub` from the bundle |
+| `psk` | none (0 bytes) | `invite_psk` (32 B) |
+| Alice's identity | `account_id_A`, `device_id_A`; her `DIK_A` (secret) | `device_id_A`, `DIK_A`, and the request body (912 B, M1a §6.6) |
+
+### 3.2 Computation (Alice)
+
+1. `ek = GENERATE_DH()`, `EK_A = X25519(ek, 9)` (draw 32).
+2. `(ct_s, ss_s) = XW.Encaps(SPK_B, eseed)` (draw 64); `(ct_d, ss_d) = XW.Encaps(DIK_B, eseed)` (draw 64).
+3. `TH1 = BLAKE3("hushpeer/v1/session/th1" ‖ u8(mode) ‖ u32(spk_id) ‖ EK_A ‖ ct_s ‖ ct_d ‖ SPK_B ‖ DIK_B)` (C2: no manifest or bundle hash). The string inside is a domain prefix of the hash input, not a KDF label.
+4. `K1 = HKDF(salt = 32 zero bytes, ikm = ss_s ‖ ss_d ‖ psk, info = u8(len(SESSION_SETUP_ID)) ‖ SESSION_SETUP_ID ‖ TH1, 32)` (Q4: KEM terms only).
+5. The identity block plaintext `I`:
+   - contact mode: `account_id_A (32) ‖ device_id_A (16)`, 48 B;
+   - invite mode: `device_id_A (16) ‖ DIK_A_pub (1216) ‖ request_body (912)`, 2144 B (C2).
+6. `E = AEAD(K1, nonce = 12 zero bytes, ad = TH1, I)`. `K1` is used for this one encryption only.
+7. Bob's side of the next term needs `DIK_A_pub`. In contact mode he finds it in Alice's manifest, through `account_id_A` and `device_id_A`; in invite mode it is in `I`.
+   - `dh1 = X25519(ek, XW.x25519_pub(SPK_B))`;
+   - `dh2 = X25519(XW.x25519_sk(DIK_A), XW.x25519_pub(SPK_B))` (decision 1: through `XWingSecretKey::x25519_dh`).
+   - Either all-zero → abort.
+8. `TH = BLAKE3("hushpeer/v1/session/th" ‖ TH1 ‖ E ‖ DIK_A_pub)`. With this, all four public keys (`EK_A`, `SPK_B`, `DIK_A`, `DIK_B`), both ciphertexts, `E` and (through `K1`) `psk` are bound (C2: manifest versions may differ between the two devices, so they are not bound).
+9. `S = KDF_M0(SESSION_SETUP, ikm = dh1 ‖ ss_s ‖ ss_d ‖ dh2 ‖ psk, info = TH, 128)`. Then `SKec = S[0..32]`, `SKscka = S[32..64]`, `HK_A = S[64..96]`, `NHK_B = S[96..128]` (A2).
+10. `session_ad = TH` (32 B), the AD of every ratchet message (DR §3.4, §7.1).
+11. `RatchetInitAliceHE(SKec, bob_dh_public = XW.x25519_pub(SPK_B), shared_hka = HK_A, shared_nhkb = NHK_B)` (DR §4.4; its `GENERATE_DH` draws 32). Then `SPQR.InitAlice(SKscka)` (§5.6) and `Braid.InitAlice()` (§5.5).
+12. Alice's **first ratchet message** (§5.7, §6.2) is encrypted at once. It carries a `Setup` device message (§7.1), whose content is empty unless the user already wrote something. Its 408 B envelope `F` becomes part of the setup.
+13. Alice now holds the session in state **initiated** (§3.7). `ek`, `ss_s`, `ss_d`, `K1`, `dh1`, `dh2` and `S` are wiped.
+
+### 3.3 Setup message layout (`hp-wire` type `SetupMessage`, key-carrying object)
+
+| Offset | Len | Field |
+|---|---|---|
+| 0 | 1 | `suite_id` = `0x01` |
+| 1 | 1 | `fmt` = `0x01` |
+| 2 | 1 | `mode`: `0x01` contact, `0x02` invite |
+| 3 | 4 | `spk_id` (contact) / `prekey_id` (invite), ≥ 1 |
+| 7 | 32 | `EK_A` |
+| 39 | 1120 | `ct_s` |
+| 1159 | 1120 | `ct_d` |
+| 2279 | 64 / 2160 | `E` (contact / invite) |
+| 2343 / 4439 | 408 | `F`, Alice's first ratchet envelope |
+
+**Size: 2 751 B (contact), 4 847 B (invite).** The decoder rejects any other length for the mode, an unknown mode, `spk_id = 0`, and trailing bytes.
+
+- **Contact mode**: the setup message travels on its own, fragmented (§6.4, object type `0x01`).
+- **Invite mode**: it is the `setup` field of M1a's `ContactRequest` (`setup_len = 4847`), and the request is fragmented (object type `0x02`).
+- `setup_id = BLAKE3(setup message)[0..16]`.
+
+### 3.4 Bob
+
+1. Decode.
+2. Find the prekey by `spk_id` / `prekey_id`: current, or in grace (M1a §5.4, §6.2). Missing → `NoPrekey`, drop.
+3. `ss_s = XW.Decaps(SPK_B, ct_s)`, `ss_d = XW.Decaps(DIK_B, ct_d)`. Compute `TH1` and `K1`. Open `E`; failure → drop.
+4. Get `DIK_A_pub`:
+   - contact mode: from the stored verified manifest of `account_id_A`, entry `device_id_A` (in the M1 harness: from the script's device list, C8); missing → `UnknownInitiator`, held for retry (§6.5);
+   - invite mode: from `I`.
+5. Compute `dh1 = X25519(XW.x25519_sk(SPK_B), EK_A)` and `dh2 = X25519(XW.x25519_sk(SPK_B), XW.x25519_pub(DIK_A_pub))`, then `TH`, `S`, `session_ad`.
+6. `RatchetInitBobHE(SKec, bob_dh_key_pair = SPK_B's X25519 half, HK_A, NHK_B)` (A4), `SPQR.InitBob(SKscka)`, `Braid.InitBob()`.
+7. **Key confirmation**: decrypt `F` as a ratchet message (§5.7). Failure → drop everything, no state kept.
+8. Success: the session exists in state **established**, and `F`'s device message is processed (§7).
+   - In invite mode, the opened setup goes to M1a's request pipeline (`OpenedSetup`: `device_id`, `dik_pub`, `body`, the serialised state, and as `ack` the next outgoing ratchet message produced for an `Ack` device message).
+
+The `SetupOpener` of M1a is exactly steps 1–8 for invite mode.
+
+### 3.5 Failure cases (all: nothing stored, nothing sent, no error visible to the sender)
+
+| Case | Reason code |
+|---|---|
+| malformed | `Malformed` |
+| unknown or deleted prekey | `NoPrekey` |
+| `E` does not open | `BadIdentityBlock` |
+| initiator manifest missing (contact mode; held, §6.5) | `UnknownInitiator` |
+| initiator device not in that manifest, or revoked | `UnknownInitiator` |
+| DH all zero | `NonContributory` |
+| `F` does not decrypt | `KeyConfirmationFailed` |
+| initiator account blocked (checked after step 4 in contact mode; in invite mode by M1a §6.5) | `Blocked` |
+
+### 3.6 Replay and identifiers
+
+- `session_id = BLAKE3("hushpeer/v1/session/sid" ‖ setup_id)[0..16]`, the same on both sides.
+- A setup whose `setup_id` is in `seen_setup` is ignored (result `dup`). Bob keeps `seen_setup(setup_id, until_ms)` until the prekey the setup named is deleted, plus `PREKEY_FUTURE_SKEW` (C3). After that the setup fails with `NoPrekey` anyway.
+- A replayed setup therefore neither creates a second session nor rewinds one.
+
+### 3.7 Simultaneous start and the active session (Q5)
+
+A device keeps at most `SESSIONS_PER_PEER_DEVICE` (2 ⚑) sessions per peer device. Each has a state:
+
+- **initiated**: Alice, before any reply;
+- **established**;
+- **retired**: receive-only.
+
+Rules:
+
+1. **Sending** uses the peer's **active** session: the one in which a message was most recently decrypted, or, if none has received yet, the one most recently created.
+2. **Receiving** in a session makes it active. The other one becomes retired after `SESSION_RETIRE_AFTER` (7 d ⚑) without a message in it, and is deleted after `SKIPPED_KEY_LIFETIME` (30 d).
+3. **A third session** for the same peer device deletes the oldest retired one.
+4. **Simultaneous start**: both devices hold two sessions, and every message stays decryptable in either. **Convergence (C5):** once a device has decrypted at least one message in each of two sessions with the same peer device, it sends only in the one with the lower `session_id` (byte-string order), whatever rule 1 says. The other one retires by rule 2. Both devices reach that condition, so they converge.
+5. **Resend**: while a session is initiated, Alice re-sends the same setup fragments with an outgoing message when at least `SETUP_RESEND` (10 min ⚑) has passed since the last time, until her first decryption in that session.
+
+---
+
+## 4. Triple Ratchet: structure (HLD §6.2, DR §6)
+
+A session state holds:
+
+- the classical Double Ratchet with header encryption, `ec` (§5.1–§5.2);
+- the Sparse Post-Quantum Ratchet, `spqr` (§5.6), driving an ML-KEM Braid, `braid` (§5.5);
+- `session_ad`, the peer `(account_id, device_id)`, `role` (A2B for Alice, B2A for Bob), the status of §3.7 and timestamps.
+
+Encrypting one message:
+
+1. `SCKASend` (may draw).
+2. The EC send key.
+3. `mk = KDF_HYBRID(ec_mk, pq_mk)`.
+4. Build the header plaintext.
+5. Encrypt the body.
+6. Encrypt the header.
+
+§5.7 has the details. Decrypting is the reverse, with every state change applied only if the body authenticates (§5.8).
+
+---
+## 5. Triple Ratchet: every function
+
+### 5.1 Classical ratchet KDFs (DR §7.2 with A2)
+
+- `KDF_RK_HE(rk, dh_out)` = `HKDF(salt = rk, ikm = dh_out, info = RK_HE_INFO, 96)`, giving root key `[0..32]`, chain key `[32..64]` and next header key `[64..96]`. Plain `KDF_RK` is never used: every session has header encryption.
+- `KDF_CK(ck)`: message key `mk = HMAC(ck, 0x01)`; next chain key `= HMAC(ck, 0x02)`.
+- `GENERATE_DH()`: 32 random bytes `s` (one draw); the pair is `(s, X25519(s, 9))`.
+- `DH(pair, pub)` = `X25519(pair.s, pub)`. An all-zero output aborts the operation, which then behaves as a failed decryption (§5.8).
+
+### 5.2 Classical Double Ratchet with header encryption (DR §4, verbatim except where marked)
+
+State, exactly DR §4.3 and §3.2:
+
+- `DHRs` (key pair), `DHRr` (32 B or none), `RK`, `CKs`/`CKr` (32 B or none);
+- `Ns`, `Nr`, `PN` (`u32`);
+- `HKs`, `HKr`, `NHKs`, `NHKr` (32 B or none);
+- `MKSKIPPED`, a map `(hk, n) → (mk, stored_ms)` (§5.9).
+
+`RatchetInitAliceHE` and `RatchetInitBobHE` are exactly DR §4.4, with `SK = SKec`, `shared_hka = HK_A`, `shared_nhkb = NHK_B`, and Bob's key pair = the X25519 half of `SPK_B` (A4).
+
+`RatchetSendKeyHE(state)`, the send half of DR §4.5 without the encryption:
+
+```
+state.CKs, ec_mk = KDF_CK(state.CKs)
+ec_header = (dh = state.DHRs.pub, pn = state.PN, n = state.Ns)
+hk = state.HKs
+state.Ns += 1
+return ec_header, hk, ec_mk
+```
+
+If `CKs` is none, the session cannot send yet; this is only possible for Bob before he has received, and setup prevents it, because `F` is always received first.
+
+`RatchetReceiveKeyHE(state, hk_kind, header)`, DR §4.6 split so that randomness is drawn only after the body authenticates:
+
+```
+if hk_kind is SKIPPED(hk):
+    ec_mk = MKSKIPPED.pop((hk, header.ec_n))       # absent → fail
+    return ec_mk, no_followup
+if hk_kind is NEXT:                                  # header opened with NHKr
+    SkipMessageKeysHE(state, header.ec_pn)
+    # first half of DHRatchetHE (DR §4.6):
+    state.PN = state.Ns ; state.Ns = 0 ; state.Nr = 0
+    state.HKs = state.NHKs ; state.HKr = state.NHKr
+    state.DHRr = header.ec_dh
+    state.RK, state.CKr, state.NHKr = KDF_RK_HE(state.RK, DH(state.DHRs, state.DHRr))
+    followup = SECOND_HALF
+SkipMessageKeysHE(state, header.ec_n)
+state.CKr, ec_mk = KDF_CK(state.CKr)
+state.Nr += 1
+return ec_mk, followup
+```
+
+After the body has authenticated, `SECOND_HALF` runs. It draws 32 B:
+
+```
+state.DHRs = GENERATE_DH()
+state.RK, state.CKs, state.NHKs = KDF_RK_HE(state.RK, DH(state.DHRs, state.DHRr))
+```
+
+The result is identical to DR §4.6. Moving the draw after authentication means a rejected message consumes no randomness.
+
+`SkipMessageKeysHE(state, until)` is DR §4.6:
+
+- if `Nr + MAX_SKIP < until`, it fails;
+- otherwise, if `CKr` is set: `while Nr < until: CKr, mk = KDF_CK(CKr); MKSKIPPED[(HKr, Nr)] = mk; Nr += 1`.
+
+`MAX_SKIP = MAX_SKIPPED_KEYS = 2000`.
+
+### 5.3 Header-key trial (R4)
+
+The candidate keys of a session are tried in this order:
+
+1. `HKr` (kind `CURRENT`);
+2. `NHKr` (`NEXT`);
+3. then each **distinct** header key among the session's skipped EC keys, newest stored first (`SKIPPED(hk)`).
+
+Opening the header under a key identifies the session; the body check of §5.8 decides the rest.
+
+**Skipped keys first (build correction, 2026-11-29).** Whatever key `hk` opened the header, if `(hk, ec_n)` is in `MKSKIPPED` the message is treated as kind `SKIPPED(hk)` and uses that stored key. This is DR §4.6's order (`TrySkippedMessageKeysHE` before `DecryptHeader`). The trial order above only decides which keys are tried; a late message of the current chain opens under `HKr` but belongs to a skipped key. The first draft of this section missed it; the build's reordering test found it.
+
+### 5.4 Reed-Solomon pieces (A6)
+
+- **Field.** GF(2¹⁶) with reduction polynomial `x¹⁶ + x¹² + x³ + x + 1` (`0x1100B`) ⚑. An element is a `u16`; addition is XOR; multiplication is carry-less multiplication reduced by `0x1100B`. The integer `i` (0 ≤ i < 65536) denotes the element with the same bits. No constant-time requirement: every coded message is public (`ek`, `ct1`, `ct2`, header).
+- **Pieces.** A message of `L` bytes has `k = ceil(L / 32)` source pieces. Source piece `i` is bytes `32i .. 32i + 32`, the last one padded with zero bytes. A piece is 16 symbols: symbol `j` = `u16(piece[2j .. 2j + 2])`.
+- **Encoding.** For each column `j` (0..16), `P_j` is the unique polynomial of degree < `k` with `P_j(i)` = symbol `j` of source piece `i`, for `i = 0 .. k−1`.
+  - Piece `m` for any index `m` (0 ≤ m ≤ 65535) has symbol `j = P_j(m)`, so pieces `0 .. k−1` are the source pieces (systematic).
+  - The encoder emits indices `0, 1, 2, …` and wraps from 65535 to 0.
+- **Decoding.** Any `k` pieces with distinct indices determine every `P_j` (Lagrange interpolation over those indices). The message is source pieces `0 .. k−1` concatenated, cut to `L` bytes. A piece whose index the decoder already holds is ignored.
+- **Sizes**:
+
+| Message | `L` | `k` |
+|---|---|---|
+| Braid header (`ek_seed ‖ hek`, no MAC) | 64 | 2 |
+| `ek_vector` | 1152 | 36 |
+| `ct1` | 960 | 30 |
+| `ct2` (no MAC) | 128 | 4 |
+
+- **Per message (A6).** `next_pieces(n)` returns pieces `start .. start + n − 1`, with `start` = the encoder's next index, and advances it by `n`.
+- **Golden vectors**: for each `L` above, from a fixed byte pattern, pieces 0..k+3, and a decode from the last `k`.
+
+### 5.5 ML-KEM Braid (Braid §2.5, transitions numbered as there; authenticator removed, R5; receiving epoch R2)
+
+**States.** Every state has `epoch` (`u64`). Additional fields:
+
+| State | Additional fields |
+|---|---|
+| `KeysUnsampled` | — |
+| `KeysSampled` | `dk`, `ek_vector`, `hek`, `header_enc` |
+| `HeaderSent` | `dk`, `ct1_dec`, `ek_enc` |
+| `Ct1Received` | `dk`, `ct1`, `ek_enc` |
+| `EkSentCt1Received` | `dk`, `ct1`, `ct2_dec` |
+| `NoHeaderReceived` | `header_dec` |
+| `HeaderReceived` | `ek_seed`, `hek`, `ek_dec` |
+| `Ct1Sampled` | `ek_seed`, `hek`, `encaps_state`, `ct1`, `ct1_enc`, `ek_dec` |
+| `EkReceivedCt1Sampled` | `encaps_state`, `ct1`, `ek_seed`, `ek_vector`, `ct1_enc` |
+| `Ct1Acknowledged` | `ek_seed`, `hek`, `encaps_state`, `ct1`, `ek_dec` |
+| `Ct2Sampled` | `ct2_enc` |
+
+**Init.** `InitAlice() = KeysUnsampled(1)`. `InitBob() = NoHeaderReceived(1, header_dec = Decoder(64))`.
+
+**Message.** `msg = (epoch, type, pieces)`, with `type` ∈ {`None` 0, `Hdr` 1, `Ek` 2, `EkCt1Ack` 3, `Ct1Ack` 4, `Ct1` 5, `Ct2` 6}. `Ct1Ack` is decoded but never sent: Signal's state machine does not send it, and receiving it changes nothing.
+
+**`Send(state, n)`** returns `(msg, sending_epoch = state.epoch − 1, output_key)`:
+
+- `n` is the number of pieces that fit (§7.3).
+- In states whose message type carries data, `n ≥ 1`.
+- In states that send `None`, the message has no pieces.
+- `output_key` is `none` except where shown.
+
+| State | Action | Next state | Draws |
+|---|---|---|---|
+| `KeysUnsampled` | `(dk, ek_seed, ek_vector) = KeyGen(64 B)`; `hek = SHA3-256(ek_vector ‖ ek_seed)`; `header_enc = Encode(ek_seed ‖ hek)`; send `Hdr`, `next_pieces(n)` | (1) `KeysSampled(epoch, dk, ek_vector, hek, header_enc)` | 64 |
+| `KeysSampled` | `Hdr`, `header_enc.next_pieces(n)` | same | 0 |
+| `HeaderSent` | `Ek`, `ek_enc.next_pieces(n)` | same | 0 |
+| `Ct1Received` | `EkCt1Ack`, `ek_enc.next_pieces(n)` | same | 0 |
+| `EkSentCt1Received` | `None` | same | 0 |
+| `NoHeaderReceived` | `None` | same | 0 |
+| `HeaderReceived` | `(encaps_state, ct1, ss) = Encaps1(ek_seed, hek, m 32 B)`; `ss = KDF_OK(ss, epoch)`; `ct1_enc = Encode(ct1)`; `Ct1`, `next_pieces(n)`; **`output_key = (epoch, ss)`** | (7) `Ct1Sampled(epoch, ek_seed, hek, encaps_state, ct1, ct1_enc, ek_dec)` | 32 |
+| `Ct1Sampled`, `EkReceivedCt1Sampled` | `Ct1`, `ct1_enc.next_pieces(n)` | same | 0 |
+| `Ct1Acknowledged` | `None` | same | 0 |
+| `Ct2Sampled` | `Ct2`, `ct2_enc.next_pieces(n)` | same | 0 |
+
+**`Receive(state, msg)`** returns `(receiving_epoch = msg.epoch − 1, output_key)` (R2). Only the rows below change anything; every other combination of state, `msg.epoch` and type does nothing.
+
+| State | Condition | Action → next state |
+|---|---|---|
+| `KeysSampled` | `msg.epoch = epoch`, type `Ct1` | (2) `ct1_dec = Decoder(960)`, add pieces; `ek_enc = Encode(ek_vector)` → `HeaderSent(epoch, dk, ct1_dec, ek_enc)`. If `ct1_dec` already holds enough pieces, continue at once with transition (3) in the same call ⚑. |
+| `HeaderSent` | `msg.epoch = epoch`, type `Ct1` | add pieces; if complete: (3) `ct1 = message()` → `Ct1Received(epoch, dk, ct1, ek_enc)` |
+| `Ct1Received` | `msg.epoch = epoch`, type `Ct2` | (4) `ct2_dec = Decoder(128)`, add pieces → `EkSentCt1Received(epoch, dk, ct1, ct2_dec)`; if already complete, continue with (5) in the same call ⚑ |
+| `EkSentCt1Received` | `msg.epoch = epoch`, type `Ct2` | add pieces; if complete: (5) `ss = KDF_OK(Decaps(dk, ct1, ct2), epoch)`; wipe and drop `dk` → `NoHeaderReceived(epoch + 1, Decoder(64))`; **`output_key = (epoch, ss)`** |
+| `NoHeaderReceived` | `msg.epoch = epoch`, type `Hdr` | add pieces; if complete: (6) `ek_seed = h[0..32]`, `hek = h[32..64]`; `ek_dec = Decoder(1152)` → `HeaderReceived(epoch, ek_seed, hek, ek_dec)` |
+| `Ct1Sampled` | `msg.epoch = epoch`, type `Ek` | add pieces to `ek_dec`; if complete: `ek_vector = message()`; if `SHA3-256(ek_vector ‖ ek_seed) ≠ hek` or FIPS 203 §7.2 modulus check fails → **error**; else (10) → `EkReceivedCt1Sampled(epoch, encaps_state, ct1, ek_seed, ek_vector, ct1_enc)` |
+| `Ct1Sampled` | `msg.epoch = epoch`, type `EkCt1Ack` | add pieces; if complete: same checks; `ct2 = Encaps2(encaps_state, ek_vector)`; `ct2_enc = Encode(ct2)` → (9) `Ct2Sampled(epoch, ct2_enc)`. If not complete → (8) `Ct1Acknowledged(epoch, ek_seed, hek, encaps_state, ct1, ek_dec)` |
+| `EkReceivedCt1Sampled` | `msg.epoch = epoch`, type `EkCt1Ack` | (12) `ct2 = Encaps2(encaps_state, ek_vector)`; `ct2_enc = Encode(ct2)` → `Ct2Sampled(epoch, ct2_enc)` |
+| `Ct1Acknowledged` | `msg.epoch = epoch`, type `EkCt1Ack` | add pieces; if complete: checks; `ct2 = Encaps2(…)` → (11) `Ct2Sampled(epoch, Encode(ct2))` |
+| `Ct2Sampled` | `msg.epoch = epoch + 1` (any type) | (13) → `KeysUnsampled(epoch + 1)` |
+
+- `KDF_OK(ss, e)` = `HKDF(salt = 32 zero bytes, ikm = ss, info = BRAID_PROTOCOL_INFO ‖ ":SCKA Key" ‖ u64(e), 32)` (Braid §2.2).
+- An **error** fails the whole message (§5.8).
+
+### 5.6 Sparse Post-Quantum Ratchet with the PN-based cleanup (DR §5, §5.7 alternative; A5; R2, R3, R6)
+
+**KDFs** (A2):
+
+- `KDF_SCKA_INIT(sk)` = `HKDF(32 zero bytes, sk, SPQR_PROTOCOL_INFO ‖ "Chain Start", 96)`. It gives the root key and two chain keys `c1`, `c2`.
+- `KDF_SCKA_RK(rk, key)` = `HKDF(rk, key, SPQR_PROTOCOL_INFO ‖ "Chain Add Epoch", 96)`. It gives the root key, `c1` and `c2`.
+- `KDF_SCKA_CK(ck, ctr)` = `HKDF(32 zero bytes, ck, SPQR_PROTOCOL_INFO ‖ "Chain Next" ‖ u32(ctr), 64)`. It gives the next chain key `[0..32]` and the message key `[32..64]`.
+
+DR §5.2 defines `KDF_SCKA_CK` as keyed by `ck` with `ctr`; DR §7.2's text, which repeats `KDF_SCKA_INIT`, is treated as an erratum (A2). Quote, §5.2: "*KDF_SCKA_CK(ck, ctr): Returns a pair (32-byte chain key, 32-byte message key) as the output of applying a KDF keyed by a 32-byte chain key ck to ctr concatenated with some unique constant*". §7.2 reads: "*salt: zero-filled 32 bytes, ikm: sk, info: SPQR_PROTOCOL_INFO followed by "Chain Start", length: 64*". §5.2 fixes the output order: chain key, then message key.
+
+**State**:
+
+- `RK`;
+- `epoch`, the latest epoch with a key (`u64`);
+- `sending_epoch`, `receiving_epoch` (`u64`);
+- `PN` (`u32`);
+- `chains`: `epoch → (send: (CK, N) or none, recv: (CK, N, last_used_ms) or none)`;
+- `MKSKIPPED_PQ`: `(epoch, n) → (mk, stored_ms)`.
+
+**Init.** `RK, c1, c2 = KDF_SCKA_INIT(SKscka)`. `epoch = sending_epoch = receiving_epoch = 0`, `PN = 0`. Alice (A2B): `chains[0] = (send (c1, 0), recv (c2, 0))`. Bob (B2A): `chains[0] = (send (c2, 0), recv (c1, 0))`.
+
+**New epoch key `(e, key)`** from the Braid (either direction):
+
+```
+require e == epoch + 1
+RK, c1, c2 = KDF_SCKA_RK(RK, key)
+chains[e] = A2B ? (send (c1, 0), recv (c2, 0)) : (send (c2, 0), recv (c1, 0))
+epoch = e
+```
+
+**SendKey(n_pieces)** returns `(msg, pq_pn, pq_n, pq_mk)`:
+
+```
+msg, s_e, out = braid.Send(n_pieces)
+if s_e > sending_epoch:                    # always sending_epoch + 1
+    PN = chains[sending_epoch].send.N ; chains[sending_epoch].send = none
+    sending_epoch = s_e
+if out: new epoch key(out)
+chains[s_e].send.N += 1
+chains[s_e].send.CK, pq_mk = KDF_SCKA_CK(chains[s_e].send.CK, chains[s_e].send.N)
+return msg, PN, chains[s_e].send.N, pq_mk
+```
+
+**ReceiveKey(pq_epoch, pq_pn, pq_n)** returns `pq_mk` or fails. It uses header fields only (C1). The Braid sees the message's pieces only afterwards, in `ReceivePieces`.
+
+```
+require pq_epoch ≥ 1                       # C1; R2 would underflow
+r_e = pq_epoch − 1                         # R2
+if r_e > receiving_epoch:
+    if chains[r_e − 1] exists with recv:   # C7: pq_pn always counts the sender's epoch r_e − 1
+        SkipMessageKeysPQ(r_e − 1, pq_pn) ; chains[r_e − 1].recv = none
+    # chains before r_e − 1 that were never sealed stay unsealed until they expire (R3, §5.9)
+    receiving_epoch = r_e
+if (r_e, pq_n) in MKSKIPPED_PQ: return MKSKIPPED_PQ.pop((r_e, pq_n))
+if chains[r_e] missing or chains[r_e].recv is none: fail
+SkipMessageKeysPQ(r_e, pq_n − 1)           # R6: message n uses key n; keys are numbered from 1
+chains[r_e].recv.N += 1                    # now == pq_n
+chains[r_e].recv.CK, pq_mk = KDF_SCKA_CK(chains[r_e].recv.CK, pq_n)
+chains[r_e].recv.last_used_ms = now_ms
+return pq_mk
+```
+
+When `r_e = 0` (the first epoch), `r_e − 1` does not exist and nothing is sealed.
+
+**ReceivePieces(msg)**, after the body has been opened (C1):
+
+```
+_, out = braid.Receive(msg)                # msg = (pq_epoch, pq_type, start, pieces)
+if out: new epoch key(out)                 # out's epoch is pq_epoch, never r_e (C1)
+```
+
+A Braid error here still rejects the message (§5.8).
+
+**Key independence (C1).** A message's `pq_mk` comes from chain `r_e = pq_epoch − 1`. A key that the same message's pieces produce belongs to epoch `pq_epoch`, both in `Send` (transitions 7 and 5 output `(epoch, …)` while `sending_epoch = epoch − 1`) and in `Receive`. `hp-session` asserts this on every message (`out.epoch ≠ the epoch whose chain keyed the message`), and a test covers a full epoch in both directions.
+
+`SkipMessageKeysPQ(e, until)`:
+
+```
+if chains[e].recv is none: return
+if chains[e].recv.N + MAX_SKIP < until: fail
+while chains[e].recv.N < until:
+    N += 1 ; CK, mk = KDF_SCKA_CK(CK, N) ; MKSKIPPED_PQ[(e, N)] = mk
+```
+
+**R6.** DR §5.6 calls `SkipMessageKeys(state, receiving_epoch, header.n)` and then derives key `N + 1`. Since the sender numbers messages from 1 (`N += 1` before deriving, §5.5), that receives key `n + 1` for message `n`. The reading here skips to `n − 1`, so message `n` gets key `n`, as the sender derived it. `PN` (a count) is used as given, because its keys are numbered `1..PN`.
+
+### 5.7 Encrypting one message (DR §6.5 with header encryption and A3, A8)
+
+Inputs: the device message `dm` (§7.1) and `n` (§7.3).
+
+```
+1. msg, pq_pn, pq_n, pq_mk = spqr.SendKey(n)                 # may draw 64 or 32
+2. ec_header, hk, ec_mk = RatchetSendKeyHE(ec)
+3. mk = HKDF(salt = pq_mk, ikm = ec_mk, info = TR_PROTOCOL_INFO, 32)      # KDF_HYBRID
+4. H = ec_header.dh ‖ u32(ec_header.pn) ‖ u32(ec_header.n) ‖ u64(msg.epoch) ‖ u8(msg.type)
+       ‖ u32(pq_pn) ‖ u32(pq_n) ‖ u16(start) ‖ u8(n)          # 60 bytes (§6.2)
+5. P = pieces (32 n) ‖ u16(len(dm)) ‖ dm ‖ zero bytes to 306   # 306 bytes (C1)
+6. C_b = AEAD(mk, nonce = 12 zero bytes, ad = session_ad ‖ H, P)         # 322 bytes
+7. hint = DERIVE(SESSION_HINT, hk ‖ u32(ec_header.n), 8)
+8. prefix = 0x01 ‖ 0x01 ‖ hint                                           # 10 bytes
+9. C_h = AEAD(hk, nonce = C_b[306 .. 318], ad = prefix, H)                # 76 bytes
+10. envelope = prefix ‖ C_h ‖ C_b                                        # 408 bytes
+```
+
+- `start` is the index of the first piece (0 if `n = 0`). `C_b[306 .. 318]` are the last 12 bytes of its 16-byte tag.
+- Each `mk` encrypts exactly one message (A8). A debug assertion and a test check that a key is never used twice.
+- **Header nonce (A8).** It is the last 12 bytes of the body's Poly1305 tag. Since `mk` is new for every message, tags are pseudorandom. The chance that two messages under one `hk` share a nonce is about `q²/2⁹⁷` for `q` messages under that key, so no flaw was found.
+
+### 5.8 Decrypting one ratchet envelope
+
+1. Parse: exactly 408 bytes, `ver = 0x01`, type `0x01`.
+2. Find `(session, hk_kind)` (§6.3), and open `C_h` with `nonce = C_b[306 .. 318]`, `ad = prefix`.
+3. Parse `H` (60 B). Reject if `pq_epoch = 0`, `pq_type > 6`, `n > 9`, or if a type without data (`None`, `Ct1Ack`) has `n ≠ 0` or `start ≠ 0`, or a type with data has `n = 0`.
+4. Work on a **copy** of the session state, from header fields only (C1):
+   - `ec_mk, followup = RatchetReceiveKeyHE(copy.ec, hk_kind, H)`;
+   - `pq_mk = copy.spqr.ReceiveKey(pq_epoch, pq_pn, pq_n)`;
+   - `mk = KDF_HYBRID(ec_mk, pq_mk)`.
+5. Open `C_b` with `mk`, `ad = session_ad ‖ H`. Parse `P`: the first `32 n` bytes are the pieces, then `u16` length, `dm`, and zero padding (non-zero padding or a length beyond `306 − 32 n − 2` → reject).
+6. `copy.spqr.ReceivePieces((pq_epoch, pq_type, start, pieces))` (§5.6).
+7. **Success**: run `followup` (§5.2; may draw 32), replace the state with the copy, return `dm`.
+8. **Any failure** in steps 3–6 (header parse, skip limit, AEAD, padding, Braid error, all-zero DH): discard the copy. The state is unchanged and nothing was drawn. The envelope counts as undecryptable for that session.
+
+### 5.9 Skipped keys and expiry
+
+- Classical skipped keys are stored as `(session_id, chain = 1, epoch = u64 of hk[0..8], n)`. Post-quantum ones as `(session_id, chain = 2, epoch, n)` (M1a `skipped_key`). Both are sealed, each with `expires_ms = stored + SKIPPED_KEY_LIFETIME` (30 d, HLD §6.2).
+- **Per call**: at most `MAX_SKIP` (2000) per skip call, per chain (HLD §17).
+- **Per session**: at most `SKIPPED_PER_SESSION_MAX` (4000 ⚑) in total; when a skip would exceed it, the oldest stored keys of that session are deleted first.
+- **Expiry**: keys past `expires_ms` are deleted by `session_tick(now_ms)`. Unsealed post-quantum receive chains (R3) whose `last_used_ms` is older than 30 d are deleted. A session keeps at most `PQ_UNSEALED_CHAINS_MAX` (8 ⚑) unsealed receive chains, oldest deleted first.
+- Every deletion is secure (M1a §2.7).
+
+### 5.10 State serialisation (`hp-wire` type `SessionState`, sealed in `session.state_sealed`)
+
+Version byte `0x01`, then fields in this order:
+
+- **Session**: `status u8`, `role u8`, `peer_account 32`, `peer_device 16`, `session_ad 32`, `setup_id 16`, `created_ms u64`, `last_recv_ms u64`, `last_send_ms u64`.
+- **Classical ratchet**: `DHRs.s 32`, `DHRr opt32`, `RK 32`, `CKs opt32`, `CKr opt32`, `Ns u32`, `Nr u32`, `PN u32`, `HKs opt32`, `HKr opt32`, `NHKs opt32`, `NHKr opt32`.
+- **Post-quantum ratchet**: `RK 32`, `epoch u64`, `sending_epoch u64`, `receiving_epoch u64`, `PN u32`, `chain_count u8`, then each chain: `epoch u64`, `send opt(CK 32 ‖ N u32)`, `recv opt(CK 32 ‖ N u32 ‖ last_used_ms u64)`.
+- **Braid**: `tag u8` (the 11 states in the order of §5.5, 0–10), `epoch u64`, then that state's fields in table order:
+  - fixed-size byte fields as is (`dk` as libcrux `KeyPairBytes`, `key_pair_len()` B; `encaps_state` `encaps_state_len()` B);
+  - an encoder as `L u16 ‖ data L ‖ next u16`;
+  - a decoder as `L u16 ‖ count u16 ‖ count × (index u16 ‖ piece 32)`.
+
+`optN` is `0x00`, or `0x01 ‖ N bytes`. Skipped keys are not in the blob: they are rows of `skipped_key`.
+
+The serialisation is local to one implementation: the reference never persists. Its golden vector and its fuzz target are Rust-only.
+
+---
+
+## 6. Envelopes (HLD §6.3)
+
+### 6.1 Types
+
+An envelope is the 408 B payload of a `msg` bundle. In M1 the harness carries envelopes directly (Q6).
+
+Byte 0 is `ver = 0x01`; byte 1 is the type:
+
+| Type | Name | Layout |
+|---|---|---|
+| `0x01` | ratchet message | §5.7: `prefix (10) ‖ C_h (76) ‖ C_b (322)` |
+| `0x02` | content chunk | §6.6 |
+| `0x03` | fragment | §6.4 |
+
+Other values are rejected.
+
+### 6.2 Ratchet envelope fields
+
+| Offset | Len | Field |
+|---|---|---|
+| 0 | 1 | `ver` = `0x01` |
+| 1 | 1 | type = `0x01` |
+| 2 | 8 | `hint` |
+| 10 | 76 | `C_h`: `H` (60 B, §5.7) and tag |
+| 86 | 322 | `C_b`: `P` (306 B: pieces, length, `dm`, padding) and tag |
+
+Every ratchet envelope has this layout; neither the content length nor the state of the key exchange is visible (C1).
+
+### 6.3 Hint and lookup
+
+- `hint = DERIVE(SESSION_HINT, hk ‖ u32(n_ec), 8)`. It changes with every message, and only holders of `hk` can link two hints.
+- **Index.** Each device keeps an in-memory map `hint → (session_id, hk_kind)`, rebuilt when the store opens. It holds, for each session:
+  - `HKr` with `n_ec` in `[Nr, Nr + HINT_WINDOW)`;
+  - `NHKr` with `n_ec` in `[0, HINT_WINDOW)`;
+  - each skipped `(hk, n)`.
+
+  `HINT_WINDOW` = 32 ⚑. The map is updated after every state change.
+- **Lookup order**:
+  1. every index entry for the hint;
+  2. then trial decryption of the header with every session's candidate keys (§5.3), sessions in order of `last_recv_ms`, newest first.
+
+  The first key that opens the header wins. HLD §6.3 measures 2 µs per attempt.
+- **Duplicates.** Before any of this, an envelope whose `BLAKE3(envelope)[0..16]` is in `seen_envelope` is dropped (`dup`). An envelope enters `seen_envelope` only once it was consumed: decrypted (`ok`), or stored as held, a fragment or a chunk (`held`). One that failed (`undecryptable`, a reason code) is not recorded and may be delivered again, for example after the skip limit has moved (build clarification, 2026-11-29). Entries are kept 30 days.
+
+### 6.4 Fragments (setup messages and contact requests)
+
+| Offset | Len | Field |
+|---|---|---|
+| 0 | 1 | `ver` |
+| 1 | 1 | type = `0x03` |
+| 2 | 1 | `obj`: `0x01` setup message, `0x02` contact request |
+| 3 | 8 | `object_id = DERIVE(SESSION_OBJECT_ID, object, 8)` |
+| 11 | 1 | `index`, `< count` |
+| 12 | 1 | `count`, `1..=64` |
+| 13 | 2 | `total_len`, `1..=count × 393` and `> (count − 1) × 393` |
+| 15 | 393 | data (the last fragment is zero padded; the padding must be zero) |
+
+- The receiver collects by `object_id`; fragments with an equal `(object_id, index)` and different data are dropped.
+- When all `count` are present, the object is reassembled, cut to `total_len`, and `object_id` is checked. It is then handed to §3.4 (`obj = 0x01`) or to M1a §6.5 (`obj = 0x02`).
+- Incomplete objects are dropped after `BUNDLE_MAX_LIFETIME` (72 h), and at most `FRAGMENT_OBJECTS_MAX` (64 ⚑) are pending.
+
+### 6.5 Envelopes that match no session
+
+- A ratchet envelope that no session opens is **held**: at most `HELD_ENVELOPES_MAX` (1000 ⚑) per device, at most 72 h. It may belong to a session whose setup is still in flight (§3.7: Alice sends at once).
+- After each new session is established, held envelopes are retried against it, in arrival order.
+- A setup held as `UnknownInitiator` (contact mode, the initiator's manifest not yet known) is retried when a manifest arrives, under the same limits.
+- Nothing about a failed or held envelope is reported to anyone.
+
+### 6.6 Content chunks (§7.2)
+
+| Offset | Len | Field |
+|---|---|---|
+| 0 | 1 | `ver` |
+| 1 | 1 | type = `0x02` |
+| 2 | 16 | `content_id = DERIVE(SESSION_CONTENT_ID, CK, 16)` (§7.1, C4) |
+| 18 | 2 | `index`, `< count` |
+| 20 | 2 | `count`, `≥ 1` |
+| 22 | 386 | `AEAD(K_c, nonce = 8 zero bytes ‖ u32(index), ad = bytes 0..22, 370 B of data)` |
+
+- Each chunk carries 370 B of the content object.
+- Chunks arriving before their pointer are held under the §6.5 limits.
+
+---
+
+## 7. Fan-out and device messages (HLD §6.3)
+
+### 7.1 Device message (`hp-wire` type `DeviceMessage`, the plaintext `dm` of a ratchet message)
+
+| Field | Len | Rules |
+|---|---|---|
+| `dtype` | 1 | `0x01` Inline, `0x02` Pointer, `0x03` Ack, `0x04` Setup |
+| `flags` | 1 | bit 0 `self_sync`, bit 1 `resend` (answer to a gap request); others zero |
+| `conv_peer` | 32 | present iff `self_sync`: the other account of the conversation |
+| `orig_device` | 16 | present iff `resend`: the device that originally sent the content (C6) |
+| body | rest | Inline: a content object (§9.1). Pointer: `CK 32 ‖ content_hash 32 ‖ content_len u32 ‖ count u16` (C4). Ack: empty. Setup: empty, or a content object |
+
+- An Inline body, and a non-empty Setup body, is exactly one content object that decodes under §9.1 and §9.2. Anything else, including trailing bytes after it, rejects the device message *(build correction, see the M1 report)*.
+- `content_hash = BLAKE3(content object)`.
+- `content_id = DERIVE(SESSION_CONTENT_ID, CK, 16)`, derived by both sides from `CK` and never sent in the Pointer. It is not a function of the content, so a known file cannot be recognised by its chunks (C4).
+- Field order when both flags are set: `dtype ‖ flags ‖ conv_peer ‖ orig_device ‖ body`.
+- `count = ceil(content_len / 370)`, `content_len ≥ 1`.
+
+### 7.2 Sending a content object `c` to an account
+
+1. **Recipients**: every device of the peer account's current manifest, plus every own other device (with `self_sync = 1` and `conv_peer` set).
+2. **Inline or Pointer**: if `c` fits inline in the bundle (§7.3) for every recipient session, each recipient gets an Inline device message. Otherwise:
+   - draw `CK` (32 B);
+   - `K_c = DERIVE(SESSION_CONTENT, CK, 32)`, `content_id = DERIVE(SESSION_CONTENT_ID, CK, 16)`;
+   - split `c` into `count` chunks of 370 B, the last zero padded;
+   - send each chunk once as a content-chunk envelope (§6.6);
+   - each recipient gets a Pointer device message.
+
+   An extra device costs one 408 B envelope (HLD §6.3).
+3. **Order of operations** (fixed for the transcript):
+   - draw `CK` if needed;
+   - chunk envelopes in index order;
+   - then one ratchet message per recipient, recipients ordered by `(account_id, device_id)` ascending.
+4. A receiver of a Pointer collects the chunks, opens each, concatenates, cuts to `content_len`, and checks `content_hash`. A mismatch drops the message.
+
+### 7.3 How many post-quantum pieces (A6)
+
+Let `free = 306 − 2 − len(dm)`, the bytes left in the body plaintext.
+
+- If the Braid's next message type carries data, `n = min(9, floor(free / 32))`. `n` must be ≥ 1, so Inline is allowed only if `len(dm) ≤ 272`; otherwise the sender uses a Pointer, whose `dm` is 72 B (plus 32 with `self_sync`, plus 16 with `resend`).
+- If the Braid sends `None`, `n = 0`.
+
+The sender evaluates the Braid's next type before choosing Inline or Pointer.
+
+### 7.4 Receiving
+
+- An Inline or Pointer device message from a session with peer `(account, device)`:
+  - comes from the peer account if `account` ≠ own; then `self_sync` must be 0, and the conversation is the 1:1 conversation with `account`;
+  - or from an own device if `account` = own; then `self_sync` must be 1, and the conversation is the one with `conv_peer`.
+- The content goes to the graph (§8). The blocklist check of M1a §8.5 comes before anything is stored.
+
+---
+
+## 8. Conversation graph (HLD §6.4)
+
+1. **Message id.** `message_id = DERIVE(SESSION_MESSAGE_ID, sender_account ‖ sender_device ‖ c, 8)`, where `c` is the content object (§9.1). A message whose id is already held is a duplicate: it is ignored, including its effects.
+2. **Parents.** When sending, `parents` = the current heads of the conversation (held messages with no held child), up to 4. If there are more than 4 heads, the 4 latest in the order below are used. The order of parents in the object is ascending by that order.
+3. **Order** (the display order, identical on every device that holds the same set):
+   - a topological order of the held messages;
+   - ties, meaning several messages whose parents are all already placed, broken by `(sent_ms, message_id)` ascending.
+
+   Kahn's algorithm with that priority is the definition. Messages whose parents are missing are placed by the same rule, treating missing parents as already placed.
+4. **Gaps.** A parent id that is not held goes into `graph_gap`. After `GAP_REQUEST_DELAY` (60 s ⚑) a **gap request** (§9.2, type `0x09`) listing up to 40 missing ids is sent to the peer's devices and to the own other devices.
+   - A device holding a requested message re-sends its content object unchanged, with `flags.resend = 1` and `orig_device` = the original sending device, to the requester only (C6).
+   - A device re-sends only messages of the conversation in which it was asked, and only messages whose original sender is its own account (C6).
+   - The receiver computes `message_id` with `(re-sender's account, orig_device)`, and accepts a re-sent message only if the re-sending device belongs to the same account as the original sender: the peer re-sends its own account's messages, own devices re-send the own account's.
+   - Gap entries older than 30 d are dropped.
+
+---
+
+## 9. Content (HLD §6.5)
+
+### 9.1 Content object (`hp-wire` type `ContentObject`)
+
+| Field | Len | Rules |
+|---|---|---|
+| `ver` | 1 | `0x01` |
+| `ctype` | 1 | §9.2 |
+| `sent_ms` | 8 | sender's clock |
+| `parent_count` | 1 | `0..=4` |
+| parents | 8 × count | distinct |
+| `payload_len` | 2 | ≤ 65 535 |
+| payload | var | per type |
+
+Overhead is `13 + 8 × parent_count` bytes.
+
+### 9.2 Types and receiver validation
+
+| ctype | Name | Payload | Receiver rules |
+|---|---|---|---|
+| `0x01` | Text | UTF-8 text | valid UTF-8; empty rejected |
+| `0x02` | Reply | `target 8 ‖ excerpt_len u8 (≤ 64) ‖ excerpt ‖ text` | rendered even if the target is not held |
+| `0x03` | Reaction | `target 8 ‖ op u8 (1 add, 2 remove) ‖ emoji_len u8 (1..=32) ‖ emoji` | one reaction per (account, emoji, target); the latest in graph order wins |
+| `0x04` | Edit | `target 8 ‖ text` | the target's sender account = the editor's account; `edit.sent_ms − target.sent_ms ≤ EDIT_WINDOW` (24 h); held until the target arrives (at most `PENDING_EDITS_MAX` 1000 ⚑ per conversation, 30 d); the previous body is not kept |
+| `0x05` | Delete | `target 8` | the target's sender account = the deleter's (group admins: M8); held like an edit if the target is missing |
+| `0x06` | Delivered | `count u8 (1..=50) ‖ ids 8 × count` | — |
+| `0x07` | Read | same as Delivered | ignored if the user has turned read receipts off (HLD §6.5) |
+| `0x08` | Disappearing timer | `seconds u32`: 0 (off) or `3600..=2419200` | any party in 1:1 |
+| `0x09` | Gap request | `count u8 (1..=40) ‖ ids` | §8 |
+| `0x10` | Manifest | manifest bytes (M0 §6.5) | M1a §5.2, §6.9 |
+| `0x11` | Prekey record | 4 619 B | M1a §5.4 |
+| `0x12` | Address key set | 278 B (M1a §8.4) | M1a §8.4 |
+| `0x13` | Stale version | `version u64` | M1a §0.4 (C5): rebuild with `max + 1`. **Sent** (C8) by a device that receives a manifest for an account with a lower version than the one it stores: it answers the sending device with the stored version, at most once per day per sending device. |
+
+- Forwarding is a new Text (or media) message.
+- Typing indicators are never content; they go on live flows only (M3).
+- Media and link previews are M6.
+- **Every content type has a byte-layout golden vector, a decoder fuzz target (one target for all types), and receiver-rule unit tests.** End-to-end behaviour is M3.
+
+---
+
+## 10. Size budget
+
+| Item | Bytes |
+|---|---|
+| Bundle header (M0 §6.2) | 72 of 480 |
+| Envelope prefix (`ver`, type, hint) | 10 |
+| Header ciphertext (60 plaintext + 16 tag) | 76 |
+| Body tag | 16 |
+| Body plaintext | 306, of which post-quantum pieces 32 × n |
+| Device message framing (length 2, `dtype`, `flags`) | 4 |
+| Content object framing (`ver`, `ctype`, `sent_ms`, `parent_count`, `payload_len`) | 13 + 8 per parent |
+
+**Longest text in one bundle.** `289 − 32n − 8p` bytes, with `n` pieces and `p` parents:
+
+| Case | Bytes |
+|---|---|
+| typical: `n = 1`, `p = 1` | **249** |
+| no post-quantum transfer in progress, no parent | 289 |
+| `n = 1`, 4 parents | 225 |
+
+**Pieces per epoch** at one piece per message: header 2, `ek_vector` 36, `ct1` 30, `ct2` 4. Signal's figures, with the MAC, are 3, 36, 30, 5.
+
+**Setup message.** Contact mode 2 751 B = 7 fragment bundles of 393 B, against the HLD's "about 2.4 KB, five bundles" (B1). The parts are:
+
+| Part | Bytes |
+|---|---|
+| header fields | 7 |
+| `EK_A` | 32 |
+| two X-Wing ciphertexts | 2 240 |
+| identity block | 64 |
+| first ratchet envelope | 408 |
+
+**Contact request (final figure, M1a approval note, with C2).** `ContactRequest` = 30 + 4 847 = **4 877 B = 13 fragment bundles**.
+
+- In the 128 KiB reserved-tag quota (HLD §7.4), counting each bundle at 480 B plus the relay store's 64 B item charge (M1a §3.3): `floor(131 072 / (13 × 544))` = **18 requests**.
+- Counting bundle bytes only: 21.
+
+---
+
+## 11. Persistence rule and crash recovery (brief item 8; HLD §13)
+
+- **Outputs.** The pure machine returns its outputs in this order: `Persist { session_id, state, skipped_add, skipped_del, messages, graph }`, then `Send { envelopes }`.
+- **Sending.** The driver writes everything of one `step` in **one** transaction (M1a §2.8), including the outgoing envelopes into `outbox` with their destination devices. It releases envelopes only after the commit returns; an envelope leaves `outbox` when the harness (or, from M2, the router) has taken it.
+- **Receiving.** A burst of incoming envelopes is processed in one transaction, and acknowledged only after the commit.
+- **Crash after commit, before release**: on restart the driver re-sends every `outbox` entry. These are the same bytes, and receivers drop duplicates (§6.3).
+- **Crash before commit**: nothing happened. The user's message is still in the send queue, stored as `message.state = queued` before encryption, and is encrypted again with a new key. A received envelope that was not acknowledged is delivered again and decrypted against the unchanged state.
+- **No key is reused**: a message key exists only between `step` and its commit, and a new step derives a new one.
+- The M1 harness test kills the process at every persist point of a 200-message exchange (brief item 9).
+
+## 12. Amendments to M1a migration 1 (B3; no database exists yet)
+
+- `session`:
+  - drop `hint_cur`, `hint_next` and their indexes;
+  - add `setup_id BLOB NOT NULL UNIQUE`, `status INTEGER NOT NULL`, `last_recv_ms INTEGER NOT NULL DEFAULT 0`.
+- `outbox`: replace `bundle_id` / `bytes CHECK 480` with:
+  - `out_id INTEGER PRIMARY KEY`;
+  - `envelope BLOB NOT NULL CHECK (length(envelope) = 408)`;
+  - `to_account BLOB`, `to_device BLOB`;
+  - `created_ms INTEGER NOT NULL`.
+- New tables:
+  - `seen_setup (setup_id BLOB PRIMARY KEY, until_ms INTEGER NOT NULL)`, `until_ms` = deletion of the named prekey + `PREKEY_FUTURE_SKEW` (C3);
+  - `held_envelope (hash BLOB PRIMARY KEY, envelope BLOB NOT NULL, arrived_ms INTEGER NOT NULL)`;
+  - `fragment (object_id BLOB, idx INTEGER, count INTEGER, total_len INTEGER, data BLOB, arrived_ms INTEGER, PRIMARY KEY (object_id, idx))`;
+  - `pending_content (content_id BLOB PRIMARY KEY, ck_sealed BLOB, content_hash BLOB, content_len INTEGER, count INTEGER, conv_id BLOB, sender_account BLOB, sender_device BLOB, flags INTEGER, arrived_ms INTEGER)`; `content_id` is derived from `CK` (C4);
+  - `pending_edit (conv_id BLOB, message_id BLOB, target BLOB, body BLOB, arrived_ms INTEGER, PRIMARY KEY (conv_id, message_id))`.
+- `skipped_key.epoch`: for classical keys it holds `u64(hk[0..8])` (§5.9).
+- M1a's `create_provisional` takes the `session_id` from the opener instead of drawing it.
+
+---
+
+## 13. Scripts and transcripts (for `docs/briefs/M1-reference.md`)
+
+### 13.1 Deterministic generator
+
+Per device `d` with name `D` (ASCII, for example `"A1"`):
+
+- `key = DERIVE(TEST_DRBG, u64(seed) ‖ D, 32)`;
+- the stream is the ChaCha20 keystream (RFC 8439 block function, 12 B nonce of zeros, block counter from 0), consumed byte by byte in the order of §2.4.
+
+### 13.2 Script file (`*.hps`, UTF-8 text, one directive per line, `#` comments)
+
+```
+hushpeer-m1-script 1
+name <ascii>
+seed <u64>
+now <ms>                                   # start time
+device <D> account <hex32> device_id <hex16> dik_seed <hex32> spk_id <u32> spk_seed <hex32>
+...                                        # one line per device; devices sharing an account id form an account
+<t_ms> setup <D_from> <D_to>               # contact-mode setup (§3)
+<t_ms> invite_setup <D_from> <D_to> psk <hex32> body <hex912>   # invite mode; D_to uses its spk as the invite prekey
+<t_ms> send <D_from> <account_hex32> text <hex>   # fan-out of a Text content object (§7.2) with parents per §8
+<t_ms> deliver <ref> <D_to>                # hand envelope number <ref> to a device
+<t_ms> drop <ref>                          # (documentation only; a dropped envelope is simply never delivered)
+<t_ms> tick <D>                            # session_tick (expiry, §5.9)
+```
+
+- `<ref>` is the 0-based number of an envelope in the order envelopes were emitted by `setup`, `invite_setup` and `send` lines. Fragments, chunks and ratchet messages are numbered alike.
+- A `deliver` may name the same `<ref>` twice (duplication) and in any order (reordering).
+- The script contains no randomness. Loss, reordering and duplication are chosen by whoever writes it.
+- `t_ms` is nondecreasing; a script that breaks this is invalid (C8). `now` is the time before the first line.
+- **Harness knowledge (C8).** Every device knows every device listed in the script as a verified contact: its account, device id and DIK public key (from `dik_seed`), and its SPK (from `spk_id`, `spk_seed`). There are no manifests and no prekey records in scripts, and no identity content is sent.
+- `send` to an account: the recipients are every listed device of that account and every other device of the sender's own account (§7.2). A recipient device with no session emits no envelope and writes `<line> <D> NOSESSION <D_to>` (C8).
+
+### 13.3 Transcript file (`*.hpt`, UTF-8 text)
+
+```
+hushpeer-m1-transcript 1
+script <name> seed <u64>
+<line> <D> EMIT <ref> <envelope hex>                 # every envelope, at emission
+<line> <D> KEY <name> <hex>                          # checkpoint, see below
+<line> <D> RECV <ref> <result>                       # result: ok | dup | held | undecryptable | <reason code of §3.5>
+<line> <D> NOSESSION <D_to>                          # C8
+<line> <D> MSG <message_id hex> <content object hex> # every content object delivered to the graph
+<line> <D> ORDER <conv peer hex> <id hex> <id hex> … # the display order after each script line that changed it
+```
+
+- `<line>` is the 1-based line number, in the script file (comments and blank lines counted), of the line that caused the record. Records appear in the order they occur. All hex is lowercase.
+- **Checkpoints** (`KEY` names):
+  - at setup: `th1`, `k1`, `th`, `sk_ec`, `sk_scka`, `hk_a`, `nhk_b`;
+  - per ratchet message, sender and receiver: `ec_mk`, `pq_mk`, `mk`, `hk`;
+  - per post-quantum epoch key: `pq_epoch_<e>`;
+  - per classical DH step: `rk_ec`;
+  - per pointer: `ck`.
+
+  Secret values appear only in test transcripts.
+
+### 13.4 Harness behaviour *(C8 detail)*
+
+- **No automatic traffic.** The harness sends only what script lines ask for, plus setup re-sends (§3.7 rule 5). No receipts, gap requests, acknowledgements or identity content.
+- **`setup D_from D_to`**: `D_from` runs §3.2 in contact mode against `D_to`'s SPK and DIK, with `F` carrying a `Setup` device message with no content. The setup message is emitted as its fragments, in index order. The session is `initiated`.
+- **`invite_setup`**: the same in invite mode, with the given `psk` and request `body`. The contact request (M1a §6.4, kind single-use, `work_level 0`, `work_nonce 0`, `postage_nonce 0`, invite tag = 8 zero bytes) is fragmented with `obj = 0x02`. The receiving device processes it with §3.4 directly: no postage check, no lanes, no provisional contact.
+- **`send`**: the content object is a Text with `sent_ms = t_ms` and parents per §8 from the sender's graph. The sender records `MSG` for it, then follows §7.2. For each recipient in the order of §7.2 step 3: if that session is `initiated` and at least `SETUP_RESEND` has passed since the setup was last emitted, the setup fragments are emitted again first. Then comes the recipient's ratchet envelope.
+- **`deliver`**, in this order:
+  1. a duplicate (`seen_envelope`) → `RECV dup`;
+  2. a fragment → stored; `RECV held` until the object completes, then the object is processed and the last fragment's `RECV` carries the result;
+  3. a content chunk → `RECV held`; when its Pointer and all chunks are present, the content is delivered (`MSG`);
+  4. a ratchet envelope → `ok`, `undecryptable`, or `held` (§6.5). Held ratchet envelopes are retried, in arrival order, right after any session is established on that device. Each success writes `RECV <ref> ok` with the line number of the delivery that established the session.
+- **`ORDER`** is written for each device and conversation whose order changed during the line, after all other records of that line, devices in script order.
+
+### 13.5 Record order within one operation *(C8 detail)*
+
+- **Encrypting a ratchet message**:
+  1. `pq_epoch_<e>` if `SendKey` produced an epoch key;
+  2. `ec_mk`, `pq_mk`, `mk`, `hk`;
+  3. `EMIT` (for `F`, there is no `EMIT`: it is inside the fragments).
+- **Setup** (sender):
+  1. `th1`, `k1`, `th`, `sk_ec`, `sk_scka`, `hk_a`, `nhk_b`;
+  2. `rk_ec` (from `RatchetInitAliceHE`);
+  3. the records of `F`'s encryption;
+  4. the fragments' `EMIT`.
+- **Setup** (receiver), when the last fragment arrives:
+  1. the same seven keys;
+  2. the records of `F`'s decryption;
+  3. `RECV`.
+- **Decrypting a ratchet message**:
+  1. `rk_ec` (first half of a DH step, if any);
+  2. `ec_mk`, `pq_mk`, `mk`, `hk`;
+  3. `rk_ec` (second half, if any);
+  4. `pq_epoch_<e>` (if `ReceivePieces` produced a key);
+  5. `RECV`;
+  6. `MSG` (if the device message carried content).
+- **Pointer** (sender): `ck` comes before the chunk envelopes' `EMIT`s.
+
+### 13.6 Acceptance (HLD §16 row M1)
+
+- At least 20 scripts (brief M1-R).
+- Each implementation runs every script and writes a transcript.
+- The two transcripts must be byte-identical. The agreed ones are checked in as M1's golden vectors.
+
+---
+
+## 14. Constants (new, ⚑, for `consts.rs` and HLD §17)
+
+| Name | Value | Use |
+|---|---|---|
+| `SKIPPED_KEY_LIFETIME` | 30 d | HLD §6.2 (named here) |
+| `SKIPPED_PER_SESSION_MAX` | 4000 | §5.9 |
+| `PQ_UNSEALED_CHAINS_MAX` | 8 | §5.9 (R3) |
+| `HINT_WINDOW` | 32 | §6.3 |
+| `HELD_ENVELOPES_MAX` | 1000 per device, 72 h | §6.5 |
+| `FRAGMENT_OBJECTS_MAX` | 64 | §6.4 |
+| `FRAGMENT_DATA_LEN` | 393 B | §6.4 |
+| `CONTENT_CHUNK_DATA_LEN` | 370 B | §6.6 |
+| `SESSIONS_PER_PEER_DEVICE` | 2 | §3.7 |
+| `SESSION_RETIRE_AFTER` | 7 d | §3.7 |
+| `SETUP_RESEND` | 10 min | §3.7 |
+| `GAP_REQUEST_DELAY` | 60 s | §8 |
+| `PENDING_EDITS_MAX` | 1000 per conversation | §9.2 |
+| `PQ_PIECE_LEN` | 32 B | A6 |
+| `PQ_PIECES_MAX` | 9 per message | §7.3 |
+
+## 15. Tests, vectors, fuzz targets, benchmarks of M1b
+
+**Golden vectors**:
+
+- setup (both modes);
+- one exchange of 3 messages each way, crossing one post-quantum epoch;
+- every new wire type: `SetupMessage`, ratchet envelope, fragment, content chunk, `DeviceMessage`, `ContentObject` of each type, `SessionState`;
+- Reed-Solomon pieces (§5.4);
+- `KDF_SCKA_*`, `KDF_OK`, `KDF_RK_HE`, `KDF_CK`, `KDF_HYBRID` on fixed inputs.
+
+The agreed Rust/Python transcripts (§13) are the main vectors.
+
+**Property tests** (brief items 1–2):
+
+- **Exchange test**: 10 000 messages, 5 seeds.
+- **Simultaneous start (C5)**: both devices start a session at once and keep replying; both converge on the lower `session_id` and every message is decrypted once.
+- **Forward secrecy and post-compromise security**, stated as windows:
+  - classical: one round trip after the compromise (the next DH step);
+  - post-quantum: after the Braid completes one epoch, which is at least 2 + 36 + 30 + 4 piece-messages across both directions at one piece per message, fewer with more pieces. The test reports the measured messages and round trips for both ratchets.
+
+**Fuzz targets** (seeded, 10 min each in WSL):
+
+- one per new decoder;
+- `receive_envelope`: arbitrary bytes into a receiving device with two established sessions (brief item 10).
+
+**Benchmarks** (brief item 11), desktop and phone core 7 (cores 0–1 as well for the incremental ML-KEM rows, O2):
+
+- header trial decryption per attempt, and for 2000 sessions (HLD: 2 µs / 4 ms);
+- hint lookups per second;
+- encrypt and decrypt of one text message including the database write;
+- setup, both sides;
+- setup message size and the longest single-bundle text;
+- the four incremental ML-KEM calls.

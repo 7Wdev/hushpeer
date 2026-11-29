@@ -134,3 +134,80 @@ Portable is at most 1.2× NEON (decaps) and faster than NEON on cores 0–1 for 
 - Linux, iOS and macOS: type-checked only (see Targets).
 - `simd128` cannot be enabled as a plain feature on a multi-target build (observation 1). Not needed, since `build.rs` enables it.
 - WSL is not installed on this machine. CLAUDE.md suggests WSL for `cargo-fuzz`; this will matter for the M0 fuzz runs.
+
+## Addendum, 2026-11-29: turning NEON off for the whole build (M1 step-0 answer O2)
+
+Question: the ML-KEM Braid needs libcrux's `incremental` ML-KEM API (feature `incremental`). In 0.0.12 that API exists only in a multiplexing form, which picks NEON on aarch64 when the CPU has it; its `portable` instantiation is `pub(crate)`. Can NEON be removed from the build so that the multiplexer can only reach portable code?
+
+**Answer: yes.** Set the environment variable `LIBCRUX_DISABLE_SIMD128=1` for the build. Then the incremental API runs portable code on ARM, and the HLD §4 exception is not needed for NEON. Only the "experimental API" part of the exception remains.
+
+Code: `spikes/libcrux-neon-off/` (outside the workspace; `libcrux-ml-kem =0.0.12` with `mlkem768, std, alloc, incremental`, `libcrux-platform =0.0.4`).
+
+### How it works
+
+- The build scripts of `libcrux-ml-kem 0.0.12`, `libcrux-ml-dsa 0.0.12`, `libcrux-sha3 0.0.12` and `libcrux-intrinsics 0.0.10` all do the same thing on `target_arch = "aarch64"`: they emit `cfg feature="simd128"` unless `LIBCRUX_DISABLE_SIMD128` is `1`, `y` or `Y`. Each declares `rerun-if-env-changed` for it. On x86-64 the variable has no effect; `simd256` has its own `LIBCRUX_DISABLE_SIMD256`, which stays unset.
+- In `libcrux-ml-kem/src/ind_cca/incremental/multiplexing.rs`, with `simd128` off the names used by the NEON branch are imported from `portable` (`#[cfg(not(feature = "simd128"))] use portable::{… as …_neon}`). The runtime test `libcrux_platform::simd128_support()` still returns `true` on the phone, but both branches then call portable code. The `neon` module is not compiled at all.
+- Set for the workspace in `.cargo/config.toml`:
+
+  ```toml
+  [env]
+  LIBCRUX_DISABLE_SIMD128 = "1"
+  ```
+
+  This was tested: with `[env]` in a config file and nothing in the shell, re-using a target directory built without it, cargo rebuilt the four libcrux crates and the NEON symbols were gone.
+
+### Proof of which path runs: symbols in the aarch64 binary
+
+Release builds for `aarch64-linux-android` in WSL (NDK r28c), symbol names counted with `llvm-nm -C`:
+
+| Symbols matching | Default build | `LIBCRUX_DISABLE_SIMD128=1` | Same, set via `.cargo/config.toml [env]` |
+|---|---|---|---|
+| `ind_cca::incremental::neon` | 4 | **0** | **0** |
+| `ind_cca::incremental::portable` | 0 | 4 | 4 |
+| `vector::neon` (any NEON vector code) | 10 | **0** | not counted |
+| `libcrux_sha3::simd…` / `simd128` | 6 | **0** | not counted |
+
+A runtime test cannot see which path ran: the CPU check says `true` either way, and the outputs are identical. Proposal for `hp-crypto`:
+
+1. A build-script guard. On `target_arch = "aarch64"`, `hp-crypto/build.rs` fails the build unless `LIBCRUX_DISABLE_SIMD128 == "1"` (with `rerun-if-env-changed`). Because cargo gives every build script of one build the same environment, the guard sees what libcrux's build scripts see.
+2. A symbol check in the M1 acceptance. Run `llvm-nm -C` on the phone test binary and require zero `::neon` symbols from `libcrux_*`, with the output in the report.
+
+### Equivalence and timings on the phone
+
+Galaxy S25 Ultra, Android 17. For each of 1000 random seeds the spike checks five things:
+
+- `KeyPairBytes::from_seed(seed)` gives the same encapsulation key as one-shot `generate_key_pair(seed)` (`ek` = `pk2` ‖ first 32 B of `pk1`).
+- `validate_pk_bytes` accepts it.
+- `encapsulate1` + `encapsulate2` with randomness `m` give the same ciphertext (`ct1` ‖ `ct2`) and shared secret as one-shot `encapsulate(ek, m)`.
+- `decapsulate_incremental_key` gives the same shared secret.
+- One-shot `decapsulate` agrees.
+
+Result: **0 mismatches in all four runs** (two builds × two core sets).
+
+Medians of 9 runs of 2000 calls, µs (lower is better):
+
+| Operation | NEON, core 7 | **portable, core 7** | NEON, core 0 | **portable, core 0** |
+|---|---|---|---|---|
+| `KeyPairBytes::from_seed` (keygen) | 12.89 | **15.61** | 27.93 | **28.16** |
+| `encapsulate1` | 10.42 | **14.31** | 22.65 | **25.99** |
+| `encapsulate2` | 0.44 | **1.73** | 1.01 | **3.11** |
+| `decapsulate_incremental_key` | 7.83 | **16.12** | 16.41 | **27.25** |
+| `validate_pk_bytes` | 2.89 | **2.22** | 5.89 | **3.88** |
+| one-shot `portable::encapsulate` (the M0 path) | 21.79 | 17.63 | 31.25 | 32.52 |
+
+- Portable costs at most about 8 µs more per call on core 7. The Braid does one keygen, one `encapsulate1`, one `encapsulate2` and one decapsulation per epoch, over tens of messages, so this is negligible.
+- The one-shot row is the same code in both builds; its spread (17.6–21.8 µs on core 7) is run-to-run noise on the phone.
+- "Core 0" means `taskset 01`, a single core of the 0–1 pair. The full `hp-bench` rows for the incremental calls (cores 7 and 0–1) come with the M1 build, as O2 asks.
+
+The equivalence was checked on the phone only. The desktop uses AVX2, which the HLD allows, and `hp-crypto` will repeat the check in its tests on every target.
+
+### What libcrux says about verification of the incremental code
+
+- **README** (`libcrux-ml-kem 0.0.12`), on the `incremental` feature: "An experimental API, which allows for incremental encapsulation". Its verification section says "the portable and AVX2 code for field arithmetic, NTT polynomial arithmetic, serialization, and the generic code for high-level algorithms is formally verified" and points to `proofs/verification_status.md`. That file is not in the published crate.
+- **`proofs/verification_status.md`** at tag `libcrux-ml-kem-v0.0.12` of `cryspen/libcrux` (Apache-2.0; SHA-256 `32d59d0bee08863828434add5cabfeff9a8f006b25ac1e2c142e8f8e82bc7dfe`). It lists generic modules, including `ind_cca` (27 functions, 26 proved correct), plus portable, AVX2 and NEON vector modules. **It has no row for the incremental module** (`ind_cca/incremental.rs`, `incremental/multiplexing.rs`). The portable vector arithmetic underneath is listed as verified.
+- So the verification of the incremental API is **not stated**. This goes on the audit list.
+- The same table also shows generic modules with partial or no proofs: `ind_cpa` 0/21, `sampling` 0/5, `matrix` 0/5 correct, `serialize` 2/20. Those modules are under the one-shot API M0 uses too. HLD §4 says "ML-KEM is verified end to end"; by this table that is stronger than libcrux's own status file claims, which calls itself "a rough guide". This is reported, not changed.
+
+### Cleanup
+
+Phone: `/data/local/tmp/neon-default` and `neon-off` removed; `/data/local/tmp` again holds only files that predate these sessions. WSL: `~/neonoff` left for reuse.

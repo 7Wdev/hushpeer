@@ -1,0 +1,19 @@
+[package]
+name = "sqlcipher-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Spike S5 (M1 brief, step 0): does rusqlite with bundled SQLCipher build on Windows (MSVC),
+# Linux and aarch64-linux-android, and how fast are WAL + secure_delete writes and point reads?
+# Outside the workspace on purpose.
+
+[workspace]
+
+[dependencies]
+# bundled-sqlcipher-vendored-openssl: SQLCipher's crypto provider is OpenSSL's libcrypto,
+# compiled from source (openssl-src) and linked statically, so no system OpenSSL is needed.
+rusqlite = { version = "=0.43.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[profile.release]
+opt-level = 3

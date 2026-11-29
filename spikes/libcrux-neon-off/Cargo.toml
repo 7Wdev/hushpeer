@@ -1,0 +1,18 @@
+[package]
+name = "libcrux-neon-off"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# M1 step-0 answer O2: can NEON be turned off for the whole build, so that libcrux's
+# incremental ML-KEM API (multiplexed only) runs portable code on aarch64?
+# Build once with and once without LIBCRUX_DISABLE_SIMD128=1. Outside the workspace on purpose.
+
+[workspace]
+
+[dependencies]
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768", "std", "alloc", "incremental"] }
+libcrux-platform = "=0.0.4"
+
+[profile.release]
+opt-level = 3
