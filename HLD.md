@@ -508,6 +508,7 @@ Routing never sees an account or device identifier. It sees 8-byte **tags**:
 
 ```
 device tag   = BLAKE3-keyed(tag_key_A,  "dev"  ‖ device_id ‖ epoch)[..8]
+account tag  = BLAKE3-keyed(tag_key_A,  "acct" ‖ epoch)[..8]             (content chunks only, §8.4)
 mailbox tag  = BLAKE3-keyed(mbox_key_A_i, "mbox" ‖ epoch)[..8]          (i = mailbox index, §8.4)
 group tag    = BLAKE3-keyed(group_tag_key, "grp" ‖ epoch)[..8]          group_tag_key = KDF(group_secret, "tag")
 invite tag, reply tag   constant for the life of one invite (§5.3)
@@ -553,7 +554,7 @@ For each bundle a carrier holds, on meeting neighbour N (exact decision order, c
 4. **Spray**: if `copies > 1`, give N half (binary spray, initial 8 copies, 12 for the highest priority).
 5. **Focus**: with one copy left, hand it over if N's heard sketch shows a more recent encounter with any of the bundle's tags than the carrier's own.
 
-**Mailboxes (D20).** Mailbox duty is automatic and mutual: being someone's contact means holding messages for them when asked, with no prompt on either side. Each account's app picks up to 5 mailbox contacts by uptime and encounter frequency and re-evaluates the choice daily; the user can exclude specific contacts from being their mailbox but cannot refuse to serve. A device stops accepting new owners when its total mailbox storage reaches `MAILBOX_TOTAL_CAP`; the asking account then picks another contact. The account gives each mailbox i a key `mbox_key_i` and gives all its contacts the list of `mbox_key`s. Senders put the device tag plus up to 3 mailbox tags (and for groups the group tag) in the bundle's 5 tag slots. A mailbox stores bundles for up to 30 days within a per-owner quota (100 MB), re-derives current tags, and hands over on encountering the owner by any link or over the internet. Carriers cannot tell mailbox tags from device tags. Senders choose **different mailboxes per copy** for redundancy (D5).
+**Mailboxes (D20).** Mailbox duty is automatic and mutual: being someone's contact means holding messages for them when asked, with no prompt on either side. Each account's app picks up to 5 mailbox contacts by uptime and encounter frequency and re-evaluates the choice daily; the user can exclude specific contacts from being their mailbox but cannot refuse to serve. A device stops accepting new owners when its total mailbox storage reaches `MAILBOX_TOTAL_CAP`; the asking account then picks another contact. The account gives each mailbox i a key `mbox_key_i` and gives all its contacts the list of `mbox_key`s. Senders put the device tag plus up to 3 mailbox tags (and for groups the group tag) in the bundle's 5 tag slots. A mailbox stores bundles for up to 30 days within a per-owner quota (100 MB), re-derives current tags, and hands over on encountering the owner by any link or over the internet. Carriers cannot tell mailbox tags from device tags. Senders choose **3 of the recipient's mailboxes per bundle** for redundancy (D5); spray copies of one bundle are identical bytes, so the choice is per bundle, not per copy. Content chunks of a large message are addressed to the recipient account's **account tag** (one tag that all of its devices listen for) and its mailbox tags, so every device receives them directly.
 
 **Budgets and abuse control.**
 
