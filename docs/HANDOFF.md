@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-29 (implementor: M2 step 0 done, port exact, A1 reproduced; four findings on the ack design (decision 5) reported to the orchestrator; waiting before the spec; uncommitted).
+Last updated: 2026-11-29 (orchestrator: M2 step 0 accepted and answered in `docs/spec/M2-step0-answers.md`; the implementor is writing the M2 spec; committed and pushed).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -120,7 +120,7 @@ The human owner relays between the two and makes product decisions. When the imp
     - Sending a text costs two commits (step, then outbox release): about 1.9 ms on the desktop.
   - **M1 accepted by the orchestrator (2026-11-29).** Rust and Python transcripts are byte-identical on all 20 scripts (`docs/spec/m1-scripts/transcripts.sha256`). D9 and D10 are met: `engine_state` stays 2–19 KB after 10 000 messages, and superseded keys are wiped within 1 s. The final full crash test (Windows) and the Linux tests pass on 0de7104. Deferred: the phone benchmarks (open item 10).
 - **M2 (`hp-sim`, `hp-route`)**: brief `docs/briefs/M2-route-sim.md`.
-  - **Step 0: done; stopped for the orchestrator.** Report: `docs/reports/M2-step0.md`.
+  - **Step 0: done and answered.** Report: `docs/reports/M2-step0.md`; answers (binding): `docs/spec/M2-step0-answers.md` (chunks unacknowledged, symmetric verified ack exchange, ack expiry from the held bundle, fragment ack secrets). HLD §6.5 and §8.4 and ALGORITHMS §3 and §4.1 are updated.
     - The spike did not build as checked in (no `[workspace]` table); fixed. A `trace-hash` mode was added.
     - `final` reproduces every A1 number of ALGORITHMS §0.1 exactly; two runs are identical.
     - `crates/hp-sim` (new) holds the ported trace generator (`model.rs`). Its contact-trace BLAKE3 equals the spike's for all six A1 traces, on Windows and Linux (`tests/port.rs`).
@@ -136,14 +136,14 @@ The human owner relays between the two and makes product decisions. When the imp
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-1. **Implementor, M2 step 0: done** (`docs/reports/M2-step0.md`), waiting for the orchestrator's decisions on the four ack findings. Then the spec `docs/spec/M2-route-sim.md`, which stops for approval. The prompt that started step 0:
+1. **Implementor, M2 spec** (sent 2026-11-29): write `docs/spec/M2-route-sim.md` per brief step 1 with `docs/spec/M2-step0-answers.md`, then stop for the orchestrator's approval. The prompt that started step 0:
 
 ```
 M1 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M2-route-sim.md, and do step 0 of the brief. Report to the orchestrator (session "orch") before writing the spec. Do not commit; the orchestrator commits.
 ```
 
 2. **Reference session:** idle. M2 has no independent reference (its results are statistical).
-3. **Orchestrator** reviews step 0, then the M2 spec.
+3. **Orchestrator** reviews the M2 spec.
 4. **Phone benchmarks** (open item 10): when the phone is back on adb, run the deferred M1b rows on core 7.
 
 ## Open items the next people must know
