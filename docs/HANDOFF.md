@@ -19,7 +19,7 @@ A serverless, post-quantum, mesh messenger in Rust for Android, iOS, Windows, Li
 | `docs/spec/` | Per-milestone specifications written by the implementor and approved by the owner. |
 | `docs/reports/` | The implementor's report per milestone, with real command output (`M0.md`, `M1a.md`, `M1.md`), and the reference session's `M1-reference.md`. |
 | `docs/spikes/`, `spikes/` | Throw-away prototypes and their results. |
-| `docs/handoff/transcripts/` | Readable exports of the two working sessions so far (what was asked and answered; tool output omitted). Decisions the owner made through multiple-choice prompts do not appear there; they are recorded in `HLD.md` §1.1. |
+| `docs/handoff/transcripts/` | Readable exports of the three working sessions (`orchestrator.md`, `implementor.md`, `reference.md`): what was asked and answered; tool output omitted. Regenerate with `docs/handoff/export_transcript.py` (usage in the file; the session logs are in `~/.claude/projects/`). Decisions the owner made through multiple-choice prompts appear only as their results in `HLD.md` §1.1 and the approval files. |
 
 ## How the work is organised
 
