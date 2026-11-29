@@ -40,7 +40,7 @@ SEEDS = {
 }
 
 # route_msg: the target reads the msg_type first.
-ROUTE_MSG_SEEDS = [("route_hello.hex", 1), ("route_ack_offer.hex", 2), ("route_ack_request.hex", 3), ("route_ack_reply.hex", 4), ("route_interest.hex", 5), ("route_summary.hex", 6), ("route_sketch_reply.hex", 8), ("route_reach.hex", 9), ("route_ack_push.hex", 10)]
+ROUTE_MSG_SEEDS = [("route_hello.hex", 1), ("route_ack_offer.hex", 2), ("route_ack_request.hex", 3), ("route_ack_reply.hex", 4), ("route_interest.hex", 5), ("route_summary.hex", 6), ("route_sketch_reply.hex", 8), ("route_reach.hex", 9), ("route_ack_push.hex", 10), ("route_gateway_ids.hex", 11)]
 
 # ratchet_body: the target reads the piece count first.
 BODY_N_SEEDS = [("ratchet_body.hex", 3)]

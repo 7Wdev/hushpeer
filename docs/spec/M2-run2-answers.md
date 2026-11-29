@@ -38,3 +38,14 @@ Report delivered and tx per message for each, and the per-seed delivered counts.
 ## Next
 
 Implement F1, run F2, then re-run A1 and send the same tables as before. Continue the remaining checks (2, 3, 4, 5, 6, 9, 10), the benchmarks and the fuzz re-runs meanwhile.
+
+## Outcome of F2 (checkpoint 4, 2026-11-30)
+
+- (5), the spike's sketch: 95.8%. It does not close the gap, so the sketch structure stays as ALGORITHMS §2 describes it.
+- (6), an exact summary vector: no effect.
+- (7), keep the last copy: **98.2% delivered at 32.0 tx/msg**. It closes the gap within the tx gate, so it is now the production rule for case D (`RouteParams::production()`, pinned by a test). ALGORITHMS §4.2 case D is updated.
+- F1 restores most of the online loss: at 30% online, 99.1% delivered and 25.4 tx/msg, before (7).
+
+## F3. Pre-decided fallback for the 30%-online tx gate
+
+If the A1 re-run with (7) exceeds 25 tx/msg at 30% online, case G costs a spray token. A G hand-over decrements `x.copies` when it is above 1, and never drops the last copy. G is the largest case online (8.5/msg at 30%), and it hands a copy to every uplink neighbour in turn. Adopt that rule, re-run 10% and 30%, and report both rules side by side. If 30% still misses with F3, report; do not tune further.

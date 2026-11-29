@@ -16,3 +16,6 @@ hp-wire = { workspace = true }
 hp-route = { workspace = true, features = ["sim"] }
 hp-session = { workspace = true, features = ["testkit"] }
 rand_core = { workspace = true }
+
+[dev-dependencies]
+hp-crypto = { workspace = true, features = ["test-rng"] }

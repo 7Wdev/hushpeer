@@ -273,6 +273,7 @@ The exchange repeats on a standing link when the ack table gained entries (§6.6
 | `0x08` | `SketchReply` | `4 × (period u64 ‖ PositionSet (b = 14, or 13 on S))` | newest first |
 | `0x09` | `Reach` (`R1`) | `period u64 ‖ PositionSet (b = 14)` | §9 |
 | `0x0A` | `AckPush` *(E1)* | `n u16 ‖ n × secret (16)` | `n ≤ ACK_PUSH_MAX` |
+| `0x0B` | `GatewayIds` *(F1)* | `n u16 ‖ n × bundle_id (16)` | `1 ≤ n ≤ GATEWAY_IDS_MAX` (64) |
 | other | — | rejected | |
 
 Every decoder rejects trailing bytes, out-of-range counts, `m_bits` not a multiple of 8 or outside `64..=SUMMARY_MAX·10` rounded, and unknown versions.
@@ -326,7 +327,8 @@ P  purge     ack_commit(x) ∈ A.acks  or  stored_expiry(x) ≤ now       → de
              (stored_expiry: the header expiry, or for a mailbox copy arrival + 30 d, C3)
 S  skip      x ∈ B.summary (Bloom test)  or  x.received_from = this link  or  now < x.eligible_at
 D  deliver   some tag ∈ B.I  and not mine(x)
-               → send x with copies 1;  x.copies > 1 ? x.copies −= 1 : delete x
+               → send x with copies 1;  x.copies > 1 ? x.copies −= 1 : keep x   (F2 (7): the last copy
+                 stays until its ack or its expiry; a carrier cannot tell a mailbox from the recipient)
 D' mailbox   A holds x as mailbox for owner o, and (§7.6, C2):
                per-device x (slot 0 = a device tag of o's device d, any of the last 31 epochs):
                  B.I contains d's current device tag  → send x with copies 1; keep x until its ack or its mailbox expiry
@@ -347,7 +349,7 @@ F  focus     x.copies = 1  and not mine(x)
 H  hold      otherwise
 ```
 
-- **Terminal copies** *(E2)*: a foreign bundle received over radio by an online device (one whose link-up announced `uplink`) is flagged `via_gateway`. Such a copy takes part only in the oracle exchange (§12.6) and in case D; L, G, R and F never apply to it. *Reading:* the receiver cannot tell case G from the other cases on the wire, so every such bundle is flagged.
+- **Terminal copies** *(E2, corrected by F1)*: before its case-G transfers on a link, the sender queues `GatewayIds` listing their `bundle_id`s (at plan time in chunks of 64; a G decided later without an announcement gets its own `GatewayIds` first). The receiver flags only listed bundles `via_gateway`. Such a copy takes part only in the oracle exchange (§12.6) and in case D; L, G, R and F never apply to it. Unlisted copies are ordinary. A listed id that never arrives is ignored. The frame `flags` byte stays reserved.
 - **P with gossip** *(E1)*: case P and admission also refuse a bundle whose commit is in the gossip table.
 - **`hops_left`**: a transfer by D, L, G, R or F sends `hops_left − 1`. A bundle with `hops_left = 0` is sent only by D and D'.
 - **Effect timing.** A case's effect on `copies`, deletion and flags happens when the bundle frame is sent within the budget (§6.5). A transfer still queued when the link drops has no effect.
@@ -635,6 +637,7 @@ hp-sim scale     [--devices 2000]
 | `MAILBOX_HOLD_EPOCHS` | 31 | §3.3, C4 |
 | `ACK_PUSH_MAX` | 64 | §4.4, E1 |
 | `ACK_GOSSIP_MAX` | 20 000 | §16, E1 |
+| `GATEWAY_IDS_MAX` | 64 | §7.2, F1 |
 | `ACK_TABLE_MAX` | 50 000 | §4.3 (ALGORITHMS §6) |
 | `ACK_OFFER_MAX` | 400 | §4.4 |
 | `ACK_REQUESTS_MAX` | 64 per contact | §4.4 |
@@ -714,3 +717,17 @@ Sim-only values, which live in `hp-sim` and not in `consts.rs`: `SIM_BT_BYTES_PE
 4. case F allowed back over the link the bundle came from (no `received_from` skip).
 
 Results are reported in `docs/reports/M2.md`. The production code changes only after the orchestrator's decision.
+
+## 17. Amendments after the second A1 run (`docs/spec/M2-run2-answers.md`)
+
+**F1.** `GatewayIds` (§6.2, §7.2) replaces the E2 reading. Only listed copies are terminal.
+
+**F2.** Three sim-only diagnostics, at 0 % online with gossip acks, seeds 1–3:
+
+| Diagnostic | Delivered | Tx per message |
+|---|---|---|
+| (5) the spike's timestamped sketch | 95.8 % | 27.0 |
+| (6) an exact summary vector | 95.4 % | 25.4 |
+| (7) case D keeps the last copy | 98.2 % | 32.0 |
+
+Under the fixed decision rule, **(7) is the production rule for case D** (§7.2): a carrier keeps its last copy after a case-D hand-over until it sees the ack or the copy expires. (5) did not close the gap, so ALGORITHMS §2's four-bucket sketch stays. The diagnostics (5) and (6) remain sim-only switches.

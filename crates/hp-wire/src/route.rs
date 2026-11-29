@@ -2,7 +2,7 @@
 //! messages of the contact procedure, and their carriage in link-control frames.
 
 use crate::codec::Reader;
-use crate::consts::{ACK_COMMIT_LEN, ACK_OFFER_MAX, ACK_PUSH_MAX, ACK_REQUESTS_MAX, ACK_SECRET_LEN, BLOOM_BITS_PER_ITEM, POSITION_SET_DENSE_MAX, ROUTE_MSG_PARTS_MAX, SUMMARY_MAX};
+use crate::consts::{ACK_COMMIT_LEN, ACK_OFFER_MAX, ACK_PUSH_MAX, GATEWAY_IDS_MAX, ACK_REQUESTS_MAX, ACK_SECRET_LEN, BLOOM_BITS_PER_ITEM, POSITION_SET_DENSE_MAX, ROUTE_MSG_PARTS_MAX, SUMMARY_MAX};
 use crate::error::{ErrorKind, Field, Result, WireError};
 
 fn oor(f: Field, at: usize) -> WireError {
@@ -307,6 +307,8 @@ pub mod msg_type {
     pub const REACH: u8 = 0x09;
     /// E1: secrets the peer's offer lacks.
     pub const ACK_PUSH: u8 = 0x0A;
+    /// F1: bundle ids the following case-G transfers carry.
+    pub const GATEWAY_IDS: u8 = 0x0B;
 }
 
 /// `Hello` (spec §6.2), 16 B.
@@ -337,6 +339,8 @@ pub enum RouteMsg {
     Reach { period: u64, set: PositionSet },
     /// Verifiable ack gossip (run-1 answer E1): `n u16 ‖ n × secret (16)`.
     AckPush(Vec<[u8; ACK_SECRET_LEN]>),
+    /// The bundles of the following case-G transfers (run-2 answer F1): `n u16 ‖ n × id (16)`.
+    GatewayIds(Vec<[u8; 16]>),
 }
 
 impl RouteMsg {
@@ -353,6 +357,7 @@ impl RouteMsg {
             Self::SketchReply(_) => SKETCH_REPLY,
             Self::Reach { .. } => REACH,
             Self::AckPush(_) => ACK_PUSH,
+            Self::GatewayIds(_) => GATEWAY_IDS,
         }
     }
 
@@ -424,6 +429,15 @@ impl RouteMsg {
                     v.extend_from_slice(x);
                 }
             }
+            Self::GatewayIds(ids) => {
+                if ids.is_empty() || ids.len() > GATEWAY_IDS_MAX as usize {
+                    return Err(oor(Field::ItemCount, 0));
+                }
+                v.extend_from_slice(&(ids.len() as u16).to_be_bytes());
+                for x in ids {
+                    v.extend_from_slice(x);
+                }
+            }
             Self::SketchRequest => {}
             Self::SketchReply(b) => {
                 for (period, set) in b.iter() {
@@ -492,6 +506,13 @@ impl RouteMsg {
                     return Err(oor(Field::ItemCount, 0));
                 }
                 Self::AckPush((0..n).map(|_| r.array::<ACK_SECRET_LEN>().copied()).collect::<Result<_>>()?)
+            }
+            msg_type::GATEWAY_IDS => {
+                let n = r.u16()?;
+                if n == 0 || u32::from(n) > GATEWAY_IDS_MAX {
+                    return Err(oor(Field::ItemCount, 0));
+                }
+                Self::GatewayIds((0..n).map(|_| r.array::<16>().copied()).collect::<Result<_>>()?)
             }
             msg_type::SKETCH_REQUEST => Self::SketchRequest,
             msg_type::SKETCH_REPLY => {

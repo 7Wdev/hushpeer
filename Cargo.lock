@@ -3583,6 +3583,7 @@ dependencies = [
  "hp-crypto",
  "hp-identity",
  "hp-platform",
+ "hp-route",
  "hp-session",
  "hp-store",
  "hp-wire",
