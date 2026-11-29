@@ -199,17 +199,179 @@ fn main() {
                                         app.chats_menu_open = false;
                                         cx.notify();
                                     }
-                                    "context" => {
+                                    "context" | "context-out" => {
+                                        app.mobile_in_chat = true;
                                         if let Some(mid) = app
                                             .store
                                             .conv(app.active_conv)
-                                            .and_then(|c| c.messages.last().map(|m| m.msg_id()))
+                                            .and_then(|c| {
+                                                c.messages
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|m| m.is_outgoing() && m.kind() == MsgKind::Regular)
+                                                    .or_else(|| c.messages.iter().rev().find(|m| m.is_outgoing()))
+                                                    .or_else(|| c.messages.last())
+                                                    .map(|m| m.msg_id())
+                                            })
                                         {
                                             app.open_context_menu(
                                                 mid,
-                                                gpui::point(px(680.0), px(340.0)),
+                                                gpui::point(px(220.0), px(250.0)),
                                                 cx,
                                             );
+                                        }
+                                    }
+                                    "context-in" => {
+                                        app.mobile_in_chat = true;
+                                        if let Some(mid) = app
+                                            .store
+                                            .conv(app.active_conv)
+                                            .and_then(|c| {
+                                                c.messages
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|m| !m.is_outgoing() && m.kind() == MsgKind::Regular)
+                                                    .map(|m| m.msg_id())
+                                            })
+                                        {
+                                            app.open_context_menu(
+                                                mid,
+                                                gpui::point(px(200.0), px(280.0)),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    "edit-msg" => {
+                                        app.mobile_in_chat = true;
+                                        if let Some(mid) = app
+                                            .store
+                                            .conv(app.active_conv)
+                                            .and_then(|c| {
+                                                c.messages
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|m| m.is_outgoing() && m.kind() == MsgKind::Regular)
+                                                    .or_else(|| c.messages.iter().rev().find(|m| m.is_editable()))
+                                                    .map(|m| m.msg_id())
+                                            })
+                                        {
+                                            app.start_edit_message(mid, window, cx);
+                                        }
+                                    }
+                                    "edited-fwd" => {
+                                        app.mobile_in_chat = true;
+                                        let active = app.active_conv;
+                                        let wrap_w = app.current_wrap_width();
+                                        if let Some(mid) = app
+                                            .store
+                                            .conv(active)
+                                            .and_then(|c| {
+                                                c.messages
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|m| m.is_outgoing() && m.kind() == MsgKind::Regular)
+                                                    .or_else(|| c.messages.iter().rev().find(|m| m.is_editable()))
+                                                    .map(|m| m.msg_id())
+                                            })
+                                        {
+                                            let _ = app.store.edit_message(
+                                                active,
+                                                mid,
+                                                "Soundcheck starts at 8:30 PM — bring earplugs!",
+                                                wrap_w,
+                                            );
+                                            let old_len = app.store.conv(active).map_or(0, |c| c.messages.len());
+                                            let created = app.store.forward_message(active, mid, &[active], wrap_w);
+                                            if let Some(idx) = app
+                                                .store
+                                                .conv(active)
+                                                .and_then(|c| c.find_msg_index(mid))
+                                            {
+                                                app.timeline_list.remeasure_items(idx..(idx + 1));
+                                            }
+                                            if !created.is_empty() {
+                                                let (_, fwd_mid) = created[0];
+                                                let _ = app.store.edit_message(
+                                                    active,
+                                                    fwd_mid,
+                                                    "Soundcheck starts at 8:30 PM — bring earplugs! (updated)",
+                                                    wrap_w,
+                                                );
+                                                if old_len > 0 {
+                                                    app.timeline_list.remeasure_items((old_len - 1)..old_len);
+                                                }
+                                                app.timeline_list.splice(old_len..old_len, created.len());
+                                                app.timeline_list.scroll_to_end();
+                                            }
+                                            cx.notify();
+                                        }
+                                    }
+                                    "forward-dialog" => {
+                                        app.mobile_in_chat = true;
+                                        if let Some(mid) = app
+                                            .store
+                                            .conv(app.active_conv)
+                                            .and_then(|c| {
+                                                c.messages
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|m| m.kind() == MsgKind::Regular)
+                                                    .map(|m| m.msg_id())
+                                            })
+                                        {
+                                            app.open_forward_dialog(mid, cx);
+                                            if let Some(target) = app
+                                                .store
+                                                .convs
+                                                .iter()
+                                                .find(|c| c.id != app.active_conv && c.can_user_send(app.store.me))
+                                                .map(|c| c.id)
+                                            {
+                                                app.toggle_forward_conv(target, cx);
+                                            }
+                                        }
+                                    }
+                                    "read-by-dialog" => {
+                                        app.mobile_in_chat = true;
+                                        if let Some(mid) = app
+                                            .store
+                                            .conv(app.active_conv)
+                                            .and_then(|c| {
+                                                c.messages
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|m| m.is_outgoing() && m.kind() == MsgKind::Regular)
+                                                    .or_else(|| c.messages.iter().rev().find(|m| m.is_outgoing()))
+                                                    .map(|m| m.msg_id())
+                                            })
+                                        {
+                                            app.open_read_receipts_dialog(mid, cx);
+                                        }
+                                    }
+                                    "double-tap-heart" => {
+                                        app.mobile_in_chat = true;
+                                        if let Some(mid) = app
+                                            .store
+                                            .conv(app.active_conv)
+                                            .and_then(|c| {
+                                                c.messages
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|m| {
+                                                        !m.is_outgoing()
+                                                            && m.kind() == MsgKind::Regular
+                                                            && !m.has_reactions()
+                                                    })
+                                                    .or_else(|| {
+                                                        c.messages
+                                                            .iter()
+                                                            .rev()
+                                                            .find(|m| !m.is_outgoing() && m.kind() == MsgKind::Regular)
+                                                    })
+                                                    .map(|m| m.msg_id())
+                                            })
+                                        {
+                                            app.trigger_double_tap_heart(mid, cx);
                                         }
                                     }
                                     "info" | "info-group" => {

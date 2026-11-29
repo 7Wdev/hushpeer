@@ -180,6 +180,45 @@ pub fn render_floating_composer(
                 .into_any_element();
         }
     }
+    let active_edit = app.editing_msg.and_then(|(ecid, emid)| {
+        if ecid != app.active_conv {
+            return None;
+        }
+        conv.and_then(|c| c.find_msg_index(emid).map(|idx| &c.messages[idx]))
+            .map(|m| {
+                let raw = app.store.arena.get(m.text_span());
+                let snippet = summarize_message_preview(m.kind(), raw);
+                let is_media = m.kind() == hushpeer_core::MsgKind::MediaAttachment;
+                (snippet, is_media)
+            })
+    });
+    let is_editing = active_edit.is_some();
+    let is_editing_media = active_edit.as_ref().is_some_and(|(_, m)| *m);
+    let edit_t = motion::token_value(
+        "edit-banner-t",
+        if is_editing { 1.0 } else { 0.0 },
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
+    let edit_alpha = motion::token_value(
+        "edit-banner-a",
+        if is_editing { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+    let edit_display = active_edit
+        .map(|(snippet, _)| snippet)
+        .or_else(|| {
+            if edit_t > 0.02 {
+                app.last_edit_preview.clone()
+            } else {
+                None
+            }
+        });
+
     let active_reply = app.reply_to.and_then(|rid| {
         conv.and_then(|c| c.find_msg_index(rid).map(|idx| (c, idx)))
             .map(|(c, idx)| {
@@ -270,18 +309,23 @@ pub fn render_floating_composer(
     .clamp(0.0, 1.0);
 
     let has_text = !app.composer_state.read(cx).value().trim().is_empty();
-    let can_send = has_text || !app.staged_attachments.is_empty();
+    let can_send = if is_editing {
+        has_text || is_editing_media
+    } else {
+        has_text || !app.staged_attachments.is_empty()
+    };
     let spatial = motion::curve(MotionToken::FastSpatial);
     let stack_max_w = (pane_w - 32.0).clamp(260.0, 680.0);
 
     let toolbar_row: AnyElement = if let Some(rec) = &app.voice_recording {
         render_voice_recording_toolbar(rec, pane_w, window, cx)
     } else {
-        render_normal_floating_toolbar(app, pane_w, can_send, cx)
+        render_normal_floating_toolbar(app, pane_w, can_send, is_editing, cx)
     };
 
     let show_emoji = emoji_t > 0.015 || emoji_spring > 0.015;
     let show_media = media_t > 0.015;
+    let show_edit = edit_t > 0.015 && edit_display.is_some();
     let show_reply = reply_t > 0.015 && reply_display.is_some();
 
     div()
@@ -296,7 +340,11 @@ pub fn render_floating_composer(
         .gap(px(8.0))
         // Floating Popover Stack above the Toolbar
         .when(
-            show_reply || !app.staged_attachments.is_empty() || show_emoji || show_media,
+            show_edit
+                || show_reply
+                || !app.staged_attachments.is_empty()
+                || show_emoji
+                || show_media,
             |outer| {
                 outer.child(
                     div()
@@ -341,6 +389,81 @@ pub fn render_floating_composer(
                                     .child(render_media_hub(app, pane_w, cx)),
                             )
                         })
+                        // Bi-Directional Spring Editing Message Banner
+                        .when(show_edit, |d| {
+                            if let Some(snippet) = edit_display {
+                                let lift = ((1.0 - edit_t) * 14.0).clamp(-6.0, 18.0);
+                                let edit_sym = Symbol::named("edit").unwrap_or(Symbol::MORE_VERT);
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .w_full()
+                                        .gap(px(10.0))
+                                        .px(px(14.0))
+                                        .py(px(9.0))
+                                        .mb(px(-lift))
+                                        .opacity(edit_alpha)
+                                        .rounded(px(18.0))
+                                        .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                                        .border_1()
+                                        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.5))
+                                        .shadow(elevation::level(3))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(3.5))
+                                                .h(px(28.0))
+                                                .rounded_full()
+                                                .bg(color(ColorRole::PRIMARY)),
+                                        )
+                                        .child(
+                                            gpui_kit_material::icons::Icon::from(edit_sym)
+                                                .size(px(18.0))
+                                                .color(color(ColorRole::PRIMARY)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(color(ColorRole::PRIMARY))
+                                                        .child("Editing message"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .text_size(px(12.5))
+                                                        .text_color(color(
+                                                            ColorRole::ON_SURFACE_VARIANT,
+                                                        ))
+                                                        .child(crate::render_flag_text(snippet)),
+                                                ),
+                                        )
+                                        .child(
+                                            IconButton::new(
+                                                "cancel-edit",
+                                                Symbol::CLOSE,
+                                                "Cancel editing (Esc)",
+                                            )
+                                            .variant(IconButtonVariant::Standard)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.cancel_edit_message(window, cx);
+                                            })),
+                                        ),
+                                )
+                            } else {
+                                d
+                            }
+                        })
                         // Bi-Directional Spring Reply Quote Banner
                         .when(show_reply, |d| {
                             if let Some((sender, snippet)) = reply_display {
@@ -351,6 +474,7 @@ pub fn render_floating_composer(
                                         .items_center()
                                         .justify_between()
                                         .w_full()
+                                        .gap(px(10.0))
                                         .px(px(14.0))
                                         .py(px(9.0))
                                         .mb(px(-lift))
@@ -359,9 +483,15 @@ pub fn render_floating_composer(
                                         .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
                                         .border_1()
                                         .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.5))
-                                        .border_l_4()
-                                        .border_color(color(ColorRole::PRIMARY))
                                         .shadow(elevation::level(3))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(3.5))
+                                                .h(px(28.0))
+                                                .rounded_full()
+                                                .bg(color(ColorRole::PRIMARY)),
+                                        )
                                         .child(
                                             div()
                                                 .flex()
@@ -1622,6 +1752,7 @@ fn render_normal_floating_toolbar(
     app: &HushpeerApp,
     pane_w: f32,
     can_send: bool,
+    is_editing: bool,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let extra_wide_tools = pane_w >= 460.0;
@@ -1766,7 +1897,17 @@ fn render_normal_floating_toolbar(
         })
         .child(emoji_btn);
 
-    let action_fab = if can_send {
+    let action_fab = if is_editing {
+        Fab::new("tb-save-edit-fab", Symbol::CHECK, "Save edited message")
+            .color(if can_send {
+                FabColor::Primary
+            } else {
+                FabColor::SecondaryContainer
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.send_current_message(window, cx);
+            }))
+    } else if can_send {
         Fab::new("tb-send-fab", Symbol::SEND, "Send message")
             .color(FabColor::Primary)
             .on_click(cx.listener(|this, _, window, cx| {

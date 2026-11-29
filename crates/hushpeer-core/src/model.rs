@@ -409,6 +409,7 @@ pub fn format_bytes(bytes: u64) -> String {
 /// - bit 10: `has_reactions`
 /// - bit 11: `has_expressive_badge` (e.g. highlighted sticker/keeper badge)
 /// - bit 12: `is_user_created` (persisted across launches in compact binary store)
+/// - bit 13: `is_forwarded` (message forwarded from another chat)
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct CompactMessage {
@@ -433,6 +434,7 @@ const FLAG_EDITED: u16 = 1 << 9;
 const FLAG_HAS_REACTIONS: u16 = 1 << 10;
 const FLAG_BADGE_HIGHLIGHT: u16 = 1 << 11;
 const FLAG_USER_CREATED: u16 = 1 << 12;
+const FLAG_FORWARDED: u16 = 1 << 13;
 
 impl CompactMessage {
     #[allow(clippy::too_many_arguments)]
@@ -497,6 +499,12 @@ impl CompactMessage {
     }
 
     #[inline]
+    pub fn set_text_span(&mut self, span: TextSpan) {
+        self.text_offset = span.offset;
+        self.text_len = span.len;
+    }
+
+    #[inline]
     pub const fn is_outgoing(&self) -> bool {
         (self.flags & FLAG_OUTGOING) != 0
     }
@@ -543,6 +551,43 @@ impl CompactMessage {
     #[inline]
     pub const fn is_edited(&self) -> bool {
         (self.flags & FLAG_EDITED) != 0
+    }
+
+    #[inline]
+    pub fn set_edited(&mut self, edited: bool) {
+        if edited {
+            self.flags |= FLAG_EDITED;
+        } else {
+            self.flags &= !FLAG_EDITED;
+        }
+    }
+
+    #[inline]
+    pub const fn is_forwarded(&self) -> bool {
+        (self.flags & FLAG_FORWARDED) != 0
+    }
+
+    #[inline]
+    pub fn set_forwarded(&mut self, forwarded: bool) {
+        if forwarded {
+            self.flags |= FLAG_FORWARDED;
+        } else {
+            self.flags &= !FLAG_FORWARDED;
+        }
+    }
+
+    /// Returns true if this message is a self-sent text or captioned media message that can be edited.
+    #[inline]
+    pub const fn is_editable(&self) -> bool {
+        self.is_outgoing()
+            && matches!(
+                self.kind(),
+                MsgKind::Regular
+                    | MsgKind::FunkySlant
+                    | MsgKind::FunkyExtrude
+                    | MsgKind::FunkyWave
+                    | MsgKind::MediaAttachment
+            )
     }
 
     #[inline]
@@ -1267,6 +1312,201 @@ impl ChatStore {
             .rebuild(&conv.messages, &self.arena, is_group, wrap_width_px);
     }
 
+    /// Returns the editable text (or media caption) for an outgoing editable message.
+    pub fn editable_text(&self, conv_id: ConvId, msg_id: MsgId) -> Option<String> {
+        let conv = self.conv(conv_id)?;
+        let idx = conv.find_msg_index(msg_id)?;
+        let msg = conv.messages[idx];
+        if !msg.is_editable() {
+            return None;
+        }
+        let raw = self.arena.get(msg.text_span());
+        if msg.kind() == MsgKind::MediaAttachment {
+            AttachmentData::decode(msg.kind(), raw).map(|(_, caption)| caption.to_string())
+        } else {
+            Some(raw.to_string())
+        }
+    }
+
+    /// Edits the text (or attachment caption) of an outgoing message, marks `FLAG_EDITED`,
+    /// and rebuilds the conversation's `PrefixHeightIndex`. Returns `true` if updated.
+    pub fn edit_message(
+        &mut self,
+        conv_id: ConvId,
+        msg_id: MsgId,
+        new_text: &str,
+        wrap_width_px: f32,
+    ) -> bool {
+        let Some(c_idx) = self.conv_index(conv_id) else {
+            return false;
+        };
+        let Some(idx) = self.convs[c_idx].find_msg_index(msg_id) else {
+            return false;
+        };
+        let msg = self.convs[c_idx].messages[idx];
+        if !msg.is_editable() {
+            return false;
+        }
+        let trimmed = new_text.trim();
+        let next_payload = if msg.kind() == MsgKind::MediaAttachment {
+            let raw = self.arena.get(msg.text_span());
+            let Some((att, old_cap)) = AttachmentData::decode(msg.kind(), raw) else {
+                return false;
+            };
+            if old_cap == trimmed {
+                return false;
+            }
+            att.encode(trimmed).1
+        } else {
+            if trimmed.is_empty() || self.arena.get(msg.text_span()) == trimmed {
+                return false;
+            }
+            trimmed.to_string()
+        };
+
+        let new_span = self.arena.alloc(&next_payload);
+        let conv = &mut self.convs[c_idx];
+        conv.messages[idx].set_text_span(new_span);
+        conv.messages[idx].set_edited(true);
+        let is_group = conv.is_group();
+        conv.height_index
+            .rebuild(&conv.messages, &self.arena, is_group, wrap_width_px);
+        true
+    }
+
+    /// Forwards a message from `from_conv` into each eligible target conversation
+    /// (skipping duplicates and conversations where `me` cannot send).
+    /// Returns `(target_conv_id, new_msg_id)` for every forwarded copy.
+    pub fn forward_message(
+        &mut self,
+        from_conv: ConvId,
+        msg_id: MsgId,
+        target_convs: &[ConvId],
+        wrap_width_px: f32,
+    ) -> Vec<(ConvId, MsgId)> {
+        let Some((kind, payload)) = self.conv(from_conv).and_then(|c| {
+            let idx = c.find_msg_index(msg_id)?;
+            let m = c.messages[idx];
+            if m.kind() == MsgKind::SystemEvent {
+                return None;
+            }
+            Some((m.kind(), self.arena.get(m.text_span()).to_string()))
+        }) else {
+            return Vec::new();
+        };
+
+        let me = self.me;
+        let mut seen = Vec::new();
+        let mut created = Vec::new();
+        for &target_cid in target_convs {
+            if seen.contains(&target_cid) {
+                continue;
+            }
+            seen.push(target_cid);
+            if !self
+                .conv(target_cid)
+                .is_some_and(|c| c.can_user_send(me))
+            {
+                continue;
+            }
+            if let Some(new_mid) = self.append_message(
+                target_cid,
+                me,
+                &payload,
+                kind,
+                None,
+                DeliveryState::Sent,
+                true,
+                wrap_width_px,
+            ) {
+                if let Some(conv) = self.conv_mut(target_cid) {
+                    if let Some(idx) = conv.find_msg_index(new_mid) {
+                        conv.messages[idx].set_forwarded(true);
+                    }
+                }
+                created.push((target_cid, new_mid));
+            }
+        }
+        created
+    }
+
+    /// Computes read and delivery receipts for an outgoing message (`is_outgoing() == true`).
+    pub fn message_read_receipts(
+        &self,
+        conv_id: ConvId,
+        msg_id: MsgId,
+    ) -> Option<MessageReadReceipts> {
+        let conv = self.conv(conv_id)?;
+        let idx = conv.find_msg_index(msg_id)?;
+        let msg = conv.messages[idx];
+        if !msg.is_outgoing() {
+            return None;
+        }
+        let delivery = msg.delivery();
+        let sent_at_sec = msg.timestamp_sec;
+        let mut read_by = Vec::new();
+        let mut delivered_to = Vec::new();
+
+        match &conv.kind {
+            ConvKind::Direct { peer, .. } => match delivery {
+                DeliveryState::Read => {
+                    read_by.push((*peer, sent_at_sec.saturating_add(38)));
+                }
+                DeliveryState::Delivered => {
+                    delivered_to.push((*peer, sent_at_sec.saturating_add(6)));
+                }
+                DeliveryState::Sent | DeliveryState::Sending => {}
+            },
+            ConvKind::Group { members, .. } => {
+                let peers: Vec<UserId> = members
+                    .iter()
+                    .map(|(uid, _)| *uid)
+                    .filter(|uid| *uid != self.me)
+                    .collect();
+                match delivery {
+                    DeliveryState::Sending | DeliveryState::Sent => {}
+                    DeliveryState::Delivered => {
+                        for (i, uid) in peers.iter().enumerate() {
+                            delivered_to.push((
+                                *uid,
+                                sent_at_sec.saturating_add(5 + (i as u32) * 4),
+                            ));
+                        }
+                    }
+                    DeliveryState::Read => {
+                        let from_tail = conv.messages.len().saturating_sub(1 + idx);
+                        for (i, uid) in peers.iter().enumerate() {
+                            let online = self.user(*uid).is_some_and(|u| u.online);
+                            // Online peers read promptly; older messages are also read by offline peers
+                            // except for the most recent couple messages so "Delivered to" is visible too.
+                            let has_read = online || (from_tail >= 4 && i % 2 == 0);
+                            if has_read {
+                                let delta = 18 + ((uid.0 * 29 + i as u32 * 41) % 165);
+                                read_by.push((*uid, sent_at_sec.saturating_add(delta)));
+                            } else {
+                                let delta = 4 + ((uid.0 * 7 + i as u32 * 5) % 18);
+                                delivered_to.push((*uid, sent_at_sec.saturating_add(delta)));
+                            }
+                        }
+                        if read_by.is_empty() && !delivered_to.is_empty() {
+                            let (first_uid, _) = delivered_to.remove(0);
+                            read_by.push((first_uid, sent_at_sec.saturating_add(24)));
+                        }
+                        read_by.sort_by_key(|&(_, ts)| ts);
+                        delivered_to.sort_by_key(|&(_, ts)| ts);
+                    }
+                }
+            }
+        }
+
+        Some(MessageReadReceipts {
+            delivery,
+            sent_at_sec,
+            read_by,
+            delivered_to,
+        })
+    }
+
     pub fn create_direct_chat(&mut self, name: &str, handle: &str, online: bool) -> ConvId {
         let clean_name = if name.trim().is_empty() {
             "New Contact"
@@ -1619,6 +1859,47 @@ impl ChatStore {
             index_bytes,
             total_messages,
             total_bytes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageReadReceipts {
+    pub delivery: DeliveryState,
+    pub sent_at_sec: u32,
+    pub read_by: Vec<(UserId, u32)>,
+    pub delivered_to: Vec<(UserId, u32)>,
+}
+
+impl MessageReadReceipts {
+    pub fn total_recipients(&self) -> usize {
+        self.read_by.len() + self.delivered_to.len()
+    }
+
+    pub fn summary_hint(&self, is_group: bool) -> String {
+        if is_group {
+            if !self.read_by.is_empty() {
+                let total = self.total_recipients();
+                if total > 0 {
+                    format!("{}/{}", self.read_by.len(), total)
+                } else {
+                    format!("{}", self.read_by.len())
+                }
+            } else if !self.delivered_to.is_empty() {
+                "Delivered".to_string()
+            } else {
+                match self.delivery {
+                    DeliveryState::Sending => "Sending".to_string(),
+                    _ => "Sent".to_string(),
+                }
+            }
+        } else {
+            match self.delivery {
+                DeliveryState::Read => "Read".to_string(),
+                DeliveryState::Delivered => "Delivered".to_string(),
+                DeliveryState::Sent => "Sent".to_string(),
+                DeliveryState::Sending => "Sending".to_string(),
+            }
         }
     }
 }

@@ -4,6 +4,7 @@
 
 use crate::app::{HushpeerApp, VOICE_PLAYBACK_SPEEDS, voice_speed_label};
 use crate::avatar::render_tonal_avatar;
+use crate::sidebar::format_short_time;
 use crate::theme_state::{
     FEATURED_WORLDS, ThemeController, human_theme_name, scheme_preview_swatches,
 };
@@ -14,7 +15,9 @@ use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::{blend, color};
-use hushpeer_core::{ComposerFxMode, ConvKind};
+use hushpeer_core::{
+    ComposerFxMode, ConvKind, DeliveryState, GroupRole, summarize_message_preview,
+};
 
 pub fn render_new_chat_dialog(
     app: &HushpeerApp,
@@ -1422,6 +1425,792 @@ pub fn render_add_contacts_dialog(
                 view.update(cx, |this, cx| {
                     this.add_contacts_dialog_open = false;
                     this.add_contacts_selected.clear();
+                    cx.notify();
+                });
+            }
+        })
+        .into_any_element()
+}
+
+/// Material 3 Expressive Forward Message Dialog:
+/// Shows a quoted message preview and a multi-select M3E segmented list of eligible chats.
+pub fn render_forward_message_dialog(
+    app: &HushpeerApp,
+    window: &mut Window,
+    cx: &mut Context<HushpeerApp>,
+) -> AnyElement {
+    let _ = window;
+    let is_open = app.forward_dialog_msg.is_some();
+    let (from_cid, preview_sender, preview_text) = app
+        .forward_dialog_msg
+        .and_then(|(cid, mid)| {
+            let conv = app.store.conv(cid)?;
+            let idx = conv.find_msg_index(mid)?;
+            let m = &conv.messages[idx];
+            let sender = app
+                .store
+                .user(m.sender_id())
+                .map_or("Someone", |u| u.name.as_str())
+                .to_string();
+            let raw = app.store.arena.get(m.text_span());
+            let snippet = summarize_message_preview(m.kind(), raw);
+            Some((Some(cid), sender, snippet))
+        })
+        .unwrap_or_else(|| (None, String::new(), String::new()));
+
+    let eligible_convs: Vec<_> = app
+        .store
+        .convs
+        .iter()
+        .filter(|c| c.can_user_send(app.store.me))
+        .collect();
+    let total = eligible_convs.len();
+    let sel_count = app.forward_selected_convs.len();
+
+    let forward_sym = Symbol::named("forward").unwrap_or(Symbol::REPLY);
+    let check_circle_sym = Symbol::named("check_circle").unwrap_or(Symbol::CHECK);
+    let base_row = color(ColorRole::SURFACE_CONTAINER_LOW);
+    let hover_row = blend(base_row, color(ColorRole::ON_SURFACE), 0.08);
+    let selected_row = color(ColorRole::PRIMARY_CONTAINER);
+
+    let list_body: AnyElement = if eligible_convs.is_empty() {
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .py(px(24.0))
+            .px(px(16.0))
+            .gap(px(6.0))
+            .rounded(px(16.0))
+            .bg(color(ColorRole::SURFACE_CONTAINER))
+            .child(
+                gpui_kit_material::icons::Icon::from(Symbol::FORUM)
+                    .size(px(24.0))
+                    .color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.6)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                    .child("No available chats to forward to"),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .id("forward-conv-list")
+            .flex()
+            .flex_col()
+            .w_full()
+            .max_h(px(284.0))
+            .overflow_y_scroll()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .gap(px(2.0))
+            .children(eligible_convs.into_iter().enumerate().map(|(i, conv)| {
+                let cid = conv.id;
+                let selected = app.forward_selected_convs.contains(&cid);
+                let (r_tl, r_tr, r_bl, r_br) = if total <= 1 {
+                    (16.0, 16.0, 16.0, 16.0)
+                } else if i == 0 {
+                    (16.0, 16.0, 4.0, 4.0)
+                } else if i + 1 == total {
+                    (4.0, 4.0, 16.0, 16.0)
+                } else {
+                    (4.0, 4.0, 4.0, 4.0)
+                };
+                let bg = if selected { selected_row } else { base_row };
+                let title_fg = if selected {
+                    color(ColorRole::ON_PRIMARY_CONTAINER)
+                } else {
+                    color(ColorRole::ON_SURFACE)
+                };
+                let sub_fg = if selected {
+                    color(ColorRole::ON_PRIMARY_CONTAINER).opacity(0.8)
+                } else {
+                    color(ColorRole::ON_SURFACE_VARIANT)
+                };
+
+                let (avatar_el, subtitle): (AnyElement, String) = match &conv.kind {
+                    ConvKind::Direct { peer, .. } => {
+                        let user = app.store.user(*peer);
+                        let initials = user.map_or_else(|| "?".to_string(), |u| u.initials.clone());
+                        let slot = user.map_or(0, |u| u.tone_slot);
+                        let sub = if from_cid == Some(cid) {
+                            "Direct message · Current chat".to_string()
+                        } else {
+                            user.map_or_else(|| "Direct message".to_string(), |u| u.handle.clone())
+                        };
+                        (
+                            render_tonal_avatar(("fwd-av", cid.0), initials, slot, 36.0, None)
+                                .into_any_element(),
+                            sub,
+                        )
+                    }
+                    ConvKind::Group { members, .. } => {
+                        let count = members.len();
+                        let sub = if from_cid == Some(cid) {
+                            format!("{count} members · Current chat")
+                        } else {
+                            format!("{count} members")
+                        };
+                        let av = div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .size(px(36.0))
+                            .rounded_full()
+                            .bg(color(ColorRole::SECONDARY_CONTAINER))
+                            .child(
+                                gpui_kit_material::icons::Icon::from(Symbol::GROUPS)
+                                    .size(px(18.0))
+                                    .color(color(ColorRole::ON_SECONDARY_CONTAINER)),
+                            )
+                            .into_any_element();
+                        (av, sub)
+                    }
+                };
+
+                div()
+                    .id(("fwd-conv-row", cid.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded_tl(px(r_tl))
+                    .rounded_tr(px(r_tr))
+                    .rounded_bl(px(r_bl))
+                    .rounded_br(px(r_br))
+                    .bg(bg)
+                    .cursor_pointer()
+                    .hover(move |s| if selected { s } else { s.bg(hover_row) })
+                    .active(|s| s.rounded(px(16.0)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_forward_conv(cid, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(12.0))
+                            .child(avatar_el)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(title_fg)
+                                            .child(conv.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(11.5))
+                                            .text_color(sub_fg)
+                                            .child(subtitle),
+                                    ),
+                            ),
+                    )
+                    .child(if selected {
+                        gpui_kit_material::icons::Icon::from(check_circle_sym)
+                            .size(px(20.0))
+                            .color(color(ColorRole::ON_PRIMARY_CONTAINER))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size(px(18.0))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(color(ColorRole::OUTLINE_VARIANT))
+                            .into_any_element()
+                    })
+            }))
+            .into_any_element()
+    };
+
+    let fwd_label = match sel_count {
+        0 => "Forward".to_string(),
+        1 => "Forward to 1 chat".to_string(),
+        n => format!("Forward to {n} chats"),
+    };
+
+    MaterialDialog::new("forward-message-dialog")
+        .modal(is_open)
+        .width(440.0)
+        .close_button("Close forward dialog")
+        .icon(gpui_kit_material::icons::Icon::from(forward_sym))
+        .headline("Forward message")
+        .supporting_text("Choose one or more chats to forward this message to.")
+        .content(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .px(px(24.0))
+                .pt(px(4.0))
+                .pb(px(10.0))
+                .gap(px(12.0))
+                .when(!preview_text.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .gap(px(10.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(16.0))
+                            .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(3.5))
+                                    .h(px(32.0))
+                                    .rounded_full()
+                                    .bg(color(ColorRole::PRIMARY)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(color(ColorRole::PRIMARY))
+                                            .child(preview_sender),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(12.5))
+                                            .text_color(color(ColorRole::ON_SURFACE))
+                                            .child(crate::render_flag_text(preview_text)),
+                                    ),
+                            ),
+                    )
+                })
+                .child(list_body),
+        )
+        .action(
+            MaterialButton::new("forward-cancel-btn")
+                .variant(ButtonVariant::Text)
+                .child("Cancel")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.forward_dialog_msg = None;
+                    this.forward_selected_convs.clear();
+                    cx.notify();
+                })),
+        )
+        .action(
+            MaterialButton::new("forward-submit-btn")
+                .variant(ButtonVariant::Filled)
+                .disabled(sel_count == 0)
+                .icon(gpui_kit_material::icons::Icon::from(forward_sym))
+                .child(fwd_label)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.submit_forward_message(window, cx);
+                })),
+        )
+        .on_dismiss({
+            let view = cx.entity();
+            move |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.forward_dialog_msg = None;
+                    this.forward_selected_convs.clear();
+                    cx.notify();
+                });
+            }
+        })
+        .into_any_element()
+}
+
+/// Material 3 Expressive Read-By / Message Info Dialog (outgoing self-sent messages):
+/// Displays message preview, sent/edited/delivery metadata, and M3E segmented lists of
+/// members who have read the message vs members it has been delivered to.
+pub fn render_read_receipts_dialog(
+    app: &HushpeerApp,
+    cx: &mut Context<HushpeerApp>,
+) -> AnyElement {
+    let is_open = app.read_receipts_dialog_msg.is_some();
+    let done_all_sym = Symbol::named("done_all").unwrap_or(Symbol::CHECK);
+    let done_sym = Symbol::named("done").unwrap_or(Symbol::CHECK);
+    let base_row = color(ColorRole::SURFACE_CONTAINER_LOW);
+
+    let info = app.read_receipts_dialog_msg.and_then(|(cid, mid)| {
+        let conv = app.store.conv(cid)?;
+        let idx = conv.find_msg_index(mid)?;
+        let m = conv.messages[idx];
+        let receipts = app.store.message_read_receipts(cid, mid)?;
+        let raw = app.store.arena.get(m.text_span());
+        let preview = summarize_message_preview(m.kind(), raw);
+        let is_group = conv.is_group();
+        let roles: Vec<(hushpeer_core::UserId, GroupRole)> = match &conv.kind {
+            ConvKind::Group { members, .. } => members.clone(),
+            ConvKind::Direct { .. } => Vec::new(),
+        };
+        Some((preview, m.is_edited(), m.is_forwarded(), is_group, roles, receipts))
+    });
+
+    let supporting = if let Some((_, _, _, is_group, _, ref receipts)) = info {
+        if is_group {
+            let total = receipts.total_recipients();
+            if !receipts.read_by.is_empty() {
+                format!("Read by {} of {total} members", receipts.read_by.len())
+            } else if !receipts.delivered_to.is_empty() {
+                format!("Delivered to {} members", receipts.delivered_to.len())
+            } else {
+                "Sent to group".to_string()
+            }
+        } else if let Some((uid, ts)) = receipts.read_by.first() {
+            let name = app
+                .store
+                .user(*uid)
+                .map_or("Recipient", |u| u.name.as_str());
+            format!("Read by {name} at {}", format_short_time(*ts))
+        } else if let Some((uid, ts)) = receipts.delivered_to.first() {
+            let name = app
+                .store
+                .user(*uid)
+                .map_or("Recipient", |u| u.name.as_str());
+            format!("Delivered to {name} at {}", format_short_time(*ts))
+        } else {
+            "Sent — waiting for delivery".to_string()
+        }
+    } else {
+        String::new()
+    };
+
+    let render_receipt_rows = |entries: &[(hushpeer_core::UserId, u32)],
+                               is_read: bool,
+                               is_group: bool,
+                               roles: &[(hushpeer_core::UserId, GroupRole)],
+                               id_prefix: &'static str|
+     -> AnyElement {
+        let total = entries.len();
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(2.0))
+            .children(entries.iter().enumerate().map(|(i, &(uid, ts))| {
+                let (r_tl, r_tr, r_bl, r_br) = if total <= 1 {
+                    (16.0, 16.0, 16.0, 16.0)
+                } else if i == 0 {
+                    (16.0, 16.0, 4.0, 4.0)
+                } else if i + 1 == total {
+                    (4.0, 4.0, 16.0, 16.0)
+                } else {
+                    (4.0, 4.0, 4.0, 4.0)
+                };
+                let user = app.store.user(uid);
+                let name = user.map_or_else(|| "Member".to_string(), |u| u.name.clone());
+                let handle = user.map_or_else(String::new, |u| u.handle.clone());
+                let initials = user.map_or_else(|| "?".to_string(), |u| u.initials.clone());
+                let slot = user.map_or(0, |u| u.tone_slot);
+                let online = user.is_some_and(|u| u.online);
+                let role_label = if is_group {
+                    roles.iter().find(|(id, _)| *id == uid).and_then(|(_, r)| match r {
+                        GroupRole::Owner => Some("Owner"),
+                        GroupRole::Admin => Some("Admin"),
+                        GroupRole::Member => None,
+                    })
+                } else {
+                    None
+                };
+                let tick_color = if is_read {
+                    color(ColorRole::PRIMARY)
+                } else {
+                    color(ColorRole::ON_SURFACE_VARIANT)
+                };
+
+                div()
+                    .id((id_prefix, uid.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded_tl(px(r_tl))
+                    .rounded_tr(px(r_tr))
+                    .rounded_bl(px(r_bl))
+                    .rounded_br(px(r_br))
+                    .bg(base_row)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(10.0))
+                            .child(render_tonal_avatar(
+                                (id_prefix, uid.0 + 10_000),
+                                initials,
+                                slot,
+                                32.0,
+                                None,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(color(ColorRole::ON_SURFACE))
+                                                    .child(name),
+                                            )
+                                            .when(online, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .size(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(color(ColorRole::SUCCESS)),
+                                                )
+                                            })
+                                            .when_some(role_label, |d, rl| {
+                                                d.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(color(ColorRole::SECONDARY_CONTAINER))
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(color(
+                                                            ColorRole::ON_SECONDARY_CONTAINER,
+                                                        ))
+                                                        .child(rl),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(11.5))
+                                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                            .child(handle),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap(px(5.0))
+                            .child(
+                                gpui_kit_material::icons::Icon::from(done_all_sym)
+                                    .size(px(16.0))
+                                    .color(tick_color),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child(format_short_time(ts)),
+                            ),
+                    )
+            }))
+            .into_any_element()
+    };
+
+    let body: AnyElement = if let Some((
+        preview,
+        is_edited,
+        is_forwarded,
+        is_group,
+        roles,
+        receipts,
+    )) = info
+    {
+        let (status_label, status_sym, status_bg, status_fg) = match receipts.delivery {
+            DeliveryState::Read => (
+                "Read",
+                done_all_sym,
+                color(ColorRole::PRIMARY_CONTAINER),
+                color(ColorRole::ON_PRIMARY_CONTAINER),
+            ),
+            DeliveryState::Delivered => (
+                "Delivered",
+                done_all_sym,
+                color(ColorRole::SECONDARY_CONTAINER),
+                color(ColorRole::ON_SECONDARY_CONTAINER),
+            ),
+            DeliveryState::Sent => (
+                "Sent",
+                done_sym,
+                color(ColorRole::SURFACE_CONTAINER_HIGHEST),
+                color(ColorRole::ON_SURFACE_VARIANT),
+            ),
+            DeliveryState::Sending => (
+                "Sending",
+                Symbol::named("schedule").unwrap_or(done_sym),
+                color(ColorRole::SURFACE_CONTAINER_HIGHEST),
+                color(ColorRole::ON_SURFACE_VARIANT),
+            ),
+        };
+        let mut meta_parts = vec![format!("Sent {}", format_short_time(receipts.sent_at_sec))];
+        if is_edited {
+            meta_parts.push("Edited".to_string());
+        }
+        if is_forwarded {
+            meta_parts.push("Forwarded".to_string());
+        }
+        let meta_line = meta_parts.join(" · ");
+
+        div()
+            .id("read-receipts-scroll")
+            .flex()
+            .flex_col()
+            .w_full()
+            .max_h(px(452.0))
+            .overflow_y_scroll()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .gap(px(12.0))
+            // Quoted message summary card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .rounded(px(16.0))
+                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .line_height(px(18.0))
+                            .text_color(color(ColorRole::ON_SURFACE))
+                            .child(crate::render_flag_text(preview)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child(meta_line),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(8.0))
+                                    .py(px(2.5))
+                                    .rounded_full()
+                                    .bg(status_bg)
+                                    .child(
+                                        gpui_kit_material::icons::Icon::from(status_sym)
+                                            .size(px(13.5))
+                                            .color(status_fg),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(status_fg)
+                                            .child(status_label),
+                                    ),
+                            ),
+                    ),
+            )
+            // Read by section
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        gpui_kit_material::icons::Icon::from(done_all_sym)
+                                            .size(px(16.0))
+                                            .color(color(ColorRole::PRIMARY)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(color(ColorRole::ON_SURFACE))
+                                            .child("Read by"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child(format!("{}", receipts.read_by.len())),
+                            ),
+                    )
+                    .child(if receipts.read_by.is_empty() {
+                        div()
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .rounded(px(16.0))
+                            .bg(color(ColorRole::SURFACE_CONTAINER))
+                            .text_size(px(12.0))
+                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                            .child("Not read yet")
+                            .into_any_element()
+                    } else {
+                        render_receipt_rows(
+                            &receipts.read_by,
+                            true,
+                            is_group,
+                            &roles,
+                            "rcpt-read",
+                        )
+                    }),
+            )
+            // Delivered to section (when any members haven't read yet)
+            .when(!receipts.delivered_to.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            gpui_kit_material::icons::Icon::from(done_all_sym)
+                                                .size(px(16.0))
+                                                .color(color(ColorRole::ON_SURFACE_VARIANT)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(color(ColorRole::ON_SURFACE))
+                                                .child("Delivered to"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                        .child(format!("{}", receipts.delivered_to.len())),
+                                ),
+                        )
+                        .child(render_receipt_rows(
+                            &receipts.delivered_to,
+                            false,
+                            is_group,
+                            &roles,
+                            "rcpt-deliv",
+                        )),
+                )
+            })
+            .into_any_element()
+    } else {
+        div().into_any_element()
+    };
+
+    MaterialDialog::new("read-receipts-dialog")
+        .modal(is_open)
+        .width(440.0)
+        .close_button("Close read receipts dialog")
+        .icon(gpui_kit_material::icons::Icon::from(done_all_sym))
+        .headline("Read by")
+        .supporting_text(supporting)
+        .content(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .px(px(24.0))
+                .pt(px(4.0))
+                .pb(px(10.0))
+                .child(body),
+        )
+        .action(
+            MaterialButton::new("read-receipts-done")
+                .variant(ButtonVariant::Filled)
+                .child("Done")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.read_receipts_dialog_msg = None;
+                    cx.notify();
+                })),
+        )
+        .on_dismiss({
+            let view = cx.entity();
+            move |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.read_receipts_dialog_msg = None;
                     cx.notify();
                 });
             }

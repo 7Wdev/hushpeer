@@ -6,7 +6,7 @@
 //!   Horizontal Swipe-to-Reply with M3E spring snapback, Hover quick-actions pill
 //! - Authentic M3 Expressive (`m3e`) spring entrance animations on new messages, typing dots, and popovers.
 
-use crate::app::{HushpeerApp, VOICE_PLAYBACK_SPEEDS, voice_speed_label};
+use crate::app::{ContextMenuSnapshot, HushpeerApp, VOICE_PLAYBACK_SPEEDS, voice_speed_label};
 use crate::avatar::{render_header_constellation, render_tonal_avatar};
 use crate::frame_pace;
 use crate::funky_type;
@@ -239,7 +239,9 @@ pub fn render_timeline_pane(
         }
     });
 
-    let has_extra_bars = app.reply_to.is_some() || !app.staged_attachments.is_empty();
+    let has_extra_bars = app.reply_to.is_some()
+        || app.editing_msg.is_some()
+        || !app.staged_attachments.is_empty();
     let typing_pad = typing_t.clamp(0.0, 1.0) * 52.0;
     let bottom_pad_f = (if has_extra_bars { 156.0 } else { 104.0 }) + typing_pad;
     let top_pad_f = if latest_pin.is_some() { 50.0 } else { 20.0 };
@@ -494,15 +496,12 @@ pub fn render_timeline_pane(
     )
     .clamp(0.0, 1.0);
 
-    let active_ctx = app.context_menu.and_then(|(mid, pos)| {
-        let conv = app.store.conv(conv_id)?;
-        let idx = conv.find_msg_index(mid)?;
-        let is_pinned = conv.messages[idx].is_pinned();
-        Some((mid, pos, is_pinned))
-    });
+    let active_ctx = app
+        .context_menu
+        .and_then(|(mid, pos)| app.context_menu_snapshot(mid, pos));
     let ctx_overlay = active_ctx.or_else(|| {
         if ctx_t > 0.015 {
-            app.last_context_menu
+            app.last_context_menu.clone()
         } else {
             None
         }
@@ -1070,15 +1069,13 @@ pub fn render_timeline_pane(
                 )),
         )
         // Floating Right-Click / Long-Press M3 Expressive Context Menu Overlay (Bi-directional Spring)
-        .when_some(ctx_overlay, |d, (mid, pos, is_pinned)| {
+        .when_some(ctx_overlay, |d, snap| {
             d.child(render_context_menu_overlay(
                 app.last_viewport_w,
                 app.last_viewport_h,
                 pane_left,
                 drawer_inline,
-                mid,
-                pos,
-                is_pinned,
+                snap,
                 ctx_t,
                 ctx_alpha,
                 menu_open_seq,
@@ -1651,8 +1648,10 @@ fn render_message_item(
             .map_or(0.0, |(_, _, dx)| dx);
         let heart_burst_seq = app
             .quick_react_burst
-            .filter(|(id, _)| *id == msg.msg_id())
-            .map(|(_, seq)| seq);
+            .filter(|(id, _, started)| {
+                *id == msg.msg_id() && started.elapsed() < Duration::from_millis(620)
+            })
+            .map(|(_, seq, _)| seq);
         let voice_speed_idx = app.voice_playback_speed_idx;
         let voice_speed =
             VOICE_PLAYBACK_SPEEDS[voice_speed_idx % VOICE_PLAYBACK_SPEEDS.len()];
@@ -1798,9 +1797,8 @@ fn render_message_item(
         }
     });
 
-    // Heart burst overlay when double-tapped / double-clicked
+    // Heart burst overlay when double-tapped / double-clicked (fades cleanly to 0.0 and unmounts)
     let burst_badge = heart_burst_seq.map(|seq| {
-        let sp = motion::curve(MotionToken::FastSpatial);
         div()
             .absolute()
             .when(is_out, |d| d.right(px(12.0)))
@@ -1810,11 +1808,18 @@ fn render_message_item(
             .child("❤️")
             .with_animation(
                 ("heart-burst", seq),
-                Animation::new(sp.duration()).with_easing(sp.ease()),
-                |el, p| {
-                    let s = p.clamp(0.0, 1.2);
-                    el.opacity((1.25 - p).clamp(0.0, 1.0))
-                        .mt(px(-14.0 * s))
+                Animation::new(Duration::from_millis(580)),
+                |el, t| {
+                    // Pop in (0..0.18), brief buoyant hold (0.18..0.52), clean fade to exact 0.0 (0.52..0.96)
+                    let alpha = if t < 0.18 {
+                        (t / 0.18).clamp(0.0, 1.0)
+                    } else if t < 0.52 {
+                        1.0
+                    } else {
+                        (1.0 - (t - 0.52) / 0.44).clamp(0.0, 1.0)
+                    };
+                    let ease_out = 1.0 - (1.0 - t).powi(3);
+                    el.opacity(alpha).mt(px(-24.0 * ease_out))
                 },
             )
     });
@@ -1935,6 +1940,45 @@ fn render_message_item(
                     .when(is_out, |d| d.justify_end())
                     .child(animated_word),
             )
+            .when(msg.is_forwarded() || msg.is_edited(), |d| {
+                let fwd_sym = Symbol::named("forward").unwrap_or(Symbol::REPLY);
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .gap(px(6.0))
+                        .pt(px(2.0))
+                        .when(is_out, |x| x.justify_end())
+                        .when(!is_out && is_group, |x| x.pl(px(38.0)))
+                        .when(msg.is_forwarded(), |x| {
+                            x.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .text_size(px(10.5))
+                                    .italic()
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child(
+                                        gpui_kit_material::icons::Icon::from(fwd_sym)
+                                            .size(px(12.0))
+                                            .color(color(ColorRole::ON_SURFACE_VARIANT)),
+                                    )
+                                    .child("Forwarded"),
+                            )
+                        })
+                        .when(msg.is_edited(), |x| {
+                            x.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .italic()
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child("edited"),
+                            )
+                        }),
+                )
+            })
             .when(!reactions.is_empty(), |d| {
                 d.child(render_reactions_row(msg_id, is_out, &reactions, view.clone()))
             });
@@ -2133,6 +2177,29 @@ fn render_message_item(
                 });
             }
         })
+        .when(msg.is_forwarded(), |d| {
+            let fwd_sym = Symbol::named("forward").unwrap_or(Symbol::REPLY);
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .pb(px(3.0))
+                    .opacity(0.78)
+                    .child(
+                        gpui_kit_material::icons::Icon::from(fwd_sym)
+                            .size(px(12.5))
+                            .color(bubble_text_fg),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .italic()
+                            .child("Forwarded"),
+                    ),
+            )
+        })
         .when_some(reply_snippet, |d, (ridx, rwho, rtxt)| {
             let v_rep = view.clone();
             d.child(
@@ -2184,6 +2251,9 @@ fn render_message_item(
                             .size(px(11.0))
                             .color(bubble_text_fg),
                     )
+                })
+                .when(msg.is_edited(), |x| {
+                    x.child(div().text_size(px(10.0)).italic().child("edited"))
                 })
                 .child(div().text_size(px(10.0)).child(time_str))
                 .when(is_out, |x| {
@@ -2825,14 +2895,26 @@ fn render_context_menu_overlay(
     vp_h: f32,
     pane_left: f32,
     drawer_open_inline: bool,
-    msg_id: MsgId,
-    window_pos: Point<Pixels>,
-    is_pinned: bool,
+    snap: ContextMenuSnapshot,
     ctx_t: f32,
     ctx_alpha: f32,
     open_seq: u64,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
+    let msg_id = snap.msg_id;
+    let window_pos = snap.pos;
+    let is_pinned = snap.is_pinned;
+    let is_outgoing = snap.is_outgoing;
+    let can_edit = snap.can_edit;
+    let can_forward = snap.can_forward;
+    let read_hint = snap.read_hint;
+
+    let item_count = 4usize
+        + usize::from(can_forward)
+        + usize::from(can_edit)
+        + usize::from(is_outgoing);
+    let est_menu_h = 56.0 + (item_count as f32 * 43.0) + 38.0;
+
     let right_drawer = if drawer_open_inline { 344.0 } else { 0.0 };
     let pane_w = (vp_w - pane_left - right_drawer).max(280.0);
     let top_chrome = if cfg!(not(any(target_os = "android", target_os = "ios"))) {
@@ -2841,9 +2923,14 @@ fn render_context_menu_overlay(
         0.0
     };
     let px_x = (f32::from(window_pos.x) - pane_left).clamp(14.0, (pane_w - 282.0).max(14.0));
-    let px_y = (f32::from(window_pos.y) - top_chrome).clamp(68.0, (vp_h - top_chrome - 320.0).max(96.0));
+    let px_y = (f32::from(window_pos.y) - top_chrome)
+        .clamp(68.0, (vp_h - top_chrome - est_menu_h).max(68.0));
     let sp = motion::curve(MotionToken::FastSpatial);
     let slide_y = ((1.0 - ctx_t) * 14.0).clamp(-6.0, 18.0);
+
+    let forward_sym = Symbol::named("forward").unwrap_or(Symbol::REPLY);
+    let edit_sym = Symbol::named("edit").unwrap_or(Symbol::MORE_VERT);
+    let done_all_sym = Symbol::named("done_all").unwrap_or(Symbol::CHECK);
 
     div()
         .id("ctx-menu-backdrop")
@@ -2911,7 +2998,7 @@ fn render_context_menu_overlay(
                                 )
                         })),
                 )
-                // Main action sheet with tonal icon badges
+                // Main M3 Expressive action menu (bare 20dp leading icons, zero icon boxes, 8dp gap before destructive)
                 .child(
                     div()
                         .flex()
@@ -2928,13 +3015,30 @@ fn render_context_menu_overlay(
                                 "ctx-reply",
                                 Symbol::REPLY,
                                 "Reply",
-                                Some("Swipe"),
+                                Some("Swipe".into()),
                                 false,
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_reply_to(msg_id, window, cx);
                             })),
                         )
+                        .when(can_forward, |menu| {
+                            menu.child(
+                                ctx_item("ctx-forward", forward_sym, "Forward", None, false)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_forward_dialog(msg_id, cx);
+                                    })),
+                            )
+                        })
+                        .when(can_edit, |menu| {
+                            menu.child(
+                                ctx_item("ctx-edit", edit_sym, "Edit", None, false).on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.start_edit_message(msg_id, window, cx);
+                                    }),
+                                ),
+                            )
+                        })
                         .child(
                             ctx_item(
                                 "ctx-pin",
@@ -2957,18 +3061,21 @@ fn render_context_menu_overlay(
                                     this.copy_message_text(msg_id, cx);
                                 })),
                         )
+                        .when(is_outgoing, |menu| {
+                            menu.child(
+                                ctx_item("ctx-read-by", done_all_sym, "Read by", read_hint, false)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_read_receipts_dialog(msg_id, cx);
+                                    })),
+                            )
+                        })
                         .child(
-                            div()
-                                .w_full()
-                                .h(px(1.0))
-                                .my(px(4.0))
-                                .bg(color(ColorRole::OUTLINE_VARIANT).opacity(0.42)),
-                        )
-                        .child(
-                            ctx_item("ctx-del", Symbol::DELETE, "Delete message", None, true)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.delete_message(msg_id, cx);
-                                })),
+                            div().pt(px(6.0)).child(
+                                ctx_item("ctx-del", Symbol::DELETE, "Delete message", None, true)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_message(msg_id, cx);
+                                    })),
+                            ),
                         ),
                 ),
         )
@@ -2979,7 +3086,7 @@ fn ctx_item(
     id: impl Into<ElementId>,
     symbol: Symbol,
     label: &'static str,
-    hint: Option<&'static str>,
+    hint: Option<SharedString>,
     danger: bool,
 ) -> Stateful<Div> {
     let surface = color(ColorRole::SURFACE_CONTAINER_HIGHEST);

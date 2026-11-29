@@ -78,7 +78,10 @@ pub fn encode_state(store: &ChatStore, prefs: ThemePrefs) -> Vec<u8> {
     push_u32(&mut body, custom_msgs.len() as u32);
     for (title, m) in custom_msgs {
         push_str(&mut body, title);
-        body.push(u8::from(m.is_outgoing()));
+        let msg_flags = u8::from(m.is_outgoing())
+            | (u8::from(m.is_edited()) << 1)
+            | (u8::from(m.is_forwarded()) << 2);
+        body.push(msg_flags);
         body.push(m.kind() as u8);
         push_str(&mut body, store.arena.get(m.text_span()));
     }
@@ -148,8 +151,11 @@ pub fn decode_state(
     let msg_count = read_u32(body, &mut cur)? as usize;
     for _ in 0..msg_count {
         let title = read_str(body, &mut cur)?;
-        let is_outgoing = *body.get(cur)? != 0;
+        let msg_flags = *body.get(cur)?;
         cur += 1;
+        let is_outgoing = (msg_flags & 0x01) != 0;
+        let is_edited = (msg_flags & 0x02) != 0;
+        let is_forwarded = (msg_flags & 0x04) != 0;
         let kind = MsgKind::from_bits(*body.get(cur)?);
         cur += 1;
         let text = read_str(body, &mut cur)?;
@@ -172,7 +178,7 @@ pub fn decode_state(
                 .iter()
                 .any(|m| store.arena.get(m.text_span()) == text);
             if !dup {
-                store.append_message(
+                if let Some(mid) = store.append_message(
                     cid,
                     sender,
                     &text,
@@ -181,7 +187,16 @@ pub fn decode_state(
                     DeliveryState::Read,
                     true,
                     wrap_width_px,
-                );
+                ) {
+                    if is_edited || is_forwarded {
+                        if let Some(conv) = store.conv_mut(cid) {
+                            if let Some(idx) = conv.find_msg_index(mid) {
+                                conv.messages[idx].set_edited(is_edited);
+                                conv.messages[idx].set_forwarded(is_forwarded);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
