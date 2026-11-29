@@ -1,6 +1,6 @@
 # M2 spec — `hp-route` and `hp-sim`: blinded routing in a deterministic simulator
 
-Status: **draft for approval** (2026-11-29). Brief: `docs/briefs/M2-route-sim.md`. Binding inputs: the brief's decisions 1–10, `docs/spec/M2-step0-answers.md` (A–D and the smaller points), `HLD.md` §6.3, §7.4, §8, §9.1, §16 (row M2), §17, and `docs/ALGORITHMS.md` §0.1, §1–§6 and §16. Step 0 is reported in `docs/reports/M2-step0.md`.
+Status: **approved with corrections C1–C5** (`docs/spec/M2-approval.md`, 2026-11-29); the corrections are applied below and marked *(C<n>)*. Q3–Q12 are approved as proposed. Brief: `docs/briefs/M2-route-sim.md`. Binding inputs: the brief's decisions 1–10, `docs/spec/M2-step0-answers.md` (A–D and the smaller points), `HLD.md` §6.3, §7.4, §8, §9.1, §16 (row M2), §17, and `docs/ALGORITHMS.md` §0.1, §1–§6 and §16. Step 0 is reported in `docs/reports/M2-step0.md`.
 
 Items marked ⚑ are choices made here where those documents are silent; each needs an explicit yes. §0.3 collects the questions.
 
@@ -18,15 +18,15 @@ Items marked ⚑ are choices made here where those documents are silent; each ne
 
 ### 0.2 Readings
 
-- **R1, the chunk device-tag rotation of answer A.** "One device tag, which rotates across that account's devices from copy to copy". Spray copies are identical bytes (§0.1.1), so the rotation is read as being **across the chunk indexes of one content object**: chunk `i` carries the device tag of the account's device `i mod d` (devices in ascending `device_id`). Every chunk also carries the account's 3 mailbox tags. A device therefore receives directly only the chunks tagged for it, and the rest through a mailbox, which hands every bundle it holds for an owner to any of the owner's devices (§7.6). ⚑ (question Q1).
+- **R1** is replaced by C1: chunks carry the recipient account's **account tag** (§3.1, §5.3).
 - **R2, "Hello caps".** `store free` is sent in KiB, saturating at `u32::MAX`.
 
 ### 0.3 Questions (⚑) for the orchestrator
 
 | # | Question | Proposal |
 |---|---|---|
-| Q1 | Chunk device-tag rotation (R1) | Rotate by chunk index; mailboxes hand chunks to any owner device. The A1 scenario has one device per account, so the gates do not depend on it. |
-| Q2 | Is the Bluetooth budget of decision 3 per link or per device? | **Per link and direction**, 500 kB per step, as decision 3 reads. A device in 3 contacts sends up to 1.5 MB per step, which is optimistic for one radio. A per-device variant (500 kB shared across a device's links) is reported beside it. |
+| Q1 | Chunk device-tag rotation (R1) | Replaced by C1 (account tag). |
+| Q2 | Is the Bluetooth budget of decision 3 per link or per device? | **C5: per device**, 500 kB per step and direction, shared by the device's links in pair order (gated). Per link is reported beside it, without a gate. |
 | Q3 | Where do route messages travel? | In M0 frame type `0x05` (link control), with the first body byte as a channel number: `0x01` = route (this spec); other values are reserved for M3. The frame decoder does not change, so there is no `hp-wire` version bump for frames. |
 | Q4 | The wire tap and `ack_secret` | An ack *is* its `ack_secret` (answer B), so opened `AckReply` frames contain it by design. Proposal: a secret may appear in no **sealed** frame, and in no **opened** frame before the recipient produced it. After that, only in `AckReply` messages. |
 | Q5 | Priority of a text bundle | 2 (0 is call offers and contact requests, 1 is reserved for M5 group control); copies 8. |
@@ -92,8 +92,10 @@ Out of scope, as the brief says: real links and the handshake (M3), anchors and 
 ### 3.1 Tags
 
 - `tag(key, kind, epoch)` as in M0 §2.9 (`hp_crypto::tag`).
+- **Account tag** *(C1)*: `tag(tag_key, Account, epoch)`, kind code ASCII `"acct"` (4 B), empty `ctx` (M0 §2.9's fixed-length code rule). `hp_crypto::TagKind` gains `Account`.
 - A device listens for each of its tag sources for epochs `e, e−1, e−2, e−3` (`TAG_LISTEN_EPOCHS`), `e` being the current epoch:
   - its own device tag;
+  - its account's account tag *(C1)*;
   - for every owner it serves as mailbox, that mailbox tag;
   - constant tags (invite, reply).
 
@@ -112,7 +114,12 @@ positions(tag, p)  = [ u16_be(h[2i .. 2i+2]) & 0x7FFF  for i in 0..4 ]     (15-b
 
 - 32 768 bits, the positions of every tag of §3.1 for one period.
 - Rebuilt at the first `step` of each period. It is also built on demand for a neighbour's period `p` with `|p − own period| ≤ 1` (clock skew, ALGORITHMS §1); that copy lives for the contact.
-- `mine(x)`: some routing tag of `x` (slots 0–3) **equals** one of the device's own tags of §3.1. This is an exact test, not a filter test, so no false positives.
+- `mine(x)`: some routing tag of `x` (slots 0–3) **equals** one of:
+  - the device's own device tag or account tag for epochs `e .. e−30` (`MAILBOX_HOLD_EPOCHS` = 31, so 62 values) *(C4)*;
+  - a mailbox tag of an owner it serves, for the same 31 epochs;
+  - a constant tag it listens for.
+
+  This is an exact test, not a filter test, so there are no false positives. The interest filter still holds 4 epochs.
 
 ### 3.4 Encoded position set (`hp-wire` type `PositionSet`)
 
@@ -212,13 +219,13 @@ The exchange repeats on a standing link when the ack table gained entries (§6.6
 | `copies` | `SPRAY_COPIES` (8) | `SPRAY_COPIES_PRIORITY` (12) | 8 |
 | `hops_left` | `BUNDLE_HOPS_INITIAL` | same | same |
 | `expiry` | `now_min + 72·60` | same | same |
-| tags 0–3 | recipient device tag; 3 mailbox tags (§5.2) | contact mode: as a ratchet message. Invite mode: `invite_tag`, then up to 3 of the inviter's mailbox tags for the epoch (M1a invite bundle rows) | §5.3 |
+| tags 0–3 | recipient device tag; 3 mailbox tags (§5.2) | contact mode: as a ratchet message. Invite mode: `invite_tag`, then up to 3 of the inviter's mailbox tags for the epoch (M1a invite bundle rows) | account tag; 3 mailbox tags (§5.3, C1) |
 | tag 4 | `ack_commit` | `ack_commit` of fragment `i` | random |
 | payload | the 408 B envelope | the 408 B envelope | the 408 B envelope |
 | postage | minted to `RouteParams.min_postage_msg` | same | same |
 
 - **Fixed by M0 §6.2**: `bundle_id` (over the immutable bytes) and the random fill of unused tag slots.
-- **Back**: a received bundle's payload is the envelope, handed to `hp-session` unchanged when `mine()` matches an own device tag (§7.5).
+- **Back**: a received bundle's payload is the envelope, handed to `hp-session` unchanged when `mine()` matches an own device or account tag (§7.5).
 
 ### 5.2 Mailbox tags of a bundle
 
@@ -229,10 +236,11 @@ The exchange repeats on a standing link when the ack table gained entries (§6.6
 ### 5.3 Content chunks (answer A, R1)
 
 - One set of chunk bundles per recipient **account**. The sender's own other devices form a second account with the own mailbox tags.
-- **Chunk `i`**:
-  - tag 0 = device tag of the account's device `i mod d`, devices in ascending `device_id`;
-  - tags 1–3 = 3 mailbox tags, drawn once per account and content object;
+- **Every chunk** *(C1)*:
+  - tag 0 = the recipient account's account tag for the current epoch;
+  - tags 1–3 = 3 of its mailbox tags, drawn once per account and content object;
   - tag 4 random; never acknowledged.
+- Every device of the account matches directly. Ratchet messages and fragments carry the device tag, never the account tag.
 - **Reported separately** by the sim (§12.9).
 
 ---
@@ -311,12 +319,17 @@ Every decoder rejects trailing bytes, out-of-range counts, `m_bits` not a multip
 The first case that applies decides. Slots 0–3 are the routing tags.
 
 ```
-P  purge     ack_commit(x) ∈ A.acks  or  x.expiry ≤ now       → delete x
+P  purge     ack_commit(x) ∈ A.acks  or  stored_expiry(x) ≤ now       → delete x
+             (stored_expiry: the header expiry, or for a mailbox copy arrival + 30 d, C3)
 S  skip      x ∈ B.summary (Bloom test)  or  x.received_from = this link  or  now < x.eligible_at
 D  deliver   some tag ∈ B.I  and not mine(x)
                → send x with copies 1;  x.copies > 1 ? x.copies −= 1 : delete x
-D' mailbox   A holds x as mailbox for owner o, and B.I contains a current device tag of o (§7.6)
-               → send x with copies 1;  keep x until the ack, or until its mailbox expiry
+D' mailbox   A holds x as mailbox for owner o, and (§7.6, C2):
+               per-device x (slot 0 = a device tag of o's device d, any of the last 31 epochs):
+                 B.I contains d's current device tag  → send x with copies 1; keep x until its ack or its mailbox expiry
+               non-acked x (slot 0 = o's account tag):
+                 B.I contains the current device tag of some device d of o, and (bundle_id, d) not yet handed
+                 → send x with copies 1; record (bundle_id, d)
 L  live      some tag ∈ B.R1, B.R1 not saturated (fill ≤ REACH_SATURATION), and not mine(x)
                → send x with all copies;  delete x
 G  gateway   B.uplink, no tag of x matched D or L on any current neighbour of A,
@@ -342,18 +355,20 @@ H  hold      otherwise
 
 `B` runs admission (§10.3), then:
 
-- if `mine(x)` matches an own device tag: hand the envelope to `hp-session`, and store `x` with `copies` as received. If it decrypts, the ack is produced (§4.2) and `x` is purged. If not (a false positive, or held for a later setup), `x` stays as a carried bundle;
+- if `mine(x)` matches an own device or account tag: hand the envelope to `hp-session` **whatever its header expiry** *(C3)*. If it decrypts, the ack is produced (§4.2) and `x` is not stored. If not (a false positive, or held for a later setup), `x` is stored as a carried bundle, and only while its header expiry has not passed;
 - if `mine(x)` matches a served mailbox tag: store it in the mailbox store, with expiry `arrival + 30 d`;
 - otherwise: store it in the relay store.
 
 ### 7.5 Recipient decrypt attempts
 
-A device hands a bundle to `hp-session` only when slot 0, 1, 2 or 3 equals one of its own device tags for epochs `e..e−3`. The trial cost stays with real candidates.
+A device hands a bundle to `hp-session` only when slot 0, 1, 2 or 3 equals one of its own device or account tags for epochs `e .. e−30` *(C4)*. The trial cost stays with real candidates.
 
 ### 7.6 Mailbox duty
 
 - A device serving owner `o` knows `o`'s `mbox_key` for its index and `o`'s `tag_key` and device ids (exchanged inside the session, HLD §8.4). It therefore computes `o`'s current device tags.
-- **D'** hands every bundle held for `o` to a neighbour whose `I` contains any of them: messages, fragments and chunks alike. The bundle stays until its ack (when it is ackable) or until the mailbox expiry.
+- **D'** follows §7.2 *(C2)*:
+  - a per-device bundle goes only to the owner device it was addressed to (the mailbox matches slot 0 against that device's tags for 31 epochs) when that device's current tag is in `B.I`; it stays until its ack or its mailbox expiry;
+  - a chunk goes at most once to each owner device, recorded as `(bundle_id, device)`.
 
 ---
 
@@ -427,7 +442,7 @@ Refuse when any of these holds:
 - postage is below `RouteParams.min_postage(kind)`;
 - the `bundle_id` is already held;
 - `ack_commit` is in the ack table;
-- `expiry ≤ now`;
+- `expiry ≤ now`, except for a bundle with an own tag, which goes to `hp-session` regardless (C3);
 - the store is full and the new bundle's key is lower than the lowest held key;
 - the link's token bucket is empty.
 
@@ -520,9 +535,10 @@ hp-sim scale     [--devices 2000]
 ### 12.4 Links
 
 - **Link key**: `DERIVE(SIM_LINK, u64_be(seed) ‖ u16_be(a) ‖ u16_be(b) ‖ u32_be(first_step), 32)`. Per direction, it keys a `CounterAead` (M0) with its own counter. `link_secret` is the same value (§3.6).
-- **Bluetooth mode**:
+- **Bluetooth mode** *(C5)*:
   - S frames (512 B on the wire);
-  - 500 kB per direction per step (`SIM_BT_BYTES_PER_STEP`), per link (⚑ Q2); the per-device variant is reported beside it;
+  - **gated**: 500 kB per step per device and direction (`SIM_BT_BYTES_PER_STEP`), shared by the device's links in pair order, so its first contact in the order may use it all;
+  - **reported beside it, without a gate**: the same budget per link;
   - all route messages and bundle frames count against it.
 - **Unlimited mode**: M frames, no budget.
 - **Processing order within a step.** Contacts are processed in the sorted pair order of the trace. For each contact, the two directions are exchanged round by round. A round delivers every frame each side had queued at its start, within the remaining budget, A→B then B→A. This continues until neither side queues anything or the budgets are spent.
@@ -591,7 +607,7 @@ hp-sim scale     [--devices 2000]
 
 | Check | Scenario |
 |---|---|
-| 1 (A1) | seeds 1–3; 0 %, 10 % and 30 % online; and the easier mobility (seeds 101–103, 15 % roaming, 0 % online); Bluetooth and unlimited; production and gossip acks |
+| 1 (A1) | seeds 1–3; 0 %, 10 % and 30 % online; and the easier mobility (seeds 101–103, 15 % roaming, 0 % online). Bluetooth per device (gated), Bluetooth per link and unlimited; production and gossip acks. The dead-end rate of the probes the A1 runs actually send |
 | 2 | a star of 1 node with 8 neighbours, each with 8 of its own, random tags; 10 000 probes for random tags; then 30 neighbours for saturation |
 | 3 | a node with a full relay store of strangers' bundles and 20 own bundles meets a neighbour for one 10 s Bluetooth contact; the time at which its last own bundle leaves must be ≤ 5 s |
 | 4 | property test on the store, plus a sim run with a small relay quota and symbol sources |
@@ -609,6 +625,7 @@ hp-sim scale     [--devices 2000]
 | Name | Value | Use |
 |---|---|---|
 | `ACK_SECRET_LEN` / `ACK_COMMIT_LEN` | 16 B / 8 B | §4 |
+| `MAILBOX_HOLD_EPOCHS` | 31 | §3.3, C4 |
 | `ACK_TABLE_MAX` | 50 000 | §4.3 (ALGORITHMS §6) |
 | `ACK_OFFER_MAX` | 400 | §4.4 |
 | `ACK_REQUESTS_MAX` | 64 per contact | §4.4 |

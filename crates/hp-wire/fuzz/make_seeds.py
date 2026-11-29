@@ -35,7 +35,12 @@ SEEDS = {
     "ratchet_header": ["ratchet_header.hex"],
     "device_message": ["dm_*.hex"],
     "content_object": ["content_*.hex"],
+    "position_set": ["route_position_set_*.hex"],
+    "route_frame_body": ["route_part_first.hex"],
 }
+
+# route_msg: the target reads the msg_type first.
+ROUTE_MSG_SEEDS = [("route_hello.hex", 1), ("route_ack_offer.hex", 2), ("route_ack_request.hex", 3), ("route_ack_reply.hex", 4), ("route_interest.hex", 5), ("route_summary.hex", 6), ("route_sketch_reply.hex", 8), ("route_reach.hex", 9)]
 
 # ratchet_body: the target reads the piece count first.
 BODY_N_SEEDS = [("ratchet_body.hex", 3)]
@@ -79,6 +84,14 @@ def main():
         with open(os.path.join(out, "seed-" + name), "wb") as f:
             f.write(data)
     print(f"ratchet_body: {len(BODY_N_SEEDS)} seeds")
+    out = os.path.join(HERE, "corpus", "route_msg")
+    os.makedirs(out, exist_ok=True)
+    for name, k in ROUTE_MSG_SEEDS:
+        with open(os.path.join(VEC, name), encoding="utf-8") as f:
+            data = bytes([k]) + bytes.fromhex("".join(f.read().split()))
+        with open(os.path.join(out, "seed-" + name), "wb") as f:
+            f.write(data)
+    print(f"route_msg: {len(ROUTE_MSG_SEEDS)} seeds")
 
 
 if __name__ == "__main__":

@@ -187,3 +187,24 @@ path = "fuzz_targets/content_object.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "position_set"
+path = "fuzz_targets/position_set.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "route_msg"
+path = "fuzz_targets/route_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "route_frame_body"
+path = "fuzz_targets/route_frame_body.rs"
+test = false
+doc = false
+bench = false

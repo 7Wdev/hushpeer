@@ -1,0 +1,21 @@
+[package]
+name = "hp-route"
+description = "Hushpeer blinded routing: tags, filters, heard sketch, acks, stores, forwarding, contact procedure (HLD §8; docs/spec/M2-route-sim.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Lets the simulator change postage minimums and store quotas (brief decision 6). Never enabled
+# by a production crate.
+sim = []
+
+[dependencies]
+hp-crypto = { workspace = true }
+hp-wire = { workspace = true }
+rand_core = { workspace = true }
+
+[dev-dependencies]
+hp-crypto = { workspace = true, features = ["test-rng"] }
+hp-route = { path = ".", features = ["sim"] }

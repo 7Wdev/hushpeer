@@ -53,6 +53,8 @@ pub enum TagKind<'a> {
     Device(&'a [u8; 16]),
     Mailbox,
     Group,
+    /// Account tag, listened for by every device of the account (M2 approval C1).
+    Account,
 }
 
 /// `BLAKE3_keyed(key, code ‖ ctx ‖ u64_be(epoch))[0..8]`, `epoch = unix_seconds / 86400`.
@@ -68,6 +70,9 @@ pub fn tag(key: &SecretBytes<32>, kind: TagKind<'_>, epoch: u64) -> [u8; 8] {
         }
         TagKind::Group => {
             h.update(external::TAG_GRP);
+        }
+        TagKind::Account => {
+            h.update(external::TAG_ACCT);
         }
     }
     h.update(&epoch.to_be_bytes());

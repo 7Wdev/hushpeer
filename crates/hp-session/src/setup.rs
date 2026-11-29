@@ -1,8 +1,8 @@
 //! Session setup (M1b §3; HLD §6.1; decision 1; step-0 answers A2, A4; Q4; C2).
 
 use hp_crypto::labels::ratchet::{SID_PREFIX, TH1_PREFIX, TH_PREFIX};
-use hp_crypto::labels::{SESSION_SETUP, SESSION_SETUP_ID};
-use hp_crypto::{aead_open, aead_seal, hash, kdf, SecretBytes, X25519Secret, XWingCiphertext, XWingPublicKey, XWingSecretKey};
+use hp_crypto::labels::{SESSION_ACK_FRAGMENT, SESSION_SETUP, SESSION_SETUP_ID};
+use hp_crypto::{aead_open, aead_seal, derive_key, hash, kdf, SecretBytes, X25519Secret, XWingCiphertext, XWingPublicKey, XWingSecretKey};
 use hp_wire::consts::{ENVELOPE_LEN, REQUEST_BODY_LEN, XWING_PUBLIC_KEY_LEN};
 use hp_wire::session::{DeviceMessage, DmBody, Envelope, SetupMessage, SetupMode};
 use rand_core::CryptoRng;
@@ -91,6 +91,30 @@ pub fn initiate(
     rng: &mut dyn CryptoRng,
     tr: &mut dyn Trace,
 ) -> Result<(Session, Vec<u8>), SessionError> {
+    initiate_full(own_account, own_device, dik_a, to, first_content, now_ms, rng, tr).map(|(s, b, _)| (s, b))
+}
+
+/// Routing ack secret of fragment `i` of a setup message or contact request:
+/// `DERIVE(SESSION_ACK_FRAGMENT, S ‖ u8(i), 16)` (M2 step-0 answers).
+pub fn fragment_ack(setup_secret: &SecretBytes<128>, index: u8) -> [u8; 16] {
+    let mut m = [0u8; 129];
+    m[..128].copy_from_slice(setup_secret.expose_secret());
+    m[128] = index;
+    *derive_key::<16>(&SESSION_ACK_FRAGMENT, &m).expose_secret()
+}
+
+/// As [`initiate`], also returning the setup secret `S` (for [`fragment_ack`]).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn initiate_full(
+    own_account: &[u8; 32],
+    own_device: &[u8; 16],
+    dik_a: &XWingSecretKey,
+    to: &SetupTo<'_>,
+    first_content: Option<Vec<u8>>,
+    now_ms: u64,
+    rng: &mut dyn CryptoRng,
+    tr: &mut dyn Trace,
+) -> Result<(Session, Vec<u8>, SecretBytes<128>), SessionError> {
     let psk: &[u8] = match (to.mode, to.psk) {
         (SetupMode::Invite, Some(p)) => p.expose_secret(),
         (SetupMode::Contact, None) => &[],
@@ -157,7 +181,7 @@ pub fn initiate(
     let bytes = msg.encode()?;
     sess.setup_id = setup_id(&bytes);
     sess.id = session_id(&sess.setup_id);
-    Ok((sess, bytes))
+    Ok((sess, bytes, s))
 }
 
 /// What Bob learns from an opened setup.
@@ -171,6 +195,8 @@ pub struct Opened {
     pub body: Option<Vec<u8>>,
     /// `F`'s device message.
     pub first_dm: Vec<u8>,
+    /// The setup secret `S`, for the fragments' routing acks ([`fragment_ack`]).
+    pub setup_secret: SecretBytes<128>,
 }
 
 /// Bob's view of his own keys and of known initiators.
@@ -252,5 +278,5 @@ pub fn respond(setup: &[u8], keys: &dyn SetupKeysB, psk: Option<&SecretBytes<32>
     let (kind, h, hk) = sess.open_header(&f).ok_or(SessionError::KeyConfirmationFailed)?;
     let (sess, dm) = sess.decrypt(&f, kind, &h, &hk, now_ms, rng, tr).map_err(|_| SessionError::KeyConfirmationFailed)?;
     debug_assert_eq!(m.f.len(), ENVELOPE_LEN);
-    Ok(Opened { session: sess, mode: m.mode, initiator_account: account, initiator_device: device, initiator_dik: Box::new(*dik_a.as_bytes()), body, first_dm: dm })
+    Ok(Opened { session: sess, mode: m.mode, initiator_account: account, initiator_device: device, initiator_dik: Box::new(*dik_a.as_bytes()), body, first_dm: dm, setup_secret: s })
 }

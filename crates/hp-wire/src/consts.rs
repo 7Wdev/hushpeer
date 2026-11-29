@@ -264,6 +264,48 @@ pub const PQ_PIECE_LEN: usize = 32;
 /// Most post-quantum pieces in one message (M1b §7.3).
 pub const PQ_PIECES_MAX: usize = 9;
 
+// ---------------------------------------------------------------- M2 (docs/spec/M2-route-sim.md §13)
+
+/// Routing ack secret and its commitment in tag slot 4 (M2 §4).
+pub const ACK_SECRET_LEN: usize = 16;
+pub const ACK_COMMIT_LEN: usize = 8;
+/// Own and mailbox tags recognised by `mine()` (M2 approval C4): current epoch and 30 before.
+pub const MAILBOX_HOLD_EPOCHS: u32 = 31;
+/// Verified acks kept (ALGORITHMS §6).
+pub const ACK_TABLE_MAX: u32 = 50_000;
+/// Commits in one ack offer (M2 §4.4).
+pub const ACK_OFFER_MAX: u32 = 400;
+/// Ack requests per contact (M2 §4.4).
+pub const ACK_REQUESTS_MAX: u32 = 64;
+/// Bundle ids in a summary vector (M2 §3.6).
+pub const SUMMARY_MAX: u32 = 2_000;
+/// Bloom filters of ack offers and summary vectors (M2 §3.6).
+pub const BLOOM_BITS_PER_ITEM: u32 = 10;
+pub const BLOOM_HASHES: u32 = 7;
+/// A neighbour's heard sketch is cached this long (ALGORITHMS §2).
+pub const SKETCH_CACHE: Duration = secs(5 * MIN);
+/// Contact steps 5-7 re-evaluated on a standing link (ALGORITHMS §3).
+pub const CONTACT_REEVALUATE: Duration = secs(30);
+/// `Reach` (R1) sent at most this often (ALGORITHMS §5).
+pub const REACH_MIN_INTERVAL: Duration = secs(20);
+/// A `PathProbe` dead end costs this (ALGORITHMS §5).
+pub const PROBE_TIMEOUT: Duration = secs(2);
+/// Mix-like forwarding delay of a received bundle (HLD §9.1).
+pub const MIX_DELAY_MIN: Duration = millis(200);
+pub const MIX_DELAY_MAX: Duration = secs(2);
+/// Per-link token bucket (ALGORITHMS §6).
+pub const TOKEN_BURST: u32 = 64;
+pub const TOKEN_RATE_M: u32 = 8;
+pub const TOKEN_RATE_S: u32 = 2;
+/// Store for own outgoing bundles (M2 §10.1).
+pub const OWN_STORE_MAX: u64 = 50 * MIB;
+/// Accounting overhead per stored bundle (M2 §10.1).
+pub const STORE_ITEM_OVERHEAD: u64 = 64;
+/// Parts of one route message (M2 §6.1).
+pub const ROUTE_MSG_PARTS_MAX: u16 = 64;
+/// A coded position set larger than this is sent dense (ALGORITHMS §1).
+pub const POSITION_SET_DENSE_MAX: usize = 4096;
+
 /// Default joins per hour through an open group link (HLD §10.5).
 pub const GROUP_LINK_JOINS_PER_HOUR: u32 = 10;
 /// Group name length (HLD §10.4).

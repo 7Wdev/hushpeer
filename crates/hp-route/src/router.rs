@@ -1,0 +1,1096 @@
+//! The router state machine (spec §4, §6–§11): contact procedure, forwarding, transmit order,
+//! mix-like delay, stores and acks. Pure: time and randomness are arguments.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use hp_crypto::{hash, postage_bits, tag, SecretBytes, TagKind};
+use hp_wire::route::{split, Bloom, Hello, Reassembly, RouteMsg, RoutePart};
+use hp_wire::{Bundle, BundleKind, Frame, FrameSize};
+use rand_core::CryptoRng;
+
+use crate::filter::{bloom_build, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
+use crate::params::RouteParams;
+use crate::store::{Admit, AckTable, From, Held, Quotas, StoreKind, Stores};
+
+pub type LinkId = u64;
+
+/// `(class, priority, own_traffic_first, −postage_bits, expiry, shuffle)` (spec §8.1).
+type SortKey = (u8, u8, u8, i16, u32, u64);
+
+/// The oracle's lookup: online devices registered for a tag that do not hold the bundle.
+pub type OracleLookup<'a> = dyn FnMut(&[u8; 8], &[u8; 16]) -> Vec<u32> + 'a;
+
+/// Forwarding case (spec §7.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Case {
+    D,
+    Dp,
+    L,
+    G,
+    R,
+    F,
+}
+
+impl Case {
+    fn class(self) -> u8 {
+        match self {
+            Case::D | Case::Dp => 0,
+            Case::L => 1,
+            Case::G => 2,
+            Case::R => 3,
+            Case::F => 4,
+        }
+    }
+}
+
+/// A device's own tag source. Holds a secret, so it is neither `Clone` nor `Debug`.
+pub struct TagSource {
+    pub tag_key: SecretBytes<32>,
+    pub device_id: [u8; 16],
+}
+
+/// A served owner (spec §7.6). Holds secrets, so it is neither `Clone` nor `Debug`.
+pub struct MailboxDuty {
+    pub owner_tag_key: SecretBytes<32>,
+    pub mbox_key: SecretBytes<32>,
+    pub owner_devices: Vec<[u8; 16]>,
+}
+
+pub enum Input {
+    Tick,
+    LinkUp { link: LinkId, frame: FrameSize, link_secret: [u8; 32], uplink: bool, metered: bool },
+    LinkDown { link: LinkId },
+    /// A received frame plaintext.
+    Frame { link: LinkId, plaintext: Vec<u8> },
+    /// Take up to `max_frames` frames to send on `link`. (`LinkUp`'s `uplink` and `metered` are
+    /// this device's own capabilities, announced in `Hello`.)
+    Pull { link: LinkId, max_frames: usize },
+    Own { bundle: Bundle, ack_secret: Option<[u8; 16]> },
+    /// `hp-session` decrypted a bundle handed over by `ToSession`.
+    AckProduced { bundle_id: [u8; 16], ack_secret: Option<[u8; 16]> },
+    DecryptFailed { bundle_id: [u8; 16] },
+    SetSources { own: TagSource, duties: Vec<MailboxDuty> },
+    /// A bundle received over the internet oracle (spec §12.6).
+    OracleBundle { bundle: Bundle },
+    /// The recipient's ack for a bundle this device handed over through the oracle.
+    OracleAck { ack_secret: [u8; 16] },
+}
+
+#[derive(Debug)]
+pub enum Output {
+    Frame { link: LinkId, plaintext: Vec<u8> },
+    ToSession { envelope: Box<[u8; 408]>, bundle_id: [u8; 16] },
+    Event(RouteEvent),
+}
+
+#[derive(Debug, Clone)]
+pub enum RouteEvent {
+    Transfer { bundle_id: [u8; 16], case: Case, link: LinkId, hops_left: u8 },
+    Received { bundle_id: [u8; 16], link: Option<LinkId> },
+    Refused { bundle_id: [u8; 16], reason: &'static str },
+    Evicted { bundle_id: [u8; 16] },
+    Purged { bundle_id: [u8; 16] },
+    AckRequests { n: usize },
+    AckVerified { n: usize },
+    MsgSent { msg_type: u8, bytes: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mine {
+    OwnDevice,
+    OwnAccount,
+    Mailbox(usize),
+}
+
+#[derive(Default)]
+struct Peer {
+    hello: Option<Hello>,
+    interest: Option<(u64, BitFilter)>,
+    summary: Option<Bloom>,
+    sketch: Option<(Vec<(u64, BitFilter)>, u64)>,
+    reach: Option<BitFilter>,
+    ack_offer: Option<Bloom>,
+}
+
+struct Link {
+    frame: FrameSize,
+    salt: SecretBytes<32>,
+    uplink: bool,
+    metered: bool,
+    peer: Peer,
+    out: VecDeque<Vec<u8>>,
+    seq: u16,
+    reasm: Reassembly,
+    d_queue: VecDeque<[u8; 16]>,
+    own_q: VecDeque<([u8; 16], Case)>,
+    oth_q: VecDeque<([u8; 16], Case)>,
+    next_own: bool,
+    requests: usize,
+    tokens_milli: u64,
+    tokens_at: u64,
+    last_reeval: u64,
+    last_reach: u64,
+    reach_sent: Option<BitFilter>,
+    interest_period: u64,
+    ack_version: u64,
+    wanted_sketch: bool,
+    plan_pending: bool,
+}
+
+pub struct Router {
+    p: RouteParams,
+    stores: Stores,
+    acks: AckTable,
+    own_secrets: BTreeMap<[u8; 8], [u8; 16]>,
+    pending_session: BTreeMap<[u8; 16], Held>,
+    links: BTreeMap<LinkId, Link>,
+    own: Option<TagSource>,
+    duties: Vec<MailboxDuty>,
+    mine: HashMap<[u8; 8], Mine>,
+    /// Owner device tags, 31 epochs: tag → (duty, device index).
+    duty_dev: HashMap<[u8; 8], (usize, usize)>,
+    /// Owner account tags, 31 epochs: tag → duty.
+    duty_acct: HashMap<[u8; 8], usize>,
+    /// Current-epoch owner device tags: (duty, device) → tag.
+    duty_cur: BTreeMap<(usize, usize), [u8; 8]>,
+    tags_epoch: u64,
+    period: u64,
+    interest: BitFilter,
+    sketch: HeardSketch,
+    salts: BTreeMap<u64, SecretBytes<32>>,
+    now_ms: u64,
+    /// Links whose transfer plan must be built at the next pull (it draws shuffle keys).
+    plan_needed: BTreeSet<LinkId>,
+}
+
+fn epoch_of(ms: u64) -> u64 {
+    ms / 86_400_000
+}
+fn period_of(ms: u64) -> u64 {
+    ms / 3_600_000
+}
+fn min_of(ms: u64) -> u32 {
+    (ms / 60_000) as u32
+}
+
+impl Router {
+    pub fn new(p: RouteParams, now_ms: u64) -> Self {
+        let sketch = HeardSketch::new(now_ms / 1000, p.buckets, p.heard_bits_log2, p.bucket_s);
+        Self {
+            p,
+            stores: Stores::default(),
+            acks: AckTable::default(),
+            own_secrets: BTreeMap::new(),
+            pending_session: BTreeMap::new(),
+            links: BTreeMap::new(),
+            own: None,
+            duties: Vec::new(),
+            mine: HashMap::new(),
+            duty_dev: HashMap::new(),
+            duty_acct: HashMap::new(),
+            duty_cur: BTreeMap::new(),
+            tags_epoch: u64::MAX,
+            period: u64::MAX,
+            interest: BitFilter::new(15),
+            sketch,
+            salts: BTreeMap::new(),
+            now_ms,
+            plan_needed: BTreeSet::new(),
+        }
+    }
+
+    pub fn params(&self) -> &RouteParams {
+        &self.p
+    }
+    pub fn quotas(&self) -> Quotas {
+        Quotas { own: self.p.own_quota, relay: self.p.relay_quota, mailbox_owner: self.p.mailbox_owner_quota, mailbox_total: self.p.mailbox_total_quota }
+    }
+    pub fn stores(&self) -> &Stores {
+        &self.stores
+    }
+    pub fn acks(&self) -> &AckTable {
+        &self.acks
+    }
+    pub fn interest(&self) -> &BitFilter {
+        &self.interest
+    }
+    pub fn sketch(&self) -> &HeardSketch {
+        &self.sketch
+    }
+    pub fn holds(&self, id: &[u8; 16]) -> bool {
+        self.stores.contains(id) || self.pending_session.contains_key(id)
+    }
+    pub fn knows_ack(&self, commit: &[u8; 8]) -> bool {
+        self.acks.contains(commit)
+    }
+
+    fn salt(&mut self, period: u64) -> SecretBytes<32> {
+        if !self.salts.contains_key(&period) {
+            if self.salts.len() > 8 {
+                let first = *self.salts.keys().next().unwrap_or(&0);
+                self.salts.remove(&first);
+            }
+            self.salts.insert(period, salt_key(period));
+        }
+        SecretBytes::from_array(*self.salts[&period].expose_secret())
+    }
+
+    // ------------------------------------------------------------------------ tags
+
+    fn refresh_tags(&mut self, now_ms: u64) {
+        let e = epoch_of(now_ms);
+        if e == self.tags_epoch {
+            return;
+        }
+        self.tags_epoch = e;
+        self.mine.clear();
+        self.duty_dev.clear();
+        self.duty_acct.clear();
+        self.duty_cur.clear();
+        let hold = self.p.hold_epochs;
+        if let Some(own) = &self.own {
+            for k in 0..hold {
+                let ep = e.saturating_sub(k);
+                self.mine.insert(tag(&own.tag_key, TagKind::Device(&own.device_id), ep), Mine::OwnDevice);
+                self.mine.insert(tag(&own.tag_key, TagKind::Account, ep), Mine::OwnAccount);
+            }
+        }
+        for (o, d) in self.duties.iter().enumerate() {
+            for k in 0..hold {
+                let ep = e.saturating_sub(k);
+                self.mine.entry(tag(&d.mbox_key, TagKind::Mailbox, ep)).or_insert(Mine::Mailbox(o));
+                self.duty_acct.insert(tag(&d.owner_tag_key, TagKind::Account, ep), o);
+                for (i, dev) in d.owner_devices.iter().enumerate() {
+                    self.duty_dev.insert(tag(&d.owner_tag_key, TagKind::Device(dev), ep), (o, i));
+                }
+            }
+            for (i, dev) in d.owner_devices.iter().enumerate() {
+                self.duty_cur.insert((o, i), tag(&d.owner_tag_key, TagKind::Device(dev), e));
+            }
+        }
+        self.period = u64::MAX;
+    }
+
+    /// The exact current tags this device listens for (spec §3.1), for the oracle registry.
+    pub fn listen_tags(&self) -> Vec<[u8; 8]> {
+        let e = self.tags_epoch;
+        let mut v = Vec::new();
+        if let Some(own) = &self.own {
+            for k in 0..self.p.listen_epochs {
+                let ep = e.saturating_sub(k);
+                v.push(tag(&own.tag_key, TagKind::Device(&own.device_id), ep));
+                v.push(tag(&own.tag_key, TagKind::Account, ep));
+            }
+        }
+        for d in &self.duties {
+            for k in 0..self.p.listen_epochs {
+                v.push(tag(&d.mbox_key, TagKind::Mailbox, e.saturating_sub(k)));
+            }
+        }
+        v
+    }
+
+    fn rebuild_interest(&mut self, period: u64) {
+        let tags = self.listen_tags();
+        let salt = self.salt(period);
+        let mut f = BitFilter::new(15);
+        for t in &tags {
+            for p in positions_with(&salt, t) {
+                f.set(p);
+            }
+        }
+        self.interest = f;
+        self.period = period;
+    }
+
+    fn mine_of(&self, b: &Bundle) -> Option<Mine> {
+        b.tags()[..4].iter().find_map(|t| self.mine.get(t).copied())
+    }
+
+    // ------------------------------------------------------------------------ step
+
+    pub fn step(&mut self, input: Input, now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Output> {
+        self.now_ms = now_ms;
+        let mut out = Vec::new();
+        match input {
+            Input::Tick => self.tick(now_ms, &mut out),
+            Input::SetSources { own, duties } => {
+                self.own = Some(own);
+                self.duties = duties;
+                self.tags_epoch = u64::MAX;
+                self.tick(now_ms, &mut out);
+            }
+            Input::LinkUp { link, frame, link_secret, uplink, metered } => self.link_up(link, frame, &link_secret, uplink, metered, now_ms),
+            Input::LinkDown { link } => {
+                self.links.remove(&link);
+                self.plan_needed.remove(&link);
+            }
+            Input::Frame { link, plaintext } => self.on_frame(link, &plaintext, now_ms, rng, &mut out),
+            Input::Pull { link, max_frames } => self.pull(link, max_frames, now_ms, rng, &mut out),
+            Input::Own { bundle, ack_secret } => self.own_bundle(bundle, ack_secret, now_ms),
+            Input::AckProduced { bundle_id, ack_secret } => {
+                if let Some(h) = self.pending_session.remove(&bundle_id)
+                    && let Some(s) = ack_secret
+                {
+                    let c = commit_of(&s);
+                    if c == h.commit() {
+                        self.acks.insert(c, s, h.bundle.expiry().max(h.stored_expiry_min), self.p.ack_table_max);
+                    }
+                }
+            }
+            Input::DecryptFailed { bundle_id } => {
+                if let Some(h) = self.pending_session.remove(&bundle_id)
+                    && h.bundle.expiry() > min_of(now_ms)
+                {
+                    let q = self.quotas();
+                    let mut ev = Vec::new();
+                    let _ = self.stores.admit(bundle_id, h, &q, &mut ev);
+                    for id in ev {
+                        out.push(Output::Event(RouteEvent::Evicted { bundle_id: id }));
+                    }
+                }
+            }
+            Input::OracleBundle { bundle } => self.receive_bundle(bundle, None, now_ms, rng, &mut out),
+            Input::OracleAck { ack_secret } => {
+                self.verify_ack(ack_secret, &mut out);
+            }
+        }
+        out
+    }
+
+    fn tick(&mut self, now_ms: u64, out: &mut Vec<Output>) {
+        self.refresh_tags(now_ms);
+        let period = period_of(now_ms);
+        if period != self.period {
+            self.rebuild_interest(period);
+            let ids: Vec<LinkId> = self.links.keys().copied().collect();
+            for l in ids {
+                self.queue_interest(l);
+            }
+        }
+        self.sketch.rotate_to(now_ms / 1000);
+        let now_min = min_of(now_ms);
+        self.acks.expire(now_min);
+        // case P by expiry (stored expiry, C3)
+        let expired: Vec<[u8; 16]> = self.stores.held.iter().filter(|(_, h)| h.stored_expiry_min <= now_min).map(|(id, _)| *id).collect();
+        for id in expired {
+            self.stores.remove(&id);
+            out.push(Output::Event(RouteEvent::Purged { bundle_id: id }));
+        }
+        // standing links: re-offer acks, re-evaluate, reach
+        let ids: Vec<LinkId> = self.links.keys().copied().collect();
+        let reach = self.own_reach();
+        for l in ids {
+            let (ack_changed, reeval, send_reach) = {
+                let Some(k) = self.links.get(&l) else { continue };
+                (
+                    k.ack_version != self.acks.version,
+                    now_ms >= k.last_reeval + self.p.reevaluate_ms,
+                    k.reach_sent.as_ref() != Some(&reach) && now_ms >= k.last_reach + self.p.reach_min_interval_ms && self.links.len() > 1,
+                )
+            };
+            if ack_changed {
+                self.queue_offer(l);
+            }
+            if reeval {
+                self.queue_summary(l, now_ms);
+            }
+            if send_reach {
+                self.queue_reach(l, &reach, now_ms);
+            }
+        }
+    }
+
+    fn own_reach(&self) -> BitFilter {
+        let mut r = BitFilter::new(14);
+        for k in self.links.values() {
+            if let Some((_, f)) = &k.peer.interest {
+                for p in f.iter() {
+                    r.set(p);
+                }
+            }
+        }
+        r
+    }
+
+    fn link_up(&mut self, link: LinkId, frame: FrameSize, secret: &[u8; 32], uplink: bool, metered: bool, now_ms: u64) {
+        let k = Link {
+            frame,
+            salt: link_salt(secret),
+            uplink,
+            metered,
+            peer: Peer::default(),
+            out: VecDeque::new(),
+            seq: 0,
+            reasm: Reassembly::default(),
+            d_queue: VecDeque::new(),
+            own_q: VecDeque::new(),
+            oth_q: VecDeque::new(),
+            next_own: true,
+            requests: 0,
+            tokens_milli: u64::from(self.p.token_burst) * 1000,
+            tokens_at: now_ms,
+            last_reeval: now_ms,
+            last_reach: 0,
+            reach_sent: None,
+            interest_period: u64::MAX,
+            ack_version: u64::MAX,
+            wanted_sketch: false,
+            plan_pending: false,
+        };
+        self.links.insert(link, k);
+        let free = self.p.relay_quota.saturating_sub(self.stores.used_relay) / 1024;
+        let (up, met) = self.links.get(&link).map(|k| (k.uplink, k.metered)).unwrap_or((false, false));
+        self.queue_msg(link, RouteMsg::Hello(Hello { period: period_of(now_ms), frame_m: frame == FrameSize::M, uplink: up, metered: met, battery: 3, store_free_kib: free.min(u64::from(u32::MAX)) as u32 }));
+        self.queue_offer(link);
+        self.queue_interest(link);
+        if self.links.len() > 1 {
+            let r = self.own_reach();
+            self.queue_reach(link, &r, now_ms);
+        }
+    }
+
+    // ------------------------------------------------------------------------ messages
+
+    fn queue_msg(&mut self, link: LinkId, m: RouteMsg) {
+        let Some(k) = self.links.get_mut(&link) else { return };
+        let cap = k.frame.cap();
+        let Ok(parts) = split(&m, k.seq, cap) else { return };
+        k.seq = k.seq.wrapping_add(1);
+        for p in parts {
+            if let Ok(body) = p.encode()
+                && let Ok(pt) = Frame::Control(body).encode(k.frame)
+            {
+                k.out.push_back(pt);
+            }
+        }
+    }
+
+    fn queue_offer(&mut self, link: LinkId) {
+        let Some(k) = self.links.get(&link) else { return };
+        let commits = self.acks.newest(self.p.ack_offer_max);
+        let b = bloom_build(&k.salt, commits.iter().map(|c| &c[..]));
+        let v = self.acks.version;
+        if let Some(k) = self.links.get_mut(&link) {
+            k.ack_version = v;
+        }
+        self.queue_msg(link, RouteMsg::AckOffer(b));
+    }
+
+    fn queue_interest(&mut self, link: LinkId) {
+        let set = self.interest.to_set();
+        let period = self.period;
+        if let Some(k) = self.links.get_mut(&link) {
+            k.interest_period = period;
+        }
+        self.queue_msg(link, RouteMsg::Interest { period, set });
+    }
+
+    fn queue_reach(&mut self, link: LinkId, r: &BitFilter, now_ms: u64) {
+        let period = self.period;
+        if let Some(k) = self.links.get_mut(&link) {
+            k.reach_sent = Some(r.clone());
+            k.last_reach = now_ms;
+        }
+        self.queue_msg(link, RouteMsg::Reach { period, set: r.to_set() });
+    }
+
+    fn queue_summary(&mut self, link: LinkId, now_ms: u64) {
+        let Some(k) = self.links.get(&link) else { return };
+        let mut ids: Vec<(u64, [u8; 16])> = self.stores.held.iter().filter(|(_, h)| h.bundle.kind() != BundleKind::Symbol).map(|(id, h)| (h.arrival_seq, *id)).collect();
+        ids.sort_by(|a, b| b.cmp(a));
+        ids.truncate(self.p.summary_max);
+        let b = bloom_build(&k.salt, ids.iter().map(|(_, id)| &id[..]));
+        let want = self.stores.held.iter().any(|(_, h)| h.copies == 1 && self.mine_of(&h.bundle).is_none());
+        if let Some(k) = self.links.get_mut(&link) {
+            k.last_reeval = now_ms;
+            k.wanted_sketch = want;
+            k.plan_pending = true;
+        }
+        self.queue_msg(link, RouteMsg::Summary(b));
+        if want {
+            self.queue_msg(link, RouteMsg::SketchRequest);
+        }
+    }
+
+    fn on_frame(&mut self, link: LinkId, pt: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
+        let Some(k) = self.links.get(&link) else { return };
+        let Ok(f) = Frame::decode(k.frame, pt) else { return };
+        match f {
+            Frame::Bundles(a, b) => {
+                self.receive_bundle(*a, Some(link), now_ms, rng, out);
+                if let Some(b) = b {
+                    self.receive_bundle(*b, Some(link), now_ms, rng, out);
+                }
+            }
+            Frame::Control(body) => {
+                let Ok(part) = RoutePart::decode(&body) else { return };
+                let msg = match self.links.get_mut(&link).map(|k| k.reasm.push(part)) {
+                    Some(Ok(Some(m))) => m,
+                    Some(Ok(None)) => return,
+                    _ => {
+                        self.links.remove(&link);
+                        return;
+                    }
+                };
+                self.on_msg(link, msg, now_ms, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_msg(&mut self, link: LinkId, m: RouteMsg, now_ms: u64, out: &mut Vec<Output>) {
+        match m {
+            RouteMsg::Hello(h) => {
+                if let Some(k) = self.links.get_mut(&link) {
+                    k.peer.hello = Some(h);
+                }
+            }
+            RouteMsg::Interest { period, set } => {
+                let own = self.period;
+                if period.abs_diff(own) > 1 || set.log2_bits() != 15 {
+                    return;
+                }
+                let f = BitFilter::from_set(&set);
+                self.sketch.learn(period, &f.fold(self.p.heard_bits_log2));
+                if let Some(k) = self.links.get_mut(&link) {
+                    k.peer.interest = Some((period, f));
+                }
+                // contact step 4: case-D bundles, priority then oldest
+                let mut d: Vec<(u8, u64, [u8; 16])> = Vec::new();
+                for (id, h) in &self.stores.held {
+                    if self.decide(id, h, link, true).is_some() {
+                        d.push((h.bundle.priority(), h.arrival_seq, *id));
+                    }
+                }
+                d.sort();
+                if let Some(k) = self.links.get_mut(&link) {
+                    k.d_queue = d.into_iter().map(|(_, _, id)| id).collect();
+                }
+                self.queue_summary(link, now_ms);
+            }
+            RouteMsg::Summary(b) => {
+                if let Some(k) = self.links.get_mut(&link) {
+                    k.peer.summary = Some(b);
+                }
+                self.maybe_plan(link);
+            }
+            RouteMsg::SketchRequest => {
+                let b = if self.links.get(&link).map(|k| k.frame) == Some(FrameSize::S) { self.p.heard_bits_s_log2 } else { self.p.heard_bits_log2 };
+                let e = self.sketch.export(b);
+                self.queue_msg(link, RouteMsg::SketchReply(Box::new(e)));
+            }
+            RouteMsg::SketchReply(b) => {
+                let v: Vec<(u64, BitFilter)> = b.iter().map(|(p, s)| (*p, BitFilter::from_set(s))).collect();
+                if let Some(k) = self.links.get_mut(&link) {
+                    k.peer.sketch = Some((v, now_ms));
+                }
+                self.maybe_plan(link);
+            }
+            RouteMsg::Reach { set, .. } => {
+                if set.log2_bits() == 14
+                    && let Some(k) = self.links.get_mut(&link)
+                {
+                    k.peer.reach = Some(BitFilter::from_set(&set));
+                }
+            }
+            RouteMsg::AckOffer(b) => {
+                let Some(k) = self.links.get(&link) else { return };
+                let room = self.p.ack_requests_max.saturating_sub(k.requests);
+                let mut want: Vec<(u64, [u8; 8])> = Vec::new();
+                let mut seen = BTreeSet::new();
+                for h in self.stores.held.values() {
+                    let c = h.commit();
+                    if !self.acks.contains(&c) && seen.insert(c) && bloom_test(&k.salt, &b, &c) {
+                        want.push((h.arrival_seq, c));
+                    }
+                }
+                want.sort();
+                want.truncate(room);
+                if let Some(k) = self.links.get_mut(&link) {
+                    k.peer.ack_offer = Some(b);
+                    k.requests += want.len();
+                }
+                if !want.is_empty() {
+                    out.push(Output::Event(RouteEvent::AckRequests { n: want.len() }));
+                    self.queue_msg(link, RouteMsg::AckRequest(want.into_iter().map(|(_, c)| c).collect()));
+                }
+            }
+            RouteMsg::AckRequest(cs) => {
+                let mut reply = Vec::new();
+                for c in cs {
+                    if !self.take_token(link, now_ms) {
+                        break;
+                    }
+                    if let Some(s) = self.acks.secret(&c) {
+                        reply.push(s);
+                    }
+                }
+                if !reply.is_empty() {
+                    self.queue_msg(link, RouteMsg::AckReply(reply));
+                }
+            }
+            RouteMsg::AckReply(ss) => {
+                let mut n = 0;
+                for s in ss {
+                    n += usize::from(self.verify_ack(s, out));
+                }
+                out.push(Output::Event(RouteEvent::AckVerified { n }));
+            }
+        }
+    }
+
+    fn maybe_plan(&mut self, link: LinkId) {
+        let ready = match self.links.get(&link) {
+            Some(k) => k.plan_pending && k.peer.summary.is_some() && (!k.wanted_sketch || k.peer.sketch.is_some()),
+            None => false,
+        };
+        if ready && let Some(k) = self.links.get_mut(&link) {
+            k.plan_pending = false;
+            k.own_q.clear();
+            k.oth_q.clear();
+            k.next_own = true;
+        }
+        if ready {
+            self.plan_needed.insert(link);
+        }
+    }
+
+    /// Verifies a secret against held bundles and own secrets (rules b, c). Returns whether it
+    /// matched.
+    fn verify_ack(&mut self, s: [u8; 16], out: &mut Vec<Output>) -> bool {
+        let c = commit_of(&s);
+        let ids = self.stores.ids_with_commit(&c);
+        let own = self.own_secrets.get(&c).is_some_and(|x| *x == s);
+        if ids.is_empty() && !own {
+            return false;
+        }
+        let exp = ids.iter().filter_map(|id| self.stores.held.get(id)).map(|h| h.stored_expiry_min.max(h.bundle.expiry())).max().unwrap_or(min_of(self.now_ms) + 72 * 60);
+        self.acks.insert(c, s, exp, self.p.ack_table_max);
+        for id in ids {
+            self.stores.remove(&id);
+            out.push(Output::Event(RouteEvent::Purged { bundle_id: id }));
+        }
+        self.own_secrets.remove(&c);
+        true
+    }
+
+    fn take_token(&mut self, link: LinkId, now_ms: u64) -> bool {
+        let (burst, rate) = (u64::from(self.p.token_burst) * 1000, self.p.token_rate_s, );
+        let Some(k) = self.links.get_mut(&link) else { return false };
+        let rate = u64::from(if k.frame == FrameSize::S { rate } else { self.p.token_rate_m });
+        let dt = now_ms.saturating_sub(k.tokens_at);
+        k.tokens_milli = (k.tokens_milli + dt * rate).min(burst);
+        k.tokens_at = now_ms;
+        if k.tokens_milli >= 1000 {
+            k.tokens_milli -= 1000;
+            true
+        } else {
+            false
+        }
+    }
+
+    // ------------------------------------------------------------------------ bundles in
+
+    fn own_bundle(&mut self, b: Bundle, secret: Option<[u8; 16]>, now_ms: u64) {
+        let id = *b.bundle_id();
+        if let Some(s) = secret {
+            self.own_secrets.insert(commit_of(&s), s);
+        }
+        let seq = self.stores.next_seq();
+        let pb = postage_bits(b.bundle_id(), b.postage_nonce()) as u8;
+        let h = Held { copies: b.copies(), store: StoreKind::Own, stored_expiry_min: b.expiry(), from: From::Own, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), bundle: b };
+        let q = self.quotas();
+        let mut ev = Vec::new();
+        let _ = self.stores.admit(id, h, &q, &mut ev);
+    }
+
+    fn receive_bundle(&mut self, b: Bundle, link: Option<LinkId>, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
+        let id = *b.bundle_id();
+        let refuse = |out: &mut Vec<Output>, reason| out.push(Output::Event(RouteEvent::Refused { bundle_id: id, reason }));
+        if let Some(l) = link
+            && !self.take_token(l, now_ms)
+        {
+            return refuse(out, "token bucket");
+        }
+        let pb = postage_bits(b.bundle_id(), b.postage_nonce());
+        if pb < u32::from(self.p.min_postage(b.kind() == BundleKind::Symbol)) {
+            return refuse(out, "postage");
+        }
+        if self.holds(&id) {
+            return refuse(out, "duplicate");
+        }
+        if self.acks.contains(&b.tags()[4]) {
+            return refuse(out, "acked");
+        }
+        out.push(Output::Event(RouteEvent::Received { bundle_id: id, link }));
+        let now_min = min_of(now_ms);
+        let mine = self.mine_of(&b);
+        let seq = self.stores.next_seq();
+        let delay = self.p.mix_delay_min_ms + u64::from(rng.next_u32()) % (self.p.mix_delay_max_ms - self.p.mix_delay_min_ms + 1);
+        let from = match link {
+            Some(l) => From::Link(l),
+            None => From::Internet,
+        };
+        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: b.expiry(), from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), bundle: b };
+        match mine {
+            Some(Mine::OwnDevice) | Some(Mine::OwnAccount) => {
+                // C3: to the session whatever the header expiry; stored only if it fails
+                let mut env = Box::new([0u8; 408]);
+                if let hp_wire::Payload::Sealed(p) = h.bundle.payload() {
+                    env.copy_from_slice(&p[..]);
+                }
+                self.pending_session.insert(id, h);
+                out.push(Output::ToSession { envelope: env, bundle_id: id });
+                return;
+            }
+            Some(Mine::Mailbox(o)) => {
+                h.store = StoreKind::Mailbox(o);
+                h.stored_expiry_min = min_of(now_ms + self.p.mailbox_hold_ms);
+            }
+            None => {
+                if h.bundle.expiry() <= now_min {
+                    return refuse(out, "expired");
+                }
+            }
+        }
+        let q = self.quotas();
+        let mut ev = Vec::new();
+        match self.stores.admit(id, h, &q, &mut ev) {
+            Admit::Stored => {}
+            Admit::Refused(r) => refuse(out, r),
+        }
+        for e in ev {
+            out.push(Output::Event(RouteEvent::Evicted { bundle_id: e }));
+        }
+    }
+
+    // ------------------------------------------------------------------------ decisions
+
+    fn peer_has(&mut self, link: LinkId, tags: &[[u8; 8]]) -> bool {
+        let Some((period, f)) = self.links.get(&link).and_then(|k| k.peer.interest.as_ref()).map(|(p, f)| (*p, f.clone())) else { return false };
+        let salt = self.salt(period);
+        tags.iter().any(|t| f.contains(&positions_with(&salt, t)))
+    }
+
+    /// The case that applies to `id` on `link` now (spec §7.2), without effects. `d_only`: the
+    /// contact-step-4 phase, before the summary vector.
+    fn decide(&self, id: &[u8; 16], h: &Held, link: LinkId, d_only: bool) -> Option<Case> {
+        let now = self.now_ms;
+        let k = self.links.get(&link)?;
+        if self.acks.contains(&h.commit()) || h.stored_expiry_min <= min_of(now) {
+            return None;
+        }
+        if h.from == From::Link(link) || now < h.eligible_at_ms {
+            return None;
+        }
+        if !d_only && k.peer.summary.as_ref().is_some_and(|s| bloom_test(&k.salt, s, id)) {
+            return None;
+        }
+        let tags: Vec<[u8; 8]> = h.bundle.tags()[..4].to_vec();
+        let mine = self.mine_of(&h.bundle);
+        let (period, pi) = k.peer.interest.as_ref().map(|(p, f)| (*p, Some(f))).unwrap_or((0, None));
+        let peer_i = |ts: &[[u8; 8]]| -> bool {
+            let Some(f) = pi else { return false };
+            let salt = salt_key(period);
+            ts.iter().any(|t| f.contains(&positions_with(&salt, t)))
+        };
+        // D
+        if mine.is_none() && peer_i(&tags) {
+            return Some(Case::D);
+        }
+        // D' (C2)
+        if let StoreKind::Mailbox(o) = h.store {
+            let slot0 = h.bundle.tags()[0];
+            if let Some(&(oo, dev)) = self.duty_dev.get(&slot0) {
+                if oo == o && let Some(cur) = self.duty_cur.get(&(o, dev)) && peer_i(&[*cur]) {
+                    return Some(Case::Dp);
+                }
+            } else if self.duty_acct.get(&slot0) == Some(&o) {
+                for ((oo, dev), cur) in self.duty_cur.range((o, 0)..(o + 1, 0)) {
+                    if *oo == o && !h.handed.contains(dev) && peer_i(&[*cur]) {
+                        return Some(Case::Dp);
+                    }
+                }
+            }
+        }
+        if d_only || mine.is_some() || h.bundle.hops_left() == 0 {
+            return None;
+        }
+        // L
+        if let Some(r) = &k.peer.reach
+            && r.fill_pct() <= self.p.reach_saturation_pct
+        {
+            // R1 holds the peer's neighbours' filters, built for the peer's period
+            let rs = salt_key(if pi.is_some() { period } else { self.period });
+            if tags.iter().any(|t| r.contains(&positions_with(&rs, t))) {
+                return Some(Case::L);
+            }
+        }
+        // G
+        if k.peer.hello.as_ref().is_some_and(|hh| hh.uplink) && !h.uplinked {
+            let any_local = self.links.iter().any(|(l, kk)| {
+                let di = kk.peer.interest.as_ref().is_some_and(|(p, f)| {
+                    let s = salt_key(*p);
+                    tags.iter().any(|t| f.contains(&positions_with(&s, t)))
+                });
+                let li = kk.peer.reach.as_ref().is_some_and(|r| {
+                    let s = salt_key(self.period);
+                    r.fill_pct() <= self.p.reach_saturation_pct && tags.iter().any(|t| r.contains(&positions_with(&s, t)))
+                });
+                let _ = l;
+                di || li
+            });
+            let metered = k.peer.hello.as_ref().is_some_and(|hh| hh.metered);
+            let unmetered_other = self.links.values().any(|kk| kk.peer.hello.as_ref().is_some_and(|hh| hh.uplink && !hh.metered));
+            if !any_local && (!metered || !unmetered_other) {
+                return Some(Case::G);
+            }
+        }
+        // R
+        if h.copies > 1 {
+            return Some(Case::R);
+        }
+        // F
+        if let Some((sk, _)) = &k.peer.sketch {
+            let a = self.sketch.recency(&tags);
+            let b = crate::filter::recency(sk, &tags);
+            if b < self.p.useful && b + self.p.focus_margin < a {
+                return Some(Case::F);
+            }
+        }
+        None
+    }
+
+    fn build_plan(&mut self, link: LinkId, rng: &mut dyn CryptoRng) {
+        let mut own: Vec<(SortKey, [u8; 16], Case)> = Vec::new();
+        let mut oth = Vec::new();
+        for (id, h) in &self.stores.held {
+            let Some(c) = self.decide(id, h, link, false) else { continue };
+            let o = h.from == From::Own;
+            let key = (c.class(), h.bundle.priority(), u8::from(!o), -i16::from(h.postage_bits), h.bundle.expiry(), rng.next_u64());
+            if o {
+                own.push((key, *id, c));
+            } else {
+                oth.push((key, *id, c));
+            }
+        }
+        own.sort();
+        oth.sort();
+        if let Some(k) = self.links.get_mut(&link) {
+            k.own_q = own.into_iter().map(|(_, id, c)| (id, c)).collect();
+            k.oth_q = oth.into_iter().map(|(_, id, c)| (id, c)).collect();
+            k.next_own = true;
+        }
+    }
+
+    // ------------------------------------------------------------------------ bundles out
+
+    fn pull(&mut self, link: LinkId, max: usize, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
+        if self.plan_needed.remove(&link) {
+            self.build_plan(link, rng);
+        }
+        let mut sent = 0;
+        while sent < max {
+            // route messages first
+            if let Some(pt) = self.links.get_mut(&link).and_then(|k| k.out.pop_front()) {
+                out.push(Output::Frame { link, plaintext: pt });
+                sent += 1;
+                continue;
+            }
+            // contact step 4, then the plan with own/others alternation
+            let next = {
+                let Some(k) = self.links.get_mut(&link) else { return };
+                if let Some(id) = k.d_queue.pop_front() {
+                    Some((id, true))
+                } else {
+                    let pick_own = k.next_own && !k.own_q.is_empty() || k.oth_q.is_empty();
+                    let item = if pick_own { k.own_q.pop_front() } else { k.oth_q.pop_front() };
+                    if item.is_some() {
+                        k.next_own = !pick_own;
+                    }
+                    item.map(|(id, _)| (id, false))
+                }
+            };
+            let Some((id, d_only)) = next else { break };
+            if let Some(pt) = self.send_bundle(link, &id, d_only, now_ms, out) {
+                out.push(Output::Frame { link, plaintext: pt });
+                sent += 1;
+            }
+        }
+    }
+
+    /// Re-decides `id` now and, if a sending case applies, performs it and returns the frame.
+    fn send_bundle(&mut self, link: LinkId, id: &[u8; 16], d_only: bool, now_ms: u64, out: &mut Vec<Output>) -> Option<Vec<u8>> {
+        let _ = now_ms;
+        let h = self.stores.held.get(id)?;
+        let case = self.decide(id, h, link, d_only)?;
+        let frame = self.links.get(&link)?.frame;
+        let mut b = h.bundle.clone();
+        let copies = h.copies;
+        let give = match case {
+            Case::D | Case::Dp | Case::G | Case::F => 1,
+            Case::L => copies,
+            Case::R => copies / 2,
+        };
+        if b.set_copies(give.max(1)).is_err() {
+            return None;
+        }
+        let hops = if case == Case::Dp { b.hops_left() } else { b.hops_left().saturating_sub(1) };
+        b.set_hops_left(hops);
+        let pt = Frame::Bundles(Box::new(b), None).encode(frame).ok()?;
+        // effects
+        let mut delete = false;
+        if let Some(h) = self.stores.held.get_mut(id) {
+            match case {
+                Case::D => {
+                    if h.copies > 1 {
+                        h.copies -= 1;
+                    } else {
+                        delete = true;
+                    }
+                }
+                Case::Dp => {
+                    let slot0 = h.bundle.tags()[0];
+                    if !self.duty_dev.contains_key(&slot0) {
+                        // a non-acked bundle: record the owner device it went to
+                        if let StoreKind::Mailbox(o) = h.store {
+                            for ((oo, dev), _cur) in self.duty_cur.range((o, 0)..(o + 1, 0)) {
+                                if *oo == o && !h.handed.contains(dev) {
+                                    h.handed.insert(*dev);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Case::L | Case::F => delete = true,
+                Case::G => h.uplinked = true,
+                Case::R => h.copies -= give,
+            }
+        }
+        if delete {
+            self.stores.remove(id);
+        }
+        out.push(Output::Event(RouteEvent::Transfer { bundle_id: *id, case, link, hops_left: hops }));
+        Some(pt)
+    }
+
+    // ------------------------------------------------------------------------ oracle
+
+    /// The oracle hand-overs of this (online) device (spec §12.6). `lookup(tag, bundle_id)`
+    /// returns the online devices registered for `tag` that do not hold the bundle. Returns
+    /// `(target, bundle with copies 1)`; copies are adjusted here.
+    pub fn oracle_round(&mut self, now_ms: u64, lookup: &mut OracleLookup<'_>) -> Vec<(u32, Bundle)> {
+        self.now_ms = now_ms;
+        let mut out = Vec::new();
+        let ids: Vec<[u8; 16]> = self.stores.held.keys().copied().collect();
+        for id in ids {
+            let Some(h) = self.stores.held.get(&id) else { continue };
+            if self.acks.contains(&h.commit()) || h.stored_expiry_min <= min_of(now_ms) {
+                continue;
+            }
+            let mut b = h.bundle.clone();
+            if b.set_copies(1).is_err() {
+                continue;
+            }
+            match h.store {
+                StoreKind::Mailbox(o) => {
+                    let slot0 = h.bundle.tags()[0];
+                    if let Some(&(oo, dev)) = self.duty_dev.get(&slot0) {
+                        if oo == o && let Some(cur) = self.duty_cur.get(&(o, dev)) {
+                            for t in lookup(cur, &id) {
+                                out.push((t, b.clone()));
+                            }
+                        }
+                    } else if self.duty_acct.get(&slot0) == Some(&o) {
+                        let devs: Vec<(usize, [u8; 8])> = self.duty_cur.range((o, 0)..(o + 1, 0)).map(|((_, d), t)| (*d, *t)).collect();
+                        let handed = h.handed.clone();
+                        for (d, t) in devs {
+                            if handed.contains(&d) {
+                                continue;
+                            }
+                            let targets = lookup(&t, &id);
+                            if !targets.is_empty()
+                                && let Some(hh) = self.stores.held.get_mut(&id)
+                            {
+                                hh.handed.insert(d);
+                            }
+                            for tt in targets {
+                                out.push((tt, b.clone()));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if self.mine_of(&h.bundle).is_some() {
+                        continue;
+                    }
+                    let tags = h.bundle.tags();
+                    let rec = lookup(&tags[0], &id);
+                    if !rec.is_empty() {
+                        for t in rec {
+                            out.push((t, b.clone()));
+                        }
+                        continue;
+                    }
+                    let mut copies = h.copies;
+                    for t in &tags[1..4] {
+                        for target in lookup(t, &id) {
+                            if copies > 1 {
+                                copies -= 1;
+                                out.push((target, b.clone()));
+                            }
+                        }
+                    }
+                    if let Some(hh) = self.stores.held.get_mut(&id) {
+                        hh.copies = copies;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // ------------------------------------------------------------------------ simulator hooks
+
+    /// Whether a current neighbour other than `except` listens for one of `tags` (for the
+    /// simulated `PathProbe`, spec §9).
+    pub fn has_live_neighbour(&mut self, tags: &[[u8; 8]], except: LinkId) -> bool {
+        let links: Vec<LinkId> = self.links.keys().copied().filter(|l| *l != except).collect();
+        links.into_iter().any(|l| self.peer_has(l, tags))
+    }
+
+    /// Gossip comparison (spec §12.9): every ack secret this node holds.
+    #[cfg(feature = "sim")]
+    pub fn ack_entries(&self) -> Vec<([u8; 16], u32)> {
+        self.acks.entries()
+    }
+    /// Gossip comparison: take an ack without verification (the spike's ideal rule).
+    #[cfg(feature = "sim")]
+    pub fn gossip_ack(&mut self, secret: [u8; 16], expiry_min: u32) -> Vec<[u8; 16]> {
+        let c = commit_of(&secret);
+        if self.acks.contains(&c) {
+            return vec![];
+        }
+        self.acks.insert(c, secret, expiry_min, self.p.ack_table_max);
+        let ids = self.stores.ids_with_commit(&c);
+        for id in &ids {
+            self.stores.remove(id);
+        }
+        self.own_secrets.remove(&c);
+        ids
+    }
+}
+
+pub fn commit_of(secret: &[u8; 16]) -> [u8; 8] {
+    let h = hash(secret);
+    let mut c = [0u8; 8];
+    c.copy_from_slice(&h[..8]);
+    c
+}
+
+/// The current interest positions of `tag` (for tests).
+pub fn tag_positions(t: &[u8; 8], now_ms: u64) -> [u16; 4] {
+    positions(t, period_of(now_ms))
+}

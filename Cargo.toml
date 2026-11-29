@@ -13,6 +13,7 @@ members = [
     "crates/hp-identity",
     "crates/hp-session",
     "crates/hp-sim",
+    "crates/hp-route",
 ]
 
 [workspace.package]
@@ -67,6 +68,7 @@ hp-store = { path = "crates/hp-store" }
 hp-identity = { path = "crates/hp-identity" }
 hp-session = { path = "crates/hp-session" }
 hp-sim = { path = "crates/hp-sim" }
+hp-route = { path = "crates/hp-route" }
 rusqlite = { version = "=0.43.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 unicode-normalization = "0.1.26"
 unicode-security = "0.1.3"
@@ -100,6 +102,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.hp-sim]
+opt-level = 3
+
+[profile.release.package.hp-route]
 opt-level = 3
 [profile.release.package.libcrux-ml-kem]
 opt-level = 3
