@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-29 (implementor: D9 and D10 applied, `transcripts.sha256` written, all tests pass, phone benchmark skipped because the phone was not on adb; report sent to the orchestrator; uncommitted).
+Last updated: 2026-11-29 (orchestrator: M1 accepted; M2 step 0 sent to the implementor; committed and pushed).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -118,27 +118,22 @@ The human owner relays between the two and makes product decisions. When the imp
     - All tests pass on Windows; clippy clean; both session fuzz targets 10 min in WSL, no crash; desktop benchmarks re-run.
     - **Skipped:** the phone benchmark (the phone was not on adb) and a Linux test re-run.
     - Sending a text costs two commits (step, then outbox release): about 1.9 ms on the desktop.
-  - **M1 is not yet accepted** until the orchestrator reviews round 3.
+  - **M1 accepted by the orchestrator (2026-11-29).** Rust and Python transcripts are byte-identical on all 20 scripts (`docs/spec/m1-scripts/transcripts.sha256`). D9 and D10 are met: `engine_state` stays 2–19 KB after 10 000 messages, and superseded keys are wiped within 1 s. The final full crash test (Windows) and the Linux tests pass on 0de7104. Deferred: the phone benchmarks (open item 10).
 - **Git:** committed and pushed to `main` regularly by the orchestrator, including both sessions' work and this file. Transcript outputs are git-ignored (D5).
 
 ## Next action
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-1. **Implementor:** round 3 is done and reported (above). The only thing left is the phone benchmark (`--m1b-only` on core 7), once the phone is back on adb. The prompt that started round 3 is kept below for reference.
-
-```
-Read docs/spec/M1-review.md §2a (D9, D10). Move the graph and seen_envelope out of engine_state; wipe superseded keys on the next tick after the 1 s limit, and on close/background, with the control test. Re-run the D8, crash and exchange tests, clippy, both session fuzz targets (10 min, WSL) and the M1b benchmarks (desktop, phone core 7). Write docs/spec/m1-scripts/transcripts.sha256 from the agreed transcripts and make the test check it. Update docs/reports/M1.md and docs/HANDOFF.md; report with real output, failures first. Do not read reference/. Do not commit.
-```
-
-2. **Reference session:** nothing to do until the spec changes again.
-
-3. **Orchestrator** checks the round-3 report (`docs/reports/M1.md`) and accepts M1, or sends it back.
-4. **M2** (`hp-sim`, `hp-route`): the brief `docs/briefs/M2-route-sim.md` is written (2026-11-29). It starts once M1 is accepted, with step 0 (port check against `spikes/route-sim`), then the spec `docs/spec/M2-route-sim.md`, which stops for approval. Prompt for the implementor:
+1. **Implementor, M2 step 0** (sent by the orchestrator, 2026-11-29). Brief: `docs/briefs/M2-route-sim.md`. Step 0 is the port check against `spikes/route-sim` and the ack-design check; then the spec `docs/spec/M2-route-sim.md`, which stops for approval.
 
 ```
 M1 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M2-route-sim.md, and do step 0 of the brief. Report to the orchestrator (session "orch") before writing the spec. Do not commit; the orchestrator commits.
 ```
+
+2. **Reference session:** idle. M2 has no independent reference (its results are statistical).
+3. **Orchestrator** reviews step 0, then the M2 spec.
+4. **Phone benchmarks** (open item 10): when the phone is back on adb, run the deferred M1b rows on core 7.
 
 ## Open items the next people must know
 
@@ -161,7 +156,7 @@ M1 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M2-route-sim.md,
 3m. **Session persistence is one sealed blob per device** (`engine_state`, M1-review D8), accepted for M1 only. It must be split into the M1b §12 tables in `hp-node`.
    - Since D9 the graph and `seen_envelope` are rows. The blob holds only the per-session state, held items and fragments: 2.3–19 KB per device after 10 000 messages.
    - Key deletion (D8, D10): every commit runs the checkpoint policy. One held back by the 1 s limit runs at the next `hp_session::store::tick`; `background` and close checkpoint at once.
-   - Sending costs two commits (the step, then the outbox release); batching releases is for `hp-node`.
+   - **Sending costs two commits** (the step, then the outbox release): about 1.9 ms per text on the desktop NVMe. Accepted for M1 by the orchestrator (2026-11-29). Batching releases is left to `hp-node`.
 3n. **Transcripts are regenerated, not committed** (D5): about 15 MB per side with hashed `ORDER` records (D4). Their SHA-256 are in `docs/spec/m1-scripts/transcripts.sha256` (agreed by both sides, 2026-11-29), and the Rust test checks them.
 3k. **The `normalize_name` fuzz finding** (M1a §9.1 step 7): display-name normalisation is now iterated to a fixed point. Any other implementation of the rule (the reference, other clients) must do the same.
 3d. **Several ratchet details are Hushpeer's own choices** because Signal's text leaves them open or contradicts itself: label prefixes, `KDF_SCKA_CK`, the header nonce taken from the body's tag, the post-quantum part inside the encrypted header (`docs/spec/M1-step0-answers.md`). All for the external audit.
@@ -172,6 +167,7 @@ M1 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M2-route-sim.md,
 7. **Legal review** of RaptorQ licensing before shipping (`HLD.md` §11.3).
 8. Values the owner may still want to revisit: metered relay cap (128 kbit/s, 300 MB/day), devices per account (8), edit window (24 h).
 9. `BUNDLE_HOPS_INITIAL = 32` is provisional; M2 measures and proposes the final value.
+10. **M1 phone benchmarks after D9/D10 are deferred.** The phone was not on adb in round 3: no devices, no mDNS services. Run `hp-bench --m1b-only` pinned to core 7 (`taskset 80`) when it is back. The last phone M1b numbers are round 1's (`docs/reports/M1.md`), before the rows of D9 and the two-commit send.
 
 ## Setting up on another machine
 

@@ -2300,3 +2300,121 @@ The transcripts agree, so the open points are mine to decide. Recording the deci
 ## Assistant · 2026-11-29 18:12
 
 Sending D9/D10 to the implementor now; then I'll refresh the session-history exports.
+
+---
+
+## Assistant · 2026-11-29 18:13
+
+The implementor is working on D9/D10; I'll be notified when it's idle. Meanwhile I'm starting the M2 brief. First, HLD §16.
+
+---
+
+## Assistant · 2026-11-29 18:14
+
+Reading the M2 inputs (HLD §8, ALGORITHMS §1–§6, §16) for the M2 brief while the implementor works on D9/D10.
+
+---
+
+## Assistant · 2026-11-29 18:15
+
+Writing the M2 brief now (spec-first, like M1), based on HLD §8, ALGORITHMS §1–§6 and §16, and the route-sim spike.
+
+---
+
+## Assistant · 2026-11-29 18:16
+
+The two implementations agree: all 20 transcripts are now byte-identical between Rust and Python. M1 isn't accepted yet, because the implementor's two remaining fixes are still in progress.
+
+**What I decided this round:**
+- **Session data on disk must stop growing.** After 10,000 messages each device's saved session data was 2.85 MB, and it was all rewritten on every message. The implementor is moving the conversation history and the duplicate list into their own tables.
+- **Deleted keys must be wiped within about a second.** Today a deleted key can stay on disk until the next save. It should be wiped on the next periodic check about a second later, and at once when the app closes or goes to the background.
+
+I've sent both fixes to the implementor directly. I'll be notified when it finishes, then check its results and accept M1. The phone is on adb for its benchmark re-runs; if it disconnects, the implementor will skip them and say so.
+
+**Done meanwhile:**
+- **M2 brief** written (`docs/briefs/M2-route-sim.md`): the routing layer, tested in a simulator using the same model as the earlier routing simulation, so the numbers are comparable. It has one design choice the earlier documents left open: a way for only the real recipient to confirm delivery, so relays drop their copies.
+- **Session histories** of all three sessions exported to `docs/handoff/transcripts/`, with a script to regenerate them.
+- **Commits:** the current state is pushed to `main` four times, rebasing on others' work first. The implementor's in-progress changes are left out until they're finished.
+
+---
+
+## Assistant · 2026-11-29 18:21
+
+The implementor went idle without messaging me. Checking what it reported in the files.
+
+---
+
+## Assistant · 2026-11-29 18:21
+
+It's idle but the work is unfinished (no report, handoff not updated). I'll nudge it to continue or tell me what's blocking it.
+
+---
+
+## Assistant · 2026-11-29 18:22
+
+The implementor went idle partway through the two remaining M1 fixes: the code changes are underway, but there is no report and the handoff isn't updated. I've asked it to continue, or to tell me what is blocking it. I'll be notified when it goes idle again, then review its results and accept M1 if they hold up.
+
+---
+
+## Assistant · 2026-11-29 18:22
+
+Comparing the two hash files is the orchestrator's job by design (the implementor must not read `reference/`), so I'll do it.
+
+---
+
+## Assistant · 2026-11-29 18:22
+
+I compared the two transcript fingerprint files myself and told the implementor the result: Rust and Python match on all 20 scripts. The implementor isn't allowed to read the Python code's folder, so the comparison falls to me, as planned.
+
+The implementor reports both fixes working on its machine:
+- **Saved session data:** now 2–20 KB per device after up to 3,000 messages, down from 2.85 MB at 10,000. The 10,000-message figure comes with the full run.
+- **Deleted keys:** wiped within about 1 s, and at once when the app goes to the background.
+
+It also found and added a missing limit on stored old keys, and checked it with a test.
+
+It is now waiting on its last background runs: the full Windows test suite, the 10-minute fuzz runs, and the phone build. I'll review its final report when it arrives, accept M1 if it holds, commit and push, and then start M2.
+
+---
+
+## Assistant · 2026-11-29 18:22
+
+Still waiting on the implementor: it is idle only because its background jobs (full Windows test run with the 13-minute crash test, the fuzz runs in WSL, then the phone build) haven't finished. Its session picks up again when they complete.
+
+I'm holding off on the next commit and pull until then. A rebase rewrites the working files, which could disturb its running tests.
+
+---
+
+## Assistant · 2026-11-29 18:22
+
+No action needed: this is the same pause at 20:22. The implementor is waiting for its background test and fuzz runs to finish and will message me with the report. I'll stop re-subscribing to its idle notices until then.
+
+---
+
+## Assistant · 2026-11-29 18:43
+
+Strong report. Two gaps: the phone benchmarks were skipped, and Linux wasn't re-run after the last change. Checking the phone myself first.
+
+---
+
+## Assistant · 2026-11-29 18:43
+
+The implementor's results are good, and I've committed and pushed them. I asked it for two final checks before I accept M1:
+- the full crash-restart test again, because a small change landed after the last full run;
+- the Linux test run again.
+
+**Results:**
+- **Saved session data per device:** 2–19 KB after 10,000 messages, down from 2.85 MB (smaller is better). It no longer grows as messages pile up.
+- **Deleted keys:** gone from disk within about 1 s, and at once when the app goes to the background. A test checks both, with controls showing the old data is found when the wipe hasn't run yet.
+- **Rust and Python:** fingerprints match on all 20 transcripts.
+- **Missed limit:** it also found and fixed a limit on stored old keys that was missing from the Rust code.
+- **Windows tests, lint and 10-minute fuzz runs:** all pass.
+
+**Cost:** sending a text now takes about 1.9 ms on the desktop, up from about 1.35 ms, because it writes to disk twice. I accepted this for M1; batching the writes comes later.
+
+**The phone isn't connected to adb.** I checked and found no device. Its wireless-debugging port has probably changed, so the phone benchmarks are deferred. To get them, open Wireless debugging on the phone and run `! adb connect <ip>:<port>` here with the address it shows.
+
+---
+
+## Assistant · 2026-11-29 18:54
+
+Both re-runs pass. Accepting M1: recording it, committing, then starting M2.
