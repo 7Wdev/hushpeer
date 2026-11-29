@@ -188,6 +188,7 @@ class Harness:
         return None
 
     def run(self):
+        last_line = 0
         for i, raw in enumerate(self.lines, start=1):
             self.line = i
             line = raw.split("#", 1)[0].strip()
@@ -213,6 +214,7 @@ class Harness:
                 self.devices[d.name] = d
                 self.order_names.append(d.name)
                 continue
+            last_line = i
             t = int(w[0])
             assert t >= self.now, "t_ms must be nondecreasing"
             self.now = t
@@ -236,6 +238,12 @@ class Harness:
             else:
                 raise ValueError(f"line {i}: unknown verb {verb}")
             self.write_orders(before)
+        # M1-review D4: after the last script line, the full order of every conversation
+        self.line = last_line
+        for n in self.order_names:
+            d = self.devices[n]
+            for conv in sorted(d.graph):
+                self.rec(d, "FINAL", conv.hex(), *[m.hex() for m in d.graph[conv].order()])
         return ["hushpeer-m1-transcript 1", f"script {self.name} seed {self.seed}"] + self.out
 
     # ORDER records -------------------------------------------------------------------------
@@ -253,7 +261,8 @@ class Harness:
             for conv in sorted(d.graph):
                 order = d.graph[conv].order()
                 if before.get((n, conv)) != order:
-                    self.rec(d, "ORDER", conv.hex(), *[m.hex() for m in order])
+                    # M1-review D4: count and BLAKE3(ids in display order)[0..16]
+                    self.rec(d, "ORDER", conv.hex(), len(order), prims.blake3(b"".join(order))[:16].hex())
 
     # setup (M1b §3.2, §3.3) ----------------------------------------------------------------
     def do_setup(self, A, B, invite):

@@ -197,6 +197,22 @@ impl Store {
         Ok(())
     }
 
+    /// Test-only: an unencrypted installation (main and relay databases without a key, every other
+    /// setting identical, M1a spec Q7), for the deletion tests of other crates. Exists only with the
+    /// feature `insecure-plain-for-tests`, which only dev-dependencies may enable (M1a approval Q7:
+    /// "must not exist in non-test builds"). Sealed columns are still sealed, with a random key.
+    #[cfg(feature = "insecure-plain-for-tests")]
+    pub fn create_plain_for_test(dir: &Path, rng: &mut dyn CryptoRng) -> Result<Store> {
+        fs::create_dir_all(dir)?;
+        let mut main = db::open(&dir.join(MAIN_DB), None, Sync::Full, MAIN_CACHE_KIB)?;
+        migrate(&mut main, Db::Main)?;
+        let mut relay = db::open(&dir.join(RELAY_DB), None, Sync::Normal, RELAY_CACHE_KIB)?;
+        migrate(&mut relay, Db::Relay)?;
+        let col_key = SecretBytes::<32>::random(rng);
+        let vault_file = VaultFile { device_blob: vec![0], account_blob: vec![0] };
+        Ok(Store { dir: dir.to_path_buf(), main, relay: RelayStore::new(relay, RELAY_STORE_DEFAULT)?, sealer: ColumnSealer::new(col_key), vault_file, deleted_keys: false, last_checkpoint_ms: 0 })
+    }
+
     /// Test-only: an unencrypted main database with every other setting identical (M1a spec Q7).
     /// Does not exist outside `cfg(test)`.
     #[cfg(test)]

@@ -11,7 +11,6 @@ use hp_platform::{InMemoryVault, NoAuth};
 use hp_session::session::Session;
 use hp_session::setup::{self, SetupKeysB, SetupTo};
 use hp_session::{Device, Event, Known, NoTrace};
-use hp_store::sql::params;
 use hp_store::Store;
 use hp_wire::consts::RATCHET_BODY_LEN;
 use hp_wire::session::{ctype, encode_body, ContentObject, DeviceMessage, DmBody, Envelope, RatchetEnvelope, SetupMode};
@@ -200,22 +199,12 @@ fn known(d: &Device) -> Known {
     Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
 }
 
-/// Seals the device's session layer and commits it with the outgoing envelopes, as the crash
-/// test does (M1 persistence: one sealed blob per device).
-fn commit(store: &mut Store, dev: &Device, out: &[[u8; 408]], rng: &mut TestRng) -> usize {
-    let blob = dev.save();
-    let sealed = store.sealer().seal(rng, "engine_state", "blob_sealed", &[1], &blob).unwrap();
-    store
-        .transaction(|tx, _| {
-            tx.execute("INSERT OR REPLACE INTO engine_state (id, blob_sealed, saved_ms) VALUES (1, ?1, 0)", params![sealed])?;
-            for e in out {
-                tx.execute("INSERT INTO outbox (envelope, created_ms) VALUES (?1, 0)", params![&e[..]])?;
-            }
-            tx.execute("DELETE FROM outbox", [])?;
-            Ok(())
-        })
-        .unwrap();
-    blob.len()
+/// Commits as the node will: `hp_session::store::commit` (sealed engine state and outbox in one
+/// transaction, then the key-deletion checkpoint policy), then releases the outbox.
+fn commit(store: &mut Store, dev: &Device, out: &[[u8; 408]], now_ms: u64, rng: &mut TestRng) -> usize {
+    let n = hp_session::store::commit(store, dev, out, now_ms, rng).unwrap();
+    let _ = hp_session::store::release(store).unwrap();
+    n
 }
 
 fn text_with_db(base: &Path, rng: &mut TestRng) {
@@ -250,14 +239,14 @@ fn text_with_db(base: &Path, rng: &mut TestRng) {
         let c = ContentObject { ctype: ctype::TEXT, sent_ms: i, parents, payload: format!("text message number {i}, about forty bytes").into_bytes() };
         let t = Instant::now();
         let out = emits(s.send_content(&to, &c, i, rs).unwrap());
-        blob = commit(ss, s, &out, rng);
+        blob = commit(ss, s, &out, 1_764_000_000_000 + i * 10, rng);
         let te = t.elapsed().as_secs_f64() * 1e6;
         let t = Instant::now();
         for e in &out {
             tag += 1;
             r.deliver(tag, e, i, rr);
         }
-        commit(sr, r, &[], rng);
+        commit(sr, r, &[], 1_764_000_000_000 + i * 10 + 5, rng);
         let td = t.elapsed().as_secs_f64() * 1e6;
         if i >= 100 {
             enc.push(te);

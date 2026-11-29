@@ -2,6 +2,8 @@
 
 Raised 2026-11-29 by the reference session while implementing `docs/spec/M1b-session.md` (approved, with the post-approval build corrections to §5.3, §6.3, §7.1 and §13.3).
 
+**Answered** by `docs/spec/M1-review.md` (D3, D4), 2026-11-29. The answers are applied in `reference/session/`.
+
 **None of these blocked the work.** Each one is a place where the spec allows more than one reading that would change a transcript byte, or might. The reference took the reading given under "Reference does", and lists the transcripts that would change under another reading. Per the brief, each one is a spec defect: the orchestrator should pick a reading and write it into the spec, and the side that differs is corrected. The reference has **not** read the Rust code or the Rust transcripts. It does not know which questions actually cause mismatches.
 
 ## Q-R1. Records written for a failed decryption

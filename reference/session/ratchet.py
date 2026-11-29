@@ -210,6 +210,8 @@ def spqr_receive_key(st, pq_epoch, pq_pn, pq_n, now_ms):
     ch = pq["chains"].get(r_e)
     if ch is None or ch["recv"] is None:
         raise DecryptFail("no pq chain")
+    if pq_n <= ch["recv"]["N"]:
+        raise DecryptFail("pq key already used or expired")  # M1-review Q-R10.5: fail at once
     _skip_pq(st, r_e, pq_n - 1, now_ms)
     r = ch["recv"]
     r["N"] += 1
@@ -327,7 +329,7 @@ def encrypt(st, dm, n, rng, now_ms, rec):
     C_b = prims.aead_seal(mk, bytes(12), st.session_ad + H, P)
     hint = prims.derive(SESSION_HINT, hk + u32(ec_header[2]), 8)
     prefix = b"\x01\x01" + hint
-    C_h = prims.aead_seal(hk, C_b[306:318], prefix, H)
+    C_h = prims.aead_seal(hk, C_b[310:322], prefix, H)  # D1: last 12 B of the body tag
     env = prefix + C_h + C_b
     assert len(env) == ENVELOPE_LEN
     return env
@@ -372,7 +374,7 @@ def open_header(st, env):
     prefix, C_h, C_b = env[0:10], env[10:86], env[86:408]
     for kind, hk in candidate_keys(st):
         try:
-            H = prims.aead_open(hk, C_b[306:318], prefix, C_h)
+            H = prims.aead_open(hk, C_b[310:322], prefix, C_h)  # D1
         except prims.AeadFail:
             continue
         return kind, hk, H

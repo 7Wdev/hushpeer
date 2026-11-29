@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-29 (orchestrator: transcripts compared; every key agrees, three small mismatches, all decided in `docs/spec/M1-review.md`; everything committed and pushed to `main`; both sessions have fix-up work before M1 can be accepted).
+Last updated: 2026-11-29 (orchestrator: round 2 compared, all 20 transcripts byte-identical; D9 and D10 decided in `docs/spec/M1-review.md` §2a and sent to the implementor; committed and pushed).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -92,31 +92,40 @@ The human owner relays between the two and makes product decisions. When the imp
     - header nonce: the spec text was wrong, the Rust right (D1, the reference changes);
     - `RECV`/`MSG` record order (D2) and `seen_envelope` expiry at `tick` (Q-R3): the Rust changes.
   - Also decided there: all ten reference questions (D3), hashed `ORDER` records (D4), transcripts not committed and checked by SHA-256 instead (D5), the classical healing wording (D6, a spec change, not a code change), the post-approval corrections confirmed (D7), and persistence (D8: the blob is accepted for M1, but the key-deletion checkpoint and an on-disk test are required now).
-  - **M1 is not yet accepted.** It needs D1–D8 applied on both sides and 20 byte-identical transcripts.
-- **Git:** everything up to this point is committed and pushed to `main`. Transcript outputs (`crates/hp-session/tests/transcripts/`, `reference/transcripts/`) are git-ignored (D5).
+  - **Implementor, round 2 (D1–D8 applied): done; stopped for the orchestrator.** Report: `docs/reports/M1.md`, section "Round 2", failures first.
+    - Spec: D1–D8 and the Q-R answers are folded into `docs/spec/M1b-session.md`, each marked *(D<n>)* / *(Q-R<n>)*. Q-R8 and Q-R10.1/.3/.4/.6 are recorded only as "confirmed", in new §0.2a: their text is in `reference/QUESTIONS.md`, which the implementor does not read. The orchestrator should add it.
+    - Rust:
+      - D2 (`RECV` before `MSG`), Q-R3 (`tick` purges `seen_envelope` and the 72 h limits, no lazy checks), Q-R10.2, Q-R10.5, D4 (hashed `ORDER` + `FINAL`), D5 (SHA-256 check against `transcripts.sha256` when it exists), D6 (assertion).
+      - D8: `hp_session::store::commit` with the checkpoint; on-disk test `crates/hp-session/tests/deletion.rs` on the unencrypted test store (`hp-store` feature `insecure-plain-for-tests`, dev-dependencies only).
+      - Also: the `PQ_UNSEALED_CHAINS_MAX` cap was missing; it is now implemented, though no test reaches it. Held chunks got their §6.5 limits. Device blob format `0x02`.
+    - Results:
+      - all M1 tests pass on Windows and WSL; clippy clean;
+      - `receive_envelope` (281 554 runs) and `stored_state` (1 681 408 runs) × 10 min in WSL, no crash;
+      - transcripts regenerated, 15.4 MB in the git-ignored `crates/hp-session/tests/transcripts/`; the test prints their SHA-256.
+    - **`docs/spec/m1-scripts/transcripts.sha256` is not written** (it is written once both sides agree).
+    - **Open for the orchestrator:**
+      1. `engine_state` grows without bound: about 2.85 MB per device after 10 000 messages, 90 % of it the graph, rewritten on every commit. D8 asked that it not grow without bound.
+      2. A deleted key can stay on disk until the next checkpoint (1 s rate limit, no timer).
+      3. The Q7 `secure_delete = OFF` control cannot show the bytes (the pages are reused), so the test's control is a commit inside the rate limit.
+      4. Benchmarks were not re-run.
+  - **Reference, round 2 (D1, D3, D4 applied): done.** Two runs identical; hashes in `reference/transcripts.sha256`; report updated.
+  - **Orchestrator, round 2: all 20 transcripts are byte-identical** between Rust and Python (`docs/spec/M1-review.md` §2a). The remaining Q-R answers are written into M1b §0.2a. Decisions: D9 (move the graph and `seen_envelope` out of `engine_state` now, so it stays bounded) and D10 (a key superseded inside the 1 s checkpoint limit is wiped on the next `tick`, and on close or background).
+  - **M1 is not yet accepted.** It needs D9, D10, `docs/spec/m1-scripts/transcripts.sha256`, and re-runs (D8 test, crash, exchange, clippy, both session fuzz targets, M1b benchmarks).
+- **Git:** committed and pushed to `main` regularly by the orchestrator, including both sessions' work and this file. Transcript outputs are git-ignored (D5).
 
 ## Next action
 
-Two sessions in parallel; they still must not read each other's code.
+The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-1. **Implementor:**
-
-```
-Read docs/spec/M1-review.md: the transcript comparison and decisions D1–D8. It is binding.
-
-1. Fold D1–D8 and the Q-R answers into docs/spec/M1b-session.md (§5.7, §5.8, §5.9, §6.3, §6.4, §13, §15).
-2. Change the Rust: RECV before MSG (D2); seen_envelope and the 72 h limits purged at tick (Q-R3); Q-R10.2 and Q-R10.5; hashed ORDER plus FINAL records (D4); the healing-window assertion (D6); the key-deletion checkpoint and its on-disk test (D8). Report the engine_state size after 10 000 messages.
-3. Regenerate the transcripts and rerun the M1 tests, clippy and the receive_envelope fuzz target (10 min, WSL).
-4. Update docs/HANDOFF.md, stop, and report with real output, failures first. Do not write transcripts.sha256 yet: it is written once both sides agree. Do not read reference/. Do not commit.
-```
-
-2. **Reference session** (must never read `crates/`):
+1. **Implementor** (sent by the orchestrator, 2026-11-29): apply D9 and D10 of `docs/spec/M1-review.md` §2a, re-run, write `transcripts.sha256`, report.
 
 ```
-Read docs/spec/M1-review.md. It is binding and answers your questions in reference/QUESTIONS.md. Apply D1 (header nonce = C_b[310..322]), D3 and D4 (hashed ORDER records plus FINAL records) to reference/session/, regenerate all 20 transcripts, check that two runs are identical, update docs/reports/M1-reference.md and docs/HANDOFF.md, and stop. Never read anything under crates/ or spikes/. Do not commit.
+Read docs/spec/M1-review.md §2a (D9, D10). Move the graph and seen_envelope out of engine_state; wipe superseded keys on the next tick after the 1 s limit, and on close/background, with the control test. Re-run the D8, crash and exchange tests, clippy, both session fuzz targets (10 min, WSL) and the M1b benchmarks (desktop, phone core 7). Write docs/spec/m1-scripts/transcripts.sha256 from the agreed transcripts and make the test check it. Update docs/reports/M1.md and docs/HANDOFF.md; report with real output, failures first. Do not read reference/. Do not commit.
 ```
 
-3. **Orchestrator** compares again (`docs/spec/M1-review.md` §1 describes the method). If all 20 transcripts are byte-identical, the implementor writes `docs/spec/m1-scripts/transcripts.sha256` and the orchestrator accepts M1.
+2. **Reference session:** nothing to do until the spec changes again.
+
+3. **Orchestrator** checks the report and accepts M1, then writes the M2 brief.
 
 ## Open items the next people must know
 
@@ -129,16 +138,17 @@ Read docs/spec/M1-review.md. It is binding and answers your questions in referen
    - libcrux's verification status of the incremental code: not stated (its status file has no row for it).
    - Its status table also shows partial proofs in generic modules the one-shot API uses (`ind_cpa` 0/21, `sampling` 0/5). That is weaker than HLD §4's "ML-KEM is verified end to end".
    - All on the audit list.
-3e. **libcrux key types do not wipe themselves** (no `Drop`, no zeroize). The temporaries in `hp-crypto` must be wiped explicitly (M1a §0.2). The incremental `KeyPairBytes` cannot be wiped at all; that residual is on the audit list.
+3e. **libcrux key types do not wipe themselves** (no `Drop`, no zeroize). The temporaries in `hp-crypto` must be wiped explicitly (M1a §0.2). The incremental `KeyPairBytes` cannot be wiped at all; that residual is on the audit list. Since D8, the Braid's decapsulation key is stored only as its 64 B seed (`DecapsKey`, zeroized), so `KeyPairBytes` exists only transiently inside `mlkem_incremental` calls.
 3f. **Requester identity in invite setup** (M1a Q4, decided). M1b must encrypt the requester's DIK public key and device id inside every setup message; otherwise anyone holding a public reusable link can link one requester's requests.
 3g. **A contact request proves no account identity** (M1a approval C1). The claimed `account_id` is checked only when the requester's manifest arrives; until then the contact is provisional. Any later code that acts on a requester's id before that point must treat it as a claim.
 3h. **A restored device with a clock behind an old manifest's version loses to that manifest** (M1a approval C5). M1b defines the "stale version" report that lets it rebuild higher.
 3i. **Request work cost** (decided): constants unchanged; measured 0.93 s on a phone's fast core at `w = 5`, about 2 min at `w = 12`. HLD §5.3 corrected.
 3j. **Envelope type is visible to relays** (M1b Q3, accepted for M1, in HLD §14): ratchet message vs setup fragment vs content chunk, and a multi-bundle object's size. M2 revisits. The piece-count leak (Q2) was removed by C1.
-3l. **Classical post-compromise window right after setup is two round trips** (M1 report, finding 1): the responder's first sending key is its signed prekey. Waiting for the orchestrator.
-3m. **The M1 persistence is one sealed blob per device** that grows with the conversation (M1 report, finding 4). It must become per-table rows before real use; the key-deletion checkpoint policy (M1a Q7) is not yet called by the session layer.
-3n. **Transcript size**: 106 MB (Rust) and 106 MiB (reference), 20 scripts each; the `ORDER` record of M1b §13.3 grows with the square of the conversation length.
-3l. **Session persistence is one sealed blob per device** (`engine_state`, M1 review D8), accepted for M1 only. It must be split into the M1b §12 tables in `hp-node`. The Braid's `dk` is now stored as its 64 B seed, so the unwipeable `KeyPairBytes` lives only in memory (item 3e).
+3l. **Classical post-compromise window right after setup is two round trips** (decided, M1-review D6): the spec states it and the test asserts it.
+3m. **Session persistence is one sealed blob per device** (`engine_state`, M1-review D8), accepted for M1 only. It must be split into the M1b §12 tables in `hp-node`.
+   - **It grows without bound:** about 2.85 MB per device after 10 000 messages, mostly the graph, rewritten on every commit (round-2 finding 1, open).
+   - The key-deletion checkpoint is wired (`hp_session::store::commit`). It runs at most once per second and has no timer, so a deleted key can stay on disk until the next commit after the limit, or until close.
+3n. **Transcripts are regenerated, not committed** (D5): about 15 MB per side with hashed `ORDER` records (D4). Their SHA-256 go into `docs/spec/m1-scripts/transcripts.sha256` once both sides agree.
 3k. **The `normalize_name` fuzz finding** (M1a §9.1 step 7): display-name normalisation is now iterated to a fixed point. Any other implementation of the rule (the reference, other clients) must do the same.
 3d. **Several ratchet details are Hushpeer's own choices** because Signal's text leaves them open or contradicts itself: label prefixes, `KDF_SCKA_CK`, the header nonce taken from the body's tag, the post-quantum part inside the encrypted header (`docs/spec/M1-step0-answers.md`). All for the external audit.
 3c. **SQLCipher on Windows needs Strawberry Perl and NASM** to build. Without NASM, OpenSSL silently drops to `no-asm`: table-based AES, which is not constant-time. `hp-store` must make that a build failure (M1a spec).
