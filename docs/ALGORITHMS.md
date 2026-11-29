@@ -112,7 +112,7 @@ When a link comes up (after the handshake of HLD §7.1), both sides run the same
 | Step | Sent | Typical size |
 |---|---|---|
 | 1 | `Hello{period, caps: frame size, uplink, metered, battery class, store free}` | 16 B |
-| 2 | New acknowledgements since this peer was last seen (16 B `ack_id` each; first contact: a Bloom filter of all live acks, 10 bits per ack) | ≤ 0.5 KB |
+| 2 | Ack offer: a Bloom filter of the `ack_commit`s this node holds acks for, newest first within the budget (10 bits each). The peer tests the commits of the bundles it carries and asks for the matches; this node sends those 16 B `ack_secret`s; the peer hashes each against the bundle before purging. Every contact is a first contact: link identities rotate, so there is no "since last seen". | ≤ 0.5 KB + 16 B per match |
 | 3 | Interest filter `I` | 0.4 KB |
 | 4 | Bundles the peer's `I` matches (case D below), ordered by priority, then oldest first | — |
 | 5 | Summary vector: Bloom filter of the `bundle_id`s this node holds that are candidates for the peer (10 bits each, 7 hashes, salted with the link's session key) | 2.5 KB per 2 000 |
@@ -127,7 +127,7 @@ Steps 2–3 are repeated when their content changes while the link stays up (a n
 
 - **Bundle store**: `bundle_id → {bytes, copies, expiry, priority, postage_bits, received_from, flags}`; index on `bundle_id` (hash map) and an eviction index (§6).
 - **Tag table**: `tag → [bundle_id]` over all distinct tags in stored bundles, with each tag's 4 positions cached for the current and previous period. Recomputed lazily when the period changes (12.8 ms for 100 000 tags). Every per-neighbour decision iterates distinct tags, not bundles.
-- **Ack table**: `ack_id → expiry`. An ack is kept until the bundle it cancels would have expired.
+- **Ack table**: `ack_commit → (ack_secret, expiry)`, holding only acks verified against a bundle this node held (or acks it produced as the recipient). The expiry is that bundle's expiry, so no expiry travels with an ack and an unverified value is never stored.
 - `mine(tag)`: whether the tag is in this node's own interest filter (it is the recipient, a mailbox, or a false positive).
 
 ### 4.2 Decision for one bundle `x` held by `A` when neighbour `B` is present

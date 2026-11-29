@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-29 (orchestrator: M1 accepted; M2 step 0 sent to the implementor; committed and pushed).
+Last updated: 2026-11-29 (implementor: M2 step 0 done, port exact, A1 reproduced; four findings on the ack design (decision 5) reported to the orchestrator; waiting before the spec; uncommitted).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -119,13 +119,24 @@ The human owner relays between the two and makes product decisions. When the imp
     - **Skipped:** the phone benchmark (the phone was not on adb) and a Linux test re-run.
     - Sending a text costs two commits (step, then outbox release): about 1.9 ms on the desktop.
   - **M1 accepted by the orchestrator (2026-11-29).** Rust and Python transcripts are byte-identical on all 20 scripts (`docs/spec/m1-scripts/transcripts.sha256`). D9 and D10 are met: `engine_state` stays 2–19 KB after 10 000 messages, and superseded keys are wiped within 1 s. The final full crash test (Windows) and the Linux tests pass on 0de7104. Deferred: the phone benchmarks (open item 10).
+- **M2 (`hp-sim`, `hp-route`)**: brief `docs/briefs/M2-route-sim.md`.
+  - **Step 0: done; stopped for the orchestrator.** Report: `docs/reports/M2-step0.md`.
+    - The spike did not build as checked in (no `[workspace]` table); fixed. A `trace-hash` mode was added.
+    - `final` reproduces every A1 number of ALGORITHMS §0.1 exactly; two runs are identical.
+    - `crates/hp-sim` (new) holds the ported trace generator (`model.rs`). Its contact-trace BLAKE3 equals the spike's for all six A1 traces, on Windows and Linux (`tests/port.rs`).
+    - **Decision 5 (acks) has two flaws:**
+      - content chunks are shared by all recipient devices: more than 4 routing tags, and one device's ack would purge them for all;
+      - ALGORITHMS §3 step 2's per-peer and Bloom-filter ack exchange cannot work with rotating link identities, and cannot carry verifiable acks.
+    - Two gaps: an ack needs an expiry, and junk acks can flush the ack table.
+    - The report proposes fixes. The spec waits for the orchestrator's decisions.
+  - Uncommitted: `spikes/route-sim/` (Cargo.toml, main.rs), `crates/hp-sim/`, `Cargo.toml`, `docs/reports/M2-step0.md`, this file.
 - **Git:** committed and pushed to `main` regularly by the orchestrator, including both sessions' work and this file. Transcript outputs are git-ignored (D5).
 
 ## Next action
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-1. **Implementor, M2 step 0** (sent by the orchestrator, 2026-11-29). Brief: `docs/briefs/M2-route-sim.md`. Step 0 is the port check against `spikes/route-sim` and the ack-design check; then the spec `docs/spec/M2-route-sim.md`, which stops for approval.
+1. **Implementor, M2 step 0: done** (`docs/reports/M2-step0.md`), waiting for the orchestrator's decisions on the four ack findings. Then the spec `docs/spec/M2-route-sim.md`, which stops for approval. The prompt that started step 0:
 
 ```
 M1 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M2-route-sim.md, and do step 0 of the brief. Report to the orchestrator (session "orch") before writing the spec. Do not commit; the orchestrator commits.

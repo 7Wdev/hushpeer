@@ -4,3 +4,11 @@ version = "0.1.0"
 edition = "2024"
 [profile.release]
 opt-level = 3
+
+# Outside the hushpeer workspace (CLAUDE.md: spikes have their own Cargo.toml); without this
+# table cargo refuses to build it from inside the repository (M2 step 0).
+[workspace]
+
+[dependencies]
+# only for the `trace-hash` mode added in M2 step 0
+blake3 = "1.8.8"
