@@ -15,7 +15,7 @@ A serverless, post-quantum, mesh messenger in Rust for Android, iOS, Windows, Li
 | `CLAUDE.md` | Rules every coding agent works under. |
 | `HLD.md` | The design. §1.1 lists the owner's decisions D1–D20, which are final. §16 lists the milestones M0–M12 and their acceptance tests. |
 | `docs/ALGORITHMS.md` | How each decision is computed, with the measurements behind it. |
-| `docs/briefs/` | One task brief per milestone: `M0-foundation.md` (done), `M1-identity-store-session.md` (current). |
+| `docs/briefs/` | One task brief per milestone: `M0-foundation.md` (done), `M1-identity-store-session.md` (finishing), `M1-reference.md` (done), `M2-route-sim.md` (next). |
 | `docs/spec/` | Per-milestone specifications written by the implementor and approved by the owner. |
 | `docs/reports/` | The implementor's report per milestone, with real command output (`M0.md`, `M1a.md`, `M1.md`), and the reference session's `M1-reference.md`. |
 | `docs/spikes/`, `spikes/` | Throw-away prototypes and their results. |
@@ -125,7 +125,12 @@ Read docs/spec/M1-review.md §2a (D9, D10). Move the graph and seen_envelope out
 
 2. **Reference session:** nothing to do until the spec changes again.
 
-3. **Orchestrator** checks the report and accepts M1, then writes the M2 brief.
+3. **Orchestrator** checks the report and accepts M1.
+4. **M2** (`hp-sim`, `hp-route`): the brief `docs/briefs/M2-route-sim.md` is written (2026-11-29). It starts once M1 is accepted, with step 0 (port check against `spikes/route-sim`), then the spec `docs/spec/M2-route-sim.md`, which stops for approval. Prompt for the implementor:
+
+```
+M1 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M2-route-sim.md, and do step 0 of the brief. Report to the orchestrator (session "orch") before writing the spec. Do not commit; the orchestrator commits.
+```
 
 ## Open items the next people must know
 
