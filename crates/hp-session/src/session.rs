@@ -137,6 +137,45 @@ impl Session {
         None
     }
 
+    /// §5.9 with Q-R8: at most `SKIPPED_PER_SESSION_MAX` skipped keys per session, classical and
+    /// post-quantum together. Beyond that, the oldest are deleted, one per new key: oldest by
+    /// `stored_ms`, then classical before post-quantum, then ascending `n` (then the chain, which
+    /// only orders keys that the rule leaves tied). Deleting after storing is the same as deleting
+    /// before each insertion, since the order is first-in first-out.
+    pub(crate) fn cap_skipped(&mut self) {
+        let max = hp_wire::consts::SKIPPED_PER_SESSION_MAX as usize;
+        let total = self.ec.skipped.len() + self.spqr.skipped.len();
+        if total <= max {
+            return;
+        }
+        enum Id {
+            Ec([u8; 32], u32),
+            Pq(u64, u32),
+        }
+        // (stored_ms, 0 classical / 1 post-quantum, n, chain)
+        type Age = (u64, u8, u32, [u8; 32]);
+        let mut all: Vec<(Age, Id)> = Vec::with_capacity(total);
+        for ((hk, n), (_, t)) in &self.ec.skipped {
+            all.push(((*t, 0, *n, *hk), Id::Ec(*hk, *n)));
+        }
+        for ((e, n), (_, t)) in &self.spqr.skipped {
+            let mut c = [0u8; 32];
+            c[..8].copy_from_slice(&e.to_be_bytes());
+            all.push(((*t, 1, *n, c), Id::Pq(*e, *n)));
+        }
+        all.sort_by_key(|a| a.0);
+        for (_, id) in all.into_iter().take(total - max) {
+            match id {
+                Id::Ec(hk, n) => {
+                    self.ec.skipped.remove(&(hk, n));
+                }
+                Id::Pq(e, n) => {
+                    self.spqr.skipped.remove(&(e, n));
+                }
+            }
+        }
+    }
+
     /// Decrypts one ratchet envelope whose header opened with `kind` (M1b §5.8). On success the
     /// returned session replaces this one; on failure nothing changed and nothing was drawn.
     #[allow(clippy::too_many_arguments)]
@@ -152,6 +191,7 @@ impl Session {
         let mut buf = Buf(&mut pending);
         let (ec_mk, followup) = copy.ec.receive_key(kind, h, now_ms, &mut buf)?;
         let pq_mk = copy.spqr.receive_key(h.pq_epoch, h.pq_pn, h.pq_n, now_ms)?;
+        copy.cap_skipped();
         let mk = kdf_hybrid(&ec_mk, &pq_mk);
         let hb = h.encode()?;
         let mut ad = Vec::with_capacity(32 + hb.len());

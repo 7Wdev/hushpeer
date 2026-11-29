@@ -52,8 +52,17 @@ fn found(files: &[(String, Vec<u8>)], marker: &[u8]) -> Vec<String> {
 }
 
 /// Returns (raw previous chain key found in, previous sealed state found in).
-fn run(secure: bool, gap_ms: u64) -> (Vec<String>, Vec<String>, usize) {
-    let dir = std::env::temp_dir().join(format!("hp-session-deletion-{secure}-{gap_ms}-{}", std::process::id()));
+#[derive(Clone, Copy, Debug)]
+enum After {
+    Nothing,
+    /// The driver's tick, this many ms after the commit (D10).
+    Tick(u64),
+    /// The app goes to the background (D10).
+    Background,
+}
+
+fn run(secure: bool, gap_ms: u64, after: After) -> (Vec<String>, Vec<String>, usize) {
+    let dir = std::env::temp_dir().join(format!("hp-session-deletion-{secure}-{gap_ms}-{after:?}-{}", std::process::id()).replace(['(', ')'], ""));
     let _ = std::fs::remove_dir_all(&dir);
     let mut rng = TestRng::seeded(11);
     let mut st = Store::create_plain_for_test(&dir, &mut rng).unwrap();
@@ -70,7 +79,7 @@ fn run(secure: bool, gap_ms: u64) -> (Vec<String>, Vec<String>, usize) {
         tag += 1;
         b.deliver(tag, &e, now, &mut rb);
     }
-    store::commit(&mut st, &b, &[], now, &mut rng).unwrap();
+    store::commit(&mut st, &mut b, &[], now, &mut rng).unwrap();
     // message 1: B's state now holds the receive chain key that message 2 will consume
     now += 2000;
     let send = |a: &mut Device, ra: &mut Drbg, t: u64| {
@@ -82,7 +91,7 @@ fn run(secure: bool, gap_ms: u64) -> (Vec<String>, Vec<String>, usize) {
         tag += 1;
         b.deliver(tag, &e, now, &mut rb);
     }
-    store::commit(&mut st, &b, &[], now, &mut rng).unwrap();
+    store::commit(&mut st, &mut b, &[], now, &mut rng).unwrap();
     let ckr = b.sessions[0].ec.ckr.as_ref().map(|k| k.expose_secret().to_vec()).expect("a receive chain");
     let sealed_prev: Vec<u8> = st.conn().query_row("SELECT blob_sealed FROM engine_state WHERE id = 1", [], |r| r.get(0)).unwrap();
     let marker = sealed_prev[sealed_prev.len() / 2..sealed_prev.len() / 2 + 64].to_vec();
@@ -93,7 +102,12 @@ fn run(secure: bool, gap_ms: u64) -> (Vec<String>, Vec<String>, usize) {
         b.deliver(tag, &e, now, &mut rb);
     }
     assert_ne!(b.sessions[0].ec.ckr.as_ref().map(|k| k.expose_secret().to_vec()), Some(ckr.clone()), "the chain advanced");
-    store::commit(&mut st, &b, &[], now, &mut rng).unwrap();
+    store::commit(&mut st, &mut b, &[], now, &mut rng).unwrap();
+    match after {
+        After::Nothing => {}
+        After::Tick(ms) => store::tick(&mut st, &mut b, now + ms, &mut rng).unwrap(),
+        After::Background => store::background(&mut st, now).unwrap(),
+    }
     let f = files(&dir);
     let wal = f.iter().find(|(n, _)| n.ends_with("-wal")).map(|(_, b)| b.len()).unwrap_or(0);
     let out = (found(&f, &ckr), found(&f, &marker), wal);
@@ -104,14 +118,29 @@ fn run(secure: bool, gap_ms: u64) -> (Vec<String>, Vec<String>, usize) {
 
 #[test]
 fn previous_state_is_gone_after_commit_and_checkpoint() {
-    let (raw1, sealed1, wal1) = run(true, 2000);
-    let (raw2, sealed2, wal2) = run(true, 500);
-    let (raw3, sealed3, wal3) = run(false, 2000);
-    println!("1 secure_delete on,  checkpoint:     raw chain key in {raw1:?}, previous sealed state in {sealed1:?}, WAL {wal1} B");
-    println!("2 secure_delete on,  no checkpoint:  raw chain key in {raw2:?}, previous sealed state in {sealed2:?}, WAL {wal2} B");
-    println!("3 secure_delete off, checkpoint:     raw chain key in {raw3:?}, previous sealed state in {sealed3:?}, WAL {wal3} B");
-    assert!(raw1.is_empty() && raw2.is_empty() && raw3.is_empty(), "a raw chain key reached a file");
-    assert!(!sealed2.is_empty() && wal2 > 0, "control: without a checkpoint the old state must still be visible");
-    assert_eq!(wal1, 0, "the commit's checkpoint truncated the WAL");
-    assert!(sealed1.is_empty(), "the previous state is still in {sealed1:?}");
+    let runs = [
+        ("1 secure_delete on,  commit 2 s later         ", true, 2000, After::Nothing),
+        ("2 secure_delete on,  commit within 1 s        ", true, 500, After::Nothing),
+        ("3 secure_delete on,  within 1 s, tick +1 s    ", true, 500, After::Tick(1000)),
+        ("4 secure_delete on,  within 1 s, tick +0.2 s  ", true, 500, After::Tick(200)),
+        ("5 secure_delete on,  within 1 s, background   ", true, 500, After::Background),
+        ("6 secure_delete off, commit 2 s later         ", false, 2000, After::Nothing),
+    ];
+    let mut res = Vec::new();
+    for (name, secure, gap, after) in runs {
+        let (raw, sealed, wal) = run(secure, gap, after);
+        println!("{name} raw chain key in {raw:?}, previous sealed state in {sealed:?}, WAL {wal} B");
+        assert!(raw.is_empty(), "{name}: a raw chain key reached a file");
+        res.push((sealed, wal));
+    }
+    // D8: a commit more than 1 s after the last checkpoint checkpoints, and the old state is gone
+    assert!(res[0].0.is_empty() && res[0].1 == 0, "run 1: {:?}", res[0]);
+    // control: inside the 1 s limit no checkpoint runs, and the scan finds the old state
+    assert!(!res[1].0.is_empty() && res[1].1 > 0, "run 2 (control): {:?}", res[1]);
+    // D10: the next tick at least 1 s later runs the held-back checkpoint
+    assert!(res[2].0.is_empty() && res[2].1 == 0, "run 3: {:?}", res[2]);
+    // a tick still inside the limit does not (second control)
+    assert!(!res[3].0.is_empty(), "run 4 (control): {:?}", res[3]);
+    // D10: going to the background checkpoints at once
+    assert!(res[4].0.is_empty() && res[4].1 == 0, "run 5: {:?}", res[4]);
 }

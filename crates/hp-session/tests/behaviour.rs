@@ -139,3 +139,46 @@ fn message_keys_are_never_reused() {
     }
     assert_eq!(seen.1, 625);
 }
+
+/// §5.9 with Q-R8: at most 4000 skipped keys per session; beyond that the oldest go first —
+/// oldest `stored_ms`, classical before post-quantum, ascending `n`.
+#[test]
+fn skipped_keys_are_capped_per_session_oldest_first() {
+    use hp_wire::session::Envelope;
+    let mut a = dev(7, 0xA);
+    let mut b = dev(8, 0xB);
+    a.known = vec![known(&b)];
+    b.known = vec![known(&a)];
+    let (mut ra, mut rb) = (Drbg::new(9, "A"), Drbg::new(9, "B"));
+    for (i, f) in emits(&a.setup(&known(&b), None, 0, &mut ra).unwrap()).iter().enumerate() {
+        b.deliver(i as u64, f, 1, &mut rb);
+    }
+    let mut sa: Session = a.sessions.remove(0);
+    let mut sb: Session = b.sessions.remove(0);
+    let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode().unwrap();
+    let ratchet = |e: &[u8; 408]| match Envelope::decode(e).unwrap() {
+        Envelope::Ratchet(r) => r,
+        _ => unreachable!(),
+    };
+    let mut sent = Vec::new();
+    for i in 0..2003u64 {
+        sent.push(sa.encrypt(&dm, 10 + i, &mut ra, &mut hp_session::NoTrace).unwrap());
+    }
+    let open = |s: &Session, e: &[u8; 408], rng: &mut Drbg| -> Option<Session> {
+        let r = ratchet(e);
+        let (k, h, hk) = s.open_header(&r)?;
+        s.decrypt(&r, k, &h, &hk, 5000, rng, &mut hp_session::NoTrace).ok().map(|x| x.0)
+    };
+    let count = |s: &Session| s.ec.skipped.len() + s.spqr.skipped.len();
+    // the 2001st message: everything before it is skipped (2000 classical + 2000 post-quantum)
+    sb = open(&sb, &sent[2000], &mut rb).expect("message 2001");
+    assert_eq!(count(&sb), 4000, "classical {} + post-quantum {}", sb.ec.skipped.len(), sb.spqr.skipped.len());
+    // the 2003rd: two more skipped keys (one of each); the two oldest go — both classical,
+    // the lowest n, i.e. those of messages 1 and 2
+    sb = open(&sb, &sent[2002], &mut rb).expect("message 2003");
+    assert_eq!(count(&sb), 4000);
+    assert!(open(&sb, &sent[0], &mut rb).is_none(), "message 1's classical key was evicted");
+    assert!(open(&sb, &sent[1], &mut rb).is_none(), "message 2's classical key was evicted");
+    assert!(open(&sb, &sent[2], &mut rb).is_some(), "message 3 still decrypts");
+    assert!(open(&sb, &sent[2001], &mut rb).is_some(), "message 2002 still decrypts");
+}

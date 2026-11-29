@@ -201,7 +201,7 @@ fn known(d: &Device) -> Known {
 
 /// Commits as the node will: `hp_session::store::commit` (sealed engine state and outbox in one
 /// transaction, then the key-deletion checkpoint policy), then releases the outbox.
-fn commit(store: &mut Store, dev: &Device, out: &[[u8; 408]], now_ms: u64, rng: &mut TestRng) -> usize {
+fn commit(store: &mut Store, dev: &mut Device, out: &[[u8; 408]], now_ms: u64, rng: &mut TestRng) -> usize {
     let n = hp_session::store::commit(store, dev, out, now_ms, rng).unwrap();
     let _ = hp_session::store::release(store).unwrap();
     n

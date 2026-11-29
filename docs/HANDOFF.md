@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-29 (orchestrator: round 2 compared, all 20 transcripts byte-identical; D9 and D10 decided in `docs/spec/M1-review.md` §2a and sent to the implementor; committed and pushed).
+Last updated: 2026-11-29 (implementor: D9 and D10 applied, `transcripts.sha256` written, all tests pass, phone benchmark skipped because the phone was not on adb; report sent to the orchestrator; uncommitted).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -110,14 +110,22 @@ The human owner relays between the two and makes product decisions. When the imp
       4. Benchmarks were not re-run.
   - **Reference, round 2 (D1, D3, D4 applied): done.** Two runs identical; hashes in `reference/transcripts.sha256`; report updated.
   - **Orchestrator, round 2: all 20 transcripts are byte-identical** between Rust and Python (`docs/spec/M1-review.md` §2a). The remaining Q-R answers are written into M1b §0.2a. Decisions: D9 (move the graph and `seen_envelope` out of `engine_state` now, so it stays bounded) and D10 (a key superseded inside the 1 s checkpoint limit is wiped on the next `tick`, and on close or background).
-  - **M1 is not yet accepted.** It needs D9, D10, `docs/spec/m1-scripts/transcripts.sha256`, and re-runs (D8 test, crash, exchange, clippy, both session fuzz targets, M1b benchmarks).
+  - **Implementor, round 3 (D9, D10): done; reported to the orchestrator.** Report: `docs/reports/M1.md`, section "Round 3", failures first.
+    - D9: graph and `seen_envelope` are rows. `engine_state` is 2.3–19 KB per device after 10 000 messages (it was 2.85 MB).
+    - D10: `hp_session::store::tick` and `background`, with the test.
+    - Q-R8: the skipped-key cap was missing and is now implemented and tested.
+    - `docs/spec/m1-scripts/transcripts.sha256` is written; the orchestrator confirmed it equals the reference's. The transcript test requires it.
+    - All tests pass on Windows; clippy clean; both session fuzz targets 10 min in WSL, no crash; desktop benchmarks re-run.
+    - **Skipped:** the phone benchmark (the phone was not on adb) and a Linux test re-run.
+    - Sending a text costs two commits (step, then outbox release): about 1.9 ms on the desktop.
+  - **M1 is not yet accepted** until the orchestrator reviews round 3.
 - **Git:** committed and pushed to `main` regularly by the orchestrator, including both sessions' work and this file. Transcript outputs are git-ignored (D5).
 
 ## Next action
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-1. **Implementor** (sent by the orchestrator, 2026-11-29): apply D9 and D10 of `docs/spec/M1-review.md` §2a, re-run, write `transcripts.sha256`, report.
+1. **Implementor:** round 3 is done and reported (above). The only thing left is the phone benchmark (`--m1b-only` on core 7), once the phone is back on adb. The prompt that started round 3 is kept below for reference.
 
 ```
 Read docs/spec/M1-review.md §2a (D9, D10). Move the graph and seen_envelope out of engine_state; wipe superseded keys on the next tick after the 1 s limit, and on close/background, with the control test. Re-run the D8, crash and exchange tests, clippy, both session fuzz targets (10 min, WSL) and the M1b benchmarks (desktop, phone core 7). Write docs/spec/m1-scripts/transcripts.sha256 from the agreed transcripts and make the test check it. Update docs/reports/M1.md and docs/HANDOFF.md; report with real output, failures first. Do not read reference/. Do not commit.
@@ -125,7 +133,7 @@ Read docs/spec/M1-review.md §2a (D9, D10). Move the graph and seen_envelope out
 
 2. **Reference session:** nothing to do until the spec changes again.
 
-3. **Orchestrator** checks the report and accepts M1.
+3. **Orchestrator** checks the round-3 report (`docs/reports/M1.md`) and accepts M1, or sends it back.
 4. **M2** (`hp-sim`, `hp-route`): the brief `docs/briefs/M2-route-sim.md` is written (2026-11-29). It starts once M1 is accepted, with step 0 (port check against `spikes/route-sim`), then the spec `docs/spec/M2-route-sim.md`, which stops for approval. Prompt for the implementor:
 
 ```
@@ -151,9 +159,10 @@ M1 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M2-route-sim.md,
 3j. **Envelope type is visible to relays** (M1b Q3, accepted for M1, in HLD §14): ratchet message vs setup fragment vs content chunk, and a multi-bundle object's size. M2 revisits. The piece-count leak (Q2) was removed by C1.
 3l. **Classical post-compromise window right after setup is two round trips** (decided, M1-review D6): the spec states it and the test asserts it.
 3m. **Session persistence is one sealed blob per device** (`engine_state`, M1-review D8), accepted for M1 only. It must be split into the M1b §12 tables in `hp-node`.
-   - **It grows without bound:** about 2.85 MB per device after 10 000 messages, mostly the graph, rewritten on every commit (round-2 finding 1, open).
-   - The key-deletion checkpoint is wired (`hp_session::store::commit`). It runs at most once per second and has no timer, so a deleted key can stay on disk until the next commit after the limit, or until close.
-3n. **Transcripts are regenerated, not committed** (D5): about 15 MB per side with hashed `ORDER` records (D4). Their SHA-256 go into `docs/spec/m1-scripts/transcripts.sha256` once both sides agree.
+   - Since D9 the graph and `seen_envelope` are rows. The blob holds only the per-session state, held items and fragments: 2.3–19 KB per device after 10 000 messages.
+   - Key deletion (D8, D10): every commit runs the checkpoint policy. One held back by the 1 s limit runs at the next `hp_session::store::tick`; `background` and close checkpoint at once.
+   - Sending costs two commits (the step, then the outbox release); batching releases is for `hp-node`.
+3n. **Transcripts are regenerated, not committed** (D5): about 15 MB per side with hashed `ORDER` records (D4). Their SHA-256 are in `docs/spec/m1-scripts/transcripts.sha256` (agreed by both sides, 2026-11-29), and the Rust test checks them.
 3k. **The `normalize_name` fuzz finding** (M1a §9.1 step 7): display-name normalisation is now iterated to a fixed point. Any other implementation of the rule (the reference, other clients) must do the same.
 3d. **Several ratchet details are Hushpeer's own choices** because Signal's text leaves them open or contradicts itself: label prefixes, `KDF_SCKA_CK`, the header nonce taken from the body's tag, the post-quantum part inside the encrypted header (`docs/spec/M1-step0-answers.md`). All for the external audit.
 3c. **SQLCipher on Windows needs Strawberry Perl and NASM** to build. Without NASM, OpenSSL silently drops to `no-asm`: table-based AES, which is not constant-time. `hp-store` must make that a build failure (M1a spec).

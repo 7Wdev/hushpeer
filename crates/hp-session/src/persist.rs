@@ -1,6 +1,8 @@
 //! Persistence of a device's session layer (M1b §11). M1 stores the whole engine as one sealed
 //! blob per device (deviation recorded in the M1 report; per-table rows come with `hp-node`).
-//! Format version `0x02` (`0x01` lacked the times of `seen_envelope` entries and held chunks): the fields of [`Device`] in declaration order, sessions as
+//! Format version `0x03`. Since M1-review D9 the conversation graph and `seen_envelope` are rows
+//! (`message`, `message_parent`, `seen_envelope`), not part of the blob; `0x02` still held them.
+//! The blob holds the fields of [`Device`] in declaration order, sessions as
 //! [`crate::state`] blobs. The hint index is rebuilt on load.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -11,10 +13,9 @@ use hp_wire::Reader;
 
 use crate::device::{Device, FragState, HeldChunks, PendingPointer};
 use crate::error::SessionError;
-use crate::graph::{Graph, Node};
 use crate::state;
 
-const VER: u8 = 0x02;
+const VER: u8 = 0x03;
 
 fn put_bytes(v: &mut Vec<u8>, b: &[u8]) {
     v.extend_from_slice(&(b.len() as u32).to_be_bytes());
@@ -49,11 +50,6 @@ impl Device {
         for (k, b) in setups {
             v.extend_from_slice(k);
             put_bytes(&mut v, b);
-        }
-        v.extend_from_slice(&(self.seen_env.len() as u32).to_be_bytes());
-        for (h, at) in &self.seen_env {
-            v.extend_from_slice(h);
-            v.extend_from_slice(&at.to_be_bytes());
         }
         v.extend_from_slice(&(self.seen_setup.len() as u32).to_be_bytes());
         for h in &self.seen_setup {
@@ -100,17 +96,6 @@ impl Device {
             v.extend_from_slice(&p.sender_device);
             v.extend_from_slice(&p.conv);
         }
-        v.extend_from_slice(&(self.graphs.len() as u32).to_be_bytes());
-        for (conv, g) in &self.graphs {
-            v.extend_from_slice(conv);
-            v.extend_from_slice(&(g.nodes.len() as u32).to_be_bytes());
-            for (id, n) in &g.nodes {
-                v.extend_from_slice(id);
-                v.extend_from_slice(&n.sender_account);
-                v.extend_from_slice(&n.sender_device);
-                put_bytes(&mut v, &n.content);
-            }
-        }
         v.extend_from_slice(&(self.blocked.len() as u32).to_be_bytes());
         for b in &self.blocked {
             v.extend_from_slice(b);
@@ -147,13 +132,6 @@ impl Device {
             let b = get_bytes(&mut r)?;
             d.setups.insert(k, b);
         }
-        let n = r.u32()?;
-        let mut seen = BTreeMap::new();
-        for _ in 0..n {
-            let h = *r.array::<16>()?;
-            seen.insert(h, r.u64()?);
-        }
-        d.seen_env = seen;
         let n = r.u32()?;
         let mut set = BTreeSet::new();
         for _ in 0..n {
@@ -208,21 +186,6 @@ impl Device {
                 conv: *r.array::<32>()?,
             };
             d.pointers.insert(cid, p);
-        }
-        let n = r.u32()?;
-        for _ in 0..n {
-            let conv = *r.array::<32>()?;
-            let nn = r.u32()?;
-            let mut g = Graph::default();
-            for _ in 0..nn {
-                let id = *r.array::<8>()?;
-                let sender_account = *r.array::<32>()?;
-                let sender_device = *r.array::<16>()?;
-                let content = get_bytes(&mut r)?;
-                let obj = hp_wire::session::ContentObject::decode(&content)?;
-                g.nodes.insert(id, Node { sent_ms: obj.sent_ms, parents: obj.parents, sender_account, sender_device, content });
-            }
-            d.graphs.insert(conv, g);
         }
         let n = r.u32()?;
         for _ in 0..n {
