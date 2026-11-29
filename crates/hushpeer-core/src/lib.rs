@@ -10,9 +10,9 @@ pub mod virtual_index;
 pub use arena::{TextArena, TextSpan};
 pub use model::{
     AttachmentData, ChainPos, ChatFilter, ChatStore, CompactMessage, ComposerFxMode, ConvId,
-    ConvKind, Conversation, DeliveryState, GroupRole, MemoryStats, MsgId, MsgKind, MuteDuration,
-    REACTION_EMOJIS, ReactionEntry, User, UserId, format_bytes, should_auto_funky,
-    summarize_message_preview,
+    ConvKind, Conversation, DeliveryState, GroupRole, MemoryStats, MessageReadReceipts, MsgId,
+    MsgKind, MuteDuration, REACTION_EMOJIS, ReactionEntry, User, UserId, format_bytes,
+    should_auto_funky, summarize_message_preview,
 };
 pub use search::search_conversation;
 pub use seed::create_seeded_store;
@@ -229,5 +229,112 @@ mod tests {
         assert!(next_cid.is_some());
         assert_eq!(store.convs.len(), prev_len - 1);
         assert!(store.conv(group_id).is_none());
+    }
+
+    #[test]
+    fn message_edit_forward_and_read_receipts() {
+        let mut store = create_seeded_store(520.0);
+        let group_id = store.convs.iter().find(|c| c.is_group()).unwrap().id;
+        let dm_id = store.convs.iter().find(|c| !c.is_group()).unwrap().id;
+        let me = store.me;
+
+        // Outgoing regular message can be edited and sets FLAG_EDITED
+        let out_mid = store
+            .append_message(
+                group_id,
+                me,
+                "Original draft text",
+                MsgKind::Regular,
+                None,
+                DeliveryState::Read,
+                true,
+                520.0,
+            )
+            .unwrap();
+        assert_eq!(
+            store.editable_text(group_id, out_mid).as_deref(),
+            Some("Original draft text")
+        );
+        assert!(store.edit_message(group_id, out_mid, "Updated message text!", 520.0));
+        let g = store.conv(group_id).unwrap();
+        let idx = g.find_msg_index(out_mid).unwrap();
+        assert!(g.messages[idx].is_edited());
+        assert_eq!(store.arena.get(g.messages[idx].text_span()), "Updated message text!");
+
+        // Media attachment caption edit preserves photo metadata
+        let photo = AttachmentData::Photo {
+            path: "C:/pics/stage.png".into(),
+            name: "stage.png".into(),
+            size_label: "2.1 MB".into(),
+        };
+        let (p_kind, p_enc) = photo.encode("Old caption");
+        let media_mid = store
+            .append_message(
+                group_id,
+                me,
+                &p_enc,
+                p_kind,
+                None,
+                DeliveryState::Read,
+                true,
+                520.0,
+            )
+            .unwrap();
+        assert_eq!(store.editable_text(group_id, media_mid).as_deref(), Some("Old caption"));
+        assert!(store.edit_message(group_id, media_mid, "New caption", 520.0));
+        let g = store.conv(group_id).unwrap();
+        let m_idx = g.find_msg_index(media_mid).unwrap();
+        assert!(g.messages[m_idx].is_edited());
+        let (dec_att, dec_cap) =
+            AttachmentData::decode(p_kind, store.arena.get(g.messages[m_idx].text_span())).unwrap();
+        assert_eq!(dec_att, photo);
+        assert_eq!(dec_cap, "New caption");
+
+        // Incoming message cannot be edited and has no self-sent read receipts
+        let incoming_mid = store
+            .conv(group_id)
+            .unwrap()
+            .messages
+            .iter()
+            .find(|m| !m.is_outgoing() && m.kind() == MsgKind::Regular)
+            .unwrap()
+            .msg_id();
+        assert!(store.editable_text(group_id, incoming_mid).is_none());
+        assert!(!store.edit_message(group_id, incoming_mid, "Hacked", 520.0));
+        assert!(store.message_read_receipts(group_id, incoming_mid).is_none());
+
+        // Read receipts on outgoing group message
+        let grp_receipts = store.message_read_receipts(group_id, out_mid).expect("group receipts");
+        assert!(!grp_receipts.read_by.is_empty());
+        assert!(grp_receipts.summary_hint(true).contains('/'));
+
+        // Forward message to DM & verify FLAG_FORWARDED + DM read receipts
+        let forwarded = store.forward_message(group_id, out_mid, &[dm_id, dm_id], 520.0);
+        assert_eq!(forwarded.len(), 1);
+        let (fwd_cid, fwd_mid) = forwarded[0];
+        assert_eq!(fwd_cid, dm_id);
+        assert!(store.set_delivery(dm_id, fwd_mid, DeliveryState::Read));
+        let dm_conv = store.conv(dm_id).unwrap();
+        let f_idx = dm_conv.find_msg_index(fwd_mid).unwrap();
+        assert!(dm_conv.messages[f_idx].is_forwarded());
+        assert_eq!(store.arena.get(dm_conv.messages[f_idx].text_span()), "Updated message text!");
+        let dm_receipts = store.message_read_receipts(dm_id, fwd_mid).expect("dm receipts");
+        assert_eq!(dm_receipts.read_by.len(), 1);
+        assert_eq!(dm_receipts.summary_hint(false), "Read");
+
+        // Persistence round-trip preserves is_edited and is_forwarded
+        let encoded = encode_state(&store, ThemePrefs::default());
+        let mut reloaded = create_seeded_store(520.0);
+        decode_state(&encoded, &mut reloaded, 520.0).expect("valid decode");
+        let r_grp = reloaded.conv(group_id).unwrap();
+        assert!(r_grp
+            .messages
+            .iter()
+            .any(|m| reloaded.arena.get(m.text_span()) == "Updated message text!" && m.is_edited()));
+        let r_dm = reloaded.conv(dm_id).unwrap();
+        assert!(r_dm
+            .messages
+            .iter()
+            .any(|m| reloaded.arena.get(m.text_span()) == "Updated message text!" && m.is_forwarded()));
     }
 }

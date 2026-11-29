@@ -5,8 +5,8 @@
 use crate::call_ui::{render_minimized_call_bar, render_voice_call_overlay};
 use crate::camera_ui::{CameraCaptureState, render_camera_overlay, write_live_snapshot_png};
 use crate::dialogs::{
-    render_add_contacts_dialog, render_invite_link_dialog, render_new_chat_dialog,
-    render_settings_dialog,
+    render_add_contacts_dialog, render_forward_message_dialog, render_invite_link_dialog,
+    render_new_chat_dialog, render_read_receipts_dialog, render_settings_dialog,
 };
 use crate::frame_pace;
 use crate::info_drawer::render_info_drawer;
@@ -232,6 +232,17 @@ impl ActiveVoiceCall {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ContextMenuSnapshot {
+    pub msg_id: MsgId,
+    pub pos: Point<Pixels>,
+    pub is_pinned: bool,
+    pub is_outgoing: bool,
+    pub can_edit: bool,
+    pub can_forward: bool,
+    pub read_hint: Option<SharedString>,
+}
+
 pub struct HushpeerApp {
     pub store: ChatStore,
     pub theme: ThemeController,
@@ -266,6 +277,11 @@ pub struct HushpeerApp {
     pub staged_attachments: Vec<AttachmentData>,
     pub reply_to: Option<MsgId>,
     pub last_reply_preview: Option<(String, String)>,
+    pub editing_msg: Option<(ConvId, MsgId)>,
+    pub last_edit_preview: Option<String>,
+    pub forward_dialog_msg: Option<(ConvId, MsgId)>,
+    pub forward_selected_convs: Vec<ConvId>,
+    pub read_receipts_dialog_msg: Option<(ConvId, MsgId)>,
 
     pub animated_after_msg_id: u32,
     pub fresh_msg_times: HashMap<u32, Instant>,
@@ -274,13 +290,13 @@ pub struct HushpeerApp {
     pub send_pulse_seq: u64,
     pub last_typer_info: Option<(String, u8, String)>,
     pub context_menu: Option<(MsgId, Point<Pixels>)>,
-    pub last_context_menu: Option<(MsgId, Point<Pixels>, bool)>,
+    pub last_context_menu: Option<ContextMenuSnapshot>,
     pub chat_context_menu: Option<(ConvId, Point<Pixels>)>,
     pub last_chat_context_menu: Option<(ConvId, Point<Pixels>)>,
     pub chat_context_mute_expanded: bool,
     pub chat_ctx_seq: u64,
     pub info_media_tab: usize,
-    pub quick_react_burst: Option<(MsgId, u64)>,
+    pub quick_react_burst: Option<(MsgId, u64, Instant)>,
     pub active_swipe: Option<(MsgId, f32, f32)>,
     pub press_hold_seq: u64,
     pub active_press: Option<(u64, MsgId, Point<Pixels>)>,
@@ -476,6 +492,11 @@ impl HushpeerApp {
             staged_attachments: Vec::new(),
             reply_to: None,
             last_reply_preview: None,
+            editing_msg: None,
+            last_edit_preview: None,
+            forward_dialog_msg: None,
+            forward_selected_convs: Vec::new(),
+            read_receipts_dialog_msg: None,
             animated_after_msg_id,
             fresh_msg_times: HashMap::new(),
             conv_switch_seq: 0,
@@ -596,6 +617,13 @@ impl HushpeerApp {
         self.animated_after_msg_id = self.store.max_msg_id();
         self.store.mark_read(conv_id);
         self.reply_to = None;
+        if self.editing_msg.take().is_some() {
+            self.composer_state
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.forward_dialog_msg = None;
+        self.forward_selected_convs.clear();
+        self.read_receipts_dialog_msg = None;
         self.context_menu = None;
         self.chat_context_menu = None;
         self.chat_context_mute_expanded = false;
@@ -679,10 +707,165 @@ impl HushpeerApp {
             }
         }
         self.reply_to = Some(msg_id);
+        self.editing_msg = None;
         self.context_menu = None;
         self.active_swipe = None;
         self.composer_state.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
+    }
+
+    pub fn start_edit_message(
+        &mut self,
+        msg_id: MsgId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let conv_id = self.active_conv;
+        let Some(editable) = self.store.editable_text(conv_id, msg_id) else {
+            self.context_menu = None;
+            cx.notify();
+            return;
+        };
+        let preview = self
+            .store
+            .conv(conv_id)
+            .and_then(|c| c.find_msg_index(msg_id).map(|i| &c.messages[i]))
+            .map(|m| {
+                let raw = self.store.arena.get(m.text_span());
+                hushpeer_core::summarize_message_preview(m.kind(), raw)
+            })
+            .unwrap_or_else(|| editable.clone());
+
+        self.reply_to = None;
+        self.staged_attachments.clear();
+        self.context_menu = None;
+        self.emoji_picker_open = false;
+        self.media_tray_open = false;
+        self.editing_msg = Some((conv_id, msg_id));
+        self.last_edit_preview = Some(preview);
+
+        let encoded = crate::encode_emojis_for_input(&editable).into_owned();
+        self.composer_state.update(cx, |s, cx| {
+            s.set_value(encoded, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_edit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_msg.take().is_some() {
+            self.composer_state.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn open_forward_dialog(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.forward_selected_convs.clear();
+        self.forward_dialog_msg = Some((self.active_conv, msg_id));
+        cx.notify();
+    }
+
+    pub fn toggle_forward_conv(&mut self, conv_id: ConvId, cx: &mut Context<Self>) {
+        if let Some(pos) = self.forward_selected_convs.iter().position(|c| *c == conv_id) {
+            self.forward_selected_convs.remove(pos);
+        } else {
+            self.forward_selected_convs.push(conv_id);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_forward_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((from_conv, msg_id)) = self.forward_dialog_msg.take() else {
+            return;
+        };
+        let targets = std::mem::take(&mut self.forward_selected_convs);
+        if targets.is_empty() {
+            cx.notify();
+            return;
+        }
+        let wrap_w = self.current_wrap_width();
+        let old_lens: Vec<(ConvId, usize)> = targets
+            .iter()
+            .filter_map(|&cid| self.store.conv(cid).map(|c| (cid, c.messages.len())))
+            .collect();
+
+        let created = self
+            .store
+            .forward_message(from_conv, msg_id, &targets, wrap_w);
+
+        for (target_cid, new_mid) in &created {
+            let old_len = old_lens
+                .iter()
+                .find(|(c, _)| c == target_cid)
+                .map_or(0, |(_, l)| *l);
+            if let Some(ls) = self.timeline_lists.get(target_cid).cloned() {
+                if old_len > 0 {
+                    ls.remeasure_items((old_len - 1)..old_len);
+                }
+                ls.splice(old_len..old_len, 1);
+                if ls.is_following_tail() {
+                    ls.scroll_to_end();
+                }
+            }
+            if *target_cid == self.active_conv {
+                self.mark_fresh_message(*new_mid);
+            }
+        }
+        self.persist_now();
+        if created.len() == 1 {
+            let (target_cid, new_mid) = created[0];
+            if target_cid != self.active_conv {
+                self.select_conversation(target_cid, window, cx);
+                self.mark_fresh_message(new_mid);
+                self.timeline_list.scroll_to_end();
+            } else {
+                self.timeline_list.set_follow_mode(FollowMode::Tail);
+                self.timeline_list.scroll_to_end();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_read_receipts_dialog(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if self
+            .store
+            .message_read_receipts(self.active_conv, msg_id)
+            .is_some()
+        {
+            self.read_receipts_dialog_msg = Some((self.active_conv, msg_id));
+        }
+        cx.notify();
+    }
+
+    pub fn context_menu_snapshot(
+        &self,
+        msg_id: MsgId,
+        pos: Point<Pixels>,
+    ) -> Option<ContextMenuSnapshot> {
+        let conv = self.store.conv(self.active_conv)?;
+        let idx = conv.find_msg_index(msg_id)?;
+        let msg = conv.messages[idx];
+        let is_outgoing = msg.is_outgoing();
+        let read_hint = if is_outgoing {
+            self.store
+                .message_read_receipts(self.active_conv, msg_id)
+                .map(|r| r.summary_hint(conv.is_group()).into())
+        } else {
+            None
+        };
+        Some(ContextMenuSnapshot {
+            msg_id,
+            pos,
+            is_pinned: msg.is_pinned(),
+            is_outgoing,
+            can_edit: msg.is_editable(),
+            can_forward: msg.kind() != hushpeer_core::MsgKind::SystemEvent,
+            read_hint,
+        })
     }
 
     pub fn copy_message_text(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
@@ -704,14 +887,10 @@ impl HushpeerApp {
         pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let is_pinned = self
-            .store
-            .conv(self.active_conv)
-            .and_then(|c| c.find_msg_index(msg_id).map(|i| c.messages[i].is_pinned()))
-            .unwrap_or(false);
+        let snap = self.context_menu_snapshot(msg_id, pos);
         self.menu_open_seq = self.menu_open_seq.wrapping_add(1);
         self.context_menu = Some((msg_id, pos));
-        self.last_context_menu = Some((msg_id, pos, is_pinned));
+        self.last_context_menu = snap;
         self.emoji_picker_open = false;
         self.media_tray_open = false;
         self.active_press = None;
@@ -721,8 +900,25 @@ impl HushpeerApp {
 
     pub fn trigger_double_tap_heart(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
         self.press_hold_seq = self.press_hold_seq.wrapping_add(1);
-        self.quick_react_burst = Some((msg_id, self.press_hold_seq));
+        let seq = self.press_hold_seq;
+        self.quick_react_burst = Some((msg_id, seq, Instant::now()));
         self.toggle_reaction(msg_id, 1, cx);
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(640))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .quick_react_burst
+                    .is_some_and(|(_, cur_seq, _)| cur_seq == seq)
+                {
+                    this.quick_react_burst = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn begin_message_press(
@@ -745,8 +941,7 @@ impl HushpeerApp {
                     if cur_seq == seq {
                         this.active_press = None;
                         this.active_swipe = None;
-                        this.context_menu = Some((cur_id, cur_pos));
-                        cx.notify();
+                        this.open_context_menu(cur_id, cur_pos, cx);
                     }
                 }
             });
@@ -1315,6 +1510,41 @@ impl HushpeerApp {
         let raw_buf = self.composer_state.read(cx).value().to_string();
         let raw = crate::decode_emojis_from_input(&raw_buf).into_owned();
         let trimmed = raw.trim().to_string();
+
+        if let Some((edit_cid, edit_mid)) = self.editing_msg {
+            let is_media = self
+                .store
+                .conv(edit_cid)
+                .and_then(|c| c.find_msg_index(edit_mid).map(|i| c.messages[i].kind()))
+                == Some(hushpeer_core::MsgKind::MediaAttachment);
+            if !is_media && trimmed.is_empty() {
+                return;
+            }
+            let wrap_w = self.current_wrap_width();
+            let updated = self.store.edit_message(edit_cid, edit_mid, &trimmed, wrap_w);
+            self.editing_msg = None;
+            self.emoji_picker_open = false;
+            self.media_tray_open = false;
+            self.composer_state.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+            });
+            if updated {
+                self.string_cache.invalidate(edit_mid.0);
+                if let Some(idx) = self
+                    .store
+                    .conv(edit_cid)
+                    .and_then(|c| c.find_msg_index(edit_mid))
+                {
+                    if let Some(ls) = self.timeline_lists.get(&edit_cid).cloned() {
+                        ls.remeasure_items(idx..(idx + 1));
+                    }
+                }
+                self.persist_now();
+            }
+            cx.notify();
+            return;
+        }
+
         let attachments = std::mem::take(&mut self.staged_attachments);
 
         if attachments.is_empty() {
@@ -1527,6 +1757,16 @@ impl HushpeerApp {
             .and_then(|c| c.find_msg_index(msg_id));
         self.store.delete_message(self.active_conv, msg_id, w);
         self.string_cache.invalidate(msg_id.0);
+        if self.editing_msg == Some((self.active_conv, msg_id)) {
+            self.editing_msg = None;
+        }
+        if self.forward_dialog_msg == Some((self.active_conv, msg_id)) {
+            self.forward_dialog_msg = None;
+            self.forward_selected_convs.clear();
+        }
+        if self.read_receipts_dialog_msg == Some((self.active_conv, msg_id)) {
+            self.read_receipts_dialog_msg = None;
+        }
         if let Some(ix) = idx {
             let new_len = self
                 .store
@@ -1962,6 +2202,7 @@ impl HushpeerApp {
             self.cancel_chat_smooth_scroll();
             self.last_timeline_pads = (0.0, 0.0);
             self.reply_to = None;
+            self.editing_msg = None;
             self.context_menu = None;
             self.search_hits.clear();
             self.fresh_msg_times.clear();
@@ -1995,6 +2236,7 @@ impl HushpeerApp {
                 self.last_timeline_pads = (0.0, 0.0);
                 self.show_info_drawer = false;
                 self.reply_to = None;
+                self.editing_msg = None;
                 self.context_menu = None;
                 self.mobile_in_chat = false;
                 self.search_hits.clear();
@@ -2328,6 +2570,19 @@ impl Render for HushpeerApp {
                             this.close_in_chat_search(window, cx);
                             return;
                         }
+                        if this.forward_dialog_msg.is_some()
+                            || this.read_receipts_dialog_msg.is_some()
+                        {
+                            this.forward_dialog_msg = None;
+                            this.forward_selected_convs.clear();
+                            this.read_receipts_dialog_msg = None;
+                            cx.notify();
+                            return;
+                        }
+                        if this.editing_msg.is_some() {
+                            this.cancel_edit_message(window, cx);
+                            return;
+                        }
                         if this.context_menu.is_some()
                             || this.chat_context_menu.is_some()
                             || this.emoji_picker_open
@@ -2438,6 +2693,8 @@ impl Render for HushpeerApp {
                 .child(render_new_chat_dialog(self, window, cx))
                 .child(render_invite_link_dialog(self, cx))
                 .child(render_add_contacts_dialog(self, cx))
+                .child(render_forward_message_dialog(self, window, cx))
+                .child(render_read_receipts_dialog(self, cx))
                 .child(render_settings_dialog(self, window, cx))
                 .into_any_element();
         }
@@ -2544,6 +2801,19 @@ impl Render for HushpeerApp {
                     }
                     if this.in_chat_search_open {
                         this.close_in_chat_search(window, cx);
+                        return;
+                    }
+                    if this.forward_dialog_msg.is_some()
+                        || this.read_receipts_dialog_msg.is_some()
+                    {
+                        this.forward_dialog_msg = None;
+                        this.forward_selected_convs.clear();
+                        this.read_receipts_dialog_msg = None;
+                        cx.notify();
+                        return;
+                    }
+                    if this.editing_msg.is_some() {
+                        this.cancel_edit_message(window, cx);
                         return;
                     }
                     if this.context_menu.is_some()
@@ -2667,6 +2937,8 @@ impl Render for HushpeerApp {
         .child(render_new_chat_dialog(self, window, cx))
         .child(render_invite_link_dialog(self, cx))
         .child(render_add_contacts_dialog(self, cx))
+        .child(render_forward_message_dialog(self, window, cx))
+        .child(render_read_receipts_dialog(self, cx))
         .child(render_settings_dialog(self, window, cx))
         .into_any_element()
     }
