@@ -28,3 +28,23 @@ fn contact_traces_equal_the_spike() {
         assert_eq!(got, want, "seed {seed}: trace hash");
     }
 }
+
+/// The run setup (online set, friends, mailboxes, messages) equals the spike's: output of
+/// `spikes/route-sim` `cargo run --release -- setup-hash`.
+#[test]
+fn run_setup_equals_the_spike() {
+    use hp_sim::model::{setup, setup_hash};
+    let want = [
+        (1u64, 0.05, 0.0, "4ac59293d5f6350acd3fafacf64430bbeb8610e79b5f28e6a35aa705e77d1dbc"),
+        (2, 0.05, 0.0, "30d3b0c1e69c69dcc3093ac739744970d95fe334c1cefb7379e7e4d399ab4cb8"),
+        (3, 0.05, 0.0, "b51f8d0b471440375d7e2eb445f8f21c1ed7aaf497c364b7c40787b73f59dccb"),
+        (1, 0.05, 0.1, "4ffd0cd5ceedc1376c9aa7ebaabba733d37937a361eef762048b45a821cc45c8"),
+        (1, 0.05, 0.3, "a948511fca8e322fdc40f482af6f397578ffbde7c23b513f2fe85862765be317"),
+        (101, 0.15, 0.0, "967e7c49da2ed43fd3d521bee7076ce15996745a7f2a8fa4b836c40d48127dc3"),
+    ];
+    for (seed, roam, frac, h) in want {
+        let t = trace(seed, roam);
+        let s = setup(seed, &t.home, frac);
+        assert_eq!(hex(&setup_hash(&s)), h, "seed {seed} online {frac}");
+    }
+}

@@ -332,6 +332,55 @@ fn run(p: P, contacts: &[Vec<(u16, u16)>], home: &[usize], online_frac: f64, see
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("main");
+    if mode == "setup-hash" {
+        // M2 step 2: BLAKE3 of run()'s setup (online set, friends, mailboxes, messages), copied
+        // verbatim from run() so hp-sim's port can be checked. Encoding: online u8 per device;
+        // per device u8(friend count) then u16 per friend; the same for mailboxes; then per message
+        // in sorted order u32(t) u16(src) u16(dst) u8(mb count) u16 per mailbox.
+        for (seed, roam, frac) in [(1u64, 0.05, 0.0), (2, 0.05, 0.0), (3, 0.05, 0.0), (1, 0.05, 0.1), (1, 0.05, 0.3), (101, 0.15, 0.0)] {
+            let (_, home) = trace(seed, roam);
+            let mut r = Rng(seed.wrapping_mul(104729) + 17);
+            let mut online = vec![false; N];
+            { let mut idx: Vec<usize> = (0..N).collect(); for i in 0..N { let j = i + r.below(N - i); idx.swap(i, j); }
+              for &i in idx.iter().take((N as f64 * frac) as usize) { online[i] = true; } }
+            let mut friends: Vec<Vec<usize>> = vec![vec![]; N];
+            for i in 0..N {
+                let same: Vec<usize> = (0..N).filter(|&j| j != i && home[j] == home[i]).collect();
+                let mut guard = 0;
+                while friends[i].len() < FRIENDS && guard < 1000 {
+                    guard += 1;
+                    let j = if r.f() < 0.7 && !same.is_empty() { same[r.below(same.len())] } else { r.below(N) };
+                    if j != i && !friends[i].contains(&j) { friends[i].push(j); friends[j].push(i); }
+                }
+            }
+            let mboxes: Vec<Vec<usize>> = (0..N).map(|i| { let mut f = friends[i].clone(); for a in 0..f.len() { let b = a + r.below(f.len() - a); f.swap(a, b); } f.truncate(5); f }).collect();
+            struct Msg { t: usize, src: usize, dst: usize, mb: Vec<usize> }
+            let mut msgs: Vec<Msg> = (0..MSGS).map(|_| {
+                let s = r.below(N);
+                let cands: Vec<usize> = (0..N).filter(|&j| home[j] != home[s]).collect();
+                let d = cands[r.below(cands.len())];
+                let t = r.below(GEN_UNTIL);
+                let mut mb = mboxes[d].clone(); for a in 0..mb.len() { let b = a + r.below(mb.len() - a); mb.swap(a, b); } mb.truncate(3);
+                Msg { t, src: s, dst: d, mb }
+            }).collect();
+            msgs.sort_by_key(|m| m.t);
+            let mut h = blake3::Hasher::new();
+            for &o in &online { h.update(&[o as u8]); }
+            for list in friends.iter().chain(mboxes.iter()) {
+                h.update(&[list.len() as u8]);
+                for &x in list { h.update(&(x as u16).to_be_bytes()); }
+            }
+            for m in &msgs {
+                h.update(&(m.t as u32).to_be_bytes());
+                h.update(&(m.src as u16).to_be_bytes());
+                h.update(&(m.dst as u16).to_be_bytes());
+                h.update(&[m.mb.len() as u8]);
+                for &x in &m.mb { h.update(&(x as u16).to_be_bytes()); }
+            }
+            println!("seed {seed} roam {roam} online {frac}: setup {}", h.finalize().to_hex());
+        }
+        return;
+    }
     if mode == "trace-hash" {
         // M2 step 0: BLAKE3 of the contact trace of every A1 seed, so that hp-sim's port can be
         // checked. Encoding: for each step u32_be(pair count) then u16_be(a) u16_be(b) per pair;

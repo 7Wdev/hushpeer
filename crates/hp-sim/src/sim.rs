@@ -1,0 +1,814 @@
+//! The simulation engine (spec §12): the ported model and setup, real `hp-session` devices,
+//! `hp-route` routers, sealed simulated links, the internet oracle, metrics and the wire tap.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use hp_crypto::labels::{SIM_KEY, SIM_LINK, SIM_RNG};
+use hp_crypto::{derive_key, postage_mint, tag, CounterAead, SecretBytes, TagKind, XWingSecretKey};
+use hp_route::{commit_of, Case, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
+use hp_session::testkit::Drbg;
+use hp_session::{Device, Event, Known};
+use hp_wire::route::RoutePart;
+use hp_wire::session::{ctype, ContentObject};
+use hp_wire::{Bundle, BundleFields, BundleKind, Frame, FrameSize, Payload};
+use rand_core::Rng;
+
+use crate::model::{self, Setup, Trace, STEP_S, T0_S};
+
+/// Bluetooth budget per step and direction (decision 3): 50 kB/s × 10 s.
+pub const SIM_BT_BYTES_PER_STEP: u64 = 500_000;
+/// Bluetooth throughput, bytes per second.
+pub const SIM_BT_RATE: u64 = 50_000;
+/// Minimum postage in the sim (spec Q6).
+pub const SIM_MIN_POSTAGE: u8 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkMode {
+    /// Gated: 500 kB per step per device and direction, shared by its links in pair order (C5).
+    BtDevice,
+    /// The same budget per link (reported beside it, C5).
+    BtLink,
+    /// No budget, M frames.
+    Unlimited,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AckRule {
+    /// Contact step 2 (answer B).
+    Production,
+    /// The spike's gossip: whole ack sets exchanged at every contact, unverified (comparison).
+    Gossip,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub seed: u64,
+    pub roam: f64,
+    pub online: f64,
+    pub mode: LinkMode,
+    pub acks: AckRule,
+    /// Clock offsets uniform within ±this (check 5); 0 = synchronised.
+    pub clock_skew_ms: u64,
+    /// Devices, area side, steps and messages (A1: 200, 2000 m, 4320, 400).
+    pub devices: usize,
+    pub area: f64,
+    pub steps: usize,
+    pub msgs: usize,
+    pub gen_until: usize,
+    pub wire_tap: bool,
+    /// Relay quota override (checks 3, 4, 7); `None` = production.
+    pub relay_quota: Option<u64>,
+    /// Diagnostic: re-learn standing neighbours at each sketch rotation (off = production).
+    pub relearn_standing: bool,
+}
+
+impl Config {
+    pub fn a1(seed: u64, roam: f64, online: f64, mode: LinkMode, acks: AckRule) -> Self {
+        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false }
+    }
+}
+
+/// Results (spec §12.9).
+#[derive(Clone, Debug, Default)]
+pub struct Metrics {
+    pub msgs: usize,
+    pub delivered: usize,
+    pub delays_min: Vec<f64>,
+    pub tx_by_case: BTreeMap<String, u64>,
+    pub tx_total: u64,
+    pub false_handovers: u64,
+    pub contacts: u64,
+    pub contact_bytes: Vec<u64>,
+    pub bytes_by_type: BTreeMap<String, u64>,
+    pub interest_bytes: (u64, u64, u64),
+    pub sketch_bytes: (u64, u64, u64),
+    pub max_fill_pct: f64,
+    pub quota_violations: u64,
+    pub hops_used: BTreeMap<u8, u64>,
+    pub probes: u64,
+    pub dead_ends: u64,
+    pub token_refusals: u64,
+    pub ack_requests: u64,
+    pub acks_verified: u64,
+    pub tap_hits: Vec<String>,
+    pub per_msg: Vec<(u32, u32)>,
+    pub chunk_tx: u64,
+    /// Diagnostics of undelivered messages at the end: (messages, held by any node, held by one
+    /// of its chosen mailboxes, total holders).
+    pub undelivered_diag: (u64, u64, u64, u64),
+}
+
+impl Metrics {
+    pub fn delivered_pct(&self) -> f64 {
+        100.0 * self.delivered as f64 / self.msgs.max(1) as f64
+    }
+    pub fn median_delay(&self) -> f64 {
+        let mut v = self.delays_min.clone();
+        v.sort_by(f64::total_cmp);
+        if v.is_empty() { f64::NAN } else { v[v.len() / 2] }
+    }
+    pub fn tx_per_msg(&self) -> f64 {
+        self.tx_total as f64 / self.msgs.max(1) as f64
+    }
+    pub fn mean_contact_bytes(&self) -> f64 {
+        self.contact_bytes.iter().sum::<u64>() as f64 / self.contact_bytes.len().max(1) as f64
+    }
+    pub fn p95_contact_bytes(&self) -> u64 {
+        let mut v = self.contact_bytes.clone();
+        v.sort_unstable();
+        v.get(v.len() * 95 / 100).copied().unwrap_or(0)
+    }
+    /// Result hash (spec §12.10).
+    pub fn result_hash(&self) -> [u8; 32] {
+        let mut v = Vec::new();
+        for (a, b) in &self.per_msg {
+            v.extend_from_slice(&a.to_be_bytes());
+            v.extend_from_slice(&b.to_be_bytes());
+        }
+        for (k, x) in &self.tx_by_case {
+            v.extend_from_slice(k.as_bytes());
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        for x in [self.tx_total, self.false_handovers, self.contacts, self.probes, self.dead_ends, self.token_refusals, self.ack_requests, self.acks_verified, self.contact_bytes.iter().sum()] {
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        hp_crypto::hash(&v)
+    }
+}
+
+struct Ident {
+    account: [u8; 32],
+    device: [u8; 16],
+    tag_key: [u8; 32],
+    dik_seed: [u8; 32],
+    spk_seed: [u8; 32],
+}
+
+fn sim_key(seed: u64, node: usize, name: &str) -> [u8; 32] {
+    let mut m = seed.to_be_bytes().to_vec();
+    m.extend_from_slice(&(node as u16).to_be_bytes());
+    m.extend_from_slice(name.as_bytes());
+    *derive_key::<32>(&SIM_KEY, &m).expose_secret()
+}
+
+fn mbox_key(seed: u64, owner: usize, i: usize) -> [u8; 32] {
+    sim_key(seed, owner, &format!("mbox/{i}"))
+}
+
+fn rng_for(seed: u64, name: &str) -> Drbg {
+    // DERIVE(SIM_RNG, u64(seed) ‖ name) keys the testkit DRBG; the DRBG's own derivation takes
+    // the seed and a name, so the name carries the SIM_RNG domain.
+    let _ = SIM_RNG;
+    Drbg::new(seed, &format!("hushpeer/v1/sim/rng/{name}"))
+}
+
+struct Node {
+    router: Option<Router>,
+    dev: Device,
+    rng: Drbg,
+    offset_ms: i64,
+    online: bool,
+    tag_seq: u64,
+}
+
+struct LinkState {
+    id: LinkId,
+    keys: [CounterAead; 2],
+    bytes: u64,
+}
+
+/// The wire tap (spec §12.11).
+struct Tap {
+    ids: HashSet<u64>,
+    secrets: HashMap<u64, usize>,
+    produced: Vec<bool>,
+    hits: Vec<String>,
+}
+
+impl Tap {
+    fn add(&mut self, b: &[u8]) {
+        for w in b.windows(8) {
+            self.ids.insert(u64::from_ne_bytes(w.try_into().unwrap_or([0; 8])));
+        }
+    }
+    fn scan(&mut self, what: &str, bytes: &[u8], sealed: bool) {
+        for (i, w) in bytes.windows(8).enumerate() {
+            let x = u64::from_ne_bytes(w.try_into().unwrap_or([0; 8]));
+            if self.ids.contains(&x) && self.hits.len() < 20 {
+                self.hits.push(format!("{what}: identifier at offset {i}"));
+            }
+            if let Some(&j) = self.secrets.get(&x)
+                && (sealed || !self.produced[j])
+                && self.hits.len() < 20
+            {
+                self.hits.push(format!("{what}: ack secret of message {j} at offset {i}{}", if sealed { " (sealed)" } else { " before it was produced" }));
+            }
+        }
+    }
+}
+
+pub struct Sim {
+    cfg: Config,
+    trace: Trace,
+    setup: Setup,
+    nodes: Vec<Node>,
+    ident: Vec<Ident>,
+    /// bundle_id → message index.
+    msg_of: HashMap<[u8; 16], usize>,
+    /// bundle_id → routing tags (slots 0–3) of message bundles, for the probe check.
+    msg_bundle_tags: HashMap<[u8; 16], [[u8; 8]; 4]>,
+    delivered: Vec<Option<(u64, u8)>>,
+    links: BTreeMap<(u16, u16), LinkState>,
+    metrics: Metrics,
+    tap: Option<Tap>,
+    gossip_seen: HashMap<(u16, u16), (u64, u64)>,
+    /// Diagnostic: first step at which each node received each message bundle.
+    got_at: HashMap<(usize, usize), usize>,
+    step: usize,
+}
+
+fn now_of(true_ms: u64, off: i64) -> u64 {
+    (true_ms as i64 + off).max(0) as u64
+}
+
+fn known(d: &Device) -> Known {
+    let (spk_id, spk_pub) = d.spk_public();
+    Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
+}
+
+impl Sim {
+    pub fn new(cfg: Config) -> Self {
+        let trace = model::trace_sized(cfg.seed, cfg.roam, cfg.devices, cfg.area, cfg.steps);
+        let setup = model::setup_sized(cfg.seed, &trace.home, cfg.online, cfg.msgs, cfg.gen_until);
+        let n = cfg.devices;
+        let ident: Vec<Ident> = (0..n)
+            .map(|i| {
+                let mut device = [0u8; 16];
+                device.copy_from_slice(&sim_key(cfg.seed, i, "device")[..16]);
+                Ident { account: sim_key(cfg.seed, i, "account"), device, tag_key: sim_key(cfg.seed, i, "tag"), dik_seed: sim_key(cfg.seed, i, "dik"), spk_seed: sim_key(cfg.seed, i, "spk") }
+            })
+            .collect();
+        let t0_ms = T0_S * 1000;
+        let mut clock = rng_for(cfg.seed, "clock");
+        let mut nodes: Vec<Node> = (0..n)
+            .map(|i| {
+                let id = &ident[i];
+                let dev = Device::new(id.account, id.device, XWingSecretKey::from_seed(SecretBytes::from_array(id.dik_seed)), 1, XWingSecretKey::from_seed(SecretBytes::from_array(id.spk_seed)));
+                let offset_ms = if cfg.clock_skew_ms > 0 { (clock.next_u64() % (2 * cfg.clock_skew_ms + 1)) as i64 - cfg.clock_skew_ms as i64 } else { 0 };
+                Node { router: None, dev, rng: rng_for(cfg.seed, &format!("node/{i}")), offset_ms, online: setup.online[i], tag_seq: 0 }
+            })
+            .collect();
+        // routers with their duties
+        let mut params = RouteParams::production().with_min_postage(SIM_MIN_POSTAGE, SIM_MIN_POSTAGE);
+        params = params.with_relearn_standing(cfg.relearn_standing);
+        if let Some(q) = cfg.relay_quota {
+            params = params.with_quotas(50 << 20, q, 100 << 20, 1 << 30);
+        }
+        for (i, node) in nodes.iter_mut().enumerate() {
+            let now = now_of(t0_ms, node.offset_ms);
+            let mut r = Router::new(params.clone(), now);
+            let duties: Vec<MailboxDuty> = (0..n)
+                .filter_map(|o| setup.mboxes[o].iter().position(|&m| m == i).map(|k| (o, k)))
+                .map(|(o, k)| MailboxDuty { owner_tag_key: SecretBytes::from_array(ident[o].tag_key), mbox_key: SecretBytes::from_array(mbox_key(cfg.seed, o, k)), owner_devices: vec![ident[o].device] })
+                .collect();
+            r.step(Input::SetSources { own: TagSource { tag_key: SecretBytes::from_array(ident[i].tag_key), device_id: ident[i].device }, duties }, now, &mut node.rng);
+            node.router = Some(r);
+        }
+        // sessions before the run (decision 8), outside the measured traffic
+        let pairs: BTreeSet<(usize, usize)> = setup.msgs.iter().map(|m| (m.src, m.dst)).collect();
+        let mut peers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        for &(s, d) in &pairs {
+            peers[s].insert(d);
+            peers[d].insert(s);
+        }
+        let knowns: Vec<Known> = nodes.iter().map(|x| known(&x.dev)).collect();
+        for (i, node) in nodes.iter_mut().enumerate() {
+            node.dev.known = peers[i].iter().map(|&j| knowns[j].clone()).collect();
+        }
+        let pre = t0_ms - 60_000;
+        let mut done: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for &(s, d) in &pairs {
+            if done.contains(&(s, d)) || done.contains(&(d, s)) {
+                continue;
+            }
+            done.insert((s, d));
+            let k = knowns[d].clone();
+            let ev = {
+                let node = &mut nodes[s];
+                node.dev.setup(&k, None, pre, &mut node.rng).unwrap_or_default()
+            };
+            for e in ev {
+                if let Event::Emit { envelope, .. } = e {
+                    let node = &mut nodes[d];
+                    node.tag_seq += 1;
+                    node.dev.deliver(node.tag_seq, &envelope, pre, &mut node.rng);
+                }
+            }
+            // the responder answers once, so the initiator's session is established
+            let c = ContentObject { ctype: ctype::TEXT, sent_ms: pre, parents: vec![], payload: b"hello".to_vec() };
+            let acc = ident[s].account;
+            let ev = {
+                let node = &mut nodes[d];
+                node.dev.send_content(&acc, &c, pre, &mut node.rng).unwrap_or_default()
+            };
+            for e in ev {
+                if let Event::Emit { envelope, .. } = e {
+                    let node = &mut nodes[s];
+                    node.tag_seq += 1;
+                    node.dev.deliver(node.tag_seq, &envelope, pre, &mut node.rng);
+                }
+            }
+        }
+        let tap = cfg.wire_tap.then(|| {
+            let mut t = Tap { ids: HashSet::new(), secrets: HashMap::new(), produced: vec![false; setup.msgs.len()], hits: vec![] };
+            for (i, id) in ident.iter().enumerate() {
+                t.add(&id.account);
+                t.add(&id.device);
+                t.add(&id.tag_key);
+                t.add(nodes[i].dev.dik_public().as_bytes());
+                t.add(nodes[i].dev.spk_public().1.as_bytes());
+                for k in 0..5 {
+                    t.add(&mbox_key(cfg.seed, i, k));
+                }
+            }
+            t
+        });
+        let msgs = setup.msgs.len();
+        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), step: 0 }
+    }
+
+    fn node_now(&self, i: usize, true_ms: u64) -> u64 {
+        now_of(true_ms, self.nodes[i].offset_ms)
+    }
+
+    fn send_message(&mut self, j: usize, true_ms: u64) {
+        let m = self.setup.msgs[j].clone();
+        let now = self.node_now(m.src, true_ms);
+        let acc = self.ident[m.dst].account;
+        let c = ContentObject { ctype: ctype::TEXT, sent_ms: now, parents: vec![], payload: format!("message {j}").into_bytes() };
+        let ev = {
+            let node = &mut self.nodes[m.src];
+            node.dev.send_content(&acc, &c, now, &mut node.rng).unwrap_or_default()
+        };
+        let mut env = None;
+        let mut ack = None;
+        for e in ev {
+            match e {
+                Event::Emit { envelope, .. } if env.is_none() => env = Some(envelope),
+                Event::Ack { tag: None, ack: a } if ack.is_none() => ack = Some(a),
+                _ => {}
+            }
+        }
+        let (Some(env), Some(ack)) = (env, ack) else { return };
+        let epoch = now / 86_400_000;
+        let mut tags = [[0u8; 8]; 5];
+        tags[0] = tag(&SecretBytes::from_array(self.ident[m.dst].tag_key), TagKind::Device(&self.ident[m.dst].device), epoch);
+        for (k, slot) in tags.iter_mut().enumerate().skip(1).take(3) {
+            if let Some(&mbn) = m.mb.get(k - 1) {
+                let i = self.setup.mboxes[m.dst].iter().position(|&x| x == mbn).unwrap_or(0);
+                *slot = tag(&SecretBytes::from_array(mbox_key(self.cfg.seed, m.dst, i)), TagKind::Mailbox, epoch);
+            } else {
+                self.nodes[m.src].rng.fill_bytes(slot);
+            }
+        }
+        tags[4] = commit_of(&ack);
+        let Ok(mut b) = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: (now / 60_000) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(env)) }) else { return };
+        if let Ok(n) = postage_mint(b.bundle_id(), SIM_MIN_POSTAGE) {
+            b.set_postage_nonce(n);
+        }
+        self.msg_of.insert(*b.bundle_id(), j);
+        self.msg_bundle_tags.insert(*b.bundle_id(), [tags[0], tags[1], tags[2], tags[3]]);
+        if let Some(t) = &mut self.tap {
+            for w in ack.windows(8) {
+                t.secrets.insert(u64::from_ne_bytes(w.try_into().unwrap_or([0; 8])), j);
+            }
+        }
+        let node = &mut self.nodes[m.src];
+        if let Some(r) = node.router.as_mut() {
+            r.step(Input::Own { bundle: b, ack_secret: Some(ack) }, now, &mut node.rng);
+        }
+    }
+
+    /// Handles a router's outputs at node `i` (ToSession answered at once; events counted).
+    fn handle(&mut self, i: usize, outs: Vec<Output>, now: u64, true_ms: u64, link: Option<(usize, LinkId)>, frames: &mut Vec<Vec<u8>>) {
+        for o in outs {
+            match o {
+                Output::Frame { plaintext, .. } => frames.push(plaintext),
+                Output::ToSession { envelope, bundle_id, hops_left } => {
+                    let (ok, ack) = {
+                        let node = &mut self.nodes[i];
+                        node.tag_seq += 1;
+                        let tag = node.tag_seq;
+                        let ev = node.dev.deliver(tag, &envelope[..], now, &mut node.rng);
+                        let ok = ev.iter().any(|e| matches!(e, Event::Recv { tag: t, result: "ok" } if *t == tag));
+                        let ack = ev.iter().find_map(|e| if let Event::Ack { tag: Some(t), ack } = e { (*t == tag).then_some(*ack) } else { None });
+                        (ok, ack)
+                    };
+                    if ok
+                        && let Some(&j) = self.msg_of.get(&bundle_id)
+                        && self.setup.msgs[j].dst == i
+                        && self.delivered[j].is_none()
+                    {
+                        self.delivered[j] = Some((true_ms, hops_left));
+                        if let Some(t) = &mut self.tap {
+                            t.produced[j] = true;
+                        }
+                    }
+                    let input = if ok { Input::AckProduced { bundle_id, ack_secret: ack } } else { Input::DecryptFailed { bundle_id } };
+                    let node = &mut self.nodes[i];
+                    if let Some(r) = node.router.as_mut() {
+                        r.step(input, now, &mut node.rng);
+                    }
+                }
+                Output::Event(e) => self.event(i, e, link),
+            }
+        }
+    }
+
+    fn event(&mut self, i: usize, e: RouteEvent, link: Option<(usize, LinkId)>) {
+        match e {
+            RouteEvent::Transfer { bundle_id, case, .. } => {
+                if let Some(&j) = self.msg_of.get(&bundle_id) {
+                    self.metrics.tx_total += 1;
+                    *self.metrics.tx_by_case.entry(format!("{case:?}")).or_default() += 1;
+                    if let Some((peer, l)) = link {
+                        let m = &self.setup.msgs[j];
+                        if case == Case::D && peer != m.dst && !m.mb.contains(&peer) {
+                            self.metrics.false_handovers += 1;
+                        }
+                        if case == Case::L {
+                            self.metrics.probes += 1;
+                            let dead = self.nodes[peer].router.as_mut().is_some_and(|r| {
+                                let b = self.msg_bundle_tags.get(&bundle_id).copied().unwrap_or([[0; 8]; 4]);
+                                !r.has_live_neighbour(&b, l)
+                            });
+                            if dead {
+                                self.metrics.dead_ends += 1;
+                            }
+                        }
+                    }
+                }
+                let _ = i;
+            }
+            RouteEvent::Received { bundle_id, .. } => {
+                if let Some(&j) = self.msg_of.get(&bundle_id) {
+                    let s = self.step;
+                    self.got_at.entry((i, j)).or_insert(s);
+                }
+            }
+            RouteEvent::Refused { reason: "token bucket", .. } => self.metrics.token_refusals += 1,
+            RouteEvent::AckRequests { n } => self.metrics.ack_requests += n as u64,
+            RouteEvent::AckVerified { n } => self.metrics.acks_verified += n as u64,
+            _ => {}
+        }
+    }
+}
+
+impl Sim {
+    /// Runs the whole scenario and returns the metrics.
+    pub fn run(mut self) -> Metrics {
+        let t0_ms = T0_S * 1000;
+        let mut next_msg = 0usize;
+        let mut prev: BTreeSet<(u16, u16)> = BTreeSet::new();
+        let fsize = if self.cfg.mode == LinkMode::Unlimited { FrameSize::M } else { FrameSize::S };
+        for t in 0..self.cfg.steps {
+            let step_ms = t0_ms + t as u64 * STEP_S * 1000;
+            self.step = t;
+            // 1. ticks
+            for i in 0..self.nodes.len() {
+                let now = self.node_now(i, step_ms);
+                let node = &mut self.nodes[i];
+                if let Some(r) = node.router.as_mut() {
+                    r.step(Input::Tick, now, &mut node.rng);
+                }
+            }
+            // 2. new messages
+            while next_msg < self.setup.msgs.len() && self.setup.msgs[next_msg].t <= t {
+                self.send_message(next_msg, step_ms);
+                next_msg += 1;
+            }
+            // 3. links
+            let pairs: Vec<(u16, u16)> = self.trace.steps[t].clone();
+            let now_set: BTreeSet<(u16, u16)> = pairs.iter().copied().collect();
+            for &(a, b) in prev.difference(&now_set) {
+                if let Some(ls) = self.links.remove(&(a, b)) {
+                    self.metrics.contact_bytes.push(ls.bytes);
+                    for x in [a as usize, b as usize] {
+                        let now = self.node_now(x, step_ms);
+                        let node = &mut self.nodes[x];
+                        if let Some(r) = node.router.as_mut() {
+                            r.step(Input::LinkDown { link: ls.id }, now, &mut node.rng);
+                        }
+                    }
+                }
+            }
+            for &(a, b) in &pairs {
+                if self.links.contains_key(&(a, b)) {
+                    continue;
+                }
+                let id = (u64::from(a) << 48) | (u64::from(b) << 32) | t as u64;
+                let mut m = self.cfg.seed.to_be_bytes().to_vec();
+                m.extend_from_slice(&a.to_be_bytes());
+                m.extend_from_slice(&b.to_be_bytes());
+                m.extend_from_slice(&(t as u32).to_be_bytes());
+                let key = *derive_key::<32>(&SIM_LINK, &m).expose_secret();
+                let k1 = CounterAead::new(SecretBytes::from_array(key));
+                let k2 = CounterAead::new(derive_key::<32>(&SIM_LINK, &[&m[..], b"/ba"].concat()));
+                self.links.insert((a, b), LinkState { id, keys: [k1, k2], bytes: 0 });
+                self.metrics.contacts += 1;
+                for x in [a as usize, b as usize] {
+                    let now = self.node_now(x, step_ms);
+                    let up = self.nodes[x].online;
+                    let node = &mut self.nodes[x];
+                    if let Some(r) = node.router.as_mut() {
+                        r.step(Input::LinkUp { link: id, frame: fsize, link_secret: key, uplink: up, metered: false }, now, &mut node.rng);
+                    }
+                }
+            }
+            prev = now_set;
+            // 4. gossip comparison
+            if self.cfg.acks == AckRule::Gossip {
+                for &(a, b) in &pairs {
+                    self.gossip(a as usize, b as usize);
+                }
+            }
+            // 5. contacts, in pair order, with the step's budgets
+            let mut out_left = vec![SIM_BT_BYTES_PER_STEP; self.nodes.len()];
+            let mut in_left = vec![SIM_BT_BYTES_PER_STEP; self.nodes.len()];
+            for &(a, b) in &pairs {
+                self.contact(a as usize, b as usize, step_ms, fsize, &mut out_left, &mut in_left);
+            }
+            // 6. oracle
+            if self.cfg.online > 0.0 {
+                self.oracle(step_ms);
+            }
+            // 7. store invariant and fill
+            for n in &self.nodes {
+                if let Some(r) = n.router.as_ref() {
+                    let q = r.quotas();
+                    let s = r.stores();
+                    if !s.within(&q) {
+                        self.metrics.quota_violations += 1;
+                    }
+                    let fill = 100.0 * s.used_relay as f64 / q.relay as f64;
+                    if fill > self.metrics.max_fill_pct {
+                        self.metrics.max_fill_pct = fill;
+                    }
+                }
+            }
+        }
+        for ls in self.links.values() {
+            self.metrics.contact_bytes.push(ls.bytes);
+        }
+        if std::env::var_os("HP_SIM_DEBUG_DPRIME").is_some() {
+            self.debug_dprime(t0_ms + self.cfg.steps as u64 * STEP_S * 1000);
+        }
+        let ids: HashMap<usize, [u8; 16]> = self.msg_of.iter().map(|(id, j)| (*j, *id)).collect();
+        for (j, m) in self.setup.msgs.iter().enumerate() {
+            if self.delivered[j].is_none()
+                && let Some(id) = ids.get(&j)
+            {
+                let holders: Vec<usize> = (0..self.nodes.len()).filter(|&n| self.nodes[n].router.as_ref().is_some_and(|r| r.holds(id))).collect();
+                let d = &mut self.metrics.undelivered_diag;
+                d.0 += 1;
+                d.1 += u64::from(!holders.is_empty());
+                d.2 += u64::from(holders.iter().any(|h| m.mb.contains(h)));
+                d.3 += holders.len() as u64;
+            }
+            match self.delivered[j] {
+                Some((ms, hops)) => {
+                    self.metrics.delivered += 1;
+                    let gen_ms = t0_ms + m.t as u64 * STEP_S * 1000;
+                    self.metrics.delays_min.push(ms.saturating_sub(gen_ms) as f64 / 60_000.0);
+                    *self.metrics.hops_used.entry(32u8.saturating_sub(hops)).or_default() += 1;
+                    let step = ((ms - t0_ms) / (STEP_S * 1000)) as u32;
+                    self.metrics.per_msg.push((step, ((ms - t0_ms) % (STEP_S * 1000)) as u32));
+                }
+                None => self.metrics.per_msg.push((u32::MAX, 0)),
+            }
+        }
+        if let Some(t) = &self.tap {
+            self.metrics.tap_hits = t.hits.clone();
+        }
+        self.metrics
+    }
+
+    /// Diagnostic: for undelivered messages held by a chosen mailbox, connect that mailbox to
+    /// the recipient now and report what happens.
+    fn debug_dprime(&mut self, end_ms: u64) {
+        let ids: HashMap<usize, [u8; 16]> = self.msg_of.iter().map(|(id, j)| (*j, *id)).collect();
+        let mut shown = 0;
+        for j in 0..self.setup.msgs.len() {
+            if self.delivered[j].is_some() || shown >= 3 {
+                continue;
+            }
+            let Some(id) = ids.get(&j).copied() else { continue };
+            let m = self.setup.msgs[j].clone();
+            let Some(&mb) = m.mb.iter().find(|&&x| self.nodes[x].router.as_ref().is_some_and(|r| r.holds(&id))) else { continue };
+            shown += 1;
+            let (a, b) = if mb < m.dst { (mb, m.dst) } else { (m.dst, mb) };
+            for (k, x) in [a, b].into_iter().enumerate() {
+                let _ = k;
+                let now = self.node_now(x, end_ms);
+                let node = &mut self.nodes[x];
+                if let Some(r) = node.router.as_mut() {
+                    r.step(Input::LinkDown { link: 0xD0D0 }, now, &mut node.rng);
+                    r.step(Input::LinkUp { link: 0xD0D0, frame: FrameSize::S, link_secret: [1; 32], uplink: false, metered: false }, now, &mut node.rng);
+                }
+            }
+            self.links.insert((a as u16, b as u16), LinkState { id: 0xD0D0, keys: [CounterAead::new(SecretBytes::from_array([1; 32])), CounterAead::new(SecretBytes::from_array([2; 32]))], bytes: 0 });
+            let mut ol = vec![u64::MAX; self.nodes.len()];
+            let mut il = vec![u64::MAX; self.nodes.len()];
+            let before = self.metrics.tx_by_case.get("Dp").copied().unwrap_or(0);
+            self.contact(a, b, end_ms + 5_000, FrameSize::S, &mut ol, &mut il);
+            let after = self.metrics.tx_by_case.get("Dp").copied().unwrap_or(0);
+            self.links.remove(&(a as u16, b as u16));
+            let held = self.nodes[mb].router.as_ref().map(|r| r.stores().held.get(&id).map(|h| format!("{:?} exp {} now {}", h.store, h.stored_expiry_min, end_ms / 60_000))).unwrap_or(None);
+            let got = self.got_at.get(&(mb, j)).copied().unwrap_or(0);
+            let (pa, pb) = (mb.min(m.dst) as u16, mb.max(m.dst) as u16);
+            let met: Vec<usize> = (0..self.cfg.steps).filter(|&s| self.trace.steps[s].binary_search(&(pa, pb)).is_ok()).collect();
+            let n_after = met.iter().filter(|&&s| s >= got).count();
+            eprintln!("DPRIME msg {j} (sent step {}): mailbox got it at step {got}; mailbox–dst contact steps {} total, {} after that (first {:?}, last {:?})", m.t, met.len(), n_after, met.first(), met.last());
+            eprintln!("DPRIME msg {j}: mailbox {mb} dst {}  D' transfers {}  delivered now {}  held {:?}", m.dst, after - before, self.delivered[j].is_some(), held);
+        }
+    }
+
+    fn contact(&mut self, a: usize, b: usize, step_ms: u64, fsize: FrameSize, out_left: &mut [u64], in_left: &mut [u64]) {
+        let fbytes = if fsize == FrameSize::S { 512u64 } else { 1024 };
+        let key = (a as u16, b as u16);
+        let Some(link) = self.links.get(&key).map(|l| l.id) else { return };
+        let mode = self.cfg.mode;
+        let mut link_left = [SIM_BT_BYTES_PER_STEP; 2];
+        let mut dir_bytes = [0u64; 2];
+        for _round in 0..10_000 {
+            let mut any = false;
+            for (d, (x, y)) in [(a, b), (b, a)].into_iter().enumerate() {
+                let max = match mode {
+                    LinkMode::Unlimited => usize::MAX,
+                    LinkMode::BtLink => (link_left[d] / fbytes) as usize,
+                    LinkMode::BtDevice => (out_left[x].min(in_left[y]) / fbytes) as usize,
+                };
+                if max == 0 {
+                    continue;
+                }
+                let now_x = self.node_now(x, step_ms + (dir_bytes[d] * 1000 / SIM_BT_RATE).min(STEP_S * 1000));
+                let outs = {
+                    let node = &mut self.nodes[x];
+                    let Some(r) = node.router.as_mut() else { continue };
+                    r.step(Input::Pull { link, max_frames: max.min(4096) }, now_x, &mut node.rng)
+                };
+                let mut frames = Vec::new();
+                self.handle(x, outs, now_x, step_ms, Some((y, link)), &mut frames);
+                if frames.is_empty() {
+                    continue;
+                }
+                any = true;
+                for pt in frames {
+                    dir_bytes[d] += fbytes;
+                    match mode {
+                        LinkMode::Unlimited => {}
+                        LinkMode::BtLink => link_left[d] = link_left[d].saturating_sub(fbytes),
+                        LinkMode::BtDevice => {
+                            out_left[x] = out_left[x].saturating_sub(fbytes);
+                            in_left[y] = in_left[y].saturating_sub(fbytes);
+                        }
+                    }
+                    self.account_frame(&pt, fsize);
+                    let mut sealed = pt.clone();
+                    if let Some(ls) = self.links.get_mut(&key) {
+                        ls.bytes += fbytes;
+                        if let Ok((_, tg)) = ls.keys[d].seal(&[], &mut sealed) {
+                            sealed.extend_from_slice(&tg);
+                        }
+                    }
+                    if let Some(tp) = &mut self.tap {
+                        tp.scan("sealed frame", &sealed, true);
+                        tp.scan("opened frame", &pt, false);
+                    }
+                    let offset = if mode == LinkMode::Unlimited { 0 } else { (dir_bytes[d] * 1000 / SIM_BT_RATE).min(STEP_S * 1000) };
+                    let true_at = step_ms + offset;
+                    let now_y = self.node_now(y, true_at);
+                    let outs = {
+                        let node = &mut self.nodes[y];
+                        let Some(r) = node.router.as_mut() else { continue };
+                        r.step(Input::Frame { link, plaintext: pt }, now_y, &mut node.rng)
+                    };
+                    let mut back = Vec::new();
+                    self.handle(y, outs, now_y, true_at, Some((x, link)), &mut back);
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+    }
+
+    fn account_frame(&mut self, pt: &[u8], size: FrameSize) {
+        match Frame::decode(size, pt) {
+            Ok(Frame::Bundles(..)) => *self.metrics.bytes_by_type.entry("bundle".into()).or_default() += pt.len() as u64 + 16,
+            Ok(Frame::Control(body)) => {
+                if let Ok(p) = RoutePart::decode(&body) {
+                    let name = match p.msg_type {
+                        1 => "hello",
+                        2 => "ack_offer",
+                        3 => "ack_request",
+                        4 => "ack_reply",
+                        5 => "interest",
+                        6 => "summary",
+                        7 => "sketch_request",
+                        8 => "sketch_reply",
+                        9 => "reach",
+                        _ => "other",
+                    };
+                    *self.metrics.bytes_by_type.entry(name.into()).or_default() += pt.len() as u64 + 16;
+                    if p.parts == 1 && p.msg_type == 5 {
+                        let n = p.data.len() as u64;
+                        let e = &mut self.metrics.interest_bytes;
+                        *e = (e.0 + n, e.1 + 1, e.2.max(n));
+                    }
+                    if p.msg_type == 8 && p.part == 0 {
+                        let n = u64::from(p.parts) * (size.cap() as u64 - 8);
+                        let e = &mut self.metrics.sketch_bytes;
+                        *e = (e.0 + n, e.1 + 1, e.2.max(n));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn gossip(&mut self, a: usize, b: usize) {
+        let va = self.nodes[a].router.as_ref().map(|r| r.acks().version).unwrap_or(0);
+        let vb = self.nodes[b].router.as_ref().map(|r| r.acks().version).unwrap_or(0);
+        if self.gossip_seen.get(&(a as u16, b as u16)) == Some(&(va, vb)) {
+            return;
+        }
+        let ea = self.nodes[a].router.as_ref().map(|r| r.ack_entries()).unwrap_or_default();
+        let eb = self.nodes[b].router.as_ref().map(|r| r.ack_entries()).unwrap_or_default();
+        if let Some(r) = self.nodes[b].router.as_mut() {
+            for (s, e) in ea {
+                r.gossip_ack(s, e);
+            }
+        }
+        if let Some(r) = self.nodes[a].router.as_mut() {
+            for (s, e) in eb {
+                r.gossip_ack(s, e);
+            }
+        }
+        let va = self.nodes[a].router.as_ref().map(|r| r.acks().version).unwrap_or(0);
+        let vb = self.nodes[b].router.as_ref().map(|r| r.acks().version).unwrap_or(0);
+        self.gossip_seen.insert((a as u16, b as u16), (va, vb));
+    }
+
+    fn oracle(&mut self, step_ms: u64) {
+        let mut reg: HashMap<[u8; 8], Vec<u32>> = HashMap::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            if n.online
+                && let Some(r) = n.router.as_ref()
+            {
+                for t in r.listen_tags() {
+                    reg.entry(t).or_default().push(i as u32);
+                }
+            }
+        }
+        for i in 0..self.nodes.len() {
+            if !self.nodes[i].online {
+                continue;
+            }
+            let now = self.node_now(i, step_ms);
+            let Some(mut r) = self.nodes[i].router.take() else { continue };
+            let handovers = {
+                let nodes = &self.nodes;
+                let mut lookup = |t: &[u8; 8], id: &[u8; 16]| -> Vec<u32> {
+                    reg.get(t).map(|v| v.iter().copied().filter(|&x| x as usize != i && nodes[x as usize].router.as_ref().is_some_and(|rr| !rr.holds(id))).collect()).unwrap_or_default()
+                };
+                r.oracle_round(now, &mut lookup)
+            };
+            self.nodes[i].router = Some(r);
+            for (target, bundle) in handovers {
+                let id = *bundle.bundle_id();
+                let commit = bundle.tags()[4];
+                if self.msg_of.contains_key(&id) {
+                    self.metrics.tx_total += 1;
+                    *self.metrics.tx_by_case.entry("Oracle".into()).or_default() += 1;
+                }
+                let tgt = target as usize;
+                let now_t = self.node_now(tgt, step_ms);
+                let outs = {
+                    let node = &mut self.nodes[tgt];
+                    let Some(rt) = node.router.as_mut() else { continue };
+                    rt.step(Input::OracleBundle { bundle }, now_t, &mut node.rng)
+                };
+                let mut f = Vec::new();
+                self.handle(tgt, outs, now_t, step_ms, None, &mut f);
+                let secret = self.nodes[tgt].router.as_ref().and_then(|rt| rt.ack_secret(&commit));
+                if let Some(s) = secret {
+                    let node = &mut self.nodes[i];
+                    if let Some(rg) = node.router.as_mut() {
+                        rg.step(Input::OracleAck { ack_secret: s }, now, &mut node.rng);
+                    }
+                }
+            }
+        }
+    }
+}

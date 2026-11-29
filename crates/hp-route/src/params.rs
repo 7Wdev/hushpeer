@@ -36,6 +36,9 @@ pub struct RouteParams {
     pub(crate) listen_epochs: u64,
     pub(crate) hold_epochs: u64,
     pub(crate) mailbox_hold_ms: u64,
+    /// Diagnostic, simulator only (off in production): at each heard-sketch rotation, re-learn
+    /// the interest filters of neighbours still connected into the new bucket.
+    pub(crate) relearn_standing: bool,
 }
 
 impl RouteParams {
@@ -73,6 +76,7 @@ impl RouteParams {
             listen_epochs: u64::from(TAG_LISTEN_EPOCHS),
             hold_epochs: u64::from(MAILBOX_HOLD_EPOCHS),
             mailbox_hold_ms: BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64,
+            relearn_standing: false,
         }
     }
 
@@ -91,6 +95,12 @@ impl RouteParams {
     pub fn with_min_postage(mut self, msg: u8, symbol: u8) -> Self {
         self.min_postage_msg = msg;
         self.min_postage_symbol = symbol;
+        self
+    }
+    /// Simulator only, diagnostic: re-learn standing neighbours at each sketch rotation.
+    #[cfg(feature = "sim")]
+    pub fn with_relearn_standing(mut self, on: bool) -> Self {
+        self.relearn_standing = on;
         self
     }
     /// Simulator only: store quotas (spec Q8; checks 3, 4, 7).
@@ -123,5 +133,6 @@ mod tests {
         assert_eq!((p.reevaluate_ms, p.reach_min_interval_ms, p.sketch_cache_ms), (30_000, 20_000, 300_000));
         assert_eq!((p.listen_epochs, p.hold_epochs), (4, 31));
         assert_eq!(p.mailbox_hold_ms, 30 * 86_400_000);
+        assert!(!p.relearn_standing);
     }
 }

@@ -1,0 +1,27 @@
+[package]
+name = "hp-route-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hp-route = { path = "..", features = ["sim"] }
+hp-crypto = { path = "../../hp-crypto", features = ["test-rng"] }
+hp-wire = { path = "../../hp-wire" }
+
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "router_frames"
+path = "fuzz_targets/router_frames.rs"
+test = false
+doc = false
+bench = false

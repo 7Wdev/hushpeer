@@ -899,8 +899,16 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `SESSIONS_PER_PEER_DEVICE` | 2 | `SESSION_RETIRE_AFTER` | 7 d |
 | `SETUP_RESEND` | 10 min | `GAP_REQUEST_DELAY` | 60 s |
 | `PENDING_EDITS_MAX` | 1000 per conversation | `PQ_PIECE_LEN` / `PQ_PIECES_MAX` | 32 B / 9 per message |
+| `MAILBOX_HOLD_EPOCHS` | 31 (own and served tags recognised) | `ACK_SECRET_LEN` / `ACK_COMMIT_LEN` | 16 B / 8 B |
+| `ACK_TABLE_MAX` | 50 000 | `ACK_OFFER_MAX` / `ACK_REQUESTS_MAX` | 400 / 64 per contact |
+| `SUMMARY_MAX` | 2 000 | `BLOOM_BITS_PER_ITEM` / `BLOOM_HASHES` | 10 / 7 |
+| `SKETCH_CACHE` | 5 min | `CONTACT_REEVALUATE` | 30 s |
+| `REACH_MIN_INTERVAL` | 20 s | `PROBE_TIMEOUT` | 2 s |
+| `MIX_DELAY_MIN` / `_MAX` | 200 ms / 2 s | `TOKEN_BURST` / `_RATE_M` / `_RATE_S` | 64 / 8 per s / 2 per s |
+| `OWN_STORE_MAX` | 50 MB | `STORE_ITEM_OVERHEAD` | 64 B |
+| `ROUTE_MSG_PARTS_MAX` | 64 | `POSITION_SET_DENSE_MAX` | 4 096 B |
 
-The last seven rows were added with M1b (`docs/spec/M1b-session.md` §14); the ten rows before them with M1a (`docs/spec/M1a-store-and-identity.md` §12).
+The last eight rows were added with M2 (`docs/spec/M2-route-sim.md` §13); the seven before them with M1b (`docs/spec/M1b-session.md` §14); the ten rows before them with M1a (`docs/spec/M1a-store-and-identity.md` §12).
 
 ---
 

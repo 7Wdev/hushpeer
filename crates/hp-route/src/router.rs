@@ -79,7 +79,7 @@ pub enum Input {
 #[derive(Debug)]
 pub enum Output {
     Frame { link: LinkId, plaintext: Vec<u8> },
-    ToSession { envelope: Box<[u8; 408]>, bundle_id: [u8; 16] },
+    ToSession { envelope: Box<[u8; 408]>, bundle_id: [u8; 16], hops_left: u8 },
     Event(RouteEvent),
 }
 
@@ -222,6 +222,10 @@ impl Router {
     }
     pub fn knows_ack(&self, commit: &[u8; 8]) -> bool {
         self.acks.contains(commit)
+    }
+    /// The verified (or own produced) ack secret for `commit`, if held.
+    pub fn ack_secret(&self, commit: &[u8; 8]) -> Option<[u8; 16]> {
+        self.acks.secret(commit)
     }
 
     fn salt(&mut self, period: u64) -> SecretBytes<32> {
@@ -368,7 +372,15 @@ impl Router {
                 self.queue_interest(l);
             }
         }
+        let before = self.sketch.current;
         self.sketch.rotate_to(now_ms / 1000);
+        if self.p.relearn_standing && self.sketch.current != before {
+            let b = self.p.heard_bits_log2;
+            let peers: Vec<(u64, BitFilter)> = self.links.values().filter_map(|k| k.peer.interest.as_ref().map(|(p, f)| (*p, f.fold(b)))).collect();
+            for (p, f) in peers {
+                self.sketch.learn(p, &f);
+            }
+        }
         let now_min = min_of(now_ms);
         self.acks.expire(now_min);
         // case P by expiry (stored expiry, C3)
@@ -740,8 +752,9 @@ impl Router {
                 if let hp_wire::Payload::Sealed(p) = h.bundle.payload() {
                     env.copy_from_slice(&p[..]);
                 }
+                let hops_left = h.bundle.hops_left();
                 self.pending_session.insert(id, h);
-                out.push(Output::ToSession { envelope: env, bundle_id: id });
+                out.push(Output::ToSession { envelope: env, bundle_id: id, hops_left });
                 return;
             }
             Some(Mine::Mailbox(o)) => {
