@@ -1,0 +1,10 @@
+[package]
+name = "hp-sim"
+description = "Hushpeer deterministic routing simulator (HLD §16 row M2; docs/briefs/M2-route-sim.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hp-crypto = { workspace = true }

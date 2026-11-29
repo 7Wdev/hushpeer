@@ -370,7 +370,7 @@ Every item below is a typed message inside the ratchet (or the group sender-key 
 | Edit | `{target, new body}` from the original sender only, within 24 h of the original; receivers show "edited" and keep no earlier versions. An edit that arrives before its target is held until the target arrives. |
 | Delete for everyone | `{target}` from the original sender, or from a group admin for any message in that group. Receivers remove body and media and show a "deleted" marker. Best-effort: it cannot reach a device that never comes back, and a modified app can ignore it; the UI says so on first use. |
 | Forward | Re-sent as a new message. Media is re-encrypted under a new content key, so the two conversations share no identifier. No "forwarded from" identity is attached. |
-| Delivered receipt | Always sent: it is the acknowledgement that lets carriers and mailboxes purge copies (§8.4). |
+| Delivered receipt | Always sent. It is the end-to-end receipt the sender sees; carriers and mailboxes purge copies by the separate routing ack of §8.4, which the recipient device emits for each bundle it decrypts. |
 | Read receipt | On by default; a user can turn it off, and then also stops seeing others' read state. In groups, shown as a count with a per-member list. |
 | Typing indicator | Sent only when a live flow to the peer exists; never as a bundle. Follows the read-receipt setting. |
 | Disappearing messages | Off by default. Any party in a 1:1 chat, or an admin in a group, sets a timer from 1 hour to 4 weeks with a control message; the timer starts at read time on receivers and send time on the sender. Users can set a personal default for new chats. Best-effort in the same sense as delete. |
@@ -547,7 +547,7 @@ Link framing: an S frame (512 B) is `ver (1) ‖ type (1) ‖ flags (1) ‖ len 
 
 For each bundle a carrier holds, on meeting neighbour N (exact decision order, contact procedure and transmit order: `docs/ALGORITHMS.md` §3–§4):
 
-1. **Deliver** if any bundle tag is in N's interest filter. Recipients acknowledge with an `ack` that carriers use to purge copies (`ack_id = H(bundle_id ‖ secret in payload)`, so only the recipient can produce it).
+1. **Deliver** if any bundle tag is in N's interest filter. Recipients acknowledge with an `ack` that carriers use to purge copies. Each bundle carries `ack_commit = BLAKE3(ack_secret)[0..8]` in tag slot 5; the 16 B `ack_secret` is derived from keys only the two ends hold, so only the recipient (or the sender) can produce it. A carrier accepts an ack only for a bundle it holds and checks it against that bundle's commitment (`docs/ALGORITHMS.md` §3). Content chunks and group bundles are not acknowledged; they expire.
 2. **Live path**: if one of N's current neighbours listens for a tag, hand the bundle to N.
 3. **Uplink**: if N advertises `uplink` and no tag was found locally, give N one copy for tag delivery over the internet (§7.4), preferring an unmetered uplink.
 4. **Spray**: if `copies > 1`, give N half (binary spray, initial 8 copies, 12 for the highest priority).

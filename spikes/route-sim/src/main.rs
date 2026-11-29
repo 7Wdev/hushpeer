@@ -332,6 +332,29 @@ fn run(p: P, contacts: &[Vec<(u16, u16)>], home: &[usize], online_frac: f64, see
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("main");
+    if mode == "trace-hash" {
+        // M2 step 0: BLAKE3 of the contact trace of every A1 seed, so that hp-sim's port can be
+        // checked. Encoding: for each step u32_be(pair count) then u16_be(a) u16_be(b) per pair;
+        // then u8(home) per device.
+        for (seed, roam) in [(1u64, 0.05), (2, 0.05), (3, 0.05), (101, 0.15), (102, 0.15), (103, 0.15)] {
+            let (tr, home) = trace(seed, roam);
+            let mut h = blake3::Hasher::new();
+            let mut pairs = 0usize;
+            for step in &tr {
+                h.update(&(step.len() as u32).to_be_bytes());
+                for &(a, b) in step {
+                    h.update(&a.to_be_bytes());
+                    h.update(&b.to_be_bytes());
+                }
+                pairs += step.len();
+            }
+            for &x in &home {
+                h.update(&[x as u8]);
+            }
+            println!("seed {seed} roam {roam}: {} steps, {pairs} contact pairs, trace {}", tr.len(), h.finalize().to_hex());
+        }
+        return;
+    }
     let seeds = [1u64, 2, 3];
     let traces: Vec<_> = seeds.iter().map(|&s| trace(s, 0.05)).collect();
     let base = P { proto: Proto::HushReal, l: 8, m_bits: 15, ms_bits: 14, k: 4, bucket_s: 900, salt_s: 3600, epoch_s: 6 * 3600, listen: 13,
