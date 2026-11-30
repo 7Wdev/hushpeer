@@ -1109,3 +1109,55 @@ pub fn open_link_bundle(link: &Invite, sealed: &[u8], now_ms: u64) -> Result<cra
     let sec = InviteSecrets::derive(&seed);
     open_bundle(sealed, link.kind, &link.account_id, link.expiry, &sec.bundle_key, now_ms)
 }
+
+// ------------------------------------------------------------------- node accessors (M3 §5.6)
+
+/// The tags of own invite `invite_id`: `(invite_tag, reply_tag, lan_bundle_tag)`. The reply tag is
+/// the single-use one (reusable requesters choose their own, [`request_reply_tag`]); the LAN tag
+/// addresses the invite bundle carried on the LAN (M3 V8).
+pub fn invite_tags(store: &Store, invite_id: i64) -> Result<([u8; 8], [u8; 8], [u8; 8])> {
+    let seed = load_seed(store, invite_id)?;
+    let sec = crate::invite::InviteSecrets::derive(&seed);
+    Ok((sec.invite_tag, sec.reply_tag, lan_bundle_tag(&seed)))
+}
+
+/// The LAN invite-bundle tag of an invite seed (M3 V8).
+pub fn lan_bundle_tag(seed: &SecretBytes<32>) -> [u8; 8] {
+    let k = hp_crypto::derive_key::<32>(&hp_crypto::labels::INVITE_LAN_BUNDLE, seed.expose_secret());
+    let mut t = [0u8; 8];
+    t.copy_from_slice(&k.expose_secret()[..8]);
+    t
+}
+
+/// The reply tag a requester chose in a stored request on a reusable link (M1a §6.6).
+pub fn request_reply_tag(store: &Store, request_id: &[u8; 16]) -> Result<[u8; 8]> {
+    let (sealed,): (Vec<u8>,) = store.conn().query_row("SELECT body_sealed FROM request WHERE request_id = ?1", [&request_id[..]], |r| Ok((r.get(0)?,)))?;
+    let packed = store.sealer().open("request", "body_sealed", request_id, &sealed)?;
+    let v = packed.expose_secret();
+    let bad = || IdentityError::Corrupt("stored request");
+    let bl = usize::from(u16::from_be_bytes(arr(v.get(..2).ok_or_else(bad)?, "len")?));
+    let body = hp_wire::RequestBody::decode(v.get(2..2 + bl).ok_or_else(bad)?, InviteKind::Reusable)?;
+    Ok(body.reply_tag)
+}
+
+/// Invites whose tag the inviter listens on: open ones, and used single-use ones (their requester
+/// addresses the inviter by the invite tag until the contact is final; M3 §5.6).
+/// `(invite_id, invite_tag, lan_bundle_tag, expiry_min)`.
+pub fn open_invites(store: &Store) -> Result<Vec<(i64, [u8; 8], [u8; 8], u32)>> {
+    let ids: Vec<(i64, u32)> = {
+        let mut st = store.conn().prepare("SELECT invite_id, expiry_min FROM invite WHERE state IN (1, 2)")?;
+        let it = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u32)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut out = Vec::new();
+    for (id, exp) in ids {
+        let (t, _, l) = invite_tags(store, id)?;
+        out.push((id, t, l, exp));
+    }
+    Ok(out)
+}
+
+/// The invite a provisional contact came through (`contact.origin_invite`).
+pub fn origin_invite(store: &Store, account_id: &[u8; 32]) -> Result<Option<i64>> {
+    Ok(store.conn().query_row("SELECT origin_invite FROM contact WHERE account_id = ?1", [&account_id[..]], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten())
+}

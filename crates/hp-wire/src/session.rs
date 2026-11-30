@@ -262,7 +262,8 @@ impl Envelope {
 }
 
 fn check_fragment(f: &Fragment) -> Result<()> {
-    if f.obj != 0x01 && f.obj != 0x02 {
+    // 0x01 setup message, 0x02 contact request, 0x03 sealed invite bundle (M3 V8)
+    if !(0x01..=0x03).contains(&f.obj) {
         return Err(oor(Field::Kind, 2));
     }
     if f.count == 0 || f.count > 64 || f.index >= f.count {
@@ -418,6 +419,8 @@ pub mod dtype {
     pub const POINTER: u8 = 0x02;
     pub const ACK: u8 = 0x03;
     pub const SETUP: u8 = 0x04;
+    /// A content object never stored in the graph nor re-sent: typing indicators (M3 spec §6.7).
+    pub const EPHEMERAL: u8 = 0x05;
 }
 
 /// The body of a device message.
@@ -429,6 +432,8 @@ pub enum DmBody {
     Ack,
     /// Empty, or a content object.
     Setup(Option<Vec<u8>>),
+    /// One content object of an ephemeral type (Typing); M3 V6.
+    Ephemeral(Vec<u8>),
 }
 
 /// Device message (§7.1, C4, C6).
@@ -449,6 +454,7 @@ impl DeviceMessage {
             DmBody::Pointer { .. } => dtype::POINTER,
             DmBody::Ack => dtype::ACK,
             DmBody::Setup(_) => dtype::SETUP,
+            DmBody::Ephemeral(_) => dtype::EPHEMERAL,
         };
         v.push(dt);
         v.push(u8::from(self.conv_peer.is_some()) | (u8::from(self.orig_device.is_some()) << 1));
@@ -479,6 +485,12 @@ impl DeviceMessage {
                 if let Some(c) = c {
                     v.extend_from_slice(c)
                 }
+            }
+            DmBody::Ephemeral(c) => {
+                if c.is_empty() {
+                    return Err(oor(Field::SetupLen, v.len()));
+                }
+                v.extend_from_slice(c)
             }
         }
         Ok(v)
@@ -523,6 +535,15 @@ impl DeviceMessage {
                 }
                 DmBody::Setup(if rest.is_empty() { None } else { Some(rest.to_vec()) })
             }
+            dtype::EPHEMERAL => {
+                let rest = r.bytes(r.remaining())?;
+                // exactly one content object, of an ephemeral type
+                let c = ContentObject::decode(rest)?;
+                if c.ctype != ctype::TYPING {
+                    return Err(oor(Field::Kind, at));
+                }
+                DmBody::Ephemeral(rest.to_vec())
+            }
             _ => return Err(WireError::new(ErrorKind::UnknownType, 0)),
         };
         r.finish()?;
@@ -550,7 +571,16 @@ pub mod ctype {
     pub const PREKEY: u8 = 0x11;
     pub const ADDRESS_KEY_SET: u8 = 0x12;
     pub const STALE_VERSION: u8 = 0x13;
+    /// Typing indicator; only inside an Ephemeral device message (M3 spec §6.2).
+    pub const TYPING: u8 = 0x0A;
+    /// Text with a link preview (M3 spec §6.2).
+    pub const TEXT_PREVIEW: u8 = 0x0B;
 }
+
+/// Limits of a link preview (M3 spec §6.2; HLD §17).
+pub const PREVIEW_URL_MAX: usize = 2048;
+pub const PREVIEW_TITLE_MAX: usize = 200;
+pub const PREVIEW_DESC_MAX: usize = 500;
 
 /// Content object (§9.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -630,6 +660,8 @@ pub enum Content {
     Prekey(Vec<u8>),
     AddressKeySet(Vec<u8>),
     StaleVersion(u64),
+    Typing(bool),
+    TextPreview { text: String, url: String, title: String, description: String },
 }
 
 fn utf8(b: &[u8], at: usize) -> Result<String> {
@@ -712,6 +744,45 @@ impl Content {
             ctype::PREKEY => Content::Prekey(r.bytes(p.len())?.to_vec()),
             ctype::ADDRESS_KEY_SET => Content::AddressKeySet(r.bytes(p.len())?.to_vec()),
             ctype::STALE_VERSION => Content::StaleVersion(r.u64()?),
+            ctype::TYPING => {
+                let on = r.u8()?;
+                if on > 1 {
+                    return Err(oor(Field::Kind, 0));
+                }
+                Content::Typing(on == 1)
+            }
+            ctype::TEXT_PREVIEW => {
+                let tl = usize::from(r.u16()?);
+                let text = utf8(r.bytes(tl)?, 2)?;
+                if text.is_empty() {
+                    return Err(oor(Field::Name, 2));
+                }
+                let at = r.offset();
+                let ul = usize::from(r.u16()?);
+                if ul == 0 || ul > PREVIEW_URL_MAX {
+                    return Err(oor(Field::Name, at));
+                }
+                let url = utf8(r.bytes(ul)?, at + 2)?;
+                if !url.starts_with("https://") {
+                    return Err(oor(Field::Name, at + 2));
+                }
+                let at = r.offset();
+                let tl = usize::from(r.u8()?);
+                if tl > PREVIEW_TITLE_MAX {
+                    return Err(oor(Field::Name, at));
+                }
+                let title = utf8(r.bytes(tl)?, at + 1)?;
+                let at = r.offset();
+                let dl = usize::from(r.u16()?);
+                if dl > PREVIEW_DESC_MAX {
+                    return Err(oor(Field::Name, at));
+                }
+                let description = utf8(r.bytes(dl)?, at + 2)?;
+                if title.is_empty() && description.is_empty() {
+                    return Err(oor(Field::Name, at));
+                }
+                Content::TextPreview { text, url, title, description }
+            }
             _ => return Err(WireError::new(ErrorKind::UnknownType, 1)),
         };
         r.finish()?;

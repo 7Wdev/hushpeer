@@ -40,11 +40,14 @@ pub struct ManagerConfig {
     pub rotation: Duration,
     /// The node's own network is metered (`Hello`, ALGORITHMS §8).
     pub metered: bool,
+    /// Port of the first identity's endpoint (0: random). Tests only; rotated identities always
+    /// take a random port.
+    pub port: u16,
 }
 
 impl ManagerConfig {
     pub fn lan(lan: Vec<LanIf>) -> Self {
-        Self { bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED), lan, discovery: true, rotation: NODE_KEY_ROTATION_LAN, metered: false }
+        Self { bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED), lan, discovery: true, rotation: NODE_KEY_ROTATION_LAN, metered: false, port: 0 }
     }
 }
 
@@ -128,7 +131,7 @@ impl LinkManager {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let local = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let first = new_gen(0, now_ms, cfg.bind, &mut *rng)?;
+        let first = new_gen(0, now_ms, SocketAddr::new(cfg.bind, cfg.port), &mut *rng)?;
         if let (Ok(mut l), Ok(a)) = (local.lock(), first.node.local_addr()) {
             *l = vec![a];
         }
@@ -161,10 +164,10 @@ impl LinkManager {
     }
 }
 
-fn new_gen(generation: u32, now_ms: u64, bind: IpAddr, rng: &mut (dyn CryptoRng + Send)) -> Result<Gen, LinkError> {
+fn new_gen(generation: u32, now_ms: u64, bind: SocketAddr, rng: &mut (dyn CryptoRng + Send)) -> Result<Gen, LinkError> {
     let id = NodeIdentity::generate(generation, now_ms, &crate::tls::provider(), rng).map_err(|_| LinkError::Tls("identity".into()))?;
     let instance = id.instance();
-    let node = Arc::new(QuicNode::bind(id, SocketAddr::new(bind, 0))?);
+    let node = Arc::new(QuicNode::bind(id, bind)?);
     Ok(Gen { node, instance, retire_at: None })
 }
 
@@ -364,7 +367,7 @@ impl State {
     fn rotate(&mut self) {
         let generation = self.current().node.identity.generation + 1;
         let now_ms = self.created_ms + self.started.elapsed().as_millis() as u64;
-        let Ok(g) = new_gen(generation, now_ms, self.cfg.bind, &mut *self.rng) else { return };
+        let Ok(g) = new_gen(generation, now_ms, SocketAddr::new(self.cfg.bind, 0), &mut *self.rng) else { return };
         if let Some(m) = &mut self.mdns
             && let Ok(a) = g.node.local_addr()
         {
