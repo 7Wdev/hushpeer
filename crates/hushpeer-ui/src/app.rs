@@ -327,6 +327,9 @@ pub struct HushpeerApp {
     pub direction_prior_key: Option<(ConvId, usize)>,
     /// Rows the composer's tool buttons are arranged in (1: a row, 2: a grid, more: a column).
     pub composer_tool_rows: std::cell::Cell<usize>,
+    /// One press probe per composer tool, set by the tool while it is held (button-group
+    /// press effect, `composer.rs`).
+    pub composer_tool_probes: Vec<std::rc::Rc<std::cell::Cell<bool>>>,
     /// Preview only: show page `n` of the style matrix instead of the app (`style_matrix.rs`).
     pub style_matrix_page: Option<usize>,
     pub rendered_counter: Rc<Cell<usize>>,
@@ -543,6 +546,7 @@ impl HushpeerApp {
             string_cache: SharedStringCache::with_default_capacity(),
             direction_prior_key: None,
             composer_tool_rows: std::cell::Cell::new(1),
+            composer_tool_probes: (0..4).map(|_| std::rc::Rc::default()).collect(),
             style_matrix_page: None,
             rendered_counter: Rc::new(Cell::new(0)),
             last_viewport_w: 1220.0,
