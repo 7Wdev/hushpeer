@@ -19,6 +19,7 @@ pub mod paragraph;
 pub mod scrollbar;
 pub mod sidebar;
 pub mod smart_input;
+pub mod style_matrix;
 pub mod theme_state;
 pub mod timeline;
 
@@ -313,10 +314,12 @@ macro_rules! fx_font_file {
     };
 }
 
-/// The bundled styled-text fonts. One matched family per style for Latin, Cyrillic, Hebrew and
-/// Arabic, so a style has the same vibe on every platform and in every one of those scripts.
-pub const BUNDLED_FX_FONTS: [BundledFxFont; 21] = [
-    fx_font_file!("Hushpeer Poster Italic", "HushpeerPosterItalic.ttf", 0.700, 0.571),
+/// The bundled styled-text fonts. One matched family per style for Latin, Cyrillic, Greek,
+/// Hebrew, Arabic, Devanagari, Bengali, Tamil and Thai, and a black face for Georgian, Armenian
+/// and Ethiopic, so a style has the same vibe on every platform and in every one of those
+/// scripts.
+pub const BUNDLED_FX_FONTS: [BundledFxFont; 57] = [
+fx_font_file!("Hushpeer Poster Italic", "HushpeerPosterItalic.ttf", 0.700, 0.571),
     fx_font_file!("Hushpeer Poster Arabic", "HushpeerPosterArabic.ttf", 0.720, 0.760),
     fx_font_file!("Hushpeer Round", "HushpeerRound.ttf", 0.700, 0.571),
     fx_font_file!("Hushpeer Bubble", "HushpeerBubble.ttf", 0.691, 0.586),
@@ -329,16 +332,52 @@ pub const BUNDLED_FX_FONTS: [BundledFxFont; 21] = [
     fx_font_file!("Hushpeer Serif Arabic", "HushpeerSerifArabic.ttf", 0.647, 0.765),
     fx_font_file!("Hushpeer Retro", "HushpeerRetro.ttf", 0.859, 0.859),
     fx_font_file!("Hushpeer Retro Hebrew", "HushpeerRetroHebrew.ttf", 0.700, 0.600),
-    fx_font_file!("Hushpeer Retro Arabic", "HushpeerRetroArabic.ttf", 0.570, 0.566),
-    fx_font_file!("Hushpeer Pixel", "HushpeerPixel.ttf", 0.677, 0.677),
+    fx_font_file!("Hushpeer Retro Arabic", "HushpeerRetroArabic.ttf", 0.625, 0.638),
+    fx_font_file!("Hushpeer Retro Cyrillic", "HushpeerRetroCyrillic.ttf", 0.810, 0.810),
+    fx_font_file!("Hushpeer Pixel", "HushpeerPixel.ttf", 0.676, 0.676),
     fx_font_file!("Hushpeer Mono", "HushpeerMono.ttf", 0.698, 0.698),
     fx_font_file!("Hushpeer Mono Hebrew", "HushpeerMonoHebrew.ttf", 0.698, 0.610),
     fx_font_file!("Hushpeer Mono Arabic", "HushpeerMonoArabic.ttf", 0.698, 0.740),
+    fx_font_file!("Hushpeer Poster Greek", "HushpeerPosterGreek.ttf", 0.696, 0.696),
+    fx_font_file!("Hushpeer Bubble Round", "HushpeerBubbleRound.ttf", 0.730, 0.730),
+    fx_font_file!("Hushpeer Brush Greek", "HushpeerBrushGreek.ttf", 0.782, 0.782),
+    fx_font_file!("Hushpeer Serif Greek", "HushpeerSerifGreek.ttf", 0.714, 0.714),
+    fx_font_file!("Hushpeer Retro Greek", "HushpeerRetroGreek.ttf", 0.696, 0.696),
+    fx_font_file!("Hushpeer Mono Greek", "HushpeerMonoGreek.ttf", 0.730, 0.730),
+    fx_font_file!("Hushpeer Poster Devanagari", "HushpeerPosterDevanagari.ttf", 0.714, 0.622),
+    fx_font_file!("Hushpeer Bubble Devanagari", "HushpeerBubbleDevanagari.ttf", 0.617, 0.620),
+    fx_font_file!("Hushpeer Retro Devanagari", "HushpeerRetroDevanagari.ttf", 0.714, 0.622),
+    fx_font_file!("Hushpeer Brush Devanagari", "HushpeerBrushDevanagari.ttf", 0.745, 0.662),
+    fx_font_file!("Hushpeer Serif Devanagari", "HushpeerSerifDevanagari.ttf", 0.714, 0.625),
+    fx_font_file!("Hushpeer Mono Devanagari", "HushpeerMonoDevanagari.ttf", 0.698, 0.698),
+    fx_font_file!("Hushpeer Poster Bengali", "HushpeerPosterBengali.ttf", 0.714, 0.635),
+    fx_font_file!("Hushpeer Bubble Bengali", "HushpeerBubbleBengali.ttf", 0.617, 0.629),
+    fx_font_file!("Hushpeer Retro Bengali", "HushpeerRetroBengali.ttf", 0.714, 0.634),
+    fx_font_file!("Hushpeer Brush Bengali", "HushpeerBrushBengali.ttf", 0.750, 0.671),
+    fx_font_file!("Hushpeer Serif Bengali", "HushpeerSerifBengali.ttf", 0.714, 0.622),
+    fx_font_file!("Hushpeer Mono Bengali", "HushpeerMonoBengali.ttf", 0.714, 0.631),
+    fx_font_file!("Hushpeer Poster Tamil", "HushpeerPosterTamil.ttf", 0.714, 0.581),
+    fx_font_file!("Hushpeer Bubble Tamil", "HushpeerBubbleTamil.ttf", 0.617, 0.575),
+    fx_font_file!("Hushpeer Retro Tamil", "HushpeerRetroTamil.ttf", 0.714, 0.581),
+    fx_font_file!("Hushpeer Brush Tamil", "HushpeerBrushTamil.ttf", 0.758, 0.559),
+    fx_font_file!("Hushpeer Serif Tamil", "HushpeerSerifTamil.ttf", 0.714, 0.568),
+    fx_font_file!("Hushpeer Mono Tamil", "HushpeerMonoTamil.ttf", 0.714, 0.574),
+    fx_font_file!("Hushpeer Poster Thai", "HushpeerPosterThai.ttf", 0.644, 0.540),
+    fx_font_file!("Hushpeer Bubble Thai", "HushpeerBubbleThai.ttf", 0.715, 0.595),
+    fx_font_file!("Hushpeer Retro Thai", "HushpeerRetroThai.ttf", 0.714, 0.548),
+    fx_font_file!("Hushpeer Brush Thai", "HushpeerBrushThai.ttf", 0.668, 0.560),
+    fx_font_file!("Hushpeer Serif Thai", "HushpeerSerifThai.ttf", 0.714, 0.558),
+    fx_font_file!("Hushpeer Mono Thai", "HushpeerMonoThai.ttf", 0.698, 0.554),
+    fx_font_file!("Hushpeer Poster Georgian", "HushpeerPosterGeorgian.ttf", 0.714, 0.563),
+    fx_font_file!("Hushpeer Poster Armenian", "HushpeerPosterArmenian.ttf", 0.714, 0.730),
+    fx_font_file!("Hushpeer Retro Georgian", "HushpeerRetroGeorgian.ttf", 0.714, 0.563),
+    fx_font_file!("Hushpeer Retro Armenian", "HushpeerRetroArmenian.ttf", 0.714, 0.724),
+    fx_font_file!("Hushpeer Poster Ethiopic", "HushpeerPosterEthiopic.ttf", 0.714, 0.714),
     // Mark-complete faces for words with rare diacritics (`fx_text::font_overrides`); not part
     // of any style's mapping.
-    fx_font_file!("Hushpeer Marks Hebrew", "HushpeerMarksHebrew.ttf", 0.0, 0.593),
-    fx_font_file!("Hushpeer Marks Hebrew Bold", "HushpeerMarksHebrewBold.ttf", 0.0, 0.606),
-    fx_font_file!("Hushpeer Marks Arabic", "HushpeerMarksArabic.ttf", 0.0, 0.751),
+    fx_font_file!("Hushpeer Marks Hebrew", "HushpeerMarksHebrew.ttf", 0.000, 0.593),
+    fx_font_file!("Hushpeer Marks Hebrew Bold", "HushpeerMarksHebrewBold.ttf", 0.000, 0.606),
+    fx_font_file!("Hushpeer Marks Arabic", "HushpeerMarksArabic.ttf", 0.000, 0.751),
 ];
 
 /// Capital height of the bundled Latin faces registered elsewhere (Barlow Black Italic for the
@@ -351,44 +390,116 @@ const BRICOLAGE_INK: f32 = 0.660;
 const FX_TARGET_INK: f32 = 0.70;
 
 /// Visual letter height of a script relative to Latin capitals of the same size, in typefaces
-/// designed to match across scripts (median over the bundled multi-script families: Hebrew
-/// letters stand at about 0.86 of Latin capitals, Arabic alef and lam at about 1.06).
+/// designed to match across scripts: Hebrew letters stand at about 0.86 of Latin capitals and
+/// Arabic alef and lam at about 1.06 (median over the bundled multi-script families); the
+/// others are measured on the Noto Sans face of each script against its own Latin capitals
+/// (`build.py` probes: the Devanagari and Bengali headline, the body of Tamil, Thai and
+/// Georgian letters, Ethiopic letters, Greek and Armenian capitals).
 fn script_ink_ratio(script: ScriptKind) -> f32 {
     match script {
         ScriptKind::Hebrew => 0.86,
         ScriptKind::Arabic => 1.06,
+        ScriptKind::Devanagari => 0.87,
+        ScriptKind::Bengali => 0.89,
+        ScriptKind::Tamil => 0.81,
+        ScriptKind::Thai => 0.77,
+        ScriptKind::Georgian => 0.79,
         _ => 1.0,
     }
 }
 
 /// The bundled family for `style` in `script`, if any. Persian, Urdu, Kurdish and the other
-/// Arabic-script languages use the Arabic families; Latin Slant, 3D Pop, Wave and Ribbon keep
-/// the faces they were designed with (Barlow, Bricolage).
+/// Arabic-script languages use the Arabic families, Hindi, Marathi and Nepali the Devanagari
+/// ones; Latin Slant, 3D Pop, Wave and Ribbon keep the faces they were designed with (Barlow,
+/// Bricolage). Georgian, Armenian and Ethiopic have one black face for every heavy style; their
+/// Brush, Editorial and Mono use the device's fonts.
 pub fn bundled_fx_family(style: FunkyStyle, script: ScriptKind) -> Option<&'static str> {
     use FunkyStyle as F;
     use ScriptKind as S;
+    let poster = matches!(style, F::Slant | F::Extrude | F::Wave);
+    let bubble = matches!(style, F::Neon | F::Sticker | F::Rainbow);
+    let heavy = poster || bubble || matches!(style, F::Ribbon | F::Retro | F::Glitch);
     Some(match (style, script) {
-        (F::Slant | F::Extrude | F::Wave, S::Cyrillic | S::Hebrew) => "Hushpeer Poster Italic",
-        (F::Slant | F::Extrude | F::Wave, S::Arabic) => "Hushpeer Poster Arabic",
-        (F::Neon | F::Sticker | F::Rainbow, S::Latin | S::Hebrew) => "Hushpeer Bubble",
-        (F::Neon | F::Sticker | F::Rainbow | F::Ribbon | F::Retro, S::Cyrillic) => "Hushpeer Round",
-        (F::Ribbon, S::Hebrew) => "Hushpeer Round",
-        (F::Neon | F::Sticker | F::Rainbow | F::Ribbon, S::Arabic) => "Hushpeer Bubble Arabic",
+        // Slant, 3D Pop, Wave: black italic posters.
+        (_, S::Cyrillic | S::Hebrew) if poster => "Hushpeer Poster Italic",
+        (_, S::Arabic) if poster => "Hushpeer Poster Arabic",
+        (_, S::Greek) if poster => "Hushpeer Poster Greek",
+        (_, S::Devanagari) if poster => "Hushpeer Poster Devanagari",
+        (_, S::Bengali) if poster => "Hushpeer Poster Bengali",
+        (_, S::Tamil) if poster => "Hushpeer Poster Tamil",
+        (_, S::Thai) if poster => "Hushpeer Poster Thai",
+        // Neon, Sticker, Rainbow (and Ribbon outside Latin): round and bubbly.
+        (_, S::Latin | S::Hebrew) if bubble => "Hushpeer Bubble",
+        (_, S::Cyrillic | S::Greek) if bubble => "Hushpeer Bubble Round",
+        (F::Ribbon, S::Cyrillic | S::Hebrew) => "Hushpeer Round",
+        (_, S::Arabic) if bubble || style == F::Ribbon => "Hushpeer Bubble Arabic",
+        (F::Ribbon, S::Greek) => "Hushpeer Bubble Round",
+        (_, S::Devanagari) if bubble || style == F::Ribbon => "Hushpeer Bubble Devanagari",
+        (_, S::Bengali) if bubble || style == F::Ribbon => "Hushpeer Bubble Bengali",
+        (_, S::Tamil) if bubble || style == F::Ribbon => "Hushpeer Bubble Tamil",
+        (_, S::Thai) if bubble || style == F::Ribbon => "Hushpeer Bubble Thai",
+        // Brush: handwriting.
         (F::Brush, S::Latin | S::Cyrillic) => "Hushpeer Brush",
         (F::Brush, S::Hebrew) => "Hushpeer Brush Hebrew",
         (F::Brush, S::Arabic) => "Hushpeer Brush Arabic",
+        (F::Brush, S::Greek) => "Hushpeer Brush Greek",
+        (F::Brush, S::Devanagari) => "Hushpeer Brush Devanagari",
+        (F::Brush, S::Bengali) => "Hushpeer Brush Bengali",
+        (F::Brush, S::Tamil) => "Hushpeer Brush Tamil",
+        (F::Brush, S::Thai) => "Hushpeer Brush Thai",
+        // Editorial: high-contrast serif.
         (F::Editorial, S::Latin | S::Cyrillic) => "Hushpeer Serif",
         (F::Editorial, S::Hebrew) => "Hushpeer Serif Hebrew",
         (F::Editorial, S::Arabic) => "Hushpeer Serif Arabic",
+        (F::Editorial, S::Greek) => "Hushpeer Serif Greek",
+        (F::Editorial, S::Devanagari) => "Hushpeer Serif Devanagari",
+        (F::Editorial, S::Bengali) => "Hushpeer Serif Bengali",
+        (F::Editorial, S::Tamil) => "Hushpeer Serif Tamil",
+        (F::Editorial, S::Thai) => "Hushpeer Serif Thai",
+        // Retro: condensed poster capitals.
         (F::Retro, S::Latin) => "Hushpeer Retro",
+        (F::Retro, S::Cyrillic) => "Hushpeer Retro Cyrillic",
         (F::Retro, S::Hebrew) => "Hushpeer Retro Hebrew",
         (F::Retro, S::Arabic) => "Hushpeer Retro Arabic",
+        (F::Retro, S::Greek) => "Hushpeer Retro Greek",
+        // Glitch: the pixel face, or the condensed black faces where it has no letters.
+        (F::Glitch, S::Latin | S::Cyrillic | S::Greek | S::Armenian | S::Hebrew | S::Arabic) => {
+            "Hushpeer Pixel"
+        }
+        (F::Retro | F::Glitch, S::Devanagari) => "Hushpeer Retro Devanagari",
+        (F::Retro | F::Glitch, S::Bengali) => "Hushpeer Retro Bengali",
+        (F::Retro | F::Glitch, S::Tamil) => "Hushpeer Retro Tamil",
+        (F::Retro | F::Glitch, S::Thai) => "Hushpeer Retro Thai",
+        // Mono: monospace, or the plain sans of the IBM Plex or Noto family.
         (F::Mono, S::Latin | S::Cyrillic) => "Hushpeer Mono",
         (F::Mono, S::Hebrew) => "Hushpeer Mono Hebrew",
         (F::Mono, S::Arabic) => "Hushpeer Mono Arabic",
-        (F::Glitch, S::Latin | S::Cyrillic | S::Greek | S::Hebrew | S::Arabic) => "Hushpeer Pixel",
+        (F::Mono, S::Greek) => "Hushpeer Mono Greek",
+        (F::Mono, S::Devanagari) => "Hushpeer Mono Devanagari",
+        (F::Mono, S::Bengali) => "Hushpeer Mono Bengali",
+        (F::Mono, S::Tamil) => "Hushpeer Mono Tamil",
+        (F::Mono, S::Thai) => "Hushpeer Mono Thai",
+        // Georgian, Armenian, Ethiopic: a black face (condensed for Retro).
+        (F::Retro, S::Georgian) => "Hushpeer Retro Georgian",
+        (F::Retro, S::Armenian) => "Hushpeer Retro Armenian",
+        (_, S::Georgian) if heavy => "Hushpeer Poster Georgian",
+        (_, S::Armenian) if heavy => "Hushpeer Poster Armenian",
+        (_, S::Ethiopic) if heavy => "Hushpeer Poster Ethiopic",
         _ => return None,
     })
+}
+
+/// Visual corrections, checked on the style matrix (`--preview-menu=funky-matrix-<page>`), for
+/// faces whose measured letters do not stand for their apparent size: Changa's Kufi alef is
+/// short for its large bodies, Karantina's condensed Hebrew reads small, Amiri's Naskh reads
+/// light next to Playfair Display.
+fn optical_correction(family: &str) -> f32 {
+    match family {
+        "Hushpeer Retro Arabic" => 0.88,
+        "Hushpeer Retro Hebrew" => 1.10,
+        "Hushpeer Serif Arabic" => 1.08,
+        _ => 1.0,
+    }
 }
 
 fn bundled_fx_font(family: &str) -> Option<&'static BundledFxFont> {
@@ -404,7 +515,7 @@ fn style_size_factor(style: FunkyStyle) -> f32 {
         FunkyStyle::Mono => 0.84,
         FunkyStyle::Ribbon => 0.88,
         FunkyStyle::Neon | FunkyStyle::Sticker | FunkyStyle::Rainbow | FunkyStyle::Editorial => 0.94,
-        FunkyStyle::Retro => 1.12,
+        FunkyStyle::Retro => 1.22,
         FunkyStyle::Brush => 1.15,
         FunkyStyle::Glitch => 1.25,
         _ => 1.0,
@@ -425,10 +536,8 @@ pub fn fx_font(style: FunkyStyle, script: ScriptKind) -> FxFont {
         // scripts; otherwise the script's letters are matched to the Latin capitals.
         let (ink, ratio) = if bundled_fx_family(style, ScriptKind::Latin) == Some(font.family) {
             (font.latin_ink, 1.0)
-        } else if matches!(script, ScriptKind::Hebrew | ScriptKind::Arabic) {
-            (font.script_ink, script_ink_ratio(script))
         } else {
-            (font.latin_ink, 1.0)
+            (font.script_ink, script_ink_ratio(script))
         };
         return FxFont {
             family: font.family.into(),
@@ -436,7 +545,7 @@ pub fn fx_font(style: FunkyStyle, script: ScriptKind) -> FxFont {
             // else would make the platform synthesise bold or italic, or skip the face.
             weight: FontWeight::NORMAL,
             italic: false,
-            size_scale: factor * FX_TARGET_INK * ratio / ink,
+            size_scale: factor * FX_TARGET_INK * ratio / ink * optical_correction(font.family),
             line_height,
         };
     }
@@ -1140,9 +1249,20 @@ mod fx_font_tests {
     }
 
     #[test]
-    fn styles_in_latin_cyrillic_hebrew_and_arabic_use_bundled_fonts_at_calibrated_sizes() {
+    fn styles_in_the_main_scripts_use_bundled_fonts_at_calibrated_sizes() {
+        use ScriptKind as S;
         for style in FunkyStyle::ALL {
-            for script in [ScriptKind::Latin, ScriptKind::Cyrillic, ScriptKind::Hebrew, ScriptKind::Arabic] {
+            for script in [
+                S::Latin,
+                S::Cyrillic,
+                S::Greek,
+                S::Hebrew,
+                S::Arabic,
+                S::Devanagari,
+                S::Bengali,
+                S::Tamil,
+                S::Thai,
+            ] {
                 let f = fx_font(style, script);
                 let bundled = bundled_fx_font(&f.family).is_some()
                     || matches!(f.family.as_ref(), "Barlow" | "Bricolage Grotesque");

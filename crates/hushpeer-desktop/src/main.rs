@@ -122,6 +122,10 @@ fn main() {
                                         app.media_tray_open = true;
                                         cx.notify();
                                     }
+                                    m if m.starts_with("funky-matrix-") => {
+                                        app.style_matrix_page = m["funky-matrix-".len()..].parse().ok();
+                                        cx.notify();
+                                    }
                                     m if m.starts_with("funky-showcase-") || m.starts_with("chat-showcase-") => {
                                         use hushpeer_core::{DeliveryState, FunkyStyle, MsgKind, SUPPORTED_LANGUAGES};
                                         app.mobile_in_chat = true;
