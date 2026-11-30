@@ -85,6 +85,7 @@ pub fn render_floating_composer(
     window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
+    let _span = crate::perf_spans::span("composer render");
     let conv = app.store.conv(app.active_conv);
     if let Some(c) = conv {
         if c.is_blocked || c.is_left || !c.can_user_send(app.store.me) {
@@ -2097,6 +2098,49 @@ fn render_normal_floating_toolbar(
         );
     }
 
+    // The style chip: inline and centred with the emoji button while the tools are in one row;
+    // once they fold (the composer is expanded), it springs up onto the input's top edge as a
+    // floating label, so the text keeps the whole width.
+    let has_style = app.composer_fx != ComposerFxMode::Auto;
+    let float_t = transition(
+        "composer-chip-float",
+        if rows > 1 { 1.0f32 } else { 0.0 },
+        Transition::new(BAR_SPRING.duration()).ease(BAR_SPRING.ease()),
+        window,
+        cx,
+    );
+    let inline_t = (1.0 - float_t).clamp(0.0, 1.0);
+    let style_chip = |id: &'static str, floating: bool, cx: &mut Context<HushpeerApp>| {
+        div()
+            .id(id)
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .h(px(if floating { 22.0 } else { 28.0 }))
+            .px(px(10.0))
+            .rounded_full()
+            .when(floating, |d| {
+                d.bg(color(ColorRole::PRIMARY))
+                    .text_color(color(ColorRole::ON_PRIMARY))
+                    .shadow(elevation::level(1))
+            })
+            .when(!floating, |d| {
+                d.bg(color(ColorRole::PRIMARY_CONTAINER))
+                    .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
+            })
+            .text_size(px(11.0))
+            .font_weight(FontWeight::BOLD)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .child(app.composer_fx.short_label())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.composer_fx = this.composer_fx.cycle();
+                this.composer_state.update(cx, |input, cx| input.focus(window, cx));
+                cx.notify();
+            }))
+    };
+
     // The text sits on the pill's bottom edge, with the line being typed, so a growing pill
     // reveals earlier lines at its top. The style chip and the emoji button share one centre.
     let nested_input_pill = div()
@@ -2127,32 +2171,35 @@ fn render_normal_floating_toolbar(
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(6.0))
-                .when(app.composer_fx != ComposerFxMode::Auto, |d| {
+                .when(has_style && inline_t > 0.001, |d| {
+                    // Collapses smoothly (width and fade) as the chip lifts out.
                     d.child(
                         div()
-                            .id("composer-fx-cycle")
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .rounded_full()
-                            .bg(color(ColorRole::PRIMARY_CONTAINER))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
-                            .cursor_pointer()
-                            .child(app.composer_fx.short_label())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.composer_fx = this.composer_fx.cycle();
-                                this.composer_state.update(cx, |input, cx| input.focus(window, cx));
-                                cx.notify();
-                            })),
+                            .overflow_hidden()
+                            .max_w(px(120.0 * inline_t))
+                            .pr(px(6.0 * inline_t))
+                            .opacity(inline_t)
+                            .child(style_chip("composer-fx-cycle", false, cx)),
                     )
                 })
                 .child(emoji_btn),
         );
+    // The pill with the floating chip on its top edge, sliding up into place.
+    let nested_input_pill = div()
+        .relative()
+        .flex_shrink_0()
+        .child(nested_input_pill)
+        .when(has_style && float_t > 0.001, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .right(px(18.0))
+                    .top(px(-11.0 + 16.0 * (1.0 - float_t)))
+                    .opacity(float_t.clamp(0.0, 1.0))
+                    .child(style_chip("composer-fx-float", true, cx)),
+            )
+        });
 
     let action_fab = if is_editing {
         Fab::new("tb-save-edit-fab", Symbol::CHECK, "Save edited message")
