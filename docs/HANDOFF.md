@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (implementor: M3 step 0, spike S6, done; result `docs/spikes/quic-lan.md`; reported to the orchestrator; waiting before the spec).
+Last updated: 2026-11-30 (implementor: M3 spec `docs/spec/M3-link-node-api.md` written, draft for approval; stopped for the orchestrator).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -166,14 +166,16 @@ The human owner relays between the two and makes product decisions. When the imp
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-0. **Implementor, M3 step 0 (spike S6): done, waiting for the orchestrator before writing the spec.** Brief `docs/briefs/M3-link-node-api.md`. Result `docs/spikes/quic-lan.md`; code `spikes/quic-lan/`. Uncommitted.
-   - X25519MLKEM768-only TLS with raw Ed25519 public keys (RFC 7250) works PC↔phone, both directions; a classical-only client is refused.
-   - Fixed size: a socket-level envelope makes every UDP payload 1 252 B, handshake and loss included. quinn's `pad_to_mtu` breaks under induced loss and is rejected.
-   - Throughput costs roughly 15–25 %; RTT is 8–10 ms on the LAN; first contact to an idle phone can take seconds (Wi-Fi power save).
-   - mDNS announce and browse work from `adb shell`, also with the screen off.
-   - aws-lc-rs needs no CMake or Go; on Windows not even NASM.
-   - The phone is cleaned up.
-
+0. **Implementor, M3 step 1 (spec): written; stopped for approval.**
+   - Spec: `docs/spec/M3-link-node-api.md`, status "draft for approval". Spike S6 accepted (`docs/spec/M3-step0-answers.md`).
+   - Deviations V1–V9 are at the top. The main ones:
+     - **V2:** the H1 mask covers the padding too, because zero padding reveals the length; the padding is a keyed BLAKE3 stream that the receiver checks.
+     - **V3:** datagrams no key opens are held 200 ms and retried, instead of being dropped.
+     - **V4:** M frames travel on one QUIC stream, since the router needs ordered frames.
+     - **V9:** the outbox is the own-bundle store, one commit per send.
+   - Questions Q1–Q7. Q1 is a dependency: `webpki-roots` for the preview fetch.
+   - No M3 code is written yet; only `spikes/quic-lan/` exists.
+   - HLD updates are pending approval.
 1. **Implementor, M3 step 0** (sent 2026-11-30). Brief: `docs/briefs/M3-link-node-api.md`. Step 0 is spike S6 (`spikes/quic-lan/`): post-quantum QUIC between the PC and the phone, fixed-size datagrams, mDNS from `adb shell`, aws-lc-rs builds. It reports to `orch` before the spec.
 
 ```
