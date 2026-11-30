@@ -40,6 +40,35 @@ time), broke wrapped lines and could not reach the composer input. It is removed
 - `crates/hushpeer-core/src/model.rs`: `ScriptKind` (33 scripts), `script_of`, `scripts_in`,
   `detect_dominant_script`, `SUPPORTED_LANGUAGES` (73 languages with a shoutout each, tested).
 
+## Bundled styled-text fonts
+
+`crates/hushpeer-ui/assets/fonts/fx/` (2.4 MB, 18 files; `build.py`, `PROVENANCE.md`, OFL texts in
+`licenses/`). One matched family per style, so a style has the same vibe on every platform and in
+Latin, Cyrillic, Hebrew and Arabic (Persian, Urdu and Kurdish use the Arabic faces):
+
+| Style | Latin | Cyrillic | Hebrew | Arabic |
+|---|---|---|---|---|
+| Slant, 3D Pop, Wave | Barlow Black Italic | Rubik Black Italic | Rubik Black Italic | Kufam Black Italic |
+| Neon, Sticker, Rainbow | Fredoka Bold | Rubik Black | Fredoka Bold | Baloo Bhaijaan 2 ExtraBold |
+| Ribbon | Bricolage Grotesque ExtraBold | Rubik Black | Rubik Black | Baloo Bhaijaan 2 ExtraBold |
+| Brush | Pacifico | Pacifico | Playpen Sans Hebrew ExtraBold | Aref Ruqaa Bold |
+| Editorial | Playfair Display Bold | Playfair Display Bold | Frank Ruhl Libre Bold | Amiri Bold |
+| Retro | Anton | Rubik Black | Karantina Bold | Lalezar |
+| Mono | IBM Plex Mono Bold | IBM Plex Mono Bold | IBM Plex Sans Hebrew Bold | IBM Plex Sans Arabic Bold |
+| Glitch | Handjet (pixel) | Handjet | Handjet | Handjet |
+
+(Bundled under "Hushpeer ..." family names; see `PROVENANCE.md`.) Other scripts use the device's
+fonts from `FontTable`. Each bundled face is one static instance marked Regular, and is requested
+at weight 400, upright: asking for another weight would make DirectWrite synthesise bold or make
+cosmic-text skip the face.
+
+Sizes: `build.py` measures each face's letter height (Latin capitals; Hebrew letters without
+ascenders; Arabic alef, lam, kaf and tah). `fx_font` scales every style so its letters stand at
+0.70 of the base size (Hebrew at 0.86 and Arabic at 1.06 of that, the median balance of fonts
+designed for several scripts). A face that serves the style's Latin too keeps its own balance.
+`style_size_factor` then evens the styles out against each other (wide Mono and pill styles a
+little smaller; condensed Retro and Glitch faces, and lowercase Brush, a little larger).
+
 ## "Each style looks the same in every language"
 
 A style's weight, slant and effects are fixed (`style_typography`); only the typeface comes from the
@@ -84,9 +113,10 @@ then the same preview menus, and type Arabic and Hebrew into the composer.
 
 ## Screenshots
 
-`docs/ui/screenshots/` holds the 2026-11-30 headless Linux renders: Arabic before and after,
-all 12 styles in light and dark, mixed-language styled messages, plain bubbles in many languages,
-and three language showcase pages.
+`docs/ui/screenshots/` holds the 2026-11-30 headless Linux renders: Arabic before and after (the
+"after" predates the bundled fonts), all 12 styles in light and dark, Arabic, Hebrew and Cyrillic
+with the bundled fonts, mixed-language styled messages, plain bubbles in many languages, and
+three language showcase pages (`languages-pages.png`, before the bundled fonts).
 
 ## Known limits
 

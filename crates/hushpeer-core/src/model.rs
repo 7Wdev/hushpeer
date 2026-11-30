@@ -454,12 +454,14 @@ impl ScriptKind {
         }
     }
 
-    /// Size multiplier that makes display text look the same size in every script: ideographs
-    /// fill the whole em and look larger than Latin capitals; Arabic letters sit low and small.
+    /// Size multiplier that makes display text look the same size in every script, for device
+    /// fonts (the bundled Latin, Cyrillic, Hebrew and Arabic fonts are measured instead, see
+    /// `hushpeer-ui`'s `fx_font`). Ideographs fill the whole em and look larger than Latin
+    /// capitals; Indic, Thai and Arabic letters stand lower on the em and look smaller.
     pub const fn optical_size_scale(self) -> f32 {
         match self {
             Self::Han | Self::Kana | Self::Hangul => 0.86,
-            Self::Myanmar | Self::Tibetan => 0.88,
+            Self::Myanmar | Self::Tibetan => 0.96,
             Self::Devanagari
             | Self::Bengali
             | Self::Gurmukhi
@@ -468,10 +470,9 @@ impl ScriptKind {
             | Self::Tamil
             | Self::Telugu
             | Self::Kannada
-            | Self::Malayalam
-            | Self::Sinhala => 0.9,
-            Self::Thai | Self::Lao | Self::Khmer => 0.94,
-            Self::Ethiopic | Self::Cherokee | Self::CanadianSyllabics | Self::Tifinagh => 0.94,
+            | Self::Malayalam => 1.04,
+            Self::Sinhala | Self::Thai | Self::Lao | Self::Khmer => 1.0,
+            Self::Ethiopic | Self::Cherokee | Self::CanadianSyllabics | Self::Tifinagh => 0.98,
             Self::Latin | Self::Cyrillic | Self::Greek | Self::Armenian | Self::Georgian => 1.0,
             Self::Hebrew | Self::Mongolian => 1.0,
             Self::Arabic | Self::Syriac | Self::Thaana | Self::Nko => 1.06,

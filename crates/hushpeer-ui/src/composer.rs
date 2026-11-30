@@ -1753,15 +1753,12 @@ fn render_media_hub(
                                         });
                                     // Give each explicit style chip its own live typographic hint
                                     if let Some(style) = mode.funky_style() {
-                                        let (fam, _, is_it, _) =
+                                        // Each chip previews its style's Latin face, in that face's own weight.
+                                        let (fam, wt, is_it, _) =
                                             resolve_funky_typography(style, ScriptKind::Latin);
                                         chip = chip
                                             .font_family(fam)
-                                            .font_weight(if active {
-                                                FontWeight::BOLD
-                                            } else {
-                                                FontWeight::SEMIBOLD
-                                            })
+                                            .font_weight(wt)
                                             .when(is_it, |d| d.italic());
                                     } else {
                                         chip = chip.font_weight(if active {
