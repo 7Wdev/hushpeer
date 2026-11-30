@@ -476,12 +476,36 @@ impl DirectWriteState {
         Ok(layout)
     }
 
+    /// Hushpeer patch: a line whose first strong character is right to left is laid out as a
+    /// right-to-left paragraph. Should that ever fail or draw nothing, the line is laid out left
+    /// to right instead (each right-to-left run still in the right order), so text is never lost.
     fn layout_line_without_separators(
         &mut self,
         components: &DirectWriteComponents,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
+    ) -> Result<LineLayout> {
+        if paragraph_is_rtl(text) {
+            match self.layout_directed_line(components, text, font_size, font_runs, true) {
+                Ok(layout) if is_plausible(&layout, has_ink(text)) => return Ok(layout),
+                Ok(_) => log::warn!(
+                    "right-to-left layout of a {}-byte line drew nothing visible; using left to right",
+                    text.len()
+                ),
+                Err(error) => log::warn!("right-to-left layout failed ({error:#}); using left to right"),
+            }
+        }
+        self.layout_directed_line(components, text, font_size, font_runs, false)
+    }
+
+    fn layout_directed_line(
+        &mut self,
+        components: &DirectWriteComponents,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        rtl: bool,
     ) -> Result<LineLayout> {
         if font_runs.is_empty() {
             return Ok(LineLayout {
@@ -515,18 +539,23 @@ impl DirectWriteState {
                 if let Some(ref fallbacks) = font_info.fallbacks {
                     format.SetFontFallback(fallbacks)?;
                 }
-                // Hushpeer patch: resolve the paragraph direction from the first strong
-                // character (UAX #9 P2-P3), as CoreText and cosmic-text do, instead of always
-                // laying the paragraph out left to right.
-                if paragraph_is_rtl(text) {
+                // Hushpeer patch: the paragraph direction comes from the first strong character
+                // (UAX #9 P2-P3), as on CoreText and cosmic-text, instead of always being left to
+                // right. DirectWrite aligns a right-to-left paragraph to the right edge of its
+                // layout box, so the box must be finite: in upstream's infinite box every glyph
+                // would sit at x = +inf. `assemble_visual_runs` moves the line to x = 0 afterwards.
+                let max_width = if rtl {
                     format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
                     format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                }
+                    RTL_LAYOUT_BOX_WIDTH
+                } else {
+                    f32::INFINITY
+                };
 
                 let layout = components.factory.CreateTextLayout(
                     text_wide,
                     &format,
-                    f32::INFINITY,
+                    max_width,
                     f32::INFINITY,
                 )?;
                 let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
@@ -579,13 +608,13 @@ impl DirectWriteState {
                 break_ligatures = !break_ligatures;
             }
 
-            // Hushpeer patch: a right-to-left paragraph is aligned to the right edge of the
-            // layout box, so give it a finite box exactly as wide as the text.
-            if text_layout.GetReadingDirection() == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT {
+            // Hushpeer patch: shrink a right-to-left paragraph's box to the text, so its glyph
+            // positions are small numbers with full float precision.
+            if rtl {
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 text_layout.GetMetrics(&mut metrics)?;
                 let width = metrics.widthIncludingTrailingWhitespace;
-                if width.is_finite() && width > 0.0 {
+                if width.is_finite() && width > 0.0 && width < RTL_LAYOUT_BOX_WIDTH {
                     text_layout.SetMaxWidth(width)?;
                 }
             }
@@ -1234,6 +1263,36 @@ impl RendererContext<'_, '_, '_> {
         self.min_x = self.min_x.min(left);
         self.max_x = self.max_x.max(right);
     }
+}
+
+/// Hushpeer patch: width of the layout box a right-to-left line is first laid out in. Finite,
+/// wider than any line, and a power of two (glyph positions near it keep 1/128 px precision).
+const RTL_LAYOUT_BOX_WIDTH: f32 = 65536.0;
+
+/// Hushpeer patch: true when `text` has a character that should leave ink (not only spaces,
+/// controls and bidi or joiner marks).
+fn has_ink(text: &str) -> bool {
+    text.chars().any(|c| {
+        !c.is_whitespace()
+            && !c.is_control()
+            && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+    })
+}
+
+/// Hushpeer patch: true when `layout` can be drawn: a finite width, glyphs inside the line
+/// (give or take two em for mark offsets), and at least one glyph if the text has ink.
+fn is_plausible(layout: &LineLayout, has_ink: bool) -> bool {
+    let width = f32::from(layout.width);
+    let slack = 2.0 * f32::from(layout.font_size);
+    let mut glyphs = layout.runs.iter().flat_map(|run| run.glyphs.iter()).peekable();
+    if has_ink && glyphs.peek().is_none() {
+        return false;
+    }
+    width.is_finite()
+        && glyphs.all(|glyph| {
+            let x = f32::from(glyph.position.x);
+            x.is_finite() && x >= -slack && x <= width + slack
+        })
 }
 
 /// Hushpeer patch: first-strong-character paragraph direction (UAX #9 rules P2-P3).
@@ -1927,7 +1986,10 @@ mod tests {
     use anyhow::Result;
     use gpui::{Font, FontWeight, PlatformTextSystem, TextRun, TextSystem, WindowTextSystem, px};
     use std::sync::Arc;
-    use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_FONT_STRETCH_NORMAL, DWRITE_HIT_TEST_METRICS, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+        DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
+    };
 
     #[test]
     fn tabs_preserve_native_advances_and_cursor() -> Result<()> {
@@ -2102,14 +2164,120 @@ mod tests {
                 assert!(glyph.position.x >= px(0.0) && glyph.position.x <= arabic.width);
             }
         }
+        // Lines as `BidiParagraph` and the composer shape them: a right-to-left mark first,
+        // isolates around embedded phrases, a second font. Every one draws, inside the line.
+        let rlm_arabic = shape("\u{200F}سيسيسيسي");
+        let rlm_hebrew = shape("\u{200F}שלום עולם");
+        let isolated = shape("\u{200F}dfdf\u{2067}سيسيسيسي\u{2069}");
+        let embedded = shape("\u{200F}مرحبا \u{2066}Hello, world\u{2069} كيف حالك؟");
+        let two_fonts = {
+            let text = "\u{200F}مرحبا Hello";
+            let split = "\u{200F}مرحبا ".len();
+            let runs = [
+                TextRun {
+                    len: split,
+                    font: font.clone(),
+                    ..Default::default()
+                },
+                TextRun {
+                    len: text.len() - split,
+                    font: Font {
+                        family: "Arial".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ];
+            text_system.shape_line(text.to_string().into(), px(16.0), &runs, None)
+        };
+        for (name, shaped) in [
+            ("rlm_arabic", &rlm_arabic),
+            ("rlm_hebrew", &rlm_hebrew),
+            ("isolated", &isolated),
+            ("embedded", &embedded),
+            ("two_fonts", &two_fonts),
+        ] {
+            let glyphs = shaped.runs.iter().map(|run| run.glyphs.len()).sum::<usize>();
+            println!("DWRITE-DIAG shaped {name}: width {:?}, {glyphs} glyphs", shaped.width);
+            assert!(glyphs > 0, "{name} drew nothing");
+            assert!(shaped.width > px(10.0) && f32::from(shaped.width).is_finite(), "{name}");
+            for glyph in shaped.runs.iter().flat_map(|run| run.glyphs.iter()) {
+                let x = f32::from(glyph.position.x);
+                assert!(x.is_finite() && x >= -0.01 && x <= f32::from(shaped.width) + 0.01, "{name}: {x}");
+            }
+        }
+        // Right-to-left paragraph: the embedded English phrase is left of the first Arabic word.
+        assert!(x_of(&embedded, "\u{200F}مرحبا \u{2066}".len()) < x_of(&embedded, "\u{200F}".len()));
+
         // Glyphs are stored left to right.
-        for shaped in [&hebrew, &mixed, &number, &arabic] {
+        for shaped in [&hebrew, &mixed, &number, &arabic, &rlm_arabic, &isolated, &embedded, &two_fonts] {
             let xs: Vec<f32> = shaped
                 .runs
                 .iter()
                 .flat_map(|run| run.glyphs.iter().map(|glyph| f32::from(glyph.position.x)))
                 .collect();
             assert!(xs.windows(2).all(|pair| pair[0] <= pair[1] + 0.001), "{xs:?}");
+        }
+        Ok(())
+    }
+
+    /// Hushpeer patch: prints what DirectWrite reports for a right-to-left paragraph laid out in
+    /// an infinite box (upstream's choice) and in a finite one. Lines start with `DWRITE-DIAG`.
+    #[test]
+    fn rtl_layout_box_diagnostics() -> Result<()> {
+        let platform_text_system = Arc::new(DirectWriteTextSystem::new()?);
+        let font = Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        };
+        let font_id = platform_text_system.font_id(&font)?;
+        let state = platform_text_system.state.read();
+        let info = &state.fonts[font_id.0];
+        let factory = &platform_text_system.components.factory;
+        for text in ["سلام", "\u{200F}سلام عليكم", "\u{200F}שלום עולם"] {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            for (label, max_width) in [("infinite", f32::INFINITY), ("65536", 65536.0)] {
+                unsafe {
+                    let format = factory.CreateTextFormat(
+                        &info.font_family_h,
+                        &info.font_collection,
+                        info.font_face.GetWeight(),
+                        info.font_face.GetStyle(),
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        16.0,
+                        &platform_text_system.components.locale,
+                    )?;
+                    format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    let layout = factory.CreateTextLayout(&wide, &format, max_width, f32::INFINITY)?;
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    layout.GetMetrics(&mut metrics)?;
+                    let first_x = |layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout| {
+                        let (mut x, mut y) = (0.0f32, 0.0f32);
+                        let mut hit = DWRITE_HIT_TEST_METRICS::default();
+                        layout
+                            .HitTestTextPosition(0, false, &mut x, &mut y, &mut hit)
+                            .map(|()| x)
+                            .unwrap_or(f32::NAN)
+                    };
+                    let before = first_x(&layout);
+                    let width = metrics.widthIncludingTrailingWhitespace;
+                    let after = if width.is_finite() && width > 0.0 {
+                        layout.SetMaxWidth(width)?;
+                        first_x(&layout)
+                    } else {
+                        f32::NAN
+                    };
+                    println!(
+                        "DWRITE-DIAG {label} box, {} UTF-16 units: left {} width {} width+ws {} \
+                         first-char x {before}, after SetMaxWidth(width+ws) {after}",
+                        wide.len(),
+                        metrics.left,
+                        metrics.width,
+                        width,
+                    );
+                }
+            }
         }
         Ok(())
     }

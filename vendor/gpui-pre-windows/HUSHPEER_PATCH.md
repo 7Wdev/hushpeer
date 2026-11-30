@@ -57,10 +57,33 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
 The MSVC target needs Microsoft's SDK and CRT (for example through `cargo-xwin`), whose download
 hosts were not reachable from the build environment.
 
+## Third change: right-to-left lines in a finite box (2026-11-30)
+
+The first Windows run showed every right-to-left line (Arabic or Hebrew chat bubbles, styled
+messages, the composer) empty, while left-to-right lines containing Arabic were fine. DirectWrite
+aligns a right-to-left paragraph to the right edge of its layout box, and GPUI creates every
+layout with an infinite width, so the glyphs sat at x = +inf; shrinking the box afterwards from
+`GetMetrics` evidently did not rescue it.
+
+- `layout_directed_line` (the former body of `layout_line_without_separators`) creates a
+  right-to-left layout in a finite box (`RTL_LAYOUT_BOX_WIDTH`, 65536) and then shrinks it to the
+  text. `assemble_visual_runs` moves the line to x = 0 either way.
+- `layout_line_without_separators` lays a right-to-left line out again left to right if the
+  right-to-left layout fails, draws nothing for text with ink, or puts glyphs outside the line
+  (`is_plausible`), and logs a warning (text length only). Each right-to-left run is still
+  drawn in the right order then; only the order of runs within the line can differ.
+- Tests: `rtl_runs_are_laid_out_in_visual_order` now also shapes the lines `BidiParagraph`
+  produces (leading RLM, isolates, two fonts); `rtl_layout_box_diagnostics` prints what
+  DirectWrite reports for infinite and finite boxes (`DWRITE-DIAG` lines).
+- `.github/workflows/windows-text.yml` runs this crate's tests on a GitHub Windows runner.
+
 ## Status
 
 Type-checked with `cargo check -p gpui-pre-windows --target x86_64-pc-windows-msvc --tests` on
-Linux. **Not yet run on Windows**: run `cargo test -p gpui-pre-windows` there and look at the
+Linux. First Windows run (owner, test build 1, 2026-11-30): the app starts and renders, the
+runtime-compiled shaders work, left-to-right lines containing Arabic are correct, right-to-left
+lines were empty (third change). **The third change and the tests have not run on Windows yet**:
+run `cargo test -p gpui-pre-windows -- --nocapture` there (or the CI workflow) and look at the
 composer with Arabic and Hebrew input.
 
 ## Updating GPUI
