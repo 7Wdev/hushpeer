@@ -842,7 +842,9 @@ Clarifications made while building. None changes a byte layout.
    - **(a) Consumed bundles count as released.** A bundle this node's session consumed enters G1's released set, and bundles waiting in `pending_session` are listed in the summary vector. Otherwise unacknowledged kinds (content chunks, request fragments) were offered again by case D at every plan.
    - **(b) Own bundles go out at once.** A new own bundle is decided alone and appended to the own queue of every link that has a plan, instead of waiting up to 30 s for the next re-evaluation.
    - **(c) Released ids are duplicates.** An incoming bundle whose id is in the released set is refused as a duplicate.
-   - A1 re-run with (a)–(c): 98.5 % / 28.9, 99.2 % / 30.8 and 99.3 % / 25.0 at 0 / 10 / 30 % online. Gates pass.
+   - **(d) Fresh own bundles skip the summary test.** An own bundle created after the peer's summary vector arrived skips that summary's Bloom test. A hit there can only be a false positive (about 1 % per item), and it held a fresh bundle back until the next re-evaluation. That was the flaky first contact: one fragment or identity bundle in a burst waited 30 s, and the contact sometimes took more than 120 s. The router records when each peer's summary arrived.
+   - A1 re-run with (a)–(c): 98.5 % / 28.9, 99.2 % / 30.8 and 99.3 % / 25.0 at 0 / 10 / 30 % online. Gates pass. A re-run with (d) is due at checkpoint 2.
+   - Loopback first contact with (d), 10 runs: 9.2, 9.4, 9.1, 7.0, 9.5, 8.9, 8.9, 8.8, 7.5 and 15.0 s. The 15 s run is token pacing of a 41-bundle burst behind duplicates.
 5. **The node answers the router for every delivered bundle:** `AckProduced` with or without an ack secret when the envelope was consumed, `DecryptFailed` otherwise.
 6. **Pacing and minting.**
    - Bundle frames are paced per link to the receiver's token bucket (`TOKEN_BURST`, `TOKEN_RATE_M`); control frames are not.
