@@ -18,7 +18,6 @@ use crate::{
 use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
 use gpui_base::{Easing, Transition, transition};
-use gpui_kit::component::{Sizable as _, Size, input::Input};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken, Spring};
@@ -35,40 +34,48 @@ use std::time::Duration;
 
 const SHOUTOUT_LANGS: [&str; 4] = ["EN", "עברית", "العربية", "Global"];
 
-const FUNKY_SHOUTOUTS_EN: [(&str, FunkyStyle); 6] = [
+const FUNKY_SHOUTOUTS_EN: [(&str, FunkyStyle); 8] = [
     ("LET'S GO!", FunkyStyle::Extrude),
     ("NICE", FunkyStyle::Slant),
     ("BOOM!", FunkyStyle::Wave),
     ("Vibes", FunkyStyle::Brush),
     ("Neon!", FunkyStyle::Neon),
-    ("FIRE!", FunkyStyle::Sticker),
+    ("FIRE! 🔥", FunkyStyle::Sticker),
+    ("GLITCH", FunkyStyle::Glitch),
+    ("Yay! 🍭", FunkyStyle::Rainbow),
 ];
 
-const FUNKY_SHOUTOUTS_HE: [(&str, FunkyStyle); 6] = [
+const FUNKY_SHOUTOUTS_HE: [(&str, FunkyStyle); 8] = [
     ("יאללה!", FunkyStyle::Sticker),
     ("מדהים!", FunkyStyle::Extrude),
     ("שלום!", FunkyStyle::Brush),
     ("אש!", FunkyStyle::Neon),
     ("מטורף!", FunkyStyle::Retro),
     ("מזל טוב", FunkyStyle::Editorial),
+    ("וואו!", FunkyStyle::Glitch),
+    ("כיף! 🎉", FunkyStyle::Rainbow),
 ];
 
-const FUNKY_SHOUTOUTS_AR: [(&str, FunkyStyle); 6] = [
+const FUNKY_SHOUTOUTS_AR: [(&str, FunkyStyle); 8] = [
     ("يا سلام!", FunkyStyle::Brush),
     ("يلا!", FunkyStyle::Sticker),
     ("رهيب!", FunkyStyle::Extrude),
     ("نار!", FunkyStyle::Neon),
     ("مبروك", FunkyStyle::Editorial),
     ("كفو!", FunkyStyle::Ribbon),
+    ("واو!", FunkyStyle::Glitch),
+    ("حلو! 🍬", FunkyStyle::Rainbow),
 ];
 
-const FUNKY_SHOUTOUTS_GLOBAL: [(&str, FunkyStyle); 6] = [
+const FUNKY_SHOUTOUTS_GLOBAL: [(&str, FunkyStyle); 8] = [
     ("¡VAMOS!", FunkyStyle::Extrude),
     ("УРА!", FunkyStyle::Retro),
     ("すごい!", FunkyStyle::Ribbon),
     ("대박!", FunkyStyle::Sticker),
     ("वाह!", FunkyStyle::Brush),
     ("ΜΠΡΑΒΟ!", FunkyStyle::Editorial),
+    ("ਵਧਾਈਆਂ!", FunkyStyle::Glitch),
+    ("Hongera!", FunkyStyle::Rainbow),
 ];
 
 pub fn render_floating_composer(
@@ -1667,7 +1674,7 @@ fn render_media_hub(
                     })),
                 ),
         )
-        // Expressive Text Styles & Multilingual Quick Shoutouts Card (40+ languages)
+        // Expressive Text Styles & Multilingual Quick Shoutouts Card (hushpeer_core::SUPPORTED_LANGUAGES)
         .child(
             div()
                 .flex()
@@ -1706,7 +1713,10 @@ fn render_media_hub(
                                         .text_size(px(9.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
-                                        .child("40+ langs · EN · ")
+                                        .child(format!(
+                                            "{} languages · EN · ",
+                                            hushpeer_core::SUPPORTED_LANGUAGES.len()
+                                        ))
                                         .child(crate::render_flag_text("עב"))
                                         .child(" · ")
                                         .child(crate::render_flag_text("عر")),
@@ -1742,15 +1752,12 @@ fn render_media_hub(
                                         });
                                     // Give each explicit style chip its own live typographic hint
                                     if let Some(style) = mode.funky_style() {
-                                        let (fam, _, is_it, _) =
+                                        // Each chip previews its style's Latin face, in that face's own weight.
+                                        let (fam, wt, is_it, _) =
                                             resolve_funky_typography(style, ScriptKind::Latin);
                                         chip = chip
                                             .font_family(fam)
-                                            .font_weight(if active {
-                                                FontWeight::BOLD
-                                            } else {
-                                                FontWeight::SEMIBOLD
-                                            })
+                                            .font_weight(wt)
                                             .when(is_it, |d| d.italic());
                                     } else {
                                         chip = chip.font_weight(if active {
@@ -1965,15 +1972,19 @@ fn render_normal_floating_toolbar(
             })
     };
 
+    // The input grows with the text (up to 6 lines, then it scrolls); the pill and the
+    // floating bar grow with it, and the buttons stay on the bottom row.
+    let multi_line = app.composer_state.read(cx).line_count() > 1;
     let nested_input_pill = div()
         .flex()
-        .items_center()
+        .items_end()
         .w(px(input_pill_w))
-        .h(px(48.0))
+        .min_h(px(48.0))
         .pl(px(16.0))
         .pr(px(4.0))
+        .py(px(4.0))
         .gap(px(6.0))
-        .rounded_full()
+        .map(|d| if multi_line { d.rounded(px(24.0)) } else { d.rounded_full() })
         .bg(color(ColorRole::SURFACE))
         .border_1()
         .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.35))
@@ -1981,14 +1992,9 @@ fn render_normal_floating_toolbar(
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family(flag_font_family())
+                .py(px(9.5))
                 .text_color(color(ColorRole::ON_SURFACE))
-                .child(
-                    Input::new(&app.composer_state)
-                        .appearance(false)
-                        .with_size(Size::Small)
-                        .p_0(),
-                ),
+                .child(app.composer_state.clone()),
         )
         .when(app.composer_fx != ComposerFxMode::Auto, |d| {
             d.child(
@@ -2055,13 +2061,29 @@ fn render_normal_floating_toolbar(
         tb_group = tb_group.item(fx_btn);
     }
 
-    Toolbar::new("chat-floating-toolbar", "Message composer")
-        .configuration(ToolbarConfiguration::Floating)
-        .color(ToolbarColor::Vibrant)
-        .elevated(true)
-        .item(tb_group)
-        .item(nested_input_pill)
-        .fab(action_fab)
+    // A floating toolbar (Material 3 Expressive, vibrant) that can grow: same 64 dp minimum
+    // height, 8 dp padding, 4 dp item gap and 8 dp gap to the FAB as `Toolbar`, but its height
+    // follows the multi-line input and its items sit on the bottom row.
+    div()
+        .flex()
+        .items_end()
+        .gap(px(8.0))
+        .child(
+            div()
+                .id("chat-floating-toolbar")
+                .flex()
+                .flex_shrink_0()
+                .items_end()
+                .min_h(px(64.0))
+                .p(px(8.0))
+                .gap(px(4.0))
+                .bg(color(ColorRole::PRIMARY_CONTAINER))
+                .map(|d| if multi_line { d.rounded(px(32.0)) } else { d.rounded_full() })
+                .shadow(elevation::level(3))
+                .child(tb_group)
+                .child(nested_input_pill),
+        )
+        .child(div().pb(px(4.0)).child(action_fab))
         .into_any_element()
 }
 

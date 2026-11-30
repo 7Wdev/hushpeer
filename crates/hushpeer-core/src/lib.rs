@@ -1,6 +1,9 @@
 //! Hushpeer Core — Ultra-low-RAM arena storage, O(log N) prefix-sum virtualizer, and search.
 
 pub mod arena;
+pub mod bidi_intent;
+#[cfg(test)]
+mod intent_corpus;
 pub mod model;
 pub mod search;
 pub mod seed;
@@ -11,9 +14,9 @@ pub use arena::{TextArena, TextSpan};
 pub use model::{
     AttachmentData, ChainPos, ChatFilter, ChatStore, CompactMessage, ComposerFxMode, ConvId,
     ConvKind, Conversation, DeliveryState, FunkyStyle, GroupRole, MemoryStats,
-    MessageReadReceipts, MsgId, MsgKind, MuteDuration, REACTION_EMOJIS, ReactionEntry, ScriptKind,
-    User, UserId, detect_dominant_script, format_bytes, should_auto_funky,
-    summarize_message_preview,
+    Language, MessageReadReceipts, MsgId, MsgKind, MuteDuration, REACTION_EMOJIS, ReactionEntry,
+    SUPPORTED_LANGUAGES, ScriptKind, User, UserId, detect_dominant_script, format_bytes,
+    script_of, scripts_in, should_auto_funky, summarize_message_preview,
 };
 pub use search::search_conversation;
 pub use seed::create_seeded_store;
@@ -341,7 +344,7 @@ mod tests {
 
     #[test]
     fn multilingual_funky_styles_scripts_and_persistence() {
-        // 1. All 10 FunkyStyle variants encode/decode cleanly and summarize cleanly
+        // 1. All 12 FunkyStyle variants encode/decode cleanly and summarize cleanly
         for style in FunkyStyle::ALL {
             let sample = "שלום يا سلام!";
             let (kind, payload) = style.encode(sample);
@@ -351,25 +354,61 @@ mod tests {
             assert_eq!(dec_body, sample);
             assert_eq!(summarize_message_preview(kind, &payload), format!("✦ {sample}"));
         }
+        // An unknown style code from a newer client still decodes (as Neon) with its text.
+        assert_eq!(
+            FunkyStyle::decode(MsgKind::FunkyStyled, "FX|hologram|hi"),
+            Some((FunkyStyle::Neon, "FX|hologram|hi"))
+        );
+        // Every composer mode except Auto/Plain maps to a distinct style, and cycling visits all.
+        let mut seen = Vec::new();
+        let mut mode = ComposerFxMode::Auto;
+        for _ in 0..ComposerFxMode::ALL.len() {
+            seen.push(mode);
+            mode = mode.cycle();
+        }
+        assert_eq!(mode, ComposerFxMode::Auto);
+        for m in ComposerFxMode::ALL {
+            assert!(seen.contains(&m), "{m:?} not reached by cycle()");
+        }
+        let styles: Vec<_> = ComposerFxMode::ALL.iter().filter_map(|m| m.funky_style()).collect();
+        assert_eq!(styles, FunkyStyle::ALL.to_vec());
 
-        // 2. Dominant script detection across English, Hebrew, Arabic, and 35+ world scripts
+        // 2. Dominant script detection
         assert_eq!(detect_dominant_script("LET'S GO!"), ScriptKind::Latin);
         assert_eq!(detect_dominant_script("יאללה מדהים!"), ScriptKind::Hebrew);
         assert_eq!(detect_dominant_script("يا سلام رهيب!"), ScriptKind::Arabic);
         assert_eq!(detect_dominant_script("عالی دمت گرم!"), ScriptKind::Arabic);
         assert_eq!(detect_dominant_script("УРА СУПЕР!"), ScriptKind::Cyrillic);
         assert_eq!(detect_dominant_script("ΜΠΡΑΒΟ!"), ScriptKind::Greek);
-        assert_eq!(detect_dominant_script("すごい最高!"), ScriptKind::Cjk);
+        assert_eq!(detect_dominant_script("すごい最高!"), ScriptKind::Kana);
+        assert_eq!(detect_dominant_script("最高!"), ScriptKind::Han);
         assert_eq!(detect_dominant_script("대박 최고!"), ScriptKind::Hangul);
-        assert_eq!(detect_dominant_script("शानदार वाह!"), ScriptKind::Indic);
-        assert_eq!(detect_dominant_script("สุดยอด!"), ScriptKind::ThaiLao);
-        assert_eq!(detect_dominant_script("მაგარია!"), ScriptKind::ArmenianGeorgian);
-        assert_eq!(detect_dominant_script("ԲՐԱՎՈ!"), ScriptKind::ArmenianGeorgian);
+        assert_eq!(detect_dominant_script("शानदार वाह!"), ScriptKind::Devanagari);
+        assert_eq!(detect_dominant_script("สุดยอด!"), ScriptKind::Thai);
+        assert_eq!(detect_dominant_script("მაგარია!"), ScriptKind::Georgian);
+        assert_eq!(detect_dominant_script("ԲՐԱՎՈ!"), ScriptKind::Armenian);
         assert_eq!(detect_dominant_script("ጎበዝ!"), ScriptKind::Ethiopic);
+        // Mixed-language text: a non-Latin script with at least half the letters wins.
+        assert_eq!(detect_dominant_script("يلا GO!"), ScriptKind::Arabic);
+        assert_eq!(detect_dominant_script("Hello שלום"), ScriptKind::Hebrew);
+        assert_eq!(detect_dominant_script("Good morning everyone, שלום"), ScriptKind::Latin);
+        assert_eq!(
+            scripts_in("Hi שלום مرحبا 你好 🎉"),
+            vec![ScriptKind::Latin, ScriptKind::Hebrew, ScriptKind::Arabic, ScriptKind::Han]
+        );
+        assert_eq!(script_of('7'), None);
+        assert_eq!(script_of('🎉'), None);
         assert!(ScriptKind::Hebrew.is_rtl());
         assert!(ScriptKind::Arabic.is_rtl());
+        assert!(ScriptKind::Thaana.is_rtl());
+        assert!(!ScriptKind::Latin.is_rtl());
         assert!(ScriptKind::Arabic.is_cursive_or_complex());
+        assert!(ScriptKind::Devanagari.is_cursive_or_complex());
         assert!(!ScriptKind::Hebrew.is_cursive_or_complex());
+        assert!(!ScriptKind::Georgian.supports_uppercase());
+        for (i, script) in ScriptKind::ALL.into_iter().enumerate() {
+            assert_eq!(script as usize, i, "ScriptKind::ALL must follow declaration order");
+        }
 
         // 3. Multilingual Auto-FX triggers across English, Hebrew, Arabic, and global languages
         assert_eq!(should_auto_funky("NICE!"), Some(FunkyStyle::Slant));
@@ -411,5 +450,44 @@ mod tests {
             FunkyStyle::decode(m.kind(), reloaded.arena.get(m.text_span()))
                 == Some((FunkyStyle::Brush, "أهلاً وسهلاً!"))
         }));
+    }
+
+    #[test]
+    fn supported_languages_cover_forty_plus_languages_and_every_script() {
+        assert!(SUPPORTED_LANGUAGES.len() > 40);
+        let mut codes: Vec<&str> = SUPPORTED_LANGUAGES.iter().map(|l| l.code).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), SUPPORTED_LANGUAGES.len(), "duplicate language code");
+        for language in SUPPORTED_LANGUAGES {
+            assert_eq!(
+                detect_dominant_script(language.sample),
+                language.script,
+                "{} sample {:?}",
+                language.name,
+                language.sample
+            );
+            // "日本語" is written in Kanji only, so it reads as Han; every other native name
+            // is in the language's own script.
+            let native = detect_dominant_script(language.native);
+            assert!(
+                native == language.script
+                    || (language.script == ScriptKind::Kana && native == ScriptKind::Han),
+                "{} native name {:?} detected as {native:?}",
+                language.name,
+                language.native
+            );
+            // Every sample also survives the styled-message round trip unchanged.
+            for style in FunkyStyle::ALL {
+                let (kind, payload) = style.encode(language.sample);
+                assert_eq!(FunkyStyle::decode(kind, &payload), Some((style, language.sample)));
+            }
+        }
+        for script in ScriptKind::ALL {
+            assert!(
+                SUPPORTED_LANGUAGES.iter().any(|l| l.script == script),
+                "no language for {script:?}"
+            );
+        }
     }
 }

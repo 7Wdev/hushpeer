@@ -163,3 +163,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
+
+# Owner-approved patch (2026-11-30): GPUI's Windows backend drew right-to-left glyph runs
+# mirrored. The patched copy places DirectWrite runs in visual order and resolves the paragraph
+# direction from the first strong character. See vendor/gpui-pre-windows/HUSHPEER_PATCH.md.
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

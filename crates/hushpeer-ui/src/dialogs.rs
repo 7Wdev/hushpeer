@@ -873,7 +873,11 @@ pub fn render_settings_dialog(
                                                 div()
                                                     .text_size(px(11.0))
                                                     .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                                    .child("10 display styles with native typography across 40+ languages (English, Hebrew, Arabic & more)"),
+                                                    .child(format!(
+                                                        "{} display styles that look the same in all {} supported languages, emoji included",
+                                                        hushpeer_core::FunkyStyle::ALL.len(),
+                                                        hushpeer_core::SUPPORTED_LANGUAGES.len()
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -909,18 +913,12 @@ pub fn render_settings_dialog(
                                                             color(ColorRole::ON_SURFACE)
                                                         });
                                                     if let Some(style) = mode.funky_style() {
-                                                        let (fam, _, is_it, _) =
-                                                            crate::resolve_funky_typography(
-                                                                style,
-                                                                hushpeer_core::ScriptKind::Latin,
-                                                            );
+                                                        // Each chip previews its style's Latin face, in that face's own weight.
+                                                        let (fam, wt, is_it, _) =
+                                                            crate::resolve_funky_typography(style, hushpeer_core::ScriptKind::Latin);
                                                         chip = chip
                                                             .font_family(fam)
-                                                            .font_weight(if active {
-                                                                FontWeight::BOLD
-                                                            } else {
-                                                                FontWeight::SEMIBOLD
-                                                            })
+                                                            .font_weight(wt)
                                                             .when(is_it, |d| d.italic());
                                                     } else {
                                                         chip = chip.font_weight(if active {

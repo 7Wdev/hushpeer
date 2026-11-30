@@ -526,12 +526,14 @@ pub fn render_timeline_pane(
                 cx,
             );
         }))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
+        // Capture phase: controls inside bubbles (video card, voice play) stop the release from
+        // bubbling, which used to leave the long-press timer running, so a tap on a video or a
+        // voice message opened the message menu.
+        .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, window, cx| {
+            if e.button == MouseButton::Left {
                 this.end_pointer_press(window, cx);
-            }),
-        )
+            }
+        }))
         .bg(header_bg)
         .when(!compact, |d| d.rounded(px(26.0)))
         .overflow_hidden()
@@ -1068,7 +1070,20 @@ pub fn render_timeline_pane(
                 // Floating M3 Expressive Message Toolbar & Live Voice Recorder
                 .child(crate::composer::render_floating_composer(
                     app, pane_w, window, cx,
-                )),
+                ))
+                // Context-menu dimming: only the chat card, with the card's own corners (the
+                // card clips to its rectangle, not its rounded shape, so the scrim is rounded
+                // itself). The header and title bar stay undimmed.
+                .when(ctx_alpha > 0.001, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .when(compact, |d| d.rounded_tl(px(28.0)).rounded_tr(px(28.0)))
+                            .when(!compact, |d| d.rounded(px(26.0)))
+                            .bg(gpui::black().opacity(0.14 * ctx_alpha)),
+                    )
+                }),
         )
         // Floating Right-Click / Long-Press M3 Expressive Context Menu Overlay (Bi-directional Spring)
         .when_some(ctx_overlay, |d, snap| {
@@ -3586,7 +3601,8 @@ fn render_context_menu_overlay(
         .occlude()
         .absolute()
         .inset_0()
-        .bg(gpui::black().opacity(0.10 * ctx_alpha))
+        // Transparent: it only catches the click that closes the menu. The dimming is drawn
+        // inside the chat card (`render_timeline_pane`).
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
             this.context_menu = None;
