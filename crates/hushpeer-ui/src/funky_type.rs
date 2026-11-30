@@ -63,12 +63,14 @@ fn luminance(c: Rgba) -> f32 {
 }
 
 /// Renders a styled message. `raw_payload` is the stored payload of a funky `MsgKind`.
+/// `max_width` caps it like a chat bubble: longer text wraps (long words between letters).
 pub fn render_funky_word(
     id: impl Into<ElementId>,
     raw_payload: &str,
     kind: MsgKind,
     is_outgoing: bool,
     primary_tint: Option<Rgba>,
+    max_width: Option<f32>,
 ) -> AnyElement {
     let (style, body) = FunkyStyle::decode(kind, raw_payload).unwrap_or((FunkyStyle::Slant, raw_payload));
     let trimmed = body.trim();
@@ -171,7 +173,13 @@ pub fn render_funky_word(
             .flex()
             .w_full()
             .when(is_outgoing, |d| d.justify_end())
-            .child(inner)
+            .child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .when_some(max_width, |d, w| d.max_w(px(w)))
+                    .child(inner),
+            )
             .into_any_element()
     };
 

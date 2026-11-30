@@ -55,6 +55,7 @@ pub fn render_timeline_pane(
     window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
+    let _span = crate::perf_spans::span("timeline pane render (incl. composer)");
     let conv_id = app.active_conv;
 
     // Advance display-Hz-native smooth scrolling (works identically on 60Hz/120Hz/144Hz/240Hz/360Hz+)
@@ -273,6 +274,7 @@ pub fn render_timeline_pane(
 
     let message_list = list(list_state, move |idx, window, cx| {
         counter.set(counter.get().saturating_add(1));
+        let _span = crate::perf_spans::span("message row render");
         render_message_item(
             &view,
             conv_id,
@@ -1880,6 +1882,8 @@ fn render_message_item(
                 kind,
                 is_out,
                 tint,
+                // As wide as a chat bubble can be (`bubble_max_w`), plus room for the effects.
+                Some((wrap_width_px * 0.78).clamp(248.0, 520.0) + 40.0),
             ))
             .children(burst_badge);
 

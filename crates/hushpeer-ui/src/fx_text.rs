@@ -91,7 +91,7 @@ pub fn fx_text(spec: FxSpec) -> FxText {
 
 pub struct FxText {
     spec: Rc<FxSpec>,
-    layout: Rc<RefCell<Option<FxLayout>>>,
+    layout: Rc<RefCell<Option<Rc<FxLayout>>>>,
 }
 
 /// One glyph, ready to paint: position relative to the line's left edge and baseline.
@@ -125,6 +125,39 @@ struct FxLayout {
     /// Size of the text box, without the effect padding.
     content: Size<Pixels>,
     pad: Edges<Pixels>,
+    /// The width this layout was made for (`None`: unbounded).
+    max_width: Option<Pixels>,
+}
+
+thread_local! {
+    /// Layouts of recent styled messages: a scrolling timeline lays out the same ones every
+    /// frame, and a layout pass measures each several times.
+    static FX_CACHE: RefCell<crate::layout_cache::LayoutCache<Rc<FxLayout>>> =
+        RefCell::new(crate::layout_cache::LayoutCache::new(1024));
+}
+
+/// The layout of `spec` at `max_width`, from the cache when it was made before.
+fn cached_layout(spec: &FxSpec, max_width: Option<Pixels>, window: &mut Window) -> Rc<FxLayout> {
+    use crate::layout_cache::{hash_f32, hash_width, hasher};
+    use std::hash::{Hash, Hasher};
+    let mut h = hasher();
+    spec.text.hash(&mut h);
+    spec.font.hash(&mut h);
+    hash_f32(&mut h, f32::from(spec.font_size));
+    hash_f32(&mut h, spec.line_height);
+    spec.style.hash(&mut h);
+    (spec.rtl, spec.joined, spec.break_chars, spec.center).hash(&mut h);
+    hash_f32(&mut h, spec.emoji_scale);
+    spec.emoji.flag.hash(&mut h);
+    spec.emoji.color.hash(&mut h);
+    hash_width(&mut h, max_width.map(f32::from));
+    let key = h.finish();
+    if let Some(layout) = FX_CACHE.with(|c| c.borrow_mut().get(key)) {
+        return layout;
+    }
+    let layout = Rc::new(compute_layout(spec, max_width, window));
+    FX_CACHE.with(|c| c.borrow_mut().insert(key, layout.clone()));
+    layout
 }
 
 impl FxLayout {
@@ -617,6 +650,7 @@ fn emoji_savings(shaped: &ShapedLine, emoji_scale: f32) -> Pixels {
 }
 
 fn compute_layout(spec: &FxSpec, max_width: Option<Pixels>, window: &mut Window) -> FxLayout {
+    let _span = crate::perf_spans::span("fx_text layout");
     let mut font_size = spec.font_size;
     let pad = effect_padding(spec.style, font_size);
     let avail = max_width.map(|w| (w - pad.left - pad.right).max(px(24.0)));
@@ -719,6 +753,7 @@ fn compute_layout(spec: &FxSpec, max_width: Option<Pixels>, window: &mut Window)
         ascent,
         descent,
         pad,
+        max_width,
     }
 }
 
@@ -750,11 +785,14 @@ impl Element for FxText {
         let layout_id = window.request_measured_layout(
             Style::default(),
             move |known, available, window, _cx| {
+                // Min-content: break as narrowly as possible (a long word splits between
+                // letters), so the message never forces its parent wider than its room.
                 let max_width = known.width.or(match available.width {
                     AvailableSpace::Definite(w) => Some(w),
-                    _ => None,
+                    AvailableSpace::MinContent => Some(px(0.0)),
+                    AvailableSpace::MaxContent => None,
                 });
-                let layout = compute_layout(&spec, max_width, window);
+                let layout = cached_layout(&spec, max_width, window);
                 let size = layout.total_size();
                 *state.borrow_mut() = Some(layout);
                 size
@@ -772,8 +810,16 @@ impl Element for FxText {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        if self.layout.borrow().is_none() {
-            let layout = compute_layout(&self.spec, Some(bounds.size.width), window);
+        // The last measurement may have been for another width (min-content, say).
+        let stale = match &*self.layout.borrow() {
+            None => true,
+            Some(l) => match l.max_width {
+                Some(w) => (w - bounds.size.width).abs() > px(0.5),
+                None => l.total_size().width > bounds.size.width + px(0.5),
+            },
+        };
+        if stale {
+            let layout = cached_layout(&self.spec, Some(bounds.size.width), window);
             *self.layout.borrow_mut() = Some(layout);
         }
     }
@@ -791,6 +837,7 @@ impl Element for FxText {
         let Some(layout) = self.layout.borrow().clone() else {
             return;
         };
+        let _span = crate::perf_spans::span("fx_text paint");
         let previous_mode = cx.text_rendering_mode();
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
         let painter = Painter {
