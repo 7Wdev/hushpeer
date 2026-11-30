@@ -32,6 +32,31 @@ the paragraph direction taken from the first strong character.
 5. Tests: the Hebrew strings were removed from `tabs_preserve_native_advances_and_cursor`
    (it asserted the mirrored layout) and `rtl_runs_are_laid_out_in_visual_order` was added.
 
+## Second change: shaders compiled at startup when cross-compiled (2026-11-30)
+
+Upstream precompiles the HLSL shaders with `fxc.exe` in release builds (`build.rs`, only when the
+build host is Windows) and, in debug builds, compiles `src/shaders.hlsl` at startup from the
+build machine's `CARGO_MANIFEST_DIR`, a path that does not exist on any other machine.
+
+- `build.rs` sets `cfg(hushpeer_runtime_shaders)` when the target is Windows and the build host
+  is not (cross-compiling from Linux, where there is no `fxc.exe`).
+- In `directx_renderer.rs` (`shader_resources`), the runtime path is used for
+  `any(debug_assertions, hushpeer_runtime_shaders)` and now compiles the shader source embedded
+  with `include_str!` (`alpha_correction.hlsl` inlined in place of its `#include`) with
+  `D3DCompile` from `d3dcompiler_47.dll` (part of Windows 10 and 11); release cross-builds use
+  `D3DCOMPILE_OPTIMIZATION_LEVEL3`. Native Windows release builds are unchanged (precompiled).
+
+Cross-build used for the owner's test build:
+
+```
+rustup target add x86_64-pc-windows-gnu      # plus: apt-get install gcc-mingw-w64-x86-64
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+  cargo build --release --target x86_64-pc-windows-gnu -p hushpeer-desktop
+```
+
+The MSVC target needs Microsoft's SDK and CRT (for example through `cargo-xwin`), whose download
+hosts were not reachable from the build environment.
+
 ## Status
 
 Type-checked with `cargo check -p gpui-pre-windows --target x86_64-pc-windows-msvc --tests` on

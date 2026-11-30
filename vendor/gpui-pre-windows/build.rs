@@ -1,6 +1,13 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
 fn main() {
+    // Hushpeer patch: cross-compiling for Windows from another OS has no `fxc.exe` to
+    // precompile the HLSL shaders, so the renderer compiles the embedded shader source at
+    // startup with `D3DCompile` (d3dcompiler_47.dll ships with Windows 10 and 11).
+    println!("cargo::rustc-check-cfg=cfg(hushpeer_runtime_shaders)");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && !cfg!(target_os = "windows") {
+        println!("cargo:rustc-cfg=hushpeer_runtime_shaders");
+    }
     #[cfg(not(all(target_os = "windows", not(debug_assertions))))]
     println!("cargo:rerun-if-changed=build.rs");
     #[cfg(target_os = "windows")]
