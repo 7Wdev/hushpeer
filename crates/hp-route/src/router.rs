@@ -73,6 +73,10 @@ pub enum Input {
     /// Fixed tags this device also listens for, beyond its own and its duties' (M3 §5.6: an
     /// inviter's invite tag; a joiner's LAN invite-bundle tag and reply tag). Replaces the set.
     SetExtraTags(Vec<[u8; 8]>),
+    /// (g) Tags whose bundles are meant for several recipients (invite bundles on a LAN bundle
+    /// tag): a consumed one stays in the relay store for the other recipients instead of being
+    /// released.
+    SetSharedTags(Vec<[u8; 8]>),
     /// The contribution level of the policy engine (M3 §5.8).
     SetContribution(Contribution),
     /// A bundle received over the internet oracle (spec §12.6).
@@ -176,6 +180,10 @@ pub struct Router {
     links: BTreeMap<LinkId, Link>,
     own: Option<TagSource>,
     extra: Vec<[u8; 8]>,
+    /// (g) See `Input::SetSharedTags`.
+    shared: BTreeSet<[u8; 8]>,
+    /// (f) Foreign bundles stored and not yet decided: (eligible at, id).
+    arrived: Vec<(u64, [u8; 16])>,
     contribution: Contribution,
     duties: Vec<MailboxDuty>,
     mine: HashMap<[u8; 8], Mine>,
@@ -230,6 +238,8 @@ impl Router {
             mine: HashMap::new(),
             duty_dev: HashMap::new(),
             extra: Vec::new(),
+            shared: BTreeSet::new(),
+            arrived: Vec::new(),
             contribution: Contribution::Full,
             duty_acct: HashMap::new(),
             duty_cur: BTreeMap::new(),
@@ -392,14 +402,25 @@ impl Router {
     /// Why each held own bundle has no sending case on `link` (diagnostics): the first failing
     /// check of `decide` for the D path.
     pub fn why_not(&self, link: LinkId) -> Vec<&'static str> {
+        self.why_not_filtered(link, true)
+    }
+
+    /// As `why_not`, for every held bundle (diagnostics).
+    pub fn why_not_all(&self, link: LinkId) -> Vec<&'static str> {
+        self.why_not_filtered(link, false)
+    }
+
+    fn why_not_filtered(&self, link: LinkId, own_only: bool) -> Vec<&'static str> {
         let Some(k) = self.links.get(&link) else { return vec!["no link"] };
         let now = self.now_ms;
         let mut v = Vec::new();
         for (id, h) in &self.stores.held {
-            if h.from != From::Own || self.decide(id, h, link, false).is_some() {
+            if (own_only && h.from != From::Own) || self.decide(id, h, link, false).is_some() {
                 continue;
             }
-            let r = if self.acks.contains(&h.commit()) || self.gossip.contains(&h.commit()) {
+            let r = if k.sent_since.contains(id) {
+                "sent since summary"
+            } else if self.acks.contains(&h.commit()) || self.gossip.contains(&h.commit()) {
                 "acked"
             } else if h.stored_expiry_min <= min_of(now) {
                 "expired"
@@ -465,6 +486,7 @@ impl Router {
                 self.tags_epoch = u64::MAX;
                 self.tick(now_ms, &mut out);
             }
+            Input::SetSharedTags(tags) => self.shared = tags.into_iter().collect(),
             Input::SetContribution(c) => self.contribution = c,
             Input::LinkUp { link, frame, link_secret, uplink, metered } => self.link_up(link, frame, &link_secret, uplink, metered, now_ms),
             Input::LinkDown { link } => {
@@ -475,7 +497,18 @@ impl Router {
             Input::Pull { link, max_frames } => self.pull(link, max_frames, now_ms, rng, &mut out),
             Input::Own { bundle, ack_secret } => self.own_bundle(bundle, ack_secret, now_ms),
             Input::AckProduced { bundle_id, ack_secret } => {
-                if let Some(h) = self.pending_session.remove(&bundle_id) {
+                if let Some(mut h) = self.pending_session.remove(&bundle_id) {
+                    // (g) a bundle for several recipients stays to be carried for the others
+                    if ack_secret.is_none() && self.shared.contains(&h.bundle.tags()[0]) && h.bundle.expiry() > min_of(now_ms) {
+                        h.store = StoreKind::Relay;
+                        let q = self.quotas();
+                        let mut ev = Vec::new();
+                        let _ = self.stores.admit(bundle_id, h, &q, &mut ev);
+                        for id in ev {
+                            out.push(Output::Event(RouteEvent::Evicted { bundle_id: id }));
+                        }
+                        return out;
+                    }
                     // G1 extended (M3): a bundle this node's session consumed is listed in the
                     // summary vector like a released one, so nobody hands it back (unacknowledged
                     // kinds, chunks and request fragments, would otherwise be offered by case D
@@ -513,6 +546,16 @@ impl Router {
 
     fn tick(&mut self, now_ms: u64, out: &mut Vec<Output>) {
         self.refresh_tags(now_ms);
+        // (f) foreign bundles whose mix delay has ended
+        if !self.arrived.is_empty() {
+            let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.arrived).into_iter().partition(|(at, _)| *at <= now_ms);
+            self.arrived = rest;
+            for (_, id) in due {
+                if self.stores.held.contains_key(&id) {
+                    self.queue_now(id, false);
+                }
+            }
+        }
         let period = period_of(now_ms);
         if period != self.period {
             self.rebuild_interest(period);
@@ -770,10 +813,26 @@ impl Router {
                 self.queue_summary(link, now_ms);
             }
             RouteMsg::Summary(b) => {
+                let mut was_sent = BTreeSet::new();
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.summary = Some(b);
                     k.peer.summary_ms = now_ms;
-                    k.sent_since.clear();
+                    was_sent = std::mem::take(&mut k.sent_since);
+                }
+                // (e) completed: what was held back for this summary is decided again at once (a
+                // copy the peer refused, e.g. while paused, is not left for the re-evaluation)
+                for id in was_sent {
+                    let c = self.stores.held.get(&id).and_then(|h| self.decide(&id, h, link, false).map(|c| (c, h.from == From::Own)));
+                    if let Some((c, own)) = c
+                        && let Some(k) = self.links.get_mut(&link)
+                        && !k.own_q.iter().chain(k.oth_q.iter()).any(|(x, _)| *x == id)
+                    {
+                        if own {
+                            k.own_q.push_back((id, c));
+                        } else {
+                            k.oth_q.push_back((id, c));
+                        }
+                    }
                 }
                 self.maybe_plan(link);
             }
@@ -956,14 +1015,24 @@ impl Router {
         // M3: a new own bundle goes out at once on every link whose plan exists, instead of waiting
         // for the next re-evaluation (CONTACT_REEVALUATE, 30 s): it is decided alone and appended
         // to that link's own queue, so nothing already planned or sent is repeated
+        self.queue_now(id, true);
+    }
+
+    /// (b), (f): decides `id` alone on every link that has a plan and appends it to that link's
+    /// own or others queue, so it goes out without waiting for the next re-evaluation.
+    fn queue_now(&mut self, id: [u8; 16], own: bool) {
         let links: Vec<LinkId> = self.links.iter().filter(|(_, k)| k.peer.summary.is_some()).map(|(l, _)| *l).collect();
         for l in links {
             let case = self.stores.held.get(&id).and_then(|h| self.decide(&id, h, l, false));
             if let Some(c) = case
                 && let Some(k) = self.links.get_mut(&l)
-                && !k.own_q.iter().any(|(x, _)| *x == id)
+                && !k.own_q.iter().chain(k.oth_q.iter()).any(|(x, _)| *x == id)
             {
-                k.own_q.push_back((id, c));
+                if own {
+                    k.own_q.push_back((id, c));
+                } else {
+                    k.oth_q.push_back((id, c));
+                }
             }
         }
     }
@@ -1029,8 +1098,10 @@ impl Router {
         }
         let q = self.quotas();
         let mut ev = Vec::new();
+        let eligible = h.eligible_at_ms;
         match self.stores.admit(id, h, &q, &mut ev) {
-            Admit::Stored => {}
+            // (f) decided once its mix delay ends, not at the next re-evaluation
+            Admit::Stored => self.arrived.push((eligible, id)),
             Admit::Refused(r) => refuse(out, r),
         }
         for e in ev {
@@ -1075,6 +1146,10 @@ impl Router {
         // is then a false positive (about 1 % per item), which would hold the bundle back until the
         // next re-evaluation (30 s)
         let in_summary = in_summary && !(h.from == From::Own && h.eligible_at_ms > k.peer.summary_ms);
+        // (d') the same for a foreign bundle that arrived after the summary: its eligible time is
+        // its arrival plus at most the mix delay, so this bound proves arrival after the summary
+        // (at most one duplicate send if the peer had it by another path)
+        let in_summary = in_summary && !(h.from != From::Own && h.eligible_at_ms > k.peer.summary_ms + self.p.mix_delay_max_ms);
         if !d_only && in_summary {
             return None;
         }

@@ -123,6 +123,10 @@ struct Live {
     stats_flow: u64,
     level: Option<api::Contribution>,
     last_policy_ms: u64,
+    last_diag_ms: u64,
+    /// Conversations whose graph gained messages since the last commit (graph positions are
+    /// rewritten from the first one that moved).
+    reorder: BTreeMap<[u8; 32], Vec<[u8; 8]>>,
 }
 
 /// A message that entered the graph this iteration, for the view rules in the commit.
@@ -160,10 +164,14 @@ pub(crate) struct Engine {
 
 /// Stage trace for debugging (`HP_NODE_TRACE=1`): stages and counts only, never keys, tags,
 /// addresses or content.
-fn trace(msg: std::fmt::Arguments<'_>) {
+fn tracing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HP_NODE_TRACE").is_some())
+}
+
+fn trace(msg: std::fmt::Arguments<'_>) {
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("HP_NODE_TRACE").is_some()) {
+    if tracing() {
         let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
         let th = std::thread::current();
         let who = th.name().unwrap_or("?");
@@ -266,6 +274,8 @@ impl Engine {
             dev,
             router,
             contacts: BTreeMap::new(),
+            last_diag_ms: 0,
+            reorder: BTreeMap::new(),
             out: Vec::new(),
             arrivals: Vec::new(),
             extra_fx: Vec::new(),
@@ -425,16 +435,22 @@ impl Engine {
             let Ok(mut st) = live.store.conn().prepare("SELECT link_sealed, reply_tag, state FROM joining WHERE state < 4") else { return };
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
         };
+        let mut shared = Vec::new();
         for (ls, rt, _) in joins {
             if let Ok(t) = <[u8; 8]>::try_from(rt.as_slice()) {
                 tags.push(t);
             }
             if let Some(link) = open_link(&live.store, &ls) {
-                tags.push(account::lan_bundle_tag(&SecretBytes::from_array(*link.seed.expose_secret())));
+                let lt = account::lan_bundle_tag(&SecretBytes::from_array(*link.seed.expose_secret()));
+                tags.push(lt);
+                shared.push(lt);
             }
         }
         let now = self.plat.clock.now_ms();
         let outs = live.router.step(RIn::SetExtraTags(tags), now, &mut *self.plat.rng);
+        live.handle_router(outs, now, &mut *self.plat.rng);
+        // (g) invite bundles are for every opener: a consumed one is carried on for the others
+        let outs = live.router.step(RIn::SetSharedTags(shared), now, &mut *self.plat.rng);
         live.handle_router(outs, now, &mut *self.plat.rng);
     }
 
@@ -508,6 +524,17 @@ impl Engine {
         let Some(live) = self.live.as_mut() else { return };
         let outs = live.router.step(RIn::Tick, now, &mut *self.plat.rng);
         live.handle_router(outs, now, &mut *self.plat.rng);
+        // diagnostics (HP_NODE_TRACE): every 5 s, per link, why held bundles are not sendable
+        if tracing() && (now / 5000) != (live.last_diag_ms / 5000) {
+            live.last_diag_ms = now;
+            for l in &self.lan_links {
+                let mut c: BTreeMap<&str, usize> = BTreeMap::new();
+                for r in live.router.why_not_all(*l) {
+                    *c.entry(r).or_default() += 1;
+                }
+                trace(format_args!("link {l}: queues {:?}, sendable {:?}, not sendable {c:?}", live.router.queued(*l), live.router.sendable(*l)));
+            }
+        }
         for l in self.lan_links.iter().copied().collect::<Vec<_>>() {
             let outs = live.router.step(RIn::Pull { link: l, max_frames: 64 }, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
@@ -816,10 +843,24 @@ impl Engine {
         let mut fx: Vec<Effect> = std::mem::take(&mut live.extra_fx);
         let own = live.account.account_id;
         let rr = live.read_receipts;
+        // graph positions: an arrival can land before messages stored earlier (out-of-order
+        // delivery), so every position from the first arrival's on is rewritten
+        let mut repos: Vec<([u8; 16], Vec<(i64, [u8; 8])>)> = Vec::new();
+        for (conv, ids) in std::mem::take(&mut live.reorder) {
+            let Some(g) = live.dev.graphs.get(&conv) else { continue };
+            let order = g.order();
+            let first = ids.iter().filter_map(|id| order.iter().position(|x| x == id)).min().unwrap_or(order.len());
+            repos.push((conv_of(&conv), order.into_iter().enumerate().skip(first).map(|(i, id)| (i as i64, id)).collect()));
+        }
         let r = sstore::commit_rows(&mut live.store, &mut live.dev, &out, now, &mut *self.plat.rng, |tx| {
             for a in &arrivals {
                 let v = view::Arrival { conv: a.conv, id: a.id, sender: a.sender, own_account: own, content: &a.content, graph_pos: a.graph_pos, now_ms: now, read_receipts: rr };
                 fx.extend(view::arrive(tx, &v)?);
+            }
+            for (c, ids) in &repos {
+                for (pos, id) in ids {
+                    tx.execute("UPDATE message SET graph_pos = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND graph_pos != ?1", params![pos, &c[..], &id[..]])?;
+                }
             }
             for (row, b) in &built {
                 tx.execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], row])?;
@@ -1165,6 +1206,7 @@ impl Live {
                     }
                     let c = conv_of(&conv);
                     let pos = self.dev.graphs.get(&conv).map(|g| g.order().iter().position(|x| *x == id).unwrap_or(0) as i64).unwrap_or(0);
+                    self.reorder.entry(conv).or_default().push(id);
                     if obj.ctype >= ctype::MANIFEST {
                         self.identity.push(IdOp::Control(conv, obj.ctype, obj.payload.clone()));
                         continue;
