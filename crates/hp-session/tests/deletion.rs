@@ -2,9 +2,10 @@
 //! committed through `hp_session::store::commit`, the previous state — which holds the receive
 //! chain key that the message consumed — is in no database, WAL or journal file.
 //!
-//! The store is the unencrypted test store, so page contents are visible to the scan. The
-//! `engine_state` column itself is still sealed: the raw chain key is never written in plaintext
-//! (checked in every run). The marker for "the previous state" is therefore its sealed bytes.
+//! The store is the unencrypted test store, so page contents are visible to the scan. The session
+//! state column itself is still sealed: the raw chain key is never written in plaintext (checked in
+//! every run). The marker for "the previous state" is therefore its sealed bytes; since M3 decision
+//! 7 that is the session's `session.state_sealed` row, not the `engine_state` blob.
 //!
 //! Runs:
 //! 1. `secure_delete = ON` (the store's setting), commit more than 1 s after the last checkpoint:
@@ -93,7 +94,10 @@ fn run(secure: bool, gap_ms: u64, after: After) -> (Vec<String>, Vec<String>, us
     }
     store::commit(&mut st, &mut b, &[], now, &mut rng).unwrap();
     let ckr = b.sessions[0].ec.ckr.as_ref().map(|k| k.expose_secret().to_vec()).expect("a receive chain");
-    let sealed_prev: Vec<u8> = st.conn().query_row("SELECT blob_sealed FROM engine_state WHERE id = 1", [], |r| r.get(0)).unwrap();
+    // since M3 decision 7 the session's state is its own sealed `session` row (`engine_state` holds
+    // only the bounded rest), so "the previous state" is that row's previous sealed bytes
+    let sid = b.sessions[0].id;
+    let sealed_prev: Vec<u8> = st.conn().query_row("SELECT state_sealed FROM session WHERE session_id = ?1", [&sid[..]], |r| r.get(0)).unwrap();
     let marker = sealed_prev[sealed_prev.len() / 2..sealed_prev.len() / 2 + 64].to_vec();
     // message 2 consumes that chain key; commit `gap_ms` later
     now += gap_ms;

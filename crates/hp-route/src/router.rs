@@ -70,6 +70,11 @@ pub enum Input {
     AckProduced { bundle_id: [u8; 16], ack_secret: Option<[u8; 16]> },
     DecryptFailed { bundle_id: [u8; 16] },
     SetSources { own: TagSource, duties: Vec<MailboxDuty> },
+    /// Fixed tags this device also listens for, beyond its own and its duties' (M3 §5.6: an
+    /// inviter's invite tag; a joiner's LAN invite-bundle tag and reply tag). Replaces the set.
+    SetExtraTags(Vec<[u8; 8]>),
+    /// The contribution level of the policy engine (M3 §5.8).
+    SetContribution(Contribution),
     /// A bundle received over the internet oracle (spec §12.6).
     OracleBundle { bundle: Bundle },
     /// The recipient's ack for a bundle this device handed over through the oracle.
@@ -103,6 +108,17 @@ enum Mine {
     OwnDevice,
     OwnAccount,
     Mailbox(usize),
+}
+
+/// The contribution level (ALGORITHMS §8; M3 spec §5.8), as far as the router acts on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Contribution {
+    /// All cases (also "signalling and holding", and roaming: LAN and radio are local).
+    #[default]
+    Full,
+    /// Own traffic only: no carriage of others' bundles (R, F, L, G, D of foreign bundles), no
+    /// mailbox hand-over (D′), new foreign bundles refused; held ones are kept.
+    Paused,
 }
 
 #[derive(Default)]
@@ -154,6 +170,8 @@ pub struct Router {
     pending_session: BTreeMap<[u8; 16], Held>,
     links: BTreeMap<LinkId, Link>,
     own: Option<TagSource>,
+    extra: Vec<[u8; 8]>,
+    contribution: Contribution,
     duties: Vec<MailboxDuty>,
     mine: HashMap<[u8; 8], Mine>,
     /// Owner device tags, 31 epochs: tag → (duty, device index).
@@ -206,6 +224,8 @@ impl Router {
             duties: Vec::new(),
             mine: HashMap::new(),
             duty_dev: HashMap::new(),
+            extra: Vec::new(),
+            contribution: Contribution::Full,
             duty_acct: HashMap::new(),
             duty_cur: BTreeMap::new(),
             tags_epoch: u64::MAX,
@@ -311,6 +331,9 @@ impl Router {
                 self.duty_cur.insert((o, i), tag(&d.owner_tag_key, TagKind::Device(dev), e));
             }
         }
+        for t in &self.extra {
+            self.mine.entry(*t).or_insert(Mine::OwnDevice);
+        }
         self.period = u64::MAX;
     }
 
@@ -330,7 +353,39 @@ impl Router {
                 v.push(tag(&d.mbox_key, TagKind::Mailbox, e.saturating_sub(k)));
             }
         }
+        v.extend_from_slice(&self.extra);
         v
+    }
+
+    /// Links whose peer's interest filter holds any of `tags` (M3 §6.7: a direct link to a device).
+    pub fn links_for_tags(&self, tags: &[[u8; 8]]) -> Vec<LinkId> {
+        self.links
+            .iter()
+            .filter(|(_, k)| {
+                k.peer.interest.as_ref().is_some_and(|(p, f)| {
+                    let s = salt_key(*p);
+                    tags.iter().any(|t| f.contains(&positions_with(&s, t)))
+                })
+            })
+            .map(|(l, _)| *l)
+            .collect()
+    }
+
+    /// Queued transfers on a link: (contact-step-4 D queue, own plan, others' plan). Diagnostics.
+    pub fn queued(&self, link: LinkId) -> (usize, usize, usize) {
+        self.links.get(&link).map(|k| (k.d_queue.len(), k.own_q.len(), k.oth_q.len())).unwrap_or_default()
+    }
+
+    /// How many held bundles have a sending case on `link` now, and how many own ones are held.
+    /// Diagnostics.
+    pub fn sendable(&self, link: LinkId) -> (usize, usize) {
+        let own = self.stores.held.values().filter(|h| h.from == From::Own).count();
+        let n = self.stores.held.iter().filter(|(id, h)| self.decide(id, h, link, false).is_some()).count();
+        (n, own)
+    }
+
+    pub fn contribution(&self) -> Contribution {
+        self.contribution
     }
 
     fn rebuild_interest(&mut self, period: u64) {
@@ -370,6 +425,12 @@ impl Router {
                 self.tags_epoch = u64::MAX;
                 self.tick(now_ms, &mut out);
             }
+            Input::SetExtraTags(tags) => {
+                self.extra = tags;
+                self.tags_epoch = u64::MAX;
+                self.tick(now_ms, &mut out);
+            }
+            Input::SetContribution(c) => self.contribution = c,
             Input::LinkUp { link, frame, link_secret, uplink, metered } => self.link_up(link, frame, &link_secret, uplink, metered, now_ms),
             Input::LinkDown { link } => {
                 self.links.remove(&link);
@@ -379,12 +440,19 @@ impl Router {
             Input::Pull { link, max_frames } => self.pull(link, max_frames, now_ms, rng, &mut out),
             Input::Own { bundle, ack_secret } => self.own_bundle(bundle, ack_secret, now_ms),
             Input::AckProduced { bundle_id, ack_secret } => {
-                if let Some(h) = self.pending_session.remove(&bundle_id)
-                    && let Some(s) = ack_secret
-                {
-                    let c = commit_of(&s);
-                    if c == h.commit() {
-                        self.acks.insert(c, s, h.bundle.expiry().max(h.stored_expiry_min), self.p.ack_table_max);
+                if let Some(h) = self.pending_session.remove(&bundle_id) {
+                    // G1 extended (M3): a bundle this node's session consumed is listed in the
+                    // summary vector like a released one, so nobody hands it back (unacknowledged
+                    // kinds, chunks and request fragments, would otherwise be offered by case D
+                    // again at every plan)
+                    if self.p.summary_released {
+                        self.released.insert(bundle_id, now_ms);
+                    }
+                    if let Some(s) = ack_secret {
+                        let c = commit_of(&s);
+                        if c == h.commit() {
+                            self.acks.insert(c, s, h.bundle.expiry().max(h.stored_expiry_min), self.p.ack_table_max);
+                        }
                     }
                 }
             }
@@ -589,6 +657,8 @@ impl Router {
             let cut = now_ms.saturating_sub(self.p.summary_released_ms);
             self.released.retain(|_, t| *t >= cut);
             let mut rel: Vec<(u64, [u8; 16])> = self.released.iter().map(|(id, t)| (*t, *id)).collect();
+            // bundles delivered to this node's session and not yet answered count as held
+            rel.extend(self.pending_session.keys().map(|id| (u64::MAX, *id)));
             rel.sort_by(|a, b| b.cmp(a));
             let room = self.p.summary_max.saturating_sub(ids.len());
             ids.extend(rel.into_iter().take(room));
@@ -845,6 +915,19 @@ impl Router {
         let q = self.quotas();
         let mut ev = Vec::new();
         let _ = self.stores.admit(id, h, &q, &mut ev);
+        // M3: a new own bundle goes out at once on every link whose plan exists, instead of waiting
+        // for the next re-evaluation (CONTACT_REEVALUATE, 30 s): it is decided alone and appended
+        // to that link's own queue, so nothing already planned or sent is repeated
+        let links: Vec<LinkId> = self.links.iter().filter(|(_, k)| k.peer.summary.is_some()).map(|(l, _)| *l).collect();
+        for l in links {
+            let case = self.stores.held.get(&id).and_then(|h| self.decide(&id, h, l, false));
+            if let Some(c) = case
+                && let Some(k) = self.links.get_mut(&l)
+                && !k.own_q.iter().any(|(x, _)| *x == id)
+            {
+                k.own_q.push_back((id, c));
+            }
+        }
     }
 
     fn receive_bundle(&mut self, b: Bundle, link: Option<LinkId>, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
@@ -859,11 +942,16 @@ impl Router {
         if pb < u32::from(self.p.min_postage(b.kind() == BundleKind::Symbol)) {
             return refuse(out, "postage");
         }
-        if self.holds(&id) {
+        // a bundle this node held and released, or consumed itself, within SUMMARY_RELEASED_S is a
+        // duplicate too (M3: otherwise a re-sent copy is delivered to the session again)
+        if self.holds(&id) || self.released.contains_key(&id) {
             return refuse(out, "duplicate");
         }
         if self.acks.contains(&b.tags()[4]) || self.gossip.contains(&b.tags()[4]) {
             return refuse(out, "acked");
+        }
+        if self.contribution == Contribution::Paused && self.mine_of(&b).is_none() {
+            return refuse(out, "paused");
         }
         out.push(Output::Event(RouteEvent::Received { bundle_id: id, link }));
         let now_min = min_of(now_ms);
@@ -926,6 +1014,10 @@ impl Router {
         let now = self.now_ms;
         let k = self.links.get(&link)?;
         if self.acks.contains(&h.commit()) || self.gossip.contains(&h.commit()) || h.stored_expiry_min <= min_of(now) {
+            return None;
+        }
+        // Paused contribution: own traffic only (M3 §5.8)
+        if self.contribution == Contribution::Paused && h.from != From::Own {
             return None;
         }
         // received over this link: no case applies, except F under the E4 diagnostic

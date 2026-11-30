@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (UI session: rounds 4 and 5 (Windows right-to-left fix, folding composer toolbar with the grouped press effect, styled-text fonts for 12 scripts, smart bidi caret) merged into main; test builds 3 and 4 with the owner; implementor: M3 build, checkpoint 1 (hp-link PC↔phone) passed; next hp-node persistence).
+Last updated: 2026-11-30 (UI session: rounds 4 and 5 merged into main, test builds 3 and 4 with the owner. Implementor: M3 build resumed after the usage limit; hp-node works end to end but first contact is flaky; see Next.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -182,9 +182,31 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
      - The M3 constants in `consts.rs`.
 
      As-built notes are in spec §13.
-   - **Next:** `hp-node` persistence first (spec §12 step 2): `hp-store` migration 2, the `hp-session` row split, the engine loop and the outbox. Then routing and identity, `hp-api`, `hp-cli`, and the UI seam.
-   - **Not yet done for `hp-link`:** the `masked_datagram` fuzz target (to be run with the others at the end).
-   - Uncommitted.
+   - **Since checkpoint 1:**
+     - Persistence split done. The M1 crash, deletion and transcript tests pass.
+     - Wire additions (`0x0A`, `0x0B`, dtype `0x05`, fragment `0x03`).
+     - `hp-session`: request hand-off, invite-bundle events, `send_ack`, `send_ephemeral`.
+     - `hp-identity` accessors.
+     - `hp-route`: extra tags, contribution, `links_for_tags`, and router fixes (a)–(c) of spec §14. A1 re-run passes.
+     - `crates/hp-node` (engine, view rules, policy, outbound, API types): `tests/two_nodes.rs` passes. Single-use invite over the LAN → contact in about 7.5 s → chat both ways.
+   - **Debugging aid:** set `HP_NODE_TRACE=1` (stages and counts only).
+   - **§6.5 tests:**
+     - View-rule unit tests pass, 10/10 (`cargo test -p hp-node --lib`): edit, edit before its target, edit after 24 h, edit by the other account, non-sender delete, delete before its target, reactions, reciprocal read receipts, disappearing expiry.
+     - Two-node `message_features_end_to_end` (`crates/hp-node/tests/two_nodes.rs`): every step passed in one run up to the disappearing timer. That step now polls; it has not yet been seen passing.
+     - A diagnostic `Command::Stats` / `Event::Stats` (outbox, built, flow_sent) was added for the typing check.
+   - **OPEN BUG (flaky first contact):**
+     - In one run, Alice's acknowledgement bundle (addressed to Bob's reply tag) was not sendable on the link. The trace said "sendable/own (0, 14)" right after `Own`. It went out only at the 30 s re-evaluation, and the contact never completed within 120 s.
+     - Suspects: (1) Alice's view of Bob's interest filter lacks the reply tag (an Interest re-send after `SetExtraTags` was lost or not processed); (2) a summary-vector Bloom false positive.
+     - Reproduce: `HP_NODE_TRACE=1 cargo test -p hp-node --release --test two_nodes -- --nocapture`, several times.
+     - Add router diagnostics in `decide()` (which check returns None).
+   - **Next:** fix the bug above; the real preview fetcher (`preview.rs` is a stub); `crates/hp-api`; `crates/hp-cli`; the UI seam; checkpoint 2.
+   - **Clean-ups pending:**
+     - the dead-code warnings (`persist::item::fragment_from` / `chunks_from`; `Live::own_tag_key`);
+     - the trace lines "after own" in engine.rs and the router accessors `queued` / `sendable` (diagnostics);
+     - clippy on the new crates.
+   - **Report items** (orchestrator): the occasional 30 s fragment wait and the refused duplicates go in the report as open items, with counts.
+   - **Live progress:** use `tools/live/run.sh` and `tools/live/say.sh` (orchestrator request).
+   - **Open question with the orchestrator:** `TOKEN_RATE_LAN`, now probably unnecessary (spec §14 item 6).
 1. **Implementor, M3 step 0** (sent 2026-11-30). Brief: `docs/briefs/M3-link-node-api.md`. Step 0 is spike S6 (`spikes/quic-lan/`): post-quantum QUIC between the PC and the phone, fixed-size datagrams, mDNS from `adb shell`, aws-lc-rs builds. It reports to `orch` before the spec.
 
 ```

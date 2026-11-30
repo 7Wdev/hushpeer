@@ -15,6 +15,7 @@ members = [
     "crates/hp-sim",
     "crates/hp-route",
     "crates/hp-link",
+    "crates/hp-node",
 ]
 
 [workspace.package]
@@ -70,6 +71,7 @@ rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_r
 mdns-sd = "=0.13.11"
 if-addrs = "=0.13.4"
 hp-link = { path = "crates/hp-link" }
+hp-node = { path = "crates/hp-node" }
 # M1 (brief decision 5, step-0 answer 9; versions: docs/spec/M1a-store-and-identity.md §1).
 hp-platform = { path = "crates/hp-platform" }
 hp-store = { path = "crates/hp-store" }
@@ -116,6 +118,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.hp-link]
+opt-level = 3
+
+[profile.release.package.hp-node]
 opt-level = 3
 [profile.release.package.libcrux-ml-kem]
 opt-level = 3

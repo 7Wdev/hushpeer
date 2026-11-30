@@ -823,3 +823,28 @@ Clarifications made while building. None changes a byte layout.
 7. **Keys stay registered 5 s** after a link is dropped, so the peer's closing packets during QUIC's draining period still open.
 8. **Interface capability (K2).** `if-addrs` reports no up or multicast flags; it lists only interfaces that are up. "Multicast-capable" is read as "has an IPv4 address with a broadcast address". An IPv6 address counts when its interface also has such an IPv4 address.
 9. **The OS random generator** is `hp_link::rng::OsRng`, the system CSPRNG through aws-lc (already linked by rustls). If the system generator fails, the process aborts.
+
+## 14. As built: `hp-node` and the session, route and identity additions (in progress)
+
+1. **Persistence (decision 7).**
+   - The session layer's rows are written by diff. Each commit compares every item's encoding with a fingerprint of what was last written, and writes only changed sessions, held envelopes, fragments, held chunks, pending pointers and `seen_setup` entries. `engine_state` holds only the bounded rest (format `0x04`, 77 B in the M1 benchmark).
+   - **Deviation:** a session's skipped keys stay inside its sealed `session.state_sealed` row; there are no `skipped_key` rows. A session row is rewritten only when that session changed. Accepted by the orchestrator.
+   - A database written by M1 (format `0x03`) still loads, and its next commit writes the rows.
+2. **Edit, delete, expiry.**
+   - An edit rewrites the stored content object with the new text, keeping its id and parents, so the old text is gone from the database and the graph still reloads.
+   - A deleted or expired message's body becomes a Delete content object that names the message itself.
+3. **Invite flow (V8).**
+   - The invite bundle travels as fragment object `0x03` on the LAN bundle tag. That tag is `derive_key(hushpeer/v1/invite/lan-bundle, seed)[0..8]`, separate from the invite tag, so the inviter's own router does not keep the bundle as "mine".
+   - The inviter keeps listening on the invite tags of used single-use invites. Its requester addresses it by that tag until the contact is final.
+   - Until each side has the other's address key set, the requester addresses the inviter by the invite tag, and the inviter addresses the requester by its reply tag (`contact_route`).
+   - Requests go to `hp-identity::process_request`, not the M1 harness path.
+4. **Router changes found while building:**
+   - **(a) Consumed bundles count as released.** A bundle this node's session consumed enters G1's released set, and bundles waiting in `pending_session` are listed in the summary vector. Otherwise unacknowledged kinds (content chunks, request fragments) were offered again by case D at every plan.
+   - **(b) Own bundles go out at once.** A new own bundle is decided alone and appended to the own queue of every link that has a plan, instead of waiting up to 30 s for the next re-evaluation.
+   - **(c) Released ids are duplicates.** An incoming bundle whose id is in the released set is refused as a duplicate.
+   - A1 re-run with (a)–(c): 98.5 % / 28.9, 99.2 % / 30.8 and 99.3 % / 25.0 at 0 / 10 / 30 % online. Gates pass.
+5. **The node answers the router for every delivered bundle:** `AckProduced` with or without an ack secret when the envelope was consumed, `DecryptFailed` otherwise.
+6. **Pacing and minting.**
+   - Bundle frames are paced per link to the receiver's token bucket (`TOKEN_BURST`, `TOKEN_RATE_M`); control frames are not.
+   - Postage (22 bits) is minted in one blocking task per bundle, about 0.1–0.4 s each.
+   - Loopback first contact: about 7.5 s, against 152 s before.

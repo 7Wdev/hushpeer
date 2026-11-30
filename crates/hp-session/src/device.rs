@@ -48,6 +48,16 @@ pub enum Event {
     /// Routing ack secret of fragment `index` of object `object_id` (both ends; M2 step-0 answers).
     /// Not a transcript record.
     FragmentAck { object_id: [u8; 8], index: u8, ack: [u8; 16] },
+    /// A contact request whose fragments are complete, for a device that does not hold the invite
+    /// PSK itself: the node passes it to `hp-identity` (M3 §5.6). Not a transcript record.
+    ContactRequest { request: Vec<u8> },
+    /// A sealed invite bundle carried as fragments on the LAN (M3 V8). Not a transcript record.
+    InviteBundle { sealed: Vec<u8> },
+    /// A peer's acknowledgement (`DmBody::Ack`) arrived in a session (M1a §6.7). Not a transcript
+    /// record.
+    PeerAck { account: [u8; 32], device: [u8; 16] },
+    /// An ephemeral content object (typing; M3 V6): never stored. Not a transcript record.
+    Ephemeral { account: [u8; 32], device: [u8; 16], content: Vec<u8> },
 }
 
 struct Rec<'a>(&'a mut Vec<Event>);
@@ -115,6 +125,22 @@ pub struct Device {
     /// Row changes not yet taken by the driver (M1-review D9): the graph and `seen_envelope` are
     /// stored as rows, not in the `engine_state` blob. Not serialised.
     pub(crate) rows: Vec<RowChange>,
+    /// Fingerprints of the row-stored items as last committed (M3 decision 7): `store::commit`
+    /// writes only items whose encoding changed. Not serialised.
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
+    pub(crate) committed: Committed,
+}
+
+/// What the last commit wrote, by key: BLAKE3 of each item's encoding.
+#[derive(Default)]
+#[cfg_attr(not(feature = "store"), allow(dead_code))]
+pub(crate) struct Committed {
+    pub(crate) sessions: HashMap<[u8; 16], [u8; 32]>,
+    pub(crate) held: BTreeSet<[u8; 16]>,
+    pub(crate) fragments: HashMap<[u8; 8], [u8; 32]>,
+    pub(crate) chunks: HashMap<[u8; 16], [u8; 32]>,
+    pub(crate) pointers: BTreeSet<[u8; 16]>,
+    pub(crate) seen_setup: BTreeSet<[u8; 16]>,
 }
 
 /// A change to the row-stored part of the device (M1-review D9), taken by the driver with
@@ -209,6 +235,7 @@ impl Device {
             blocked: BTreeSet::new(),
             dropped_blocked: 0,
             rows: Vec::new(),
+            committed: Committed::default(),
         }
     }
 
@@ -280,6 +307,17 @@ impl Device {
     /// Adds an established session (benchmarks, tools); same rules as a setup that completed.
     pub fn insert_session(&mut self, s: Session) {
         self.add_session(s);
+    }
+
+    /// An acknowledgement (`DmBody::Ack`, M1a §6.7–§6.8) in session `sid`: the inviter's answer to
+    /// an accepted request. Returns the envelope.
+    pub fn send_ack(&mut self, sid: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Option<[u8; ENVELOPE_LEN]>, SessionError> {
+        let Some(i) = self.sessions.iter().position(|s| s.id == *sid) else { return Ok(None) };
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode()?;
+        let mut ev = Vec::new();
+        let (env, _ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
+        self.reindex(*sid);
+        Ok(Some(env))
     }
 
     /// Takes the row changes made since the last call (D9). The driver writes them in the
@@ -484,6 +522,30 @@ impl Device {
         Ok(ev)
     }
 
+    /// An ephemeral content object (typing, M3 V6) to the peer account's devices that have an
+    /// active session: one ratchet envelope each, nothing stored in the graph. The caller sends the
+    /// envelopes on direct links only, never as bundles.
+    pub fn send_ephemeral(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let mut ev = Vec::new();
+        if *to_account == self.account {
+            return Ok(ev);
+        }
+        let bytes = c.encode()?;
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ephemeral(bytes) }.encode()?;
+        let devs: Vec<[u8; 16]> = self.known.iter().filter(|k| &k.account == to_account).map(|k| k.device_id).collect();
+        for dev in devs {
+            let Some(i) = self.active(to_account, &dev) else { continue };
+            if self.sessions[i].status != Status::Established || !self.sessions[i].fits(dm.len()) {
+                continue;
+            }
+            let sid = self.sessions[i].id;
+            let (env, _ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
+            ev.push(Event::Emit { envelope: env, to: Some(dev) });
+            self.reindex(sid);
+        }
+        Ok(ev)
+    }
+
     /// `deliver` of one envelope (M1b §13.4). An envelope is added to `seen_envelope` only once it
     /// was consumed (decrypted, held, or stored as a fragment or chunk); one that failed may be
     /// delivered again (§6.3, build clarification).
@@ -575,6 +637,11 @@ impl Device {
             ev.push(Event::Recv { tag, result: "Malformed" });
             return;
         }
+        if st.obj == 0x03 {
+            ev.push(Event::InviteBundle { sealed: obj });
+            ev.push(Event::Recv { tag, result: "ok" });
+            return;
+        }
         let (setup_bytes, psk) = if st.obj == 0x01 {
             (obj, None)
         } else {
@@ -582,6 +649,12 @@ impl Device {
                 Ok(r) => {
                     let pid = r.setup.get(3..7).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0);
                     let psk = self.psk.get(&pid).map(|k| SecretBytes::from_array(*k.expose_secret()));
+                    if psk.is_none() {
+                        // the node's path: hp-identity validates and opens the request (M3 §5.6)
+                        ev.push(Event::ContactRequest { request: obj });
+                        ev.push(Event::Recv { tag, result: "ok" });
+                        return;
+                    }
                     (r.setup, psk)
                 }
                 Err(_) => {
@@ -686,7 +759,18 @@ impl Device {
         // §7.4 with Q-R10.2: content from an own device needs `self_sync = 1` (Inline, Pointer,
         // and a non-empty Setup body); content from a peer needs `self_sync = 0`. An empty Setup
         // body or an Ack carries nothing and needs neither.
-        if matches!(m.body, DmBody::Ack | DmBody::Setup(None)) {
+        if matches!(m.body, DmBody::Ack) {
+            ev.push(Event::PeerAck { account: *acc, device: *dev });
+            return;
+        }
+        if matches!(m.body, DmBody::Setup(None)) {
+            return;
+        }
+        if let DmBody::Ephemeral(c) = m.body {
+            // from a peer only, never stored
+            if !own {
+                ev.push(Event::Ephemeral { account: *acc, device: *dev, content: c });
+            }
             return;
         }
         let conv = match (own, m.conv_peer) {
@@ -707,7 +791,7 @@ impl Device {
                 self.pointers.insert(cid, PendingPointer { ck: k, content_hash, content_len, count, sender_account, sender_device, conv });
                 self.try_content(cid, ev);
             }
-            DmBody::Ack | DmBody::Setup(None) => {}
+            DmBody::Ack | DmBody::Setup(None) | DmBody::Ephemeral(_) => {}
         }
     }
 
@@ -741,6 +825,10 @@ impl Device {
 
     fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: Vec<u8>, ev: &mut Vec<Event>) {
         let Ok(obj) = ContentObject::decode(&c) else { return };
+        // ephemeral types never enter the graph (M3 §6.2)
+        if obj.ctype == hp_wire::session::ctype::TYPING {
+            return;
+        }
         let id = message_id(&sender_account, &sender_device, &c);
         let g = self.graphs.entry(conv).or_default();
         let node = Node { sent_ms: obj.sent_ms, parents: obj.parents.clone(), sender_account, sender_device, content: c.clone() };

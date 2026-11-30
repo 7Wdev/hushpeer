@@ -37,15 +37,176 @@ pub fn conv_id(peer: &[u8; 32]) -> [u8; 16] {
     c
 }
 
+/// One outgoing envelope for the outbox (M3 §5.3, V9): its destination, what it belongs to and,
+/// for ratchet messages and fragments, its routing ack secret.
+#[derive(Clone)]
+pub struct OutRow {
+    pub envelope: [u8; ENVELOPE_LEN],
+    pub to_account: Option<[u8; 32]>,
+    pub to_device: Option<[u8; 16]>,
+    /// 0 ratchet message, 1 setup fragment, 2 request fragment, 3 invite bundle.
+    pub kind: u8,
+    pub conv_id: Option<[u8; 16]>,
+    pub message_id: Option<[u8; 8]>,
+    pub ack_secret: Option<[u8; 16]>,
+    /// The tag to address when it is not the destination device's (invites, requests).
+    pub tag0: Option<[u8; 8]>,
+    pub expiry_ms: u64,
+}
+
+impl OutRow {
+    pub fn bare(envelope: [u8; ENVELOPE_LEN]) -> Self {
+        Self { envelope, to_account: None, to_device: None, kind: 0, conv_id: None, message_id: None, ack_secret: None, tag0: None, expiry_ms: 0 }
+    }
+}
+
+/// What one commit wrote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommitStats {
+    /// Bytes of the unsealed `engine_state` (the bounded rest).
+    pub rest_len: usize,
+    pub sessions_written: usize,
+    pub sessions_deleted: usize,
+    pub items_written: usize,
+}
+
+fn h16(b: &[u8]) -> [u8; 16] {
+    let h = hash(b);
+    let mut o = [0u8; 16];
+    o.copy_from_slice(&h[..16]);
+    o
+}
+
+/// The session row's fields that change with the session.
+type SessionRow = ([u8; 16], [u8; 16], [u8; 32], [u8; 16], i64, Vec<u8>, u64);
+/// A pending pointer row: content id, sealed pointer, length, count, conversation, sender account, sender device.
+type PointerRow = ([u8; 16], Vec<u8>, u32, u16, [u8; 32], [u8; 32], [u8; 16]);
+
 /// Commits the device's state, its row changes and `out` in one transaction, then checkpoints
 /// per M1a §2.7. Returns the size of the unsealed `engine_state`. On an error the device must be
-/// reloaded from the store (its row changes were taken).
+/// reloaded from the store (its row changes were taken). M1 entry point; [`commit_rows`] is the
+/// node's.
 pub fn commit(store: &mut Store, dev: &mut Device, out: &[[u8; ENVELOPE_LEN]], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<usize, StoreError> {
-    let blob = dev.save();
+    let rows: Vec<OutRow> = out.iter().map(|e| OutRow::bare(*e)).collect();
+    Ok(commit_rows(store, dev, &rows, now_ms, rng, |_| Ok(()))?.rest_len)
+}
+
+/// The commit of M3 decision 7: the bounded rest as `engine_state`; sessions, held envelopes,
+/// fragments, held chunks, pending pointers and `seen_setup` as rows, written only where they
+/// changed since the last commit; graph rows; the outbox rows; and whatever `extra` writes (the
+/// node's own tables), all in one transaction.
+pub fn commit_rows(
+    store: &mut Store,
+    dev: &mut Device,
+    out: &[OutRow],
+    now_ms: u64,
+    rng: &mut dyn CryptoRng,
+    extra: impl FnOnce(&hp_store::sql::Transaction<'_>) -> Result<(), StoreError>,
+) -> Result<CommitStats, StoreError> {
+    let mut stats = CommitStats::default();
+    let rest = zeroize::Zeroizing::new(dev.save_rest());
+    stats.rest_len = rest.len();
     let rows = dev.take_rows();
-    let sealed = store.sealer().seal(rng, TABLE, COLUMN, &ROW, &blob)?;
+    let sealer = store.sealer();
+    let sealed_rest = sealer.seal(rng, TABLE, COLUMN, &ROW, &rest)?;
+    // sessions that changed since the last commit
+    let mut sess_put: Vec<SessionRow> = Vec::new();
+    let mut sess_now = std::collections::HashMap::new();
+    for s in &dev.sessions {
+        let enc = zeroize::Zeroizing::new(crate::state::encode(s));
+        let h = hash(&enc);
+        sess_now.insert(s.id, h);
+        if dev.committed.sessions.get(&s.id) != Some(&h) {
+            let sealed = sealer.seal(rng, "session", "state_sealed", &s.id, &enc)?;
+            sess_put.push((s.id, s.setup_id, s.peer_account, s.peer_device, s.status as i64, sealed, s.last_recv_ms));
+        }
+    }
+    let sess_del: Vec<[u8; 16]> = dev.committed.sessions.keys().filter(|k| !sess_now.contains_key(*k)).copied().collect();
+    let held_now: std::collections::BTreeMap<[u8; 16], (u64, [u8; ENVELOPE_LEN], u64)> = dev.held.iter().map(|(tag, e, at)| (h16(e), (*tag, *e, *at))).collect();
+    let frag_now: std::collections::HashMap<[u8; 8], [u8; 32]> = dev.fragments.iter().map(|(k, f)| (*k, hash(&crate::persist::item::fragment(f)))).collect();
+    let chunk_now: std::collections::HashMap<[u8; 16], [u8; 32]> = dev.chunks.iter().map(|(k, c)| (*k, hash(&crate::persist::item::chunks(c)))).collect();
+    // pointers are immutable once created: presence only
+    let mut ptr_put: Vec<PointerRow> = Vec::new();
+    for (cid, p) in &dev.pointers {
+        if !dev.committed.pointers.contains(cid) {
+            let enc = crate::persist::item::pointer(p);
+            ptr_put.push((*cid, sealer.seal(rng, "pending_content", "ck_sealed", cid, &enc)?, p.content_len, p.count, p.conv, p.sender_account, p.sender_device));
+        }
+    }
+    let mut out_sealed = Vec::with_capacity(out.len());
+    for o in out {
+        out_sealed.push(match &o.ack_secret {
+            Some(a) => Some(sealer.seal(rng, "outbox", "ack_secret_sealed", &h16(&o.envelope), a)?),
+            None => None,
+        });
+    }
+    let committed = &dev.committed;
+    let (fragments, chunks, pointers, seen_setup) = (&dev.fragments, &dev.chunks, &dev.pointers, &dev.seen_setup);
     store.transaction(|tx, _| {
-        tx.execute("INSERT OR REPLACE INTO engine_state (id, blob_sealed, saved_ms) VALUES (1, ?1, ?2)", params![sealed, now_ms as i64])?;
+        tx.execute("INSERT OR REPLACE INTO engine_state (id, blob_sealed, saved_ms) VALUES (1, ?1, ?2)", params![sealed_rest, now_ms as i64])?;
+        for (id, setup, pa, pd, st, sealed, lr) in &sess_put {
+            tx.execute(
+                "INSERT OR REPLACE INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, last_recv_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)",
+                params![&id[..], &setup[..], &pa[..], &pd[..], st, sealed, *lr as i64, now_ms as i64],
+            )?;
+        }
+        for id in &sess_del {
+            tx.execute("DELETE FROM session WHERE session_id = ?1", params![&id[..]])?;
+        }
+        for (k, (tag, e, at)) in &held_now {
+            if !committed.held.contains(k) {
+                tx.execute("INSERT OR REPLACE INTO held_envelope (hash, envelope, arrived_ms, tag) VALUES (?1, ?2, ?3, ?4)", params![&k[..], &e[..], *at as i64, *tag as i64])?;
+            }
+        }
+        for k in committed.held.iter().filter(|k| !held_now.contains_key(*k)) {
+            tx.execute("DELETE FROM held_envelope WHERE hash = ?1", params![&k[..]])?;
+        }
+        for (k, h) in &frag_now {
+            if committed.fragments.get(k) != Some(h)
+                && let Some(f) = fragments.get(k)
+            {
+                tx.execute("DELETE FROM fragment WHERE object_id = ?1", params![&k[..]])?;
+                for (i, p) in &f.parts {
+                    tx.execute(
+                        "INSERT INTO fragment (object_id, idx, count, total_len, data, arrived_ms, obj, last_tag) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![&k[..], i64::from(*i), i64::from(f.count), i64::from(f.total_len), &p[..], f.arrived_ms as i64, i64::from(f.obj), f.last_tag as i64],
+                    )?;
+                }
+            }
+        }
+        for k in committed.fragments.keys().filter(|k| !frag_now.contains_key(*k)) {
+            tx.execute("DELETE FROM fragment WHERE object_id = ?1", params![&k[..]])?;
+        }
+        for (k, h) in &chunk_now {
+            if committed.chunks.get(k) != Some(h)
+                && let Some(c) = chunks.get(k)
+            {
+                tx.execute("DELETE FROM held_chunk WHERE content_id = ?1", params![&k[..]])?;
+                for (i, s) in &c.parts {
+                    tx.execute("INSERT INTO held_chunk (content_id, idx, data, arrived_ms) VALUES (?1, ?2, ?3, ?4)", params![&k[..], i64::from(*i), &s[..], c.arrived_ms as i64])?;
+                }
+            }
+        }
+        for k in committed.chunks.keys().filter(|k| !chunk_now.contains_key(*k)) {
+            tx.execute("DELETE FROM held_chunk WHERE content_id = ?1", params![&k[..]])?;
+        }
+        for (cid, sealed, len, count, conv, sa, sd) in &ptr_put {
+            tx.execute(
+                "INSERT OR REPLACE INTO pending_content (content_id, ck_sealed, content_hash, content_len, count, conv_id, sender_account, sender_device, flags, arrived_ms) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+                params![&cid[..], sealed, i64::from(*len), i64::from(*count), &conv[..], &sa[..], &sd[..], now_ms as i64],
+            )?;
+        }
+        for k in committed.pointers.iter().filter(|k| !pointers.contains_key(*k)) {
+            tx.execute("DELETE FROM pending_content WHERE content_id = ?1", params![&k[..]])?;
+        }
+        for k in seen_setup {
+            if !committed.seen_setup.contains(k) {
+                tx.execute("INSERT OR IGNORE INTO seen_setup (setup_id, until_ms) VALUES (?1, 0)", params![&k[..]])?;
+            }
+        }
+        for k in committed.seen_setup.iter().filter(|k| !seen_setup.contains(*k)) {
+            tx.execute("DELETE FROM seen_setup WHERE setup_id = ?1", params![&k[..]])?;
+        }
         for r in &rows {
             match r {
                 RowChange::Message { conv, id, node } => {
@@ -70,14 +231,39 @@ pub fn commit(store: &mut Store, dev: &mut Device, out: &[[u8; ENVELOPE_LEN]], n
                 }
             }
         }
-        for e in out {
-            tx.execute("INSERT INTO outbox (envelope, created_ms) VALUES (?1, ?2)", params![&e[..], now_ms as i64])?;
+        for (o, sealed) in out.iter().zip(&out_sealed) {
+            tx.execute(
+                "INSERT INTO outbox (envelope, to_account, to_device, created_ms, kind, conv_id, message_id, ack_secret_sealed, tag0, expiry_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    &o.envelope[..],
+                    o.to_account.as_ref().map(|a| a.to_vec()),
+                    o.to_device.as_ref().map(|a| a.to_vec()),
+                    now_ms as i64,
+                    i64::from(o.kind),
+                    o.conv_id.as_ref().map(|a| a.to_vec()),
+                    o.message_id.as_ref().map(|a| a.to_vec()),
+                    sealed,
+                    o.tag0.as_ref().map(|a| a.to_vec()),
+                    o.expiry_ms as i64
+                ],
+            )?;
         }
+        extra(tx)?;
         Ok(())
     })?;
+    // the commit succeeded: record what is now stored
+    stats.sessions_written = sess_put.len();
+    stats.sessions_deleted = sess_del.len();
+    stats.items_written = ptr_put.len();
+    dev.committed.sessions = sess_now;
+    dev.committed.held = held_now.keys().copied().collect();
+    dev.committed.fragments = frag_now;
+    dev.committed.chunks = chunk_now;
+    dev.committed.pointers = dev.pointers.keys().copied().collect();
+    dev.committed.seen_setup = dev.seen_setup.clone();
     store.note_key_deletion();
     store.maybe_checkpoint(now_ms)?;
-    Ok(blob.len())
+    Ok(stats)
 }
 
 /// The driver's tick (D10): runs `Device::tick`, commits what it purged, and so also runs a
@@ -111,6 +297,91 @@ pub fn release(store: &mut Store) -> Result<Vec<[u8; ENVELOPE_LEN]>, StoreError>
     Ok(out)
 }
 
+/// Reads the row-stored parts of the session layer (M3 decision 7) into `d`.
+fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
+    let sealer = store.sealer();
+    {
+        let mut st = store.conn().prepare("SELECT session_id, state_sealed FROM session ORDER BY session_id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        for row in rows {
+            let (id, sealed) = row?;
+            let id: [u8; 16] = arr(&id, "session_id")?;
+            let enc = sealer.open("session", "state_sealed", &id, &sealed)?;
+            let s = crate::state::decode(enc.expose_secret()).map_err(|_| StoreError::Corrupt("session state"))?;
+            d.committed.sessions.insert(id, hash(enc.expose_secret()));
+            d.sessions.push(s);
+        }
+    }
+    {
+        let mut st = store.conn().prepare("SELECT hash, envelope, arrived_ms, tag FROM held_envelope ORDER BY arrived_ms, rowid")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)))?;
+        for row in rows {
+            let (h, e, at, tag) = row?;
+            d.held.push((tag as u64, arr(&e, "held envelope")?, at as u64));
+            d.committed.held.insert(arr(&h, "held hash")?);
+        }
+    }
+    {
+        type FragRow = (Vec<u8>, i64, i64, i64, Vec<u8>, i64, i64, i64);
+        let mut st = store.conn().prepare("SELECT object_id, idx, count, total_len, data, arrived_ms, obj, last_tag FROM fragment ORDER BY object_id, idx")?;
+        let rows = st.query_map([], |r| -> Result<FragRow, hp_store::sql::Error> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+        })?;
+        for row in rows {
+            let (oid, idx, count, total, data, at, obj, last) = row?;
+            let oid: [u8; 8] = arr(&oid, "fragment object_id")?;
+            let f = d.fragments.entry(oid).or_insert_with(|| crate::device::FragState {
+                obj: obj as u8,
+                count: count as u8,
+                total_len: total as u16,
+                parts: Default::default(),
+                arrived_ms: at as u64,
+                last_tag: last as u64,
+            });
+            f.parts.insert(idx as u8, Box::new(arr(&data, "fragment data")?));
+        }
+        for (k, f) in &d.fragments {
+            d.committed.fragments.insert(*k, hash(&crate::persist::item::fragment(f)));
+        }
+    }
+    {
+        let mut st = store.conn().prepare("SELECT content_id, idx, data, arrived_ms FROM held_chunk ORDER BY content_id, idx")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, i64>(3)?)))?;
+        for row in rows {
+            let (cid, idx, data, at) = row?;
+            let cid: [u8; 16] = arr(&cid, "held chunk id")?;
+            let c = d.chunks.entry(cid).or_insert_with(|| crate::device::HeldChunks { arrived_ms: at as u64, parts: Default::default() });
+            c.parts.insert(idx as u16, Box::new(arr(&data, "held chunk")?));
+        }
+        for (k, c) in &d.chunks {
+            d.committed.chunks.insert(*k, hash(&crate::persist::item::chunks(c)));
+        }
+    }
+    {
+        let mut st = store.conn().prepare("SELECT content_id, ck_sealed FROM pending_content")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        for row in rows {
+            let (cid, sealed) = row?;
+            let cid: [u8; 16] = arr(&cid, "pending content_id")?;
+            let enc = sealer.open("pending_content", "ck_sealed", &cid, &sealed)?;
+            let p = crate::persist::item::pointer_from(enc.expose_secret()).map_err(|_| StoreError::Corrupt("pending pointer"))?;
+            d.pointers.insert(cid, p);
+            d.committed.pointers.insert(cid);
+        }
+    }
+    {
+        let mut st = store.conn().prepare("SELECT setup_id FROM seen_setup")?;
+        let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        for row in rows {
+            let k: [u8; 16] = arr(&row?, "seen_setup")?;
+            d.seen_setup.insert(k);
+            d.committed.seen_setup.insert(k);
+        }
+    }
+    d.rebuild_hints();
+    Ok(())
+}
+
 fn arr<const N: usize>(v: &[u8], what: &'static str) -> Result<[u8; N], StoreError> {
     <[u8; N]>::try_from(v).map_err(|_| StoreError::Corrupt(what))
 }
@@ -123,7 +394,15 @@ pub fn load(store: &Store, dik: XWingSecretKey, spk_id: u32, spk: XWingSecretKey
         Err(e) => return Err(e.into()),
     };
     let blob = store.sealer().open(TABLE, COLUMN, &ROW, &sealed)?;
-    let mut d = Device::load(blob.expose_secret(), dik, spk_id, spk).map_err(|_| StoreError::Corrupt("engine_state"))?;
+    let rest = blob.expose_secret();
+    let mut d = if rest.first() == Some(&0x04) {
+        let mut d = Device::load_rest(rest, dik, spk_id, spk).map_err(|_| StoreError::Corrupt("engine_state"))?;
+        load_rows(store, &mut d)?;
+        d
+    } else {
+        // an M1 database (0x03, everything in the blob): load it; the next commit writes rows
+        Device::load(rest, dik, spk_id, spk).map_err(|_| StoreError::Corrupt("engine_state"))?
+    };
     {
         let mut st = store.conn().prepare("SELECT hash, seen_ms FROM seen_envelope")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
