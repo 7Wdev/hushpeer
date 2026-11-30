@@ -741,7 +741,7 @@ T3: with independent carriers, coded delivery needs 1.03–1.06× the file size 
 | Adversary | Outcome |
 |---|---|
 | Records all traffic today, has a quantum computer later | Learns no content: every key agreement is hybrid ML-KEM-768 + X25519, at link, circuit, session and ratchet level. |
-| Bluetooth/Wi-Fi eavesdropper nearby | Sees fixed-size encrypted frames between rotating identifiers. Learns that Hushpeer devices are present. |
+| Bluetooth/Wi-Fi eavesdropper nearby, or LAN observer | Sees fixed-size encrypted frames (on QUIC links, 1 252 B datagrams with the inner packet length masked) between rotating identifiers. Learns that Hushpeer devices are present, and how many datagrams flow and when (no cover traffic on LAN or radio links). |
 | Malicious mesh relay or mailbox | Cannot read, forge or attribute bundles. Can drop them (countered by multi-copy and multiple mailboxes), can learn which neighbour accepts a given tag for one epoch, can track a tag it has seen for up to 4 days, and can recognise a device it connects to twice within one hour by its interest filter. A carrier can look up which relay serves a bundle's tags (not the recipient's own address). Can tell a ratchet message from a session-setup fragment or a content chunk, and a multi-bundle object's size to 370 B (M1; M2 revisits). |
 | Malicious internet relay / anchor | Sees its clients' IPs and opaque tags; one hop of a circuit. Guard + exit collusion links sender and recipient. |
 | DHT observer | Sees IPs publishing and fetching opaque rotating keys. Can enumerate relay IPs (public by design). Cannot enumerate users or the social graph without `addr_key`s. |

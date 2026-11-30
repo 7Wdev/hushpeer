@@ -1,0 +1,19 @@
+[package]
+name = "quic-lan"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Spike S6 (docs/briefs/M3-link-node-api.md step 0). Outside the workspace.
+[workspace]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging", "tls12"] }
+mdns-sd = "0.13"
+rand = "0.8"
+bytes = "1"
+
+[profile.release]
+opt-level = 3
