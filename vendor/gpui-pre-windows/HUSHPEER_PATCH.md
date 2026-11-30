@@ -62,8 +62,11 @@ hosts were not reachable from the build environment.
 The first Windows run showed every right-to-left line (Arabic or Hebrew chat bubbles, styled
 messages, the composer) empty, while left-to-right lines containing Arabic were fine. DirectWrite
 aligns a right-to-left paragraph to the right edge of its layout box, and GPUI creates every
-layout with an infinite width, so the glyphs sat at x = +inf; shrinking the box afterwards from
-`GetMetrics` evidently did not rescue it.
+layout with an infinite width, so the glyphs sat at x = +inf. Shrinking the box afterwards did
+not rescue it: measured on a GitHub Windows runner (`rtl_layout_box_diagnostics`, run
+46468875962), an infinite box reports `left = inf`, `widthIncludingTrailingWhitespace = NaN` and
+the first character at x = inf, so there is no width to shrink to; a 65536 px box reports the
+right width (32.06 px for "سلام" at 16 px) and the first character at x = 65536.
 
 - `layout_directed_line` (the former body of `layout_line_without_separators`) creates a
   right-to-left layout in a finite box (`RTL_LAYOUT_BOX_WIDTH`, 65536) and then shrinks it to the
@@ -82,9 +85,9 @@ layout with an infinite width, so the glyphs sat at x = +inf; shrinking the box 
 Type-checked with `cargo check -p gpui-pre-windows --target x86_64-pc-windows-msvc --tests` on
 Linux. First Windows run (owner, test build 1, 2026-11-30): the app starts and renders, the
 runtime-compiled shaders work, left-to-right lines containing Arabic are correct, right-to-left
-lines were empty (third change). **The third change and the tests have not run on Windows yet**:
-run `cargo test -p gpui-pre-windows -- --nocapture` there (or the CI workflow) and look at the
-composer with Arabic and Hebrew input.
+lines were empty (third change). With the third change: all 22 tests of this crate pass on a
+GitHub Windows runner (`.github/workflows/windows-text.yml`, run 46468875962), and the owner's
+test build 2 shows Arabic styled text.
 
 ## Updating GPUI
 
