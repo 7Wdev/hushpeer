@@ -853,7 +853,7 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `TAG_LISTEN_EPOCHS` | 4 (current + 3) | `BUNDLE_MAX_LIFETIME` | 72 h (30 d in mailboxes) |
 | `SPRAY_COPIES` / `_PRIORITY` | 8 / 12 | `LIVE_HORIZON` | 2 links |
 | `FILTER_BITS` / `FILTER_HASHES` | 32 768 / 4 | `FILTER_SALT_PERIOD` | 1 h |
-| `HEARD_BITS` / on S links | 16 384 / 8 192 | `HEARD_BUCKET` / count / useful | 30 min / 4 / 2 |
+| `HEARD_BITS` (every link, unfolded; M2 G3) | 32 768 | `HEARD_BUCKET` / count / useful | 30 min / 4 / 2 |
 | `FOCUS_MARGIN` | 0 buckets | `REACH_SATURATION` | 50% fill |
 | `NODE_KEY_ROTATION` | 15 min radio, 24 h internet | `HLINK_TICKET_LIFETIME` | 24 h |
 | `POSTAGE_BITS_MSG` / `_SYMBOL` | 22 / 16 | `RELAY_STORE_DEFAULT` | 200 MB |
@@ -906,6 +906,7 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `REACH_MIN_INTERVAL` | 20 s | `PROBE_TIMEOUT` | 2 s |
 | `MIX_DELAY_MIN` / `_MAX` | 200 ms / 2 s | `TOKEN_BURST` / `_RATE_M` / `_RATE_S` | 64 / 8 per s / 2 per s |
 | `OWN_STORE_MAX` | 50 MB | `STORE_ITEM_OVERHEAD` | 64 B |
+| `SUMMARY_RELEASED_S` | 6 h (released ids kept in the summary vector; M2 G1) | | |
 | `ROUTE_MSG_PARTS_MAX` | 64 | `POSITION_SET_DENSE_MAX` | 4 096 B |
 
 The last eight rows were added with M2 (`docs/spec/M2-route-sim.md` §13); the seven before them with M1b (`docs/spec/M1b-session.md` §14); the ten rows before them with M1a (`docs/spec/M1a-store-and-identity.md` §12).
