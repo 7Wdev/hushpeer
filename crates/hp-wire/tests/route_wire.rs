@@ -90,6 +90,18 @@ fn position_sets() {
     bad[3] ^= 1;
     assert!(PositionSet::decode(&bad).is_err(), "dense count");
     assert!(PositionSet::new(13, vec![1 << 13]).is_err());
+    // non-canonical form (fuzzer finding, M2): a dense set of 10 positions in 2^10 bits, where the
+    // rule chooses Golomb-Rice, is rejected; its canonical form decodes
+    let mut dense = vec![0x01, 10, 0, 10];
+    let mut bm = vec![0u8; 128];
+    bm[15] = 0x7A;
+    bm[111] = 0x80;
+    bm[127] = 0xCC;
+    dense.extend_from_slice(&bm);
+    assert!(PositionSet::decode(&dense).is_err(), "non-canonical dense form");
+    let canon = PositionSet::from_bitmap(10, &bm).unwrap();
+    assert_eq!(canon.encode()[0], 0x00);
+    assert_eq!(PositionSet::decode(&canon.encode()).unwrap(), canon);
 }
 
 #[test]

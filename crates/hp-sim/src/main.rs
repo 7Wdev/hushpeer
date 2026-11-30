@@ -51,7 +51,7 @@ fn main() {
         let t = Instant::now();
         let m = Sim::new(c).run();
         let secs = t.elapsed().as_secs_f64();
-        line(&format!("scale: {devices} devices, area {:.0} m, {} msgs", 2000.0 * k, 400 * devices / 200), &[m.clone()], secs);
+        line(&format!("scale: {devices} devices, area {:.0} m, {} msgs", 2000.0 * k, 400 * devices / 200), std::slice::from_ref(&m), secs);
         println!(
             "    contacts {}  mean B/contact {:.0}  p95 {}  interest mean {} B max {} B  sketch reply max {} B  sketch fill {:.1}%  undelivered {:?}",
             m.contacts,
@@ -76,7 +76,7 @@ fn main() {
         c.wire_tap = false;
         let t = Instant::now();
         let m = Sim::new(c).run();
-        line("check 4: relay quota 64 bundles, 20 symbol bundles per step", &[m.clone()], t.elapsed().as_secs_f64());
+        line("check 4: relay quota 64 bundles, 20 symbol bundles per step", std::slice::from_ref(&m), t.elapsed().as_secs_f64());
         println!("    evicted: {} message bundles, {} symbol bundles; message evictions while a symbol was held: {}; quota violations {}", m.evicted_msgs, m.evicted_symbols, m.evict_violations, m.quota_violations);
         return;
     }
@@ -111,6 +111,8 @@ fn main() {
     let d_exact = args.iter().any(|a| a == "--diag-exact-summary");
     // case D keeps the last copy in production (F2 (7)); --diag-drop-last restores the old rule
     let d_keep = !args.iter().any(|a| a == "--diag-drop-last");
+    // F3 is production; --no-f3 shows the rule without it
+    let g_token = !args.iter().any(|a| a == "--no-f3");
     println!(
         "{:<52} {:>7} {:>7} {:>7} {:>6} {:>8} {:>7} {:>6} {:>6} {:>6} {:>5} {:>6}",
         "scenario", "deliv", "med min", "tx/msg", "fp/msg", "B/cont", "p95 B", "fill", "tokref", "quota", "tap", "time"
@@ -133,13 +135,14 @@ fn main() {
                     c.diag_tbf = d_tbf;
                     c.diag_exact = d_exact;
                     c.diag_keep_last = d_keep;
+                    c.g_costs_token = g_token;
                     Sim::new(c).run()
                 };
                 let ms: Vec<Metrics> = std::thread::scope(|sc| {
                     let hs: Vec<_> = seeds.iter().map(|&s| sc.spawn(move || run(s))).collect();
                     hs.into_iter().map(|h| h.join().expect("seed thread")).collect()
                 });
-                let name = format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" };
+                let name = format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" };
                 line(&name, &ms, t.elapsed().as_secs_f64());
                 for (s, m) in seeds.iter().zip(&ms) {
                     let cases: Vec<String> = m.tx_by_case.iter().map(|(k, v)| format!("{k} {:.2}", *v as f64 / m.msgs as f64)).collect();

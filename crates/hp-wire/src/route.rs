@@ -151,14 +151,19 @@ impl PositionSet {
         w.finish()
     }
 
+    /// Spec §3.4's form rule: Golomb-Rice iff `7 + len < 4 + 2^b/8` (and within the size cap).
+    fn gr_is_canonical(&self, stream_len: usize) -> bool {
+        let dense_len = (1usize << self.log2_bits) / 8;
+        7 + stream_len < 4 + dense_len && stream_len <= POSITION_SET_DENSE_MAX
+    }
+
     /// Spec §3.4: Golomb-Rice if `7 + len < 4 + 2^b/8`, else dense.
     pub fn encode(&self) -> Vec<u8> {
         let n = self.positions.len();
         let r = rice_parameter(n, self.log2_bits);
         let stream = self.gr_stream(r);
-        let dense_len = (1usize << self.log2_bits) / 8;
         let mut v = Vec::new();
-        if 7 + stream.len() < 4 + dense_len && stream.len() <= POSITION_SET_DENSE_MAX {
+        if self.gr_is_canonical(stream.len()) {
             v.push(FORM_GR);
             v.push(self.log2_bits);
             v.extend_from_slice(&(n as u16).to_be_bytes());
@@ -193,6 +198,11 @@ impl PositionSet {
                 let s = Self::from_bitmap(b, bm)?;
                 if s.positions.len() != n {
                     return Err(oor(Field::PositionCount, at + 2));
+                }
+                // canonical form only: dense where the rule chooses Golomb-Rice is rejected
+                // (a fuzzer finding, M2)
+                if s.gr_is_canonical(s.gr_stream(rice_parameter(n, b)).len()) {
+                    return Err(oor(Field::PositionForm, at));
                 }
                 Ok(s)
             }
@@ -246,7 +256,12 @@ impl PositionSet {
                         return Err(WireError::new(ErrorKind::PaddingNonZero, sat + len - 1));
                     }
                 }
-                Ok(Self { log2_bits: b, positions: out })
+                let s = Self { log2_bits: b, positions: out };
+                // canonical form only: Golomb-Rice where the rule chooses dense is rejected
+                if !s.gr_is_canonical(len) {
+                    return Err(oor(Field::PositionForm, at));
+                }
+                Ok(s)
             }
             _ => Err(oor(Field::PositionForm, at)),
         }

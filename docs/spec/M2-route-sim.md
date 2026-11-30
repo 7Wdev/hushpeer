@@ -340,7 +340,8 @@ L  live      some tag ∈ B.R1, B.R1 not saturated (fill ≤ REACH_SATURATION), 
 G  gateway   B.uplink, no tag of x matched D or L on any current neighbour of A,
              (B unmetered or no unmetered uplink neighbour is connected), A has not G'd this
              bundle_id before (E2: once per carrier, not per copy), not mine(x)
-               → send x with copies 1;  record bundle_id as uplinked
+               → send x with copies 1;  record bundle_id as uplinked;
+                 x.copies > 1 ? x.copies −= 1 : keep   (F3: G costs a spray token)
 R  spray     x.copies > 1  and not mine(x)
                → give = floor(x.copies / 2);  send x with copies = give;  x.copies −= give
 F  focus     x.copies = 1  and not mine(x)
@@ -731,3 +732,5 @@ Results are reported in `docs/reports/M2.md`. The production code changes only a
 | (7) case D keeps the last copy | 98.2 % | 32.0 |
 
 Under the fixed decision rule, **(7) is the production rule for case D** (§7.2): a carrier keeps its last copy after a case-D hand-over until it sees the ack or the copy expires. (5) did not close the gap, so ALGORITHMS §2's four-bucket sketch stays. The diagnostics (5) and (6) remain sim-only switches.
+
+**F3** (appended to `docs/spec/M2-run2-answers.md`). With (7), 30 % online cost 28.8 tx/msg, over the ≤ 25 gate, so case G now costs a spray token (§7.2): `copies − 1` while above 1, the last copy never dropped. 30 % online: 99.6 % / 28.8 without F3, 99.5 % / 26.4 with it. It still misses ≤ 25, which is reported, not tuned further.
