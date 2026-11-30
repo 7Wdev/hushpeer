@@ -39,6 +39,9 @@ the sent message.
   input width, with one line of hysteresis, so it never undoes itself. Tools spring to their
   slots one after another and the bar's height springs at every new line (Material 3 Expressive
   springs, `TOOL_SPRING`, `BAR_SPRING`).
+  Holding a tool keeps the Material button-group effect in every layout: it grows and its
+  neighbours give way across its row and along its column (`toolbar_grid_deltas`, an
+  owner-approved addition to `vendor/gpui-kit-material`, see its `HUSHPEER_PATCH.md`).
 - `crates/hushpeer-ui/src/paragraph.rs`, `BidiParagraph`: plain text containing right-to-left
   letters. GPUI's own wrapper assumes glyphs advance left to right and garbles wrapped RTL lines on
   every platform, so this element breaks lines itself (logical order), shapes each line with a

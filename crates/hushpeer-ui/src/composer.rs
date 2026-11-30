@@ -20,6 +20,7 @@ use gpui::{prelude::*, *};
 use gpui_base::{Easing, Transition, transition};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
+use gpui_kit_material::components::toolbar_grid_deltas;
 use gpui_kit_material::motion::{self, MotionToken, Spring};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::{blend, color};
@@ -2032,6 +2033,30 @@ fn render_normal_floating_toolbar(
         input.set_max_lines(max_lines, cx);
     });
 
+    // Button-group press effect (Material 3 Expressive) in every layout: the held tool grows
+    // and its neighbours give way, across its row and along its column.
+    let pressed = app.composer_tool_probes.iter().take(n).position(|probe| probe.get());
+    let press: Vec<(f32, f32)> = toolbar_grid_deltas(n, cols, pressed, PRESS_RATIO)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (dw, dh))| {
+            let w_id = SharedString::from(format!("composer-tool-dw-{i}"));
+            let h_id = SharedString::from(format!("composer-tool-dh-{i}"));
+            (
+                motion::token_value(w_id, dw, MotionToken::FastSpatial, window, cx),
+                motion::token_value(h_id, dh, MotionToken::FastSpatial, window, cx),
+            )
+        })
+        .collect();
+    // Where the press moves each slot: the growth of the tools before it in its row (to its
+    // left) and in its column (below it).
+    let press_shift = |i: usize| {
+        let (row, col) = (i / cols, i % cols);
+        let dx: f32 = (0..col).filter_map(|c| press.get(row * cols + c)).map(|d| d.0).sum();
+        let dy: f32 = (0..row).filter_map(|r| press.get(r * cols + col)).map(|d| d.1).sum();
+        (dx, dy)
+    };
+
     // Each tool springs to its slot, one after another: the far end leads when folding up and
     // the `+` end leads when unfolding.
     let folding_up = rows > 1;
@@ -2042,24 +2067,33 @@ fn render_normal_floating_toolbar(
             let motion = tool_motion.clone().delay(Duration::from_millis(28 * order as u64));
             let x = transition(SharedString::from(format!("composer-tool-x-{i}")), x, motion.clone(), window, cx);
             let y = transition(SharedString::from(format!("composer-tool-y-{i}")), y, motion, window, cx);
-            (x, y)
+            let (dx, dy) = press_shift(i);
+            (x + dx, y + dy)
         })
         .collect();
+    let size_of = |i: usize| {
+        let (dw, dh) = press.get(i).copied().unwrap_or((0.0, 0.0));
+        (TOOL_SLOT + dw, TOOL_SLOT + dh)
+    };
     // The bar never cuts off a tool still on its way: it is at least as big as the tools are now.
-    let bar_h = slots.iter().fold(bar_h, |h, &(_, y)| h.max(y + TOOL_SLOT));
-    let tools_w = slots.iter().fold(tools_w, |w, &(x, _)| w.max(x + TOOL_SLOT));
+    let bar_h = slots.iter().enumerate().fold(bar_h, |h, (i, &(_, y))| h.max(y + size_of(i).1));
+    let tools_w = slots.iter().enumerate().fold(tools_w, |w, (i, &(x, _))| w.max(x + size_of(i).0));
     let mut tool_layer = div().relative().flex_shrink_0().w(px(tools_w)).h(px(bar_h));
-    for (tool, (x, y)) in tools.into_iter().zip(slots) {
+    for (i, (tool, (x, y))) in tools.into_iter().zip(slots).enumerate() {
+        let (w, h) = size_of(i);
+        let (dw, dh) = press.get(i).copied().unwrap_or((0.0, 0.0));
+        let probe = app.composer_tool_probes.get(i).cloned().unwrap_or_default();
         tool_layer = tool_layer.child(
             div()
                 .absolute()
                 .left(px(x))
                 .bottom(px(y))
-                .size(px(TOOL_SLOT))
+                .w(px(w))
+                .h(px(h))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(tool),
+                .child(tool.press_group(probe, dw, dh)),
         );
     }
 
@@ -2168,6 +2202,9 @@ fn render_normal_floating_toolbar(
         .child(div().pb(px(4.0)).child(action_fab))
         .into_any_element()
 }
+
+/// How much a held tool grows, as a fraction of its pill (`ToolbarButtonGroup`'s default).
+const PRESS_RATIO: f32 = 0.26;
 
 /// One tool slot of the composer's floating toolbar, and the gap between slots.
 const TOOL_SLOT: f32 = 48.0;
@@ -3077,6 +3114,25 @@ mod toolbar_layout_tests {
         assert_eq!(tools_extent(4, 1), (4.0 * TOOL_SLOT + 3.0 * TOOL_GAP, TOOL_SLOT));
         assert_eq!(tools_extent(3, 2), (2.0 * TOOL_SLOT + TOOL_GAP, 2.0 * TOOL_SLOT + TOOL_GAP));
         assert_eq!(tools_extent(4, 4), (TOOL_SLOT, 4.0 * TOOL_SLOT + 3.0 * TOOL_GAP));
+    }
+
+    #[test]
+    fn a_held_tool_grows_across_its_row_and_along_its_column() {
+        use gpui_kit_material::components::toolbar_grid_deltas;
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        // Row of four: as the kit's ToolbarButtonGroup (40 dp pill, ratio 0.26).
+        let row = toolbar_grid_deltas(4, 4, Some(1), super::PRESS_RATIO);
+        assert!(close(row[1].0, 10.4) && close(row[0].0, -5.2) && close(row[2].0, -5.2));
+        assert!(row.iter().all(|d| d.1 == 0.0) && row[3] == (0.0, 0.0));
+        // Column of four: the same morph in height.
+        let column = toolbar_grid_deltas(4, 1, Some(3), super::PRESS_RATIO);
+        assert!(close(column[3].1, 10.4) && close(column[2].1, -10.4));
+        assert!(column.iter().all(|d| d.0 == 0.0));
+        // Grid: both ways; every row and column keeps its length; the diagonal tool stays.
+        let grid = toolbar_grid_deltas(4, 2, Some(0), super::PRESS_RATIO);
+        assert!(close(grid[0].0 + grid[1].0, 0.0) && close(grid[0].1 + grid[2].1, 0.0));
+        assert!(grid[0].0 > 0.0 && grid[0].1 > 0.0 && grid[3] == (0.0, 0.0));
+        assert!(toolbar_grid_deltas(4, 2, None, super::PRESS_RATIO).iter().all(|d| *d == (0.0, 0.0)));
     }
 
     #[test]

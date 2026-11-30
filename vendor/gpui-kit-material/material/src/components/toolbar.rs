@@ -192,6 +192,8 @@ pub struct ToolbarButton {
     tonal_pill: bool,
     compact_target: bool,
     width_delta: f32,
+    /// Hushpeer: height change in a press group laid out in rows and columns.
+    height_delta: f32,
     press_probe: Option<Rc<Cell<bool>>>,
 }
 
@@ -218,6 +220,7 @@ impl ToolbarButton {
             tonal_pill: false,
             compact_target: false,
             width_delta: 0.,
+            height_delta: 0.,
             press_probe: None,
         }
     }
@@ -239,6 +242,7 @@ impl ToolbarButton {
             tonal_pill: false,
             compact_target: false,
             width_delta: 0.,
+            height_delta: 0.,
             press_probe: None,
         }
     }
@@ -306,6 +310,62 @@ impl ToolbarButton {
     }
 }
 
+impl ToolbarButton {
+    /// Hushpeer: joins a press group whose layout the caller owns (a row, a grid or a column).
+    /// `probe` reports while this button is held; `width_delta` and `height_delta` (dp) grow or
+    /// shrink its pill and target from their rest size. [`toolbar_grid_deltas`] computes them
+    /// as [`ToolbarButtonGroup`] does along a row, and along columns too.
+    pub fn press_group(mut self, probe: Rc<Cell<bool>>, width_delta: f32, height_delta: f32) -> Self {
+        self.press_probe = Some(probe);
+        self.width_delta = width_delta;
+        self.height_delta = height_delta;
+        self.compact_target = true;
+        self
+    }
+}
+
+/// Hushpeer: press-group deltas for `count` buttons laid out row by row in `cols` columns.
+/// The pressed button grows by the same amount as in [`ToolbarButtonGroup`]; its neighbours in
+/// the same row give way in width and its neighbours in the same column in height, so every
+/// row and every column keeps its length. Returns `(width_delta, height_delta)` per button.
+pub fn toolbar_grid_deltas(count: usize, cols: usize, pressed: Option<usize>, ratio: f32) -> Vec<(f32, f32)> {
+    let cols = cols.max(1);
+    let mut deltas = vec![(0., 0.); count];
+    let Some(pressed) = pressed.filter(|&i| i < count) else {
+        return deltas;
+    };
+    let (row, col) = (pressed / cols, pressed % cols);
+    let at = |r: usize, c: usize| (c < cols).then(|| r * cols + c).filter(|&i| i < count);
+    let max_give = (PILL - 26.).max(0.);
+    let grow = |neighbours: &[usize]| {
+        let wanted = (PILL * ratio.clamp(0., 0.45)).min(max_give * neighbours.len() as f32);
+        (wanted, wanted / neighbours.len().max(1) as f32)
+    };
+    let across: Vec<usize> = [col.checked_sub(1).and_then(|c| at(row, c)), at(row, col + 1)]
+        .into_iter()
+        .flatten()
+        .collect();
+    if !across.is_empty() {
+        let (wanted, share) = grow(&across);
+        deltas[pressed].0 = wanted;
+        for i in across {
+            deltas[i].0 = -share;
+        }
+    }
+    let along: Vec<usize> = [row.checked_sub(1).and_then(|r| at(r, col)), at(row + 1, col)]
+        .into_iter()
+        .flatten()
+        .collect();
+    if !along.is_empty() {
+        let (wanted, share) = grow(&along);
+        deltas[pressed].1 = wanted;
+        for i in along {
+            deltas[i].1 = -share;
+        }
+    }
+    deltas
+}
+
 /// Whether a button is held, for the pressed shape morph.
 #[derive(Default)]
 struct Held(bool);
@@ -369,8 +429,10 @@ impl RenderOnce for ToolbarButton {
         });
         let radius = rem(radius_px);
         let pill_w = (PILL + self.width_delta).max(24.);
+        let pill_h = (PILL + self.height_delta).max(24.);
         let target_base = if self.compact_target { PILL + 2. } else { TARGET };
         let target_w = (target_base + self.width_delta).max(26.);
+        let target_h = (TARGET + self.height_delta).max(26.);
         let focus = window
             .use_keyed_state((self.id.clone(), "toolbar-focus"), cx, |_, cx| {
                 cx.focus_handle()
@@ -413,7 +475,7 @@ impl RenderOnce for ToolbarButton {
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .h(rem(PILL))
+            .h(rem(pill_h))
             .when(is_label, |pill| {
                 pill.px(rem(LABEL_PADDING))
                     .gap(rem(LABEL_GAP))
@@ -469,7 +531,7 @@ impl RenderOnce for ToolbarButton {
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .h(rem(TARGET))
+            .h(rem(target_h))
             .when(is_label, |b| b.min_w(rem(TARGET)))
             .when(!is_label, |b| b.w(rem(target_w)).min_w(px(0.)))
             .when(live, |button| {
