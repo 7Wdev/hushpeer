@@ -327,6 +327,8 @@ pub struct HushpeerApp {
     pub direction_prior_key: Option<(ConvId, usize)>,
     /// Rows the composer's tool buttons are arranged in (1: a row, 2: a grid, more: a column).
     pub composer_tool_rows: std::cell::Cell<usize>,
+    /// Preview only: show page `n` of the style matrix instead of the app (`style_matrix.rs`).
+    pub style_matrix_page: Option<usize>,
     pub rendered_counter: Rc<Cell<usize>>,
     pub last_viewport_w: f32,
     pub last_viewport_h: f32,
@@ -541,6 +543,7 @@ impl HushpeerApp {
             string_cache: SharedStringCache::with_default_capacity(),
             direction_prior_key: None,
             composer_tool_rows: std::cell::Cell::new(1),
+            style_matrix_page: None,
             rendered_counter: Rc::new(Cell::new(0)),
             last_viewport_w: 1220.0,
             last_viewport_h: 800.0,
@@ -2537,6 +2540,9 @@ impl HushpeerApp {
 impl Render for HushpeerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         motion::set_motion_scheme(MotionScheme::Expressive);
+        if let Some(page) = self.style_matrix_page {
+            return crate::style_matrix::render_style_matrix(page);
+        }
 
         let vp = window.viewport_size();
         self.last_viewport_w = f32::from(vp.width).max(320.0);

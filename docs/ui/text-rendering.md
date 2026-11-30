@@ -1,7 +1,8 @@
 # UI text rendering: scripts, right-to-left text and styled messages
 
-Status: built 2026-11-30 (UI session, owner request). Linux rendering verified headless with
-screenshots; Windows type-checked only, **not yet run on Windows**.
+Status: built 2026-11-30 (UI session, owner requests). Linux rendering verified headless with
+screenshots. Windows: the patched DirectWrite tests pass on a GitHub Windows runner and the
+owner has run test builds; the 2026-11-30 style and composer changes are not yet seen on Windows.
 
 ## Rule: text stays in logical order
 
@@ -29,8 +30,15 @@ the sent message.
 
 - `crates/hushpeer-ui/src/bidi.rs`: intended paragraph direction (`bidi_intent`) and the
   conversation prior.
-- `crates/hushpeer-ui/src/smart_input.rs`, `SmartInput`: the composer editor (grows to 6 lines,
-  then scrolls; bidi-aware caret; IME, clipboard, undo; diacritic-by-diacritic Backspace).
+- `crates/hushpeer-ui/src/smart_input.rs`, `SmartInput`: the composer editor (grows line by line,
+  then scrolls; bidi-aware caret; IME, clipboard, undo; diacritic-by-diacritic Backspace). It also
+  counts its lines at other widths (`set_width_probes`) for the toolbar below.
+- `crates/hushpeer-ui/src/composer.rs`, floating toolbar: the tools fold to give the text room,
+  one row up to two lines, a 2 × 2 grid from three lines (`GRID_LINES`), one column from six
+  (`COLUMN_LINES`), where the input shows up to eight lines. Each layout is judged at its own
+  input width, with one line of hysteresis, so it never undoes itself. Tools spring to their
+  slots one after another and the bar's height springs at every new line (Material 3 Expressive
+  springs, `TOOL_SPRING`, `BAR_SPRING`).
 - `crates/hushpeer-ui/src/paragraph.rs`, `BidiParagraph`: plain text containing right-to-left
   letters. GPUI's own wrapper assumes glyphs advance left to right and garbles wrapped RTL lines on
   every platform, so this element breaks lines itself (logical order), shapes each line with a
@@ -44,6 +52,7 @@ the sent message.
   normal style, so they are never italicised or emboldened.
 - `crates/hushpeer-ui/src/funky_type.rs`: the 12 styles. Containers (Neon tube, Mono stamp, Ribbon
   pill, Editorial rules, Brush swash) are drawn here; glyph effects are in `fx_text.rs`.
+- `crates/hushpeer-ui/src/style_matrix.rs`: preview-only page with every style in every language.
 - `crates/hushpeer-ui/src/lib.rs`: `FontTable`, `font_candidates(script, role)`, `fx_font(style,
   script)`. One typeface per (script, role): Display, Serif, Script, Mono. Candidates list Windows,
   then macOS/iOS, then Linux/Android (Noto) names; the first installed wins.
@@ -52,40 +61,63 @@ the sent message.
 
 ## Bundled styled-text fonts
 
-`crates/hushpeer-ui/assets/fonts/fx/` (2.8 MB, 21 files; `build.py`, `PROVENANCE.md`, OFL texts in
-`licenses/`): 18 style faces and 3 mark-complete faces for rare diacritics. One matched family per style, so a style has the same vibe on every platform and in
-Latin, Cyrillic, Hebrew and Arabic (Persian, Urdu and Kurdish use the Arabic faces):
+`crates/hushpeer-ui/assets/fonts/fx/` (57 fonts, 7.1 MB; `build.py`, `PROVENANCE.md`, OFL texts in
+`licenses/`): one matched family per style, so a style has the same vibe on every platform and in
+every bundled script (Persian, Urdu and Kurdish use the Arabic faces; Hindi, Marathi and Nepali
+the Devanagari ones). Updated 2026-11-30 after the owner found mismatches (Wave in Arabic, Retro
+sizes, light Indic text):
 
-| Style | Latin | Cyrillic | Hebrew | Arabic |
-|---|---|---|---|---|
-| Slant, 3D Pop, Wave | Barlow Black Italic | Rubik Black Italic | Rubik Black Italic | Kufam Black Italic |
-| Neon, Sticker, Rainbow | Fredoka Bold | Rubik Black | Fredoka Bold | Baloo Bhaijaan 2 ExtraBold |
-| Ribbon | Bricolage Grotesque ExtraBold | Rubik Black | Rubik Black | Baloo Bhaijaan 2 ExtraBold |
-| Brush | Pacifico | Pacifico | Playpen Sans Hebrew ExtraBold | Aref Ruqaa Bold |
-| Editorial | Playfair Display Bold | Playfair Display Bold | Frank Ruhl Libre Bold | Amiri Bold |
-| Retro | Anton | Rubik Black | Karantina Bold | Lalezar |
-| Mono | IBM Plex Mono Bold | IBM Plex Mono Bold | IBM Plex Sans Hebrew Bold | IBM Plex Sans Arabic Bold |
-| Glitch | Handjet (pixel) | Handjet | Handjet | Handjet |
+| Style | Latin | Cyrillic | Greek | Hebrew | Arabic | Devanagari | Bengali | Tamil | Thai |
+|---|---|---|---|---|---|---|---|---|---|
+| Slant, 3D Pop, Wave | Barlow Black It. | Rubik Black It. | Fira Sans Black It. | Rubik Black It. | Kufam Black It. | Noto Sans Black | Noto Sans Black | Noto Sans Black | Kanit Black It. |
+| Neon, Sticker, Rainbow | Fredoka Bold | M+ Rounded ExtraBold | M+ Rounded ExtraBold | Fredoka Bold | Baloo Bhaijaan 2 | Baloo 2 | Baloo Da 2 | Baloo Thambi 2 | Mali Bold |
+| Ribbon | Bricolage ExtraBold | Rubik Black | M+ Rounded ExtraBold | Rubik Black | Baloo Bhaijaan 2 | Baloo 2 | Baloo Da 2 | Baloo Thambi 2 | Mali Bold |
+| Brush | Pacifico | Pacifico | Playpen Sans | Playpen Sans Hebrew | Aref Ruqaa | Kalam Bold | Galada | Kavivanar | Sriracha |
+| Editorial | Playfair Display | Playfair Display | Noto Serif Display | Frank Ruhl Libre | Amiri Bold | Noto Serif | Noto Serif | Noto Serif | Noto Serif |
+| Retro | Anton | Oswald Bold | Fira Sans Extra Cond. Black | Karantina Bold | Changa ExtraBold | Noto Sans Ext. Cond. Black | same | same | same |
+| Mono | IBM Plex Mono | IBM Plex Mono | JetBrains Mono | IBM Plex Sans Hebrew | IBM Plex Sans Arabic | IBM Plex Sans Devanagari | Noto Sans Bold | Noto Sans Bold | IBM Plex Sans Thai |
+| Glitch | Handjet (pixel) | Handjet | Handjet | Handjet | Handjet | Retro face | Retro face | Retro face | Retro face |
 
-(Bundled under "Hushpeer ..." family names; see `PROVENANCE.md`.) Other scripts use the device's
-fonts from `FontTable`. Each bundled face is one static instance marked Regular, and is requested
-at weight 400, upright: asking for another weight would make DirectWrite synthesise bold or make
-cosmic-text skip the face.
+Georgian, Armenian and Ethiopic have a Noto Sans Black face for every heavy style (condensed for
+Retro; Armenian Glitch uses Handjet); their Brush, Editorial and Mono, and Chinese, Japanese,
+Korean and the remaining scripts, use the device's fonts from `FontTable` (CJK fonts are too large
+to bundle). Bundled faces carry Latin (core Latin for the non-Latin faces), so mixed-language
+messages stay in one family. Each face is one static instance marked Regular, requested at weight
+400 upright.
 
-Sizes: `build.py` measures each face's letter height (Latin capitals; Hebrew letters without
-ascenders; Arabic alef, lam, kaf and tah). `fx_font` scales every style so its letters stand at
-0.70 of the base size (Hebrew at 0.86 and Arabic at 1.06 of that, the median balance of fonts
-designed for several scripts). A face that serves the style's Latin too keeps its own balance.
-`style_size_factor` then evens the styles out against each other (wide Mono and pill styles a
-little smaller; condensed Retro and Glitch faces, and lowercase Brush, a little larger).
+Sizes: `build.py` measures each face's letters (Latin and Greek capitals; Hebrew letters without
+ascenders; Arabic alef, lam, kaf and tah; the Devanagari and Bengali headline; the body of Tamil,
+Thai and Georgian letters; Ethiopic letters; Armenian capitals). `fx_font` scales every style so
+its letters stand at 0.70 of the base size times the script's ratio to Latin capitals in
+harmonised designs (`script_ink_ratio`: Hebrew 0.86, Arabic 1.06 over the bundled multi-script
+families; Devanagari 0.87, Bengali 0.89, Tamil 0.81, Thai 0.77, Georgian 0.79 measured on Noto
+Sans). A face that serves the style's Latin too keeps its own balance. `style_size_factor` evens
+the styles out against each other, and `optical_correction` fixes three faces whose measured
+letters mislead (Changa 0.88, Karantina 1.10, Amiri 1.08), checked on the style matrix.
 
-## "Each style looks the same in every language"
+`build.py` keeps the shaping and default display features only (joining, conjuncts, marks,
+kerning, contextual alternates); stylistic sets are never applied by the app.
 
-A style's weight, slant and effects are fixed (`style_typography`); only the typeface comes from the
-script. Size is normalised per script (`ScriptKind::optical_size_scale`) and line height per script
-(`line_height_factor`, the tallest script present in a mixed message wins). Poster styles uppercase
-only characters of cased scripts. Decorations that have a direction (Slant underline, Mono cursor,
-Neon and Ribbon gradients) start from the reading direction. The Neon tube is dark in both themes.
+## Effects that work in every script
+
+- **Wave**: the vertical offset follows one sine along the reading direction (one wave every 3.1
+  em), so the wave has the same shape in every script. Letters that stand apart (Latin, Cyrillic,
+  Greek, Hebrew, CJK) bob one by one; joined and complex scripts (Arabic, the Indic scripts, Thai,
+  ...) are drawn in 2-device-pixel vertical strips, each moved by the wave at its centre, so the
+  strokes bend and stay joined. Colours alternate letter by letter (cluster by cluster) in every
+  script.
+- **Emoji** are drawn at the message's base size in every style (`FxSpec::emoji_scale`), not at
+  the size of the style's typeface, and what follows them closes up.
+- **Greek capitals** drop the tonos in the shouting styles (Πάμε → ΠΑΜΕ), as Greek all-caps
+  setting does.
+
+## Checking every combination
+
+`--preview-menu=funky-matrix-<0..4>` (`style_matrix.rs`) draws all 12 styles in four languages
+per page with the same phrase: English, Arabic, Hebrew, Russian; Persian, Urdu, Greek, Hindi;
+Bengali, Tamil, Thai, Georgian; Chinese, Japanese, Korean, Amharic; mixed Arabic/Hebrew with
+English and fully vocalised Arabic and Hebrew. Screenshots of the 2026-11-30 state are in
+`docs/ui/screenshots/style-matrix-*.png`.
 
 ## Crispness
 
@@ -112,7 +144,8 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json xvfb-run -s "-screen 0 130
 
 Then take a screenshot with `import -window root out.png` from inside the same display.
 
-Preview menus (desktop `main.rs`): `funky-showcase-styles` (all 12 styles with emoji),
+Preview menus (desktop `main.rs`): `funky-matrix-<0..4>` (every style in every language, see
+above), `funky-showcase-styles` (all 12 styles with emoji),
 `funky-showcase-mixed` (mixed scripts and directions), `chat-showcase-intent` (direction from
 intent, isolated numbers and links), `chat-showcase-diacritics` and `funky-showcase-diacritics`
 (fully vocalised Arabic, Hebrew with cantillation), `composer-long` / `composer-overflow` /
@@ -133,6 +166,12 @@ three language showcase pages (`languages-pages.png`, before the bundled fonts).
 
 ## Known limits
 
+- Chinese, Japanese, Korean and the scripts without a bundled face use the device's fonts, so
+  their weight and slant in the heavy and italic styles depend on the platform (DirectWrite
+  synthesises bold and oblique; cosmic-text on Linux and Android does not).
+- Slant, 3D Pop and Wave are upright in Devanagari, Bengali, Tamil, Georgian, Armenian and
+  Ethiopic: these scripts have no italic designs, and drawing a synthetic slant strip by strip
+  would cost tens of thousands of glyph draws per message with the 3D Pop extrusion.
 - **Linux only**: GPUI's cosmic-text backend does not honour an explicitly requested
   `Noto Color Emoji` run, so an emoji falls back to the first installed font that has it. With
   GNU FreeFont installed, 🔥 💥 ✨ come out as monochrome outlines and flags as boxed letters.

@@ -22,12 +22,22 @@ from fontTools.varLib.instancer import instantiateVariableFont
 
 LATIN = list(range(0x20, 0x250)) + list(range(0x1E00, 0x1F00)) + list(range(0x2000, 0x2070)) \
     + list(range(0x20A0, 0x20C1)) + [0x2122, 0x2190, 0x2192, 0x25CC]
+# Latin carried by the faces of other scripts, for words mixed into their text.
+LATIN_CORE = list(range(0x20, 0x7F)) + list(range(0xA0, 0x180)) + list(range(0x2000, 0x2070)) \
+    + list(range(0x20A0, 0x20C1)) + [0x2122, 0x25CC]
 CYRILLIC = list(range(0x400, 0x530))
 GREEK = list(range(0x370, 0x400))
 ARMENIAN = list(range(0x530, 0x590))
 HEBREW = list(range(0x590, 0x600)) + list(range(0xFB1D, 0xFB50))
 ARABIC = list(range(0x600, 0x700)) + list(range(0x750, 0x780)) + list(range(0x870, 0x900))
 MARKS = list(range(0x300, 0x370)) + list(range(0x200B, 0x2010)) + list(range(0x2066, 0x206A))
+DEVANAGARI = list(range(0x900, 0x980)) + list(range(0xA8E0, 0xA900)) + list(range(0x1CD0, 0x1D00))
+BENGALI = list(range(0x980, 0xA00)) + [0x964, 0x965]
+TAMIL = list(range(0xB80, 0xC00)) + [0x964, 0x965]
+THAI = list(range(0xE00, 0xE80))
+GEORGIAN = list(range(0x10A0, 0x1100)) + list(range(0x1C90, 0x1CC0)) + list(range(0x2D00, 0x2D30))
+ARMENIAN_FULL = ARMENIAN + list(range(0xFB13, 0xFB18))
+ETHIOPIC = list(range(0x1200, 0x13A0)) + list(range(0x2D80, 0x2DE0)) + list(range(0xAB00, 0xAB30))
 
 # (output file, family name, source file, variable-axis location, unicode ranges,
 #  script whose letter height is measured)
@@ -58,8 +68,10 @@ SOURCES = [
      {}, LATIN, "latin"),
     ("HushpeerRetroHebrew.ttf", "Hushpeer Retro Hebrew", "Karantina-Bold.ttf",
      {}, LATIN + HEBREW, "hebrew"),
-    ("HushpeerRetroArabic.ttf", "Hushpeer Retro Arabic", "Lalezar-Regular.ttf",
-     {}, LATIN + ARABIC, "arabic"),
+    ("HushpeerRetroArabic.ttf", "Hushpeer Retro Arabic", "Changa[wght].ttf",
+     {"wght": 800}, LATIN + ARABIC, "arabic"),
+    ("HushpeerRetroCyrillic.ttf", "Hushpeer Retro Cyrillic", "Oswald[wght].ttf",
+     {"wght": 700}, LATIN_CORE + CYRILLIC, "latin"),
     ("HushpeerPixel.ttf", "Hushpeer Pixel", "Handjet[ELGR,ELSH,wght].ttf",
      {"wght": 900, "ELGR": 1, "ELSH": 2}, LATIN + CYRILLIC + GREEK + ARMENIAN + HEBREW + ARABIC,
      "latin"),
@@ -69,6 +81,80 @@ SOURCES = [
      {}, LATIN + HEBREW, "hebrew"),
     ("HushpeerMonoArabic.ttf", "Hushpeer Mono Arabic", "IBMPlexSansArabic-Bold.ttf",
      {}, LATIN + ARABIC, "arabic"),
+    # Greek: one face per style, matched to the Latin ones.
+    ("HushpeerPosterGreek.ttf", "Hushpeer Poster Greek", "FiraSans-BlackItalic.ttf",
+     {}, LATIN_CORE + GREEK, "greek"),
+    ("HushpeerBubbleRound.ttf", "Hushpeer Bubble Round", "MPLUSRounded1c-ExtraBold.ttf",
+     {}, LATIN_CORE + GREEK + CYRILLIC, "greek"),
+    ("HushpeerBrushGreek.ttf", "Hushpeer Brush Greek", "PlaypenSans[wght].ttf",
+     {"wght": 800}, LATIN_CORE + GREEK, "greek"),
+    ("HushpeerSerifGreek.ttf", "Hushpeer Serif Greek", "NotoSerifDisplay[wdth,wght].ttf",
+     {"wght": 700, "wdth": 100}, LATIN_CORE + GREEK, "greek"),
+    ("HushpeerRetroGreek.ttf", "Hushpeer Retro Greek", "FiraSansExtraCondensed-Black.ttf",
+     {}, LATIN_CORE + GREEK, "greek"),
+    ("HushpeerMonoGreek.ttf", "Hushpeer Mono Greek", "JetBrainsMono[wght].ttf",
+     {"wght": 800}, LATIN_CORE + GREEK, "greek"),
+    # Devanagari, Bengali, Tamil, Thai: Noto (poster, condensed retro, serif), the Baloo family
+    # (bubble), a handwriting face (brush) and a plain sans (mono).
+    ("HushpeerPosterDevanagari.ttf", "Hushpeer Poster Devanagari", "NotoSansDevanagari[wdth,wght].ttf",
+     {"wght": 900, "wdth": 100}, LATIN_CORE + DEVANAGARI, "devanagari"),
+    ("HushpeerBubbleDevanagari.ttf", "Hushpeer Bubble Devanagari", "Baloo2[wght].ttf",
+     {"wght": 800}, LATIN_CORE + DEVANAGARI, "devanagari"),
+    ("HushpeerRetroDevanagari.ttf", "Hushpeer Retro Devanagari", "NotoSansDevanagari[wdth,wght].ttf",
+     {"wght": 900, "wdth": 62.5}, LATIN_CORE + DEVANAGARI, "devanagari"),
+    ("HushpeerBrushDevanagari.ttf", "Hushpeer Brush Devanagari", "Kalam-Bold.ttf",
+     {}, LATIN_CORE + DEVANAGARI, "devanagari"),
+    ("HushpeerSerifDevanagari.ttf", "Hushpeer Serif Devanagari", "NotoSerifDevanagari[wdth,wght].ttf",
+     {"wght": 700, "wdth": 100}, LATIN_CORE + DEVANAGARI, "devanagari"),
+    ("HushpeerMonoDevanagari.ttf", "Hushpeer Mono Devanagari", "IBMPlexSansDevanagari-Bold.ttf",
+     {}, LATIN_CORE + DEVANAGARI, "devanagari"),
+    ("HushpeerPosterBengali.ttf", "Hushpeer Poster Bengali", "NotoSansBengali[wdth,wght].ttf",
+     {"wght": 900, "wdth": 100}, LATIN_CORE + BENGALI, "bengali"),
+    ("HushpeerBubbleBengali.ttf", "Hushpeer Bubble Bengali", "BalooDa2[wght].ttf",
+     {"wght": 800}, LATIN_CORE + BENGALI, "bengali"),
+    ("HushpeerRetroBengali.ttf", "Hushpeer Retro Bengali", "NotoSansBengali[wdth,wght].ttf",
+     {"wght": 900, "wdth": 62.5}, LATIN_CORE + BENGALI, "bengali"),
+    ("HushpeerBrushBengali.ttf", "Hushpeer Brush Bengali", "Galada-Regular.ttf",
+     {}, LATIN_CORE + BENGALI, "bengali"),
+    ("HushpeerSerifBengali.ttf", "Hushpeer Serif Bengali", "NotoSerifBengali[wdth,wght].ttf",
+     {"wght": 700, "wdth": 100}, LATIN_CORE + BENGALI, "bengali"),
+    ("HushpeerMonoBengali.ttf", "Hushpeer Mono Bengali", "NotoSansBengali[wdth,wght].ttf",
+     {"wght": 700, "wdth": 100}, LATIN_CORE + BENGALI, "bengali"),
+    ("HushpeerPosterTamil.ttf", "Hushpeer Poster Tamil", "NotoSansTamil[wdth,wght].ttf",
+     {"wght": 900, "wdth": 100}, LATIN_CORE + TAMIL, "tamil"),
+    ("HushpeerBubbleTamil.ttf", "Hushpeer Bubble Tamil", "BalooThambi2[wght].ttf",
+     {"wght": 800}, LATIN_CORE + TAMIL, "tamil"),
+    ("HushpeerRetroTamil.ttf", "Hushpeer Retro Tamil", "NotoSansTamil[wdth,wght].ttf",
+     {"wght": 900, "wdth": 62.5}, LATIN_CORE + TAMIL, "tamil"),
+    ("HushpeerBrushTamil.ttf", "Hushpeer Brush Tamil", "Kavivanar-Regular.ttf",
+     {}, LATIN_CORE + TAMIL, "tamil"),
+    ("HushpeerSerifTamil.ttf", "Hushpeer Serif Tamil", "NotoSerifTamil[wdth,wght].ttf",
+     {"wght": 700, "wdth": 100}, LATIN_CORE + TAMIL, "tamil"),
+    ("HushpeerMonoTamil.ttf", "Hushpeer Mono Tamil", "NotoSansTamil[wdth,wght].ttf",
+     {"wght": 700, "wdth": 100}, LATIN_CORE + TAMIL, "tamil"),
+    ("HushpeerPosterThai.ttf", "Hushpeer Poster Thai", "Kanit-BlackItalic.ttf",
+     {}, LATIN_CORE + THAI, "thai"),
+    ("HushpeerBubbleThai.ttf", "Hushpeer Bubble Thai", "Mali-Bold.ttf",
+     {}, LATIN_CORE + THAI, "thai"),
+    ("HushpeerRetroThai.ttf", "Hushpeer Retro Thai", "NotoSansThai[wdth,wght].ttf",
+     {"wght": 900, "wdth": 62.5}, LATIN_CORE + THAI, "thai"),
+    ("HushpeerBrushThai.ttf", "Hushpeer Brush Thai", "Sriracha-Regular.ttf",
+     {}, LATIN_CORE + THAI, "thai"),
+    ("HushpeerSerifThai.ttf", "Hushpeer Serif Thai", "NotoSerifThai[wdth,wght].ttf",
+     {"wght": 700, "wdth": 100}, LATIN_CORE + THAI, "thai"),
+    ("HushpeerMonoThai.ttf", "Hushpeer Mono Thai", "IBMPlexSansThai-Bold.ttf",
+     {}, LATIN_CORE + THAI, "thai"),
+    # Georgian, Armenian, Ethiopic: a black face for every heavy style (condensed for Retro).
+    ("HushpeerPosterGeorgian.ttf", "Hushpeer Poster Georgian", "NotoSansGeorgian[wdth,wght].ttf",
+     {"wght": 900, "wdth": 100}, LATIN_CORE + GEORGIAN, "georgian"),
+    ("HushpeerPosterArmenian.ttf", "Hushpeer Poster Armenian", "NotoSansArmenian[wdth,wght].ttf",
+     {"wght": 900, "wdth": 100}, LATIN_CORE + ARMENIAN_FULL, "armenian"),
+    ("HushpeerRetroGeorgian.ttf", "Hushpeer Retro Georgian", "NotoSansGeorgian[wdth,wght].ttf",
+     {"wght": 900, "wdth": 62.5}, LATIN_CORE + GEORGIAN, "georgian"),
+    ("HushpeerRetroArmenian.ttf", "Hushpeer Retro Armenian", "NotoSansArmenian[wdth,wght].ttf",
+     {"wght": 900, "wdth": 62.5}, LATIN_CORE + ARMENIAN_FULL, "armenian"),
+    ("HushpeerPosterEthiopic.ttf", "Hushpeer Poster Ethiopic", "NotoSansEthiopic[wdth,wght].ttf",
+     {"wght": 900, "wdth": 100}, LATIN_CORE + ETHIOPIC, "ethiopic"),
     # Complete diacritics: words with Hebrew cantillation or rare points, or Arabic Quranic
     # marks, are drawn in these (every mark positioned by the same font as its letter).
     ("HushpeerMarksHebrew.ttf", "Hushpeer Marks Hebrew", "NotoSansHebrew[wdth,wght].ttf",
@@ -85,6 +171,16 @@ PROBES = {
     "latin": "HEIN",
     "hebrew": "הבםס",
     "arabic": "الكط",
+    # Greek and Armenian capitals; the top of the headline of Devanagari and Bengali
+    # consonants; the body of Tamil, Thai, Georgian (mkhedruli) and Ethiopic letters.
+    "greek": "ΗΕΙΝ",
+    "armenian": "ՀՈՍՆ",
+    "devanagari": "कमनप",
+    "bengali": "কমনপ",
+    "tamil": "கமனப",
+    "thai": "กมนบ",
+    "georgian": "აოვე",
+    "ethiopic": "ሀለመሰ",
 }
 
 
@@ -134,7 +230,8 @@ def main() -> None:
         if location:
             font = instantiateVariableFont(font, location, updateFontNames=False)
         options = Options()
-        options.layout_features = ["*"]
+        # Shaping and default display features only (joining, conjuncts, marks, kerning,
+        # contextual alternates); stylistic sets and alternates are never applied by the app.
         options.name_IDs = ["*"]
         options.name_languages = ["*"]
         options.notdef_outline = True

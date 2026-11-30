@@ -68,8 +68,12 @@ pub struct FxSpec {
     pub palette: FxPalette,
     /// Paragraph direction (first strong character).
     pub rtl: bool,
-    /// Wave and colour units are whole words (joining and complex scripts) instead of clusters.
-    pub word_units: bool,
+    /// The text holds a joining or complex script (Arabic, the Indic scripts, ...), whose
+    /// letters connect: the wave bends the strokes instead of moving letters one by one.
+    pub joined: bool,
+    /// Size of emoji relative to `font_size` (at most 1): emoji keep the same size in every
+    /// style, whatever the scale of the style's typeface.
+    pub emoji_scale: f32,
     /// Lines may break between characters (Chinese, Japanese).
     pub break_chars: bool,
     /// Centre every line (Editorial).
@@ -99,7 +103,7 @@ struct FxGlyph {
     y: Pixels,
     advance: Pixels,
     emoji: bool,
-    /// Cluster or word index, for wave offsets and colour alternation.
+    /// Cluster index, for colour alternation.
     unit: usize,
 }
 
@@ -169,6 +173,12 @@ const GLITCH_TEAR: f32 = 5.0;
 fn wave_amplitude(font_size: Pixels) -> f32 {
     (f32::from(font_size) * 0.12).clamp(3.0, 7.0)
 }
+
+/// Length of one wave, in ems: about five Latin capitals, in every script.
+const WAVE_PERIOD_EM: f32 = 3.1;
+
+/// Width of the strips a joined script is cut into to bend it along the wave, in device pixels.
+const WARP_STRIP_DEVICE_PX: f32 = 2.0;
 
 // ---------------------------------------------------------------------------------------------
 // Text runs: the main font for letters, the colour-emoji or flag font (upright, normal weight)
@@ -584,6 +594,28 @@ impl DisplayLine {
     }
 }
 
+/// Width saved on a shaped line by drawing its emoji at `emoji_scale` of the font size.
+fn emoji_savings(shaped: &ShapedLine, emoji_scale: f32) -> Pixels {
+    let scale = emoji_scale.clamp(0.5, 1.0);
+    if scale >= 1.0 {
+        return px(0.0);
+    }
+    let mut xs: Vec<(Pixels, bool)> = shaped
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|g| (g.position.x, g.is_emoji)))
+        .collect();
+    xs.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
+    let mut saved = px(0.0);
+    for (i, &(x, is_emoji)) in xs.iter().enumerate() {
+        if is_emoji {
+            let next = xs[i + 1..].iter().map(|g| g.0).find(|&n| n > x).unwrap_or(shaped.width);
+            saved += (next - x) * (1.0 - scale);
+        }
+    }
+    saved
+}
+
 fn compute_layout(spec: &FxSpec, max_width: Option<Pixels>, window: &mut Window) -> FxLayout {
     let mut font_size = spec.font_size;
     let pad = effect_padding(spec.style, font_size);
@@ -607,10 +639,12 @@ fn compute_layout(spec: &FxSpec, max_width: Option<Pixels>, window: &mut Window)
     }
 
     let line_ranges = wrap_lines(&spec.text, avail, spec.break_chars, |r| {
-        shape_range(spec, r, font_size, window).0.width
+        let (shaped, _) = shape_range(spec, r, font_size, window);
+        shaped.width - emoji_savings(&shaped, spec.emoji_scale)
     });
 
-    let unit_starts = unit_starts(&spec.text, spec.word_units);
+    // Colours alternate letter by letter (cluster by cluster) in every script.
+    let unit_starts = unit_starts(&spec.text, false);
     let mut lines = Vec::with_capacity(line_ranges.len());
     let mut ascent = px(0.0);
     let mut descent = px(0.0);
@@ -619,7 +653,6 @@ fn compute_layout(spec: &FxSpec, max_width: Option<Pixels>, window: &mut Window)
         let (shaped, display) = shape_range(spec, trim_end(&spec.text, range.clone()), font_size, window);
         ascent = ascent.max(shaped.ascent);
         descent = descent.max(shaped.descent);
-        content_w = content_w.max(shaped.width);
 
         // Flatten runs into glyphs in visual order and work out each glyph's advance.
         let mut glyphs: Vec<FxGlyph> = Vec::new();
@@ -646,9 +679,22 @@ fn compute_layout(spec: &FxSpec, max_width: Option<Pixels>, window: &mut Window)
                 .unwrap_or(shaped.width);
             glyphs[i].advance = next_x - glyphs[i].x;
         }
+        // Smaller emoji: each one takes less room, and what follows it moves up (visual order).
+        let mut saved = px(0.0);
+        let emoji_scale = spec.emoji_scale.clamp(0.5, 1.0);
+        for g in &mut glyphs {
+            g.x -= saved;
+            if g.emoji && emoji_scale < 1.0 {
+                let shrink = g.advance * (1.0 - emoji_scale);
+                g.advance -= shrink;
+                saved += shrink;
+            }
+        }
+        let width = shaped.width - saved;
+        content_w = content_w.max(width);
         lines.push(FxLine {
             glyphs,
-            width: shaped.width,
+            width,
             x: px(0.0),
         });
     }
@@ -1056,29 +1102,115 @@ impl Painter<'_> {
         wave: f32,
     ) {
         let layout = self.layout;
-        let font_size = layout.font_size;
-        let amplitude = wave_amplitude(font_size);
-        let (frequency, word_amp) = if self.spec.word_units { (1.45, 1.0) } else { (1.15, 0.85) };
         for ix in lines {
             let Some(line) = layout.lines.get(ix) else {
                 continue;
             };
-            let baseline = layout.baseline(ix);
-            for g in &line.glyphs {
-                let wave_dy = if wave > 0.0 {
-                    let off = ((g.unit as f32) * frequency).sin() * amplitude * word_amp * wave;
-                    snap(off, self.scale)
-                } else {
-                    0.0
+            if wave > 0.0 && self.spec.joined {
+                self.paint_line_warped(window, ix, dx, dy, &color, emoji, wave);
+            } else {
+                let glyph_wave = |g: &FxGlyph| {
+                    if wave > 0.0 {
+                        self.wave_offset(f32::from(line.x + g.x + g.advance / 2.0), wave)
+                    } else {
+                        0.0
+                    }
                 };
+                for g in &line.glyphs {
+                    self.paint_glyph_at(window, ix, g, dx, dy + glyph_wave(g), &color, emoji);
+                }
+            }
+        }
+    }
+
+    /// Vertical wave offset at `x` (text-box coordinates): one smooth wave along the reading
+    /// direction, the same in every script.
+    fn wave_offset(&self, x: f32, wave: f32) -> f32 {
+        let font_size = self.layout.font_size;
+        let period = WAVE_PERIOD_EM * f32::from(font_size);
+        let along = if self.spec.rtl { f32::from(self.layout.content.width) - x } else { x };
+        let off = (along / period * std::f32::consts::TAU).sin() * wave_amplitude(font_size) * wave;
+        snap(off, self.scale)
+    }
+
+    /// Paints line `ix` bent along the wave: the line is cut into narrow vertical strips, each
+    /// moved by the wave at its centre, so joined letters stay joined.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_line_warped(
+        &self,
+        window: &mut Window,
+        ix: usize,
+        dx: f32,
+        dy: f32,
+        color: &impl Fn(&FxGlyph, &FxLine) -> Option<Hsla>,
+        emoji: Option<EmojiPaint>,
+        wave: f32,
+    ) {
+        let Some(line) = self.layout.lines.get(ix) else {
+            return;
+        };
+        let fs = f32::from(self.layout.font_size);
+        let strip = WARP_STRIP_DEVICE_PX / self.scale;
+        // Ink can reach past a glyph's advance (swashes, marks): look half an em around it.
+        let reach = fs * 0.5;
+        let line_left = f32::from(self.origin.x + line.x) + dx;
+        let start = ((line_left - reach) * self.scale).floor() / self.scale;
+        let end = line_left + f32::from(line.width) + reach;
+        let top = self.origin.y - px(fs * 2.0);
+        let height = self.layout.content.height + px(fs * 4.0);
+        let mut x = start;
+        while x < end {
+            let center = x + strip / 2.0 - f32::from(self.origin.x) - dx;
+            let offset = self.wave_offset(center, wave);
+            let mask = Bounds::new(point(px(x), top), size(px(strip), height));
+            window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                for g in &line.glyphs {
+                    let gx = line_left + f32::from(g.x);
+                    if gx - reach < x + strip && gx + f32::from(g.advance) + reach > x {
+                        self.paint_glyph_at(window, ix, g, dx, dy + offset, color, emoji);
+                    }
+                }
+            });
+            x += strip;
+        }
+    }
+
+    /// Paints one glyph of line `ix` at offset `(dx, dy)` from its place.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_glyph_at(
+        &self,
+        window: &mut Window,
+        ix: usize,
+        g: &FxGlyph,
+        dx: f32,
+        dy: f32,
+        color: &impl Fn(&FxGlyph, &FxLine) -> Option<Hsla>,
+        emoji: Option<EmojiPaint>,
+    ) {
+        let layout = self.layout;
+        let Some(line) = layout.lines.get(ix) else {
+            return;
+        };
+        let font_size = layout.font_size;
+        let baseline = layout.baseline(ix);
+        {
+            {
                 let origin = point(
                     self.origin.x + line.x + g.x + px(dx),
-                    self.origin.y + baseline + g.y + px(dy + wave_dy),
+                    self.origin.y + baseline + g.y + px(dy),
                 );
                 if g.emoji {
                     match emoji {
                         Some(EmojiPaint::Real) => {
-                            let _ = window.paint_emoji(origin, g.font_id, g.id, font_size);
+                            // Smaller emoji keep their centre where a full-size one has it.
+                            let scale = self.spec.emoji_scale.clamp(0.5, 1.0);
+                            let lift = px(f32::from(font_size) * 0.34 * (1.0 - scale));
+                            let _ = window.paint_emoji(
+                                point(origin.x, origin.y - lift),
+                                g.font_id,
+                                g.id,
+                                font_size * scale,
+                            );
                         }
                         Some(EmojiPaint::Silhouette(c, grow)) => {
                             self.paint_emoji_silhouette(window, origin, g, c, grow, false);
@@ -1194,6 +1326,9 @@ mod tests {
         assert_eq!(starts.len(), 4, "{starts:?}");
         assert_eq!(unit_at(&starts, 0), 0);
         assert_eq!(unit_at(&starts, s.find('🎉').unwrap()), 2);
+        // Arabic letters with their marks are units of their own (colours alternate per letter).
+        let s = "بَّا";
+        assert_eq!(unit_starts(s, false), vec![0, "بَّ".len()]);
     }
 
     #[test]

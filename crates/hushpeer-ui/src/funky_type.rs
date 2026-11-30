@@ -25,17 +25,37 @@ fn base_size(visible_chars: usize) -> f32 {
 }
 
 /// Poster styles shout in capitals, in the scripts that have them. Other scripts, and any
-/// lowercase-only letters inside a mixed message, are left as typed.
+/// lowercase-only letters inside a mixed message, are left as typed. Greek capitals drop the
+/// tonos, as Greek all-caps setting does (the diaeresis stays).
 fn shout(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
+        if c == '\u{0301}' && out.chars().last().is_some_and(|p| script_of(p) == Some(ScriptKind::Greek)) {
+            continue;
+        }
         if script_of(c).is_some_and(ScriptKind::supports_uppercase) {
-            out.extend(c.to_uppercase());
+            out.extend(c.to_uppercase().map(greek_capital_without_tonos));
         } else {
             out.push(c);
         }
     }
     out
+}
+
+/// The Greek capital without its tonos (Ά → Α, ΐ → Ϊ).
+fn greek_capital_without_tonos(c: char) -> char {
+    match c {
+        'Ά' => 'Α',
+        'Έ' => 'Ε',
+        'Ή' => 'Η',
+        'Ί' => 'Ι',
+        'Ό' => 'Ο',
+        'Ύ' => 'Υ',
+        'Ώ' => 'Ω',
+        'ΐ' => 'Ϊ',
+        'ΰ' => 'Ϋ',
+        _ => c,
+    }
 }
 
 fn luminance(c: Rgba) -> f32 {
@@ -75,7 +95,8 @@ pub fn render_funky_word(
         .count()
         .max(1);
     let typo = fx_font(style, script);
-    let font_px = (base_size(visible) * typo.size_scale).clamp(22.0, 80.0);
+    let base = base_size(visible);
+    let font_px = (base * typo.size_scale).clamp(22.0, 80.0);
     // Mixed-language text: room for the tallest script present.
     let line_height = scripts
         .iter()
@@ -133,7 +154,9 @@ pub fn render_funky_word(
             ..palette
         },
         rtl,
-        word_units: scripts.iter().any(|s| s.is_cursive_or_complex()),
+        joined: scripts.iter().any(|s| s.is_cursive_or_complex()),
+        // Emoji at the message's base size, whatever the scale of the style's typeface.
+        emoji_scale: (base / font_px).min(1.0),
         break_chars: scripts.iter().any(|s| s.breaks_between_characters()),
         center,
         emoji: EmojiFonts {
@@ -363,5 +386,7 @@ mod tests {
         assert_eq!(shout("يلا go"), "يلا GO");
         assert_eq!(shout("მაგარია"), "მაგარია");
         assert_eq!(shout("straße"), "STRASSE");
+        assert_eq!(shout("Πάμε! Καλημέρα"), "ΠΑΜΕ! ΚΑΛΗΜΕΡΑ");
+        assert_eq!(shout("προϋπόθεση"), "ΠΡΟΫΠΟΘΕΣΗ");
     }
 }
