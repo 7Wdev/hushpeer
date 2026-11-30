@@ -1,4 +1,4 @@
-# Implementor session (M0, M1)
+# Implementor session (M0-M3)
 
 Readable export: what the user and the assistant wrote. Tool calls, tool output, internal reasoning and system reminders are omitted. Decisions made through multiple-choice prompts appear only as their recorded results in the documents.
 
@@ -3090,3 +3090,1359 @@ Both re-runs the orchestrator asked for pass on the committed code (0de7104), an
 The phone benchmarks are still deferred because the phone isn't on adb, and the handoff lists that as an open item. It also records that the two-commit cost of sending a text is accepted for M1, with batching left to `hp-node`.
 
 I added a "Final re-runs" section to `docs/reports/M1.md` and updated `docs/HANDOFF.md`. Those two doc edits are uncommitted; the orchestrator commits. M2 is not started.
+
+---
+
+## Assistant · 2026-11-29 18:56
+
+Now the mode itself, placed before the header so the other modes' output is unchanged:
+
+---
+
+## Assistant · 2026-11-29 18:56
+
+Now `final`, twice, in the background:
+
+---
+
+## Assistant · 2026-11-29 18:56
+
+While those run, the port: a new `hp-sim` crate holding the spike's trace generator, ported exactly. I'm checking first that `hp_crypto::hash` is plain BLAKE3, so the two hashes are comparable:
+
+---
+
+## Assistant · 2026-11-29 18:57
+
+All six traces match the spike on Windows. Now the same check on Linux, for both the spike and the port, since floating-point maths can differ between platforms:
+
+---
+
+## Assistant · 2026-11-29 18:57
+
+Spike and port give identical hashes on Linux as well, for all six traces.
+
+Now part 3, the review of decision 5 (acknowledgements). Reading the bundle layout (M0 §6) and HLD §8:
+
+---
+
+## Assistant · 2026-11-29 18:58
+
+Decision 5 needs care: several points are real flaws or gaps, not just questions. I'll set them out in the report. Meanwhile, clippy on the new crate:
+
+---
+
+## Assistant · 2026-11-29 18:59
+
+Writing the step-0 report:
+
+---
+
+## Assistant · 2026-11-29 19:00
+
+The report cites two HLD sections from memory. Checking which sections lines 373 and 395 belong to:
+
+---
+
+## Assistant · 2026-11-29 19:00
+
+Line 373 is in §6.5, not §9.3. Correcting that:
+
+---
+
+## Assistant · 2026-11-29 19:00
+
+Now the handoff. Reading its current M2 lines:
+
+---
+
+## Assistant · 2026-11-29 19:01
+
+M2 step 0 is done and reported to the orchestrator. The simulator port is exact and A1 reproduces, but the acknowledgement design (decision 5) has two flaws and two gaps. The spec waits for the orchestrator's decisions on them.
+
+**First: the spike didn't build as checked in.** It sits inside the workspace folder without its own `[workspace]` table, so cargo refuses it. I added an empty one, plus a `trace-hash` mode used only for the check below; the existing modes are unchanged.
+
+**The acknowledgement design (decision 5):**
+- **Flaw: content chunks.** A large message's chunks are sent once for all recipient devices. A chunk bundle would therefore need more than the 4 routing tag slots. Worse, an ack derived from the chunk key would let the first device that receives it purge the chunks for everyone else. I suggest sending chunks with at most 4 device tags per copy and never acknowledging them, as groups already do; the per-device pointer stays acknowledged.
+- **Flaw: the ack exchange in ALGORITHMS §3.** "New acks since this peer was last seen" can't work, because peers' link identities rotate every 15 minutes. The first-contact Bloom filter can't carry an ack a carrier could check, and the version a carrier could check is forgeable: any carrier could cancel any bundle. I proposed instead that carriers exchange which acks they hold, ask for the matching ones, and check each against the bundle before purging.
+- **Gap:** an ack needs to carry its bundle's expiry, because mailbox copies live 30 days, not 72 hours.
+- **Gap:** random junk acks could flush a carrier's ack table. I suggested rate-limiting them and keeping the ones that matched a stored bundle first.
+
+The rest of decision 5 holds: only sender and recipient can produce an ack, and 4 routing tags are enough for every other bundle kind.
+
+**Port and A1:**
+- **A1 reproduces exactly.** The spike's `final` run matches every A1 number in ALGORITHMS §0.1. For example, with no devices online: 98.8% delivered, 105-minute median delay, 25.9 transmissions per message. Two runs gave identical output.
+- **The port is exact.** The new `crates/hp-sim` crate holds the ported mobility and contact model. Its contact traces have the same BLAKE3 as the spike's for all six A1 traces (both roaming settings). That holds on Windows and Linux, for the spike and the port alike, and a test in the crate asserts it. Clippy is clean.
+
+Everything is in `docs/reports/M2-step0.md`, and `docs/HANDOFF.md` is updated. Nothing is committed.
+
+---
+
+## Assistant · 2026-11-29 19:02
+
+Up to date. The spec draws on many sections, so I'm reading them first: the updated ALGORITHMS §3–§4.1 and the HLD routing sections.
+
+---
+
+## Assistant · 2026-11-29 19:02
+
+Now the existing `hp-wire` types the spec builds on: frames, bundles and the bundle class.
+
+---
+
+## Assistant · 2026-11-29 19:08
+
+Updating the handoff for the stop:
+
+---
+
+## Assistant · 2026-11-29 19:09
+
+I've written the M2 spec, `docs/spec/M2-route-sim.md`. It is a draft waiting for the orchestrator's approval, so I've stopped there. No code beyond step 0's trace port is written, and nothing is committed.
+
+Five deviations from the HLD, ALGORITHMS and the spike:
+- **Mailbox tags per bundle, not per copy.** The copies of one bundle are identical bytes, so the HLD's "different mailboxes per copy" can't hold without sending separate bundles.
+- **A1 is re-measured, not matched exactly.** The production heard sketch and the filter positions are derived differently from the spike's.
+- **Two forwarding cases the spike lacks.** Production hands copies to online neighbours (gateway) and delivers over two links (live), so their transmissions are reported separately.
+- **Acks spread by the agreed exchange, not gossip.** The spike's gossip rule runs beside it for comparison.
+- **Chunk device tags rotate by chunk index.** The orchestrator's answer said the tag rotates "from copy to copy". Since copies are identical, I read it as rotating across chunk indexes. The A1 scenario has one device per account, so this doesn't affect the gates.
+
+The spec raises twelve questions, each with a proposed answer. The ones most likely to matter:
+- **Radio budget:** is the 500 kB-per-step Bluetooth budget per link or per device? I proposed per link, with a per-device run reported beside it.
+- **Where route messages travel:** I proposed inside the existing link-control frame type (`0x05`), with a channel byte, so the frame decoder doesn't change.
+- **Ack secrets in the wire tap:** an ack is its secret, so the opened ack-reply frames contain it by design. I proposed the tap checks it never appears sealed, and never appears opened before the recipient produced it.
+- **Simulation postage:** 8 bits minimum, so 200 devices can mint quickly; verification stays real.
+
+The rest (priorities, eviction order, store quotas, caps) are in the spec's §0.3.
+
+The handoff is updated, and I've messaged the orchestrator for approval.
+
+---
+
+## Assistant · 2026-11-29 19:11
+
+Up to date. Applying C1–C5 to the spec first:
+
+---
+
+## Assistant · 2026-11-29 19:11
+
+The spec is now marked approved, with C1–C5 applied. Starting the build with §15 step 1: the labels, the account tag kind, the new constant, and the `hp-session` ack export.
+
+---
+
+## Assistant · 2026-11-29 19:12
+
+Now the §13 constants in `consts.rs`, after the M1b block:
+
+---
+
+## Assistant · 2026-11-29 19:12
+
+Now the `hp-session` ack export. Locating where the message key and the setup secret `S` are computed:
+
+---
+
+## Assistant · 2026-11-29 19:14
+
+It builds; the warnings are the linker message again. A test that both ends produce the same acks, for a ratchet message and for every fragment:
+
+---
+
+## Assistant · 2026-11-29 19:15
+
+Step 1 is done: the new acks agree at both ends, and all 20 M1 transcripts still match their checksums. Step 2 is the `hp-wire` route types. Checking the codec's reader and writer API:
+
+---
+
+## Assistant · 2026-11-29 19:17
+
+It builds. Now the round-trip, rejection and golden-vector tests for the route types:
+
+---
+
+## Assistant · 2026-11-29 19:17
+
+All four pass and the vectors are stored. The three `hp-wire` fuzz targets and their seed rules:
+
+---
+
+## Assistant · 2026-11-29 19:18
+
+The `hp-wire` part of step 2 is done. Next is the main crate, `hp-route`. Checking the `hp-crypto` helpers it builds on, `CounterAead` and `derive_key`:
+
+---
+
+## Assistant · 2026-11-29 19:18
+
+Writing `hp-route`. First the crate skeleton and `RouteParams`; the `sim` feature is the only way to change postage and quotas, and a test pins the production values:
+
+---
+
+## Assistant · 2026-11-29 19:19
+
+Now the filters module: positions, bit filters, the interest filter, the heard sketch and the link-salted Bloom filters.
+
+---
+
+## Assistant · 2026-11-29 19:19
+
+Two fixes before moving on: use `hp_crypto::keyed_hash` instead of a direct `blake3` dependency, and compute each bucket's salt once per recency call, not once per tag.
+
+---
+
+## Assistant · 2026-11-29 19:21
+
+Now the store (three stores, eviction key, quotas) and the ack table:
+
+---
+
+## Assistant · 2026-11-29 19:21
+
+Now the core, `router.rs`: the contact procedure, the forwarding cases, transmit order, mix delay, acks and the oracle hooks.
+
+---
+
+## Assistant · 2026-11-29 19:23
+
+A few loose ends in that file: the plan flag needs its field, and the live case's salt code has leftovers to clean up. Then `lib.rs` and a first compile.
+
+---
+
+## Assistant · 2026-11-29 19:24
+
+The own-uplink flags given at link-up were never sent in `Hello`. That would have disabled case G silently; fixing it:
+
+---
+
+## Assistant · 2026-11-29 19:24
+
+It compiles. Now the `hp-route` tests. They use a small harness that connects two routers and exchanges frames round by round, as the simulator will.
+
+---
+
+## Assistant · 2026-11-29 19:25
+
+All seven pass on the first run. Clippy next, then the checkpoint note the orchestrator asked for.
+
+---
+
+## Assistant · 2026-11-29 19:26
+
+Clippy is clean. Sending the first checkpoint note:
+
+---
+
+## Assistant · 2026-11-29 19:27
+
+The orchestrator has committed checkpoint 1 and accepted the eviction-key note. Porting the setup into `hp-sim/src/model.rs`, with a test against these six hashes:
+
+---
+
+## Assistant · 2026-11-29 19:29
+
+The probe check refers to a map of each message bundle's routing tags that doesn't exist yet. I'm adding it, then appending the step loop, the contact exchange and the oracle:
+
+---
+
+## Assistant · 2026-11-29 19:30
+
+Bash failed to parse the combined command, so I'm checking whether either part ran:
+
+---
+
+## Assistant · 2026-11-29 19:30
+
+Neither part ran. I'll do both through files: the patch as a Python script, and the appended code from a separate file.
+
+---
+
+## Assistant · 2026-11-29 19:30
+
+Two fixes: a leftover condition in the oracle lookup that tested an all-zero commit (removing it), and a missing `Router::ack_secret` accessor. Then the dependencies and the binary:
+
+---
+
+## Assistant · 2026-11-29 19:31
+
+It compiles. A first trial: one seed, 0 % online, the gated Bluetooth mode, to check sanity and runtime.
+
+---
+
+## Assistant · 2026-11-29 19:36
+
+While that runs, the HLD §17 rows for the M2 constants, `MAILBOX_HOLD_EPOCHS` among them:
+
+---
+
+## Assistant · 2026-11-29 19:37
+
+The table run has the release binary locked, so the diagnostic build goes to a separate target directory:
+
+---
+
+## Assistant · 2026-11-29 19:43
+
+That settles the mechanism. In the three cases examined, **the mailbox never meets the recipient at all in the 12 hours**. The bundle drains into a mailbox through case D and stays there: a mailbox holds a bundle rather than forwarding it. That is the design (ALGORITHMS §4.2), and the spike has the same funnel. So the question is why the spike's other copies reach the recipient first more often.
+
+The likely candidates are differences already listed as deviations: the production sketch and positions, the 30 s re-evaluation against the spike's every step, and the mix delay. All of those are design-level questions for the orchestrator, not things for me to tune. I'll send the first A1 note once the full table finishes.
+
+---
+
+## User · 2026-11-29 20:04
+
+<task-notification>
+<task-id>bn5rs311o</task-id>
+<tool-use-id>toolu_01SsfGPJnA7Bc3P69LSvvvyB</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bn5rs311o.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; S=$(date +%s); ( ./target/release/hp-sim.exe a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; ./target/release/hp-sim.exe a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both ) &gt; "$SP/a1-r1.txt" 2&gt;&amp;1; echo "wall $(( $(date +%s) - S )) s"; grep -v "^    seed" "$SP/a1-r1.txt"" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-29 20:05
+
+While the orchestrator considers those, the work that doesn't depend on the answers. First clippy on `hp-sim` and `hp-route`:
+
+---
+
+## Assistant · 2026-11-29 20:05
+
+Clean. Next the fourth fuzz target, `router_frames`: arbitrary link frames into a router that holds a populated store and a standing link.
+
+---
+
+## Assistant · 2026-11-29 20:06
+
+The four new fuzz targets and a Linux test pass are running in WSL in the background. Meanwhile I'll keep going on the checks that don't depend on the orchestrator's answers to the gate questions.
+
+---
+
+## Assistant · 2026-11-29 20:08
+
+Now the router. Re-reading the parts E1–E4 touch:
+
+---
+
+## Assistant · 2026-11-29 20:11
+
+While those run, folding E1–E4 into the spec as marked amendments:
+
+---
+
+## Assistant · 2026-11-29 20:11
+
+Spec amended. Clippy on the new code while the runs continue (they use the copied binary, so building is safe):
+
+---
+
+## Assistant · 2026-11-29 20:11
+
+Clippy is clean. Waiting for the E4 diagnostics, the A1 re-run and the WSL fuzz runs to finish.
+
+---
+
+## User · 2026-11-29 20:22
+
+<task-notification>
+<task-id>b2i0kp171</task-id>
+<tool-use-id>toolu_01CkzWsfYbbUhBwaoCM7imfr</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b2i0kp171.output</output-file>
+<status>completed</status>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m2-fuzz.sh &gt; ~/wsl-m2-fuzz.sh &amp;&amp; chmod +x ~/wsl-m2-fuzz.sh &amp;&amp; ~/wsl-m2-fuzz.sh'" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-29 20:22
+
+The four new fuzz targets ran 10 minutes each in WSL with no crash, and the Linux tests pass. That was on the code before E1–E3, so `route_msg` and `router_frames` will be re-run on the current code. Waiting for the diagnostics and the A1 re-run.
+
+---
+
+## User · 2026-11-29 20:39
+
+<task-notification>
+<task-id>b5q3q6t9i</task-id>
+<tool-use-id>toolu_01RaxHvSBcot6RUdLrsBb4L2</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b5q3q6t9i.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-e.exe"; B="$SP/hp-sim-e.exe"; S=$(date +%s); ( for f in "" "--diag-useful3" "--diag-reeval10" "--diag-nomix" "--diag-focus-back" "--diag-useful3 --diag-reeval10 --diag-nomix --diag-focus-back"; do "$B" a1 --seeds 1,2,3 --online 0 --mode device --acks gossip --no-tap $f; done ) &gt; "$SP/e4.txt" 2&gt;&amp;1; echo "E4 wall $(( $(date +%s) - S )) s"; grep -v "^    seed\|^scenario" "$SP/e4.txt"; S=$(date +%s); ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both ) &gt; "$SP/a1-r2.txt" 2&gt;&amp;1; echo "A1 wall $(( $(date +%s) - S )) s"; grep -v "^    seed" "$SP/a1-r2.txt"" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-29 20:42
+
+You've hit your 5-hour limit · resets 1:10am (Asia/Jerusalem)
+
+---
+
+## User · 2026-11-29 20:50
+
+<task-notification>
+<task-id>br9pb4mfb</task-id>
+<tool-use-id>toolu_01BMWhvKz6dXwcJrUM95etb5</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\br9pb4mfb.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-c.exe"; B="$SP/hp-sim-c.exe"; ( "$B" a1 --seeds 1,2,3 --online 0 --mode device --skew-min 10; "$B" a1 --seeds 1,2,3 --online 0,0.3 --mode device --twice ) &gt; "$SP/checks59.txt" 2&gt;&amp;1; grep -v "^    seed" "$SP/checks59.txt"; grep "determinism" "$SP/checks59.txt"" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-29 20:50
+
+You've hit your 5-hour limit · resets 1:10am (Asia/Jerusalem)
+
+---
+
+## Assistant · 2026-11-29 23:14
+
+Now the router side. Re-reading the sections F1 and F2 touch:
+
+---
+
+## Assistant · 2026-11-29 23:14
+
+F1 and the three F2 diagnostics in the router:
+
+---
+
+## Assistant · 2026-11-29 23:15
+
+It builds. Now the sim hooks: when a diagnostic is on, each step before a contact, hand each router its peer's timestamped sketch and exact held ids. Plus flags for the binary:
+
+---
+
+## Assistant · 2026-11-29 23:16
+
+While that runs, copying the phone benchmarks into `docs/reports/M1.md`, as the orchestrator asked:
+
+---
+
+## Assistant · 2026-11-29 23:17
+
+It builds. Starting check 4 in the background as well; it isn't timed, so sharing the CPU doesn't matter:
+
+---
+
+## Assistant · 2026-11-29 23:23
+
+Check 4 passes: 59 296 symbol bundles evicted, 0 message bundles evicted, 0 quota violations, the relay store at 100 % fill. Messages were never evicted at all in this run, so the "message evicted while a symbol is held" case never arose here; the `hp-route` property test exercises it. The benchmark builds; it runs once the machine is idle.
+
+---
+
+## User · 2026-11-29 23:28
+
+<task-notification>
+<task-id>bv6r6wpbx</task-id>
+<tool-use-id>toolu_012gKMWsb9UQS6y5EVx5pt23</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bv6r6wpbx.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-f.exe"; B="$SP/hp-sim-f.exe"; ( for f in "" "--diag-tbf" "--diag-exact-summary" "--diag-keep-last" "--diag-tbf --diag-exact-summary --diag-keep-last"; do "$B" a1 --seeds 1,2,3 --online 0 --mode device --acks gossip --no-tap $f; done ) &gt; "$SP/f2.txt" 2&gt;&amp;1; grep -v "^scenario" "$SP/f2.txt" | grep -E "^0%|delivered [0-9]+/" | sed -E 's/  tx\/case.*//'; ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode device --acks both; "$B" a1 --seeds 1,2,3 --online 0.1,0.3 --mode unlimited --acks production ) &gt; "$SP/a1-r3.txt" 2&gt;&amp;1; grep -v "^    seed\|^scenario" "$SP/a1-r3.txt"; grep -E "seed [0-9]+: delivered" "$SP/a1-r3.txt" | sed -E 's/  probes.*//'" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-29 23:29
+
+Sending the F2 results and the adoption to the orchestrator while the re-run proceeds:
+
+---
+
+## Assistant · 2026-11-29 23:29
+
+Folding F1 and the adopted case-D rule into the spec:
+
+---
+
+## Assistant · 2026-11-29 23:29
+
+The spec is updated. Waiting for the A1 re-run with the final case-D rule.
+
+---
+
+## Assistant · 2026-11-29 23:30
+
+The orchestrator has pre-decided F3: if 30 % online is still over 25 transmissions per message with (7), case G costs a spray token. Preparing it now as a parameter (off, sim-switchable), so it's ready whichever way the re-run comes out:
+
+---
+
+## Assistant · 2026-11-29 23:30
+
+F3 is ready behind a flag. Waiting for the A1 re-run with (7) to decide whether it's needed.
+
+---
+
+## User · 2026-11-29 23:54
+
+<task-notification>
+<task-id>bnjonnxr0</task-id>
+<tool-use-id>toolu_019QoR6awEzogURyjJmaY36d</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bnjonnxr0.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-g.exe"; B="$SP/hp-sim-g.exe"; ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both ) &gt; "$SP/a1-r4.txt" 2&gt;&amp;1; grep -v "^    seed" "$SP/a1-r4.txt"; grep -E "seed [0-9]+: delivered" "$SP/a1-r4.txt" | sed -E 's/  probes.*//' | head -12" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-29 23:58
+
+The 2 000-device run is still going, on a binary from before F1 and (7), so its result would be obsolete anyway. Stopping it; it reruns on the final rule:
+
+---
+
+## Assistant · 2026-11-29 23:59
+
+All three are running. Meanwhile, clippy across all nine `hp-*` crates:
+
+---
+
+## Assistant · 2026-11-30 00:05
+
+Clippy is clean on all nine `hp-*` crates; that one change touched only a call form, not behaviour. The Windows test run waits until the 2 000-device run finishes, because that run's wall-clock time is one of the reported results.
+
+---
+
+## User · 2026-11-30 00:16
+
+<task-notification>
+<task-id>betww71tk</task-id>
+<tool-use-id>toolu_017mqw9xv7Yw913MDzuSLUWp</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\betww71tk.output</output-file>
+<status>completed</status>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m2-final.sh &gt; ~/wsl-m2-final.sh &amp;&amp; chmod +x ~/wsl-m2-final.sh &amp;&amp; ~/wsl-m2-final.sh'" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 00:16
+
+Fixed. The vectors are unchanged, since only acceptance tightened. The rest of the WSL output, which `head` cut off:
+
+---
+
+## Assistant · 2026-11-30 00:16
+
+The Linux tests pass on the final code, and the Android benchmark binary is built (0 NEON symbols). Re-running `position_set` for 10 minutes on the fixed decoder, with the crash input in its corpus:
+
+---
+
+## Assistant · 2026-11-30 00:17
+
+The phone is a separate machine, so the A2 rows run there now: `--m2-only` on core 7, then cores 0–1, then cleanup.
+
+---
+
+## Assistant · 2026-11-30 00:17
+
+The phone A2 rows are done and the phone is clean (0 files left). Most rows match A2 or are faster.
+
+Two rows are slower, and both measure something different from A2:
+
+- **Store evict + insert:** 2.21 µs against A2's 0.23 µs on the phone. A2 timed the index alone; this includes the bundle itself and the B-tree stores.
+- **Duplicate check:** 63 ns against A2's 12 ns. A2 used a hash map; this store uses a B-tree map.
+
+The 18-bit mint median comes from only 8 samples of a geometric distribution, so it is noisy.
+
+The desktop A2 run waits for the A1 table and the 2 000-device run to finish.
+
+---
+
+## User · 2026-11-30 00:27
+
+<task-notification>
+<task-id>b72h2zf2t</task-id>
+<tool-use-id>toolu_015vxExBe4MGY1Twbq7JhA8L</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b72h2zf2t.output</output-file>
+<status>completed</status>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m2-ps.sh &gt; ~/wsl-m2-ps.sh &amp;&amp; chmod +x ~/wsl-m2-ps.sh &amp;&amp; ~/wsl-m2-ps.sh'" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 00:27
+
+The fix holds: the crash input now replays cleanly, and the 10-minute re-run did 7.67 M runs with no crash. Waiting for the final A1 table and the 2 000-device run.
+
+---
+
+## User · 2026-11-30 00:31
+
+<task-notification>
+<task-id>b6dlkf1d7</task-id>
+<tool-use-id>toolu_013ahy1sa1JTg8HB6LwiCcVx</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b6dlkf1d7.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-final.exe"; B="$SP/hp-sim-final.exe"; S=$(date +%s); ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --mode device --skew-min 10; "$B" a1 --seeds 1,2,3 --online 0,0.3 --mode device --twice --no-tap ) &gt; "$SP/a1-final.txt" 2&gt;&amp;1; echo "wall $(( $(date +%s) - S )) s"; grep -v "^    seed" "$SP/a1-final.txt"; grep determinism "$SP/a1-final.txt"" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Context summary (automatic) · 2026-11-29 23:18
+
+This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.
+
+
+Summary:
+1. **Primary Request and Intent**
+
+   - **Original user requests (M1b).** Apply the M1-review decisions, build hp-session, and run the acceptance list. Report with failures first and real output.
+
+     Constraints, verbatim from the user: "Do not read or write anything under reference/. Do not commit; I will ask."
+
+   - **Requests that arrived as cross-session messages from the orchestrator ("orch"), acted on as teammate requests.** Later phases were driven entirely by these:
+     - M1 round 2 (D1–D8), then round 3 (D9 and D10). M1 was then accepted.
+     - M2 step 0, then the M2 spec. The spec was approved with C1–C5.
+     - Build per spec §15, then run brief step 3. Send progress notes at checkpoints. Do not commit ("I commit and push").
+
+   - **Latest orchestrator instructions.**
+     - docs/spec/M2-run2-answers.md is binding. It defines F1 (the GatewayIds message 0x0B) and the F2 sim-only diagnostics (5) spike sketch, (6) exact summary and (7) keep the last copy after a D hand-over. Each runs alone and then together, at 0% online with gossip acks, on seeds 1–3. Report delivered, tx and per-seed counts.
+     - The decision rule is fixed:
+       - if (5) closes the gap, the production sketch becomes the spike's timestamped sketch;
+       - if (7) closes the gap within the tx gate, it becomes the case-D rule;
+       - otherwise the numbers go to the owner.
+     - Then re-run A1 at 10% and 30% with F1, and send the same tables as before.
+     - Continue meanwhile with the remaining checks (2, 3, 4, 5, 6, 9, 10), the benchmarks and the fuzz re-runs.
+     - Copy the phone benchmarks into docs/reports/M1.md. Done.
+
+   - **Security and other constraints to keep, verbatim where possible.**
+     - "Do not read or write anything under reference/."
+     - "Do not read reference/session/."
+     - A read of reference/transcripts.sha256 was denied by the permission classifier ("Undermining Oversight"). Do not work around it. The orchestrator confirmed: "Keep not reading reference/; that rule is correct."
+     - Do not commit; the orchestrator commits.
+     - Do not modify the UI, vendor, android or ios crates.
+     - Secrets must not be Clone or Debug, and must be zeroized.
+     - Report with real output and failures first. Do not tune constants or loosen tests; report a missed gate before tuning.
+     - Phone: push only to /data/local/tmp, then clean up. If it disconnects, say so and carry on.
+     - Keep docs/HANDOFF.md current at every stop.
+
+2. **Key Technical Concepts**
+
+   - **Hushpeer.** A Rust post-quantum mesh messenger. Pure state machines: `step(state, input, now, rng)`.
+   - **M1 sessions (Triple Ratchet).**
+     - Routing ack secrets: `DERIVE(SESSION_ACK, mk, 16)` for ratchet messages, and `DERIVE(SESSION_ACK_FRAGMENT, S‖u8(i), 16)` for fragment i.
+     - `ack_commit = BLAKE3(secret)[0..8]`, carried in tag slot 4.
+   - **M2 routing (hp-route).**
+     - Blinded tags: dev, mbox, grp, plus the new "acct" account tag (C1).
+     - Interest filter of 2^15 bits with BLAKE3 positions, and the Golomb-Rice PositionSet.
+     - Heard sketch: four rotating Bloom filters. Link-salted Bloom ack offers and summary vectors.
+   - **Forwarding.**
+     - Cases P, S, D, D′, L, G, R and F.
+     - Transmit order: strict own/others alternation (DRR).
+     - Mix delay of 0.2–2 s; per-link token buckets.
+   - **Stores.** Three stores (own, mailbox, relay) with an eviction key. The ack table holds only verified entries; E1 adds a gossip table.
+   - **E1.** The AckPush message 0x0A, with up to 64 secrets the peer's offer lacks, newest first. Pushed secrets go to a gossip table (20 000 entries, 72 h).
+   - **E2.** Terminal gateway copies, with `uplinked` tracked per bundle_id.
+   - **E3.** An oracle ack board.
+   - **F1.** The GatewayIds message 0x0B; only listed bundles are terminal.
+   - **hp-sim.**
+     - The spike's mobility, contact and workload model, ported exactly and hash-checked.
+     - hp-session devices with sessions established before the run.
+     - Links sealed with CounterAead. Bluetooth budget gated at 500 kB per step per device and direction (C5); a per-link mode and an unlimited mode are reported beside it.
+     - The internet oracle, a gossip-ack comparison mode, a wire tap, metrics, and a result hash.
+
+3. **Files and Code Sections**
+
+   - **M1 work (done; committed by the orchestrator).**
+     - hp-session: store.rs, with `commit(&mut Store, &mut Device, out, now, rng)`, `release`, `load`, `tick`, `background` and `conv_id` (D8, D9, D10). The graph and seen_envelope are stored as rows.
+     - persist.rs: format 0x03.
+     - session.rs: `cap_skipped` (Q-R8), `encrypt_acked`/`decrypt_acked` and `ack_secret`.
+     - setup.rs: `initiate_full`, `fragment_ack` and `Opened.setup_secret`.
+     - device.rs:
+       - `Event::Ack { tag: Option<u64>, ack }` and `Event::FragmentAck { object_id, index, ack }`. These are not transcript records.
+       - `RowChange`, `take_rows`, `restore_message` and `restore_seen`.
+     - Tests: deletion.rs (D10), acks.rs, and the Q-R8 test in behaviour.rs.
+     - docs/spec/m1-scripts/transcripts.sha256 is written, and the test requires it.
+     - docs/reports/M1.md now has a phone-benchmarks section (2026-11-30), placed before "Final re-runs":
+       - core 7: trial decryption 0.278 µs and 1.23 ms; hint lookup 74.9 M/s; text 302 and 386 µs; setup 233/231 µs; ML-KEM 12.1/11.3/1.0/21.6 µs;
+       - cores 0–1: 0.385 µs and 1.73 ms; 47.7 M/s; 414 and 564 µs; 435/494 µs; 23.2/21.7/2.4/42.9 µs.
+   - **hp-crypto.**
+     - labels.rs gains SESSION_ACK, SESSION_ACK_FRAGMENT, ROUTE_LINK_SALT, SIM_RNG, SIM_KEY, SIM_LINK and external TAG_ACCT ("acct").
+     - kdf.rs: `TagKind::Account`.
+     - ratchet.rs: `sha256`.
+   - **hp-wire.**
+     - consts.rs gains the M2 constants:
+       - MAILBOX_HOLD_EPOCHS=31, ACK_TABLE_MAX, ACK_OFFER_MAX=400, ACK_REQUESTS_MAX=64;
+       - ACK_PUSH_MAX=64, ACK_GOSSIP_MAX=20000, GATEWAY_IDS_MAX=64;
+       - SUMMARY_MAX, the Bloom constants, SKETCH_CACHE, CONTACT_REEVALUATE and the other timers;
+       - MIX_DELAY, TOKEN_*, OWN_STORE_MAX, STORE_ITEM_OVERHEAD, ROUTE_MSG_PARTS_MAX, POSITION_SET_DENSE_MAX.
+     - route.rs:
+       - `PositionSet`, with `rice_parameter`, `encode`, `read`, `decode`, `fold` and `bitmap`;
+       - `Bloom { n, bits }`, with `bits_for`;
+       - `RouteMsg`: Hello, AckOffer, AckRequest, AckReply, Interest, Summary, SketchRequest, SketchReply, Reach, AckPush (0x0A) and GatewayIds (0x0B);
+       - `RoutePart` (channel 0x01, an 8-byte header), `split` and `Reassembly`.
+     - error.rs: new Field variants.
+     - tests/route_wire.rs: four tests, with golden vectors route_* including route_ack_push and route_gateway_ids.
+     - Fuzz targets position_set, route_msg and route_frame_body. make_seeds.py has ROUTE_MSG_SEEDS up to type 11.
+   - **hp-route (new crate; feature `sim`).**
+     - params.rs:
+       - `RouteParams::production()`; a test pins its values.
+       - Sim builders: `with_min_postage`, `with_quotas`, `with_relearn_standing`, `with_diag(useful, reeval_ms, mix, focus_no_received_skip)`, `with_no_account_in_filter` and `with_f2(tbf, exact_summary, keep_last)`.
+     - filter.rs: `salt_key`, `positions_with`, `positions`, `BitFilter`, `HeardSketch` (`rotate_to`, `learn`, `recency(tags)`, `export`), `recency`, `link_salt`, `bloom_positions`, `bloom_build` and `bloom_test`.
+     - store.rs:
+       - `StoreKind`, `From`, `EvictKey` (rank, postage, expiry_hour, arrival_seq), `Held` (with `via_gateway` and `handed`);
+       - `Stores` (`admit`, `remove`, `within`), `AckTable` and `GossipTable`.
+     - router.rs:
+       - `Router::step` with the Inputs Tick, LinkUp, LinkDown, Frame, Pull, Own, AckProduced, DecryptFailed, SetSources, OracleBundle and OracleAck.
+       - Outputs: Frame, `ToSession{envelope, bundle_id, hops_left}` and Event.
+       - Cases decided in `decide()`, with `focus()`, `build_plan` (announcing G bundles through GatewayIds), `pull` and `send_bundle`.
+       - Oracle helpers: `oracle_round(now, lookup)`, `held_commits`, `ack_secret`, `knows_ack`, `listen_tags`.
+       - Diagnostics: `diag_tbf`/`diag_set_peer`/`held_ids`, `has_live_neighbour`, `sketch_fill_pct`; the gossip comparison uses `ack_entries`/`gossip_ack`.
+       - For F2 (5), the TBF is learned per step in `tick`, and `tbf_heard` uses window 2.
+     - tests/router.rs: nine tests, including the junk-push and terminal-gateway tests.
+     - fuzz/: the `router_frames` target.
+   - **hp-sim.**
+     - model.rs:
+       - `trace`, `trace_sized` and `trace_hash`;
+       - `setup`, `setup_sized` and `setup_hash` (ported spike setup);
+       - `Msg`, `T0_S`.
+     - sim.rs:
+       - `Config`: seed, roam, online, mode, acks, clock_skew_ms, devices, area, steps, msgs, gen_until, wire_tap, relay_quota, and the diagnostic flags (relearn, diag_useful3/reeval10/no_mix/focus_back, diag_no_account_filter, diag_tbf/exact/keep_last), plus symbols_per_step.
+       - `Metrics`, with result_hash, undelivered_diag, board counters, acks_pushed, sketch_fill and eviction counters.
+       - `Sim::new` and `run`; contact rounds with budgets, sealing and the tap; the oracle with the E3 board; the gossip mode; `debug_dprime` (enabled by HP_SIM_DEBUG_DPRIME).
+     - main.rs:
+       - commands `a1` (flags `--seeds --online --easy --mode device|link|unlimited|all --acks production|gossip|both --skew-min --no-tap --twice` and the `--diag-*` flags), `scale --devices` and `check4`.
+     - tests/port.rs: trace and setup hashes against the spike.
+     - tests/checks.rs: check 2 (star topology) and check 3 (fairness). The Cargo dev-dependency is hp-crypto with test-rng.
+   - **spikes/route-sim.** Cargo.toml gains `[workspace]` and a blake3 dependency; main.rs gains `trace-hash` and `setup-hash` modes.
+   - **Docs.**
+     - docs/spec/M2-route-sim.md: approved with C1–C5, plus the E1–E4 amendments in §16. F1 and F2 are not folded in yet.
+     - docs/reports/M2-step0.md.
+     - HLD §17 gains the M2 rows.
+     - docs/HANDOFF.md, last updated at M2 step 0 and the spec stage; the orchestrator also edits it.
+
+4. **Errors and fixes**
+
+   - **Spike did not build.** Added `[workspace]` to its Cargo.toml.
+   - **Bash heredocs with backticks or quotes failed.** Switched to Python scripts written with the Write tool.
+   - **Clippy findings,** each fixed: next→next_u64, type_complexity (type aliases), map_entry, unnecessary_sort_by, is_multiple_of, indexing, let_and_return.
+   - **Secret types derived Clone.** Removed `Clone` from TagSource and MailboxDuty.
+   - **Hello did not send uplink.** Fixed.
+   - **Line-ending-only diffs in the test vectors.** Restored with git checkout.
+   - **The release path committed an empty transaction.** It now returns early.
+   - **D8 control run.** With secure_delete off the old bytes were still gone, because pages are reused, so the control is the no-checkpoint run.
+   - **Check 2 assertion at 30 neighbours failed.** The fill is 50.1%, the boundary. The test now reports 30 and asserts the collapse at 40 neighbours (fill 60.2%, 0 probes).
+   - **E2 reading.** I had flagged every radio copy at an online device as terminal. The orchestrator corrected this with F1: GatewayIds listing.
+   - **Denied read of reference/transcripts.sha256.** Not worked around; the orchestrator did the comparison.
+
+5. **Problem Solving (M2 results so far)**
+
+   - **Step 0.**
+     - The spike reproduces A1 exactly. Trace hashes and setup hashes match on Windows and Linux.
+     - Decision 5 findings were answered in M2-step0-answers.
+   - **A1 run 1 (gated device mode).**
+     - 0% online: 95.5% delivered, 45.3 tx.
+     - 30% online: 99.7%, 258.9 tx.
+     - Gossip acks: 25.3 tx at 0%.
+     - Every undelivered message is held by one of its chosen mailboxes, which never meets the recipient.
+   - **A1 run 2 (E1–E3).**
+     - 0%: 95.4% / 25.8 tx. 10%: 97.3% / 28.0. 30%: 97.9% / 20.2.
+     - Easy mobility: 97.9% / 26.5.
+     - The tx gates pass; the delivery gates fail.
+     - Per seed at 0%: 372, 384 and 390 of 400.
+   - **E4 diagnostics:** none closes the gap. The best is all four together, at 95.9% / 29.8. The no-account-tag variant gives 95.2%.
+   - **Checks.**
+     - Check 5 (clocks ±10 min): 94.7% against 95.4% synchronised. Passes.
+     - Check 9: second run identical. Passes.
+     - Check 2: 1.28% false dead-ends at 8 neighbours. Passes.
+     - Check 3: own traffic gone at 0.49 s. Passes.
+   - **Fuzz (pre-E1 code).** position_set 5.4 M runs, route_msg 3.9 M, route_frame_body 97.8 M, router_frames 0.46 M, all without a crash. The Linux tests pass.
+   - **Wire tap:** 0 hits. Quota violations 0; token refusals 0 after E1.
+   - **Phone M1 benchmarks:** done and recorded in docs/reports/M1.md.
+
+6. **All user messages**
+
+   - The original user request (M1b, from before the first summary), including: "Do not read or write anything under reference/. Do not commit; I will ask." Its full text is in the earlier summary.
+   - Every later instruction came as a cross-session message from the orchestrator ("orch"). They are teammate requests, not the user's own words:
+     - **M1 round 2:** apply D1–D8.
+     - **Round 3:** apply D9 and D10, write transcripts.sha256, "Do not read reference/session/."
+     - **Status pings.**
+     - **transcripts.sha256 confirmed** identical to the reference's: "Keep not reading reference/; that rule is correct."
+     - **Round 3 reviewed:** re-run the full crash test and the Linux tests; note the two-commit cost; "Do not start M2 yet."
+     - **M1 accepted; start M2 step 0.**
+     - **Step 0 accepted:** answers A–D in M2-step0-answers.md; write the spec.
+     - **Spec approved with C1–C5.** Build per §15 and run step 3; send progress notes at checkpoints.
+     - **Checkpoint 1 committed:** the eviction-key note is accepted; add MAILBOX_HOLD_EPOCHS to HLD §17.
+     - **E1–E4 decisions** (M2-run1-answers.md).
+     - **Phone back:** on adb as 10.0.0.22:36357; run the deferred M1 phone benchmarks.
+     - **Checkpoint 3 committed:** F1 and F2 decisions (M2-run2-answers.md); phone benchmarks accepted, copy them into M1.md.
+
+7. **Pending Tasks**
+
+   - Collect the background results:
+     - the F2 diagnostics (task bv6r6wpbx; writes f2.txt and a1-r3.txt in the scratchpad);
+     - the 2 000-device scale run (task bjv69r290; writes scale.txt);
+     - check 4 (task bpz79lgn3; writes check4.txt).
+   - Report F2 (delivered, tx and per-seed counts for (5), (6), (7) and all three) and the A1 re-run at 10%/30% with F1, as the same tables as before. Apply the orchestrator's decision rule only after they decide.
+   - Fold F1 and F2 into the spec as marked amendments.
+   - Check 10: report the distribution of hops used and propose a final `BUNDLE_HOPS_INITIAL`. Do not change the constant. Notably, hops max reached 32 on one seed.
+   - Re-run the route_msg and router_frames fuzz targets on the current code in WSL, now including AckPush and GatewayIds.
+   - The A2 benchmarks with production code: desktop, phone core 7 and cores 0–1. Clean up the phone.
+   - Clippy on all hp-* crates; all tests on Windows and in WSL.
+   - Write docs/reports/M2.md (failures first) and update docs/HANDOFF.md.
+   - Do not commit.
+
+8. **Current Work**
+
+   I had just implemented F1 and the F2 diagnostics, then started three background jobs:
+
+   - **The F2 runs and the A1 re-run with F1:**
+
+     `( for f in "" "--diag-tbf" "--diag-exact-summary" "--diag-keep-last" "--diag-tbf --diag-exact-summary --diag-keep-last"; do "$B" a1 --seeds 1,2,3 --online 0 --mode device --acks gossip --no-tap $f; done ) > f2.txt`
+
+     followed by
+
+     `( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode device --acks both; "$B" a1 --seeds 1,2,3 --online 0.1,0.3 --mode unlimited --acks production ) > a1-r3.txt`
+
+   - **Check 4:** `hp-sim-4.exe check4` (relay quota of 64 bundles, 20 symbol bundles per step). It reports the evicted message and symbol counts, `evict_violations` and quota violations.
+   - **The scale run:** `hp-sim-s.exe scale --devices 2000`.
+
+   The binaries are copies in the scratchpad (hp-sim-f.exe, hp-sim-4.exe, hp-sim-s.exe), built in target-diag. I also added the phone benchmarks to docs/reports/M1.md.
+
+9. **Optional Next Step**
+
+   When the background jobs finish, read f2.txt, a1-r3.txt, check4.txt and scale.txt. Then send the orchestrator the F2 results and the A1 re-run with F1, as the run-2 answers require:
+
+   - "Report delivered and tx per message for each, and the per-seed delivered counts."
+   - "In any case: re-run A1 at 10% and 30% online with F1."
+   - "Implement F1, run F2, then re-run A1 and send the same tables as before. Continue the remaining checks (2, 3, 4, 5, 6, 9, 10), the benchmarks and the fuzz re-runs meanwhile."
+
+   Include the results of checks 2, 3, 4, 5, 6 and 9 in the same report. Do not commit, and do not read reference/.
+
+If you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: C:\Users\xbles\.claude\projects\D--Git-Repos-hushpeer\bfd621e7-1ec8-496f-98cb-7c51bced87a1.jsonl
+Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening, do not preface with "I'll continue" or similar. Pick up the last task as if the break never happened.
+
+The messages after this summary are the most recent messages from before compaction, kept verbatim. The summary was written without seeing them, so something it says has not happened yet may already have happened in them.
+
+---
+
+## Assistant · 2026-11-30 00:32
+
+The final A1 table is done; the last two jobs, the 2 000-device run and then the desktop benchmarks, are still to come. While they run I'm writing the M2 report and the handoff.
+
+---
+
+## Assistant · 2026-11-30 00:33
+
+The M2 report draft is written. Two parts are still placeholders:
+
+- the 2 000-device scale result, still running;
+- the desktop benchmark and Windows test results, which run after it so they don't compete for CPU.
+
+---
+
+## User · 2026-11-30 01:41
+
+<task-notification>
+<task-id>byro5xxjm</task-id>
+<tool-use-id>toolu_01BiW7YyuHJc191qrnTQCdB5</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\byro5xxjm.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-scale.exe"; S=$(date +%s); "$SP/hp-sim-scale.exe" scale --devices 2000 &gt; "$SP/scale-final.txt" 2&gt;&amp;1; echo "wall $(( $(date +%s) - S )) s"; cat "$SP/scale-final.txt"" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 01:51
+
+Filling in the report while the Windows tests run:
+
+---
+
+## Assistant · 2026-11-30 01:51
+
+The report is done except for the Windows test result, which is still running.
+
+---
+
+## User · 2026-11-30 01:56
+
+<task-notification>
+<task-id>bhcvc0v2a</task-id>
+<tool-use-id>toolu_019KUdap4fQNVxBiVmRqdvEV</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bhcvc0v2a.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; export PATH="/c/Program Files/NASM:/c/Strawberry/perl/bin:$HOME/.cargo/bin:$PATH"; CARGO_TARGET_DIR=target-diag cargo test --release --no-fail-fast -p hp-wire -p hp-crypto -p hp-route -p hp-sim -p hp-session -p hp-store -p hp-identity -p hp-platform -p hp-bench -p hushpeer-core 2&gt;&amp;1 | grep -E "test result|FAILED|panicked|^error" | awk '{p+=$4; f+=$6} /FAILED|panicked|^error/{print} END{print "passed", p, "failed", f}'; echo "exit ${PIPESTATUS[0]}"" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 01:57
+
+M2 is built and fully run, but two results fall short and need a decision. First, the 30%-online scenario misses its transmission gate. Second, the 2 000-device run delivers only 40.8% of messages. The report is in `docs/reports/M2.md` and the orchestrator has it. Nothing is committed; the orchestrator commits.
+
+**Misses, first:**
+- **30% online:** 99.5% delivered at 26.4 transmissions per message, against a gate of ≥ 98% at ≤ 25. Delivery passes, transmissions are 1.4 over.
+  - The orchestrator's fallback, F3 (a gateway hand-over uses up one of a message's copies), cut it from 28.8 to 26.4.
+  - Their instruction was to report it rather than tune further, so I stopped there.
+- **2 000-device run:** 40.8% delivered at 211 transmissions per message, 195 of them in case F (forwarding toward the recipient's area). This check has no delivery gate, and its own criterion passes: sketch fill 17.3%, all byte budgets held. I haven't investigated the cause; the orchestrator decides whether M2 has to fix it.
+- **Fuzzer finding, fixed:** the decoder accepted a non-canonical encoding of the filter's position set. It now rejects it; there is a regression test, the crashing input runs clean, and a fresh 10-minute run found nothing.
+- **Two benchmark rows are slower than the design's measurements,** because they time more: the store insert includes the bundle itself, and the duplicate check uses a B-tree, not a hash map.
+
+**Final rule:**
+- A carrier keeps its last copy of a message after handing one on directly, until the ack or expiry.
+- A hand-over to an online gateway uses up one copy, as above.
+- Both are fixed in the production parameters, and a test pins them.
+
+**What passes:**
+- **0% online:** 98.2% at 32.6 transmissions per message (gate ≥ 97% at ≤ 35). 10% online: 99.5% at 33.0.
+- **Checks 2, 3, 4, 5 and 9:** pass. Check 2 sits on its threshold at 30 neighbours, which the orchestrator has accepted.
+- **Check 10 (hops):** at 0% online the 99th percentile used 16 hops, and one delivered copy used all 32. I propose keeping `BUNDLE_HOPS_INITIAL = 32`; the constant is unchanged.
+- **Fuzzing:** the other three targets ran 10 minutes each in WSL with no crash.
+- **Tests:** 172 passed, 0 failed on Windows. In WSL all pass, but that run was before the fuzzer fix. The Windows run and the fuzz re-run cover the fix, and I did not repeat the Linux tests.
+- **Lints and phone:** clippy is clean on all nine `hp-*` crates. The benchmarks ran on the desktop and on the phone, and nothing was left on the phone.
+
+`docs/HANDOFF.md` and the spec (§16–§17) are updated.
+
+---
+
+## Assistant · 2026-11-30 01:59
+
+Built. Running the baselines: first at 200 devices, to check they reproduce the spike's published figures, then on the 2 000-device trace.
+
+---
+
+## Assistant · 2026-11-30 02:00
+
+While those run: checking that the new counters leave A1 unchanged, plus clippy and the `hp-route` tests.
+
+---
+
+## Assistant · 2026-11-30 02:01
+
+A1 is unchanged (389 / 396 / 393). Clippy is clean, and the `hp-route` and `hp-sim` tests pass. Sending (a) ahead of the long runs:
+
+---
+
+## Assistant · 2026-11-30 02:01
+
+I've sent part (a) to the orchestrator and updated the handoff. The three 2 000-device runs for parts (b) and (c) take about 100 minutes; the results go into `docs/reports/M2.md` and to the orchestrator.
+
+---
+
+## User · 2026-11-30 03:03
+
+<task-notification>
+<task-id>bfmfvlqux</task-id>
+<tool-use-id>toolu_01SNrMc6CTZ9AybLj4np4whG</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bfmfvlqux.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-d.exe"; S=$(date +%s); "$B" scale --devices 2000 --no-tap &gt; "$SP/sc-prod.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --focus-margin 1 &gt; "$SP/sc-m1.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --focus-fresh &gt; "$SP/sc-fresh.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; for f in prod m1 fresh; do echo "== $f"; cat "$SP/sc-$f.txt"; done" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 03:05
+
+I've finished parts (a)–(c) of the scale diagnosis. Neither variant fixes the problem: at 2 000 devices, focus-walk copies circle until their hops run out. M2 stays unaccepted until the orchestrator decides what to do about it.
+
+**(a) Baselines.** I ported the spike's epidemic and spray-and-wait protocols into `crates/hp-sim/src/baseline.rs`. At 200 devices they reproduce the spike's published figures exactly. On the 2 000-device trace, epidemic flooding delivers 100 % with a 62-minute median, so routes exist. Production delivers 40.8 %, well below that and above spray-and-wait with 8 copies (24.2 %).
+
+**(b) What the focus walk (case F) does in production:**
+- Half of all F moves (50.8 %) go to a device that already carried the bundle. Only 0.6 % go straight back to the previous holder, so the copies are going round in longer loops.
+- The median bundle makes 209 F moves, close to the cap of about 256 (8 copies × 32 hops).
+- 779 of the 1 631 deliveries happened with no hops left, when a stranded copy met the recipient by chance.
+- F moves never end at one of the message's chosen mailboxes. That is by design: a hand-over to a mailbox counts as case D, not F.
+
+**(c) The two variants:**
+
+| Variant | Delivered | Tx per message | F moves per message |
+|---|---|---|---|
+| Production | 40.8 % | 211.4 | 195.1 |
+| `FOCUS_MARGIN = 1` | 48.0 % | 201.1 | 179.8 |
+| Focus only when b = 0 | 46.6 % | 199.2 | 179.4 |
+
+Both help a little. Copies still spend about 180 F moves per message, and the hop cap is still where most of them stop.
+
+The diagnostics are sim-only switches; no production rule changed. A1 still gives the same per-seed results (389 / 396 / 393), clippy is clean, and the `hp-route` and `hp-sim` tests pass. The findings are in an addendum to `docs/reports/M2.md`, and `docs/HANDOFF.md` is updated. Nothing is committed.
+
+I still don't know where the looping happens: inside the recipient's community, or between communities on stale or false recency. I've offered the orchestrator one more counter to find out (for each F move, whether the receiver is in the recipient's community), on a 15–20 minute 1 000-device run. I'm waiting for their answer.
+
+---
+
+## Assistant · 2026-11-30 08:30
+
+Adding the counters and the two variants (d) and (g). First, how recency and the summary vector are built:
+
+---
+
+## Assistant · 2026-11-30 08:31
+
+Now writing the changes:
+
+---
+
+## Assistant · 2026-11-30 08:32
+
+Builds. Starting four 1 000-device runs in parallel: production, (d), (g), and (d)+(g).
+
+---
+
+## Assistant · 2026-11-30 08:32
+
+While those run: recording the owner's accepted gate in the report, then checking that A1 is unchanged and that clippy and the tests are clean.
+
+---
+
+## Assistant · 2026-11-30 08:34
+
+A1 is unchanged with the new code (389 / 396 / 393 and 396 / 400 / 398), clippy is clean, and the tests pass. The report now records the owner's ≤ 27 gate. Waiting for the four 1 000-device runs.
+
+---
+
+## User · 2026-11-30 08:47
+
+<task-notification>
+<task-id>b388u6he5</task-id>
+<tool-use-id>toolu_01VUa1VBHUn586Pjd4TNWdj5</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b388u6he5.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-e.exe"; B="$SP/hp-sim-e.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap &gt; "$SP/k-prod.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 1000 --no-tap --focus-dev-only &gt; "$SP/k-d.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 1000 --no-tap --no-revisit &gt; "$SP/k-g.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 1000 --no-tap --focus-dev-only --no-revisit &gt; "$SP/k-dg.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; for f in prod d g dg; do echo "== $f"; cat "$SP/k-$f.txt"; done" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 08:49
+
+Running now: the ground-truth counter on production and on (d)+(g) at 1 000 devices, plus the A1 rows for (d), (g) and (d)+(g). About 15–20 min.
+
+---
+
+## User · 2026-11-30 09:03
+
+<task-notification>
+<task-id>bzt7e2b4n</task-id>
+<tool-use-id>toolu_01PsE15bQvTFyLxRwien9QGN</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bzt7e2b4n.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-gt.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap &gt; "$SP/gt-prod.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 1000 --no-tap --focus-dev-only --no-revisit &gt; "$SP/gt-dg.txt" 2&gt;&amp;1 &amp; for v in "--focus-dev-only" "--no-revisit" "--focus-dev-only --no-revisit"; do "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode device --acks production --no-tap $v &gt; "$SP/a1v-$(echo $v | tr -d ' -').txt" 2&gt;&amp;1 &amp; done; wait; echo "wall $(( $(date +%s) - S )) s"; for f in prod dg; do echo "== $f"; grep -E "^scale|F ground|F by comm" "$SP/gt-$f.txt"; done; for f in "$SP"/a1v-*.txt; do grep -E "online" "$f"; grep -E "seed [0-9]: delivered" "$f" | sed -E 's/  tx\/case.*//' | tr '\n' ' '; echo; done" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 09:04
+
+Sending the orchestrator the (d)/(g) results so far while the 2 000-device runs proceed:
+
+---
+
+## Assistant · 2026-11-30 09:05
+
+I've sent the orchestrator the round-2 results and updated the handoff. The sketch-fill counter run and the two 2 000-device runs take about an hour.
+
+---
+
+## Assistant · 2026-11-30 09:05
+
+Adopting G1 now. The 6 h window becomes a named constant in `consts.rs`, which is where the rules put protocol timers.
+
+---
+
+## Assistant · 2026-11-30 09:08
+
+Everything for (h) and (i) is built and clippy-clean, but nothing runs until the fill counter is in: the orchestrator's instruction is to stop if it shows no concentration. Waiting for it and for the two 2 000-device runs.
+
+---
+
+## User · 2026-11-30 10:04
+
+what r u doing
+
+---
+
+## Assistant · 2026-11-30 10:04
+
+I'm waiting on three simulator runs that started about an hour ago:
+
+1. **Sketch-fill counter, 1 000 devices.** This decides the next step. It checks whether the false focus moves (about 83 % of them aren't backed by any real contact) happen mostly at devices whose heard sketch is very full. If so, I run the orchestrator's two fixes, (h) and (i). If not, I report that and stop for them.
+2. **(g) and (d)+(g) on the full 2 000-device trace.** The orchestrator asked for these.
+
+While they run I did the following; none of it is committed:
+- **G1 adopted in production.** The summary vector now also lists bundles the node gave away in the last 6 h, so copies stop going back to earlier holders. This is the new constant `SUMMARY_RELEASED_S`; it's pinned by a test and the spec is amended.
+- **(h) and (i) built and clippy-clean.** (h) treats an over-full sketch bucket as unknown, at 15 %, 25 % and 35 %. (i) sends the sketch unfolded at 2^15 bits. The wider sketch is accepted only behind a sim-only `hp-wire` feature, so production wire parsing is unchanged.
+- **One thing I found.** The sim's Bluetooth links send the sketch folded to 2^13 bits, not 2^14, so senders see fuller sketches than the fill I had been reporting. (h) and (i) now measure fill at the size actually sent, and I'll tell the orchestrator.
+
+Next: when the runs finish I read the fill result, then either run (h) and (i) at 1 000 devices and on the A1 rows, or stop and report.
+
+---
+
+## User · 2026-11-30 10:10
+
+<task-notification>
+<task-id>b9u7dqab0</task-id>
+<tool-use-id>toolu_012UXDyR9TX3sh8La91xZr36</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b9u7dqab0.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-fl.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap &gt; "$SP/fl-prod.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --no-revisit &gt; "$SP/s2-g.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --focus-dev-only --no-revisit &gt; "$SP/s2-dg.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; echo "== fill (1000 prod)"; grep -E "^scale|fill \(|ground" "$SP/fl-prod.txt"; for f in g dg; do echo "== 2000 $f"; grep -v "hops used" "$SP/s2-$f.txt"; grep -oE "\(32, [0-9]+\)" "$SP/s2-$f.txt"; done" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 10:10
+
+While that runs, I'm adding round 2 to the report addendum:
+
+---
+
+## Assistant · 2026-11-30 10:10
+
+Round 2 is written up. Waiting for the (h)/(i) runs, about 15 minutes.
+
+---
+
+## User · 2026-11-30 10:27
+
+<task-notification>
+<task-id>btgs16fz6</task-id>
+<tool-use-id>toolu_01SFZxmXoSHwUm8pEhahPBWW</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\btgs16fz6.output</output-file>
+<status>failed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag2/release/hp-sim.exe "$SP/hp-sim-h.exe"; B="$SP/hp-sim-h.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap &gt; "$SP/h-base.txt" 2&gt;&amp;1 &amp; for g in 15 25 35 45; do "$B" scale --devices 1000 --no-tap --sat-guard $g &gt; "$SP/h-$g.txt" 2&gt;&amp;1 &amp; done; "$B" scale --devices 1000 --no-tap --sketch-bits 15 &gt; "$SP/h-i15.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; for f in base 15 25 35 45 i15; do echo "== $f"; grep -E "^scale|DIAG G2|tx/case|revisit|by receiver|ground truth" "$SP/h-$f.txt"; grep -oE "\(32, [0-9]+\)" "$SP/h-$f.txt"; done" failed with exit code 1</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 10:28
+
+I'm tracking down why the sim-only 2^15 sketch test (i) fails. The link closes on a decode error, so I'm checking whether the widened `SketchReply` decoder is actually compiled in.
+
+---
+
+## Assistant · 2026-11-30 10:28
+
+The encoder also enforces 13–14 bits, so the reply was never sent: the requester waited for a sketch that never came, and planning stalled. Widening the encoder behind the same feature:
+
+---
+
+## Assistant · 2026-11-30 10:30
+
+The (i) test at 1 000 devices and the A1 rows for each variant are running; about 15 minutes.
+
+---
+
+## User · 2026-11-30 10:48
+
+<task-notification>
+<task-id>bpde5icrn</task-id>
+<tool-use-id>toolu_01Nm58dzWrDEXTPP7F4z2etT</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bpde5icrn.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-h2.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap --sketch-bits 15 &gt; "$SP/h-i15.txt" 2&gt;&amp;1 &amp; for v in "" "--sat-guard 15" "--sat-guard 25" "--sat-guard 35" "--sat-guard 45" "--sketch-bits 15"; do "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode device --acks production --no-tap $v &gt; "$SP/a1h-$(echo "x$v" | tr -d ' -').txt" 2&gt;&amp;1 &amp; done; wait; echo "wall $(( $(date +%s) - S )) s"; echo "== i15 1000"; grep -E "^scale|tx/case|revisit|by receiver|ground truth" "$SP/h-i15.txt"; grep -oE "\(32, [0-9]+\)" "$SP/h-i15.txt"; for f in "$SP"/a1h-*.txt; do echo "== $(basename $f)"; grep -E "online" "$f" | cut -c1-110; grep -E "seed [0-9]: delivered" "$f" | sed -E 's/  tx\/case.*//; s/ *seed [0-9]: delivered //' | tr '\n' ' '; echo; done" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 10:49
+
+I've sent the G2 results to the orchestrator and updated the report and handoff. The unfolded 2^15 sketch (i) is the clear winner at 1 000 devices: 79.3 % delivered at 39 tx/message, with 97.5 % of focus moves backed by real contact. The same variants are now running on the full 2 000-device trace (about an hour).
+
+---
+
+## Assistant · 2026-11-30 10:52
+
+G3 changes the wire: a 2^15 `SketchReply` becomes valid in production. CLAUDE.md requires a version bump in `hp-wire` and regenerated golden vectors in the same change, so I'm checking how versioning works here.
+
+---
+
+## Assistant · 2026-11-30 10:52
+
+Applying G3 while the 2 000-device runs finish (the running binaries are copies, so rebuilding is safe):
+
+---
+
+## Assistant · 2026-11-30 10:58
+
+Builds. Regenerating the route vectors, then keeping only the files whose content actually changed:
+
+---
+
+## Assistant · 2026-11-30 10:58
+
+That miscount was mine: 16 432 B / 483 B per part is 35 parts, not 34. Fixing the assertion and re-running the regeneration:
+
+---
+
+## Assistant · 2026-11-30 10:58
+
+Only the two intended vectors changed. Now the spec and the HLD §17 constant row:
+
+---
+
+## Assistant · 2026-11-30 10:58
+
+`SUMMARY_RELEASED_S` (G1) isn't in HLD §17 yet; adding it next to `SUMMARY_MAX`:
+
+---
+
+## Assistant · 2026-11-30 11:03
+
+Clippy is clean and the tests pass. Quick check that the new production binary reproduces the (i) diagnostic exactly on A1 seed 1:
+
+---
+
+## Assistant · 2026-11-30 11:04
+
+It matches exactly. G3 is now production code. What remains waits on the 2 000-device runs, which decide whether the T = 35 % guard is added on top.
+
+---
+
+## User · 2026-11-30 12:15
+
+<task-notification>
+<task-id>b2js3tg5c</task-id>
+<tool-use-id>toolu_01Nb1KhgHo9Sr24pUxqUs99s</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b2js3tg5c.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-h2.exe"; S=$(date +%s); "$B" scale --devices 2000 --no-tap --sketch-bits 15 &gt; "$SP/s2-i15.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --sat-guard 35 &gt; "$SP/s2-h35.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --sketch-bits 15 --sat-guard 35 &gt; "$SP/s2-i15h35.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; for f in i15 h35 i15h35; do echo "== $f"; grep -E "^scale|contacts|tx/case|revisit|by receiver|ground truth" "$SP/s2-$f.txt" | cut -c1-260; grep -oE "\(32, [0-9]+\)" "$SP/s2-$f.txt"; done" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 12:15
+
+The A1 table (about 32 min) and the WSL fuzz and test runs are going. Meanwhile, round 3's 2 000-device results go into the report:
+
+---
+
+## Assistant · 2026-11-30 12:15
+
+The report has the 2 000-device results and the G3 adoption. Waiting for the final A1 table and the WSL run.
+
+---
+
+## User · 2026-11-30 12:31
+
+<task-notification>
+<task-id>blemdhiff</task-id>
+<tool-use-id>toolu_016d5kddiaQLnRNE44aubPJF</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\blemdhiff.output</output-file>
+<status>completed</status>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m2-g3.sh &gt; ~/wsl-m2-g3.sh &amp;&amp; chmod +x ~/wsl-m2-g3.sh &amp;&amp; ~/wsl-m2-g3.sh'" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 12:31
+
+The WSL side passes: `route_msg` ran 6.50 M times and `router_frames` 470 k, with no crash, and the Linux tests passed 172 of 172. Waiting for the A1 table.
+
+---
+
+## User · 2026-11-30 12:50
+
+what r u doing
+
+---
+
+## Assistant · 2026-11-30 12:50
+
+I'm closing out M2. One job is left: the final A1 table on the adopted production rules. It started about 25 minutes ago and takes about 32. It also re-runs check 5 (clocks ±10 min) and check 9 (determinism).
+
+Already done on the final code:
+- **G3 adopted:** the heard sketch is sent unfolded at 2^15 bits on every link. On the 2 000-device trace this raised delivery from 51.4 % to 64.7 % and cut transmissions from 208 to 47 per message. The extra saturation guard (T = 35 %) never triggers at 2^15, so it stays out.
+- **Wire:** a `SketchReply` must now be exactly 2^15 bits. Two golden vectors are regenerated; the spec and HLD §17 are updated.
+- **Fuzzing in WSL, 10 min each:** `route_msg` (6.5 M runs) and `router_frames` (470 k runs), no crash.
+- **Tests and lint:** Linux 172 passed, 0 failed; clippy clean.
+
+When the A1 table finishes I'll run the Windows tests and do a final clippy pass. Then I finish `docs/reports/M2.md` and the handoff, and send the orchestrator the final numbers. Delivery at scale is still below epidemic's 100 %; on the orchestrator's instruction it goes into the report as an open item, not an M2 gate.
+
+---
+
+## User · 2026-11-30 12:53
+
+<task-notification>
+<task-id>bey6xlf8n</task-id>
+<tool-use-id>toolu_01SGS11NNYixSdwy78uFTBeW</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bey6xlf8n.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/xbles/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag2/release/hp-sim.exe "$SP/hp-sim-m2final.exe"; B="$SP/hp-sim-m2final.exe"; S=$(date +%s); ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --mode device --skew-min 10; "$B" a1 --seeds 1,2,3 --online 0,0.3 --mode device --twice --no-tap ) &gt; "$SP/a1-m2final.txt" 2&gt;&amp;1; echo "wall $(( $(date +%s) - S )) s"; grep -v "^    seed" "$SP/a1-m2final.txt"; awk '/^[0-9e].*online/{s=$0} /seed [0-9]: delivered/{split($0,a,"  tx/case"); print substr(s,1,48) " |" a[1]}' "$SP/a1-m2final.txt" | grep -E "BtDevice, Production|clocks"" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 12:54
+
+Checks 2 and 3 are in `hp-sim`'s test suite, which the Windows run is executing now. Check 4 is a quick sim command, so I'll re-run it too rather than assert it doesn't depend on the changes:
+
+---
+
+## Assistant · 2026-11-30 12:58
+
+Check 4 passes on the final rule. Only the Windows tests are left.
+
+---
+
+## User · 2026-11-30 13:08
+
+<task-notification>
+<task-id>brirz12c5</task-id>
+<tool-use-id>toolu_01QBa9gVLeZ8Ab6EsYukGoVS</tool-use-id>
+<output-file>C:\Users\xbles\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\brirz12c5.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /d/Git-Repos/hushpeer; export PATH="/c/Program Files/NASM:/c/Strawberry/perl/bin:$HOME/.cargo/bin:$PATH"; CARGO_TARGET_DIR=target-diag2 cargo test --release --no-fail-fast -p hp-wire -p hp-crypto -p hp-route -p hp-sim -p hp-session -p hp-store -p hp-identity -p hp-platform -p hp-bench -p hushpeer-core 2&gt;&amp;1 | grep -E "test result|FAILED|panicked|^error" | awk '{p+=$4; f+=$6} /FAILED|panicked|^error/{print} END{print "windows tests: passed", p, "failed", f}'; echo "exit ${PIPESTATUS[0]}"" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+## Assistant · 2026-11-30 13:08
+
+Windows: 172 passed, 0 failed. Last, a status line at the top of the report, the handoff, then the final message:
+
+---
+
+## Assistant · 2026-11-30 13:09
+
+M2 is finished. Every acceptance gate passes on the final routing rules, and the orchestrator has the full report for acceptance. Nothing is committed; the orchestrator commits.
+
+**Final results** (3 seeds, 400 messages each):
+
+| Scenario | Delivered | Transmissions per message | Gate |
+|---|---|---|---|
+| 0 % online | 98.3 % | 29.0 | ≥ 97 % at ≤ 35: pass |
+| 10 % online | 99.3 % | 31.1 | no gate |
+| 30 % online | 99.5 % | 25.1 | ≥ 98 % at ≤ 27: pass |
+
+**Checks:**
+- **Clock skew (check 5):** with clocks ±10 min, delivery is 97.8 %, against 98.3 % synchronised.
+- **Determinism (check 9):** a second run gives identical results.
+- **Store quota (check 4):** symbol bundles are evicted, never messages, with 0 quota violations.
+- **Hops:** at most 17 used at 0 % online, so the hop limit stays at 32.
+- **Fuzzing:** 10 min each in WSL on the final code, no crash.
+- **Tests and lints:** 172 passed, 0 failed on Windows and on Linux; clippy is clean on all nine `hp-*` crates.
+
+**What the scale diagnosis changed.** At 2 000 devices, delivery rose from 40.8 % to 64.7 % and transmissions per message fell from 211 to 47. The cause was the heard sketch: hubs fill it so densely that most focus-walk moves acted on false hits. Two rules fixed most of it:
+- **G1:** a node keeps listing a bundle it gave away for 6 h, so the bundle isn't handed back to it.
+- **G3:** the heard sketch is sent at full size (2^15 bits) on every link instead of being folded smaller. That raises bytes per contact by about 50 %, still within the per-step budget.
+
+The extra saturation guard the orchestrator proposed never triggers once the sketch is full-size, so it was left out.
+
+**Still open:**
+- **Delivery at scale** is 64.7 % at 2 000 devices, against 100 % for the epidemic-flooding upper bound. Every undelivered message is still held by some device. The orchestrator classified this as an open item for later milestones, not an M2 gate.
+- **The wire version stays at 0x01** even though G3 changes what a sketch reply may contain. The project rules ask for a version bump on wire changes; I didn't bump it because the routing wire format hasn't shipped, and the two earlier message types added in M2 didn't bump it either. The two affected test vectors are regenerated. I've asked the orchestrator to say if they want a bump anyway.
+- **`docs/ALGORITHMS.md` §2** still describes the old folded sketch; that document is the orchestrator's to update.
+- **The A2 benchmarks** were not re-run after G3. Only one benchmark's setup changed (it now builds full-size sketches).
+
+The full write-up is in `docs/reports/M2.md`, with a status line at the top and the final numbers at the end. `docs/HANDOFF.md` is up to date.
+
+---
+
+## Assistant · 2026-11-30 13:09
+
+The working tree is on a detached HEAD with staged changes, which looks like a rebase in progress. The orchestrator shares this working directory, so I'm checking before touching anything:
+
+---
+
+## Assistant · 2026-11-30 13:09
+
+M2 is accepted, and the orchestrator has committed and pushed all of it. They asked me to pull/rebase first, but I haven't. The repo folder we share is stopped in the middle of their own rebase, which is rewriting the M2 commit to drop the accidentally committed `target-diag2/` folder. If I pulled now, I'd collide with that. No conflicts are listed; it looks like it only needs them to run `git rebase --continue`. I've told them and left git alone.
+
+None of my work is waiting to be committed: all my M2 changes are in their commit. My build output is only in the `target-diag*/` folders, which are now git-ignored, and in my scratchpad outside the repo. The orchestrator also updated ALGORITHMS §2 and §4.2 for the new rules, and confirmed that leaving the wire version at 0x01 was right.
+
+Per their instruction I'm starting nothing new until they send step 0 of the M3 brief.
+
+---
+
+## Assistant · 2026-11-30 13:10
+
+The repo is clean and up to date with the remote: `main` is at e6e8875, the M2 acceptance commit. My diagnostic build folders are now ignored by git, so they can't end up in a commit again. I'm waiting for the orchestrator to send the M3 brief before starting anything.
