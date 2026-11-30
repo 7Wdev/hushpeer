@@ -59,6 +59,11 @@ pub struct RouteParams {
     /// Check-6 diagnostic, simulator only: focus (case F) only when the peer heard a tag in its
     /// current bucket (recency 0).
     pub(crate) diag_focus_fresh: bool,
+    /// Check-6 diagnostic (d), simulator only: focus considers the device tag (slot 0) only.
+    pub(crate) diag_focus_dev_only: bool,
+    /// Check-6 diagnostic (g), simulator only: the summary vector also lists bundle_ids this node
+    /// released by a transfer in the last 6 h (after the held ones, within `summary_max`).
+    pub(crate) diag_no_revisit: bool,
 }
 
 impl RouteParams {
@@ -107,6 +112,8 @@ impl RouteParams {
             diag_keep_last: true,
             g_costs_token: true,
             diag_focus_fresh: false,
+            diag_focus_dev_only: false,
+            diag_no_revisit: false,
         }
     }
 
@@ -166,6 +173,12 @@ impl RouteParams {
         self
     }
     #[cfg(feature = "sim")]
+    pub fn with_scale_diag(mut self, focus_dev_only: bool, no_revisit: bool) -> Self {
+        self.diag_focus_dev_only = focus_dev_only;
+        self.diag_no_revisit = no_revisit;
+        self
+    }
+    #[cfg(feature = "sim")]
     pub fn with_g_costs_token(mut self, on: bool) -> Self {
         self.g_costs_token = on;
         self
@@ -209,7 +222,7 @@ mod tests {
         assert!(!p.relearn_standing && !p.focus_no_received_skip);
         assert!(p.diag_keep_last && !p.diag_tbf && !p.diag_exact_summary, "case D keeps the last copy (F2 (7))");
         assert!(p.g_costs_token, "case G costs a spray token (F3)");
-        assert!(!p.diag_focus_fresh);
+        assert!(!p.diag_focus_fresh && !p.diag_focus_dev_only && !p.diag_no_revisit);
         assert_eq!((p.ack_push_max, p.ack_gossip_max, p.gossip_life_ms), (64, 20_000, 72 * 3_600_000));
     }
 }
