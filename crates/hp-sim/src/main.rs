@@ -78,9 +78,14 @@ fn main() {
         c.diag_focus_margin = arg(&args, "--focus-margin").and_then(|s| s.parse().ok()).unwrap_or(0);
         c.diag_focus_fresh = args.iter().any(|a| a == "--focus-fresh");
         c.diag_focus_dev_only = args.iter().any(|a| a == "--focus-dev-only");
-        c.diag_no_revisit = args.iter().any(|a| a == "--no-revisit");
+        c.diag_no_revisit = !args.iter().any(|a| a == "--allow-revisit");
+        c.diag_sat_guard_pct = arg(&args, "--sat-guard").and_then(|s| s.parse().ok());
+        c.diag_sketch_bits = arg(&args, "--sketch-bits").and_then(|s| s.parse().ok());
+        if c.diag_sat_guard_pct.is_some() || c.diag_sketch_bits.is_some() {
+            println!("    DIAG G2: saturation guard {:?} %, sketch bits {:?}", c.diag_sat_guard_pct, c.diag_sketch_bits);
+        }
         if c.diag_focus_margin != 0 || c.diag_focus_fresh || c.diag_focus_dev_only || c.diag_no_revisit {
-            println!("    DIAG focus margin {} only-fresh {} device-tag-only (d) {} no-revisit (g) {}", c.diag_focus_margin, c.diag_focus_fresh, c.diag_focus_dev_only, c.diag_no_revisit);
+            println!("    DIAG focus margin {} only-fresh {} device-tag-only (d) {} no-revisit (G1) {}", c.diag_focus_margin, c.diag_focus_fresh, c.diag_focus_dev_only, c.diag_no_revisit);
         }
         let t = Instant::now();
         let m = Sim::new(c).run();
@@ -200,7 +205,9 @@ fn main() {
     // F3 is production; --no-f3 shows the rule without it
     let g_token = !args.iter().any(|a| a == "--no-f3");
     let d_devonly = args.iter().any(|a| a == "--focus-dev-only");
-    let d_norevisit = args.iter().any(|a| a == "--no-revisit");
+    let d_norevisit = !args.iter().any(|a| a == "--allow-revisit");
+    let sat_guard: Option<u32> = arg(&args, "--sat-guard").and_then(|s| s.parse().ok());
+    let sk_bits: Option<u8> = arg(&args, "--sketch-bits").and_then(|s| s.parse().ok());
     println!(
         "{:<52} {:>7} {:>7} {:>7} {:>6} {:>8} {:>7} {:>6} {:>6} {:>6} {:>5} {:>6}",
         "scenario", "deliv", "med min", "tx/msg", "fp/msg", "B/cont", "p95 B", "fill", "tokref", "quota", "tap", "time"
@@ -226,13 +233,15 @@ fn main() {
                     c.g_costs_token = g_token;
                     c.diag_focus_dev_only = d_devonly;
                     c.diag_no_revisit = d_norevisit;
+                    c.diag_sat_guard_pct = sat_guard;
+                    c.diag_sketch_bits = sk_bits;
                     Sim::new(c).run()
                 };
                 let ms: Vec<Metrics> = std::thread::scope(|sc| {
                     let hs: Vec<_> = seeds.iter().map(|&s| sc.spawn(move || run(s))).collect();
                     hs.into_iter().map(|h| h.join().expect("seed thread")).collect()
                 });
-                let name = format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" } + if d_devonly { ", DIAG (d) device tag" } else { "" } + if d_norevisit { ", DIAG (g) no revisit" } else { "" };
+                let name = format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" } + if d_devonly { ", DIAG (d) device tag" } else { "" } + if !d_norevisit { ", without G1 (revisits allowed)" } else { "" } + &sat_guard.map(|g| format!(", DIAG guard {g}%")).unwrap_or_default() + &sk_bits.map(|b| format!(", DIAG sketch 2^{b}")).unwrap_or_default();
                 line(&name, &ms, t.elapsed().as_secs_f64());
                 for (s, m) in seeds.iter().zip(&ms) {
                     let cases: Vec<String> = m.tx_by_case.iter().map(|(k, v)| format!("{k} {:.2}", *v as f64 / m.msgs as f64)).collect();

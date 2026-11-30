@@ -159,7 +159,7 @@ positions(tag, p)  = [ u16_be(h[2i .. 2i+2]) & 0x7FFF  for i in 0..4 ]     (15-b
 - `link_salt = DERIVE(ROUTE_LINK_SALT, link_secret, 32)`. `link_secret` is the link's session secret. In M2 it is the sim's per-link key (§12.4); in M3, the handshake output.
 - `bloom_positions(salt, item, m, k)`: `h = BLAKE3_keyed(salt, item)`. With `u1 = u32_be(h[0..4])` and `u2 = u32_be(h[4..8]) | 1`, position `j` is `(u1 + j·u2) mod m`, for `j` in `0..k`.
 - **Ack offer**: `item` = the 8 B commit, `k = 7`, `m = 10 · n` rounded up to a multiple of 8, at least 64. Salting per link makes a node's offers unlinkable across contacts even though the set changes slowly.
-- **Summary vector**: `item` = the 16 B `bundle_id`, with the same `k` and `m` rule.
+- **Summary vector**: `item` = the 16 B `bundle_id`, with the same `k` and `m` rule. *(G1)* It lists the held bundles (Q10), then the `bundle_id`s this node released by a transfer in the last `SUMMARY_RELEASED_S` (6 h), newest first, `SUMMARY_MAX` in all. A peer therefore never hands a bundle back to an earlier holder.
 
 ---
 
@@ -643,6 +643,7 @@ hp-sim scale     [--devices 2000]
 | `ACK_OFFER_MAX` | 400 | §4.4 |
 | `ACK_REQUESTS_MAX` | 64 per contact | §4.4 |
 | `SUMMARY_MAX` | 2 000 | §3.6, Q10 |
+| `SUMMARY_RELEASED_S` | 6 h | §3.6, G1 |
 | `BLOOM_BITS_PER_ITEM` / `BLOOM_HASHES` | 10 / 7 | §3.6 |
 | `SKETCH_CACHE` | 5 min | §3.5 |
 | `CONTACT_REEVALUATE` | 30 s | §6.4 |
@@ -734,3 +735,7 @@ Results are reported in `docs/reports/M2.md`. The production code changes only a
 Under the fixed decision rule, **(7) is the production rule for case D** (§7.2): a carrier keeps its last copy after a case-D hand-over until it sees the ack or the copy expires. (5) did not close the gap, so ALGORITHMS §2's four-bucket sketch stays. The diagnostics (5) and (6) remain sim-only switches.
 
 **F3** (appended to `docs/spec/M2-run2-answers.md`). With (7), 30 % online cost 28.8 tx/msg, over the ≤ 25 gate, so case G now costs a spray token (§7.2): `copies − 1` while above 1, the last copy never dropped. 30 % online: 99.6 % / 28.8 without F3, 99.5 % / 26.4 with it. It still misses ≤ 25, which is reported, not tuned further.
+
+## 18. Amendments after the scale diagnosis (`docs/spec/M2-scale-answers.md`)
+
+**G1.** The summary vector also lists the bundle_ids the node released in the last `SUMMARY_RELEASED_S` = 6 h, within `SUMMARY_MAX` (§3.6), so case S skips a hand-back to any earlier holder. It is production; `RouteParams::production()` pins it. Measured before adoption: A1 98.4 % / 29.6, 99.3 % / 31.3 and 99.6 % / 25.3 at 0 / 10 / 30 % online. At 1 000 devices, revisits fell from 42.9 % to 1.4 % of F moves and tx from 136 to 95 per message. Focus on the device tag only, (d), was not adopted.

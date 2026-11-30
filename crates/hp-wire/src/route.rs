@@ -456,7 +456,7 @@ impl RouteMsg {
             Self::SketchRequest => {}
             Self::SketchReply(b) => {
                 for (period, set) in b.iter() {
-                    if !(13..=14).contains(&set.log2_bits()) {
+                    if !(13..=if cfg!(feature = "sim") { 15 } else { 14 }).contains(&set.log2_bits()) {
                         return Err(oor(Field::PositionBits, 0));
                     }
                     v.extend_from_slice(&period.to_be_bytes());
@@ -534,7 +534,8 @@ impl RouteMsg {
                 let mut read = || -> Result<(u64, PositionSet)> {
                     let p = r.u64()?;
                     let s = PositionSet::read(&mut r)?;
-                    if !(13..=14).contains(&s.log2_bits()) {
+                    let max_bits = if cfg!(feature = "sim") { 15 } else { 14 };
+                    if !(13..=max_bits).contains(&s.log2_bits()) {
                         return Err(oor(Field::PositionBits, 0));
                     }
                     Ok((p, s))

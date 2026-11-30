@@ -285,6 +285,8 @@ pub const ACK_GOSSIP_MAX: u32 = 20_000;
 pub const GATEWAY_IDS_MAX: u32 = 64;
 /// Bundle ids in a summary vector (M2 §3.6).
 pub const SUMMARY_MAX: u32 = 2_000;
+/// How long a released bundle_id stays listed in the summary vector, seconds (M2 scale answer G1).
+pub const SUMMARY_RELEASED_S: u64 = 6 * 3600;
 /// Bloom filters of ack offers and summary vectors (M2 §3.6).
 pub const BLOOM_BITS_PER_ITEM: u32 = 10;
 pub const BLOOM_HASHES: u32 = 7;
