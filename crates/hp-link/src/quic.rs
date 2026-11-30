@@ -261,13 +261,10 @@ impl QuicLink {
         if plain.len() != FRAME_M_PLAIN {
             return Err(LinkError::Frame);
         }
-        let mut buf = [0u8; FRAME_M];
-        buf[..FRAME_M_PLAIN].copy_from_slice(plain);
-        {
+        let buf = {
             let mut tx = self.tx.lock().unwrap_or_else(|p| p.into_inner());
-            let (_, tag) = tx.seal(&[], &mut buf[..FRAME_M_PLAIN]).map_err(|_| LinkError::Frame)?;
-            buf[FRAME_M_PLAIN..].copy_from_slice(&tag);
-        }
+            crate::frames::seal_frame(&mut tx, plain).ok_or(LinkError::Frame)?
+        };
         let Some((s, _)) = &self.streams else { return Err(LinkError::Frame) };
         s.lock().await.write_all(&buf).await.map_err(|_| self.closed())
     }
@@ -282,19 +279,16 @@ impl QuicLink {
             let e = tokio::time::timeout(std::time::Duration::from_secs(3), self.conn.closed()).await.ok();
             return Err(LinkError::Closed(self.reason_of(e).or_else(|| self.reason_of(self.conn.close_reason()))));
         }
-        let mut tag = [0u8; 16];
-        tag.copy_from_slice(&buf[FRAME_M_PLAIN..]);
-        let mut plain = Box::new([0u8; FRAME_M_PLAIN]);
-        plain.copy_from_slice(&buf[..FRAME_M_PLAIN]);
         let mut rx = self.rx.lock().unwrap_or_else(|p| p.into_inner());
         let (aead, n) = &mut *rx;
-        if aead.open(*n, &[], &mut plain[..], &tag).is_err() {
-            drop(rx);
-            self.close(CloseReason::FrameError);
-            return Err(LinkError::Frame);
+        match crate::frames::open_frame(aead, n, &buf) {
+            Some(plain) => Ok(plain),
+            None => {
+                drop(rx);
+                self.close(CloseReason::FrameError);
+                Err(LinkError::Frame)
+            }
         }
-        *n += 1;
-        Ok(plain)
     }
 
     fn reason_of(&self, e: Option<quinn::ConnectionError>) -> Option<CloseReason> {
