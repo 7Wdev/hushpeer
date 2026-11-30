@@ -126,6 +126,8 @@ struct Peer {
     hello: Option<Hello>,
     interest: Option<(u64, BitFilter)>,
     summary: Option<Bloom>,
+    /// When the peer's summary vector arrived (an own bundle created later cannot be in it).
+    summary_ms: u64,
     sketch: Option<(Vec<(u64, BitFilter)>, u64)>,
     reach: Option<BitFilter>,
     ack_offer: Option<Bloom>,
@@ -382,6 +384,36 @@ impl Router {
         let own = self.stores.held.values().filter(|h| h.from == From::Own).count();
         let n = self.stores.held.iter().filter(|(id, h)| self.decide(id, h, link, false).is_some()).count();
         (n, own)
+    }
+
+    /// Why each held own bundle has no sending case on `link` (diagnostics): the first failing
+    /// check of `decide` for the D path.
+    pub fn why_not(&self, link: LinkId) -> Vec<&'static str> {
+        let Some(k) = self.links.get(&link) else { return vec!["no link"] };
+        let now = self.now_ms;
+        let mut v = Vec::new();
+        for (id, h) in &self.stores.held {
+            if h.from != From::Own || self.decide(id, h, link, false).is_some() {
+                continue;
+            }
+            let r = if self.acks.contains(&h.commit()) || self.gossip.contains(&h.commit()) {
+                "acked"
+            } else if h.stored_expiry_min <= min_of(now) {
+                "expired"
+            } else if now < h.eligible_at_ms {
+                "not yet eligible"
+            } else if k.peer.summary.as_ref().is_some_and(|s| bloom_test(&k.salt, s, id)) {
+                "in peer summary"
+            } else if self.mine_of(&h.bundle).is_some() {
+                "mine"
+            } else if k.peer.interest.is_none() {
+                "no peer interest"
+            } else {
+                "tag not in peer interest"
+            };
+            v.push(r);
+        }
+        v
     }
 
     pub fn contribution(&self) -> Contribution {
@@ -736,6 +768,7 @@ impl Router {
             RouteMsg::Summary(b) => {
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.summary = Some(b);
+                    k.peer.summary_ms = now_ms;
                 }
                 self.maybe_plan(link);
             }
@@ -1029,6 +1062,10 @@ impl Router {
             Some(set) if self.p.diag_exact_summary => set.contains(id),
             _ => k.peer.summary.as_ref().is_some_and(|s| bloom_test(&k.salt, s, id)),
         };
+        // M3: an own bundle created after the peer's summary arrived cannot be in it; a Bloom hit
+        // is then a false positive (about 1 % per item), which would hold the bundle back until the
+        // next re-evaluation (30 s)
+        let in_summary = in_summary && !(h.from == From::Own && h.eligible_at_ms > k.peer.summary_ms);
         if !d_only && in_summary {
             return None;
         }

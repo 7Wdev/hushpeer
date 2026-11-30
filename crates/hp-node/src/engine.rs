@@ -864,7 +864,7 @@ impl Engine {
         }
         if nb > 0 {
             for l in &self.lan_links {
-                trace(format_args!("after own: link queues {:?}, sendable/own {:?}", live.router.queued(*l), live.router.sendable(*l)));
+                trace(format_args!("after own: link queues {:?}, sendable/own {:?}, not sendable: {:?}", live.router.queued(*l), live.router.sendable(*l), live.router.why_not(*l)));
             }
         }
         for (bid, ack) in std::mem::take(&mut live.acks_after) {
