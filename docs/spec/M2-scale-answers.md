@@ -24,3 +24,17 @@ This depends on the fill counter that is running now. If false-recency F moves c
 - (i) no folding: the sketch at 2^15 bits on M links (fill halves; the wire size doubles). Report the bytes per contact.
 
 Report delivered, tx, F per message and the true-recency share of F moves for each. If the fill counter shows *no* concentration, report that instead, and I will decide the next step.
+
+## G2 outcome (2026-11-30) and G3, a pre-decided adoption rule
+
+Fill concentration is confirmed: below 10% fill, 85% of F moves are true; at 30–39% fill, 6% are. Measured at the size each link actually sends (2^13 on S links), so the implementor's correction stands. On 1 000 devices:
+
+- (i), the unfolded 2^15 sketch: 79.3% delivered at 39.0 tx/msg, 97.5% of F moves true, +50% bytes per contact (mean 53 kB, p95 190 kB, against a 500 kB step budget). A1 is neutral.
+- The guard (h) trades delivery against tx; T = 35% is its best point.
+
+**G3.** When the 2 000-device runs finish:
+
+- **Adopt (i) as production:** the heard sketch is sent unfolded at 2^15 on every link. `SketchReply` accepts 2^15 in production (remove the `sim` gating); ALGORITHMS §2 changes "folded to 2^13 on Bluetooth" accordingly.
+- **Add the guard at T = 35%** only if (i)+T35 beats (i) alone on delivery at 2 000 devices and costs nothing on the A1 rows.
+- **Then finalise M2:** re-run the final A1 table and checks 5 and 9; fuzz `route_msg` on the widened decoder (10 min, WSL); run the tests on Windows and in WSL; clippy; update the report.
+- **Delivery at scale** stays below epidemic. That is recorded as an open item for later milestones, not an M2 gate (ALGORITHMS §16 check 6 asks only for budgets).

@@ -66,6 +66,19 @@ impl BitFilter {
     pub fn count(&self) -> u32 {
         self.words.iter().map(|w| w.count_ones()).sum()
     }
+    /// Fill in percent (rounded down) after folding to `2^b` bits (no fold if `b` ≥ own size).
+    pub fn fill_pct_at(&self, b: u8) -> u32 {
+        if b >= self.b || b < 6 {
+            return self.fill_pct();
+        }
+        let chunk = (1usize << b) / 64;
+        let mut acc = vec![0u64; chunk];
+        for (i, w) in self.words.iter().enumerate() {
+            acc[i % chunk] |= *w;
+        }
+        let ones: u64 = acc.iter().map(|w| u64::from(w.count_ones())).sum();
+        (ones * 100 / (1u64 << b)) as u32
+    }
     /// Fill in percent (rounded down).
     pub fn fill_pct(&self) -> u32 {
         (u64::from(self.count()) * 100 / (1u64 << self.b)) as u32
@@ -150,7 +163,16 @@ impl HeardSketch {
 /// Recency over `(period, filter)` buckets, newest first: the first bucket that holds any of
 /// `tags`. One salt derivation per bucket.
 pub fn recency(buckets: &[(u64, BitFilter)], tags: &[[u8; 8]]) -> usize {
+    recency_guarded(buckets, tags, None)
+}
+
+/// `recency`, with a bucket whose fill exceeds `guard.0` percent, measured folded to `2^guard.1`
+/// bits (the size sent on the link), treated as unknown (G2 (h) diagnostic).
+pub fn recency_guarded(buckets: &[(u64, BitFilter)], tags: &[[u8; 8]], guard: Option<(u32, u8)>) -> usize {
     for (k, (period, f)) in buckets.iter().enumerate() {
+        if guard.is_some_and(|(g, b)| f.fill_pct_at(b) > g) {
+            continue;
+        }
         let salt = salt_key(*period);
         if tags.iter().any(|t| f.contains(&positions_with(&salt, t))) {
             return k;

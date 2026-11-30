@@ -178,7 +178,7 @@ pub struct Router {
     tbf_period: u64,
     /// E2: bundles this carrier has G'd, by `bundle_id` (once per carrier).
     uplinked_ids: BTreeSet<[u8; 16]>,
-    /// Check-6 diagnostic (g): bundle_ids released by a transfer, with the time.
+    /// G1: bundle_ids released by a transfer, with the time (listed in the summary vector).
     released: BTreeMap<[u8; 16], u64>,
 }
 
@@ -585,8 +585,8 @@ impl Router {
         let mut ids: Vec<(u64, [u8; 16])> = self.stores.held.iter().filter(|(_, h)| h.bundle.kind() != BundleKind::Symbol).map(|(id, h)| (h.arrival_seq, *id)).collect();
         ids.sort_by(|a, b| b.cmp(a));
         ids.truncate(self.p.summary_max);
-        if self.p.diag_no_revisit {
-            let cut = now_ms.saturating_sub(6 * 3600 * 1000);
+        if self.p.summary_released {
+            let cut = now_ms.saturating_sub(self.p.summary_released_ms);
             self.released.retain(|_, t| *t >= cut);
             let mut rel: Vec<(u64, [u8; 16])> = self.released.iter().map(|(id, t)| (*t, *id)).collect();
             rel.sort_by(|a, b| b.cmp(a));
@@ -1029,12 +1029,18 @@ impl Router {
             return sb > sa + self.p.focus_margin as u16;
         }
         let Some((sk, _)) = &k.peer.sketch else { return false };
-        let a = self.sketch.recency(tags);
-        let b = crate::filter::recency(sk, tags);
+        let g = self.p.diag_sat_guard_pct.map(|g| (g, self.link_sketch_bits(k)));
+        let a = crate::filter::recency_guarded(&self.sketch.buckets, tags, g);
+        let b = crate::filter::recency_guarded(sk, tags, g);
         if self.p.diag_focus_fresh && b != 0 {
             return false;
         }
         b < self.p.useful && b + self.p.focus_margin < a
+    }
+
+    /// The heard-sketch size sent on this link (S frames: `heard_bits_s_log2`).
+    fn link_sketch_bits(&self, k: &Link) -> u8 {
+        if k.frame == FrameSize::S { self.p.heard_bits_s_log2 } else { self.p.heard_bits_log2 }
     }
 
     /// Diagnostics for a case-F transfer: (own recency, peer recency, slot that gave the peer's).
@@ -1043,9 +1049,10 @@ impl Router {
         let (sk, _) = k.peer.sketch.as_ref()?;
         let all: Vec<[u8; 8]> = h.bundle.tags()[..4].to_vec();
         let tags = if self.p.diag_focus_dev_only { &all[..1] } else { &all[..] };
-        let a = self.sketch.recency(tags);
-        let b = crate::filter::recency(sk, tags);
-        let slot = (0..tags.len()).find(|&i| crate::filter::recency(sk, &tags[i..=i]) == b).unwrap_or(0);
+        let g = self.p.diag_sat_guard_pct.map(|g| (g, self.link_sketch_bits(k)));
+        let a = crate::filter::recency_guarded(&self.sketch.buckets, tags, g);
+        let b = crate::filter::recency_guarded(sk, tags, g);
+        let slot = (0..tags.len()).find(|&i| crate::filter::recency_guarded(sk, &tags[i..=i], g) == b).unwrap_or(0);
         Some((a as u8, b as u8, slot as u8))
     }
 
@@ -1223,7 +1230,7 @@ impl Router {
         }
         if delete {
             self.stores.remove(id);
-            if self.p.diag_no_revisit {
+            if self.p.summary_released {
                 self.released.insert(*id, self.now_ms);
             }
         }

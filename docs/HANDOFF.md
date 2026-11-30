@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (implementor: scale diagnosis round 2, (d)/(g) variants and ground-truth counters at 1 000 devices sent to the orchestrator; sketch-fill run and 2 000-device (g), (d)+(g) runs in progress).
+Last updated: 2026-11-30 (implementor: G1 adopted (summary lists released ids); G2 (h)/(i) run at 1 000 devices and on A1, sent to the orchestrator; 2 000-device (i), T=35, (i)+T=35 in progress).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -148,6 +148,7 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
    - (a) done: `hp-sim baselines` (new `crates/hp-sim/src/baseline.rs`, spike epidemic / spray-and-wait, reproduces ALGORITHMS §0.1 at 200 devices). 2 000 devices seed 1: epidemic 100 % (61.7 min, 1 088.6 tx/msg), spray-and-wait 8 copies 24.2 % (7.2 tx), production 40.8 % (211.4 tx).
    - (b), (c) done (report addendum). Production: half of all F moves revisit a device that held the bundle; median bundle makes 209 F moves, so copies walk until their 32 hops run out (779 of 1 631 deliveries at 32 hops). FOCUS_MARGIN 1 gives 48.0 % / 201 tx; focus only at b = 0 gives 46.6 % / 199. Neither fixes it. Offered next: count whether F receivers are in the recipient's home community. Waiting for the orchestrator's decision.
    - Round 2 (orchestrator: 30 % gate now ≤ 27, owner-accepted; run (d) focus on device tag only, (g) no revisits via a recently-released set in the summary; sim-only). 1 000 devices: production 75.4 % / 136 tx; (d) 74.0 / 59.6; (g) 76.0 / 95.0; (d)+(g) 73.7 / 42.7. Only 16.6 % of F moves reach a peer that really met the recipient or a chosen mailbox in the last hour; 94.6 % are outside the recipient's community. Hypothesis: heard-sketch false positives at hubs; a fill counter is running. A1 with (g): 98.4/29.6, 99.3/31.3, 99.6/25.3. Flags: `--focus-dev-only`, `--no-revisit` (a1 and scale). Not yet in the report addendum.
+   - Round 3 (`docs/spec/M2-scale-answers.md`): **G1 adopted** (`SUMMARY_RELEASED_S` = 6 h in `hp-wire` consts; `RouteParams::summary_released`, pinned; spec §3.6, §18; `--allow-revisit` turns it off in the sim). G2 sim-only: `--sat-guard T` (h), `--sketch-bits 15` (i). (i) needs the new `hp-wire` feature `sim` (only `hp-sim` enables it) widening `SketchReply` to 2^15. At 1 000 devices (i) gives 79.3 % / 39.0 tx with 97.5 % true focus (baseline 76.0 / 95.0 / 24.4 %), costing +50 % bytes per contact; A1 neutral. Tables in the report addendum, round 3. Waiting on the 2 000-device runs and then the orchestrator.
    - Commands: `hp-sim baselines --devices 2000 --seeds 1`; `hp-sim scale --devices 2000 --no-tap [--focus-margin 1 | --focus-fresh]` (about 62 min each; three in parallel fit on this 16-core PC).
    - Uncommitted: baseline.rs, focus counters in sim.rs/main.rs, `diag_focus_fresh` in hp-route params/router.
 2. (none)

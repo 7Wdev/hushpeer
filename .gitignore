@@ -35,4 +35,4 @@ crates/hp-session/tests/transcripts/
 reference/transcripts/
 
 # local diagnostic build output
-target-diag/
+target-diag*/
