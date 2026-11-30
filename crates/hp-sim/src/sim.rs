@@ -75,11 +75,14 @@ pub struct Config {
     pub symbols_per_step: usize,
     /// F3: case G costs a spray token.
     pub g_costs_token: bool,
+    /// Check-6 diagnostics: focus margin (production 0) and focus only at recency 0.
+    pub diag_focus_margin: usize,
+    pub diag_focus_fresh: bool,
 }
 
 impl Config {
     pub fn a1(seed: u64, roam: f64, online: f64, mode: LinkMode, acks: AckRule) -> Self {
-        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true }
+        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false }
     }
 }
 
@@ -124,6 +127,17 @@ pub struct Metrics {
     pub evicted_msgs: u64,
     pub evicted_symbols: u64,
     pub evict_violations: u64,
+    /// Check-6 focus diagnostics: F transfers; of them, to a device that held the bundle before
+    /// (revisit), straight back to the device it came from, to one of the message's chosen
+    /// mailboxes, to any of the recipient's mailboxes; F transfers per bundle; F transfers that
+    /// left the copy with 0 hops.
+    pub f_total: u64,
+    pub f_revisit: u64,
+    pub f_back: u64,
+    pub f_to_chosen_mb: u64,
+    pub f_to_any_mb: u64,
+    pub f_per_bundle: HashMap<[u8; 16], u32>,
+    pub f_hops_zero: u64,
 }
 
 impl Metrics {
@@ -252,6 +266,8 @@ pub struct Sim {
     gossip_seen: HashMap<(u16, u16), (u64, u64)>,
     /// Diagnostic: first step at which each node received each message bundle.
     got_at: HashMap<(usize, usize), usize>,
+    /// Check-6 diagnostic: the device each (holder, bundle) copy last came from.
+    came_from: HashMap<(usize, [u8; 16]), usize>,
     step: usize,
     /// E3: the oracle's ack board, commit → secret.
     board: HashMap<[u8; 8], [u8; 16]>,
@@ -292,6 +308,9 @@ impl Sim {
         // routers with their duties
         let mut params = RouteParams::production().with_min_postage(SIM_MIN_POSTAGE, SIM_MIN_POSTAGE);
         params = params.with_relearn_standing(cfg.relearn_standing).with_no_account_in_filter(cfg.diag_no_account_filter).with_f2(cfg.diag_tbf, cfg.diag_exact, cfg.diag_keep_last).with_g_costs_token(cfg.g_costs_token);
+        if cfg.diag_focus_margin != 0 || cfg.diag_focus_fresh {
+            params = params.with_focus_diag(cfg.diag_focus_margin, cfg.diag_focus_fresh);
+        }
         if cfg.diag_useful3 || cfg.diag_reeval10 || cfg.diag_no_mix || cfg.diag_focus_back {
             params = params.with_diag(if cfg.diag_useful3 { 3 } else { 2 }, if cfg.diag_reeval10 { 10_000 } else { 30_000 }, if cfg.diag_no_mix { (0, 0) } else { (200, 2000) }, cfg.diag_focus_back);
         }
@@ -368,7 +387,7 @@ impl Sim {
             t
         });
         let msgs = setup.msgs.len();
-        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), step: 0, board: HashMap::new(), sym_rng: rng_for(0, "symbols") }
+        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), came_from: HashMap::new(), step: 0, board: HashMap::new(), sym_rng: rng_for(0, "symbols") }
     }
 
     fn node_now(&self, i: usize, true_ms: u64) -> u64 {
@@ -469,12 +488,33 @@ impl Sim {
 
     fn event(&mut self, i: usize, e: RouteEvent, link: Option<(usize, LinkId)>) {
         match e {
-            RouteEvent::Transfer { bundle_id, case, .. } => {
+            RouteEvent::Transfer { bundle_id, case, hops_left, .. } => {
                 if let Some(&j) = self.msg_of.get(&bundle_id) {
                     self.metrics.tx_total += 1;
                     *self.metrics.tx_by_case.entry(format!("{case:?}")).or_default() += 1;
                     if let Some((peer, l)) = link {
                         let m = &self.setup.msgs[j];
+                        if case == Case::F {
+                            let fm = &mut self.metrics;
+                            fm.f_total += 1;
+                            if self.got_at.contains_key(&(peer, j)) {
+                                fm.f_revisit += 1;
+                            }
+                            if self.came_from.get(&(i, bundle_id)) == Some(&peer) {
+                                fm.f_back += 1;
+                            }
+                            if m.mb.contains(&peer) {
+                                fm.f_to_chosen_mb += 1;
+                            }
+                            if self.setup.mboxes[m.dst].contains(&peer) {
+                                fm.f_to_any_mb += 1;
+                            }
+                            *fm.f_per_bundle.entry(bundle_id).or_default() += 1;
+                            if hops_left == 0 {
+                                fm.f_hops_zero += 1;
+                            }
+                        }
+                        self.came_from.insert((peer, bundle_id), i);
                         if case == Case::D && peer != m.dst && !m.mb.contains(&peer) {
                             self.metrics.false_handovers += 1;
                         }

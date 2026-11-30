@@ -56,6 +56,9 @@ pub struct RouteParams {
     /// F3: a case-G transfer costs a spray token (`copies − 1` while above 1; the last copy is
     /// never dropped).
     pub(crate) g_costs_token: bool,
+    /// Check-6 diagnostic, simulator only: focus (case F) only when the peer heard a tag in its
+    /// current bucket (recency 0).
+    pub(crate) diag_focus_fresh: bool,
 }
 
 impl RouteParams {
@@ -103,6 +106,7 @@ impl RouteParams {
             diag_exact_summary: false,
             diag_keep_last: true,
             g_costs_token: true,
+            diag_focus_fresh: false,
         }
     }
 
@@ -156,6 +160,12 @@ impl RouteParams {
     }
     /// F3 switch, simulator only (the production value is fixed after the run).
     #[cfg(feature = "sim")]
+    pub fn with_focus_diag(mut self, margin: usize, only_fresh: bool) -> Self {
+        self.focus_margin = margin;
+        self.diag_focus_fresh = only_fresh;
+        self
+    }
+    #[cfg(feature = "sim")]
     pub fn with_g_costs_token(mut self, on: bool) -> Self {
         self.g_costs_token = on;
         self
@@ -199,6 +209,7 @@ mod tests {
         assert!(!p.relearn_standing && !p.focus_no_received_skip);
         assert!(p.diag_keep_last && !p.diag_tbf && !p.diag_exact_summary, "case D keeps the last copy (F2 (7))");
         assert!(p.g_costs_token, "case G costs a spray token (F3)");
+        assert!(!p.diag_focus_fresh);
         assert_eq!((p.ack_push_max, p.ack_gossip_max, p.gossip_life_ms), (64, 20_000, 72 * 3_600_000));
     }
 }

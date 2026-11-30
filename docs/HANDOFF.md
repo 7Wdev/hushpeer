@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (implementor: M2 build and acceptance run done; final rule (7)+F3; report `docs/reports/M2.md` sent to the orchestrator; uncommitted).
+Last updated: 2026-11-30 (implementor: scale diagnosis (a)–(c) done, in the `docs/reports/M2.md` addendum; waiting for the orchestrator).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -144,11 +144,11 @@ The human owner relays between the two and makes product decisions. When the imp
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-1. **Implementor, M2: done, waiting for the orchestrator.** Report `docs/reports/M2.md` (failures first). Final rule: case D keeps its last copy (F2 (7)), case G costs a spray token (F3), both pinned in `RouteParams::production()`. Spec amended in §16–§17 of `docs/spec/M2-route-sim.md`. All uncommitted; the orchestrator commits.
-   - A1 0 %: 98.2 % / 32.6 tx (gate pass). A1 30 %: 99.5 % / 26.4 tx (**tx gate ≤ 25 missed**, reported per F3, not tuned).
-   - Check 6 (2 000 devices): its criterion passes, but delivery is 40.8 % at 211 tx/msg (case F 195/msg). Open question for the orchestrator.
-   - `position_set` fuzzer finding (non-canonical form accepted) fixed in `crates/hp-wire/src/route.rs` with a regression test.
-   - Check 10: proposal keep `BUNDLE_HOPS_INITIAL = 32` (max used 32 at 0 % online, p99 16).
+1. **Implementor, M2: scale diagnosis done, waiting for the orchestrator** (orchestrator, after committing the report as d9a5059: M2 not accepted until the 2 000-device result is explained; sim-only, no production rule change). Report `docs/reports/M2.md`; 30 % tx miss (26.4 vs ≤ 25) goes to the owner; hops 32 and the A2 store rows accepted.
+   - (a) done: `hp-sim baselines` (new `crates/hp-sim/src/baseline.rs`, spike epidemic / spray-and-wait, reproduces ALGORITHMS §0.1 at 200 devices). 2 000 devices seed 1: epidemic 100 % (61.7 min, 1 088.6 tx/msg), spray-and-wait 8 copies 24.2 % (7.2 tx), production 40.8 % (211.4 tx).
+   - (b), (c) done (report addendum). Production: half of all F moves revisit a device that held the bundle; median bundle makes 209 F moves, so copies walk until their 32 hops run out (779 of 1 631 deliveries at 32 hops). FOCUS_MARGIN 1 gives 48.0 % / 201 tx; focus only at b = 0 gives 46.6 % / 199. Neither fixes it. Offered next: count whether F receivers are in the recipient's home community. Waiting for the orchestrator's decision.
+   - Commands: `hp-sim baselines --devices 2000 --seeds 1`; `hp-sim scale --devices 2000 --no-tap [--focus-margin 1 | --focus-fresh]` (about 62 min each; three in parallel fit on this 16-core PC).
+   - Uncommitted: baseline.rs, focus counters in sim.rs/main.rs, `diag_focus_fresh` in hp-route params/router.
 2. (none)
 3. **Orchestrator** reviews the M2 report.
 4. Phone benchmarks of M1 (open item 10): done 2026-11-30, copied into `docs/reports/M1.md`.
