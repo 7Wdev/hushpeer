@@ -39,7 +39,7 @@ pub use argon::{argon2id, Argon2Profile};
 pub use backend::lattice_backend;
 pub use bip39::{mnemonic_from_seed, public_word, seed_from_mnemonic, Mnemonic};
 pub use error::CryptoError;
-pub use kdf::{derive_key, hash, invite_tag, kdf, kdf_salted, keyed_hash, reply_tag, tag, TagKind};
+pub use kdf::{derive_key, hash, invite_tag, kdf, kdf_salted, keyed_hash, keyed_xof, reply_tag, tag, TagKind};
 pub use labels::Label;
 pub use postage::{postage_bits, postage_mint, postage_verify};
 pub use ratchet::{aead_open, aead_seal, hkdf_sha256, hmac_sha256, sha256, sha3_256, X25519Secret};

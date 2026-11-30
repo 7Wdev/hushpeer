@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod lan;
 mod vault;
 
 pub use hp_wire::{VaultKind, VaultSlot};
+pub use lan::{default_route_addrs, select as select_lan, DefaultLanInterfaces, LanIf, LanInterfaces, Multicast, NoMulticastLock, DENY_PREFIXES};
 pub use vault::{AuthPurpose, FixedAuth, InMemoryVault, KeyVault, NoAuth, PassphraseVault, UserAuth, VaultError, PASSPHRASE_MAX, PASSPHRASE_MIN};

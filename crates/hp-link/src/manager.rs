@@ -1,0 +1,503 @@
+//! The link manager (M3 spec §2.6–§2.7): identities and their endpoints, mDNS, the dial rule,
+//! duplicate resolution, reconnect with backoff, and rotation every 15 minutes. It runs as one tokio
+//! task; each link has a reader and a writer task. The node sees links only as [`LinkEvent`]s and
+//! sends frame plaintexts through [`ManagerHandle`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hp_platform::LanIf;
+use hp_wire::consts::{FRAME_M_PLAIN, LINK_DIAL_BACKOFF, LINK_RECONNECT_MAX, NODE_KEY_ROTATION_LAN};
+use rand_core::CryptoRng;
+use tokio::sync::mpsc;
+
+use crate::identity::{instance_name, NodeId, NodeIdentity};
+use crate::mdns::{Mdns, MdnsEvent};
+use crate::quic::{CloseReason, LinkError, QuicLink, QuicNode};
+
+pub type LinkId = u64;
+
+/// What the node receives.
+#[derive(Debug)]
+pub enum LinkEvent {
+    Up { id: LinkId, peer: NodeId, link_secret: [u8; 32], rtt_ms: u32, metered: bool },
+    Frame { id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]> },
+    Down { id: LinkId, reason: Option<CloseReason> },
+    /// The LAN interfaces chosen at start (K2); names and families only are logged by callers.
+    Interfaces(Vec<LanIf>),
+    /// A new identity took over (generation).
+    Rotated { generation: u32 },
+}
+
+pub struct ManagerConfig {
+    /// Address to bind (unspecified IPv4 by default; tests use 127.0.0.1).
+    pub bind: IpAddr,
+    pub lan: Vec<LanIf>,
+    /// mDNS on (production) or off (tests that add peers by hand).
+    pub discovery: bool,
+    pub rotation: Duration,
+    /// The node's own network is metered (`Hello`, ALGORITHMS §8).
+    pub metered: bool,
+}
+
+impl ManagerConfig {
+    pub fn lan(lan: Vec<LanIf>) -> Self {
+        Self { bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED), lan, discovery: true, rotation: NODE_KEY_ROTATION_LAN, metered: false }
+    }
+}
+
+enum Cmd {
+    Send(LinkId, Box<[u8; FRAME_M_PLAIN]>),
+    Close(LinkId),
+    AddPeer(SocketAddr),
+    RotateNow,
+    Shutdown,
+}
+
+/// Cheap to clone; dropping every handle does not stop the manager (use `shutdown`).
+#[derive(Clone)]
+pub struct ManagerHandle {
+    cmd: mpsc::UnboundedSender<Cmd>,
+    pub local: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+}
+
+impl ManagerHandle {
+    pub fn send(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
+        let _ = self.cmd.send(Cmd::Send(id, plain));
+    }
+    pub fn close(&self, id: LinkId) {
+        let _ = self.cmd.send(Cmd::Close(id));
+    }
+    /// Tests only (M3 spec §3.2): dial this address as if discovered.
+    pub fn add_peer(&self, a: SocketAddr) {
+        let _ = self.cmd.send(Cmd::AddPeer(a));
+    }
+    pub fn rotate_now(&self) {
+        let _ = self.cmd.send(Cmd::RotateNow);
+    }
+    pub fn shutdown(&self) {
+        let _ = self.cmd.send(Cmd::Shutdown);
+    }
+    /// The current endpoint's local address(es) (tests).
+    pub fn local_addrs(&self) -> Vec<SocketAddr> {
+        self.local.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+}
+
+enum Internal {
+    Accepted(u32, Result<QuicLink, LinkError>),
+    Dialed { generation: u32, expect: Option<String>, rotation_of: Option<LinkId>, instance: Option<String>, result: Result<QuicLink, LinkError> },
+    Gone(LinkId, Option<CloseReason>),
+}
+
+struct Entry {
+    link: Arc<QuicLink>,
+    generation: u32,
+    peer_instance: String,
+    tx: Option<mpsc::UnboundedSender<Box<[u8; FRAME_M_PLAIN]>>>,
+    /// A replacement is up: close gracefully at this time (rotation overlap).
+    retire_at: Option<Instant>,
+    /// A re-homing dial from the current identity is under way.
+    rehoming: bool,
+}
+
+/// Old and new links both carry frames this long after a rotation, then the old one is flushed and
+/// closed (no frame queued on it is lost).
+const ROTATE_OVERLAP: Duration = Duration::from_secs(5);
+
+struct Disc {
+    addrs: Vec<SocketAddr>,
+    attempts: u32,
+    next_try: Option<Instant>,
+    dialing: bool,
+}
+
+struct Gen {
+    node: Arc<QuicNode>,
+    instance: String,
+    retire_at: Option<Instant>,
+}
+
+pub struct LinkManager;
+
+impl LinkManager {
+    /// Starts the manager on the current tokio runtime.
+    pub fn start(cfg: ManagerConfig, mut rng: Box<dyn CryptoRng + Send>, now_ms: u64) -> Result<(ManagerHandle, mpsc::UnboundedReceiver<LinkEvent>), LinkError> {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let local = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first = new_gen(0, now_ms, cfg.bind, &mut *rng)?;
+        if let (Ok(mut l), Ok(a)) = (local.lock(), first.node.local_addr()) {
+            *l = vec![a];
+        }
+        let (mdns, mdns_rx) = if cfg.discovery {
+            let (mut m, rx) = Mdns::start(&cfg.lan).map_err(|e| LinkError::Io(e.0))?;
+            let port = first.node.local_addr()?.port();
+            m.announce(&first.instance, port).map_err(|e| LinkError::Io(e.0))?;
+            (Some(m), Some(rx))
+        } else {
+            (None, None)
+        };
+        let _ = ev_tx.send(LinkEvent::Interfaces(cfg.lan.clone()));
+        let st = State {
+            cfg,
+            rng,
+            gens: vec![first],
+            links: HashMap::new(),
+            disc: BTreeMap::new(),
+            next_id: 1,
+            ev: ev_tx,
+            mdns,
+            internal_tx: None,
+            rotated_at: Instant::now(),
+            local: local.clone(),
+            created_ms: now_ms,
+            started: Instant::now(),
+        };
+        tokio::spawn(st.run(cmd_rx, mdns_rx));
+        Ok((ManagerHandle { cmd: cmd_tx, local }, ev_rx))
+    }
+}
+
+fn new_gen(generation: u32, now_ms: u64, bind: IpAddr, rng: &mut (dyn CryptoRng + Send)) -> Result<Gen, LinkError> {
+    let id = NodeIdentity::generate(generation, now_ms, &crate::tls::provider(), rng).map_err(|_| LinkError::Tls("identity".into()))?;
+    let instance = id.instance();
+    let node = Arc::new(QuicNode::bind(id, SocketAddr::new(bind, 0))?);
+    Ok(Gen { node, instance, retire_at: None })
+}
+
+struct State {
+    cfg: ManagerConfig,
+    rng: Box<dyn CryptoRng + Send>,
+    gens: Vec<Gen>,
+    links: HashMap<LinkId, Entry>,
+    disc: BTreeMap<String, Disc>,
+    next_id: LinkId,
+    ev: mpsc::UnboundedSender<LinkEvent>,
+    mdns: Option<Mdns>,
+    internal_tx: Option<mpsc::UnboundedSender<Internal>>,
+    rotated_at: Instant,
+    local: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+    created_ms: u64,
+    started: Instant,
+}
+
+fn backoff(attempts: u32) -> Duration {
+    let s = 1u64 << attempts.min(5);
+    Duration::from_secs(s).min(LINK_RECONNECT_MAX)
+}
+
+impl State {
+    fn current(&self) -> &Gen {
+        &self.gens[self.gens.len() - 1]
+    }
+
+    fn own_instance(&self, generation: u32) -> Option<&str> {
+        self.gens.iter().find(|g| g.node.identity.generation == generation).map(|g| g.instance.as_str())
+    }
+
+    fn is_own(&self, inst: &str) -> bool {
+        self.gens.iter().any(|g| g.instance == inst)
+    }
+
+    fn linked(&self, inst: &str) -> bool {
+        self.links.values().any(|e| e.peer_instance == inst)
+    }
+
+    fn spawn_accept(&self, g: &Gen) {
+        let Some(itx) = self.internal_tx.clone() else { return };
+        let node = g.node.clone();
+        let generation = node.identity.generation;
+        tokio::spawn(async move {
+            while let Some(inc) = node.incoming().await {
+                let (itx, table) = (itx.clone(), node.table());
+                tokio::spawn(async move {
+                    let r = QuicNode::complete(table, inc).await;
+                    let _ = itx.send(Internal::Accepted(generation, r));
+                });
+            }
+        });
+    }
+
+    fn dial(&mut self, addr: SocketAddr, expect: Option<String>, rotation_of: Option<LinkId>) {
+        let Some(itx) = self.internal_tx.clone() else { return };
+        let node = self.current().node.clone();
+        let generation = node.identity.generation;
+        if let Some(inst) = &expect
+            && let Some(d) = self.disc.get_mut(inst)
+        {
+            d.dialing = true;
+        }
+        let instance = expect.clone();
+        tokio::spawn(async move {
+            let result = node.connect(addr).await;
+            let _ = itx.send(Internal::Dialed { generation, expect, rotation_of, instance, result });
+        });
+    }
+
+    /// The dial rule (§2.7): the lower instance dials at once; the higher after `LINK_DIAL_BACKOFF`
+    /// if no link to that instance has appeared.
+    fn consider(&mut self, inst: &str) {
+        if self.is_own(inst) || self.linked(inst) {
+            return;
+        }
+        let own = self.current().instance.clone();
+        let now = Instant::now();
+        let Some(d) = self.disc.get_mut(inst) else { return };
+        if d.dialing {
+            return;
+        }
+        let due = match d.next_try {
+            Some(t) => t <= now,
+            None => {
+                if own.as_str() < inst {
+                    true
+                } else {
+                    d.next_try = Some(now + LINK_DIAL_BACKOFF);
+                    false
+                }
+            }
+        };
+        if due && let Some(a) = d.addrs.first().copied() {
+            self.dial(a, Some(inst.to_string()), None);
+        }
+    }
+
+    fn add_link(&mut self, generation: u32, link: QuicLink, rotation_of: Option<LinkId>) {
+        let peer = *link.peer();
+        let peer_instance = instance_name(&peer);
+        let own_inst = self.own_instance(generation).unwrap_or_default().to_string();
+        // duplicates: same identity pair already linked
+        let client_inst = |client: bool| if client { own_inst.clone() } else { peer_instance.clone() };
+        let new_client = client_inst(link.is_client);
+        if let Some((&old_id, old)) = self.links.iter().find(|(_, e)| e.generation == generation && *e.link.peer() == peer) {
+            let old_client = client_inst(old.link.is_client);
+            if new_client >= old_client {
+                link.close(CloseReason::Duplicate);
+                return;
+            }
+            old.link.close(CloseReason::Duplicate);
+            let _ = old_id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let link = Arc::new(link);
+        let (tx, mut wrx) = mpsc::unbounded_channel::<Box<[u8; FRAME_M_PLAIN]>>();
+        // writer: when its channel closes (graceful retire), it flushes, finishes the stream and
+        // closes the link with ROTATED
+        let w = link.clone();
+        tokio::spawn(async move {
+            let mut ok = true;
+            while let Some(p) = wrx.recv().await {
+                if w.send_plain(&p[..]).await.is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                w.finish_and_close(CloseReason::Rotated).await;
+            }
+        });
+        // reader
+        let r = link.clone();
+        let ev = self.ev.clone();
+        let itx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                match r.recv_plain().await {
+                    Ok(plain) => {
+                        if ev.send(LinkEvent::Frame { id, plain }).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let reason = match e {
+                            LinkError::Closed(r) => r,
+                            LinkError::Frame => Some(CloseReason::FrameError),
+                            _ => None,
+                        };
+                        if let Some(itx) = itx {
+                            let _ = itx.send(Internal::Gone(id, reason));
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered });
+        if let Some(d) = self.disc.get_mut(&peer_instance) {
+            d.attempts = 0;
+            d.next_try = None;
+            d.dialing = false;
+        }
+        let current = self.current().node.identity.generation;
+        let remote = link.remote();
+        self.links.insert(id, Entry { link, generation, peer_instance, tx: Some(tx), retire_at: None, rehoming: false });
+        if let Some(old) = rotation_of
+            && let Some(e) = self.links.get_mut(&old)
+        {
+            e.retire_at.get_or_insert(Instant::now() + ROTATE_OVERLAP);
+        }
+        // a link on an old identity (the peer rotated and dialed our old endpoint): re-home it at
+        // once from the current identity to the address it came from (the peer's new endpoint)
+        if generation != current
+            && let Some(e) = self.links.get_mut(&id)
+        {
+            e.rehoming = true;
+            self.dial(remote, None, Some(id));
+        }
+    }
+
+    fn gone(&mut self, id: LinkId, reason: Option<CloseReason>) {
+        let Some(e) = self.links.remove(&id) else { return };
+        let _ = self.ev.send(LinkEvent::Down { id, reason });
+        let reconnect = !matches!(reason, Some(CloseReason::Duplicate | CloseReason::Rotated | CloseReason::Shutdown));
+        if reconnect && let Some(d) = self.disc.get_mut(&e.peer_instance) {
+            d.attempts += 1;
+            d.next_try = Some(Instant::now() + backoff(d.attempts));
+            d.dialing = false;
+        }
+    }
+
+    fn rotate(&mut self) {
+        let generation = self.current().node.identity.generation + 1;
+        let now_ms = self.created_ms + self.started.elapsed().as_millis() as u64;
+        let Ok(g) = new_gen(generation, now_ms, self.cfg.bind, &mut *self.rng) else { return };
+        if let Some(m) = &mut self.mdns
+            && let Ok(a) = g.node.local_addr()
+        {
+            let _ = m.announce(&g.instance, a.port());
+        }
+        if let (Ok(mut l), Ok(a)) = (self.local.lock(), g.node.local_addr()) {
+            *l = vec![a];
+        }
+        self.spawn_accept(&g);
+        let retire = Instant::now() + Duration::from_secs(30);
+        for old in &mut self.gens {
+            old.retire_at.get_or_insert(retire);
+        }
+        self.gens.push(g);
+        let live: Vec<(LinkId, SocketAddr)> = self.links.iter().filter(|(_, e)| e.retire_at.is_none()).map(|(id, e)| (*id, e.link.remote())).collect();
+        for (id, a) in live {
+            if let Some(e) = self.links.get_mut(&id) {
+                e.rehoming = true;
+            }
+            self.dial(a, None, Some(id));
+        }
+        self.rotated_at = Instant::now();
+        let _ = self.ev.send(LinkEvent::Rotated { generation });
+    }
+
+    fn retire_old(&mut self) {
+        let now = Instant::now();
+        let cur = self.current().node.identity.generation;
+        let mut keep = Vec::new();
+        for g in std::mem::take(&mut self.gens) {
+            let generation = g.node.identity.generation;
+            let has_links = self.links.values().any(|e| e.generation == generation);
+            let expired = g.retire_at.is_some_and(|t| t <= now);
+            if generation != cur && (expired || (!has_links && g.retire_at.is_some())) {
+                if let Some(m) = &mut self.mdns {
+                    m.withdraw(&g.instance);
+                }
+                g.node.close(CloseReason::Rotated);
+            } else {
+                keep.push(g);
+            }
+        }
+        self.gens = keep;
+    }
+
+    async fn run(mut self, mut cmd: mpsc::UnboundedReceiver<Cmd>, mut mdns_rx: Option<mpsc::UnboundedReceiver<MdnsEvent>>) {
+        let (itx, mut irx) = mpsc::unbounded_channel();
+        self.internal_tx = Some(itx);
+        let g0 = Gen { node: self.gens[0].node.clone(), instance: self.gens[0].instance.clone(), retire_at: None };
+        self.spawn_accept(&g0);
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+                c = cmd.recv() => match c {
+                    None | Some(Cmd::Shutdown) => break,
+                    Some(Cmd::Send(id, p)) => {
+                        if let Some(e) = self.links.get(&id)
+                            && let Some(tx) = &e.tx
+                        {
+                            let _ = tx.send(p);
+                        }
+                    }
+                    Some(Cmd::Close(id)) => {
+                        if let Some(e) = self.links.get(&id) {
+                            e.link.close(CloseReason::Done);
+                        }
+                    }
+                    Some(Cmd::AddPeer(a)) => self.dial(a, None, None),
+                    Some(Cmd::RotateNow) => self.rotate(),
+                },
+                Some(m) = async { match &mut mdns_rx { Some(r) => r.recv().await, None => std::future::pending().await } } => match m {
+                    MdnsEvent::Resolved { instance, addrs } => {
+                        let d = self.disc.entry(instance.clone()).or_insert(Disc { addrs: Vec::new(), attempts: 0, next_try: None, dialing: false });
+                        d.addrs = addrs;
+                        self.consider(&instance);
+                    }
+                    MdnsEvent::Removed { instance } => {
+                        self.disc.remove(&instance);
+                    }
+                },
+                Some(i) = irx.recv() => match i {
+                    Internal::Accepted(generation, Ok(link)) => self.add_link(generation, link, None),
+                    Internal::Accepted(_, Err(_)) => {}
+                    Internal::Dialed { generation, expect, rotation_of, instance, result } => {
+                        if let Some(inst) = &instance && let Some(d) = self.disc.get_mut(inst) {
+                            d.dialing = false;
+                        }
+                        match result {
+                            Ok(link) => {
+                                if let Some(n) = &expect && instance_name(link.peer()) != *n {
+                                    link.close(CloseReason::NameMismatch);
+                                    continue;
+                                }
+                                self.add_link(generation, link, rotation_of);
+                            }
+                            Err(_) => {
+                                if let Some(inst) = &instance && let Some(d) = self.disc.get_mut(inst) {
+                                    d.attempts += 1;
+                                    d.next_try = Some(Instant::now() + backoff(d.attempts));
+                                }
+                            }
+                        }
+                    }
+                    Internal::Gone(id, reason) => self.gone(id, reason),
+                },
+                _ = tick.tick() => {
+                    if self.rotated_at.elapsed() >= self.cfg.rotation {
+                        self.rotate();
+                    }
+                    // graceful retire of replaced links: dropping the writer's sender makes it
+                    // flush, finish and close
+                    let now = Instant::now();
+                    for e in self.links.values_mut() {
+                        if e.retire_at.is_some_and(|t| t <= now) {
+                            e.tx = None;
+                        }
+                    }
+                    self.retire_old();
+                    let insts: Vec<String> = self.disc.keys().cloned().collect();
+                    for i in insts {
+                        self.consider(&i);
+                    }
+                }
+            }
+        }
+        for e in self.links.values() {
+            e.link.close(CloseReason::Shutdown);
+        }
+        for g in &self.gens {
+            g.node.close(CloseReason::Shutdown);
+        }
+        if let Some(m) = self.mdns.take() {
+            m.shutdown();
+        }
+    }
+}

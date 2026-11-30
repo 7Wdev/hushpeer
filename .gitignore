@@ -36,3 +36,4 @@ reference/transcripts/
 
 # local diagnostic build output
 target-diag*/
+.live/

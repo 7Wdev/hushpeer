@@ -83,12 +83,11 @@ pub struct Config {
     pub diag_no_revisit: bool,
     /// G2 diagnostics: (h) sketch saturation guard, percent; (i) heard-sketch bits on M links.
     pub diag_sat_guard_pct: Option<u32>,
-    pub diag_sketch_bits: Option<u8>,
 }
 
 impl Config {
     pub fn a1(seed: u64, roam: f64, online: f64, mode: LinkMode, acks: AckRule) -> Self {
-        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, diag_sat_guard_pct: None, diag_sketch_bits: None }
+        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, diag_sat_guard_pct: None }
     }
 }
 
@@ -332,7 +331,7 @@ impl Sim {
         if cfg.diag_focus_margin != 0 || cfg.diag_focus_fresh {
             params = params.with_focus_diag(cfg.diag_focus_margin, cfg.diag_focus_fresh);
         }
-        params = params.with_scale_diag(cfg.diag_focus_dev_only, cfg.diag_no_revisit).with_sketch_diag(cfg.diag_sat_guard_pct, cfg.diag_sketch_bits);
+        params = params.with_scale_diag(cfg.diag_focus_dev_only, cfg.diag_no_revisit).with_sketch_diag(cfg.diag_sat_guard_pct);
         if cfg.diag_useful3 || cfg.diag_reeval10 || cfg.diag_no_mix || cfg.diag_focus_back {
             params = params.with_diag(if cfg.diag_useful3 { 3 } else { 2 }, if cfg.diag_reeval10 { 10_000 } else { 30_000 }, if cfg.diag_no_mix { (0, 0) } else { (200, 2000) }, cfg.diag_focus_back);
         }
@@ -547,8 +546,8 @@ impl Sim {
                             if pm {
                                 fm.f_peer_met += 1;
                             }
-                            // at the size sent on the link: S frames 2^13, M 2^14, or the (i) diagnostic's
-                            let wb = self.cfg.diag_sketch_bits.unwrap_or(if self.cfg.mode == LinkMode::Unlimited { 14 } else { 13 });
+                            // at the size sent on the link (G3: 2^15 on every link)
+                            let wb = hp_wire::consts::HEARD_BITS.trailing_zeros() as u8;
                             let fill = self.nodes[peer].router.as_ref().map(|r| r.sketch().buckets.iter().take(2).map(|(_, f)| f.fill_pct_at(wb)).max().unwrap_or(0)).unwrap_or(0);
                             *fm.f_fill.entry((fill / 10 * 10, pm)).or_default() += 1;
                             if met(i) {

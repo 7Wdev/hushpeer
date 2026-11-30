@@ -29,7 +29,7 @@ fn msgs() -> Vec<(&'static str, RouteMsg)> {
         ("route_interest", RouteMsg::Interest { period: 7_215_101, set: set(15, 381, 1) }),
         ("route_summary", RouteMsg::Summary(bloom(200, 3))),
         ("route_sketch_request", RouteMsg::SketchRequest),
-        ("route_sketch_reply", RouteMsg::SketchReply(Box::new([(7_215_101, set(13, 900, 2)), (7_215_101, set(13, 500, 3)), (7_215_100, set(13, 0, 4)), (7_215_100, set(13, 7000, 5))]))),
+        ("route_sketch_reply", RouteMsg::SketchReply(Box::new([(7_215_101, set(15, 900, 2)), (7_215_101, set(15, 500, 3)), (7_215_100, set(15, 0, 4)), (7_215_100, set(15, 14_000, 5))]))),
         ("route_reach", RouteMsg::Reach { period: 7_215_101, set: set(14, 2000, 6) }),
         ("route_ack_push", RouteMsg::AckPush((10..14u8).map(pat::<16>).collect())),
         ("route_gateway_ids", RouteMsg::GatewayIds((20..23u8).map(pat::<16>).collect())),
@@ -151,9 +151,13 @@ fn parts_and_reassembly() {
             assert_eq!(got.as_ref(), Some(&m), "{name} cap {cap}");
         }
     }
-    // the dense 2^14 sketch reply is the largest: 18 S frames
-    let big = RouteMsg::SketchReply(Box::new([(1, set(14, 9000, 1)), (1, set(14, 9000, 2)), (1, set(14, 9000, 3)), (1, set(14, 9000, 4))]));
-    assert_eq!(split(&big, 0, 491).unwrap().len(), 18);
+    // the dense 2^15 sketch reply is the largest (G3): 4 × (8 + 4 + 4 096) B = 16 432 B, 35 S frames
+    let big = RouteMsg::SketchReply(Box::new([(1, set(15, 18_000, 1)), (1, set(15, 18_000, 2)), (1, set(15, 18_000, 3)), (1, set(15, 18_000, 4))]));
+    assert_eq!(big.encode().unwrap().len(), 4 * (8 + 4 + 4096));
+    assert_eq!(split(&big, 0, 491).unwrap().len(), 35);
+    // G3: a sketch reply at any other size is rejected
+    let small = RouteMsg::SketchReply(Box::new([(1, set(14, 10, 1)), (1, set(14, 10, 2)), (1, set(14, 10, 3)), (1, set(14, 10, 4))]));
+    assert!(small.encode().is_err(), "2^14 sketch reply");
     golden("route_part_first", &split(&big, 0, 491).unwrap()[0].encode().unwrap());
     // out of order or wrong channel
     let ps = split(&big, 0, 491).unwrap();

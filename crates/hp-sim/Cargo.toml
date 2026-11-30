@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 hp-crypto = { workspace = true }
-hp-wire = { workspace = true, features = ["sim"] }
+hp-wire = { workspace = true }
 hp-route = { workspace = true, features = ["sim"] }
 hp-session = { workspace = true, features = ["testkit"] }
 rand_core = { workspace = true }
