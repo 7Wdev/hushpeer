@@ -185,7 +185,7 @@ where
 
 | Phase | `k` |
 |---|---|
-| handshake (before 1-RTT, or for long-header packets) | `k_pub = BLAKE3-derive-key("hushpeer/v1/link/len-mask/public", "")`, a constant |
+| handshake (before 1-RTT, or for long-header packets) | `k_pub = BLAKE3-derive-key("hushpeer/v1/link/len-mask-public", "")`, a constant |
 | after the handshake, client → server | `export_keying_material(32, "hushpeer/v1/link/len-mask", "c2s")` |
 | after the handshake, server → client | the same with context `"s2c"` |
 
@@ -311,7 +311,7 @@ Close codes (QUIC application error codes):
 | Crate | Addition |
 |---|---|
 | `hp-wire` | Constants §11.<br>`ContentObject` types `0x0A` Typing and `0x0B` TextWithPreview (§6.2), with golden vectors and the content fuzz target extended.<br>`DeviceMessage` dtype `0x03` Ephemeral (§6.7).<br>`MaskedDatagram`: pure `mask(k, packet) -> [u8; 1252]` and `unmask(k, &[u8; 1252]) -> Option<&[u8]>` in `hp-wire::link`, with a fuzz target `masked_datagram` and golden vectors for 3 lengths. |
-| `hp-crypto` | `blake3_keyed_xof(key, input, out)`.<br>Labels `LINK_NODE_ED`, `LINK_NODE_X`, `LINK_MASK_PUBLIC` (`hushpeer/v1/link/len-mask/public`).<br>The exporter label strings as constants. |
+| `hp-crypto` | `blake3_keyed_xof(key, input, out)`.<br>Labels `LINK_NODE_ED`, `LINK_NODE_X`, `LINK_MASK_PUBLIC` (`hushpeer/v1/link/len-mask-public`).<br>The exporter label strings as constants. |
 | `hp-session` | `Device::send_ephemeral(to_account, content)`: one ratchet message per peer device, not added to the graph, not recorded in `seen` for re-send; returns `Emit` events marked ephemeral.<br>`deliver` returns `Event::Ephemeral { from_account, content }` for dtype Ephemeral.<br>**Row split (decision 7):** `RowChange` gains `Session { session_id, state_sealed }`, `SessionGone`, `Skipped { session_id, key_id, sealed }`, `SkippedGone`, `Held`/`HeldGone`, `Fragment`/`FragmentGone`, `Pending`/`PendingGone`, `SeenSetup`.<br>`Device::save` keeps only the bounded rest (known devices, hints, setups, blocklist, PSKs), and `store::commit` writes the rows. |
 | `hp-route` | `Input::Restore { bundle, store, copies, arrival_seq, from_internet: bool }` reloads a persisted bundle at start.<br>`Input::SetContribution(Level)` (§5.8).<br>`Router::links_for_tags(&[[u8; 8]]) -> Vec<LinkId>` (links whose peer interest filter holds any of the tags; used for typing, §6.7).<br>`Output::Persist { bundle_id, change }` is emitted with every store change (admit, copies change, remove), so the driver can mirror the relay store. |
 | `hp-store` | **Migration 2:**<br>• `outbox` gains `bundle BLOB CHECK (bundle IS NULL OR length(bundle) = 480)`, `bundle_id BLOB`, `ack_secret_sealed BLOB`, `expiry_ms INTEGER`.<br>• `message` gains `edited INTEGER NOT NULL DEFAULT 0`, `deleted INTEGER NOT NULL DEFAULT 0`, `read_ms INTEGER`, `expires_ms INTEGER`, `delivery INTEGER NOT NULL DEFAULT 0` (0 queued, 1 carried, 2 delivered, 3 read).<br>• New `reaction (conv_id, target, account, emoji, op, graph_pos, PRIMARY KEY (conv_id, target, account, emoji))`.<br>• `conversation` gains `disappear_s INTEGER NOT NULL DEFAULT 0`.<br>• `settings (key TEXT PRIMARY KEY, value BLOB)`.<br>• `engine_state` stays, holding only the bounded rest.<br>The relay store uses the existing buckets: `relay`, `mailbox:<owner>`, `invite:<tag>`. |
@@ -799,3 +799,27 @@ HLD §14's LAN row says "1 252 B datagrams with the inner packet length masked".
 5. **The UI seam.**
 
 Acceptance (§10.2) follows. The report is `docs/reports/M3.md`, failures first. `docs/HANDOFF.md` is updated at every stop.
+
+---
+
+## 13. As built: `hp-link` (checkpoint 1, 2026-11-30)
+
+Clarifications made while building. None changes a byte layout.
+
+1. **`mask()` and `unmask()`** live in `hp-link::envelope`, not in `hp-wire`, because `hp-wire` has no crypto dependency (HLD §15; approved). The golden vectors are in `crates/hp-link/tests/vectors/envelope.txt`, and the fuzz target goes in `crates/hp-link/fuzz`. The byte layout is §2.4.3, unchanged.
+2. **The public mask key's label** is `hushpeer/v1/link/len-mask-public`. Labels have exactly four parts (`hp-crypto` label test), so `.../len-mask/public` was not allowed.
+3. **The `Link` trait (§2.2)** takes the form of the link manager's interface:
+   - `LinkEvent::{Up, Frame, Down, Interfaces, Rotated}` out;
+   - `ManagerHandle::send(id, plaintext)` in.
+
+   A link seals and opens its own frames with its exporter keys (`QuicLink::send_plain` / `recv_plain`), since those keys belong to the connection. The node never sees sealed frames.
+4. **Rotation overlap.** When the replacement link is up, the old link carries frames for `ROTATE_OVERLAP` (5 s, a code constant, not in HLD §17). Then the old link's queue is flushed, its stream finished, and it is closed with `ROTATED`.
+
+   **Re-homing.** A link that arrives on an *old* identity, because the peer rotated and dialed our old endpoint, is re-homed at once: our current identity dials the address it came from, which is the peer's new endpoint. With simultaneous rotation this gives a link between the two new identities; duplicates are resolved by §2.7.
+
+   Found on the PC: without these two rules, both sides rotating at once left links on old endpoints that died when those retired, and frames queued on a closed link were lost.
+5. **Incoming connections are completed in parallel,** one task each. Completing them one at a time delayed the next connection's key registration by more than `MASK_HOLD`.
+6. **Check and hold under one lock.** The receive path checks the keys and holds a datagram in one critical section. A key registration between a failed check and the hold used to leave a datagram held after the retry had already run, so it expired: 1–3 drops per 200 connections, found by the "no loss at the switch" test.
+7. **Keys stay registered 5 s** after a link is dropped, so the peer's closing packets during QUIC's draining period still open.
+8. **Interface capability (K2).** `if-addrs` reports no up or multicast flags; it lists only interfaces that are up. "Multicast-capable" is read as "has an IPv4 address with a broadcast address". An IPv6 address counts when its interface also has such an IPv4 address.
+9. **The OS random generator** is `hp_link::rng::OsRng`, the system CSPRNG through aws-lc (already linked by rustls). If the system generator fails, the process aborts.

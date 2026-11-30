@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (implementor: M3 spec `docs/spec/M3-link-node-api.md` written, draft for approval; stopped for the orchestrator).
+Last updated: 2026-11-30 (implementor: M3 build, checkpoint 1 (hp-link PC↔phone) passed; next hp-node persistence).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -166,16 +166,25 @@ The human owner relays between the two and makes product decisions. When the imp
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-0. **Implementor, M3 step 1 (spec): written; stopped for approval.**
-   - Spec: `docs/spec/M3-link-node-api.md`, status "draft for approval". Spike S6 accepted (`docs/spec/M3-step0-answers.md`).
-   - Deviations V1–V9 are at the top. The main ones:
-     - **V2:** the H1 mask covers the padding too, because zero padding reveals the length; the padding is a keyed BLAKE3 stream that the receiver checks.
-     - **V3:** datagrams no key opens are held 200 ms and retried, instead of being dropped.
-     - **V4:** M frames travel on one QUIC stream, since the router needs ordered frames.
-     - **V9:** the outbox is the own-bundle store, one commit per send.
-   - Questions Q1–Q7. Q1 is a dependency: `webpki-roots` for the preview fetch.
-   - No M3 code is written yet; only `spikes/quic-lan/` exists.
-   - HLD updates are pending approval.
+0. **Implementor, M3 build in progress** (spec approved with K1–K2, `docs/spec/M3-approval.md`; HLD §6.5, §7.1, §14, §16, §17 updated).
+   - **Checkpoint 1 passed (PC↔phone `hp-link`):**
+     - mDNS discovery with no address: link up in 1.05 s;
+     - 1 000 frames in order each way; RTT median 10 ms;
+     - 50 000 bulk frames each way at about 170 Mbit/s;
+     - both sides rotated mid-run with 200/200 frames in order;
+     - the tap shows only 1 252 B datagrams on both ends.
+
+     The example is `crates/hp-link/examples/lan_test.rs`.
+   - **Built and tested:**
+     - `crates/hp-link`: envelope, identity, TLS, masked socket with hold, QUIC, mDNS, manager, tap, `OsRng`. 13 tests, among them: no loss at the switch, uniformity and independence of the masked bytes, no SNI, classical-only refused, duplicates, rotation.
+     - `hp-platform` LAN hooks (`DefaultLanInterfaces`, K2; `Multicast`).
+     - `hp-crypto` `keyed_xof` plus the link labels.
+     - The M3 constants in `consts.rs`.
+
+     As-built notes are in spec §13.
+   - **Next:** `hp-node` persistence first (spec §12 step 2): `hp-store` migration 2, the `hp-session` row split, the engine loop and the outbox. Then routing and identity, `hp-api`, `hp-cli`, and the UI seam.
+   - **Not yet done for `hp-link`:** the `masked_datagram` fuzz target (to be run with the others at the end).
+   - Uncommitted.
 1. **Implementor, M3 step 0** (sent 2026-11-30). Brief: `docs/briefs/M3-link-node-api.md`. Step 0 is spike S6 (`spikes/quic-lan/`): post-quantum QUIC between the PC and the phone, fixed-size datagrams, mDNS from `adb shell`, aws-lc-rs builds. It reports to `orch` before the spec.
 
 ```

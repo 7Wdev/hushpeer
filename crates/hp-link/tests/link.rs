@@ -1,0 +1,418 @@
+//! hp-link integration tests on loopback (M3 spec §10.1, §10.3): links, the tap, the TLS rules.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hp_crypto::test_rng::TestRng;
+use hp_link::envelope::{mask, public_key, unmask};
+use hp_link::{tap, CloseReason, LinkEvent, LinkManager, ManagerConfig, NodeIdentity, QuicNode};
+use hp_wire::consts::{FRAME_M_PLAIN, QUIC_DATAGRAM_LEN};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+// The tap is process-global: tests that read it run one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn cfg() -> ManagerConfig {
+    let mut c = ManagerConfig::lan(Vec::new());
+    c.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    c.discovery = false;
+    c.rotation = Duration::from_secs(3600);
+    c
+}
+
+fn frame(i: u32, side: u8) -> Box<[u8; FRAME_M_PLAIN]> {
+    // a Flow frame whose body carries (side, i); any valid frame plaintext would do
+    let mut body = vec![side];
+    body.extend_from_slice(&i.to_be_bytes());
+    let pt = hp_wire::Frame::Flow(body).encode(hp_wire::FrameSize::M).unwrap();
+    Box::new(pt.try_into().unwrap())
+}
+
+fn decode(p: &[u8]) -> Option<(u8, u32)> {
+    match hp_wire::Frame::decode(hp_wire::FrameSize::M, p).ok()? {
+        hp_wire::Frame::Flow(b) if b.len() >= 5 => Some((b[0], u32::from_be_bytes([b[1], b[2], b[3], b[4]]))),
+        _ => None,
+    }
+}
+
+async fn next_up(rx: &mut UnboundedReceiver<LinkEvent>) -> u64 {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("timeout waiting for Up").expect("closed") {
+            LinkEvent::Up { id, .. } => return id,
+            _ => continue,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_up_frames_in_order_and_one_size() {
+    let _g = SERIAL.lock().await;
+    tap::clear();
+    let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(1)), 0).unwrap();
+    let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(2)), 0).unwrap();
+    a.add_peer(b.local_addrs()[0]);
+    let ida = next_up(&mut ae).await;
+    let idb = next_up(&mut be).await;
+    const N: u32 = 300;
+    for i in 0..N {
+        a.send(ida, frame(i, 1));
+        b.send(idb, frame(i, 2));
+    }
+    for (rx, side) in [(&mut be, 1u8), (&mut ae, 2u8)] {
+        let mut next = 0;
+        while next < N {
+            match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap() {
+                LinkEvent::Frame { plain, .. } => {
+                    if let Some((s, i)) = decode(&plain[..]) {
+                        assert_eq!((s, i), (side, next), "in order");
+                        next += 1;
+                    }
+                }
+                LinkEvent::Down { .. } => panic!("link went down"),
+                _ => {}
+            }
+        }
+    }
+    a.shutdown();
+    b.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let recs = tap::take();
+    assert!(recs.len() > 2 * N as usize, "{} datagrams", recs.len());
+    let other: Vec<usize> = recs.iter().map(|r| r.size).filter(|s| *s != QUIC_DATAGRAM_LEN).collect();
+    assert!(other.is_empty(), "sizes other than 1252: {other:?}");
+}
+
+/// H1 (§10.3): the masked length bytes and the pad-region bytes are uniform; chi-square per byte
+/// position over 256 bins, p > 0.001 (critical value 330.5 for 255 degrees of freedom).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn masked_bytes_are_uniform() {
+    let _g = SERIAL.lock().await;
+    tap::clear();
+    let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(3)), 0).unwrap();
+    let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(4)), 0).unwrap();
+    a.add_peer(b.local_addrs()[0]);
+    let ida = next_up(&mut ae).await;
+    let _ = next_up(&mut be).await;
+    // a mix: bursts (data + ACK-only packets) and single frames (short ACKs)
+    for round in 0..120u32 {
+        for i in 0..(if round % 2 == 0 { 400 } else { 3 }) {
+            a.send(ida, frame(i, 1));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    a.shutdown();
+    b.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let recs: Vec<_> = tap::take().into_iter().filter(|r| r.out).collect();
+    // skip each side's first 8 sent datagrams (handshake, public mask)
+    let marks = tap::marks();
+    assert!(!marks.is_empty());
+    let post: Vec<_> = recs.iter().skip(16).collect();
+    assert!(post.len() >= 10_000, "only {} datagrams", post.len());
+    let chi = |vals: &mut dyn Iterator<Item = u8>| {
+        let mut bins = [0u64; 256];
+        let mut n = 0u64;
+        for v in vals {
+            bins[v as usize] += 1;
+            n += 1;
+        }
+        let e = n as f64 / 256.0;
+        bins.iter().map(|&o| (o as f64 - e).powi(2) / e).sum::<f64>()
+    };
+    let mut worst = 0f64;
+    for pos in 0..2 {
+        let x = chi(&mut post.iter().map(|r| r.mlen[pos]));
+        worst = worst.max(x);
+        assert!(x < 330.5, "mlen byte {pos}: chi2 {x:.1}");
+    }
+    for pos in 0..16 {
+        let x = chi(&mut post.iter().map(|r| r.tail[pos]));
+        worst = worst.max(x);
+        assert!(x < 330.5, "tail byte {pos}: chi2 {x:.1}");
+    }
+    eprintln!("uniformity: {} datagrams, worst chi2 {worst:.1} (critical 330.5)", post.len());
+    // independence of the masked length from the true length: contingency of the length class
+    // (< 64 B, e.g. ACK-only; 64..200; ≥ 200) against the top 4 bits of mlen; 30 degrees of
+    // freedom, critical value 59.7 at p = 0.001
+    let mut table = [[0f64; 16]; 3];
+    for r in &post {
+        let l = r.inner.unwrap();
+        let class = if l < 64 { 0 } else if l < 200 { 1 } else { 2 };
+        table[class][(r.mlen[0] >> 4) as usize] += 1.0;
+    }
+    let n: f64 = table.iter().flatten().sum();
+    let rows: Vec<f64> = table.iter().map(|r| r.iter().sum()).collect();
+    let cols: Vec<f64> = (0..16).map(|c| table.iter().map(|r| r[c]).sum()).collect();
+    let mut x2 = 0.0;
+    let mut df_rows = 0;
+    for (i, r) in table.iter().enumerate() {
+        if rows[i] == 0.0 {
+            continue;
+        }
+        df_rows += 1;
+        for c in 0..16 {
+            let e = rows[i] * cols[c] / n;
+            if e > 0.0 {
+                x2 += (r[c] - e).powi(2) / e;
+            }
+        }
+    }
+    eprintln!("independence: length classes {:?}, chi2 {x2:.1} with {} df", rows, (df_rows - 1) * 15);
+    assert!(df_rows >= 2, "need at least two length classes");
+    assert!(x2 < 59.7, "masked length depends on the true length: chi2 {x2:.1}");
+}
+
+/// H1 / V3: no datagram is lost at the key switch in 200 fresh loss-free connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_loss_at_the_switch() {
+    let _g = SERIAL.lock().await;
+    let mut rng = TestRng::seeded(5);
+    let server = Arc::new(QuicNode::bind(NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap());
+    let addr = server.local_addr().unwrap();
+    let s2 = server.clone();
+    tokio::spawn(async move {
+        while let Some(inc) = s2.incoming().await {
+            let table = s2.table();
+            tokio::spawn(async move {
+                if let Ok(l) = QuicNode::complete(table, inc).await {
+                    while let Ok(p) = l.recv_plain().await {
+                        if l.send_plain(&p[..]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut dropped = 0;
+    let mut held = 0;
+    let mut released = 0;
+    for i in 0..200u32 {
+        let client = QuicNode::bind(NodeIdentity::generate(i + 1, 0, &hp_link::tls::provider(), &mut rng).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let link = client.connect(addr).await.unwrap();
+        for k in 0..5 {
+            link.send_plain(&frame(k, 1)[..]).await.unwrap();
+        }
+        // the keep-alive frame plus 5 echoes
+        let mut got = 0;
+        while got < 5 {
+            let p = tokio::time::timeout(Duration::from_secs(5), link.recv_plain()).await.unwrap().unwrap();
+            if decode(&p[..]).is_some() {
+                got += 1;
+            }
+        }
+        link.close(CloseReason::Done);
+        let st = client.mask_table().stats();
+        dropped += st.dropped_unopened + st.public_after_grace;
+        held += st.held;
+        released += st.released_from_hold;
+        client.wait_idle().await;
+    }
+    let st = server.mask_table().stats();
+    dropped += st.dropped_unopened + st.public_after_grace;
+    held += st.held;
+    released += st.released_from_hold;
+    eprintln!("200 connections: held {held}, released from hold {released}, dropped {dropped} (unopened {}, public after grace {})", st.dropped_unopened, st.public_after_grace);
+    assert_eq!(dropped, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn classical_only_peer_is_refused() {
+    let _g = SERIAL.lock().await;
+    let mut rng = TestRng::seeded(6);
+    let server = QuicNode::bind(NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server.local_addr().unwrap();
+    let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+    classical.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    classical.cipher_suites.retain(|s| s.version() == &rustls::version::TLS13);
+    let classical = Arc::new(classical);
+    let client = QuicNode::bind_with_provider(NodeIdentity::generate(1, 0, &classical, &mut rng).unwrap(), "127.0.0.1:0".parse().unwrap(), classical).unwrap();
+    let acc = tokio::spawn(async move { server.accept().await.map(|r| r.is_ok()) });
+    let r = client.connect(addr).await;
+    assert!(r.is_err(), "a classical-only client must be refused");
+    let e = format!("{:?}", r.err().unwrap());
+    assert!(e.contains("NoKxGroupsInCommon") || e.contains("incompatible") || e.contains("handshake"), "{e}");
+    assert_ne!(tokio::time::timeout(Duration::from_secs(5), acc).await.ok().and_then(|j| j.ok()).flatten(), Some(true));
+}
+
+/// K1: the ClientHello carries no `server_name` extension (type 0).
+#[test]
+fn client_hello_has_no_sni() {
+    let mut rng = TestRng::seeded(7);
+    let p = hp_link::tls::provider();
+    let id = NodeIdentity::generate(0, 0, &p, &mut rng).unwrap();
+    let cfg = Arc::new(hp_link::tls::client_crypto(&p, &id).unwrap());
+    let name = rustls::pki_types::ServerName::IpAddress(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 22)).into());
+    let mut conn = rustls::ClientConnection::new(cfg, name).unwrap();
+    let mut out = Vec::new();
+    conn.write_tls(&mut out).unwrap();
+    // record (5) | handshake type 1, len (4) | version (2) | random (32) | session id | suites | compression | extensions
+    assert_eq!(out[5], 1, "ClientHello");
+    let mut i = 5 + 4 + 2 + 32;
+    i += 1 + out[i] as usize;
+    i += 2 + u16::from_be_bytes([out[i], out[i + 1]]) as usize;
+    i += 1 + out[i] as usize;
+    let end = i + 2 + u16::from_be_bytes([out[i], out[i + 1]]) as usize;
+    i += 2;
+    let mut types = Vec::new();
+    while i + 4 <= end {
+        let t = u16::from_be_bytes([out[i], out[i + 1]]);
+        let l = u16::from_be_bytes([out[i + 2], out[i + 3]]) as usize;
+        types.push(t);
+        i += 4 + l;
+    }
+    assert!(!types.is_empty());
+    assert!(!types.contains(&0), "server_name extension present: {types:?}");
+    assert!(types.contains(&16), "ALPN present");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_dials_leave_one_link() {
+    let _g = SERIAL.lock().await;
+    let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(8)), 0).unwrap();
+    let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(9)), 0).unwrap();
+    a.add_peer(b.local_addrs()[0]);
+    b.add_peer(a.local_addrs()[0]);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let count = |rx: &mut UnboundedReceiver<LinkEvent>| {
+        let mut live = std::collections::BTreeSet::new();
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                LinkEvent::Up { id, .. } => {
+                    live.insert(id);
+                }
+                LinkEvent::Down { id, .. } => {
+                    live.remove(&id);
+                }
+                _ => {}
+            }
+        }
+        live.len()
+    };
+    assert_eq!(count(&mut ae), 1);
+    assert_eq!(count(&mut be), 1);
+    a.shutdown();
+    b.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotation_keeps_frames_flowing() {
+    let _g = SERIAL.lock().await;
+    let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(10)), 0).unwrap();
+    let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(11)), 0).unwrap();
+    a.add_peer(b.local_addrs()[0]);
+    let old = next_up(&mut ae).await;
+    let _ = next_up(&mut be).await;
+    a.rotate_now();
+    // A: the new link comes up, then the old one goes down with ROTATED
+    let mut new = None;
+    let mut old_down = None;
+    while new.is_none() || old_down.is_none() {
+        match tokio::time::timeout(Duration::from_secs(10), ae.recv()).await.unwrap().unwrap() {
+            LinkEvent::Up { id, .. } => {
+                assert!(old_down.is_none(), "the old link must close only after the new one is up");
+                new = Some(id);
+            }
+            LinkEvent::Down { id, reason } if id == old => old_down = Some(reason),
+            _ => {}
+        }
+    }
+    assert_eq!(old_down, Some(Some(CloseReason::Rotated)));
+    let new = new.unwrap();
+    for i in 0..50 {
+        a.send(new, frame(i, 1));
+    }
+    let mut next = 0;
+    while next < 50 {
+        if let LinkEvent::Frame { plain, .. } = tokio::time::timeout(Duration::from_secs(10), be.recv()).await.unwrap().unwrap()
+            && let Some((1, i)) = decode(&plain[..])
+        {
+            assert_eq!(i, next);
+            next += 1;
+        }
+    }
+    a.shutdown();
+    b.shutdown();
+}
+
+/// Both sides rotate at the same moment: the link survives on new identities (no `Down` other than
+/// ROTATED / DUPLICATE, frames keep flowing), and after the overlap exactly one link remains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_rotation() {
+    let _g = SERIAL.lock().await;
+    let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(12)), 0).unwrap();
+    let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(13)), 0).unwrap();
+    a.add_peer(b.local_addrs()[0]);
+    let mut cur_a = next_up(&mut ae).await;
+    let _ = next_up(&mut be).await;
+    a.rotate_now();
+    b.rotate_now();
+    let mut live_a = std::collections::BTreeSet::from([cur_a]);
+    let mut live_b = std::collections::BTreeSet::new();
+    let mut next = 0u32;
+    let mut sent = 0u32;
+    let mut bad = Vec::new();
+    let t0 = tokio::time::Instant::now();
+    while t0.elapsed() < Duration::from_secs(12) {
+        if sent < 400 && t0.elapsed() > Duration::from_millis(u64::from(sent) * 20) {
+            a.send(cur_a, frame(sent, 1));
+            sent += 1;
+        }
+        tokio::select! {
+            Some(e) = ae.recv() => match e {
+                LinkEvent::Up { id, .. } => { live_a.insert(id); cur_a = id; }
+                LinkEvent::Down { id, reason } => {
+                    live_a.remove(&id);
+                    if !matches!(reason, Some(CloseReason::Rotated | CloseReason::Duplicate)) { bad.push(("a", reason)); }
+                    if id == cur_a && let Some(&x) = live_a.iter().next_back() { cur_a = x; }
+                }
+                _ => {}
+            },
+            Some(e) = be.recv() => match e {
+                LinkEvent::Up { id, .. } => { live_b.insert(id); }
+                LinkEvent::Down { id, reason } => {
+                    live_b.remove(&id);
+                    if !matches!(reason, Some(CloseReason::Rotated | CloseReason::Duplicate)) { bad.push(("b", reason)); }
+                }
+                LinkEvent::Frame { plain, .. } => {
+                    if let Some((1, i)) = decode(&plain[..]) && i >= next { next = i + 1; }
+                }
+                _ => {}
+            },
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    eprintln!("simultaneous rotation: received up to {next}/{sent}; live links a {} b {}; unexpected downs {bad:?}", live_a.len(), live_b.len());
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(next, sent, "frames kept flowing");
+    assert_eq!((live_a.len(), live_b.len()), (1, 1));
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn envelope_vectors() {
+    // golden vectors: three packet lengths under the public key and a fixed key
+    let k = hp_crypto::SecretBytes::from_array([0x42; 32]);
+    let mut out = [0u8; QUIC_DATAGRAM_LEN];
+    let mut lines = Vec::new();
+    for (name, key) in [("public", public_key()), ("fixed42", k)] {
+        for l in [21usize, 600, 1250] {
+            let p: Vec<u8> = (0..l).map(|i| (i * 7 + 3) as u8).collect();
+            mask(&key, &p, &mut out).unwrap();
+            assert_eq!(unmask(&key, &out), Some(l));
+            let h = hp_crypto::hash(&out);
+            lines.push(format!("{name} {l} {}", h.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        }
+    }
+    let text = lines.join("\n");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/envelope.txt");
+    if std::env::var_os("HP_WIRE_REGEN_VECTORS").is_some() {
+        std::fs::create_dir_all(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors")).unwrap();
+        std::fs::write(path, format!("{text}\n")).unwrap();
+    }
+    let stored = std::fs::read_to_string(path).expect("missing vectors; run with HP_WIRE_REGEN_VECTORS=1");
+    assert_eq!(stored.trim_end(), text);
+}

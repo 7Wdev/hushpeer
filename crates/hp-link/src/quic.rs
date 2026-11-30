@@ -1,0 +1,349 @@
+//! The QUIC backend (M3 spec §2.4–§2.6): one endpoint per node identity, links carrying sealed
+//! M frames back to back on one bidirectional stream (V4).
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use hp_crypto::{CounterAead, SecretBytes};
+use hp_wire::consts::{FRAME_M, FRAME_M_PLAIN, LINK_CONNECT_TIMEOUT, LINK_IDLE_TIMEOUT, LINK_KEEPALIVE, QUIC_MTU};
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::CertificateDer;
+
+use crate::identity::{node_id_from_spki, NodeId, NodeIdentity};
+use crate::socket::{EnvelopeSocket, MaskTable};
+use crate::tls;
+
+/// TLS exporter labels (M3 spec §2.5).
+pub const EXPORT_MASK: &[u8] = b"hushpeer/v1/link/len-mask";
+pub const EXPORT_FRAME: &[u8] = b"hushpeer/v1/link/frame";
+pub const EXPORT_SECRET: &[u8] = b"hushpeer/v1/link/secret";
+
+/// QUIC application close codes (M3 spec §2.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseReason {
+    Done = 0,
+    Duplicate = 1,
+    NameMismatch = 2,
+    FrameError = 3,
+    Rotated = 4,
+    Shutdown = 5,
+}
+
+impl CloseReason {
+    pub fn from_code(c: u64) -> Option<Self> {
+        Some(match c {
+            0 => Self::Done,
+            1 => Self::Duplicate,
+            2 => Self::NameMismatch,
+            3 => Self::FrameError,
+            4 => Self::Rotated,
+            5 => Self::Shutdown,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum LinkError {
+    Io(String),
+    Tls(String),
+    Timeout,
+    Closed(Option<CloseReason>),
+    Frame,
+    PeerKey,
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+fn transport() -> Arc<quinn::TransportConfig> {
+    let mut t = quinn::TransportConfig::default();
+    t.initial_mtu(QUIC_MTU as u16);
+    t.min_mtu(QUIC_MTU as u16);
+    t.mtu_discovery_config(None);
+    t.pad_to_mtu(false);
+    t.keep_alive_interval(Some(LINK_KEEPALIVE));
+    if let Ok(idle) = LINK_IDLE_TIMEOUT.try_into() {
+        t.max_idle_timeout(Some(idle));
+    }
+    t.max_concurrent_bidi_streams(1u32.into());
+    t.max_concurrent_uni_streams(0u32.into());
+    t.datagram_receive_buffer_size(None);
+    Arc::new(t)
+}
+
+/// One node identity's endpoint.
+pub struct QuicNode {
+    pub identity: Arc<NodeIdentity>,
+    endpoint: Endpoint,
+    table: Arc<MaskTable>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl QuicNode {
+    /// Binds a new UDP socket (`bind`, port 0 for a random port) for `identity`.
+    pub fn bind(identity: NodeIdentity, bind: SocketAddr) -> Result<Self, LinkError> {
+        Self::bind_with_provider(identity, bind, tls::provider())
+    }
+
+    /// As [`QuicNode::bind`] with another crypto provider. Production always uses
+    /// [`tls::provider`]; tests use this to show a classical-only peer is refused.
+    pub fn bind_with_provider(identity: NodeIdentity, bind: SocketAddr, provider: Arc<CryptoProvider>) -> Result<Self, LinkError> {
+        let std = std::net::UdpSocket::bind(bind).map_err(|e| LinkError::Io(e.to_string()))?;
+        std.set_nonblocking(true).map_err(|e| LinkError::Io(e.to_string()))?;
+        let inner = quinn::Runtime::wrap_udp_socket(&TokioRuntime, std).map_err(|e| LinkError::Io(e.to_string()))?;
+        let table = Arc::new(MaskTable::default());
+        let sock = Arc::new(EnvelopeSocket::new(inner, table.clone()));
+        let server_tls = tls::server_crypto(&provider, &identity).map_err(|e| LinkError::Tls(e.0))?;
+        let qsc = QuicServerConfig::try_from(server_tls).map_err(|e| LinkError::Tls(e.to_string()))?;
+        let mut sc = quinn::ServerConfig::with_crypto(Arc::new(qsc));
+        sc.transport_config(transport());
+        let endpoint = Endpoint::new_with_abstract_socket(EndpointConfig::default(), Some(sc), sock, Arc::new(TokioRuntime)).map_err(|e| LinkError::Io(e.to_string()))?;
+        Ok(Self { identity: Arc::new(identity), endpoint, table, provider })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, LinkError> {
+        self.endpoint.local_addr().map_err(|e| LinkError::Io(e.to_string()))
+    }
+
+    pub fn mask_table(&self) -> &Arc<MaskTable> {
+        &self.table
+    }
+
+    /// Dials `addr`. The server name is the peer's IP literal, so rustls sends no SNI (K1).
+    pub async fn connect(&self, addr: SocketAddr) -> Result<QuicLink, LinkError> {
+        let tls = tls::client_crypto(&self.provider, &self.identity).map_err(|e| LinkError::Tls(e.0))?;
+        let qcc = QuicClientConfig::try_from(tls).map_err(|e| LinkError::Tls(e.to_string()))?;
+        let mut cc = quinn::ClientConfig::new(Arc::new(qcc));
+        cc.transport_config(transport());
+        let name = addr.ip().to_canonical().to_string();
+        let connecting = self.endpoint.connect_with(cc, addr, &name).map_err(|e| LinkError::Io(e.to_string()))?;
+        let conn = match tokio::time::timeout(LINK_CONNECT_TIMEOUT, connecting).await {
+            Err(_) => return Err(LinkError::Timeout),
+            Ok(Err(e)) => return Err(LinkError::Tls(e.to_string())),
+            Ok(Ok(c)) => c,
+        };
+        let mut link = QuicLink::establish(conn, true, self.table.clone())?;
+        let (send, recv) = link.conn.open_bi().await.map_err(|e| LinkError::Io(e.to_string()))?;
+        link.streams = Some((tokio::sync::Mutex::new(send), tokio::sync::Mutex::new(recv)));
+        // the stream exists for the peer only once data flows: send a keep-alive frame first
+        let ka = hp_wire::Frame::KeepAlive.encode(hp_wire::FrameSize::M).map_err(|_| LinkError::Frame)?;
+        link.send_plain(&ka).await?;
+        Ok(link)
+    }
+
+    /// The next incoming connection attempt (`None` when the endpoint is closed). Complete it with
+    /// [`QuicNode::complete`] in its own task, so one slow handshake never delays the key
+    /// registration of the next (V3's hold is 200 ms).
+    pub async fn incoming(&self) -> Option<quinn::Incoming> {
+        self.endpoint.accept().await
+    }
+
+    /// Accepts the next incoming link (`None` when the endpoint is closed). Serial; tests only.
+    pub async fn accept(&self) -> Option<Result<QuicLink, LinkError>> {
+        let inc = self.endpoint.accept().await?;
+        Some(Self::complete(self.table.clone(), inc).await)
+    }
+
+    pub fn table(&self) -> Arc<MaskTable> {
+        self.table.clone()
+    }
+
+    /// Completes an incoming connection: handshake, key registration, the frame stream.
+    pub async fn complete(table: Arc<MaskTable>, inc: quinn::Incoming) -> Result<QuicLink, LinkError> {
+        async {
+            let conn = match tokio::time::timeout(LINK_CONNECT_TIMEOUT, inc).await {
+                Err(_) => return Err(LinkError::Timeout),
+                Ok(Err(e)) => return Err(LinkError::Tls(e.to_string())),
+                Ok(Ok(c)) => c,
+            };
+            let mut link = QuicLink::establish(conn, false, table)?;
+            let (send, recv) = match tokio::time::timeout(LINK_CONNECT_TIMEOUT, link.conn.accept_bi()).await {
+                Err(_) => return Err(LinkError::Timeout),
+                Ok(Err(e)) => return Err(LinkError::Io(e.to_string())),
+                Ok(Ok(s)) => s,
+            };
+            link.streams = Some((tokio::sync::Mutex::new(send), tokio::sync::Mutex::new(recv)));
+            Ok(link)
+        }
+        .await
+    }
+
+    /// Closes the endpoint and every connection on it.
+    pub fn close(&self, reason: CloseReason) {
+        self.endpoint.close((reason as u32).into(), b"");
+    }
+
+    pub async fn wait_idle(&self) {
+        self.endpoint.wait_idle().await;
+    }
+}
+
+/// One QUIC link.
+pub struct QuicLink {
+    conn: Connection,
+    streams: Option<(tokio::sync::Mutex<SendStream>, tokio::sync::Mutex<RecvStream>)>,
+    tx: Mutex<CounterAead>,
+    rx: Mutex<(CounterAead, u64)>,
+    peer: NodeId,
+    pub is_client: bool,
+    link_secret: SecretBytes<32>,
+    mask_handle: u64,
+    table: Arc<MaskTable>,
+    /// The reason this side closed with (`u8::MAX`: not closed locally).
+    local_close: std::sync::atomic::AtomicU8,
+}
+
+/// Keys stay registered this long after a link is dropped, so the peer's closing packets during
+/// QUIC's draining period are still opened, not held and dropped.
+const UNREGISTER_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn export(conn: &Connection, label: &[u8], ctx: &[u8]) -> Result<SecretBytes<32>, LinkError> {
+    let mut out = [0u8; 32];
+    conn.export_keying_material(&mut out, label, ctx).map_err(|_| LinkError::Tls("exporter".into()))?;
+    Ok(SecretBytes::from_array(out))
+}
+
+impl QuicLink {
+    fn establish(conn: Connection, is_client: bool, table: Arc<MaskTable>) -> Result<Self, LinkError> {
+        let peer = conn
+            .peer_identity()
+            .and_then(|a| a.downcast::<Vec<CertificateDer<'static>>>().ok())
+            .and_then(|v| v.first().and_then(|c| node_id_from_spki(c.as_ref())))
+            .ok_or(LinkError::PeerKey)?;
+        let (mine, theirs) = if is_client { (&b"c2s"[..], &b"s2c"[..]) } else { (&b"s2c"[..], &b"c2s"[..]) };
+        let mask_tx = export(&conn, EXPORT_MASK, mine)?;
+        let mask_rx = export(&conn, EXPORT_MASK, theirs)?;
+        let frame_tx = export(&conn, EXPORT_FRAME, mine)?;
+        let frame_rx = export(&conn, EXPORT_FRAME, theirs)?;
+        let link_secret = export(&conn, EXPORT_SECRET, b"")?;
+        let mask_handle = table.register(conn.remote_address(), mask_tx, mask_rx);
+        #[cfg(feature = "tap")]
+        crate::tap::mark_established(conn.remote_address());
+        Ok(Self {
+            conn,
+            streams: None,
+            tx: Mutex::new(CounterAead::new(frame_tx)),
+            rx: Mutex::new((CounterAead::new(frame_rx), 0)),
+            peer,
+            is_client,
+            link_secret,
+            mask_handle,
+            table,
+            local_close: std::sync::atomic::AtomicU8::new(u8::MAX),
+        })
+    }
+
+    pub fn peer(&self) -> &NodeId {
+        &self.peer
+    }
+
+    pub fn remote(&self) -> SocketAddr {
+        self.conn.remote_address()
+    }
+
+    /// The router's `link_secret` (M2 §3.6). Exposed only to the node, never logged.
+    pub fn link_secret(&self) -> [u8; 32] {
+        *self.link_secret.expose_secret()
+    }
+
+    pub fn rtt_ms(&self) -> u32 {
+        self.conn.rtt().as_millis() as u32
+    }
+
+    /// Seals and sends one M-frame plaintext (`FRAME_M_PLAIN` bytes).
+    pub async fn send_plain(&self, plain: &[u8]) -> Result<(), LinkError> {
+        if plain.len() != FRAME_M_PLAIN {
+            return Err(LinkError::Frame);
+        }
+        let mut buf = [0u8; FRAME_M];
+        buf[..FRAME_M_PLAIN].copy_from_slice(plain);
+        {
+            let mut tx = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+            let (_, tag) = tx.seal(&[], &mut buf[..FRAME_M_PLAIN]).map_err(|_| LinkError::Frame)?;
+            buf[FRAME_M_PLAIN..].copy_from_slice(&tag);
+        }
+        let Some((s, _)) = &self.streams else { return Err(LinkError::Frame) };
+        s.lock().await.write_all(&buf).await.map_err(|_| self.closed())
+    }
+
+    /// Receives and opens the next frame; returns its plaintext.
+    pub async fn recv_plain(&self) -> Result<Box<[u8; FRAME_M_PLAIN]>, LinkError> {
+        let Some((_, r)) = &self.streams else { return Err(LinkError::Frame) };
+        let mut buf = [0u8; FRAME_M];
+        if r.lock().await.read_exact(&mut buf).await.is_err() {
+            // the peer finished the stream (graceful retire) or the connection ended: report the
+            // connection's close reason once it is known
+            let e = tokio::time::timeout(std::time::Duration::from_secs(3), self.conn.closed()).await.ok();
+            return Err(LinkError::Closed(self.reason_of(e).or_else(|| self.reason_of(self.conn.close_reason()))));
+        }
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&buf[FRAME_M_PLAIN..]);
+        let mut plain = Box::new([0u8; FRAME_M_PLAIN]);
+        plain.copy_from_slice(&buf[..FRAME_M_PLAIN]);
+        let mut rx = self.rx.lock().unwrap_or_else(|p| p.into_inner());
+        let (aead, n) = &mut *rx;
+        if aead.open(*n, &[], &mut plain[..], &tag).is_err() {
+            drop(rx);
+            self.close(CloseReason::FrameError);
+            return Err(LinkError::Frame);
+        }
+        *n += 1;
+        Ok(plain)
+    }
+
+    fn reason_of(&self, e: Option<quinn::ConnectionError>) -> Option<CloseReason> {
+        match e {
+            Some(quinn::ConnectionError::ApplicationClosed(a)) => CloseReason::from_code(a.error_code.into_inner()),
+            Some(quinn::ConnectionError::LocallyClosed) => CloseReason::from_code(u64::from(self.local_close.load(std::sync::atomic::Ordering::SeqCst))),
+            _ => None,
+        }
+    }
+
+    fn closed(&self) -> LinkError {
+        LinkError::Closed(self.reason_of(self.conn.close_reason()))
+    }
+
+    /// Flushes and finishes the frame stream, waits (at most 2 s) for the peer to read it, then
+    /// closes with `reason`.
+    pub async fn finish_and_close(&self, reason: CloseReason) {
+        if let Some((s, _)) = &self.streams {
+            let mut s = s.lock().await;
+            if s.finish().is_ok() {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.stopped()).await;
+            }
+        }
+        self.close(reason);
+    }
+
+    pub fn close(&self, reason: CloseReason) {
+        let _ = self.local_close.compare_exchange(u8::MAX, reason as u8, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+        self.conn.close((reason as u32).into(), b"");
+    }
+
+    /// Resolves when the connection is closed, with the reason.
+    pub async fn closed_reason(&self) -> Option<CloseReason> {
+        let e = self.conn.closed().await;
+        self.reason_of(Some(e))
+    }
+}
+
+impl Drop for QuicLink {
+    fn drop(&mut self) {
+        let (table, handle) = (self.table.clone(), self.mask_handle);
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn(async move {
+                    tokio::time::sleep(UNREGISTER_DELAY).await;
+                    table.unregister(handle);
+                });
+            }
+            Err(_) => table.unregister(handle),
+        }
+    }
+}
