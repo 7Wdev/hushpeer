@@ -21,6 +21,13 @@ fn main() {
     let preview_theme = args
         .iter()
         .find_map(|a| a.strip_prefix("--preview-theme=").map(str::to_string));
+    // `--window-size=WIDTHxHEIGHT`, for screenshots of long showcases.
+    let window_size = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--window-size="))
+        .and_then(|v| v.split_once('x'))
+        .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))
+        .unwrap_or((1220.0, 800.0));
 
     gpui_kit::application()
         .with_assets(hushpeer_ui::material_assets())
@@ -31,7 +38,7 @@ fn main() {
             let options = title_bar_window_options(
                 "Hushpeer",
                 px(hushpeer_ui::TITLE_BAR_HEIGHT),
-                size(px(1220.0), px(800.0)),
+                size(px(window_size.0), px(window_size.1)),
                 cx,
             );
             let (_win_handle, app_entity) = gpui_kit::open_window(
@@ -115,8 +122,8 @@ fn main() {
                                         app.media_tray_open = true;
                                         cx.notify();
                                     }
-                                    "funky-showcase-en" | "funky-showcase-he" | "funky-showcase-ar" | "funky-showcase-global" => {
-                                        use hushpeer_core::{DeliveryState, FunkyStyle};
+                                    m if m.starts_with("funky-showcase-") || m.starts_with("chat-showcase-") => {
+                                        use hushpeer_core::{DeliveryState, FunkyStyle, MsgKind, SUPPORTED_LANGUAGES};
                                         app.mobile_in_chat = true;
                                         let cid = app.active_conv;
                                         let wrap_w = app.current_wrap_width();
@@ -131,7 +138,49 @@ fn main() {
                                                 }
                                             })
                                             .unwrap_or(me);
+                                        // Every style once, with emoji in the text.
+                                        let all_styles: Vec<(&str, FunkyStyle, bool)> = {
+                                            let words = [
+                                                "NICE 🔥", "GHG 🇨🇦", "BOOM 💥!", "Neon 🌙", "FIRE! 🧡",
+                                                "Vibes ✨", "Issue Nº 7", "RETRO 📼", "SYS::OK 🤖",
+                                                "Party 🎉", "GLITCH 👾", "Candy 🍭!",
+                                            ];
+                                            FunkyStyle::ALL
+                                                .into_iter()
+                                                .zip(words)
+                                                .enumerate()
+                                                .map(|(i, (st, w))| (w, st, i % 2 == 0))
+                                                .collect()
+                                        };
+                                        // One page of 12 languages, each in a different style.
+                                        let world_page: Vec<(&str, FunkyStyle, bool)> = menu_kind
+                                            .strip_prefix("funky-showcase-world-")
+                                            .and_then(|p| p.parse::<usize>().ok())
+                                            .map(|page| {
+                                                SUPPORTED_LANGUAGES
+                                                    .iter()
+                                                    .enumerate()
+                                                    .skip(page * 12)
+                                                    .take(12)
+                                                    .map(|(i, l)| (l.sample, FunkyStyle::ALL[i % 12], i % 2 == 0))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        // Mixed-language and mixed-direction messages.
+                                        let mixed: Vec<(&str, FunkyStyle, bool)> = vec![
+                                            ("يلا GO! 🎉", FunkyStyle::Extrude, true),
+                                            ("Hello שלום 2026", FunkyStyle::Sticker, false),
+                                            ("東京 Tokyo ✈️", FunkyStyle::Neon, true),
+                                            ("नमस्ते Hello 🙏", FunkyStyle::Wave, false),
+                                            ("مرحبا Bob! كيف الحال؟", FunkyStyle::Ribbon, true),
+                                            ("Ура! Μπράβο! ¡Olé!", FunkyStyle::Retro, false),
+                                            ("שלום عليكم 🇮🇱🇵🇸", FunkyStyle::Rainbow, true),
+                                            ("대박 すごい 太棒了", FunkyStyle::Glitch, false),
+                                        ];
                                         let samples: &[(&str, FunkyStyle, bool)] = match menu_kind {
+                                            "funky-showcase-styles" => &all_styles,
+                                            "funky-showcase-mixed" => &mixed,
+                                            m if m.starts_with("funky-showcase-world-") => &world_page,
                                             "funky-showcase-he" => &[
                                                 ("מדהים!", FunkyStyle::Extrude, true),
                                                 ("יאללה!", FunkyStyle::Sticker, false),
@@ -172,7 +221,36 @@ fn main() {
                                                 ("M3 Expressive", FunkyStyle::Ribbon, true),
                                             ],
                                         };
+                                        // Plain chat bubbles in many languages and directions.
+                                        let plain: Vec<(&str, bool)> = vec![
+                                            ("مرحبا! هذه رسالة طويلة باللغة العربية لنتأكد من أن الأسطر تلتف بالترتيب الصحيح من اليمين إلى اليسار.", false),
+                                            ("שלום! זו הודעה ארוכה בעברית כדי לבדוק שהשורות נשברות בסדר הנכון מימין לשמאל, גם עם 2026 ו-Hushpeer.", true),
+                                            ("Mixed: hello مرحبا שלום नमस्ते 你好 こんにちは 안녕하세요 🎉🇨🇦", false),
+                                            ("سلام دوستان، امروز ساعت ۸ همدیگر را ببینیم؟ 🙂", true),
+                                            ("ہم کل ملیں گے، ان شاء اللہ", false),
+                                            ("नमस्ते दोस्तों! आज शाम मिलते हैं।", true),
+                                            ("สวัสดีครับ วันนี้อากาศดีมาก", false),
+                                            ("ሰላም! እንዴት ነህ?", true),
+                                            ("Γεια σας! Привет! Բարեւ! გამარჯობა!", false),
+                                        ];
                                         let old_len = app.store.conv(cid).map_or(0, |c| c.messages.len());
+                                        if menu_kind == "chat-showcase-world" {
+                                            for &(txt, is_me) in &plain {
+                                                let sender = if is_me { me } else { peer };
+                                                let _ = app.store.append_message(
+                                                    cid,
+                                                    sender,
+                                                    txt,
+                                                    MsgKind::Regular,
+                                                    None,
+                                                    DeliveryState::Read,
+                                                    false,
+                                                    wrap_w,
+                                                );
+                                            }
+                                        }
+                                        let samples: &[(&str, FunkyStyle, bool)] =
+                                            if menu_kind.starts_with("chat-") { &[] } else { samples };
                                         for &(txt, style, is_me) in samples {
                                             let (k, enc) = style.encode(txt);
                                             let sender = if is_me { me } else { peer };
@@ -195,6 +273,16 @@ fn main() {
                                             app.timeline_list.splice(old_len..old_len, new_len - old_len);
                                             app.timeline_list.scroll_to_end();
                                         }
+                                        cx.notify();
+                                    }
+                                    m if m.starts_with("composer-") => {
+                                        app.mobile_in_chat = true;
+                                        let text = match m {
+                                            "composer-ar" => "السلام عليكم يا شباب 👋 الساعة 8",
+                                            "composer-he" => "שלום לכולם! נתראה ב-8 🎉",
+                                            _ => "Hi שלום مرحبا नमस्ते 你好 🇨🇦",
+                                        };
+                                        app.composer_state.update(cx, |s, cx| s.set_value(text, window, cx));
                                         cx.notify();
                                     }
                                     "call-group" => {
