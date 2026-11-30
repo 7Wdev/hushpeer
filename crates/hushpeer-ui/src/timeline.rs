@@ -1726,8 +1726,9 @@ fn render_message_item(
         window,
         cx,
     );
-    let swipe_active = smooth_dx.abs() > 2.0;
-    let swipe_triggered = smooth_dx.abs() >= 40.0;
+    // Only while the bubble is moved towards the middle of the chat: the spring's overshoot on
+    // release must not flash the badge on the far side.
+    let swipe_active = smooth_dx * if is_out { -1.0 } else { 1.0 } > 2.0;
 
     let mut row = div()
         .id(("msg-row", msg.id))
@@ -1786,35 +1787,8 @@ fn render_message_item(
         return maybe_animate_entrance(row, msg.id, false, should_animate_enter);
     }
 
-    // Swipe-to-Reply spring indicator
-    let swipe_badge = swipe_active.then(|| {
-        let ratio = (smooth_dx.abs() / 42.0).clamp(0.2, 1.0);
-        let badge = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(28.0 * ratio.max(0.75)))
-            .rounded_full()
-            .bg(if swipe_triggered {
-                color(ColorRole::PRIMARY)
-            } else {
-                color(ColorRole::SECONDARY_CONTAINER)
-            })
-            .child(
-                gpui_kit_material::icons::Icon::from(Symbol::REPLY)
-                    .size(px(16.0))
-                    .color(if swipe_triggered {
-                        color(ColorRole::ON_PRIMARY)
-                    } else {
-                        color(ColorRole::ON_SECONDARY_CONTAINER)
-                    }),
-            );
-        if smooth_dx > 0.0 {
-            div().absolute().left(px(6.0)).top(px(14.0)).child(badge)
-        } else {
-            div().absolute().right(px(6.0)).top(px(14.0)).child(badge)
-        }
-    });
+    // Swipe-to-reply badge, in the middle of the gap the bubble opens up as it slides.
+    let swipe_badge = swipe_active.then(|| swipe_reply_badge(smooth_dx, msg.id, window, cx));
 
     // Heart burst overlay when double-tapped / double-clicked (fades cleanly to 0.0 and unmounts)
     let burst_badge = heart_burst_seq.map(|seq| {
@@ -2527,6 +2501,114 @@ fn render_message_item(
         });
 
     row.into_any_element()
+}
+
+/// Distance (px) a message is swiped to reply.
+const SWIPE_REPLY_AT: f32 = 40.0;
+
+/// The swipe-to-reply badge: a circular arrow that draws itself around the badge as the
+/// message slides (clockwise for received messages, which slide right; anticlockwise for sent
+/// ones), the reply arrow spinning into place in its middle; past the reply distance it fills
+/// with the primary colour and pops on a bouncy spring. Positioned in the gap the bubble opens.
+fn swipe_reply_badge(dx: f32, msg_id: u32, window: &mut Window, cx: &mut App) -> AnyElement {
+    const POP: Spring = Spring {
+        damping: 0.42,
+        stiffness: 900.0,
+    };
+    let progress = (dx.abs() / SWIPE_REPLY_AT).clamp(0.0, 1.0);
+    let triggered = dx.abs() >= SWIPE_REPLY_AT;
+    let pop = gpui_base::transition(
+        SharedString::from(format!("swipe-pop-{msg_id}")),
+        if triggered { 1.0f32 } else { 0.0 },
+        gpui_base::Transition::new(POP.duration()).ease(POP.ease()),
+        window,
+        cx,
+    );
+    let eased = 1.0 - (1.0 - progress).powi(3);
+    let size = 34.0 * (0.55 + 0.45 * eased + 0.14 * pop);
+    let fill: Hsla = blend(color(ColorRole::SECONDARY_CONTAINER), color(ColorRole::PRIMARY), pop.clamp(0.0, 1.0)).into();
+    let ink: Hsla = blend(
+        color(ColorRole::ON_SECONDARY_CONTAINER),
+        color(ColorRole::ON_PRIMARY),
+        pop.clamp(0.0, 1.0),
+    )
+    .into();
+    let ring: Hsla = blend(color(ColorRole::PRIMARY), color(ColorRole::ON_PRIMARY), pop.clamp(0.0, 1.0)).into();
+    let clockwise = dx > 0.0;
+    let sweep = progress * 0.92 * std::f32::consts::TAU;
+    let badge = div()
+        .relative()
+        .size(px(size))
+        .child(
+            canvas(|_, _, _| {}, move |bounds, _, window, _| {
+                let c = bounds.center();
+                let r = f32::from(bounds.size.width) / 2.0;
+                window.paint_quad(fill_quad(bounds, fill, r));
+                if sweep < 0.05 {
+                    return;
+                }
+                // The circular arrow: from the top, round the badge, with a head at its end.
+                let rr = (r - 4.0).max(2.0);
+                let dir = if clockwise { 1.0 } else { -1.0 };
+                let start = -std::f32::consts::FRAC_PI_2;
+                let at = |a: f32, radius: f32| point(c.x + px(radius * a.cos()), c.y + px(radius * a.sin()));
+                let steps = 40usize;
+                let mut arc = PathBuilder::stroke(px(2.4));
+                arc.move_to(at(start, rr));
+                for i in 1..=steps {
+                    arc.line_to(at(start + dir * sweep * i as f32 / steps as f32, rr));
+                }
+                if let Ok(path) = arc.build() {
+                    window.paint_path(path, ring);
+                }
+                let end = start + dir * sweep;
+                let tangent = (-end.sin() * dir, end.cos() * dir);
+                let radial = (end.cos(), end.sin());
+                let tip = at(end, rr) + point(px(tangent.0 * 3.2), px(tangent.1 * 3.2));
+                let back = at(end, rr) - point(px(tangent.0 * 1.6), px(tangent.1 * 1.6));
+                let mut head = PathBuilder::fill();
+                head.move_to(tip);
+                head.line_to(back + point(px(radial.0 * 3.0), px(radial.1 * 3.0)));
+                head.line_to(back - point(px(radial.0 * 3.0), px(radial.1 * 3.0)));
+                head.close();
+                if let Ok(path) = head.build() {
+                    window.paint_path(path, ring);
+                }
+            })
+            .absolute()
+            .inset_0(),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    gpui_kit_material::icons::Icon::from(Symbol::REPLY)
+                        .size(px(15.0 * (0.8 + 0.2 * eased + 0.1 * pop)))
+                        .color(ink.opacity(eased))
+                        // Spins half a turn into place as the swipe goes on.
+                        .rotate(if clockwise { -1.0 } else { 1.0 } * (1.0 - eased) * std::f32::consts::PI),
+                ),
+        );
+    // In the middle of the gap, vertically centred on the row.
+    let offset = (dx.abs() / 2.0 - size / 2.0).max(0.0);
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .map(|d| if clockwise { d.left(px(offset)) } else { d.right(px(offset)) })
+        .child(badge)
+        .into_any_element()
+}
+
+/// A filled circle as a quad.
+fn fill_quad(bounds: Bounds<Pixels>, color: Hsla, radius: f32) -> PaintQuad {
+    fill(bounds, color).corner_radii(px(radius))
 }
 
 fn maybe_animate_entrance(

@@ -299,6 +299,8 @@ pub struct HushpeerApp {
     pub info_media_tab: usize,
     pub quick_react_burst: Option<(MsgId, u64, Instant)>,
     pub active_swipe: Option<(MsgId, f32, f32)>,
+    /// Direction a message may be swiped in: +1 (received, to the right) or -1 (sent, left).
+    pub swipe_sign: f32,
     pub press_hold_seq: u64,
     pub active_press: Option<(u64, MsgId, Point<Pixels>)>,
 
@@ -525,6 +527,7 @@ impl HushpeerApp {
             info_media_tab: 0,
             quick_react_burst: None,
             active_swipe: None,
+            swipe_sign: 1.0,
             press_hold_seq: 0,
             active_press: None,
             voice_playback: None,
@@ -947,6 +950,13 @@ impl HushpeerApp {
         let seq = self.press_hold_seq;
         self.active_press = Some((seq, msg_id, pos));
         self.active_swipe = Some((msg_id, f32::from(pos.x), 0.0));
+        // A message swipes towards the middle of the chat only: received messages to the
+        // right, sent ones to the left, so the reply badge opens up right beside the bubble.
+        self.swipe_sign = self
+            .store
+            .conv(self.active_conv)
+            .and_then(|c| c.find_msg_index(msg_id).map(|ix| c.messages[ix].is_outgoing()))
+            .map_or(1.0, |outgoing| if outgoing { -1.0 } else { 1.0 });
 
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -983,7 +993,7 @@ impl HushpeerApp {
             let raw_dx = f32::from(pos.x) - start_x;
             if raw_dx.abs() > 8.0 {
                 self.active_press = None;
-                let damped = (raw_dx * 0.65).clamp(-64.0, 64.0);
+                let damped = (raw_dx * 0.65 * self.swipe_sign).clamp(0.0, 64.0) * self.swipe_sign;
                 if (damped - prev_dx).abs() >= 1.5 {
                     self.active_swipe = Some((msg_id, start_x, damped));
                     cx.notify();
