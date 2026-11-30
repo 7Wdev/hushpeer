@@ -1,0 +1,19 @@
+[package]
+name = "hp-cli"
+description = "Headless Hushpeer node with JSON-lines commands and events (docs/spec/M3-link-node-api.md §8)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "hp-cli"
+path = "src/main.rs"
+
+[dependencies]
+hp-api = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

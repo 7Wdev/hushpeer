@@ -23,6 +23,8 @@ hp-link = { workspace = true }
 tokio = { workspace = true }
 rand_core = { workspace = true }
 zeroize = { workspace = true }
+rustls = { workspace = true }
+webpki-roots = { workspace = true }
 
 [dev-dependencies]
 hp-crypto = { workspace = true, features = ["test-rng"] }

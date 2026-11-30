@@ -28,6 +28,14 @@ impl Drop for Node {
 }
 
 pub fn node(name: &str, port: u16, peer: Option<u16>, seed: u64) -> Node {
+    node_net(name, port, peer, seed, Arc::new(hp_node::preview::OsNet))
+}
+
+pub fn node_net(name: &str, port: u16, peer: Option<u16>, seed: u64, net: Arc<dyn hp_node::preview::Net>) -> Node {
+    node_full(name, port, peer.as_slice(), seed, net, SimulatedPower::full())
+}
+
+pub fn node_full(name: &str, port: u16, peers: &[u16], seed: u64, net: Arc<dyn hp_node::preview::Net>, power: SimulatedPower) -> Node {
     let dir = std::env::temp_dir().join(format!("hp-node-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -38,17 +46,18 @@ pub fn node(name: &str, port: u16, peer: Option<u16>, seed: u64) -> Node {
     cfg.label = name.to_string();
     cfg.lan = Some(Vec::new());
     cfg.rotation = Duration::from_secs(3600);
-    if let Some(p) = peer {
-        cfg.peers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p));
+    for p in peers {
+        cfg.peers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *p));
     }
     let mut r = TestRng::seeded(seed);
     let plat = Platform {
         vault: Box::new(InMemoryVault::new(&mut r)),
         auth: Box::new(NoAuth),
-        power: Arc::new(SimulatedPower::full()),
+        power: Arc::new(power),
         lan_interfaces: Box::new(DefaultLanInterfaces),
         clock: Arc::new(SystemClock),
         rng: Box::new(hp_link::rng::OsRng),
+        net,
     };
     let (tx, rx) = start(cfg, plat).unwrap();
     Node { tx, rx, log: Vec::new(), dir }
@@ -202,4 +211,162 @@ fn message_features_end_to_end() {
         ds = b.wait(10, "conversations", |e| if let Event::Conversations(v) = e { Some(v.first().map(|c| c.disappear_s).unwrap_or(0)) } else { None });
     }
     assert_eq!(ds, 3600, "the timer reached the peer");
+}
+
+/// Records every call; the receiving node must make none because of a message (HLD §6.5, §14).
+struct GuardNet(Arc<std::sync::atomic::AtomicUsize>);
+
+impl hp_node::preview::Net for GuardNet {
+    fn resolve(&self, _h: &str, _p: hp_node::preview::Purpose) -> std::io::Result<Vec<IpAddr>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(std::io::Error::other("guard"))
+    }
+    fn open(&self, _ip: IpAddr, _port: u16, _h: &str, _p: hp_node::preview::Purpose, _t: Duration) -> std::io::Result<Box<dyn hp_node::preview::Stream>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(std::io::Error::other("guard"))
+    }
+}
+
+#[test]
+fn receiver_makes_no_request_for_a_link_preview() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut a = node("ga", 47121, None, 21);
+    let mut b = node_net("gb", 47122, Some(47121), 22, Arc::new(GuardNet(calls.clone())));
+    a.tx.send(Command::CreateAccount { display_name: "Alice".into() });
+    b.tx.send(Command::CreateAccount { display_name: "Bob".into() });
+    a.wait(30, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    b.wait(30, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link });
+    b.wait(120, "contact", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    let ca = a.wait(120, "contact", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
+    let p = hp_node::api::Preview { url: "https://pub.example/article".into(), title: "An article".into(), description: "About things".into() };
+    a.tx.send(Command::SendText { conv: ca, text: "look https://pub.example/article".into(), reply_to: None, preview: Some(p.clone()) });
+    let got = b.wait(60, "message with preview", |e| if let Event::MessageReceived { item, .. } = e { item.preview.clone() } else { None });
+    assert_eq!(got, p, "the preview is rendered from what the message carries");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "the receiving node made a network request because of a message");
+}
+
+fn ready(n: &mut Node, name: &str) {
+    n.tx.send(Command::CreateAccount { display_name: name.into() });
+    n.wait(30, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+}
+
+/// HLD §7.4 rows and the 19/20 and 49/50 % boundaries: the level and the reason arrive within
+/// 1 s of the state change (M3 spec §10.5).
+#[test]
+fn contribution_follows_power_within_a_second() {
+    use hp_node::api::Contribution as C;
+    use hp_node::power::PowerSnapshot as P;
+    let power = SimulatedPower::full();
+    let mut b = node_full("pw", 47141, &[], 31, Arc::new(hp_node::preview::OsNet), power.clone());
+    ready(&mut b, "B");
+    b.wait(10, "initial level", |e| matches!(e, Event::ContributionChanged { level: C::Full, .. }).then_some(()));
+    let bat = |pct, charging| P { battery_pct: pct, charging, ..P::full() };
+    let rows = [
+        (bat(50, false), C::Full),
+        (bat(49, false), C::SignalAndHold),
+        (bat(20, false), C::SignalAndHold),
+        (bat(19, false), C::Paused),
+        (bat(19, true), C::Full),
+        (P { battery_saver: true, ..P::full() }, C::Paused),
+        (P { thermal_throttled: true, ..P::full() }, C::Paused),
+        (P { metered: true, ..P::full() }, C::FullMetered),
+        (P { roaming: true, ..P::full() }, C::RadioOnly),
+        (P { os_suspended: true, ..P::full() }, C::Suspended),
+        (P::full(), C::Full),
+    ];
+    let mut prev = C::Full;
+    for (snap, want) in rows {
+        b.log.clear();
+        power.set(snap);
+        if want == prev {
+            continue;
+        }
+        let t = Instant::now();
+        let (lvl, reason) = b.wait(5, "level change", |e| if let Event::ContributionChanged { level, reason } = e { Some((*level, reason.clone())) } else { None });
+        let dt = t.elapsed();
+        eprintln!("{snap:?} -> {lvl:?} ({reason}) in {dt:?}");
+        assert_eq!(lvl, want, "{snap:?}");
+        assert!(!reason.is_empty());
+        assert!(dt <= Duration::from_secs(1), "{snap:?}: {dt:?}");
+        prev = want;
+    }
+}
+
+/// A chain A - B - C (A and C have no link). A paused B still sends its own messages but carries
+/// nothing for others; at Full it carries (M3 spec §10.5).
+#[test]
+fn a_paused_relay_carries_only_its_own_traffic() {
+    use hp_node::power::PowerSnapshot as P;
+    let power = SimulatedPower::full();
+    let mut a = node("ra", 47151, None, 41);
+    let mut b = node_full("rb", 47152, &[47151], 42, Arc::new(hp_node::preview::OsNet), power.clone());
+    let mut c = node("rc", 47153, Some(47152), 43);
+    ready(&mut a, "A");
+    ready(&mut b, "B");
+    ready(&mut c, "C");
+    // B and A become contacts (B at Full)
+    a.tx.send(Command::CreateInvite { reusable: true });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link: link.clone() });
+    // a reusable invite's requests wait for the inviter's answer
+    let rq = a.wait(60, "B's request", |e| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+    a.tx.send(Command::AnswerRequest { id: rq, accept: true });
+    let cb = b.wait(120, "contact B", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
+    a.wait(120, "contact A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    // B paused: its own message still reaches A
+    power.set(P { battery_saver: true, ..P::full() });
+    b.wait(5, "paused", |e| matches!(e, Event::ContributionChanged { level: hp_node::api::Contribution::Paused, .. }).then_some(()));
+    a.log.clear();
+    b.tx.send(Command::SendText { conv: cb, text: "own traffic while paused".into(), reply_to: None, preview: None });
+    a.wait(60, "B's own message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "own traffic while paused").then_some(()));
+    // C opens A's invite through paused B: nothing is carried, so A sees no request
+    let _ = link;
+    a.log.clear();
+    a.tx.send(Command::CreateInvite { reusable: true });
+    let link_c = a.wait(30, "invite for C", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    c.tx.send(Command::OpenInvite { link: link_c });
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(25) {
+        if let Some(e) = a.rx.recv_timeout(Duration::from_millis(200)) {
+            assert!(!matches!(e, Event::ContactRequest { .. }), "a paused relay carried a foreign bundle");
+            a.log.push(e);
+        }
+    }
+    // B back at Full: the request and the contact go through it
+    power.set(P::full());
+    let t = Instant::now();
+    let rq = a.wait(120, "C's request through B", |e| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+    eprintln!("C's request through B {:?} after B resumed", t.elapsed());
+    a.tx.send(Command::AnswerRequest { id: rq, accept: true });
+    c.wait(120, "contact through B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    eprintln!("contact through B {:?} after B resumed", t.elapsed());
+}
+
+/// A reusable invite opened by two devices, both linked directly to the inviter.
+#[test]
+fn a_reusable_invite_serves_a_second_opener() {
+    let mut a = node("ua", 47161, None, 51);
+    let mut b = node("ub", 47162, Some(47161), 52);
+    ready(&mut a, "A");
+    ready(&mut b, "B");
+    a.tx.send(Command::CreateInvite { reusable: true });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link: link.clone() });
+    let rq = a.wait(60, "B's request", |e| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+    a.tx.send(Command::AnswerRequest { id: rq, accept: true });
+    b.wait(120, "contact B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    // a second device joins later and opens the same invite
+    let mut c = node("uc", 47163, Some(47161), 53);
+    ready(&mut c, "C");
+    a.log.clear();
+    let t = Instant::now();
+    c.tx.send(Command::OpenInvite { link });
+    let rq = a.wait(120, "C's request", |e| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+    eprintln!("second opener's request after {:?}", t.elapsed());
+    a.tx.send(Command::AnswerRequest { id: rq, accept: true });
+    c.wait(120, "contact C", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
 }

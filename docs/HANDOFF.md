@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (UI session: rounds 4 and 5 merged into main, test builds 3 and 4 with the owner. Implementor: M3 build resumed after the usage limit; hp-node works end to end but first contact is flaky; see Next.)
+Last updated: 2026-11-30 (UI session: rounds 4 and 5 merged into main, test builds 3 and 4 with the owner. Implementor: M3 checkpoint 2 sent to orch; UI seam removed from M3 by the owner and reverted; waiting for orch on the two relay findings, then acceptance.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -190,23 +190,19 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
      - `hp-route`: extra tags, contribution, `links_for_tags`, and router fixes (a)–(c) of spec §14. A1 re-run passes.
      - `crates/hp-node` (engine, view rules, policy, outbound, API types): `tests/two_nodes.rs` passes. Single-use invite over the LAN → contact in about 7.5 s → chat both ways.
    - **Debugging aid:** set `HP_NODE_TRACE=1` (stages and counts only).
-   - **§6.5 tests:**
-     - View-rule unit tests pass, 10/10 (`cargo test -p hp-node --lib`): edit, edit before its target, edit after 24 h, edit by the other account, non-sender delete, delete before its target, reactions, reciprocal read receipts, disappearing expiry.
-     - Two-node `message_features_end_to_end` (`crates/hp-node/tests/two_nodes.rs`): every step passed in one run up to the disappearing timer. That step now polls; it has not yet been seen passing.
-     - A diagnostic `Command::Stats` / `Event::Stats` (outbox, built, flow_sent) was added for the typing check.
-   - **OPEN BUG (flaky first contact):**
-     - In one run, Alice's acknowledgement bundle (addressed to Bob's reply tag) was not sendable on the link. The trace said "sendable/own (0, 14)" right after `Own`. It went out only at the 30 s re-evaluation, and the contact never completed within 120 s.
-     - Suspects: (1) Alice's view of Bob's interest filter lacks the reply tag (an Interest re-send after `SetExtraTags` was lost or not processed); (2) a summary-vector Bloom false positive.
-     - Reproduce: `HP_NODE_TRACE=1 cargo test -p hp-node --release --test two_nodes -- --nocapture`, several times.
-     - Add router diagnostics in `decide()` (which check returns None).
-   - **Next:** fix the bug above; the real preview fetcher (`preview.rs` is a stub); `crates/hp-api`; `crates/hp-cli`; the UI seam; checkpoint 2.
-   - **Clean-ups pending:**
-     - the dead-code warnings (`persist::item::fragment_from` / `chunks_from`; `Live::own_tag_key`);
-     - the trace lines "after own" in engine.rs and the router accessors `queued` / `sendable` (diagnostics);
-     - clippy on the new crates.
-   - **Report items** (orchestrator): the occasional 30 s fragment wait and the refused duplicates go in the report as open items, with counts.
+   - **§6.5 tests (all pass):**
+     - View-rule unit tests, 10/10 (`cargo test -p hp-node --lib`).
+     - `crates/hp-node/tests/two_nodes.rs`: `invite_contact`, `message_features_end_to_end` (reply, reaction, edit, refused and accepted delete, forward with a new id, read receipts both ways, typing with no bundle built (via `Command::Stats`), the disappearing timer reaching the peer) and `receiver_makes_no_request_for_a_link_preview`.
+   - **Flaky first contact: fixed.** Cause: summary-vector Bloom false positives on fresh own bundles, which then waited for the 30 s re-evaluation. Router fix (d), then (e) at the orchestrator's request (no re-send on a link before a newer summary). Both are in spec §14 item 4, with the timings: 10/10 contacts in 5.0–7.3 s; 26–40 refused duplicates per run (150–268 before (e)). Diagnostic `Router::why_not(link)` is printed in the `HP_NODE_TRACE` "after own" line.
+   - **Built since:** the link-preview fetcher (`hp-node/src/preview.rs`, `tests/preview.rs`), `crates/hp-api` (`tests/headless.rs`: two nodes through commands and events only, restart, wrong passphrase), `crates/hp-cli` (`tests/cli.rs`: two processes chat; the D17 test). Spec §14 items 7–10, with the deviation "no hyper". Clippy clean on hp-identity, hp-link, hp-route, hp-session, hp-node, hp-api, hp-cli. Dead code removed.
+   - **UI seam: removed from M3 (owner decision, 2026-11-30).** A prototype was built, run live against `hp-cli` and then reverted: `hushpeer-desktop/Cargo.toml`, `src/main.rs`, `src/engine.rs` (deleted), `hushpeer-ui/src/app.rs`, `src/lib.rs` restored with `git checkout --` after checking that their diffs held only the seam; its two screenshots deleted. No UI file differs from `main` now. Design notes kept in spec §9 for a later milestone. Do not touch UI crates in M3.
+   - **Policy tests pass** (spec §14 item 11), plus `a_reusable_invite_serves_a_second_opener`.
+   - **A1 with (d)+(e)** (`cargo run --release -p hp-sim -- a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both`): BtDevice/production 98.5 % / 27.9, 99.2 % / 29.8, 99.3 % / 24.2 tx/msg at 0 / 10 / 30 % online. Gates pass (0 %: ≥ 97 % at ≤ 35; 30 %: ≥ 98 % at ≤ 27).
+   - **Waiting for orch** on spec §14 item 12: relayed bundles wait for the 30 s re-evaluation (relay contact 157 s); a relay that itself opened a reusable invite does not pass the invite bundle on (router (a)).
+   - **Next (acceptance):** an `hp-cli` Android build and the PC↔phone runs (100 messages each way through `hp-cli`; Wi-Fi off/on); tap checks; benchmarks; fuzz targets in WSL (masked_datagram, content types, device_message, link_frame_stream, preview_html, the last not yet written); full workspace tests on Windows and WSL; clippy on every hp-* crate; `docs/reports/M3.md`.
+   - **Report items** (orchestrator): the occasional 30 s fragment wait (cause found: (d)) and the refused duplicates (counts above) go in the report.
    - **Live progress:** use `tools/live/run.sh` and `tools/live/say.sh` (orchestrator request).
-   - **Open question with the orchestrator:** `TOKEN_RATE_LAN`, now probably unnecessary (spec §14 item 6).
+   - **`TOKEN_RATE_LAN`:** not added (orchestrator decision).
 1. **Implementor, M3 step 0** (sent 2026-11-30). Brief: `docs/briefs/M3-link-node-api.md`. Step 0 is spike S6 (`spikes/quic-lan/`): post-quantum QUIC between the PC and the phone, fixed-size datagrams, mDNS from `adb shell`, aws-lc-rs builds. It reports to `orch` before the spec.
 
 ```

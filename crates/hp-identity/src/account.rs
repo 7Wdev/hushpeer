@@ -1143,7 +1143,10 @@ pub fn request_reply_tag(store: &Store, request_id: &[u8; 16]) -> Result<[u8; 8]
 /// Invites whose tag the inviter listens on: open ones, and used single-use ones (their requester
 /// addresses the inviter by the invite tag until the contact is final; M3 §5.6).
 /// `(invite_id, invite_tag, lan_bundle_tag, expiry_min)`.
-pub fn open_invites(store: &Store) -> Result<Vec<(i64, [u8; 8], [u8; 8], u32)>> {
+pub type OpenInvite = (i64, [u8; 8], [u8; 8], u32);
+
+/// See [`OpenInvite`].
+pub fn open_invites(store: &Store) -> Result<Vec<OpenInvite>> {
     let ids: Vec<(i64, u32)> = {
         let mut st = store.conn().prepare("SELECT invite_id, expiry_min FROM invite WHERE state IN (1, 2)")?;
         let it = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u32)))?;

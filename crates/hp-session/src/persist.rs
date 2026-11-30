@@ -220,23 +220,6 @@ pub(crate) mod item {
         v
     }
 
-    pub fn fragment_from(bytes: &[u8]) -> Result<FragState, SessionError> {
-        let mut r = Reader::new(bytes);
-        let obj = r.u8()?;
-        let count = r.u8()?;
-        let total_len = r.u16()?;
-        let arrived_ms = r.u64()?;
-        let last_tag = r.u64()?;
-        let np = r.u8()?;
-        let mut parts = BTreeMap::new();
-        for _ in 0..np {
-            let i = r.u8()?;
-            parts.insert(i, Box::new(*r.array::<FRAGMENT_DATA_LEN>()?));
-        }
-        r.finish()?;
-        Ok(FragState { obj, count, total_len, parts, arrived_ms, last_tag })
-    }
-
     pub fn chunks(h: &HeldChunks) -> Vec<u8> {
         let mut v = h.arrived_ms.to_be_bytes().to_vec();
         v.extend_from_slice(&(h.parts.len() as u32).to_be_bytes());
@@ -245,19 +228,6 @@ pub(crate) mod item {
             v.extend_from_slice(&s[..]);
         }
         v
-    }
-
-    pub fn chunks_from(bytes: &[u8]) -> Result<HeldChunks, SessionError> {
-        let mut r = Reader::new(bytes);
-        let arrived_ms = r.u64()?;
-        let np = r.u32()?;
-        let mut parts = BTreeMap::new();
-        for _ in 0..np {
-            let i = r.u16()?;
-            parts.insert(i, Box::new(*r.array::<{ CONTENT_CHUNK_DATA_LEN + 16 }>()?));
-        }
-        r.finish()?;
-        Ok(HeldChunks { arrived_ms, parts })
     }
 
     /// Secret: holds the content key.
