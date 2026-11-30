@@ -1,0 +1,182 @@
+//! The command and event types of the UI seam (HLD §15; M3 spec §7). `hp-api` re-exports them; no
+//! other `hp-*` type crosses into UI code. Identifiers are fixed-size byte arrays with hex display.
+
+use std::fmt;
+
+/// The API version (M3 spec §7.1): a changed field bumps it; new commands and events do not.
+pub const API_VERSION: u32 = 1;
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N {
+        return None;
+    }
+    let mut o = [0u8; N];
+    for (i, b) in o.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(o)
+}
+
+macro_rules! id {
+    ($name:ident, $n:expr) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(pub [u8; $n]);
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&hex(&self.0))
+            }
+        }
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({})", stringify!($name), hex(&self.0))
+            }
+        }
+        impl $name {
+            pub fn parse(s: &str) -> Option<Self> {
+                unhex::<$n>(s).map(Self)
+            }
+        }
+    };
+}
+
+id!(ConvId, 16);
+id!(MessageId, 8);
+id!(RequestId, 16);
+
+/// A command's identifier, for correlating its result or error.
+pub type CommandId = u64;
+
+/// A link preview as carried in a message (title and description only in M3; V7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub url: String,
+    pub title: String,
+    pub description: String,
+}
+
+/// Delivery state of an own message (M3 spec §6.4), never backwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Delivery {
+    Queued = 0,
+    Carried = 1,
+    Delivered = 2,
+    Read = 3,
+}
+
+/// Settings (M3 spec §6.5). None concerns contribution (D17).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Setting {
+    ReadReceipts(bool),
+    LinkPreviews(bool),
+    DisappearDefault(u32),
+    DisplayName(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Command {
+    CreateAccount { display_name: String },
+    CreateInvite { reusable: bool },
+    RevokeInvite { id: i64 },
+    OpenInvite { link: String },
+    AnswerRequest { id: RequestId, accept: bool },
+    Block { conv: ConvId },
+    Unblock { conv: ConvId },
+    SendText { conv: ConvId, text: String, reply_to: Option<MessageId>, preview: Option<Preview> },
+    React { conv: ConvId, target: MessageId, emoji: String, add: bool },
+    Edit { conv: ConvId, target: MessageId, text: String },
+    Delete { conv: ConvId, target: MessageId },
+    Forward { from_conv: ConvId, message: MessageId, to_conv: ConvId },
+    MarkRead { conv: ConvId, up_to: MessageId },
+    SetTyping { conv: ConvId, on: bool },
+    SetDisappearing { conv: ConvId, seconds: u32 },
+    SetSetting(Setting),
+    FetchPreview { url: String },
+    ListConversations,
+    LoadMessages { conv: ConvId, limit: u32 },
+    /// Diagnostics (tests): counts only.
+    Stats,
+    Shutdown,
+}
+
+/// One message as the UI shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageItem {
+    pub id: MessageId,
+    pub from_me: bool,
+    pub sent_ms: u64,
+    /// The text (after edits); empty when deleted or expired.
+    pub text: String,
+    pub reply_to: Option<(MessageId, String)>,
+    pub preview: Option<Preview>,
+    pub edited: bool,
+    /// Deleted for everyone, or expired (disappearing).
+    pub deleted: bool,
+    /// Own messages only.
+    pub state: Option<Delivery>,
+    /// (emoji, count, includes mine)
+    pub reactions: Vec<(String, u32, bool)>,
+    pub expires_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationItem {
+    pub conv: ConvId,
+    pub display_name: String,
+    pub disappear_s: u32,
+    pub last_ms: u64,
+}
+
+/// The contribution level (ALGORITHMS §8), with the state that caused it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Contribution {
+    Full,
+    FullMetered,
+    SignalAndHold,
+    Paused,
+    RadioOnly,
+    Suspended,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    NoAccount,
+    AlreadyExists,
+    NotFound,
+    NotAllowed,
+    Invalid,
+    Storage,
+    NotYet,
+    Busy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event {
+    Started { api_version: u32, node_version: &'static str, has_account: bool },
+    AccountReady { display_name: String },
+    InviteCreated { id: i64, link: String },
+    ContactRequest { id: RequestId, display_name: String },
+    ContactAdded { conv: ConvId, display_name: String },
+    Conversations(Vec<ConversationItem>),
+    Messages { conv: ConvId, items: Vec<MessageItem> },
+    MessageReceived { conv: ConvId, item: MessageItem },
+    /// An own message was stored (queued) or a message changed (edit, delete, reaction, expiry).
+    MessageChanged { conv: ConvId, item: MessageItem },
+    MessageStateChanged { conv: ConvId, id: MessageId, state: Delivery },
+    Typing { conv: ConvId, on: bool },
+    PreviewReady { url: String, title: String, description: String },
+    PreviewFailed { url: String, reason: String },
+    /// A count only: no addresses or keys.
+    LinkStateChanged { lan_links: u32 },
+    ContributionChanged { level: Contribution, reason: String },
+    Error { command: Option<CommandId>, kind: ErrorKind, detail: String },
+    /// Answer to `Stats`: outbox rows, bundles built so far, envelopes sent on links as Flow
+    /// frames (typing).
+    Stats { outbox: u32, built: u64, flow_sent: u64 },
+    Stopped,
+}

@@ -15,6 +15,9 @@ members = [
     "crates/hp-sim",
     "crates/hp-route",
     "crates/hp-link",
+    "crates/hp-node",
+    "crates/hp-api",
+    "crates/hp-cli",
 ]
 
 [workspace.package]
@@ -69,7 +72,14 @@ quinn = { version = "=0.11.12", default-features = false, features = ["runtime-t
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 mdns-sd = "=0.13.11"
 if-addrs = "=0.13.4"
+# M3 Q1: trust roots for the link-preview fetch only (licence CDLA-Permissive-2.0).
+webpki-roots = "=1.0.12"
+# M3 decision 10: hp-cli only (clap, serde_json for its JSON lines); never on the wire.
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
 hp-link = { path = "crates/hp-link" }
+hp-node = { path = "crates/hp-node" }
+hp-api = { path = "crates/hp-api" }
 # M1 (brief decision 5, step-0 answer 9; versions: docs/spec/M1a-store-and-identity.md §1).
 hp-platform = { path = "crates/hp-platform" }
 hp-store = { path = "crates/hp-store" }
@@ -116,6 +126,15 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.hp-link]
+opt-level = 3
+
+[profile.release.package.hp-node]
+opt-level = 3
+
+[profile.release.package.hp-api]
+opt-level = 3
+
+[profile.release.package.hp-cli]
 opt-level = 3
 [profile.release.package.libcrux-ml-kem]
 opt-level = 3

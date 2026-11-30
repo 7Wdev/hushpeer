@@ -74,6 +74,8 @@ pub const LINK_NODE_ED: Label = Label("hushpeer/v1/link/node-ed");
 pub const LINK_NODE_X: Label = Label("hushpeer/v1/link/node-x");
 /// The public mask key of the handshake phase (M3 spec §2.4.3).
 pub const LINK_MASK_PUBLIC: Label = Label("hushpeer/v1/link/len-mask-public");
+/// The tag of an invite bundle carried on the LAN, from the invite seed (M3 V8).
+pub const INVITE_LAN_BUNDLE: Label = Label("hushpeer/v1/invite/lan-bundle");
 
 // HKDF labels, inside handshakes and ratchets (spec §5.3).
 pub const SESSION_SETUP: Label = Label("hushpeer/v1/session/setup");
@@ -119,6 +121,7 @@ pub const ALL: &[Label] = &[
     LINK_NODE_ED,
     LINK_NODE_X,
     LINK_MASK_PUBLIC,
+    INVITE_LAN_BUNDLE,
 ];
 
 /// Triple Ratchet constants (M1b §2.3; step-0 answer A2): raw HKDF/HMAC info, no length prefix.

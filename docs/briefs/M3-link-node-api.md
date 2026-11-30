@@ -9,7 +9,7 @@ The first real network. Two devices on one LAN find each other, connect over pos
 ## Decisions already made (do not reopen; record them in the spec)
 
 1. **The test machines (owner).** The Windows PC and the Galaxy S25 Ultra on the same Wi-Fi. The phone runs `hp-cli`, cross-built for `aarch64-linux-android`, from `/data/local/tmp` through `adb shell`. Clean up the phone after every session. If the phone disconnects, say so and continue with what does not need it.
-2. **The UI seam (owner).** The implementor wires `hp-api` into the desktop app through a thin adapter in `hushpeer-desktop`, behind a cargo feature `engine` that is off by default. Touch `hushpeer-ui` only where an event must reach the existing message list, keep it minimal, and list every UI file touched in the report. The UI session owns how things look and may restyle later. This is the only exception to CLAUDE.md's "do not touch the UI crates".
+2. **The UI seam (owner) — REMOVED from M3 (owner, 2026-11-30).** Functionality first; the UI is wired in a late milestone. `hp-api` is built and tested headless (unit tests, two-node and PC↔phone through `hp-cli`). No UI crate is touched. The original text, kept for history: the implementor wires `hp-api` into the desktop app through a thin adapter in `hushpeer-desktop`, behind a cargo feature `engine` that is off by default. Touch `hushpeer-ui` only where an event must reach the existing message list, keep it minimal, and list every UI file touched in the report. The UI session owns how things look and may restyle later. This is the only exception to CLAUDE.md's "do not touch the UI crates".
 3. **QUIC identity.** HLD §7.1's `node_key` is X25519, which cannot sign. A node therefore has a **node identity pair**: an X25519 key (for HLink, M6) and an Ed25519 key. Both are generated together and rotated together:
    - every 15 minutes on LAN and radio;
    - every 24 h on internet links (M4).
@@ -75,7 +75,7 @@ Order: `hp-link` (with the S6 results), `hp-node` (persistence first, decision 7
 ## Step 3 — Acceptance (HLD §16 row M3)
 
 1. **PC and phone** (decision 1) discover each other with no manual address, create accounts, exchange an invite, and chat through `hp-cli`: 100 messages each way, with every message delivered once and in order on both. Then the same with the phone's Wi-Fi turned off and on mid-conversation: messages queue and are delivered after it reconnects.
-2. **The UI** (feature `engine`) shows the phone's messages live; screenshots in the report.
+2. ~~The UI shows the phone's messages live~~ — removed (decision 2). Instead: an `hp-api` test drives two nodes through commands and events only.
 3. **The tap:** after the handshake, one datagram size only, on both ends.
 4. **Every row of HLD §6.5 has a test,** including:
    - an edit arriving before its target;

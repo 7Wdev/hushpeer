@@ -24,7 +24,7 @@ Brief: `docs/briefs/M3-link-node-api.md`. Spike: `docs/spikes/quic-lan.md`. Step
 ### 0.2 Decisions of the brief recorded here (not reopened)
 
 1. **Machines:** PC and Galaxy S25 Ultra on the same Wi-Fi. `hp-cli` runs on the phone from `/data/local/tmp`, and the phone is cleaned after every session.
-2. **UI seam:** an adapter in `hushpeer-desktop` behind the cargo feature `engine`, off by default. The UI files touched are listed in §9.
+2. **UI seam:** removed from M3 by the owner (2026-11-30); `hp-api` is tested headless. §9 keeps the design for a later milestone.
 3. **Identity:** the node identity pair (V1), rotated every 15 min on LAN and radio and every 24 h on internet links (M4).
 4. **Key exchange:** `X25519MLKEM768` only, through rustls with aws-lc-rs.
 5. **Fixed-size traffic:** the masked envelope (V2), proven with the tap.
@@ -74,7 +74,7 @@ The original questions follow for the record.
 - `hp-api`: commands, events, threading, versioning.
 - `hp-cli`.
 - Every message feature of HLD §6.5 end to end, except media.
-- The UI seam.
+- `hp-api` tested headless (the UI seam is deferred, §9).
 - Additions to `hp-wire`, `hp-crypto`, `hp-session`, `hp-route`, `hp-store`, `hp-platform` (each marked *(addition)*).
 
 **Out:**
@@ -637,7 +637,10 @@ stderr carries only lifecycle lines; it never logs keys, tags, addresses or cont
 
 ---
 
-## 9. UI seam (decision 2)
+## 9. UI seam (decision 2) — deferred to a later milestone
+
+**Owner decision (2026-11-30): the UI seam is removed from M3.** No UI crate is touched in M3; `hp-api` is tested headless (§14 item 10). The design below is kept as notes for the milestone that wires the UI. Notes from a prototype that was built and then reverted: keep `EngineHooks` in UI ids only, so `hushpeer-ui` needs no `hp-*` dependency; the adapter binds an own message's engine id when the engine's `MessageChanged` (queued) for it arrives; `create_direct_chat` seeds a demo greeting that an engine contact must clear; until the UI has account and invite screens, setup needs some non-command-line passphrase source.
+
 
 **`hushpeer-desktop`.**
 - `Cargo.toml`: `[features] engine = ["dep:hp-api"]`, with `hp-api` an optional dependency; the default build is unchanged.
@@ -796,7 +799,7 @@ HLD §14's LAN row says "1 252 B datagrams with the inner packet length masked".
 2. **`hp-node` persistence first:** `hp-store` migration 2, the `hp-session` row split, the engine loop and the outbox. The M1 crash and deletion tests run on it before any networking.
 3. **`hp-node`:** routing, identity and invites, view rules, policy, fetcher.
 4. **`hp-api`**, then **`hp-cli`**.
-5. **The UI seam.**
+5. **`hp-api` headless tests** (the UI seam is deferred, §9).
 
 Acceptance (§10.2) follows. The report is `docs/reports/M3.md`, failures first. `docs/HANDOFF.md` is updated at every stop.
 
@@ -823,3 +826,49 @@ Clarifications made while building. None changes a byte layout.
 7. **Keys stay registered 5 s** after a link is dropped, so the peer's closing packets during QUIC's draining period still open.
 8. **Interface capability (K2).** `if-addrs` reports no up or multicast flags; it lists only interfaces that are up. "Multicast-capable" is read as "has an IPv4 address with a broadcast address". An IPv6 address counts when its interface also has such an IPv4 address.
 9. **The OS random generator** is `hp_link::rng::OsRng`, the system CSPRNG through aws-lc (already linked by rustls). If the system generator fails, the process aborts.
+
+## 14. As built: `hp-node` and the session, route and identity additions (in progress)
+
+1. **Persistence (decision 7).**
+   - The session layer's rows are written by diff. Each commit compares every item's encoding with a fingerprint of what was last written, and writes only changed sessions, held envelopes, fragments, held chunks, pending pointers and `seen_setup` entries. `engine_state` holds only the bounded rest (format `0x04`, 77 B in the M1 benchmark).
+   - **Deviation:** a session's skipped keys stay inside its sealed `session.state_sealed` row; there are no `skipped_key` rows. A session row is rewritten only when that session changed. Accepted by the orchestrator.
+   - A database written by M1 (format `0x03`) still loads, and its next commit writes the rows.
+2. **Edit, delete, expiry.**
+   - An edit rewrites the stored content object with the new text, keeping its id and parents, so the old text is gone from the database and the graph still reloads.
+   - A deleted or expired message's body becomes a Delete content object that names the message itself.
+3. **Invite flow (V8).**
+   - The invite bundle travels as fragment object `0x03` on the LAN bundle tag. That tag is `derive_key(hushpeer/v1/invite/lan-bundle, seed)[0..8]`, separate from the invite tag, so the inviter's own router does not keep the bundle as "mine".
+   - The inviter keeps listening on the invite tags of used single-use invites. Its requester addresses it by that tag until the contact is final.
+   - Until each side has the other's address key set, the requester addresses the inviter by the invite tag, and the inviter addresses the requester by its reply tag (`contact_route`).
+   - Requests go to `hp-identity::process_request`, not the M1 harness path.
+4. **Router changes found while building:**
+   - **(a) Consumed bundles count as released.** A bundle this node's session consumed enters G1's released set, and bundles waiting in `pending_session` are listed in the summary vector. Otherwise unacknowledged kinds (content chunks, request fragments) were offered again by case D at every plan.
+   - **(b) Own bundles go out at once.** A new own bundle is decided alone and appended to the own queue of every link that has a plan, instead of waiting up to 30 s for the next re-evaluation.
+   - **(c) Released ids are duplicates.** An incoming bundle whose id is in the released set is refused as a duplicate.
+   - **(d) Fresh own bundles skip the summary test.** An own bundle created after the peer's summary vector arrived skips that summary's Bloom test. A hit there can only be a false positive (about 1 % per item), and it held a fresh bundle back until the next re-evaluation. That was the flaky first contact: one fragment or identity bundle in a burst waited 30 s, and the contact sometimes took more than 120 s. The router records when each peer's summary arrived.
+   - **(e) No re-send before a newer summary** (orchestrator). Each link keeps the set of bundle ids sent on it since the peer's last summary vector. A bundle in that set is not sent on that link again; the set is cleared when a newer summary arrives.
+   - A1 re-run with (a)–(c): 98.5 % / 28.9, 99.2 % / 30.8 and 99.3 % / 25.0 at 0 / 10 / 30 % online. Gates pass. The re-run with (d) and (e) is in the M3 report.
+   - Loopback first contact, 10 runs each:
+     - with (d): 9.2, 9.4, 9.1, 7.0, 9.5, 8.9, 8.9, 8.8, 7.5 and 15.0 s; 150–268 duplicates refused per run. The 15 s run is token pacing of a 41-bundle burst behind duplicates;
+     - with (d) and (e): 6.0, 6.2, 5.9, 5.0, 6.7, 5.0, 7.3, 6.1, 5.9 and 7.0 s; 26–40 duplicates refused per run, no token refusals.
+5. **The node answers the router for every delivered bundle:** `AckProduced` with or without an ack secret when the envelope was consumed, `DecryptFailed` otherwise.
+6. **Pacing and minting.**
+   - Bundle frames are paced per link to the receiver's token bucket (`TOKEN_BURST`, `TOKEN_RATE_M`); control frames are not.
+   - Postage (22 bits) is minted in one blocking task per bundle, about 0.1–0.4 s each.
+   - Loopback first contact: about 7.5 s, against 152 s before.
+7. **Link-preview fetcher (§5.9, Q1, Q2).**
+   - `hp-node::preview`, about 300 lines: a bounded HTTP/1.1 GET written on `rustls` (aws-lc-rs provider) with the `webpki-roots` trust store, instead of `hyper`, `hyper-util`, `hyper-rustls` and `http-body-util`. One request, `Connection: close`, `Accept-Encoding: identity`, no cookies; chunked bodies are decoded. **Deviation from Q1's crate list:** fewer dependencies (`webpki-roots` 1.0.12 only, licence CDLA-Permissive-2.0, recorded in the root `Cargo.toml`).
+   - The rules: HTTPS on port 443 only, no userinfo; every resolved address must be public (§5.9.2; IPv4-mapped and NAT64 judged by their IPv4), and the connection goes to a checked address, so DNS cannot rebind; redirects are followed by hand (at most `PREVIEW_REDIRECTS_MAX`), each target checked again; at most `PREVIEW_MAX_BYTES` and `PREVIEW_TIMEOUT` in all; `text/html` only.
+   - The scanner (Q2) reads `og:title` or `<title>`, and `og:description` or `<meta name="description">`, decodes the common entities, collapses whitespace and truncates at character boundaries to 200 / 500 bytes.
+   - All sockets go through the `Net` hook (`Platform::net`; §5.10). Tests: `tests/preview.rs` (a fake `Net` over a local server: non-public targets direct, by name and by redirect, with no connection opened; relative redirects; the redirect limit; non-HTML; 2 MB truncated; a stalling server refused at 5 s; no `Cookie` header), unit tests for addresses, URLs and the scanner, and an ignored test against `https://example.com/` (passes). Receiver guard: `tests/two_nodes.rs::receiver_makes_no_request_for_a_link_preview` (B's `Net` recorded no call).
+   - The `preview_html` fuzz target is not written yet.
+8. **`hp-api`** re-exports `hp-node`'s commands, events and ids and adds `start(NodeOptions)` with the platform defaults (passphrase vault, system clock, OS randomness, K2 interfaces, the OS network). `NodeOptions` also carries the test-only `peers`, `discovery` and `port`.
+9. **`hp-cli`** (§8): `hp-cli run --dir D (--passphrase-file F | --passphrase-stdin) [--mobile] [--sim-power JSON] [--peer A]... [--no-discovery] [--port P]`. Commands are JSON lines on stdin (`{"cmd": "SendText", ...}`, field names as in `hp-api`); each is answered by `{"ev": "Accepted", "command": n}`, and a bad line by an `Error` event of kind `Invalid`. Events are JSON lines on stdout; stderr carries only `started` / `stopped`. Dependencies: `clap` 4 and `serde_json` (decision 10). Tests: `crates/hp-cli/tests/cli.rs` (two processes: account, invite, contact, a message each way, about 9 s) and the D17 test (no `hp-cli` option or help line and no `Command` or `Setting` variant matches the pattern of §5.8).
+10. **`hp-api` headless test** (replaces the UI seam, owner decision): `crates/hp-api/tests/headless.rs` starts two nodes with `hp_api::start` (passphrase vault, as in production) and drives them through commands and events only: accounts, invite, contact, a message each way with its delivery state, and a restart that reopens the account.
+11. **Contribution policy tests (§10.5)**, `crates/hp-node/tests/two_nodes.rs`:
+    - `contribution_follows_power_within_a_second`: every HLD §7.4 row and the 19/20 and 49/50 % boundaries; each change is reported with its reason within 1 s (measured 5–251 ms).
+    - `a_paused_relay_carries_only_its_own_traffic`: chain A–B–C. A paused B still delivers its own message to A; for 25 s A receives no request from C through B; when B returns to Full, the request and the contact go through it.
+    - Not covered: mailbox-duty hand-over (no duties are assigned on the LAN in M3), and the 60 s re-evaluation event.
+12. **Found by these tests (open):**
+    - **Relayed bundles wait for the re-evaluation.** Through B, C's request reached A 66 s after B resumed and the contact took 157 s: each foreign bundle is planned on the next link at the 30 s re-evaluation, while (b) sends only own bundles at once. Proposal for the orchestrator: decide newly accepted foreign bundles on arrival, as (b) does for own ones.
+    - **A relay that opened a reusable invite does not pass its bundle on.** With direct links a second opener is served (`a_reusable_invite_serves_a_second_opener`: request after 1.8 s). Through B, which had itself opened the same invite, C never received the invite bundle: B consumed it, and (a) puts consumed bundles in the released set, so B neither offers nor carries it. The invite bundle is the one object meant for several recipients on one tag. Options for the orchestrator: exempt fragment object `0x03` from (a), or accept that a reusable invite reaches only directly linked openers on the LAN.
