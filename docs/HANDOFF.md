@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (orchestrator: M2 checkpoint 4 accepted: keep-last-copy case D closes the 0% gap (98.2% at 32.0 tx/msg); F1 GatewayIds built; pre-decided fallback F3 for the 30%-online tx gate; committed and pushed).
+Last updated: 2026-11-30 (implementor: M2 build and acceptance run done; final rule (7)+F3; report `docs/reports/M2.md` sent to the orchestrator; uncommitted).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -133,26 +133,25 @@ The human owner relays between the two and makes product decisions. When the imp
     - Deviations listed in its §0.1: mailbox tags per bundle rather than per copy (spray copies are identical bytes); the production heard sketch and positions differ from the spike's; cases L and G are new against the spike; acks by exchange, not gossip.
     - Reading R1: the chunk device tag rotates by chunk index.
     - Questions ⚑ Q1–Q12 in its §0.3, among them: the Bluetooth budget per link or per device; route messages in frame type 0x05 with a channel byte; `ack_secret` in the wire tap; the sim postage minimum; the eviction rank.
-    - No code beyond step 0 (`crates/hp-sim/src/model.rs`) is written.
+  - **Spec approved** with C1–C5 (`docs/spec/M2-approval.md`), amended by E1–E4, F1–F3 (`M2-run1-answers.md`, `M2-run2-answers.md`; spec §16–§17).
+  - **Steps 2–3 (build, acceptance): done 2026-11-30; report `docs/reports/M2.md`, waiting for the orchestrator's review.** Checkpoints 1–4 are committed; the final F3 rule, the `position_set` canonical-form fix, the report and this update are not.
+    - Built: `crates/hp-route` (+ `fuzz/`), `crates/hp-sim`, route wire types in `hp-wire`, M2 rows in `hp-bench` (`--m2-only`).
+    - Misses: A1 30 % online tx 26.4 > 25 (delivery 99.5 % passes); scale run 40.8 % delivered at 211 tx/msg (check 6's own criterion passes).
+    - Rerun: `cargo run --release -p hp-sim -- a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both` (~30 min), `-- scale --devices 2000` (~100 min), `-- check4`.
 - **Git:** committed and pushed to `main` regularly by the orchestrator, including both sessions' work and this file. Transcript outputs are git-ignored (D5).
 
 ## Next action
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-1. **Implementor, M2 build, in progress.** Spec approved with C1–C5 (`docs/spec/M2-approval.md`) and amended by E1–E4 (`docs/spec/M2-run1-answers.md`).
-   - A1, run 2 (checkpoint 3): **the tx gates pass** (25.8 tx/msg at 0% online, 20.2 at 30%). **The delivery gates fail:** 95.4% against ≥ 97%, and 97.9% against ≥ 98%.
-   - Checkpoint 4: F1 is built. F2's option (7), where a carrier keeps its last copy after case D, is adopted: 98.2% delivered at 32.0 tx/msg at 0% online. At 30% online, before (7): 99.1% delivered at 25.4 tx/msg.
-   - Checks 2, 3, 4 and 9 pass; check 5 passed before the final rule.
-   - Pending:
-     - the A1 re-run with (7);
-     - F3, if 30% online is over 25 tx/msg (case G costs a spray token);
-     - checks 5 and 6 on the final rule;
-     - the fuzz re-runs, the A2 benchmarks, clippy, the Linux tests and `docs/reports/M2.md`.
-
-2. **Reference session:** idle.
+1. **Implementor, M2: done, waiting for the orchestrator.** Report `docs/reports/M2.md` (failures first). Final rule: case D keeps its last copy (F2 (7)), case G costs a spray token (F3), both pinned in `RouteParams::production()`. Spec amended in §16–§17 of `docs/spec/M2-route-sim.md`. All uncommitted; the orchestrator commits.
+   - A1 0 %: 98.2 % / 32.6 tx (gate pass). A1 30 %: 99.5 % / 26.4 tx (**tx gate ≤ 25 missed**, reported per F3, not tuned).
+   - Check 6 (2 000 devices): its criterion passes, but delivery is 40.8 % at 211 tx/msg (case F 195/msg). Open question for the orchestrator.
+   - `position_set` fuzzer finding (non-canonical form accepted) fixed in `crates/hp-wire/src/route.rs` with a regression test.
+   - Check 10: proposal keep `BUNDLE_HOPS_INITIAL = 32` (max used 32 at 0 % online, p99 16).
+2. (none)
 3. **Orchestrator** reviews the M2 report.
-4. Phone benchmarks of M1 (open item 10): done 2026-11-30; results in the implementor's M2 checkpoint 3 and to be copied into `docs/reports/M1.md`.
+4. Phone benchmarks of M1 (open item 10): done 2026-11-30, copied into `docs/reports/M1.md`.
 
 ## Open items the next people must know
 
@@ -185,7 +184,8 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
 6. **External security audit** is a release gate (`HLD.md` §1.2, §18). Nothing custom has been reviewed by a third party.
 7. **Legal review** of RaptorQ licensing before shipping (`HLD.md` §11.3).
 8. Values the owner may still want to revisit: metered relay cap (128 kbit/s, 300 MB/day), devices per account (8), edit window (24 h).
-9. `BUNDLE_HOPS_INITIAL = 32` is provisional; M2 measures and proposes the final value.
+9. `BUNDLE_HOPS_INITIAL = 32` is provisional; M2 measured it (report, check 10) and proposes keeping 32. Owner/orchestrator to confirm.
+9a. **Scale behaviour (M2 check 6):** 2 000 devices deliver 40.8 % at 211 tx/message, nearly all case F. Not a stated gate; undecided whether M2 or a later milestone owns it.
 10. **M1 phone benchmarks after D9/D10 are deferred.** The phone was not on adb in round 3: no devices, no mDNS services. Run `hp-bench --m1b-only` pinned to core 7 (`taskset 80`) when it is back. The last phone M1b numbers are round 1's (`docs/reports/M1.md`), before the rows of D9 and the two-commit send.
 
 ## Setting up on another machine

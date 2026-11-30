@@ -1176,7 +1176,12 @@ impl Router {
                     }
                 }
                 Case::L | Case::F => delete = true,
-                Case::G => h.uplinked = true,
+                Case::G => {
+                    h.uplinked = true;
+                    if self.p.g_costs_token && h.copies > 1 {
+                        h.copies -= 1;
+                    }
+                }
                 Case::R => h.copies -= give,
             }
         }

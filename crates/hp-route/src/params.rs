@@ -53,6 +53,9 @@ pub struct RouteParams {
     /// Case D keeps the last copy until its ack or its expiry (F2 (7), adopted by the
     /// run-2 decision rule). Production: on.
     pub(crate) diag_keep_last: bool,
+    /// F3: a case-G transfer costs a spray token (`copies − 1` while above 1; the last copy is
+    /// never dropped).
+    pub(crate) g_costs_token: bool,
 }
 
 impl RouteParams {
@@ -99,6 +102,7 @@ impl RouteParams {
             diag_tbf: false,
             diag_exact_summary: false,
             diag_keep_last: true,
+            g_costs_token: true,
         }
     }
 
@@ -150,6 +154,12 @@ impl RouteParams {
         self.diag_keep_last = keep_last;
         self
     }
+    /// F3 switch, simulator only (the production value is fixed after the run).
+    #[cfg(feature = "sim")]
+    pub fn with_g_costs_token(mut self, on: bool) -> Self {
+        self.g_costs_token = on;
+        self
+    }
     pub fn diag_tbf(&self) -> bool {
         self.diag_tbf
     }
@@ -188,6 +198,7 @@ mod tests {
         assert_eq!(p.mailbox_hold_ms, 30 * 86_400_000);
         assert!(!p.relearn_standing && !p.focus_no_received_skip);
         assert!(p.diag_keep_last && !p.diag_tbf && !p.diag_exact_summary, "case D keeps the last copy (F2 (7))");
+        assert!(p.g_costs_token, "case G costs a spray token (F3)");
         assert_eq!((p.ack_push_max, p.ack_gossip_max, p.gossip_life_ms), (64, 20_000, 72 * 3_600_000));
     }
 }
