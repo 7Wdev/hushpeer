@@ -65,6 +65,8 @@ pub struct Platform {
     pub lan_interfaces: Box<dyn hp_platform::LanInterfaces + Send>,
     pub clock: Arc<dyn Clock>,
     pub rng: Box<dyn CryptoRng + Send>,
+    /// The socket hook (M3 spec §5.10): the preview fetcher's every resolution and connection.
+    pub net: Arc<dyn crate::preview::Net>,
 }
 
 pub(crate) enum EngineInput {
@@ -89,7 +91,6 @@ struct Live {
     account: Account,
     dev: Device,
     router: Router,
-    own_tag_key: SecretBytes<32>,
     contacts: BTreeMap<[u8; 32], Contact>,
     // per iteration
     out: Vec<OutRow>,
@@ -197,10 +198,8 @@ impl Engine {
     /// The engine thread: start, then process inputs until `Shutdown`.
     pub(crate) fn run(mut self, mut rx: mpsc::UnboundedReceiver<EngineInput>) {
         let has = self.cfg.dir.join(hp_store::MAIN_DB).exists();
-        if has {
-            if let Err(e) = self.open_existing() {
-                err(&self.ev, None, ErrorKind::Storage, &e);
-            }
+        if has && let Err(e) = self.open_existing() {
+            err(&self.ev, None, ErrorKind::Storage, &e);
         }
         let _ = self.ev.send(Event::Started { api_version: api::API_VERSION, node_version: env!("CARGO_PKG_VERSION"), has_account: self.live.is_some() });
         if self.live.is_some() {
@@ -257,9 +256,8 @@ impl Engine {
             }
         };
         let aks = account::own_aks(&store, &account).map_err(|e| format!("aks: {e:?}"))?;
-        let own_tag_key = SecretBytes::from_array(*aks.tag_key.expose_secret());
         let mut router = Router::new(RouteParams::production(), self.plat.clock.now_ms());
-        router.step(RIn::SetSources { own: TagSource { tag_key: SecretBytes::from_array(*own_tag_key.expose_secret()), device_id: account.device.device_id }, duties: Vec::new() }, self.plat.clock.now_ms(), &mut *self.plat.rng);
+        router.step(RIn::SetSources { own: TagSource { tag_key: SecretBytes::from_array(*aks.tag_key.expose_secret()), device_id: account.device.device_id }, duties: Vec::new() }, self.plat.clock.now_ms(), &mut *self.plat.rng);
         let read_receipts = setting_bool(&store, "read_receipts", true);
         let link_previews = setting_bool(&store, "link_previews", true);
         self.live = Some(Live {
@@ -267,7 +265,6 @@ impl Engine {
             account,
             dev,
             router,
-            own_tag_key,
             contacts: BTreeMap::new(),
             out: Vec::new(),
             arrivals: Vec::new(),
@@ -344,7 +341,8 @@ impl Engine {
         }
         // own bundles: re-feed the committed ones, build the rest (crash recovery, §5.2)
         if let Some(live) = self.live.as_mut() {
-            let rows: Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> = {
+            type Row = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+            let rows: Vec<Row> = {
                 let Ok(mut st) = live.store.conn().prepare("SELECT envelope, bundle, ack_secret_sealed FROM outbox WHERE bundle IS NOT NULL") else { return };
                 st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
             };
@@ -585,8 +583,9 @@ impl Engine {
             }
             let me = self.me.clone();
             let url = url.clone();
+            let net = self.plat.net.clone();
             self.rt.spawn(async move {
-                let r = crate::preview::fetch(&url, &crate::preview::OsNet).await.map_err(|e| (url.clone(), e.to_string()));
+                let r = crate::preview::fetch(&url, net).await.map_err(|e| (url.clone(), e.to_string()));
                 let _ = me.send(EngineInput::Preview(r.map(|p| (url, p.0, p.1))));
             });
             return;

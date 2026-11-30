@@ -158,6 +158,9 @@ struct Link {
     plan_pending: bool,
     /// F1: bundle ids announced in `GatewayIds` on this link (sent), and received from the peer.
     announced: BTreeSet<[u8; 16]>,
+    /// (e) Bundles sent on this link since the peer's last summary vector: not sent again until a
+    /// newer summary arrives.
+    sent_since: BTreeSet<[u8; 16]>,
     gateway_in: BTreeSet<[u8; 16]>,
     /// F2 diagnostics: the peer's exact held ids, and its timestamped sketch (cur, prev).
     diag_peer_ids: Option<std::collections::HashSet<[u8; 16]>>,
@@ -615,6 +618,7 @@ impl Router {
             wanted_sketch: false,
             plan_pending: false,
             announced: BTreeSet::new(),
+            sent_since: BTreeSet::new(),
             gateway_in: BTreeSet::new(),
             diag_peer_ids: None,
             diag_peer_tbf: None,
@@ -769,6 +773,7 @@ impl Router {
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.summary = Some(b);
                     k.peer.summary_ms = now_ms;
+                    k.sent_since.clear();
                 }
                 self.maybe_plan(link);
             }
@@ -1046,6 +1051,10 @@ impl Router {
     fn decide(&self, id: &[u8; 16], h: &Held, link: LinkId, d_only: bool) -> Option<Case> {
         let now = self.now_ms;
         let k = self.links.get(&link)?;
+        // (e) already sent on this link since its last summary
+        if k.sent_since.contains(id) {
+            return None;
+        }
         if self.acks.contains(&h.commit()) || self.gossip.contains(&h.commit()) || h.stored_expiry_min <= min_of(now) {
             return None;
         }
@@ -1304,6 +1313,9 @@ impl Router {
         let h = self.stores.held.get(id)?;
         let case = self.decide(id, h, link, d_only)?;
         let focus = if case == Case::F { self.focus_info(h, link) } else { None };
+        if let Some(k) = self.links.get_mut(&link) {
+            k.sent_since.insert(*id);
+        }
         let frame = self.links.get(&link)?.frame;
         let mut b = h.bundle.clone();
         let copies = h.copies;

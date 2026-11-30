@@ -139,15 +139,11 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
                 let Some(sender) = sender.and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok()) else { continue };
                 let Ok(o) = ContentObject::decode(&body) else { continue };
                 match Content::parse(&o) {
-                    Ok(Content::Edit { text, .. }) => {
-                        if apply_edit(tx, &a.conv, &a.id, &sender, o.sent_ms, &text)? == Some(true) {
-                            fx.push(Effect::Changed { conv: a.conv, id: a.id });
-                        }
+                    Ok(Content::Edit { text, .. }) if apply_edit(tx, &a.conv, &a.id, &sender, o.sent_ms, &text)? == Some(true) => {
+                        fx.push(Effect::Changed { conv: a.conv, id: a.id });
                     }
-                    Ok(Content::Delete { .. }) => {
-                        if apply_delete(tx, &a.conv, &a.id, &sender)? == Some(true) {
-                            fx.push(Effect::Changed { conv: a.conv, id: a.id });
-                        }
+                    Ok(Content::Delete { .. }) if apply_delete(tx, &a.conv, &a.id, &sender)? == Some(true) => {
+                        fx.push(Effect::Changed { conv: a.conv, id: a.id });
                     }
                     _ => {}
                 }
