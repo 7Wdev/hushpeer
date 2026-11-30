@@ -1,0 +1,501 @@
+//! The message rules of HLD §6.5 (M3 spec §6): applied in graph order to the `message` rows inside
+//! the engine's transaction, and the rendering of a row for the UI.
+
+use hp_store::sql::{params, OptionalExtension, Transaction};
+use hp_store::StoreError;
+use hp_wire::consts::EDIT_WINDOW;
+use hp_wire::session::{ctype, Content, ContentObject};
+
+use crate::api::{Delivery, MessageId, MessageItem, Preview};
+
+/// Content types shown as messages in a conversation; the others act on messages or the contact.
+pub fn is_shown(ct: u8) -> bool {
+    matches!(ct, ctype::TEXT | ctype::REPLY | ctype::TEXT_PREVIEW)
+}
+
+/// What changed, for the API events after the commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// A shown message arrived (`own = false`) or was stored (own).
+    New { conv: [u8; 16], id: [u8; 8], own: bool },
+    Changed { conv: [u8; 16], id: [u8; 8] },
+    State { conv: [u8; 16], id: [u8; 8], state: Delivery },
+}
+
+/// The marker body of a deleted or expired message: a Delete content object naming the message
+/// itself, so that the row still decodes as a graph node (M1b §8) and the text is gone.
+pub fn deleted_body(orig: &ContentObject, id: &[u8; 8]) -> Option<Vec<u8>> {
+    ContentObject { ctype: ctype::DELETE, sent_ms: orig.sent_ms, parents: orig.parents.clone(), payload: id.to_vec() }.encode().ok()
+}
+
+struct Row {
+    sender: Vec<u8>,
+    sent_ms: u64,
+    body: Vec<u8>,
+    deleted: i64,
+}
+
+fn row(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result<Option<Row>, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT sender_account_id, sent_ms, body, deleted FROM message WHERE conv_id = ?1 AND message_id = ?2",
+            params![&conv[..], &id[..]],
+            |r| Ok(Row { sender: r.get(0)?, sent_ms: r.get::<_, i64>(1)? as u64, body: r.get(2)?, deleted: r.get(3)? }),
+        )
+        .optional()?)
+}
+
+/// Applies an edit to `target` if the rules allow (same sender account, within 24 h). Returns
+/// whether it applied; `None` when the target is not held (the caller holds the edit).
+fn apply_edit(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], editor: &[u8; 32], edit_sent_ms: u64, text: &str) -> Result<Option<bool>, StoreError> {
+    let Some(t) = row(tx, conv, target)? else { return Ok(None) };
+    if t.sender != editor[..] || t.deleted != 0 || edit_sent_ms.saturating_sub(t.sent_ms) > EDIT_WINDOW.as_millis() as u64 {
+        return Ok(Some(false));
+    }
+    let Ok(orig) = ContentObject::decode(&t.body) else { return Ok(Some(false)) };
+    let payload = match Content::parse(&orig) {
+        Ok(Content::Text(_)) => text.as_bytes().to_vec(),
+        Ok(Content::Reply { target: rt, excerpt, .. }) => {
+            let mut p = rt.to_vec();
+            p.push(excerpt.len() as u8);
+            p.extend_from_slice(excerpt.as_bytes());
+            p.extend_from_slice(text.as_bytes());
+            p
+        }
+        Ok(Content::TextPreview { url, title, description, .. }) => encode_preview(text, &Preview { url, title, description }),
+        _ => return Ok(Some(false)),
+    };
+    // the previous body is not kept (HLD §6.5): the row holds the new text, same id and parents
+    let new = ContentObject { ctype: orig.ctype, sent_ms: orig.sent_ms, parents: orig.parents, payload };
+    let Ok(bytes) = new.encode() else { return Ok(Some(false)) };
+    tx.execute("UPDATE message SET body = ?1, edited = 1 WHERE conv_id = ?2 AND message_id = ?3", params![bytes, &conv[..], &target[..]])?;
+    Ok(Some(true))
+}
+
+/// Applies a delete for everyone: only the original sender (group admins: M5).
+fn apply_delete(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], deleter: &[u8; 32]) -> Result<Option<bool>, StoreError> {
+    let Some(t) = row(tx, conv, target)? else { return Ok(None) };
+    if t.sender != deleter[..] || t.deleted != 0 {
+        return Ok(Some(false));
+    }
+    let Ok(orig) = ContentObject::decode(&t.body) else { return Ok(Some(false)) };
+    let Some(body) = deleted_body(&orig, target) else { return Ok(Some(false)) };
+    tx.execute("UPDATE message SET body = ?1, deleted = 1 WHERE conv_id = ?2 AND message_id = ?3", params![body, &conv[..], &target[..]])?;
+    tx.execute("DELETE FROM reaction WHERE conv_id = ?1 AND target = ?2", params![&conv[..], &target[..]])?;
+    Ok(Some(true))
+}
+
+pub fn encode_preview(text: &str, p: &Preview) -> Vec<u8> {
+    let mut v = (text.len() as u16).to_be_bytes().to_vec();
+    v.extend_from_slice(text.as_bytes());
+    v.extend_from_slice(&(p.url.len() as u16).to_be_bytes());
+    v.extend_from_slice(p.url.as_bytes());
+    v.push(p.title.len() as u8);
+    v.extend_from_slice(p.title.as_bytes());
+    v.extend_from_slice(&(p.description.len() as u16).to_be_bytes());
+    v.extend_from_slice(p.description.as_bytes());
+    v
+}
+
+/// The context of one message entering the graph.
+pub struct Arrival<'a> {
+    pub conv: [u8; 16],
+    pub id: [u8; 8],
+    pub sender: [u8; 32],
+    pub own_account: [u8; 32],
+    pub content: &'a [u8],
+    /// Position in graph order (reactions: the latest wins).
+    pub graph_pos: i64,
+    pub now_ms: u64,
+    /// The own setting: read receipts on (reciprocal; HLD §6.5).
+    pub read_receipts: bool,
+}
+
+/// Applies one message that entered the graph (own or received); returns the effects.
+pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, StoreError> {
+    let mut fx = Vec::new();
+    let own = a.sender == a.own_account;
+    let Ok(obj) = ContentObject::decode(a.content) else { return Ok(fx) };
+    let Ok(c) = Content::parse(&obj) else { return Ok(fx) };
+    tx.execute("UPDATE message SET graph_pos = ?1 WHERE conv_id = ?2 AND message_id = ?3", params![a.graph_pos, &a.conv[..], &a.id[..]])?;
+    match c {
+        Content::Text(_) | Content::Reply { .. } | Content::TextPreview { .. } => {
+            // disappearing timer of the conversation: the sender counts from sending, a receiver
+            // from reading (HLD §6.5)
+            let timer: Option<i64> = tx.query_row("SELECT disappearing_s FROM conversation WHERE conv_id = ?1", [&a.conv[..]], |r| r.get(0)).optional()?.flatten();
+            if own && let Some(s) = timer.filter(|s| *s > 0) {
+                tx.execute("UPDATE message SET expires_ms = ?1 WHERE conv_id = ?2 AND message_id = ?3", params![(obj.sent_ms + s as u64 * 1000) as i64, &a.conv[..], &a.id[..]])?;
+            }
+            fx.push(Effect::New { conv: a.conv, id: a.id, own });
+            // edits and deletes that arrived before their target (held)
+            let held: Vec<(Vec<u8>, Vec<u8>)> = {
+                let mut st = tx.prepare("SELECT message_id, body FROM pending_edit WHERE conv_id = ?1 AND target = ?2 ORDER BY arrived_ms")?;
+                let it = st.query_map(params![&a.conv[..], &a.id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                it.collect::<Result<_, _>>()?
+            };
+            for (hid, body) in held {
+                tx.execute("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2", params![&a.conv[..], &hid])?;
+                let sender: Option<Vec<u8>> = tx.query_row("SELECT sender_account_id FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&a.conv[..], &hid], |r| r.get(0)).optional()?;
+                let Some(sender) = sender.and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok()) else { continue };
+                let Ok(o) = ContentObject::decode(&body) else { continue };
+                match Content::parse(&o) {
+                    Ok(Content::Edit { text, .. }) if apply_edit(tx, &a.conv, &a.id, &sender, o.sent_ms, &text)? == Some(true) => {
+                        fx.push(Effect::Changed { conv: a.conv, id: a.id });
+                    }
+                    Ok(Content::Delete { .. }) if apply_delete(tx, &a.conv, &a.id, &sender)? == Some(true) => {
+                        fx.push(Effect::Changed { conv: a.conv, id: a.id });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Content::Edit { target, text } => match apply_edit(tx, &a.conv, &target, &a.sender, obj.sent_ms, &text)? {
+            Some(true) => fx.push(Effect::Changed { conv: a.conv, id: target }),
+            Some(false) => {}
+            None => hold(tx, a, &target)?,
+        },
+        Content::Delete { target } => match apply_delete(tx, &a.conv, &target, &a.sender)? {
+            Some(true) => fx.push(Effect::Changed { conv: a.conv, id: target }),
+            Some(false) => {}
+            None => hold(tx, a, &target)?,
+        },
+        Content::Reaction { target, add, emoji } => {
+            let cur: Option<i64> = tx
+                .query_row(
+                    "SELECT graph_pos FROM reaction WHERE conv_id = ?1 AND target = ?2 AND account = ?3 AND emoji = ?4",
+                    params![&a.conv[..], &target[..], &a.sender[..], emoji],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if cur.is_none_or(|p| p < a.graph_pos) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO reaction (conv_id, target, account, emoji, op, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![&a.conv[..], &target[..], &a.sender[..], emoji, if add { 1 } else { 2 }, a.graph_pos],
+                )?;
+                fx.push(Effect::Changed { conv: a.conv, id: target });
+            }
+        }
+        Content::Delivered(ids) | Content::Read(ids) if !own => {
+            let read = matches!(Content::parse(&obj), Ok(Content::Read(_)));
+            // reciprocal: with own read receipts off, received ones are ignored (HLD §6.5)
+            if read && !a.read_receipts {
+                return Ok(fx);
+            }
+            let st = if read { Delivery::Read } else { Delivery::Delivered };
+            for id in ids {
+                let n = tx.execute(
+                    "UPDATE message SET delivery = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND sender_account_id = ?4 AND delivery < ?1",
+                    params![st as i64, &a.conv[..], &id[..], &a.own_account[..]],
+                )?;
+                if n > 0 {
+                    fx.push(Effect::State { conv: a.conv, id, state: st });
+                }
+            }
+        }
+        Content::Disappearing { seconds } => {
+            tx.execute("UPDATE conversation SET disappearing_s = ?1 WHERE conv_id = ?2", params![if seconds == 0 { None } else { Some(i64::from(seconds)) }, &a.conv[..]])?;
+        }
+        _ => {}
+    }
+    Ok(fx)
+}
+
+fn hold(tx: &Transaction<'_>, a: &Arrival<'_>, target: &[u8; 8]) -> Result<(), StoreError> {
+    let n: i64 = tx.query_row("SELECT count(*) FROM pending_edit WHERE conv_id = ?1", [&a.conv[..]], |r| r.get(0))?;
+    if n < i64::from(hp_wire::consts::PENDING_EDITS_MAX) {
+        tx.execute(
+            "INSERT OR IGNORE INTO pending_edit (conv_id, message_id, target, body, arrived_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![&a.conv[..], &a.id[..], &target[..], a.content, a.now_ms as i64],
+        )?;
+    }
+    Ok(())
+}
+
+/// Expiry pass (M3 spec §6.3): bodies of expired messages are replaced by the marker.
+pub fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<Vec<Effect>, StoreError> {
+    let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = {
+        let mut st = tx.prepare("SELECT conv_id, message_id, body FROM message WHERE expires_ms IS NOT NULL AND expires_ms <= ?1 AND deleted = 0")?;
+        let it = st.query_map([now_ms as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        it.collect::<Result<_, _>>()?
+    };
+    let mut fx = Vec::new();
+    for (c, i, body) in rows {
+        let (Ok(conv), Ok(id)) = (<[u8; 16]>::try_from(c.as_slice()), <[u8; 8]>::try_from(i.as_slice())) else { continue };
+        let Ok(orig) = ContentObject::decode(&body) else { continue };
+        let Some(marker) = deleted_body(&orig, &id) else { continue };
+        tx.execute("UPDATE message SET body = ?1, deleted = 2 WHERE conv_id = ?2 AND message_id = ?3", params![marker, &c, &i])?;
+        tx.execute("DELETE FROM reaction WHERE conv_id = ?1 AND target = ?2", params![&c, &i])?;
+        fx.push(Effect::Changed { conv, id });
+    }
+    Ok(fx)
+}
+
+/// Renders one row (`None` if it is not a shown message).
+pub fn item(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8], own: &[u8; 32]) -> Result<Option<MessageItem>, StoreError> {
+    type R = (Vec<u8>, i64, i64, Vec<u8>, i64, i64, Option<i64>);
+    let r: Option<R> = conn
+        .query_row(
+            "SELECT sender_account_id, sent_ms, content_type, body, edited, deleted, expires_ms FROM message WHERE conv_id = ?1 AND message_id = ?2",
+            params![&conv[..], &id[..]],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .optional()?;
+    let Some((sender, sent_ms, ct, body, edited, deleted, expires)) = r else { return Ok(None) };
+    if !is_shown(ct as u8) {
+        return Ok(None);
+    }
+    let delivery: i64 = conn.query_row("SELECT delivery FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &id[..]], |r| r.get(0))?;
+    let from_me = sender == own[..];
+    let mut item = MessageItem {
+        id: MessageId(*id),
+        from_me,
+        sent_ms: sent_ms as u64,
+        text: String::new(),
+        reply_to: None,
+        preview: None,
+        edited: edited != 0,
+        deleted: deleted != 0,
+        state: from_me.then_some(match delivery {
+            3 => Delivery::Read,
+            2 => Delivery::Delivered,
+            1 => Delivery::Carried,
+            _ => Delivery::Queued,
+        }),
+        reactions: Vec::new(),
+        expires_ms: expires.map(|e| e as u64),
+    };
+    if deleted == 0
+        && let Ok(o) = ContentObject::decode(&body)
+    {
+        match Content::parse(&o) {
+            Ok(Content::Text(t)) => item.text = t,
+            Ok(Content::Reply { target, excerpt, text }) => {
+                item.text = text;
+                item.reply_to = Some((MessageId(target), excerpt));
+            }
+            Ok(Content::TextPreview { text, url, title, description }) => {
+                item.text = text;
+                item.preview = Some(Preview { url, title, description });
+            }
+            _ => {}
+        }
+    }
+    let mut st = conn.prepare("SELECT emoji, account FROM reaction WHERE conv_id = ?1 AND target = ?2 AND op = 1 ORDER BY emoji")?;
+    let it = st.query_map(params![&conv[..], &id[..]], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+    for x in it {
+        let (e, acc) = x?;
+        let mine = acc == own[..];
+        match item.reactions.iter_mut().find(|(k, _, _)| *k == e) {
+            Some(r) => {
+                r.1 += 1;
+                r.2 |= mine;
+            }
+            None => item.reactions.push((e, 1, mine)),
+        }
+    }
+    Ok(Some(item))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hp_crypto::test_rng::TestRng;
+    use hp_store::Store;
+
+    const ALICE: [u8; 32] = [1; 32];
+    const BOB: [u8; 32] = [2; 32];
+    const CONV: [u8; 16] = [9; 16];
+    const T0: u64 = 1_764_000_000_000;
+
+    struct Db {
+        store: Store,
+        dir: std::path::PathBuf,
+    }
+    impl Drop for Db {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn db(name: &str) -> Db {
+        let dir = std::env::temp_dir().join(format!("hp-node-view-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rng = TestRng::seeded(1);
+        let store = Store::create_plain_for_test(&dir, &mut rng).unwrap();
+        store.conn().execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&CONV[..], &BOB[..]]).unwrap();
+        Db { store, dir }
+    }
+
+    fn obj(ct: u8, sent: u64, payload: Vec<u8>) -> Vec<u8> {
+        ContentObject { ctype: ct, sent_ms: sent, parents: vec![], payload }.encode().unwrap()
+    }
+
+    fn insert(d: &Db, id: u8, sender: [u8; 32], body: &[u8]) {
+        let o = ContentObject::decode(body).unwrap();
+        d.store
+            .conn()
+            .execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, 1)",
+                params![&CONV[..], &[id; 8][..], &sender[..], &[0u8; 16][..], o.sent_ms as i64, i64::from(o.ctype), body],
+            )
+            .unwrap();
+    }
+
+    /// Inserts the message row (as the session commit does), then runs the view rule.
+    fn arrive_rr(d: &mut Db, id: u8, sender: [u8; 32], body: Vec<u8>, pos: i64, rr: bool) -> Vec<Effect> {
+        insert(d, id, sender, &body);
+        let sent = ContentObject::decode(&body).unwrap().sent_ms;
+        let mut fx = Vec::new();
+        d.store
+            .transaction(|tx, _| {
+                fx = arrive(tx, &Arrival { conv: CONV, id: [id; 8], sender, own_account: ALICE, content: &body, graph_pos: pos, now_ms: sent, read_receipts: rr })?;
+                Ok(())
+            })
+            .unwrap();
+        fx
+    }
+
+    fn arrive_msg(d: &mut Db, id: u8, sender: [u8; 32], body: Vec<u8>, pos: i64) -> Vec<Effect> {
+        arrive_rr(d, id, sender, body, pos, true)
+    }
+
+    fn text_of(d: &Db, id: u8) -> (String, bool, bool) {
+        let i = item(d.store.conn(), &CONV, &[id; 8], &ALICE).unwrap().unwrap();
+        (i.text, i.edited, i.deleted)
+    }
+
+    fn body_has(d: &Db, needle: &[u8]) -> bool {
+        let mut st = d.store.conn().prepare("SELECT body FROM message").unwrap();
+        let bodies: Vec<Vec<u8>> = st.query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        bodies.iter().any(|b| b.windows(needle.len()).any(|w| w == needle))
+    }
+
+    fn edit(target: u8, text: &str) -> Vec<u8> {
+        let mut p = [target; 8].to_vec();
+        p.extend_from_slice(text.as_bytes());
+        p
+    }
+
+    #[test]
+    fn edit_applies_and_keeps_no_old_body() {
+        let mut d = db("edit");
+        arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"original words".to_vec()), 1);
+        let fx = arrive_msg(&mut d, 2, BOB, obj(ctype::EDIT, T0 + 1000, edit(1, "new words")), 2);
+        assert!(fx.contains(&Effect::Changed { conv: CONV, id: [1; 8] }));
+        assert_eq!(text_of(&d, 1), ("new words".into(), true, false));
+        assert!(!body_has(&d, b"original words"), "the previous body is not kept");
+    }
+
+    #[test]
+    fn edit_arriving_before_its_target_is_held_then_applied() {
+        let mut d = db("early");
+        let fx = arrive_msg(&mut d, 2, BOB, obj(ctype::EDIT, T0 + 1000, edit(1, "fixed")), 2);
+        assert!(fx.is_empty());
+        let held: i64 = d.store.conn().query_row("SELECT count(*) FROM pending_edit", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, 1);
+        let fx = arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"typo".to_vec()), 1);
+        assert!(fx.contains(&Effect::Changed { conv: CONV, id: [1; 8] }));
+        assert_eq!(text_of(&d, 1), ("fixed".into(), true, false));
+        let held: i64 = d.store.conn().query_row("SELECT count(*) FROM pending_edit", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, 0);
+    }
+
+    #[test]
+    fn edit_after_24_hours_is_rejected() {
+        let mut d = db("late");
+        arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"old".to_vec()), 1);
+        let fx = arrive_msg(&mut d, 2, BOB, obj(ctype::EDIT, T0 + 24 * 3_600_000 + 1, edit(1, "too late")), 2);
+        assert!(fx.is_empty());
+        assert_eq!(text_of(&d, 1), ("old".into(), false, false));
+    }
+
+    #[test]
+    fn edit_by_the_other_account_is_rejected() {
+        let mut d = db("other-edit");
+        arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"from Bob".to_vec()), 1);
+        arrive_msg(&mut d, 2, ALICE, obj(ctype::EDIT, T0 + 1, edit(1, "Alice rewrites")), 2);
+        assert_eq!(text_of(&d, 1), ("from Bob".into(), false, false));
+    }
+
+    #[test]
+    fn delete_by_a_non_sender_non_admin_is_rejected() {
+        let mut d = db("del-other");
+        arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"Bob says".to_vec()), 1);
+        let fx = arrive_msg(&mut d, 2, ALICE, obj(ctype::DELETE, T0 + 1, [1u8; 8].to_vec()), 2);
+        assert!(fx.is_empty());
+        assert_eq!(text_of(&d, 1), ("Bob says".into(), false, false));
+    }
+
+    #[test]
+    fn delete_by_the_sender_before_its_target_removes_the_body() {
+        let mut d = db("del");
+        arrive_msg(&mut d, 2, BOB, obj(ctype::DELETE, T0 + 1, [1u8; 8].to_vec()), 2);
+        arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"secret plan".to_vec()), 1);
+        assert_eq!(text_of(&d, 1), (String::new(), false, true));
+        assert!(!body_has(&d, b"secret plan"));
+    }
+
+    #[test]
+    fn reactions_latest_in_graph_order_wins() {
+        let mut d = db("react");
+        arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"hi".to_vec()), 1);
+        let r = |add: bool| {
+            let mut p = [1u8; 8].to_vec();
+            p.push(if add { 1 } else { 2 });
+            let e = "+1".as_bytes();
+            p.push(e.len() as u8);
+            p.extend_from_slice(e);
+            p
+        };
+        // an add at position 3, then a remove EARLIER in graph order (2) that arrives later: ignored
+        arrive_msg(&mut d, 3, ALICE, obj(ctype::REACTION, T0 + 3, r(true)), 3);
+        arrive_msg(&mut d, 2, ALICE, obj(ctype::REACTION, T0 + 2, r(false)), 2);
+        let i = item(d.store.conn(), &CONV, &[1; 8], &ALICE).unwrap().unwrap();
+        assert_eq!(i.reactions, vec![("+1".to_string(), 1, true)]);
+        arrive_msg(&mut d, 4, ALICE, obj(ctype::REACTION, T0 + 4, r(false)), 4);
+        let i = item(d.store.conn(), &CONV, &[1; 8], &ALICE).unwrap().unwrap();
+        assert!(i.reactions.is_empty());
+    }
+
+    #[test]
+    fn read_receipts_are_reciprocal() {
+        let mut d = db("read");
+        arrive_msg(&mut d, 1, ALICE, obj(ctype::TEXT, T0, b"mine".to_vec()), 1);
+        let mut p = vec![1u8];
+        p.extend_from_slice(&[1u8; 8]);
+        // Alice has her own read receipts off: Bob's Read receipt is ignored
+        let fx = arrive_rr(&mut d, 2, BOB, obj(ctype::READ, T0 + 1, p.clone()), 2, false);
+        assert!(fx.is_empty());
+        assert_eq!(item(d.store.conn(), &CONV, &[1; 8], &ALICE).unwrap().unwrap().state, Some(Delivery::Queued));
+        // a Delivered receipt still applies
+        arrive_msg(&mut d, 3, BOB, obj(ctype::DELIVERED, T0 + 2, p.clone()), 3);
+        assert_eq!(item(d.store.conn(), &CONV, &[1; 8], &ALICE).unwrap().unwrap().state, Some(Delivery::Delivered));
+        // with her receipts on, a Read receipt applies
+        arrive_rr(&mut d, 4, BOB, obj(ctype::READ, T0 + 3, p), 4, true);
+        assert_eq!(item(d.store.conn(), &CONV, &[1; 8], &ALICE).unwrap().unwrap().state, Some(Delivery::Read));
+    }
+
+    #[test]
+    fn disappearing_timer_expires_bodies() {
+        let mut d = db("timer");
+        arrive_msg(&mut d, 1, ALICE, obj(ctype::DISAPPEARING, T0, 3600u32.to_be_bytes().to_vec()), 1);
+        arrive_msg(&mut d, 2, ALICE, obj(ctype::TEXT, T0 + 10, b"vanishing".to_vec()), 2);
+        let e: Option<i64> = d.store.conn().query_row("SELECT expires_ms FROM message WHERE message_id = ?1", [&[2u8; 8][..]], |r| r.get(0)).unwrap();
+        assert_eq!(e, Some((T0 + 10 + 3_600_000) as i64), "the sender counts from sending");
+        let mut fx = Vec::new();
+        d.store.transaction(|tx, _| {
+            fx = expire(tx, T0 + 3_600_000)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(fx.is_empty(), "not yet");
+        d.store.transaction(|tx, _| {
+            fx = expire(tx, T0 + 10 + 3_600_000)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fx, vec![Effect::Changed { conv: CONV, id: [2; 8] }]);
+        assert!(text_of(&d, 2).2);
+        assert!(!body_has(&d, b"vanishing"));
+    }
+}

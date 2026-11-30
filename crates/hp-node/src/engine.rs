@@ -1,0 +1,1534 @@
+//! The engine (M3 spec §5.1–§5.7): one thread owns the store, the account, the session device and
+//! the router; it steps them in input order and commits each iteration in one main-database
+//! transaction. I/O (links, timers, minting) runs on the tokio runtime and talks to it through one
+//! channel.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hp_crypto::{SecretBytes, XWingPublicKey, XWingSecretKey};
+use hp_identity::account::{self, InviteOptions, RequestOutcome};
+use hp_identity::invite::{build_request, InviteSecrets};
+use hp_identity::Account;
+use hp_link::{LinkEvent, LinkManager, ManagerConfig, ManagerHandle};
+use hp_platform::{KeyVault, LanIf, UserAuth};
+use hp_route::{Input as RIn, Output as ROut, RouteEvent, Router, RouteParams, TagSource};
+use hp_session::opener::InviteOpener;
+use hp_session::setup::{self, SetupTo};
+use hp_session::store::{self as sstore, OutRow};
+use hp_session::{Device, Event as SEv, Known, NoTrace};
+use hp_store::sql::{params, OptionalExtension};
+use hp_store::Store;
+use hp_wire::consts::{ENVELOPE_LEN, FRAME_M_PLAIN, POSTAGE_BITS_MSG, RECEIPT_BATCH, TYPING_RESEND, TYPING_TIMEOUT};
+use hp_wire::session::{ctype, ContentObject, Envelope, SetupMode};
+use hp_wire::{AddressKeySet, Bundle, Frame, FrameSize, Invite, InviteKind, RequestBody};
+use rand_core::CryptoRng;
+use tokio::sync::mpsc;
+
+use crate::api::{self, Command, CommandId, ConvId, ConversationItem, ErrorKind, Event, MessageId};
+use crate::outbound;
+use crate::power::{contribution, router_level, Clock, PowerState};
+use crate::view::{self, Effect};
+
+/// Node configuration.
+pub struct Config {
+    pub dir: PathBuf,
+    /// Mobile runtime: 2 worker threads (HLD §15).
+    pub mobile: bool,
+    /// mDNS discovery (off in tests that add peers by hand).
+    pub discovery: bool,
+    pub bind: std::net::IpAddr,
+    /// Peers to dial at start (tests only, M3 spec §3.2).
+    pub peers: Vec<std::net::SocketAddr>,
+    pub rotation: Duration,
+    /// LAN interfaces (K2); `None` = the platform default.
+    pub lan: Option<Vec<LanIf>>,
+    /// Fixed port of the first link identity (tests only; 0 = random).
+    pub port: u16,
+    /// A label for the engine thread's name (traces, tests).
+    pub label: String,
+}
+
+impl Config {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir, mobile: false, discovery: true, bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), peers: Vec::new(), rotation: hp_wire::consts::NODE_KEY_ROTATION_LAN, lan: None, port: 0, label: String::new() }
+    }
+}
+
+/// Platform services (HLD §15), injected.
+pub struct Platform {
+    pub vault: Box<dyn KeyVault + Send>,
+    pub auth: Box<dyn UserAuth + Send>,
+    pub power: Arc<dyn PowerState>,
+    pub lan_interfaces: Box<dyn hp_platform::LanInterfaces + Send>,
+    pub clock: Arc<dyn Clock>,
+    pub rng: Box<dyn CryptoRng + Send>,
+    /// The socket hook (M3 spec §5.10): the preview fetcher's every resolution and connection.
+    pub net: Arc<dyn crate::preview::Net>,
+}
+
+pub(crate) enum EngineInput {
+    Command(CommandId, Command),
+    Link(LinkEvent),
+    Tick,
+    Built(Vec<(i64, Bundle)>),
+    Preview(Result<(String, String, String), (String, String)>),
+}
+
+/// The contact layer's view of a peer.
+struct Contact {
+    name: String,
+    tag_key: Option<SecretBytes<32>>,
+    route_tag: Option<[u8; 8]>,
+    announced: bool,
+}
+
+/// A loaded account.
+struct Live {
+    store: Store,
+    account: Account,
+    dev: Device,
+    router: Router,
+    contacts: BTreeMap<[u8; 32], Contact>,
+    // per iteration
+    out: Vec<OutRow>,
+    arrivals: Vec<Arrived>,
+    extra_fx: Vec<Effect>,
+    frames: Vec<(u64, Vec<u8>)>,
+    /// Sender-side pacing per link (M3): bundle frames wait for the tokens the receiver's bucket
+    /// grants (TOKEN_BURST, TOKEN_RATE_M), so none is refused; control frames pass at once.
+    pace: HashMap<u64, Pace>,
+    acks_after: Vec<([u8; 16], [u8; 16])>,
+    /// Delivered bundles without an ack secret: (bundle, consumed?).
+    no_ack_after: Vec<([u8; 16], bool)>,
+    own_after: Vec<(Bundle, Option<[u8; 16]>)>,
+    built_rows: Vec<(i64, Bundle)>,
+    purged: Vec<[u8; 16]>,
+    carried: Vec<[u8; 16]>,
+    identity: Vec<IdOp>,
+    dirty: bool,
+    // routing and session bookkeeping
+    next_tag: u64,
+    tag_bundle: HashMap<u64, [u8; 16]>,
+    frag_bundle: HashMap<([u8; 8], u8), [u8; 16]>,
+    building: BTreeSet<i64>,
+    receipts: BTreeMap<[u8; 32], (u64, Vec<[u8; 8]>)>,
+    typing_sent: HashMap<[u8; 32], u64>,
+    typing_rx: HashMap<[u8; 32], u64>,
+    read_receipts: bool,
+    link_previews: bool,
+    stats_built: u64,
+    stats_flow: u64,
+    level: Option<api::Contribution>,
+    last_policy_ms: u64,
+    last_diag_ms: u64,
+    /// Conversations whose graph gained messages since the last commit (graph positions are
+    /// rewritten from the first one that moved).
+    reorder: BTreeMap<[u8; 32], Vec<[u8; 8]>>,
+}
+
+/// A message that entered the graph this iteration, for the view rules in the commit.
+struct Arrived {
+    conv: [u8; 16],
+    id: [u8; 8],
+    sender: [u8; 32],
+    graph_pos: i64,
+    content: Vec<u8>,
+}
+
+struct Pace {
+    tokens: f64,
+    at_ms: u64,
+    queue: std::collections::VecDeque<Vec<u8>>,
+}
+
+enum IdOp {
+    Request(Vec<u8>),
+    Bundle(Vec<u8>),
+    PeerAck([u8; 32]),
+    Control([u8; 32], u8, Vec<u8>),
+}
+
+pub(crate) struct Engine {
+    cfg: Config,
+    plat: Platform,
+    rt: tokio::runtime::Handle,
+    me: mpsc::UnboundedSender<EngineInput>,
+    ev: mpsc::UnboundedSender<Event>,
+    links: Option<ManagerHandle>,
+    lan_links: BTreeSet<u64>,
+    live: Option<Live>,
+}
+
+/// Stage trace for debugging (`HP_NODE_TRACE=1`): stages and counts only, never keys, tags,
+/// addresses or content.
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HP_NODE_TRACE").is_some())
+}
+
+fn trace(msg: std::fmt::Arguments<'_>) {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    if tracing() {
+        let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+        let th = std::thread::current();
+        let who = th.name().unwrap_or("?");
+        eprintln!("[hp-node {t:8.3} {who}] {msg}");
+    }
+}
+
+fn h16(b: &[u8]) -> [u8; 16] {
+    let h = hp_crypto::hash(b);
+    let mut o = [0u8; 16];
+    o.copy_from_slice(&h[..16]);
+    o
+}
+
+fn conv_of(peer: &[u8; 32]) -> [u8; 16] {
+    sstore::conv_id(peer)
+}
+
+fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind, detail: &str) {
+    let _ = ev.send(Event::Error { command: id, kind, detail: detail.to_string() });
+}
+
+impl Engine {
+    pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), live: None }
+    }
+
+    fn now(&self) -> u64 {
+        self.plat.clock.now_ms()
+    }
+
+    /// The engine thread: start, then process inputs until `Shutdown`.
+    pub(crate) fn run(mut self, mut rx: mpsc::UnboundedReceiver<EngineInput>) {
+        let has = self.cfg.dir.join(hp_store::MAIN_DB).exists();
+        if has && let Err(e) = self.open_existing() {
+            err(&self.ev, None, ErrorKind::Storage, &e);
+        }
+        let _ = self.ev.send(Event::Started { api_version: api::API_VERSION, node_version: env!("CARGO_PKG_VERSION"), has_account: self.live.is_some() });
+        if self.live.is_some() {
+            self.after_account();
+        }
+        while let Some(first) = rx.blocking_recv() {
+            let mut batch = vec![first];
+            while batch.len() < 256 {
+                match rx.try_recv() {
+                    Ok(i) => batch.push(i),
+                    Err(_) => break,
+                }
+            }
+            let mut stop = false;
+            for i in batch {
+                if matches!(i, EngineInput::Command(_, Command::Shutdown)) {
+                    stop = true;
+                    continue;
+                }
+                self.input(i);
+            }
+            self.commit_and_release();
+            if stop {
+                break;
+            }
+        }
+        if let Some(l) = &self.links {
+            l.shutdown();
+        }
+        if let Some(live) = self.live.as_mut() {
+            let now = self.plat.clock.now_ms();
+            let _ = sstore::background(&mut live.store, now);
+        }
+        let _ = self.ev.send(Event::Stopped);
+    }
+
+    // ---------------------------------------------------------------------------- account
+
+    fn open_existing(&mut self) -> Result<(), String> {
+        let store = Store::open(&self.cfg.dir, &mut *self.plat.vault, &mut *self.plat.auth).map_err(|e| format!("open: {e:?}"))?;
+        self.load(store)
+    }
+
+    fn load(&mut self, store: Store) -> Result<(), String> {
+        let account = Account::load(&store).map_err(|e| format!("account: {e:?}"))?;
+        let keys = Account::load(&store).map_err(|e| format!("account: {e:?}"))?.device;
+        let spk_id: u32 = store.conn().query_row("SELECT spk_id FROM own_spk ORDER BY spk_id DESC LIMIT 1", [], |r| r.get(0)).map_err(|e| format!("spk: {e}"))?;
+        let spk = account::own_spk_secret(&store, spk_id).map_err(|e| format!("spk: {e:?}"))?.ok_or("no spk")?;
+        let dev = match sstore::load(&store, XWingSecretKey::from_seed(SecretBytes::from_array(*keys.dik.expose_seed())), spk_id, spk).map_err(|e| format!("device: {e:?}"))? {
+            Some(d) => d,
+            None => {
+                let spk = account::own_spk_secret(&store, spk_id).map_err(|e| format!("spk: {e:?}"))?.ok_or("no spk")?;
+                Device::new(account.account_id, account.device.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*keys.dik.expose_seed())), spk_id, spk)
+            }
+        };
+        let aks = account::own_aks(&store, &account).map_err(|e| format!("aks: {e:?}"))?;
+        let mut router = Router::new(RouteParams::production(), self.plat.clock.now_ms());
+        router.step(RIn::SetSources { own: TagSource { tag_key: SecretBytes::from_array(*aks.tag_key.expose_secret()), device_id: account.device.device_id }, duties: Vec::new() }, self.plat.clock.now_ms(), &mut *self.plat.rng);
+        let read_receipts = setting_bool(&store, "read_receipts", true);
+        let link_previews = setting_bool(&store, "link_previews", true);
+        self.live = Some(Live {
+            store,
+            account,
+            dev,
+            router,
+            contacts: BTreeMap::new(),
+            last_diag_ms: 0,
+            reorder: BTreeMap::new(),
+            out: Vec::new(),
+            arrivals: Vec::new(),
+            extra_fx: Vec::new(),
+            frames: Vec::new(),
+            pace: HashMap::new(),
+            acks_after: Vec::new(),
+            no_ack_after: Vec::new(),
+            own_after: Vec::new(),
+            built_rows: Vec::new(),
+            purged: Vec::new(),
+            carried: Vec::new(),
+            identity: Vec::new(),
+            dirty: false,
+            next_tag: 1,
+            tag_bundle: HashMap::new(),
+            frag_bundle: HashMap::new(),
+            building: BTreeSet::new(),
+            receipts: BTreeMap::new(),
+            typing_sent: HashMap::new(),
+            typing_rx: HashMap::new(),
+            read_receipts,
+            link_previews,
+            stats_built: 0,
+            stats_flow: 0,
+            level: None,
+            last_policy_ms: 0,
+        });
+        self.refresh_contacts();
+        self.refresh_extra_tags();
+        Ok(())
+    }
+
+    /// After an account exists: links, timers, restore own bundles, policy.
+    fn after_account(&mut self) {
+        let Some(live) = self.live.as_ref() else { return };
+        let _ = self.ev.send(Event::AccountReady { display_name: live.account.display_name.clone() });
+        if self.links.is_none() {
+            let lan = self.cfg.lan.clone().unwrap_or_else(|| self.plat.lan_interfaces.list());
+            let mut mc = ManagerConfig::lan(lan);
+            mc.bind = self.cfg.bind;
+            mc.discovery = self.cfg.discovery;
+            mc.rotation = self.cfg.rotation;
+            mc.port = self.cfg.port;
+            let now = self.now();
+            let _guard = self.rt.enter();
+            match LinkManager::start(mc, Box::new(hp_link::rng::OsRng), now) {
+                Ok((h, mut rx)) => {
+                    for p in &self.cfg.peers {
+                        h.add_peer(*p);
+                    }
+                    let me = self.me.clone();
+                    self.rt.spawn(async move {
+                        while let Some(e) = rx.recv().await {
+                            if me.send(EngineInput::Link(e)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    self.links = Some(h);
+                }
+                Err(e) => err(&self.ev, None, ErrorKind::Storage, &format!("links: {e}")),
+            }
+            let me = self.me.clone();
+            self.rt.spawn(async move {
+                let mut t = tokio::time::interval(Duration::from_millis(250));
+                loop {
+                    t.tick().await;
+                    if me.send(EngineInput::Tick).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        // own bundles: re-feed the committed ones, build the rest (crash recovery, §5.2)
+        if let Some(live) = self.live.as_mut() {
+            type Row = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+            let rows: Vec<Row> = {
+                let Ok(mut st) = live.store.conn().prepare("SELECT envelope, bundle, ack_secret_sealed FROM outbox WHERE bundle IS NOT NULL") else { return };
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+            };
+            for (env, b, ack) in rows {
+                let Some(b) = b.and_then(|b| Bundle::decode(&b).ok()) else { continue };
+                let ack = ack.and_then(|s| live.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
+                live.own_after.push((b, ack));
+            }
+            live.dirty = true;
+        }
+        self.policy(true);
+    }
+
+    fn refresh_contacts(&mut self) {
+        let Some(live) = self.live.as_mut() else { return };
+        let rows: Vec<(Vec<u8>, String, i64)> = {
+            let Ok(mut st) = live.store.conn().prepare("SELECT account_id, display_name, provisional FROM contact") else { return };
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+        };
+        let mut known: Vec<Known> = Vec::new();
+        for (acc, name, prov) in rows {
+            let Ok(acc) = <[u8; 32]>::try_from(acc.as_slice()) else { continue };
+            let ver: Option<i64> = live.store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = ?1", [&acc[..]], |r| r.get(0)).ok().flatten();
+            let tag_key = ver.and_then(|v| account::load_aks(&live.store, &acc, v as u64).ok().flatten()).map(|a| SecretBytes::from_array(*a.tag_key.expose_secret()));
+            let route_tag: Option<[u8; 8]> = live.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&acc[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
+            let announced = live.contacts.get(&acc).is_some_and(|c| c.announced);
+            let c = Contact { name: name.clone(), tag_key, route_tag, announced };
+            if prov == 0 && c.tag_key.is_some() && !c.announced {
+                let _ = self.ev.send(Event::ContactAdded { conv: ConvId(conv_of(&acc)), display_name: name });
+            }
+            let announced = announced || (prov == 0 && c.tag_key.is_some());
+            live.contacts.insert(acc, Contact { announced, ..c });
+            known.extend(known_from_manifest(&live.store, &acc));
+        }
+        // joiners: the inviter as known from its bundle until its manifest arrives
+        let joins: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
+            let Ok(mut st) = live.store.conn().prepare("SELECT inviter_account, bundle FROM joining WHERE bundle IS NOT NULL") else { return };
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+        };
+        for (acc, b) in joins {
+            let (Ok(acc), Some(b)) = (<[u8; 32]>::try_from(acc.as_slice()), b) else { continue };
+            if known.iter().any(|k| k.account == acc) {
+                continue;
+            }
+            if let Ok(ib) = hp_wire::InviteBundle::decode(&b)
+                && let (Ok(dik), Ok(pk)) = (XWingPublicKey::from_bytes(&ib.dik_pub), XWingPublicKey::from_bytes(&ib.prekey_pub))
+            {
+                known.push(Known { account: acc, device_id: ib.device_id, dik_pub: dik, spk_id: ib.prekey_id, spk_pub: pk });
+            }
+            let route_tag: Option<[u8; 8]> = live.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&acc[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
+            let c = live.contacts.entry(acc).or_insert(Contact { name: String::new(), tag_key: None, route_tag: None, announced: false });
+            if c.tag_key.is_none() {
+                c.route_tag = route_tag;
+            }
+        }
+        // provisional contacts the inviter has a session with: a Known entry with the claimed
+        // device, keys from the session (only sessions matter for sending)
+        for s in &live.dev.sessions {
+            if s.peer_account != [0; 32] && s.peer_account != live.account.account_id && !known.iter().any(|k| k.account == s.peer_account && k.device_id == s.peer_device) {
+                // placeholder public keys: only used to start a *new* session, which needs the manifest
+                let own = live.dev.dik_public();
+                let (spk_id, spk_pub) = live.dev.spk_public();
+                let _ = own;
+                known.push(Known { account: s.peer_account, device_id: s.peer_device, dik_pub: live.dev.dik_public(), spk_id, spk_pub });
+            }
+        }
+        live.dev.known = known;
+    }
+
+    /// Router extra tags (M3 §5.6): own open invites' invite tags; joiners' LAN bundle and reply tags.
+    fn refresh_extra_tags(&mut self) {
+        let Some(live) = self.live.as_mut() else { return };
+        let mut tags = Vec::new();
+        if let Ok(inv) = account::open_invites(&live.store) {
+            for (_, t, _, _) in inv {
+                tags.push(t);
+            }
+        }
+        let joins: Vec<(Vec<u8>, Vec<u8>, i64)> = {
+            let Ok(mut st) = live.store.conn().prepare("SELECT link_sealed, reply_tag, state FROM joining WHERE state < 4") else { return };
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+        };
+        let mut shared = Vec::new();
+        for (ls, rt, _) in joins {
+            if let Ok(t) = <[u8; 8]>::try_from(rt.as_slice()) {
+                tags.push(t);
+            }
+            if let Some(link) = open_link(&live.store, &ls) {
+                let lt = account::lan_bundle_tag(&SecretBytes::from_array(*link.seed.expose_secret()));
+                tags.push(lt);
+                shared.push(lt);
+            }
+        }
+        let now = self.plat.clock.now_ms();
+        let outs = live.router.step(RIn::SetExtraTags(tags), now, &mut *self.plat.rng);
+        live.handle_router(outs, now, &mut *self.plat.rng);
+        // (g) invite bundles are for every opener: a consumed one is carried on for the others
+        let outs = live.router.step(RIn::SetSharedTags(shared), now, &mut *self.plat.rng);
+        live.handle_router(outs, now, &mut *self.plat.rng);
+    }
+
+    // ---------------------------------------------------------------------------- inputs
+
+    fn input(&mut self, i: EngineInput) {
+        let now = self.now();
+        match i {
+            EngineInput::Command(id, c) => self.command(id, c),
+            EngineInput::Link(e) => self.link(e, now),
+            EngineInput::Tick => self.tick(now),
+            EngineInput::Built(v) => {
+                if let Some(live) = self.live.as_mut() {
+                    for (row, b) in v {
+                        live.stats_built += 1;
+                        live.building.remove(&row);
+                        live.built_rows.push((row, b));
+                    }
+                    live.dirty = true;
+                }
+            }
+            EngineInput::Preview(r) => match r {
+                Ok((url, title, description)) => {
+                    let _ = self.ev.send(Event::PreviewReady { url, title, description });
+                }
+                Err((url, reason)) => {
+                    let _ = self.ev.send(Event::PreviewFailed { url, reason });
+                }
+            },
+        }
+    }
+
+    fn link(&mut self, e: LinkEvent, now: u64) {
+        let Some(live) = self.live.as_mut() else { return };
+        match e {
+            LinkEvent::Up { id, link_secret, metered, .. } => {
+                self.lan_links.insert(id);
+                let outs = live.router.step(RIn::LinkUp { link: id, frame: FrameSize::M, link_secret, uplink: false, metered }, now, &mut *self.plat.rng);
+                live.handle_router(outs, now, &mut *self.plat.rng);
+                let _ = self.ev.send(Event::LinkStateChanged { lan_links: self.lan_links.len() as u32 });
+            }
+            LinkEvent::Down { id, .. } => {
+                live.pace.remove(&id);
+                if self.lan_links.remove(&id) {
+                    let outs = live.router.step(RIn::LinkDown { link: id }, now, &mut *self.plat.rng);
+                    live.handle_router(outs, now, &mut *self.plat.rng);
+                    let _ = self.ev.send(Event::LinkStateChanged { lan_links: self.lan_links.len() as u32 });
+                }
+            }
+            LinkEvent::Frame { id, plain } => {
+                // typing travels in Flow frames on the link, outside the router (V6)
+                if let Ok(Frame::Flow(body)) = Frame::decode(FrameSize::M, &plain[..]) {
+                    if let Some(env) = body.get(..ENVELOPE_LEN) {
+                        let tag = live.next_tag;
+                        live.next_tag += 1;
+                        let evs = live.dev.deliver(tag, env, now, &mut *self.plat.rng);
+                        live.dirty = true;
+                        live.session_events(evs, &self.ev, now);
+                    }
+                    return;
+                }
+                let outs = live.router.step(RIn::Frame { link: id, plaintext: plain.to_vec() }, now, &mut *self.plat.rng);
+                live.handle_router(outs, now, &mut *self.plat.rng);
+            }
+            _ => {}
+        }
+    }
+
+    fn tick(&mut self, now: u64) {
+        self.policy(false);
+        let Some(live) = self.live.as_mut() else { return };
+        let outs = live.router.step(RIn::Tick, now, &mut *self.plat.rng);
+        live.handle_router(outs, now, &mut *self.plat.rng);
+        // diagnostics (HP_NODE_TRACE): every 5 s, per link, why held bundles are not sendable
+        if tracing() && (now / 5000) != (live.last_diag_ms / 5000) {
+            live.last_diag_ms = now;
+            for l in &self.lan_links {
+                let mut c: BTreeMap<&str, usize> = BTreeMap::new();
+                for r in live.router.why_not_all(*l) {
+                    *c.entry(r).or_default() += 1;
+                }
+                trace(format_args!("link {l}: queues {:?}, sendable {:?}, not sendable {c:?}", live.router.queued(*l), live.router.sendable(*l)));
+            }
+        }
+        for l in self.lan_links.iter().copied().collect::<Vec<_>>() {
+            let outs = live.router.step(RIn::Pull { link: l, max_frames: 64 }, now, &mut *self.plat.rng);
+            live.handle_router(outs, now, &mut *self.plat.rng);
+        }
+        live.flush_frames(self.links.as_ref(), now);
+        // delivered receipts, batched (RECEIPT_BATCH)
+        let due: Vec<[u8; 32]> = live.receipts.iter().filter(|(_, (t, _))| now >= t + RECEIPT_BATCH.as_millis() as u64).map(|(k, _)| *k).collect();
+        for peer in due {
+            if let Some((_, ids)) = live.receipts.remove(&peer) {
+                for chunk in ids.chunks(50) {
+                    let mut p = vec![chunk.len() as u8];
+                    for i in chunk {
+                        p.extend_from_slice(i);
+                    }
+                    live.send_obj(&peer, ctype::DELIVERED, p, now, &mut *self.plat.rng);
+                }
+            }
+        }
+        // typing shown at most TYPING_TIMEOUT
+        let gone: Vec<[u8; 32]> = live.typing_rx.iter().filter(|(_, t)| now >= **t + TYPING_TIMEOUT.as_millis() as u64).map(|(k, _)| *k).collect();
+        for p in gone {
+            live.typing_rx.remove(&p);
+            let _ = self.ev.send(Event::Typing { conv: ConvId(conv_of(&p)), on: false });
+        }
+        // the driver tick of M1 D10 (purges, held-back checkpoint), once per second
+        if now / 1000 != live.last_policy_ms / 1000 {
+            live.dev.tick(now);
+            live.dirty = true;
+        }
+    }
+
+    fn policy(&mut self, force: bool) {
+        let now = self.now();
+        let Some(live) = self.live.as_mut() else { return };
+        let (level, reason) = contribution(&self.plat.power.snapshot());
+        if force || live.level != Some(level) || now >= live.last_policy_ms + hp_wire::consts::POLICY_EVAL.as_millis() as u64 {
+            if live.level != Some(level) || force {
+                let outs = live.router.step(RIn::SetContribution(router_level(level)), now, &mut *self.plat.rng);
+                live.handle_router(outs, now, &mut *self.plat.rng);
+                let _ = self.ev.send(Event::ContributionChanged { level, reason: reason.to_string() });
+            }
+            live.level = Some(level);
+            live.last_policy_ms = now;
+        }
+    }
+
+    // ---------------------------------------------------------------------------- commands
+
+    fn command(&mut self, id: CommandId, c: Command) {
+        let now = self.now();
+        if let Command::CreateAccount { display_name } = &c {
+            if self.live.is_some() {
+                return err(&self.ev, Some(id), ErrorKind::AlreadyExists, "an account exists");
+            }
+            match Account::create(&self.cfg.dir, &mut *self.plat.vault, &mut *self.plat.auth, &mut *self.plat.rng, now, display_name) {
+                Ok((store, _)) => match self.load(store) {
+                    Ok(()) => {
+                        if let Some(live) = self.live.as_mut() {
+                            live.dirty = true;
+                        }
+                        self.after_account();
+                    }
+                    Err(e) => err(&self.ev, Some(id), ErrorKind::Storage, &e),
+                },
+                Err(e) => err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}")),
+            }
+            return;
+        }
+        if let Command::FetchPreview { url } = &c {
+            let on = self.live.as_ref().is_some_and(|l| l.link_previews);
+            if !on {
+                return err(&self.ev, Some(id), ErrorKind::NotAllowed, "link previews are off");
+            }
+            let me = self.me.clone();
+            let url = url.clone();
+            let net = self.plat.net.clone();
+            self.rt.spawn(async move {
+                let r = crate::preview::fetch(&url, net).await.map_err(|e| (url.clone(), e.to_string()));
+                let _ = me.send(EngineInput::Preview(r.map(|p| (url, p.0, p.1))));
+            });
+            return;
+        }
+        let Some(live) = self.live.as_mut() else { return err(&self.ev, Some(id), ErrorKind::NoAccount, "no account") };
+        let rng = &mut *self.plat.rng;
+        live.dirty = true;
+        match c {
+            Command::CreateInvite { reusable } => {
+                let kind = if reusable { InviteKind::Reusable } else { InviteKind::SingleUse };
+                match account::create_invite(&mut live.store, &live.account, kind, InviteOptions::default(), now, rng) {
+                    Ok((iid, link)) => {
+                        // the sealed bundle travels on the LAN as fragments on its LAN tag (V8)
+                        if let (Ok(sealed), Ok((_, _, lan))) = (account::invite_bundle_sealed(&live.store, iid), account::invite_tags(&live.store, iid))
+                            && let Ok(frags) = hp_session::device::fragment(0x03, &sealed)
+                        {
+                            for f in frags {
+                                let mut r = OutRow::bare(f);
+                                r.kind = 3;
+                                r.tag0 = Some(lan);
+                                r.expiry_ms = now + outbound::LIFETIME_MS;
+                                live.out.push(r);
+                            }
+                        }
+                        let text = link.to_link().unwrap_or_default();
+                        let _ = self.ev.send(Event::InviteCreated { id: iid, link: text });
+                        self.refresh_extra_tags();
+                    }
+                    Err(e) => err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}")),
+                }
+            }
+            Command::RevokeInvite { id: iid } => {
+                if let Err(e) = account::revoke_invite(&mut live.store, iid, now) {
+                    err(&self.ev, Some(id), ErrorKind::NotFound, &format!("{e:?}"));
+                }
+                self.refresh_extra_tags();
+            }
+            Command::OpenInvite { link } => {
+                let Ok(inv) = Invite::from_link(&link) else { return err(&self.ev, Some(id), ErrorKind::Invalid, "not an invite link") };
+                if inv.account_id == live.account.account_id {
+                    return err(&self.ev, Some(id), ErrorKind::Invalid, "own invite");
+                }
+                let sec = InviteSecrets::derive(&SecretBytes::from_array(*inv.seed.expose_secret()));
+                let reply = if inv.kind == InviteKind::SingleUse {
+                    sec.reply_tag
+                } else {
+                    let mut t = [0u8; 8];
+                    while t == [0; 8] {
+                        rng.fill_bytes(&mut t);
+                    }
+                    t
+                };
+                let Ok(sealed) = live.store.sealer().seal(rng, "joining", "link_sealed", &inv.account_id, link.as_bytes()) else { return };
+                let r = live.store.transaction(|tx, _| {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms) VALUES (?1, ?2, ?3, 1, NULL, ?4)",
+                        params![&inv.account_id[..], sealed, &reply[..], now as i64],
+                    )?;
+                    Ok(())
+                });
+                if r.is_err() {
+                    return err(&self.ev, Some(id), ErrorKind::Storage, "joining");
+                }
+                self.refresh_extra_tags();
+            }
+            Command::AnswerRequest { id: rid, accept } => {
+                if !accept {
+                    let _ = account::decline_request(&mut live.store, &rid.0);
+                    return;
+                }
+                let reply = account::request_reply_tag(&live.store, &rid.0);
+                match account::accept_request(&mut live.store, &rid.0, now, rng) {
+                    Ok((requester, sid, state)) => {
+                        let Ok(reply) = reply else { return err(&self.ev, Some(id), ErrorKind::NotFound, "request") };
+                        live.adopt_session(&requester, &sid, &state, reply, now, rng);
+                    }
+                    Err(e) => err(&self.ev, Some(id), ErrorKind::NotFound, &format!("{e:?}")),
+                }
+                self.refresh_contacts();
+            }
+            Command::Block { conv } | Command::Unblock { conv } => {
+                let _ = conv;
+                err(&self.ev, Some(id), ErrorKind::NotYet, "blocking end to end is M4");
+            }
+            Command::SendText { conv, text, reply_to, preview } => {
+                let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                if text.is_empty() {
+                    return err(&self.ev, Some(id), ErrorKind::Invalid, "empty text");
+                }
+                let (ct, payload) = match (reply_to, preview) {
+                    (_, Some(p)) if live.link_previews => (ctype::TEXT_PREVIEW, view::encode_preview(&text, &p)),
+                    (Some(t), _) => {
+                        let ex = live.excerpt(&conv.0, &t.0);
+                        let mut p = t.0.to_vec();
+                        p.push(ex.len() as u8);
+                        p.extend_from_slice(ex.as_bytes());
+                        p.extend_from_slice(text.as_bytes());
+                        (ctype::REPLY, p)
+                    }
+                    _ => (ctype::TEXT, text.into_bytes()),
+                };
+                let _ = live.send_obj(&peer, ct, payload, now, rng);
+            }
+            Command::React { conv, target, emoji, add } => {
+                let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                if emoji.is_empty() || emoji.len() > 32 {
+                    return err(&self.ev, Some(id), ErrorKind::Invalid, "emoji");
+                }
+                let mut p = target.0.to_vec();
+                p.push(if add { 1 } else { 2 });
+                p.push(emoji.len() as u8);
+                p.extend_from_slice(emoji.as_bytes());
+                live.send_obj(&peer, ctype::REACTION, p, now, rng);
+            }
+            Command::Edit { conv, target, text } => {
+                let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                if !live.own_within(&conv.0, &target.0, now, true) {
+                    return err(&self.ev, Some(id), ErrorKind::NotAllowed, "not own, or older than 24 h");
+                }
+                let mut p = target.0.to_vec();
+                p.extend_from_slice(text.as_bytes());
+                live.send_obj(&peer, ctype::EDIT, p, now, rng);
+            }
+            Command::Delete { conv, target } => {
+                let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                if !live.own_within(&conv.0, &target.0, now, false) {
+                    return err(&self.ev, Some(id), ErrorKind::NotAllowed, "not own");
+                }
+                live.send_obj(&peer, ctype::DELETE, target.0.to_vec(), now, rng);
+            }
+            Command::Forward { from_conv, message, to_conv } => {
+                let Some(peer) = live.peer_of(&to_conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                let own = live.account.account_id;
+                let Ok(Some(item)) = view::item(live.store.conn(), &from_conv.0, &message.0, &own) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "message") };
+                if item.deleted || item.text.is_empty() {
+                    return err(&self.ev, Some(id), ErrorKind::NotAllowed, "nothing to forward");
+                }
+                // a new message: new sent_ms, parents of the target conversation, no reference
+                let _ = match item.preview {
+                    Some(p) => live.send_obj(&peer, ctype::TEXT_PREVIEW, view::encode_preview(&item.text, &p), now, rng),
+                    None => live.send_obj(&peer, ctype::TEXT, item.text.into_bytes(), now, rng),
+                };
+            }
+            Command::MarkRead { conv, up_to } => {
+                let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                let ids = live.mark_read(&conv.0, &up_to.0, now);
+                if live.read_receipts && !ids.is_empty() {
+                    for chunk in ids.chunks(50) {
+                        let mut p = vec![chunk.len() as u8];
+                        for i in chunk {
+                            p.extend_from_slice(i);
+                        }
+                        live.send_obj(&peer, ctype::READ, p, now, rng);
+                    }
+                }
+            }
+            Command::SetTyping { conv, on } => {
+                let Some(peer) = live.peer_of(&conv.0) else { return };
+                // follows the read-receipt setting; rate limited (Q6)
+                if !live.read_receipts {
+                    return;
+                }
+                if on && live.typing_sent.get(&peer).is_some_and(|t| now < t + TYPING_RESEND.as_millis() as u64) {
+                    return;
+                }
+                if on {
+                    live.typing_sent.insert(peer, now);
+                } else {
+                    live.typing_sent.remove(&peer);
+                }
+                if let Some(links) = &self.links {
+                    live.send_typing(&peer, on, now, rng, links);
+                }
+            }
+            Command::SetDisappearing { conv, seconds } => {
+                let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                if seconds != 0 && !(3600..=2_419_200).contains(&seconds) {
+                    return err(&self.ev, Some(id), ErrorKind::Invalid, "timer");
+                }
+                live.send_obj(&peer, ctype::DISAPPEARING, seconds.to_be_bytes().to_vec(), now, rng);
+            }
+            Command::SetSetting(s) => {
+                let (k, v) = match s {
+                    api::Setting::ReadReceipts(b) => {
+                        live.read_receipts = b;
+                        ("read_receipts", vec![u8::from(b)])
+                    }
+                    api::Setting::LinkPreviews(b) => {
+                        live.link_previews = b;
+                        ("link_previews", vec![u8::from(b)])
+                    }
+                    api::Setting::DisappearDefault(s) => ("disappear_default", s.to_be_bytes().to_vec()),
+                    api::Setting::DisplayName(n) => ("display_name", n.into_bytes()),
+                };
+                let _ = live.store.transaction(|tx, _| Ok(tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, v])?));
+            }
+            Command::ListConversations => {
+                let _ = self.ev.send(Event::Conversations(live.conversations()));
+            }
+            Command::Stats => {
+                let outbox: i64 = live.store.conn().query_row("SELECT count(*) FROM outbox", [], |r| r.get(0)).unwrap_or(0);
+                let _ = self.ev.send(Event::Stats { outbox: outbox as u32, built: live.stats_built, flow_sent: live.stats_flow });
+            }
+            Command::LoadMessages { conv, limit } => {
+                let items = live.messages(&conv.0, limit);
+                let _ = self.ev.send(Event::Messages { conv, items });
+            }
+            _ => err(&self.ev, Some(id), ErrorKind::NotYet, "not in M3"),
+        }
+    }
+
+    // ---------------------------------------------------------------------------- commit
+
+    /// One transaction for everything of this iteration (§5.2), then the release: frames to links,
+    /// own bundles to the router, acks, API events; then identity work and bundle building.
+    fn commit_and_release(&mut self) {
+        let now = self.now();
+        let Some(live) = self.live.as_mut() else { return };
+        if !live.dirty && live.out.is_empty() && live.arrivals.is_empty() && live.built_rows.is_empty() && live.purged.is_empty() && live.carried.is_empty() {
+            live.flush_frames(self.links.as_ref(), now);
+            return;
+        }
+        let out = std::mem::take(&mut live.out);
+        let arrivals = std::mem::take(&mut live.arrivals);
+        let built = std::mem::take(&mut live.built_rows);
+        let purged = std::mem::take(&mut live.purged);
+        let carried = std::mem::take(&mut live.carried);
+        let mut fx: Vec<Effect> = std::mem::take(&mut live.extra_fx);
+        let own = live.account.account_id;
+        let rr = live.read_receipts;
+        // graph positions: an arrival can land before messages stored earlier (out-of-order
+        // delivery), so every position from the first arrival's on is rewritten
+        let mut repos: Vec<([u8; 16], Vec<(i64, [u8; 8])>)> = Vec::new();
+        for (conv, ids) in std::mem::take(&mut live.reorder) {
+            let Some(g) = live.dev.graphs.get(&conv) else { continue };
+            let order = g.order();
+            let first = ids.iter().filter_map(|id| order.iter().position(|x| x == id)).min().unwrap_or(order.len());
+            repos.push((conv_of(&conv), order.into_iter().enumerate().skip(first).map(|(i, id)| (i as i64, id)).collect()));
+        }
+        let r = sstore::commit_rows(&mut live.store, &mut live.dev, &out, now, &mut *self.plat.rng, |tx| {
+            for a in &arrivals {
+                let v = view::Arrival { conv: a.conv, id: a.id, sender: a.sender, own_account: own, content: &a.content, graph_pos: a.graph_pos, now_ms: now, read_receipts: rr };
+                fx.extend(view::arrive(tx, &v)?);
+            }
+            for (c, ids) in &repos {
+                for (pos, id) in ids {
+                    tx.execute("UPDATE message SET graph_pos = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND graph_pos != ?1", params![pos, &c[..], &id[..]])?;
+                }
+            }
+            for (row, b) in &built {
+                tx.execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], row])?;
+            }
+            for bid in &purged {
+                tx.execute("DELETE FROM outbox WHERE bundle_id = ?1", [&bid[..]])?;
+            }
+            for bid in &carried {
+                let m: Option<(Vec<u8>, Vec<u8>)> = tx
+                    .query_row("SELECT conv_id, message_id FROM outbox WHERE bundle_id = ?1 AND message_id IS NOT NULL", [&bid[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                if let Some((c, i)) = m
+                    && tx.execute("UPDATE message SET delivery = 1 WHERE conv_id = ?1 AND message_id = ?2 AND delivery < 1", params![&c, &i])? > 0
+                    && let (Ok(conv), Ok(id)) = (c.as_slice().try_into(), i.as_slice().try_into())
+                {
+                    fx.push(Effect::State { conv, id, state: api::Delivery::Carried });
+                }
+            }
+            fx.extend(view::expire(tx, now)?);
+            let _ = own;
+            Ok(())
+        });
+        live.dirty = false;
+        if let Err(e) = r {
+            err(&self.ev, None, ErrorKind::Storage, &format!("commit: {e:?}"));
+            return;
+        }
+        // release
+        for (b, ack) in std::mem::take(&mut live.own_after) {
+            let outs = live.router.step(RIn::Own { bundle: b, ack_secret: ack }, now, &mut *self.plat.rng);
+            live.handle_router(outs, now, &mut *self.plat.rng);
+        }
+        if !built.is_empty() {
+            trace(format_args!("{} own bundles to the router", built.len()));
+        }
+        let nb = built.len();
+        for (row, b) in built {
+            let ack = live.row_ack(row);
+            let outs = live.router.step(RIn::Own { bundle: b, ack_secret: ack }, now, &mut *self.plat.rng);
+            live.handle_router(outs, now, &mut *self.plat.rng);
+        }
+        if nb > 0 {
+            for l in &self.lan_links {
+                trace(format_args!("after own: link queues {:?}, sendable/own {:?}, not sendable: {:?}", live.router.queued(*l), live.router.sendable(*l), live.router.why_not(*l)));
+            }
+        }
+        for (bid, ack) in std::mem::take(&mut live.acks_after) {
+            let outs = live.router.step(RIn::AckProduced { bundle_id: bid, ack_secret: Some(ack) }, now, &mut *self.plat.rng);
+            live.handle_router(outs, now, &mut *self.plat.rng);
+        }
+        for (bid, consumed) in std::mem::take(&mut live.no_ack_after) {
+            let input = if consumed { RIn::AckProduced { bundle_id: bid, ack_secret: None } } else { RIn::DecryptFailed { bundle_id: bid } };
+            let outs = live.router.step(input, now, &mut *self.plat.rng);
+            live.handle_router(outs, now, &mut *self.plat.rng);
+        }
+        for f in fx {
+            live.emit_effect(&f, &self.ev);
+        }
+        for l in self.lan_links.iter().copied().collect::<Vec<_>>() {
+            let outs = live.router.step(RIn::Pull { link: l, max_frames: 64 }, now, &mut *self.plat.rng);
+            live.handle_router(outs, now, &mut *self.plat.rng);
+        }
+        live.flush_frames(self.links.as_ref(), now);
+        // identity work (its own transactions), then bundles to build
+        let ops = std::mem::take(&mut live.identity);
+        let mut refresh = false;
+        for op in ops {
+            refresh |= live.identity_op(op, now, &mut *self.plat.rng, &self.ev);
+        }
+        if refresh {
+            self.refresh_contacts();
+            self.refresh_extra_tags();
+        }
+        self.build_pending(now);
+        if let Some(live) = self.live.as_ref()
+            && (!live.out.is_empty() || live.dirty)
+        {
+            let _ = self.me.send(EngineInput::Tick);
+        }
+    }
+
+    /// Outbox rows without a bundle: compute the address, mint postage off the engine thread.
+    fn build_pending(&mut self, now: u64) {
+        let Some(live) = self.live.as_mut() else { return };
+        type R = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64);
+        let rows: Vec<R> = {
+            let Ok(mut st) = live.store.conn().prepare("SELECT out_id, envelope, to_account, to_device, tag0, ack_secret_sealed, expiry_ms, created_ms FROM outbox WHERE bundle IS NULL ORDER BY out_id") else { return };
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+        };
+        let mut jobs = Vec::new();
+        for (row, env, to_acc, to_dev, tag0, ack, expiry, created) in rows {
+            if live.building.contains(&row) {
+                continue;
+            }
+            let Ok(env) = <[u8; ENVELOPE_LEN]>::try_from(env.as_slice()) else { continue };
+            let tag0 = match tag0.and_then(|t| <[u8; 8]>::try_from(t.as_slice()).ok()) {
+                Some(t) => Some(t),
+                None => to_acc.and_then(|a| <[u8; 32]>::try_from(a.as_slice()).ok()).and_then(|a| live.address(&a, to_dev.and_then(|d| <[u8; 16]>::try_from(d.as_slice()).ok()), now)),
+            };
+            let Some(tag0) = tag0 else { continue };
+            let ack = ack.and_then(|s| live.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
+            let expiry = if expiry > 0 { expiry as u64 } else { created as u64 + outbound::LIFETIME_MS };
+            live.building.insert(row);
+            jobs.push((row, env, tag0, ack, expiry));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        trace(format_args!("building {} bundles", jobs.len()));
+        // postage is CPU-bound (about 0.1–0.4 s per bundle at 22 bits): one blocking task per
+        // bundle, so a burst uses every core
+        for (row, env, tag0, ack, expiry) in jobs {
+            let me = self.me.clone();
+            self.rt.spawn_blocking(move || {
+                let mut rng = hp_link::rng::OsRng;
+                let out: Vec<(i64, Bundle)> = outbound::build(&env, tag0, ack.as_ref(), expiry, POSTAGE_BITS_MSG, &mut rng).map(|b| (row, b)).into_iter().collect();
+                let _ = me.send(EngineInput::Built(out));
+            });
+        }
+    }
+}
+
+fn setting_bool(store: &Store, key: &str, default: bool) -> bool {
+    store.conn().query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.first().copied()).map(|b| b != 0).unwrap_or(default)
+}
+
+fn open_link(store: &Store, sealed: &[u8]) -> Option<Invite> {
+    // the row key is the inviter account, which the caller does not pass: try the stored rows
+    let rows: Vec<Vec<u8>> = {
+        let mut st = store.conn().prepare("SELECT inviter_account FROM joining WHERE link_sealed = ?1").ok()?;
+        st.query_map([sealed], |r| r.get(0)).ok()?.flatten().collect()
+    };
+    let acc = rows.first()?;
+    let text = store.sealer().open("joining", "link_sealed", acc, sealed).ok()?;
+    Invite::from_link(std::str::from_utf8(text.expose_secret()).ok()?).ok()
+}
+
+fn known_from_manifest(store: &Store, acc: &[u8; 32]) -> Vec<Known> {
+    let mut v = Vec::new();
+    let Ok(Some((m, _))) = account::load_manifest(store, acc) else { return v };
+    for d in &m.devices {
+        let Ok(dik) = XWingPublicKey::from_bytes(&d.dik_pub) else { continue };
+        let pk: Option<(u32, Vec<u8>)> = store
+            .conn()
+            .query_row("SELECT spk_id, record FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&acc[..], &d.device_id[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok();
+        let (spk_id, spk_pub) = match pk.and_then(|(id, rec)| hp_wire::PrekeyRecord::decode(&rec).ok().and_then(|r| XWingPublicKey::from_bytes(&r.spk_pub).ok().map(|k| (id, k)))) {
+            Some(x) => x,
+            None => (0, XWingPublicKey::from_bytes(&d.dik_pub).unwrap_or(dik.clone())),
+        };
+        v.push(Known { account: *acc, device_id: d.device_id, dik_pub: dik, spk_id, spk_pub });
+    }
+    v
+}
+
+impl Live {
+    fn peer_of(&self, conv: &[u8; 16]) -> Option<[u8; 32]> {
+        self.contacts.keys().find(|a| conv_of(a) == *conv).copied().or_else(|| {
+            self.store.conn().query_row("SELECT peer_account_id FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok())
+        })
+    }
+
+    fn excerpt(&self, conv: &[u8; 16], target: &[u8; 8]) -> String {
+        let own = self.account.account_id;
+        let t = view::item(self.store.conn(), conv, target, &own).ok().flatten().map(|i| i.text).unwrap_or_default();
+        let mut e = String::new();
+        for ch in t.chars() {
+            if e.len() + ch.len_utf8() > 64 {
+                break;
+            }
+            e.push(ch);
+        }
+        e
+    }
+
+    fn own_within(&self, conv: &[u8; 16], target: &[u8; 8], now: u64, window: bool) -> bool {
+        let r: Option<(Vec<u8>, i64, i64)> = self
+            .store
+            .conn()
+            .query_row("SELECT sender_account_id, sent_ms, deleted FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &target[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .ok();
+        r.is_some_and(|(s, t, d)| s == self.account.account_id[..] && d == 0 && (!window || now.saturating_sub(t as u64) <= hp_wire::consts::EDIT_WINDOW.as_millis() as u64))
+    }
+
+    /// The tag to address a contact's device (or its account, for chunks), or its interim route tag.
+    fn address(&self, acc: &[u8; 32], dev: Option<[u8; 16]>, now: u64) -> Option<[u8; 8]> {
+        let c = self.contacts.get(acc)?;
+        match (&c.tag_key, dev) {
+            (Some(k), Some(d)) => Some(outbound::device_tag(k, &d, now)),
+            (Some(k), None) => Some(hp_crypto::tag(k, hp_crypto::TagKind::Account, outbound::epoch_of(now))),
+            (None, _) => c.route_tag,
+        }
+    }
+
+    fn row_ack(&self, row: i64) -> Option<[u8; 16]> {
+        let (env, s): (Vec<u8>, Option<Vec<u8>>) = self.store.conn().query_row("SELECT envelope, ack_secret_sealed FROM outbox WHERE out_id = ?1", [row], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+        let s = s?;
+        let v = self.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()?;
+        <[u8; 16]>::try_from(v.expose_secret()).ok()
+    }
+
+    /// Sends a content object to `peer`; its envelopes become outbox rows of this iteration.
+    fn send_obj(&mut self, peer: &[u8; 32], ct: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> Option<[u8; 8]> {
+        let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
+        let c = ContentObject { ctype: ct, sent_ms: now, parents, payload };
+        let evs = self.dev.send_content(peer, &c, now, rng).ok()?;
+        self.dirty = true;
+        let conv = conv_of(peer);
+        let mut mid = None;
+        let mut i = 0;
+        while i < evs.len() {
+            match &evs[i] {
+                SEv::Msg { id, content, .. } => {
+                    mid = Some(*id);
+                    let pos = self.dev.graphs.get(peer).map(|g| g.order().iter().position(|x| x == id).unwrap_or(0) as i64).unwrap_or(0);
+                    self.arrivals.push(Arrived { conv, id: *id, sender: self.account.account_id, graph_pos: pos, content: content.clone() });
+                }
+                SEv::Emit { envelope, to } => {
+                    let ack = match evs.get(i + 1) {
+                        Some(SEv::Ack { tag: None, ack }) => Some(*ack),
+                        _ => None,
+                    };
+                    let to_acc = to.and_then(|d| self.dev.known.iter().find(|k| k.device_id == d).map(|k| k.account)).or(Some(*peer));
+                    self.out.push(OutRow {
+                        envelope: *envelope,
+                        to_account: to_acc,
+                        to_device: *to,
+                        kind: 0,
+                        conv_id: Some(conv),
+                        message_id: mid,
+                        ack_secret: ack,
+                        tag0: None,
+                        expiry_ms: now + outbound::LIFETIME_MS,
+                    });
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        mid
+    }
+
+    fn send_typing(&mut self, peer: &[u8; 32], on: bool, now: u64, rng: &mut dyn CryptoRng, links: &ManagerHandle) {
+        let Some(k) = self.contacts.get(peer).and_then(|c| c.tag_key.as_ref()) else { return };
+        let devs: Vec<[u8; 16]> = self.dev.known.iter().filter(|x| &x.account == peer).map(|x| x.device_id).collect();
+        let tags: Vec<[u8; 8]> = devs.iter().map(|d| outbound::device_tag(k, d, now)).collect();
+        let targets = self.router.links_for_tags(&tags);
+        if targets.is_empty() {
+            return; // no live flow: dropped, never a bundle (HLD §6.5)
+        }
+        let c = ContentObject { ctype: ctype::TYPING, sent_ms: now, parents: Vec::new(), payload: vec![u8::from(on)] };
+        let Ok(evs) = self.dev.send_ephemeral(peer, &c, now, rng) else { return };
+        self.dirty = true;
+        for e in evs {
+            if let SEv::Emit { envelope, .. } = e
+                && let Ok(pt) = Frame::Flow(envelope.to_vec()).encode(FrameSize::M)
+                && let Ok(pt) = <[u8; FRAME_M_PLAIN]>::try_from(pt.as_slice())
+            {
+                for l in &targets {
+                    links.send(*l, Box::new(pt));
+                    self.stats_flow += 1;
+                }
+            }
+        }
+    }
+
+    fn mark_read(&mut self, conv: &[u8; 16], up_to: &[u8; 8], now: u64) -> Vec<[u8; 8]> {
+        let own = self.account.account_id;
+        let pos: i64 = self.store.conn().query_row("SELECT graph_pos FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &up_to[..]], |r| r.get(0)).unwrap_or(-1);
+        let timer: Option<i64> = self.store.conn().query_row("SELECT disappearing_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get(0)).ok().flatten();
+        let mut ids = Vec::new();
+        let r = self.store.transaction(|tx, _| {
+            let rows: Vec<Vec<u8>> = {
+                let mut st = tx.prepare("SELECT message_id FROM message WHERE conv_id = ?1 AND sender_account_id != ?2 AND read_ms IS NULL AND graph_pos <= ?3 AND content_type IN (1, 2, 11)")?;
+                let it = st.query_map(params![&conv[..], &own[..], pos], |r| r.get(0))?;
+                it.collect::<Result<_, _>>()?
+            };
+            for id in rows {
+                tx.execute(
+                    "UPDATE message SET read_ms = ?1, expires_ms = CASE WHEN ?2 > 0 THEN ?1 + ?2 * 1000 ELSE expires_ms END WHERE conv_id = ?3 AND message_id = ?4",
+                    params![now as i64, timer.unwrap_or(0), &conv[..], &id],
+                )?;
+                if let Ok(i) = <[u8; 8]>::try_from(id.as_slice()) {
+                    ids.push(i);
+                }
+            }
+            Ok(())
+        });
+        if r.is_err() {
+            return Vec::new();
+        }
+        ids
+    }
+
+    /// Router outputs: frames go out after the commit; bundles for us go to the session layer.
+    fn handle_router(&mut self, outs: Vec<ROut>, now: u64, rng: &mut dyn CryptoRng) {
+        for o in outs {
+            match o {
+                ROut::Frame { link, plaintext } => self.frames.push((link, plaintext)),
+                ROut::ToSession { envelope, bundle_id, .. } => {
+                    trace(format_args!("bundle to the session layer"));
+                    let tag = self.next_tag;
+                    self.next_tag += 1;
+                    self.tag_bundle.insert(tag, bundle_id);
+                    if let Ok(Envelope::Fragment(f)) = Envelope::decode(&envelope[..]) {
+                        self.frag_bundle.insert((f.object_id, f.index), bundle_id);
+                    }
+                    let evs = self.dev.deliver(tag, &envelope[..], now, rng);
+                    self.dirty = true;
+                    // answer the router for every delivered bundle (after the commit): consumed
+                    // ones with their ack secret (or none: chunks, fragments), failed ones are kept
+                    let consumed = evs.iter().any(|e| matches!(e, SEv::Recv { tag: t, result } if *t == tag && matches!(*result, "ok" | "held" | "dup")));
+                    let has_ack = evs.iter().any(|e| matches!(e, SEv::Ack { tag: Some(t), .. } if *t == tag));
+                    if !has_ack {
+                        self.no_ack_after.push((bundle_id, consumed));
+                    }
+                    // events go to the API through the commit's effects; typing uses no channel
+                    self.pending_session(evs, now);
+                }
+                ROut::Event(RouteEvent::Transfer { bundle_id, .. }) => self.carried.push(bundle_id),
+                ROut::Event(RouteEvent::Purged { bundle_id }) => self.purged.push(bundle_id),
+                ROut::Event(RouteEvent::Refused { reason, .. }) => trace(format_args!("router refused a bundle: {reason}")),
+                ROut::Event(_) => {}
+            }
+        }
+    }
+
+    fn pending_session(&mut self, evs: Vec<SEv>, now: u64) {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        self.session_events(evs, &tx, now);
+    }
+
+    /// The session layer's events.
+    fn session_events(&mut self, evs: Vec<SEv>, api_ev: &mpsc::UnboundedSender<Event>, now: u64) {
+        let own = self.account.account_id;
+        for e in evs {
+            match e {
+                SEv::Msg { conv, id, content } => {
+                    let Ok(obj) = ContentObject::decode(&content) else { continue };
+                    let sender = self.dev.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|n| n.sender_account).unwrap_or(conv);
+                    if sender == own {
+                        continue;
+                    }
+                    let c = conv_of(&conv);
+                    let pos = self.dev.graphs.get(&conv).map(|g| g.order().iter().position(|x| *x == id).unwrap_or(0) as i64).unwrap_or(0);
+                    self.reorder.entry(conv).or_default().push(id);
+                    if obj.ctype >= ctype::MANIFEST {
+                        self.identity.push(IdOp::Control(conv, obj.ctype, obj.payload.clone()));
+                        continue;
+                    }
+                    if view::is_shown(obj.ctype) {
+                        let r = self.receipts.entry(conv).or_insert((now, Vec::new()));
+                        r.1.push(id);
+                    }
+                    self.arrivals.push(Arrived { conv: c, id, sender, graph_pos: pos, content });
+                }
+                SEv::Ack { tag: Some(t), ack } => {
+                    if let Some(b) = self.tag_bundle.get(&t) {
+                        self.acks_after.push((*b, ack));
+                    }
+                }
+                SEv::FragmentAck { object_id, index, ack } => {
+                    if let Some(b) = self.frag_bundle.get(&(object_id, index)) {
+                        self.acks_after.push((*b, ack));
+                    }
+                }
+                SEv::ContactRequest { request } => self.identity.push(IdOp::Request(request)),
+                SEv::InviteBundle { sealed } => self.identity.push(IdOp::Bundle(sealed)),
+                SEv::PeerAck { account, .. } => self.identity.push(IdOp::PeerAck(account)),
+                SEv::Ephemeral { account, content, .. } => {
+                    if let Ok(o) = ContentObject::decode(&content)
+                        && o.ctype == ctype::TYPING
+                    {
+                        let on = o.payload.first() == Some(&1);
+                        if on {
+                            self.typing_rx.insert(account, now);
+                        } else {
+                            self.typing_rx.remove(&account);
+                        }
+                        let _ = api_ev.send(Event::Typing { conv: ConvId(conv_of(&account)), on });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn emit_effect(&self, f: &Effect, ev: &mpsc::UnboundedSender<Event>) {
+        let own = self.account.account_id;
+        match f {
+            Effect::New { conv, id, own: mine } => {
+                if let Ok(Some(item)) = view::item(self.store.conn(), conv, id, &own) {
+                    let _ = ev.send(if *mine { Event::MessageChanged { conv: ConvId(*conv), item } } else { Event::MessageReceived { conv: ConvId(*conv), item } });
+                }
+            }
+            Effect::Changed { conv, id } => {
+                if let Ok(Some(item)) = view::item(self.store.conn(), conv, id, &own) {
+                    let _ = ev.send(Event::MessageChanged { conv: ConvId(*conv), item });
+                }
+            }
+            Effect::State { conv, id, state } => {
+                let _ = ev.send(Event::MessageStateChanged { conv: ConvId(*conv), id: MessageId(*id), state: *state });
+            }
+        }
+    }
+
+    fn flush_frames(&mut self, links: Option<&ManagerHandle>, now: u64) {
+        let Some(l) = links else {
+            self.frames.clear();
+            return;
+        };
+        let burst = f64::from(hp_wire::consts::TOKEN_BURST);
+        let rate = f64::from(hp_wire::consts::TOKEN_RATE_M);
+        let mut n = 0;
+        for (link, pt) in std::mem::take(&mut self.frames) {
+            let p = self.pace.entry(link).or_insert(Pace { tokens: burst, at_ms: now, queue: Default::default() });
+            p.queue.push_back(pt);
+        }
+        for (link, p) in self.pace.iter_mut() {
+            p.tokens = (p.tokens + now.saturating_sub(p.at_ms) as f64 * rate / 1000.0).min(burst);
+            p.at_ms = now;
+            while let Some(front) = p.queue.front() {
+                let bundles = match Frame::decode(FrameSize::M, front) {
+                    Ok(Frame::Bundles(_, b)) => 1.0 + f64::from(u8::from(b.is_some())),
+                    _ => 0.0,
+                };
+                if bundles > p.tokens {
+                    break;
+                }
+                p.tokens -= bundles;
+                let Some(pt) = p.queue.pop_front() else { break };
+                if let Ok(x) = <[u8; FRAME_M_PLAIN]>::try_from(pt.as_slice()) {
+                    l.send(*link, Box::new(x));
+                    n += 1;
+                }
+            }
+        }
+        if n > 0 {
+            trace(format_args!("{n} frames to links"));
+        }
+    }
+
+    /// A session created by `hp-identity` (an accepted request): into the device, the contact's
+    /// interim route (its reply tag), and the acknowledgement.
+    fn adopt_session(&mut self, requester: &[u8; 32], sid: &[u8; 16], state: &[u8], reply: [u8; 8], now: u64, rng: &mut dyn CryptoRng) {
+        let Ok(mut s) = hp_session::state::decode(state) else { return };
+        s.peer_account = *requester;
+        self.dev.insert_session(s);
+        let _ = self.store.transaction(|tx, _| {
+            tx.execute("INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, ?3)", params![&requester[..], &reply[..], (now + 7 * 86_400_000) as i64])?;
+            Ok(())
+        });
+        if let Ok(Some(env)) = self.dev.send_ack(sid, now, rng) {
+            let mut r = OutRow::bare(env);
+            r.tag0 = Some(reply);
+            r.expiry_ms = now + outbound::LIFETIME_MS;
+            self.out.push(r);
+        }
+        self.dirty = true;
+    }
+
+    /// Sends this account's manifest, prekey record and address key set to `peer` (M1a §6.9).
+    fn send_identity(&mut self, peer: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
+        let own = self.account.account_id;
+        if let Ok(Some((_, bytes))) = account::load_manifest(&self.store, &own) {
+            self.send_obj(peer, ctype::MANIFEST, bytes, now, rng);
+        }
+        if let Ok(rec) = account::own_prekey_record(&self.store) {
+            self.send_obj(peer, ctype::PREKEY, rec, now, rng);
+        }
+        if let Ok(aks) = account::own_aks(&self.store, &self.account)
+            && let Ok(b) = aks.encode()
+        {
+            self.send_obj(peer, ctype::ADDRESS_KEY_SET, b, now, rng);
+        }
+    }
+
+    /// Identity work after the commit (it uses its own transactions). Returns whether contacts or
+    /// tags changed.
+    fn identity_op(&mut self, op: IdOp, now: u64, rng: &mut dyn CryptoRng, ev: &mpsc::UnboundedSender<Event>) -> bool {
+        trace(format_args!(
+            "identity op {}",
+            match &op {
+                IdOp::Request(_) => "request".to_string(),
+                IdOp::Bundle(_) => "invite bundle".to_string(),
+                IdOp::PeerAck(_) => "peer ack".to_string(),
+                IdOp::Control(_, c, _) => format!("control {c:#04x}"),
+            }
+        ));
+        match op {
+            IdOp::Request(bytes) => {
+                let mut orng = hp_link::rng::OsRng;
+                let mut opener = InviteOpener { now_ms: now, rng: &mut orng };
+                let r = account::process_request(&mut self.store, &self.account, &bytes, &mut opener, now, rng);
+                trace(format_args!("request outcome {:?}", r.as_ref().map(|(o, _)| match o {
+                    RequestOutcome::Dropped(w) => format!("dropped {w}"),
+                    RequestOutcome::AcceptedProvisional { .. } => "accepted".into(),
+                    other => format!("{other:?}").chars().take(40).collect(),
+                }).map_err(|e| format!("{e:?}"))));
+                match r {
+                    Ok((RequestOutcome::AcceptedProvisional { requester_id, session_id, ack }, _)) => {
+                        let state: Option<Vec<u8>> = self
+                            .store
+                            .conn()
+                            .query_row("SELECT state_sealed FROM session WHERE session_id = ?1", [&session_id[..]], |r| r.get(0))
+                            .ok()
+                            .and_then(|s: Vec<u8>| self.store.sealer().open("session", "state_sealed", &session_id, &s).ok().map(|v| v.expose_secret().to_vec()));
+                        let reply = account::origin_invite(&self.store, &requester_id).ok().flatten().and_then(|iid| account::invite_tags(&self.store, iid).ok()).map(|t| t.1);
+                        if let (Some(state), Some(reply)) = (state, reply) {
+                            if let Ok(mut s) = hp_session::state::decode(&state) {
+                                s.peer_account = requester_id;
+                                self.dev.insert_session(s);
+                            }
+                            let _ = self.store.transaction(|tx, _| {
+                                tx.execute("INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, ?3)", params![&requester_id[..], &reply[..], (now + 7 * 86_400_000) as i64])?;
+                                Ok(())
+                            });
+                            if let Ok(env) = <[u8; ENVELOPE_LEN]>::try_from(ack.as_slice()) {
+                                let mut r = OutRow::bare(env);
+                                r.tag0 = Some(reply);
+                                r.expiry_ms = now + outbound::LIFETIME_MS;
+                                self.out.push(r);
+                            }
+                            self.dirty = true;
+                        }
+                        true
+                    }
+                    Ok((RequestOutcome::ResendAck(ack), _)) => {
+                        let _ = ack;
+                        false
+                    }
+                    Ok((RequestOutcome::Stored { request_id, .. }, _)) => {
+                        let name: String = self.store.conn().query_row("SELECT display_name FROM request WHERE request_id = ?1", [&request_id[..]], |r| r.get(0)).unwrap_or_default();
+                        let _ = ev.send(Event::ContactRequest { id: api::RequestId(request_id), display_name: name });
+                        false
+                    }
+                    _ => false,
+                }
+            }
+            IdOp::Bundle(sealed) => {
+                let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = {
+                    let Ok(mut st) = self.store.conn().prepare("SELECT inviter_account, link_sealed, reply_tag FROM joining WHERE state = 1") else { return false };
+                    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+                };
+                for (acc, ls, reply) in rows {
+                    let Some(link) = open_link(&self.store, &ls) else { continue };
+                    let ob = match account::open_link_bundle(&link, &sealed, now) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            trace(format_args!("bundle does not open: {e:?}"));
+                            continue;
+                        }
+                    };
+                    let Ok(reply) = <[u8; 8]>::try_from(reply.as_slice()) else { continue };
+                    self.send_request(&link, &ob.bundle, reply, now, rng);
+                    let _ = self.store.transaction(|tx, _| {
+                        tx.execute("UPDATE joining SET state = 2, bundle = ?1 WHERE inviter_account = ?2", params![ob.bundle.encode().unwrap_or_default(), &acc])?;
+                        let sec = InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret()));
+                        tx.execute("INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, ?3)", params![&acc, &sec.invite_tag[..], (now + 7 * 86_400_000) as i64])?;
+                        Ok(())
+                    });
+                    return true;
+                }
+                false
+            }
+            IdOp::PeerAck(acc) => {
+                let st: Option<i64> = self.store.conn().query_row("SELECT state FROM joining WHERE inviter_account = ?1", [&acc[..]], |r| r.get(0)).ok();
+                if st == Some(2) {
+                    let _ = self.store.transaction(|tx, _| Ok(tx.execute("UPDATE joining SET state = 3 WHERE inviter_account = ?1", [&acc[..]])?));
+                    self.send_identity(&acc, now, rng);
+                    return true;
+                }
+                false
+            }
+            IdOp::Control(peer, ct, bytes) => {
+                match ct {
+                    ctype::MANIFEST => {
+                        if account::contact_state(&self.store, &peer).ok().flatten() == Some(true) {
+                            if let Ok(Ok(())) = account::confirm_provisional(&mut self.store, &peer, &bytes, now) {
+                                self.send_identity(&peer, now, rng);
+                            }
+                        } else {
+                            let _ = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now);
+                        }
+                    }
+                    ctype::PREKEY => {
+                        let _ = account::accept_prekey(&mut self.store, &peer, &bytes, now);
+                    }
+                    ctype::ADDRESS_KEY_SET => {
+                        if let Ok(aks) = AddressKeySet::decode(&bytes) {
+                            let name = self.contacts.get(&peer).map(|c| c.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| {
+                                let b: Option<Vec<u8>> = self.store.conn().query_row("SELECT bundle FROM joining WHERE inviter_account = ?1", [&peer[..]], |r| r.get(0)).ok().flatten();
+                                b.and_then(|b| hp_wire::InviteBundle::decode(&b).ok()).map(|ib| String::from_utf8_lossy(&ib.name).into_owned()).unwrap_or_else(|| "contact".into())
+                            });
+                            let _ = account::add_contact(&mut self.store, &peer, &name, &aks, now, rng);
+                            let _ = self.store.transaction(|tx, _| {
+                                tx.execute("UPDATE joining SET state = 4 WHERE inviter_account = ?1", [&peer[..]])?;
+                                Ok(())
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+        }
+    }
+
+    /// The joiner's request (M1a §6.4–§6.6): a real setup in invite mode, sent as fragments to the
+    /// invite tag.
+    fn send_request(&mut self, link: &Invite, b: &hp_wire::InviteBundle, reply: [u8; 8], now: u64, rng: &mut dyn CryptoRng) {
+        let sec = InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret()));
+        let reusable = link.kind == InviteKind::Reusable;
+        let body = RequestBody {
+            requester_id: self.account.account_id,
+            name: self.account.display_name.as_bytes().to_vec(),
+            reply_tag: if reusable { reply } else { [0; 8] },
+            access_mac: None,
+            tokens: if reusable { hp_identity::lanes::make_tokens(&[], &self.account.account_id, &link.account_id, rng) } else { Vec::new() },
+        };
+        let Ok(body) = body.encode(link.kind) else { return };
+        let Ok(body_arr) = <[u8; hp_wire::consts::REQUEST_BODY_LEN]>::try_from(body.as_slice()) else { return };
+        let (Ok(spk), Ok(dik_b)) = (XWingPublicKey::from_bytes(&b.prekey_pub), XWingPublicKey::from_bytes(&b.dik_pub)) else { return };
+        let to = SetupTo { mode: SetupMode::Invite, peer_account: link.account_id, peer_device: b.device_id, spk_id: b.prekey_id, spk: &spk, dik_b: &dik_b, psk: Some(&sec.psk), body: Some(&body_arr) };
+        let Ok(keys) = Account::load(&self.store) else { return };
+        let Ok((sess, setup_bytes, setup_secret)) = setup::initiate_full(&self.account.account_id, &self.account.device.device_id, &keys.device.dik, &to, None, now, rng, &mut NoTrace) else { return };
+        let w = if reusable { b.min_work } else { 0 };
+        let Ok((req, _)) = build_request(link.kind, sec.invite_tag, w, setup_bytes) else { return };
+        let oid = {
+            let k = hp_crypto::derive_key::<8>(&hp_crypto::labels::SESSION_OBJECT_ID, &req);
+            *k.expose_secret()
+        };
+        let Ok(frags) = hp_session::device::fragment(0x02, &req) else { return };
+        for (i, f) in frags.into_iter().enumerate() {
+            let mut r = OutRow::bare(f);
+            r.kind = 2;
+            r.tag0 = Some(sec.invite_tag);
+            r.ack_secret = Some(setup::fragment_ack(&setup_secret, i as u8));
+            r.expiry_ms = now + outbound::LIFETIME_MS;
+            self.out.push(r);
+        }
+        let _ = oid;
+        self.dev.insert_session(sess);
+        self.dirty = true;
+    }
+
+    fn conversations(&self) -> Vec<ConversationItem> {
+        let mut v = Vec::new();
+        for (acc, c) in &self.contacts {
+            if !c.announced {
+                continue;
+            }
+            let conv = conv_of(acc);
+            let last: i64 = self.store.conn().query_row("SELECT coalesce(max(sent_ms), 0) FROM message WHERE conv_id = ?1", [&conv[..]], |r| r.get(0)).unwrap_or(0);
+            let ds: Option<i64> = self.store.conn().query_row("SELECT disappearing_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get(0)).ok().flatten();
+            v.push(ConversationItem { conv: ConvId(conv), display_name: c.name.clone(), disappear_s: ds.unwrap_or(0) as u32, last_ms: last as u64 });
+        }
+        v
+    }
+
+    fn messages(&self, conv: &[u8; 16], limit: u32) -> Vec<api::MessageItem> {
+        let own = self.account.account_id;
+        let ids: Vec<Vec<u8>> = {
+            let Ok(mut st) = self.store.conn().prepare("SELECT message_id FROM message WHERE conv_id = ?1 AND content_type IN (1, 2, 11) ORDER BY graph_pos DESC, sent_ms DESC LIMIT ?2") else { return Vec::new() };
+            st.query_map(params![&conv[..], i64::from(limit)], |r| r.get(0)).map(|it| it.flatten().collect()).unwrap_or_default()
+        };
+        let mut out: Vec<api::MessageItem> = ids.iter().filter_map(|i| <[u8; 8]>::try_from(i.as_slice()).ok()).filter_map(|i| view::item(self.store.conn(), conv, &i, &own).ok().flatten()).collect();
+        out.reverse();
+        out
+    }
+}

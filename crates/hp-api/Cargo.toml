@@ -1,0 +1,12 @@
+[package]
+name = "hp-api"
+description = "The only crate the Hushpeer UI imports: commands, events, start (HLD §15; docs/spec/M3-link-node-api.md §7)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hp-node = { workspace = true }
+hp-platform = { workspace = true }
+hp-link = { workspace = true }

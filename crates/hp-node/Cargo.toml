@@ -1,0 +1,31 @@
+[package]
+name = "hp-node"
+description = "Hushpeer node: runtime, drivers of session, routing and store, policy engine, link-preview fetcher (HLD §15; docs/spec/M3-link-node-api.md §5)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+# Test-only: the link tap (M3 spec §2.8).
+tap = ["hp-link/tap"]
+
+[dependencies]
+hp-wire = { workspace = true }
+hp-crypto = { workspace = true }
+hp-platform = { workspace = true }
+hp-store = { workspace = true }
+hp-identity = { workspace = true }
+hp-session = { workspace = true, features = ["store", "opener"] }
+hp-route = { workspace = true }
+hp-link = { workspace = true }
+tokio = { workspace = true }
+rand_core = { workspace = true }
+zeroize = { workspace = true }
+rustls = { workspace = true }
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+hp-crypto = { workspace = true, features = ["test-rng"] }
+hp-store = { workspace = true, features = ["insecure-plain-for-tests"] }
