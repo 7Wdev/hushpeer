@@ -97,10 +97,32 @@ Unicode ignores isolated text when it looks for a paragraph's first letter.
 ### 4. The composer (`smart_input.rs`)
 
 The composer lays out text exactly like the bubble (same line breaking, direction, isolation,
-alignment), so what you type is what is sent. The caret stands at the visual edge of the
-character it belongs to; Left and Right follow the direction of the text under the caret; Up and
-Down keep the horizontal position; Backspace removes one diacritic at a time; arrows and Delete
-move over a letter with all its marks. It grows to 6 lines, then scrolls with a scrollbar.
+alignment), so what you type is what is sent. It grows line by line, then scrolls with a
+scrollbar. Backspace removes one diacritic at a time; Delete removes a letter with all its marks.
+
+**The caret belongs to a character** (`Affinity`). Where runs of different directions meet, one
+offset has two places on screen; the caret stands next to the character it belongs to:
+
+- after typing or Backspace, the character before it (where the next Backspace acts): deleting
+  from the end of "madam" inside an Arabic sentence keeps the caret at the end of "madam";
+- after Delete, the character after it;
+- after a click, the character clicked, on the clicked side;
+- after Home, the first character of the line; after End, the last;
+- at a soft wrap, a caret that belongs to the character before stays at the end of the line.
+
+**Spaces and punctuation just typed stay with the word before them** (`Affinity::Typed`,
+`typed_run_end`): typing "hello " inside an Arabic sentence lays the trailing space out on the
+far side of the screen (it takes the paragraph's direction), but the caret stays at the end of
+"hello", where the next English letter appears; it follows the space only once a letter of the
+other direction is typed.
+
+**Left and Right move visually** (`visual_step`): each press crosses exactly one character on
+screen in the arrow's direction, through runs of either direction, and continues on the next or
+previous line at a line's end. Up and Down keep the horizontal position; Ctrl+arrows move by
+words in the direction of the text under the caret.
+
+**Direction flag**: in a line that mixes directions, a small flag on top of the caret points
+the way the run it belongs to is written, which is where the next letter of that run will go.
 
 ## Diacritics
 
@@ -134,5 +156,6 @@ message.
   Uyghur, Dhivehi, Syriac, N'Ko) fall back to word balance.
 - The labelled set is small (86 messages) and written by the implementor; a larger, native-speaker
   labelled set would give a better estimate.
-- Caret movement is logical within runs, chosen by the direction under the caret; at run
-  boundaries it can jump, as in most editors.
+- The composer cannot know the keyboard's language, so after spaces typed at a run boundary the
+  caret assumes the run continues; the first letter typed in the other direction appears on the
+  far side and the caret follows it.
