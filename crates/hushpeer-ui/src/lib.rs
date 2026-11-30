@@ -77,14 +77,10 @@ pub enum FontRole {
 #[derive(Clone, Debug)]
 pub struct FontTable {
     families: HashMap<(ScriptKind, FontRole), SharedString>,
-    /// Bundled Barlow Black Italic (Slant, 3D Pop, Wave).
+    /// Bundled Barlow Black Italic (Latin Slant, 3D Pop, Wave).
     latin_poster: SharedString,
-    /// Bundled Bricolage Grotesque ExtraBold (Neon, Ribbon, Glitch).
+    /// Bundled Bricolage Grotesque ExtraBold (Latin Ribbon).
     latin_display: SharedString,
-    /// Rounded chunky face (Sticker, Rainbow).
-    latin_chunky: SharedString,
-    /// Condensed heavy face (Retro), also used for Cyrillic and Greek when it covers them.
-    latin_retro: SharedString,
 }
 
 impl FontTable {
@@ -242,10 +238,6 @@ fn find_installed_font(names: &[String], candidates: &[&str]) -> Option<SharedSt
     None
 }
 
-fn pick_system_font(names: &[String], candidates: &[&str], fallback: &str) -> SharedString {
-    find_installed_font(names, candidates).unwrap_or_else(|| fallback.to_string().into())
-}
-
 /// Builds the styled-text font table from the installed font names.
 pub fn build_font_table(names: &[String], funky: &str, brand: &str) -> FontTable {
     let mut families = HashMap::new();
@@ -265,16 +257,6 @@ pub fn build_font_table(names: &[String], funky: &str, brand: &str) -> FontTable
         families,
         latin_poster: funky.to_string().into(),
         latin_display: brand.to_string().into(),
-        latin_chunky: pick_system_font(
-            names,
-            &["Cooper Black", "Showcard Gothic", "Arial Rounded MT Bold", "Segoe UI Black", "Inter Black"],
-            brand,
-        ),
-        latin_retro: pick_system_font(
-            names,
-            &["Impact", "Haettenschweiler", "Arial Black", "Inter Display Black"],
-            funky,
-        ),
     }
 }
 
@@ -308,8 +290,151 @@ pub const fn style_typography(style: FunkyStyle) -> (FontRole, FontWeight, bool)
     }
 }
 
+/// A bundled styled-text font (`assets/fonts/fx/`, built by `build.py` there from SIL OFL
+/// sources, see `PROVENANCE.md`). `latin_ink` is the height of its Latin capitals and
+/// `script_ink` that of its own script's letters (Hebrew, Arabic), as fractions of the em,
+/// both measured by `build.py`.
+pub struct BundledFxFont {
+    pub family: &'static str,
+    pub bytes: &'static [u8],
+    pub latin_ink: f32,
+    pub script_ink: f32,
+}
+
+macro_rules! fx_font_file {
+    ($family:literal, $file:literal, $latin:literal, $script:literal) => {
+        BundledFxFont {
+            family: $family,
+            bytes: include_bytes!(concat!("../assets/fonts/fx/", $file)),
+            latin_ink: $latin,
+            script_ink: $script,
+        }
+    };
+}
+
+/// The bundled styled-text fonts. One matched family per style for Latin, Cyrillic, Hebrew and
+/// Arabic, so a style has the same vibe on every platform and in every one of those scripts.
+pub const BUNDLED_FX_FONTS: [BundledFxFont; 18] = [
+    fx_font_file!("Hushpeer Poster Italic", "HushpeerPosterItalic.ttf", 0.700, 0.571),
+    fx_font_file!("Hushpeer Poster Arabic", "HushpeerPosterArabic.ttf", 0.720, 0.760),
+    fx_font_file!("Hushpeer Round", "HushpeerRound.ttf", 0.700, 0.571),
+    fx_font_file!("Hushpeer Bubble", "HushpeerBubble.ttf", 0.691, 0.586),
+    fx_font_file!("Hushpeer Bubble Arabic", "HushpeerBubbleArabic.ttf", 0.617, 0.678),
+    fx_font_file!("Hushpeer Brush", "HushpeerBrush.ttf", 0.848, 0.848),
+    fx_font_file!("Hushpeer Brush Hebrew", "HushpeerBrushHebrew.ttf", 0.782, 0.604),
+    fx_font_file!("Hushpeer Brush Arabic", "HushpeerBrushArabic.ttf", 0.711, 0.730),
+    fx_font_file!("Hushpeer Serif", "HushpeerSerif.ttf", 0.708, 0.708),
+    fx_font_file!("Hushpeer Serif Hebrew", "HushpeerSerifHebrew.ttf", 0.660, 0.597),
+    fx_font_file!("Hushpeer Serif Arabic", "HushpeerSerifArabic.ttf", 0.647, 0.765),
+    fx_font_file!("Hushpeer Retro", "HushpeerRetro.ttf", 0.859, 0.859),
+    fx_font_file!("Hushpeer Retro Hebrew", "HushpeerRetroHebrew.ttf", 0.700, 0.600),
+    fx_font_file!("Hushpeer Retro Arabic", "HushpeerRetroArabic.ttf", 0.570, 0.566),
+    fx_font_file!("Hushpeer Pixel", "HushpeerPixel.ttf", 0.677, 0.677),
+    fx_font_file!("Hushpeer Mono", "HushpeerMono.ttf", 0.698, 0.698),
+    fx_font_file!("Hushpeer Mono Hebrew", "HushpeerMonoHebrew.ttf", 0.698, 0.610),
+    fx_font_file!("Hushpeer Mono Arabic", "HushpeerMonoArabic.ttf", 0.698, 0.740),
+];
+
+/// Capital height of the bundled Latin faces registered elsewhere (Barlow Black Italic for the
+/// poster styles, Bricolage Grotesque ExtraBold for Ribbon), as fractions of the em.
+const BARLOW_INK: f32 = 0.700;
+const BRICOLAGE_INK: f32 = 0.660;
+
+/// Letter height every style is drawn at, relative to its base size: Latin capitals at 70 % of
+/// the size. Styles look the same size whatever their typeface.
+const FX_TARGET_INK: f32 = 0.70;
+
+/// Visual letter height of a script relative to Latin capitals of the same size, in typefaces
+/// designed to match across scripts (median over the bundled multi-script families: Hebrew
+/// letters stand at about 0.86 of Latin capitals, Arabic alef and lam at about 1.06).
+fn script_ink_ratio(script: ScriptKind) -> f32 {
+    match script {
+        ScriptKind::Hebrew => 0.86,
+        ScriptKind::Arabic => 1.06,
+        _ => 1.0,
+    }
+}
+
+/// The bundled family for `style` in `script`, if any. Persian, Urdu, Kurdish and the other
+/// Arabic-script languages use the Arabic families; Latin Slant, 3D Pop, Wave and Ribbon keep
+/// the faces they were designed with (Barlow, Bricolage).
+pub fn bundled_fx_family(style: FunkyStyle, script: ScriptKind) -> Option<&'static str> {
+    use FunkyStyle as F;
+    use ScriptKind as S;
+    Some(match (style, script) {
+        (F::Slant | F::Extrude | F::Wave, S::Cyrillic | S::Hebrew) => "Hushpeer Poster Italic",
+        (F::Slant | F::Extrude | F::Wave, S::Arabic) => "Hushpeer Poster Arabic",
+        (F::Neon | F::Sticker | F::Rainbow, S::Latin | S::Hebrew) => "Hushpeer Bubble",
+        (F::Neon | F::Sticker | F::Rainbow | F::Ribbon | F::Retro, S::Cyrillic) => "Hushpeer Round",
+        (F::Ribbon, S::Hebrew) => "Hushpeer Round",
+        (F::Neon | F::Sticker | F::Rainbow | F::Ribbon, S::Arabic) => "Hushpeer Bubble Arabic",
+        (F::Brush, S::Latin | S::Cyrillic) => "Hushpeer Brush",
+        (F::Brush, S::Hebrew) => "Hushpeer Brush Hebrew",
+        (F::Brush, S::Arabic) => "Hushpeer Brush Arabic",
+        (F::Editorial, S::Latin | S::Cyrillic) => "Hushpeer Serif",
+        (F::Editorial, S::Hebrew) => "Hushpeer Serif Hebrew",
+        (F::Editorial, S::Arabic) => "Hushpeer Serif Arabic",
+        (F::Retro, S::Latin) => "Hushpeer Retro",
+        (F::Retro, S::Hebrew) => "Hushpeer Retro Hebrew",
+        (F::Retro, S::Arabic) => "Hushpeer Retro Arabic",
+        (F::Mono, S::Latin | S::Cyrillic) => "Hushpeer Mono",
+        (F::Mono, S::Hebrew) => "Hushpeer Mono Hebrew",
+        (F::Mono, S::Arabic) => "Hushpeer Mono Arabic",
+        (F::Glitch, S::Latin | S::Cyrillic | S::Greek | S::Hebrew | S::Arabic) => "Hushpeer Pixel",
+        _ => return None,
+    })
+}
+
+fn bundled_fx_font(family: &str) -> Option<&'static BundledFxFont> {
+    BUNDLED_FX_FONTS.iter().find(|f| f.family == family)
+}
+
+/// Per-style size factor on top of the letter-height normalisation, so the styles also look the
+/// same size as each other: monospace and pill styles run wide and are set a little smaller;
+/// condensed (Retro, the pixel face of Glitch) and lowercase script (Brush) faces look small at
+/// equal capital height and are set larger.
+fn style_size_factor(style: FunkyStyle) -> f32 {
+    match style {
+        FunkyStyle::Mono => 0.84,
+        FunkyStyle::Ribbon => 0.88,
+        FunkyStyle::Neon | FunkyStyle::Sticker | FunkyStyle::Rainbow | FunkyStyle::Editorial => 0.94,
+        FunkyStyle::Retro => 1.12,
+        FunkyStyle::Brush => 1.15,
+        FunkyStyle::Glitch => 1.25,
+        _ => 1.0,
+    }
+}
+
 /// Typeface for `style` in `script`.
+///
+/// Latin, Cyrillic, Hebrew and Arabic (and Greek for Glitch) use bundled fonts,
+/// chosen per style to share one vibe, and sized so their letters stand at the same height
+/// (`FX_TARGET_INK`, `script_ink_ratio`). Other scripts use the device's fonts (`FontTable`)
+/// with the style's weight and slant and a per-script optical size.
 pub fn fx_font(style: FunkyStyle, script: ScriptKind) -> FxFont {
+    let factor = style_size_factor(style);
+    let line_height = script.line_height_factor();
+    if let Some(font) = bundled_fx_family(style, script).and_then(bundled_fx_font) {
+        // A family that also serves this style's Latin keeps its designer's balance between
+        // scripts; otherwise the script's letters are matched to the Latin capitals.
+        let (ink, ratio) = if bundled_fx_family(style, ScriptKind::Latin) == Some(font.family) {
+            (font.latin_ink, 1.0)
+        } else if matches!(script, ScriptKind::Hebrew | ScriptKind::Arabic) {
+            (font.script_ink, script_ink_ratio(script))
+        } else {
+            (font.latin_ink, 1.0)
+        };
+        return FxFont {
+            family: font.family.into(),
+            // Bundled faces are single static instances marked Regular: requesting anything
+            // else would make the platform synthesise bold or italic, or skip the face.
+            weight: FontWeight::NORMAL,
+            italic: false,
+            size_scale: factor * FX_TARGET_INK * ratio / ink,
+            line_height,
+        };
+    }
+
     let fallback;
     let table = match FONT_TABLE.get() {
         Some(t) => t,
@@ -319,32 +444,35 @@ pub fn fx_font(style: FunkyStyle, script: ScriptKind) -> FxFont {
         }
     };
     let (role, mut weight, italic) = style_typography(style);
-    let latin = script == ScriptKind::Latin;
-    let family = match style {
-        FunkyStyle::Slant | FunkyStyle::Extrude | FunkyStyle::Wave if latin => {
-            table.latin_poster.clone()
+    if script == ScriptKind::Latin {
+        match style {
+            FunkyStyle::Slant | FunkyStyle::Extrude | FunkyStyle::Wave => {
+                return FxFont {
+                    family: table.latin_poster.clone(),
+                    weight,
+                    italic,
+                    size_scale: factor * FX_TARGET_INK / BARLOW_INK,
+                    line_height,
+                };
+            }
+            FunkyStyle::Ribbon => {
+                return FxFont {
+                    family: table.latin_display.clone(),
+                    weight,
+                    italic,
+                    size_scale: factor * FX_TARGET_INK / BRICOLAGE_INK,
+                    line_height,
+                };
+            }
+            _ => {}
         }
-        FunkyStyle::Neon | FunkyStyle::Ribbon | FunkyStyle::Glitch if latin => {
-            table.latin_display.clone()
-        }
-        FunkyStyle::Sticker | FunkyStyle::Rainbow if latin => table.latin_chunky.clone(),
-        FunkyStyle::Retro if matches!(script, ScriptKind::Latin | ScriptKind::Cyrillic | ScriptKind::Greek) => {
-            table.latin_retro.clone()
-        }
-        _ => table.family(script, role),
-    };
+    }
 
-    // Typeface-specific corrections: calligraphic faces draw small on their em, monospace and
-    // condensed faces draw wide.
+    // Device fonts. Calligraphic faces draw small on their em; Nastaliq needs tall lines.
+    let family = table.family(script, role);
     let lower = family.to_ascii_lowercase();
-    let mut face_scale = match style {
-        FunkyStyle::Mono => 0.8,
-        FunkyStyle::Ribbon => 0.86,
-        FunkyStyle::Neon | FunkyStyle::Sticker | FunkyStyle::Rainbow => 0.94,
-        FunkyStyle::Editorial => 0.94,
-        _ => 1.0,
-    };
-    let mut line_height = script.line_height_factor();
+    let mut face_scale = factor;
+    let mut line_height = line_height;
     if lower == "aldhabi" {
         face_scale = 1.4;
     } else if ["andalus", "arabic typesetting", "traditional arabic", "gabriola", "diwan", "yad"]
@@ -856,6 +984,12 @@ pub fn init_hushpeer(cx: &mut App, controller: ThemeController) {
         std::borrow::Cow::Borrowed(BRAND_FONT_BYTES),
         std::borrow::Cow::Borrowed(FLAG_EMOJI_FONT_BYTES),
     ]);
+    let _ = cx.text_system().add_fonts(
+        BUNDLED_FX_FONTS
+            .iter()
+            .map(|f| std::borrow::Cow::Borrowed(f.bytes))
+            .collect(),
+    );
     let names = cx.text_system().all_font_names();
     let detected_funky = names
         .iter()
@@ -962,5 +1096,62 @@ mod emoji_font_tests {
         assert_eq!(decode_emojis_from_input(&enc), raw);
         // Idempotent re-encoding
         assert!(matches!(encode_emojis_for_input(&enc), Cow::Borrowed(_)));
+    }
+}
+
+#[cfg(test)]
+mod fx_font_tests {
+    use super::{BUNDLED_FX_FONTS, bundled_fx_family, bundled_fx_font, fx_font};
+    use hushpeer_core::{FunkyStyle, ScriptKind};
+
+    #[test]
+    fn every_mapping_points_at_a_bundled_font_and_every_font_is_used() {
+        let mut used = vec![false; BUNDLED_FX_FONTS.len()];
+        for style in FunkyStyle::ALL {
+            for script in ScriptKind::ALL {
+                if let Some(family) = bundled_fx_family(style, script) {
+                    let ix = BUNDLED_FX_FONTS
+                        .iter()
+                        .position(|f| f.family == family)
+                        .unwrap_or_else(|| panic!("{family} is not bundled"));
+                    used[ix] = true;
+                }
+            }
+        }
+        for (font, used) in BUNDLED_FX_FONTS.iter().zip(used) {
+            assert!(used, "{} is bundled but never used", font.family);
+            // The family name is in the font's name table (UTF-16BE), so lookups by name work.
+            let utf16: Vec<u8> = font.family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            assert!(
+                font.bytes.windows(utf16.len()).any(|w| w == utf16.as_slice()),
+                "{} not found in its file",
+                font.family
+            );
+            assert!(font.bytes.starts_with(&[0, 1, 0, 0]), "{} is not a TrueType file", font.family);
+        }
+    }
+
+    #[test]
+    fn styles_in_latin_cyrillic_hebrew_and_arabic_use_bundled_fonts_at_calibrated_sizes() {
+        for style in FunkyStyle::ALL {
+            for script in [ScriptKind::Latin, ScriptKind::Cyrillic, ScriptKind::Hebrew, ScriptKind::Arabic] {
+                let f = fx_font(style, script);
+                let bundled = bundled_fx_font(&f.family).is_some()
+                    || matches!(f.family.as_ref(), "Barlow" | "Bricolage Grotesque");
+                assert!(bundled, "{style:?} in {script:?} uses {}", f.family);
+                assert!(
+                    (0.7..=1.6).contains(&f.size_scale),
+                    "{style:?} in {script:?}: size scale {}",
+                    f.size_scale
+                );
+            }
+        }
+        // A style's letters stand at the same height in every script: Arabic poster text is
+        // scaled so its alef matches Latin capitals (x 1.06).
+        let latin = fx_font(FunkyStyle::Extrude, ScriptKind::Latin);
+        let arabic = fx_font(FunkyStyle::Extrude, ScriptKind::Arabic);
+        let latin_cap = latin.size_scale * 0.700;
+        let arabic_alef = arabic.size_scale * 0.760;
+        assert!((arabic_alef / latin_cap - 1.06).abs() < 0.01);
     }
 }
