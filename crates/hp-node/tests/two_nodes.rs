@@ -370,3 +370,29 @@ fn a_reusable_invite_serves_a_second_opener() {
     a.tx.send(Command::AnswerRequest { id: rq, accept: true });
     c.wait(120, "contact C", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
 }
+
+/// (g): chain A - B - C. B opens A's reusable invite first; C opens the same invite later and
+/// succeeds through B, which carries the invite bundle it consumed itself.
+#[test]
+fn a_relay_that_opened_an_invite_carries_it_on() {
+    let mut a = node("ga1", 47181, None, 61);
+    let mut b = node("gb1", 47182, Some(47181), 62);
+    let mut c = node("gc1", 47183, Some(47182), 63);
+    ready(&mut a, "A");
+    ready(&mut b, "B");
+    ready(&mut c, "C");
+    a.tx.send(Command::CreateInvite { reusable: true });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link: link.clone() });
+    let rq = a.wait(60, "B's request", |e| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+    a.tx.send(Command::AnswerRequest { id: rq, accept: true });
+    b.wait(120, "contact B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    a.log.clear();
+    let t = Instant::now();
+    c.tx.send(Command::OpenInvite { link });
+    let rq = a.wait(120, "C's request through B", |e| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+    let t_req = t.elapsed();
+    a.tx.send(Command::AnswerRequest { id: rq, accept: true });
+    c.wait(120, "contact C through B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    eprintln!("through B: C's request after {t_req:?}, contact after {:?}", t.elapsed());
+}
