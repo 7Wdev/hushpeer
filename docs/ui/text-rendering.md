@@ -18,9 +18,19 @@ The former `rtl_shaper` reversed Arabic and Hebrew into visual order and substit
 presentation forms. That only worked on Windows (every other platform reversed the text a second
 time), broke wrapped lines and could not reach the composer input. It is removed.
 
+## Direction is the writer's intent, not the first letter
+
+Paragraph direction and the isolation of embedded phrases, numbers and links come from
+`hushpeer_core::bidi_intent` (matrix-language model with a conversation prior); see
+`bidi-intent.md`. The composer (`smart_input.rs`) uses the same engine, so the draft looks like
+the sent message.
+
 ## Pieces
 
-- `crates/hushpeer-ui/src/bidi.rs`: paragraph direction (first strong character, UAX #9 P2-P3).
+- `crates/hushpeer-ui/src/bidi.rs`: intended paragraph direction (`bidi_intent`) and the
+  conversation prior.
+- `crates/hushpeer-ui/src/smart_input.rs`, `SmartInput`: the composer editor (grows to 6 lines,
+  then scrolls; bidi-aware caret; IME, clipboard, undo; diacritic-by-diacritic Backspace).
 - `crates/hushpeer-ui/src/paragraph.rs`, `BidiParagraph`: plain text containing right-to-left
   letters. GPUI's own wrapper assumes glyphs advance left to right and garbles wrapped RTL lines on
   every platform, so this element breaks lines itself (logical order), shapes each line with a
@@ -42,8 +52,8 @@ time), broke wrapped lines and could not reach the composer input. It is removed
 
 ## Bundled styled-text fonts
 
-`crates/hushpeer-ui/assets/fonts/fx/` (2.4 MB, 18 files; `build.py`, `PROVENANCE.md`, OFL texts in
-`licenses/`). One matched family per style, so a style has the same vibe on every platform and in
+`crates/hushpeer-ui/assets/fonts/fx/` (2.8 MB, 21 files; `build.py`, `PROVENANCE.md`, OFL texts in
+`licenses/`): 18 style faces and 3 mark-complete faces for rare diacritics. One matched family per style, so a style has the same vibe on every platform and in
 Latin, Cyrillic, Hebrew and Arabic (Persian, Urdu and Kurdish use the Arabic faces):
 
 | Style | Latin | Cyrillic | Hebrew | Arabic |
@@ -103,7 +113,10 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json xvfb-run -s "-screen 0 130
 Then take a screenshot with `import -window root out.png` from inside the same display.
 
 Preview menus (desktop `main.rs`): `funky-showcase-styles` (all 12 styles with emoji),
-`funky-showcase-mixed` (mixed scripts and directions), `funky-showcase-world-<0..6>` (12 languages
+`funky-showcase-mixed` (mixed scripts and directions), `chat-showcase-intent` (direction from
+intent, isolated numbers and links), `chat-showcase-diacritics` and `funky-showcase-diacritics`
+(fully vocalised Arabic, Hebrew with cantillation), `composer-long` / `composer-overflow` /
+`composer-intent` / `composer-marks` (the growing composer), `funky-showcase-world-<0..6>` (12 languages
 per page from `SUPPORTED_LANGUAGES`), `chat-showcase-world` (plain bubbles, wrapped Arabic and
 Hebrew), `composer-ar` / `composer-he` / `composer-mixed` (composer input), and the older
 `funky-showcase-en|he|ar|global`.
@@ -124,6 +137,5 @@ three language showcase pages (`languages-pages.png`, before the bundled fonts).
   `Noto Color Emoji` run, so an emoji falls back to the first installed font that has it. With
   GNU FreeFont installed, 🔥 💥 ✨ come out as monochrome outlines and flags as boxed letters.
   Present before this work; Android has no FreeFont.
-- Carets and selection in right-to-left input follow GPUI's logical-index model (as on Linux and
-  macOS before): text displays correctly, but caret movement across an RTL run is not visual.
-- The composer input is left-aligned for RTL text (gpui-kit `Input` has no direction alignment).
+- Other text inputs (search fields, dialogs) still use gpui-kit's `Input`: their text displays
+  correctly, but they are left-aligned and their caret follows GPUI's logical model.

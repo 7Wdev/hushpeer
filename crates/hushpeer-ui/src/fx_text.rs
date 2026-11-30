@@ -18,6 +18,7 @@
 
 use crate::bidi;
 use gpui::{prelude::*, *};
+use hushpeer_core::bidi_intent::CompleteMarks;
 use hushpeer_core::{FunkyStyle, ScriptKind, script_of};
 use std::cell::RefCell;
 use std::ops::Range;
@@ -266,87 +267,115 @@ pub fn emoji_spans(s: &str) -> Vec<(Range<usize>, EmojiKind)> {
     out
 }
 
-/// Text runs for `text`: `font` for letters, the emoji fonts (normal style and weight) for emoji.
-pub(crate) fn text_runs(text: &str, font: &Font, emoji: &EmojiFonts) -> Vec<TextRun> {
-    let mut runs = Vec::new();
-    let push = |len: usize, font: Font, runs: &mut Vec<TextRun>| {
-        if len > 0 {
-            runs.push(TextRun {
-                len,
-                font,
-                color: black(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            });
-        }
-    };
-    let mut cursor = 0;
+/// Families that draw every Hebrew or Arabic diacritic, for words whose marks most fonts lack
+/// (`hushpeer_core::bidi_intent::needs_complete_marks`). `bold` picks the styled-text weight.
+pub(crate) fn complete_marks_family(marks: CompleteMarks, bold: bool) -> &'static str {
+    match (marks, bold) {
+        (CompleteMarks::Hebrew, false) => "Hushpeer Marks Hebrew",
+        (CompleteMarks::Hebrew, true) => "Hushpeer Marks Hebrew Bold",
+        (CompleteMarks::Arabic, false) => "Hushpeer Marks Arabic",
+        (CompleteMarks::Arabic, true) => "Hushpeer Serif Arabic",
+    }
+}
+
+fn upright(family: SharedString) -> Font {
+    Font {
+        family,
+        features: FontFeatures::default(),
+        fallbacks: None,
+        weight: FontWeight::NORMAL,
+        style: FontStyle::Normal,
+    }
+}
+
+/// Font overrides inside one line, sorted and non-overlapping:
+/// - emoji sequences use the colour-emoji font (the bundled flag font for flags on Windows),
+///   upright and at normal weight, so the style's italic or bold never distorts them;
+/// - Hebrew and Arabic words with diacritics most fonts lack use a mark-complete font, so every
+///   mark is positioned by the same font as its letter.
+pub(crate) fn font_overrides(
+    text: &str,
+    base_family: &SharedString,
+    emoji: &EmojiFonts,
+    bold: bool,
+) -> Vec<(Range<usize>, Font)> {
+    let mut out: Vec<(Range<usize>, Font)> = Vec::new();
     for (range, kind) in emoji_spans(text) {
-        push(range.start - cursor, font.clone(), &mut runs);
-        // The bundled flag font exists because Windows' emoji font has no flags. Elsewhere the
-        // platform emoji font has them.
         let family = match kind {
             EmojiKind::Flag if cfg!(target_os = "windows") || emoji.color.is_none() => {
                 emoji.flag.clone()
             }
-            EmojiKind::Flag | EmojiKind::Other => {
-                emoji.color.clone().unwrap_or_else(|| font.family.clone())
+            _ => emoji.color.clone().unwrap_or_else(|| base_family.clone()),
+        };
+        out.push((range, upright(family)));
+    }
+    if text.chars().any(hushpeer_core::bidi_intent::is_combining_mark) {
+        for token in hushpeer_core::bidi_intent::tokenize(text) {
+            if token.kind != hushpeer_core::bidi_intent::TokenKind::RtlWord {
+                continue;
             }
-        };
-        let emoji_font = Font {
-            family,
-            features: FontFeatures::default(),
-            fallbacks: None,
-            weight: FontWeight::NORMAL,
-            style: FontStyle::Normal,
-        };
-        push(range.len(), emoji_font, &mut runs);
+            if let Some(marks) =
+                hushpeer_core::bidi_intent::needs_complete_marks(&text[token.range.clone()])
+            {
+                out.push((token.range, upright(complete_marks_family(marks, bold).into())));
+            }
+        }
+        out.sort_by_key(|(r, _)| r.start);
+    }
+    out
+}
+
+/// Splits `len` bytes into runs: `base` everywhere except the `overrides` ranges.
+pub(crate) fn runs_with_overrides(
+    len: usize,
+    base: &TextRun,
+    overrides: Vec<(Range<usize>, Font)>,
+) -> Vec<TextRun> {
+    let mut runs = Vec::with_capacity(overrides.len() * 2 + 1);
+    let mut push = |len: usize, font: Font| {
+        if len > 0 {
+            runs.push(TextRun { len, font, ..base.clone() });
+        }
+    };
+    let mut cursor = 0;
+    for (range, font) in overrides {
+        if range.start < cursor {
+            continue;
+        }
+        push(range.start - cursor, base.font.clone());
+        push(range.len(), font);
         cursor = range.end;
     }
-    push(text.len() - cursor, font.clone(), &mut runs);
+    push(len.saturating_sub(cursor), base.font.clone());
     if runs.is_empty() {
-        push(0, font.clone(), &mut runs);
+        runs.push(TextRun { len: 0, ..base.clone() });
     }
     runs
+}
+
+/// Text runs for styled `text`: `font` for letters, the emoji and diacritics fonts where needed.
+pub(crate) fn text_runs(text: &str, font: &Font, emoji: &EmojiFonts) -> Vec<TextRun> {
+    let base = TextRun {
+        len: 0,
+        font: font.clone(),
+        color: black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    runs_with_overrides(text.len(), &base, font_overrides(text, &font.family, emoji, true))
 }
 
 // ---------------------------------------------------------------------------------------------
 // Units: clusters (a base character with its combining marks) or words.
 // ---------------------------------------------------------------------------------------------
 
-/// Combining marks and joiners that belong to the preceding character.
+/// Combining marks and joiners that belong to the preceding character: every Arabic and Hebrew
+/// diacritic, generic combining marks, ZWJ/ZWNJ, variation selectors, skin tones and tags
+/// (`hushpeer_core::bidi_intent::is_combining_mark`).
 #[inline]
 pub fn is_cluster_extender(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x0300..=0x036F
-            | 0x0483..=0x0489
-            | 0x0591..=0x05BD
-            | 0x05BF
-            | 0x05C1..=0x05C2
-            | 0x05C4..=0x05C5
-            | 0x05C7
-            | 0x0610..=0x061A
-            | 0x064B..=0x065F
-            | 0x0670
-            | 0x06D6..=0x06DC
-            | 0x06DF..=0x06E4
-            | 0x06E7..=0x06E8
-            | 0x06EA..=0x06ED
-            | 0x0711
-            | 0x0730..=0x074A
-            | 0x07A6..=0x07B0
-            | 0x07EB..=0x07F3
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x200C..=0x200D
-            | 0x20D0..=0x20FF
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0x1F3FB..=0x1F3FF
-            | 0xE0020..=0xE007F
-    )
+    hushpeer_core::bidi_intent::is_combining_mark(c)
 }
 
 /// Start offsets of the units of `text`, ascending. Emoji sequences are always one unit.
@@ -489,14 +518,18 @@ pub(crate) fn wrap_lines(
     out
 }
 
-/// The direction mark that makes a line of a paragraph keep the paragraph's direction when the
-/// line is shaped on its own: a right-to-left paragraph whose line starts with a Latin word,
-/// or the reverse.
+/// The direction mark that makes a line keep its paragraph's direction when the line is shaped
+/// on its own.
 pub(crate) fn direction_mark(paragraph_rtl: bool, line: &str) -> &'static str {
-    match (paragraph_rtl, bidi::first_strong_is_rtl(line)) {
-        (true, Some(false)) => "\u{200F}",
-        (false, Some(true)) => "\u{200E}",
-        _ => "",
+    // Unicode skips isolated text when it looks for a paragraph's first letter, so a line whose
+    // letters are all inside isolates would fall back to left to right: right-to-left lines
+    // always get the mark, left-to-right lines whenever they hold right-to-left letters.
+    if paragraph_rtl {
+        "\u{200F}"
+    } else if bidi::contains_rtl(line) {
+        "\u{200E}"
+    } else {
+        ""
     }
 }
 
@@ -508,19 +541,47 @@ fn shape_range(
     range: Range<usize>,
     font_size: Pixels,
     window: &mut Window,
-) -> (ShapedLine, usize) {
+) -> (ShapedLine, DisplayLine) {
     let slice = spec.text[range].trim_end_matches(['\n', '\r']);
-    let mark = direction_mark(spec.rtl, slice);
-    let text: SharedString = if mark.is_empty() {
-        SharedString::from(slice.to_string())
-    } else {
-        SharedString::from(format!("{mark}{slice}"))
-    };
-    let runs = text_runs(&text, &spec.font, &spec.emoji);
-    (
-        window.text_system().shape_line(text, font_size, &runs, None),
-        mark.len(),
-    )
+    let display = DisplayLine::new(slice, spec.rtl);
+    let runs = text_runs(&display.text, &spec.font, &spec.emoji);
+    let shaped = window
+        .text_system()
+        .shape_line(display.text.clone(), font_size, &runs, None);
+    (shaped, display)
+}
+
+/// A line as shaped for display: the paragraph's direction mark (when the line's first letter
+/// disagrees with it), then the line with isolates around embedded phrases, numbers and links
+/// (`hushpeer_core::bidi_intent::isolate_line`). Maps shaped glyph indices back to the line.
+#[derive(Clone, Debug)]
+pub(crate) struct DisplayLine {
+    pub text: SharedString,
+    mark_len: usize,
+    isolated: bidi::Isolated,
+}
+
+impl DisplayLine {
+    pub fn new(line: &str, paragraph_rtl: bool) -> Self {
+        let mark = direction_mark(paragraph_rtl, line);
+        let isolated = bidi::isolate_line(line, paragraph_rtl);
+        let text: SharedString = if mark.is_empty() && isolated.is_plain() {
+            SharedString::from(line.to_string())
+        } else {
+            SharedString::from(format!("{mark}{}", isolated.text))
+        };
+        Self { text, mark_len: mark.len(), isolated }
+    }
+
+    /// Offset in the line of display offset `display` (a glyph's index).
+    pub fn to_line(&self, display: usize) -> usize {
+        self.isolated.to_logical(display.saturating_sub(self.mark_len))
+    }
+
+    /// Display offset of line offset `line`.
+    pub fn to_display(&self, line: usize) -> usize {
+        self.mark_len + self.isolated.to_display(line)
+    }
 }
 
 fn compute_layout(spec: &FxSpec, max_width: Option<Pixels>, window: &mut Window) -> FxLayout {
@@ -555,7 +616,7 @@ fn compute_layout(spec: &FxSpec, max_width: Option<Pixels>, window: &mut Window)
     let mut descent = px(0.0);
     let mut content_w = px(0.0);
     for range in line_ranges {
-        let (shaped, mark_len) = shape_range(spec, trim_end(&spec.text, range.clone()), font_size, window);
+        let (shaped, display) = shape_range(spec, trim_end(&spec.text, range.clone()), font_size, window);
         ascent = ascent.max(shaped.ascent);
         descent = descent.max(shaped.descent);
         content_w = content_w.max(shaped.width);
@@ -564,7 +625,7 @@ fn compute_layout(spec: &FxSpec, max_width: Option<Pixels>, window: &mut Window)
         let mut glyphs: Vec<FxGlyph> = Vec::new();
         for run in shaped.runs.iter() {
             for g in &run.glyphs {
-                let logical = range.start + g.index.saturating_sub(mark_len);
+                let logical = range.start + display.to_line(g.index);
                 glyphs.push(FxGlyph {
                     font_id: run.font_id,
                     id: g.id,

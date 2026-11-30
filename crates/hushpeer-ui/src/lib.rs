@@ -18,6 +18,7 @@ pub mod lru_strings;
 pub mod paragraph;
 pub mod scrollbar;
 pub mod sidebar;
+pub mod smart_input;
 pub mod theme_state;
 pub mod timeline;
 
@@ -314,7 +315,7 @@ macro_rules! fx_font_file {
 
 /// The bundled styled-text fonts. One matched family per style for Latin, Cyrillic, Hebrew and
 /// Arabic, so a style has the same vibe on every platform and in every one of those scripts.
-pub const BUNDLED_FX_FONTS: [BundledFxFont; 18] = [
+pub const BUNDLED_FX_FONTS: [BundledFxFont; 21] = [
     fx_font_file!("Hushpeer Poster Italic", "HushpeerPosterItalic.ttf", 0.700, 0.571),
     fx_font_file!("Hushpeer Poster Arabic", "HushpeerPosterArabic.ttf", 0.720, 0.760),
     fx_font_file!("Hushpeer Round", "HushpeerRound.ttf", 0.700, 0.571),
@@ -333,6 +334,11 @@ pub const BUNDLED_FX_FONTS: [BundledFxFont; 18] = [
     fx_font_file!("Hushpeer Mono", "HushpeerMono.ttf", 0.698, 0.698),
     fx_font_file!("Hushpeer Mono Hebrew", "HushpeerMonoHebrew.ttf", 0.698, 0.610),
     fx_font_file!("Hushpeer Mono Arabic", "HushpeerMonoArabic.ttf", 0.698, 0.740),
+    // Mark-complete faces for words with rare diacritics (`fx_text::font_overrides`); not part
+    // of any style's mapping.
+    fx_font_file!("Hushpeer Marks Hebrew", "HushpeerMarksHebrew.ttf", 0.0, 0.593),
+    fx_font_file!("Hushpeer Marks Hebrew Bold", "HushpeerMarksHebrewBold.ttf", 0.0, 0.606),
+    fx_font_file!("Hushpeer Marks Arabic", "HushpeerMarksArabic.ttf", 0.0, 0.751),
 ];
 
 /// Capital height of the bundled Latin faces registered elsewhere (Barlow Black Italic for the
@@ -978,6 +984,7 @@ pub fn render_flag_text(text: impl Into<SharedString>) -> AnyElement {
 pub fn init_hushpeer(cx: &mut App, controller: ThemeController) {
     gpui_kit::init(cx);
     gpui_kit_material::init(cx);
+    smart_input::bind_keys(cx);
     gpui_kit_material::motion::set_motion_scheme(gpui_kit_material::motion::MotionScheme::Expressive);
     let _ = cx.text_system().add_fonts(vec![
         std::borrow::Cow::Borrowed(FUNKY_FONT_BYTES),
@@ -1119,7 +1126,8 @@ mod fx_font_tests {
             }
         }
         for (font, used) in BUNDLED_FX_FONTS.iter().zip(used) {
-            assert!(used, "{} is bundled but never used", font.family);
+            let marks_only = font.family.starts_with("Hushpeer Marks");
+            assert!(used || marks_only, "{} is bundled but never used", font.family);
             // The family name is in the font's name table (UTF-16BE), so lookups by name work.
             let utf16: Vec<u8> = font.family.encode_utf16().flat_map(u16::to_be_bytes).collect();
             assert!(

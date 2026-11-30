@@ -18,7 +18,6 @@ use crate::{
 use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
 use gpui_base::{Easing, Transition, transition};
-use gpui_kit::component::{Sizable as _, Size, input::Input};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken, Spring};
@@ -1973,15 +1972,19 @@ fn render_normal_floating_toolbar(
             })
     };
 
+    // The input grows with the text (up to 6 lines, then it scrolls); the pill and the
+    // floating bar grow with it, and the buttons stay on the bottom row.
+    let multi_line = app.composer_state.read(cx).line_count() > 1;
     let nested_input_pill = div()
         .flex()
-        .items_center()
+        .items_end()
         .w(px(input_pill_w))
-        .h(px(48.0))
+        .min_h(px(48.0))
         .pl(px(16.0))
         .pr(px(4.0))
+        .py(px(4.0))
         .gap(px(6.0))
-        .rounded_full()
+        .map(|d| if multi_line { d.rounded(px(24.0)) } else { d.rounded_full() })
         .bg(color(ColorRole::SURFACE))
         .border_1()
         .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.35))
@@ -1989,14 +1992,9 @@ fn render_normal_floating_toolbar(
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family(flag_font_family())
+                .py(px(9.5))
                 .text_color(color(ColorRole::ON_SURFACE))
-                .child(
-                    Input::new(&app.composer_state)
-                        .appearance(false)
-                        .with_size(Size::Small)
-                        .p_0(),
-                ),
+                .child(app.composer_state.clone()),
         )
         .when(app.composer_fx != ComposerFxMode::Auto, |d| {
             d.child(
@@ -2063,13 +2061,29 @@ fn render_normal_floating_toolbar(
         tb_group = tb_group.item(fx_btn);
     }
 
-    Toolbar::new("chat-floating-toolbar", "Message composer")
-        .configuration(ToolbarConfiguration::Floating)
-        .color(ToolbarColor::Vibrant)
-        .elevated(true)
-        .item(tb_group)
-        .item(nested_input_pill)
-        .fab(action_fab)
+    // A floating toolbar (Material 3 Expressive, vibrant) that can grow: same 64 dp minimum
+    // height, 8 dp padding, 4 dp item gap and 8 dp gap to the FAB as `Toolbar`, but its height
+    // follows the multi-line input and its items sit on the bottom row.
+    div()
+        .flex()
+        .items_end()
+        .gap(px(8.0))
+        .child(
+            div()
+                .id("chat-floating-toolbar")
+                .flex()
+                .flex_shrink_0()
+                .items_end()
+                .min_h(px(64.0))
+                .p(px(8.0))
+                .gap(px(4.0))
+                .bg(color(ColorRole::PRIMARY_CONTAINER))
+                .map(|d| if multi_line { d.rounded(px(32.0)) } else { d.rounded_full() })
+                .shadow(elevation::level(3))
+                .child(tb_group)
+                .child(nested_input_pill),
+        )
+        .child(div().pb(px(4.0)).child(action_fab))
         .into_any_element()
 }
 
