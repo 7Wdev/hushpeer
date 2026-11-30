@@ -69,6 +69,11 @@ pub const ROUTE_LINK_SALT: Label = Label("hushpeer/v1/route/link-salt");
 pub const SIM_RNG: Label = Label("hushpeer/v1/sim/rng");
 pub const SIM_KEY: Label = Label("hushpeer/v1/sim/key");
 pub const SIM_LINK: Label = Label("hushpeer/v1/sim/link");
+/// Node identity seeds, fresh at every rotation (M3 spec §2.3).
+pub const LINK_NODE_ED: Label = Label("hushpeer/v1/link/node-ed");
+pub const LINK_NODE_X: Label = Label("hushpeer/v1/link/node-x");
+/// The public mask key of the handshake phase (M3 spec §2.4.3).
+pub const LINK_MASK_PUBLIC: Label = Label("hushpeer/v1/link/len-mask-public");
 
 // HKDF labels, inside handshakes and ratchets (spec §5.3).
 pub const SESSION_SETUP: Label = Label("hushpeer/v1/session/setup");
@@ -111,6 +116,9 @@ pub const ALL: &[Label] = &[
     SIM_KEY,
     SIM_LINK,
     SESSION_SETUP,
+    LINK_NODE_ED,
+    LINK_NODE_X,
+    LINK_MASK_PUBLIC,
 ];
 
 /// Triple Ratchet constants (M1b §2.3; step-0 answer A2): raw HKDF/HMAC info, no length prefix.

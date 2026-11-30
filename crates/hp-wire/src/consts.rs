@@ -32,6 +32,35 @@ pub const FRAME_S: usize = 512;
 pub const FRAME_M: usize = 1024;
 /// Bundle size (HLD §8.3).
 pub const BUNDLE_LEN: usize = 480;
+/// Every UDP datagram on a QUIC link: the masked envelope (M3 spec §2.4.3; step-0 answer (a)).
+pub const QUIC_DATAGRAM_LEN: usize = 1252;
+/// QUIC's fixed MTU inside the envelope (M3 spec §2.4.2).
+pub const QUIC_MTU: usize = QUIC_DATAGRAM_LEN - 2;
+/// Link identity rotation on LAN links, as on radio (M3 spec §2.3).
+pub const NODE_KEY_ROTATION_LAN: Duration = secs(15 * MIN);
+/// QUIC link timers (M3 spec §2.4.2, §2.7).
+pub const LINK_CONNECT_TIMEOUT: Duration = secs(10);
+pub const LINK_IDLE_TIMEOUT: Duration = secs(30);
+pub const LINK_KEEPALIVE: Duration = secs(10);
+pub const LINK_DIAL_BACKOFF: Duration = secs(3);
+pub const LINK_RECONNECT_MAX: Duration = secs(30);
+/// Envelope receive hold for datagrams no key opens yet (M3 spec §2.4.3, V3).
+pub const MASK_HOLD: Duration = millis(200);
+pub const MASK_HOLD_MAX: usize = 64;
+/// How long the public mask stays acceptable after the first keyed datagram (M3 spec §2.4.3).
+pub const MASK_PUBLIC_GRACE: Duration = secs(10);
+/// Message features (M3 spec §6.3, §5.9).
+pub const RECEIPT_BATCH: Duration = secs(1);
+pub const TYPING_RESEND: Duration = secs(5);
+pub const TYPING_TIMEOUT: Duration = secs(8);
+pub const PREVIEW_MAX_BYTES: usize = 1 << 20;
+pub const PREVIEW_TIMEOUT: Duration = secs(5);
+pub const PREVIEW_REDIRECTS_MAX: u32 = 5;
+pub const PREVIEW_URL_MAX: usize = 2048;
+pub const PREVIEW_TITLE_MAX: usize = 200;
+pub const PREVIEW_DESC_MAX: usize = 500;
+/// Contribution policy re-evaluation (ALGORITHMS §8).
+pub const POLICY_EVAL: Duration = secs(60);
 /// Routing tag length (HLD §8.1).
 pub const TAG_LEN: usize = 8;
 /// Tag slots per bundle (HLD §8.3).

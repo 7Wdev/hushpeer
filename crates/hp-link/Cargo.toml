@@ -1,0 +1,27 @@
+[package]
+name = "hp-link"
+description = "Hushpeer links: QUIC on the LAN with masked fixed-size datagrams, mDNS-SD discovery, the link manager (HLD §7.1; docs/spec/M3-link-node-api.md §2-§3)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+# Test-only datagram recorder (M3 spec §2.8). Never enabled by a production build.
+tap = []
+
+[dependencies]
+hp-wire = { workspace = true }
+hp-crypto = { workspace = true }
+hp-platform = { workspace = true }
+tokio = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }
+mdns-sd = { workspace = true }
+zeroize = { workspace = true }
+rand_core = { workspace = true }
+
+[dev-dependencies]
+hp-crypto = { workspace = true, features = ["test-rng"] }
+hp-link = { path = ".", features = ["tap"] }
