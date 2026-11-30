@@ -264,7 +264,7 @@ pub struct HushpeerApp {
     pub search_cursor: usize,
     pub last_search_us: u64,
 
-    pub composer_state: Entity<InputState>,
+    pub composer_state: Entity<crate::smart_input::SmartInput>,
     pub composer_fx: ComposerFxMode,
     pub shoutout_lang_idx: usize,
     pub media_tray_open: bool,
@@ -323,6 +323,8 @@ pub struct HushpeerApp {
     pub sidebar_scroll: ScrollHandle,
     pub info_drawer_scroll: ScrollHandle,
     pub string_cache: SharedStringCache,
+    /// (conversation, message count) the writing-direction prior was last computed for.
+    pub direction_prior_key: Option<(ConvId, usize)>,
     pub rendered_counter: Rc<Cell<usize>>,
     pub last_viewport_w: f32,
     pub last_viewport_h: f32,
@@ -380,7 +382,11 @@ impl HushpeerApp {
         let search_query_state = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
         let in_chat_search_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search in conversation..."));
-        let composer_state = cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
+        let composer_state = cx.new(|cx| {
+            crate::smart_input::SmartInput::new(cx)
+                .placeholder("Message")
+                .max_lines(6)
+        });
         let emoji_search_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search emojis..."));
         let dialog_name_state = cx.new(|cx| InputState::new(window, cx));
@@ -433,21 +439,16 @@ impl HushpeerApp {
         )
         .detach();
 
+        // The composer draws emoji itself (colour font, flags), so its text is stored as typed;
+        // no private-use emoji encoding is needed.
         cx.subscribe_in(
             &composer_state,
             window,
-            |this, state, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => {
+            |this, _state, event: &crate::smart_input::SmartInputEvent, window, cx| match event {
+                crate::smart_input::SmartInputEvent::PressEnter => {
                     this.send_current_message(window, cx);
                 }
-                InputEvent::Change => {
-                    let cur = state.read(cx).value().to_string();
-                    if let std::borrow::Cow::Owned(enc) = crate::encode_emojis_for_input(&cur) {
-                        state.update(cx, |s, cx| s.set_value(enc, window, cx));
-                    }
-                    cx.notify();
-                }
-                _ => {}
+                crate::smart_input::SmartInputEvent::Change => cx.notify(),
             },
         )
         .detach();
@@ -535,6 +536,7 @@ impl HushpeerApp {
             sidebar_scroll: ScrollHandle::new(),
             info_drawer_scroll: ScrollHandle::new(),
             string_cache: SharedStringCache::with_default_capacity(),
+            direction_prior_key: None,
             rendered_counter: Rc::new(Cell::new(0)),
             last_viewport_w: 1220.0,
             last_viewport_h: 800.0,
@@ -686,9 +688,8 @@ impl HushpeerApp {
         self.recent_emojis.retain(|e| e != &shared);
         self.recent_emojis.insert(0, shared);
         self.recent_emojis.truncate(16);
-        let inserted = crate::encode_emojis_for_input(&glyph).into_owned();
         self.composer_state.update(cx, |s, cx| {
-            s.insert(&inserted, window, cx);
+            s.insert(&glyph, window, cx);
             s.focus(window, cx);
         });
         cx.notify();
@@ -746,9 +747,8 @@ impl HushpeerApp {
         self.editing_msg = Some((conv_id, msg_id));
         self.last_edit_preview = Some(preview);
 
-        let encoded = crate::encode_emojis_for_input(&editable).into_owned();
         self.composer_state.update(cx, |s, cx| {
-            s.set_value(encoded, window, cx);
+            s.set_value(editable.clone(), window, cx);
             s.focus(window, cx);
         });
         cx.notify();
@@ -1135,7 +1135,19 @@ impl HushpeerApp {
         self.dispatch_outgoing(&encoded, kind, window, cx);
     }
 
+    /// A tap on a control inside a bubble (play, seek): cancels the bubble's pending long-press
+    /// so the tap never opens the message menu. Returns false when the press already became a
+    /// long-press and opened the menu, so the control ignores the release.
+    pub fn take_bubble_tap(&mut self) -> bool {
+        self.active_press = None;
+        self.active_swipe = None;
+        self.context_menu.is_none()
+    }
+
     pub fn toggle_voice_play(&mut self, msg_id: MsgId, duration_sec: u16, cx: &mut Context<Self>) {
+        if !self.take_bubble_tap() {
+            return;
+        }
         let speed =
             VOICE_PLAYBACK_SPEEDS[self.voice_playback_speed_idx % VOICE_PLAYBACK_SPEEDS.len()];
         if let Some(pb) = self.voice_playback.as_mut() {
@@ -1222,6 +1234,9 @@ impl HushpeerApp {
     }
 
     pub fn toggle_video_play(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
+        if !self.take_bubble_tap() {
+            return;
+        }
         self.playing_video_msg = if self.playing_video_msg == Some(msg_id) {
             None
         } else {
@@ -2478,6 +2493,43 @@ impl HushpeerApp {
     }
 }
 
+impl HushpeerApp {
+    /// Sets the writing-direction prior (`bidi::set_conversation_prior`) from the last 30 text
+    /// messages of the open conversation: +1 for each right-to-left message, -1 for each
+    /// left-to-right one, averaged. It only breaks ties in messages whose own evidence is
+    /// balanced, and decides messages without letters (emoji, numbers).
+    fn refresh_direction_prior(&mut self) {
+        let Some(conv) = self.store.conv(self.active_conv) else {
+            return;
+        };
+        let key = (self.active_conv, conv.messages.len());
+        if self.direction_prior_key == Some(key) {
+            return;
+        }
+        self.direction_prior_key = Some(key);
+        let mut sum = 0.0f32;
+        let mut n = 0.0f32;
+        for m in conv.messages.iter().rev().take(60) {
+            let raw = self.store.arena.get(m.text_span());
+            let text = match hushpeer_core::FunkyStyle::decode(m.kind(), raw) {
+                Some((_, body)) => body,
+                None if m.kind() == hushpeer_core::MsgKind::Regular => raw,
+                None => continue,
+            };
+            let intent = hushpeer_core::bidi_intent::paragraph_intent(&text.replace('\n', " "), 0.0);
+            if intent.source == hushpeer_core::bidi_intent::DirectionSource::Prior {
+                continue;
+            }
+            sum += if intent.rtl { 1.0 } else { -1.0 };
+            n += 1.0;
+            if n >= 30.0 {
+                break;
+            }
+        }
+        crate::bidi::set_conversation_prior(if n > 0.0 { sum / n } else { 0.0 });
+    }
+}
+
 impl Render for HushpeerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         motion::set_motion_scheme(MotionScheme::Expressive);
@@ -2489,6 +2541,7 @@ impl Render for HushpeerApp {
         let compact = self.last_viewport_w < COMPACT_BREAKPOINT_PX;
         let expanded = self.last_viewport_w >= 1100.0;
         let wrap_w = self.current_wrap_width();
+        self.refresh_direction_prior();
 
         let unread_all = self.store.total_unread();
         let unread_dm = self.store.unread_direct();

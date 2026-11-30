@@ -1,0 +1,950 @@
+//! Context-aware writing direction for mixed-direction text ("intent").
+//!
+//! Unicode's bidi algorithm takes a paragraph's direction from its first strong letter (UAX #9
+//! P2-P3). That is wrong for most real mixed messages: "Hey حبيبي كيف حالك؟" is an Arabic
+//! sentence that starts with an English greeting; "Zoom ב-10, אל תאחרו" is Hebrew that starts
+//! with a brand; "محمد said he'll be late" is English that starts with a name. And inside a
+//! paragraph, phone numbers, times, links, hashtags and multi-word embedded phrases get
+//! scrambled by the neutral-resolution rules.
+//!
+//! This module works out what the writer meant:
+//!
+//! 1. **Matrix language.** In code-switched text one language supplies the grammar (function
+//!    words, prefixes, punctuation) and the other only inserts words or phrases (the "matrix
+//!    language frame" of code-switching research). The paragraph direction is the matrix
+//!    language's direction. The evidence ([`Features`]) is combined by a small logistic model
+//!    ([`MODEL`]) trained by `train_intent_model` (an ignored test) on a generated corpus, and
+//!    measured against UAX #9 and the word-ratio heuristic on a hand-labelled set
+//!    (`intent_corpus.rs`).
+//! 2. **Context.** A conversation prior (the direction of recent messages) breaks ties.
+//! 3. **Isolation.** Embedded phrases of the other direction, numbers with separators, links,
+//!    e-mail addresses, mentions, hashtags and code are wrapped in Unicode isolates
+//!    (LRI/RLI/FSI ... PDI) for display, so each stays in one piece and in its own order.
+//!
+//! Stored text never changes: isolates are added at display time only ([`isolate_line`]).
+
+use std::ops::Range;
+
+/// Direction of a strong character: `Some(true)` right to left, `Some(false)` left to right,
+/// `None` for weak and neutral characters (digits, punctuation, marks, spaces, emoji).
+#[inline]
+pub fn strong_direction(c: char) -> Option<bool> {
+    let u = c as u32;
+    match u {
+        // Explicit marks and embeddings.
+        0x200F | 0x202B | 0x202E | 0x2067 => Some(true),
+        0x200E | 0x202A | 0x202D | 0x2066 => Some(false),
+        // Weak or neutral characters inside the right-to-left blocks: Hebrew points, Arabic
+        // marks and digits, Syriac, Thaana and N'Ko marks.
+        0x0591..=0x05C7
+        | 0x0600..=0x0605
+        | 0x060C
+        | 0x0610..=0x061A
+        | 0x064B..=0x066C
+        | 0x0670
+        | 0x06D6..=0x06ED
+        | 0x06F0..=0x06F9
+        | 0x0711
+        | 0x0730..=0x074A
+        | 0x07A6..=0x07B0
+        | 0x07EB..=0x07F3
+        | 0x0816..=0x082D
+        | 0x0859..=0x085B
+        | 0x0898..=0x089F
+        | 0x08CA..=0x08FF => None,
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE => Some(true),
+        0x10800..=0x10FFF | 0x1E800..=0x1EFFF => Some(true),
+        _ if c.is_alphabetic() => Some(false),
+        _ => None,
+    }
+}
+
+/// Combining marks: every Arabic and Hebrew diacritic (harakat, tanwin, shadda, sukun,
+/// superscript alef, Quranic marks, niqqud, dagesh, shin/sin dots, cantillation), Syriac, Thaana
+/// and N'Ko vowels, generic combining diacritics, joiners and variation selectors. They belong
+/// to the letter before them and never split a word.
+#[inline]
+pub fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0711
+            | 0x0730..=0x074A
+            | 0x07A6..=0x07B0
+            | 0x07EB..=0x07F3
+            | 0x07FD
+            | 0x0816..=0x0819
+            | 0x081B..=0x0823
+            | 0x0825..=0x0827
+            | 0x0829..=0x082D
+            | 0x0859..=0x085B
+            | 0x0898..=0x089F
+            | 0x08CA..=0x08E1
+            | 0x08E3..=0x08FF
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200C..=0x200D
+            | 0x20D0..=0x20FF
+            | 0xFB1E
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+/// Script of a word whose diacritics most fonts lack, so it needs a font that has every mark
+/// of its script: Hebrew cantillation (te'amim), meteg, rafe, upper and lower dots, qamats
+/// qatan; Arabic Quranic annotation marks, honorific signs and the extended marks. Ordinary
+/// harakat, shadda, sukun, tanwin, superscript alef and the niqqud vowels, dagesh and shin/sin
+/// dots are in every bundled font and do not count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompleteMarks {
+    Hebrew,
+    Arabic,
+}
+
+/// See [`CompleteMarks`].
+pub fn needs_complete_marks(word: &str) -> Option<CompleteMarks> {
+    for c in word.chars() {
+        match c as u32 {
+            0x0591..=0x05AF | 0x05BD | 0x05BF | 0x05C4 | 0x05C5 | 0x05C7 => {
+                return Some(CompleteMarks::Hebrew);
+            }
+            0x0610..=0x061A | 0x0656..=0x065F | 0x06D6..=0x06ED | 0x08CA..=0x08FF => {
+                return Some(CompleteMarks::Arabic);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_any_digit(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c as u32, 0x0660..=0x0669 | 0x06F0..=0x06F9) || c.is_numeric()
+}
+
+#[inline]
+fn is_rtl_digit(c: char) -> bool {
+    matches!(c as u32, 0x0660..=0x0669 | 0x06F0..=0x06F9)
+}
+
+#[inline]
+fn is_emoji_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x2190..=0x21FF | 0x2300..=0x23FF
+            | 0x25A0..=0x25FF | 0xF0001..=0xF0028
+    )
+}
+
+/// Kind of a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    /// A word of right-to-left letters (with its marks).
+    RtlWord,
+    /// A word of left-to-right letters (with its marks and inner apostrophes or hyphens).
+    LtrWord,
+    /// A number, possibly with separators and units: `10:30`, `+972-50-123`, `5%`, `٢٠٢٦`.
+    Number,
+    /// A link, e-mail address, mention, hashtag, path or piece of code.
+    Technical,
+    /// An emoji sequence.
+    Emoji,
+    /// White space.
+    Space,
+    /// Punctuation and symbols.
+    Punct,
+}
+
+/// A token: a byte range of the text and its kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub range: Range<usize>,
+    pub kind: TokenKind,
+}
+
+fn is_opening(c: char) -> bool {
+    matches!(c, '(' | '[' | '{' | '"' | '\'' | '«' | '“' | '‘' | '„' | '<' | '‹')
+}
+
+fn is_closing_or_final(c: char) -> bool {
+    matches!(
+        c,
+        ')' | ']' | '}' | '"' | '\'' | '»' | '”' | '’' | '>' | '›' | '.' | ',' | ';' | ':' | '!'
+            | '?' | '؟' | '،' | '؛' | '…' | '۔'
+    )
+}
+
+/// True for a chunk that is a link, e-mail address, mention, hashtag, path or code.
+fn is_technical(core: &str) -> bool {
+    let lower = core.to_ascii_lowercase();
+    if lower.contains("://") || lower.starts_with("www.") {
+        return true;
+    }
+    let chars: Vec<char> = core.chars().collect();
+    if chars.len() < 2 {
+        return false;
+    }
+    if let Some(at) = core.find('@') {
+        // e-mail (x@y.z) or mention (@name)
+        if at == 0 || core[at + 1..].contains('.') {
+            return chars.iter().skip(1).any(|c| c.is_alphanumeric());
+        }
+    }
+    if core.starts_with('#') && chars[1].is_alphanumeric() {
+        return true;
+    }
+    if core.contains("::") || core.contains("()") || core.contains("=>") || core.contains("->")
+        || core.starts_with('`')
+    {
+        return true;
+    }
+    let has_letter = chars.iter().any(|c| c.is_alphabetic());
+    // Codes mixing Latin letters and digits: v2.0, COVID-19, 4K, iPhone15, mp3, A4.
+    if chars.iter().any(|c| c.is_ascii_digit())
+        && chars.iter().any(|c| c.is_ascii_alphabetic())
+        && chars.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+    {
+        return true;
+    }
+    // snake_case identifiers and file paths
+    if has_letter && core.contains('_') {
+        return true;
+    }
+    if has_letter && (core.contains('/') || core.contains('\\')) && !core.ends_with('/') {
+        return true;
+    }
+    // file names and domains: "report.pdf", "hushpeer.app"
+    if let Some(dot) = core.rfind('.') {
+        let (stem, ext) = (&core[..dot], &core[dot + 1..]);
+        if !stem.is_empty()
+            && (2..=5).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+            && ext.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True for a chunk that is a number with separators or units.
+fn is_number_like(core: &str) -> bool {
+    let mut digits = 0;
+    for c in core.chars() {
+        if is_any_digit(c) {
+            digits += 1;
+        } else if !matches!(
+            c,
+            '.' | ',' | ':' | '/' | '-' | '+' | '%' | '٪' | '×' | '$' | '€' | '£' | '₪' | '¥' | '#'
+                | '(' | ')' | '٫' | '٬' | '–' | '°' | '*'
+        ) {
+            return false;
+        }
+    }
+    digits > 0
+}
+
+/// Splits `text` into tokens.
+pub fn tokenize(text: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let bytes = text.len();
+    while i < bytes {
+        let c = text[i..].chars().next().unwrap_or(' ');
+        if c.is_whitespace() {
+            let start = i;
+            while i < bytes {
+                let d = text[i..].chars().next().unwrap_or('x');
+                if !d.is_whitespace() {
+                    break;
+                }
+                i += d.len_utf8();
+            }
+            out.push(Token { range: start..i, kind: TokenKind::Space });
+            continue;
+        }
+        // A whitespace-delimited chunk.
+        let start = i;
+        while i < bytes {
+            let d = text[i..].chars().next().unwrap_or(' ');
+            if d.is_whitespace() {
+                break;
+            }
+            i += d.len_utf8();
+        }
+        tokenize_chunk(text, start..i, &mut out);
+    }
+    out
+}
+
+fn tokenize_chunk(text: &str, chunk: Range<usize>, out: &mut Vec<Token>) {
+    let s = &text[chunk.clone()];
+    // Peel opening and closing punctuation, then classify the core as a whole.
+    let lead: usize = s.chars().take_while(|&c| is_opening(c)).map(char::len_utf8).sum();
+    let rest = &s[lead..];
+    let trail: usize = rest
+        .chars()
+        .rev()
+        .take_while(|&c| is_closing_or_final(c))
+        .map(char::len_utf8)
+        .sum();
+    let core_range = (chunk.start + lead)..(chunk.end - trail);
+    let core = &text[core_range.clone()];
+    if !core.is_empty() && (is_technical(core) || is_number_like(core)) {
+        if lead > 0 {
+            out.push(Token { range: chunk.start..chunk.start + lead, kind: TokenKind::Punct });
+        }
+        let kind = if is_technical(core) { TokenKind::Technical } else { TokenKind::Number };
+        out.push(Token { range: core_range.clone(), kind });
+        if trail > 0 {
+            out.push(Token { range: core_range.end..chunk.end, kind: TokenKind::Punct });
+        }
+        return;
+    }
+
+    // Scan characters: letters by direction, digits, emoji, punctuation.
+    let chars: Vec<(usize, char)> = s.char_indices().map(|(b, c)| (chunk.start + b, c)).collect();
+    let end_of = |j: usize| chars.get(j).map_or(chunk.end, |&(b, _)| b);
+    let mut j = 0;
+    while j < chars.len() {
+        let (b, c) = chars[j];
+        let kind = if let Some(rtl) = strong_direction(c) {
+            if rtl { TokenKind::RtlWord } else { TokenKind::LtrWord }
+        } else if is_any_digit(c) {
+            TokenKind::Number
+        } else if is_emoji_char(c) {
+            TokenKind::Emoji
+        } else if is_combining_mark(c) {
+            // A stray mark (no base letter): punctuation-like.
+            TokenKind::Punct
+        } else {
+            TokenKind::Punct
+        };
+        let mut k = j + 1;
+        while k < chars.len() {
+            let n = chars[k].1;
+            let continues = match kind {
+                TokenKind::RtlWord => {
+                    strong_direction(n) == Some(true)
+                        || is_combining_mark(n)
+                        || n == '\u{0640}'
+                        // Hebrew geresh and gershayim inside a word: צה״ל, ג׳ירפה
+                        || (matches!(n, '\u{05F3}' | '\u{05F4}' | '"' | '\'')
+                            && chars.get(k + 1).is_some_and(|&(_, m)| strong_direction(m) == Some(true)))
+                }
+                TokenKind::LtrWord => {
+                    strong_direction(n) == Some(false)
+                        || is_combining_mark(n)
+                        // don't, e-mail, rock'n'roll
+                        || (matches!(n, '\'' | '’' | '-')
+                            && chars.get(k + 1).is_some_and(|&(_, m)| strong_direction(m) == Some(false)))
+                }
+                TokenKind::Number => {
+                    is_any_digit(n)
+                        || (matches!(n, '.' | ',' | ':' | '/' | '-' | '٫' | '٬')
+                            && chars.get(k + 1).is_some_and(|&(_, m)| is_any_digit(m)))
+                        || matches!(n, '%' | '٪')
+                }
+                TokenKind::Emoji => is_emoji_char(n) || is_combining_mark(n),
+                _ => false,
+            };
+            if !continues {
+                break;
+            }
+            k += 1;
+        }
+        out.push(Token { range: b..end_of(k), kind });
+        j = k;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Matrix-language evidence.
+// ---------------------------------------------------------------------------------------------
+
+/// Function words of left-to-right languages (English and the main Latin-script languages).
+const LTR_FUNCTION: &[&str] = &[
+    "the", "a", "an", "is", "are", "was", "were", "be", "been", "am", "to", "of", "and", "or",
+    "in", "on", "at", "for", "with", "from", "by", "this", "that", "these", "those", "it", "its",
+    "it's", "i", "i'm", "im", "you", "we", "they", "he", "she", "my", "your", "our", "their",
+    "his", "her", "not", "don't", "dont", "do", "does", "did", "have", "has", "had", "will",
+    "would", "can", "could", "should", "just", "so", "but", "if", "then", "what", "how", "why",
+    "where", "when", "who", "me", "him", "them", "us", "about", "as", "all", "there", "here",
+    "very", "too", "also", "no", "yes", "let's", "lets", "gonna", "wanna", "u", "ur", "pls",
+    "he'll", "i'll", "we'll", "you'll", "she'll", "they'll", "we're", "you're", "they're",
+    "i've", "we've", "can't", "won't", "didn't", "isn't",
+    "please", "thanks", "see", "said", "says", "tell", "told", "going", "got", "get",
+    // Spanish, French, Portuguese, Italian, German, Dutch, Turkish
+    "el", "la", "los", "las", "de", "del", "que", "y", "en", "un", "una", "es", "por", "para",
+    "con", "le", "les", "et", "est", "des", "du", "je", "tu", "il", "elle", "nous", "vous", "pas",
+    "der", "die", "das", "und", "ist", "nicht", "ich", "du", "wir", "ein", "eine", "mit", "het",
+    "een", "en", "ve", "bir", "bu", "ne", "da", "di", "che", "il", "non", "per", "o", "e",
+];
+
+/// Function words of right-to-left languages, normalised by [`normalize_rtl`] (Arabic, Persian,
+/// Urdu, Hebrew, Yiddish).
+const RTL_FUNCTION: &[&str] = &[
+    // Arabic (standard and colloquial)
+    "في", "من", "علي", "الي", "عن", "مع", "هذا", "هذه", "ذلك", "تلك", "هو", "هي", "انا", "انت",
+    "انتي", "نحن", "احنا", "هم", "لا", "ما", "لم", "لن", "ان", "كان", "كانت", "يا", "و", "ثم",
+    "او", "بس", "مش", "مو", "لي", "لك", "له", "لها", "عندي", "عندك", "ايش", "شو", "وين", "كيف",
+    "ليش", "اللي", "الي", "هاد", "هيك", "بدي", "حتي", "قد", "كل", "بعد", "قبل", "لما", "عشان",
+    "علشان", "يعني", "طيب", "ال", "الـ", "بالـ", "للـ", "والـ", "بـ", "لـ", "هل", "اذا", "لو",
+    "ولا", "وانا", "وانت", "فيه", "فيها", "عليه", "عليك", "منه", "منك", "معك", "معي", "اي",
+    "اليوم", "الحين", "هلق", "دلوقتي", "بكره", "بكرة",
+    // Persian
+    "در", "به", "از", "که", "این", "آن", "را", "با", "است", "هست", "نیست", "من", "تو", "ما",
+    "شما", "برای", "هم", "یک", "اما", "ولی", "چی", "چه", "کجا", "چرا", "می", "رو", "تا",
+    // Urdu
+    "کا", "کی", "کے", "میں", "ہے", "ہیں", "نہیں", "اور", "کو", "سے", "پر", "یہ", "وہ", "ہم",
+    "آپ", "تم", "بھی",
+    // Hebrew and Yiddish
+    "של", "את", "זה", "זאת", "זו", "הוא", "היא", "אני", "אתה", "אנחנו", "הם", "הן", "לא", "כן",
+    "גם", "אבל", "או", "עם", "על", "אל", "מה", "למה", "איך", "איפה", "מתי", "יש", "אין", "כי",
+    "אם", "רק", "עוד", "כל", "כמו", "אז", "היה", "הייתה", "אותו", "אותה", "לי", "לך", "לו",
+    "לה", "שלי", "שלך", "שלו", "ממש", "פה", "שם", "בוא", "תגיד", "אחרי", "לפני", "היום",
+    "מחר", "עכשיו", "זהו", "ב", "ל", "ה", "ו", "מ", "ש", "כ", "איז", "און", "ניט", "דאס",
+];
+
+/// Hebrew one-letter prefixes written before a Latin word or a number with a hyphen or maqaf:
+/// "ב-Zoom", "ל-iPhone", "ה-API", "ב-10". A strong sign that Hebrew is the matrix language.
+const HEBREW_PREFIXES: &[char] = &['ב', 'ל', 'ה', 'ו', 'מ', 'ש', 'כ'];
+
+/// Arabic and Hebrew punctuation and signs that only a right-to-left writer types.
+const RTL_PUNCT: &[char] = &['؟', '،', '؛', '۔', '٪', '٫', '٬', '״', '׳', '־'];
+
+/// Normalises a right-to-left word for lookup: removes marks and tatweel, unifies alef forms,
+/// final yeh and teh marbuta variants.
+pub fn normalize_rtl(word: &str) -> String {
+    word.chars()
+        .filter(|&c| !is_combining_mark(c) && c != '\u{0640}')
+        .map(|c| match c {
+            'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
+            'ى' => 'ي',
+            _ => c,
+        })
+        .collect()
+}
+
+fn is_rtl_function(word: &str) -> bool {
+    let n = normalize_rtl(word);
+    RTL_FUNCTION.iter().any(|f| normalize_rtl(f) == n)
+}
+
+fn is_ltr_function(word: &str) -> bool {
+    let lower = word.to_lowercase().replace('’', "'");
+    LTR_FUNCTION.contains(&lower.as_str())
+}
+
+/// The evidence the model weighs. Every feature is in [-1, 1], positive for right to left.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Features {
+    /// (RTL words - LTR words) / all words. Technical tokens and numbers are not words.
+    pub word_balance: f32,
+    /// (RTL function words - LTR function words) / all function words.
+    pub function_balance: f32,
+    /// Difference in function words, clamped to ±3 and scaled to ±1.
+    pub function_margin: f32,
+    /// Direction of the first word.
+    pub first: f32,
+    /// Direction of the last word.
+    pub last: f32,
+    /// Arabic or Hebrew punctuation present (1) or not (0).
+    pub rtl_punct: f32,
+    /// A Hebrew prefix before a Latin word or number, or Arabic "الـ" before a Latin word.
+    pub rtl_prefix: f32,
+    /// Arabic-Indic digits present.
+    pub rtl_digits: f32,
+    /// Share of the LTR words that look embedded (capitalised names, acronyms, brands).
+    pub ltr_embedded: f32,
+    /// Conversation prior, from recent messages.
+    pub prior: f32,
+}
+
+impl Features {
+    pub fn as_array(&self) -> [f32; 10] {
+        [
+            self.word_balance,
+            self.function_balance,
+            self.function_margin,
+            self.first,
+            self.last,
+            self.rtl_punct,
+            self.rtl_prefix,
+            self.rtl_digits,
+            self.ltr_embedded,
+            self.prior,
+        ]
+    }
+}
+
+/// Word counts and features of a paragraph.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Evidence {
+    pub rtl_words: usize,
+    pub ltr_words: usize,
+    pub features: Features,
+}
+
+/// Collects the evidence for `text` (one paragraph) with the given conversation prior.
+pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
+    let words: Vec<(&str, bool)> = tokens
+        .iter()
+        .filter_map(|t| match t.kind {
+            TokenKind::RtlWord => Some((&text[t.range.clone()], true)),
+            TokenKind::LtrWord => Some((&text[t.range.clone()], false)),
+            _ => None,
+        })
+        .collect();
+    let rtl_words = words.iter().filter(|w| w.1).count();
+    let ltr_words = words.len() - rtl_words;
+    let rtl_function = words.iter().filter(|(w, r)| *r && is_rtl_function(w)).count();
+    let ltr_function = words.iter().filter(|(w, r)| !*r && is_ltr_function(w)).count();
+    let total_words = (rtl_words + ltr_words).max(1) as f32;
+    let total_function = (rtl_function + ltr_function) as f32;
+    let dir = |rtl: bool| if rtl { 1.0 } else { -1.0 };
+
+    let rtl_prefix = tokens.windows(3).any(|w| {
+        let (a, b, c) = (&w[0], &w[1], &w[2]);
+        let a_text = &text[a.range.clone()];
+        let hebrew_prefix = a.kind == TokenKind::RtlWord
+            && a_text.chars().count() == 1
+            && a_text.chars().next().is_some_and(|ch| HEBREW_PREFIXES.contains(&ch));
+        let arabic_article = a.kind == TokenKind::RtlWord
+            && matches!(normalize_rtl(a_text).as_str(), "ال" | "بال" | "لل" | "وال");
+        let joiner = b.kind == TokenKind::Punct && matches!(&text[b.range.clone()], "-" | "־" | "ـ");
+        (hebrew_prefix || arabic_article)
+            && joiner
+            && matches!(c.kind, TokenKind::LtrWord | TokenKind::Number | TokenKind::Technical)
+    }) || text.contains("الـ");
+
+    let ltr_embedded = if ltr_words == 0 {
+        0.0
+    } else {
+        let embedded = words
+            .iter()
+            .filter(|(w, r)| {
+                !*r && {
+                    let mut cs = w.chars();
+                    let first_upper = cs.next().is_some_and(|c| c.is_uppercase());
+                    first_upper && !is_ltr_function(w)
+                }
+            })
+            .count();
+        embedded as f32 / ltr_words as f32
+    };
+
+    let features = Features {
+        word_balance: (rtl_words as f32 - ltr_words as f32) / total_words,
+        function_balance: if total_function > 0.0 {
+            (rtl_function as f32 - ltr_function as f32) / total_function
+        } else {
+            0.0
+        },
+        function_margin: ((rtl_function as f32 - ltr_function as f32).clamp(-3.0, 3.0)) / 3.0,
+        first: words.first().map_or(0.0, |w| dir(w.1)),
+        last: words.last().map_or(0.0, |w| dir(w.1)),
+        rtl_punct: f32::from(u8::from(text.chars().any(|c| RTL_PUNCT.contains(&c)))),
+        rtl_prefix: f32::from(u8::from(rtl_prefix)),
+        rtl_digits: f32::from(u8::from(text.chars().any(is_rtl_digit))),
+        ltr_embedded,
+        prior: prior.clamp(-1.0, 1.0),
+    };
+    Evidence { rtl_words, ltr_words, features }
+}
+
+/// Logistic model over [`Features`]: `p(rtl) = sigmoid(bias + weights · features)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Model {
+    pub bias: f32,
+    pub weights: [f32; 10],
+}
+
+impl Model {
+    pub fn probability_rtl(&self, f: &Features) -> f32 {
+        let x = f.as_array();
+        let z = self.bias + self.weights.iter().zip(x).map(|(w, v)| w * v).sum::<f32>();
+        1.0 / (1.0 + (-z).exp())
+    }
+}
+
+/// Trained weights (`cargo test -p hushpeer-core --release -- --ignored train_intent_model
+/// --nocapture` prints them; see `intent_corpus.rs`).
+///
+/// Fitted on 1 750 generated mixed samples (99.3 % training accuracy); 86/86 on the held-out
+/// hand-labelled set. Order: word balance, function balance, function margin, first word, last
+/// word, RTL punctuation, RTL prefix, Arabic-Indic digits, embedded-looking LTR words, prior.
+pub const MODEL: Model = Model {
+    bias: 0.590,
+    weights: [2.234, 1.947, 1.794, 0.743, 1.511, 0.085, 0.015, 0.000, 0.720, 1.072],
+};
+
+/// Where a paragraph's direction came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectionSource {
+    /// Letters of only one direction.
+    Uniform,
+    /// Letters of both directions: the matrix-language model decided.
+    Model,
+    /// No letters at all: the conversation prior (or left to right) decided.
+    Prior,
+}
+
+/// A paragraph's resolved direction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParagraphIntent {
+    pub rtl: bool,
+    /// Probability that the paragraph is right to left.
+    pub p_rtl: f32,
+    pub source: DirectionSource,
+}
+
+/// Resolves the direction of one paragraph (no newlines) with the given conversation prior
+/// (-1 left to right ... +1 right to left).
+pub fn paragraph_intent(text: &str, prior: f32) -> ParagraphIntent {
+    paragraph_intent_with(&MODEL, text, prior)
+}
+
+pub fn paragraph_intent_with(model: &Model, text: &str, prior: f32) -> ParagraphIntent {
+    let tokens = tokenize(text);
+    let ev = evidence(text, &tokens, prior);
+    match (ev.rtl_words, ev.ltr_words) {
+        (0, 0) => {
+            // No words: a strong letter inside a link or mention, else the prior.
+            let rtl = match text.chars().find_map(strong_direction) {
+                Some(r) => r,
+                None => prior > 0.0,
+            };
+            ParagraphIntent { rtl, p_rtl: if rtl { 1.0 } else { 0.0 }, source: DirectionSource::Prior }
+        }
+        (_, 0) => ParagraphIntent { rtl: true, p_rtl: 1.0, source: DirectionSource::Uniform },
+        (0, _) => ParagraphIntent { rtl: false, p_rtl: 0.0, source: DirectionSource::Uniform },
+        _ => {
+            let p = model.probability_rtl(&ev.features);
+            ParagraphIntent { rtl: p >= 0.5, p_rtl: p, source: DirectionSource::Model }
+        }
+    }
+}
+
+/// Direction of a whole message: each paragraph is resolved on its own, with the message's
+/// overall evidence as the prior of short paragraphs. Returns one intent per paragraph
+/// (split at `\n`).
+pub fn message_intents(text: &str, prior: f32) -> Vec<ParagraphIntent> {
+    let whole = paragraph_intent(&text.replace('\n', " "), prior);
+    let message_prior = (prior + if whole.rtl { 0.6 } else { -0.6 }).clamp(-1.0, 1.0);
+    text.split('\n').map(|p| paragraph_intent(p, message_prior)).collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Isolation for display.
+// ---------------------------------------------------------------------------------------------
+
+const LRI: &str = "\u{2066}";
+const RLI: &str = "\u{2067}";
+const FSI: &str = "\u{2068}";
+const PDI: &str = "\u{2069}";
+
+/// A line prepared for display: `text` is the line with isolates inserted. Glyph indices in the
+/// shaped `text` map back to the stored text with [`Isolated::to_logical`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Isolated {
+    pub text: String,
+    /// (logical offset, display offset, length) of every inserted control character, in order.
+    inserts: Vec<(usize, usize, usize)>,
+}
+
+impl Isolated {
+    /// The logical (stored) offset of display offset `display`.
+    pub fn to_logical(&self, display: usize) -> usize {
+        let mut shift = 0;
+        for &(_, d, len) in &self.inserts {
+            if d < display {
+                shift += len.min(display - d);
+            } else {
+                break;
+            }
+        }
+        display - shift
+    }
+
+    /// The display offset of logical offset `logical` (after any controls inserted there).
+    pub fn to_display(&self, logical: usize) -> usize {
+        let mut shift = 0;
+        for &(l, _, len) in &self.inserts {
+            if l <= logical {
+                shift += len;
+            } else {
+                break;
+            }
+        }
+        logical + shift
+    }
+
+    /// True when nothing was inserted.
+    pub fn is_plain(&self) -> bool {
+        self.inserts.is_empty()
+    }
+}
+
+/// Prepares one line (no newlines) for display in a paragraph of direction `rtl`:
+///
+/// - links, e-mail addresses, code and paths are isolated left to right; mentions and hashtags
+///   are isolated by their own first letter (FSI);
+/// - in a right-to-left paragraph, numbers with separators (times, dates, phone numbers, ranges,
+///   versions) are isolated left to right, a run of numbers separated by single spaces as one;
+/// - phrases of the other direction (from the first to the last word of a run without a word of
+///   the paragraph's direction) are isolated in their own direction, with their inner spaces and
+///   punctuation, so "Hello, how are you" inside Arabic keeps its order. Punctuation attached to
+///   the phrase's last word stays with it when the sentence continues after it; at the end of
+///   the paragraph it stays the sentence's own.
+pub fn isolate_line(text: &str, rtl: bool) -> Isolated {
+    let tokens = tokenize(text);
+    // (start, end, opener)
+    let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
+    let opposite = if rtl { TokenKind::LtrWord } else { TokenKind::RtlWord };
+    let same = if rtl { TokenKind::RtlWord } else { TokenKind::LtrWord };
+    let phrase_open = if rtl { LRI } else { RLI };
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        match t.kind {
+            k if k == opposite => {
+                // Extend the phrase to the last opposite word before a word of the paragraph's
+                // direction.
+                let mut last_word = i;
+                let mut j = i + 1;
+                while j < tokens.len() && tokens[j].kind != same {
+                    if tokens[j].kind == opposite {
+                        last_word = j;
+                    }
+                    j += 1;
+                }
+                let mut end = tokens[last_word].range.end;
+                // Attached punctuation, kept inside when the sentence continues.
+                let mut k = last_word + 1;
+                while k < tokens.len() && tokens[k].kind == TokenKind::Punct {
+                    let p = &text[tokens[k].range.clone()];
+                    // Brackets stay outside (they mirror with the paragraph); Arabic and Hebrew
+                    // punctuation belongs to the right-to-left sentence ("على Zoom، والرابط").
+                    if p.chars().all(|c| matches!(c, '(' | '[' | '{' | ')' | ']' | '}'))
+                        || p.chars().any(|c| RTL_PUNCT.contains(&c))
+                    {
+                        break;
+                    }
+                    k += 1;
+                }
+                let continues = tokens[k..]
+                    .iter()
+                    .find(|t| t.kind != TokenKind::Space)
+                    .is_some_and(|t| t.kind == same);
+                if continues && k > last_word + 1 {
+                    end = tokens[k - 1].range.end;
+                }
+                spans.push((t.range.start, end, phrase_open));
+                // Skip everything inside the phrase.
+                while i < tokens.len() && tokens[i].range.start < end {
+                    i += 1;
+                }
+                continue;
+            }
+            TokenKind::Technical => {
+                let s = &text[t.range.clone()];
+                let opener = if s.starts_with('@') || s.starts_with('#') { FSI } else { LRI };
+                spans.push((t.range.start, t.range.end, opener));
+            }
+            TokenKind::Number if rtl => {
+                // Join numbers separated by single spaces or dashes: "+972 50 123 4567".
+                let mut j = i;
+                while j + 2 < tokens.len()
+                    && tokens[j + 1].kind == TokenKind::Space
+                    && text[tokens[j + 1].range.clone()] == *" "
+                    && tokens[j + 2].kind == TokenKind::Number
+                {
+                    j += 2;
+                }
+                let s = &text[t.range.start..tokens[j].range.end];
+                if j > i || s.chars().any(|c| !is_any_digit(c)) {
+                    spans.push((t.range.start, tokens[j].range.end, LRI));
+                }
+                i = j + 1;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if spans.is_empty() {
+        return Isolated { text: text.to_string(), inserts: Vec::new() };
+    }
+    let mut out = String::with_capacity(text.len() + spans.len() * 6);
+    let mut inserts = Vec::with_capacity(spans.len() * 2);
+    let mut cursor = 0;
+    for (start, end, opener) in spans {
+        out.push_str(&text[cursor..start]);
+        inserts.push((start, out.len(), opener.len()));
+        out.push_str(opener);
+        out.push_str(&text[start..end]);
+        inserts.push((end, out.len(), PDI.len()));
+        out.push_str(PDI);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Isolated { text: out, inserts }
+}
+
+/// UAX #9 baseline: the first strong letter's direction (left to right when none).
+pub fn first_strong_baseline(text: &str) -> bool {
+    text.chars().find_map(strong_direction).unwrap_or(false)
+}
+
+/// Word-ratio baseline (as in Closure's and Android's direction estimators): right to left when
+/// at least 40 % of the words are right to left.
+pub fn word_ratio_baseline(text: &str) -> bool {
+    let tokens = tokenize(text);
+    let rtl = tokens.iter().filter(|t| t.kind == TokenKind::RtlWord).count();
+    let ltr = tokens.iter().filter(|t| t.kind == TokenKind::LtrWord).count();
+    rtl + ltr > 0 && rtl as f32 / (rtl + ltr) as f32 >= 0.4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(text: &str) -> Vec<(&str, TokenKind)> {
+        tokenize(text).into_iter().map(|t| (&text[t.range], t.kind)).collect()
+    }
+
+    #[test]
+    fn tokenizer_keeps_marks_links_numbers_and_prefixes() {
+        use TokenKind::*;
+        assert_eq!(
+            kinds("بِسْمِ ٱللَّهِ"),
+            vec![("بِسْمِ", RtlWord), (" ", Space), ("ٱللَّهِ", RtlWord)]
+        );
+        assert_eq!(kinds("בְּרֵאשִׁ֖ית"), vec![("בְּרֵאשִׁ֖ית", RtlWord)]);
+        assert_eq!(kinds("צה״ל"), vec![("צה״ל", RtlWord)]);
+        assert_eq!(
+            kinds("ב-Zoom"),
+            vec![("ב", RtlWord), ("-", Punct), ("Zoom", LtrWord)]
+        );
+        assert_eq!(
+            kinds("(see https://hushpeer.app/x!)"),
+            vec![("(", Punct), ("see", LtrWord), (" ", Space), ("https://hushpeer.app/x", Technical), ("!)", Punct)]
+        );
+        assert_eq!(kinds("10:30"), vec![("10:30", Number)]);
+        assert_eq!(kinds("+972-50-123"), vec![("+972-50-123", Number)]);
+        assert_eq!(kinds("@נועה"), vec![("@נועה", Technical)]);
+        assert_eq!(kinds("don't"), vec![("don't", LtrWord)]);
+        assert_eq!(kinds("report.pdf"), vec![("report.pdf", Technical)]);
+        assert_eq!(kinds("٢٠٢٦"), vec![("٢٠٢٦", Number)]);
+        assert_eq!(kinds("v2.0"), vec![("v2.0", Technical)]);
+        assert_eq!(kinds("COVID-19"), vec![("COVID-19", Technical)]);
+    }
+
+    #[test]
+    fn uniform_paragraphs_take_their_letters_direction() {
+        assert!(paragraph_intent("שלום לכולם", 0.0).rtl);
+        assert!(!paragraph_intent("hello all", 0.0).rtl);
+        assert_eq!(paragraph_intent("hello all", 0.0).source, DirectionSource::Uniform);
+        // No letters: the prior decides.
+        assert!(paragraph_intent("😂😂 10:30", 0.7).rtl);
+        assert!(!paragraph_intent("😂😂 10:30", -0.7).rtl);
+    }
+
+    #[test]
+    fn matrix_language_beats_the_first_word() {
+        for (text, rtl) in [
+            ("Hey حبيبي كيف حالك؟", true),
+            ("OK يلا نروح", true),
+            ("Zoom ב-10, אל תאחרו", true),
+            ("iPhone שלי נפל לי במים", true),
+            ("محمد said he'll be late", false),
+            ("שלום everyone, the meeting is at 10", false),
+            ("I love the movie حبيبي", false),
+            ("شغل الـ API على Windows ما اشتغل", true),
+        ] {
+            let p = paragraph_intent(text, 0.0);
+            assert_eq!(p.rtl, rtl, "{text}: p_rtl={}", p.p_rtl);
+        }
+    }
+
+    #[test]
+    fn isolation_keeps_phrases_numbers_and_links_whole() {
+        // An English phrase with inner punctuation inside Arabic is one LTR isolate; the final
+        // "؟" stays outside.
+        let iso = isolate_line("قلت له Hello, how are you ثم ذهب", true);
+        assert_eq!(iso.text, "قلت له \u{2066}Hello, how are you\u{2069} ثم ذهب");
+        // Sentence-final punctuation at the end stays the sentence's own.
+        let iso = isolate_line("شفت فيلم Avengers!", true);
+        assert_eq!(iso.text, "شفت فيلم \u{2066}Avengers\u{2069}!");
+        // Phone numbers and times inside Hebrew.
+        let iso = isolate_line("תתקשר ל +972 50 123 4567 ב 10:30", true);
+        assert_eq!(
+            iso.text,
+            "תתקשר ל \u{2066}+972 50 123 4567\u{2069} ב \u{2066}10:30\u{2069}"
+        );
+        // A link inside Arabic; a hashtag isolated by its own letters.
+        let iso = isolate_line("شوف https://hushpeer.app و #مرحبا", true);
+        assert_eq!(
+            iso.text,
+            "شوف \u{2066}https://hushpeer.app\u{2069} و \u{2068}#مرحبا\u{2069}"
+        );
+        // An Arabic phrase inside English.
+        let iso = isolate_line("He said مرحبا بكم to everyone", false);
+        assert_eq!(iso.text, "He said \u{2067}مرحبا بكم\u{2069} to everyone");
+        // Index mapping round-trips.
+        for logical in 0..="He said مرحبا بكم to everyone".len() {
+            if "He said مرحبا بكم to everyone".is_char_boundary(logical) {
+                let d = iso.to_display(logical);
+                assert_eq!(iso.to_logical(d), logical);
+            }
+        }
+        // An Arabic comma after an English word stays with the Arabic sentence.
+        let iso = isolate_line("على Zoom، والرابط", true);
+        assert_eq!(iso.text, "على \u{2066}Zoom\u{2069}، والرابط");
+        // A version number inside Arabic stays "v2.0".
+        let iso = isolate_line("جرب v2.0 الحين", true);
+        assert_eq!(iso.text, "جرب \u{2066}v2.0\u{2069} الحين");
+        // Plain text is untouched.
+        assert!(isolate_line("plain words only", false).is_plain());
+    }
+
+    #[test]
+    fn rare_marks_need_a_complete_font() {
+        // Genesis 1:1 with cantillation; plain niqqud does not need one.
+        assert_eq!(needs_complete_marks("בְּרֵאשִׁ֖ית"), Some(CompleteMarks::Hebrew));
+        assert_eq!(needs_complete_marks("שָׁלוֹם"), None);
+        // Quranic small high marks; ordinary harakat and shadda do not need one.
+        assert_eq!(needs_complete_marks("ٱلْعَٰلَمِينَ"), None);
+        assert_eq!(needs_complete_marks("ۖ"), Some(CompleteMarks::Arabic));
+        assert_eq!(needs_complete_marks("مَٰلِكِ\u{06DA}"), Some(CompleteMarks::Arabic));
+        assert_eq!(needs_complete_marks("بِسْمِ ٱللَّهِ"), None);
+    }
+
+    #[test]
+    fn normalisation_ignores_diacritics_and_alef_forms() {
+        assert_eq!(normalize_rtl("إِلَى"), normalize_rtl("الي"));
+        assert!(is_rtl_function("فِي"));
+        assert!(is_rtl_function("אֶת") || is_rtl_function("את"));
+    }
+}

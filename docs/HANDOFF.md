@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (implementor: G1 adopted (summary lists released ids); G2 (h)/(i) run at 1 000 devices and on A1, sent to the orchestrator; 2 000-device (i), T=35, (i)+T=35 in progress).
+Last updated: 2026-11-30 (UI session: multilingual text, styled-text fonts, context-aware direction and the smart composer merged into `main`, see "UI workstream" below; implementor: G1 adopted (summary lists released ids); G2 (h)/(i) run at 1 000 devices and on A1, sent to the orchestrator; 2 000-device (i), T=35, (i)+T=35 in progress).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -19,6 +19,7 @@ A serverless, post-quantum, mesh messenger in Rust for Android, iOS, Windows, Li
 | `docs/spec/` | Per-milestone specifications written by the implementor and approved by the owner. |
 | `docs/reports/` | The implementor's report per milestone, with real command output (`M0.md`, `M1a.md`, `M1.md`), and the reference session's `M1-reference.md`. |
 | `docs/spikes/`, `spikes/` | Throw-away prototypes and their results. |
+| `docs/ui/text-rendering.md` | UI text pipeline: right-to-left text, the 73 supported languages, styled messages, how to check them. |
 | `docs/handoff/transcripts/` | Readable exports of the three working sessions (`orchestrator.md`, `implementor.md`, `reference.md`): what was asked and answered; tool output omitted. Regenerate with `docs/handoff/export_transcript.py` (usage in the file; the session logs are in `~/.claude/projects/`). Decisions the owner made through multiple-choice prompts appear only as their results in `HLD.md` §1.1 and the approval files. |
 
 ## How the work is organised
@@ -140,6 +141,14 @@ The human owner relays between the two and makes product decisions. When the imp
     - Rerun: `cargo run --release -p hp-sim -- a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both` (~30 min), `-- scale --devices 2000` (~100 min), `-- check4`.
 - **Git:** committed and pushed to `main` regularly by the orchestrator, including both sessions' work and this file. Transcript outputs are git-ignored (D5).
 
+- **UI workstream (separate from the milestones; owner request, 2026-11-30): multilingual text and styled messages.** Built and tested; merged into `main` on 2026-11-30 with the owner's approval (branch `claude/festive-shannon-hp24yx` deleted). Follow-up (owner request): bundled expressive fonts per style, matched across Latin, Cyrillic, Hebrew and Arabic and sized by measured letter height (`crates/hushpeer-ui/assets/fonts/fx/`, 21 OFL fonts, 2.8 MB; `build.py`, `PROVENANCE.md`). Design note: `docs/ui/text-rendering.md`.
+  - Root cause of the Arabic/Hebrew bugs: GPUI's Windows backend drew right-to-left glyph runs mirrored (composer input, bubbles, previews). Owner approved a patched copy: `vendor/gpui-pre-windows` (only `src/direct_write.rs` changed, marked `Hushpeer patch`; `HUSHPEER_PATCH.md`), wired in by `[patch.crates-io]` in the root `Cargo.toml`.
+  - The old `rtl_shaper` (visual reordering plus Arabic presentation forms) is removed: it only worked on Windows and reversed text a second time on Linux, Android and macOS (seen in a headless Linux screenshot). Text now stays in logical order everywhere. New: `bidi.rs`, `paragraph.rs` (`BidiParagraph`, because GPUI's own wrapper garbles wrapped RTL lines on every platform), `fx_text.rs` (`FxText`, the styled-text element: emoji in every effect layer, never italicised; pixel-snapped 16-direction rims; grayscale AA). Rewritten: `funky_type.rs`, the font table in `lib.rs`.
+  - `hushpeer-core`: `ScriptKind` now has 33 scripts; `SUPPORTED_LANGUAGES` lists 73 languages; two new styles, `Glitch` and `Rainbow` (wire codes `glitch`, `rainbow`; older clients decode unknown codes as Neon).
+  - Third round (owner request): context-aware writing direction and a new composer. `hushpeer_core::bidi_intent` infers each paragraph's direction from its matrix language (function words, prefixes, punctuation, word balance) plus the conversation's recent direction, with a logistic model trained in Rust on a generated corpus: 100 % on 86 held-out hand-labelled messages, against 38.4 % for UAX #9's first-strong-letter rule and 97.7 % for a 40 % word ratio. It also isolates embedded phrases, numbers, links and codes at display time. The composer is now `SmartInput` (`crates/hushpeer-ui/src/smart_input.rs`): it lays out text like the bubble, grows to 6 lines then scrolls with a scrollbar, has a bidi-aware caret, and Backspace removes one diacritic at a time. Every Arabic and Hebrew diacritic is supported; rare marks (cantillation, Quranic) use mark-complete fonts (Noto Sans Hebrew, Amiri; 21 bundled fonts, 2.8 MB). Design note: `docs/ui/bidi-intent.md`. Verified on Linux, including typing Arabic, Hebrew and English with `xdotool`; Windows type-checked only. Merged into `main`. Fourth round: the context-menu dimming covers only the chat card, with its rounded corners (not the header or title bar); tapping a video or voice message no longer opens the message menu (the long-press timer is now cancelled by a capture-phase mouse-up, and media controls cancel it too).
+  - Desktop preview menus for checking: `funky-showcase-styles`, `funky-showcase-mixed`, `funky-showcase-world-<n>`, `chat-showcase-world`, `composer-ar|he|mixed`, plus `--window-size=WxH`.
+  - Verified on Linux: `cargo test -p hushpeer-ui -p hushpeer-core` (13 + 8 pass), clippy shows no findings in the changed files, and headless screenshots of all preview menus, light and dark. Type-checked for Windows: `cargo check -p hushpeer-desktop --target x86_64-pc-windows-msvc` and `cargo check -p gpui-pre-windows --target x86_64-pc-windows-msvc --tests`. **Not run on Windows, macOS or a phone.**
+
 ## Next action
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
@@ -154,6 +163,7 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
 2. (none)
 3. **Orchestrator** reviews the M2 report.
 4. Phone benchmarks of M1 (open item 10): done 2026-11-30, copied into `docs/reports/M1.md`.
+5. **Owner, UI workstream:** on Windows run `cargo test -p gpui-pre-windows` and `cargo run -p hushpeer-desktop -- --preview-menu=funky-showcase-mixed`, then type Arabic and Hebrew in the composer. The change is merged into `main`; a Windows test build (`hushpeer-desktop.exe`, cross-compiled from Linux) was handed to the owner on 2026-11-30.
 
 ## Open items the next people must know
 
@@ -182,13 +192,17 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
 3d. **Several ratchet details are Hushpeer's own choices** because Signal's text leaves them open or contradicts itself: label prefixes, `KDF_SCKA_CK`, the header nonce taken from the body's tag, the post-quantum part inside the encrypted header (`docs/spec/M1-step0-answers.md`). All for the external audit.
 3c. **SQLCipher on Windows needs Strawberry Perl and NASM** to build. Without NASM, OpenSSL silently drops to `no-asm`: table-based AES, which is not constant-time. `hp-store` must make that a build failure (M1a spec).
 4. **Key blinding is not yet checked against Tor's published test vectors** (they could not be downloaded). Listed for the external audit.
-5. **Apple targets (iOS, macOS) have never been built**, not even type-checked: `blake3`'s build script compiles C/NEON sources and needs an Apple C compiler. Do it on the first build on a Mac (`cargo test -p hp-wire -p hp-crypto -p hp-bench`, then `cargo check --target aarch64-apple-ios`); `blake3` stays on its default features (owner). Linux is tested (WSL Ubuntu 26.04) for the `hp-*` crates and `hushpeer-core`; the UI crates additionally need `libfontconfig1-dev` there.
+5. **Apple targets (iOS, macOS) have never been built**, not even type-checked: `blake3`'s build script compiles C/NEON sources and needs an Apple C compiler. Do it on the first build on a Mac (`cargo test -p hp-wire -p hp-crypto -p hp-bench`, then `cargo check --target aarch64-apple-ios`); `blake3` stays on its default features (owner). Linux is tested (WSL Ubuntu 26.04) for the `hp-*` crates and `hushpeer-core`; the UI crates additionally need `libfontconfig1-dev` there, and linking the desktop app needs `libxkbcommon-dev` and `libxkbcommon-x11-dev` (headless screenshots: `docs/ui/text-rendering.md`).
 6. **External security audit** is a release gate (`HLD.md` §1.2, §18). Nothing custom has been reviewed by a third party.
 7. **Legal review** of RaptorQ licensing before shipping (`HLD.md` §11.3).
 8. Values the owner may still want to revisit: metered relay cap (128 kbit/s, 300 MB/day), devices per account (8), edit window (24 h).
 9. `BUNDLE_HOPS_INITIAL = 32` is provisional; M2 measured it (report, check 10) and proposes keeping 32. Owner/orchestrator to confirm.
 9a. **Scale behaviour (M2 check 6):** 2 000 devices deliver 40.8 % at 211 tx/message, nearly all case F. Not a stated gate; undecided whether M2 or a later milestone owns it.
 10. **M1 phone benchmarks after D9/D10 are deferred.** The phone was not on adb in round 3: no devices, no mDNS services. Run `hp-bench --m1b-only` pinned to core 7 (`taskset 80`) when it is back. The last phone M1b numbers are round 1's (`docs/reports/M1.md`), before the rows of D9 and the two-commit send.
+
+11. **UI: `vendor/gpui-pre-windows` must be re-applied on every GPUI upgrade** (`vendor/gpui-pre-windows/HUSHPEER_PATCH.md`), unless upstream fixes right-to-left glyph runs in DirectWrite.
+12. **UI, Linux only:** GPUI's cosmic-text backend ignores an explicitly requested `Noto Color Emoji` run, so an emoji uses the first installed font that has it. With GNU FreeFont installed, some emoji draw as monochrome outlines and flags as boxed letters. Present before the UI work.
+13. **UI:** the composer (`SmartInput`) is bidi-aware; other inputs (search, dialogs) still use gpui-kit's `Input`, left-aligned with GPUI's logical caret. The direction model's labelled set is small and implementor-written (`docs/ui/bidi-intent.md`, "Known limits"); a native-speaker labelled set would give a better estimate.
 
 ## Setting up on another machine
 
