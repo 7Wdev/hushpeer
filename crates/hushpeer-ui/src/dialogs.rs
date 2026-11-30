@@ -873,7 +873,11 @@ pub fn render_settings_dialog(
                                                 div()
                                                     .text_size(px(11.0))
                                                     .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                                    .child("10 display styles with native typography across 40+ languages (English, Hebrew, Arabic & more)"),
+                                                    .child(format!(
+                                                        "{} display styles that look the same in all {} supported languages, emoji included",
+                                                        hushpeer_core::FunkyStyle::ALL.len(),
+                                                        hushpeer_core::SUPPORTED_LANGUAGES.len()
+                                                    )),
                                             ),
                                     )
                                     .child(

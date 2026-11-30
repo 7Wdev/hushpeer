@@ -35,40 +35,48 @@ use std::time::Duration;
 
 const SHOUTOUT_LANGS: [&str; 4] = ["EN", "עברית", "العربية", "Global"];
 
-const FUNKY_SHOUTOUTS_EN: [(&str, FunkyStyle); 6] = [
+const FUNKY_SHOUTOUTS_EN: [(&str, FunkyStyle); 8] = [
     ("LET'S GO!", FunkyStyle::Extrude),
     ("NICE", FunkyStyle::Slant),
     ("BOOM!", FunkyStyle::Wave),
     ("Vibes", FunkyStyle::Brush),
     ("Neon!", FunkyStyle::Neon),
-    ("FIRE!", FunkyStyle::Sticker),
+    ("FIRE! 🔥", FunkyStyle::Sticker),
+    ("GLITCH", FunkyStyle::Glitch),
+    ("Yay! 🍭", FunkyStyle::Rainbow),
 ];
 
-const FUNKY_SHOUTOUTS_HE: [(&str, FunkyStyle); 6] = [
+const FUNKY_SHOUTOUTS_HE: [(&str, FunkyStyle); 8] = [
     ("יאללה!", FunkyStyle::Sticker),
     ("מדהים!", FunkyStyle::Extrude),
     ("שלום!", FunkyStyle::Brush),
     ("אש!", FunkyStyle::Neon),
     ("מטורף!", FunkyStyle::Retro),
     ("מזל טוב", FunkyStyle::Editorial),
+    ("וואו!", FunkyStyle::Glitch),
+    ("כיף! 🎉", FunkyStyle::Rainbow),
 ];
 
-const FUNKY_SHOUTOUTS_AR: [(&str, FunkyStyle); 6] = [
+const FUNKY_SHOUTOUTS_AR: [(&str, FunkyStyle); 8] = [
     ("يا سلام!", FunkyStyle::Brush),
     ("يلا!", FunkyStyle::Sticker),
     ("رهيب!", FunkyStyle::Extrude),
     ("نار!", FunkyStyle::Neon),
     ("مبروك", FunkyStyle::Editorial),
     ("كفو!", FunkyStyle::Ribbon),
+    ("واو!", FunkyStyle::Glitch),
+    ("حلو! 🍬", FunkyStyle::Rainbow),
 ];
 
-const FUNKY_SHOUTOUTS_GLOBAL: [(&str, FunkyStyle); 6] = [
+const FUNKY_SHOUTOUTS_GLOBAL: [(&str, FunkyStyle); 8] = [
     ("¡VAMOS!", FunkyStyle::Extrude),
     ("УРА!", FunkyStyle::Retro),
     ("すごい!", FunkyStyle::Ribbon),
     ("대박!", FunkyStyle::Sticker),
     ("वाह!", FunkyStyle::Brush),
     ("ΜΠΡΑΒΟ!", FunkyStyle::Editorial),
+    ("ਵਧਾਈਆਂ!", FunkyStyle::Glitch),
+    ("Hongera!", FunkyStyle::Rainbow),
 ];
 
 pub fn render_floating_composer(
@@ -1667,7 +1675,7 @@ fn render_media_hub(
                     })),
                 ),
         )
-        // Expressive Text Styles & Multilingual Quick Shoutouts Card (40+ languages)
+        // Expressive Text Styles & Multilingual Quick Shoutouts Card (hushpeer_core::SUPPORTED_LANGUAGES)
         .child(
             div()
                 .flex()
@@ -1706,7 +1714,10 @@ fn render_media_hub(
                                         .text_size(px(9.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
-                                        .child("40+ langs · EN · ")
+                                        .child(format!(
+                                            "{} languages · EN · ",
+                                            hushpeer_core::SUPPORTED_LANGUAGES.len()
+                                        ))
                                         .child(crate::render_flag_text("עב"))
                                         .child(" · ")
                                         .child(crate::render_flag_text("عر")),

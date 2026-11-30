@@ -155,8 +155,8 @@ impl MsgKind {
     }
 }
 
-/// 10 distinct expressive & artistic display typography styles supporting 40+ languages
-/// with dedicated first-class craft for English, Hebrew, and Arabic scripts.
+/// 12 expressive display typography styles. Every style renders with the same effects in all
+/// supported scripts (see [`SUPPORTED_LANGUAGES`]); only the typeface is chosen per script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FunkyStyle {
     /// Kinetic forward-leaning bold poster callout.
@@ -179,10 +179,14 @@ pub enum FunkyStyle {
     Mono,
     /// M3 Expressive gradient-filled pill banner with sparkle ornaments.
     Ribbon,
+    /// Corrupted-signal RGB split: cyan and magenta ghosts with horizontally torn slices.
+    Glitch,
+    /// Glossy rainbow candy letters: a hue sweep across the line, white rim and soft drop.
+    Rainbow,
 }
 
 impl FunkyStyle {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Slant,
         Self::Extrude,
         Self::Wave,
@@ -193,6 +197,8 @@ impl FunkyStyle {
         Self::Retro,
         Self::Mono,
         Self::Ribbon,
+        Self::Glitch,
+        Self::Rainbow,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -207,6 +213,8 @@ impl FunkyStyle {
             Self::Retro => "retro",
             Self::Mono => "mono",
             Self::Ribbon => "ribbon",
+            Self::Glitch => "glitch",
+            Self::Rainbow => "rainbow",
         }
     }
 
@@ -222,6 +230,8 @@ impl FunkyStyle {
             "retro" => Some(Self::Retro),
             "mono" => Some(Self::Mono),
             "ribbon" => Some(Self::Ribbon),
+            "glitch" => Some(Self::Glitch),
+            "rainbow" => Some(Self::Rainbow),
             _ => None,
         }
     }
@@ -238,6 +248,8 @@ impl FunkyStyle {
             Self::Retro => "Retro",
             Self::Mono => "Mono",
             Self::Ribbon => "Ribbon",
+            Self::Glitch => "Glitch",
+            Self::Rainbow => "Rainbow",
         }
     }
 
@@ -273,111 +285,433 @@ impl FunkyStyle {
     }
 }
 
-/// Dominant Unicode writing script detected for multilingual expressive font routing (40+ languages).
+/// Unicode writing script, detected per message so styled text picks a typeface, line height and
+/// direction that suit it. Covers the 60+ languages of [`SUPPORTED_LANGUAGES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScriptKind {
-    /// English, Spanish, French, German, Italian, Portuguese, Dutch, Polish, Turkish, Vietnamese,
-    /// Swedish, Norwegian, Danish, Finnish, Czech, Slovak, Romanian, Hungarian, Indonesian, Malay,
-    /// Tagalog, Swahili, Croatian, Lithuanian, Latvian, Estonian, Catalan, Icelandic, Irish, Welsh, etc.
+    /// English, Spanish, French, German, Portuguese, Turkish, Vietnamese, Yoruba, Swahili, ...
     Latin,
-    /// Hebrew, Yiddish, Ladino (RTL).
-    Hebrew,
-    /// Arabic, Persian (Farsi), Urdu, Kurdish (Sorani), Pashto, Sindhi, Uyghur (RTL cursive).
-    Arabic,
-    /// Russian, Ukrainian, Bulgarian, Serbian, Belarusian, Kazakh, Kyrgyz, Macedonian, Mongolian.
+    /// Russian, Ukrainian, Bulgarian, Serbian, Kazakh, Mongolian (Cyrillic), ...
     Cyrillic,
-    /// Greek.
     Greek,
-    /// Japanese, Chinese (Simplified & Traditional).
-    Cjk,
+    Armenian,
+    Georgian,
+    /// Hebrew, Yiddish (right to left).
+    Hebrew,
+    /// Arabic, Persian, Urdu, Kurdish (Sorani), Pashto, Uyghur (right to left, joining).
+    Arabic,
+    /// Syriac (right to left, joining).
+    Syriac,
+    /// Dhivehi (right to left).
+    Thaana,
+    /// Manding languages (right to left, joining).
+    Nko,
+    /// Hindi, Marathi, Nepali, Sanskrit.
+    Devanagari,
+    /// Bengali, Assamese.
+    Bengali,
+    /// Punjabi.
+    Gurmukhi,
+    Gujarati,
+    /// Odia.
+    Oriya,
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
+    Sinhala,
+    Thai,
+    Lao,
+    /// Khmer (Cambodian).
+    Khmer,
+    /// Burmese.
+    Myanmar,
+    /// Tibetan, Dzongkha.
+    Tibetan,
+    /// Amharic, Tigrinya.
+    Ethiopic,
+    /// Chinese (Simplified and Traditional), and Kanji when no kana is present.
+    Han,
+    /// Japanese (Hiragana and Katakana, mixed with Kanji).
+    Kana,
     /// Korean.
     Hangul,
-    /// Hindi, Marathi, Nepali, Bengali, Punjabi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam, Sinhala.
-    Indic,
-    /// Thai, Lao.
-    ThaiLao,
-    /// Burmese (Myanmar).
-    Myanmar,
-    /// Armenian, Georgian.
-    ArmenianGeorgian,
-    /// Amharic, Tigrinya (Ethiopic).
-    Ethiopic,
+    /// Mongolian (traditional script).
+    Mongolian,
+    Cherokee,
+    /// Inuktitut, Cree, Ojibwe.
+    CanadianSyllabics,
+    /// Tamazight (Berber).
+    Tifinagh,
 }
 
 impl ScriptKind {
+    pub const ALL: [Self; 33] = [
+        Self::Latin,
+        Self::Cyrillic,
+        Self::Greek,
+        Self::Armenian,
+        Self::Georgian,
+        Self::Hebrew,
+        Self::Arabic,
+        Self::Syriac,
+        Self::Thaana,
+        Self::Nko,
+        Self::Devanagari,
+        Self::Bengali,
+        Self::Gurmukhi,
+        Self::Gujarati,
+        Self::Oriya,
+        Self::Tamil,
+        Self::Telugu,
+        Self::Kannada,
+        Self::Malayalam,
+        Self::Sinhala,
+        Self::Thai,
+        Self::Lao,
+        Self::Khmer,
+        Self::Myanmar,
+        Self::Tibetan,
+        Self::Ethiopic,
+        Self::Han,
+        Self::Kana,
+        Self::Hangul,
+        Self::Mongolian,
+        Self::Cherokee,
+        Self::CanadianSyllabics,
+        Self::Tifinagh,
+    ];
+
+    /// Right-to-left scripts.
     #[inline]
     pub const fn is_rtl(self) -> bool {
-        matches!(self, Self::Hebrew | Self::Arabic)
+        matches!(self, Self::Hebrew | Self::Arabic | Self::Syriac | Self::Thaana | Self::Nko)
     }
 
-    /// True for cursive or complex-shaping scripts where splitting mid-word into per-character
-    /// elements would break glyph joining, ligatures, or vowel-sign positioning.
+    /// Scripts whose letters join, or whose syllables are built from several glyphs (vowel signs,
+    /// conjuncts, stacked marks). Effects that move or recolour glyphs one by one must treat a
+    /// whole word as one unit in these scripts, or the joins and clusters break.
     #[inline]
     pub const fn is_cursive_or_complex(self) -> bool {
-        matches!(self, Self::Arabic | Self::Indic | Self::ThaiLao | Self::Myanmar)
-    }
-
-    #[inline]
-    pub const fn supports_uppercase(self) -> bool {
         matches!(
             self,
-            Self::Latin | Self::Cyrillic | Self::Greek | Self::ArmenianGeorgian
+            Self::Arabic
+                | Self::Syriac
+                | Self::Nko
+                | Self::Mongolian
+                | Self::Devanagari
+                | Self::Bengali
+                | Self::Gurmukhi
+                | Self::Gujarati
+                | Self::Oriya
+                | Self::Tamil
+                | Self::Telugu
+                | Self::Kannada
+                | Self::Malayalam
+                | Self::Sinhala
+                | Self::Thai
+                | Self::Lao
+                | Self::Khmer
+                | Self::Myanmar
+                | Self::Tibetan
         )
+    }
+
+    /// Scripts whose uppercase forms are present in common fonts (poster styles shout in caps).
+    #[inline]
+    pub const fn supports_uppercase(self) -> bool {
+        matches!(self, Self::Latin | Self::Cyrillic | Self::Greek | Self::Armenian)
+    }
+
+    /// Scripts written without spaces between words, where a line may break between characters.
+    #[inline]
+    pub const fn breaks_between_characters(self) -> bool {
+        matches!(self, Self::Han | Self::Kana)
+    }
+
+    /// Line height for display text, as a multiple of the font size. Scripts with tall stacks of
+    /// vowel signs or deep descenders need more room than Latin.
+    pub const fn line_height_factor(self) -> f32 {
+        match self {
+            Self::Latin | Self::Cyrillic | Self::Greek | Self::Armenian | Self::Georgian => 1.18,
+            Self::Cherokee | Self::CanadianSyllabics | Self::Tifinagh | Self::Ethiopic => 1.22,
+            Self::Hebrew | Self::Han | Self::Kana | Self::Hangul => 1.24,
+            Self::Mongolian => 1.3,
+            Self::Arabic | Self::Syriac | Self::Thaana | Self::Nko => 1.42,
+            Self::Devanagari
+            | Self::Bengali
+            | Self::Gurmukhi
+            | Self::Gujarati
+            | Self::Oriya
+            | Self::Tamil
+            | Self::Telugu
+            | Self::Kannada
+            | Self::Malayalam
+            | Self::Sinhala => 1.48,
+            Self::Thai | Self::Lao | Self::Khmer => 1.52,
+            Self::Tibetan => 1.62,
+            Self::Myanmar => 1.7,
+        }
+    }
+
+    /// Size multiplier that makes display text look the same size in every script: ideographs
+    /// fill the whole em and look larger than Latin capitals; Arabic letters sit low and small.
+    pub const fn optical_size_scale(self) -> f32 {
+        match self {
+            Self::Han | Self::Kana | Self::Hangul => 0.86,
+            Self::Myanmar | Self::Tibetan => 0.88,
+            Self::Devanagari
+            | Self::Bengali
+            | Self::Gurmukhi
+            | Self::Gujarati
+            | Self::Oriya
+            | Self::Tamil
+            | Self::Telugu
+            | Self::Kannada
+            | Self::Malayalam
+            | Self::Sinhala => 0.9,
+            Self::Thai | Self::Lao | Self::Khmer => 0.94,
+            Self::Ethiopic | Self::Cherokee | Self::CanadianSyllabics | Self::Tifinagh => 0.94,
+            Self::Latin | Self::Cyrillic | Self::Greek | Self::Armenian | Self::Georgian => 1.0,
+            Self::Hebrew | Self::Mongolian => 1.0,
+            Self::Arabic | Self::Syriac | Self::Thaana | Self::Nko => 1.06,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Latin => "Latin",
+            Self::Cyrillic => "Cyrillic",
+            Self::Greek => "Greek",
+            Self::Armenian => "Armenian",
+            Self::Georgian => "Georgian",
+            Self::Hebrew => "Hebrew",
+            Self::Arabic => "Arabic",
+            Self::Syriac => "Syriac",
+            Self::Thaana => "Thaana",
+            Self::Nko => "N'Ko",
+            Self::Devanagari => "Devanagari",
+            Self::Bengali => "Bengali",
+            Self::Gurmukhi => "Gurmukhi",
+            Self::Gujarati => "Gujarati",
+            Self::Oriya => "Odia",
+            Self::Tamil => "Tamil",
+            Self::Telugu => "Telugu",
+            Self::Kannada => "Kannada",
+            Self::Malayalam => "Malayalam",
+            Self::Sinhala => "Sinhala",
+            Self::Thai => "Thai",
+            Self::Lao => "Lao",
+            Self::Khmer => "Khmer",
+            Self::Myanmar => "Myanmar",
+            Self::Tibetan => "Tibetan",
+            Self::Ethiopic => "Ethiopic",
+            Self::Han => "Han",
+            Self::Kana => "Japanese kana",
+            Self::Hangul => "Hangul",
+            Self::Mongolian => "Mongolian",
+            Self::Cherokee => "Cherokee",
+            Self::CanadianSyllabics => "Canadian syllabics",
+            Self::Tifinagh => "Tifinagh",
+        }
     }
 }
 
-/// Detects the dominant script of `text` so every funky style selects an authentic,
-/// legible, script-native typeface and shaping direction (RTL / cursive-safe / LTR).
+/// The script a character belongs to, or `None` for characters shared by all scripts (digits,
+/// punctuation, spaces, emoji) and for combining marks outside the script blocks.
+pub fn script_of(ch: char) -> Option<ScriptKind> {
+    use ScriptKind as S;
+    let u = ch as u32;
+    Some(match u {
+        0x0041..=0x005A | 0x0061..=0x007A => S::Latin,
+        0x00C0..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xAB30..=0xAB6F => {
+            if ch.is_alphabetic() { S::Latin } else { return None }
+        }
+        0x0250..=0x02AF => S::Latin,
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => {
+            if ch.is_alphabetic() { S::Greek } else { return None }
+        }
+        0x0400..=0x052F | 0x1C80..=0x1C8F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => S::Cyrillic,
+        0x0530..=0x058F | 0xFB13..=0xFB17 => S::Armenian,
+        0x0590..=0x05FF | 0xFB1D..=0xFB4F => S::Hebrew,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x0870..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
+            // Arabic-Indic digits and the Arabic comma are shared by all Arabic-script languages
+            // but are not letters; they still mark the text as Arabic.
+            S::Arabic
+        }
+        0x0700..=0x074F | 0x0860..=0x086F => S::Syriac,
+        0x0780..=0x07BF => S::Thaana,
+        0x07C0..=0x07FF => S::Nko,
+        0x0900..=0x097F | 0xA8E0..=0xA8FF => S::Devanagari,
+        0x0980..=0x09FF => S::Bengali,
+        0x0A00..=0x0A7F => S::Gurmukhi,
+        0x0A80..=0x0AFF => S::Gujarati,
+        0x0B00..=0x0B7F => S::Oriya,
+        0x0B80..=0x0BFF => S::Tamil,
+        0x0C00..=0x0C7F => S::Telugu,
+        0x0C80..=0x0CFF => S::Kannada,
+        0x0D00..=0x0D7F => S::Malayalam,
+        0x0D80..=0x0DFF => S::Sinhala,
+        0x0E00..=0x0E7F => S::Thai,
+        0x0E80..=0x0EFF => S::Lao,
+        0x0F00..=0x0FFF => S::Tibetan,
+        0x1000..=0x109F | 0xA9E0..=0xA9FF | 0xAA60..=0xAA7F => S::Myanmar,
+        0x10A0..=0x10FF | 0x1C90..=0x1CBF | 0x2D00..=0x2D2F => S::Georgian,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => S::Hangul,
+        0x1200..=0x139F | 0x2D80..=0x2DDF | 0xAB00..=0xAB2F => S::Ethiopic,
+        0x13A0..=0x13FF | 0xAB70..=0xABBF => S::Cherokee,
+        0x1400..=0x167F | 0x18B0..=0x18FF => S::CanadianSyllabics,
+        0x1780..=0x17FF | 0x19E0..=0x19FF => S::Khmer,
+        0x1800..=0x18AF => S::Mongolian,
+        0x2D30..=0x2D7F => S::Tifinagh,
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => S::Kana,
+        0x2E80..=0x2FDF | 0x3005..=0x3007 | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+        | 0x20000..=0x3134F => S::Han,
+        _ if ch.is_alphabetic() && u < 0x0250 => S::Latin,
+        _ => return None,
+    })
+}
+
+/// Every script that has at least one character in `text`, in order of first appearance.
+pub fn scripts_in(text: &str) -> Vec<ScriptKind> {
+    let mut out: Vec<ScriptKind> = Vec::new();
+    for script in text.chars().filter_map(script_of) {
+        if !out.contains(&script) {
+            out.push(script);
+        }
+    }
+    out
+}
+
+/// Detects the dominant script of `text`, so styled text picks a typeface, line height and
+/// direction that suit it. A non-Latin script wins over Latin when it has at least half as many
+/// letters (e.g. "يلا GO!" is Arabic); Kanji with any kana is Japanese.
 pub fn detect_dominant_script(text: &str) -> ScriptKind {
-    let mut counts = [0u32; 12];
-    for ch in text.chars() {
-        let u = ch as u32;
-        let slot = match u {
-            0x0590..=0x05FF | 0xFB1D..=0xFB4F => 1, // Hebrew
-            0x0600..=0x06FF
-            | 0x0750..=0x077F
-            | 0x08A0..=0x08FF
-            | 0xFB50..=0xFDFF
-            | 0xFE70..=0xFEFF => 2, // Arabic / Persian / Urdu / Kurdish
-            0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => 3, // Cyrillic
-            0x0370..=0x03FF | 0x1F00..=0x1FFF => 4, // Greek
-            0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF => 5, // CJK
-            0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => 6, // Hangul
-            0x0900..=0x0DFF => 7, // Indic (Devanagari..Sinhala)
-            0x0E00..=0x0EFF => 8, // Thai / Lao
-            0x1000..=0x109F => 9, // Myanmar
-            0x0530..=0x058F | 0x10A0..=0x10FF | 0x1C90..=0x1CBF => 10, // Armenian / Georgian
-            0x1200..=0x137F => 11, // Ethiopic
-            _ if ch.is_alphabetic() => 0, // Latin (ASCII + Extended)
-            _ => continue,
-        };
-        counts[slot] += 1;
+    let mut counts = [0u32; ScriptKind::ALL.len()];
+    for script in text.chars().filter_map(script_of) {
+        counts[script as usize] += 1;
+    }
+    // Japanese mixes kana and Kanji: the Kanji count towards Japanese when kana is present.
+    if counts[ScriptKind::Kana as usize] > 0 {
+        counts[ScriptKind::Kana as usize] += std::mem::take(&mut counts[ScriptKind::Han as usize]);
     }
 
-    // Prioritize non-Latin scripts if present even alongside Latin punctuation/words (e.g. "يلا GO!")
-    let mut best_idx = 0usize;
-    let mut best_count = counts[0];
-    for (idx, &cnt) in counts.iter().enumerate().skip(1) {
-        if cnt > best_count || (cnt > 0 && best_idx == 0 && cnt * 2 >= best_count) {
-            best_idx = idx;
+    let mut best = ScriptKind::Latin;
+    let mut best_count = counts[ScriptKind::Latin as usize];
+    for script in ScriptKind::ALL.into_iter().skip(1) {
+        let cnt = counts[script as usize];
+        if cnt > best_count || (cnt > 0 && best == ScriptKind::Latin && cnt * 2 >= best_count) {
+            best = script;
             best_count = cnt;
         }
     }
-    match best_idx {
-        1 => ScriptKind::Hebrew,
-        2 => ScriptKind::Arabic,
-        3 => ScriptKind::Cyrillic,
-        4 => ScriptKind::Greek,
-        5 => ScriptKind::Cjk,
-        6 => ScriptKind::Hangul,
-        7 => ScriptKind::Indic,
-        8 => ScriptKind::ThaiLao,
-        9 => ScriptKind::Myanmar,
-        10 => ScriptKind::ArmenianGeorgian,
-        11 => ScriptKind::Ethiopic,
-        _ => ScriptKind::Latin,
-    }
+    best
 }
+
+/// A language Hushpeer renders correctly in plain and styled messages, with a short shoutout used
+/// in the composer's quick picks and in the rendering tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Language {
+    /// BCP 47 language tag.
+    pub code: &'static str,
+    /// English name.
+    pub name: &'static str,
+    /// Name in the language itself.
+    pub native: &'static str,
+    pub script: ScriptKind,
+    /// A short shoutout ("great!", "congratulations", "hello") in the language.
+    pub sample: &'static str,
+}
+
+const fn lang(
+    code: &'static str,
+    name: &'static str,
+    native: &'static str,
+    script: ScriptKind,
+    sample: &'static str,
+) -> Language {
+    Language { code, name, native, script, sample }
+}
+
+/// Languages whose plain and styled messages are rendered and tested (73 languages, 33 scripts).
+pub const SUPPORTED_LANGUAGES: [Language; 73] = {
+    use ScriptKind as S;
+    [
+        lang("en", "English", "English", S::Latin, "Let's go!"),
+        lang("es", "Spanish", "Español", S::Latin, "¡Vamos!"),
+        lang("fr", "French", "Français", S::Latin, "Génial !"),
+        lang("de", "German", "Deutsch", S::Latin, "Wahnsinn!"),
+        lang("it", "Italian", "Italiano", S::Latin, "Fantastico!"),
+        lang("pt", "Portuguese", "Português", S::Latin, "Incrível!"),
+        lang("nl", "Dutch", "Nederlands", S::Latin, "Geweldig!"),
+        lang("pl", "Polish", "Polski", S::Latin, "Świetnie!"),
+        lang("tr", "Turkish", "Türkçe", S::Latin, "Harika!"),
+        lang("vi", "Vietnamese", "Tiếng Việt", S::Latin, "Tuyệt vời!"),
+        lang("id", "Indonesian", "Bahasa Indonesia", S::Latin, "Mantap!"),
+        lang("ms", "Malay", "Bahasa Melayu", S::Latin, "Hebat!"),
+        lang("fil", "Filipino", "Filipino", S::Latin, "Galing!"),
+        lang("sw", "Swahili", "Kiswahili", S::Latin, "Hongera!"),
+        lang("yo", "Yoruba", "Yorùbá", S::Latin, "Ẹ kú iṣẹ́!"),
+        lang("zu", "Zulu", "isiZulu", S::Latin, "Halala!"),
+        lang("sv", "Swedish", "Svenska", S::Latin, "Grattis!"),
+        lang("no", "Norwegian", "Norsk", S::Latin, "Fantastisk!"),
+        lang("da", "Danish", "Dansk", S::Latin, "Fedt!"),
+        lang("fi", "Finnish", "Suomi", S::Latin, "Mahtavaa!"),
+        lang("is", "Icelandic", "Íslenska", S::Latin, "Frábært!"),
+        lang("cs", "Czech", "Čeština", S::Latin, "Paráda!"),
+        lang("hu", "Hungarian", "Magyar", S::Latin, "Szuper!"),
+        lang("ro", "Romanian", "Română", S::Latin, "Felicitări!"),
+        lang("hr", "Croatian", "Hrvatski", S::Latin, "Odlično!"),
+        lang("lt", "Lithuanian", "Lietuvių", S::Latin, "Puiku!"),
+        lang("az", "Azerbaijani", "Azərbaycanca", S::Latin, "Əla!"),
+        lang("cy", "Welsh", "Cymraeg", S::Latin, "Gwych!"),
+        lang("ru", "Russian", "Русский", S::Cyrillic, "Ура!"),
+        lang("uk", "Ukrainian", "Українська", S::Cyrillic, "Чудово!"),
+        lang("bg", "Bulgarian", "Български", S::Cyrillic, "Браво!"),
+        lang("sr", "Serbian", "Српски", S::Cyrillic, "Супер!"),
+        lang("kk", "Kazakh", "Қазақша", S::Cyrillic, "Керемет!"),
+        lang("mn", "Mongolian", "Монгол", S::Cyrillic, "Гайхалтай!"),
+        lang("mn-Mong", "Mongolian (traditional)", "ᠮᠣᠩᠭᠣᠯ", S::Mongolian, "ᠰᠠᠶᠢᠨ"),
+        lang("el", "Greek", "Ελληνικά", S::Greek, "Μπράβο!"),
+        lang("hy", "Armenian", "Հայերեն", S::Armenian, "Բրավո!"),
+        lang("ka", "Georgian", "ქართული", S::Georgian, "მაგარია!"),
+        lang("he", "Hebrew", "עברית", S::Hebrew, "יאללה!"),
+        lang("yi", "Yiddish", "ייִדיש", S::Hebrew, "מזל טוב!"),
+        lang("ar", "Arabic", "العربية", S::Arabic, "يا سلام!"),
+        lang("fa", "Persian", "فارسی", S::Arabic, "عالی!"),
+        lang("ur", "Urdu", "اردو", S::Arabic, "زبردست!"),
+        lang("ckb", "Kurdish (Sorani)", "کوردی", S::Arabic, "زۆر باشە!"),
+        lang("syr", "Syriac", "ܣܘܪܝܝܐ", S::Syriac, "ܫܠܡܐ"),
+        lang("dv", "Dhivehi", "ދިވެހި", S::Thaana, "ޝުކުރިއްޔާ"),
+        lang("nqo", "N'Ko", "ߒߞߏ", S::Nko, "ߒߞߏ"),
+        lang("hi", "Hindi", "हिन्दी", S::Devanagari, "वाह!"),
+        lang("mr", "Marathi", "मराठी", S::Devanagari, "छान!"),
+        lang("ne", "Nepali", "नेपाली", S::Devanagari, "राम्रो!"),
+        lang("bn", "Bengali", "বাংলা", S::Bengali, "দারুণ!"),
+        lang("pa", "Punjabi", "ਪੰਜਾਬੀ", S::Gurmukhi, "ਵਧਾਈਆਂ!"),
+        lang("gu", "Gujarati", "ગુજરાતી", S::Gujarati, "સરસ!"),
+        lang("or", "Odia", "ଓଡ଼ିଆ", S::Oriya, "ବହୁତ ଭଲ!"),
+        lang("ta", "Tamil", "தமிழ்", S::Tamil, "அருமை!"),
+        lang("te", "Telugu", "తెలుగు", S::Telugu, "అద్భుతం!"),
+        lang("kn", "Kannada", "ಕನ್ನಡ", S::Kannada, "ಅದ್ಭುತ!"),
+        lang("ml", "Malayalam", "മലയാളം", S::Malayalam, "അടിപൊളി!"),
+        lang("si", "Sinhala", "සිංහල", S::Sinhala, "නියමයි!"),
+        lang("th", "Thai", "ไทย", S::Thai, "สุดยอด!"),
+        lang("lo", "Lao", "ລາວ", S::Lao, "ດີຫຼາຍ!"),
+        lang("km", "Khmer", "ខ្មែរ", S::Khmer, "ល្អណាស់!"),
+        lang("my", "Burmese", "မြန်မာ", S::Myanmar, "အရမ်းကောင်း!"),
+        lang("bo", "Tibetan", "བོད་ཡིག", S::Tibetan, "བཀྲ་ཤིས་བདེ་ལེགས།"),
+        lang("am", "Amharic", "አማርኛ", S::Ethiopic, "ጎበዝ!"),
+        lang("zh-Hans", "Chinese (Simplified)", "简体中文", S::Han, "太棒了!"),
+        lang("ja", "Japanese", "日本語", S::Kana, "すごい!"),
+        lang("zh-Hant", "Chinese (Traditional)", "繁體中文", S::Han, "太讚了!"),
+        lang("ko", "Korean", "한국어", S::Hangul, "대박!"),
+        lang("ti", "Tigrinya", "ትግርኛ", S::Ethiopic, "ጽቡቕ!"),
+        lang("chr", "Cherokee", "ᏣᎳᎩ", S::Cherokee, "ᎣᏏᏲ"),
+        lang("iu", "Inuktitut", "ᐃᓄᒃᑎᑐᑦ", S::CanadianSyllabics, "ᖁᔭᓐᓇᒦᒃ"),
+        lang("zgh", "Tamazight", "ⵜⴰⵎⴰⵣⵉⵖⵜ", S::Tifinagh, "ⴰⵣⵓⵍ"),
+    ]
+};
 
 /// Composer text effect mode (expressive display text styles for text messages).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -395,10 +729,12 @@ pub enum ComposerFxMode {
     FunkyRetro,
     FunkyMono,
     FunkyRibbon,
+    FunkyGlitch,
+    FunkyRainbow,
 }
 
 impl ComposerFxMode {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Auto,
         Self::Plain,
         Self::FunkySlant,
@@ -411,6 +747,8 @@ impl ComposerFxMode {
         Self::FunkyRetro,
         Self::FunkyMono,
         Self::FunkyRibbon,
+        Self::FunkyGlitch,
+        Self::FunkyRainbow,
     ];
 
     pub const fn short_label(self) -> &'static str {
@@ -427,6 +765,8 @@ impl ComposerFxMode {
             Self::FunkyRetro => "Retro",
             Self::FunkyMono => "Mono",
             Self::FunkyRibbon => "Ribbon",
+            Self::FunkyGlitch => "Glitch",
+            Self::FunkyRainbow => "Rainbow",
         }
     }
 
@@ -443,6 +783,8 @@ impl ComposerFxMode {
             Self::FunkyRetro => Some(FunkyStyle::Retro),
             Self::FunkyMono => Some(FunkyStyle::Mono),
             Self::FunkyRibbon => Some(FunkyStyle::Ribbon),
+            Self::FunkyGlitch => Some(FunkyStyle::Glitch),
+            Self::FunkyRainbow => Some(FunkyStyle::Rainbow),
         }
     }
 
@@ -474,7 +816,9 @@ impl ComposerFxMode {
             Self::FunkyEditorial => Self::FunkyRetro,
             Self::FunkyRetro => Self::FunkyMono,
             Self::FunkyMono => Self::FunkyRibbon,
-            Self::FunkyRibbon => Self::Plain,
+            Self::FunkyRibbon => Self::FunkyGlitch,
+            Self::FunkyGlitch => Self::FunkyRainbow,
+            Self::FunkyRainbow => Self::Plain,
             Self::Plain => Self::Auto,
         }
     }

@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod avatar;
+pub mod bidi;
 pub mod call_ui;
 pub mod camera_ui;
 pub mod composer;
@@ -11,9 +12,10 @@ pub mod dialogs;
 pub mod emoji_data;
 pub mod frame_pace;
 pub mod funky_type;
+pub mod fx_text;
 pub mod info_drawer;
 pub mod lru_strings;
-pub mod rtl_shaper;
+pub mod paragraph;
 pub mod scrollbar;
 pub mod sidebar;
 pub mod theme_state;
@@ -26,6 +28,7 @@ pub use theme_state::ThemeController;
 use gpui::{AnyElement, App, FontWeight, HighlightStyle, Image, ImageFormat, IntoElement, SharedString, StyledText};
 use gpui_kit_material::theme;
 use hushpeer_core::{FunkyStyle, ScriptKind};
+use std::collections::HashMap;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -52,209 +55,325 @@ static RESOLVED_FUNKY_FAMILY: OnceLock<SharedString> = OnceLock::new();
 static RESOLVED_BRAND_FAMILY: OnceLock<SharedString> = OnceLock::new();
 static RESOLVED_FLAG_FAMILY: OnceLock<SharedString> = OnceLock::new();
 static RESOLVED_COLOR_EMOJI_FAMILY: OnceLock<Option<SharedString>> = OnceLock::new();
-static MULTILINGUAL_FONTS: OnceLock<MultilingualFontBank> = OnceLock::new();
+static FONT_TABLE: OnceLock<FontTable> = OnceLock::new();
 static APP_LOGO_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
 
-/// Resolved script-native display, brush/calligraphy, editorial serif, retro, and monospace
-/// font families discovered at startup for English/Latin, Hebrew, Arabic, and 35+ global languages.
-#[derive(Clone, Debug)]
-pub struct MultilingualFontBank {
-    pub latin_poster: SharedString,
-    pub latin_display: SharedString,
-    pub latin_chunky: SharedString,
-    pub latin_brush: SharedString,
-    pub latin_editorial: SharedString,
-    pub latin_retro: SharedString,
-    pub latin_mono: SharedString,
-
-    pub hebrew_poster: SharedString,
-    pub hebrew_condensed: SharedString,
-    pub hebrew_brush: SharedString,
-    pub hebrew_editorial: SharedString,
-    pub hebrew_modern: SharedString,
-    pub hebrew_mono: SharedString,
-
-    pub arabic_poster: SharedString,
-    pub arabic_modern: SharedString,
-    pub arabic_brush: SharedString,
-    pub arabic_editorial: SharedString,
-    pub arabic_mono: SharedString,
-
-    pub cyrillic_greek_poster: SharedString,
-    pub cyrillic_greek_brush: SharedString,
-    pub cyrillic_greek_editorial: SharedString,
-    pub cyrillic_greek_mono: SharedString,
-
-    pub cjk_display: SharedString,
-    pub hangul_display: SharedString,
-    pub indic_display: SharedString,
-    pub thai_display: SharedString,
-    pub myanmar_display: SharedString,
-    pub arm_geo_display: SharedString,
-    pub ethiopic_display: SharedString,
+/// Typographic role of a typeface in the styled-text table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FontRole {
+    /// Heavy sans: poster styles (Slant, 3D Pop, Wave, Neon, Sticker, Retro, Ribbon, Glitch,
+    /// Rainbow).
+    Display,
+    /// Serif: Editorial.
+    Serif,
+    /// Handwritten or calligraphic: Brush.
+    Script,
+    /// Monospace: Mono.
+    Mono,
 }
 
-impl Default for MultilingualFontBank {
-    fn default() -> Self {
-        Self {
-            latin_poster: "Barlow".into(),
-            latin_display: "Bricolage Grotesque".into(),
-            latin_chunky: "Bricolage Grotesque".into(),
-            latin_brush: "Segoe Script".into(),
-            latin_editorial: "Georgia".into(),
-            latin_retro: "Barlow".into(),
-            latin_mono: "Consolas".into(),
-            hebrew_poster: "Segoe UI".into(),
-            hebrew_condensed: "Segoe UI".into(),
-            hebrew_brush: "Segoe UI".into(),
-            hebrew_editorial: "David".into(),
-            hebrew_modern: "Segoe UI".into(),
-            hebrew_mono: "Courier New".into(),
-            arabic_poster: "Segoe UI".into(),
-            arabic_modern: "Segoe UI".into(),
-            arabic_brush: "Segoe UI".into(),
-            arabic_editorial: "Segoe UI".into(),
-            arabic_mono: "Courier New".into(),
-            cyrillic_greek_poster: "Segoe UI".into(),
-            cyrillic_greek_brush: "Georgia".into(),
-            cyrillic_greek_editorial: "Georgia".into(),
-            cyrillic_greek_mono: "Consolas".into(),
-            cjk_display: "Segoe UI".into(),
-            hangul_display: "Segoe UI".into(),
-            indic_display: "Segoe UI".into(),
-            thai_display: "Segoe UI".into(),
-            myanmar_display: "Segoe UI".into(),
-            arm_geo_display: "Segoe UI".into(),
-            ethiopic_display: "Segoe UI".into(),
-        }
+/// Typeface families for styled text, one per (script, role), resolved once at startup from the
+/// fonts installed on this device, plus the bundled Latin display faces.
+#[derive(Clone, Debug)]
+pub struct FontTable {
+    families: HashMap<(ScriptKind, FontRole), SharedString>,
+    /// Bundled Barlow Black Italic (Slant, 3D Pop, Wave).
+    latin_poster: SharedString,
+    /// Bundled Bricolage Grotesque ExtraBold (Neon, Ribbon, Glitch).
+    latin_display: SharedString,
+    /// Rounded chunky face (Sticker, Rainbow).
+    latin_chunky: SharedString,
+    /// Condensed heavy face (Retro), also used for Cyrillic and Greek when it covers them.
+    latin_retro: SharedString,
+}
+
+impl FontTable {
+    /// Family for `script` in `role`.
+    pub fn family(&self, script: ScriptKind, role: FontRole) -> SharedString {
+        self.families
+            .get(&(script, role))
+            .or_else(|| self.families.get(&(script, FontRole::Display)))
+            .cloned()
+            .unwrap_or_else(|| SYSTEM_UI_FAMILY.into())
     }
 }
 
-fn pick_system_font(names: &[String], candidates: &[&str], fallback: &str) -> SharedString {
+/// GPUI's name for the platform UI font.
+const SYSTEM_UI_FAMILY: &str = ".SystemUIFont";
+
+/// Candidate families for `script` in `role`, best first: Windows, then macOS/iOS, then
+/// Linux/Android (Noto). An empty list means the role falls back to the script's display face.
+pub fn font_candidates(script: ScriptKind, role: FontRole) -> &'static [&'static str] {
+    use FontRole as R;
+    use ScriptKind as S;
+    const LATIN_SANS: &[&str] = &[
+        "Segoe UI Black", "Arial Black", "Inter Black", "Inter", "Roboto", "Helvetica Neue",
+        "Noto Sans", "DejaVu Sans",
+    ];
+    const LATIN_SERIF: &[&str] = &[
+        "Georgia", "Sitka Display", "Palatino Linotype", "Times New Roman", "Noto Serif",
+        "DejaVu Serif", "Liberation Serif",
+    ];
+    const LATIN_SCRIPT: &[&str] = &[
+        "Segoe Script", "Segoe Print", "Brush Script MT", "Snell Roundhand", "Gabriola",
+        "Ink Free", "URW Chancery L", "Z003",
+    ];
+    const LATIN_MONO: &[&str] = &[
+        "Cascadia Mono", "JetBrains Mono", "Consolas", "SF Mono", "Menlo", "DejaVu Sans Mono",
+        "Liberation Mono", "Courier New",
+    ];
+    match (script, role) {
+        (S::Latin | S::Cyrillic | S::Greek, R::Display) => LATIN_SANS,
+        (S::Latin | S::Cyrillic | S::Greek, R::Serif) => LATIN_SERIF,
+        (S::Latin | S::Cyrillic | S::Greek, R::Script) => LATIN_SCRIPT,
+        (S::Latin | S::Cyrillic | S::Greek, R::Mono) => LATIN_MONO,
+
+        (S::Armenian, R::Display) => &["Segoe UI", "Noto Sans Armenian", "Mshtakan", "Sylfaen"],
+        (S::Armenian, R::Serif) => &["Sylfaen", "Noto Serif Armenian"],
+        (S::Armenian, R::Mono) => &["DejaVu Sans Mono"],
+        (S::Georgian, R::Display) => &["Segoe UI", "Noto Sans Georgian", "Helvetica Neue", "Sylfaen"],
+        (S::Georgian, R::Serif) => &["Sylfaen", "Noto Serif Georgian"],
+        (S::Georgian, R::Mono) => &["DejaVu Sans Mono"],
+
+        (S::Hebrew, R::Display) => &[
+            "Guttman Haim", "Aharoni", "Gisha", "Segoe UI", "Arial Hebrew", "Noto Sans Hebrew",
+        ],
+        (S::Hebrew, R::Serif) => &[
+            "Hadassah Friedlaender", "FrankRuehl", "Frank Ruehl CLM", "David", "Times New Roman",
+            "Noto Serif Hebrew", "Noto Rashi Hebrew",
+        ],
+        (S::Hebrew, R::Script) => &["Guttman Yad-Brush", "Guttman Yad"],
+        (S::Hebrew, R::Mono) => &["Miriam Fixed", "Courier New", "Noto Sans Mono"],
+
+        (S::Arabic, R::Display) => &[
+            "Cairo Black", "Cairo", "Dubai", "Segoe UI", "SF Arabic", "Geeza Pro",
+            "Noto Kufi Arabic", "Noto Sans Arabic",
+        ],
+        (S::Arabic, R::Serif) => &[
+            "Traditional Arabic", "Sakkal Majalla", "Times New Roman", "Al Nile",
+            "Noto Naskh Arabic",
+        ],
+        (S::Arabic, R::Script) => &[
+            "Aldhabi", "Diwan Thuluth", "Andalus", "Arabic Typesetting", "Noto Nastaliq Urdu",
+        ],
+        (S::Syriac, R::Display) => &["Segoe UI Historic", "Estrangelo Edessa", "Noto Sans Syriac"],
+        (S::Thaana, R::Display) => &["MV Boli", "Noto Sans Thaana"],
+        (S::Nko, R::Display) => &["Ebrima", "Noto Sans NKo"],
+
+        (S::Devanagari, R::Display) => &["Nirmala UI", "Kohinoor Devanagari", "Noto Sans Devanagari"],
+        (S::Devanagari, R::Serif) => &["Kokila", "Utsaah", "Noto Serif Devanagari"],
+        (S::Bengali, R::Display) => &["Nirmala UI", "Kohinoor Bangla", "Noto Sans Bengali"],
+        (S::Bengali, R::Serif) => &["Vrinda", "Noto Serif Bengali"],
+        (S::Gurmukhi, R::Display) => &["Nirmala UI", "Gurmukhi MN", "Noto Sans Gurmukhi"],
+        (S::Gurmukhi, R::Serif) => &["Raavi", "Noto Serif Gurmukhi"],
+        (S::Gujarati, R::Display) => &["Nirmala UI", "Kohinoor Gujarati", "Noto Sans Gujarati"],
+        (S::Gujarati, R::Serif) => &["Shruti", "Noto Serif Gujarati"],
+        (S::Oriya, R::Display) => &["Nirmala UI", "Oriya Sangam MN", "Noto Sans Oriya"],
+        (S::Oriya, R::Serif) => &["Kalinga", "Noto Serif Oriya"],
+        (S::Tamil, R::Display) => &["Nirmala UI", "Tamil Sangam MN", "Noto Sans Tamil"],
+        (S::Tamil, R::Serif) => &["Latha", "Noto Serif Tamil"],
+        (S::Telugu, R::Display) => &["Nirmala UI", "Kohinoor Telugu", "Noto Sans Telugu"],
+        (S::Telugu, R::Serif) => &["Gautami", "Noto Serif Telugu"],
+        (S::Kannada, R::Display) => &["Nirmala UI", "Kannada Sangam MN", "Noto Sans Kannada"],
+        (S::Kannada, R::Serif) => &["Tunga", "Noto Serif Kannada"],
+        (S::Malayalam, R::Display) => &["Nirmala UI", "Malayalam Sangam MN", "Noto Sans Malayalam"],
+        (S::Malayalam, R::Serif) => &["Kartika", "Noto Serif Malayalam"],
+        (S::Sinhala, R::Display) => &[
+            "Nirmala UI", "Iskoola Pota", "Sinhala Sangam MN", "Noto Sans Sinhala",
+        ],
+        (S::Sinhala, R::Serif) => &["Noto Serif Sinhala"],
+
+        (S::Thai, R::Display) => &["Leelawadee UI", "Thonburi", "Noto Sans Thai", "Noto Looped Thai"],
+        (S::Thai, R::Serif) => &["Angsana New", "Noto Serif Thai"],
+        (S::Lao, R::Display) => &["Leelawadee UI", "Lao Sangam MN", "Noto Sans Lao"],
+        (S::Lao, R::Serif) => &["Noto Serif Lao"],
+        (S::Khmer, R::Display) => &["Leelawadee UI", "Khmer UI", "Khmer Sangam MN", "Noto Sans Khmer"],
+        (S::Khmer, R::Serif) => &["Khmer OS", "Noto Serif Khmer"],
+        (S::Myanmar, R::Display) => &["Myanmar Text", "Myanmar Sangam MN", "Noto Sans Myanmar"],
+        (S::Myanmar, R::Serif) => &["Noto Serif Myanmar"],
+        (S::Tibetan, R::Display) => &[
+            "Microsoft Himalaya", "Kailasa", "Noto Sans Tibetan", "Noto Serif Tibetan",
+        ],
+        (S::Ethiopic, R::Display) => &["Ebrima", "Nyala", "Kefa", "Noto Sans Ethiopic"],
+        (S::Ethiopic, R::Serif) => &["Noto Serif Ethiopic"],
+
+        (S::Han, R::Display) => &[
+            "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC",
+            "Source Han Sans SC",
+        ],
+        (S::Han, R::Serif) => &["SimSun", "Songti SC", "Noto Serif CJK SC"],
+        (S::Han, R::Script) => &["STXingkai", "KaiTi", "Kaiti SC"],
+        (S::Han, R::Mono) => &["NSimSun", "Noto Sans Mono CJK SC"],
+        (S::Kana, R::Display) => &[
+            "Yu Gothic UI", "Yu Gothic", "Meiryo", "Hiragino Sans", "Noto Sans CJK JP",
+        ],
+        (S::Kana, R::Serif) => &["Yu Mincho", "MS Mincho", "Hiragino Mincho ProN", "Noto Serif CJK JP"],
+        (S::Kana, R::Script) => &["HGSGyoshotai", "HGGyoshotai", "Klee"],
+        (S::Kana, R::Mono) => &["MS Gothic", "Osaka-Mono", "Noto Sans Mono CJK JP"],
+        (S::Hangul, R::Display) => &["Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans CJK KR"],
+        (S::Hangul, R::Serif) => &["Batang", "AppleMyungjo", "Noto Serif CJK KR"],
+        (S::Hangul, R::Script) => &["Nanum Brush Script", "Nanum Pen Script", "Gungsuh"],
+        (S::Hangul, R::Mono) => &["GulimChe", "D2Coding", "Noto Sans Mono CJK KR"],
+
+        (S::Mongolian, R::Display) => &["Mongolian Baiti", "Noto Sans Mongolian"],
+        (S::Cherokee, R::Display) => &["Gadugi", "Plantagenet Cherokee", "Noto Sans Cherokee"],
+        (S::CanadianSyllabics, R::Display) => &[
+            "Gadugi", "Euphemia UCAS", "Noto Sans Canadian Aboriginal",
+        ],
+        (S::Tifinagh, R::Display) => &["Ebrima", "Noto Sans Tifinagh"],
+        _ => &[],
+    }
+}
+
+/// First of `candidates` installed on this device: exact name first, then a family whose name
+/// contains the candidate.
+fn find_installed_font(names: &[String], candidates: &[&str]) -> Option<SharedString> {
     for cand in candidates {
         if let Some(found) = names.iter().find(|n| n.eq_ignore_ascii_case(cand)) {
-            return found.clone().into();
+            return Some(found.clone().into());
         }
     }
     for cand in candidates {
         let lower = cand.to_ascii_lowercase();
-        if let Some(found) = names
-            .iter()
-            .find(|n| n.to_ascii_lowercase().contains(&lower))
-        {
-            return found.clone().into();
+        if let Some(found) = names.iter().find(|n| n.to_ascii_lowercase().contains(&lower)) {
+            return Some(found.clone().into());
         }
     }
-    fallback.to_string().into()
+    None
 }
 
-/// Returns `(font_family, weight, italic, visual_size_scale)` tailored to both the requested
-/// [`FunkyStyle`] and the detected [`ScriptKind`] (English/Latin, Hebrew, Arabic, and 35+ scripts).
+fn pick_system_font(names: &[String], candidates: &[&str], fallback: &str) -> SharedString {
+    find_installed_font(names, candidates).unwrap_or_else(|| fallback.to_string().into())
+}
+
+/// Builds the styled-text font table from the installed font names.
+pub fn build_font_table(names: &[String], funky: &str, brand: &str) -> FontTable {
+    let mut families = HashMap::new();
+    for script in ScriptKind::ALL {
+        let display = find_installed_font(names, font_candidates(script, FontRole::Display))
+            .unwrap_or_else(|| SYSTEM_UI_FAMILY.into());
+        for role in [FontRole::Display, FontRole::Serif, FontRole::Script, FontRole::Mono] {
+            let family = if role == FontRole::Display {
+                display.clone()
+            } else {
+                find_installed_font(names, font_candidates(script, role)).unwrap_or_else(|| display.clone())
+            };
+            families.insert((script, role), family);
+        }
+    }
+    FontTable {
+        families,
+        latin_poster: funky.to_string().into(),
+        latin_display: brand.to_string().into(),
+        latin_chunky: pick_system_font(
+            names,
+            &["Cooper Black", "Showcard Gothic", "Arial Rounded MT Bold", "Segoe UI Black", "Inter Black"],
+            brand,
+        ),
+        latin_retro: pick_system_font(
+            names,
+            &["Impact", "Haettenschweiler", "Arial Black", "Inter Display Black"],
+            funky,
+        ),
+    }
+}
+
+/// Typeface and metrics for one styled message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FxFont {
+    pub family: SharedString,
+    pub weight: FontWeight,
+    pub italic: bool,
+    /// Multiplier on the base size, so every script looks the same size.
+    pub size_scale: f32,
+    /// Line height as a multiple of the font size.
+    pub line_height: f32,
+}
+
+/// Role, weight and slant of each style. These are the same for every script: a style looks the
+/// same in all languages, and only the typeface comes from the script.
+pub const fn style_typography(style: FunkyStyle) -> (FontRole, FontWeight, bool) {
+    match style {
+        FunkyStyle::Slant | FunkyStyle::Extrude | FunkyStyle::Wave => {
+            (FontRole::Display, FontWeight::BLACK, true)
+        }
+        FunkyStyle::Neon => (FontRole::Display, FontWeight::BOLD, false),
+        FunkyStyle::Sticker | FunkyStyle::Retro | FunkyStyle::Glitch | FunkyStyle::Rainbow => {
+            (FontRole::Display, FontWeight::BLACK, false)
+        }
+        FunkyStyle::Ribbon => (FontRole::Display, FontWeight::EXTRA_BOLD, false),
+        FunkyStyle::Brush => (FontRole::Script, FontWeight::BOLD, false),
+        FunkyStyle::Editorial => (FontRole::Serif, FontWeight::BOLD, false),
+        FunkyStyle::Mono => (FontRole::Mono, FontWeight::BOLD, false),
+    }
+}
+
+/// Typeface for `style` in `script`.
+pub fn fx_font(style: FunkyStyle, script: ScriptKind) -> FxFont {
+    let fallback;
+    let table = match FONT_TABLE.get() {
+        Some(t) => t,
+        None => {
+            fallback = build_font_table(&[], "Barlow", "Bricolage Grotesque");
+            &fallback
+        }
+    };
+    let (role, mut weight, italic) = style_typography(style);
+    let latin = script == ScriptKind::Latin;
+    let family = match style {
+        FunkyStyle::Slant | FunkyStyle::Extrude | FunkyStyle::Wave if latin => {
+            table.latin_poster.clone()
+        }
+        FunkyStyle::Neon | FunkyStyle::Ribbon | FunkyStyle::Glitch if latin => {
+            table.latin_display.clone()
+        }
+        FunkyStyle::Sticker | FunkyStyle::Rainbow if latin => table.latin_chunky.clone(),
+        FunkyStyle::Retro if matches!(script, ScriptKind::Latin | ScriptKind::Cyrillic | ScriptKind::Greek) => {
+            table.latin_retro.clone()
+        }
+        _ => table.family(script, role),
+    };
+
+    // Typeface-specific corrections: calligraphic faces draw small on their em, monospace and
+    // condensed faces draw wide.
+    let lower = family.to_ascii_lowercase();
+    let mut face_scale = match style {
+        FunkyStyle::Mono => 0.8,
+        FunkyStyle::Ribbon => 0.86,
+        FunkyStyle::Neon | FunkyStyle::Sticker | FunkyStyle::Rainbow => 0.94,
+        FunkyStyle::Editorial => 0.94,
+        _ => 1.0,
+    };
+    let mut line_height = script.line_height_factor();
+    if lower == "aldhabi" {
+        face_scale = 1.4;
+    } else if ["andalus", "arabic typesetting", "traditional arabic", "gabriola", "diwan", "yad"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        face_scale *= 1.2;
+    } else if lower.contains("nastaliq") {
+        line_height = line_height.max(1.9);
+    }
+    if role == FontRole::Script && script == ScriptKind::Arabic {
+        weight = FontWeight::NORMAL;
+    }
+    FxFont {
+        family,
+        weight,
+        italic,
+        size_scale: face_scale * script.optical_size_scale(),
+        line_height,
+    }
+}
+
+/// Returns `(font_family, weight, italic, visual_size_scale)` for `style` in `script`.
 pub fn resolve_funky_typography(
     style: FunkyStyle,
     script: ScriptKind,
 ) -> (SharedString, FontWeight, bool, f32) {
-    let bank = MULTILINGUAL_FONTS
-        .get()
-        .cloned()
-        .unwrap_or_default();
-
-    let is_aldhabi = |f: &SharedString| f.eq_ignore_ascii_case("Aldhabi");
-    let is_andalus_like = |f: &SharedString| {
-        let l = f.to_ascii_lowercase();
-        l.contains("andalus")
-            || l.contains("arabic typesetting")
-            || l.contains("traditional arabic")
-            || l.contains("gabriola")
-            || l.contains("yad")
-            || l.contains("stam")
-    };
-
-    match script {
-        ScriptKind::Hebrew => match style {
-            FunkyStyle::Slant => (bank.hebrew_poster, FontWeight::BLACK, false, 1.02),
-            FunkyStyle::Extrude => (bank.hebrew_poster, FontWeight::BLACK, false, 1.04),
-            FunkyStyle::Wave => (bank.hebrew_modern, FontWeight::EXTRA_BOLD, false, 1.00),
-            FunkyStyle::Neon => (bank.hebrew_modern, FontWeight::BOLD, false, 0.98),
-            FunkyStyle::Sticker => (bank.hebrew_poster, FontWeight::BLACK, false, 1.02),
-            FunkyStyle::Brush => {
-                let scale = if is_andalus_like(&bank.hebrew_brush) { 1.16 } else { 1.05 };
-                (bank.hebrew_brush, FontWeight::BOLD, false, scale)
-            }
-            FunkyStyle::Editorial => {
-                let scale = if is_andalus_like(&bank.hebrew_editorial) { 1.12 } else { 1.06 };
-                (bank.hebrew_editorial, FontWeight::BOLD, false, scale)
-            }
-            FunkyStyle::Retro => (bank.hebrew_condensed, FontWeight::BLACK, false, 1.08),
-            FunkyStyle::Mono => (bank.hebrew_mono, FontWeight::BOLD, false, 0.88),
-            FunkyStyle::Ribbon => (bank.hebrew_modern, FontWeight::EXTRA_BOLD, false, 0.96),
-        },
-        ScriptKind::Arabic => match style {
-            FunkyStyle::Slant => (bank.arabic_poster, FontWeight::BLACK, false, 1.04),
-            FunkyStyle::Extrude => (bank.arabic_poster, FontWeight::BLACK, false, 1.06),
-            FunkyStyle::Wave => (bank.arabic_modern, FontWeight::EXTRA_BOLD, false, 1.04),
-            FunkyStyle::Neon => (bank.arabic_modern, FontWeight::BOLD, false, 1.02),
-            FunkyStyle::Sticker => (bank.arabic_poster, FontWeight::BLACK, false, 1.06),
-            FunkyStyle::Brush => {
-                let scale = if is_aldhabi(&bank.arabic_brush) {
-                    1.50
-                } else if is_andalus_like(&bank.arabic_brush) {
-                    1.26
-                } else {
-                    1.12
-                };
-                (bank.arabic_brush, FontWeight::NORMAL, false, scale)
-            }
-            FunkyStyle::Editorial => {
-                let scale = if is_andalus_like(&bank.arabic_editorial) {
-                    1.26
-                } else {
-                    1.10
-                };
-                (bank.arabic_editorial, FontWeight::BOLD, false, scale)
-            }
-            FunkyStyle::Retro => (bank.arabic_poster, FontWeight::BLACK, false, 1.06),
-            FunkyStyle::Mono => (bank.arabic_mono, FontWeight::BOLD, false, 0.94),
-            FunkyStyle::Ribbon => (bank.arabic_modern, FontWeight::BOLD, false, 1.02),
-        },
-        ScriptKind::Latin => match style {
-            FunkyStyle::Slant => (bank.latin_poster, FontWeight::BLACK, true, 1.00),
-            FunkyStyle::Extrude => (bank.latin_poster, FontWeight::BLACK, true, 1.00),
-            FunkyStyle::Wave => (bank.latin_poster, FontWeight::BLACK, true, 0.96),
-            FunkyStyle::Neon => (bank.latin_display, FontWeight::EXTRA_BOLD, false, 0.92),
-            FunkyStyle::Sticker => (bank.latin_chunky, FontWeight::BLACK, false, 0.92),
-            FunkyStyle::Brush => {
-                let scale = if is_andalus_like(&bank.latin_brush) { 1.24 } else { 1.04 };
-                (bank.latin_brush, FontWeight::BOLD, false, scale)
-            }
-            FunkyStyle::Editorial => (bank.latin_editorial, FontWeight::BOLD, true, 0.96),
-            FunkyStyle::Retro => (bank.latin_retro, FontWeight::BLACK, false, 1.02),
-            FunkyStyle::Mono => (bank.latin_mono, FontWeight::EXTRA_BOLD, false, 0.78),
-            FunkyStyle::Ribbon => (bank.latin_display, FontWeight::EXTRA_BOLD, false, 0.88),
-        },
-        ScriptKind::Cyrillic | ScriptKind::Greek => match style {
-            FunkyStyle::Slant => (bank.cyrillic_greek_poster, FontWeight::BLACK, true, 0.92),
-            FunkyStyle::Extrude => (bank.cyrillic_greek_poster, FontWeight::BLACK, true, 0.94),
-            FunkyStyle::Wave => (bank.cyrillic_greek_poster, FontWeight::BLACK, true, 0.90),
-            FunkyStyle::Neon => (bank.cyrillic_greek_poster, FontWeight::BOLD, false, 0.90),
-            FunkyStyle::Sticker => (bank.cyrillic_greek_poster, FontWeight::BLACK, false, 0.92),
-            FunkyStyle::Brush => {
-                let scale = if is_andalus_like(&bank.cyrillic_greek_brush) { 1.28 } else { 1.05 };
-                (bank.cyrillic_greek_brush, FontWeight::BOLD, false, scale)
-            }
-            FunkyStyle::Editorial => (bank.cyrillic_greek_editorial, FontWeight::BOLD, true, 0.96),
-            FunkyStyle::Retro => (bank.cyrillic_greek_poster, FontWeight::BLACK, false, 0.94),
-            FunkyStyle::Mono => (bank.cyrillic_greek_mono, FontWeight::BOLD, false, 0.78),
-            FunkyStyle::Ribbon => (bank.cyrillic_greek_poster, FontWeight::EXTRA_BOLD, false, 0.86),
-        },
-        ScriptKind::Cjk => (bank.cjk_display, FontWeight::EXTRA_BOLD, false, 0.88),
-        ScriptKind::Hangul => (bank.hangul_display, FontWeight::EXTRA_BOLD, false, 0.88),
-        ScriptKind::Indic => (bank.indic_display, FontWeight::BOLD, false, 0.94),
-        ScriptKind::ThaiLao => (bank.thai_display, FontWeight::BOLD, false, 0.96),
-        ScriptKind::Myanmar => (bank.myanmar_display, FontWeight::BOLD, false, 0.92),
-        ScriptKind::ArmenianGeorgian => (bank.arm_geo_display, FontWeight::BOLD, false, 0.94),
-        ScriptKind::Ethiopic => (bank.ethiopic_display, FontWeight::BOLD, false, 0.94),
-    }
+    let f = fx_font(style, script);
+    (f.family, f.weight, f.italic, f.size_scale)
 }
 
 /// Returns a cached GPU-ready handle to the embedded Hushpeer app logo.
@@ -688,12 +807,27 @@ pub fn render_flag_text(text: impl Into<SharedString>) -> AnyElement {
         Cow::Borrowed(_) => text,
         Cow::Owned(mapped) => mapped.into(),
     };
-    let display: SharedString = match rtl_shaper::shape_rtl_for_display(&after_flags) {
-        Cow::Borrowed(_) => after_flags,
-        Cow::Owned(shaped) => shaped.into(),
-    };
-    let flag_family = flag_font_family();
+    // Text stays in logical order: every platform text system reorders and shapes
+    // right-to-left runs itself (see `bidi`). GPUI's own line wrapping assumes left-to-right
+    // glyph order, so text with right-to-left letters goes through `BidiParagraph`.
+    let display = after_flags;
+    if bidi::contains_rtl(&display) {
+        return paragraph::bidi_paragraph(
+            display,
+            fx_text::EmojiFonts {
+                flag: flag_font_family(),
+                color: color_emoji_font_family(),
+            },
+        )
+        .into_any_element();
+    }
     let color_emoji = color_emoji_font_family();
+    // The bundled flag font exists because Windows' emoji font has no flags; elsewhere the
+    // platform emoji font draws them.
+    let flag_family = match &color_emoji {
+        Some(emoji) if !cfg!(target_os = "windows") => emoji.clone(),
+        _ => flag_font_family(),
+    };
     let overrides = find_emoji_font_overrides(&display, &flag_family, color_emoji.as_ref());
     if overrides.is_empty() {
         display.into_any_element()
@@ -747,122 +881,7 @@ pub fn init_hushpeer(cx: &mut App, controller: ThemeController) {
                 .cloned()
                 .map(SharedString::from)
         });
-    let bank = MultilingualFontBank {
-        latin_poster: detected_funky.clone().into(),
-        latin_display: detected_brand.clone().into(),
-        latin_chunky: pick_system_font(
-            &names,
-            &["Cooper Black", "Showcard Gothic", "Segoe UI Black"],
-            &detected_brand,
-        ),
-        latin_brush: pick_system_font(
-            &names,
-            &["Segoe Script", "Brush Script MT", "Gabriola", "Ink Free"],
-            &detected_brand,
-        ),
-        latin_editorial: pick_system_font(
-            &names,
-            &["Georgia", "Sitka Display", "Palatino Linotype", "Garamond", "Times New Roman"],
-            "Georgia",
-        ),
-        latin_retro: pick_system_font(
-            &names,
-            &["Impact", "Arial Black", "Haettenschweiler"],
-            &detected_funky,
-        ),
-        latin_mono: pick_system_font(
-            &names,
-            &["Cascadia Mono", "JetBrainsMono NF", "Consolas", "Ubuntu Mono", "Courier New"],
-            "Consolas",
-        ),
-        hebrew_poster: pick_system_font(
-            &names,
-            &["Guttman Haim", "Aharoni", "Gisha", "Arial Black", "Segoe UI"],
-            "Segoe UI",
-        ),
-        hebrew_condensed: pick_system_font(
-            &names,
-            &["Guttman Haim-Condensed", "Guttman Haim", "Aharoni", "Gisha"],
-            "Segoe UI",
-        ),
-        hebrew_brush: pick_system_font(
-            &names,
-            &["Guttman Yad-Brush", "Guttman Yad", "Guttman Stam", "FrankRuehl", "David"],
-            "Segoe UI",
-        ),
-        hebrew_editorial: pick_system_font(
-            &names,
-            &["Hadassah Friedlaender", "Guttman Stam", "FrankRuehl", "David", "Narkisim"],
-            "David",
-        ),
-        hebrew_modern: pick_system_font(
-            &names,
-            &["Gisha", "Levenim MT", "Guttman Kav", "Aharoni", "Segoe UI"],
-            "Segoe UI",
-        ),
-        hebrew_mono: pick_system_font(
-            &names,
-            &["Miriam Fixed", "Guttman-CourMir", "Rod", "Courier New"],
-            "Courier New",
-        ),
-        arabic_poster: pick_system_font(
-            &names,
-            &["Cairo Black", "Cairo ExtraBold", "Cairo", "Dubai", "Segoe UI"],
-            "Segoe UI",
-        ),
-        arabic_modern: pick_system_font(
-            &names,
-            &["Dubai", "Cairo", "Sakkal Majalla", "Segoe UI"],
-            "Segoe UI",
-        ),
-        arabic_brush: pick_system_font(
-            &names,
-            &["Andalus", "Sakkal Majalla", "Traditional Arabic", "Arabic Typesetting", "Cairo"],
-            "Segoe UI",
-        ),
-        arabic_editorial: pick_system_font(
-            &names,
-            &["Traditional Arabic", "Andalus", "Sakkal Majalla", "Arabic Typesetting", "Dubai"],
-            "Segoe UI",
-        ),
-        arabic_mono: pick_system_font(
-            &names,
-            &["Simplified Arabic Fixed", "Cairo", "Courier New"],
-            "Courier New",
-        ),
-        cyrillic_greek_poster: pick_system_font(
-            &names,
-            &["Segoe UI Black", "Impact", "Arial Black", "Segoe UI"],
-            "Segoe UI",
-        ),
-        cyrillic_greek_brush: pick_system_font(
-            &names,
-            &["Gabriola", "Segoe Print", "Segoe Script", "Georgia"],
-            "Georgia",
-        ),
-        cyrillic_greek_editorial: pick_system_font(
-            &names,
-            &["Georgia", "Sitka Display", "Palatino Linotype", "Times New Roman"],
-            "Georgia",
-        ),
-        cyrillic_greek_mono: pick_system_font(
-            &names,
-            &["Cascadia Mono", "JetBrainsMono NF", "Consolas", "Courier New"],
-            "Consolas",
-        ),
-        cjk_display: pick_system_font(
-            &names,
-            &["Microsoft YaHei UI", "Yu Gothic UI", "Microsoft YaHei", "Yu Gothic", "MS Gothic"],
-            "Segoe UI",
-        ),
-        hangul_display: pick_system_font(&names, &["Malgun Gothic", "Segoe UI"], "Segoe UI"),
-        indic_display: pick_system_font(&names, &["Nirmala UI", "Nirmala Text"], "Segoe UI"),
-        thai_display: pick_system_font(&names, &["Leelawadee UI", "Leelawadee", "Tahoma"], "Segoe UI"),
-        myanmar_display: pick_system_font(&names, &["Myanmar Text", "Segoe UI"], "Segoe UI"),
-        arm_geo_display: pick_system_font(&names, &["Sylfaen", "Segoe UI"], "Segoe UI"),
-        ethiopic_display: pick_system_font(&names, &["Ebrima", "Nyala", "Segoe UI"], "Segoe UI"),
-    };
-    let _ = MULTILINGUAL_FONTS.set(bank);
+    let _ = FONT_TABLE.set(build_font_table(&names, &detected_funky, &detected_brand));
     let _ = RESOLVED_FUNKY_FAMILY.set(detected_funky.into());
     let _ = RESOLVED_BRAND_FAMILY.set(detected_brand.into());
     let _ = RESOLVED_FLAG_FAMILY.set(detected_flag.into());
