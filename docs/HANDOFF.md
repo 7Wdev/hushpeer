@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (orchestrator: M2 accepted; final rules F3, G1, G3; the M3 brief is next. UI session: multilingual text, styled-text fonts, context-aware direction and the smart composer merged into `main`, see "UI workstream" below).
+Last updated: 2026-11-30 (orchestrator: M2 accepted; M3 brief written (owner: PC + phone over adb as the two LAN devices; the implementor wires the UI through a narrow feature-gated seam); M3 step 0 sent to the implementor. UI session: multilingual text work merged, see "UI workstream" below).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -15,7 +15,7 @@ A serverless, post-quantum, mesh messenger in Rust for Android, iOS, Windows, Li
 | `CLAUDE.md` | Rules every coding agent works under. |
 | `HLD.md` | The design. §1.1 lists the owner's decisions D1–D20, which are final. §16 lists the milestones M0–M12 and their acceptance tests. |
 | `docs/ALGORITHMS.md` | How each decision is computed, with the measurements behind it. |
-| `docs/briefs/` | One task brief per milestone: `M0-foundation.md` (done), `M1-identity-store-session.md` (finishing), `M1-reference.md` (done), `M2-route-sim.md` (next). |
+| `docs/briefs/` | One task brief per milestone: `M0-foundation.md`, `M1-identity-store-session.md`, `M1-reference.md`, `M2-route-sim.md` (all done), `M3-link-node-api.md` (current). |
 | `docs/spec/` | Per-milestone specifications written by the implementor and approved by the owner. |
 | `docs/reports/` | The implementor's report per milestone, with real command output (`M0.md`, `M1a.md`, `M1.md`), and the reference session's `M1-reference.md`. |
 | `docs/spikes/`, `spikes/` | Throw-away prototypes and their results. |
@@ -166,8 +166,12 @@ The human owner relays between the two and makes product decisions. When the imp
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-1. **Orchestrator** writes the M3 brief (`docs/briefs/M3-*.md`: `hp-link` QUIC + LAN, `hp-node`, `hp-api`, `hp-cli`; HLD §16 row M3), then sends step 0 to the implementor.
-2. **Implementor:** idle until the M3 brief is ready.
+1. **Implementor, M3 step 0** (sent 2026-11-30). Brief: `docs/briefs/M3-link-node-api.md`. Step 0 is spike S6 (`spikes/quic-lan/`): post-quantum QUIC between the PC and the phone, fixed-size datagrams, mDNS from `adb shell`, aws-lc-rs builds. It reports to `orch` before the spec.
+
+```
+M2 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M3-link-node-api.md, and do step 0 (spike S6). The phone is on adb. Report to the orchestrator (session "orch") before writing the spec. Do not commit.
+```
+2. (none)
 3. **Reference session:** idle.
 4. **Owner, UI workstream:** on Windows run `cargo test -p gpui-pre-windows` and `cargo run -p hushpeer-desktop -- --preview-menu=funky-showcase-mixed`, then type Arabic and Hebrew in the composer. The change is merged into `main`; a Windows test build (`hushpeer-desktop.exe`, cross-compiled from Linux) was handed to the owner on 2026-11-30.
 

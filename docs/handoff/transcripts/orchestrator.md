@@ -2418,3 +2418,499 @@ The implementor's results are good, and I've committed and pushed them. I asked 
 ## Assistant · 2026-11-29 18:54
 
 Both re-runs pass. Accepting M1: recording it, committing, then starting M2.
+
+---
+
+## Assistant · 2026-11-29 18:55
+
+**M1 is accepted.** It's committed and pushed to GitHub (`f523e80`), along with refreshed session histories, and the implementor has started M2.
+
+The final checks both passed: the full crash-restart test on Windows (816 restarts) and every test suite on Linux.
+
+M1 delivers encrypted storage, identities and invites, and post-quantum messaging sessions. The Rust and Python versions produce identical results on all 20 test conversations. Saved data per device stays small (2–19 KB after 10,000 messages), and deleted keys are wiped from disk within about a second.
+
+Still open:
+- **Phone benchmarks are deferred.** The phone isn't on adb; run `! adb connect <ip>:<port>` when it's back.
+- **Sending is slightly slower:** about 1.9 ms per text on the desktop, because each send now writes to disk twice. I accepted this for now; batching the writes comes later.
+
+M2 is the routing layer, tested in a simulator using the same model as the earlier routing simulation, so its numbers can be compared with that baseline. The implementor first checks its simulator copy against that model and stress-tests one design choice: how only the real recipient can confirm delivery. Then it writes the spec, which comes back to me for approval. I'll be notified when it reports.
+
+---
+
+## Assistant · 2026-11-29 19:01
+
+Port check passed and A1 reproduces exactly. The ack points need decisions; deciding them now and updating HLD/ALGORITHMS.
+
+---
+
+## Assistant · 2026-11-29 19:02
+
+M2's first step passed, and I've settled how delivery confirmations ("acks") work; the implementor is now writing the M2 spec.
+
+**Simulator check:** the production simulator generates exactly the same device encounters as the earlier routing simulation, on six seeds and on both Windows and Linux. Rerunning the old simulation reproduces every earlier result, so the new numbers will be directly comparable.
+
+**Acks: the implementor found two flaws and two gaps in my design**, and I've decided all four:
+- **Large-message chunks:** these go to all of a person's devices at once, so one device's confirmation would have wiped the copies for the others. Chunks now go out once per person and simply expire. The small per-device message that points to them still gets confirmed.
+- **Swapping confirmations with nearby devices:** my design couldn't work, because devices change their radio identity every 15 minutes, so every meeting is a first meeting. Now two devices first compare compact summaries. A device only accepts a confirmation for a message it is actually carrying, and checks it against that message before deleting its copy.
+- **The two gaps:** both close as a result. A confirmation needs no expiry date of its own; it uses the message's. A nearby device also can't fill another's memory with junk confirmations, because nothing unchecked is ever stored.
+
+One trade-off to watch: confirmations now spread only through devices that carried the message, not to everyone. That may mean somewhat more radio transmissions per message (lower is better). I asked for that figure to be compared with the old simulation; the pass/fail thresholds apply to the new rule.
+
+Decisions are in `docs/spec/M2-step0-answers.md`. The HLD and ALGORITHMS documents are updated, and everything is committed and pushed (`a7ed448`). I'll review the spec when it arrives.
+
+---
+
+## Assistant · 2026-11-29 19:02
+
+No spec file and no changes. It may have stopped after reading my message. Nudging once.
+
+---
+
+## Assistant · 2026-11-29 19:02
+
+The implementor went idle without starting the M2 spec: no spec file exists and nothing in the project has changed. I've sent it a reminder to write the spec, or tell me what's blocking it (a usage limit or a question). I'll check again when it next goes idle.
+
+---
+
+## Assistant · 2026-11-29 19:09
+
+Reviewing the M2 spec. Size first.
+
+---
+
+## Assistant · 2026-11-29 19:10
+
+Most of the spec is solid. A few real gaps to check against owner decision D5 first.
+
+---
+
+## Assistant · 2026-11-29 19:10
+
+D5 only requires several mailboxes per recipient, so three per bundle satisfies it. Writing the approval now.
+
+---
+
+## Assistant · 2026-11-29 19:11
+
+I approved the M2 spec with five corrections, and the implementor is now building it. The approval, plus matching updates to the design and algorithms documents, is committed and pushed (`088a70d`).
+
+The spec is thorough. I found five gaps, which would have broken delivery to people with several devices and delivery through mailboxes:
+
+1. **Devices of one account need a shared address.** Large messages are split into chunks, and the spec addressed each chunk to only one of the recipient's devices, rotating between them. With two devices, each would get only half the chunks directly and wait on a mailbox for the rest. Each account now gets a shared address that all its devices listen for, and chunks go there.
+   - Two devices of the same account met within one hour already look related through what they listen for, so this reveals nothing new.
+2. **Mailboxes could repeat or misdirect hand-overs.** A mailbox could have handed a message to the wrong device of the owner, or handed chunks over again at every meeting. Each message now goes only to the device it was meant for, and chunks at most once per device.
+3. **The owner would have refused mail kept longer than three days.** Mailboxes keep messages for 30 days, but relays drop them after 72 hours. The owner's own checks would have refused anything a mailbox held past that point. Messages addressed to the owner are now always accepted.
+4. **Devices would have missed their own old addresses.** A device listens only for its last four days of rotating addresses, so mail a mailbox kept longer would go unrecognised. It now checks the last 31 days.
+5. **The Bluetooth speed limit is per device, not per connection.** One radio serves all of a device's connections, so counting the limit per connection was optimistic. The pass/fail thresholds use the per-device limit; the per-connection figures are reported alongside.
+
+I accepted the other ten proposals as written. The design document's line "different mailboxes per copy" now reads "3 mailboxes per message", since copies of one message are identical. Your decision D5 only requires several mailboxes per recipient, so it still holds.
+
+I asked the implementor to report at checkpoints during the build so I can commit progress as it goes. The phone is still not on adb; its benchmarks stay deferred.
+
+---
+
+## Assistant · 2026-11-29 19:11
+
+No change yet: spec still "draft", no new files. Nudging once.
+
+---
+
+## Assistant · 2026-11-29 19:11
+
+The implementor went idle without starting the M2 build: the spec is still marked "draft" and there are no new files. I've sent it a reminder to start, or tell me what's blocking it. I'll check again at its next idle notice.
+
+---
+
+## Assistant · 2026-11-29 19:26
+
+Good checkpoint. Committing; I'll fetch first and only rebase if GitHub has new commits, so the implementor's working files stay put.
+
+---
+
+## Assistant · 2026-11-29 19:26
+
+The implementor reached its first M2 checkpoint, and I've committed and pushed it (`02f215d`). The spec is now marked approved, with my five corrections applied.
+
+Built so far, with tests passing and lint clean:
+- **Delivery confirmations in the messaging layer.** Both ends derive the same confirmation for every message and setup piece. The 20 Rust/Python test conversations still match exactly.
+- **Routing message formats**, with reference test data and fuzz targets. The fuzz targets haven't been run yet.
+- **The routing layer itself.** Seven tests pass, including:
+  - junk confirmations are never stored;
+  - a full store never drops a message while a lower-priority media piece is held;
+  - mailboxes hand messages only to the device they were addressed to.
+
+I accepted one small deviation: the store's eviction order uses a message's expiry hour rather than its remaining hours, which gives the same order while staying stable over time.
+
+Next is the simulator and the first run of the main routing benchmark. The implementor will report after that run, and I'll commit again then.
+
+---
+
+## Assistant · 2026-11-29 19:43
+
+The simulator is taking shape (`hp-sim` now has `sim.rs` and `main.rs`), so the implementor is probably idle while a background job runs, such as the first benchmark run. No nudge needed; I'll wait for its report.
+
+It also created a `target-diag/` build folder. I'll keep that out of git when I commit.
+
+---
+
+## Assistant · 2026-11-29 20:05
+
+Both gates missed. Before deciding, I'll check how the spike handles hand-overs to mailboxes, since that's where the undelivered messages pile up.
+
+---
+
+## Assistant · 2026-11-29 20:06
+
+I've compared the spike's code with the reported numbers. Recording decisions on all three questions.
+
+---
+
+## Assistant · 2026-11-29 20:07
+
+The first run of the main routing benchmark missed both targets. I've sent the implementor fixes for both; everything is committed and pushed (`02f3c46`).
+
+**What the run showed**
+
+| Scenario | Delivered (higher is better) | Transmissions per message (lower is better) | Target |
+|---|---|---|---|
+| No devices online | 95.5% | 45 | ≥ 97% at ≤ 35 |
+| 30% of devices online | 99.7% | 259 | ≥ 98% at ≤ 25 |
+
+The security and privacy checks were all clean. No identifiers appeared in any captured traffic, and no device's message store ever went over its limit.
+
+**What's causing it, and the fixes**
+
+1. **Copies keep travelling after delivery.** A delivery confirmation only spreads among devices that carried that message, so other devices keep passing copies around. Fix: devices also pass on recent confirmations they've collected.
+   - This is safe because a confirmation checks itself against the message's public commitment, so a fake one can't cancel a real message.
+   - Junk confirmations go into a separate, limited list, so the worst an attacker can do is fall back to today's behaviour.
+2. **Copies loop through internet-connected devices.** Each copy handed to an online device was re-released onto Bluetooth and handed back again, which is the 259. Fix: a copy handed to an online device stays on the internet side. Online recipients also post their confirmations there, so online devices drop delivered copies.
+3. **Delivery at 0% online is 3 points short.** The shortfall is messages stuck at mailboxes that never meet the recipient. One concrete difference from the earlier simulation is that the production rule for when to pass a message to a better-placed neighbour looks 1 hour back instead of 1.5 hours. I asked for four trial runs that each change one suspected difference, before anything in the production code changes.
+
+The implementor is building fixes 1 and 2 and running the four trials, then re-running the benchmark. I'll decide on the trial results when it reports.
+
+---
+
+## User · 2026-11-29 20:07
+
+connected the adb
+
+---
+
+## Assistant · 2026-11-29 20:08
+
+The phone is connected: adb sees the Galaxy S25 Ultra at x.x.x.x:36357. I've asked the implementor to run the postponed M1 phone benchmarks between its M2 runs, clean up the phone afterwards, and include the results in its next report. If the phone disconnects again, it will say so and carry on with M2.
+
+---
+
+## User · 2026-11-29 20:32
+
+what stage are we in, are you still working?
+
+---
+
+## Assistant · 2026-11-29 20:32
+
+Yes, work is still going; I'm just not the one doing it right now. We're in **M2**, the routing layer, which is tested in a simulator of 200 phones moving around a city. M0 and M1 are done and accepted.
+
+**Where M2 stands:**
+- The routing code and the simulator are built and committed.
+- The first full benchmark run missed both targets:
+
+  | Devices online | Delivered | Target | Radio transmissions per message | Target |
+  |---|---|---|---|---|
+  | 0% | 95.5% | ≥ 97% | 45 | ≤ 35 |
+  | 30% | 99.7% | ≥ 98% | 259 | ≤ 25 |
+
+  Higher delivery is better; fewer transmissions are better.
+- I found the causes and sent the implementor three fixes and four quick trial runs.
+- The implementor is now working on those fixes; its uncommitted changes are in the routing code and the simulator.
+
+**My part:** I'm waiting for its report. When it arrives I'll decide on the trial results, commit and push, and send the next step.
+
+**Phone:** I've asked the implementor to run the postponed phone benchmarks between its M2 runs.
+
+**Still ahead in M2:** a second benchmark run with the fixes, the remaining checks (fairness, scaling to 2,000 devices, clock error, fuzzing) and benchmarks. Then I accept M2 and write the M3 brief, which covers real connections between two computers on a home network.
+
+---
+
+## Assistant · 2026-11-29 20:43
+
+Transmission targets now pass; delivery is still short (0% online by 1.6 points, 30% by 0.1). Committing checkpoint 3, then deciding.
+
+---
+
+## Assistant · 2026-11-29 20:43
+
+You've hit your 5-hour limit · resets 1:10am (Asia/Jerusalem)
+
+---
+
+## Assistant · 2026-11-29 23:11
+
+Resuming: commit checkpoint 3, record decisions, send them to the implementor.
+
+---
+
+## Assistant · 2026-11-29 23:12
+
+The fixes from the last round helped: both transmission targets now pass. Both delivery targets still miss, by 1.6 points with no devices online and by 0.1 points at 30% online. Everything is committed and pushed (`a93fe60`).
+
+| Devices online | Delivered (higher is better) | Target | Transmissions per message (lower is better) | Target |
+|---|---|---|---|---|
+| 0% | 95.4% | ≥ 97% | 25.8 | ≤ 35 ✓ |
+| 30% | 97.9% | ≥ 98% | 20.2 | ≤ 25 ✓ |
+
+None of the four trial runs I asked for closed the 0% gap; the best reached 95.9%. In every scenario, the messages that never arrive end up held by a mailbox contact that never meets the recipient during the simulated 12 hours.
+
+I've sent the implementor the next round:
+- **Fix for the 30% case:** devices now announce explicitly which copies they are passing to internet-connected devices. Last round, online devices treated every copy received over Bluetooth that way, which stopped them carrying ordinary copies onward. That is likely why delivery dropped from 99.7% to 97.9%.
+- **Three more trial runs for the 0% case:**
+  - use the exact memory structure the earlier simulation used for recording which devices were nearby recently, instead of the documented one, which was never measured;
+  - remove a small source of mistaken skips;
+  - have devices keep their last copy instead of handing it off completely.
+
+I fixed what happens next before seeing the numbers. If the first trial closes the gap, the production code adopts that structure. If keeping the last copy closes it within the transmission limit, that becomes the rule. If neither works, I'll bring you the measured numbers and you decide whether to lower the delivery targets.
+
+The phone benchmarks are done. Sealing and saving a text takes 0.30 ms on the phone's fast core, and opening and saving one takes 0.39 ms.
+
+---
+
+## Assistant · 2026-11-29 23:29
+
+(7) closed the 0% gap and became the rule as agreed. One risk remains: at 30% online the transmission count will likely go over 25. I'll decide the fallback now so it costs no extra round, then commit.
+
+---
+
+## Assistant · 2026-11-29 23:30
+
+The 0% online delivery gap is closed. Having carriers keep their last copy instead of handing it away completely raised delivery from 95.5% to 98.2% (target ≥ 97%), at 32 transmissions per message (target ≤ 35). Under the rule fixed in advance, that is now the production rule. It works because a carrier can't tell a mailbox from the real recipient, so before this, mailboxes that never met the recipient ended up with the only copies.
+
+| Devices online | Delivered (higher is better) | Target | Transmissions per message (lower is better) | Target |
+|---|---|---|---|---|
+| 0%, new rule | 98.2% | ≥ 97% ✓ | 32.0 | ≤ 35 ✓ |
+| 30%, before new rule | 99.1% | ≥ 98% ✓ | 25.4 | ≤ 25 ✗ (by 0.4) |
+
+The 30% fix from last round worked: delivery there rose from 97.9% to 99.1%. The two trials that changed the sketch structure or removed mistaken skips made no meaningful difference, so the documented design stays.
+
+**Next:** the new rule will probably push the 30% case further over 25 transmissions. I've already decided the response so it costs no extra round: handing a copy to an internet-connected device will use up one of the message's limited copies, as ordinary passing does. That is the biggest source of transmissions at 30% online. If it still misses after that, I'll bring you the numbers rather than tune further.
+
+**Other checks:**
+- **Nearby-path discovery:** wrong guesses in 1.3% of tries (target < 5%). It switches itself off in crowds, as designed.
+- **Own messages in a full store:** a device's own messages left in the first 0.5 s of a 10-second meeting, even with its store full of strangers' messages.
+- **Eviction:** a full store never dropped a message to make room for media.
+- **Repeatability:** identical results on reruns.
+- **Clock error:** within a point with clocks up to 10 minutes off. This was before the new rule and will be re-run.
+
+Still to come: the 2,000-device scale test, fuzzing, benchmarks (including the phone) and the final M2 report. Everything so far is committed and pushed (`2646fe1`).
+
+---
+
+## Assistant · 2026-11-30 01:57
+
+Final M2 report is in. Two issues remain: the 30% online case misses its transmission target slightly (26.4 vs ≤ 25), and the 2,000-device run delivers only 40.8%. Committing first.
+
+---
+
+## Assistant · 2026-11-30 08:30
+
+You accepted 26.4 at 30% online. Recording that, then answering the scale diagnosis. Half the focus moves revisit earlier holders, which points to a cheap fix to test.
+
+---
+
+## Assistant · 2026-11-30 08:30
+
+I recorded your decision: the 30%-online target is now ≤ 27 transmissions per message, and the measured 26.4 counts as a pass. The change is in the design and algorithms documents and pushed (`dee65b9`).
+
+**What's still open: routing at 10× the size.** With 2,000 devices over an area ten times larger, only 40.8% of messages arrived (higher is better), at 211 transmissions each (lower is better). Flooding every message everywhere reaches 100% on the same simulated movements, so delivery is possible and our routing is losing it. M2 isn't accepted until this is understood.
+
+What the diagnosis found:
+- **Copies go in circles.** In the final stage, a single copy is passed to a neighbour who heard from the recipient more recently. Half of those moves go back to a device that already held the copy.
+- **Copies run out of hops.** Most copies keep moving until they hit the 32-hop limit. Almost half of all deliveries happened only by chance, after the hop limit was used up.
+- **Small tweaks to the passing rule help only a little,** moving delivery from 40.8% to about 47–48%.
+
+I've asked for two more trial runs on a 1,000-device version:
+- **No going back:** devices also announce the messages they've held in the last 6 hours, so a copy is never handed back to a previous holder. This attacks the circles directly.
+- **Follow only the recipient's own address** when choosing where to pass a copy, not their mailbox contacts' addresses as well.
+
+Each trial is also checked against the 200-device benchmark, so a fix here doesn't break what already passes. Production rules stay unchanged until I see the numbers.
+
+---
+
+## User · 2026-11-30 08:56
+
+I connected adb again
+
+---
+
+## Assistant · 2026-11-30 08:56
+
+The phone is connected (Galaxy S25 Ultra at `x.x.x.x:33161`).
+
+It isn't needed right now. The phone benchmarks for M1 and M2 are already done, and the current work (the 2,000-device routing investigation) runs only in the simulator on the PC.
+
+The next phone use will be M3, which connects real devices. Leaving it connected is useful then; if it disconnects before that, reconnecting at that point is fine.
+
+---
+
+## Assistant · 2026-11-30 09:05
+
+The counters point at the cause: 83% of focus moves rely on "heard recently" signals that no real meeting backs. The four tag slots drive them evenly, which is the signature of false positives. Decisions: adopt (g) now, since it improves every A1 row, and test the saturation guard next.
+
+---
+
+## Assistant · 2026-11-30 09:05
+
+Two findings from the scale test.
+
+**One fix is adopted: no handing a copy back.** Devices now tell each other which messages they held in the last 6 hours, so a copy never returns to an earlier holder.
+
+| Scenario | Delivered before → after | Transmissions per message before → after |
+|---|---|---|
+| 200 devices, 0% online | 98.2% → 98.4% | 32.6 → 29.6 |
+| 200 devices, 10% online | 99.5% → 99.3% | 33.0 → 31.3 |
+| 200 devices, 30% online | 99.5% → 99.6% | 26.4 → 25.3 |
+| 1,000 devices | 75.4% → 76.0% | 136 → 95 |
+
+Higher delivery is better; fewer transmissions are better. At 1,000 devices, copies going back to a previous holder dropped from 43% of passes to about 1%.
+
+**The likely root cause is false "heard them recently" signals.** In the final stage, a copy is passed to a neighbour who heard from the recipient more recently. In the large simulation, 83% of those passes were based on a signal that no real meeting backs up. The false signals were spread evenly across the four addresses each message carries, which is the typical pattern of a filter returning false matches. My guess is that devices meeting dozens of neighbours an hour fill their compact "who did I hear recently" memory until it starts saying yes to almost anything.
+
+One result is still running to confirm this. If it holds, I've lined up two fixes to test:
+- treat an overfilled memory as "don't know", the way the nearby-path check already does in crowds;
+- give that memory twice the space on faster connections.
+
+Not adopted: following only the recipient's own address. It cut transmissions a lot, but cost about a point of delivery in the 0% online case.
+
+Everything is committed and pushed (`3c5b44c`).
+
+---
+
+## User · 2026-11-30 09:12
+
+what about 3-5 devices? (for the beginning of the app)?
+
+---
+
+## Assistant · 2026-11-30 09:12
+
+With 3–5 devices, messages will travel over the internet, not the mesh. The mesh routing we're tuning now only starts to matter once enough people are physically near each other.
+
+How a message gets through in a tiny network:
+
+1. **Both devices online, which is the normal case:** direct over the internet, in about a second. This is the internet layer coming in M4. It finds the other device through the public BitTorrent address network (the DHT, no server of ours), and falls back to relays or Tor if a direct connection isn't possible.
+2. **Recipient offline:** the message waits with the recipient's mailboxes, which are their contacts' devices. When the recipient comes back online, any mailbox that is online hands it over. With only 3–5 devices, everyone is a contact, so everyone is likely a mailbox for everyone else.
+3. **No internet but physically close** (same room, building or street): directly over Bluetooth or Wi-Fi, one hop or a few.
+4. **No internet and far apart:** the message waits until someone online or nearby can carry it. With 3–5 devices there is no crowd to carry it across a city, so that is where a large mesh helps and a tiny one can't.
+
+So for early users, delivery depends almost entirely on the internet layer (M4) and the mailboxes. The 200–2,000-device simulations answer a later question: how well the app works without internet once it has many users.
+
+Two gaps in our testing today:
+- None of our simulations has only a handful of devices. The tests planned for M4 (two machines behind different home routers; offline first contact through a mailbox) partly cover this case, but with real networks rather than simulation.
+- I can add a small-network scenario to the simulator now: for example 3, 4 and 5 devices, mostly online, with phones going offline for hours, internet on and off. It would report delivery and delay, check that nothing breaks when there are almost no carriers, and run in seconds.
+
+Want me to add that scenario to M2?
+
+---
+
+## Assistant · 2026-11-30 10:49
+
+Counters confirm it: heard-sketch saturation causes false focus moves. Unfolded 2^15 sketches make focus 97.5% truthful at +50% bytes per contact, which the Bluetooth budget easily covers. I'll fix the adoption rule now so the running 2,000-device runs decide it.
+
+---
+
+## Assistant · 2026-11-30 10:52
+
+That commit accidentally included the implementor's build folder `target-diag2/`. Checking how big it is.
+
+---
+
+## Assistant · 2026-11-30 11:07
+
+The build files are gone from GitHub. I rewrote that one commit without the `target-diag2/` folder and force-pushed `main` (`6d4dfa1`), using a safety check that would have refused if anyone had pushed in between. Nobody had.
+
+The implementor's local copy of the folder is untouched, so its running simulations aren't disturbed. Its build folders are now ignored by git (`target-diag*/`), so this can't happen again.
+
+**M2 scale result:** the implementor confirmed the cause. A device that meets many neighbours fills its compact memory of who it recently heard from until most matches are false. A memory twice as large, sent uncompressed over Bluetooth, fixes this:
+
+| 1,000 devices | Before | After |
+|---|---|---|
+| Messages delivered (higher is better) | 76% | 79% |
+| Transmissions per message (lower is better) | 95 | 39 |
+| Hand-offs based on a real meeting (higher is better) | 24% | 97.5% |
+
+It costs about 50% more data per encounter, well within the Bluetooth budget. On the 200-device benchmark it makes no difference.
+
+I've already set the rule: if the 2,000-device runs now finishing agree, this becomes the production design. Then M2 gets its final test pass and report.
+
+Even with the fix, delivery at 1,000 devices is well below the 100% that copying every message to everyone reaches. That gap will be recorded as an open item for later work, not as an M2 failure.
+
+Still open from before: do you want the 3–5 device scenario added to the simulator? It's quick to add.
+
+---
+
+## User · 2026-11-30 11:08
+
+how much time would it take to test that scenario
+
+---
+
+## Assistant · 2026-11-30 11:08
+
+About an hour of implementor work in total; the runs themselves take seconds.
+
+- **Building the scenario:** about 30–60 minutes. This is a new movement model, because the current one spreads 200 people across 8 neighbourhoods and would make no sense with 3–5. The new one would put each person at home, at work and out, with phones going offline for hours and the internet switching on and off. It also needs a short results table.
+- **Running it:** seconds per scenario, since 3–5 devices is tiny next to the 2,000-device run (about 100 minutes). Running many variations takes about a minute: 3, 4 and 5 devices, different online patterns, and many random seeds.
+
+One caveat: the internet in the simulator is idealised (it finds the other device instantly), so this tests the app's own logic rather than real networks. That logic is mailboxes holding messages, hand-over when someone comes back online, and Bluetooth when people are close. Real internet behaviour gets tested in M4.
+
+If you want it, I'll queue it after the current M2 wrap-up so it doesn't slow the 2,000-device runs.
+
+---
+
+## User · 2026-11-30 11:08
+
+no need then
+
+---
+
+## Assistant · 2026-11-30 11:08
+
+Understood: no 3–5 device scenario. Small-network behaviour gets covered when M4 tests real devices over real internet connections.
+
+I'm waiting for the implementor's 2,000-device results. Those decide whether the enlarged memory of who each device heard recently becomes the production design. After that comes the final M2 test pass and report, then the M3 brief.
+
+---
+
+## Assistant · 2026-11-30 13:08
+
+All gates pass. Accepting M2: updating ALGORITHMS §2, recording acceptance, committing. Then the M3 brief.
+
+---
+
+## Assistant · 2026-11-30 13:09
+
+The rebase hit a conflict: someone pushed a UI merge to GitHub that also edited `docs/HANDOFF.md`. Resolving it.
+
+---
+
+## Assistant · 2026-11-30 13:09
+
+The other session's merge added a UI workstream section. I'll keep it and its owner to-do, plus my M2 acceptance.
+
+---
+
+## Assistant · 2026-11-30 13:09
+
+The rebase finished and is pushed (`e6e8875`). I'll let the implementor know the tree is clean, then start the M3 brief.
+
+---
+
+## Assistant · 2026-11-30 13:10
+
+Writing the M3 brief. Two decisions are yours first: what the second test machine is, and who connects the UI.
+
+---
+
+## Assistant · 2026-11-30 13:21
+
+Both answers fit the plan: the phone over adb is the second machine, and the implementor wires the UI through a narrow, opt-in seam. Writing the M3 brief now.
