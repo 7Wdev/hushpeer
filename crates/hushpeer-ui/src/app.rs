@@ -1135,7 +1135,19 @@ impl HushpeerApp {
         self.dispatch_outgoing(&encoded, kind, window, cx);
     }
 
+    /// A tap on a control inside a bubble (play, seek): cancels the bubble's pending long-press
+    /// so the tap never opens the message menu. Returns false when the press already became a
+    /// long-press and opened the menu, so the control ignores the release.
+    pub fn take_bubble_tap(&mut self) -> bool {
+        self.active_press = None;
+        self.active_swipe = None;
+        self.context_menu.is_none()
+    }
+
     pub fn toggle_voice_play(&mut self, msg_id: MsgId, duration_sec: u16, cx: &mut Context<Self>) {
+        if !self.take_bubble_tap() {
+            return;
+        }
         let speed =
             VOICE_PLAYBACK_SPEEDS[self.voice_playback_speed_idx % VOICE_PLAYBACK_SPEEDS.len()];
         if let Some(pb) = self.voice_playback.as_mut() {
@@ -1222,6 +1234,9 @@ impl HushpeerApp {
     }
 
     pub fn toggle_video_play(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
+        if !self.take_bubble_tap() {
+            return;
+        }
         self.playing_video_msg = if self.playing_video_msg == Some(msg_id) {
             None
         } else {
