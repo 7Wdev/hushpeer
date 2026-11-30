@@ -1,0 +1,29 @@
+# Runs the DirectWrite text-layout tests of the patched `vendor/gpui-pre-windows` on real
+# Windows, which the Linux development containers cannot do (see its HUSHPEER_PATCH.md).
+name: Windows text layout
+
+on:
+  push:
+    paths:
+      - "vendor/gpui-pre-windows/**"
+      - ".github/workflows/windows-text.yml"
+  workflow_dispatch:
+
+jobs:
+  directwrite:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: DirectWrite tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p gpui-pre-windows --lib -- --nocapture --test-threads=1 2>&1 | tee test.log
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          summary=$(grep -E "DWRITE-DIAG|panicked|^test |test result|^error" test.log | head -80 \
+            | sed -e 's/%/%25/g' -e 's/\r//g' | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::notice title=DirectWrite test summary::${summary}"
