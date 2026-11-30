@@ -365,7 +365,7 @@ pub fn render_floating_composer(
     let toolbar_row: AnyElement = if let Some(rec) = &app.voice_recording {
         render_voice_recording_toolbar(rec, pane_w, window, cx)
     } else {
-        render_normal_floating_toolbar(app, pane_w, can_send, is_editing, cx)
+        render_normal_floating_toolbar(app, pane_w, can_send, is_editing, window, cx)
     };
 
     let show_emoji = emoji_t > 0.015 || emoji_spring > 0.015;
@@ -1752,10 +1752,12 @@ fn render_media_hub(
                                         });
                                     // Give each explicit style chip its own live typographic hint
                                     if let Some(style) = mode.funky_style() {
-                                        // Each chip previews its style's Latin face, in that face's own weight.
-                                        let (fam, wt, is_it, _) =
+                                        // Each chip previews its style's Latin face, in that face's own weight,
+                                        // at the face's calibrated size (the pixel face draws small on its em).
+                                        let (fam, wt, is_it, scale) =
                                             resolve_funky_typography(style, ScriptKind::Latin);
                                         chip = chip
+                                            .text_size(px(11.5 * scale.clamp(0.9, 1.3)))
                                             .font_family(fam)
                                             .font_weight(wt)
                                             .when(is_it, |d| d.italic());
@@ -1877,6 +1879,7 @@ fn render_normal_floating_toolbar(
     pane_w: f32,
     can_send: bool,
     is_editing: bool,
+    window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let extra_wide_tools = pane_w >= 460.0;
@@ -1947,8 +1950,10 @@ fn render_normal_floating_toolbar(
     .color(ToolbarColor::Vibrant)
     .toggle(true)
     .selected(app.composer_fx != ComposerFxMode::Auto)
-    .on_click(cx.listener(|this, _, _, cx| {
+    .on_click(cx.listener(|this, _, window, cx| {
         this.composer_fx = this.composer_fx.cycle();
+        // Keep typing: the style applies to the text being written.
+        this.composer_state.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }));
 
@@ -1972,19 +1977,106 @@ fn render_normal_floating_toolbar(
             })
     };
 
-    // The input grows with the text (up to 6 lines, then it scrolls); the pill and the
-    // floating bar grow with it, and the buttons stay on the bottom row.
-    let multi_line = app.composer_state.read(cx).line_count() > 1;
+    let mut tools = vec![plus_btn];
+    if mid_tools {
+        tools.push(photo_btn);
+    }
+    if wide_tools {
+        tools.push(camera_btn);
+    }
+    if extra_wide_tools {
+        tools.push(fx_btn);
+    }
+    let n = tools.len();
+
+    // The input grows with the text and the tools fold to give it room: one row, then two rows
+    // (from `GRID_LINES`), then one column (from `COLUMN_LINES`, where the input also shows more
+    // lines). Each layout is chosen from the line count the text would have at that layout's own
+    // input width, so a layout never undoes itself.
+    let candidates = tool_row_candidates(n);
+    let probe_cols: Vec<usize> = std::iter::once(n)
+        .chain(candidates.iter().map(|&rows| tool_cols(n, rows)))
+        .collect();
+    let pill_target_w = |cols: usize| input_pill_w + (n - cols) as f32 * (TOOL_SLOT + TOOL_GAP);
+    let (probe_lines, line_count) = {
+        let input = app.composer_state.read(cx);
+        (input.probe_lines().map(<[usize]>::to_vec), input.line_count())
+    };
+    let lines_at = |cols: usize| {
+        let lines = probe_lines.as_ref()?;
+        probe_cols.iter().position(|&c| c == cols).and_then(|ix| lines.get(ix).copied())
+    };
+    let rows = choose_tool_rows(n, app.composer_tool_rows.get(), &lines_at);
+    app.composer_tool_rows.set(rows);
+    let cols = tool_cols(n, rows);
+    let (tools_w, tools_h) = tools_extent(n, rows);
+    let max_lines = visible_line_limit(tools_h);
+    let lines = lines_at(cols).unwrap_or(line_count);
+    let pill_h = (PILL_CHROME_V + LINE_H * lines.min(max_lines) as f32).max(48.0);
+    let target_h = pill_h.max(tools_h);
+
+    let tool_motion = Transition::new(TOOL_SPRING.duration()).ease(TOOL_SPRING.ease());
+    let pill_w = transition("composer-pill-w", pill_target_w(cols), tool_motion.clone(), window, cx);
+    let tools_w = transition("composer-tools-w", tools_w, tool_motion.clone(), window, cx);
+    let bar_h = transition(
+        "composer-bar-h",
+        target_h,
+        Transition::new(BAR_SPRING.duration()).ease(BAR_SPRING.ease()),
+        window,
+        cx,
+    );
+    // Probe the input at every candidate layout's width, relative to its width this frame.
+    let probes: Vec<Pixels> = probe_cols.iter().map(|&c| px(pill_target_w(c) - pill_w)).collect();
+    app.composer_state.update(cx, |input, cx| {
+        input.set_width_probes(probes);
+        input.set_max_lines(max_lines, cx);
+    });
+
+    // Each tool springs to its slot, one after another: the far end leads when folding up and
+    // the `+` end leads when unfolding.
+    let folding_up = rows > 1;
+    let slots: Vec<(f32, f32)> = (0..n)
+        .map(|i| {
+            let (x, y) = tool_slot(i, cols);
+            let order = if folding_up { n - 1 - i } else { i };
+            let motion = tool_motion.clone().delay(Duration::from_millis(28 * order as u64));
+            let x = transition(SharedString::from(format!("composer-tool-x-{i}")), x, motion.clone(), window, cx);
+            let y = transition(SharedString::from(format!("composer-tool-y-{i}")), y, motion, window, cx);
+            (x, y)
+        })
+        .collect();
+    // The bar never cuts off a tool still on its way: it is at least as big as the tools are now.
+    let bar_h = slots.iter().fold(bar_h, |h, &(_, y)| h.max(y + TOOL_SLOT));
+    let tools_w = slots.iter().fold(tools_w, |w, &(x, _)| w.max(x + TOOL_SLOT));
+    let mut tool_layer = div().relative().flex_shrink_0().w(px(tools_w)).h(px(bar_h));
+    for (tool, (x, y)) in tools.into_iter().zip(slots) {
+        tool_layer = tool_layer.child(
+            div()
+                .absolute()
+                .left(px(x))
+                .bottom(px(y))
+                .size(px(TOOL_SLOT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(tool),
+        );
+    }
+
+    // The text sits on the pill's bottom edge, with the line being typed, so a growing pill
+    // reveals earlier lines at its top. The style chip and the emoji button share one centre.
     let nested_input_pill = div()
         .flex()
+        .flex_shrink_0()
         .items_end()
-        .w(px(input_pill_w))
-        .min_h(px(48.0))
+        .w(px(pill_w))
+        .h(px(bar_h))
+        .overflow_hidden()
         .pl(px(16.0))
         .pr(px(4.0))
         .py(px(4.0))
         .gap(px(6.0))
-        .map(|d| if multi_line { d.rounded(px(24.0)) } else { d.rounded_full() })
+        .rounded(px(24.0))
         .bg(color(ColorRole::SURFACE))
         .border_1()
         .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.35))
@@ -1996,29 +2088,37 @@ fn render_normal_floating_toolbar(
                 .text_color(color(ColorRole::ON_SURFACE))
                 .child(app.composer_state.clone()),
         )
-        .when(app.composer_fx != ComposerFxMode::Auto, |d| {
-            d.child(
-                div()
-                    .id("composer-fx-cycle")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .rounded_full()
-                    .bg(color(ColorRole::PRIMARY_CONTAINER))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
-                    .cursor_pointer()
-                    .child(app.composer_fx.short_label())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.composer_fx = this.composer_fx.cycle();
-                        cx.notify();
-                    })),
-            )
-        })
-        .child(emoji_btn);
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(6.0))
+                .when(app.composer_fx != ComposerFxMode::Auto, |d| {
+                    d.child(
+                        div()
+                            .id("composer-fx-cycle")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded_full()
+                            .bg(color(ColorRole::PRIMARY_CONTAINER))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
+                            .cursor_pointer()
+                            .child(app.composer_fx.short_label())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.composer_fx = this.composer_fx.cycle();
+                                this.composer_state.update(cx, |input, cx| input.focus(window, cx));
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(emoji_btn),
+        );
 
     let action_fab = if is_editing {
         Fab::new("tb-save-edit-fab", Symbol::CHECK, "Save edited message")
@@ -2044,26 +2144,9 @@ fn render_normal_floating_toolbar(
             }))
     };
 
-    let mut tb_group = ToolbarButtonGroup::new("composer-tb-group", "Composer actions")
-        .gap(4.0)
-        .expanded_ratio(0.26)
-        .item(plus_btn);
-
-    if mid_tools {
-        tb_group = tb_group.item(photo_btn);
-    }
-
-    if wide_tools {
-        tb_group = tb_group.item(camera_btn);
-    }
-
-    if extra_wide_tools {
-        tb_group = tb_group.item(fx_btn);
-    }
-
-    // A floating toolbar (Material 3 Expressive, vibrant) that can grow: same 64 dp minimum
-    // height, 8 dp padding, 4 dp item gap and 8 dp gap to the FAB as `Toolbar`, but its height
-    // follows the multi-line input and its items sit on the bottom row.
+    // A floating toolbar (Material 3 Expressive, vibrant): `Toolbar`'s 64 dp minimum height,
+    // 8 dp padding, 4 dp item gap and 8 dp gap to the FAB, with a height that springs to each
+    // new line of the input.
     div()
         .flex()
         .items_end()
@@ -2074,17 +2157,98 @@ fn render_normal_floating_toolbar(
                 .flex()
                 .flex_shrink_0()
                 .items_end()
-                .min_h(px(64.0))
                 .p(px(8.0))
-                .gap(px(4.0))
+                .gap(px(TOOL_GAP))
                 .bg(color(ColorRole::PRIMARY_CONTAINER))
-                .map(|d| if multi_line { d.rounded(px(32.0)) } else { d.rounded_full() })
+                .rounded(px(32.0))
                 .shadow(elevation::level(3))
-                .child(tb_group)
+                .child(tool_layer)
                 .child(nested_input_pill),
         )
         .child(div().pb(px(4.0)).child(action_fab))
         .into_any_element()
+}
+
+/// One tool slot of the composer's floating toolbar, and the gap between slots.
+const TOOL_SLOT: f32 = 48.0;
+const TOOL_GAP: f32 = 4.0;
+/// The composer input's line height and the pill's vertical padding around its text
+/// (`SmartInput` renders at 15/21 px; the pill adds 4 + 4 px, the text 9.5 + 9.5 px).
+const LINE_H: f32 = 21.0;
+const PILL_CHROME_V: f32 = 27.0;
+/// Text lines at which the tools fold into two rows, and into one column.
+const GRID_LINES: usize = 3;
+const COLUMN_LINES: usize = 6;
+/// Lines the input shows before it scrolls, when the tools do not make the bar taller.
+const BASE_MAX_LINES: usize = 6;
+/// Expressive springs (Material 3 Expressive spatial springs, a little bouncier): tools moving
+/// between layouts, and the bar's height at each new line.
+const TOOL_SPRING: Spring = Spring {
+    damping: 0.62,
+    stiffness: 480.0,
+};
+const BAR_SPRING: Spring = Spring {
+    damping: 0.58,
+    stiffness: 700.0,
+};
+
+/// Columns used by `n` tools arranged in `rows` rows.
+fn tool_cols(n: usize, rows: usize) -> usize {
+    n.max(1).div_ceil(rows.max(1)).max(1)
+}
+
+/// The tool layouts that fold (more than one row), tallest first: a column, then two rows.
+fn tool_row_candidates(n: usize) -> Vec<usize> {
+    let mut rows = Vec::new();
+    if n >= 2 {
+        rows.push(n);
+    }
+    if n >= 3 {
+        rows.push(2);
+    }
+    rows
+}
+
+/// Rows the tools take: the tallest candidate whose input would have enough lines at its own
+/// width (one line fewer to stay in a layout already shown, so the layout cannot flicker at a
+/// boundary). `lines_at(cols)` is the input's line count with the tools in `cols` columns.
+fn choose_tool_rows(n: usize, current: usize, lines_at: &dyn Fn(usize) -> Option<usize>) -> usize {
+    for rows in tool_row_candidates(n) {
+        let mut need = if rows <= 2 { GRID_LINES } else { COLUMN_LINES };
+        if current >= rows {
+            need -= 1;
+        }
+        match lines_at(tool_cols(n, rows)) {
+            Some(lines) if lines >= need => return rows,
+            Some(_) => {}
+            // Not measured yet: keep what is shown.
+            None => return current.clamp(1, n.max(1)),
+        }
+    }
+    1
+}
+
+/// Position of tool `i` with the tools in `cols` columns: left, and up from the bottom. The
+/// first tool stays in the bottom-left corner; the others fill rows upwards.
+fn tool_slot(i: usize, cols: usize) -> (f32, f32) {
+    let cols = cols.max(1);
+    let step = TOOL_SLOT + TOOL_GAP;
+    ((i % cols) as f32 * step, (i / cols) as f32 * step)
+}
+
+/// Width and height of `n` tools arranged in `rows` rows.
+fn tools_extent(n: usize, rows: usize) -> (f32, f32) {
+    let cols = tool_cols(n, rows);
+    let rows = n.max(1).div_ceil(cols);
+    let span = |k: usize| k as f32 * TOOL_SLOT + k.saturating_sub(1) as f32 * TOOL_GAP;
+    (span(cols), span(rows))
+}
+
+/// Lines the input shows before it scrolls when the tools are `tools_h` tall: a column of
+/// tools makes the bar taller, and the input uses that height.
+fn visible_line_limit(tools_h: f32) -> usize {
+    let fit = ((tools_h - PILL_CHROME_V) / LINE_H).floor().max(0.0) as usize;
+    fit.max(BASE_MAX_LINES)
 }
 
 /// Hardware-accelerated Google "Rambler" luminous dotted aurora wave painted on GPU:
@@ -2862,4 +3026,65 @@ fn intersect_circle_rounded_rect(
     }
     builder.close();
     builder.build().ok()
+}
+
+#[cfg(test)]
+mod toolbar_layout_tests {
+    use super::{
+        COLUMN_LINES, GRID_LINES, LINE_H, PILL_CHROME_V, TOOL_GAP, TOOL_SLOT, choose_tool_rows, tool_cols,
+        tool_slot, tools_extent, visible_line_limit,
+    };
+
+    /// `lines_at` for text that wraps to `lines(cols)` lines with the tools in `cols` columns.
+    fn rows_for(n: usize, current: usize, lines: impl Fn(usize) -> usize) -> usize {
+        choose_tool_rows(n, current, &|cols| Some(lines(cols)))
+    }
+
+    #[test]
+    fn tools_fold_into_a_grid_then_a_column_as_the_text_grows() {
+        assert_eq!(rows_for(4, 1, |_| 1), 1);
+        assert_eq!(rows_for(4, 1, |_| GRID_LINES - 1), 1);
+        assert_eq!(rows_for(4, 1, |_| GRID_LINES), 2);
+        assert_eq!(rows_for(4, 2, |_| COLUMN_LINES - 1), 2);
+        assert_eq!(rows_for(4, 2, |_| COLUMN_LINES), 4);
+        // Two tools: their only folded layout is a column, two slots tall like the grid.
+        assert_eq!(rows_for(2, 1, |_| GRID_LINES), 2);
+        // One tool never moves.
+        assert_eq!(rows_for(1, 1, |_| 50), 1);
+    }
+
+    #[test]
+    fn a_layout_is_judged_at_its_own_width_and_does_not_flicker() {
+        // Three lines in a row, but two once the grid frees width: stay in a row.
+        assert_eq!(rows_for(4, 1, |cols| if cols == 4 { 3 } else { 2 }), 1);
+        // Shown layouts keep one line of slack, so a boundary case does not alternate.
+        assert_eq!(rows_for(4, 2, |_| GRID_LINES - 1), 2);
+        assert_eq!(rows_for(4, 2, |_| GRID_LINES - 2), 1);
+        assert_eq!(rows_for(4, 4, |_| COLUMN_LINES - 1), 4);
+        assert_eq!(rows_for(4, 4, |cols| if cols == 1 { COLUMN_LINES - 2 } else { COLUMN_LINES }), 2);
+        // Not measured yet: keep what is shown.
+        assert_eq!(choose_tool_rows(4, 2, &|_| None), 2);
+    }
+
+    #[test]
+    fn slots_fill_upwards_from_the_bottom_left() {
+        let step = TOOL_SLOT + TOOL_GAP;
+        assert_eq!(tool_slot(0, 4), (0.0, 0.0));
+        assert_eq!(tool_slot(3, 4), (3.0 * step, 0.0));
+        assert_eq!(tool_slot(2, 2), (0.0, step));
+        assert_eq!(tool_slot(3, 1), (0.0, 3.0 * step));
+        assert_eq!(tool_cols(3, 2), 2);
+        assert_eq!(tools_extent(4, 1), (4.0 * TOOL_SLOT + 3.0 * TOOL_GAP, TOOL_SLOT));
+        assert_eq!(tools_extent(3, 2), (2.0 * TOOL_SLOT + TOOL_GAP, 2.0 * TOOL_SLOT + TOOL_GAP));
+        assert_eq!(tools_extent(4, 4), (TOOL_SLOT, 4.0 * TOOL_SLOT + 3.0 * TOOL_GAP));
+    }
+
+    #[test]
+    fn a_column_of_tools_lets_the_input_show_more_lines() {
+        assert_eq!(visible_line_limit(TOOL_SLOT), 6);
+        let (_, column) = tools_extent(4, 4);
+        let limit = visible_line_limit(column);
+        assert_eq!(limit, 8);
+        assert!(PILL_CHROME_V + LINE_H * limit as f32 <= column);
+    }
 }

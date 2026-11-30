@@ -137,6 +137,9 @@ pub enum SmartInputEvent {
     Change,
     /// Enter was pressed (Shift+Enter inserts a new line instead).
     PressEnter,
+    /// The line count, or a line count from [`SmartInput::set_width_probes`], changed at the
+    /// last layout: whatever sizes itself around the editor should render again.
+    Reflow,
 }
 
 #[derive(Clone)]
@@ -185,6 +188,8 @@ struct InputLayout {
     /// Window position of the editor's top-left corner (set at paint).
     origin: Point<Pixels>,
     placeholder: bool,
+    /// Line counts at `width` plus each of `SmartInput::width_probes`.
+    probe_lines: Vec<usize>,
 }
 
 pub struct SmartInput {
@@ -201,6 +206,9 @@ pub struct SmartInput {
     layout: Option<Rc<InputLayout>>,
     scroll: ScrollHandle,
     max_lines: usize,
+    /// Extra widths (relative to the editor's current width) at which the line count is also
+    /// measured, so the composer can choose a layout that changes the editor's width.
+    width_probes: Vec<Pixels>,
     preferred_x: Option<Pixels>,
     scroll_to_cursor: bool,
     emoji: EmojiFonts,
@@ -230,6 +238,7 @@ impl SmartInput {
             layout: None,
             scroll: ScrollHandle::new(),
             max_lines: 6,
+            width_probes: Vec::new(),
             preferred_x: None,
             scroll_to_cursor: false,
             emoji: EmojiFonts {
@@ -258,6 +267,33 @@ impl SmartInput {
     /// Number of laid-out lines at the last paint (1 when empty).
     pub fn line_count(&self) -> usize {
         self.layout.as_ref().map_or(1, |l| l.lines.len().max(1))
+    }
+
+    /// Changes the number of lines shown before the editor scrolls.
+    pub fn set_max_lines(&mut self, lines: usize, cx: &mut Context<Self>) {
+        let lines = lines.max(1);
+        if lines != self.max_lines {
+            self.max_lines = lines;
+            self.scroll_to_cursor = true;
+            cx.notify();
+        }
+    }
+
+    /// Lines shown before the editor scrolls.
+    pub fn visible_line_limit(&self) -> usize {
+        self.max_lines
+    }
+
+    /// Asks the next layouts to also count lines at the editor's width plus each of `deltas`.
+    pub fn set_width_probes(&mut self, deltas: Vec<Pixels>) {
+        self.width_probes = deltas;
+    }
+
+    /// Line counts measured at the last paint for the widths set with [`Self::set_width_probes`]
+    /// (in the same order), if that paint used the current probes.
+    pub fn probe_lines(&self) -> Option<&[usize]> {
+        let layout = self.layout.as_ref()?;
+        (layout.probe_lines.len() == self.width_probes.len()).then_some(layout.probe_lines.as_slice())
     }
 
     /// True when the text is taller than `max_lines` and scrolls.
@@ -1079,7 +1115,9 @@ impl Render for SmartInput {
 }
 
 /// Lays out the editor's text: the same line breaking, direction and isolation as a chat
-/// bubble, with the trailing spaces of each line kept so the caret can stand after them.
+/// bubble, with the trailing spaces of each line kept so the caret can stand after them. Also
+/// counts the lines at `width` plus each of `probes`.
+#[allow(clippy::too_many_arguments)]
 fn layout_text(
     content: &str,
     placeholder: &SharedString,
@@ -1087,6 +1125,7 @@ fn layout_text(
     style: &TextStyle,
     emoji: &EmojiFonts,
     width: Pixels,
+    probes: &[Pixels],
     window: &mut Window,
 ) -> InputLayout {
     let rem = window.rem_size();
@@ -1134,6 +1173,22 @@ fn layout_text(
         let rtl = direction_at(r.start);
         shape(&shown[r], rtl, None, window).0.width
     });
+    // Shaped lines are cached by the text system, so the probes mostly reuse the shapes above.
+    let probe_lines = probes
+        .iter()
+        .map(|&delta| {
+            if is_placeholder {
+                return 1;
+            }
+            let probe_width = (width + delta).max(px(1.0));
+            wrap_lines(shown, Some(probe_width), false, |r| {
+                let rtl = direction_at(r.start);
+                shape(&shown[r], rtl, None, window).0.width
+            })
+            .len()
+            .max(1)
+        })
+        .collect();
 
     let mut lines = Vec::with_capacity(ranges.len());
     for (ix, range) in ranges.iter().enumerate() {
@@ -1171,6 +1226,7 @@ fn layout_text(
         width,
         origin: point(px(0.0), px(0.0)),
         placeholder: is_placeholder,
+        probe_lines,
     }
 }
 
@@ -1303,6 +1359,7 @@ impl Element for SmartInputElement {
         let placeholder = input.placeholder.clone();
         let marked = input.marked_range.clone();
         let emoji = input.emoji.clone();
+        let probes = input.width_probes.clone();
         let style = window.text_style();
         let state: Rc<RefCell<Option<InputLayout>>> = Rc::new(RefCell::new(None));
         let slot = state.clone();
@@ -1313,7 +1370,8 @@ impl Element for SmartInputElement {
                 AvailableSpace::Definite(w) => w,
                 _ => px(400.0),
             });
-            let layout = layout_text(&content, &placeholder, marked.clone(), &style, &emoji, width, window);
+            let layout =
+                layout_text(&content, &placeholder, marked.clone(), &style, &emoji, width, &probes, window);
             let h = layout.line_height * layout.lines.len().max(1) as f32;
             *slot.borrow_mut() = Some(layout);
             size(width, h)
@@ -1420,9 +1478,17 @@ impl Element for SmartInputElement {
         // Keep the caret inside the scroll viewport.
         let caret_line = SmartInput::line_index(&layout, cursor);
         let layout = Rc::new(layout);
-        self.input.update(cx, |input, _| {
+        // The composer around the editor sizes itself from these counts: tell it when they
+        // change (a refresh requested while drawing would be ignored).
+        self.input.update(cx, |input, cx| {
+            let reshaped = input.layout.as_ref().is_none_or(|old| {
+                old.lines.len() != layout.lines.len() || old.probe_lines != layout.probe_lines
+            });
             input.layout = Some(layout.clone());
             input.scroll_to_cursor = false;
+            if reshaped {
+                cx.emit(SmartInputEvent::Reflow);
+            }
         });
         if wants_scroll {
             let viewport = scroll.bounds();
