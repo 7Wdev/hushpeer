@@ -85,7 +85,9 @@ pub enum Output {
 
 #[derive(Debug, Clone)]
 pub enum RouteEvent {
-    Transfer { bundle_id: [u8; 16], case: Case, link: LinkId, hops_left: u8 },
+    /// `focus`: for case F, the sender's and the peer's recency over the tags focus used, and the
+    /// slot of the tag that gave the peer's recency (0 = device tag, 1–3 = mailbox tags).
+    Transfer { bundle_id: [u8; 16], case: Case, link: LinkId, hops_left: u8, focus: Option<(u8, u8, u8)> },
     Received { bundle_id: [u8; 16], link: Option<LinkId> },
     Refused { bundle_id: [u8; 16], reason: &'static str },
     Evicted { bundle_id: [u8; 16] },
@@ -176,6 +178,8 @@ pub struct Router {
     tbf_period: u64,
     /// E2: bundles this carrier has G'd, by `bundle_id` (once per carrier).
     uplinked_ids: BTreeSet<[u8; 16]>,
+    /// Check-6 diagnostic (g): bundle_ids released by a transfer, with the time.
+    released: BTreeMap<[u8; 16], u64>,
 }
 
 fn epoch_of(ms: u64) -> u64 {
@@ -216,6 +220,7 @@ impl Router {
             tbf_prev: Vec::new(),
             tbf_period: u64::MAX,
             uplinked_ids: BTreeSet::new(),
+            released: BTreeMap::new(),
         }
     }
 
@@ -574,10 +579,21 @@ impl Router {
     }
 
     fn queue_summary(&mut self, link: LinkId, now_ms: u64) {
-        let Some(k) = self.links.get(&link) else { return };
+        if !self.links.contains_key(&link) {
+            return;
+        }
         let mut ids: Vec<(u64, [u8; 16])> = self.stores.held.iter().filter(|(_, h)| h.bundle.kind() != BundleKind::Symbol).map(|(id, h)| (h.arrival_seq, *id)).collect();
         ids.sort_by(|a, b| b.cmp(a));
         ids.truncate(self.p.summary_max);
+        if self.p.diag_no_revisit {
+            let cut = now_ms.saturating_sub(6 * 3600 * 1000);
+            self.released.retain(|_, t| *t >= cut);
+            let mut rel: Vec<(u64, [u8; 16])> = self.released.iter().map(|(id, t)| (*t, *id)).collect();
+            rel.sort_by(|a, b| b.cmp(a));
+            let room = self.p.summary_max.saturating_sub(ids.len());
+            ids.extend(rel.into_iter().take(room));
+        }
+        let Some(k) = self.links.get(&link) else { return };
         let b = bloom_build(&k.salt, ids.iter().map(|(_, id)| &id[..]));
         let want = self.stores.held.iter().any(|(_, h)| h.copies == 1 && self.mine_of(&h.bundle).is_none());
         if let Some(k) = self.links.get_mut(&link) {
@@ -1004,6 +1020,7 @@ impl Router {
         if h.copies != 1 {
             return false;
         }
+        let tags = if self.p.diag_focus_dev_only { &tags[..1] } else { tags };
         if self.p.diag_tbf {
             let Some((pc, pp)) = &k.diag_peer_tbf else { return false };
             let bkt = (self.now_ms / 1000 / self.p.bucket_s) as u16 + 1;
@@ -1018,6 +1035,18 @@ impl Router {
             return false;
         }
         b < self.p.useful && b + self.p.focus_margin < a
+    }
+
+    /// Diagnostics for a case-F transfer: (own recency, peer recency, slot that gave the peer's).
+    fn focus_info(&self, h: &Held, link: LinkId) -> Option<(u8, u8, u8)> {
+        let k = self.links.get(&link)?;
+        let (sk, _) = k.peer.sketch.as_ref()?;
+        let all: Vec<[u8; 8]> = h.bundle.tags()[..4].to_vec();
+        let tags = if self.p.diag_focus_dev_only { &all[..1] } else { &all[..] };
+        let a = self.sketch.recency(tags);
+        let b = crate::filter::recency(sk, tags);
+        let slot = (0..tags.len()).find(|&i| crate::filter::recency(sk, &tags[i..=i]) == b).unwrap_or(0);
+        Some((a as u8, b as u8, slot as u8))
     }
 
     /// The spike's `heard`: the best (latest) stamp over the tags, each tag's stamp the minimum
@@ -1139,6 +1168,7 @@ impl Router {
         let _ = now_ms;
         let h = self.stores.held.get(id)?;
         let case = self.decide(id, h, link, d_only)?;
+        let focus = if case == Case::F { self.focus_info(h, link) } else { None };
         let frame = self.links.get(&link)?.frame;
         let mut b = h.bundle.clone();
         let copies = h.copies;
@@ -1193,8 +1223,11 @@ impl Router {
         }
         if delete {
             self.stores.remove(id);
+            if self.p.diag_no_revisit {
+                self.released.insert(*id, self.now_ms);
+            }
         }
-        out.push(Output::Event(RouteEvent::Transfer { bundle_id: *id, case, link, hops_left: hops }));
+        out.push(Output::Event(RouteEvent::Transfer { bundle_id: *id, case, link, hops_left: hops, focus }));
         Some(pt)
     }
 

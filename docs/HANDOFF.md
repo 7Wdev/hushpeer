@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (implementor: scale diagnosis (a)–(c) done, in the `docs/reports/M2.md` addendum; waiting for the orchestrator).
+Last updated: 2026-11-30 (implementor: scale diagnosis round 2, (d)/(g) variants and ground-truth counters at 1 000 devices sent to the orchestrator; sketch-fill run and 2 000-device (g), (d)+(g) runs in progress).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -147,6 +147,7 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
 1. **Implementor, M2: scale diagnosis done, waiting for the orchestrator** (orchestrator, after committing the report as d9a5059: M2 not accepted until the 2 000-device result is explained; sim-only, no production rule change). Report `docs/reports/M2.md`; 30 % tx miss (26.4 vs ≤ 25) goes to the owner; hops 32 and the A2 store rows accepted.
    - (a) done: `hp-sim baselines` (new `crates/hp-sim/src/baseline.rs`, spike epidemic / spray-and-wait, reproduces ALGORITHMS §0.1 at 200 devices). 2 000 devices seed 1: epidemic 100 % (61.7 min, 1 088.6 tx/msg), spray-and-wait 8 copies 24.2 % (7.2 tx), production 40.8 % (211.4 tx).
    - (b), (c) done (report addendum). Production: half of all F moves revisit a device that held the bundle; median bundle makes 209 F moves, so copies walk until their 32 hops run out (779 of 1 631 deliveries at 32 hops). FOCUS_MARGIN 1 gives 48.0 % / 201 tx; focus only at b = 0 gives 46.6 % / 199. Neither fixes it. Offered next: count whether F receivers are in the recipient's home community. Waiting for the orchestrator's decision.
+   - Round 2 (orchestrator: 30 % gate now ≤ 27, owner-accepted; run (d) focus on device tag only, (g) no revisits via a recently-released set in the summary; sim-only). 1 000 devices: production 75.4 % / 136 tx; (d) 74.0 / 59.6; (g) 76.0 / 95.0; (d)+(g) 73.7 / 42.7. Only 16.6 % of F moves reach a peer that really met the recipient or a chosen mailbox in the last hour; 94.6 % are outside the recipient's community. Hypothesis: heard-sketch false positives at hubs; a fill counter is running. A1 with (g): 98.4/29.6, 99.3/31.3, 99.6/25.3. Flags: `--focus-dev-only`, `--no-revisit` (a1 and scale). Not yet in the report addendum.
    - Commands: `hp-sim baselines --devices 2000 --seeds 1`; `hp-sim scale --devices 2000 --no-tap [--focus-margin 1 | --focus-fresh]` (about 62 min each; three in parallel fit on this 16-core PC).
    - Uncommitted: baseline.rs, focus counters in sim.rs/main.rs, `diag_focus_fresh` in hp-route params/router.
 2. (none)

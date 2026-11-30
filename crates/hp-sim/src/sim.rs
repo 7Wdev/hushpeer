@@ -78,11 +78,14 @@ pub struct Config {
     /// Check-6 diagnostics: focus margin (production 0) and focus only at recency 0.
     pub diag_focus_margin: usize,
     pub diag_focus_fresh: bool,
+    /// Check-6 diagnostics (d) focus on the device tag only, (g) no revisits.
+    pub diag_focus_dev_only: bool,
+    pub diag_no_revisit: bool,
 }
 
 impl Config {
     pub fn a1(seed: u64, roam: f64, online: f64, mode: LinkMode, acks: AckRule) -> Self {
-        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false }
+        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: false }
     }
 }
 
@@ -138,6 +141,19 @@ pub struct Metrics {
     pub f_to_any_mb: u64,
     pub f_per_bundle: HashMap<[u8; 16], u32>,
     pub f_hops_zero: u64,
+    /// F moves by community: (sender in the recipient's home community, receiver in it) → count.
+    pub f_community: BTreeMap<(bool, bool), u64>,
+    /// F moves by (own recency a, peer recency b).
+    pub f_ab: BTreeMap<(u8, u8), u64>,
+    /// F moves by the tag slot that gave the peer's recency (0 device, 1–3 mailbox).
+    pub f_slot: BTreeMap<u8, u64>,
+    /// F moves whose receiver / sender really met the recipient or one of the message's chosen
+    /// mailboxes within the last hour (ground truth from the trace).
+    pub f_peer_met: u64,
+    pub f_self_met: u64,
+    /// F moves by the receiver's heard-sketch fill (current and previous bucket, the larger),
+    /// in 10 % bands, split by ground truth (receiver met the target in the last hour or not).
+    pub f_fill: BTreeMap<(u32, bool), u64>,
 }
 
 impl Metrics {
@@ -268,6 +284,8 @@ pub struct Sim {
     got_at: HashMap<(usize, usize), usize>,
     /// Check-6 diagnostic: the device each (holder, bundle) copy last came from.
     came_from: HashMap<(usize, [u8; 16]), usize>,
+    /// Check-6 diagnostic: step + 1 of the last contact of each ordered pair (n × n).
+    last_met: Vec<u32>,
     step: usize,
     /// E3: the oracle's ack board, commit → secret.
     board: HashMap<[u8; 8], [u8; 16]>,
@@ -311,6 +329,7 @@ impl Sim {
         if cfg.diag_focus_margin != 0 || cfg.diag_focus_fresh {
             params = params.with_focus_diag(cfg.diag_focus_margin, cfg.diag_focus_fresh);
         }
+        params = params.with_scale_diag(cfg.diag_focus_dev_only, cfg.diag_no_revisit);
         if cfg.diag_useful3 || cfg.diag_reeval10 || cfg.diag_no_mix || cfg.diag_focus_back {
             params = params.with_diag(if cfg.diag_useful3 { 3 } else { 2 }, if cfg.diag_reeval10 { 10_000 } else { 30_000 }, if cfg.diag_no_mix { (0, 0) } else { (200, 2000) }, cfg.diag_focus_back);
         }
@@ -387,7 +406,7 @@ impl Sim {
             t
         });
         let msgs = setup.msgs.len();
-        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), came_from: HashMap::new(), step: 0, board: HashMap::new(), sym_rng: rng_for(0, "symbols") }
+        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), came_from: HashMap::new(), last_met: vec![0; n * n], step: 0, board: HashMap::new(), sym_rng: rng_for(0, "symbols") }
     }
 
     fn node_now(&self, i: usize, true_ms: u64) -> u64 {
@@ -488,7 +507,7 @@ impl Sim {
 
     fn event(&mut self, i: usize, e: RouteEvent, link: Option<(usize, LinkId)>) {
         match e {
-            RouteEvent::Transfer { bundle_id, case, hops_left, .. } => {
+            RouteEvent::Transfer { bundle_id, case, hops_left, focus, .. } => {
                 if let Some(&j) = self.msg_of.get(&bundle_id) {
                     self.metrics.tx_total += 1;
                     *self.metrics.tx_by_case.entry(format!("{case:?}")).or_default() += 1;
@@ -512,6 +531,27 @@ impl Sim {
                             *fm.f_per_bundle.entry(bundle_id).or_default() += 1;
                             if hops_left == 0 {
                                 fm.f_hops_zero += 1;
+                            }
+                            let hd = self.trace.home[m.dst];
+                            *fm.f_community.entry((self.trace.home[i] == hd, self.trace.home[peer] == hd)).or_default() += 1;
+                            let n = self.nodes.len();
+                            let now1 = self.step as u32 + 1;
+                            let met = |x: usize| std::iter::once(m.dst).chain(m.mb.iter().copied()).any(|y| {
+                                let l = self.last_met[x * n + y];
+                                l != 0 && now1 - l <= 360
+                            });
+                            let pm = met(peer);
+                            if pm {
+                                fm.f_peer_met += 1;
+                            }
+                            let fill = self.nodes[peer].router.as_ref().map(|r| r.sketch().buckets.iter().take(2).map(|(_, f)| f.fill_pct()).max().unwrap_or(0)).unwrap_or(0);
+                            *fm.f_fill.entry((fill / 10 * 10, pm)).or_default() += 1;
+                            if met(i) {
+                                fm.f_self_met += 1;
+                            }
+                            if let Some((a, b, slot)) = focus {
+                                *fm.f_ab.entry((a, b)).or_default() += 1;
+                                *fm.f_slot.entry(slot).or_default() += 1;
                             }
                         }
                         self.came_from.insert((peer, bundle_id), i);
@@ -648,6 +688,11 @@ impl Sim {
                 for &(a, b) in &pairs {
                     self.gossip(a as usize, b as usize);
                 }
+            }
+            let n = self.nodes.len();
+            for &(a, b) in &pairs {
+                self.last_met[a as usize * n + b as usize] = t as u32 + 1;
+                self.last_met[b as usize * n + a as usize] = t as u32 + 1;
             }
             // 5. contacts, in pair order, with the step's budgets
             let mut out_left = vec![SIM_BT_BYTES_PER_STEP; self.nodes.len()];

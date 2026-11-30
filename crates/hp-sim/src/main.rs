@@ -5,6 +5,7 @@
 //!           [--acks production|gossip|both] [--skew-min 0] [--no-tap]
 //! ```
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use hp_sim::sim::{AckRule, Config, LinkMode, Metrics, Sim};
@@ -76,8 +77,10 @@ fn main() {
         c.wire_tap = !args.iter().any(|a| a == "--no-tap");
         c.diag_focus_margin = arg(&args, "--focus-margin").and_then(|s| s.parse().ok()).unwrap_or(0);
         c.diag_focus_fresh = args.iter().any(|a| a == "--focus-fresh");
-        if c.diag_focus_margin != 0 || c.diag_focus_fresh {
-            println!("    DIAG focus margin {} only-fresh {}", c.diag_focus_margin, c.diag_focus_fresh);
+        c.diag_focus_dev_only = args.iter().any(|a| a == "--focus-dev-only");
+        c.diag_no_revisit = args.iter().any(|a| a == "--no-revisit");
+        if c.diag_focus_margin != 0 || c.diag_focus_fresh || c.diag_focus_dev_only || c.diag_no_revisit {
+            println!("    DIAG focus margin {} only-fresh {} device-tag-only (d) {} no-revisit (g) {}", c.diag_focus_margin, c.diag_focus_fresh, c.diag_focus_dev_only, c.diag_no_revisit);
         }
         let t = Instant::now();
         let m = Sim::new(c).run();
@@ -131,6 +134,21 @@ fn main() {
             v.last().copied().unwrap_or(0),
             hist.join(", ")
         );
+        let f = m.f_total.max(1) as f64;
+        let com: Vec<String> = m.f_community.iter().map(|((s, r), c)| format!("{}->{} {:.1}%", if *s { "in" } else { "out" }, if *r { "in" } else { "out" }, 100.0 * *c as f64 / f)).collect();
+        let ab: Vec<String> = m.f_ab.iter().map(|((a, b), c)| format!("a{a}b{b} {:.1}%", 100.0 * *c as f64 / f)).collect();
+        let sl: Vec<String> = m.f_slot.iter().map(|(s, c)| format!("{} {:.1}%", if *s == 0 { "device".to_string() } else { format!("mbox{s}") }, 100.0 * *c as f64 / f)).collect();
+        println!("    F by community (sender->receiver, recipient's home) [{}]", com.join(", "));
+        println!("    F by recency (a own, b peer; 4 = not heard) [{}]", ab.join(", "));
+        println!("    F by tag giving the peer's recency [{}]", sl.join(", "));
+        let mut bands: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        for ((b, t), c) in &m.f_fill {
+            let e = bands.entry(*b).or_default();
+            if *t { e.0 += c } else { e.1 += c }
+        }
+        let fb: Vec<String> = bands.iter().map(|(b, (t, fl))| format!("{b}-{}%: {:.1}% of F ({:.0}% true)", b + 9, 100.0 * (*t + *fl) as f64 / f, 100.0 * *t as f64 / (*t + *fl).max(1) as f64)).collect();
+        println!("    F by receiver's sketch fill (max of the 2 newest buckets) [{}]", fb.join(", "));
+        println!("    F ground truth: receiver met recipient or a chosen mailbox in the last hour {:.1}%, sender {:.1}%", 100.0 * m.f_peer_met as f64 / f, 100.0 * m.f_self_met as f64 / f);
         let hops: Vec<String> = m.hops_used.iter().map(|(h, c)| format!("({h}, {c})")).collect();
         println!("    hops used by delivered copies [{}]", hops.join(", "));
         return;
@@ -181,6 +199,8 @@ fn main() {
     let d_keep = !args.iter().any(|a| a == "--diag-drop-last");
     // F3 is production; --no-f3 shows the rule without it
     let g_token = !args.iter().any(|a| a == "--no-f3");
+    let d_devonly = args.iter().any(|a| a == "--focus-dev-only");
+    let d_norevisit = args.iter().any(|a| a == "--no-revisit");
     println!(
         "{:<52} {:>7} {:>7} {:>7} {:>6} {:>8} {:>7} {:>6} {:>6} {:>6} {:>5} {:>6}",
         "scenario", "deliv", "med min", "tx/msg", "fp/msg", "B/cont", "p95 B", "fill", "tokref", "quota", "tap", "time"
@@ -204,13 +224,15 @@ fn main() {
                     c.diag_exact = d_exact;
                     c.diag_keep_last = d_keep;
                     c.g_costs_token = g_token;
+                    c.diag_focus_dev_only = d_devonly;
+                    c.diag_no_revisit = d_norevisit;
                     Sim::new(c).run()
                 };
                 let ms: Vec<Metrics> = std::thread::scope(|sc| {
                     let hs: Vec<_> = seeds.iter().map(|&s| sc.spawn(move || run(s))).collect();
                     hs.into_iter().map(|h| h.join().expect("seed thread")).collect()
                 });
-                let name = format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" };
+                let name = format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" } + if d_devonly { ", DIAG (d) device tag" } else { "" } + if d_norevisit { ", DIAG (g) no revisit" } else { "" };
                 line(&name, &ms, t.elapsed().as_secs_f64());
                 for (s, m) in seeds.iter().zip(&ms) {
                     let cases: Vec<String> = m.tx_by_case.iter().map(|(k, v)| format!("{k} {:.2}", *v as f64 / m.msgs as f64)).collect();
