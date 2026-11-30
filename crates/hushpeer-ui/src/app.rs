@@ -325,6 +325,8 @@ pub struct HushpeerApp {
     pub string_cache: SharedStringCache,
     /// (conversation, message count) the writing-direction prior was last computed for.
     pub direction_prior_key: Option<(ConvId, usize)>,
+    /// Rows the composer's tool buttons are arranged in (1: a row, 2: a grid, more: a column).
+    pub composer_tool_rows: std::cell::Cell<usize>,
     pub rendered_counter: Rc<Cell<usize>>,
     pub last_viewport_w: f32,
     pub last_viewport_h: f32,
@@ -448,7 +450,8 @@ impl HushpeerApp {
                 crate::smart_input::SmartInputEvent::PressEnter => {
                     this.send_current_message(window, cx);
                 }
-                crate::smart_input::SmartInputEvent::Change => cx.notify(),
+                crate::smart_input::SmartInputEvent::Change
+                | crate::smart_input::SmartInputEvent::Reflow => cx.notify(),
             },
         )
         .detach();
@@ -537,6 +540,7 @@ impl HushpeerApp {
             info_drawer_scroll: ScrollHandle::new(),
             string_cache: SharedStringCache::with_default_capacity(),
             direction_prior_key: None,
+            composer_tool_rows: std::cell::Cell::new(1),
             rendered_counter: Rc::new(Cell::new(0)),
             last_viewport_w: 1220.0,
             last_viewport_h: 800.0,
