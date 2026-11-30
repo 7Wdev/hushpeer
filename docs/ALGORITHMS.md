@@ -26,7 +26,7 @@ Parameter sweep (0% online), one parameter varied from the base:
 
 | Parameter | Values → delivered / transmissions per message | Chosen |
 |---|---|---|
-| Heard-sketch size (bits) | 2^11: 96.5% / 59 · 2^12: 97.3% / 55 · 2^13: 97.8% / 42 · 2^14: 98.3% / 32 · 2^15: 98.5% / 29 | 2^14, folded to 2^13 on Bluetooth |
+| Heard-sketch size (bits) | 2^11: 96.5% / 59 · 2^12: 97.3% / 55 · 2^13: 97.8% / 42 · 2^14: 98.3% / 32 · 2^15: 98.5% / 29 | 2^15 on every link (M2 scale result; see §2) |
 | Time bucket | 5 min: 98.3% / 35 · 15 min: 98.3% / 32 · 30 min: 98.4% / 28 · 60 min: 97.9% / 24 | 30 min |
 | Second-hand knowledge (merging neighbours' sketches) | off: 98.2% / 29 · on: 98.8% / 51 | off |
 | Spray copies | 4: 93.2% / 21 / 143 min · 8: 98.3% / 32 / 109 min · 16: 99.6% / 45 / 81 min | 8 (12 for high priority) |
@@ -101,11 +101,11 @@ positions(tag, period)     = let h = BLAKE3_keyed(salt_key(period), tag)
 
 Purpose: let a carrier ask "has this neighbour recently been near a device that listens for tag T?" without either side learning who that device is.
 
-- Four Bloom filters `H[0..3]`, 16 384 bits each, one per half-hour bucket, newest first. `H[0]` covers the current half hour. Each bucket belongs to exactly one salt period and is tested with that period's positions.
-- **Update**: on every contact, OR the neighbour's interest filter, folded to 2^14, into `H[0]` (0.4 µs). Nothing else is ever merged in; a neighbour's own heard sketch is used for the decision of §4 and then discarded. (A1: merging it in doubled transmissions for no gain.)
+- Four Bloom filters `H[0..3]`, 32 768 bits each (unfolded; M2), one per half-hour bucket, newest first. `H[0]` covers the current half hour. Each bucket belongs to exactly one salt period and is tested with that period's positions.
+- **Update**: on every contact, OR the neighbour's interest filter into `H[0]` (0.4 µs). Nothing else is ever merged in; a neighbour's own heard sketch is used for the decision of §4 and then discarded. (A1: merging it in doubled transmissions for no gain.)
 - **Rotation**: every 30 minutes `H[3]` is dropped, the others shift, `H[0]` starts empty.
 - **Recency** of tag `T` at a node = the smallest `b` such that `H[b]` contains `T`, or 4 if none. Lower is fresher. Usefulness window: 2 buckets by default (`b ≤ 1`); buckets 2–3 exist so that a contact starting just after a rotation still sees one hour.
-- **On the wire**: each bucket Golomb-Rice coded or dense, whichever is smaller; at most 8 KB in total, typically 1–4 KB. On S (Bluetooth) links each bucket is first folded to 2^13 bits (A1: 98.2% delivered, 26.6 transmissions).
+- **On the wire**: each bucket Golomb-Rice coded or dense, whichever is smaller, **unfolded at 2^15 on every link**; at most 16.4 KB in total (35 S frames). M2 measured why: folded sketches saturate at devices that meet many neighbours, and focus then follows false recency (at 2 000 devices, 7% of focus moves were backed by a real contact when folded, 76% unfolded; delivery 51% → 65% and transmissions 208 → 47 per message, for +78% bytes per contact). A1 is unaffected.
 - Sent **only on request**: a node asks for a neighbour's sketch only if it holds at least one bundle in the focus phase (§4, case F). The reply is cached for the duration of the contact and at most 5 minutes.
 
 ## 3. Contact procedure [specified; byte budget from A2]
@@ -124,7 +124,9 @@ When a link comes up (after the handshake of HLD §7.1), both sides run the same
 
 Steps 2–3 are repeated when their content changes while the link stays up (a new period, new acks). Steps 5–7 are re-evaluated every 30 s on a standing link.
 
-## 4. Forwarding decision [tested: A1]
+## 4. Forwarding decision [tested: A1, re-measured in M2]
+
+**No revisits (M2):** the summary vector of §3 step 5 also lists the `bundle_id`s the node released in the last 6 h, so case S never hands a bundle back to an earlier holder.
 
 ### 4.1 State kept by a carrier
 

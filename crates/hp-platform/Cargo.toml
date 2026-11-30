@@ -12,6 +12,7 @@ hp-wire = { workspace = true }
 rand_core = { workspace = true }
 unicode-normalization = { workspace = true }
 zeroize = { workspace = true }
+if-addrs = { workspace = true }
 
 [dev-dependencies]
 hp-crypto = { workspace = true, features = ["test-rng"] }

@@ -37,6 +37,13 @@ pub fn derive_key<const N: usize>(label: &Label, material: &[u8]) -> SecretBytes
 }
 
 /// BLAKE3 keyed hash. The output is not secret (tags, MACs).
+/// BLAKE3 keyed hash in XOF mode: fills `out` with the output stream (M3 spec §2.4.3).
+pub fn keyed_xof(key: &SecretBytes<32>, data: &[u8], out: &mut [u8]) {
+    let mut h = blake3::Hasher::new_keyed(key.expose_secret());
+    h.update(data);
+    h.finalize_xof().fill(out);
+}
+
 pub fn keyed_hash(key: &SecretBytes<32>, data: &[u8]) -> [u8; 32] {
     *blake3::keyed_hash(key.expose_secret(), data).as_bytes()
 }

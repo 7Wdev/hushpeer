@@ -11,7 +11,6 @@ pub struct RouteParams {
     pub(crate) spray_copies_priority: u8,
     pub(crate) hops_initial: u8,
     pub(crate) heard_bits_log2: u8,
-    pub(crate) heard_bits_s_log2: u8,
     pub(crate) bucket_s: u64,
     pub(crate) buckets: usize,
     pub(crate) useful: usize,
@@ -81,7 +80,6 @@ impl RouteParams {
             spray_copies_priority: SPRAY_COPIES_PRIORITY,
             hops_initial: BUNDLE_HOPS_INITIAL,
             heard_bits_log2: HEARD_BITS.trailing_zeros() as u8,
-            heard_bits_s_log2: HEARD_BITS_S.trailing_zeros() as u8,
             bucket_s: HEARD_BUCKET.as_secs(),
             buckets: HEARD_BUCKET_COUNT as usize,
             useful: HEARD_BUCKET_USEFUL as usize,
@@ -185,15 +183,10 @@ impl RouteParams {
         self.summary_released = no_revisit;
         self
     }
-    /// G2 diagnostics: (h) saturation guard; (i) the heard sketch at `2^bits` on M links.
+    /// G2 (h) diagnostic: the saturation guard.
     #[cfg(feature = "sim")]
-    pub fn with_sketch_diag(mut self, guard_pct: Option<u32>, bits: Option<u8>) -> Self {
+    pub fn with_sketch_diag(mut self, guard_pct: Option<u32>) -> Self {
         self.diag_sat_guard_pct = guard_pct;
-        if let Some(b) = bits {
-            // the local sketch and the sketch sent on S and M links, all at 2^b (no folding)
-            self.heard_bits_log2 = b;
-            self.heard_bits_s_log2 = b;
-        }
         self
     }
     #[cfg(feature = "sim")]
@@ -227,7 +220,7 @@ mod tests {
         let p = RouteParams::production();
         assert_eq!((p.min_postage_msg, p.min_postage_symbol), (22, 16));
         assert_eq!((p.spray_copies, p.spray_copies_priority, p.hops_initial), (8, 12, 32));
-        assert_eq!((p.heard_bits_log2, p.heard_bits_s_log2), (14, 13));
+        assert_eq!(p.heard_bits_log2, 15, "sketch unfolded at 2^15 on every link (G3)");
         assert_eq!((p.bucket_s, p.buckets, p.useful, p.focus_margin), (1800, 4, 2, 0));
         assert_eq!(p.reach_saturation_pct, 50);
         assert_eq!((p.ack_offer_max, p.ack_requests_max, p.ack_table_max, p.summary_max), (400, 64, 50_000, 2000));

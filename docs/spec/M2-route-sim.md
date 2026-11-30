@@ -147,11 +147,11 @@ positions(tag, p)  = [ u16_be(h[2i .. 2i+2]) & 0x7FFF  for i in 0..4 ]     (15-b
 
 ### 3.5 Heard sketch (ALGORITHMS §2)
 
-- `H[0..4]`, each 16 384 bits with the period it belongs to. `H[0]` covers the current half hour (`bucket`).
-- **Update.** On every contact, when the neighbour's `I` arrives, its positions folded to 2^14 are OR-ed into `H[0]`, but only if the neighbour's period equals `H[0].period`. A neighbour one period off is folded into `H[0]` only when its period's positions are the ones `H[0]` uses; otherwise it is ignored for the sketch (rare at half-hour bucket edges).
+- `H[0..4]`, each 32 768 bits (`HEARD_BITS`, *G3*; was 16 384) with the period it belongs to. `H[0]` covers the current half hour (`bucket`).
+- **Update.** On every contact, when the neighbour's `I` arrives, its positions (2^15, unfolded since G3) are OR-ed into `H[0]`, but only if the neighbour's period equals `H[0].period`. A neighbour one period off is folded into `H[0]` only when its period's positions are the ones `H[0]` uses; otherwise it is ignored for the sketch (rare at half-hour bucket edges).
 - **Rotation.** At the first `step` of a new bucket, `H[3]` is dropped, the others shift, and `H[0]` starts empty with `period = floor(bucket_start / 3600)`. Several missed buckets shift several times.
 - **Recency.** `recency(H, tag)` = the smallest `k` with every position of `positions(tag, H[k].period)`, folded to `H[k]`'s size, set in `H[k]`; 4 if none.
-- **On the wire** (`SketchReply`): four entries, newest first: `u64_be(period)` then a `PositionSet`. On S links each bucket is folded to 2^13 first.
+- **On the wire** (`SketchReply`): four entries, newest first: `u64_be(period)` then a `PositionSet` of exactly 2^15 bits on every link (*G3*: no folding; folding to 2^14, and to 2^13 on S links, saturated the sketch at hubs). Any other size is rejected.
 - The reply is cached for the contact and at most 5 min (`SKETCH_CACHE`).
 
 ### 3.6 Link salt and Bloom positions for ack offers and summary vectors
@@ -270,7 +270,7 @@ The exchange repeats on a standing link when the ack table gained entries (§6.6
 | `0x05` | `Interest` | `period u64 ‖ PositionSet (b = 15)` | §3.3 |
 | `0x06` | `Summary` | `n u16 ‖ m_bits u32 ‖ bitmap` | §3.6; `n ≤ SUMMARY_MAX` |
 | `0x07` | `SketchRequest` | empty | |
-| `0x08` | `SketchReply` | `4 × (period u64 ‖ PositionSet (b = 14, or 13 on S))` | newest first |
+| `0x08` | `SketchReply` | `4 × (period u64 ‖ PositionSet (b = 15))` *(G3)* | newest first; any other `b` rejected |
 | `0x09` | `Reach` (`R1`) | `period u64 ‖ PositionSet (b = 14)` | §9 |
 | `0x0A` | `AckPush` *(E1)* | `n u16 ‖ n × secret (16)` | `n ≤ ACK_PUSH_MAX` |
 | `0x0B` | `GatewayIds` *(F1)* | `n u16 ‖ n × bundle_id (16)` | `1 ≤ n ≤ GATEWAY_IDS_MAX` (64) |
@@ -280,7 +280,7 @@ Every decoder rejects trailing bytes, out-of-range counts, `m_bits` not a multip
 
 ### 6.3 Size and splitting
 
-- The largest message is a dense 2^14 `SketchReply`: 4 × (8 + 4 + 2048) B = 8 240 B, which is 18 S frames.
+- The largest message is a dense 2^15 `SketchReply` *(G3)*: 4 × (8 + 4 + 4 096) B = 16 432 B, which is 35 S frames.
 - The encoder splits a message into parts of `cap − 8` bytes (483 on S, 995 on M).
 
 ### 6.4 Procedure per contact (ALGORITHMS §3)
@@ -739,3 +739,5 @@ Under the fixed decision rule, **(7) is the production rule for case D** (§7.2)
 ## 18. Amendments after the scale diagnosis (`docs/spec/M2-scale-answers.md`)
 
 **G1.** The summary vector also lists the bundle_ids the node released in the last `SUMMARY_RELEASED_S` = 6 h, within `SUMMARY_MAX` (§3.6), so case S skips a hand-back to any earlier holder. It is production; `RouteParams::production()` pins it. Measured before adoption: A1 98.4 % / 29.6, 99.3 % / 31.3 and 99.6 % / 25.3 at 0 / 10 / 30 % online. At 1 000 devices, revisits fell from 42.9 % to 1.4 % of F moves and tx from 136 to 95 per message. Focus on the device tag only, (d), was not adopted.
+
+**G3** (`docs/spec/M2-scale-answers.md`). The heard sketch is kept and sent unfolded at 2^15 on every link (`HEARD_BITS` = 32 768; `HEARD_BITS_S` removed), §3.5 and §6.2. `SketchReply` accepts only `b = 15`. Measured at 1 000 devices before adoption: 79.3 % delivered at 39.0 tx/message, with 97.5 % of F moves backed by a real contact in the last hour, against 76.0 % / 95.0 / 24.4 %; bytes per contact +50 % (mean 52.9 kB, p95 190 kB). A1 was neutral. The route wire has not shipped; the frame version stays `0x01`, and the golden vectors `route_sketch_reply` and `route_part_first` are regenerated.

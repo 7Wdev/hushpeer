@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (UI session: multilingual text, styled-text fonts, context-aware direction and the smart composer merged into `main`, see "UI workstream" below; implementor: G1 adopted (summary lists released ids); G2 (h)/(i) run at 1 000 devices and on A1, sent to the orchestrator; 2 000-device (i), T=35, (i)+T=35 in progress).
+Last updated: 2026-11-30 (implementor: M3 build, checkpoint 1 (hp-link PC↔phone) passed; next hp-node persistence).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -15,7 +15,7 @@ A serverless, post-quantum, mesh messenger in Rust for Android, iOS, Windows, Li
 | `CLAUDE.md` | Rules every coding agent works under. |
 | `HLD.md` | The design. §1.1 lists the owner's decisions D1–D20, which are final. §16 lists the milestones M0–M12 and their acceptance tests. |
 | `docs/ALGORITHMS.md` | How each decision is computed, with the measurements behind it. |
-| `docs/briefs/` | One task brief per milestone: `M0-foundation.md` (done), `M1-identity-store-session.md` (finishing), `M1-reference.md` (done), `M2-route-sim.md` (next). |
+| `docs/briefs/` | One task brief per milestone: `M0-foundation.md`, `M1-identity-store-session.md`, `M1-reference.md`, `M2-route-sim.md` (all done), `M3-link-node-api.md` (current). |
 | `docs/spec/` | Per-milestone specifications written by the implementor and approved by the owner. |
 | `docs/reports/` | The implementor's report per milestone, with real command output (`M0.md`, `M1a.md`, `M1.md`), and the reference session's `M1-reference.md`. |
 | `docs/spikes/`, `spikes/` | Throw-away prototypes and their results. |
@@ -135,10 +135,23 @@ The human owner relays between the two and makes product decisions. When the imp
     - Reading R1: the chunk device tag rotates by chunk index.
     - Questions ⚑ Q1–Q12 in its §0.3, among them: the Bluetooth budget per link or per device; route messages in frame type 0x05 with a channel byte; `ack_secret` in the wire tap; the sim postage minimum; the eviction rank.
   - **Spec approved** with C1–C5 (`docs/spec/M2-approval.md`), amended by E1–E4, F1–F3 (`M2-run1-answers.md`, `M2-run2-answers.md`; spec §16–§17).
-  - **Steps 2–3 (build, acceptance): done 2026-11-30; report `docs/reports/M2.md`, waiting for the orchestrator's review.** Checkpoints 1–4 are committed; the final F3 rule, the `position_set` canonical-form fix, the report and this update are not.
-    - Built: `crates/hp-route` (+ `fuzz/`), `crates/hp-sim`, route wire types in `hp-wire`, M2 rows in `hp-bench` (`--m2-only`).
-    - Misses: A1 30 % online tx 26.4 > 25 (delivery 99.5 % passes); scale run 40.8 % delivered at 211 tx/msg (check 6's own criterion passes).
-    - Rerun: `cargo run --release -p hp-sim -- a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both` (~30 min), `-- scale --devices 2000` (~100 min), `-- check4`.
+  - **M2 accepted by the orchestrator (2026-11-30).** Report: `docs/reports/M2.md`. Final rules:
+    - **F3:** case G costs a spray token;
+    - **(7):** a carrier keeps its last copy after case D;
+    - **G1:** no revisits (`SUMMARY_RELEASED_S` = 6 h);
+    - **G3:** the heard sketch is unfolded at 2^15 on every link.
+
+    All are in ALGORITHMS §2 and §4.2 and in HLD §17. Final A1 (delivered / tx per message):
+
+    | Devices online | Result | Gate |
+    |---|---|---|
+    | 0 % | 98.3 / 29.0 | ≥ 97 % at ≤ 35 |
+    | 30 % | 99.5 / 25.1 | ≥ 98 % at ≤ 27, relaxed from 25 by the owner |
+
+    - Checks 2–5, 9 and 10 pass. Check 6 (2 000 devices): budgets hold, with 64.7 % delivered at 46.9 tx/msg (open item 9a).
+    - Fuzz is clean, the tests pass 172/172 on Windows and Linux, and clippy is clean.
+    - No frame-version bump: the route wire has not shipped.
+    - Rerun: `cargo run --release -p hp-sim -- a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both` (about 30 min); `-- scale --devices 2000` (about 100 min). The sim-only diagnostic flags are off in production, pinned by `RouteParams::production()`.
 - **Git:** committed and pushed to `main` regularly by the orchestrator, including both sessions' work and this file. Transcript outputs are git-ignored (D5).
 
 - **UI workstream (separate from the milestones; owner request, 2026-11-30): multilingual text and styled messages.** Built and tested; merged into `main` on 2026-11-30 with the owner's approval (branch `claude/festive-shannon-hp24yx` deleted). Follow-up (owner request): bundled expressive fonts per style, matched across Latin, Cyrillic, Hebrew and Arabic and sized by measured letter height (`crates/hushpeer-ui/assets/fonts/fx/`, 21 OFL fonts, 2.8 MB; `build.py`, `PROVENANCE.md`). Design note: `docs/ui/text-rendering.md`.
@@ -153,17 +166,33 @@ The human owner relays between the two and makes product decisions. When the imp
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-1. **Implementor, M2: scale diagnosis done, waiting for the orchestrator** (orchestrator, after committing the report as d9a5059: M2 not accepted until the 2 000-device result is explained; sim-only, no production rule change). Report `docs/reports/M2.md`; 30 % tx miss (26.4 vs ≤ 25) goes to the owner; hops 32 and the A2 store rows accepted.
-   - (a) done: `hp-sim baselines` (new `crates/hp-sim/src/baseline.rs`, spike epidemic / spray-and-wait, reproduces ALGORITHMS §0.1 at 200 devices). 2 000 devices seed 1: epidemic 100 % (61.7 min, 1 088.6 tx/msg), spray-and-wait 8 copies 24.2 % (7.2 tx), production 40.8 % (211.4 tx).
-   - (b), (c) done (report addendum). Production: half of all F moves revisit a device that held the bundle; median bundle makes 209 F moves, so copies walk until their 32 hops run out (779 of 1 631 deliveries at 32 hops). FOCUS_MARGIN 1 gives 48.0 % / 201 tx; focus only at b = 0 gives 46.6 % / 199. Neither fixes it. Offered next: count whether F receivers are in the recipient's home community. Waiting for the orchestrator's decision.
-   - Round 2 (orchestrator: 30 % gate now ≤ 27, owner-accepted; run (d) focus on device tag only, (g) no revisits via a recently-released set in the summary; sim-only). 1 000 devices: production 75.4 % / 136 tx; (d) 74.0 / 59.6; (g) 76.0 / 95.0; (d)+(g) 73.7 / 42.7. Only 16.6 % of F moves reach a peer that really met the recipient or a chosen mailbox in the last hour; 94.6 % are outside the recipient's community. Hypothesis: heard-sketch false positives at hubs; a fill counter is running. A1 with (g): 98.4/29.6, 99.3/31.3, 99.6/25.3. Flags: `--focus-dev-only`, `--no-revisit` (a1 and scale). Not yet in the report addendum.
-   - Round 3 (`docs/spec/M2-scale-answers.md`): **G1 adopted** (`SUMMARY_RELEASED_S` = 6 h in `hp-wire` consts; `RouteParams::summary_released`, pinned; spec §3.6, §18; `--allow-revisit` turns it off in the sim). G2 sim-only: `--sat-guard T` (h), `--sketch-bits 15` (i). (i) needs the new `hp-wire` feature `sim` (only `hp-sim` enables it) widening `SketchReply` to 2^15. At 1 000 devices (i) gives 79.3 % / 39.0 tx with 97.5 % true focus (baseline 76.0 / 95.0 / 24.4 %), costing +50 % bytes per contact; A1 neutral. Tables in the report addendum, round 3. Waiting on the 2 000-device runs and then the orchestrator.
-   - Commands: `hp-sim baselines --devices 2000 --seeds 1`; `hp-sim scale --devices 2000 --no-tap [--focus-margin 1 | --focus-fresh]` (about 62 min each; three in parallel fit on this 16-core PC).
-   - Uncommitted: baseline.rs, focus counters in sim.rs/main.rs, `diag_focus_fresh` in hp-route params/router.
+0. **Implementor, M3 build in progress** (spec approved with K1–K2, `docs/spec/M3-approval.md`; HLD §6.5, §7.1, §14, §16, §17 updated).
+   - **Checkpoint 1 passed (PC↔phone `hp-link`):**
+     - mDNS discovery with no address: link up in 1.05 s;
+     - 1 000 frames in order each way; RTT median 10 ms;
+     - 50 000 bulk frames each way at about 170 Mbit/s;
+     - both sides rotated mid-run with 200/200 frames in order;
+     - the tap shows only 1 252 B datagrams on both ends.
+
+     The example is `crates/hp-link/examples/lan_test.rs`.
+   - **Built and tested:**
+     - `crates/hp-link`: envelope, identity, TLS, masked socket with hold, QUIC, mDNS, manager, tap, `OsRng`. 13 tests, among them: no loss at the switch, uniformity and independence of the masked bytes, no SNI, classical-only refused, duplicates, rotation.
+     - `hp-platform` LAN hooks (`DefaultLanInterfaces`, K2; `Multicast`).
+     - `hp-crypto` `keyed_xof` plus the link labels.
+     - The M3 constants in `consts.rs`.
+
+     As-built notes are in spec §13.
+   - **Next:** `hp-node` persistence first (spec §12 step 2): `hp-store` migration 2, the `hp-session` row split, the engine loop and the outbox. Then routing and identity, `hp-api`, `hp-cli`, and the UI seam.
+   - **Not yet done for `hp-link`:** the `masked_datagram` fuzz target (to be run with the others at the end).
+   - Uncommitted.
+1. **Implementor, M3 step 0** (sent 2026-11-30). Brief: `docs/briefs/M3-link-node-api.md`. Step 0 is spike S6 (`spikes/quic-lan/`): post-quantum QUIC between the PC and the phone, fixed-size datagrams, mDNS from `adb shell`, aws-lc-rs builds. It reports to `orch` before the spec.
+
+```
+M2 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M3-link-node-api.md, and do step 0 (spike S6). The phone is on adb. Report to the orchestrator (session "orch") before writing the spec. Do not commit.
+```
 2. (none)
-3. **Orchestrator** reviews the M2 report.
-4. Phone benchmarks of M1 (open item 10): done 2026-11-30, copied into `docs/reports/M1.md`.
-5. **Owner, UI workstream:** on Windows run `cargo test -p gpui-pre-windows` and `cargo run -p hushpeer-desktop -- --preview-menu=funky-showcase-mixed`, then type Arabic and Hebrew in the composer. The change is merged into `main`; a Windows test build (`hushpeer-desktop.exe`, cross-compiled from Linux) was handed to the owner on 2026-11-30.
+3. **Reference session:** idle.
+4. **Owner, UI workstream:** on Windows run `cargo test -p gpui-pre-windows` and `cargo run -p hushpeer-desktop -- --preview-menu=funky-showcase-mixed`, then type Arabic and Hebrew in the composer. The change is merged into `main`; a Windows test build (`hushpeer-desktop.exe`, cross-compiled from Linux) was handed to the owner on 2026-11-30.
 
 ## Open items the next people must know
 
@@ -197,7 +226,7 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
 7. **Legal review** of RaptorQ licensing before shipping (`HLD.md` §11.3).
 8. Values the owner may still want to revisit: metered relay cap (128 kbit/s, 300 MB/day), devices per account (8), edit window (24 h).
 9. `BUNDLE_HOPS_INITIAL = 32` is provisional; M2 measured it (report, check 10) and proposes keeping 32. Owner/orchestrator to confirm.
-9a. **Scale behaviour (M2 check 6):** 2 000 devices deliver 40.8 % at 211 tx/message, nearly all case F. Not a stated gate; undecided whether M2 or a later milestone owns it.
+9a. **Delivery at scale (M2 check 6), open for later milestones** (orchestrator, G3). 2 000 devices on the final rule deliver 64.7 % at 46.9 tx/message, against epidemic's 100 %; it started at 40.8 % / 211. Every undelivered message is still held by someone. History and diagnosis are in the `docs/reports/M2.md` addendum.
 10. **M1 phone benchmarks after D9/D10 are deferred.** The phone was not on adb in round 3: no devices, no mDNS services. Run `hp-bench --m1b-only` pinned to core 7 (`taskset 80`) when it is back. The last phone M1b numbers are round 1's (`docs/reports/M1.md`), before the rows of D9 and the two-commit send.
 
 11. **UI: `vendor/gpui-pre-windows` must be re-applied on every GPUI upgrade** (`vendor/gpui-pre-windows/HUSHPEER_PATCH.md`), unless upstream fixes right-to-left glyph runs in DirectWrite.

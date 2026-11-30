@@ -6,11 +6,6 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-[features]
-# Simulator only (M2 scale answer G2 (i)): accept 2^15-bit heard-sketch buckets in `SketchReply`.
-# Never enabled by a production crate.
-sim = []
-
 [dependencies]
 blake3 = { workspace = true }
 zeroize = { workspace = true }
