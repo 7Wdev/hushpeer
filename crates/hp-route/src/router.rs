@@ -670,8 +670,7 @@ impl Router {
                 self.maybe_plan(link);
             }
             RouteMsg::SketchRequest => {
-                let b = if self.links.get(&link).map(|k| k.frame) == Some(FrameSize::S) { self.p.heard_bits_s_log2 } else { self.p.heard_bits_log2 };
-                let e = self.sketch.export(b);
+                let e = self.sketch.export(self.p.heard_bits_log2);
                 self.queue_msg(link, RouteMsg::SketchReply(Box::new(e)));
             }
             RouteMsg::SketchReply(b) => {
@@ -1038,9 +1037,9 @@ impl Router {
         b < self.p.useful && b + self.p.focus_margin < a
     }
 
-    /// The heard-sketch size sent on this link (S frames: `heard_bits_s_log2`).
-    fn link_sketch_bits(&self, k: &Link) -> u8 {
-        if k.frame == FrameSize::S { self.p.heard_bits_s_log2 } else { self.p.heard_bits_log2 }
+    /// The heard-sketch size sent on a link (G3: the same, unfolded, on every link).
+    fn link_sketch_bits(&self, _k: &Link) -> u8 {
+        self.p.heard_bits_log2
     }
 
     /// Diagnostics for a case-F transfer: (own recency, peer recency, slot that gave the peer's).

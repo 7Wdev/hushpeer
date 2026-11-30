@@ -83,7 +83,7 @@ pub fn run() {
     row(&format!("encode / decode an interest filter ({} positions, {} B)", set.positions().len(), enc.len()), format!("{t_enc:.1} / {t_dec:.1} µs"), "A2: 1.0 / 1.4 µs, 390 B");
     // scans: N distinct carried tags against a neighbour's filter and both heard sketches
     let sk = {
-        let mut s = HeardSketch::new(1_764_000_000, 4, 14, 1800);
+        let mut s = HeardSketch::new(1_764_000_000, 4, 15, 1800);
         for _ in 0..30 {
             let other: Vec<[u8; 8]> = (0..96).map(|_| rtag(&mut rng)).collect();
             let mut f = BitFilter::new(15);
@@ -92,7 +92,7 @@ pub fn run() {
                     f.set(p);
                 }
             }
-            s.learn(period, &f.fold(14));
+            s.learn(period, &f.fold(15));
         }
         s
     };

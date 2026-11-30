@@ -2,7 +2,7 @@
 //! messages of the contact procedure, and their carriage in link-control frames.
 
 use crate::codec::Reader;
-use crate::consts::{ACK_COMMIT_LEN, ACK_OFFER_MAX, ACK_PUSH_MAX, GATEWAY_IDS_MAX, ACK_REQUESTS_MAX, ACK_SECRET_LEN, BLOOM_BITS_PER_ITEM, POSITION_SET_DENSE_MAX, ROUTE_MSG_PARTS_MAX, SUMMARY_MAX};
+use crate::consts::{HEARD_BITS, ACK_COMMIT_LEN, ACK_OFFER_MAX, ACK_PUSH_MAX, GATEWAY_IDS_MAX, ACK_REQUESTS_MAX, ACK_SECRET_LEN, BLOOM_BITS_PER_ITEM, POSITION_SET_DENSE_MAX, ROUTE_MSG_PARTS_MAX, SUMMARY_MAX};
 use crate::error::{ErrorKind, Field, Result, WireError};
 
 fn oor(f: Field, at: usize) -> WireError {
@@ -456,7 +456,7 @@ impl RouteMsg {
             Self::SketchRequest => {}
             Self::SketchReply(b) => {
                 for (period, set) in b.iter() {
-                    if !(13..=if cfg!(feature = "sim") { 15 } else { 14 }).contains(&set.log2_bits()) {
+                    if u32::from(set.log2_bits()) != HEARD_BITS.trailing_zeros() {
                         return Err(oor(Field::PositionBits, 0));
                     }
                     v.extend_from_slice(&period.to_be_bytes());
@@ -534,8 +534,7 @@ impl RouteMsg {
                 let mut read = || -> Result<(u64, PositionSet)> {
                     let p = r.u64()?;
                     let s = PositionSet::read(&mut r)?;
-                    let max_bits = if cfg!(feature = "sim") { 15 } else { 14 };
-                    if !(13..=max_bits).contains(&s.log2_bits()) {
+                    if u32::from(s.log2_bits()) != HEARD_BITS.trailing_zeros() {
                         return Err(oor(Field::PositionBits, 0));
                     }
                     Ok((p, s))

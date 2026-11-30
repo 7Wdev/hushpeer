@@ -56,10 +56,9 @@ pub const FILTER_BITS: u32 = 32_768;
 pub const FILTER_HASHES: u32 = 4;
 /// Public filter salt period (HLD §8.2, ALGORITHMS §1).
 pub const FILTER_SALT_PERIOD: Duration = secs(HOUR);
-/// Heard-sketch bucket size in bits (ALGORITHMS §2).
-pub const HEARD_BITS: u32 = 16_384;
-/// Heard-sketch bucket size on S (Bluetooth) links (ALGORITHMS §2).
-pub const HEARD_BITS_S: u32 = 8_192;
+/// Heard-sketch bucket size in bits, kept and sent unfolded on every link (ALGORITHMS §2;
+/// M2 scale answer G3: folding to 2^14 / 2^13 saturated the sketch at hubs).
+pub const HEARD_BITS: u32 = 32_768;
 /// Heard-sketch bucket length (ALGORITHMS §2).
 pub const HEARD_BUCKET: Duration = secs(30 * MIN);
 /// Heard-sketch bucket count (ALGORITHMS §2).
