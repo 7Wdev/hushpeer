@@ -1,13 +1,13 @@
 # M3 spec — `hp-link` (QUIC + LAN), `hp-node`, `hp-api`, `hp-cli`
 
-Status: **draft for approval** (2026-11-30).
+Status: **approved** (2026-11-30, `docs/spec/M3-approval.md`) with corrections K1 (no SNI) and K2 (positive LAN-interface selection) and answers Q1–Q7 applied.
 Brief: `docs/briefs/M3-link-node-api.md`. Spike: `docs/spikes/quic-lan.md`. Step-0 answers: `docs/spec/M3-step0-answers.md` (H1, (a), (b), batching, MulticastLock).
 
 ---
 
 ## 0. Deviations, decisions and questions
 
-### 0.1 Deviations from `HLD.md` and earlier specs (HLD §7.1, §6.5, §14, §16 and §17 are updated once the spec is approved; not yet done)
+### 0.1 Deviations from `HLD.md` and earlier specs (HLD §7.1, §6.5, §14, §16 and §17 updated with the approval)
 
 | # | Where | Deviation | Why |
 |---|---|---|---|
@@ -40,7 +40,19 @@ Step-0 answers recorded:
 - The envelope socket batches its sends (§2.4.5).
 - MulticastLock is an `hp-platform` hook (§3.2).
 
-### 0.3 Questions for the orchestrator (⚑)
+### 0.3 Questions and the orchestrator's answers (`docs/spec/M3-approval.md`)
+
+- **Q1:** `webpki-roots`, for the preview fetch only; its licence (CDLA-Permissive-2.0) is recorded in the report.
+- **Q2:** own scanner, with a fuzz target (input capped at 1 MB).
+- **Q3:** mailbox selection moves to M4.
+- **Q4:** `PassphraseVault`; the passphrase comes from a file or stdin, **never argv** (§8).
+- **Q5:** replaced by K2 (§3.2).
+- **Q6:** yes.
+- **Q7:** yes, with golden vectors and fuzz seeds; M1 transcripts unchanged.
+- **K1:** no SNI (§2.4.1).
+- **K2:** positive interface selection (§3.2).
+
+The original questions follow for the record.
 
 | # | Question | Proposal |
 |---|---|---|
@@ -137,7 +149,7 @@ seed_ed = DERIVE(LINK_NODE_ED, rng 32 B)   seed_x = DERIVE(LINK_NODE_X, rng 32 B
   - `requires_raw_public_keys = true`, the same signature check, Ed25519 only;
   - TLS 1.2 rejected.
 
-  Cert resolver: `AlwaysResolvesClientRawPublicKeys`. SNI: the fixed name `hushpeer` (no ServerName extension carries anything identifying; rustls sends it but it is constant).
+  Cert resolver: `AlwaysResolvesClientRawPublicKeys`. **No SNI (K1):** the client's `ServerName` is the peer's IP address (`ServerName::IpAddress`), so rustls sends no `server_name` extension. A constant SNI would be a plain marker in a ClientHello anyone can unmask. The test checks the ClientHello on the tap for the absence of extension type 0.
 - **ALPN:** `hushpeer/1`.
 - **0-RTT:** off (`max_early_data_size = 0`). No session tickets.
 - **Peer check, after the handshake:** the peer's raw key must be a valid Ed25519 SPKI. A client that dialled a discovered instance `N` also checks `hex(BLAKE3(peer_ed_pk)[0..8]) == N`, and closes with `NAME_MISMATCH` otherwise. TLS accepts any key; who the peer *is* is decided above the link by tags and the ratchet, never by the link key.
@@ -289,7 +301,7 @@ Close codes (QUIC application error codes):
 - The node browses `_hushpeer._udp.local.` continuously. `ServiceResolved` → `Discovered(addr, instance)` to the link manager, which tries IPv4 first, then IPv6. `ServiceRemoved` → forget the instance; live links are unaffected.
 - `hp-platform` gains:
   - `trait Multicast { fn acquire(&self) -> Box<dyn Any + Send>; }`: the guard is held while discovery runs. Android (app shells, later): `WifiManager.MulticastLock`. Elsewhere and in `hp-cli`: no-op.
-  - `trait LanInterfaces { fn list(&self) -> Vec<LanIf>; }`, with the default of Q5.
+  - `trait LanInterfaces { fn list(&self) -> Vec<LanIf>; }`. **Default (K2), positive selection:** an interface is chosen if it is up, not loopback, multicast-capable, and either carries the default route or has an RFC 1918 IPv4, an IPv6 ULA (`fc00::/7`) or an IPv6 link-local address. Second filter, the deny list: names starting with `vEthernet`, `ZeroTier`, `zt`, `tun`, `tap`, `wg`, `utun`, `docker`, `br-`, `veth` or `virbr` are dropped. The chosen interfaces (name and address family only) are logged at start-up and reported for the PC and the phone.
 - **Fallback (spike S6):** if a node's browse never resolves anything, it keeps announcing, and the other side's browse finds it and dials; the incoming connection gives the address. No manual address is ever needed. For tests only, `hp-cli` also has `--peer <addr:port>`, which feeds a `Discovered` event (it is never used in the acceptance runs).
 
 ---
@@ -591,9 +603,11 @@ Every command either produces its result event(s) or exactly one `Error { comman
 ## 8. `hp-cli`
 
 ```
-hp-cli run --dir <path> [--passphrase-file <f> | --passphrase-env <VAR>] [--mobile] [--sim-power <json>]
+hp-cli run --dir <path> (--passphrase-file <f> | --passphrase-stdin) [--mobile] [--sim-power <json>]
            [--peer <addr:port>]   (tests only, §3.2)
 ```
+
+**Passphrase (Q4):** read from the file, or, with `--passphrase-stdin`, from the first line of stdin, before any command. Never from argv or the environment, since process lists and environments can be read.
 
 **Input:** JSON lines on stdin, one command per line, mirroring §7.2, for example:
 
@@ -748,7 +762,7 @@ Also: the D17 grep test (§5.8), and that `ContributionChanged` arrives within 1
 - `content_object` (extended with `0x0A` and `0x0B`);
 - `device_message` (the Ephemeral dtype);
 - `link_frame_stream`: arbitrary bytes as a received frame stream into the link manager's decoder;
-- `preview_html`: the scanner of §5.9.3.
+- `preview_html`: the scanner of §5.9.3, input capped at 1 MB (Q2).
 
 ---
 
