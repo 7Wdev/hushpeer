@@ -155,6 +155,29 @@ enum EditKind {
     Other,
 }
 
+/// Which character the caret belongs to. One offset has two places on screen where runs of
+/// different directions meet (and at a soft line wrap): the caret stands next to the
+/// character it belongs to, so it always shows where the last typed or deleted character was,
+/// or where the user clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Affinity {
+    /// The character before the caret (the one Backspace removes next).
+    Before,
+    /// The character after the caret (the one Delete removes next).
+    After,
+    /// As `Before`, right after typing or deleting: spaces and punctuation just typed after a
+    /// word stay with that word's run, so the caret stays where the next letter of the run
+    /// appears instead of jumping to where the paragraph's direction puts a trailing space.
+    Typed,
+}
+
+impl Affinity {
+    /// `Typed` belongs to the character before, as `Before` does.
+    fn before(self) -> bool {
+        self != Affinity::After
+    }
+}
+
 /// One glyph cluster of a laid-out line, for caret placement and hit testing.
 #[derive(Clone, Debug)]
 struct CaretGlyph {
@@ -206,6 +229,8 @@ pub struct SmartInput {
     layout: Option<Rc<InputLayout>>,
     scroll: ScrollHandle,
     max_lines: usize,
+    /// Which character the caret belongs to (see [`Affinity`]).
+    affinity: Affinity,
     /// Extra widths (relative to the editor's current width) at which the line count is also
     /// measured, so the composer can choose a layout that changes the editor's width.
     width_probes: Vec<Pixels>,
@@ -238,6 +263,7 @@ impl SmartInput {
             layout: None,
             scroll: ScrollHandle::new(),
             max_lines: 6,
+            affinity: Affinity::Before,
             width_probes: Vec::new(),
             preferred_x: None,
             scroll_to_cursor: false,
@@ -317,6 +343,7 @@ impl SmartInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.preferred_x = None;
+        self.affinity = Affinity::Before;
         self.changed(window, cx);
     }
 
@@ -358,6 +385,9 @@ impl SmartInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.preferred_x = None;
+        // The caret stays with the text just typed, or with the character Backspace removes
+        // next, wherever the bidi layout puts it.
+        self.affinity = if caret == 0 { Affinity::After } else { Affinity::Typed };
         self.changed(window, cx);
     }
 
@@ -386,6 +416,13 @@ impl SmartInput {
 
     fn move_to(&mut self, offset: usize, keep_x: bool, window: &mut Window, cx: &mut Context<Self>) {
         let o = self.clamp(offset);
+        // A logical move forward ends after the characters it passed, a move back before them.
+        let c = self.cursor();
+        if o > c {
+            self.affinity = Affinity::Before;
+        } else if o < c {
+            self.affinity = Affinity::After;
+        }
         self.selected_range = o..o;
         self.selection_reversed = false;
         if !keep_x {
@@ -398,6 +435,12 @@ impl SmartInput {
 
     fn select_to(&mut self, offset: usize, keep_x: bool, window: &mut Window, cx: &mut Context<Self>) {
         let o = self.clamp(offset);
+        let c = self.cursor();
+        if o > c {
+            self.affinity = Affinity::Before;
+        } else if o < c {
+            self.affinity = Affinity::After;
+        }
         if self.selection_reversed {
             self.selected_range.start = o;
         } else {
@@ -435,57 +478,157 @@ impl SmartInput {
     // Layout queries (last paint).
     // -----------------------------------------------------------------------------------------
 
-    fn line_index(layout: &InputLayout, offset: usize) -> usize {
-        let ix = layout
+    /// The line the caret is on. At a soft wrap, where one offset ends a line and starts the
+    /// next, a caret that belongs to the character before stays at the end of the first line.
+    fn line_index(layout: &InputLayout, offset: usize, affinity: Affinity) -> usize {
+        let mut ix = layout
             .lines
             .iter()
             .rposition(|l| l.range.start <= offset)
-            .unwrap_or(0);
-        ix.min(layout.lines.len().saturating_sub(1))
+            .unwrap_or(0)
+            .min(layout.lines.len().saturating_sub(1));
+        if affinity.before()
+            && ix > 0
+            && layout.lines[ix].range.start == offset
+            && layout.lines[ix - 1].range.end == offset
+            && layout.lines[ix - 1].range.start < offset
+        {
+            ix -= 1;
+        }
+        ix
     }
 
-    /// Caret x (in editor coordinates) of `offset` on line `ix`.
-    fn caret_x(layout: &InputLayout, ix: usize, offset: usize) -> Pixels {
+    /// The glyph the caret at `offset` belongs to on `line`, if the line has one there.
+    fn attached_glyph(line: &InputLine, offset: usize, affinity: Affinity) -> Option<&CaretGlyph> {
+        let inside = line.glyphs.iter().find(|g| g.start < offset && offset < g.end);
+        let before = line.glyphs.iter().find(|g| g.end == offset);
+        let after = line.glyphs.iter().find(|g| g.start == offset);
+        if affinity.before() { inside.or(before).or(after) } else { inside.or(after).or(before) }
+    }
+
+    /// Caret x (in editor coordinates) of `offset` on line `ix`: at the visual edge of the
+    /// character the caret belongs to (its trailing edge for the character before, its leading
+    /// edge for the character after).
+    fn caret_x(layout: &InputLayout, ix: usize, offset: usize, affinity: Affinity) -> Pixels {
         let Some(line) = layout.lines.get(ix) else {
             return px(0.0);
         };
         if line.glyphs.is_empty() {
             return if line.rtl { layout.width } else { px(0.0) };
         }
-        if let Some(g) = line.glyphs.iter().find(|g| g.start <= offset && offset < g.end) {
+        if let Some(g) = line.glyphs.iter().find(|g| g.start < offset && offset < g.end) {
             let span = (g.end - g.start).max(1) as f32;
             let frac = (offset - g.start) as f32 / span;
             let x = if g.rtl { g.x + g.width * (1.0 - frac) } else { g.x + g.width * frac };
             return line.x + x;
         }
-        // After the last character of the line, or before the first.
-        let before = line.glyphs.iter().filter(|g| g.start < offset).max_by_key(|g| g.start);
-        match before {
-            Some(g) => line.x + if g.rtl { g.x } else { g.x + g.width },
+        if affinity == Affinity::Typed
+            && let Some(x) = Self::typed_run_end(layout, line, offset)
+        {
+            return line.x + x;
+        }
+        match Self::attached_glyph(line, offset, affinity) {
+            // Trailing edge of the character before.
+            Some(g) if g.end == offset => line.x + if g.rtl { g.x } else { g.x + g.width },
+            // Leading edge of the character after.
+            Some(g) => line.x + if g.rtl { g.x + g.width } else { g.x },
+            // Past the line's characters (a caret after its last one, or before its first).
             None => {
-                let first = line.glyphs.iter().min_by_key(|g| g.start).cloned();
-                match first {
-                    Some(g) if g.rtl => line.x + g.x + g.width,
-                    Some(g) => line.x + g.x,
-                    None => line.x,
+                let last = line.glyphs.iter().filter(|g| g.start < offset).max_by_key(|g| g.start);
+                match last {
+                    Some(g) => line.x + if g.rtl { g.x } else { g.x + g.width },
+                    None => match line.glyphs.iter().min_by_key(|g| g.start) {
+                        Some(g) if g.rtl => line.x + g.x + g.width,
+                        Some(g) => line.x + g.x,
+                        None => line.x,
+                    },
                 }
             }
         }
     }
 
-    /// Offset under editor-relative point `(x, y)`.
-    fn offset_at(layout: &InputLayout, x: Pixels, y: Pixels) -> usize {
+    /// Where the caret goes right after typing or deleting when only spaces and punctuation
+    /// follow the last letter before it, and the paragraph's direction put them on the other
+    /// side of the screen: at the end of that letter's run (its trailing edge), where the next
+    /// letter of that run will appear.
+    fn typed_run_end(layout: &InputLayout, line: &InputLine, offset: usize) -> Option<Pixels> {
+        let text = layout.content.get(line.range.start..offset)?;
+        let mut neutral = None;
+        for (i, c) in text.char_indices().rev() {
+            if c.is_numeric() || hushpeer_core::bidi_intent::is_combining_mark(c) {
+                return None;
+            }
+            match bidi::strong_direction(c) {
+                None => neutral = Some(line.range.start + i),
+                Some(letter_rtl) => {
+                    let first_neutral = neutral?;
+                    let at = line.range.start + i;
+                    let letter = line.glyphs.iter().find(|g| g.start <= at && at < g.end)?;
+                    let space = line.glyphs.iter().find(|g| g.start <= first_neutral && first_neutral < g.end)?;
+                    if space.rtl == letter_rtl {
+                        return None;
+                    }
+                    return Some(if letter.rtl { letter.x } else { letter.x + letter.width });
+                }
+            }
+        }
+        None
+    }
+
+    /// One visual step of the caret to the right or left: it crosses exactly one character on
+    /// screen and stays with it, whatever the directions of the runs around it. Past the end of
+    /// a line it continues on the next or previous line in that line's reading direction.
+    fn visual_step(layout: &InputLayout, offset: usize, affinity: Affinity, right: bool) -> Option<(usize, Affinity)> {
+        let ix = Self::line_index(layout, offset, affinity);
+        let line = layout.lines.get(ix)?;
+        let x = Self::caret_x(layout, ix, offset, affinity) - line.x;
+        let centre = |g: &CaretGlyph| g.x + g.width / 2.0;
+        let crossed = if right {
+            line.glyphs
+                .iter()
+                .filter(|g| g.width > px(0.0) && centre(g) > x)
+                .min_by(|a, b| f32::from(a.x).total_cmp(&f32::from(b.x)))
+        } else {
+            line.glyphs
+                .iter()
+                .filter(|g| g.width > px(0.0) && centre(g) < x)
+                .max_by(|a, b| f32::from(a.x + a.width).total_cmp(&f32::from(b.x + b.width)))
+        };
+        if let Some(g) = crossed {
+            // Land on the far edge of the character crossed, belonging to it.
+            return Some(match (right, g.rtl) {
+                (true, false) => (g.end, Affinity::Before),
+                (true, true) => (g.start, Affinity::After),
+                (false, false) => (g.start, Affinity::After),
+                (false, true) => (g.end, Affinity::Before),
+            });
+        }
+        // Off the end of the line: forwards in reading order goes to the next line's start,
+        // backwards to the previous line's end.
+        let forwards = right != line.rtl;
+        if forwards {
+            let next = layout.lines.get(ix + 1)?;
+            Some((next.range.start, Affinity::After))
+        } else {
+            let prev = layout.lines.get(ix.checked_sub(1)?)?;
+            Some((prev.range.end, Affinity::Before))
+        }
+    }
+
+    /// Offset under editor-relative point `(x, y)`, and the character the caret belongs to
+    /// there (the one clicked).
+    fn offset_at(layout: &InputLayout, x: Pixels, y: Pixels) -> (usize, Affinity) {
         if layout.lines.is_empty() || layout.placeholder {
-            return 0;
+            return (0, Affinity::After);
         }
         let ix = ((y / layout.line_height).floor().max(0.0) as usize).min(layout.lines.len() - 1);
         Self::offset_on_line(layout, ix, x)
     }
 
-    fn offset_on_line(layout: &InputLayout, ix: usize, x: Pixels) -> usize {
+    fn offset_on_line(layout: &InputLayout, ix: usize, x: Pixels) -> (usize, Affinity) {
         let line = &layout.lines[ix];
         if line.glyphs.is_empty() {
-            return line.range.start;
+            return (line.range.start, Affinity::After);
         }
         let lx = x - line.x;
         let g = line
@@ -500,44 +643,41 @@ impl SmartInput {
                 }
             });
         let Some(g) = g else {
-            return line.range.start;
+            return (line.range.start, Affinity::After);
         };
         let left_half = lx < g.x + g.width / 2.0;
-        match (g.rtl, left_half) {
-            (false, true) | (true, false) => g.start,
-            (false, false) | (true, true) => g.end,
-        }
-        .clamp(line.range.start, line.range.end)
+        // The caret goes to the clicked side of the character and belongs to it.
+        let (offset, affinity) = match (g.rtl, left_half) {
+            (false, true) | (true, false) => (g.start, Affinity::After),
+            (false, false) | (true, true) => (g.end, Affinity::Before),
+        };
+        (offset.clamp(line.range.start, line.range.end), affinity)
     }
 
-    /// Direction of the text under the caret: the character after it, else the one before.
+    /// Direction of the text the caret belongs to.
     fn rtl_at(&self, offset: usize) -> bool {
         let Some(layout) = self.layout.as_ref() else {
             return bidi::is_rtl_paragraph(&self.content);
         };
-        let ix = Self::line_index(layout, offset);
+        let ix = Self::line_index(layout, offset, self.affinity);
         let line = &layout.lines[ix];
-        line.glyphs
-            .iter()
-            .find(|g| g.start <= offset && offset < g.end)
-            .or_else(|| line.glyphs.iter().filter(|g| g.start < offset).max_by_key(|g| g.start))
-            .map_or(line.rtl, |g| g.rtl)
+        Self::attached_glyph(line, offset, self.affinity).map_or(line.rtl, |g| g.rtl)
     }
 
-    fn vertical_target(&mut self, down: bool) -> Option<usize> {
+    fn vertical_target(&mut self, down: bool) -> Option<(usize, Affinity)> {
         let layout = self.layout.clone()?;
         let cursor = self.cursor();
-        let ix = Self::line_index(&layout, cursor);
-        let x = self.preferred_x.unwrap_or_else(|| Self::caret_x(&layout, ix, cursor));
+        let ix = Self::line_index(&layout, cursor, self.affinity);
+        let x = self.preferred_x.unwrap_or_else(|| Self::caret_x(&layout, ix, cursor, self.affinity));
         self.preferred_x = Some(x);
         if down {
             if ix + 1 >= layout.lines.len() {
-                return Some(self.content.len());
+                return Some((self.content.len(), Affinity::Before));
             }
             Some(Self::offset_on_line(&layout, ix + 1, x))
         } else {
             if ix == 0 {
-                return Some(0);
+                return Some((0, Affinity::After));
             }
             Some(Self::offset_on_line(&layout, ix - 1, x))
         }
@@ -546,48 +686,82 @@ impl SmartInput {
     fn visual_line_bounds(&self, offset: usize) -> Range<usize> {
         match self.layout.as_ref() {
             Some(layout) if !layout.lines.is_empty() => {
-                layout.lines[Self::line_index(layout, offset)].range.clone()
+                layout.lines[Self::line_index(layout, offset, self.affinity)].range.clone()
             }
             _ => 0..self.content.len(),
         }
+    }
+
+    /// The caret after one visual step (`Some(None)` at the edge of the text), or `None`
+    /// without an up-to-date layout.
+    fn step_target(&self, right: bool) -> Option<Option<(usize, Affinity)>> {
+        let layout = self.layout.as_ref()?;
+        if layout.content != self.content || layout.placeholder {
+            return None;
+        }
+        Some(Self::visual_step(layout, self.cursor(), self.affinity, right))
     }
 
     // -----------------------------------------------------------------------------------------
     // Actions.
     // -----------------------------------------------------------------------------------------
 
-    fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
-        let rtl = self.rtl_at(self.cursor());
-        if !self.selected_range.is_empty() {
-            let edge = if rtl { self.selected_range.end } else { self.selected_range.start };
+    /// Moves the caret to `offset`, belonging to the character `affinity` names.
+    fn place(&mut self, (offset, affinity): (usize, Affinity), keep_x: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(offset, keep_x, window, cx);
+        self.affinity = affinity;
+    }
+
+    /// Extends the selection to `offset`, the caret belonging to the character `affinity` names.
+    fn extend(&mut self, (offset, affinity): (usize, Affinity), keep_x: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(offset, keep_x, window, cx);
+        self.affinity = affinity;
+    }
+
+    /// Left and Right move the caret visually, one character on screen at a time, even across
+    /// runs of the other direction; without a layout yet they move logically.
+    fn horizontal(&mut self, right: bool, select: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !select && !self.selected_range.is_empty() {
+            // Collapse the selection to its edge on that side of the screen.
+            let rtl = self.rtl_at(self.cursor());
+            let start_side = right == rtl;
+            let edge = if start_side { self.selected_range.start } else { self.selected_range.end };
             return self.move_to(edge, false, window, cx);
         }
-        let c = self.cursor();
-        let target = if rtl { self.next_boundary(c) } else { self.previous_boundary(c) };
-        self.move_to(target, false, window, cx);
+        let target = match self.step_target(right) {
+            Some(Some(target)) => target,
+            // At the edge of the text: stay.
+            Some(None) => return,
+            None => {
+                let c = self.cursor();
+                if right != self.rtl_at(c) {
+                    (self.next_boundary(c), Affinity::Before)
+                } else {
+                    (self.previous_boundary(c), Affinity::After)
+                }
+            }
+        };
+        if select {
+            self.extend(target, false, window, cx);
+        } else {
+            self.place(target, false, window, cx);
+        }
+    }
+
+    fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
+        self.horizontal(false, false, window, cx);
     }
 
     fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
-        let rtl = self.rtl_at(self.cursor());
-        if !self.selected_range.is_empty() {
-            let edge = if rtl { self.selected_range.start } else { self.selected_range.end };
-            return self.move_to(edge, false, window, cx);
-        }
-        let c = self.cursor();
-        let target = if rtl { self.previous_boundary(c) } else { self.next_boundary(c) };
-        self.move_to(target, false, window, cx);
+        self.horizontal(true, false, window, cx);
     }
 
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
-        let c = self.cursor();
-        let target = if self.rtl_at(c) { self.next_boundary(c) } else { self.previous_boundary(c) };
-        self.select_to(target, false, window, cx);
+        self.horizontal(false, true, window, cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
-        let c = self.cursor();
-        let target = if self.rtl_at(c) { self.previous_boundary(c) } else { self.next_boundary(c) };
-        self.select_to(target, false, window, cx);
+        self.horizontal(true, true, window, cx);
     }
 
     fn word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
@@ -620,46 +794,47 @@ impl SmartInput {
 
     fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.vertical_target(false) {
-            self.move_to(t, true, window, cx);
+            self.place(t, true, window, cx);
         }
     }
 
     fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.vertical_target(true) {
-            self.move_to(t, true, window, cx);
+            self.place(t, true, window, cx);
         }
     }
 
     fn select_up(&mut self, _: &SelectUp, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.vertical_target(false) {
-            self.select_to(t, true, window, cx);
+            self.extend(t, true, window, cx);
         }
     }
 
     fn select_down(&mut self, _: &SelectDown, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.vertical_target(true) {
-            self.select_to(t, true, window, cx);
+            self.extend(t, true, window, cx);
         }
     }
 
+    // Home and End go to the start and end of the line in its reading direction.
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
         let r = self.visual_line_bounds(self.cursor());
-        self.move_to(r.start, false, window, cx);
+        self.place((r.start, Affinity::After), false, window, cx);
     }
 
     fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
         let r = self.visual_line_bounds(self.cursor());
-        self.move_to(r.end, false, window, cx);
+        self.place((r.end, Affinity::Before), false, window, cx);
     }
 
     fn select_home(&mut self, _: &SelectHome, window: &mut Window, cx: &mut Context<Self>) {
         let r = self.visual_line_bounds(self.cursor());
-        self.select_to(r.start, false, window, cx);
+        self.extend((r.start, Affinity::After), false, window, cx);
     }
 
     fn select_end(&mut self, _: &SelectEnd, window: &mut Window, cx: &mut Context<Self>) {
         let r = self.visual_line_bounds(self.cursor());
-        self.select_to(r.end, false, window, cx);
+        self.extend((r.end, Affinity::Before), false, window, cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
@@ -690,6 +865,10 @@ impl SmartInput {
             let c = self.cursor();
             let end = self.next_boundary(c);
             self.replace(c..end, "", window, cx);
+            // The caret stays with the character Delete removes next.
+            if c < self.content.len() {
+                self.affinity = Affinity::After;
+            }
         } else {
             let r = self.selected_range.clone();
             self.replace(r, "", window, cx);
@@ -752,6 +931,7 @@ impl SmartInput {
                 selection: self.selected_range.clone(),
             });
             self.selected_range = self.clamp(s.selection.start)..self.clamp(s.selection.end);
+            self.affinity = Affinity::Before;
             self.last_edit = None;
             self.changed(window, cx);
         }
@@ -764,6 +944,7 @@ impl SmartInput {
                 selection: self.selected_range.clone(),
             });
             self.selected_range = self.clamp(s.selection.start)..self.clamp(s.selection.end);
+            self.affinity = Affinity::Before;
             self.last_edit = None;
             self.changed(window, cx);
         }
@@ -780,7 +961,7 @@ impl SmartInput {
             return;
         };
         let local = event.position - layout.origin;
-        let offset = Self::offset_at(&layout, local.x, local.y);
+        let (offset, affinity) = Self::offset_at(&layout, local.x, local.y);
         match event.click_count {
             2 => {
                 let start = self.previous_word_boundary(offset.min(self.next_boundary(offset)));
@@ -798,9 +979,9 @@ impl SmartInput {
             _ => {
                 self.is_selecting = true;
                 if event.modifiers.shift {
-                    self.select_to(offset, false, window, cx);
+                    self.extend((offset, affinity), false, window, cx);
                 } else {
-                    self.move_to(offset, false, window, cx);
+                    self.place((offset, affinity), false, window, cx);
                 }
             }
         }
@@ -818,8 +999,8 @@ impl SmartInput {
             return;
         };
         let local = event.position - layout.origin;
-        let offset = Self::offset_at(&layout, local.x, local.y);
-        self.select_to(offset, false, window, cx);
+        let hit = Self::offset_at(&layout, local.x, local.y);
+        self.extend(hit, false, window, cx);
     }
 
     // UTF-16 helpers for the platform input handler.
@@ -1006,6 +1187,8 @@ impl EntityInputHandler for SmartInput {
             })
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
+        // The caret stays with the text being composed.
+        self.affinity = Affinity::Typed;
         self.changed(window, cx);
     }
 
@@ -1021,9 +1204,9 @@ impl EntityInputHandler for SmartInput {
             return None;
         }
         let r = self.range_from_utf16(&range_utf16);
-        let ix = Self::line_index(layout, r.start);
-        let x0 = Self::caret_x(layout, ix, r.start);
-        let x1 = Self::caret_x(layout, ix, r.end);
+        let ix = Self::line_index(layout, r.start, Affinity::After);
+        let x0 = Self::caret_x(layout, ix, r.start, Affinity::After);
+        let x1 = Self::caret_x(layout, ix, r.end, Affinity::Before);
         let y = layout.line_height * ix as f32;
         Some(Bounds::from_corners(
             layout.origin + point(x0.min(x1), y),
@@ -1037,7 +1220,7 @@ impl EntityInputHandler for SmartInput {
             return None;
         }
         let local = point - layout.origin;
-        Some(self.offset_to_utf16(Self::offset_at(layout, local.x, local.y)))
+        Some(self.offset_to_utf16(Self::offset_at(layout, local.x, local.y).0))
     }
 }
 
@@ -1404,12 +1587,13 @@ impl Element for SmartInputElement {
             return;
         };
         layout.origin = bounds.origin;
-        let (focus, selection, cursor, stale, wants_scroll, scroll) = {
+        let (focus, selection, cursor, affinity, stale, wants_scroll, scroll) = {
             let input = self.input.read(cx);
             (
                 input.focus_handle.clone(),
                 input.selected_range.clone(),
                 input.cursor(),
+                input.affinity,
                 layout.content != input.content,
                 input.scroll_to_cursor,
                 input.scroll.clone(),
@@ -1467,16 +1651,31 @@ impl Element for SmartInputElement {
         }
         // Caret.
         if focused && selection.is_empty() && !stale {
-            let ix = SmartInput::line_index(&layout, cursor);
-            let x = SmartInput::caret_x(&layout, ix, cursor).clamp(px(0.0), (layout.width - px(2.0)).max(px(0.0)));
+            let ix = SmartInput::line_index(&layout, cursor, affinity);
+            let x = SmartInput::caret_x(&layout, ix, cursor, affinity)
+                .clamp(px(0.0), (layout.width - px(2.0)).max(px(0.0)));
             let y = bounds.origin.y + lh * ix as f32;
+            let ink = color(ColorRole::PRIMARY);
             window.paint_quad(fill(
                 Bounds::new(point(bounds.origin.x + x, y + px(2.0)), size(px(2.0), lh - px(4.0))),
-                color(ColorRole::PRIMARY),
+                ink,
             ));
+            // In a line that mixes directions, a small flag on top of the caret points the
+            // way the text it belongs to runs: where the next letter of that run will appear.
+            if let Some(line) = layout.lines.get(ix) {
+                let mixed = line.glyphs.iter().any(|g| g.rtl) && line.glyphs.iter().any(|g| !g.rtl);
+                if mixed {
+                    let rtl = SmartInput::attached_glyph(line, cursor, affinity).map_or(line.rtl, |g| g.rtl);
+                    let flag_x = if rtl { x - px(3.0) } else { x + px(2.0) };
+                    window.paint_quad(fill(
+                        Bounds::new(point(bounds.origin.x + flag_x, y + px(2.0)), size(px(3.0), px(2.0))),
+                        ink,
+                    ));
+                }
+            }
         }
         // Keep the caret inside the scroll viewport.
-        let caret_line = SmartInput::line_index(&layout, cursor);
+        let caret_line = SmartInput::line_index(&layout, cursor, affinity);
         let layout = Rc::new(layout);
         // The composer around the editor sizes itself from these counts: tell it when they
         // change (a refresh requested while drawing would be ignored).
@@ -1505,6 +1704,122 @@ impl Element for SmartInputElement {
                 window.refresh();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod caret_tests {
+    use super::{Affinity, CaretGlyph, InputLayout, InputLine, SmartInput};
+    use gpui::{ShapedLine, point, px};
+
+    /// The owner's case in miniature: the right-to-left line "عن hi بل" (an Arabic word, an
+    /// English phrase, an Arabic word), drawn left to right as ل ب ␠ h i ␠ ن ع, 10 px per
+    /// character. Byte offsets: ع 0, ن 2, ␠ 4, h 5, i 6, ␠ 7, ب 8, ل 10, end 12.
+    fn mixed_line() -> InputLayout {
+        let glyph = |start: usize, end: usize, slot: usize, rtl: bool| CaretGlyph {
+            start,
+            end,
+            x: px(10.0 * slot as f32),
+            width: px(10.0),
+            rtl,
+        };
+        let glyphs = vec![
+            glyph(10, 12, 0, true), // ل
+            glyph(8, 10, 1, true),  // ب
+            glyph(7, 8, 2, true),   // space, right to left here
+            glyph(5, 6, 3, false),  // h
+            glyph(6, 7, 4, false),  // i
+            glyph(4, 5, 5, true),   // space
+            glyph(2, 4, 6, true),   // ن
+            glyph(0, 2, 7, true),   // ع
+        ];
+        InputLayout {
+            content: "عن hi بل".to_string(),
+            lines: vec![InputLine { range: 0..12, shaped: ShapedLine::default(), rtl: true, x: px(0.0), glyphs }],
+            line_height: px(20.0),
+            width: px(80.0),
+            origin: point(px(0.0), px(0.0)),
+            placeholder: false,
+            probe_lines: Vec::new(),
+        }
+    }
+
+    fn x_of(layout: &InputLayout, offset: usize, affinity: Affinity) -> f32 {
+        f32::from(SmartInput::caret_x(layout, 0, offset, affinity))
+    }
+
+    #[test]
+    fn the_caret_stays_with_the_english_word_being_edited() {
+        let layout = mixed_line();
+        // After typing (or Backspacing in) "hi", the caret stands right of the "i", where the
+        // English word ends, not on the other side of the English phrase.
+        assert_eq!(x_of(&layout, 7, Affinity::Before), 50.0);
+        // The same offset belonging to the space after it is the other visual place.
+        assert_eq!(x_of(&layout, 7, Affinity::After), 30.0);
+        // Inside the Arabic words the two agree.
+        assert_eq!(x_of(&layout, 2, Affinity::Before), 70.0);
+        assert_eq!(x_of(&layout, 2, Affinity::After), 70.0);
+        // Line ends.
+        assert_eq!(x_of(&layout, 0, Affinity::After), 80.0);
+        assert_eq!(x_of(&layout, 12, Affinity::Before), 0.0);
+    }
+
+    #[test]
+    fn arrows_cross_one_character_on_screen_in_their_direction() {
+        let layout = mixed_line();
+        // Walk left from the line start (right edge) to its end (left edge).
+        let mut at = (0, Affinity::After);
+        let mut xs = vec![x_of(&layout, at.0, at.1)];
+        while let Some(next) = SmartInput::visual_step(&layout, at.0, at.1, false) {
+            at = next;
+            xs.push(x_of(&layout, at.0, at.1));
+        }
+        assert_eq!(xs, vec![80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0, 0.0]);
+        assert_eq!(at, (12, Affinity::Before));
+        // And back to the right, through the English word in the other direction.
+        let mut xs = vec![x_of(&layout, at.0, at.1)];
+        while let Some(next) = SmartInput::visual_step(&layout, at.0, at.1, true) {
+            at = next;
+            xs.push(x_of(&layout, at.0, at.1));
+        }
+        assert_eq!(xs, vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]);
+        assert_eq!(at, (0, Affinity::After));
+    }
+
+    #[test]
+    fn a_space_typed_after_an_english_word_keeps_the_caret_at_the_word() {
+        let layout = mixed_line();
+        // Typed "hi " (offset 8, after the space): the space is laid out right to left, on the
+        // far side of the English word, but the caret stays at the word's end, where the next
+        // English letter will appear.
+        assert_eq!(x_of(&layout, 8, Affinity::Typed), 50.0);
+        // Moving with the arrows, the same offset is the space's own edge.
+        assert_eq!(x_of(&layout, 8, Affinity::Before), 20.0);
+        // After a letter, typing behaves as `Before`.
+        assert_eq!(x_of(&layout, 7, Affinity::Typed), 50.0);
+        assert_eq!(x_of(&layout, 4, Affinity::Typed), x_of(&layout, 4, Affinity::Before));
+    }
+
+    #[test]
+    fn a_click_puts_the_caret_where_it_was_clicked() {
+        let layout = mixed_line();
+        for click in [3.0, 18.0, 27.0, 33.0, 48.0, 52.0, 79.0] {
+            let (offset, affinity) = SmartInput::offset_on_line(&layout, 0, px(click));
+            let x = x_of(&layout, offset, affinity);
+            assert!((x - click).abs() <= 5.0, "click at {click} put the caret at {x}");
+        }
+    }
+
+    #[test]
+    fn at_a_soft_wrap_the_caret_can_stay_at_the_end_of_the_first_line() {
+        let mut layout = mixed_line();
+        let mut second = layout.lines[0].clone();
+        second.range = 12..12;
+        second.glyphs.clear();
+        layout.lines[0].range = 0..12;
+        layout.lines.push(second);
+        assert_eq!(SmartInput::line_index(&layout, 12, Affinity::Before), 0);
+        assert_eq!(SmartInput::line_index(&layout, 12, Affinity::After), 1);
     }
 }
 
