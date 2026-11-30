@@ -14,13 +14,13 @@ use hp_identity::invite::{build_request, InviteSecrets};
 use hp_identity::Account;
 use hp_link::{LinkEvent, LinkManager, ManagerConfig, ManagerHandle};
 use hp_platform::{KeyVault, LanIf, UserAuth};
-use hp_route::{Input as RIn, Output as ROut, RouteEvent, Router, RouteParams, TagSource};
+use hp_route::{Input as RIn, Output as ROut, PersistChange, RouteEvent, Router, RouteParams, TagSource};
 use hp_session::opener::InviteOpener;
 use hp_session::setup::{self, SetupTo};
 use hp_session::store::{self as sstore, OutRow};
 use hp_session::{Device, Event as SEv, Known, NoTrace};
 use hp_store::sql::{params, OptionalExtension};
-use hp_store::Store;
+use hp_store::{BucketKind, RelayOp, Store};
 use hp_wire::consts::{ENVELOPE_LEN, FRAME_M_PLAIN, POSTAGE_BITS_MSG, RECEIPT_BATCH, TYPING_RESEND, TYPING_TIMEOUT};
 use hp_wire::session::{ctype, ContentObject, Envelope, SetupMode};
 use hp_wire::{AddressKeySet, Bundle, Frame, FrameSize, Invite, InviteKind, RequestBody};
@@ -49,11 +49,26 @@ pub struct Config {
     pub port: u16,
     /// A label for the engine thread's name (traces, tests).
     pub label: String,
+    /// Tests only (M3 spec §10.7): stop dead at this persist point, as if the process were killed.
+    #[cfg(feature = "crash-points")]
+    pub crash: Option<CrashAt>,
+}
+
+/// Where a crash-point test stops the engine (feature `crash-points`; M3 spec §10.7).
+#[cfg(feature = "crash-points")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashAt {
+    /// Right after the n-th main-DB commit (1-based), before anything else.
+    MainCommit(u32),
+    /// After the n-th main commit that has relay changes, before the relay commit.
+    BeforeRelayCommit(u32),
+    /// On the n-th `BundlesBuilt` input, before it is applied (rows stay with no bundle).
+    BeforeBuilt(u32),
 }
 
 impl Config {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, mobile: false, discovery: true, bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), peers: Vec::new(), rotation: hp_wire::consts::NODE_KEY_ROTATION_LAN, lan: None, port: 0, label: String::new() }
+        Self { dir, mobile: false, discovery: true, bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), peers: Vec::new(), rotation: hp_wire::consts::NODE_KEY_ROTATION_LAN, lan: None, port: 0, label: String::new(), #[cfg(feature = "crash-points")] crash: None }
     }
 }
 
@@ -160,6 +175,9 @@ pub(crate) struct Engine {
     links: Option<ManagerHandle>,
     lan_links: BTreeSet<u64>,
     live: Option<Live>,
+    /// Crash-point counters (main commits, relay commits, BundlesBuilt) and the stop flag.
+    crash_n: [u32; 3],
+    crashed: bool,
 }
 
 /// Stage trace for debugging (`HP_NODE_TRACE=1`): stages and counts only, never keys, tags,
@@ -196,7 +214,32 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), live: None }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), live: None, crash_n: [0; 3], crashed: false }
+    }
+
+    /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt) and
+    /// says whether the test asked to die here. Always false without `crash-points`.
+    fn crash_here(&mut self, kind: usize) -> bool {
+        self.crash_n[kind] += 1;
+        #[cfg(feature = "crash-points")]
+        {
+            let n = self.crash_n[kind];
+            let hit = match self.cfg.crash {
+                Some(CrashAt::MainCommit(k)) => kind == 0 && n == k,
+                Some(CrashAt::BeforeRelayCommit(k)) => kind == 1 && n == k,
+                Some(CrashAt::BeforeBuilt(k)) => kind == 2 && n == k,
+                None => false,
+            };
+            if hit {
+                self.crashed = true;
+                err(&self.ev, None, ErrorKind::Storage, &format!("crash point {:?}", self.cfg.crash));
+            }
+            hit
+        }
+        #[cfg(not(feature = "crash-points"))]
+        {
+            false
+        }
     }
 
     fn now(&self) -> u64 {
@@ -227,9 +270,18 @@ impl Engine {
                     stop = true;
                     continue;
                 }
+                if matches!(i, EngineInput::Built(_)) && self.crash_here(2) {
+                    break;
+                }
                 self.input(i);
             }
-            self.commit_and_release();
+            if !self.crashed {
+                self.commit_and_release();
+            }
+            if self.crashed {
+                // a kill: no further writes, no clean shutdown (the runtime drops the sockets)
+                return;
+            }
             if stop {
                 break;
             }
@@ -251,7 +303,7 @@ impl Engine {
         self.load(store)
     }
 
-    fn load(&mut self, store: Store) -> Result<(), String> {
+    fn load(&mut self, mut store: Store) -> Result<(), String> {
         let account = Account::load(&store).map_err(|e| format!("account: {e:?}"))?;
         let keys = Account::load(&store).map_err(|e| format!("account: {e:?}"))?.device;
         let spk_id: u32 = store.conn().query_row("SELECT spk_id FROM own_spk ORDER BY spk_id DESC LIMIT 1", [], |r| r.get(0)).map_err(|e| format!("spk: {e}"))?;
@@ -266,6 +318,21 @@ impl Engine {
         let aks = account::own_aks(&store, &account).map_err(|e| format!("aks: {e:?}"))?;
         let mut router = Router::new(RouteParams::production(), self.plat.clock.now_ms());
         router.step(RIn::SetSources { own: TagSource { tag_key: SecretBytes::from_array(*aks.tag_key.expose_secret()), device_id: account.device.device_id }, duties: Vec::new() }, self.plat.clock.now_ms(), &mut *self.plat.rng);
+        // the persisted relay store back into the router (M3 spec §5.2)
+        let now = self.plat.clock.now_ms();
+        let carried = store.relay().items(BucketKind::Carried).map_err(|e| format!("relay: {e:?}"))?;
+        let mailbox = store.relay().items(BucketKind::Mailbox).map_err(|e| format!("relay: {e:?}"))?;
+        let restored = carried.len() + mailbox.len();
+        for (_, _, blob) in carried {
+            router.step(RIn::Restore { blob, mailbox: None }, now, &mut *self.plat.rng);
+        }
+        for (owner, _, blob) in mailbox {
+            let o = <[u8; 8]>::try_from(owner.as_slice()).ok().map(|b| u64::from_be_bytes(b) as usize);
+            router.step(RIn::Restore { blob, mailbox: o }, now, &mut *self.plat.rng);
+        }
+        if restored > 0 {
+            trace(format_args!("{restored} relay bundles restored"));
+        }
         let read_receipts = setting_bool(&store, "read_receipts", true);
         let link_previews = setting_bool(&store, "link_previews", true);
         self.live = Some(Live {
@@ -845,7 +912,8 @@ impl Engine {
         let rr = live.read_receipts;
         // graph positions: an arrival can land before messages stored earlier (out-of-order
         // delivery), so every position from the first arrival's on is rewritten
-        let mut repos: Vec<([u8; 16], Vec<(i64, [u8; 8])>)> = Vec::new();
+        type Repos = Vec<([u8; 16], Vec<(i64, [u8; 8])>)>;
+        let mut repos: Repos = Vec::new();
         for (conv, ids) in std::mem::take(&mut live.reorder) {
             let Some(g) = live.dev.graphs.get(&conv) else { continue };
             let order = g.order();
@@ -886,6 +954,19 @@ impl Engine {
         live.dirty = false;
         if let Err(e) = r {
             err(&self.ev, None, ErrorKind::Storage, &format!("commit: {e:?}"));
+            return;
+        }
+        if self.crash_here(0) {
+            return;
+        }
+        let Some(live) = self.live.as_mut() else { return };
+        if live.router_has_changes() && self.crash_here(1) {
+            return;
+        }
+        let Some(live) = self.live.as_mut() else { return };
+        // ONE transaction on the relay DB: the router's store changes (M3 spec §5.2)
+        if let Err(e) = live.persist_relay(now) {
+            err(&self.ev, None, ErrorKind::Storage, &format!("relay commit: {e:?}"));
             return;
         }
         // release
@@ -1017,6 +1098,50 @@ fn known_from_manifest(store: &Store, acc: &[u8; 32]) -> Vec<Known> {
 }
 
 impl Live {
+    /// Writes the router's relay-store changes in one relay transaction (M3 spec §5.2). Buckets:
+    /// `Carried` for relay copies, `Mailbox` with the owner index (u64 BE) for mailbox copies.
+    fn router_has_changes(&self) -> bool {
+        self.router.persist_pending()
+    }
+
+    fn persist_relay(&mut self, now: u64) -> Result<(), hp_store::StoreError> {
+        let changes = self.router.persist_changes();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let q = self.router.quotas();
+        let item = 7 + 480 + hp_wire::consts::RELAY_ITEM_OVERHEAD;
+        let relay = self.store.relay();
+        let carried = relay.ensure_bucket(BucketKind::Carried, b"", (q.relay / 480 + 1) * item)?;
+        let mut buckets: HashMap<Option<usize>, i64> = HashMap::new();
+        buckets.insert(None, carried);
+        for c in &changes {
+            let m = match c {
+                PersistChange::Put { mailbox, .. } | PersistChange::Remove { mailbox, .. } => *mailbox,
+            };
+            if let Some(o) = m
+                && !buckets.contains_key(&m)
+            {
+                let b = relay.ensure_bucket(BucketKind::Mailbox, &(o as u64).to_be_bytes(), (q.mailbox_owner / 480 + 1) * item)?;
+                buckets.insert(m, b);
+            }
+        }
+        let ops: Vec<RelayOp<'_>> = changes
+            .iter()
+            .filter_map(|c| match c {
+                PersistChange::Put { id, mailbox, expires_ms, blob } => {
+                    Some(RelayOp::Put { bucket: *buckets.get(mailbox)?, item_id: id, rank: 0, arrival_ms: now, expires_ms: *expires_ms, bytes: blob })
+                }
+                PersistChange::Remove { id, mailbox } => Some(RelayOp::Remove { bucket: *buckets.get(mailbox)?, item_id: id }),
+            })
+            .collect();
+        let rejected = relay.apply(&ops)?;
+        if rejected > 0 {
+            trace(format_args!("relay store refused {rejected} bundles over its quota"));
+        }
+        Ok(())
+    }
+
     fn peer_of(&self, conv: &[u8; 16]) -> Option<[u8; 32]> {
         self.contacts.keys().find(|a| conv_of(a) == *conv).copied().or_else(|| {
             self.store.conn().query_row("SELECT peer_account_id FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok())

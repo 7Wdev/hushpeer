@@ -37,6 +37,16 @@ pub enum PutOutcome {
     Duplicate,
 }
 
+/// A stored item: (bucket owner, item id, bytes).
+pub type RelayItem = (Vec<u8>, [u8; 16], Vec<u8>);
+
+/// One change of [`RelayStore::apply`].
+#[derive(Clone, Copy, Debug)]
+pub enum RelayOp<'a> {
+    Put { bucket: i64, item_id: &'a [u8; 16], rank: i64, arrival_ms: u64, expires_ms: u64, bytes: &'a [u8] },
+    Remove { bucket: i64, item_id: &'a [u8; 16] },
+}
+
 /// The relay store. Owns its connection (`relay.db`, `synchronous = NORMAL`).
 pub struct RelayStore {
     pub(crate) conn: Connection,
@@ -142,6 +152,67 @@ impl RelayStore {
         Ok(true)
     }
 
+    /// Applies a batch of changes in ONE transaction (M3 spec §5.2: one relay transaction per
+    /// engine iteration). A put over quota is skipped (counted in the result; the router enforces
+    /// the quotas, this is the hard backstop); a put of an existing id and a remove of a missing
+    /// one change nothing.
+    pub fn apply(&mut self, ops: &[RelayOp<'_>]) -> Result<u32> {
+        let tx = self.conn.transaction()?;
+        let mut rejected = 0;
+        for op in ops {
+            match *op {
+                RelayOp::Put { bucket, item_id, rank, arrival_ms, expires_ms, bytes } => {
+                    let exists: Option<i64> = tx
+                        .query_row("SELECT 1 FROM item WHERE bucket_id = ?1 AND item_id = ?2", params![bucket, &item_id[..]], |r| r.get(0))
+                        .optional()?;
+                    if exists.is_some() {
+                        continue;
+                    }
+                    let (quota, used): (i64, i64) = tx.query_row("SELECT quota, used FROM bucket WHERE bucket_id = ?1", [bucket], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    let (cap, total): (i64, i64) = tx.query_row("SELECT cap, used FROM totals WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    let need = charge(bytes.len());
+                    if used + need > quota || total + need > cap {
+                        rejected += 1;
+                        continue;
+                    }
+                    tx.execute(
+                        "INSERT INTO item (bucket_id, item_id, rank, arrival_ms, expires_ms, bytes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![bucket, &item_id[..], rank, arrival_ms as i64, expires_ms as i64, bytes],
+                    )?;
+                    tx.execute("UPDATE bucket SET used = used + ?1 WHERE bucket_id = ?2", params![need, bucket])?;
+                    tx.execute("UPDATE totals SET used = used + ?1 WHERE id = 1", [need])?;
+                }
+                RelayOp::Remove { bucket, item_id } => {
+                    let len: Option<i64> = tx
+                        .query_row("SELECT length(bytes) FROM item WHERE bucket_id = ?1 AND item_id = ?2", params![bucket, &item_id[..]], |r| r.get(0))
+                        .optional()?;
+                    let Some(len) = len else { continue };
+                    tx.execute("DELETE FROM item WHERE bucket_id = ?1 AND item_id = ?2", params![bucket, &item_id[..]])?;
+                    let c = len + RELAY_ITEM_OVERHEAD as i64;
+                    tx.execute("UPDATE bucket SET used = used - ?1 WHERE bucket_id = ?2", params![c, bucket])?;
+                    tx.execute("UPDATE totals SET used = used - ?1 WHERE id = 1", [c])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(rejected)
+    }
+
+    /// Every item of the buckets of `kind`, oldest first (restore).
+    pub fn items(&self, kind: BucketKind) -> Result<Vec<RelayItem>> {
+        let mut st = self.conn.prepare(
+            "SELECT b.owner, i.item_id, i.bytes FROM item i JOIN bucket b ON b.bucket_id = i.bucket_id WHERE b.kind = ?1 ORDER BY i.arrival_ms, i.item_id",
+        )?;
+        let it = st.query_map([kind as i64], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?)))?;
+        let mut v = Vec::new();
+        for row in it {
+            let (o, id, b) = row?;
+            let Ok(id) = <[u8; 16]>::try_from(id.as_slice()) else { return Err(StoreError::Corrupt("relay item id")) };
+            v.push((o, id, b));
+        }
+        Ok(v)
+    }
+
     /// Deletes every item whose `expires_ms` has passed; returns the count.
     pub fn expire(&mut self, now_ms: u64) -> Result<u32> {
         let tx = self.conn.transaction()?;
@@ -217,5 +288,31 @@ impl RelayStore {
         }
         #[cfg(not(debug_assertions))]
         let _ = bucket;
+    }
+}
+
+#[cfg(test)]
+mod apply_tests {
+    use super::*;
+
+    #[test]
+    fn apply_is_one_transaction_with_quotas() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut c = conn;
+        crate::schema::migrate(&mut c, crate::schema::Db::Relay).unwrap();
+        let mut r = RelayStore::new(c, 10_000).unwrap();
+        let b = r.ensure_bucket(BucketKind::Carried, b"", 3 * (480 + RELAY_ITEM_OVERHEAD)).unwrap();
+        let ids: Vec<[u8; 16]> = (0..4u8).map(|i| [i; 16]).collect();
+        let blob = [7u8; 480];
+        let ops: Vec<RelayOp<'_>> = ids.iter().map(|id| RelayOp::Put { bucket: b, item_id: id, rank: 0, arrival_ms: 1, expires_ms: 9, bytes: &blob }).collect();
+        // the fourth is over quota: skipped
+        assert_eq!(r.apply(&ops).unwrap(), 1);
+        assert_eq!(r.items(BucketKind::Carried).unwrap().len(), 3);
+        r.check_invariant().unwrap();
+        // a repeated put changes nothing; a remove frees its charge
+        assert_eq!(r.apply(&[ops[0], RelayOp::Remove { bucket: b, item_id: &ids[1] }, RelayOp::Remove { bucket: b, item_id: &ids[3] }]).unwrap(), 0);
+        let left: Vec<[u8; 16]> = r.items(BucketKind::Carried).unwrap().into_iter().map(|x| x.1).collect();
+        assert_eq!(left, vec![ids[0], ids[2]]);
+        r.check_invariant().unwrap();
     }
 }

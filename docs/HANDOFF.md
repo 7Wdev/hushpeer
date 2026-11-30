@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-11-30 (UI session: round 6 (line wrapping, floating style chip, swipe-to-reply badge, layout caches and a frame-time harness) merged into main; test build 5 with the owner; the UI branch claude/festive-shannon-hp24yx is deleted locally, its remote deletion is refused by the session proxy. Implementor: M3 checkpoint 2 sent to orch; UI seam removed from M3 by the owner and reverted; waiting for orch on the two relay findings, then acceptance.)
+Last updated: 2026-12-01 (UI session: round 6 (line wrapping, floating style chip, swipe-to-reply badge, layout caches, frame-time harness) merged into main; test build 5 with the owner; the UI branch claude/festive-shannon-hp24yx is deleted locally, its remote deletion is refused by the session proxy. Implementor: M3 acceptance. The final A1 missed the delivery gates; the bisect found (h), now being limited to M-frame links. PC↔phone, Wi-Fi off/on, crash points (16/16) and relay persistence pass. S7 spike (HQC, SLH-DSA) with the reference session.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -197,10 +197,52 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
    - **Built since:** the link-preview fetcher (`hp-node/src/preview.rs`, `tests/preview.rs`), `crates/hp-api` (`tests/headless.rs`: two nodes through commands and events only, restart, wrong passphrase), `crates/hp-cli` (`tests/cli.rs`: two processes chat; the D17 test). Spec §14 items 7–10, with the deviation "no hyper". Clippy clean on hp-identity, hp-link, hp-route, hp-session, hp-node, hp-api, hp-cli. Dead code removed.
    - **UI seam: removed from M3 (owner decision, 2026-11-30).** A prototype was built, run live against `hp-cli` and then reverted: `hushpeer-desktop/Cargo.toml`, `src/main.rs`, `src/engine.rs` (deleted), `hushpeer-ui/src/app.rs`, `src/lib.rs` restored with `git checkout --` after checking that their diffs held only the seam; its two screenshots deleted. No UI file differs from `main` now. Design notes kept in spec §9 for a later milestone. Do not touch UI crates in M3.
    - **Policy tests pass** (spec §14 item 11), plus `a_reusable_invite_serves_a_second_opener`.
-   - **A1 with (d)+(e)** (`cargo run --release -p hp-sim -- a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both`): BtDevice/production 98.5 % / 27.9, 99.2 % / 29.8, 99.3 % / 24.2 tx/msg at 0 / 10 / 30 % online. Gates pass (0 %: ≥ 97 % at ≤ 35; 30 %: ≥ 98 % at ≤ 27).
-   - **Waiting for orch** on spec §14 item 12: relayed bundles wait for the 30 s re-evaluation (relay contact 157 s); a relay that itself opened a reusable invite does not pass the invite bundle on (router (a)).
-   - **Next (acceptance):** an `hp-cli` Android build and the PC↔phone runs (100 messages each way through `hp-cli`; Wi-Fi off/on); tap checks; benchmarks; fuzz targets in WSL (masked_datagram, content types, device_message, link_frame_stream, preview_html, the last not yet written); full workspace tests on Windows and WSL; clippy on every hp-* crate; `docs/reports/M3.md`.
-   - **Report items** (orchestrator): the occasional 30 s fragment wait (cause found: (d)) and the refused duplicates (counts above) go in the report.
+   - **Checkpoint 2 accepted** and committed by orch (972a142). Since then, uncommitted:
+     - **Router** (`crates/hp-route/src/router.rs`), all orch-approved:
+       - (f) foreign bundles decided when their mix delay ends (`arrived`, `queue_now`);
+       - (g) `Input::SetSharedTags`: a consumed invite bundle stays in the relay store for other openers;
+       - (d′) the summary test is skipped for foreign bundles that arrived after the summary;
+       - (e) completed: a newer summary re-queues what it unblocks (`requeue`);
+       - (h) "sent since" entries expire after 5 s (`SENT_SINCE_EXPIRY_MS`).
+       - Diagnostic `why_not_all`, printed every 5 s under `HP_NODE_TRACE`.
+     - **hp-node:** `SetSharedTags` sent with the extra tags. Receiver `graph_pos` rewritten after out-of-order arrivals (`Live::reorder`; it failed the PC↔phone order check before).
+     - **hp-link:** `frames.rs` (pure `seal_frame` / `open_frame`, used by `QuicLink`); fuzz crate `crates/hp-link/fuzz` (`masked_datagram`, `link_frame_stream`).
+     - **hp-node:** fuzz crate `crates/hp-node/fuzz` (`preview_html`).
+     - **Tests:** `a_relay_that_opened_an_invite_carries_it_on` (orch's (g) test).
+   - **Chain timings** (5 runs each, before (h)): paused relay, contact after B resumes 17–19 s typical, outliers 39–48 s; (g) test 11–13 s typical, one 70 s.
+     - Outlier causes from the traces: (1) a summary Bloom false positive on an own fragment created before the peer's summary (not covered by (d)/(d′)), cleared at the next summary after about 30 s; (2) in one (g) run B neither stored nor refused C's request fragments during its own join. Not determined from the logs; candidate: frames on a link being closed.
+   - **A1: gates MISSED with (d)–(h)+(d′).** BtDevice/production: 94.7 % / 28.6 tx (0 %), 96.6 % / 28.8 (10 %), 97.1 % / 22.1 (30 %). Gates: 0 % ≥ 97 % at ≤ 35; 30 % ≥ 98 % at ≤ 27. With (d)+(e) alone it was 98.5 / 99.2 / 99.3 %.
+     - Orch's decision: bisect (d′), (f), (h) and the (e) re-queue on the 0 % row; a change that hurts A1 doesn't ship as is; then propose a fix that keeps the LAN gain. (g) is node-only and cannot affect the simulation.
+     - The flags are `RouteParams::m3_dprime/m3_f/m3_h/m3_e_requeue` (production on) and `hp-sim a1 … --m3-off dprime,f,h,erq`.
+     - Bisect output: `/tmp/bisect.txt`. The baseline reproduces 94.7 %.
+   - **Android `hp-cli`:** built in WSL with `~/android-m3.sh`, copy in the session scratchpad (NDK r28c, rsync to `~/hp-m3`, excluding `reference/`). On Windows, SQLCipher's vendored OpenSSL needs a Unix Perl plus `make`, so it is not built there. adb is wireless and gets a new port after every Wi-Fi toggle (last: 10.0.0.22:41893); ask the owner via say.sh.
+   - **PC↔phone 100 each way (spec §10.2 item 1): PASS** in 4 runs: 100/100, exactly once, graph order = send order on both sides; contact 5.6–33.1 s.
+     - Latency p50 0.4–4.7 s. p95 26–29 s before (h) and 8–15 s after; reported, not tuned.
+     - Cause of the tail: token refusals at the receiver. (h) raised duplicate refusals at the PC from 14 to 80–233 per run.
+     - Driver: `pcphone.py`.
+   - **Wi-Fi off/on: PASS** (re-run on 2026-11-30, 23:13): 10/10 each way queued while off, delivered exactly once, in order on both sides.
+     - Wi-Fi was off 112.3 s; link loss detected after 39.2 s; link back 64.6 s after Wi-Fi on; delivery within 1 s of the link coming back.
+     - The 64.6 s recovery: by code reading, the redial backoff (up to `LINK_RECONNECT_MAX` 30 s) is not reset when mDNS re-resolves a known peer. To report to orch with a proposal; no tuning.
+     - Driver: `wifi.py` (the phone node runs detached; cleanup kills by PID; PC events recorded locally).
+     - Phone leftovers to clean: `/data/local/tmp/hpw-*`, the `hp-cli-m3` process, `/data/local/tmp/hp-cli-m3`.
+   - **Relay persistence (spec §5.2), built after checkpoint 2, accepted by orch:**
+     - `Router::persist_changes` (a diff at commit; a deviation from per-mutation `Output::Persist`) and `Input::Restore`;
+     - `RelayStore::apply` (one transaction) and `items`;
+     - the engine writes the relay DB after the main commit and restores at start.
+     - Test `hp-api` `a_carried_bundle_survives_the_relays_restart` passes.
+   - **Crash points (spec §10.7): 16/16 PASS** (`cargo test -p hp-node --release --features crash-points --test crash`): C holds exactly A's committed messages, each once, in order.
+     - Points covered: main commit k (A, B, C), before the relay commit (B), before `BundlesBuilt` (A).
+     - Four mid-send cases for A (main commit 8, 12, 16, 24) were just added; not run yet.
+   - **Fuzzing (WSL, 10 min each):** `masked_datagram` 59 M runs, `link_frame_stream` 19 M, `content_object` 222 M, `device_message` 208 M: no findings.
+     - `preview_html` found a bug: a title truncated right after a separator ended with a space. Fixed in `preview.rs::clean`, regression test `truncation_leaves_no_trailing_space` with the input in `crates/hp-node/tests/vectors/`.
+     - The re-fuzz is running (`fuzz-preview.sh`).
+   - **Clippy clean on all 13 hp-* crates** (2026-12-01).
+   - **Not done yet:**
+     - §10.6 benchmarks (most need the phone);
+     - tap checks (§10.3);
+     - workspace tests on Windows and WSL;
+     - `docs/reports/M3.md`;
+     - the as-built spec entries for (f) to (h), (d′), persistence, crash points and the graph_pos fix.
    - **Live progress:** use `tools/live/run.sh` and `tools/live/say.sh` (orchestrator request).
    - **`TOKEN_RATE_LAN`:** not added (orchestrator decision).
 1. **Implementor, M3 step 0** (sent 2026-11-30). Brief: `docs/briefs/M3-link-node-api.md`. Step 0 is spike S6 (`spikes/quic-lan/`): post-quantum QUIC between the PC and the phone, fixed-size datagrams, mDNS from `adb shell`, aws-lc-rs builds. It reports to `orch` before the spec.

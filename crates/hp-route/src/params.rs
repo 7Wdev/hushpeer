@@ -68,6 +68,16 @@ pub struct RouteParams {
     /// G2 (h) diagnostic, simulator only: a heard-sketch bucket fuller than this percentage
     /// counts as unknown, in both the own and the peer's sketch.
     pub(crate) diag_sat_guard_pct: Option<u32>,
+    /// M3 router changes (spec §14 item 4), on in production; switchable in the simulator to
+    /// measure each one: (d′) summary test skipped for fresh foreign bundles, (f) foreign bundles
+    /// decided on arrival, (h) "sent since" expiry, and the (e) re-queue on a newer summary.
+    pub(crate) m3_dprime: bool,
+    pub(crate) m3_f: bool,
+    pub(crate) m3_h: bool,
+    pub(crate) m3_e_requeue: bool,
+    /// Proposal under measurement: (h) only on M-frame links (LAN/QUIC). Production: off until
+    /// the orchestrator decides.
+    pub(crate) m3_h_m_only: bool,
 }
 
 impl RouteParams {
@@ -119,6 +129,11 @@ impl RouteParams {
             summary_released: true,
             summary_released_ms: SUMMARY_RELEASED_S * 1000,
             diag_sat_guard_pct: None,
+            m3_dprime: true,
+            m3_f: true,
+            m3_h: true,
+            m3_e_requeue: true,
+            m3_h_m_only: false,
         }
     }
 
@@ -132,6 +147,21 @@ impl RouteParams {
         self.hops_initial
     }
 
+    /// Simulator only: switch the M3 router changes off one by one (A1 bisect).
+    #[cfg(feature = "sim")]
+    pub fn with_m3(mut self, dprime: bool, f: bool, h: bool, e_requeue: bool) -> Self {
+        self.m3_dprime = dprime;
+        self.m3_f = f;
+        self.m3_h = h;
+        self.m3_e_requeue = e_requeue;
+        self
+    }
+    /// Simulator only: (h) on M-frame links only (proposal under measurement).
+    #[cfg(feature = "sim")]
+    pub fn with_m3_h_m_only(mut self, on: bool) -> Self {
+        self.m3_h_m_only = on;
+        self
+    }
     /// Simulator only: minimum postage bits (spec Q6).
     #[cfg(feature = "sim")]
     pub fn with_min_postage(mut self, msg: u8, symbol: u8) -> Self {

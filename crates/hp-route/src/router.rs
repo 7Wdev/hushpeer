@@ -56,6 +56,10 @@ pub struct MailboxDuty {
     pub owner_devices: Vec<[u8; 16]>,
 }
 
+/// (h) How long a bundle sent on a link is not offered there again without a newer summary
+/// (orchestrator decision; an implementation constant of the as-built router, not HLD §17).
+const SENT_SINCE_EXPIRY_MS: u64 = 5_000;
+
 pub enum Input {
     Tick,
     LinkUp { link: LinkId, frame: FrameSize, link_secret: [u8; 32], uplink: bool, metered: bool },
@@ -83,6 +87,17 @@ pub enum Input {
     OracleBundle { bundle: Bundle },
     /// The recipient's ack for a bundle this device handed over through the oracle.
     OracleAck { ack_secret: [u8; 16] },
+    /// A bundle of the persisted relay store, at start (M3 spec §5.2). `mailbox` is the owner
+    /// index of a mailbox copy; an index without a current duty restores as a relay copy.
+    Restore { blob: Vec<u8>, mailbox: Option<usize> },
+}
+
+/// One change of the persisted relay store (M3 spec §5.2), from [`Router::persist_changes`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PersistChange {
+    /// Store `blob` (see [`Router::persist_changes`]) under `id`; `mailbox` as for `Restore`.
+    Put { id: [u8; 16], mailbox: Option<usize>, expires_ms: u64, blob: Vec<u8> },
+    Remove { id: [u8; 16], mailbox: Option<usize> },
 }
 
 #[derive(Debug)]
@@ -164,7 +179,8 @@ struct Link {
     announced: BTreeSet<[u8; 16]>,
     /// (e) Bundles sent on this link since the peer's last summary vector: not sent again until a
     /// newer summary arrives.
-    sent_since: BTreeSet<[u8; 16]>,
+    /// (h) with the time each was sent: an entry expires after `SENT_SINCE_EXPIRY_MS`.
+    sent_since: BTreeMap<[u8; 16], u64>,
     gateway_in: BTreeSet<[u8; 16]>,
     /// F2 diagnostics: the peer's exact held ids, and its timestamped sketch (cur, prev).
     diag_peer_ids: Option<std::collections::HashSet<[u8; 16]>>,
@@ -184,6 +200,8 @@ pub struct Router {
     shared: BTreeSet<[u8; 8]>,
     /// (f) Foreign bundles stored and not yet decided: (eligible at, id).
     arrived: Vec<(u64, [u8; 16])>,
+    /// What the relay store last persisted: id → (copies, mailbox owner).
+    persisted: BTreeMap<[u8; 16], (u8, Option<usize>)>,
     contribution: Contribution,
     duties: Vec<MailboxDuty>,
     mine: HashMap<[u8; 8], Mine>,
@@ -240,6 +258,7 @@ impl Router {
             extra: Vec::new(),
             shared: BTreeSet::new(),
             arrived: Vec::new(),
+            persisted: BTreeMap::new(),
             contribution: Contribution::Full,
             duty_acct: HashMap::new(),
             duty_cur: BTreeMap::new(),
@@ -418,7 +437,7 @@ impl Router {
             if (own_only && h.from != From::Own) || self.decide(id, h, link, false).is_some() {
                 continue;
             }
-            let r = if k.sent_since.contains(id) {
+            let r = if k.sent_since.get(id).is_some_and(|t| now < t + SENT_SINCE_EXPIRY_MS) {
                 "sent since summary"
             } else if self.acks.contains(&h.commit()) || self.gossip.contains(&h.commit()) {
                 "acked"
@@ -438,6 +457,87 @@ impl Router {
             v.push(r);
         }
         v
+    }
+
+    /// The changes to the persisted relay store since the last call (M3 spec §5.2: the driver
+    /// writes them in one relay transaction per iteration). Every held bundle except own ones
+    /// (those live in the outbox) is persisted; a change of copies or store is a remove and a
+    /// put. Blob: `0x01 ‖ copies ‖ from_internet ‖ stored_expiry_min (u32 BE) ‖ bundle (480 B)`.
+    pub fn persist_changes(&mut self) -> Vec<PersistChange> {
+        let mut v = Vec::new();
+        let now: BTreeMap<[u8; 16], (u8, Option<usize>)> = self
+            .stores
+            .held
+            .iter()
+            .filter_map(|(id, h)| match h.store {
+                StoreKind::Own => None,
+                StoreKind::Relay => Some((*id, (h.copies, None))),
+                StoreKind::Mailbox(o) => Some((*id, (h.copies, Some(o)))),
+            })
+            .collect();
+        for (id, (c, m)) in &self.persisted {
+            if now.get(id) != Some(&(*c, *m)) {
+                v.push(PersistChange::Remove { id: *id, mailbox: *m });
+            }
+        }
+        for (id, (c, m)) in &now {
+            if self.persisted.get(id) != Some(&(*c, *m))
+                && let Some(h) = self.stores.held.get(id)
+            {
+                let mut blob = Vec::with_capacity(7 + 480);
+                blob.push(1);
+                blob.push(h.copies);
+                blob.push(u8::from(h.from == From::Internet));
+                blob.extend_from_slice(&h.stored_expiry_min.to_be_bytes());
+                blob.extend_from_slice(&h.bundle.encode()[..]);
+                v.push(PersistChange::Put { id: *id, mailbox: *m, expires_ms: u64::from(h.stored_expiry_min) * 60_000, blob });
+            }
+        }
+        self.persisted = now;
+        v
+    }
+
+    /// Whether `persist_changes` would return anything (cheap check of the held set).
+    pub fn persist_pending(&self) -> bool {
+        let mut n = 0;
+        for (id, h) in &self.stores.held {
+            let m = match h.store {
+                StoreKind::Own => continue,
+                StoreKind::Relay => None,
+                StoreKind::Mailbox(o) => Some(o),
+            };
+            n += 1;
+            if self.persisted.get(id) != Some(&(h.copies, m)) {
+                return true;
+            }
+        }
+        n != self.persisted.len()
+    }
+
+    fn restore(&mut self, blob: &[u8], mailbox: Option<usize>, now_ms: u64) {
+        let [1, copies, internet, e0, e1, e2, e3, rest @ ..] = blob else { return };
+        let Ok(b) = Bundle::decode(rest) else { return };
+        let stored_expiry_min = u32::from_be_bytes([*e0, *e1, *e2, *e3]);
+        if stored_expiry_min <= min_of(now_ms) {
+            return;
+        }
+        let id = *b.bundle_id();
+        let store = match mailbox {
+            Some(o) if o < self.duties.len() => StoreKind::Mailbox(o),
+            _ => StoreKind::Relay,
+        };
+        let seq = self.stores.next_seq();
+        let pb = postage_bits(b.bundle_id(), b.postage_nonce()) as u8;
+        // a restored bundle came over no current link
+        let from = if *internet == 1 { From::Internet } else { From::Link(u64::MAX) };
+        let h = Held { copies: *copies, store, stored_expiry_min, from, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, bundle: b };
+        let copies = h.copies;
+        let q = self.quotas();
+        let mut ev = Vec::new();
+        if let Admit::Stored = self.stores.admit(id, h, &q, &mut ev) {
+            let m = if let StoreKind::Mailbox(o) = store { Some(o) } else { None };
+            self.persisted.insert(id, (copies, m));
+        }
     }
 
     pub fn contribution(&self) -> Contribution {
@@ -487,6 +587,7 @@ impl Router {
                 self.tick(now_ms, &mut out);
             }
             Input::SetSharedTags(tags) => self.shared = tags.into_iter().collect(),
+            Input::Restore { blob, mailbox } => self.restore(&blob, mailbox, now_ms),
             Input::SetContribution(c) => self.contribution = c,
             Input::LinkUp { link, frame, link_secret, uplink, metered } => self.link_up(link, frame, &link_secret, uplink, metered, now_ms),
             Input::LinkDown { link } => {
@@ -546,6 +647,24 @@ impl Router {
 
     fn tick(&mut self, now_ms: u64, out: &mut Vec<Output>) {
         self.refresh_tags(now_ms);
+        // (h) "sent since summary" entries expire after 5 s: a copy the receiver refused (its token
+        // bucket) is offered again without waiting for its next summary
+        let links: Vec<LinkId> = if self.p.m3_h { self.links.iter().filter(|(_, k)| !self.p.m3_h_m_only || k.frame == FrameSize::M).map(|(l, _)| *l).collect() } else { Vec::new() };
+        for l in links {
+            let expired: Vec<[u8; 16]> = match self.links.get_mut(&l) {
+                Some(k) => {
+                    let e: Vec<[u8; 16]> = k.sent_since.iter().filter(|(_, t)| now_ms >= *t + SENT_SINCE_EXPIRY_MS).map(|(id, _)| *id).collect();
+                    for id in &e {
+                        k.sent_since.remove(id);
+                    }
+                    e
+                }
+                None => Vec::new(),
+            };
+            if !expired.is_empty() {
+                self.requeue(l, expired);
+            }
+        }
         // (f) foreign bundles whose mix delay has ended
         if !self.arrived.is_empty() {
             let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.arrived).into_iter().partition(|(at, _)| *at <= now_ms);
@@ -661,7 +780,7 @@ impl Router {
             wanted_sketch: false,
             plan_pending: false,
             announced: BTreeSet::new(),
-            sent_since: BTreeSet::new(),
+            sent_since: BTreeMap::new(),
             gateway_in: BTreeSet::new(),
             diag_peer_ids: None,
             diag_peer_tbf: None,
@@ -813,26 +932,16 @@ impl Router {
                 self.queue_summary(link, now_ms);
             }
             RouteMsg::Summary(b) => {
-                let mut was_sent = BTreeSet::new();
+                let mut was_sent = Vec::new();
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.summary = Some(b);
                     k.peer.summary_ms = now_ms;
-                    was_sent = std::mem::take(&mut k.sent_since);
+                    was_sent = std::mem::take(&mut k.sent_since).into_keys().collect();
                 }
                 // (e) completed: what was held back for this summary is decided again at once (a
                 // copy the peer refused, e.g. while paused, is not left for the re-evaluation)
-                for id in was_sent {
-                    let c = self.stores.held.get(&id).and_then(|h| self.decide(&id, h, link, false).map(|c| (c, h.from == From::Own)));
-                    if let Some((c, own)) = c
-                        && let Some(k) = self.links.get_mut(&link)
-                        && !k.own_q.iter().chain(k.oth_q.iter()).any(|(x, _)| *x == id)
-                    {
-                        if own {
-                            k.own_q.push_back((id, c));
-                        } else {
-                            k.oth_q.push_back((id, c));
-                        }
-                    }
+                if self.p.m3_e_requeue {
+                    self.requeue(link, was_sent);
                 }
                 self.maybe_plan(link);
             }
@@ -1018,6 +1127,23 @@ impl Router {
         self.queue_now(id, true);
     }
 
+    /// Decides `ids` again on `link` and appends the sendable ones to its own or others queue.
+    fn requeue(&mut self, link: LinkId, ids: Vec<[u8; 16]>) {
+        for id in ids {
+            let c = self.stores.held.get(&id).and_then(|h| self.decide(&id, h, link, false).map(|c| (c, h.from == From::Own)));
+            if let Some((c, own)) = c
+                && let Some(k) = self.links.get_mut(&link)
+                && !k.own_q.iter().chain(k.oth_q.iter()).any(|(x, _)| *x == id)
+            {
+                if own {
+                    k.own_q.push_back((id, c));
+                } else {
+                    k.oth_q.push_back((id, c));
+                }
+            }
+        }
+    }
+
     /// (b), (f): decides `id` alone on every link that has a plan and appends it to that link's
     /// own or others queue, so it goes out without waiting for the next re-evaluation.
     fn queue_now(&mut self, id: [u8; 16], own: bool) {
@@ -1101,7 +1227,8 @@ impl Router {
         let eligible = h.eligible_at_ms;
         match self.stores.admit(id, h, &q, &mut ev) {
             // (f) decided once its mix delay ends, not at the next re-evaluation
-            Admit::Stored => self.arrived.push((eligible, id)),
+            Admit::Stored if self.p.m3_f => self.arrived.push((eligible, id)),
+            Admit::Stored => {}
             Admit::Refused(r) => refuse(out, r),
         }
         for e in ev {
@@ -1123,7 +1250,8 @@ impl Router {
         let now = self.now_ms;
         let k = self.links.get(&link)?;
         // (e) already sent on this link since its last summary
-        if k.sent_since.contains(id) {
+        let h_here = self.p.m3_h && (!self.p.m3_h_m_only || k.frame == FrameSize::M);
+        if k.sent_since.get(id).is_some_and(|t| !h_here || now < t + SENT_SINCE_EXPIRY_MS) {
             return None;
         }
         if self.acks.contains(&h.commit()) || self.gossip.contains(&h.commit()) || h.stored_expiry_min <= min_of(now) {
@@ -1149,7 +1277,7 @@ impl Router {
         // (d') the same for a foreign bundle that arrived after the summary: its eligible time is
         // its arrival plus at most the mix delay, so this bound proves arrival after the summary
         // (at most one duplicate send if the peer had it by another path)
-        let in_summary = in_summary && !(h.from != From::Own && h.eligible_at_ms > k.peer.summary_ms + self.p.mix_delay_max_ms);
+        let in_summary = in_summary && !(self.p.m3_dprime && h.from != From::Own && h.eligible_at_ms > k.peer.summary_ms + self.p.mix_delay_max_ms);
         if !d_only && in_summary {
             return None;
         }
@@ -1389,7 +1517,7 @@ impl Router {
         let case = self.decide(id, h, link, d_only)?;
         let focus = if case == Case::F { self.focus_info(h, link) } else { None };
         if let Some(k) = self.links.get_mut(&link) {
-            k.sent_since.insert(*id);
+            k.sent_since.insert(*id, self.now_ms);
         }
         let frame = self.links.get(&link)?.frame;
         let mut b = h.bundle.clone();

@@ -192,6 +192,9 @@ fn main() {
     let tap = !args.iter().any(|a| a == "--no-tap");
     let twice = args.iter().any(|a| a == "--twice");
     let relearn = args.iter().any(|a| a == "--diag-relearn");
+    let m3_off_s = arg(&args, "--m3-off").unwrap_or("").to_string();
+    let h_m_only = args.iter().any(|a| a == "--m3-h-m-only");
+    let m3_off: u8 = m3_off_s.split(',').map(|x| match x { "dprime" => 1, "f" => 2, "h" => 4, "erq" => 8, _ => 0 }).sum();
     let d_useful = args.iter().any(|a| a == "--diag-useful3");
     let d_reeval = args.iter().any(|a| a == "--diag-reeval10");
     let d_nomix = args.iter().any(|a| a == "--diag-nomix");
@@ -220,6 +223,8 @@ fn main() {
                     c.clock_skew_ms = skew_min * 60_000;
                     c.wire_tap = tap;
                     c.relearn_standing = relearn;
+                    c.m3_off = m3_off;
+                    c.m3_h_m_only = h_m_only;
                     c.diag_useful3 = d_useful;
                     c.diag_reeval10 = d_reeval;
                     c.diag_no_mix = d_nomix;
@@ -238,7 +243,7 @@ fn main() {
                     let hs: Vec<_> = seeds.iter().map(|&s| sc.spawn(move || run(s))).collect();
                     hs.into_iter().map(|h| h.join().expect("seed thread")).collect()
                 });
-                let name = format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" } + if d_devonly { ", DIAG (d) device tag" } else { "" } + if !d_norevisit { ", without G1 (revisits allowed)" } else { "" } + &sat_guard.map(|g| format!(", DIAG guard {g}%")).unwrap_or_default();
+                let name = (if m3_off != 0 { format!("[M3 off: {m3_off_s}] ") } else { String::new() }) + if h_m_only { "[(h) M-frame links only] " } else { "" } + &format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" } + if d_devonly { ", DIAG (d) device tag" } else { "" } + if !d_norevisit { ", without G1 (revisits allowed)" } else { "" } + &sat_guard.map(|g| format!(", DIAG guard {g}%")).unwrap_or_default();
                 line(&name, &ms, t.elapsed().as_secs_f64());
                 for (s, m) in seeds.iter().zip(&ms) {
                     let cases: Vec<String> = m.tx_by_case.iter().map(|(k, v)| format!("{k} {:.2}", *v as f64 / m.msgs as f64)).collect();

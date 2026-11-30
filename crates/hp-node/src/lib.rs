@@ -18,6 +18,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub use engine::{Config, Platform};
+#[cfg(feature = "crash-points")]
+pub use engine::CrashAt;
 
 use crate::api::{Command, CommandId, Event};
 use crate::engine::{Engine, EngineInput};

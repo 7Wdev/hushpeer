@@ -127,3 +127,53 @@ fn a_wrong_passphrase_does_not_open_the_account() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+fn start_peers(dir: &Path, port: u16, peers: &[u16]) -> N {
+    let mut o = opts(dir, port, None);
+    o.peers = peers.iter().map(|p| SocketAddr::from(([127, 0, 0, 1], *p))).collect();
+    let (tx, rx) = hp_api::start(o).expect("start");
+    N { tx, rx }
+}
+
+/// M3 spec §5.2: a relay's carried bundles are persisted (`relay.db`) and restored at start.
+/// A and C are contacts; C goes away; A's message for C reaches only B; A goes away; B restarts;
+/// C comes back linked only to B and receives the message from B's restored copy.
+#[test]
+fn a_carried_bundle_survives_the_relays_restart() {
+    let (da, db, dc) = (tmp("ra"), tmp("rb"), tmp("rc"));
+    let mut a = start_peers(&da, 47191, &[]);
+    let mut c = start_peers(&dc, 47193, &[47191]);
+    for (n, name) in [(&mut a, "A"), (&mut c, "C")] {
+        n.wait(30, "Started", |e| matches!(e, Event::Started { .. }).then_some(()));
+        n.tx.send(Command::CreateAccount { display_name: name.into() });
+        n.wait(60, "AccountReady", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "InviteCreated", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    c.tx.send(Command::OpenInvite { link });
+    c.wait(120, "contact C", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    let ca = a.wait(120, "contact A", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
+    c.stop();
+    // B links to A only; A's message for C can go nowhere but to B
+    let mut b = start_peers(&db, 47192, &[47191]);
+    b.wait(30, "Started", |e| matches!(e, Event::Started { .. }).then_some(()));
+    b.tx.send(Command::CreateAccount { display_name: "B".into() });
+    b.wait(60, "AccountReady", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    b.wait(60, "link to A", |e| matches!(e, Event::LinkStateChanged { lan_links: 1 }).then_some(()));
+    a.tx.send(Command::SendText { conv: ca, text: "carried across a restart".into(), reply_to: None, preview: None });
+    a.wait(120, "carried by B", |e| matches!(e, Event::MessageStateChanged { state: Delivery::Carried, .. }).then_some(()));
+    std::thread::sleep(Duration::from_secs(2));
+    a.stop();
+    b.stop();
+    // B restarts (no peers of its own), then C comes back linked to B only
+    let mut b = start_peers(&db, 47192, &[]);
+    assert!(b.wait(30, "Started", |e| if let Event::Started { has_account, .. } = e { Some(*has_account) } else { None }));
+    let mut c = start_peers(&dc, 47193, &[47192]);
+    c.wait(30, "Started", |e| matches!(e, Event::Started { .. }).then_some(()));
+    c.wait(120, "the message from B's restored copy", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "carried across a restart").then_some(()));
+    b.stop();
+    c.stop();
+    for d in [&da, &db, &dc] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

@@ -1,0 +1,36 @@
+[package]
+name = "hp-link-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Outside the main workspace (M2 spec §9.3).
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hp-link = { path = ".." }
+hp-crypto = { path = "../../hp-crypto" }
+hp-wire = { path = "../../hp-wire" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "masked_datagram"
+path = "fuzz_targets/masked_datagram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link_frame_stream"
+path = "fuzz_targets/link_frame_stream.rs"
+test = false
+doc = false
+bench = false
