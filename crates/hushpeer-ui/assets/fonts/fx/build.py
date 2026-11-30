@@ -69,6 +69,14 @@ SOURCES = [
      {}, LATIN + HEBREW, "hebrew"),
     ("HushpeerMonoArabic.ttf", "Hushpeer Mono Arabic", "IBMPlexSansArabic-Bold.ttf",
      {}, LATIN + ARABIC, "arabic"),
+    # Complete diacritics: words with Hebrew cantillation or rare points, or Arabic Quranic
+    # marks, are drawn in these (every mark positioned by the same font as its letter).
+    ("HushpeerMarksHebrew.ttf", "Hushpeer Marks Hebrew", "NotoSansHebrew[wdth,wght].ttf",
+     {"wght": 400, "wdth": 100}, HEBREW, "hebrew"),
+    ("HushpeerMarksHebrewBold.ttf", "Hushpeer Marks Hebrew Bold", "NotoSansHebrew[wdth,wght].ttf",
+     {"wght": 800, "wdth": 100}, HEBREW, "hebrew"),
+    ("HushpeerMarksArabic.ttf", "Hushpeer Marks Arabic", "Amiri-Regular.ttf",
+     {}, ARABIC, "arabic"),
 ]
 
 # Letters whose height stands for the script's visual size: Latin and Cyrillic
@@ -93,6 +101,8 @@ def ink_height(font: TTFont, chars: str) -> float:
         glyphs[name].draw(pen)
         if pen.bounds:
             heights.append(pen.bounds[3])
+    if not heights:
+        return 0.0  # the font has no letters of that script (Latin in a Hebrew-only subset)
     heights.sort()
     return heights[len(heights) // 2] / font["head"].unitsPerEm
 

@@ -4,15 +4,18 @@
 //! wrapped Hebrew or Arabic paragraph came out with broken lines and glyphs outside the bubble on
 //! every platform (CoreText, cosmic-text, and DirectWrite once it was fixed to return visual
 //! order). This element breaks lines itself, in logical order, and lets the platform lay out each
-//! line on its own with the paragraph's direction. Lines of a right-to-left paragraph are aligned
-//! to the right edge.
+//! line on its own with its paragraph's intended direction (`bidi::paragraph_directions`) and
+//! isolates around embedded phrases, numbers and links. Lines of a right-to-left paragraph are
+//! aligned to the right edge.
 //!
 //! It inherits the parent's text style (font, size, colour, line height) like GPUI's text
 //! element, and honours `whitespace_nowrap`, `text_ellipsis` (truncation at the logical end, so
 //! the ellipsis sits on the left of a right-to-left line) and `line_clamp`.
 
 use crate::bidi;
-use crate::fx_text::{EmojiFonts, EmojiKind, direction_mark, emoji_spans, trim_end, wrap_lines};
+use crate::fx_text::{
+    DisplayLine, EmojiFonts, font_overrides, runs_with_overrides, trim_end, wrap_lines,
+};
 use gpui::{prelude::*, *};
 use std::cell::RefCell;
 use std::ops::Range;
@@ -35,50 +38,18 @@ pub struct BidiParagraph {
 
 #[derive(Clone)]
 struct ParagraphLayout {
-    lines: Vec<ShapedLine>,
+    /// Each line with its paragraph's direction.
+    lines: Vec<(ShapedLine, bool)>,
     line_height: Pixels,
     width: Pixels,
-    rtl: bool,
     align: TextAlign,
 }
 
-/// Runs for one line: the text style for letters, the emoji fonts (upright, normal weight) for
-/// emoji sequences.
+/// Runs for one line: the text style for letters, the emoji and diacritics fonts where needed.
 fn line_runs(text: &str, style: &TextStyle, emoji: &EmojiFonts) -> Vec<TextRun> {
     let base = style.to_run(0);
-    let mut runs = Vec::new();
-    let mut push = |len: usize, font: Font| {
-        if len > 0 {
-            runs.push(TextRun {
-                len,
-                font,
-                ..base.clone()
-            });
-        }
-    };
-    let mut cursor = 0;
-    for (range, kind) in emoji_spans(text) {
-        push(range.start - cursor, base.font.clone());
-        let family = match kind {
-            EmojiKind::Flag if cfg!(target_os = "windows") || emoji.color.is_none() => {
-                emoji.flag.clone()
-            }
-            _ => emoji.color.clone().unwrap_or_else(|| base.font.family.clone()),
-        };
-        push(
-            range.len(),
-            Font {
-                family,
-                features: FontFeatures::default(),
-                fallbacks: None,
-                weight: FontWeight::NORMAL,
-                style: FontStyle::Normal,
-            },
-        );
-        cursor = range.end;
-    }
-    push(text.len() - cursor, base.font.clone());
-    runs
+    let overrides = font_overrides(text, &base.font.family, emoji, false);
+    runs_with_overrides(text.len(), &base, overrides)
 }
 
 fn shape(
@@ -89,14 +60,9 @@ fn shape(
     font_size: Pixels,
     window: &mut Window,
 ) -> ShapedLine {
-    let mark = direction_mark(paragraph_rtl, text);
-    let line: SharedString = if mark.is_empty() {
-        SharedString::from(text.to_string())
-    } else {
-        SharedString::from(format!("{mark}{text}"))
-    };
-    let runs = line_runs(&line, style, emoji);
-    window.text_system().shape_line(line, font_size, &runs, None)
+    let display = DisplayLine::new(text, paragraph_rtl);
+    let runs = line_runs(&display.text, style, emoji);
+    window.text_system().shape_line(display.text, font_size, &runs, None)
 }
 
 /// Longest prefix of `range` that fits in `avail` with `ellipsis` appended, cut between clusters.
@@ -137,13 +103,23 @@ fn compute_layout(
     let rem = window.rem_size();
     let font_size = style.font_size.to_pixels(rem);
     let line_height = style.line_height_in_pixels(rem);
-    let rtl = bidi::is_rtl_paragraph(text);
+    // Each paragraph's intended direction (matrix language and conversation, not just the
+    // first letter).
+    let directions = bidi::paragraph_directions(text);
+    let paragraph_starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(b, _)| b + 1))
+        .collect();
+    let direction_at = |offset: usize| {
+        let ix = paragraph_starts.partition_point(|&s| s <= offset).saturating_sub(1);
+        directions.get(ix).copied().unwrap_or(false)
+    };
     let nowrap = style.white_space == WhiteSpace::Nowrap;
     let break_chars = text.chars().any(|c| {
         hushpeer_core::script_of(c).is_some_and(hushpeer_core::ScriptKind::breaks_between_characters)
     });
 
     let mut ranges = wrap_lines(text, if nowrap { None } else { max_width }, break_chars, |r| {
+        let rtl = direction_at(r.start);
         shape(&text[r], rtl, style, emoji, font_size, window).width
     });
     if nowrap {
@@ -168,6 +144,7 @@ fn compute_layout(
     let mut lines = Vec::with_capacity(ranges.len());
     for (ix, range) in ranges.into_iter().enumerate() {
         let range = trim_end(text, range);
+        let rtl = if nowrap { directions.first().copied().unwrap_or(false) } else { direction_at(range.start) };
         let mut line_text = text[range.clone()].replace('\n', " ");
         if ix == last
             && let (Some(ellipsis), Some(avail)) = (&ellipsis, max_width)
@@ -179,14 +156,13 @@ fn compute_layout(
                 });
             }
         }
-        lines.push(shape(&line_text, rtl, style, emoji, font_size, window));
+        lines.push((shape(&line_text, rtl, style, emoji, font_size, window), rtl));
     }
-    let width = lines.iter().map(|l| l.width).fold(px(0.0), Pixels::max);
+    let width = lines.iter().map(|(l, _)| l.width).fold(px(0.0), Pixels::max);
     ParagraphLayout {
         lines,
         line_height,
         width: max_width.map_or(width, |w| width.min(w)),
-        rtl,
         align: style.text_align,
     }
 }
@@ -261,12 +237,12 @@ impl Element for BidiParagraph {
             return;
         };
         let box_width = bounds.size.width;
-        for (ix, line) in layout.lines.iter().enumerate() {
+        for (ix, (line, rtl)) in layout.lines.iter().enumerate() {
             let free = (box_width - line.width).max(px(0.0));
             let x = match layout.align {
                 TextAlign::Center => free / 2.0,
                 TextAlign::Right => free,
-                TextAlign::Left if layout.rtl => free,
+                TextAlign::Left if *rtl => free,
                 TextAlign::Left => px(0.0),
             };
             let origin = bounds.origin + point(x, layout.line_height * ix as f32);

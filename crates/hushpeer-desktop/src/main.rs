@@ -177,8 +177,19 @@ fn main() {
                                             ("שלום عليكم 🇮🇱🇵🇸", FunkyStyle::Rainbow, true),
                                             ("대박 すごい 太棒了", FunkyStyle::Glitch, false),
                                         ];
+                                        let diacritics: Vec<(&str, FunkyStyle, bool)> = vec![
+                                            ("مَبْرُوكٌ!", FunkyStyle::Extrude, true),
+                                            ("يَلَّا بِنَا", FunkyStyle::Sticker, false),
+                                            ("بِسْمِ ٱللَّهِ", FunkyStyle::Editorial, true),
+                                            ("حُبِّي ❤️", FunkyStyle::Neon, false),
+                                            ("שָׁלוֹם!", FunkyStyle::Extrude, true),
+                                            ("מַזָּל טוֹב 🎉", FunkyStyle::Rainbow, false),
+                                            ("בְּרֵאשִׁ֖ית", FunkyStyle::Brush, true),
+                                            ("סַבָּבָּה", FunkyStyle::Glitch, false),
+                                        ];
                                         let samples: &[(&str, FunkyStyle, bool)] = match menu_kind {
                                             "funky-showcase-styles" => &all_styles,
+                                            "funky-showcase-diacritics" => &diacritics,
                                             "funky-showcase-mixed" => &mixed,
                                             m if m.starts_with("funky-showcase-world-") => &world_page,
                                             "funky-showcase-he" => &[
@@ -233,8 +244,35 @@ fn main() {
                                             ("ሰላም! እንዴት ነህ?", true),
                                             ("Γεια σας! Привет! Բարեւ! გამარჯობა!", false),
                                         ];
+                                        // Context-aware direction: messages whose first word is in the other
+                                        // language, and numbers, links and phrases that used to scramble.
+                                        let intent: Vec<(&str, bool)> = vec![
+                                            ("Hey حبيبي كيف حالك؟ اشتقتلك كثير", false),
+                                            ("Zoom ב-10:30, אל תאחרו! הקישור: https://meet.example/abc", true),
+                                            ("محمد said he'll be late, start without him", false),
+                                            ("שלום everyone, the meeting moved to Thursday", true),
+                                            ("قلت له Hello, how are you ثم ذهب", false),
+                                            ("תתקשר אליי ל +972 50 123 4567 אחרי 18:00", true),
+                                            ("شغل الـ API على Windows 11 ما اشتغل، جرب v2.0", false),
+                                            ("He said مرحبا بكم to everyone (and smiled)", true),
+                                            ("😂😂", false),
+                                        ];
+                                        // Every Arabic and Hebrew diacritic.
+                                        let marks: Vec<(&str, bool)> = vec![
+                                            ("بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ", false),
+                                            ("ٱلْحَمْدُ لِلَّهِ رَبِّ ٱلْعَٰلَمِينَ ۝٢", true),
+                                            ("ذَٰلِكَ ٱلْكِتَٰبُ لَا رَيْبَ ۛ فِيهِ ۛ هُدًى لِّلْمُتَّقِينَ", false),
+                                            ("שָׁלוֹם עֲלֵיכֶם, מַה שְּׁלוֹמְךָ?", true),
+                                            ("בְּרֵאשִׁ֖ית בָּרָ֣א אֱלֹהִ֑ים אֵ֥ת הַשָּׁמַ֖יִם וְאֵ֥ת הָאָֽרֶץ׃", false),
+                                            ("كَيْفَ حَالُكَ؟ I'm fine, شُكْرًا!", true),
+                                        ];
+                                        let plain: Vec<(&str, bool)> = match menu_kind {
+                                            "chat-showcase-intent" => intent,
+                                            "chat-showcase-diacritics" => marks,
+                                            _ => plain,
+                                        };
                                         let old_len = app.store.conv(cid).map_or(0, |c| c.messages.len());
-                                        if menu_kind == "chat-showcase-world" {
+                                        if menu_kind.starts_with("chat-showcase-") {
                                             for &(txt, is_me) in &plain {
                                                 let sender = if is_me { me } else { peer };
                                                 let _ = app.store.append_message(
@@ -280,9 +318,16 @@ fn main() {
                                         let text = match m {
                                             "composer-ar" => "السلام عليكم يا شباب 👋 الساعة 8",
                                             "composer-he" => "שלום לכולם! נתראה ב-8 🎉",
+                                            "composer-intent" => "Hey حبيبي كيف حالك؟ الاجتماع على Zoom الساعة 10:30",
+                                            "composer-long" => "مرحبا يا جماعة! حبيت أذكركم إن الاجتماع بكرة الساعة 10:30 على Zoom، والرابط هو https://meet.example/abc. لا تتأخروا لو سمحتم 🙏",
+                                            "composer-overflow" => "שורה 1\nשורה 2: Zoom ב-10:30\nLine 3 in English\nسطر 4 بالعربي\nשורה 5\nLine 6\nسطر 7\nשורה 8 אחרונה",
+                                            "composer-marks" => "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ — שָׁלוֹם עֲלֵיכֶם",
                                             _ => "Hi שלום مرحبا नमस्ते 你好 🇨🇦",
                                         };
-                                        app.composer_state.update(cx, |s, cx| s.set_value(text, window, cx));
+                                        app.composer_state.update(cx, |s, cx| {
+                                            s.set_value(text, window, cx);
+                                            s.focus(window, cx);
+                                        });
                                         cx.notify();
                                     }
                                     "call-group" => {
