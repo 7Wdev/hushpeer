@@ -83,6 +83,7 @@ pub fn render_style_matrix(page: usize) -> AnyElement {
                         kind,
                         false,
                         None,
+                        Some(cell_w - 8.0),
                     )),
             );
         }

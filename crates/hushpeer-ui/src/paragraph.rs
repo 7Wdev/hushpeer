@@ -33,7 +33,7 @@ pub fn bidi_paragraph(text: SharedString, emoji: EmojiFonts) -> BidiParagraph {
 pub struct BidiParagraph {
     text: SharedString,
     emoji: EmojiFonts,
-    layout: Rc<RefCell<Option<ParagraphLayout>>>,
+    layout: Rc<RefCell<Option<Rc<ParagraphLayout>>>>,
 }
 
 #[derive(Clone)]
@@ -43,6 +43,52 @@ struct ParagraphLayout {
     line_height: Pixels,
     width: Pixels,
     align: TextAlign,
+    /// The width the lines were broken for (`None`: unbounded).
+    max_width: Option<Pixels>,
+}
+
+thread_local! {
+    /// Layouts of recent paragraphs, so a scrolling timeline does not break and shape the same
+    /// messages again every frame.
+    static PARAGRAPH_CACHE: RefCell<crate::layout_cache::LayoutCache<Rc<ParagraphLayout>>> =
+        RefCell::new(crate::layout_cache::LayoutCache::new(2048));
+}
+
+/// The layout of `text` at `max_width`, from the cache when the same paragraph was laid out with
+/// the same style, width and conversation direction before.
+fn cached_layout(
+    text: &str,
+    style: &TextStyle,
+    emoji: &EmojiFonts,
+    max_width: Option<Pixels>,
+    window: &mut Window,
+) -> Rc<ParagraphLayout> {
+    use crate::layout_cache::{hash_f32, hash_width, hasher};
+    use std::hash::{Hash, Hasher};
+    let rem = window.rem_size();
+    let mut h = hasher();
+    text.hash(&mut h);
+    style.font().hash(&mut h);
+    hash_f32(&mut h, f32::from(style.font_size.to_pixels(rem)));
+    hash_f32(&mut h, f32::from(style.line_height_in_pixels(rem)));
+    for c in [style.color.h, style.color.s, style.color.l, style.color.a] {
+        hash_f32(&mut h, c);
+    }
+    (style.white_space == WhiteSpace::Nowrap).hash(&mut h);
+    style.line_clamp.hash(&mut h);
+    format!("{:?}{:?}{:?}{:?}", style.text_overflow, style.text_align, style.underline, style.strikethrough)
+        .hash(&mut h);
+    emoji.flag.hash(&mut h);
+    emoji.color.hash(&mut h);
+    ((bidi::conversation_prior() * 1000.0).round() as i32).hash(&mut h);
+    hash_width(&mut h, max_width.map(f32::from));
+    let key = h.finish();
+    if let Some(layout) = PARAGRAPH_CACHE.with(|c| c.borrow_mut().get(key)) {
+        return layout;
+    }
+    let layout = Rc::new(compute_layout(text, style, emoji, max_width, window));
+    PARAGRAPH_CACHE.with(|c| c.borrow_mut().insert(key, layout.clone()));
+    layout
 }
 
 /// Runs for one line: the text style for letters, the emoji and diacritics fonts where needed.
@@ -100,6 +146,7 @@ fn compute_layout(
     max_width: Option<Pixels>,
     window: &mut Window,
 ) -> ParagraphLayout {
+    let _span = crate::perf_spans::span("bidi paragraph layout");
     let rem = window.rem_size();
     let font_size = style.font_size.to_pixels(rem);
     let line_height = style.line_height_in_pixels(rem);
@@ -164,6 +211,7 @@ fn compute_layout(
         line_height,
         width: max_width.map_or(width, |w| width.min(w)),
         align: style.text_align,
+        max_width,
     }
 }
 
@@ -193,11 +241,15 @@ impl Element for BidiParagraph {
         let layout_id = window.request_measured_layout(
             Style::default(),
             move |known, available, window, _cx| {
+                // Min-content is the widest unbreakable piece: break as narrowly as possible
+                // (long words split between letters), so a parent never sizes a bubble wider
+                // than its room.
                 let max_width = known.width.or(match available.width {
                     AvailableSpace::Definite(w) => Some(w),
-                    _ => None,
+                    AvailableSpace::MinContent => Some(px(0.0)),
+                    AvailableSpace::MaxContent => None,
                 });
-                let layout = compute_layout(&text, &style, &emoji, max_width, window);
+                let layout = cached_layout(&text, &style, &emoji, max_width, window);
                 let size = size(layout.width, layout.line_height * layout.lines.len().max(1) as f32);
                 *state.borrow_mut() = Some(layout);
                 size
@@ -215,10 +267,18 @@ impl Element for BidiParagraph {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        if self.layout.borrow().is_none() {
+        // The last measurement may have been for another width (min-content, say): lay out
+        // again for the final width unless the stored lines already fit it.
+        let stale = match &*self.layout.borrow() {
+            None => true,
+            Some(l) => match l.max_width {
+                Some(w) => (w - bounds.size.width).abs() > px(0.5),
+                None => l.width > bounds.size.width + px(0.5),
+            },
+        };
+        if stale {
             let style = window.text_style();
-            let layout =
-                compute_layout(&self.text, &style, &self.emoji, Some(bounds.size.width), window);
+            let layout = cached_layout(&self.text, &style, &self.emoji, Some(bounds.size.width), window);
             *self.layout.borrow_mut() = Some(layout);
         }
     }
@@ -233,6 +293,7 @@ impl Element for BidiParagraph {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let _span = crate::perf_spans::span("bidi paragraph paint");
         let Some(layout) = self.layout.borrow().clone() else {
             return;
         };

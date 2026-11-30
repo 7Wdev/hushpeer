@@ -19,6 +19,7 @@ pub fn render_sidebar(
     window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
+    let _span = crate::perf_spans::span("sidebar render");
     app.step_sidebar_smooth_scroll(window, cx);
     let query = crate::decode_emojis_from_input(&app.search_query_state.read(cx).value())
         .to_lowercase();

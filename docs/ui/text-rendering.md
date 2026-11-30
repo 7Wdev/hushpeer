@@ -39,6 +39,9 @@ the sent message.
   input width, with one line of hysteresis, so it never undoes itself. Tools spring to their
   slots one after another and the bar's height springs at every new line (Material 3 Expressive
   springs, `TOOL_SPRING`, `BAR_SPRING`).
+  The style chip (for example "Slant") sits inline, centred with the emoji button, while the
+  tools are in one row; when they fold it springs up onto the input's top edge as a floating
+  label, so the text keeps the whole width.
   Holding a tool keeps the Material button-group effect in every layout: it grows and its
   neighbours give way across its row and along its column (`toolbar_grid_deltas`, an
   owner-approved addition to `vendor/gpui-kit-material`, see its `HUSHPEER_PATCH.md`).
@@ -121,6 +124,32 @@ per page with the same phrase: English, Arabic, Hebrew, Russian; Persian, Urdu, 
 Bengali, Tamil, Thai, Georgian; Chinese, Japanese, Korean, Amharic; mixed Arabic/Hebrew with
 English and fully vocalised Arabic and Hebrew. Screenshots of the 2026-11-30 state are in
 `docs/ui/screenshots/style-matrix-*.png`.
+
+## Wrapping
+
+No message runs past its room on one line. `FxText` and `BidiParagraph` answer GPUI's
+min-content measurement by breaking as narrowly as they can (a word longer than the line is split
+between letters), so a flex parent never sizes a bubble from the unbroken text; before painting
+they lay out again if their stored layout was made for another width. Styled messages are capped
+at a chat bubble's maximum width (`bubble_max_w` in `timeline.rs`, plus room for the effects).
+`--preview-menu=chat-showcase-long` shows long words, links and long styled shouts.
+
+## Performance
+
+Text layouts are cached across frames (`layout_cache.rs`, a per-thread LRU keyed by everything
+that shapes the layout: text, font, size, line height, colour, width, conversation direction):
+`BidiParagraph` (2048 entries) and `FxText` (1024). The composer reuses its last layout while
+nothing that shapes it changes (its spring animations re-render it every frame).
+
+`--preview-menu=perf-<plain|styled>-<seconds>` fills the open chat with 4000 messages (plain
+multilingual, or half of them styled in every style and 20 languages, with long words), scrolls
+through it, and prints the CPU time of each frame (render to the end of paint; the GPU is not
+included) and a per-section breakdown (`perf_spans.rs`), also written to `hushpeer-perf.txt` in
+the working directory (Windows release builds have no console), then quits. On the 2026-11-30 build
+container (Xeon 2.3 GHz, software Vulkan), mean / p99 per frame: plain 10.3 / 16.1 ms before the
+caches, 7.1 / 10.8 ms after; half styled 8.7 / 14.2 ms before, 6.3 / 10.8 ms after. The code of
+this workstream accounts for about 0.4 ms of a frame; most of the rest is the app re-rendering
+and laying out the whole window on every scrolled frame (one `HushpeerApp` view).
 
 ## Crispness
 

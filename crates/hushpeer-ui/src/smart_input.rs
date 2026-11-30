@@ -1311,6 +1311,7 @@ fn layout_text(
     probes: &[Pixels],
     window: &mut Window,
 ) -> InputLayout {
+    let _span = crate::perf_spans::span("composer layout");
     let rem = window.rem_size();
     let font_size = style.font_size.to_pixels(rem);
     let line_height = style.line_height_in_pixels(rem);
@@ -1514,6 +1515,11 @@ fn caret_glyphs(shaped: &ShapedLine, display: &DisplayLine, range: &Range<usize>
     glyphs
 }
 
+thread_local! {
+    /// The composer's last layout and the hash of everything it was made from.
+    static INPUT_LAYOUT_MEMO: RefCell<Option<(u64, InputLayout)>> = const { RefCell::new(None) };
+}
+
 struct SmartInputElement {
     input: Entity<SmartInput>,
 }
@@ -1553,8 +1559,41 @@ impl Element for SmartInputElement {
                 AvailableSpace::Definite(w) => w,
                 _ => px(400.0),
             });
-            let layout =
-                layout_text(&content, &placeholder, marked.clone(), &style, &emoji, width, &probes, window);
+            // The composer re-renders on every frame of its spring animations: reuse the last
+            // layout while nothing that shapes it changed.
+            let key = {
+                use crate::layout_cache::{hash_f32, hash_width, hasher};
+                use std::hash::{Hash, Hasher};
+                let rem = window.rem_size();
+                let mut h = hasher();
+                (&content, &placeholder, &marked).hash(&mut h);
+                style.font().hash(&mut h);
+                hash_f32(&mut h, f32::from(style.font_size.to_pixels(rem)));
+                hash_f32(&mut h, f32::from(style.line_height_in_pixels(rem)));
+                for c in [style.color.h, style.color.s, style.color.l, style.color.a] {
+                    hash_f32(&mut h, c);
+                }
+                hash_width(&mut h, Some(f32::from(width)));
+                for p in probes.iter() {
+                    hash_width(&mut h, Some(f32::from(*p)));
+                }
+                (emoji.flag.clone(), emoji.color.clone()).hash(&mut h);
+                ((bidi::conversation_prior() * 1000.0).round() as i32).hash(&mut h);
+                h.finish()
+            };
+            let cached = INPUT_LAYOUT_MEMO.with(|m| {
+                m.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, l)| l.clone())
+            });
+            let layout = match cached {
+                Some(layout) => layout,
+                None => {
+                    let layout = layout_text(
+                        &content, &placeholder, marked.clone(), &style, &emoji, width, &probes, window,
+                    );
+                    INPUT_LAYOUT_MEMO.with(|m| *m.borrow_mut() = Some((key, layout.clone())));
+                    layout
+                }
+            };
             let h = layout.line_height * layout.lines.len().max(1) as f32;
             *slot.borrow_mut() = Some(layout);
             size(width, h)

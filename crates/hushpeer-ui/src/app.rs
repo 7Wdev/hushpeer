@@ -332,6 +332,8 @@ pub struct HushpeerApp {
     pub composer_tool_probes: Vec<std::rc::Rc<std::cell::Cell<bool>>>,
     /// Preview only: show page `n` of the style matrix instead of the app (`style_matrix.rs`).
     pub style_matrix_page: Option<usize>,
+    /// Preview only: a running frame-time measurement (`--preview-menu=perf-<kind>`).
+    pub perf_run: Option<PerfRun>,
     pub rendered_counter: Rc<Cell<usize>>,
     pub last_viewport_w: f32,
     pub last_viewport_h: f32,
@@ -548,6 +550,7 @@ impl HushpeerApp {
             composer_tool_rows: std::cell::Cell::new(1),
             composer_tool_probes: (0..4).map(|_| std::rc::Rc::default()).collect(),
             style_matrix_page: None,
+            perf_run: None,
             rendered_counter: Rc::new(Cell::new(0)),
             last_viewport_w: 1220.0,
             last_viewport_h: 800.0,
@@ -2541,12 +2544,175 @@ impl HushpeerApp {
     }
 }
 
+/// A preview-only performance run: the active conversation is filled with thousands of
+/// messages and scrolled continuously while the CPU time of every frame (from the start of the
+/// app's render to the end of paint, without the GPU) is recorded; the statistics are printed
+/// at the end and the app quits.
+pub struct PerfRun {
+    pub label: String,
+    pub started: std::time::Instant,
+    pub duration: std::time::Duration,
+    /// Pixels scrolled per frame (towards older messages; the direction flips at the ends).
+    pub step: f32,
+    pub frame_start: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>>,
+    pub samples: std::rc::Rc<std::cell::RefCell<Vec<f32>>>,
+    pub done: bool,
+}
+
+impl PerfRun {
+    /// Frame-time statistics in milliseconds: count, mean, p50, p95, p99, max.
+    pub fn summary(samples: &[f32]) -> (usize, f32, f32, f32, f32, f32) {
+        if samples.is_empty() {
+            return (0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f32::total_cmp);
+        let pct = |p: f32| sorted[((sorted.len() - 1) as f32 * p).round() as usize];
+        let mean = sorted.iter().sum::<f32>() / sorted.len() as f32;
+        (sorted.len(), mean, pct(0.5), pct(0.95), pct(0.99), sorted[sorted.len() - 1])
+    }
+}
+
+impl HushpeerApp {
+    /// Starts a performance run (preview only). `styled`: half the messages are styled, in
+    /// every style and many languages; otherwise plain multilingual messages only.
+    pub fn start_perf_run(&mut self, styled: bool, seconds: u64, cx: &mut Context<Self>) {
+        use hushpeer_core::{DeliveryState, FunkyStyle};
+        const COUNT: usize = 4000;
+        let cid = self.active_conv;
+        let me = self.store.me;
+        let peer = self
+            .store
+            .conv(cid)
+            .and_then(|c| match &c.kind {
+                hushpeer_core::ConvKind::Direct { peer, .. } => Some(*peer),
+                hushpeer_core::ConvKind::Group { members, .. } => {
+                    members.iter().find(|(u, _)| *u != me).map(|(u, _)| *u)
+                }
+            })
+            .unwrap_or(me);
+        let wrap_w = self.current_wrap_width();
+        let plain = [
+            "Hey حبيبي كيف حالك؟ اشتقتلك كثير",
+            "Zoom ב-10:30, אל תאחרו! הקישור: https://meet.example/abc",
+            "The new build renders every frame in well under a millisecond on my laptop.",
+            "تجربة الكتابة مع انجليزي hello madam بل",
+            "שלום! זו הודעה ארוכה בעברית כדי לבדוק שהשורות נשברות בסדר הנכון מימין לשמאל.",
+            "Mixed: hello مرحبا שלום नमस्ते 你好 こんにちは 안녕하세요 🎉🇨🇦",
+            "Pneumonoultramicroscopicsilicovolcanoconiosisandsomemorelettersthatneverend",
+            "سلام دوستان، امروز ساعت ۸ همدیگر را ببینیم؟ 🙂",
+        ];
+        let samples: Vec<&str> = crate::style_matrix::PAGES
+            .iter()
+            .flat_map(|page| page.iter().map(|(_, text)| *text))
+            .chain(["GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG", "Let's go! 🎉"])
+            .collect();
+        for i in 0..COUNT {
+            let sender = if i % 3 == 0 { me } else { peer };
+            if styled && i % 2 == 0 {
+                let style = FunkyStyle::ALL[(i / 2) % FunkyStyle::ALL.len()];
+                let text = samples[(i / 2 / FunkyStyle::ALL.len()) % samples.len()];
+                let (kind, payload) = style.encode(text);
+                let _ = self.store.append_message(
+                    cid, sender, &payload, kind, None, DeliveryState::Read, false, wrap_w,
+                );
+            } else {
+                let _ = self.store.append_message(
+                    cid,
+                    sender,
+                    plain[i % plain.len()],
+                    hushpeer_core::MsgKind::Regular,
+                    None,
+                    DeliveryState::Read,
+                    false,
+                    wrap_w,
+                );
+            }
+        }
+        self.string_cache.clear();
+        let new_len = self.store.conv(cid).map_or(0, |c| c.messages.len());
+        self.fresh_msg_times.clear();
+        self.animated_after_msg_id = self.store.max_msg_id();
+        self.cancel_chat_smooth_scroll();
+        self.last_timeline_pads = (0.0, 0.0);
+        let fresh_list = Self::build_timeline_list(new_len, cx);
+        fresh_list.scroll_to_end();
+        self.timeline_lists.insert(cid, fresh_list.clone());
+        self.timeline_list = fresh_list;
+        crate::perf_spans::enable(true);
+        self.perf_run = Some(PerfRun {
+            label: if styled { "styled".into() } else { "plain".into() },
+            started: std::time::Instant::now(),
+            duration: std::time::Duration::from_secs(seconds),
+            step: 9.0,
+            frame_start: std::rc::Rc::default(),
+            samples: std::rc::Rc::default(),
+            done: false,
+        });
+        cx.notify();
+    }
+
+    /// One frame of a performance run: starts the frame's clock, scrolls, and ends the run.
+    fn perf_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(run) = self.perf_run.as_mut() else {
+            return;
+        };
+        if run.done {
+            return;
+        }
+        if run.started.elapsed() >= run.duration {
+            run.done = true;
+            let samples = run.samples.borrow().clone();
+            // Skip the first frames (the list measuring its first items, caches filling).
+            let steady = if samples.len() > 30 { &samples[30..] } else { &samples[..] };
+            let (n, mean, p50, p95, p99, max) = PerfRun::summary(steady);
+            let report = format!(
+                "PERF {}: {n} frames, cpu ms per frame: mean {mean:.2} p50 {p50:.2} p95 {p95:.2} p99 {p99:.2} max {max:.2}\nPERF sections (whole run):\n{}",
+                run.label,
+                crate::perf_spans::report(samples.len()),
+            );
+            println!("{report}");
+            // Release builds on Windows have no console: keep a copy next to where it was run.
+            let _ = std::fs::write("hushpeer-perf.txt", format!("{report}\n"));
+            cx.quit();
+            return;
+        }
+        run.frame_start.set(Some(std::time::Instant::now()));
+        let top = self.timeline_list.logical_scroll_top();
+        if top.item_ix == 0 && top.offset_in_item <= px(1.0) {
+            run.step = -run.step.abs();
+        } else if self.timeline_list.is_scrolled_to_end() == Some(true) {
+            run.step = run.step.abs();
+        }
+        self.timeline_list.scroll_by(px(-run.step));
+        crate::frame_pace::request_vsync_frame(window, cx);
+    }
+
+    /// The probe painted last in the window: records the frame's CPU time.
+    fn perf_probe(&self) -> Option<AnyElement> {
+        let run = self.perf_run.as_ref().filter(|run| !run.done)?;
+        let (start, samples) = (run.frame_start.clone(), run.samples.clone());
+        Some(
+            canvas(|_, _, _| {}, move |_, _, _, _| {
+                if let Some(t0) = start.take() {
+                    samples.borrow_mut().push(t0.elapsed().as_secs_f32() * 1000.0);
+                }
+            })
+            .absolute()
+            .size_0()
+            .into_any_element(),
+        )
+    }
+}
+
 impl Render for HushpeerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         motion::set_motion_scheme(MotionScheme::Expressive);
         if let Some(page) = self.style_matrix_page {
             return crate::style_matrix::render_style_matrix(page);
         }
+        self.perf_frame(window, cx);
+        let _render_span = crate::perf_spans::span("app render (views only)");
 
         let vp = window.viewport_size();
         self.last_viewport_w = f32::from(vp.width).max(320.0);
@@ -3033,6 +3199,7 @@ impl Render for HushpeerApp {
         .child(render_forward_message_dialog(self, window, cx))
         .child(render_read_receipts_dialog(self, cx))
         .child(render_settings_dialog(self, window, cx))
+        .children(self.perf_probe())
         .into_any_element()
     }
 }

@@ -122,6 +122,14 @@ fn main() {
                                         app.media_tray_open = true;
                                         cx.notify();
                                     }
+                                    m if m.starts_with("perf-") => {
+                                        // perf-styled-<seconds> or perf-plain-<seconds>
+                                        let mut parts = m["perf-".len()..].split('-');
+                                        let styled = parts.next() == Some("styled");
+                                        let seconds = parts.next().and_then(|s| s.parse().ok()).unwrap_or(20);
+                                        app.mobile_in_chat = true;
+                                        app.start_perf_run(styled, seconds, cx);
+                                    }
                                     m if m.starts_with("funky-matrix-") => {
                                         app.style_matrix_page = m["funky-matrix-".len()..].parse().ok();
                                         cx.notify();
@@ -191,7 +199,15 @@ fn main() {
                                             ("בְּרֵאשִׁ֖ית", FunkyStyle::Brush, true),
                                             ("סַבָּבָּה", FunkyStyle::Glitch, false),
                                         ];
+                                        // Words longer than a bubble: they must break between letters.
+                                        let long_words: Vec<(&str, FunkyStyle, bool)> = vec![
+                                            ("GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG", FunkyStyle::Slant, true),
+                                            ("HAHAHAHAHAHAHAHAHAHAHAHAHAHAHAHAHAHAHAHAHAHAHAHA", FunkyStyle::Neon, false),
+                                            ("هههههههههههههههههههههههههههههههههههههههههههههههه", FunkyStyle::Wave, true),
+                                            ("YESSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS", FunkyStyle::Retro, false),
+                                        ];
                                         let samples: &[(&str, FunkyStyle, bool)] = match menu_kind {
+                                            "chat-showcase-long" => &long_words,
                                             "funky-showcase-styles" => &all_styles,
                                             "funky-showcase-diacritics" => &diacritics,
                                             "funky-showcase-mixed" => &mixed,
@@ -270,7 +286,14 @@ fn main() {
                                             ("בְּרֵאשִׁ֖ית בָּרָ֣א אֱלֹהִ֑ים אֵ֥ת הַשָּׁמַ֖יִם וְאֵ֥ת הָאָֽרֶץ׃", false),
                                             ("كَيْفَ حَالُكَ؟ I'm fine, شُكْرًا!", true),
                                         ];
+                                        let long_plain: Vec<(&str, bool)> = vec![
+                                            ("Pneumonoultramicroscopicsilicovolcanoconiosisandthensomemorelettersthatkeepgoingforeverandever", true),
+                                            ("ههههههههههههههههههههههههههههههههههههههههههههههههههههههههههههههههههههههههه", false),
+                                            ("https://example.com/a/very/long/path/without/any/spaces/that/should/still/wrap/inside/the/bubble?x=1", true),
+                                            ("Normal text then aloooooooooooooooooooooooooooooooooooooooooooooooooooooooongword then normal", false),
+                                        ];
                                         let plain: Vec<(&str, bool)> = match menu_kind {
+                                            "chat-showcase-long" => long_plain,
                                             "chat-showcase-intent" => intent,
                                             "chat-showcase-diacritics" => marks,
                                             _ => plain,
@@ -292,7 +315,11 @@ fn main() {
                                             }
                                         }
                                         let samples: &[(&str, FunkyStyle, bool)] =
-                                            if menu_kind.starts_with("chat-") { &[] } else { samples };
+                                            if menu_kind.starts_with("chat-") && menu_kind != "chat-showcase-long" {
+                                                &[]
+                                            } else {
+                                                samples
+                                            };
                                         for &(txt, style, is_me) in samples {
                                             let (k, enc) = style.encode(txt);
                                             let sender = if is_me { me } else { peer };
