@@ -1014,6 +1014,9 @@ impl Router {
         let Some((sk, _)) = &k.peer.sketch else { return false };
         let a = self.sketch.recency(tags);
         let b = crate::filter::recency(sk, tags);
+        if self.p.diag_focus_fresh && b != 0 {
+            return false;
+        }
         b < self.p.useful && b + self.p.focus_margin < a
     }
 

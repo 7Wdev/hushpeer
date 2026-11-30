@@ -39,6 +39,32 @@ fn line(name: &str, ms: &[Metrics], secs: f64) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("a1");
+    if cmd == "baselines" {
+        // check-6 diagnosis (a): the spike's epidemic and spray-and-wait (8 copies), ideal acks,
+        // 0 % online, on the sized trace and workload hp-route runs on
+        let devices: usize = arg(&args, "--devices").and_then(|s| s.parse().ok()).unwrap_or(2000);
+        let seeds: Vec<u64> = arg(&args, "--seeds").map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or(vec![1]);
+        let k = (devices as f64 / 200.0).sqrt();
+        for seed in seeds {
+            let c = Config::a1(seed, 0.05, 0.0, LinkMode::BtDevice, AckRule::Production);
+            let tr = hp_sim::model::trace_sized(seed, c.roam, devices, 2000.0 * k, c.steps);
+            let su = hp_sim::model::setup_sized(seed, &tr.home, 0.0, 400 * devices / 200, c.gen_until);
+            for (name, pr) in [("epidemic", hp_sim::baseline::Proto::Epidemic), ("spray-and-wait L=8", hp_sim::baseline::Proto::SprayWait(8))] {
+                let t = Instant::now();
+                let s = hp_sim::baseline::run(pr, &tr, &su.msgs);
+                println!(
+                    "{devices} devices, seed {seed}, {name:<20} delivered {}/{} = {:.1}%  median {:.1} min  tx/msg {:.1}  ({:.0} s)",
+                    s.delivered,
+                    s.msgs,
+                    100.0 * s.delivered as f64 / s.msgs as f64,
+                    s.median_min,
+                    s.tx as f64 / s.msgs as f64,
+                    t.elapsed().as_secs_f64()
+                );
+            }
+        }
+        return;
+    }
     if cmd == "scale" {
         // check 6: 2 000 devices at the A1 density (area scaled by √10), 4 000 messages
         let devices: usize = arg(&args, "--devices").and_then(|s| s.parse().ok()).unwrap_or(2000);
@@ -48,6 +74,11 @@ fn main() {
         c.area = 2000.0 * k;
         c.msgs = 400 * devices / 200;
         c.wire_tap = !args.iter().any(|a| a == "--no-tap");
+        c.diag_focus_margin = arg(&args, "--focus-margin").and_then(|s| s.parse().ok()).unwrap_or(0);
+        c.diag_focus_fresh = args.iter().any(|a| a == "--focus-fresh");
+        if c.diag_focus_margin != 0 || c.diag_focus_fresh {
+            println!("    DIAG focus margin {} only-fresh {}", c.diag_focus_margin, c.diag_focus_fresh);
+        }
         let t = Instant::now();
         let m = Sim::new(c).run();
         let secs = t.elapsed().as_secs_f64();
@@ -65,6 +96,43 @@ fn main() {
         );
         let cases: Vec<String> = m.tx_by_case.iter().map(|(k, v)| format!("{k} {:.2}", *v as f64 / m.msgs as f64)).collect();
         println!("    tx/case [{}]  run time {secs:.0} s", cases.join(", "));
+        let f = m.f_total.max(1) as f64;
+        println!(
+            "    focus: F transfers {}  revisit {} ({:.1}%)  straight back {} ({:.1}%)  to chosen mailbox {} ({:.2}%)  to any recipient mailbox {} ({:.2}%)  leaving 0 hops {}",
+            m.f_total,
+            m.f_revisit,
+            100.0 * m.f_revisit as f64 / f,
+            m.f_back,
+            100.0 * m.f_back as f64 / f,
+            m.f_to_chosen_mb,
+            100.0 * m.f_to_chosen_mb as f64 / f,
+            m.f_to_any_mb,
+            100.0 * m.f_to_any_mb as f64 / f,
+            m.f_hops_zero
+        );
+        let mut v: Vec<u32> = m.f_per_bundle.values().copied().collect();
+        v.sort_unstable();
+        let edges = [1u32, 2, 5, 10, 20, 30, 50, 100, 200, u32::MAX];
+        let mut hist = Vec::new();
+        let mut lo = 1u32;
+        for &e in &edges[1..] {
+            let c = v.iter().filter(|&&x| x >= lo && x < e).count();
+            hist.push(if e == u32::MAX { format!("{lo}+: {c}") } else { format!("{lo}-{}: {c}", e - 1) });
+            lo = e;
+        }
+        let pct = |q: f64| v.get(((v.len() as f64 * q) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0);
+        println!(
+            "    F per bundle (bundles with ≥1 F: {} of {} msgs): p50 {} p90 {} p99 {} max {}  [{}]",
+            v.len(),
+            m.msgs,
+            pct(0.5),
+            pct(0.9),
+            pct(0.99),
+            v.last().copied().unwrap_or(0),
+            hist.join(", ")
+        );
+        let hops: Vec<String> = m.hops_used.iter().map(|(h, c)| format!("({h}, {c})")).collect();
+        println!("    hops used by delivered copies [{}]", hops.join(", "));
         return;
     }
     if cmd == "check4" {

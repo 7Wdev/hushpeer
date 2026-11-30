@@ -356,7 +356,7 @@ Per conversation, items are sent in causal order; across conversations, by prior
 
 ## 16. What to verify in `hp-sim` (M2)
 
-1. A1 reproduced by the production `hp-route` code: ≥ 97% delivered at ≤ 35 transmissions per message with 0% online; ≥ 98% at ≤ 25 with 30% online.
+1. A1 reproduced by the production `hp-route` code: ≥ 97% delivered at ≤ 35 transmissions per message with 0% online; ≥ 98% at ≤ 27 with 30% online (relaxed from ≤ 25 by the owner, 2026-11-30, after M2 measured 99.5% at 26.4).
 2. §5 live reachability: false dead-ends below 5% of probes at 8 neighbours; horizon correctly collapses under saturation.
 3. §4.3 fairness: with a relay store full of strangers' bundles, the node's own messages still leave within the first half of a 10-second contact.
 4. §6 eviction never drops a message bundle while a symbol bundle of lower rank is stored.
