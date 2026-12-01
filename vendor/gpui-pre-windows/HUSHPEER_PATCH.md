@@ -104,7 +104,8 @@ isolates; nothing in this crate's code changed for it.
 - Test `pinned_bidi_levels_are_drawn_in_order`: shapes the lines `display_line` produces for the
   framed word, "iPhone 15" inside Arabic and "123عدي456", and asserts the left-to-right order of
   their glyphs. It also prints (`DWRITE-DIAG bidi`) how the same lines come out with isolates and
-  with embeddings, for the record.
+  with embeddings, for the record. Run 46727505419 (23/23): isolates b-word-e (as with no
+  controls), embeddings and pinned e-word-b; number and digits pinned in order.
 
 ## Status
 
