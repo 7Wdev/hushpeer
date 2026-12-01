@@ -561,24 +561,8 @@ pub(crate) fn wrap_lines(
     out
 }
 
-/// The direction mark that makes a line keep its paragraph's direction when the line is shaped
-/// on its own.
-pub(crate) fn direction_mark(paragraph_rtl: bool, line: &str) -> &'static str {
-    // Unicode skips isolated text when it looks for a paragraph's first letter, so a line whose
-    // letters are all inside isolates would fall back to left to right: right-to-left lines
-    // always get the mark, left-to-right lines whenever they hold right-to-left letters.
-    if paragraph_rtl {
-        "\u{200F}"
-    } else if bidi::contains_rtl(line) {
-        "\u{200E}"
-    } else {
-        ""
-    }
-}
-
-/// Shapes one line of `spec.text` (`range`), adding a direction mark when the line's own first
-/// strong character disagrees with the paragraph direction, so every line of a right-to-left
-/// paragraph is laid out right to left. Returns the shaped line and the length of the mark.
+/// Shapes one line of `spec.text` (`range`) as [`DisplayLine`] prepares it, in the paragraph's
+/// direction. Returns the shaped line and the mapping of its glyphs back to the text.
 fn shape_range(
     spec: &FxSpec,
     range: Range<usize>,
@@ -594,36 +578,35 @@ fn shape_range(
     (shaped, display)
 }
 
-/// A line as shaped for display: the paragraph's direction mark (when the line's first letter
-/// disagrees with it), then the line with isolates around embedded phrases, numbers and links
-/// (`hushpeer_core::bidi_intent::isolate_line`). Maps shaped glyph indices back to the line.
+/// A line as shaped for display (`hushpeer_core::bidi_intent::display_line`): embedded phrases,
+/// numbers, links and insertions inside words read in their own direction, with every run's
+/// bidi level pinned, so DirectWrite, CoreText and cosmic-text draw it in the same order. Maps
+/// shaped glyph indices back to the line.
 #[derive(Clone, Debug)]
 pub(crate) struct DisplayLine {
     pub text: SharedString,
-    mark_len: usize,
     isolated: bidi::Isolated,
 }
 
 impl DisplayLine {
     pub fn new(line: &str, paragraph_rtl: bool) -> Self {
-        let mark = direction_mark(paragraph_rtl, line);
-        let isolated = bidi::isolate_line(line, paragraph_rtl);
-        let text: SharedString = if mark.is_empty() && isolated.is_plain() {
+        let isolated = bidi::display_line(line, paragraph_rtl);
+        let text: SharedString = if isolated.is_plain() {
             SharedString::from(line.to_string())
         } else {
-            SharedString::from(format!("{mark}{}", isolated.text))
+            SharedString::from(isolated.text.clone())
         };
-        Self { text, mark_len: mark.len(), isolated }
+        Self { text, isolated }
     }
 
     /// Offset in the line of display offset `display` (a glyph's index).
     pub fn to_line(&self, display: usize) -> usize {
-        self.isolated.to_logical(display.saturating_sub(self.mark_len))
+        self.isolated.to_logical(display)
     }
 
     /// Display offset of line offset `line`.
     pub fn to_display(&self, line: usize) -> usize {
-        self.mark_len + self.isolated.to_display(line)
+        self.isolated.to_display(line)
     }
 }
 

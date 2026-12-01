@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-pub use hushpeer_core::bidi_intent::{Isolated, isolate_line, strong_direction};
+pub use hushpeer_core::bidi_intent::{Isolated, display_line, isolate_line, strong_direction};
 use hushpeer_core::bidi_intent::{
     direction_mark, explicit_direction, message_intents, message_intents_with, message_prior,
     paragraph_intent, paragraph_intent_with,

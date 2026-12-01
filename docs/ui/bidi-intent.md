@@ -136,7 +136,7 @@ Messages are resolved per paragraph; a short or letterless paragraph inherits th
 overall direction, and the conversation's recent direction breaks ties (weight 1.07 against 2.2
 for word balance), so "😂😂" or "10:30" in an Arabic chat aligns right.
 
-### 4. Isolation for display (`isolate_line`)
+### 4. Isolation for display (`isolate_line`, `display_line`)
 
 At display time only (stored text never changes), each line gets Unicode isolates:
 
@@ -165,13 +165,40 @@ At display time only (stored text never changes), each line gets Unicode isolate
   "3 iPhones"), which plain Unicode shows as "GB 5". Numbers in a run separated by single spaces
   (phone numbers) are never split.
 
-Each displayed line also starts with the paragraph's direction mark (RLM for RTL), because
-Unicode ignores isolated text when it looks for a paragraph's first letter.
-
 Checked with the `unicode-bidi` crate (the bidi engine of cosmic-text) on: the in-word insertion,
 the number insertion, versions, quantities, phone numbers, "iOS 18 beta", "hello 123 world" and
 "الiPhone"; see the tests `a_word_keeps_its_direction_around_an_insertion_of_the_other` and
 `numbers_stay_with_the_english_words_they_belong_to`.
+
+**Pinned levels: the same order on every engine** (`display_line`, round 9). Isolates say how a
+line should read, but not every engine follows them. On Windows, DirectWrite drew the owner's
+"كتابة عربي وانجليزي eعديb" as "b, the Arabic word, e", which is exactly what an engine that
+ignores isolates draws (the test `an_insertion_inside_a_word_reads_in_order_on_every_engine`
+reproduces it). Replacing isolates by the older embeddings (LRE/RLE/PDF) is not equivalent:
+it changed 14 of 1 032 lines, "123عدي456" among them. So Hushpeer resolves each line itself, with
+the Unicode Bidirectional Algorithm in the `unicode-bidi` crate (UAX #9 with isolates and the
+line rules; owner-approved dependency, already in the build through gpui-base and cosmic-text),
+and hands the engine each run of one level with that level pinned:
+
+- the line starts with the paragraph's mark (RLM or LRM), so its direction does not depend on its
+  first letter;
+- a run above the paragraph's level is wrapped in directional overrides up to its level, one
+  level at a time (RLO opens the next odd level, LRO the next even one), then as many PDFs;
+- a run at the paragraph's level is put between two marks of the paragraph's direction, so
+  spaces and punctuation in it cannot resolve the other way;
+- explicit formatting characters the text itself contains are replaced, for display only, by a
+  word joiner (same length, invisible, ignored by the algorithm), since their effect is already in
+  the resolved levels.
+
+With every character's direction and level fixed, an engine has nothing left to decide;
+overrides and marks have been part of the algorithm since its first version, so DirectWrite,
+CoreText and cosmic-text draw the same order. A line of one direction is left unchanged (with
+the mark only when its first letter would give the other direction). Measured: on 1 064 lines
+(the labelled messages and the display cases, every word-by-word typing state, both paragraph
+directions), the pinned line reads exactly as the isolated one, whether or not the engine follows
+isolates, and every offset maps there and back (`pinned_lines_read_the_same_as_isolated_ones_on_any_engine`).
+On Windows, `pinned_bidi_levels_are_drawn_in_order` in `vendor/gpui-pre-windows` asserts the
+order DirectWrite draws for the framed word, "iPhone 15" and "123عدي456".
 
 ### 5. The composer (`smart_input.rs`)
 
