@@ -91,8 +91,29 @@ At display time only (stored text never changes), each line gets Unicode isolate
   to the phrase's last word stays with it when the sentence continues, and stays the sentence's
   own at the paragraph end; brackets and Arabic/Hebrew punctuation always stay outside.
 
+- **words with an insertion of the other direction** (`framed_words`): a word (no spaces)
+  whose first and last letters or digits share a direction, with letters of the other direction
+  between them, keeps its outer direction, and each inner run is isolated in its own:
+  "eb" with an Arabic word typed between its letters shows e, the Arabic word, then b, in an
+  Arabic sentence too (Unicode alone swaps e and b); "123عدي456" keeps 123, then عدي, then 456
+  (without the inner isolate, Unicode turns 456 into an Arabic number that moves next to the
+  Arabic word); "عرebبي" stays an Arabic word inside English text. The phrase rules treat such a
+  word as one word of its outer direction. Words whose two ends differ ("عربيeb", "الiPhone",
+  "ב-Zoom") are a prefix or suffix, not an insertion, and keep the default order;
+- **numbers with the words they belong to**: a number right after a phrase of the other
+  direction joins it ("iPhone 15", "Windows 11", "Python 3.12" inside Arabic or Hebrew; "سورة 5"
+  inside English), as the Unicode algorithm itself would join them; inside Arabic or Hebrew, a
+  number right before an English word joins it as a quantity and its unit ("5 GB", "100 km",
+  "3 iPhones"), which plain Unicode shows as "GB 5". Numbers in a run separated by single spaces
+  (phone numbers) are never split.
+
 Each displayed line also starts with the paragraph's direction mark (RLM for RTL), because
 Unicode ignores isolated text when it looks for a paragraph's first letter.
+
+Checked with the `unicode-bidi` crate (the bidi engine of cosmic-text) on: the in-word insertion,
+the number insertion, versions, quantities, phone numbers, "iOS 18 beta", "hello 123 world" and
+"الiPhone"; see the tests `a_word_keeps_its_direction_around_an_insertion_of_the_other` and
+`numbers_stay_with_the_english_words_they_belong_to`.
 
 ### 4. The composer (`smart_input.rs`)
 
@@ -156,6 +177,12 @@ message.
   Uyghur, Dhivehi, Syriac, N'Ko) fall back to word balance.
 - The labelled set is small (86 messages) and written by the implementor; a larger, native-speaker
   labelled set would give a better estimate.
+- An Arabic word typed between two English words separated by spaces ("hello عربي world" inside
+  Arabic) keeps the default order (each English word on its own): from the text alone it cannot
+  be told apart from two separate English words in an Arabic sentence. Inside one word (no
+  spaces) the insertion is unambiguous and is handled.
+- A number after an English name inside Arabic always joins the name ("John 3 مرات" shows
+  "John 3"), as plain Unicode does; it cannot be told apart from "iPhone 15".
 - The composer cannot know the keyboard's language, so after spaces typed at a run boundary the
   caret assumes the run continues; the first letter typed in the other direction appears on the
   far side and the caret follows it.

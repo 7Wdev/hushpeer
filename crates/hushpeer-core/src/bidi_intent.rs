@@ -716,12 +716,26 @@ impl Isolated {
 ///   the phrase's last word stays with it when the sentence continues after it; at the end of
 ///   the paragraph it stays the sentence's own.
 pub fn isolate_line(text: &str, rtl: bool) -> Isolated {
-    let tokens = tokenize(text);
+    let raw = tokenize(text);
+    // Words with an insertion of the other direction keep their own direction, and the
+    // phrase rules below see each as one word of that direction.
+    let frames = framed_words(&raw);
+    let tokens = collapse_framed(raw, &frames);
     // (start, end, opener)
     let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
     let opposite = if rtl { TokenKind::LtrWord } else { TokenKind::RtlWord };
     let same = if rtl { TokenKind::RtlWord } else { TokenKind::LtrWord };
     let phrase_open = if rtl { LRI } else { RLI };
+    // A single number: not one of a run of numbers separated by single spaces (a phone number).
+    let single_space = |k: usize| tokens.get(k).is_some_and(|t| t.kind == TokenKind::Space && text[t.range.clone()] == *" ");
+    let is_number = |k: usize| tokens.get(k).is_some_and(|t| t.kind == TokenKind::Number);
+    let lone_number = |k: usize| {
+        is_number(k)
+            && !(single_space(k + 1) && is_number(k + 2))
+            && !(k >= 2 && single_space(k - 1) && is_number(k - 2))
+    };
+    // A number that starts the next phrase ("5 GB" inside Arabic: a quantity and its unit).
+    let mut phrase_start: Option<usize> = None;
 
     let mut i = 0;
     while i < tokens.len() {
@@ -738,6 +752,12 @@ pub fn isolate_line(text: &str, rtl: bool) -> Isolated {
                     }
                     j += 1;
                 }
+                // A number right after the phrase belongs to it ("iPhone 15", "Windows 11",
+                // "Python 3.12"), as the Unicode algorithm itself would show it.
+                if single_space(last_word + 1) && lone_number(last_word + 2) {
+                    last_word += 2;
+                }
+                let start = phrase_start.take().unwrap_or(t.range.start);
                 let mut end = tokens[last_word].range.end;
                 // Attached punctuation, kept inside when the sentence continues.
                 let mut k = last_word + 1;
@@ -759,7 +779,7 @@ pub fn isolate_line(text: &str, rtl: bool) -> Isolated {
                 if continues && k > last_word + 1 {
                     end = tokens[k - 1].range.end;
                 }
-                spans.push((t.range.start, end, phrase_open));
+                spans.push((start, end, phrase_open));
                 // Skip everything inside the phrase.
                 while i < tokens.len() && tokens[i].range.start < end {
                     i += 1;
@@ -770,6 +790,12 @@ pub fn isolate_line(text: &str, rtl: bool) -> Isolated {
                 let s = &text[t.range.clone()];
                 let opener = if s.starts_with('@') || s.starts_with('#') { FSI } else { LRI };
                 spans.push((t.range.start, t.range.end, opener));
+            }
+            TokenKind::Number if rtl && lone_number(i) && single_space(i + 1)
+                && tokens.get(i + 2).is_some_and(|n| n.kind == opposite) =>
+            {
+                // "5 GB", "3 iPhones": the number opens the phrase that follows it.
+                phrase_start = Some(t.range.start);
             }
             TokenKind::Number if rtl => {
                 // Join numbers separated by single spaces or dashes: "+972 50 123 4567".
@@ -793,23 +819,136 @@ pub fn isolate_line(text: &str, rtl: bool) -> Isolated {
         i += 1;
     }
 
+    // Inside each framed word, every run of the other direction is isolated in its own
+    // direction, so it can neither reorder the word around it nor turn the digits after it into
+    // Arabic-number runs ("123عدي456" keeps 123, then عدي, then 456).
+    for frame in &frames {
+        let opener = if frame.rtl { LRI } else { RLI };
+        for inner in &frame.inner {
+            spans.push((inner.start, inner.end, opener));
+        }
+    }
+
     if spans.is_empty() {
         return Isolated { text: text.to_string(), inserts: Vec::new() };
     }
-    let mut out = String::with_capacity(text.len() + spans.len() * 6);
-    let mut inserts = Vec::with_capacity(spans.len() * 2);
+    // Spans nest (an inner run inside a framed word, a framed word inside a phrase): insert
+    // every opener and closer in text order, closers first where one span ends and another
+    // starts.
+    let mut events: Vec<(usize, u8, &'static str)> = Vec::with_capacity(spans.len() * 2);
+    for &(start, end, opener) in &spans {
+        events.push((start, 1, opener));
+        events.push((end, 0, PDI));
+    }
+    events.sort_by_key(|&(at, order, _)| (at, order));
+    let mut out = String::with_capacity(text.len() + events.len() * 3);
+    let mut inserts = Vec::with_capacity(events.len());
     let mut cursor = 0;
-    for (start, end, opener) in spans {
-        out.push_str(&text[cursor..start]);
-        inserts.push((start, out.len(), opener.len()));
-        out.push_str(opener);
-        out.push_str(&text[start..end]);
-        inserts.push((end, out.len(), PDI.len()));
-        out.push_str(PDI);
-        cursor = end;
+    for (at, _, mark) in events {
+        out.push_str(&text[cursor..at]);
+        inserts.push((at, out.len(), mark.len()));
+        out.push_str(mark);
+        cursor = at;
     }
     out.push_str(&text[cursor..]);
     Isolated { text: out, inserts }
+}
+
+/// A word (no spaces) whose first and last letters or digits share a direction, with letters
+/// of the other direction between them: "eعربيb" (an Arabic word typed into "eb"),
+/// "123عدي456", "عرebبي". It is shown in its outer direction, with the inner runs in theirs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FramedWord {
+    /// From the word's first to its last letter or digit.
+    pub range: Range<usize>,
+    /// The outer direction (digits count as left to right).
+    pub rtl: bool,
+    /// The runs of the other direction inside it.
+    pub inner: Vec<Range<usize>>,
+}
+
+/// The framed words among `tokens` (see [`FramedWord`]).
+pub fn framed_words(tokens: &[Token]) -> Vec<FramedWord> {
+    let dir = |t: &Token| match t.kind {
+        TokenKind::RtlWord => Some(true),
+        TokenKind::LtrWord | TokenKind::Number => Some(false),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        // A word: tokens up to the next space (links and codes are handled on their own).
+        let mut j = i;
+        while j < tokens.len() && tokens[j].kind != TokenKind::Space {
+            j += 1;
+        }
+        let word = &tokens[i..j];
+        i = j + 1;
+        if word.iter().any(|t| t.kind == TokenKind::Technical) {
+            continue;
+        }
+        let ends: Vec<usize> = (0..word.len()).filter(|&k| dir(&word[k]).is_some()).collect();
+        let (Some(&first), Some(&last)) = (ends.first(), ends.last()) else {
+            continue;
+        };
+        let outer = dir(&word[first]);
+        if first == last || outer != dir(&word[last]) {
+            continue;
+        }
+        let rtl = outer == Some(true);
+        // Inner runs of the other direction's letters (digits inside a word read as part of it).
+        let other = if rtl { TokenKind::LtrWord } else { TokenKind::RtlWord };
+        let mut inner: Vec<Range<usize>> = Vec::new();
+        let mut k = first + 1;
+        while k < last {
+            if word[k].kind == other {
+                let start = word[k].range.start;
+                let mut end = word[k].range.end;
+                let mut m = k + 1;
+                // One run across punctuation between letters of that direction ("e-عر-بي-b").
+                while m < last && (word[m].kind == other || word[m].kind == TokenKind::Punct) {
+                    if word[m].kind == other {
+                        end = word[m].range.end;
+                    }
+                    m += 1;
+                }
+                inner.push(start..end);
+                k = m;
+            } else {
+                k += 1;
+            }
+        }
+        if !inner.is_empty() {
+            out.push(FramedWord { range: word[first].range.start..word[last].range.end, rtl, inner });
+        }
+    }
+    out
+}
+
+/// `tokens` with each framed word replaced by one word token of its outer direction.
+fn collapse_framed(tokens: Vec<Token>, frames: &[FramedWord]) -> Vec<Token> {
+    if frames.is_empty() {
+        return tokens;
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut f = 0;
+    for t in tokens {
+        while f < frames.len() && frames[f].range.end <= t.range.start {
+            f += 1;
+        }
+        match frames.get(f) {
+            Some(frame) if frame.range.start <= t.range.start && t.range.end <= frame.range.end => {
+                if t.range.start == frame.range.start {
+                    out.push(Token {
+                        range: frame.range.clone(),
+                        kind: if frame.rtl { TokenKind::RtlWord } else { TokenKind::LtrWord },
+                    });
+                }
+            }
+            _ => out.push(t),
+        }
+    }
+    out
 }
 
 /// UAX #9 baseline: the first strong letter's direction (left to right when none).
@@ -946,5 +1085,89 @@ mod tests {
         assert_eq!(normalize_rtl("إِلَى"), normalize_rtl("الي"));
         assert!(is_rtl_function("فِي"));
         assert!(is_rtl_function("אֶת") || is_rtl_function("את"));
+    }
+
+    /// Display text with the controls spelled out.
+    fn shown(text: &str, rtl: bool) -> String {
+        isolate_line(text, rtl)
+            .text
+            .replace(LRI, "<L>")
+            .replace(RLI, "<R>")
+            .replace(FSI, "<F>")
+            .replace(PDI, "</>")
+    }
+
+    #[test]
+    fn a_word_keeps_its_direction_around_an_insertion_of_the_other() {
+        // "eb" with an Arabic word typed between its letters, in an Arabic sentence: the word
+        // stays left to right (e, then the Arabic word, then b), the Arabic inside it right to
+        // left.
+        assert_eq!(shown("كتابة eعربيb سهل", true), "كتابة <L>e<R>عربي</>b</> سهل");
+        // Digits: 123, then عدي, then 456 (the inner isolate keeps 456 an ordinary number).
+        assert_eq!(shown("رقم 123عدي456 هنا", true), "رقم <L>123<R>عدي</>456</> هنا");
+        assert_eq!(shown("23عدي456", true), "<L>23<R>عدي</>456</>");
+        // An Arabic word with English typed into it, in an English sentence.
+        assert_eq!(shown("the word عرebبي here", false), "the word <R>عر<L>eb</>بي</> here");
+        // In a sentence of the word's own direction only the inner run is isolated.
+        assert_eq!(shown("type eعربيb now", false), "type e<R>عربي</>b now");
+        // Punctuation between the inserted letters stays with them; edge punctuation outside.
+        assert_eq!(shown("(eعر-بيb)", true), "(<L>e<R>عر-بي</>b</>)");
+    }
+
+    #[test]
+    fn a_framed_word_is_one_word_of_an_english_phrase() {
+        // The phrase is not cut at the Arabic letters inside "eعربيb".
+        assert_eq!(
+            shown("قال hello eعربيb world ثم", true),
+            "قال <L>hello e<R>عربي</>b world</> ثم"
+        );
+    }
+
+    #[test]
+    fn mixed_words_that_are_not_framed_are_unchanged() {
+        // Different directions at the two ends: a prefix or suffix, not an insertion.
+        for (text, rtl) in [("هذا عربيeb جيد", true), ("اشتريت الiPhone", true), ("Zoom ב-Zoom", true), ("عربي123", true)] {
+            let frames = framed_words(&tokenize(text));
+            assert!(frames.is_empty(), "{text}: {frames:?}");
+            let _ = shown(text, rtl);
+        }
+    }
+
+    #[test]
+    fn offsets_map_through_nested_isolates() {
+        for (text, rtl) in [("كتابة eعربيb سهل", true), ("رقم 123عدي456 هنا", true), ("قال hello eعربيb world ثم", true)] {
+            let iso = isolate_line(text, rtl);
+            let mut last = 0;
+            for (i, _) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+                let d = iso.to_display(i);
+                assert!(d >= last, "{text}: display offsets go backwards at {i}");
+                assert!(iso.text.is_char_boundary(d));
+                assert_eq!(iso.to_logical(d), i, "{text}: round trip at {i}");
+                last = d;
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_stay_with_the_english_words_they_belong_to() {
+        // Versions after a name, as the Unicode algorithm itself would join them.
+        assert_eq!(shown("اشتريت iPhone 15 امس", true), "اشتريت <L>iPhone 15</> امس");
+        assert_eq!(shown("على Windows 11 ما اشتغل", true), "على <L>Windows 11</> ما اشتغل");
+        assert_eq!(shown("نسخة Python 3.12 جديدة", true), "نسخة <L>Python 3.12</> جديدة");
+        assert_eq!(shown("קניתי iPhone 15 אתמול", true), "קניתי <L>iPhone 15</> אתמול");
+        // A quantity before its unit.
+        assert_eq!(shown("ارسل لي 5 GB بسرعة", true), "ارسل لي <L>5 GB</> بسرعة");
+        assert_eq!(shown("المسافة 100 km تقريبا", true), "المسافة <L>100 km</> تقريبا");
+        // Phone numbers are never split to join a word.
+        assert_eq!(
+            shown("رقمي +972 50 123 4567 الان", true),
+            "رقمي <L>+972 50 123 4567</> الان"
+        );
+        assert_eq!(
+            shown("WhatsApp +972 50 123 4567 الان", true),
+            "<L>WhatsApp</> <L>+972 50 123 4567</> الان"
+        );
+        // In an English sentence, a number after an Arabic phrase reads with it.
+        assert_eq!(shown("the verse سورة 5 says", false), "the verse <R>سورة 5</> says");
     }
 }
