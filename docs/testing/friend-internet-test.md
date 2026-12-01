@@ -31,6 +31,11 @@ A zip, `hushpeer-friend-test.zip`, containing:
   - That the owner's PC will see the friend's public IP address. This is inherent to a direct connection.
   - How to undo the firewall rule afterwards (one command).
 
+**Alternative (owner, 2026-12-01): the friend's own AI agent runs it from the repo.**
+- The friend clones the repo, and their coding agent follows a prompt that the orchestrator writes at C3. The prompt is stored in this file when ready.
+- The friend's PC then needs the Rust toolchain, plus CMake and NASM for aws-lc-rs. The zip avoids all of that, so it remains the simpler path.
+- Either way, the agent must not change crate code, and it reports `result.json` only.
+
 The friend runs `run-test.cmd`, with the owner's PC running at the same time, and sends `result.json` back. The owner puts it in `docs/reports/friend-run-<date>.json`.
 
 ## Cases
