@@ -107,6 +107,19 @@ isolates; nothing in this crate's code changed for it.
   with embeddings, for the record. Run 46727505419 (23/23): isolates b-word-e (as with no
   controls), embeddings and pinned e-word-b; number and digits pinned in order.
 
+## Sixth change: Real-time DX11 backdrop Gaussian blur for frosted pills (2026-12-01)
+
+Added a GPU backdrop blur pass in `src/directx_renderer.rs` + `backdrop_blur_shader` in
+`src/shaders.hlsl`. Activated exclusively when a `LinearGradient` quad carries a sentinel angle
+`<= -20000.0` (zero ABI change):
+
+- `DirectXRenderer::draw_quads` detects blur quads, copies only their padded bounding box from the
+  current `render_target` into a lazily-allocated `backdrop_texture` via `CopySubresourceRegion`,
+  and binds its SRV + clamp-to-edge linear sampler to `quad_fragment`.
+- `backdrop_blur_shader` runs a 33-tap 3-ring isotropic Gaussian kernel with hardware bilinear
+  filtering, subtle chroma vibrancy lift (`colors[1].percentage`), strokeless frosted tint overlay
+  (`colors[0].color`), and Bayer 4x4 dithering.
+
 ## Status
 
 Type-checked with `cargo check -p gpui-pre-windows --target x86_64-pc-windows-msvc --tests` on
