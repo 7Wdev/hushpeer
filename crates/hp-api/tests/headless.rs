@@ -177,3 +177,87 @@ fn a_carried_bundle_survives_the_relays_restart() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+/// M3 spec §10.6, PC part (run by hand on an idle machine:
+/// `cargo test -p hp-api --release --test headless bench -- --ignored --nocapture`):
+/// send cost (commits and engine time per `SendText`), message latency (100 each way, loopback),
+/// node start-up with an existing account (to `Started`, to the first link).
+#[test]
+#[ignore]
+fn bench_node_pc() {
+    let (da, db) = (tmp("ba"), tmp("bb"));
+    let mut a = start_peers(&da, 47211, &[]);
+    let mut b = start_peers(&db, 47212, &[47211]);
+    for (n, name) in [(&mut a, "A"), (&mut b, "B")] {
+        n.wait(30, "Started", |e| matches!(e, Event::Started { .. }).then_some(()));
+        n.tx.send(Command::CreateAccount { display_name: name.into() });
+        n.wait(60, "AccountReady", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link });
+    let cb = b.wait(120, "contact B", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
+    let ca = a.wait(120, "contact A", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
+    std::thread::sleep(Duration::from_secs(10));
+    let stats = |n: &mut N| {
+        n.tx.send(Command::Stats);
+        n.wait(10, "Stats", |e| if let Event::Stats { commits, busy_us, .. } = e { Some((*commits, *busy_us)) } else { None })
+    };
+    // send cost: one SendText at a time, each waited for until stored (queued)
+    let (c0, b0) = stats(&mut a);
+    let mut to_queued = Vec::new();
+    for i in 0..50 {
+        let t = Instant::now();
+        a.tx.send(Command::SendText { conv: ca, text: format!("cost {i}"), reply_to: None, preview: None });
+        a.wait(30, "queued", |e| matches!(e, Event::MessageChanged { item, .. } if item.from_me && item.text == format!("cost {i}")).then_some(()));
+        to_queued.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (c1, b1) = stats(&mut a);
+    to_queued.sort_by(|x, y| x.total_cmp(y));
+    eprintln!(
+        "send cost: {:.2} commits per SendText (all engine commits in the window, incl. receipts and acks), engine time {:.2} ms per SendText, SendText -> queued p50 {:.1} ms p95 {:.1} ms",
+        f64::from(c1 - c0) / 50.0,
+        (b1 - b0) as f64 / 50_000.0,
+        to_queued[25],
+        to_queued[47]
+    );
+    // latency, 100 each way
+    std::thread::sleep(Duration::from_secs(10));
+    latency(&mut a, &mut b, ca, "A->B");
+    latency(&mut b, &mut a, cb, "B->A");
+    // start-up with an existing account
+    a.stop();
+    let t = Instant::now();
+    let mut a = start_peers(&da, 47211, &[47212]);
+    a.wait(60, "Started", |e| matches!(e, Event::Started { .. }).then_some(()));
+    let t_started = t.elapsed();
+    a.wait(60, "first link", |e| matches!(e, Event::LinkStateChanged { lan_links } if *lan_links > 0).then_some(()));
+    eprintln!("start-up (existing account, passphrase vault): Started after {:.0} ms, first link after {:.0} ms", t_started.as_secs_f64() * 1000.0, t.elapsed().as_secs_f64() * 1000.0);
+    a.stop();
+    b.stop();
+    let _ = std::fs::remove_dir_all(&da);
+    let _ = std::fs::remove_dir_all(&db);
+}
+
+fn latency(src: &mut N, dst: &mut N, conv: hp_api::ConvId, dir: &str) {
+    let mut sent = std::collections::HashMap::new();
+    for i in 0..100 {
+        let text = format!("{dir} {i}");
+        sent.insert(text.clone(), Instant::now());
+        src.tx.send(Command::SendText { conv, text, reply_to: None, preview: None });
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut lat = Vec::new();
+    let end = Instant::now() + Duration::from_secs(300);
+    while lat.len() < 100 && Instant::now() < end {
+        if let Some(Event::MessageReceived { item, .. }) = dst.rx.recv_timeout(Duration::from_millis(100))
+            && let Some(t) = sent.remove(&item.text)
+        {
+            lat.push(t.elapsed().as_secs_f64());
+        }
+    }
+    lat.sort_by(|x, y| x.total_cmp(y));
+    let p = |q: f64| lat.get(((lat.len() as f64 * q) as usize).min(lat.len().saturating_sub(1))).copied().unwrap_or(f64::NAN);
+    eprintln!("latency {dir} (loopback): {} received, p50 {:.2} s, p95 {:.2} s, max {:.2} s", lat.len(), p(0.5), p(0.95), p(1.0));
+    std::thread::sleep(Duration::from_secs(10));
+}

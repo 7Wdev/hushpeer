@@ -178,6 +178,8 @@ pub(crate) struct Engine {
     /// Crash-point counters (main commits, relay commits, BundlesBuilt) and the stop flag.
     crash_n: [u32; 3],
     crashed: bool,
+    /// Engine time spent in iterations, µs (benchmarks).
+    busy_us: u64,
 }
 
 /// Stage trace for debugging (`HP_NODE_TRACE=1`): stages and counts only, never keys, tags,
@@ -214,7 +216,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), live: None, crash_n: [0; 3], crashed: false }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), live: None, crash_n: [0; 3], crashed: false, busy_us: 0 }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt) and
@@ -265,6 +267,7 @@ impl Engine {
                 }
             }
             let mut stop = false;
+            let t0 = std::time::Instant::now();
             for i in batch {
                 if matches!(i, EngineInput::Command(_, Command::Shutdown)) {
                     stop = true;
@@ -278,6 +281,7 @@ impl Engine {
             if !self.crashed {
                 self.commit_and_release();
             }
+            self.busy_us += t0.elapsed().as_micros() as u64;
             if self.crashed {
                 // a kill: no further writes, no clean shutdown (the runtime drops the sockets)
                 return;
@@ -881,7 +885,7 @@ impl Engine {
             }
             Command::Stats => {
                 let outbox: i64 = live.store.conn().query_row("SELECT count(*) FROM outbox", [], |r| r.get(0)).unwrap_or(0);
-                let _ = self.ev.send(Event::Stats { outbox: outbox as u32, built: live.stats_built, flow_sent: live.stats_flow });
+                let _ = self.ev.send(Event::Stats { outbox: outbox as u32, built: live.stats_built, flow_sent: live.stats_flow, commits: self.crash_n[0], busy_us: self.busy_us });
             }
             Command::LoadMessages { conv, limit } => {
                 let items = live.messages(&conv.0, limit);

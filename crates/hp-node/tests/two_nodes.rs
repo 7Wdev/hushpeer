@@ -133,7 +133,7 @@ fn contacts(pa: u16, pb: u16, seed: u64) -> (Node, Node, ConvId, ConvId) {
 fn stats(n: &mut Node) -> (u32, u64, u64) {
     n.log.clear();
     n.tx.send(Command::Stats);
-    n.wait(10, "stats", |e| if let Event::Stats { outbox, built, flow_sent } = e { Some((*outbox, *built, *flow_sent)) } else { None })
+    n.wait(10, "stats", |e| if let Event::Stats { outbox, built, flow_sent, .. } = e { Some((*outbox, *built, *flow_sent)) } else { None })
 }
 
 #[test]
