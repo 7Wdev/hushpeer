@@ -234,6 +234,25 @@ Hushpeer finds islands from three kinds of knowledge, strongest first:
    "hello عربي world" an island. Only lines with letters of both directions are laid out again
    when the memory changes (`bidi::context_fingerprint`).
 
+**Numbers follow the language being typed** (`typed_number_island`, round 11). A digit has no
+direction of its own, so where it goes depends on the language being typed, which only the
+composer knows: the **typing direction** is that of the last letter typed, or, after the keyboard
+layout changes and before a letter is typed with it, the layout's (`bidi::keyboard_rtl` reads
+GPUI's `keyboard_layout()`: a Windows layout id such as "00000401" by its language, a macOS input
+source or a Linux layout by name; `SmartInput` follows `on_keyboard_layout_change`). A number
+typed right after a word of the typing direction belongs to that word and reads on from it, on
+its side: "7" typed with the Arabic keyboard after "عربي" inside "df5عربي6df" goes on the Arabic
+word's left, not into "6df" (the owner's report); "5" typed after "عربي" in an English sentence
+goes on its left with the Arabic keyboard, on its right with the English one. When the number
+does not already land there (`screen_order` says where every character lands), the word (from
+its first letter, or the island it already ends) and the number become an island of the typing
+direction, which later digits and separators extend ("7", "78", "7.5"). Only numbers follow the
+keyboard; sentence punctuation stays the sentence's (section 4).
+
+Typing the other language **inside one token** (a word, number, code or tag) of the other
+direction is an insertion even with no letter after it: "#4|2" at the end of a line makes
+"item #4…2" an island, so the tag keeps its direction instead of turning with its first letter.
+
 **Islands travel with the message** (`serialize`, `extract`). On send, each island becomes a
 Unicode isolate (LRI or RLI ... PDI) around the phrase, so every reader, on any device and in
 any app that follows isolates, sees what the writer saw; editing the message gets the bare text
@@ -268,7 +287,11 @@ in the phrase's order, a number with the word it belongs to ("iPhone 15", "5 GB"
 their own order, the same picture on engines with and without isolate support, every offset
 mapped there and back. Result: 0 problems in 9 363 lines and 3 786 insertions (after fixing the
 three faults it found: segments of other-direction letters inside links and tags, islands cut
-through a number, pinning merging runs an isolate separated). Cost, release build: 9.1 µs per
+through a number, pinning merging runs an isolate separated). Then, after each insertion inside
+a word, a number typed in the inserted language and the sentence continued: 1 780 cases, each
+checked that the number reads on from the inserted word and for everything above: 0 problems
+(after fixing three faults: a crash on a multi-byte last character, islands dropped by the next
+edit when they held only digits, and a tag that turned with its first letter). Cost, release build: 9.1 µs per
 line for the whole display pipeline (2.4 µs for `isolate_line` alone), paid only when a line is
 laid out anew.
 

@@ -27,7 +27,7 @@ use crate::bidi_intent::{
     Isolated, TokenKind, is_ltr_function, is_rtl_function, isolate_line, normalize_rtl, pin_levels,
     strong_direction, word_tokens,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
@@ -210,23 +210,47 @@ pub fn insertion_island(text: &str, at: usize, inserted: &str, paragraph_rtl: bo
     if typed != context {
         return None;
     }
-    // The nearest letters on both sides must be of the other direction.
-    let left = text[lo..at].char_indices().rev().find_map(|(i, c)| strong_direction(c).map(|d| (lo + i, d)))?;
-    let right = text[at..hi].char_indices().find_map(|(i, c)| strong_direction(c).map(|d| (at + i, d)))?;
-    if left.1 == context || right.1 == context {
+    // Inside a phrase of the other direction: the nearest letters on both sides are of the
+    // other direction, or the caret is inside one token (a word, number, code or tag) of it
+    // ("#4|2" at the end of a line, with no letter after it).
+    let left = text[lo..at].char_indices().rev().find_map(|(i, c)| strong_direction(c).map(|d| (lo + i, d)));
+    let right = text[at..hi].char_indices().find_map(|(i, c)| strong_direction(c).map(|d| (at + i, d)));
+    let token = crate::bidi_intent::tokenize(&text[lo..hi]).into_iter().find(|t| {
+        lo + t.range.start < at && at < lo + t.range.end && !matches!(t.kind, TokenKind::Space | TokenKind::Punct)
+    });
+    let token_other = token.as_ref().is_some_and(|t| {
+        let s = &text[lo + t.range.start..lo + t.range.end];
+        let direction = match t.kind {
+            TokenKind::RtlWord => true,
+            TokenKind::Technical if s.starts_with('@') || s.starts_with('#') => s.chars().find_map(strong_direction).unwrap_or(false),
+            _ => s.chars().any(|c| strong_direction(c) == Some(true)) && !s.chars().any(|c| strong_direction(c) == Some(false)),
+        };
+        direction != context
+    });
+    let around = left.is_some_and(|l| l.1 != context) && right.is_some_and(|r| r.1 != context);
+    if !around && !token_other {
         return None;
     }
+    let (left_at, right_at) = match (&token, around) {
+        (_, true) => (left.map_or(at, |l| l.0), right.map_or(at, |r| r.0)),
+        (Some(t), false) => {
+            // The token's last character (a whole character, not its last byte).
+            let last = text[..lo + t.range.end].char_indices().next_back().map_or(lo + t.range.start, |(i, _)| i);
+            (lo + t.range.start, last)
+        }
+        (None, false) => return None,
+    };
     // The phrase: out to the nearest letters of the context's direction, trimmed to letters,
     // digits and their marks.
-    let start = text[lo..left.0]
+    let start = text[lo..left_at]
         .char_indices()
         .rev()
         .find(|&(_, c)| strong_direction(c) == Some(context))
         .map_or(lo, |(i, c)| lo + i + c.len_utf8());
-    let end = text[right.0..hi]
+    let end = text[right_at..hi]
         .char_indices()
         .find(|&(_, c)| strong_direction(c) == Some(context))
-        .map_or(hi, |(i, _)| right.0 + i);
+        .map_or(hi, |(i, _)| right_at + i);
     let word_char = |c: char| c.is_alphanumeric() || crate::bidi_intent::is_combining_mark(c);
     let start = text[start..end].char_indices().find(|&(_, c)| word_char(c)).map_or(start, |(i, _)| start + i);
     let end = text[start..end].char_indices().rev().find(|&(_, c)| word_char(c)).map_or(end, |(i, c)| start + i + c.len_utf8());
@@ -255,7 +279,8 @@ pub fn insertion_island(text: &str, at: usize, inserted: &str, paragraph_rtl: bo
 /// Moves `islands` through an edit that replaced `replaced` (in the text before it) with
 /// `inserted_len` bytes; `text` is the text after it. An insertion strictly inside an island
 /// grows it, one at either end stays outside it; a deletion shrinks it. Islands left with
-/// nothing of the other direction inside (the insertion deleted) or empty are dropped.
+/// nothing inside that reads another way (letters of the other direction, or digits) or empty
+/// are dropped.
 pub fn adjust_islands(islands: &mut Vec<Island>, text: &str, replaced: Range<usize>, inserted_len: usize) {
     let removed = replaced.len();
     let at = replaced.start;
@@ -282,8 +307,129 @@ pub fn adjust_islands(islands: &mut Vec<Island>, text: &str, replaced: Range<usi
             && i.range.end <= text.len()
             && text.is_char_boundary(i.range.start)
             && text.is_char_boundary(i.range.end)
-            && text[i.range.clone()].chars().any(|c| strong_direction(c) == Some(!i.rtl))
+            // Something that reads another way is still inside: letters of the other direction,
+            // or digits (a number typed in the island's language).
+            && text[i.range.clone()].chars().any(|c| strong_direction(c) == Some(!i.rtl) || c.is_numeric())
     });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Numbers in the language being typed.
+// ---------------------------------------------------------------------------------------------
+
+/// Where each character of `text` (one line, by byte offset) lands on screen, counted from the
+/// left, when it is shown with `islands` in a paragraph of direction `rtl`.
+pub fn screen_order(text: &str, rtl: bool, islands: &[Island], memory: Option<&PhraseMemory>) -> HashMap<usize, usize> {
+    let display = display_line_with(text, rtl, islands, memory);
+    let info = unicode_bidi::BidiInfo::new(
+        &display.text,
+        Some(if rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() }),
+    );
+    let Some(para) = info.paragraphs.first() else {
+        return HashMap::new();
+    };
+    let levels = info.reordered_levels_per_char(para, para.range.clone());
+    let order = unicode_bidi::BidiInfo::reorder_visual(&levels);
+    let starts: Vec<usize> = display.text.char_indices().map(|(i, _)| i).collect();
+    let content: HashMap<usize, usize> = text.char_indices().map(|(i, _)| (display.to_display(i), i)).collect();
+    let mut out = HashMap::new();
+    for &k in &order {
+        if let Some(offset) = starts.get(k).and_then(|d| content.get(d)) {
+            out.insert(*offset, out.len());
+        }
+    }
+    out
+}
+
+/// A digit, or a sign or separator of a number.
+fn is_number_char(c: char) -> bool {
+    c.is_numeric() || matches!(c, '.' | ',' | ':' | '/' | '-' | '+' | '%' | '٪' | '٫' | '٬')
+}
+
+/// The island that makes a number just typed (`typed`, in `text`) read on from the word before
+/// it in the language being typed (`typing_rtl`: the keyboard's, or that of the last letter
+/// typed), when it would not otherwise.
+///
+/// "7" typed with an Arabic keyboard right after "عربي" inside "df5عربي6df" belongs to the
+/// Arabic word, on its left; by Unicode alone it joins "6df" on its right. The word (from its
+/// first letter, or from the island it already ends) and the number become an island of the
+/// typing direction. `None` when the number already lands on the word's reading side, when it
+/// does not follow a word of the typing direction directly, or when an island would not help.
+pub fn typed_number_island(
+    text: &str,
+    paragraph_rtl: bool,
+    islands: &[Island],
+    memory: Option<&PhraseMemory>,
+    typed: Range<usize>,
+    typing_rtl: bool,
+) -> Option<Island> {
+    let typed_text = text.get(typed.clone())?;
+    if typed_text.is_empty() || !typed_text.chars().all(is_number_char) {
+        return None;
+    }
+    let lo = text[..typed.start].rfind('\n').map_or(0, |i| i + 1);
+    let hi = text[typed.end..].find('\n').map_or(text.len(), |i| typed.end + i);
+    // The number so far (digits typed before this one included), then the word it follows.
+    let number_start = text[lo..typed.start]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_number_char(c))
+        .last()
+        .map_or(typed.start, |(i, _)| lo + i);
+    if !text[number_start..typed.end].chars().any(char::is_numeric) {
+        return None;
+    }
+    let anchor_end = number_start;
+    let mut anchor = text[lo..anchor_end].char_indices().rev().find(|&(_, c)| !crate::bidi_intent::is_combining_mark(c));
+    let (a, letter) = anchor.take().map(|(i, c)| (lo + i, c))?;
+    if strong_direction(letter) != Some(typing_rtl) {
+        return None;
+    }
+    let para = &text[lo..hi];
+    let local = |i: &Island| Island { range: i.range.start - lo..i.range.end - lo, rtl: i.rtl };
+    let in_para: Vec<Island> =
+        islands.iter().filter(|i| lo <= i.range.start && i.range.end <= hi).map(local).collect();
+    // Whether the number sits right next to the word, on its reading side.
+    let attached = |islands: &[Island]| -> bool {
+        let order = screen_order(para, paragraph_rtl, islands, memory);
+        let ranks = |r: Range<usize>| -> Option<Vec<usize>> {
+            para[r.clone()].char_indices().map(|(i, _)| order.get(&(r.start + i)).copied()).collect()
+        };
+        let (Some(word), Some(mut number)) = (ranks(a - lo..anchor_end - lo), ranks(number_start - lo..typed.end - lo)) else {
+            return false;
+        };
+        number.sort_unstable();
+        let contiguous = number.windows(2).all(|w| w[1] == w[0] + 1);
+        let (lo_w, hi_w) = (word.iter().min().copied().unwrap_or(0), word.iter().max().copied().unwrap_or(0));
+        contiguous
+            && if typing_rtl {
+                number.last().is_some_and(|&n| n + 1 == lo_w)
+            } else {
+                number.first().is_some_and(|&n| n == hi_w + 1)
+            }
+    };
+    if attached(&in_para) {
+        return None;
+    }
+    // The word: back over letters of the typing direction and their marks, or the island of
+    // that direction it already ends.
+    let existing = islands
+        .iter()
+        .filter(|i| i.rtl == typing_rtl && i.range.start <= a && (i.range.end == anchor_end || i.range.end == typed.start))
+        .min_by_key(|i| i.range.start);
+    let start = match existing {
+        Some(i) => i.range.start,
+        None => text[lo..a]
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| strong_direction(c) == Some(typing_rtl) || crate::bidi_intent::is_combining_mark(c))
+            .last()
+            .map_or(a, |(i, _)| lo + i),
+    };
+    let island = Island { range: start..typed.end, rtl: typing_rtl };
+    let mut trial: Vec<Island> = in_para.into_iter().filter(|i| !(i.rtl == typing_rtl && i.range.start == start - lo)).collect();
+    trial.push(local(&island));
+    attached(&trial).then_some(island)
 }
 
 // ---------------------------------------------------------------------------------------------

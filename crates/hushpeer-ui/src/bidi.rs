@@ -209,6 +209,31 @@ fn strip_with(personal: &Personal, text: &str, prior: f32) -> (String, Option<bo
     (out, forced)
 }
 
+/// The direction of a keyboard layout, from the id and name the platform gives it (`None` when
+/// unknown): a Windows layout id ("00000401") by its language, a macOS input source
+/// ("com.apple.keylayout.Arabic") or a Linux layout ("ara", "Hebrew") by name.
+pub fn keyboard_rtl(id: &str, name: &str) -> Option<bool> {
+    let both = format!("{id} {name}").to_lowercase();
+    if both.trim().is_empty() || both.contains("unknown") {
+        return None;
+    }
+    // Windows: the language is the low 10 bits of the layout id's low word.
+    if id.len() == 8
+        && let Ok(klid) = u32::from_str_radix(id, 16)
+    {
+        // Arabic, Hebrew, Urdu, Persian, Yiddish, Sindhi, Syriac, Pashto, Dhivehi, Uyghur, Dari,
+        // Central Kurdish.
+        return Some(matches!(klid & 0x3FF, 0x01 | 0x0D | 0x20 | 0x29 | 0x3D | 0x59 | 0x5A | 0x63 | 0x65 | 0x80 | 0x8C | 0x92));
+    }
+    const NAMES: &[&str] = &[
+        "arab", "hebrew", "persian", "farsi", "urdu", "pashto", "sorani", "uyghur", "sindhi", "dhivehi", "thaana",
+        "syriac", "yiddish", "dari",
+    ];
+    const CODES: &[&str] = &["ara", "il", "ir", "pk", "af", "syc", "mv", "iq"];
+    let words: Vec<&str> = both.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    Some(NAMES.iter().any(|n| both.contains(n)) || words.iter().any(|w| CODES.contains(w)))
+}
+
 /// True when `s` contains any right-to-left letter.
 pub fn contains_rtl(s: &str) -> bool {
     s.chars().any(|c| strong_direction(c) == Some(true))
@@ -255,6 +280,26 @@ mod tests {
         // A paragraph with no letters carries no mark.
         assert_eq!(prepare_with(&mut personal, "🎉🎉", Some(true), 0.0), "🎉🎉");
         assert_eq!(directions_with(&fresh, "a\nب", Some(false), 0.0), vec![false, false]);
+    }
+
+    #[test]
+    fn keyboard_layouts_say_their_direction() {
+        // Windows layout ids.
+        assert_eq!(keyboard_rtl("00000401", "Arabic (101)"), Some(true));
+        assert_eq!(keyboard_rtl("00010401", "Arabic (102)"), Some(true));
+        assert_eq!(keyboard_rtl("0000040D", "Hebrew"), Some(true));
+        assert_eq!(keyboard_rtl("00000429", "Persian"), Some(true));
+        assert_eq!(keyboard_rtl("00000420", "Urdu"), Some(true));
+        assert_eq!(keyboard_rtl("00000409", "US"), Some(false));
+        assert_eq!(keyboard_rtl("0000040C", "French"), Some(false));
+        // macOS input sources and Linux layouts.
+        assert_eq!(keyboard_rtl("com.apple.keylayout.Arabic-QWERTY", "Arabic - QWERTY"), Some(true));
+        assert_eq!(keyboard_rtl("com.apple.keylayout.Hebrew", "Hebrew"), Some(true));
+        assert_eq!(keyboard_rtl("com.apple.keylayout.ABC", "ABC"), Some(false));
+        assert_eq!(keyboard_rtl("ara", "ara"), Some(true));
+        assert_eq!(keyboard_rtl("us", "English (US)"), Some(false));
+        assert_eq!(keyboard_rtl("unknown", "unknown"), None);
+        assert_eq!(keyboard_rtl("", ""), None);
     }
 
     #[test]
