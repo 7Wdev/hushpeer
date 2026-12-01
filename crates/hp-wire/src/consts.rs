@@ -156,6 +156,9 @@ pub const MANIFEST_MAX_REVOKED: u8 = 32;
 pub const PRESENCE_REPUBLISH: Duration = secs(45 * MIN);
 /// DHT knock slot (HLD §7.3).
 pub const KNOCK_SLOT: Duration = secs(10 * MIN);
+/// Fast DHT knock poll (owner decision, M4 C2): while the device has an open invite of its own
+/// or the app is in the foreground, unless metered, Paused or in battery saver.
+pub const KNOCK_POLL_FAST: Duration = secs(3);
 /// DHT knock poll interval (HLD §7.3).
 pub const KNOCK_POLL: Duration = secs(30);
 /// Minimum anchors (HLD §7.4).
@@ -485,6 +488,17 @@ pub const XNONCE_LEN: usize = 24;
 pub const PRESENCE_SEALED_LEN: usize = 2 + XNONCE_LEN + PRESENCE_PLAIN_LEN + AEAD_TAG_LEN;
 /// Anchor entry in a presence record: endpoint ‖ relay node key.
 pub const PRESENCE_ANCHOR_LEN: usize = ENDPOINT_LEN + 32;
+/// M4 §5: the net channel's message format version (first byte of every net message).
+pub const NET_VERSION: u8 = 1;
+/// M4 §8: tags per `Register` / `Registered` / `Unregister` message.
+pub const REGISTER_MAX: u32 = 20;
+/// M4 §8: largest sealed invite bundle carried by `CacheBundle` / `BundleReply`.
+pub const INVITE_BUNDLE_MAX: usize = 6_144;
+/// M4 §4.5: the punch request's plaintext, fixed size: `n` u8 ‖ 3 × candidate `Endpoint`
+/// (unused ones zero) ‖ the initiator's `node_key` 32 ‖ nonce 16 ‖ timestamp u64.
+pub const PUNCH_PLAIN_LEN: usize = 1 + 3 * ENDPOINT_LEN + 32 + 16 + 8;
+/// `PunchRequest.sealed`: nonce ‖ XChaCha20-Poly1305(plain) ‖ tag.
+pub const PUNCH_SEALED_LEN: usize = XNONCE_LEN + PUNCH_PLAIN_LEN + AEAD_TAG_LEN;
 
 /// Mailbox slots per epoch row of an invite bundle (`MAILBOXES_MAX`).
 pub const INVITE_MBOX_SLOTS: usize = MAILBOXES_MAX as usize;

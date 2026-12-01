@@ -539,6 +539,69 @@ float4 rambler_wave_shader(PreparedBackground prepared, Background background, B
     return float4(final_rgb, 1.0);
 }
 
+// Hushpeer patch: real-time GPU Gaussian backdrop blur shader (Google Android 16 / M3E frosted glass).
+// Activated exclusively when a LinearGradient carries sentinel angle <= -20000.0:
+//   radius_px  = clamp(-20000.0 - angle, 2.0, 48.0)  (physical pixel Gaussian blur radius)
+//   color0     = translucent frosted tint overlay (sRGB RGBA, zero border stroke)
+//   colors[1].percentage = saturation vibrancy multiplier (e.g. 1.16)
+// DirectXRenderer snapshots the live render target sub-region into `t_sprite` (slot 0) before drawing.
+float4 backdrop_blur_shader(PreparedBackground prepared, Background background, float2 position) {
+    float radius = clamp(-20000.0 - background.gradient_angle_or_pattern_height, 2.0, 48.0);
+    float2 tex_size;
+    t_sprite.GetDimensions(tex_size.x, tex_size.y);
+    float2 inv_size = 1.0 / max(tex_size, float2(1.0, 1.0));
+    float2 uv_min = 0.5 * inv_size;
+    float2 uv_max = 1.0 - 0.5 * inv_size;
+
+    // 33-tap 3-ring isotropic Gaussian kernel (center + 8 + 12 + 12) with hardware bilinear filtering
+    static const float SIGMA = 0.50;
+    static const float W0 = 1.0;
+    static const float R1 = 0.30;
+    static const float W1 = 0.8352702; // exp(-(0.30^2)/(2*0.50^2))
+    static const float R2 = 0.62;
+    static const float W2 = 0.4635675; // exp(-(0.62^2)/(2*0.50^2))
+    static const float R3 = 0.96;
+    static const float W3 = 0.1583084; // exp(-(0.96^2)/(2*0.50^2))
+
+    float3 acc = t_sprite.SampleLevel(s_sprite, clamp(position * inv_size, uv_min, uv_max), 0).rgb * W0;
+    float w_sum = W0;
+
+    [unroll]
+    for (int i = 0; i < 8; ++i) {
+        float ang = float(i) * (6.2831853 / 8.0);
+        float2 off = float2(cos(ang), sin(ang)) * (radius * R1);
+        acc += t_sprite.SampleLevel(s_sprite, clamp((position + off) * inv_size, uv_min, uv_max), 0).rgb * W1;
+        w_sum += W1;
+    }
+    [unroll]
+    for (int j = 0; j < 12; ++j) {
+        float ang = float(j) * (6.2831853 / 12.0) + (3.14159265 / 12.0);
+        float2 off = float2(cos(ang), sin(ang)) * (radius * R2);
+        acc += t_sprite.SampleLevel(s_sprite, clamp((position + off) * inv_size, uv_min, uv_max), 0).rgb * W2;
+        w_sum += W2;
+    }
+    [unroll]
+    for (int k = 0; k < 12; ++k) {
+        float ang = float(k) * (6.2831853 / 12.0) + (3.14159265 / 6.0);
+        float2 off = float2(cos(ang), sin(ang)) * (radius * R3);
+        acc += t_sprite.SampleLevel(s_sprite, clamp((position + off) * inv_size, uv_min, uv_max), 0).rgb * W3;
+        w_sum += W3;
+    }
+
+    float3 blurred = acc / w_sum;
+
+    // Subtle vibrancy preservation so frosted glass over photos & Rambler wave stays rich, never muddy
+    float sat = clamp(background.colors[1].percentage, 0.85, 1.45);
+    float lum = dot(blurred, GRAYSCALE_FACTORS);
+    blurred = saturate(lerp(float3(lum, lum, lum), blurred, sat));
+
+    // Blend strokeless translucent frosted tint over the live blurred backdrop
+    float4 tint = prepared.color0;
+    float3 out_rgb = lerp(blurred, tint.rgb, saturate(tint.a));
+    float dither = dither_offset(position) * (0.9 / 255.0);
+    return float4(saturate(out_rgb + dither), 1.0);
+}
+
 float4 background_color(PreparedBackground prepared, Background background, Bounds bounds,
                         float2 position) {
     float4 color = prepared.color0;
@@ -548,6 +611,10 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
 
     switch (prepared.tag) {
         case 1: {
+            // Hushpeer patch: real GPU backdrop Gaussian blur sentinel (must precede Rambler check)
+            if (background.gradient_angle_or_pattern_height <= -20000.0) {
+                return backdrop_blur_shader(prepared, background, position);
+            }
             // Hushpeer patch: Google Rambler GPU wave-blur + halftone shader sentinel
             if (background.gradient_angle_or_pattern_height <= -10000.0) {
                 return rambler_wave_shader(prepared, background, bounds, position);

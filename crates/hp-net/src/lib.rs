@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dht;
 pub mod hook;
+pub mod knock;
 pub mod nat;
 pub mod node;
 pub mod portmap;

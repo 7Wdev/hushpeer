@@ -447,6 +447,130 @@ fn main() {
                                             app.select_conversation(dm_id, window, cx);
                                         }
                                     }
+                                    "media-playing" => {
+                                        app.mobile_in_chat = true;
+                                        let mut found_vid = None;
+                                        let mut found_vid_idx = None;
+                                        let mut found_voice = None;
+                                        if let Some(c) = app.store.conv(app.active_conv) {
+                                            for (idx, m) in c.messages.iter().enumerate().rev() {
+                                                let raw = app.store.arena.get(m.text_span());
+                                                if let Some((att, _)) =
+                                                    hushpeer_core::AttachmentData::decode(m.kind(), raw)
+                                                {
+                                                    match att {
+                                                        hushpeer_core::AttachmentData::Video {
+                                                            duration_sec,
+                                                            ..
+                                                        } if found_vid.is_none() => {
+                                                            found_vid =
+                                                                Some((m.msg_id(), duration_sec));
+                                                            found_vid_idx = Some(idx);
+                                                        }
+                                                        hushpeer_core::AttachmentData::Voice {
+                                                            duration_sec,
+                                                            ..
+                                                        } if found_voice.is_none() => {
+                                                            found_voice =
+                                                                Some((m.msg_id(), duration_sec));
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(vidx) = found_vid_idx {
+                                            app.jump_to_message_index(vidx.saturating_sub(1), cx);
+                                        }
+                                        if let Some((mid, dur)) = found_vid {
+                                            app.seek_video_playback(mid, dur, 0.44, cx);
+                                        }
+                                        if let Some((mid, dur)) = found_voice {
+                                            app.seek_voice_playback(mid, dur, 0.48, cx);
+                                        }
+                                    }
+                                    "media-video-idle" => {
+                                        app.mobile_in_chat = true;
+                                        let vid_idx = app.store.conv(app.active_conv).and_then(|c| {
+                                            c.messages.iter().enumerate().rev().find_map(|(idx, m)| {
+                                                let raw = app.store.arena.get(m.text_span());
+                                                matches!(
+                                                    hushpeer_core::AttachmentData::decode(m.kind(), raw),
+                                                    Some((hushpeer_core::AttachmentData::Video { .. }, _))
+                                                )
+                                                .then_some(idx)
+                                            })
+                                        });
+                                        if let Some(vidx) = vid_idx {
+                                            app.jump_to_message_index(vidx.saturating_sub(1), cx);
+                                        }
+                                    }
+                                    "lightbox-photo" => {
+                                        app.mobile_in_chat = true;
+                                        let photo_found = app
+                                            .store
+                                            .convs
+                                            .iter()
+                                            .flat_map(|c| c.messages.iter().rev())
+                                            .find_map(|m| {
+                                                let raw = app.store.arena.get(m.text_span());
+                                                hushpeer_core::AttachmentData::decode(m.kind(), raw)
+                                                    .and_then(|(att, _)| match att {
+                                                        hushpeer_core::AttachmentData::Photo {
+                                                            path,
+                                                            name,
+                                                            size_label,
+                                                        } => Some((
+                                                            m.msg_id(),
+                                                            hushpeer_ui::app::LightboxMedia::Photo {
+                                                                path,
+                                                                name,
+                                                                size_label,
+                                                                is_out: m.is_outgoing(),
+                                                            },
+                                                        )),
+                                                        _ => None,
+                                                    })
+                                            });
+                                        if let Some((mid, media)) = photo_found {
+                                            app.open_media_lightbox(mid, media, cx);
+                                            app.set_lightbox_zoom(1.75, cx);
+                                        }
+                                    }
+                                    "lightbox-video" => {
+                                        app.mobile_in_chat = true;
+                                        let video_found = app
+                                            .store
+                                            .convs
+                                            .iter()
+                                            .flat_map(|c| c.messages.iter().rev())
+                                            .find_map(|m| {
+                                                let raw = app.store.arena.get(m.text_span());
+                                                hushpeer_core::AttachmentData::decode(m.kind(), raw)
+                                                    .and_then(|(att, _)| match att {
+                                                        hushpeer_core::AttachmentData::Video {
+                                                            path,
+                                                            name,
+                                                            size_label,
+                                                            duration_sec,
+                                                        } => Some((
+                                                            m.msg_id(),
+                                                            duration_sec,
+                                                            hushpeer_ui::app::LightboxMedia::Video {
+                                                                path,
+                                                                name,
+                                                                size_label,
+                                                                duration_sec,
+                                                            },
+                                                        )),
+                                                        _ => None,
+                                                    })
+                                            });
+                                        if let Some((mid, dur, media)) = video_found {
+                                            app.seek_video_playback(mid, dur, 0.42, cx);
+                                            app.open_media_lightbox(mid, media, cx);
+                                        }
+                                    }
                                     "send-jelly" => {
                                         app.composer_state.update(cx, |s, cx| {
                                             s.set_value("hi", window, cx);

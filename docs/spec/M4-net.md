@@ -201,7 +201,7 @@ The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
 - **Infohash:** `IH_knock(dev, slot) = BLAKE3(LABEL_KNOCK ‖ addr_key ‖ device_id ‖ slot_be8)[..20]`, with `slot = unix_s / KNOCK_SLOT` (10 min).
 - **For invites:** `invite_knock = KDF(seed, "knock")[..20]` (HLD §5.3).
 - **Initiator:** announces on the target's `IH_knock` for the current slot (and the next one in the last minute of a slot), then sends QUIC Initials to the target's presence candidates every 500 ms for 35 s.
-- **Target:** while reachable, polls `get_peers(own IH_knock)` every `KNOCK_POLL` (30 s), and also on network change and right after start-up. For each new announcer address it sends punch datagrams for `PUNCH_WINDOW` (5 s) and accepts the initiator's Initial.
+- **Target:** while reachable, polls `get_peers(own IH_knock)` every `KNOCK_POLL` (30 s; `KNOCK_POLL_FAST` = 3 s while an own invite is open or in the foreground, unless metered, Paused or in battery saver, §8), and also on network change and right after start-up. For each new announcer address it sends punch datagrams for `PUNCH_WINDOW` (5 s) and accepts the initiator's Initial.
 - **S1:** the announce-to-learn step worked on the live DHT in 1.3–8.2 s. The punch itself is proven in the sim (N1).
 
 ### 4.5 Punch signalling (tier 3)
@@ -239,7 +239,7 @@ The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
 Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`**, with the same part header (channel, `msg_type`, `msg_seq`, `part`, `parts`), so long messages span frames.
 - `NET_VERSION = 1` is the first byte of every net message body.
 - Unknown types are ignored; a malformed known type closes the link with `FrameError` (M3 rule).
-- Endpoints use M0's `Endpoint` (family u8, address 16 B, port u16 = 19 B).
+- Endpoints use M0's `Endpoint`: address 16 B (IPv4 as IPv4-mapped IPv6) ‖ port u16 = **18 B**. (Corrected at C2; this line said "family u8 ‖ 16 B ‖ port = 19 B".)
 
 | type | name | direction | body after the version byte |
 |---|---|---|---|
@@ -251,14 +251,14 @@ Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`
 | 0x06 | `FetchBundle` | any → anchor | `invite_tag` 8 |
 | 0x07 | `BundleReply` | anchor → any | `invite_tag` 8, `found` u8, then (if found) `len` u16 and the bytes |
 | 0x08 | `DropBundle` | client → anchor | `invite_tag` 8 (revocation) |
-| 0x09 | `PunchRequest` | A → anchor | `target` 32, `len` u16, `sealed` (§4.5) |
-| 0x0A | `PunchForward` | anchor → B | `observed` Endpoint 19, `len` u16, `sealed` |
+| 0x09 | `PunchRequest` | A → anchor | `target` 32, `len` u16 (= `PUNCH_SEALED_LEN`, 151: the plaintext has a fixed layout, `PUNCH_PLAIN_LEN` = 111), `sealed` (§4.5) |
+| 0x0A | `PunchForward` | anchor → B | `observed` Endpoint 18, `len` u16 (= `PUNCH_SEALED_LEN`, 151), `sealed` |
 | 0x0B | `RelayOpen` | A → anchor | `circuit_id` u32, `target` 32 |
 | 0x0C | `RelayIncoming` | anchor → B | `circuit_id` u32 |
 | 0x0D | `RelayAccept` | B → anchor → A | `circuit_id` u32 |
 | 0x0E | `RelayClose` | any | `circuit_id` u32, `reason` u8 (0 done, 1 refused, 2 cap, 3 gone) |
-| 0x0F | `ProbeRequest` | device → peer | `nonce` 16, `target` Endpoint 19 |
-| 0x10 | `ProbeAsk` | peer → other peer | `nonce` 16, `target` Endpoint 19 |
+| 0x0F | `ProbeRequest` | device → peer | `nonce` 16, `target` Endpoint 18 |
+| 0x10 | `ProbeAsk` | peer → other peer | `nonce` 16, `target` Endpoint 18 |
 | 0x11 | `ProbeDone` | peer → device | `nonce` 16, `sent` u8 |
 
 - **Flow frames** (§4.7) use the M3 `Frame::Flow` body with a 1-byte `flow_type` (0x01 open, 0x02 data, 0x03 resume, 0x04 end).
@@ -371,6 +371,7 @@ So that "the block survives phrase recovery" can be tested:
 | `NODE_KEY_ROTATION_INTERNET` | 24 h | HLD §7.1 |
 | `ANCHOR_KEEPALIVE_WIFI` / `_MOBILE` | 25 s / 55 s | HLD §7.4 |
 | `KNOCK_SLOT` / `KNOCK_POLL` | 10 min / 30 s | HLD §17 |
+| `KNOCK_POLL_FAST` | 3 s | **Owner decision (2026-12-01, C2):** the knock and invite-knock polls run every 3 s while the device has an open invite of its own or the app is in the foreground (`hp-api` `Command::Foreground(bool)`; `hp-cli` counts as foreground). Otherwise, and always on a metered network, when Paused or in battery saver, `KNOCK_POLL` (30 s). |
 | `PUNCH_WINDOW` | 5 s | HLD §17 |
 | `PRESENCE_EPOCH` / `PRESENCE_REPUBLISH` | 6 h / 45 min | HLD §17 |
 | `PORTMAP_LEASE` | 2 h | new |
@@ -607,3 +608,48 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
   - the silent-node failure (1 run of 10 since the fix; the heartbeat will show whether the actor stops or never gets its contacts);
   - the reflexive address is read only until first known, so it is not refreshed on a network change. Needed for the gym run.
 - **Not built:** tiers 3–5, the knock, anchors, invites over the internet, IPv6 sockets, last-known endpoints (P3), the 24 h internet identity rotation, NAT class in presence (sent as `Unknown`).
+
+### 14.3 Tier 4 (the knock), single-use invites over the internet, re-link speed (2026-12-01)
+
+- **Knock (§4.4):** `hp-net::knock` (infohash, slots, punch datagram) with the new label `hushpeer/v1/net/knock` (`NET_KNOCK`, approved in §8).
+  - *Initiator:* announces on the target's infohash (the current slot, plus the next in the slot's last minute), then starts a QUIC connection every 500 ms for 35 s; the first that reaches the presence `node_key` is attached.
+  - *Target:* polls its own infohash (current and previous slot) every `KNOCK_POLL`, at start-up and on a network change. Each new announcer gets 1 252 B random punch datagrams every 200 ms for `PUNCH_WINDOW` (never starting with `d`, so the DHT hook does not take them for KRPC).
+  - *Race:* the knock runs beside tiers 1 and 2 and holds nothing back. The unverified mapped ports wait only for tier 1 and IPv6 (N9 is an ordering within tier 2). An address that is also a mapped port is dialed as the mapped port. Race unit tests: 6.
+  - *Live:* signalling works on the live DHT (announcer found, punches sent). Between two nodes behind the **same** home router no dial succeeded (2/2 runs, `--no-portmap`): the router does not hairpin dynamic NAT entries. The knock can be proven only across two networks: the friend's PC, the gym phone, or the NAT simulator. The S1 spike already showed it across providers (17/20, median 5.9 s, `docs/spikes/dht-punch.md`).
+- **Single-use invites over the internet (§6.2, the `invite_knock` part):**
+  - The engine gives the node the `invite_knock` of every open single-use invite (`hp-identity::account::invite_knock`) and of every single-use invite being joined.
+  - The node announces on each, every 5 min, with the **mapped port** when it has one (otherwise the implied port), and polls each every `KNOCK_POLL` and when the set changes.
+  - Each address found (not its own) is punched and dialed with any key accepted, at most once per 2 min. The invite exchange authenticates.
+  - The link then carries the M3 invite flow unchanged.
+  - Reusable invites have no knock (§6.2). Anchors, `CacheBundle` and the DHT invite items are not built yet.
+  - **Live, PC, two `hp-cli`, `--internet --no-discovery`, no address given:** contact made in 9.9–16.3 s after `OpenInvite` (11 runs). Then both restart, re-link through presence and the race, and deliver 20/20 each way, every run.
+- **Re-link after a simultaneous restart.** A contact's previous presence record (dead `node_key` and port) is often what the first lookup returns. Three changes:
+  - lookups follow `PRESENCE_LOOKUP_RETRY` while unlinked, whatever they found (the counter resets on a link);
+  - a record with a new `node_key` restarts the race;
+  - a failed dial brings the next lookup forward.
+  - PC re-link: 8.2 / 16.2 / 12.2 s (it was 34–39 s).
+- **Other fixes:**
+  - presence is republished only when its material changed (the engine resends it on every contact or invite change, which republished every few seconds), compared with `subtle`;
+  - the `net: contacts announced …, with address keys …, with manifest …` trace line;
+  - the test driver waits 10 s before restarting, because the joiner receives the inviter's manifest last, and a joiner stopped before it arrives has no device to look up.
+
+### 14.4 Net channel wire, the `DhtApi` trait, `hp-netsim`, the NAT matrix without a relay (2026-12-01)
+
+- **Net channel** (`hp-wire::net`): see §5 (corrected to 18 B endpoints and the fixed `PUNCH_SEALED_LEN` = 151).
+  - Tests `tests/net_wire.rs` (4); golden vectors `net_*.hex` (18); fuzz target `net_msg` (the WSL run is pending).
+- **`hp-net::dht::DhtApi`** (§2.1): `bootstrapped`, `public_v4`, `local_port`, `announce`, `get_peers`, `put_mutable`, `get_mutable_first` (the first item a predicate accepts, so a presence lookup still returns at the first record that opens: live 20/20, median 292 ms), `send_datagram`.
+  - Implemented for `n0_mainline::Dht`.
+  - The internet node is generic over it: `node::start_with(dht, port, socket, …)`; `node::start` builds the production pair.
+  - The node's clock is the runtime's: the wall clock read once, plus tokio's elapsed time. So in the simulator (paused tokio clock) lookups, slots and timeouts follow simulated time.
+- **`crates/hp-netsim`** (§9.1, N1):
+  - Realms (the internet, or inside a NAT; NATs nest for CGNAT).
+  - RFC 4787 NAT boxes: mapping EIM, ADM, APDM; filtering EIF, ADF, APDF; hairpin; lifetime.
+  - `SimSocket` implements `quinn::AsyncUdpSocket`, so real quinn and the M3 envelope run unchanged.
+  - `SimDht`: every operation is a packet from the node's socket to the DHT's public address, so it opens the same NAT mapping QUIC then uses, and records the observed address (BEP-5) as a real DHT does.
+  - 20 ms per packet one way; tokio paused clock.
+  - Not yet: IPv6 hosts and firewalls; relays (tier 3/5).
+- **NAT matrix without a relay** (`hp-netsim/tests/matrix.rs`; no port mappings or IPv6 in the sim, so the knock is the only path). Kinds: no NAT, full cone, address-restricted, port-restricted, symmetric, CGNAT (port-restricted home NAT inside a port-restricted carrier NAT, no hairpin).
+  - *Expected outcome* (RFC 4787 reasoning, checked by the test): a knock from X reaches Y when Y's mapping is endpoint-independent (its reflexive address holds toward X), and Y's filter admits X's packets after Y punched X's announced address. That is always for full cone, by IP for address-restricted, and by IP and port (so only if X's mapping is endpoint-independent) for port-restricted and CGNAT.
+  - *Both know each other* (21 pairs): **all match**. Every pair connects through the knock in 0.5–3.5 s simulated (requirement ≤ 40 s), except symmetric↔symmetric, symmetric↔port-restricted and symmetric↔CGNAT, which need tier 5. When both race, their simultaneous Initials open the NATs; the punch is not needed.
+  - *One-sided* (only A knows B; 36 directions): **all match**; connected in 0.5–6.5 s.
+  - **Mutation check:** with the target's punch disabled, the 16 directions into address-restricted, port-restricted and CGNAT targets fail, as they must. So the harness detects a broken punch.

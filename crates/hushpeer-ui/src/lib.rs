@@ -16,6 +16,7 @@ pub mod fx_text;
 pub mod info_drawer;
 pub mod layout_cache;
 pub mod lru_strings;
+pub mod media_lightbox;
 pub mod mic_meter;
 pub mod paragraph;
 pub mod perf_spans;
@@ -29,6 +30,28 @@ pub mod timeline;
 pub use app::HushpeerApp;
 pub use gpui_kit_material::icons::Assets;
 pub use theme_state::ThemeController;
+
+/// Real-time GPU frosted backdrop Gaussian blur background (strokeless Google M3 Expressive glass).
+/// On Windows, activates `backdrop_blur_shader` in `vendor/gpui-pre-windows/src/shaders.hlsl`
+/// via sentinel `LinearGradient` angle `<= -20000.0`, sampling and blurring the live framebuffer
+/// directly behind the element at native display VSync Hz. Falls back to solid translucent `tint`
+/// on non-Windows platforms.
+pub fn backdrop_blur_bg(tint: gpui::Rgba, logical_blur_px: f32, scale_factor: f32) -> gpui::Background {
+    #[cfg(target_os = "windows")]
+    {
+        let physical_radius = (logical_blur_px * scale_factor.max(1.0)).clamp(2.0, 48.0);
+        gpui::linear_gradient(
+            -20000.0 - physical_radius,
+            gpui::linear_color_stop(tint, 0.0),
+            gpui::linear_color_stop(tint, 1.18),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (logical_blur_px, scale_factor);
+        tint.into()
+    }
+}
 
 use gpui::{AnyElement, App, FontWeight, HighlightStyle, Image, ImageFormat, IntoElement, SharedString, StyledText};
 use gpui_kit_material::theme;

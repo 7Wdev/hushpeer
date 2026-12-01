@@ -6,7 +6,10 @@
 //!   Horizontal Swipe-to-Reply with M3E spring snapback, Hover quick-actions pill
 //! - Authentic M3 Expressive (`m3e`) spring entrance animations on new messages, typing dots, and popovers.
 
-use crate::app::{ContextMenuSnapshot, HushpeerApp, VOICE_PLAYBACK_SPEEDS, voice_speed_label};
+use crate::app::{
+    ContextMenuSnapshot, HushpeerApp, LightboxMedia, ScrubTarget, VOICE_PLAYBACK_SPEEDS,
+    voice_speed_label,
+};
 use crate::avatar::{render_header_constellation, render_tonal_avatar};
 use crate::frame_pace;
 use crate::funky_type;
@@ -18,7 +21,7 @@ use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken, Spring};
 use gpui_kit_material::prelude::*;
-use gpui_kit_material::shapes::morph_path;
+use gpui_kit_material::shapes::{MaterialShape, ShapeKind, morph_path};
 use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{
@@ -1597,7 +1600,9 @@ fn render_message_item(
         heart_burst_seq,
         voice_pb,
         voice_speed_idx,
-        is_video_playing,
+        video_pb,
+        scrub_voice_dragging,
+        scrub_video_dragging,
     ) = {
         let app = view.read(cx);
         let Some(conv) = app.store.conv(conv_id) else {
@@ -1685,7 +1690,25 @@ fn render_message_item(
                 let elapsed_sec = ((elapsed_ms / 1000.0).floor() as u16).min(pb.duration_sec);
                 (pb.playing, progress, elapsed_sec, elapsed_ms / 1000.0)
             });
-        let is_video_playing = app.playing_video_msg == Some(msg.msg_id());
+        let video_pb = app
+            .video_playback
+            .as_ref()
+            .filter(|vp| vp.msg_id == msg.msg_id())
+            .map(|vp| {
+                let total_ms = (vp.duration_sec.max(1) as f32) * 1000.0;
+                let elapsed_ms = vp.live_elapsed_ms();
+                let progress = (elapsed_ms / total_ms).clamp(0.0, 1.0);
+                let elapsed_sec = ((elapsed_ms / 1000.0).floor() as u16).min(vp.duration_sec);
+                (vp.playing, progress, elapsed_sec, elapsed_ms / 1000.0)
+            });
+        let scrub_voice_dragging = matches!(
+            app.active_scrub_drag.map(|d| d.target),
+            Some(ScrubTarget::Voice { msg_id: id, .. }) if id == msg.msg_id()
+        );
+        let scrub_video_dragging = matches!(
+            app.active_scrub_drag.map(|d| d.target),
+            Some(ScrubTarget::Video { msg_id: id, .. }) if id == msg.msg_id()
+        );
 
         (
             msg,
@@ -1704,7 +1727,9 @@ fn render_message_item(
             heart_burst_seq,
             voice_pb,
             voice_speed_idx,
-            is_video_playing,
+            video_pb,
+            scrub_voice_dragging,
+            scrub_video_dragging,
         )
     };
 
@@ -2086,10 +2111,14 @@ fn render_message_item(
     let embedded_meta: Option<AnyElement> = embed_meta_in_attachment.then(|| {
         if is_visual_media && !has_att_caption {
             div()
-                .px(px(7.5))
+                .px(px(8.0))
                 .py(px(2.5))
                 .rounded_full()
-                .bg(gpui::black().opacity(0.56))
+                .bg(crate::backdrop_blur_bg(
+                    rgba(0x1e212a58).into(),
+                    16.0,
+                    window.scale_factor(),
+                ))
                 .child(build_meta_row(meta_stamp_fg, should_animate_enter))
                 .into_any_element()
         } else {
@@ -2108,7 +2137,9 @@ fn render_message_item(
             is_out,
             voice_pb,
             voice_speed_idx,
-            is_video_playing,
+            video_pb,
+            scrub_voice_dragging,
+            scrub_video_dragging,
             media_inner_w,
             bubble_text_fg,
             embedded_meta,
@@ -2637,7 +2668,7 @@ fn maybe_animate_entrance(
     .into_any_element()
 }
 
-fn clean_media_title(raw_name: &str) -> String {
+pub(crate) fn clean_media_title(raw_name: &str) -> String {
     let base = raw_name
         .rsplit_once('.')
         .map_or(raw_name, |(stem, _)| stem);
@@ -2669,7 +2700,7 @@ fn rounded_rect_y_bounds(lx: f32, w: f32, h: f32, r: f32) -> (f32, f32) {
 /// Hardware-accelerated Material 3 Expressive editorial artwork canvas for illustrative photos:
 /// Soft layered tonal hills, glowing ambient horizon bloom, and a luminous spring-curve spline —
 /// 100% clipped to concentric `16dp` rounded corners with zero clunky icon-in-a-box placeholders.
-fn render_editorial_photo_canvas(msg_id: MsgId, is_out: bool) -> AnyElement {
+pub(crate) fn render_editorial_photo_canvas(msg_id: MsgId, is_out: bool) -> AnyElement {
     let seed = msg_id.0;
     let p_col = color(ColorRole::PRIMARY);
     let t_col = color(ColorRole::TERTIARY);
@@ -2826,7 +2857,7 @@ fn render_editorial_photo_canvas(msg_id: MsgId, is_out: bool) -> AnyElement {
 }
 
 /// Atmospheric GPU-painted cinema stage backdrop for video bubbles (zero clunky outline box).
-fn render_cinema_video_canvas(msg_id: MsgId, is_playing: bool) -> AnyElement {
+pub(crate) fn render_cinema_video_canvas(msg_id: MsgId, is_playing: bool) -> AnyElement {
     let p_col = color(ColorRole::PRIMARY);
     let t_col = color(ColorRole::TERTIARY);
     let bg_top = blend(rgb(0x0d0b15).into(), color(ColorRole::TERTIARY_CONTAINER), 0.16);
@@ -2938,15 +2969,256 @@ fn render_cinema_video_canvas(msg_id: MsgId, is_playing: bool) -> AnyElement {
     }
 }
 
-/// High-density 38-bar GPU-painted Material 3 Expressive audio waveform with
-/// Catmull-Rom smooth amplitude interpolation, glowing live playhead thumb,
-/// and interactive click-to-seek coordinate tracking.
+/// Material 3 Expressive draggable wavy video progress scrubber:
+/// - Left (played): smooth sinusoidal wave with analytical uniform normal thickness and
+///   rounded end-caps, springing flat when paused and rippling gently while playing.
+/// - Center: tall vertical rounded-pill handle separated by crisp 6.5dp stop-gaps on both sides
+///   (widening with a soft tonal halo while actively dragged).
+/// - Right (unplayed): clean straight rounded track.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_m3e_wavy_video_scrubber(
+    id_prefix: &'static str,
+    msg_id: MsgId,
+    duration_sec: u16,
+    is_playing: bool,
+    progress: f32,
+    live_elapsed_sec: f32,
+    is_dragging: bool,
+    scrubber_h: f32,
+    view: Entity<HushpeerApp>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let raw_p = color(ColorRole::PRIMARY);
+    let luma = 0.2126 * raw_p.r + 0.7152 * raw_p.g + 0.0722 * raw_p.b;
+    // Ensure luminous, vibrant wave contrast on dark video frames in both dark and light themes.
+    let wave_col = if luma < 0.56 {
+        blend(raw_p, rgb(0xffffff).into(), (0.72 - luma).clamp(0.22, 0.62))
+    } else {
+        raw_p
+    };
+    let track_col = gpui::white().opacity(0.32);
+
+    // M3E FastSpatial spring flattens the played wave smoothly when paused and lifts it when playing/scrubbing.
+    let wave_target = if is_playing {
+        1.0_f32
+    } else if is_dragging {
+        0.72_f32
+    } else {
+        0.0_f32
+    };
+    let wave_amp_t = motion::token_value(
+        (id_prefix, msg_id.0),
+        wave_target,
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.15);
+
+    let scrub_bounds = Rc::new(Cell::new((0.0_f32, 240.0_f32)));
+    let scrub_bounds_down = scrub_bounds.clone();
+    let v_scrub = view.clone();
+    let v_up = view.clone();
+    let v_click = view;
+
+    div()
+        .id((id_prefix, msg_id.0))
+        .w_full()
+        .h(px(scrubber_h))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+            cx.stop_propagation();
+            let (ox, w) = scrub_bounds_down.get();
+            v_scrub.update(cx, |this, cx| {
+                this.begin_scrub_drag(
+                    ScrubTarget::Video {
+                        msg_id,
+                        duration_sec,
+                    },
+                    ox,
+                    w,
+                    f32::from(e.position.x),
+                    cx,
+                );
+            });
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+            v_up.update(cx, |this, cx| {
+                this.end_scrub_drag(cx);
+            });
+        })
+        .on_click(move |_, _, cx| {
+            // Prevent release after click/drag from bubbling up and toggling card play/pause,
+            // and always ensure scrub drag state is released.
+            cx.stop_propagation();
+            v_click.update(cx, |this, cx| {
+                this.end_scrub_drag(cx);
+            });
+        })
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    scrub_bounds.set((ox, w));
+                    if w <= 16.0 || h <= 6.0 {
+                        return;
+                    }
+
+                    let cy = oy + h * 0.5;
+                    let handle_w = if is_dragging { 4.8_f32 } else { 3.8_f32 };
+                    let handle_h = if is_dragging {
+                        (h - 2.0).clamp(18.0, 24.0)
+                    } else {
+                        (h - 4.0).clamp(16.0, 21.0)
+                    };
+                    let half_hw = handle_w * 0.5;
+                    let usable_w = (w - handle_w).max(1.0);
+                    let hx = ox + half_hw + progress.clamp(0.0, 1.0) * usable_w;
+                    let stop_gap = if is_dragging { 7.5_f32 } else { 6.5_f32 };
+                    let stroke_h = 3.2_f32;
+                    let half_t = stroke_h * 0.5;
+
+                    // 1. Played left segment: animated M3E sinusoidal wave with analytical normal thickness
+                    let wave_start_x = ox + half_t;
+                    let wave_end_x = hx - stop_gap - half_t;
+                    if wave_end_x > wave_start_x + 1.5 {
+                        let wave_len = wave_end_x - wave_start_x;
+                        let amp = 3.2_f32 * wave_amp_t;
+                        if amp < 0.08 {
+                            // Flat straight played bar when paused
+                            window.paint_quad(
+                                fill(
+                                    Bounds {
+                                        origin: point(px(ox), px(cy - half_t)),
+                                        size: size(
+                                            px((hx - stop_gap - ox).max(stroke_h)),
+                                            px(stroke_h),
+                                        ),
+                                    },
+                                    wave_col,
+                                )
+                                .corner_radii(px(half_t)),
+                            );
+                        } else {
+                            let omega = std::f32::consts::TAU / 24.0_f32;
+                            let phase = live_elapsed_sec * 4.8_f32;
+                            let steps = ((wave_len / 2.0).ceil() as usize).clamp(14, 180);
+                            let mut top_pts = Vec::with_capacity(steps + 1);
+                            let mut bot_pts = Vec::with_capacity(steps + 1);
+
+                            for i in 0..=steps {
+                                let u = (i as f32) / (steps as f32);
+                                let lx = u * wave_len;
+                                let x = wave_start_x + lx;
+                                let theta = lx * omega - phase;
+                                let y = cy + amp * theta.sin();
+                                let dydx = amp * omega * theta.cos();
+                                let inv_len = 1.0 / (1.0 + dydx * dydx).sqrt();
+                                let nx = dydx * inv_len * half_t;
+                                let ny = inv_len * half_t;
+                                top_pts.push(point(px(x + nx), px(y - ny)));
+                                bot_pts.push(point(px(x - nx), px(y + ny)));
+                            }
+
+                            let mut pb = PathBuilder::fill();
+                            pb.move_to(top_pts[0]);
+                            for &pt in &top_pts[1..] {
+                                pb.line_to(pt);
+                            }
+                            for &pt in bot_pts.iter().rev() {
+                                pb.line_to(pt);
+                            }
+                            pb.close();
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, wave_col);
+                            }
+
+                            // Smooth circular end-caps at start and end of sinusoidal wave
+                            let y0 = cy + amp * (-phase).sin();
+                            let y1 = cy + amp * (wave_len * omega - phase).sin();
+                            for (cap_x, cap_y) in [(wave_start_x, y0), (wave_end_x, y1)] {
+                                window.paint_quad(
+                                    fill(
+                                        Bounds {
+                                            origin: point(px(cap_x - half_t), px(cap_y - half_t)),
+                                            size: size(px(stroke_h), px(stroke_h)),
+                                        },
+                                        wave_col,
+                                    )
+                                    .corner_radii(px(half_t)),
+                                );
+                            }
+                        }
+                    }
+
+                    // 2. Unplayed right segment: straight rounded track after the stop-gap
+                    let track_start_x = hx + stop_gap;
+                    let track_w = (ox + w) - track_start_x;
+                    if track_w > 2.5 {
+                        window.paint_quad(
+                            fill(
+                                Bounds {
+                                    origin: point(px(track_start_x), px(cy - half_t)),
+                                    size: size(px(track_w), px(stroke_h)),
+                                },
+                                track_col,
+                            )
+                            .corner_radii(px(half_t)),
+                        );
+                    }
+
+                    // 3. Tall M3 Expressive vertical pill handle (with subtle press halo when dragging)
+                    if is_dragging {
+                        let halo_w = handle_w + 8.0;
+                        let halo_h = (handle_h + 4.0).min(h);
+                        window.paint_quad(
+                            fill(
+                                Bounds {
+                                    origin: point(
+                                        px(hx - halo_w * 0.5),
+                                        px(cy - halo_h * 0.5),
+                                    ),
+                                    size: size(px(halo_w), px(halo_h)),
+                                },
+                                wave_col.opacity(0.24),
+                            )
+                            .corner_radii(px(halo_w * 0.5)),
+                        );
+                    }
+                    window.paint_quad(
+                        fill(
+                            Bounds {
+                                origin: point(px(hx - half_hw), px(cy - handle_h * 0.5)),
+                                size: size(px(handle_w), px(handle_h)),
+                            },
+                            wave_col,
+                        )
+                        .corner_radii(px(half_hw)),
+                    );
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// Sculpted Material 3 Expressive audio waveform for voice notes:
+/// - 28 bold rounded-pill capsules with smooth Catmull-Rom amplitude contouring
+/// - Authentic M3E vertical pill scrubber handle with breathing stop-gap (nearby bars duck smoothly)
+/// - Crisp played/unplayed tonal contrast, acoustic ripple near playhead, and full drag scrubbing.
 #[allow(clippy::too_many_arguments)]
 fn render_voice_waveform_canvas(
     bars: [u8; 16],
     is_out: bool,
     is_active: bool,
     is_playing: bool,
+    is_dragging: bool,
     progress: f32,
     live_elapsed_sec: f32,
     speed_mult: f32,
@@ -2964,9 +3236,9 @@ fn render_voice_waveform_canvas(
         color(ColorRole::TERTIARY)
     };
     let unplayed_col = if is_out {
-        fg.opacity(0.32)
+        fg.opacity(0.26)
     } else {
-        color(ColorRole::ON_SURFACE_VARIANT).opacity(0.34)
+        color(ColorRole::ON_SURFACE_VARIANT).opacity(0.28)
     };
 
     canvas(
@@ -2977,69 +3249,105 @@ fn render_voice_waveform_canvas(
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             bounds_out.set((ox, w));
-            if w <= 8.0 || h <= 4.0 {
+            if w <= 12.0 || h <= 6.0 {
                 return;
             }
 
-            const BAR_COUNT: usize = 38;
-            let bar_w = 2.6_f32;
+            const BAR_COUNT: usize = 28;
+            let bar_w = 3.6_f32;
             let usable_w = (w - bar_w).max(1.0);
             let step_x = usable_w / ((BAR_COUNT - 1) as f32);
             let cy = oy + h * 0.5;
-            let max_h = (h - 2.0).max(8.0);
-            let min_h = 3.5_f32;
-            let wave_time = live_elapsed_sec * (3.2 * speed_mult.clamp(1.0, 2.0));
+            let max_h = (h - 4.0).max(12.0);
+            let min_h = 4.2_f32;
+            let wave_time = live_elapsed_sec * (3.4 * speed_mult.clamp(1.0, 2.0));
+            let show_handle = is_active || is_dragging;
+            let hx = ox + bar_w * 0.5 + progress.clamp(0.0, 1.0) * usable_w;
+
+            // Smooth Catmull-Rom sample helper across the 16 stored amplitude values
+            let sample_amp = |pos: f32| -> f32 {
+                let p = pos.clamp(0.0, 15.0);
+                let i1 = (p.floor() as usize).min(15);
+                let i0 = i1.saturating_sub(1);
+                let i2 = (i1 + 1).min(15);
+                let i3 = (i1 + 2).min(15);
+                let t = p - (i1 as f32);
+                let y0 = (bars[i0] as f32) / 16.0;
+                let y1 = (bars[i1] as f32) / 16.0;
+                let y2 = (bars[i2] as f32) / 16.0;
+                let y3 = (bars[i3] as f32) / 16.0;
+                let t2 = t * t;
+                let t3 = t2 * t;
+                0.5 * ((2.0 * y1)
+                    + (-y0 + y2) * t
+                    + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+                    + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+            };
 
             for i in 0..BAR_COUNT {
                 let frac = (i as f32) / ((BAR_COUNT - 1) as f32);
-                // Smoothly interpolate the 16 stored amplitude samples into 38 dense bars
-                let sample_pos = frac * 15.0;
-                let idx0 = (sample_pos.floor() as usize).min(15);
-                let idx1 = (idx0 + 1).min(15);
-                let local_u = sample_pos - (idx0 as f32);
-                let smooth_u = local_u * local_u * (3.0 - 2.0 * local_u);
-                let s0 = (bars[idx0] as f32) / 16.0;
-                let s1 = (bars[idx1] as f32) / 16.0;
-                let mut amp = s0 + (s1 - s0) * smooth_u;
+                let bx = ox + (i as f32) * step_x;
+                let bx_center = bx + bar_w * 0.5;
 
-                // Subtle organic edge taper + micro-variation so dense bars look sculpted & natural
-                let micro = 0.86 + 0.14 * ((i as f32) * 1.9 + s0 * 5.0).sin().abs();
-                let edge_taper = 0.72 + 0.28 * (frac * std::f32::consts::PI).sin().powf(0.35);
-                amp = (amp * micro * edge_taper).clamp(0.14, 1.0);
+                // M3 Expressive stop-gap: bars right under the vertical handle part gracefully
+                let mut gap_scale = 1.0_f32;
+                let mut gap_alpha = 1.0_f32;
+                if show_handle {
+                    let dist_px = (bx_center - hx).abs();
+                    let clear_r = if is_dragging { 5.2 } else { 4.4 };
+                    if dist_px < clear_r {
+                        continue;
+                    }
+                    if dist_px < clear_r + 5.5 {
+                        let u = ((dist_px - clear_r) / 5.5).clamp(0.0, 1.0);
+                        let ease = u * u * (3.0 - 2.0 * u);
+                        gap_scale = 0.45 + 0.55 * ease;
+                        gap_alpha = 0.45 + 0.55 * ease;
+                    }
+                }
 
-                // Expressive harmonic pulse gliding with the active playhead during playback
+                let mut amp = sample_amp(frac * 15.0).clamp(0.14, 1.0);
+                // Organic sculpted speech phrasing envelope (soft ends, lush peaks)
+                let edge_taper = 0.70 + 0.30 * (frac * std::f32::consts::PI).sin().powf(0.38);
+                amp = (amp * edge_taper).clamp(0.14, 1.0);
+
+                // Expressive acoustic wave ripple trailing behind the active playhead
                 let dist_to_head = (frac - progress).abs();
                 let near_head = if is_playing {
-                    (1.0 - (dist_to_head / 0.14)).clamp(0.0, 1.0)
+                    (1.0 - (dist_to_head / 0.16)).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
                 if is_playing {
-                    let ripple = (wave_time * 2.4 - (i as f32) * 0.55).sin() * 0.5 + 0.5;
-                    let energy = 0.78 + 0.22 * ripple + 0.22 * near_head;
-                    amp = (amp * energy).clamp(0.14, 1.0);
+                    let ripple = (wave_time * 2.5 - (i as f32) * 0.48).sin() * 0.5 + 0.5;
+                    let boost = 0.80 + 0.20 * ripple + 0.24 * near_head;
+                    amp = (amp * boost).clamp(0.14, 1.0);
                 }
 
-                let bar_h = (min_h + amp * (max_h - min_h)).clamp(min_h, max_h);
-                let bx = ox + (i as f32) * step_x;
+                let bar_h = ((min_h + amp * (max_h - min_h)) * gap_scale).clamp(min_h, max_h);
                 let by = cy - bar_h * 0.5;
 
-                let bar_col = if is_active {
-                    if frac <= progress {
-                        if near_head > 0.25 {
-                            blend(active_col, accent_col, near_head * 0.45)
+                let bar_col = if show_handle {
+                    if bx_center <= hx {
+                        let crest = if near_head > 0.2 {
+                            blend(active_col, accent_col, near_head * 0.42)
+                        } else if amp > 0.72 {
+                            blend(active_col, accent_col, (amp - 0.72) * 0.55)
                         } else {
                             active_col
-                        }
-                    } else if near_head > 0.35 {
-                        blend(unplayed_col, active_col, near_head * 0.35)
+                        };
+                        crest.opacity(gap_alpha)
                     } else {
-                        unplayed_col
+                        unplayed_col.opacity(gap_alpha)
                     }
                 } else {
-                    // Idle sculpted tonal gradient (vivid crest -> soft translucent edges)
-                    let idle_alpha = 0.58 + 0.40 * amp;
-                    active_col.opacity(idle_alpha)
+                    // Idle sculpted M3E tonal depth (vivid peaks -> softer valleys)
+                    let idle_alpha = 0.54 + 0.44 * amp;
+                    if amp > 0.78 {
+                        blend(active_col, accent_col, (amp - 0.78) * 0.45).opacity(idle_alpha)
+                    } else {
+                        active_col.opacity(idle_alpha)
+                    }
                 };
 
                 window.paint_quad(
@@ -3054,23 +3362,28 @@ fn render_voice_waveform_canvas(
                 );
             }
 
-            // Crisp M3 Expressive glowing playhead pill thumb when playing or paused mid-track
-            if is_active {
-                let hx = ox + progress.clamp(0.0, 1.0) * usable_w + bar_w * 0.5;
-                let halo_w = 10.0_f32;
-                let halo_h = (max_h + 2.0).min(h);
-                window.paint_quad(
-                    fill(
-                        Bounds {
-                            origin: point(px(hx - halo_w * 0.5), px(cy - halo_h * 0.5)),
-                            size: size(px(halo_w), px(halo_h)),
-                        },
-                        active_col.opacity(if is_playing { 0.22 } else { 0.14 }),
-                    )
-                    .corner_radii(px(halo_w * 0.5)),
-                );
-                let thumb_w = 4.0_f32;
-                let thumb_h = (max_h * 0.88).clamp(16.0, h);
+            // Material 3 Expressive vertical pill scrubber handle
+            if show_handle {
+                let thumb_w = if is_dragging { 4.8_f32 } else { 3.8_f32 };
+                let thumb_h = if is_dragging {
+                    (h - 3.0).clamp(22.0, 28.0)
+                } else {
+                    (h - 6.0).clamp(20.0, 25.0)
+                };
+                if is_dragging || is_playing {
+                    let halo_w = if is_dragging { 12.0_f32 } else { 9.5_f32 };
+                    let halo_h = (thumb_h + 4.0).min(h);
+                    window.paint_quad(
+                        fill(
+                            Bounds {
+                                origin: point(px(hx - halo_w * 0.5), px(cy - halo_h * 0.5)),
+                                size: size(px(halo_w), px(halo_h)),
+                            },
+                            active_col.opacity(if is_dragging { 0.24 } else { 0.14 }),
+                        )
+                        .corner_radii(px(halo_w * 0.5)),
+                    );
+                }
                 window.paint_quad(
                     fill(
                         Bounds {
@@ -3078,9 +3391,9 @@ fn render_voice_waveform_canvas(
                             size: size(px(thumb_w), px(thumb_h)),
                         },
                         if is_out {
-                            rgb(0xffffff).into()
+                            blend(active_col, rgb(0xffffff).into(), 0.25)
                         } else {
-                            blend(active_col, rgb(0xffffff).into(), 0.28)
+                            active_col
                         },
                     )
                     .corner_radii(px(thumb_w * 0.5)),
@@ -3100,7 +3413,9 @@ fn render_attachment_body(
     is_out: bool,
     voice_pb: Option<(bool, f32, u16, f32)>,
     voice_speed_idx: usize,
-    is_video_playing: bool,
+    video_pb: Option<(bool, f32, u16, f32)>,
+    scrub_voice_dragging: bool,
+    scrub_video_dragging: bool,
     media_inner_w: f32,
     fg: Rgba,
     embedded_meta: Option<AnyElement>,
@@ -3130,13 +3445,39 @@ fn render_attachment_body(
             let has_real_file = !path.is_empty() && PathBuf::from(&path).exists();
             let title = clean_media_title(&name);
             let has_caption = !caption.trim().is_empty();
+            let photo_pill_blur = crate::backdrop_blur_bg(
+                rgba(0x1e212a58).into(),
+                16.0,
+                window.scale_factor(),
+            );
+            let zoom_sym = Symbol::named("open_in_full")
+                .or_else(|| Symbol::named("zoom_in"))
+                .unwrap_or(Symbol::ADD);
+            let lb_media = LightboxMedia::Photo {
+                path: path.clone(),
+                name: name.clone(),
+                size_label: size_label.clone(),
+                is_out,
+            };
+            let v_open = view.clone();
+            let lb_open = lb_media.clone();
+            let v_zoom_btn = view;
 
             let photo_frame = div()
+                .id(("photo-card", msg_id.0))
                 .relative()
                 .w(px(card_w))
                 .h(px(card_h))
                 .rounded(px(16.0))
                 .overflow_hidden()
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let media = lb_open.clone();
+                    v_open.update(cx, |this, cx| {
+                        this.open_media_lightbox(msg_id, media, cx);
+                    });
+                })
                 .child(if has_real_file {
                     img(PathBuf::from(path))
                         .w_full()
@@ -3147,30 +3488,64 @@ fn render_attachment_body(
                 } else {
                     render_editorial_photo_canvas(msg_id, is_out)
                 })
-                // Subtle top-left frosted size capsule
+                // Top strokeless Google frosted backdrop-blur size capsule + zoom button
                 .child(
                     div()
                         .absolute()
                         .top(px(9.0))
                         .left(px(9.0))
+                        .right(px(9.0))
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
-                        .px(px(8.5))
-                        .py(px(3.5))
-                        .rounded_full()
-                        .bg(gpui::black().opacity(0.42))
+                        .justify_between()
                         .child(
-                            gpui_kit_material::icons::Icon::from(Symbol::IMAGE)
-                                .size(px(12.5))
-                                .color(rgb(0xf4f0ff)),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(9.0))
+                                .py(px(3.5))
+                                .rounded_full()
+                                .bg(photo_pill_blur)
+                                .child(
+                                    gpui_kit_material::icons::Icon::from(Symbol::IMAGE)
+                                        .size(px(12.5))
+                                        .color(rgb(0xf6f4ff)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf6f4ff))
+                                        .child(size_label),
+                                ),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xf4f0ff))
-                                .child(size_label),
+                                .id(("photo-zoom", msg_id.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.0))
+                                .rounded_full()
+                                .bg(photo_pill_blur)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.88))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let media = lb_media.clone();
+                                    v_zoom_btn.update(cx, |this, cx| {
+                                        this.open_media_lightbox(msg_id, media, cx);
+                                    });
+                                })
+                                .child(
+                                    gpui_kit_material::icons::Icon::from(zoom_sym)
+                                        .size(px(14.5))
+                                        .color(rgb(0xf6f4ff)),
+                                ),
                         ),
                 )
                 // Concentric bottom gradient scrim with clean human title (and timestamp pill if captionless)
@@ -3222,25 +3597,66 @@ fn render_attachment_body(
         }
 
         AttachmentData::Video {
-            path: _,
+            path,
             name,
             size_label,
             duration_sec,
         } => {
-            let v_vid = view;
+            let v_vid = view.clone();
+            let v_zoom = view.clone();
+            let v_scrub = view;
             let card_w = media_inner_w.clamp(254.0, 320.0);
-            let card_h = (card_w * 0.58).clamp(152.0, 186.0);
-            let dur_label = format!("{:01}:{:02}", duration_sec / 60, duration_sec % 60);
+            let card_h = (card_w * 0.62).clamp(164.0, 198.0);
+            let is_video_active = video_pb.is_some();
+            let is_video_playing = video_pb.is_some_and(|(playing, _, _, _)| playing);
+            let video_progress = video_pb.map_or(0.0, |(_, p, _, _)| p);
+            let video_elapsed_sec = video_pb.map_or(0, |(_, _, e, _)| e);
+            let video_live_sec = video_pb.map_or(0.0, |(_, _, _, s)| s);
+            let dur_label = if is_video_active {
+                format!(
+                    "{:01}:{:02} / {:01}:{:02}",
+                    video_elapsed_sec / 60,
+                    video_elapsed_sec % 60,
+                    duration_sec / 60,
+                    duration_sec % 60
+                )
+            } else {
+                format!("{:01}:{:02}", duration_sec / 60, duration_sec % 60)
+            };
             let title = clean_media_title(&name);
-            let play_morph = motion::token_value(
-                ("vid-play-morph", msg_id.0),
-                if is_video_playing { 1.0 } else { 0.0 },
-                MotionToken::FastSpatial,
+            let media_pill_blur = crate::backdrop_blur_bg(
+                rgba(0x1e212a58).into(),
+                16.0,
+                window.scale_factor(),
+            );
+            let vid_play_shape = if is_video_playing {
+                ShapeKind::Cookie4Sided
+            } else {
+                ShapeKind::Cookie7Sided
+            };
+            let zoom_sym = Symbol::named("open_in_full")
+                .or_else(|| Symbol::named("zoom_in"))
+                .unwrap_or(Symbol::ADD);
+            let lb_video = LightboxMedia::Video {
+                path,
+                name,
+                size_label: size_label.clone(),
+                duration_sec,
+            };
+
+            let wavy_scrubber = render_m3e_wavy_video_scrubber(
+                "vid-wavy",
+                msg_id,
+                duration_sec,
+                is_video_playing,
+                video_progress,
+                video_live_sec,
+                scrub_video_dragging,
+                22.0,
+                v_scrub,
                 window,
                 cx,
-            )
-            .clamp(0.0, 1.0);
-            let btn_radius = 26.0 - 10.0 * play_morph;
+            );
 
             div()
                 .flex()
@@ -3257,12 +3673,12 @@ fn render_attachment_body(
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             v_vid.update(cx, |this, cx| {
-                                this.toggle_video_play(msg_id, cx);
+                                this.toggle_video_play(msg_id, duration_sec, cx);
                             });
                         })
                         // Atmospheric GPU cinema canvas
                         .child(render_cinema_video_canvas(msg_id, is_video_playing))
-                        // Top metadata pills
+                        // Top strokeless Google frosted backdrop-blur metadata pills + zoom button
                         .child(
                             div()
                                 .absolute()
@@ -3272,15 +3688,16 @@ fn render_attachment_body(
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap(px(5.5))
-                                        .px(px(8.5))
+                                        .px(px(9.0))
                                         .py(px(3.5))
                                         .rounded_full()
-                                        .bg(gpui::black().opacity(0.48))
+                                        .bg(media_pill_blur)
                                         .child(if is_video_playing {
                                             div()
                                                 .size(px(7.0))
@@ -3290,7 +3707,7 @@ fn render_attachment_body(
                                         } else {
                                             gpui_kit_material::icons::Icon::from(Symbol::VIDEOCAM)
                                                 .size(px(13.0))
-                                                .color(rgb(0xf4f0ff))
+                                                .color(rgb(0xf6f4ff))
                                                 .into_any_element()
                                         })
                                         .child(
@@ -3303,17 +3720,51 @@ fn render_attachment_body(
                                 )
                                 .child(
                                     div()
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded_full()
-                                        .bg(gpui::black().opacity(0.44))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xe8e2f5))
-                                        .child(size_label),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .px(px(8.5))
+                                                .py(px(3.5))
+                                                .rounded_full()
+                                                .bg(media_pill_blur)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xf0ecf8))
+                                                .child(size_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("vid-zoom", msg_id.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(26.0))
+                                                .rounded_full()
+                                                .bg(media_pill_blur)
+                                                .cursor_pointer()
+                                                .hover(|s| s.opacity(0.88))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let media = lb_video.clone();
+                                                    v_zoom.update(cx, |this, cx| {
+                                                        this.open_media_lightbox(msg_id, media, cx);
+                                                    });
+                                                })
+                                                .child(
+                                                    gpui_kit_material::icons::Icon::from(zoom_sym)
+                                                        .size(px(14.0))
+                                                        .color(rgb(0xf6f4ff)),
+                                                ),
+                                        ),
                                 ),
                         )
-                        // Center M3E Shape-Morphing Play/Pause button (Circle -> Squircle)
+                        // Center colored Material 3 Expressive scalloped Play/Pause shape
+                        // (Cookie7Sided -> spring morphs to Cookie4Sided while playing, opaque PRIMARY)
                         .child(
                             div()
                                 .absolute()
@@ -3321,44 +3772,56 @@ fn render_attachment_body(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .pb(px(12.0))
+                                .pb(px(18.0))
                                 .child(
                                     div()
+                                        .relative()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(52.0))
-                                        .rounded(px(btn_radius))
-                                        .bg(if is_video_playing {
-                                            color(ColorRole::PRIMARY)
-                                        } else {
-                                            rgb(0xffffff).opacity(0.20)
-                                        })
-                                        .border_1()
-                                        .border_color(if is_video_playing {
-                                            color(ColorRole::PRIMARY)
-                                        } else {
-                                            rgb(0xffffff).opacity(0.32)
-                                        })
-                                        .shadow(elevation::level(2))
+                                        .size(px(58.0))
                                         .child(
-                                            gpui_kit_material::icons::Icon::from(
-                                                if is_video_playing {
-                                                    Symbol::PAUSE
-                                                } else {
-                                                    Symbol::PLAY_ARROW
-                                                },
+                                            div()
+                                                .absolute()
+                                                .size(px(40.0))
+                                                .rounded_full()
+                                                .bg(color(ColorRole::PRIMARY))
+                                                .shadow(elevation::level(3)),
+                                        )
+                                        .child(
+                                            MaterialShape::new(
+                                                ("vid-play-shape", msg_id.0),
+                                                vid_play_shape,
                                             )
-                                            .size(px(28.0))
-                                            .color(if is_video_playing {
-                                                color(ColorRole::ON_PRIMARY)
-                                            } else {
-                                                rgb(0xffffff)
-                                            }),
+                                            .animated(true)
+                                            .motion(MotionToken::FastSpatial)
+                                            .color(ColorRole::PRIMARY)
+                                            .size(58.0),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(!is_video_playing, |d| d.pl(px(2.0)))
+                                                .child(
+                                                    gpui_kit_material::icons::Icon::from(
+                                                        if is_video_playing {
+                                                            Symbol::PAUSE
+                                                        } else {
+                                                            Symbol::PLAY_ARROW
+                                                        },
+                                                    )
+                                                    .size(px(28.0))
+                                                    .color(color(ColorRole::ON_PRIMARY)),
+                                                ),
                                         ),
                                 ),
                         )
-                        // Concentric bottom cinema scrim with clean title, timestamp (if captionless), and scrub bar
+                        // Concentric bottom cinema scrim with clean title, timestamp (if captionless),
+                        // and Material 3 Expressive draggable wavy progress indicator
                         .child(
                             div()
                                 .absolute()
@@ -3369,14 +3832,14 @@ fn render_attachment_body(
                                 .bg(linear_gradient(
                                     180.0,
                                     linear_color_stop(gpui::black().opacity(0.0), 0.0),
-                                    linear_color_stop(gpui::black().opacity(0.74), 1.0),
+                                    linear_color_stop(gpui::black().opacity(0.78), 1.0),
                                 ))
                                 .px(px(11.0))
-                                .pt(px(16.0))
-                                .pb(px(9.0))
+                                .pt(px(14.0))
+                                .pb(px(7.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
+                                .gap(px(2.0))
                                 .child(
                                     div()
                                         .flex()
@@ -3397,31 +3860,7 @@ fn render_attachment_body(
                                         )
                                         .children(embedded_meta),
                                 )
-                                .child(
-                                    div()
-                                        .relative()
-                                        .w_full()
-                                        .h(px(4.0))
-                                        .rounded_full()
-                                        .bg(gpui::white().opacity(0.24))
-                                        .overflow_hidden()
-                                        .when(is_video_playing, |d| {
-                                            d.child(
-                                                div()
-                                                    .h_full()
-                                                    .rounded_full()
-                                                    .bg(color(ColorRole::PRIMARY))
-                                                    .with_animation(
-                                                        ("vid-scrub", msg_id.0),
-                                                        Animation::new(Duration::from_secs(
-                                                            (duration_sec as u64).clamp(4, 30),
-                                                        ))
-                                                        .repeat(),
-                                                        |el, t| el.w(relative(t.clamp(0.05, 1.0))),
-                                                    ),
-                                            )
-                                        }),
-                                ),
+                                .child(wavy_scrubber),
                         ),
                 )
                 .children(caption_el)
@@ -3431,6 +3870,8 @@ fn render_attachment_body(
         AttachmentData::Voice { duration_sec, bars } => {
             let v_play = view.clone();
             let v_seek = view.clone();
+            let v_seek_up = view.clone();
+            let v_seek_click = view.clone();
             let v_speed = view;
             let is_active = voice_pb.is_some();
             let is_playing = voice_pb.is_some_and(|(playing, _, _, _)| playing);
@@ -3454,21 +3895,16 @@ fn render_attachment_body(
                 format!("{:01}:{:02}", duration_sec / 60, duration_sec % 60)
             };
 
-            // Authentic M3E Shape Morphing on Play/Pause container: full pill -> expressive squircle!
-            let play_morph = motion::token_value(
-                ("voice-play-morph", msg_id.0),
-                if is_playing { 1.0 } else { 0.0 },
-                MotionToken::FastSpatial,
-                window,
-                cx,
-            )
-            .clamp(0.0, 1.0);
-            let play_radius = 21.0 - 8.0 * play_morph;
-
-            let (play_bg, play_fg) = if is_out {
-                (fg, color(ColorRole::PRIMARY))
+            // Authentic M3E Material Shape morphing on Play/Pause container: Cookie7Sided -> Cookie4Sided
+            let voice_play_shape = if is_playing {
+                ShapeKind::Cookie4Sided
             } else {
-                (color(ColorRole::PRIMARY), color(ColorRole::ON_PRIMARY))
+                ShapeKind::Cookie7Sided
+            };
+            let (play_shape_role, play_fg) = if is_out {
+                (ColorRole::ON_PRIMARY, color(ColorRole::PRIMARY))
+            } else {
+                (ColorRole::PRIMARY, color(ColorRole::ON_PRIMARY))
             };
 
             let speed_pill_bg = if boosted {
@@ -3488,7 +3924,7 @@ fn render_attachment_body(
                 fg.opacity(0.92)
             };
 
-            let voice_w = media_inner_w.clamp(250.0, 304.0);
+            let voice_w = media_inner_w.clamp(254.0, 308.0);
             let wave_bounds = Rc::new(Cell::new((0.0_f32, 180.0_f32)));
             let wave_bounds_click = wave_bounds.clone();
 
@@ -3501,27 +3937,45 @@ fn render_attachment_body(
                         .items_center()
                         .gap(px(11.0))
                         .w(px(voice_w))
-                        // M3E Shape-Morphing Play / Pause focal button (42dp)
+                        // M3E Material Shape Play / Pause focal button (Cookie7Sided -> Cookie4Sided, 44dp)
                         .child(
                             div()
                                 .id(("voice-play", msg_id.0))
+                                .relative()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .flex_shrink_0()
-                                .size(px(42.0))
-                                .rounded(px(play_radius))
-                                .bg(play_bg)
+                                .size(px(44.0))
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.9))
                                 .child(
-                                    gpui_kit_material::icons::Icon::from(if is_playing {
-                                        Symbol::PAUSE
-                                    } else {
-                                        Symbol::PLAY_ARROW
-                                    })
-                                    .size(px(23.0))
-                                    .color(play_fg),
+                                    MaterialShape::new(
+                                        ("voice-play-shape", msg_id.0),
+                                        voice_play_shape,
+                                    )
+                                    .animated(true)
+                                    .motion(MotionToken::FastSpatial)
+                                    .color(play_shape_role)
+                                    .size(44.0),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(!is_playing, |d| d.pl(px(1.5)))
+                                        .child(
+                                            gpui_kit_material::icons::Icon::from(if is_playing {
+                                                Symbol::PAUSE
+                                            } else {
+                                                Symbol::PLAY_ARROW
+                                            })
+                                            .size(px(22.0))
+                                            .color(play_fg),
+                                        ),
                                 )
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
@@ -3530,36 +3984,46 @@ fn render_attachment_body(
                                     });
                                 }),
                         )
-                        // High-density seekable GPU waveform + compact metadata & speed strip
+                        // Sculpted M3E draggable GPU waveform + compact metadata & speed strip
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(5.0))
+                                .gap(px(4.0))
                                 .child(
                                     div()
                                         .id(("voice-wave", msg_id.0))
                                         .w_full()
-                                        .h(px(30.0))
+                                        .h(px(34.0))
                                         .cursor_pointer()
                                         .on_mouse_down(MouseButton::Left, move |e, _, cx| {
                                             cx.stop_propagation();
                                             let (ox, w) = wave_bounds_click.get();
-                                            let frac = if w > 4.0 {
-                                                ((f32::from(e.position.x) - ox) / w)
-                                                    .clamp(0.0, 0.995)
-                                            } else {
-                                                0.0
-                                            };
                                             v_seek.update(cx, |this, cx| {
-                                                this.seek_voice_playback(
-                                                    msg_id,
-                                                    duration_sec,
-                                                    frac,
+                                                this.begin_scrub_drag(
+                                                    ScrubTarget::Voice {
+                                                        msg_id,
+                                                        duration_sec,
+                                                    },
+                                                    ox,
+                                                    w,
+                                                    f32::from(e.position.x),
                                                     cx,
                                                 );
+                                            });
+                                        })
+                                        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            v_seek_up.update(cx, |this, cx| {
+                                                this.end_scrub_drag(cx);
+                                            });
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            v_seek_click.update(cx, |this, cx| {
+                                                this.end_scrub_drag(cx);
                                             });
                                         })
                                         .child(render_voice_waveform_canvas(
@@ -3567,6 +4031,7 @@ fn render_attachment_body(
                                             is_out,
                                             is_active,
                                             is_playing,
+                                            scrub_voice_dragging,
                                             progress,
                                             live_elapsed_sec,
                                             speed_mult,

@@ -11,6 +11,7 @@ use crate::dialogs::{
 use crate::frame_pace;
 use crate::info_drawer::render_info_drawer;
 use crate::lru_strings::SharedStringCache;
+use crate::media_lightbox::render_media_lightbox_overlay;
 use crate::sidebar::{render_chat_context_menu_overlay, render_sidebar};
 use crate::theme_state::{FEATURED_WORLDS, ThemeController};
 use crate::timeline::render_timeline_pane;
@@ -109,6 +110,75 @@ impl VoicePlaybackState {
         };
         ms.clamp(0.0, total)
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct VideoPlaybackState {
+    pub msg_id: MsgId,
+    pub duration_sec: u16,
+    pub base_elapsed_ms: f32,
+    pub last_started_at: Instant,
+    pub playing: bool,
+}
+
+impl VideoPlaybackState {
+    pub fn live_elapsed_ms(&self) -> f32 {
+        let total = (self.duration_sec.max(1) as f32) * 1000.0;
+        let ms = if self.playing {
+            self.base_elapsed_ms + (self.last_started_at.elapsed().as_secs_f32() * 1000.0)
+        } else {
+            self.base_elapsed_ms
+        };
+        if self.playing && total > 1.0 {
+            ms % total
+        } else {
+            ms.clamp(0.0, total)
+        }
+    }
+
+    pub fn progress(&self) -> f32 {
+        let total = (self.duration_sec.max(1) as f32) * 1000.0;
+        (self.live_elapsed_ms() / total).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrubTarget {
+    Voice { msg_id: MsgId, duration_sec: u16 },
+    Video { msg_id: MsgId, duration_sec: u16 },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveScrubDrag {
+    pub target: ScrubTarget,
+    pub origin_x: f32,
+    pub width: f32,
+}
+
+#[derive(Clone, Debug)]
+pub enum LightboxMedia {
+    Photo {
+        path: String,
+        name: String,
+        size_label: String,
+        is_out: bool,
+    },
+    Video {
+        path: String,
+        name: String,
+        size_label: String,
+        duration_sec: u16,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct MediaLightboxState {
+    pub msg_id: MsgId,
+    pub media: LightboxMedia,
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub dragging_pan: Option<(f32, f32, f32, f32)>,
 }
 
 /// Display-Hz-independent smooth scroll integrator for both mouse wheels and precision trackpads.
@@ -324,7 +394,9 @@ pub struct HushpeerApp {
     pub voice_playback: Option<VoicePlaybackState>,
     pub voice_playback_speed_idx: usize,
     pub voice_play_seq: u64,
-    pub playing_video_msg: Option<MsgId>,
+    pub video_playback: Option<VideoPlaybackState>,
+    pub active_scrub_drag: Option<ActiveScrubDrag>,
+    pub media_lightbox: Option<MediaLightboxState>,
     pub voice_recording: Option<VoiceRecordingState>,
     pub voice_rec_seq: u64,
 
@@ -553,7 +625,9 @@ impl HushpeerApp {
             voice_playback: None,
             voice_playback_speed_idx: 0,
             voice_play_seq: 0,
-            playing_video_msg: None,
+            video_playback: None,
+            active_scrub_drag: None,
+            media_lightbox: None,
             voice_recording: None,
             voice_rec_seq: 0,
             active_call: None,
@@ -1312,16 +1386,154 @@ impl HushpeerApp {
         cx.notify();
     }
 
-    pub fn toggle_video_play(&mut self, msg_id: MsgId, cx: &mut Context<Self>) {
+    pub fn toggle_video_play(
+        &mut self,
+        msg_id: MsgId,
+        duration_sec: u16,
+        cx: &mut Context<Self>,
+    ) {
         if !self.take_bubble_tap() {
             return;
         }
-        self.playing_video_msg = if self.playing_video_msg == Some(msg_id) {
-            None
-        } else {
-            Some(msg_id)
-        };
+        let dur = duration_sec.max(1);
+        if let Some(vp) = self.video_playback.as_mut() {
+            if vp.msg_id == msg_id {
+                if vp.playing {
+                    vp.base_elapsed_ms = vp.live_elapsed_ms();
+                    vp.playing = false;
+                } else {
+                    let total_ms = (vp.duration_sec.max(1) as f32) * 1000.0;
+                    if vp.base_elapsed_ms >= total_ms - 60.0 {
+                        vp.base_elapsed_ms = 0.0;
+                    }
+                    vp.last_started_at = Instant::now();
+                    vp.playing = true;
+                }
+                cx.notify();
+                return;
+            }
+        }
+        self.video_playback = Some(VideoPlaybackState {
+            msg_id,
+            duration_sec: dur,
+            base_elapsed_ms: 0.0,
+            last_started_at: Instant::now(),
+            playing: true,
+        });
         cx.notify();
+    }
+
+    pub fn seek_video_playback(
+        &mut self,
+        msg_id: MsgId,
+        duration_sec: u16,
+        frac: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let dur = duration_sec.max(1);
+        let target_ms = (frac.clamp(0.0, 0.998) * (dur as f32) * 1000.0).max(0.0);
+        if let Some(vp) = self.video_playback.as_mut() {
+            if vp.msg_id == msg_id {
+                vp.base_elapsed_ms = target_ms;
+                vp.last_started_at = Instant::now();
+                cx.notify();
+                return;
+            }
+        }
+        self.video_playback = Some(VideoPlaybackState {
+            msg_id,
+            duration_sec: dur,
+            base_elapsed_ms: target_ms,
+            last_started_at: Instant::now(),
+            playing: true,
+        });
+        cx.notify();
+    }
+
+    pub fn begin_scrub_drag(
+        &mut self,
+        target: ScrubTarget,
+        origin_x: f32,
+        width: f32,
+        mouse_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_press = None;
+        self.active_swipe = None;
+        let w = width.max(1.0);
+        self.active_scrub_drag = Some(ActiveScrubDrag {
+            target,
+            origin_x,
+            width: w,
+        });
+        self.update_scrub_drag(mouse_x, cx);
+    }
+
+    pub fn update_scrub_drag(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.active_scrub_drag else {
+            return;
+        };
+        let frac = ((mouse_x - drag.origin_x) / drag.width).clamp(0.0, 0.996);
+        match drag.target {
+            ScrubTarget::Voice {
+                msg_id,
+                duration_sec,
+            } => self.seek_voice_playback(msg_id, duration_sec, frac, cx),
+            ScrubTarget::Video {
+                msg_id,
+                duration_sec,
+            } => self.seek_video_playback(msg_id, duration_sec, frac, cx),
+        }
+    }
+
+    pub fn end_scrub_drag(&mut self, cx: &mut Context<Self>) {
+        if self.active_scrub_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn open_media_lightbox(
+        &mut self,
+        msg_id: MsgId,
+        media: LightboxMedia,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.take_bubble_tap() {
+            return;
+        }
+        self.context_menu = None;
+        self.chat_context_menu = None;
+        self.media_lightbox = Some(MediaLightboxState {
+            msg_id,
+            media,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            dragging_pan: None,
+        });
+        cx.notify();
+    }
+
+    pub fn close_media_lightbox(&mut self, cx: &mut Context<Self>) {
+        if self.media_lightbox.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn set_lightbox_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        if let Some(lb) = self.media_lightbox.as_mut() {
+            lb.zoom = zoom.clamp(1.0, 4.0);
+            if lb.zoom <= 1.02 {
+                lb.zoom = 1.0;
+                lb.pan_x = 0.0;
+                lb.pan_y = 0.0;
+            } else {
+                let max_pan = (lb.zoom - 1.0) * 340.0;
+                lb.pan_x = lb.pan_x.clamp(-max_pan, max_pan);
+                lb.pan_y = lb.pan_y.clamp(-max_pan, max_pan);
+            }
+            cx.notify();
+        }
     }
 
     pub fn start_voice_call(&mut self, conv_id: ConvId, cx: &mut Context<Self>) {
@@ -2334,7 +2546,9 @@ impl HushpeerApp {
             self.context_menu = None;
             self.search_hits.clear();
             self.fresh_msg_times.clear();
-            self.playing_video_msg = None;
+            self.video_playback = None;
+            self.active_scrub_drag = None;
+            self.media_lightbox = None;
             self.voice_playback = None;
         }
         self.chat_context_menu = None;
@@ -2766,6 +2980,96 @@ impl HushpeerApp {
         crate::frame_pace::request_vsync_frame(window, cx);
     }
 
+    /// Capture-phase window mouse listener active strictly while scrubbing a voice/video bar
+    /// or panning a zoomed lightbox image/video. Runs in `DispatchPhase::Capture` so releasing
+    /// over any child (`on_click`, `.occlude()`, buttons) or outside the window never leaves
+    /// a drag stuck to the cursor.
+    fn drag_capture_guard(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let is_scrubbing = self.active_scrub_drag.is_some();
+        let is_panning = self
+            .media_lightbox
+            .as_ref()
+            .is_some_and(|lb| lb.dragging_pan.is_some());
+        if !is_scrubbing && !is_panning {
+            return None;
+        }
+        let view = cx.entity().clone();
+        Some(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let v_move = view.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        if !event.dragging() {
+                            v_move.update(cx, |this, cx| {
+                                this.end_scrub_drag(cx);
+                                if let Some(lb) = this.media_lightbox.as_mut() {
+                                    if lb.dragging_pan.take().is_some() {
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                            return;
+                        }
+                        let pos = event.position;
+                        let handled = v_move.update(cx, |this, cx| {
+                            if this.active_scrub_drag.is_some() {
+                                this.update_scrub_drag(f32::from(pos.x), cx);
+                                true
+                            } else if let Some(lb) = this.media_lightbox.as_mut() {
+                                if let Some((sx, sy, px0, py0)) = lb.dragging_pan {
+                                    let max_pan = (lb.zoom - 1.0).max(0.0) * 340.0;
+                                    lb.pan_x = (px0 + f32::from(pos.x) - sx).clamp(-max_pan, max_pan);
+                                    lb.pan_y = (py0 + f32::from(pos.y) - sy).clamp(-max_pan, max_pan);
+                                    cx.notify();
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        });
+                        if handled {
+                            cx.stop_propagation();
+                        }
+                    });
+
+                    let v_up = view.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                            return;
+                        }
+                        let handled = v_up.update(cx, |this, cx| {
+                            let mut ended = false;
+                            if this.active_scrub_drag.take().is_some() {
+                                ended = true;
+                            }
+                            if let Some(lb) = this.media_lightbox.as_mut() {
+                                if lb.dragging_pan.take().is_some() {
+                                    ended = true;
+                                }
+                            }
+                            if ended {
+                                cx.notify();
+                            }
+                            ended
+                        });
+                        if handled {
+                            cx.stop_propagation();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+            .into_any_element(),
+        )
+    }
+
     /// The probe painted last in the window: records the frame's CPU time.
     fn perf_probe(&self) -> Option<AnyElement> {
         let run = self.perf_run.as_ref().filter(|run| !run.done)?;
@@ -2800,6 +3104,20 @@ impl Render for HushpeerApp {
         let expanded = self.last_viewport_w >= 1100.0;
         let wrap_w = self.current_wrap_width();
         self.refresh_direction_prior();
+
+        // Advance active video playback smoothly at native display VSync Hz
+        // (covers inline timeline player, compact mode, and fullscreen lightbox alike).
+        if let Some(vp) = &mut self.video_playback {
+            if vp.playing {
+                let total_ms = (vp.duration_sec.max(1) as f32) * 1000.0;
+                if vp.live_elapsed_ms() >= total_ms {
+                    vp.base_elapsed_ms = total_ms;
+                    vp.playing = false;
+                } else {
+                    frame_pace::request_vsync_frame(window, cx);
+                }
+            }
+        }
 
         let unread_all = self.store.total_unread();
         let unread_dm = self.store.unread_direct();
@@ -2889,8 +3207,51 @@ impl Render for HushpeerApp {
                 .flex_col()
                 .size_full()
                 .bg(root_bg)
+                .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                    if this.active_scrub_drag.is_some() {
+                        if e.dragging() {
+                            this.update_scrub_drag(f32::from(e.position.x), cx);
+                        } else {
+                            this.end_scrub_drag(cx);
+                        }
+                    } else if let Some(lb) = this.media_lightbox.as_mut() {
+                        if let Some((sx, sy, px0, py0)) = lb.dragging_pan {
+                            if e.dragging() {
+                                let max_pan = (lb.zoom - 1.0).max(0.0) * 340.0;
+                                lb.pan_x = (px0 + f32::from(e.position.x) - sx).clamp(-max_pan, max_pan);
+                                lb.pan_y = (py0 + f32::from(e.position.y) - sy).clamp(-max_pan, max_pan);
+                                cx.notify();
+                            } else {
+                                lb.dragging_pan = None;
+                                cx.notify();
+                            }
+                        }
+                    }
+                }))
+                .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, cx| {
+                    if e.button == MouseButton::Left {
+                        this.end_scrub_drag(cx);
+                        if let Some(lb) = this.media_lightbox.as_mut() {
+                            if lb.dragging_pan.take().is_some() {
+                                cx.notify();
+                            }
+                        }
+                    }
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.end_scrub_drag(cx);
+                    if let Some(lb) = this.media_lightbox.as_mut() {
+                        if lb.dragging_pan.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                }))
                 .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                     if e.keystroke.key == "escape" {
+                        if this.media_lightbox.is_some() {
+                            this.close_media_lightbox(cx);
+                            return;
+                        }
                         if let Some(call) = this.active_call.as_mut() {
                             if !call.minimized {
                                 call.minimized = true;
@@ -3027,12 +3388,14 @@ impl Render for HushpeerApp {
                 .children(render_chat_context_menu_overlay(self, window, cx))
                 .children(render_voice_call_overlay(self, window, cx))
                 .children(render_camera_overlay(self, window, cx))
+                .children(render_media_lightbox_overlay(self, window, cx))
                 .child(render_new_chat_dialog(self, window, cx))
                 .child(render_invite_link_dialog(self, cx))
                 .child(render_add_contacts_dialog(self, cx))
                 .child(render_forward_message_dialog(self, window, cx))
                 .child(render_read_receipts_dialog(self, cx))
                 .child(render_settings_dialog(self, window, cx))
+                .children(self.drag_capture_guard(cx))
                 .into_any_element();
         }
 
@@ -3101,7 +3464,50 @@ impl Render for HushpeerApp {
             .flex_col()
             .size_full()
             .bg(root_bg)
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if this.active_scrub_drag.is_some() {
+                    if e.dragging() {
+                        this.update_scrub_drag(f32::from(e.position.x), cx);
+                    } else {
+                        this.end_scrub_drag(cx);
+                    }
+                } else if let Some(lb) = this.media_lightbox.as_mut() {
+                    if let Some((sx, sy, px0, py0)) = lb.dragging_pan {
+                        if e.dragging() {
+                            let max_pan = (lb.zoom - 1.0).max(0.0) * 340.0;
+                            lb.pan_x = (px0 + f32::from(e.position.x) - sx).clamp(-max_pan, max_pan);
+                            lb.pan_y = (py0 + f32::from(e.position.y) - sy).clamp(-max_pan, max_pan);
+                            cx.notify();
+                        } else {
+                            lb.dragging_pan = None;
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, cx| {
+                if e.button == MouseButton::Left {
+                    this.end_scrub_drag(cx);
+                    if let Some(lb) = this.media_lightbox.as_mut() {
+                        if lb.dragging_pan.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.end_scrub_drag(cx);
+                if let Some(lb) = this.media_lightbox.as_mut() {
+                    if lb.dragging_pan.take().is_some() {
+                        cx.notify();
+                    }
+                }
+            }))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" && this.media_lightbox.is_some() {
+                    this.close_media_lightbox(cx);
+                    return;
+                }
                 if (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
                     && e.keystroke.key == "b"
                 {
@@ -3271,12 +3677,14 @@ impl Render for HushpeerApp {
         .children(render_chat_context_menu_overlay(self, window, cx))
         .children(render_voice_call_overlay(self, window, cx))
         .children(render_camera_overlay(self, window, cx))
+        .children(render_media_lightbox_overlay(self, window, cx))
         .child(render_new_chat_dialog(self, window, cx))
         .child(render_invite_link_dialog(self, cx))
         .child(render_add_contacts_dialog(self, cx))
         .child(render_forward_message_dialog(self, window, cx))
         .child(render_read_receipts_dialog(self, cx))
         .child(render_settings_dialog(self, window, cx))
+        .children(self.drag_capture_guard(cx))
         .children(self.perf_probe())
         .into_any_element()
     }

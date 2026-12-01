@@ -4,7 +4,9 @@
 use hp_crypto::{derive_key, labels, BlindingFactor, Ed25519PublicKey, HybridSigningKey, RandomNonceAead, SecretBytes};
 use hp_wire::consts::{PRESENCE_PLAIN_LEN, PRESENCE_SEALED_LEN};
 use hp_wire::presence::{PresencePlain, PresenceSealed};
-use n0_mainline::{Dht, MutableItem};
+use n0_mainline::MutableItem;
+
+use crate::dht::DhtApi;
 use rand_core::CryptoRng;
 
 use crate::NetError;
@@ -57,24 +59,19 @@ pub fn signed_item(dsk: &HybridSigningKey, addr_key: &SecretBytes<32>, device_id
 }
 
 /// Publishes `plain` for `epoch` (`seq` = the record's timestamp).
-pub async fn publish(dht: &Dht, dsk: &HybridSigningKey, addr_key: &SecretBytes<32>, device_id: &[u8; 16], epoch: u64, plain: &PresencePlain, rng: &mut dyn CryptoRng) -> Result<(), NetError> {
+pub async fn publish<D: DhtApi>(dht: &D, dsk: &HybridSigningKey, addr_key: &SecretBytes<32>, device_id: &[u8; 16], epoch: u64, plain: &PresencePlain, rng: &mut dyn CryptoRng) -> Result<(), NetError> {
     let value = seal(plain, addr_key, epoch, rng)?;
     let item = signed_item(dsk, addr_key, device_id, epoch, plain.timestamp as i64, &value);
-    dht.put_mutable(item, None).await.map(|_| ()).map_err(|e| NetError::Dht(format!("{e:?}")))
+    dht.put_mutable(item).await
 }
 
 /// Looks up a contact device's record for `epoch`: the first valid item that opens.
-pub async fn lookup(dht: &Dht, a: &Ed25519PublicKey, addr_key: &SecretBytes<32>, device_id: &[u8; 16], epoch: u64) -> Option<PresencePlain> {
+pub async fn lookup<D: DhtApi>(dht: &D, a: &Ed25519PublicKey, addr_key: &SecretBytes<32>, device_id: &[u8; 16], epoch: u64) -> Option<PresencePlain> {
     let h = BlindingFactor::derive(addr_key, device_id, a, epoch);
     let ap = a.blind(&h).ok()?;
-    let mut s = dht.get_mutable(ap.as_bytes(), None, None).await.ok()?;
-    use futures_lite::StreamExt;
-    while let Some(item) = s.next().await {
-        if let Some(p) = open(item.value(), addr_key, epoch) {
-            return Some(p);
-        }
-    }
-    None
+    let key = SecretBytes::from_array(*addr_key.expose_secret());
+    let item = dht.get_mutable_first(*ap.as_bytes(), move |i| open(i.value(), &key, epoch).is_some()).await?;
+    open(item.value(), addr_key, epoch)
 }
 
 #[cfg(test)]
