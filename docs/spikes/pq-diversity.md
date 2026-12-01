@@ -11,7 +11,9 @@ Date: 2026-12-01. Brief: `docs/briefs/S7-pq-diversity.md`. Code: `spikes/pq-dive
   - the cost model and the options.
 - **The owner chose option (B)** (orchestrator, 2026-12-01).
 - **The phone changed one recommendation:** the SLH-DSA crate is now RustCrypto `slh-dsa`, not `fips205` (§1, §3).
-- **The constant-time review of `hqc-kem`** is §8.
+- **Constant-time review of `hqc-kem`** (§8): **fixable by a small patch, no need for another implementation.**
+  - Two secret-address leaks in the fixed-weight samplers, which run in every decapsulation. A small patch to one file removes them; the official KATs still pass, at a cost of +6–11% on the desktop and +5–14% on the phone.
+  - The ARM multiply flagged in §1 turned out not to be secret-indexed at any call site.
 - **The attack papers were published on 2026-11-30** (§6). I read the authors' abstract as quoted in reports, and several secondary write-ups. I did not read the 283-page paper itself. On the abstract's own statement, the attack does not change the recommendation; it lowers the urgency.
 
 ## Recommendation
@@ -22,7 +24,7 @@ Date: 2026-12-01. Brief: `docs/briefs/S7-pq-diversity.md`. Code: `spikes/pq-dive
 - **Ratchet:** the ML-KEM Braid stays as it is, plus an **HQC rekey every 30 post-quantum epochs**.
 - **SLH-DSA-SHA2-128s:** added as a third signature **on the account key (AIK) only**.
 - **Crates:**
-  - RustCrypto `hqc-kem`, after its ARM timing issue (§1, §8) is resolved and FIPS 207 is final;
+  - RustCrypto `hqc-kem` with the small constant-time patch of §8, once FIPS 207 is final;
   - RustCrypto `slh-dsa` for SLH-DSA (revised after the phone run, §3).
 
 Why this is enough against "record now, decrypt later": every key of a session descends from the setup secret.
@@ -65,7 +67,7 @@ Neither libcrux nor any formally verified library implements HQC or SLH-DSA. lib
 
 | Crate | Version | What it implements | Licence | Maintenance | Unsafe | Constant time | Audit / verification |
 |---|---|---|---|---|---|---|---|
-| **`hqc-kem` (RustCrypto/KEMs)** | 0.1.0-rc.0 (2026-07-11) | HQC **v5.0.0 spec (2025-08-22)**, tracking the reference code at commit `161cd4f` (2026-02-10, post-v5 sampling update). The README calls it "FIPS 207". | MIT OR Apache-2.0 | RustCrypto org; first release 2026-06; 49 k downloads | **Yes**: `unsafe` PCLMULQDQ intrinsics on x86-64, behind runtime feature detection. None on ARM. | Claimed (`subtle`, zeroize on drop); dudect-style smoke tests, ignored by default. **On non-x86 targets its carry-less multiply is the BGTZ `mul1` window method, which indexes an 8-entry table by operand bits; the source comment itself says it is not access-uniform. That is a cache-timing question on exactly Hushpeer's main platform (ARM phones).** | None stated. **Its KATs pass:** I ran its test suite, and the 100 official KAT vectors per level pass for HQC-128/192/256, using the KAT files bundled in the crate. I did not cross-check those files against pqc-hqc.org. |
+| **`hqc-kem` (RustCrypto/KEMs)** | 0.1.0-rc.0 (2026-07-11) | HQC **v5.0.0 spec (2025-08-22)**, tracking the reference code at commit `161cd4f` (2026-02-10, post-v5 sampling update). The README calls it "FIPS 207". | MIT OR Apache-2.0 | RustCrypto org; first release 2026-06; 49 k downloads | **Yes**: `unsafe` PCLMULQDQ intrinsics on x86-64, behind runtime feature detection. None on ARM. | Claimed (`subtle`, zeroize on drop); dudect-style smoke tests, ignored by default. **Corrected by the review in §8.** On non-x86 its carry-less multiply indexes an 8-entry table by operand bits, but at every call site the index comes from the public operand. That makes it safe today, by an undocumented argument order. **The real leaks are in the fixed-weight samplers:** stores, and in one case loads, at secret-dependent addresses, on every decapsulation. A small patch to one file removes them (§8). | None stated. **Its KATs pass:** I ran its test suite, and the 100 official KAT vectors per level pass for HQC-128/192/256, using the KAT files bundled in the crate. I did not cross-check those files against pqc-hqc.org. |
 | `pqcrypto-hqc` | 0.2.2 (2025-08) | PQClean C code of the **2023-04-30 round-4 HQC** (pk 2 249 B). That is not the v5 that NIST selected: it is incompatible and outdated. | MIT OR Apache-2.0 | rustpq | FFI to C | PQClean "clean" | — |
 | `lib-q-hqc` | 0.0.12 | HQC, pure Rust | Apache-2.0 | one small org; its own README calls it "not production-ready" in recent versions | not checked | — | — |
 | `hqcr` | 0.3.0 | self-described learning project | MIT OR Apache-2.0 | 60 downloads | — | — | — |
@@ -75,7 +77,7 @@ Neither libcrux nor any formally verified library implements HQC or SLH-DSA. lib
 
 **Recommendation: `hqc-kem`, pinned exactly; nothing else is current, pure Rust and maintained.** Conditions before adoption:
 
-1. The ARM multiply must be made access-uniform, or shown safe. Options: their masked-scan kernel, or PMULL on AArch64.
+1. Apply the constant-time sampling patch of §8 (tested: KATs pass, +5–14% cost), ideally upstream. Pin the multiply's secret-operand convention with a comment and test, or move AArch64 to PMULL.
 2. Cross-check the KATs against the files from pqc-hqc.org.
 3. Wait for FIPS 207, or accept a format bump later.
 4. Put it on the external audit list.
@@ -160,7 +162,7 @@ The binary is built with `LIBCRUX_DISABLE_SIMD128=1` and has no NEON symbols, so
 | SLH-DSA-SHAKE-128f sign / verify, RustCrypto | 30 124 / 1 744 | 37 685 / 2 231 | 0.6 |
 
 - This run's libcrux figures agree with S4's phone core-7 portable figures (ML-KEM 10.4–14.5 µs; ML-DSA verify 51.6 µs) within about 1.5–2×. This spike measures single calls and S4 measured batches, so read ratios, not absolute values.
-- **HQC-128 on the phone: a full exchange costs about 0.8 ms, about 13× ML-KEM.** That is still nothing for once-per-setup work, and the bytes stay the cost. Note that this is the table-indexed multiply of §8, whose speed a constant-time replacement may change.
+- **HQC-128 on the phone: a full exchange costs about 0.8 ms, about 13× ML-KEM.** That is still nothing for once-per-setup work, and the bytes stay the cost. With the constant-time sampling patch of §8 it is 5–14% slower (§8).
 - **SLH-DSA-SHA2-128s signing: 0.13 s on the phone with RustCrypto**, fine for manifests and recovery objects. With `fips205` it is 0.63 s, because it hashes in software (§1).
 - **On ARM, SHA2 is not faster than SHAKE when the SHA-2 instructions are not used:** `fips205`'s SHA2 and SHAKE sets cost about the same there.
 
@@ -299,7 +301,7 @@ Sources (secondary; the primary text was not read):
 ## 7. Open items
 
 1. ~~Phone timings~~: done (§3).
-2. **`hqc-kem` on ARM** (review in §8): a constant-time review of the non-x86 multiply; a KAT cross-check against pqc-hqc.org; FIPS 207 status.
+2. **`hqc-kem` constant-time** (review and patch in §8; remaining points below): a constant-time review of the non-x86 multiply; a KAT cross-check against pqc-hqc.org; FIPS 207 status.
 3. **The X-Wing+HQC combiner** is a Hushpeer construction and goes on the audit list.
 4. **If (B) is adopted:**
    - **Wire changes:** the prekey record, the invite bundle, `SetupMessage` and `ContactRequest` grow, and the ratchet gets a rekey message, each with a version bump.
@@ -319,3 +321,71 @@ Two things come before building:
 - the phone timings.
 
 It is scheduled as its own milestone right after M4 (call it M4c, the crypto diversity milestone), so it does not collide with the M4 work in `hp-session` and `hp-identity`.
+
+## 8. Constant-time review of `hqc-kem` 0.1.0-rc.0
+
+Asked by the orchestrator after the owner chose (B), 2026-12-01. It is a source review of every function that touches secret data (key generation, encapsulation, decapsulation), followed by a patch and a measurement. It is not a formal analysis, and there was no microarchitectural test. The secrets are:
+
+- the decryption vectors `y`, `x` and their 32 B seed;
+- the encryption vectors `r1`, `r2`, `e` and the seed `θ` they come from;
+- the message `m` and `m'`;
+- the shared secret.
+
+### 8.1 Findings
+
+| # | Where | What | Verdict |
+|---|---|---|---|
+| 1 | `sampling.rs` `sample_fixed_wt_rej` (`y`, `x`) | Sets bit `pos` with `v[pos >> 6] \|= …`, and detects duplicates by **reading** `v[pos >> 6]`, so the address depends on the secret position. Runs at key generation **and on every decapsulation**, because `pke_decrypt` re-samples `y` from the seed: an attacker can make the victim repeat the identical secret access pattern at will. | **Leak.** Cache-line granularity (about 35 lines for HQC-128) is enough for Prime+Probe or similar from a co-resident process, which on a phone means another app. Fixed by the patch. |
+| 2 | `sampling.rs` `sample_fixed_wt_mod` (`r1`, `r2`, `e`) | The same secret-indexed store. Runs in encapsulation **and in the re-encryption inside every decapsulation**, where `θ'` comes from the decrypted `m'`. | **Leak.** This is the class of weakness that earlier HQC timing attacks targeted, in the re-encryption of the FO transform. Fixed by the patch. |
+| 3 | `poly.rs` `acc_bgtz::base_mul_acc` (non-x86 carry-less multiply) | Indexes an 8-entry table of multiples of operand `a` with 3-bit windows of operand `b`. At all four call sites (`y·h`, `r2·h`, `r2·s`, `y·u`) the secret is the first argument of `vect_mul`. It becomes `a`, the table *contents*; the index comes from the public `h`, `s` or `u`. Karatsuba keeps the sides apart; the top-bit repair is mask arithmetic. | **Safe today, fragile.** Nothing documents or enforces the argument order, so a future call with the operands swapped would leak. Fix by documentation and a test, or with AArch64 PMULL (`vmull_p64`, constant-time, faster; needs `unsafe` intrinsics as the x86 path already does). |
+| 4 | `poly.rs` x86 path | PCLMULQDQ behind runtime detection; the only `unsafe` in the crate. | Constant-time. |
+| 5 | `gf256.rs`, `reed_solomon.rs`, `fft.rs`, `reed_muller.rs`, `code.rs` | GF(2⁸) multiplication is bitwise and masked. The `GF_EXP`/`GF_LOG` tables are indexed only by public exponents or subset sums. Berlekamp-Massey uses masks, with a fixed iteration count and a break at a fixed step. The FFT branches on public sizes only. The Reed-Muller encoder and maximum search are masked. | No secret-dependent branch or address found. |
+| 6 | `kem.rs` `decaps` | Re-encryption compared with `ctutils::CtEq`; the implicit-rejection key is selected byte by byte with `CtSelect`; intermediates are zeroized. | Constant-time. |
+| 7 | `sample_fixed_wt_rej` loop | The number of iterations depends on rejected candidates (`val ≥ n_rej`, probability about 0.07% per candidate) and on duplicates. | **Residual, accepted.** It is a per-key constant and says nothing usable about positions. The reference implementation has the same structure, and making it fixed-length would break the KATs. |
+| 8 | Whole-operation timing | The crate's dudect tests time whole operations (valid vs corrupted ciphertext; two keygen seeds). | Cannot see findings 1 and 2, which change addresses, not instruction counts. Not run. |
+
+### 8.2 The patch (`spikes/pq-diversity/hqc-kem-ct/src/sampling.rs`, every change marked `S7 patch`)
+
+- `ct_set_bit(v, len, pos)`: reads and writes every word of the vector and ORs the bit under a mask derived from `pos`, so there is no secret address. Both samplers set their bits with it.
+- The rejection sampler keeps its accepted positions in a list:
+  - duplicates are found by masked comparison with every slot (sentinel `u32::MAX` in unused ones);
+  - the new position is written by a masked scan over all slots, because the slot index, the count, is secret too;
+  - the vector is built with `ct_set_bit` at the end;
+  - the list is zeroized.
+- One file: 53 lines added (35 of code, the rest comments) and 17 removed. The accept/reject sequence and the XOF consumption are unchanged, so outputs are bit-identical.
+
+**Checked:**
+
+- The crate's KAT tests pass with the patch: 100 official vectors per level, HQC-128/192/256. They include many duplicate rejections, since at `w = 66` and `n = 17 669` about 12% of vectors hit one.
+- The crate's other tests also pass.
+
+Cost, median µs; the phone runs alternate the original and the patched binary:
+
+| | Desktop original → patched | Phone cpu7 original → patched (two runs each) |
+|---|---|---|
+| HQC-128 keygen | 78 → 87 (+11%) | 130 / 139 → 144 / 159 (+11–14%) |
+| HQC-128 encaps | 155 → 166 (+7%) | 261 / 278 → 283 / 311 (+8–12%) |
+| HQC-128 decaps | 259 → 274 (+6%) | 423 / 442 → 445 / 492 (+5–11%) |
+| HQC-192 decaps | 729 → 777 (+7%) | 1 293 / 1 294 → 1 543 / 1 441 (+11–19%) |
+| HQC-256 decaps | 1 374 → 1 480 (+8%) | 2 418 / 2 618 → 2 929 / 2 739 (+5–21%) |
+
+A full HQC-128 exchange stays under 1 ms on the phone. Raw output: `spikes/pq-diversity/pc-hqc-ct.txt` and `phone-cpu7-hqc-ct.txt`.
+
+### 8.3 Verdict
+
+**Fixable by a small patch; no reason to switch implementations.**
+
+- The leaks sit in one well-delimited place, the samplers.
+- The arithmetic, the decoders and the FO check are already constant-time.
+- The alternatives are worse:
+  - `pqcrypto-hqc`: the outdated 2023 HQC, in C;
+  - `oqs`: C, through liboqs;
+  - `lib-q-hqc`: self-declared not production-ready.
+
+**For M4c:**
+
+1. Use `hqc-kem` with this patch: upstream it to RustCrypto/KEMs, or vendor the one file until a release carries it.
+2. Make the multiply's operand convention explicit. Name the parameter `secret`, add a test that swapping the operands is never done, or use AArch64 PMULL.
+3. Cross-check the KAT files against pqc-hqc.org.
+4. Re-check the crate when FIPS 207 is published.
+5. Keep it on the external audit list, with the X-Wing+HQC combiner.

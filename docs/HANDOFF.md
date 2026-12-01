@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (Implementor: PC↔phone refusal p95 run done (spec §13 item 1); phone cleaned. Next: race tiers 1/2, then the gym and friend packages. Reference session: S7 phone timings done, phone cleaned; constant-time review of hqc-kem in progress, see Next action item 2.)
+Last updated: 2026-12-01 (Implementor: PC↔phone refusal p95 run done (spec §13 item 1); phone cleaned. Next: race tiers 1/2, then the gym and friend packages. Reference session: S7 phone timings done, phone cleaned; hqc-kem constant-time review done (patch, see Next action item 2).)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -208,7 +208,7 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
    - UI seam removed from M3 by the owner: no UI crate is touched; `hp-api` is tested headless. UI wiring is a late milestone.
    - **M4 open items from M3:** a refusal signal (receiver names ids refused for tokens) to fix the latency tail; the "sendable but not queued" state seen in the paused-relay trace (traces kept).
 1. **Implementor, M4 step 0 (spike S1)**, sent 2026-12-01. Brief: `docs/briefs/M4-net.md`. Owner decisions: the phone on mobile data via **USB adb**; the PC as the relay through router port mapping; every machine change goes in `docs/handoff/cleanup.md`. No UI work.
-2. **Reference session: spike S7 done; the constant-time review of `hqc-kem` is in progress** (`docs/briefs/S7-pq-diversity.md`). Result: `docs/spikes/pq-diversity.md`; code and raw runs in `spikes/pq-diversity/`.
+2. **Reference session: spike S7 and the constant-time review of `hqc-kem` are done** (`docs/briefs/S7-pq-diversity.md`). Result: `docs/spikes/pq-diversity.md`; code and raw runs in `spikes/pq-diversity/`.
    - **Owner chose option (B)** (2026-12-01):
      - HQC-128, as an X-Wing+HQC combined KEM, on the signed prekey and the invite prekey only;
      - one HQC ciphertext in each setup and contact request;
@@ -216,7 +216,7 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
      - SLH-DSA-SHA2-128s as a third signature on the AIK only.
    - **Costs:** setup 7 → 19 bundles; contact request 13 → 24 bundles (requests per reserved tag 18 → 10); prekey record +2 241 B; manifest +7 888 B. Chat messages and HLink are unchanged.
    - **Crates:**
-     - RustCrypto `hqc-kem` 0.1.0-rc.0: its KATs pass; conditional on the constant-time review (spike §8) and on FIPS 207, which has no public draft yet.
+     - RustCrypto `hqc-kem` 0.1.0-rc.0: its KATs pass. The review (spike §8) found two secret-address leaks in its fixed-weight samplers, which run in every decapsulation. A small patch to one file removes them (`spikes/pq-diversity/hqc-kem-ct/`, uncommitted): KATs still pass, +6–11% desktop and +5–14% phone. Its ARM multiply is not secret-indexed at any call site, but only by argument order. Still conditional on FIPS 207, which has no public draft yet.
      - RustCrypto `slh-dsa` 0.2.0-rc.5: chosen over `fips205` after the phone run. `fips205` hashes SHA-256 in software on ARM, 0.63 s per signature against 0.13 s.
    - **Phone (cpu7):** an HQC-128 exchange takes about 0.8 ms.
    - **The attack papers** were published on 2026-11-30: asymptotic, impractical at ML-KEM/ML-DSA parameters.

@@ -16,7 +16,7 @@ cargo build --release
 ./target/release/pq-diversity        # about 2 min; --quick for a short run
 ```
 
-## Phone (Galaxy S25 Ultra, core 7), not yet run
+## Phone (Galaxy S25 Ultra, core 7): run on 2026-12-01, results in `phone-cpu7-run{1,2}.txt`
 
 Build with NEON off, as Hushpeer does, so that the baseline is libcrux's portable code. NDK paths are those of `CLAUDE.md`.
 
