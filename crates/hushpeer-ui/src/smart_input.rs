@@ -337,6 +337,26 @@ impl SmartInput {
         self.line_count() > self.max_lines
     }
 
+    /// Scrolls the multiline text box smoothly from a mouse wheel or trackpad gesture.
+    pub fn scroll_by_wheel(&mut self, delta: ScrollDelta, cx: &mut Context<Self>) {
+        let max_scroll = f32::from(self.scroll.max_offset().y).max(0.0);
+        if max_scroll <= 0.5 {
+            return;
+        }
+        let step = match delta {
+            ScrollDelta::Lines(d) => -d.y * 28.0,
+            ScrollDelta::Pixels(d) => -f32::from(d.y),
+        };
+        if step.abs() < 0.01 {
+            return;
+        }
+        let cur_y = (-f32::from(self.scroll.offset().y)).clamp(0.0, max_scroll);
+        let next_y = (cur_y + step).clamp(0.0, max_scroll);
+        self.scroll
+            .set_offset(point(self.scroll.offset().x, px(-next_y)));
+        cx.notify();
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
     }
@@ -1457,6 +1477,9 @@ impl Render for SmartInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            // Keep wheel/trackpad scrolling inside the editor (including at top/bottom bounds)
+            // so hovering the composer never leaks scroll into the chat timeline behind it.
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .relative()
             .w_full()
             .text_size(px(15.0))
