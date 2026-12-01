@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 560" width="1080" height="560" role="img" aria-label="Hushpeer Hybrid Mesh, Mixnet, Direct P2P, and Tor Network Architecture">
+  <defs>
+    <linearGradient id="bgCard" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#14121C"/>
+      <stop offset="55%" stop-color="#181523"/>
+      <stop offset="100%" stop-color="#11151D"/>
+    </linearGradient>
+    <radialGradient id="glowMint" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#6FE3C1" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#6FE3C1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowViolet" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#C8B6FF" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#C8B6FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="pathMesh" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#6FE3C1"/>
+      <stop offset="100%" stop-color="#4CC9A6"/>
+    </linearGradient>
+    <linearGradient id="pathMix" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#C8B6FF"/>
+      <stop offset="50%" stop-color="#A78BFA"/>
+      <stop offset="100%" stop-color="#C8B6FF"/>
+    </linearGradient>
+    <linearGradient id="pathDirect" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="pathTor" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F6B88E"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <!-- Outer rounded container (looks crisp on both GitHub light & dark themes) -->
+  <rect x="8" y="8" width="1064" height="544" rx="28" fill="url(#bgCard)" stroke="#2E2942" stroke-width="1.5"/>
+
+  <!-- Subtle ambient halos -->
+  <circle cx="155" cy="275" r="145" fill="url(#glowMint)"/>
+  <circle cx="925" cy="275" r="145" fill="url(#glowViolet)"/>
+
+  <!-- Header -->
+  <text x="540" y="50" text-anchor="middle" fill="#F4F2FF" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" letter-spacing="0.2">
+    How Hushpeer Delivers Messages — With Zero Central Servers
+  </text>
+  <text x="540" y="74" text-anchor="middle" fill="#A9A2C2" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13">
+    Every device automatically picks the best private path and upgrades seamlessly as faster links appear
+  </text>
+
+  <!-- ==================== 4 HYBRID NETWORK LANES ==================== -->
+
+  <!-- Lane 1: Nearby & Offline Mesh (Mint) -->
+  <rect x="260" y="102" width="560" height="86" rx="18" fill="#182326" fill-opacity="0.72" stroke="#6FE3C1" stroke-opacity="0.26" stroke-width="1.2"/>
+  <path d="M 206 238 C 232 238, 224 145, 260 145 L 820 145 C 856 145, 848 238, 874 238" fill="none" stroke="url(#pathMesh)" stroke-width="2.6" stroke-dasharray="7 6" stroke-linecap="round"/>
+  <!-- Lane 1 nodes -->
+  <circle cx="385" cy="145" r="18" fill="#1D3633" stroke="#6FE3C1" stroke-width="2"/>
+  <text x="385" y="149" text-anchor="middle" fill="#6FE3C1" font-family="Segoe UI, sans-serif" font-size="11" font-weight="700">BLE</text>
+  <circle cx="540" cy="145" r="22" fill="#1D3633" stroke="#6FE3C1" stroke-width="2"/>
+  <text x="540" y="143" text-anchor="middle" fill="#E8FFF7" font-family="Segoe UI, sans-serif" font-size="9.5" font-weight="700">Friend</text>
+  <text x="540" y="155" text-anchor="middle" fill="#6FE3C1" font-family="Segoe UI, sans-serif" font-size="9" font-weight="600">Mailbox</text>
+  <circle cx="695" cy="145" r="18" fill="#1D3633" stroke="#6FE3C1" stroke-width="2"/>
+  <text x="695" y="149" text-anchor="middle" fill="#6FE3C1" font-family="Segoe UI, sans-serif" font-size="10.5" font-weight="700">Wi-Fi</text>
+  <!-- Lane 1 caption -->
+  <text x="278" y="124" fill="#6FE3C1" font-family="Segoe UI, sans-serif" font-size="12" font-weight="700">1. Offline &amp; Nearby Mesh</text>
+  <text x="802" y="124" text-anchor="end" fill="#A9CEC3" font-family="Segoe UI, sans-serif" font-size="11">Works with zero internet</text>
+  <text x="540" y="179" text-anchor="middle" fill="#9BC3B7" font-family="Segoe UI, sans-serif" font-size="11">Bluetooth LE, Wi-Fi Aware &amp; local Wi-Fi carry sealed packets + mutual offline mailboxes</text>
+
+  <!-- Lane 2: Adaptive Onion Mixnet (Lavender) -->
+  <rect x="260" y="200" width="560" height="86" rx="18" fill="#201A31" fill-opacity="0.78" stroke="#C8B6FF" stroke-opacity="0.30" stroke-width="1.2"/>
+  <path d="M 206 264 C 232 264, 232 243, 260 243 L 820 243 C 848 243, 848 264, 874 264" fill="none" stroke="url(#pathMix)" stroke-width="2.8" stroke-linecap="round"/>
+  <!-- 3 Onion Hop circles -->
+  <g>
+    <circle cx="400" cy="243" r="20" fill="#2A2044" stroke="#C8B6FF" stroke-width="2"/>
+    <circle cx="400" cy="243" r="13" fill="none" stroke="#C8B6FF" stroke-opacity="0.55" stroke-width="1.3"/>
+    <text x="400" y="247" text-anchor="middle" fill="#F4EEFF" font-family="Segoe UI, sans-serif" font-size="10" font-weight="700">Hop 1</text>
+
+    <circle cx="540" cy="243" r="20" fill="#2A2044" stroke="#C8B6FF" stroke-width="2"/>
+    <circle cx="540" cy="243" r="13" fill="none" stroke="#C8B6FF" stroke-opacity="0.55" stroke-width="1.3"/>
+    <text x="540" y="247" text-anchor="middle" fill="#F4EEFF" font-family="Segoe UI, sans-serif" font-size="10" font-weight="700">Hop 2</text>
+
+    <circle cx="680" cy="243" r="20" fill="#2A2044" stroke="#C8B6FF" stroke-width="2"/>
+    <circle cx="680" cy="243" r="13" fill="none" stroke="#C8B6FF" stroke-opacity="0.55" stroke-width="1.3"/>
+    <text x="680" y="247" text-anchor="middle" fill="#F4EEFF" font-family="Segoe UI, sans-serif" font-size="10" font-weight="700">Hop 3</text>
+  </g>
+  <text x="278" y="221" fill="#C8B6FF" font-family="Segoe UI, sans-serif" font-size="12" font-weight="700">2. Adaptive Onion Mixnet</text>
+  <text x="802" y="221" text-anchor="end" fill="#C4B5E6" font-family="Segoe UI, sans-serif" font-size="11">Hides metadata &amp; timing</text>
+  <text x="540" y="277" text-anchor="middle" fill="#B6A8D6" font-family="Segoe UI, sans-serif" font-size="11">3 encrypted onion hops + subtle random delays &amp; smart cover traffic for chats and media</text>
+
+  <!-- Lane 3: Direct Peer-to-Peer Fast Lane (Cyan) -->
+  <rect x="260" y="298" width="560" height="86" rx="18" fill="#132230" fill-opacity="0.74" stroke="#7DD3FC" stroke-opacity="0.28" stroke-width="1.2"/>
+  <path d="M 206 290 C 232 290, 232 341, 260 341 L 820 341 C 848 341, 848 290, 874 290" fill="none" stroke="url(#pathDirect)" stroke-width="3" stroke-linecap="round"/>
+  <!-- Direct P2P pill -->
+  <rect x="444" y="324" width="192" height="34" rx="17" fill="#173347" stroke="#7DD3FC" stroke-width="1.8"/>
+  <text x="540" y="345" text-anchor="middle" fill="#E0F5FF" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="700">Direct QUIC · NAT Punch</text>
+  <text x="278" y="319" fill="#7DD3FC" font-family="Segoe UI, sans-serif" font-size="12" font-weight="700">3. Direct P2P Fast Lane</text>
+  <text x="802" y="319" text-anchor="end" fill="#A5D8F3" font-family="Segoe UI, sans-serif" font-size="11">Low-latency calls &amp; big video</text>
+  <text x="540" y="375" text-anchor="middle" fill="#9BC7DF" font-family="Segoe UI, sans-serif" font-size="11">Peer discovery via public DHT + UPnP / IPv6 — upgrades mid-chat without dropping calls</text>
+
+  <!-- Lane 4: Built-in Tor Bridge Fallback (Warm Amber) -->
+  <rect x="260" y="396" width="560" height="86" rx="18" fill="#271D1A" fill-opacity="0.74" stroke="#F6B88E" stroke-opacity="0.28" stroke-width="1.2"/>
+  <path d="M 206 314 C 236 314, 224 439, 260 439 L 820 439 C 856 439, 844 314, 874 314" fill="none" stroke="url(#pathTor)" stroke-width="2.5" stroke-dasharray="4 5" stroke-linecap="round"/>
+  <rect x="448" y="422" width="184" height="34" rx="17" fill="#3B261B" stroke="#F6B88E" stroke-width="1.8"/>
+  <text x="540" y="443" text-anchor="middle" fill="#FFF0E3" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="700">Built-in Tor Bridge (Arti)</text>
+  <text x="278" y="417" fill="#F6B88E" font-family="Segoe UI, sans-serif" font-size="12" font-weight="700">4. Automatic Tor Fallback</text>
+  <text x="802" y="417" text-anchor="end" fill="#E6BFA5" font-family="Segoe UI, sans-serif" font-size="11">Firewall &amp; censorship resilient</text>
+  <text x="540" y="473" text-anchor="middle" fill="#D4B09A" font-family="Segoe UI, sans-serif" font-size="11">Kicks in automatically whenever direct internet or peer-relayed routes are blocked</text>
+
+  <!-- ==================== LEFT ENDPOINT: YOUR DEVICE ==================== -->
+  <g filter="url(#softShadow)">
+    <rect x="42" y="196" width="164" height="162" rx="24" fill="#1E202E" stroke="#6FE3C1" stroke-width="2"/>
+    <!-- Device icon -->
+    <rect x="98" y="218" width="52" height="34" rx="8" fill="#263B3A" stroke="#6FE3C1" stroke-width="1.8"/>
+    <circle cx="124" cy="235" r="5" fill="#6FE3C1"/>
+    <text x="124" y="276" text-anchor="middle" fill="#FFFFFF" font-family="Segoe UI, sans-serif" font-size="15" font-weight="700">Your Device</text>
+    <text x="124" y="295" text-anchor="middle" fill="#A9A2C2" font-family="Segoe UI, sans-serif" font-size="11">Phone · Desktop</text>
+    <rect x="58" y="312" width="132" height="28" rx="14" fill="#1A332E"/>
+    <text x="124" y="330" text-anchor="middle" fill="#6FE3C1" font-family="Segoe UI, sans-serif" font-size="10.5" font-weight="700">PQ-Encrypted Lock</text>
+  </g>
+
+  <!-- ==================== RIGHT ENDPOINT: YOUR FRIEND ==================== -->
+  <g filter="url(#softShadow)">
+    <rect x="874" y="196" width="164" height="162" rx="24" fill="#1E202E" stroke="#C8B6FF" stroke-width="2"/>
+    <!-- Device icon -->
+    <rect x="930" y="218" width="52" height="34" rx="8" fill="#312747" stroke="#C8B6FF" stroke-width="1.8"/>
+    <circle cx="956" cy="235" r="5" fill="#C8B6FF"/>
+    <text x="956" y="276" text-anchor="middle" fill="#FFFFFF" font-family="Segoe UI, sans-serif" font-size="15" font-weight="700">Your Friend</text>
+    <text x="956" y="295" text-anchor="middle" fill="#A9A2C2" font-family="Segoe UI, sans-serif" font-size="11">1:1 or Group (up to 250)</text>
+    <rect x="890" y="312" width="132" height="28" rx="14" fill="#2C2144"/>
+    <text x="956" y="330" text-anchor="middle" fill="#C8B6FF" font-family="Segoe UI, sans-serif" font-size="10.5" font-weight="700">Only They Can Read</text>
+  </g>
+
+  <!-- Bottom trust strip -->
+  <rect x="42" y="502" width="996" height="34" rx="17" fill="#1C1A29" stroke="#302B44" stroke-width="1"/>
+  <text x="540" y="523" text-anchor="middle" fill="#D5CFE8" font-family="Segoe UI, sans-serif" font-size="12" font-weight="600">
+    Zero Account Servers  ·  No Phone Number or Email  ·  Invite-Only Contacts  ·  Hybrid Post-Quantum Encryption (X-Wing + Triple Ratchet)
+  </text>
+</svg>

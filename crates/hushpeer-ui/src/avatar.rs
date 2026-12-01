@@ -6,6 +6,301 @@ use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::shapes::polygon_path;
 use gpui_kit_material::theme::color;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const AVATAR_ELENA_JPG: &[u8] = include_bytes!("../assets/avatars/elena.jpg");
+const AVATAR_MARCUS_JPG: &[u8] = include_bytes!("../assets/avatars/marcus.jpg");
+const AVATAR_JASMINE_JPG: &[u8] = include_bytes!("../assets/avatars/jasmine.jpg");
+const AVATAR_ARIA_JPG: &[u8] = include_bytes!("../assets/avatars/aria.jpg");
+const AVATAR_ALEX_JPG: &[u8] = include_bytes!("../assets/avatars/alex.jpg");
+
+static PHOTO_ELENA: OnceLock<Arc<RenderImage>> = OnceLock::new();
+static PHOTO_MARCUS: OnceLock<Arc<RenderImage>> = OnceLock::new();
+static PHOTO_JASMINE: OnceLock<Arc<RenderImage>> = OnceLock::new();
+static PHOTO_ARIA: OnceLock<Arc<RenderImage>> = OnceLock::new();
+static PHOTO_ALEX: OnceLock<Arc<RenderImage>> = OnceLock::new();
+
+static SHAPE_MASKS: OnceLock<Mutex<HashMap<(ShapeKind, u32), Arc<Vec<u8>>>>> = OnceLock::new();
+static SHAPED_PHOTOS: OnceLock<Mutex<HashMap<(&'static str, ShapeKind), Arc<RenderImage>>>> =
+    OnceLock::new();
+
+fn decode_embedded_jpeg(bytes: &[u8]) -> Arc<RenderImage> {
+    Image::from_bytes(ImageFormat::Jpeg, bytes.to_vec())
+        .to_image_data(SvgRenderer::new(Arc::new(())))
+        .expect("embedded avatar JPEG must decode")
+}
+
+fn canonical_photo_key(initials: &str) -> Option<&'static str> {
+    match initials {
+        "EV" => Some("EV"),
+        "MC" => Some("MC"),
+        "JK" => Some("JK"),
+        "AP" => Some("AP"),
+        "AX" => Some("AX"),
+        _ => None,
+    }
+}
+
+/// Returns a synchronously pre-decoded `RenderImage` profile picture for select contacts
+/// (so photos render immediately on frame 0 with zero async decode pop-in), while leaving
+/// other contacts with clean Material 3 Expressive tonal monogram avatars.
+pub fn avatar_photo_for_initials(initials: &str) -> Option<Arc<RenderImage>> {
+    match initials {
+        "EV" => Some(PHOTO_ELENA.get_or_init(|| decode_embedded_jpeg(AVATAR_ELENA_JPG)).clone()),
+        "MC" => Some(PHOTO_MARCUS.get_or_init(|| decode_embedded_jpeg(AVATAR_MARCUS_JPG)).clone()),
+        "JK" => Some(PHOTO_JASMINE.get_or_init(|| decode_embedded_jpeg(AVATAR_JASMINE_JPG)).clone()),
+        "AP" => Some(PHOTO_ARIA.get_or_init(|| decode_embedded_jpeg(AVATAR_ARIA_JPG)).clone()),
+        "AX" => Some(PHOTO_ALEX.get_or_init(|| decode_embedded_jpeg(AVATAR_ALEX_JPG)).clone()),
+        _ => None,
+    }
+}
+
+/// Rasterizes an antialiased `dim x dim` alpha mask for any Material 3 Expressive `ShapeKind`
+/// using exact cubic flattening + 4x vertical supersampled analytical scanline coverage,
+/// matching `MaterialShape`'s centering and scale.
+fn shape_alpha_mask(shape: ShapeKind, dim: u32) -> Arc<Vec<u8>> {
+    let cache = SHAPE_MASKS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = cache.lock().unwrap().get(&(shape, dim)).cloned() {
+        return existing;
+    }
+
+    let cubics = shape.polygon().cubics();
+    let mut ctrl_min_x = f32::MAX;
+    let mut ctrl_min_y = f32::MAX;
+    let mut ctrl_max_x = f32::MIN;
+    let mut ctrl_max_y = f32::MIN;
+    for c in cubics {
+        let p = c.points;
+        for i in (0..8).step_by(2) {
+            ctrl_min_x = ctrl_min_x.min(p[i]);
+            ctrl_min_y = ctrl_min_y.min(p[i + 1]);
+            ctrl_max_x = ctrl_max_x.max(p[i]);
+            ctrl_max_y = ctrl_max_y.max(p[i + 1]);
+        }
+    }
+    let mid_x = (ctrl_min_x + ctrl_max_x) * 0.5;
+    let mid_y = (ctrl_min_y + ctrl_max_y) * 0.5;
+
+    // Flatten each cubic into 12 sub-segments and measure actual curve span around `mid`.
+    const SUBDIV: usize = 12;
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(cubics.len() * SUBDIV + 1);
+    let mut max_dx = 0.5_f32;
+    let mut max_dy = 0.5_f32;
+    for (ci, c) in cubics.iter().enumerate() {
+        let [a0x, a0y, c0x, c0y, c1x, c1y, a1x, a1y] = c.points;
+        if ci == 0 {
+            let dx = a0x - mid_x;
+            let dy = a0y - mid_y;
+            max_dx = max_dx.max(dx.abs());
+            max_dy = max_dy.max(dy.abs());
+            pts.push((dx, dy));
+        }
+        for s in 1..=SUBDIV {
+            let t = s as f32 / SUBDIV as f32;
+            let u = 1.0 - t;
+            let uu = u * u;
+            let tt = t * t;
+            let uuu = uu * u;
+            let ttt = tt * t;
+            let x = uuu * a0x + 3.0 * uu * t * c0x + 3.0 * u * tt * c1x + ttt * a1x;
+            let y = uuu * a0y + 3.0 * uu * t * c0y + 3.0 * u * tt * c1y + ttt * a1y;
+            let dx = x - mid_x;
+            let dy = y - mid_y;
+            max_dx = max_dx.max(dx.abs());
+            max_dy = max_dy.max(dy.abs());
+            pts.push((dx, dy));
+        }
+    }
+
+    // Leave a 1px antialiasing safety margin around the perimeter so curved lobes never clip.
+    let half_dim = dim as f32 * 0.5;
+    let max_half = max_dx.max(max_dy).max(0.5);
+    let side = (dim as f32 - 2.0) / (max_half * 2.0);
+
+    let mut edges: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(pts.len());
+    for pair in pts.windows(2) {
+        let (x0, y0) = (half_dim + pair[0].0 * side, half_dim + pair[0].1 * side);
+        let (x1, y1) = (half_dim + pair[1].0 * side, half_dim + pair[1].1 * side);
+        if (y1 - y0).abs() > 1e-6 {
+            edges.push((x0, y0, x1, y1));
+        }
+    }
+    if let (Some(&last), Some(&first)) = (pts.last(), pts.first()) {
+        let (x0, y0) = (half_dim + last.0 * side, half_dim + last.1 * side);
+        let (x1, y1) = (half_dim + first.0 * side, half_dim + first.1 * side);
+        if (y1 - y0).abs() > 1e-6 {
+            edges.push((x0, y0, x1, y1));
+        }
+    }
+
+    const SUB_Y: usize = 4;
+    let w = dim as usize;
+    let h = dim as usize;
+    let mut mask = vec![0u8; w * h];
+    let mut row_cov = vec![0.0_f32; w];
+    let mut xs: Vec<f32> = Vec::with_capacity(32);
+
+    for y in 0..h {
+        row_cov.fill(0.0);
+        for sy in 0..SUB_Y {
+            let sample_y = y as f32 + (sy as f32 + 0.5) / SUB_Y as f32;
+            xs.clear();
+            for &(x0, y0, x1, y1) in &edges {
+                if (y0 <= sample_y && y1 > sample_y) || (y1 <= sample_y && y0 > sample_y) {
+                    let t = (sample_y - y0) / (y1 - y0);
+                    xs.push(x0 + t * (x1 - x0));
+                }
+            }
+            xs.sort_unstable_by(|a, b| a.total_cmp(b));
+            for span in xs.chunks_exact(2) {
+                let x_start = span[0].clamp(0.0, w as f32);
+                let x_end = span[1].clamp(0.0, w as f32);
+                if x_end <= x_start {
+                    continue;
+                }
+                let ix0 = (x_start.floor() as usize).min(w.saturating_sub(1));
+                let ix1 = ((x_end.ceil() as usize).saturating_sub(1)).min(w.saturating_sub(1));
+                for x in ix0..=ix1 {
+                    let cov = (x_end.min((x + 1) as f32) - x_start.max(x as f32)).clamp(0.0, 1.0);
+                    row_cov[x] += cov;
+                }
+            }
+        }
+        let row_off = y * w;
+        let inv_sub = 255.0 / SUB_Y as f32;
+        for x in 0..w {
+            mask[row_off + x] = (row_cov[x] * inv_sub).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    let arc = Arc::new(mask);
+    cache.lock().unwrap().insert((shape, dim), arc.clone());
+    arc
+}
+
+/// Self-contained zero-dependency uncompressed-DEFLATE RGBA PNG encoder for in-memory
+/// synchronous `RenderImage` creation.
+fn encode_rgba_png(width: u32, height: u32, scanlines: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(scanlines.len() + 256);
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // 8-bit per channel
+    ihdr[9] = 6; // RGBA
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+
+    let mut zlib = Vec::with_capacity(scanlines.len() + (scanlines.len() / 65535 + 2) * 5 + 6);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < scanlines.len() {
+        let block_len = (scanlines.len() - offset).min(65535);
+        let is_last = offset + block_len >= scanlines.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len_u16 = block_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&scanlines[offset..offset + block_len]);
+        offset += block_len;
+    }
+    zlib.extend_from_slice(&adler32(scanlines).to_be_bytes());
+    push_png_chunk(&mut out, b"IDAT", &zlib);
+    push_png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in kind.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in data {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+/// Returns the contact's profile photo cleanly masked to an exact Material 3 Expressive
+/// `ShapeKind` silhouette (cached forever as a zero-latency `Arc<RenderImage>`).
+pub fn shaped_avatar_photo(initials: &str, shape: ShapeKind) -> Option<Arc<RenderImage>> {
+    let key = canonical_photo_key(initials)?;
+    let cache = SHAPED_PHOTOS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = cache.lock().unwrap().get(&(key, shape)).cloned() {
+        return Some(existing);
+    }
+
+    let base = avatar_photo_for_initials(key)?;
+    let bgra = base.as_bytes(0)?;
+    let size = base.size(0);
+    let w = size.width.0 as u32;
+    let h = size.height.0 as u32;
+    if w == 0 || h == 0 || w != h {
+        return None;
+    }
+
+    let mask = shape_alpha_mask(shape, w);
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    let mut scanlines = Vec::with_capacity((w_usize * 4 + 1) * h_usize);
+    for y in 0..h_usize {
+        scanlines.push(0); // PNG filter type 0 (None)
+        let row_pix = y * w_usize;
+        for x in 0..w_usize {
+            let p = row_pix + x;
+            let src = p * 4;
+            // Convert GPUI BGRA -> straight-alpha RGBA, keeping RGB intact on edge pixels
+            // so GPU bilinear filtering never introduces dark fringe artifacts.
+            scanlines.push(bgra[src + 2]);
+            scanlines.push(bgra[src + 1]);
+            scanlines.push(bgra[src]);
+            scanlines.push(mask[p]);
+        }
+    }
+
+    let png = encode_rgba_png(w, h, &scanlines);
+    let shaped = Image::from_bytes(ImageFormat::Png, png)
+        .to_image_data(SvgRenderer::new(Arc::new(())))
+        .ok()?;
+    cache.lock().unwrap().insert((key, shape), shaped.clone());
+    Some(shaped)
+}
+
+/// Synchronously pre-decodes all embedded profile photos and initial Material-Shape masks at
+/// app startup (~8ms total) so every avatar renders immediately on Frame 0 with zero lag.
+pub fn prewarm_avatars() {
+    for key in ["EV", "MC", "JK", "AP", "AX"] {
+        let _ = avatar_photo_for_initials(key);
+    }
+    for shape in CONSTELLATION_SHAPES {
+        let _ = shape_alpha_mask(shape, 192);
+    }
+    // Pre-build the default resting/intro shaped slots (`s0 = Cookie9Sided`, `s4 = Flower`)
+    // for all photo contacts so opening any group chat has 0.0ms first-frame decode latency.
+    for key in ["EV", "MC", "JK", "AP", "AX"] {
+        let _ = shaped_avatar_photo(key, ShapeKind::Cookie9Sided);
+        let _ = shaped_avatar_photo(key, ShapeKind::Flower);
+    }
+}
 
 /// Total duration of the display-Hz constellation popup & accumulation entrance.
 pub const CONSTELLATION_INTRO_DURATION_SECS: f32 = 0.94;
@@ -18,7 +313,8 @@ const CONSTELLATION_SHAPES: [ShapeKind; 5] = [
     ShapeKind::Flower,
 ];
 
-/// Crisp multi-tone circular monogram avatar with an optional surface cutout ring.
+/// Crisp circular avatar: renders the contact's profile photo when they have one set,
+/// or a multi-tone Material 3 Expressive monogram avatar otherwise.
 pub fn render_tonal_avatar(
     id: impl Into<ElementId>,
     initials: impl Into<SharedString>,
@@ -29,6 +325,76 @@ pub fn render_tonal_avatar(
     let (bg, fg) = avatar_tone_colors(tone_slot);
     let font_px = (size_px * 0.37).max(9.0);
     let label: SharedString = initials.into();
+
+    if let Some(photo) = avatar_photo_for_initials(label.as_ref()) {
+        if let Some(ring) = ring_color {
+            return div()
+                .id(id)
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size(px(size_px))
+                .rounded_full()
+                .bg(ring)
+                .p(px(2.0))
+                .child(
+                    div()
+                        .size_full()
+                        .rounded_full()
+                        .overflow_hidden()
+                        .child(
+                            img(photo)
+                                .size_full()
+                                .rounded_full()
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                );
+        }
+        return div()
+            .id(id)
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .size(px(size_px))
+            .rounded_full()
+            .overflow_hidden()
+            .child(
+                img(photo)
+                    .size_full()
+                    .rounded_full()
+                    .object_fit(ObjectFit::Cover),
+            );
+    }
+
+    if let Some(ring) = ring_color {
+        return div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .size(px(size_px))
+            .rounded_full()
+            .bg(ring)
+            .p(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size_full()
+                    .rounded_full()
+                    .bg(bg)
+                    .text_color(fg)
+                    .text_size(px(font_px))
+                    .font_weight(FontWeight::BOLD)
+                    .child(label),
+            );
+    }
 
     div()
         .id(id)
@@ -42,7 +408,6 @@ pub fn render_tonal_avatar(
         .text_color(fg)
         .text_size(px(font_px))
         .font_weight(FontWeight::BOLD)
-        .when_some(ring_color, |d, ring| d.border_2().border_color(ring))
         .child(label)
 }
 
@@ -54,6 +419,16 @@ fn shape_monogram_badge(
     fg_role: ColorRole,
     text: Option<SharedString>,
 ) -> Div {
+    if let Some(ref initials) = text {
+        if let Some(photo) = shaped_avatar_photo(initials.as_ref(), shape) {
+            return div()
+                .relative()
+                .flex_shrink_0()
+                .size(px(size_px))
+                .child(img(photo).size_full().object_fit(ObjectFit::Contain));
+        }
+    }
+
     let font_px = (size_px * 0.34).max(9.0);
     div()
         .relative()
@@ -93,13 +468,13 @@ pub fn render_group_sidebar_avatar(
 
     let init0: SharedString = members
         .first()
-        .map_or_else(|| "G".into(), |(s, _)| s.chars().take(1).collect::<String>().into());
+        .map_or_else(|| "G".into(), |(s, _)| s.clone().into());
     let init1: SharedString = members
         .get(1)
-        .map_or_else(|| "R".into(), |(s, _)| s.chars().take(1).collect::<String>().into());
+        .map_or_else(|| "R".into(), |(s, _)| s.clone().into());
     let init2: SharedString = members
         .get(2)
-        .map_or_else(|| "+".into(), |(s, _)| s.chars().take(1).collect::<String>().into());
+        .map_or_else(|| "+".into(), |(s, _)| s.clone().into());
 
     div()
         .relative()
@@ -144,7 +519,23 @@ pub fn render_group_sidebar_avatar(
         )
 }
 
-fn mini_dot(bg: Rgba, fg: Rgba, ch: SharedString, _ring: Rgba) -> Div {
+fn mini_dot(bg: Rgba, fg: Rgba, initials: SharedString, _ring: Rgba) -> Div {
+    if let Some(photo) = avatar_photo_for_initials(initials.as_ref()) {
+        return div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(17.0))
+            .rounded_full()
+            .overflow_hidden()
+            .child(
+                img(photo)
+                    .size_full()
+                    .rounded_full()
+                    .object_fit(ObjectFit::Cover),
+            );
+    }
+    let ch: SharedString = initials.chars().take(1).collect::<String>().into();
     div()
         .flex()
         .items_center()
@@ -269,33 +660,116 @@ fn render_animated_avatar_node(
     let text_a = (((place.scale_p - 0.22) / 0.35).clamp(0.0, 1.0)) * place.alpha;
     let show_ring = sz >= 12.0;
 
-    div()
-        .absolute()
-        .left(px(place.cx - sz * 0.5))
-        .top(px(place.cy - sz * 0.5))
-        .opacity(place.alpha)
-        .child(
+    if let Some(photo) = avatar_photo_for_initials(initials.as_ref()) {
+        let node = if show_ring {
             div()
                 .id(id)
+                .relative()
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
                 .size(px(sz))
                 .rounded_full()
-                .bg(bg)
-                .when(show_ring, |d| d.border_2().border_color(surface_bg))
-                .when(text_a > 0.02, |d| {
-                    d.child(
-                        div()
-                            .opacity(text_a)
-                            .text_color(fg)
-                            .text_size(px(font_px))
-                            .font_weight(FontWeight::BOLD)
-                            .child(initials),
-                    )
-                }),
-        )
+                .bg(surface_bg)
+                .p(px(2.0))
+                .child(
+                    div()
+                        .size_full()
+                        .rounded_full()
+                        .overflow_hidden()
+                        .child(
+                            img(photo)
+                                .size_full()
+                                .rounded_full()
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                )
+        } else {
+            div()
+                .id(id)
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size(px(sz))
+                .rounded_full()
+                .overflow_hidden()
+                .child(
+                    img(photo)
+                        .size_full()
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+        };
+        return div()
+            .absolute()
+            .left(px(place.cx - sz * 0.5))
+            .top(px(place.cy - sz * 0.5))
+            .opacity(place.alpha)
+            .child(node)
+            .into_any_element();
+    }
+
+    let monogram = if show_ring {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .size(px(sz))
+            .rounded_full()
+            .bg(surface_bg)
+            .p(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size_full()
+                    .rounded_full()
+                    .bg(bg)
+                    .when(text_a > 0.02, |d| {
+                        d.child(
+                            div()
+                                .opacity(text_a)
+                                .text_color(fg)
+                                .text_size(px(font_px))
+                                .font_weight(FontWeight::BOLD)
+                                .child(initials),
+                        )
+                    }),
+            )
+    } else {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .size(px(sz))
+            .rounded_full()
+            .bg(bg)
+            .when(text_a > 0.02, |d| {
+                d.child(
+                    div()
+                        .opacity(text_a)
+                        .text_color(fg)
+                        .text_size(px(font_px))
+                        .font_weight(FontWeight::BOLD)
+                        .child(initials),
+                )
+            })
+    };
+
+    div()
+        .absolute()
+        .left(px(place.cx - sz * 0.5))
+        .top(px(place.cy - sz * 0.5))
+        .opacity(place.alpha)
+        .child(monogram)
         .into_any_element()
 }
 
@@ -307,6 +781,19 @@ fn render_animated_shape_node(
     place: AnimatedPlacement,
 ) -> AnyElement {
     let sz = place.size;
+    if let Some(ref initials) = text {
+        if let Some(photo) = shaped_avatar_photo(initials.as_ref(), shape) {
+            return div()
+                .absolute()
+                .left(px(place.cx - sz * 0.5))
+                .top(px(place.cy - sz * 0.5))
+                .size(px(sz))
+                .opacity(place.alpha)
+                .child(img(photo).size_full().object_fit(ObjectFit::Contain))
+                .into_any_element();
+        }
+    }
+
     // Slight padding around the GPU path canvas so rotating lobes never clip.
     let box_sz = (sz * 1.18).max(2.0);
     let fill = color(bg_role).opacity(place.alpha);
@@ -703,4 +1190,49 @@ pub fn render_header_constellation(
     }
 
     stage
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn avatars_decode_synchronously_and_mask_without_channel_swap() {
+        prewarm_avatars();
+
+        for key in ["EV", "MC", "JK", "AP", "AX"] {
+            let base = avatar_photo_for_initials(key).expect("avatar must decode");
+            let sz = base.size(0);
+            assert_eq!(sz.width.0, 192);
+            assert_eq!(sz.height.0, 192);
+            let base_bytes = base.as_bytes(0).expect("BGRA bytes");
+            assert_eq!(base_bytes.len(), 192 * 192 * 4);
+        }
+        assert!(avatar_photo_for_initials("DB").is_none());
+        assert!(shaped_avatar_photo("DB", ShapeKind::Cookie9Sided).is_none());
+
+        for shape in CONSTELLATION_SHAPES {
+            let base = avatar_photo_for_initials("EV").unwrap();
+            let shaped = shaped_avatar_photo("EV", shape).expect("shaped avatar must build");
+            assert_eq!(shaped.size(0), base.size(0));
+            let base_b = base.as_bytes(0).unwrap();
+            let shaped_b = shaped.as_bytes(0).unwrap();
+
+            // Corner (0, 0) must be fully transparent (masked out by MaterialShape).
+            assert_eq!(shaped_b[3], 0, "corner pixel for {shape:?} should have alpha=0");
+
+            // Center pixel (96, 96) must be opaque AND preserve exact BGRA channels (no R/B swap!).
+            let center_off = (96 * 192 + 96) * 4;
+            assert_eq!(
+                shaped_b[center_off + 3],
+                255,
+                "center pixel for {shape:?} should be opaque"
+            );
+            assert_eq!(
+                &shaped_b[center_off..center_off + 3],
+                &base_b[center_off..center_off + 3],
+                "shaped BGRA channels must match base photo exactly for {shape:?}"
+            );
+        }
+    }
 }
