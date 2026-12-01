@@ -14,7 +14,10 @@
 //!    every offset maps there and back.
 
 use crate::bidi_intent::{Token, TokenKind, display_line, isolate_line, strong_direction, tokenize};
-use crate::bidi_islands::{Island, adjust_islands, display_line_with, insertion_island, isolate_with_islands, line_islands};
+use crate::bidi_islands::{
+    Island, adjust_islands, display_line_with, insertion_island, isolate_with_islands, line_islands, screen_order,
+    typed_number_island,
+};
 use std::collections::HashMap;
 use unicode_bidi::{BidiInfo, Level};
 
@@ -95,20 +98,62 @@ fn problems(text: &str, rtl: bool, islands: &[Island]) -> Vec<String> {
         text[range.clone()].char_indices().filter_map(|(i, _)| rank(range.start + i)).collect()
     };
     let in_order = |v: &[usize], ltr: bool| v.windows(2).all(|w| if ltr { w[1] == w[0] + 1 } else { w[0] == w[1] + 1 });
-    let tokens = tokenize(text);
+    // Tokens, cut where an island begins or ends inside one: the island says the parts belong
+    // to different runs ("76" typed as 7 after an Arabic word, then 6 of "6df").
+    let bounds: Vec<usize> = islands.iter().flat_map(|i| [i.range.start, i.range.end]).collect();
+    // The direction a piece of a cut token reads in: its innermost island's.
+    let mut piece_dir: HashMap<usize, bool> = HashMap::new();
+    let tokens: Vec<Token> = tokenize(text)
+        .into_iter()
+        .flat_map(|t| {
+            let mut cuts: Vec<usize> = bounds.iter().copied().filter(|&b| t.range.start < b && b < t.range.end).collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut parts = Vec::new();
+            let mut from = t.range.start;
+            for c in cuts.into_iter().chain(std::iter::once(t.range.end)) {
+                let piece = &text[from..c];
+                let cut = from != t.range.start || c != t.range.end;
+                let kind = match t.kind {
+                    _ if !cut => t.kind,
+                    TokenKind::Number | TokenKind::Technical | TokenKind::LtrWord | TokenKind::RtlWord => {
+                        if piece.chars().all(|ch| is_digit(ch) || !ch.is_alphanumeric()) && piece.chars().any(is_digit) {
+                            TokenKind::Number
+                        } else {
+                            if let Some(island) = islands
+                                .iter()
+                                .filter(|i| i.range.start <= from && c <= i.range.end)
+                                .min_by_key(|i| i.range.len())
+                            {
+                                piece_dir.insert(from, island.rtl);
+                            }
+                            TokenKind::Technical
+                        }
+                    }
+                    k => k,
+                };
+                parts.push(Token { range: from..c, kind });
+                from = c;
+            }
+            parts
+        })
+        .collect();
 
     // 1. Tokens stay whole and in their own order.
     for t in &tokens {
         let s = &text[t.range.clone()];
         match t.kind {
             TokenKind::RtlWord | TokenKind::LtrWord | TokenKind::Technical => {
-                let Some(dir_rtl) = token_dir(text, t) else { continue };
+                let Some(dir_rtl) = piece_dir.get(&t.range.start).copied().or_else(|| token_dir(text, t)) else { continue };
                 // A token with letters of both directions (a link with an Arabic segment, an
                 // insertion in a code): each run of one direction stays whole in its own
                 // order, and the runs follow one another in the token's order.
                 let segments = direction_runs(s);
                 if segments.len() <= 1 {
-                    if !in_order(&span(&t.range), !dir_rtl) {
+                    // One direction: its own order (Arabic letters right to left, whatever is
+                    // around them).
+                    let own_rtl = s.chars().find_map(strong_direction).unwrap_or(dir_rtl);
+                    if !in_order(&span(&t.range), !own_rtl) {
                         out.push(format!("word {s:?} scrambled"));
                     }
                     continue;
@@ -409,4 +454,127 @@ fn display_timing() {
         std::hint::black_box(display_line(t, r));
     });
     println!("TIMING {} lines: isolate_line {iso:.1} µs/line, display_line (islands, inference, pinning) {full:.1} µs/line", corpus.len());
+}
+
+/// Types `typed` at `at` as the composer does, with a keyboard of direction `typing_rtl`: an
+/// insertion inside a phrase makes an island, a number follows the language being typed.
+fn type_with(text: &mut String, islands: &mut Vec<Island>, at: usize, typed: &str, para_rtl: bool, typing_rtl: bool) {
+    let new = insertion_island(text, at, typed, para_rtl, islands);
+    text.insert_str(at, typed);
+    islands.extend(new);
+    adjust_islands(islands, text, at..at, typed.len());
+    if !typed.chars().any(|c| strong_direction(c).is_some())
+        && let Some(island) = typed_number_island(text, para_rtl, islands, None, at..at + typed.len(), typing_rtl)
+    {
+        islands.retain(|i| !(i.rtl == island.rtl && i.range.start == island.range.start));
+        islands.push(island);
+    }
+}
+
+/// Whether the characters at `number` sit right next to those at `word`, on the side the
+/// word's language reads on to.
+fn reads_on(text: &str, rtl: bool, islands: &[Island], word: std::ops::Range<usize>, number: std::ops::Range<usize>, word_rtl: bool) -> bool {
+    let order = screen_order(text, rtl, islands, None);
+    let ranks = |r: std::ops::Range<usize>| -> Vec<usize> {
+        text[r.clone()].char_indices().filter_map(|(i, _)| order.get(&(r.start + i)).copied()).collect()
+    };
+    let (w, mut n) = (ranks(word), ranks(number));
+    n.sort_unstable();
+    let contiguous = n.windows(2).all(|x| x[1] == x[0] + 1);
+    let (lo, hi) = (w.iter().min().copied().unwrap_or(0), w.iter().max().copied().unwrap_or(0));
+    contiguous && if word_rtl { n.last().is_some_and(|&x| x + 1 == lo) } else { n.first().is_some_and(|&x| x == hi + 1) }
+}
+
+#[test]
+fn numbers_typed_follow_the_language_being_typed() {
+    // The owner's case: "df56df" in an Arabic sentence, "عربي" typed between 5 and 6, then 7
+    // with the Arabic keyboard: the 7 goes on the Arabic word's left, not into "6df".
+    let mut text = "تجربة الكتابة df56df عربي".to_string();
+    let mut islands = Vec::new();
+    let mut at = text.find("6df").unwrap_or(0);
+    for c in ["ع", "ر", "ب", "ي"] {
+        type_with(&mut text, &mut islands, at, c, true, true);
+        at += c.len();
+    }
+    let word = at - "عربي".len()..at;
+    for d in ["7", "8"] {
+        type_with(&mut text, &mut islands, at, d, true, true);
+        at += d.len();
+        assert!(reads_on(&text, true, &islands, word.clone(), word.end..at, true), "{text}: {islands:?}");
+        assert!(problems(&text, true, &islands).is_empty(), "{text}: {:?}", problems(&text, true, &islands));
+    }
+    assert!(text.contains("df5عربي786df"));
+    // It stays when the sentence goes on.
+    let end = text.len();
+    type_with(&mut text, &mut islands, end, " عربي", true, true);
+    assert!(reads_on(&text, true, &islands, word.clone(), word.end..at, true), "{text}: {islands:?}");
+
+    // Every word of every thing, with the other language typed inside it and then a number in
+    // that language, in both directions.
+    let mut failures = Vec::new();
+    let mut cases = 0;
+    for (frames, things, rtl, word) in [(RTL_FRAMES, LTR_THINGS, true, "عربي"), (LTR_FRAMES, RTL_THINGS, false, "big")] {
+        for frame in frames.iter().take(5) {
+            for thing in things.iter() {
+                let line = frame.replace("{}", thing);
+                let start = line.find(thing).unwrap_or(0);
+                // Offsets strictly inside a word of the thing.
+                let inner: Vec<usize> = thing
+                    .char_indices()
+                    .filter(|&(i, c)| i > 0 && c.is_alphanumeric() && thing[..i].chars().next_back().is_some_and(char::is_alphanumeric))
+                    .map(|(i, _)| start + i)
+                    .collect();
+                for at0 in inner {
+                    let mut text = line.clone();
+                    let mut islands = Vec::new();
+                    let mut at = at0;
+                    for c in word.chars() {
+                        let s = c.to_string();
+                        type_with(&mut text, &mut islands, at, &s, rtl, rtl);
+                        at += s.len();
+                    }
+                    let w = at0..at;
+                    let n0 = at;
+                    for d in ["7", "5"] {
+                        type_with(&mut text, &mut islands, at, d, rtl, rtl);
+                        at += d.len();
+                    }
+                    // The sentence goes on after the number.
+                    let end = text.len();
+                    type_with(&mut text, &mut islands, end, if rtl { " تمام" } else { " ok" }, rtl, rtl);
+                    cases += 1;
+                    if !reads_on(&text, rtl, &islands, w.clone(), n0..at, rtl) {
+                        failures.push(format!("[{}] {text}: the number does not follow {:?}", if rtl { "R" } else { "L" }, &text[w.clone()]));
+                    }
+                    for p in problems(&text, rtl, &islands) {
+                        failures.push(format!("[{}] {text}: {p}", if rtl { "R" } else { "L" }));
+                    }
+                }
+            }
+        }
+    }
+    failures.sort();
+    failures.dedup();
+    for f in &failures {
+        println!("{f}");
+    }
+    println!("{cases} numbers typed after an insertion, {} problems", failures.len());
+    assert!(failures.is_empty());
+
+    // Where the number already lands on the word's reading side, nothing is added.
+    for (text, rtl, typing_rtl) in [("عندي", true, true), ("hello", false, false), ("قلت hello", true, false), ("I have عربي", false, false)] {
+        let mut t = text.to_string();
+        let mut islands = Vec::new();
+        let at = t.len();
+        type_with(&mut t, &mut islands, at, "5", rtl, typing_rtl);
+        assert!(islands.is_empty(), "{t}: {islands:?}");
+    }
+    // In an English sentence, "5" typed with the Arabic keyboard after an Arabic word goes on
+    // its left; with the English keyboard (above), on the right, as before.
+    let mut t = "I have عربي".to_string();
+    let mut islands = Vec::new();
+    let at = t.len();
+    type_with(&mut t, &mut islands, at, "5", false, true);
+    let word = t.find('ع').unwrap_or(0)..at;
+    assert!(reads_on(&t, false, &islands, word, at..t.len(), true), "{t}: {islands:?}");
 }

@@ -70,6 +70,12 @@ actions!(
 
 const KEY_CONTEXT: &str = "SmartInput";
 
+/// The direction of the current keyboard layout, when the platform names one we know.
+fn keyboard_direction(cx: &App) -> Option<bool> {
+    let layout = cx.keyboard_layout();
+    bidi::keyboard_rtl(layout.id(), layout.name())
+}
+
 /// Registers the editor's key bindings. Call once at startup.
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some(KEY_CONTEXT);
@@ -250,6 +256,11 @@ pub struct SmartInput {
     /// Phrases with something of the other direction typed inside them
     /// (`hushpeer_core::bidi_islands`), in `content`.
     islands: Vec<bidi::Island>,
+    /// The direction of the language being typed: that of the last letter typed, or of the
+    /// keyboard layout after a switch (before a letter is typed with it). Numbers typed follow
+    /// it (`bidi_islands::typed_number_island`).
+    typing_rtl: Option<bool>,
+    _keyboard_watch: Subscription,
 }
 
 impl EventEmitter<SmartInputEvent> for SmartInput {}
@@ -286,6 +297,18 @@ impl SmartInput {
             },
             forced_direction: None,
             islands: Vec::new(),
+            typing_rtl: keyboard_direction(cx),
+            _keyboard_watch: {
+                let this = cx.entity().downgrade();
+                cx.on_keyboard_layout_change(move |cx| {
+                    let rtl = keyboard_direction(cx);
+                    let _ = this.update(cx, |input, _| {
+                        if rtl.is_some() {
+                            input.typing_rtl = rtl;
+                        }
+                    });
+                })
+            },
         }
     }
 
@@ -458,6 +481,26 @@ impl SmartInput {
         self.content.replace_range(range.clone(), text);
         self.islands.extend(island);
         hushpeer_core::bidi_islands::adjust_islands(&mut self.islands, &self.content, range.clone(), text.len());
+        // The language being typed: a letter says it. A number typed in it reads on from the
+        // word before it, on that word's side (`bidi_islands::typed_number_island`).
+        if let Some(rtl) = text.chars().rev().find_map(bidi::strong_direction) {
+            self.typing_rtl = Some(rtl);
+        } else if range.is_empty()
+            && let Some(typing_rtl) = self.typing_rtl
+        {
+            let paragraph = self.content[..range.start].matches('\n').count();
+            let rtl = self.directions().get(paragraph).copied().unwrap_or(false);
+            let typed = range.start..range.start + text.len();
+            let content = &self.content;
+            let islands = &self.islands;
+            let found = bidi::with_phrase_memory(|memory| {
+                hushpeer_core::bidi_islands::typed_number_island(content, rtl, islands, memory, typed, typing_rtl)
+            });
+            if let Some(island) = found {
+                self.islands.retain(|i| !(i.rtl == island.rtl && i.range.start == island.range.start));
+                self.islands.push(island);
+            }
+        }
         let caret = range.start + text.len();
         self.selected_range = caret..caret;
         self.selection_reversed = false;
