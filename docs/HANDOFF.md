@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (UI session: rounds 4 and 5 merged into main, test builds 3 and 4 with the owner. Implementor: M3 acceptance nearly done. A1 passes again with (h) on M-frame links only; waiting for adb to read why the Wi-Fi re-run did not reconnect; then phone benchmarks and the M3 report.)
+Last updated: 2026-12-01 (UI session: rounds 4 and 5 merged into main, test builds 3 and 4 with the owner. Implementor: M3 acceptance; only the phone items remain (adb needed); report drafted in docs/reports/M3.md.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -233,10 +233,19 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
      - The reset was then corrected: reset only after failed dials, since resetting on every announcement postponed the higher instance's dial.
      - Next: when adb is back (the owner reconnects; the port changes after every toggle), read `/data/local/tmp/hpw-err.txt` and `hpw-out.jsonl` to see whether the phone node survived. Then push the rebuilt binary (WSL `~/android-m3.sh`) and re-run `wifi.py` with 60 s off.
      - If the node died with adbd, make it outlive adbd.
-   - **Still to do:**
-     - phone benchmarks (§10.6: connection set-up, RTT, throughput, latency on core 7);
-     - workspace tests on Windows and WSL;
-     - `docs/reports/M3.md`.
+   - **Since then:**
+     - **(h) is OFF in production** (orch): with (h) on M-frame links, `two_nodes::a_paused_relay_carries_only_its_own_traffic` failed 3/3; it passes with (h) off. Pinned in `production_values`. M4 items in spec §14 item 12; traces in the scratchpad's `traces-m4/`.
+     - **A1 final with (h) off: PASS** (BtDevice 98.0 % / 28.4, 99.1 % / 30.0, 99.5 % / 24.4; Unlimited 98.2 / 99.2 / 99.3 %).
+     - **Windows workspace** (release, `--no-fail-fast`): 59/60 binaries; the `hp-store` schema test (mine, migration 2) was fixed afterwards. A clean re-run is due before the final report.
+     - **WSL hp-* tests:** 53 binaries, all pass (`wsl-tests.sh` in the scratchpad).
+     - **`docs/reports/M3.md` drafted,** pending items first.
+   - **Still to do, all needing adb** (the owner reconnects; the port changes after each Wi-Fi toggle; `adb devices` first):
+     1. read the phone's `/data/local/tmp/hpw-err.txt` and `hpw-out.jsonl` from the failed Wi-Fi re-run (did the node survive?);
+     2. rebuild the phone binary (WSL `~/android-m3.sh`; copy in the scratchpad), push it, and re-run `wifi.py` with 60 s off;
+     3. `pcphone.py` 100 each way on the production values (latency numbers);
+     4. phone benchmarks (connection set-up, RTT, throughput on core 7);
+     5. clean the phone (`hpw-*`, `hp-cli-m3`);
+     6. finish the report.
    - **Live progress:** use `tools/live/run.sh` and `tools/live/say.sh` (orchestrator request).
    - **`TOKEN_RATE_LAN`:** not added (orchestrator decision).
 1. **Implementor, M3 step 0** (sent 2026-11-30). Brief: `docs/briefs/M3-link-node-api.md`. Step 0 is spike S6 (`spikes/quic-lan/`): post-quantum QUIC between the PC and the phone, fixed-size datagrams, mDNS from `adb shell`, aws-lc-rs builds. It reports to `orch` before the spec.

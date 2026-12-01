@@ -142,6 +142,9 @@ struct Live {
     /// Conversations whose graph gained messages since the last commit (graph positions are
     /// rewritten from the first one that moved).
     reorder: BTreeMap<[u8; 32], Vec<[u8; 8]>>,
+    /// The graph order last written per conversation (graph positions are rewritten from the
+    /// first index where it changed).
+    last_order: HashMap<[u8; 32], Vec<[u8; 8]>>,
 }
 
 /// A message that entered the graph this iteration, for the view rules in the commit.
@@ -204,6 +207,33 @@ fn h16(b: &[u8]) -> [u8; 16] {
     let mut o = [0u8; 16];
     o.copy_from_slice(&h[..16]);
     o
+}
+
+/// The first index where `new` differs from `prev` (graph positions are rewritten from there);
+/// 0 when there is no previous order (after a start, a conversation is rewritten once).
+pub(crate) fn first_changed(prev: Option<&[[u8; 8]]>, new: &[[u8; 8]]) -> usize {
+    match prev {
+        Some(p) => p.iter().zip(new.iter()).position(|(a, b)| a != b).unwrap_or(p.len().min(new.len())),
+        None => 0,
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::first_changed;
+
+    #[test]
+    fn rewrite_starts_where_the_order_changed() {
+        let id = |n: u8| [n; 8];
+        let prev = [id(1), id(2), id(9), id(3)];
+        // appended at the end: only the new tail
+        assert_eq!(first_changed(Some(&prev), &[id(1), id(2), id(9), id(3), id(4)]), 4);
+        // the PC-phone failure: 9 had been placed early (its parent was missing); its parent 8
+        // arrives at the end and 9 moves after it, so 3 shifts down from index 3 to index 2
+        assert_eq!(first_changed(Some(&prev), &[id(1), id(2), id(3), id(8), id(9)]), 2);
+        // nothing known: everything
+        assert_eq!(first_changed(None, &[id(1)]), 0);
+    }
 }
 
 fn conv_of(peer: &[u8; 32]) -> [u8; 16] {
@@ -347,6 +377,7 @@ impl Engine {
             contacts: BTreeMap::new(),
             last_diag_ms: 0,
             reorder: BTreeMap::new(),
+            last_order: HashMap::new(),
             out: Vec::new(),
             arrivals: Vec::new(),
             extra_fx: Vec::new(),
@@ -921,7 +952,11 @@ impl Engine {
         for (conv, ids) in std::mem::take(&mut live.reorder) {
             let Some(g) = live.dev.graphs.get(&conv) else { continue };
             let order = g.order();
-            let first = ids.iter().filter_map(|id| order.iter().position(|x| x == id)).min().unwrap_or(order.len());
+            // from the first index where the order changed: an arrival can also move a message that
+            // was placed early (its parent was missing), which shifts everything after its old slot
+            let _ = &ids;
+            let first = first_changed(live.last_order.get(&conv).map(|v| v.as_slice()), &order);
+            live.last_order.insert(conv, order.clone());
             repos.push((conv_of(&conv), order.into_iter().enumerate().skip(first).map(|(i, id)| (i as i64, id)).collect()));
         }
         let r = sstore::commit_rows(&mut live.store, &mut live.dev, &out, now, &mut *self.plat.rng, |tx| {
@@ -930,8 +965,12 @@ impl Engine {
                 fx.extend(view::arrive(tx, &v)?);
             }
             for (c, ids) in &repos {
+                let mut moved = 0;
                 for (pos, id) in ids {
-                    tx.execute("UPDATE message SET graph_pos = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND graph_pos != ?1", params![pos, &c[..], &id[..]])?;
+                    moved += tx.execute("UPDATE message SET graph_pos = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND graph_pos != ?1", params![pos, &c[..], &id[..]])?;
+                }
+                if moved > 0 {
+                    trace(format_args!("graph positions: {moved} of {} from index {} rewritten", ids.len(), ids.first().map(|x| x.0).unwrap_or(-1)));
                 }
             }
             for (row, b) in &built {
