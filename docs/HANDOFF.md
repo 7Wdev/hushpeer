@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (Implementor: partial friend package ready to push (tools/friend/); adaptive knock poll built; silent phone node not reproduced in 12 runs since the diagnostics (likely explanation recorded). Next: the gym dry run (phone on USB), then anchors.)
+Last updated: 2026-12-01 (Implementor: gym package dry-run tested at home (5 dry runs; fixed: adb detach, PC dir, graceful stop, collect safety); friend package ready to push. Next: anchors.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -193,7 +193,15 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
     - `PRESENCE_LOOKUP_RETRY` 5/10/20 s (consts.rs + HLD §17; orch). PC simultaneous restart now links in 10–13 s (was 36–39 s);
     - `Attach` boxed (clippy). Clippy is clean on all hp-* crates.
   - **Open, must be explained before C2 (orch):** the silent phone node (1 in 10). The heartbeat (`net: Alive`) stays.
-  - **Gym package written, not yet run** (`tools/phone/gym/`: README, setup.py, run-phone.sh, pc-echo.py, collect.py; script syntax checked). Needs the phone: first re-measure the internet path, then the gym run.
+  - **Gym package: dry-run tested at home (2026-12-01, 5 dry runs); ready for a real leg.**
+    - Fixed along the way:
+      - `adb shell … &` blocked until the remote script ended, so `setup.py` now detaches;
+      - an existing PC data dir was refused;
+      - a hard stop lost the phone's mapping, so the sender now honours a stop file and shuts down gracefully;
+      - `collect.py` once deleted the directory under a running node, so it now finds processes with `ps` and deletes only when none is left.
+    - Dry run 5: 3/3 sent, received and echoed; round trip p50 1 s; `unmapped ok`; phone clean.
+    - The shell is Doze-exempt by default on this phone (system whitelist).
+  - (earlier note) **Gym package written, not yet run** (`tools/phone/gym/`: README, setup.py, run-phone.sh, pc-echo.py, collect.py; script syntax checked). Needs the phone: first re-measure the internet path, then the gym run.
   - **Orch's order:**
     - network-change refresh: done;
     - gym package: written;
