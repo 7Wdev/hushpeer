@@ -2,6 +2,9 @@
 
 pub mod arena;
 pub mod bidi_intent;
+pub mod bidi_islands;
+#[cfg(test)]
+mod bidi_stress;
 pub mod bidi_learn;
 #[cfg(test)]
 mod intent_corpus;

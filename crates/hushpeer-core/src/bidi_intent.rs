@@ -445,13 +445,13 @@ pub fn normalize_rtl(word: &str) -> String {
         .collect()
 }
 
-fn is_rtl_function(word: &str) -> bool {
+pub(crate) fn is_rtl_function(word: &str) -> bool {
     static NORMALISED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let n = normalize_rtl(word);
     NORMALISED.get_or_init(|| RTL_FUNCTION.iter().map(|f| normalize_rtl(f)).collect()).contains(&n)
 }
 
-fn is_ltr_function(word: &str) -> bool {
+pub(crate) fn is_ltr_function(word: &str) -> bool {
     let lower = word.to_lowercase().replace('’', "'");
     LTR_FUNCTION.contains(&lower.as_str())
 }
@@ -794,7 +794,7 @@ fn other_language_took_over(tokens: &[Token], frame: bool, p_rtl: f32) -> bool {
 /// `text`'s tokens as the direction model reads them: a word with an insertion of the other
 /// direction ("eعديb") is one word of its outer direction, as it is displayed; its fragments are
 /// not words of their own.
-fn word_tokens(text: &str) -> Vec<Token> {
+pub(crate) fn word_tokens(text: &str) -> Vec<Token> {
     let raw = tokenize(text);
     let frames = framed_words(&raw);
     collapse_framed(raw, &frames)
@@ -860,7 +860,7 @@ const PDI: &str = "\u{2069}";
 pub struct Isolated {
     pub text: String,
     /// (logical offset, display offset, length) of every inserted control character, in order.
-    inserts: Vec<(usize, usize, usize)>,
+    pub(crate) inserts: Vec<(usize, usize, usize)>,
 }
 
 impl Isolated {
@@ -980,8 +980,40 @@ pub fn isolate_line(text: &str, rtl: bool) -> Isolated {
             }
             TokenKind::Technical => {
                 let s = &text[t.range.clone()];
-                let opener = if s.starts_with('@') || s.starts_with('#') { FSI } else { LRI };
-                spans.push((t.range.start, t.range.end, opener));
+                let tag = s.starts_with('@') || s.starts_with('#');
+                spans.push((t.range.start, t.range.end, if tag { FSI } else { LRI }));
+                // Letters of the other direction inside a link, address, code or tag ("/عربي/"
+                // in a path, an English word typed into an Arabic hashtag) are isolated in
+                // their own direction, so they neither reorder the token around them nor turn
+                // the digits after them into Arabic-number runs ("…/عربي/1" keeps "/1" last).
+                let own_rtl = tag && s.chars().find_map(strong_direction).unwrap_or(false);
+                let opener = if own_rtl { LRI } else { RLI };
+                let mut run: Option<(usize, usize)> = None;
+                let chars: Vec<(usize, char)> = s.char_indices().collect();
+                for (n, &(k, c)) in chars.iter().enumerate() {
+                    let at = t.range.start + k;
+                    // A left-to-right run inside a right-to-left tag keeps the digits and
+                    // joiners that continue it ("@عربيali_99": "ali_99").
+                    let continues_ltr = own_rtl
+                        && run.is_some_and(|r| r.1 == at)
+                        && (c.is_ascii_digit() || (matches!(c, '_' | '-' | '.') && chars.get(n + 1).is_some_and(|x| x.1.is_ascii_alphanumeric())));
+                    match strong_direction(c) {
+                        Some(d) if d != own_rtl => {
+                            run = Some((run.map_or(at, |r| r.0), at + c.len_utf8()));
+                        }
+                        None if continues_ltr || (is_combining_mark(c) && run.is_some_and(|r| r.1 == at)) => {
+                            run = run.map(|r| (r.0, at + c.len_utf8()));
+                        }
+                        _ => {
+                            if let Some((a, b)) = run.take() {
+                                spans.push((a, b, opener));
+                            }
+                        }
+                    }
+                }
+                if let Some((a, b)) = run {
+                    spans.push((a, b, opener));
+                }
             }
             TokenKind::Number if rtl && lone_number(i) && single_space(i + 1)
                 && tokens.get(i + 2).is_some_and(|n| n.kind == opposite) =>
@@ -1083,7 +1115,12 @@ const MAX_PINNED_LEVEL: u8 = 60;
 /// A line all of the paragraph's direction comes back unchanged (with the mark only when its
 /// first letter would give the other direction).
 pub fn display_line(text: &str, rtl: bool) -> Isolated {
-    let isolated = isolate_line(text, rtl);
+    crate::bidi_islands::display_line_with(text, rtl, &[], None)
+}
+
+/// [`display_line`]'s second half: resolves `isolated` (the isolated form of `text`) and pins
+/// every run's level.
+pub(crate) fn pin_levels(text: &str, rtl: bool, isolated: Isolated) -> Isolated {
     let para = u8::from(rtl);
     let para_mark = if rtl { RLM } else { LRM };
     let info = BidiInfo::new(&isolated.text, Some(if rtl { Level::rtl() } else { Level::ltr() }));
@@ -1091,13 +1128,31 @@ pub fn display_line(text: &str, rtl: bool) -> Isolated {
         [p] => info.reordered_levels(p, p.range.clone()).iter().map(Level::number).collect(),
         _ => return isolated,
     };
-    let level_at = |logical: usize| levels.get(isolated.to_display(logical)).copied().unwrap_or(para);
-    let chars: Vec<(usize, char, u8)> = text.char_indices().map(|(i, c)| (i, c, level_at(i))).collect();
-    if chars.iter().any(|&(_, _, l)| l > MAX_PINNED_LEVEL) {
+    // Every character of the isolated line in order, with its level: the text's own
+    // characters, and the isolates, which are kept as zero-width marks at their level so that
+    // runs they separate stay separate.
+    struct Unit {
+        logical: usize,
+        content: Option<char>,
+        level: u8,
+    }
+    let mut units: Vec<Unit> = Vec::with_capacity(isolated.text.len());
+    let mut ins = isolated.inserts.iter().peekable();
+    for (d, c) in isolated.text.char_indices() {
+        while ins.peek().is_some_and(|&&(_, start, len)| start + len <= d) {
+            ins.next();
+        }
+        let level = levels.get(d).copied().unwrap_or(para);
+        match ins.peek() {
+            Some(&&(logical, start, _)) if start <= d => units.push(Unit { logical, content: None, level }),
+            _ => units.push(Unit { logical: isolated.to_logical(d), content: Some(c), level }),
+        }
+    }
+    if units.iter().any(|u| u.level > MAX_PINNED_LEVEL) {
         return isolated;
     }
 
-    if chars.iter().all(|&(_, _, l)| l == para) {
+    if units.iter().all(|u| u.level == para) {
         // One direction: only the paragraph direction may need saying.
         let first = text.chars().find_map(strong_direction);
         let needs_mark = first.map_or(rtl, |f| f != rtl);
@@ -1120,14 +1175,14 @@ pub fn display_line(text: &str, rtl: bool) -> Isolated {
     };
     insert(&mut out, 0, para_mark.encode_utf8(&mut [0; 4]));
     let mut k = 0;
-    while k < chars.len() {
-        let level = chars[k].2;
-        let start = chars[k].0;
+    while k < units.len() {
+        let level = units[k].level;
+        let start = units[k].logical;
         let mut m = k;
-        while m < chars.len() && chars[m].2 == level {
+        while m < units.len() && units[m].level == level {
             m += 1;
         }
-        let end = chars.get(m).map_or(text.len(), |c| c.0);
+        let end = units.get(m).map_or(text.len(), |u| u.logical);
         // Up to the run's level, one level at a time: RLO opens the next odd level, LRO the next
         // even one; the innermost decides the direction of every character in the run.
         let (open, close): (String, String) = if level == para {
@@ -1136,8 +1191,11 @@ pub fn display_line(text: &str, rtl: bool) -> Isolated {
             ((para..level).map(|l| if l % 2 == 0 { RLO } else { LRO }).collect(), std::iter::repeat_n(PDF, usize::from(level - para)).collect())
         };
         insert(&mut out, start, &open);
-        for &(_, c, _) in &chars[k..m] {
-            out.push(if is_explicit_formatting(c) { WORD_JOINER } else { c });
+        for unit in &units[k..m] {
+            match unit.content {
+                Some(c) => out.push(if is_explicit_formatting(c) { WORD_JOINER } else { c }),
+                None => insert(&mut out, unit.logical, para_mark.encode_utf8(&mut [0; 4])),
+            }
         }
         insert(&mut out, end, &close);
         k = m;
@@ -1549,7 +1607,9 @@ mod tests {
         let mut lines = 0;
         for text in display_corpus() {
             for rtl in [true, false] {
-                let isolated = isolate_line(&text, rtl);
+                // The islands grammar infers are part of how the line should read.
+                let islands = crate::bidi_islands::line_islands(&text, rtl, &[], None);
+                let isolated = crate::bidi_islands::isolate_with_islands(&text, rtl, &islands);
                 let pinned = display_line(&text, rtl);
                 // No isolate is left for an engine to ignore ...
                 assert!(!pinned.text.contains(|c| matches!(c, '\u{2066}'..='\u{2069}')), "{text:?}");

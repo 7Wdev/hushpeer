@@ -1,0 +1,824 @@
+//! Islands: a phrase of one direction that reads as one unit, with what was put inside it.
+//!
+//! "hello عربي world" inside an Arabic sentence can be two English words with an Arabic word
+//! between them (read right to left, as the sentence: "world", "عربي", "hello" from the left) or
+//! the English phrase "hello world" with an Arabic word inside it (read "hello عربي world" from
+//! the left). The characters are the same; what differs is how the text was made, or what it
+//! means. Three sources of that knowledge, strongest first:
+//!
+//! 1. **How it was written.** The composer sees edits: typing the paragraph's language inside a
+//!    phrase of the other language makes that phrase an island (`SmartInput`). The island goes
+//!    out with the message as Unicode isolates ([`serialize`]), so every receiver reads what
+//!    the writer saw, and an edit gets it back ([`extract`]).
+//! 2. **Grammar** ([`inferred_islands`]). A phrase of the other language embedded in a sentence
+//!    is a whole phrase of that language (the matrix-language frame model of code-switching:
+//!    embedded-language islands are well-formed constituents). An English stretch cannot end on
+//!    "the", "my", "of", "and", "is" ...: when it does and an English word follows a short run
+//!    of the paragraph's language, that run is inside the English phrase ("the عربي version").
+//! 3. **The conversation** ([`PhraseMemory`]). Words seen next to each other in the conversation
+//!    ("hello world") that come back with a short run of the other language between them are
+//!    that phrase with an insertion.
+//!
+//! [`display_line_with`] lays a line out with its islands: each island is one opaque word for
+//! the phrase rules of `isolate_line` outside it, and is laid out inside in its own direction,
+//! as a paragraph of its own (recursively, so islands nest).
+
+use crate::bidi_intent::{
+    Isolated, TokenKind, is_ltr_function, is_rtl_function, isolate_line, normalize_rtl, pin_levels,
+    strong_direction, word_tokens,
+};
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+
+const LRI: char = '\u{2066}';
+const RLI: char = '\u{2067}';
+const FSI: char = '\u{2068}';
+const PDI: char = '\u{2069}';
+
+/// A phrase that reads as one unit in its own direction, whatever is inside it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Island {
+    /// Byte range of the phrase in the text (in the text without isolate controls, for the
+    /// composer; between its controls, for text that carries them).
+    pub range: Range<usize>,
+    pub rtl: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Islands carried by the text: Unicode isolates.
+// ---------------------------------------------------------------------------------------------
+
+/// The isolates `text` itself carries (LRI, RLI or FSI ... PDI, nested ones too), as islands
+/// between their controls. An FSI takes its first letter's direction; an isolate left open runs
+/// to the end of the text.
+pub fn content_islands(text: &str) -> Vec<Island> {
+    let mut out = Vec::new();
+    let mut open: Vec<(usize, char)> = Vec::new();
+    for (i, c) in text.char_indices() {
+        match c {
+            LRI | RLI | FSI => open.push((i + c.len_utf8(), c)),
+            PDI => {
+                if let Some((start, opener)) = open.pop() {
+                    out.push(Island { range: start..i, rtl: isolate_direction(opener, &text[start..i]) });
+                }
+            }
+            _ => {}
+        }
+    }
+    while let Some((start, opener)) = open.pop() {
+        out.push(Island { range: start..text.len(), rtl: isolate_direction(opener, &text[start..]) });
+    }
+    out.sort_by_key(|i| (i.range.start, std::cmp::Reverse(i.range.end)));
+    out
+}
+
+fn isolate_direction(opener: char, inside: &str) -> bool {
+    match opener {
+        RLI => true,
+        LRI => false,
+        _ => inside.chars().find_map(strong_direction).unwrap_or(false),
+    }
+}
+
+/// `text` with each island wrapped in an isolate of its direction (RLI or LRI ... PDI), for
+/// sending: every reader then sees the structure the writer saw. Islands that cross, or fall
+/// outside the text or inside a character, are left out.
+pub fn serialize(text: &str, islands: &[Island]) -> String {
+    let valid = well_formed(text, islands);
+    if valid.is_empty() {
+        return text.to_string();
+    }
+    let mut events: Vec<(usize, u8, char)> = Vec::new();
+    for island in &valid {
+        // At one offset: closers first, then openers of longer islands before shorter ones.
+        events.push((island.range.end, 0, PDI));
+        events.push((island.range.start, 1, if island.rtl { RLI } else { LRI }));
+    }
+    events.sort_by_key(|&(at, order, _)| (at, order));
+    // Openers at one offset must open the outer island first: sort them by decreasing end.
+    let mut out = String::with_capacity(text.len() + events.len() * 3);
+    let mut cursor = 0;
+    let mut k = 0;
+    while k < events.len() {
+        let at = events[k].0;
+        out.push_str(&text[cursor..at]);
+        cursor = at;
+        let closers = events[k..].iter().take_while(|e| e.0 == at && e.1 == 0).count();
+        for _ in 0..closers {
+            out.push(PDI);
+        }
+        k += closers;
+        let mut openers: Vec<&Island> = valid.iter().filter(|i| i.range.start == at).collect();
+        openers.sort_by_key(|i| std::cmp::Reverse(i.range.end));
+        for island in &openers {
+            out.push(if island.rtl { RLI } else { LRI });
+        }
+        k += events[k..].iter().take_while(|e| e.0 == at && e.1 == 1).count();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// `text` without its isolate controls, and the islands they marked (in the bare text), for
+/// editing a message in the composer: the inverse of [`serialize`].
+pub fn extract(text: &str) -> (String, Vec<Island>) {
+    let mut bare = String::with_capacity(text.len());
+    let mut open: Vec<(usize, char)> = Vec::new();
+    let mut islands = Vec::new();
+    for c in text.chars() {
+        match c {
+            LRI | RLI | FSI => open.push((bare.len(), c)),
+            PDI => {
+                if let Some((start, opener)) = open.pop() {
+                    let rtl = isolate_direction(opener, &bare[start..]);
+                    if start < bare.len() {
+                        islands.push(Island { range: start..bare.len(), rtl });
+                    }
+                }
+            }
+            c => bare.push(c),
+        }
+    }
+    while let Some((start, opener)) = open.pop() {
+        if start < bare.len() {
+            islands.push(Island { range: start..bare.len(), rtl: isolate_direction(opener, &bare[start..]) });
+        }
+    }
+    islands.sort_by_key(|i| (i.range.start, std::cmp::Reverse(i.range.end)));
+    (bare, islands)
+}
+
+/// The islands that fit `text` (inside it, on character boundaries, not empty) and nest: an
+/// island crossing an earlier one is dropped. Sorted outer first.
+fn well_formed(text: &str, islands: &[Island]) -> Vec<Island> {
+    let mut sorted: Vec<Island> = islands
+        .iter()
+        .filter(|i| {
+            i.range.start < i.range.end
+                && i.range.end <= text.len()
+                && text.is_char_boundary(i.range.start)
+                && text.is_char_boundary(i.range.end)
+        })
+        .cloned()
+        .collect();
+    sorted.sort_by_key(|i| (i.range.start, std::cmp::Reverse(i.range.end)));
+    sorted.dedup_by(|a, b| a.range == b.range);
+    let mut kept: Vec<Island> = Vec::new();
+    for island in sorted {
+        let crosses = kept.iter().any(|k| {
+            let (a, b) = (&k.range, &island.range);
+            a.start < b.start && b.start < a.end && a.end < b.end
+        });
+        if !crosses {
+            kept.push(island);
+        }
+    }
+    kept
+}
+
+// ---------------------------------------------------------------------------------------------
+// Islands from editing.
+// ---------------------------------------------------------------------------------------------
+
+/// The island that typing `inserted` at `at` in `text` makes, if any: text of the direction
+/// around the caret (its paragraph's, `paragraph_rtl`, or the innermost island's it is typed
+/// inside) put between letters of the other direction is inside a phrase of that other
+/// direction. The island is that phrase (from the letter after the nearest letter of the
+/// caret's direction to the letter before the next one, within the paragraph), in `text`
+/// before the insertion. `None` when the inserted text has no letter, has the other
+/// direction, or is not inside such a phrase, or when the island exists already.
+pub fn insertion_island(text: &str, at: usize, inserted: &str, paragraph_rtl: bool, islands: &[Island]) -> Option<Island> {
+    let typed = inserted.chars().find_map(strong_direction)?;
+    if at > text.len() || !text.is_char_boundary(at) {
+        return None;
+    }
+    // The bounds the phrase may not cross: the paragraph, and the innermost island around the
+    // caret, whose direction is the context.
+    let mut lo = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let mut hi = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    let mut context = paragraph_rtl;
+    if let Some(inner) = islands
+        .iter()
+        .filter(|i| i.range.start < at && at < i.range.end)
+        .min_by_key(|i| i.range.len())
+    {
+        lo = lo.max(inner.range.start);
+        hi = hi.min(inner.range.end);
+        context = inner.rtl;
+    }
+    if typed != context {
+        return None;
+    }
+    // The nearest letters on both sides must be of the other direction.
+    let left = text[lo..at].char_indices().rev().find_map(|(i, c)| strong_direction(c).map(|d| (lo + i, d)))?;
+    let right = text[at..hi].char_indices().find_map(|(i, c)| strong_direction(c).map(|d| (at + i, d)))?;
+    if left.1 == context || right.1 == context {
+        return None;
+    }
+    // The phrase: out to the nearest letters of the context's direction, trimmed to letters,
+    // digits and their marks.
+    let start = text[lo..left.0]
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| strong_direction(c) == Some(context))
+        .map_or(lo, |(i, c)| lo + i + c.len_utf8());
+    let end = text[right.0..hi]
+        .char_indices()
+        .find(|&(_, c)| strong_direction(c) == Some(context))
+        .map_or(hi, |(i, _)| right.0 + i);
+    let word_char = |c: char| c.is_alphanumeric() || crate::bidi_intent::is_combining_mark(c);
+    let start = text[start..end].char_indices().find(|&(_, c)| word_char(c)).map_or(start, |(i, _)| start + i);
+    let end = text[start..end].char_indices().rev().find(|&(_, c)| word_char(c)).map_or(end, |(i, c)| start + i + c.len_utf8());
+    // Never through a word, number or link: out to the whole tokens at both ends ("-٥", not
+    // "٥").
+    let (mut start, mut end) = (start, end);
+    for t in crate::bidi_intent::tokenize(&text[lo..hi]) {
+        let (ts, te) = (lo + t.range.start, lo + t.range.end);
+        if matches!(t.kind, TokenKind::Space | TokenKind::Punct) {
+            continue;
+        }
+        if ts < start && start < te {
+            start = ts;
+        }
+        if ts < end && end < te {
+            end = te;
+        }
+    }
+    if !(start < at && at < end) {
+        return None;
+    }
+    let island = Island { range: start..end, rtl: !context };
+    (!islands.contains(&island)).then_some(island)
+}
+
+/// Moves `islands` through an edit that replaced `replaced` (in the text before it) with
+/// `inserted_len` bytes; `text` is the text after it. An insertion strictly inside an island
+/// grows it, one at either end stays outside it; a deletion shrinks it. Islands left with
+/// nothing of the other direction inside (the insertion deleted) or empty are dropped.
+pub fn adjust_islands(islands: &mut Vec<Island>, text: &str, replaced: Range<usize>, inserted_len: usize) {
+    let removed = replaced.len();
+    let at = replaced.start;
+    for island in islands.iter_mut() {
+        let map = |x: usize, end: bool| {
+            // Through the deletion.
+            let x = if x <= replaced.start {
+                x
+            } else if x >= replaced.end {
+                x - removed
+            } else {
+                replaced.start
+            };
+            // Through the insertion: it goes before a start at its offset (outside the island)
+            // and before an end only when it is strictly inside.
+            let moves = if end { at < x } else { at <= x };
+            if moves { x + inserted_len } else { x }
+        };
+        let (s, e) = (map(island.range.start, false), map(island.range.end, true));
+        island.range = s..e;
+    }
+    islands.retain(|i| {
+        i.range.start < i.range.end
+            && i.range.end <= text.len()
+            && text.is_char_boundary(i.range.start)
+            && text.is_char_boundary(i.range.end)
+            && text[i.range.clone()].chars().any(|c| strong_direction(c) == Some(!i.rtl))
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layout with islands.
+// ---------------------------------------------------------------------------------------------
+
+/// [`crate::bidi_intent::display_line`] with islands: `islands` (from the composer, in `text`),
+/// the isolates `text` carries, and the islands grammar and the conversation's `memory` infer
+/// where nothing else says. Every run's level is pinned, for every text engine.
+pub fn display_line_with(text: &str, rtl: bool, islands: &[Island], memory: Option<&PhraseMemory>) -> Isolated {
+    let all = line_islands(text, rtl, islands, memory);
+    let isolated = isolate_with_islands(text, rtl, &all);
+    pin_levels(text, rtl, isolated)
+}
+
+/// Every island of a line: `islands`, the isolates the text carries, and those inferred where
+/// they overlap none of these.
+pub fn line_islands(text: &str, rtl: bool, islands: &[Island], memory: Option<&PhraseMemory>) -> Vec<Island> {
+    let mut all: Vec<Island> = islands.to_vec();
+    all.extend(content_islands(text));
+    for inferred in inferred_islands(text, rtl, memory) {
+        let overlaps = all.iter().any(|i| i.range.start < inferred.range.end && inferred.range.start < i.range.end);
+        if !overlaps {
+            all.push(inferred);
+        }
+    }
+    all
+}
+
+/// `isolate_line` with islands: outside the islands, the phrase rules treat each as one word of
+/// its direction; inside, each is laid out as a paragraph of its own direction, in an isolate.
+/// Islands that carry their own controls in `text` get no second isolate.
+pub fn isolate_with_islands(text: &str, rtl: bool, islands: &[Island]) -> Isolated {
+    let all = well_formed(text, islands);
+    // The outermost islands; the others are laid out inside them.
+    let mut top: Vec<Island> = Vec::new();
+    for island in &all {
+        if !top.iter().any(|t| t.range.start <= island.range.start && island.range.end <= t.range.end) {
+            top.push(island.clone());
+        }
+    }
+    if top.is_empty() {
+        return isolate_line(text, rtl);
+    }
+    // Each island becomes a word of its direction of the same length, so offsets stay put.
+    let mut stand_in = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for island in &top {
+        stand_in.push_str(&text[cursor..island.range.start]);
+        stand_in.push_str(&placeholder(island.range.len(), island.rtl));
+        cursor = island.range.end;
+    }
+    stand_in.push_str(&text[cursor..]);
+    let outer = isolate_line(&stand_in, rtl);
+
+    let mut out = String::with_capacity(outer.text.len() + top.len() * 6);
+    let mut inserts: Vec<(usize, usize, usize)> = Vec::new();
+    let mut next = 0;
+    let mut cursor = 0;
+    for island in &top {
+        emit_until(text, &outer, &mut next, &mut out, &mut inserts, &mut cursor, island.range.start);
+        let carried = island_has_controls(text, &island.range);
+        let inner_islands: Vec<Island> = all
+            .iter()
+            .filter(|i| *i != island && island.range.start <= i.range.start && i.range.end <= island.range.end)
+            .map(|i| Island { range: i.range.start - island.range.start..i.range.end - island.range.start, rtl: i.rtl })
+            .collect();
+        let inner = isolate_with_islands(&text[island.range.clone()], island.rtl, &inner_islands);
+        if !carried {
+            inserts.push((island.range.start, out.len(), 3));
+            out.push(if island.rtl { RLI } else { LRI });
+        }
+        let base = out.len();
+        for &(l, d, len) in &inner.inserts {
+            inserts.push((island.range.start + l, base + d, len));
+        }
+        out.push_str(&inner.text);
+        cursor = island.range.end;
+        if !carried {
+            inserts.push((island.range.end, out.len(), 3));
+            out.push(PDI);
+        }
+        // Outer controls that fell inside the island (none should) close after it.
+        while let Some(&(l, d, len)) = outer.inserts.get(next) {
+            if l >= island.range.end {
+                break;
+            }
+            inserts.push((island.range.end, out.len(), len));
+            out.push_str(&outer.text[d..d + len]);
+            next += 1;
+        }
+    }
+    emit_until(text, &outer, &mut next, &mut out, &mut inserts, &mut cursor, text.len());
+    Isolated { text: out, inserts }
+}
+
+/// Copies `text` from `cursor` up to `upto` into `out`, with the controls of `outer` (the
+/// stand-in line's isolation) at their offsets up to and including `upto`.
+fn emit_until(
+    text: &str,
+    outer: &Isolated,
+    next: &mut usize,
+    out: &mut String,
+    inserts: &mut Vec<(usize, usize, usize)>,
+    cursor: &mut usize,
+    upto: usize,
+) {
+    while let Some(&(l, d, len)) = outer.inserts.get(*next) {
+        if l > upto {
+            break;
+        }
+        let at = l.max(*cursor);
+        out.push_str(&text[*cursor..at]);
+        *cursor = at;
+        inserts.push((at, out.len(), len));
+        out.push_str(&outer.text[d..d + len]);
+        *next += 1;
+    }
+    out.push_str(&text[*cursor..upto]);
+    *cursor = upto;
+}
+
+/// Whether the island at `range` sits between isolate controls the text carries.
+fn island_has_controls(text: &str, range: &Range<usize>) -> bool {
+    let before = text[..range.start].chars().next_back();
+    matches!(before, Some(LRI | RLI | FSI))
+}
+
+/// A word of `len` bytes in direction `rtl` (Arabic letters of 2 and 3 bytes, or Latin letters).
+fn placeholder(len: usize, rtl: bool) -> String {
+    if !rtl || len < 2 {
+        return "x".repeat(len);
+    }
+    let threes = len % 2;
+    let mut s = "\u{FE8F}".repeat(threes);
+    s.push_str(&"ب".repeat((len - 3 * threes) / 2));
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inference: grammar and the conversation.
+// ---------------------------------------------------------------------------------------------
+
+/// Words a phrase of a left-to-right language cannot end on: articles, possessives,
+/// demonstratives, prepositions, conjunctions, auxiliaries, subject pronouns and degree words
+/// (English, then the main Latin-script languages).
+const LTR_CONTINUING: &[&str] = &[
+    "the", "a", "an", "my", "your", "his", "her", "its", "our", "their", "this", "these", "those",
+    "of", "to", "in", "on", "at", "for", "with", "from", "by", "about", "into", "onto", "over",
+    "under", "between", "and", "or", "but", "nor", "is", "are", "was", "were", "be", "been", "am",
+    "will", "would", "can", "could", "should", "shall", "may", "might", "must", "do", "does",
+    "did", "have", "has", "had", "very", "so", "too", "more", "most", "less", "some", "any",
+    "every", "each", "no", "such", "than", "if", "because", "while", "which", "whose", "i'm",
+    "you're", "we're", "they're", "it's", "le", "la", "les", "un", "une", "des", "du", "de", "el",
+    "los", "las", "del", "der", "die", "das", "dem", "den", "ein", "eine", "il", "lo", "gli",
+    "di", "et", "und", "y",
+];
+
+/// Words a phrase of a right-to-left language cannot end on (normalised by `normalize_rtl`):
+/// prepositions, conjunctions, demonstratives, relatives and particles of Arabic, Persian and
+/// Hebrew.
+const RTL_CONTINUING: &[&str] = &[
+    "في", "من", "على", "الى", "إلى", "عن", "مع", "و", "يا", "هذا", "هذه", "ذلك", "تلك", "كل",
+    "بعض", "عند", "حتى", "لكن", "او", "أو", "ثم", "أن", "ان", "إن", "لا", "لم", "لن", "قد", "هل",
+    "التي", "الذي", "اللي", "بين", "مثل", "غير", "بدون", "لأن", "عشان", "علشان", "به", "از", "به",
+    "که", "با", "برای", "این", "آن", "של", "את", "עם", "על", "אל", "מן", "כמו", "גם", "אבל", "או",
+    "כי", "אם", "זה", "זאת", "הזה", "הזאת", "יש", "אין", "לא", "כל", "בין", "אחרי", "לפני", "עד",
+];
+
+fn continues(word: &str, rtl: bool) -> bool {
+    if rtl {
+        static NORMALISED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let n = normalize_rtl(word);
+        NORMALISED.get_or_init(|| RTL_CONTINUING.iter().map(|w| normalize_rtl(w)).collect()).contains(&n)
+    } else {
+        let lower = word.to_lowercase().replace('’', "'");
+        LTR_CONTINUING.contains(&lower.as_str())
+    }
+}
+
+fn is_function(word: &str, rtl: bool) -> bool {
+    if rtl { is_rtl_function(word) } else { is_ltr_function(word) }
+}
+
+fn normalized(word: &str, rtl: bool) -> String {
+    if rtl { normalize_rtl(word) } else { word.to_lowercase().replace('’', "'") }
+}
+
+/// Word pairs (adjacent words of one direction) seen in the conversation, hashed, in memory
+/// only: never stored.
+#[derive(Clone, Debug, Default)]
+pub struct PhraseMemory {
+    pairs: HashSet<u64>,
+}
+
+impl PhraseMemory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remembers the adjacent word pairs of `text` (words of one direction separated by one
+    /// run of spaces).
+    pub fn remember(&mut self, text: &str) {
+        for paragraph in text.split('\n') {
+            let words = words_of(paragraph);
+            for pair in words.windows(2) {
+                if pair[0].rtl == pair[1].rtl && pair[0].space_after_only {
+                    self.pairs.insert(pair_key(&pair[0].norm, &pair[1].norm));
+                }
+            }
+        }
+    }
+
+    /// Whether `a` was seen right before `b`.
+    pub fn knows(&self, a: &str, b: &str, rtl: bool) -> bool {
+        self.pairs.contains(&pair_key(&normalized(a, rtl), &normalized(b, rtl)))
+    }
+
+    pub fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    /// A number that changes whenever the memory does (for layout caches).
+    pub fn fingerprint(&self) -> u64 {
+        self.pairs.iter().fold(self.pairs.len() as u64, |acc, k| acc ^ k.rotate_left((k % 61) as u32))
+    }
+}
+
+fn pair_key(a: &str, b: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (a, b).hash(&mut h);
+    h.finish()
+}
+
+struct Word {
+    range: Range<usize>,
+    rtl: bool,
+    norm: String,
+    /// Only spaces between it and the next token that is a word.
+    space_after_only: bool,
+}
+
+/// The words of `text` (a framed word counts once), with what lies between them.
+fn words_of(text: &str) -> Vec<Word> {
+    let tokens = word_tokens(text);
+    let mut words: Vec<Word> = Vec::new();
+    let mut only_space = true;
+    for t in &tokens {
+        match t.kind {
+            TokenKind::RtlWord | TokenKind::LtrWord => {
+                if let Some(prev) = words.last_mut() {
+                    prev.space_after_only = only_space;
+                }
+                let rtl = t.kind == TokenKind::RtlWord;
+                let w = &text[t.range.clone()];
+                words.push(Word { range: t.range.clone(), rtl, norm: normalized(w, rtl), space_after_only: false });
+                only_space = true;
+            }
+            TokenKind::Space => {}
+            _ => only_space = false,
+        }
+    }
+    words
+}
+
+/// Punctuation that ends a sentence or clause: an island never reaches across it.
+fn is_barrier(between: &str) -> bool {
+    between.chars().any(|c| matches!(c, '.' | '!' | '?' | '؟' | '،' | '؛' | ',' | ';' | ':' | '\n' | '(' | ')' | '"' | '«' | '»'))
+}
+
+/// Islands the grammar and the conversation's `memory` find in a line of a paragraph of
+/// direction `rtl`: a phrase of the other direction ending on a word that cannot end it (or
+/// whose last word the conversation has seen right before the next one), then at most three
+/// words of the paragraph's direction, then a word of the other direction again, are one phrase
+/// of the other direction with an insertion. Chains of such stretches make one island.
+pub fn inferred_islands(text: &str, rtl: bool, memory: Option<&PhraseMemory>) -> Vec<Island> {
+    let words = words_of(text);
+    if words.len() < 3 {
+        return Vec::new();
+    }
+    // Runs of words of one direction; a run after punctuation starts behind a barrier.
+    struct Run {
+        first: usize,
+        last: usize,
+        rtl: bool,
+        barrier_before: bool,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    for (k, w) in words.iter().enumerate() {
+        let barrier = k > 0 && is_barrier(&text[words[k - 1].range.end..w.range.start]);
+        match runs.last_mut() {
+            Some(run) if run.rtl == w.rtl && !barrier => run.last = k,
+            _ => runs.push(Run { first: k, last: k, rtl: w.rtl, barrier_before: barrier }),
+        }
+    }
+    let foreign = !rtl;
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for r in 0..runs.len().saturating_sub(2) {
+        let (a, x, b) = (&runs[r], &runs[r + 1], &runs[r + 2]);
+        if a.rtl != foreign || x.rtl != rtl || b.rtl != foreign || x.barrier_before || b.barrier_before {
+            continue;
+        }
+        let x_words = x.last - x.first + 1;
+        if x_words > 3 {
+            continue;
+        }
+        let last_a = &words[a.last];
+        let first_b = &words[b.first];
+        let a_text = &text[last_a.range.clone()];
+        let b_text = &text[first_b.range.clone()];
+        // A one-letter word ("a", "e") ending the stretch, with a one-letter word after the
+        // insertion, is a label ("a أو b"), not a phrase.
+        let letters = |s: &str| s.chars().filter(|c| c.is_alphabetic()).count();
+        let label = letters(a_text) == 1 && letters(b_text) == 1;
+        let cont = continues(a_text, foreign) && !label;
+        let known = memory.is_some_and(|m| m.knows(a_text, b_text, foreign));
+        let x_grammar = (x.first..=x.last).any(|k| is_function(&text[words[k].range.clone()], rtl));
+        let score = -2.5 + 3.5 * f32::from(u8::from(cont)) + 3.0 * f32::from(u8::from(known))
+            + if x_words == 1 { 0.6 } else { 0.0 }
+            - 1.2 * f32::from(u8::from(x_grammar));
+        if score > 0.0 {
+            spans.push(words[a.first].range.start..words[b.last].range.end);
+        }
+    }
+    // Chains: stretches that share a phrase make one island.
+    spans.sort_by_key(|s| s.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for s in spans {
+        match merged.last_mut() {
+            Some(m) if s.start < m.end => m.end = m.end.max(s.end),
+            _ => merged.push(s),
+        }
+    }
+    merged.into_iter().map(|range| Island { range, rtl: foreign }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unicode_bidi::{BidiInfo, Level};
+
+    /// What a reader sees, left to right (bidi controls and marks removed).
+    fn seen(display: &str, rtl: bool) -> String {
+        let info = BidiInfo::new(display, Some(if rtl { Level::rtl() } else { Level::ltr() }));
+        let Some(para) = info.paragraphs.first() else {
+            return String::new();
+        };
+        info.reorder_line(para, para.range.clone())
+            .chars()
+            .filter(|c| !matches!(c, '\u{200E}' | '\u{200F}' | '\u{2060}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+            .collect()
+    }
+
+    fn island(text: &str, phrase: &str, rtl: bool) -> Island {
+        let start = text.find(phrase).unwrap_or(0);
+        Island { range: start..start + phrase.len(), rtl }
+    }
+
+    /// The order of three pieces on screen, left to right.
+    fn order(seen: &str, pieces: [&str; 3]) -> [usize; 3] {
+        pieces.map(|p| seen.find(p).unwrap_or(usize::MAX))
+    }
+
+    // "عربي" is drawn as its letters reversed in the visual string.
+    const ARABI: &str = "يبرع";
+
+    #[test]
+    fn an_island_reads_as_one_phrase_with_its_insertion() {
+        let text = "قلت له hello عربي world اليوم";
+        // Without an island: three separate pieces in an Arabic sentence (world, عربي, hello
+        // from the left).
+        let plain = seen(&display_line_with(text, true, &[], None).text, true);
+        let [h, a, w] = order(&plain, ["hello", ARABI, "world"]);
+        assert!(w < a && a < h, "{plain}");
+        // As the English phrase "hello world" with an Arabic word inside it.
+        let phrase = island(text, "hello عربي world", false);
+        let shown = seen(&display_line_with(text, true, std::slice::from_ref(&phrase), None).text, true);
+        let [h, a, w] = order(&shown, ["hello", ARABI, "world"]);
+        assert!(h < a && a < w, "{shown}");
+        // The rest of the sentence stays right to left around it.
+        assert!(shown.find("world").unwrap_or(0) < shown.find("هل").unwrap_or(usize::MAX), "{shown}");
+    }
+
+    #[test]
+    fn islands_travel_as_isolates_and_come_back() {
+        let text = "قلت له hello عربي world اليوم";
+        let islands = vec![island(text, "hello عربي world", false)];
+        let sent = serialize(text, &islands);
+        assert_eq!(sent, "قلت له \u{2066}hello عربي world\u{2069} اليوم");
+        // The receiver sees what the writer saw, with no composer and no inference.
+        let writer = seen(&display_line_with(text, true, &islands, None).text, true);
+        let reader = seen(&display_line_with(&sent, true, &[], None).text, true);
+        assert_eq!(writer, reader);
+        // Editing gets the bare text and the island back.
+        assert_eq!(extract(&sent), (text.to_string(), islands.clone()));
+        // Nested islands too.
+        let nested = vec![island(text, "hello عربي world", false), island(text, "عربي", true)];
+        let (bare, back) = extract(&serialize(text, &nested));
+        assert_eq!(bare, text);
+        assert_eq!(back, nested);
+    }
+
+    #[test]
+    fn grammar_finds_a_phrase_with_an_insertion() {
+        // (paragraph text, paragraph rtl, the island expected, or "" for none)
+        let cases: &[(&str, bool, &str)] = &[
+            // An English stretch cannot end on "the", "my", "of", "and", "is" ...
+            ("شفت the عربي version امبارح", true, "the عربي version"),
+            ("أرسل لي my جديد laptop بكرة", true, "my جديد laptop"),
+            ("send me the عربي file", false, ""),
+            ("هذا part of الخطة الجديدة plan تبعنا", true, "part of الخطة الجديدة plan"),
+            ("حطيته in the ملف الثاني folder", true, "in the ملف الثاني folder"),
+            ("I love قهوة and شاي", false, ""),
+            ("The word في between كل words", false, "في between كل"),
+            ("לך עם the חדש car שלך", true, "the חדש car"),
+            // ... but words that can end a phrase leave the default order.
+            ("قلت له hello عربي world اليوم", true, ""),
+            ("ذهبت إلى Zoom ثم Teams", true, ""),
+            ("رتبت meeting بعدها call", true, ""),
+            // Not across punctuation, not around a long clause, not for one-letter labels.
+            ("اكتب the. عربي world", true, ""),
+            ("خذ the كتاب اللي على الطاولة book", true, ""),
+            ("الخيار a أو b أفضل", true, ""),
+        ];
+        for &(text, rtl, expected) in cases {
+            let found: Vec<&str> = inferred_islands(text, rtl, None).iter().map(|i| &text[i.range.clone()]).collect();
+            let expected: Vec<&str> = if expected.is_empty() { vec![] } else { vec![expected] };
+            assert_eq!(found, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_conversation_remembers_phrases() {
+        let mut memory = PhraseMemory::new();
+        memory.remember("hello world, how are you?");
+        let text = "قلت له hello عربي world اليوم";
+        let found: Vec<&str> =
+            inferred_islands(text, true, Some(&memory)).iter().map(|i| &text[i.range.clone()]).collect();
+        assert_eq!(found, vec!["hello عربي world"]);
+        let shown = seen(&display_line_with(text, true, &[], Some(&memory)).text, true);
+        let [h, a, w] = order(&shown, ["hello", ARABI, "world"]);
+        assert!(h < a && a < w, "{shown}");
+        // Words never seen together stay apart.
+        assert!(inferred_islands("قلت له good عربي night", true, Some(&memory)).is_empty());
+        assert!(memory.knows("Hello", "World", false));
+    }
+
+    /// Types `typed` at `at` in `text` (with `islands`), as the composer does.
+    fn type_into(text: &mut String, islands: &mut Vec<Island>, at: usize, typed: &str, paragraph_rtl: bool) {
+        let new = insertion_island(text, at, typed, paragraph_rtl, islands);
+        text.insert_str(at, typed);
+        if let Some(i) = new {
+            islands.push(i);
+        }
+        adjust_islands(islands, text, at..at, typed.len());
+    }
+
+    #[test]
+    fn typing_inside_a_phrase_makes_it_an_island() {
+        // The owner's case: "hello world" typed in an Arabic sentence, then an Arabic word put
+        // between "hello" and "world", letter by letter.
+        let mut text = "قلت له hello world اليوم".to_string();
+        let mut islands = Vec::new();
+        let mut at = text.find("world").unwrap_or(0);
+        for c in ["ع", "ر", "ب", "ي", " "] {
+            type_into(&mut text, &mut islands, at, c, true);
+            at += c.len();
+        }
+        assert_eq!(text, "قلت له hello عربي world اليوم");
+        assert_eq!(islands.len(), 1);
+        assert_eq!(&text[islands[0].range.clone()], "hello عربي world");
+        assert!(!islands[0].rtl);
+        // Typed in order instead, the same text has no island: the sentence decides.
+        let mut text = "قلت له ".to_string();
+        let mut islands = Vec::new();
+        for w in ["hello ", "عربي ", "world ", "اليوم"] {
+            let at = text.len();
+            type_into(&mut text, &mut islands, at, w, true);
+        }
+        assert!(islands.is_empty());
+        // English typed into an Arabic phrase inside English text: the phrase is an island.
+        let mut text = "I said مرحبا بالعالم today".to_string();
+        let mut islands = Vec::new();
+        let at = text.find("بالعالم").unwrap_or(0);
+        type_into(&mut text, &mut islands, at, "big ", false);
+        assert_eq!(islands.iter().map(|i| &text[i.range.clone()]).collect::<Vec<_>>(), ["مرحبا big بالعالم"]);
+        // Typing the other direction inside, at the ends, or outside any phrase: no island.
+        let mut text = "قلت له hello world".to_string();
+        let mut islands = Vec::new();
+        let at = text.find("world").unwrap_or(0);
+        type_into(&mut text, &mut islands, at, "big ", true);
+        assert!(islands.is_empty());
+        let end = text.len();
+        type_into(&mut text, &mut islands, end, " عربي", true);
+        assert!(islands.is_empty());
+    }
+
+    #[test]
+    fn islands_follow_edits() {
+        let mut text = "قلت hello عربي world اليوم".to_string();
+        let start = text.find("hello").unwrap_or(0);
+        let end = text.find(" اليوم").unwrap_or(0);
+        let mut islands = vec![Island { range: start..end, rtl: false }];
+        // Typing before the island moves it; at its end does not grow it.
+        type_into(&mut text, &mut islands, 0, "و", true);
+        assert_eq!(&text[islands[0].range.clone()], "hello عربي world");
+        let at = islands[0].range.end;
+        type_into(&mut text, &mut islands, at, "!", true);
+        assert_eq!(&text[islands[0].range.clone()], "hello عربي world");
+        // Deleting part of it shrinks it; deleting the insertion drops it.
+        let w = text.find("world").unwrap_or(0);
+        text.replace_range(w..w + 5, "");
+        adjust_islands(&mut islands, &text, w..w + 5, 0);
+        assert_eq!(&text[islands[0].range.clone()], "hello عربي ");
+        let a = text.find("عربي").unwrap_or(0);
+        let len = "عربي".len();
+        text.replace_range(a..a + len, "");
+        adjust_islands(&mut islands, &text, a..a + len, 0);
+        assert!(islands.is_empty());
+    }
+
+    #[test]
+    fn display_with_islands_maps_every_offset() {
+        let text = "قلت له the عربي version و hello عربي world";
+        let islands = vec![island(text, "hello عربي world", false)];
+        let shown = display_line_with(text, true, &islands, None);
+        for (i, c) in text.char_indices() {
+            let d = shown.to_display(i);
+            assert_eq!(shown.to_logical(d), i);
+            assert_eq!(shown.text[d..].chars().next(), Some(c));
+        }
+        assert!(!shown.text.contains(|c| matches!(c, '\u{2066}'..='\u{2069}')));
+    }
+}
