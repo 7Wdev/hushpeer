@@ -2280,7 +2280,8 @@ mod tests {
         let shaped = shape(framed);
         let (e, ain, b) = (
             x_of(&shaped, framed.find('e').unwrap_or(0)),
-            x_of(&shaped, framed.find('ع').unwrap_or(0)),
+            // The ع of the inserted word (the sentence has another, in "عربي").
+            x_of(&shaped, framed.find("عدي").unwrap_or(0)),
             x_of(&shaped, framed.find('b').unwrap_or(0)),
         );
         let kaf = x_of(&shaped, framed.find('ك').unwrap_or(0));
