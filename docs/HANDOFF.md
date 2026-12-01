@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (UI session: rounds 4 and 5 merged into main, test builds 3 and 4 with the owner. Implementor: M3 acceptance complete; report docs/reports/M3.md sent to orch; one intermittent Linux failure (hp-link simultaneous_rotation, pre-existing) awaits orch.)
+Last updated: 2026-12-01 (orch: M3 accepted; next the M4 brief. Reference: spike S7 (HQC, SLH-DSA). UI session: round 6 merged into main, test build 5 with the owner.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -166,97 +166,19 @@ The human owner relays between the two and makes product decisions. When the imp
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-0. **Implementor, M3 build in progress** (spec approved with K1–K2, `docs/spec/M3-approval.md`; HLD §6.5, §7.1, §14, §16, §17 updated).
-   - **Checkpoint 1 passed (PC↔phone `hp-link`):**
-     - mDNS discovery with no address: link up in 1.05 s;
-     - 1 000 frames in order each way; RTT median 10 ms;
-     - 50 000 bulk frames each way at about 170 Mbit/s;
-     - both sides rotated mid-run with 200/200 frames in order;
-     - the tap shows only 1 252 B datagrams on both ends.
-
-     The example is `crates/hp-link/examples/lan_test.rs`.
-   - **Built and tested:**
-     - `crates/hp-link`: envelope, identity, TLS, masked socket with hold, QUIC, mDNS, manager, tap, `OsRng`. 13 tests, among them: no loss at the switch, uniformity and independence of the masked bytes, no SNI, classical-only refused, duplicates, rotation.
-     - `hp-platform` LAN hooks (`DefaultLanInterfaces`, K2; `Multicast`).
-     - `hp-crypto` `keyed_xof` plus the link labels.
-     - The M3 constants in `consts.rs`.
-
-     As-built notes are in spec §13.
-   - **Since checkpoint 1:**
-     - Persistence split done. The M1 crash, deletion and transcript tests pass.
-     - Wire additions (`0x0A`, `0x0B`, dtype `0x05`, fragment `0x03`).
-     - `hp-session`: request hand-off, invite-bundle events, `send_ack`, `send_ephemeral`.
-     - `hp-identity` accessors.
-     - `hp-route`: extra tags, contribution, `links_for_tags`, and router fixes (a)–(c) of spec §14. A1 re-run passes.
-     - `crates/hp-node` (engine, view rules, policy, outbound, API types): `tests/two_nodes.rs` passes. Single-use invite over the LAN → contact in about 7.5 s → chat both ways.
-   - **Debugging aid:** set `HP_NODE_TRACE=1` (stages and counts only).
-   - **§6.5 tests (all pass):**
-     - View-rule unit tests, 10/10 (`cargo test -p hp-node --lib`).
-     - `crates/hp-node/tests/two_nodes.rs`: `invite_contact`, `message_features_end_to_end` (reply, reaction, edit, refused and accepted delete, forward with a new id, read receipts both ways, typing with no bundle built (via `Command::Stats`), the disappearing timer reaching the peer) and `receiver_makes_no_request_for_a_link_preview`.
-   - **Flaky first contact: fixed.** Cause: summary-vector Bloom false positives on fresh own bundles, which then waited for the 30 s re-evaluation. Router fix (d), then (e) at the orchestrator's request (no re-send on a link before a newer summary). Both are in spec §14 item 4, with the timings: 10/10 contacts in 5.0–7.3 s; 26–40 refused duplicates per run (150–268 before (e)). Diagnostic `Router::why_not(link)` is printed in the `HP_NODE_TRACE` "after own" line.
-   - **Built since:** the link-preview fetcher (`hp-node/src/preview.rs`, `tests/preview.rs`), `crates/hp-api` (`tests/headless.rs`: two nodes through commands and events only, restart, wrong passphrase), `crates/hp-cli` (`tests/cli.rs`: two processes chat; the D17 test). Spec §14 items 7–10, with the deviation "no hyper". Clippy clean on hp-identity, hp-link, hp-route, hp-session, hp-node, hp-api, hp-cli. Dead code removed.
-   - **UI seam: removed from M3 (owner decision, 2026-11-30).** A prototype was built, run live against `hp-cli` and then reverted: `hushpeer-desktop/Cargo.toml`, `src/main.rs`, `src/engine.rs` (deleted), `hushpeer-ui/src/app.rs`, `src/lib.rs` restored with `git checkout --` after checking that their diffs held only the seam; its two screenshots deleted. No UI file differs from `main` now. Design notes kept in spec §9 for a later milestone. Do not touch UI crates in M3.
-   - **Policy tests pass** (spec §14 item 11), plus `a_reusable_invite_serves_a_second_opener`.
-   - **Checkpoint 2 accepted** and committed by orch (972a142). Since then, uncommitted:
-     - **Router** (`crates/hp-route/src/router.rs`), all orch-approved:
-       - (f) foreign bundles decided when their mix delay ends (`arrived`, `queue_now`);
-       - (g) `Input::SetSharedTags`: a consumed invite bundle stays in the relay store for other openers;
-       - (d′) the summary test is skipped for foreign bundles that arrived after the summary;
-       - (e) completed: a newer summary re-queues what it unblocks (`requeue`);
-       - (h) "sent since" entries expire after 5 s (`SENT_SINCE_EXPIRY_MS`).
-       - Diagnostic `why_not_all`, printed every 5 s under `HP_NODE_TRACE`.
-     - **hp-node:** `SetSharedTags` sent with the extra tags. Receiver `graph_pos` rewritten after out-of-order arrivals (`Live::reorder`; it failed the PC↔phone order check before).
-     - **hp-link:** `frames.rs` (pure `seal_frame` / `open_frame`, used by `QuicLink`); fuzz crate `crates/hp-link/fuzz` (`masked_datagram`, `link_frame_stream`).
-     - **hp-node:** fuzz crate `crates/hp-node/fuzz` (`preview_html`).
-     - **Tests:** `a_relay_that_opened_an_invite_carries_it_on` (orch's (g) test).
-   - **Chain timings** (5 runs each, before (h)): paused relay, contact after B resumes 17–19 s typical, outliers 39–48 s; (g) test 11–13 s typical, one 70 s.
-     - Outlier causes from the traces: (1) a summary Bloom false positive on an own fragment created before the peer's summary (not covered by (d)/(d′)), cleared at the next summary after about 30 s; (2) in one (g) run B neither stored nor refused C's request fragments during its own join. Not determined from the logs; candidate: frames on a link being closed.
-   - **Everything since checkpoint 2 is recorded in spec §14 items 12–20** (router (f) (g) (d′) (h) and the (e) completion, the A1 bisect, graph order, relay persistence, crash points, setup pruning, the backoff reset, the preview fix, the Stats fields). Nothing is committed since 972a142.
-   - **A1 final (production values): PASS.** BtDevice 98.0 % / 28.4, 99.1 % / 30.0, 99.5 % / 24.4 tx at 0 / 10 / 30 % online.
-     - Known cost: Unlimited 94.7 / 97.2 / 98.1 %.
-     - The refusal signal is an M4 open item (orch).
-   - **Acceptance results:**
-     - PC↔phone 100 each way: PASS (4 runs).
-     - Wi-Fi off/on (run of 2026-11-30, 23:13): PASS; reconnect 64.6 s after Wi-Fi on.
-     - Crash points: 20/20 PASS.
-     - Relay persistence test: PASS.
-     - Tap statistics: PASS (loopback; no tshark).
-     - Fuzz: 5 targets clean (`preview_html` after the fix, 9.1 M runs).
-     - Clippy clean on all hp-* crates.
-     - `hp-session` full suite passes after the setup pruning.
-   - **Benchmarks, PC loopback** (`cargo test -p hp-api --release --test headless bench -- --ignored --nocapture`):
-     - 1.62 commits per SendText over the window (including the BundlesBuilt and receipt commits); engine 2.81 ms per send; SendText → queued p50 11.1 ms.
-     - Latency at 20 msg/s: p50 3.0 s, p95 5.5 s.
-     - Start-up: Started 63 ms, first link 7.1 s (slow; to report).
-     - engine_state: `hp-session/tests/state_size.rs` (77 B rest with 50 established sessions; M1 blob 94.6 KB).
-   - **Open now: the Wi-Fi re-run with the backoff reset FAILED.** No reconnect within 240 s.
-     - The reset was then corrected: reset only after failed dials, since resetting on every announcement postponed the higher instance's dial.
-     - Next: when adb is back (the owner reconnects; the port changes after every toggle), read `/data/local/tmp/hpw-err.txt` and `hpw-out.jsonl` to see whether the phone node survived. Then push the rebuilt binary (WSL `~/android-m3.sh`) and re-run `wifi.py` with 60 s off.
-     - If the node died with adbd, make it outlive adbd.
-   - **Since then:**
-     - **(h) is OFF in production** (orch): with (h) on M-frame links, `two_nodes::a_paused_relay_carries_only_its_own_traffic` failed 3/3; it passes with (h) off. Pinned in `production_values`. M4 items in spec §14 item 12; traces in the scratchpad's `traces-m4/`.
-     - **A1 final with (h) off: PASS** (BtDevice 98.0 % / 28.4, 99.1 % / 30.0, 99.5 % / 24.4; Unlimited 98.2 / 99.2 / 99.3 %).
-     - **Windows workspace** (release, `--no-fail-fast`): 59/60 binaries; the `hp-store` schema test (mine, migration 2) was fixed afterwards. A clean re-run is due before the final report.
-     - **WSL hp-* tests:** 53 binaries, all pass (`wsl-tests.sh` in the scratchpad).
-     - **`docs/reports/M3.md` drafted,** pending items first.
-   - **Done since:**
-     - Wi-Fi off/on re-run on the final code: PASS. Recovery 9.6 s after Wi-Fi on (was 64.6 s). The failed run before it was the phone dozing (60 s became 979 s), not the link.
-     - Second receiver-order fix (`first_changed`, unit test). PC↔phone 100 each way on the production values: PASS ×2; p50 0.5–3.3 s, p95 24–29 s.
-     - Phone benchmarks (`lan_test` ×20) and phone start-up (×10).
-     - Phone cleaned and stay-awake restored (`docs/handoff/cleanup.md` updated).
-     - Final Windows workspace: 60/60. Final WSL hp-*: 52/53.
-   - **Open:** `hp-link` `simultaneous_rotation` fails intermittently on Linux only (3/5 final code, 2/5 with the committed `manager.rs`, so pre-existing). After a simultaneous rotation both sides keep 2 live links; no frame loss. Waiting for orch.
-   - **Report:** `docs/reports/M3.md` (failures first). **Nothing committed since 972a142;** the commit is the owner's or orch's call.
-   - **Live progress:** use `tools/live/run.sh` and `tools/live/say.sh` (orchestrator request).
-   - **`TOKEN_RATE_LAN`:** not added (orchestrator decision).
-1. **Implementor, M3 step 0** (sent 2026-11-30). Brief: `docs/briefs/M3-link-node-api.md`. Step 0 is spike S6 (`spikes/quic-lan/`): post-quantum QUIC between the PC and the phone, fixed-size datagrams, mDNS from `adb shell`, aws-lc-rs builds. It reports to `orch` before the spec.
-
-```
-M2 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M3-link-node-api.md, and do step 0 (spike S6). The phone is on adb. Report to the orchestrator (session "orch") before writing the spec. Do not commit.
-```
-2. (none)
-3. **Reference session:** idle.
-4. **Owner, UI workstream: rounds 4 to 6 are in `main`; builds 3 to 5 are with the owner.** Merged on 2026-11-30 with the owner's approval, from branch `claude/festive-shannon-hp24yx` (commits `8e422b4` Windows right-to-left fix and CI, `9c30fc3` its measured numbers, `aa581fb` folding composer toolbar and centred style chip, `a5d4587` matched styled-text fonts, wave and emoji changes, style matrix preview).
+0. **M3 accepted (orch, 2026-12-01).** Report: `docs/reports/M3.md` (failures first). As-built: spec §14. Router timing/duplicate rules are folded into `docs/ALGORITHMS.md` §4.4.
+   - PC↔phone over LAN (mDNS, PQ QUIC, 1 252 B datagrams only): 100 messages each way, exactly once and in order; Wi-Fi off/on: 10/10 queued each way, delivered after reconnect, link back 9.6 s after Wi-Fi on.
+   - First contact 5–12 s. Latency p50 0.5–3.3 s, **p95 24–29 s** (known cost; the 5 s re-offer (h) was dropped because it broke relaying through a paused node and cost 3.3 points on radio).
+   - A1 with production values: 98.0% / 28.4 tx (0%), 99.1% / 30.0 (10%), 99.5% / 24.4 (30%). Gates pass.
+   - Crash points 20/20; tap uniform; fuzz clean (one cosmetic preview-title bug fixed); Windows 60/60 test binaries, WSL hp-* all pass after the `simultaneous_rotation` dedupe fix; clippy clean.
+   - Phone: link set-up 0.95 s, RTT 10 ms, ~200 Mbit/s, node start 135 ms. Phone cleaned.
+   - UI seam removed from M3 by the owner: no UI crate is touched; `hp-api` is tested headless. UI wiring is a late milestone.
+   - **M4 open items from M3:** a refusal signal (receiver names ids refused for tokens) to fix the latency tail; the "sendable but not queued" state seen in the paused-relay trace (traces kept).
+1. **Next for orch: write the M4 brief** (internet: presence, DHT, anchors, NAT traversal; HLD §16 row M4). Spike S1 (DHT hole-punching) comes first. No UI work.
+2. **Reference session: spike S7** (`docs/briefs/S7-pq-diversity.md`): HQC and SLH-DSA as a second post-quantum family, after the reported ML-KEM attack (2026-11-30, unpublished). Owner decision: spike now, adopt after M3, so the result feeds a crypto change before or alongside M4.
+3. **Cleanup on the owner's machines** is tracked in `docs/handoff/cleanup.md` (firewall rules, phone files, wireless debugging).
+4. **Live progress feed:** `tools/live/say.sh <who> "<line>"` and `tools/live/run.sh <who> "<what>" <cmd…>` write to `.live/status.log` (PC window: `tools/live/watch.ps1`) and post a phone notification when adb is up. All sessions use it.
+5. **Owner, UI workstream: rounds 4 to 6 are in `main`; builds 3 to 5 are with the owner.** Merged on 2026-11-30 with the owner's approval, from branch `claude/festive-shannon-hp24yx` (commits `8e422b4` Windows right-to-left fix and CI, `9c30fc3` its measured numbers, `aa581fb` folding composer toolbar and centred style chip, `a5d4587` matched styled-text fonts, wave and emoji changes, style matrix preview).
    - The Windows fix is verified: `.github/workflows/windows-text.yml` run 46468875962 passed all 22 tests of `gpui-pre-windows` on a GitHub Windows runner and measured the cause (`vendor/gpui-pre-windows/HUSHPEER_PATCH.md`); the owner's test build 2 shows Arabic again.
    - The composer and style changes are verified on Linux only (unit tests, headless screenshots with typed input, every style in 20 languages on `--preview-menu=funky-matrix-<0..4>`, `docs/ui/screenshots/style-matrix-*.png`); `cargo check --target x86_64-pc-windows-msvc` passes. Test build 3 (`Hushpeer-Windows-test-3.zip`, MinGW cross-build of `a5d4587`) was handed to the owner and has not been run on Windows.
    - *Round 5, merged into `main` on 2026-11-30 with the owner's approval (commits `f48ae46` caret, `2d1a86a` press effect; owner requests after build 3):* the composer caret in mixed-direction text (`crates/hushpeer-ui/src/smart_input.rs`: `Affinity` Before/After/Typed, `attached_glyph`, `typed_run_end`, `visual_step`, wrap-aware `line_index`, direction flag in paint; tests `caret_tests`), and the button-group press effect in the row, grid and column (`composer.rs`: `composer_tool_probes` in `app.rs`, `toolbar_grid_deltas`, `PRESS_RATIO`, test `a_held_tool_grows_across_its_row_and_along_its_column`; owner-approved change to `vendor/gpui-kit-material/material/src/components/toolbar.rs` and `mod.rs`, documented in `vendor/gpui-kit-material/HUSHPEER_PATCH.md`). Docs: `docs/ui/bidi-intent.md` section 4, `docs/ui/text-rendering.md`, screenshots `docs/ui/screenshots/composer-caret-*.png`, `composer-press-group.png`. Verified on Linux (unit tests; typing the owner's sentence "تجربة الكتابة مع انجليزي hello madam بل" and deleting into "madam" with xdotool; holding tools in each layout); `cargo check --target x86_64-pc-windows-msvc` passes. Test build 4 (`Hushpeer-Windows-test-4.zip`) was handed to the owner, not run on Windows.

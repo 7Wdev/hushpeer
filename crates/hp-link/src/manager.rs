@@ -279,6 +279,15 @@ impl State {
             let old_client = client_inst(old.link.is_client);
             if new_client >= old_client {
                 link.close(CloseReason::Duplicate);
+                // the link this one was to replace (a rotation or a re-homing) is still retired: the
+                // surviving duplicate already joins the same pair from the current identity.
+                // Without this, a simultaneous rotation leaked the replaced link (M3 acceptance,
+                // `simultaneous_rotation`, intermittent on Linux)
+                if let Some(r) = rotation_of
+                    && let Some(e) = self.links.get_mut(&r)
+                {
+                    e.retire_at.get_or_insert(Instant::now() + ROTATE_OVERLAP);
+                }
                 return;
             }
             old.link.close(CloseReason::Duplicate);
