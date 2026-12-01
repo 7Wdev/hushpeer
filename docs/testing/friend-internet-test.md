@@ -106,3 +106,16 @@ The spike S1 binary already measures what the package will measure later, on the
 > 7. When the orchestrator says the test is finished, do the cleanup in the document (the firewall rule, and the `hushpeer` folder if I agree), and confirm on the issue.
 >
 > The knock secret is: <I will give it to you separately>
+
+## Phase 2: the real app over the internet (partial package, 2026-12-01)
+
+Cases: a single-use invite opened over the internet (tier 4 knock / invite_knock); chat 100 each way; restart and re-link through presence and the race. It takes about 5 minutes after the build. Anchors, punch, relay and offline first contact follow in Phase 3.
+
+**Friend's agent:**
+1. `git pull`. Install the prerequisites once: `winget install Kitware.CMake NASM.NASM StrawberryPerl.StrawberryPerl` (friend's approval), then open a new terminal.
+2. Post "ready for Phase 2" on the issue.
+3. The owner sends the friend the **invite link privately**, never on the public issue: whoever opens a single-use link first consumes it. The agent saves it as `link.txt` (outside the repo).
+4. `.\tools\friend\run-friend.ps1 -LinkFile <path>\link.txt` from the repo root. The first build takes several minutes. Accept the firewall prompt.
+5. Post `result.json` on the issue (it holds no IPs, keys or content). Remove the firewall rule with the command the script prints.
+
+**Owner side (orch):** `.\tools\friend\run-owner.ps1` is started once the friend's agent posts "ready". It writes `owner-link.txt` within about 10 s and waits up to 120 min. It cleans its own UPnP mapping and data.

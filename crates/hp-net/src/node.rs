@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hp_crypto::{Ed25519PublicKey, HybridSigningKey, SecretBytes};
 use hp_link::identity::instance_name;
 use hp_link::{CloseReason, LinkId, LinkKind, ManagerHandle, NodeId, NodeIdentity, QuicNode};
-use hp_wire::consts::{KNOCK_POLL, LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW};
+use hp_wire::consts::{KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW};
 use hp_wire::presence::{NatClass, PresencePlain};
 use n0_mainline::Dht;
 use subtle::ConstantTimeEq;
@@ -80,6 +80,9 @@ pub enum NetCmd {
     /// invites being joined. The node announces on them and polls them; each address found there
     /// is punched toward and dialed, accepting any key (the invite exchange authenticates).
     SetInviteKnocks(Vec<[u8; 20]>),
+    /// Poll the knock infohashes every `KNOCK_POLL_FAST` (true) or `KNOCK_POLL` (owner decision:
+    /// fast while an own invite is open or in the foreground, unless metered, Paused or saver).
+    SetPollFast(bool),
     /// Stops the node: the port mapping is removed and the endpoint closed, then `done` (if any)
     /// is signalled.
     Shutdown(Option<std::sync::mpsc::Sender<Option<bool>>>),
@@ -185,7 +188,7 @@ pub async fn start(cfg: NetConfig, links: ManagerHandle, events: mpsc::Unbounded
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), invite_announced_ms: 0, invite_dialed: HashMap::new(), itx, t0 };
+    let actor = Actor { cfg, dht, quic, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), itx, t0 };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -210,6 +213,8 @@ struct Actor {
     knock_slot: u64,
     knock_seen: std::collections::BTreeSet<SocketAddrV4>,
     invite_knocks: Vec<[u8; 20]>,
+    poll_fast: bool,
+    last_poll_ms: u64,
     invite_announced_ms: u64,
     invite_dialed: HashMap<SocketAddrV4, u64>,
     itx: mpsc::UnboundedSender<Internal>,
@@ -228,7 +233,6 @@ impl Actor {
         }
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut alive = tokio::time::interval(Duration::from_secs(10));
-        let mut poll = tokio::time::interval(KNOCK_POLL);
         let mut renew = tokio::time::interval(Duration::from_secs(u64::from(portmap::LEASE_S) / 2));
         renew.tick().await;
         let mut done = None;
@@ -250,6 +254,13 @@ impl Actor {
                         self.own = Some(o);
                     }
                     Some(NetCmd::SetContacts(v)) => self.set_contacts(v),
+                    Some(NetCmd::SetPollFast(f)) => {
+                        let was = self.poll_fast;
+                        self.poll_fast = f;
+                        if f && !was {
+                            self.last_poll_ms = 0;
+                        }
+                    }
                     Some(NetCmd::SetInviteKnocks(v)) => {
                         let fresh = v.iter().any(|ih| !self.invite_knocks.contains(ih));
                         self.invite_knocks = v;
@@ -345,10 +356,6 @@ impl Actor {
                     }
                     Internal::Published => {}
                 },
-                _ = poll.tick() => {
-                    self.poll_knocks();
-                    self.poll_invites();
-                }
                 _ = alive.tick() => {
                     // a network change shows as a new reflexive address: re-map and republish
                     if self.reflexive.is_some() && self.cfg.advertise.is_none() && self.refresh_reflexive().await {
@@ -548,6 +555,13 @@ impl Actor {
 
     fn tick(&mut self) {
         let now = now_ms();
+        // the knock and invite-knock polls: KNOCK_POLL_FAST or KNOCK_POLL
+        let every = if self.poll_fast { KNOCK_POLL_FAST } else { KNOCK_POLL }.as_millis() as u64;
+        if now >= self.last_poll_ms + every {
+            self.last_poll_ms = now;
+            self.poll_knocks();
+            self.poll_invites();
+        }
         // presence: republish period, epoch start, or a new mapped port
         let epoch = presence::epoch_of(now / 1000);
         let mapped = self.mapped;

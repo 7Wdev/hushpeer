@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (UI session: round 9 (bidi levels pinned by Hushpeer because DirectWrite ignores Unicode isolates) pushed to main and verified on a GitHub Windows runner (run 46727505419, 23/23); test build 8 with the owner; round 8 in main; the remote UI branch still exists (the proxy refuses ref deletion). Implementor: the knock (tier 4) and single-use internet invites are built (spec §14.3); contact over the internet works PC-only. Next: the partial friend package (Phase 2 on issue #1), then anchors/punch/relay. The phone's leftover files are OUTSTANDING.)
+Last updated: 2026-12-01 (Implementor: partial friend package ready to push (tools/friend/); adaptive knock poll built; silent phone node not reproduced in 12 runs since the diagnostics (likely explanation recorded). Next: the gym dry run (phone on USB), then anchors.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -200,6 +200,16 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
     - **knock and single-use internet invites: done (spec §14.3, uncommitted).** Contact over the internet in 10–16 s, re-link 8–16 s, PC-only. Same-router knock cannot succeed (no hairpin of dynamic entries); needs two networks;
     - next: anchors/punch/relay.
   - The friend package's cases 4 (offline first contact) and 3/5 need anchors.
+  - **Owner decision, built (uncommitted):** adaptive knock poll, `KNOCK_POLL_FAST` = 3 s (consts.rs, HLD §17, spec §8), `Command::Foreground(bool)`.
+  - **For after the friend run (owner, not now):** pre-walk the knock infohash's closest nodes and keep their tokens, so the announce takes one round trip. Measure the knock with and without it.
+  - **Partial friend package (orch), built, being tested:**
+    - `hp-cli friend-test --role owner|friend` (`crates/hp-cli/src/friend.rs`), `tools/friend/{run-friend.ps1, run-owner.ps1, README.md}`;
+    - new API event `NetStage` (diagnostics, no addresses);
+    - local PC runs (owner + friend on one PC, hairpin): 3 passes, contact 10.2–13.8 s, 100/100 each way, round trip p50 0.55–0.67 s, re-link 5.4–10.7 s. Order is checked by stored order (`LoadMessages`); the friend's data folder deletion retries for up to 15 s (Windows held a file just after `Stopped`).
+    - Prerequisites in the README: CMake, NASM, **Strawberry Perl** (SQLCipher builds vendored OpenSSL), `CARGO_TARGET_DIR=C:\hpt`.
+  - **Silent phone node:** 0 occurrences in 12 runs since the heartbeat and the contacts trace (5 more tonight: 13.5/43.2/9.5/16.3/14.0 s, 100/100 each way).
+    - Likely explanation of the 2 earlier cases: the phone (the joiner) had no contact device (the driver stopped it 3 s after the contact, before the inviter's manifest arrived; now 10 s), and its DHT had not yet learned the reflexive address. So it neither looked up nor published: silent.
+    - Not proven; the new trace lines would show it if it recurs.
 - **The phone left mid-run (about 21:10):** `/data/local/tmp/hp-cli-m4-net` and `hp-internet-data` are still on it. Remove them first when it is back (`cleanup.md`). Its UPnP mapping expires by about 23:10.
 - **The router does not list UPnP mappings** (`GetGenericPortMappingEntry` unanswered). Earlier "0 entries left" checks prove nothing; removal evidence is the remove call's Ok, now traced.
 - **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.

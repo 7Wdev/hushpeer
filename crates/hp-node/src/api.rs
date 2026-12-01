@@ -100,6 +100,9 @@ pub enum Command {
     LoadMessages { conv: ConvId, limit: u32 },
     /// Diagnostics (tests): counts only.
     Stats,
+    /// The app is in the foreground (true) or not (M4: the knock is polled every
+    /// `KNOCK_POLL_FAST` in the foreground, unless metered, Paused or in battery saver).
+    Foreground(bool),
     Shutdown,
 }
 
@@ -173,6 +176,9 @@ pub enum Event {
     PreviewFailed { url: String, reason: String },
     /// A count only: no addresses or keys.
     LinkStateChanged { lan_links: u32 },
+    /// M4 diagnostics: a stage of the internet overlay (counts, tiers and timings only; never
+    /// addresses or keys), e.g. `Dialed { tier: MappedUnverified, ok: true, ms: 21 }`.
+    NetStage { stage: String },
     ContributionChanged { level: Contribution, reason: String },
     Error { command: Option<CommandId>, kind: ErrorKind, detail: String },
     /// Answer to `Stats`: outbox rows, bundles built so far, envelopes sent on links as Flow
