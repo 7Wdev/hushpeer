@@ -1,0 +1,61 @@
+== baseline: libcrux 0.0.12 (portable/auto as built)
+ML-KEM-768 public key                           1184 B    1.16 M frames
+ML-KEM-768 ciphertext                           1088 B    1.06 M frames
+ML-KEM-768 keygen                                    13.4 us   (n=2000)
+ML-KEM-768 encaps                                    11.8 us   (n=2000)
+ML-KEM-768 decaps                                    12.1 us   (n=2000)
+ML-DSA-65 public key                            1952 B    1.91 M frames
+ML-DSA-65 signature                             3309 B    3.23 M frames
+ML-DSA-65 sign                                      100.5 us   (n=2000)
+ML-DSA-65 verify                                     38.2 us   (n=2000)
+== HQC (hqc-kem 0.1.0-rc.0, RustCrypto)
+HQC-128 public key                              2241 B    2.19 M frames
+HQC-128 secret key (as stored by crate)         2321 B    2.27 M frames
+HQC-128 ciphertext                              4433 B    4.33 M frames
+HQC-128 shared secret                             32 B    0.03 M frames
+HQC-128 keygen                                       78.0 us   (n=2000)
+HQC-128 encaps                                      155.0 us   (n=2000)
+HQC-128 decaps                                      258.4 us   (n=2000)
+HQC-192 public key                              4514 B    4.41 M frames
+HQC-192 secret key (as stored by crate)         4602 B    4.49 M frames
+HQC-192 ciphertext                              8978 B    8.77 M frames
+HQC-192 shared secret                             32 B    0.03 M frames
+HQC-192 keygen                                      230.4 us   (n=2000)
+HQC-192 encaps                                      460.7 us   (n=2000)
+HQC-192 decaps                                      728.1 us   (n=2000)
+HQC-256 public key                              7237 B    7.07 M frames
+HQC-256 secret key (as stored by crate)         7333 B    7.16 M frames
+HQC-256 ciphertext                             14421 B   14.08 M frames
+HQC-256 shared secret                             32 B    0.03 M frames
+HQC-256 keygen                                      434.3 us   (n=2000)
+HQC-256 encaps                                      869.9 us   (n=2000)
+HQC-256 decaps                                     1374.3 us   (n=1442)
+== SLH-DSA (fips205 0.5.0; RustCrypto slh-dsa 0.2.0-rc.5)
+SLH-DSA-SHA2-128s public key                      32 B    0.03 M frames
+SLH-DSA-SHA2-128s signature                     7856 B    7.67 M frames
+SLH-DSA-SHA2-128s keygen (fips205)                23100.3 us   (n=87)
+SLH-DSA-SHA2-128s sign (fips205, hedged)         170905.6 us   (n=12)
+SLH-DSA-SHA2-128s verify (fips205)                  171.8 us   (n=2000)
+SLH-DSA-SHA2-128s sign (RustCrypto slh-dsa)      107190.2 us   (n=19)
+SLH-DSA-SHA2-128s verify (RustCrypto slh-dsa)        109.4 us   (n=2000)
+SLH-DSA-SHA2-128f public key                      32 B    0.03 M frames
+SLH-DSA-SHA2-128f signature                    17088 B   16.69 M frames
+SLH-DSA-SHA2-128f keygen (fips205)                  344.1 us   (n=2000)
+SLH-DSA-SHA2-128f sign (fips205, hedged)           9069.5 us   (n=220)
+SLH-DSA-SHA2-128f verify (fips205)                  493.2 us   (n=2000)
+SLH-DSA-SHA2-128f sign (RustCrypto slh-dsa)        5114.1 us   (n=390)
+SLH-DSA-SHA2-128f verify (RustCrypto slh-dsa)        313.7 us   (n=2000)
+SLH-DSA-SHAKE-128s public key                     32 B    0.03 M frames
+SLH-DSA-SHAKE-128s signature                    7856 B    7.67 M frames
+SLH-DSA-SHAKE-128s keygen (fips205)              131476.8 us   (n=15)
+SLH-DSA-SHAKE-128s sign (fips205, hedged)       1006574.5 us   (n=11)
+SLH-DSA-SHAKE-128s verify (fips205)                1056.4 us   (n=1877)
+SLH-DSA-SHAKE-128s sign (RustCrypto slh-dsa)    1007588.3 us   (n=11)
+SLH-DSA-SHAKE-128s verify (RustCrypto slh-dsa)        952.7 us   (n=2000)
+SLH-DSA-SHAKE-128f public key                     32 B    0.03 M frames
+SLH-DSA-SHAKE-128f signature                   17088 B   16.69 M frames
+SLH-DSA-SHAKE-128f keygen (fips205)                2040.3 us   (n=974)
+SLH-DSA-SHAKE-128f sign (fips205, hedged)         48436.7 us   (n=42)
+SLH-DSA-SHAKE-128f verify (fips205)                2823.4 us   (n=703)
+SLH-DSA-SHAKE-128f sign (RustCrypto slh-dsa)      48072.8 us   (n=42)
+SLH-DSA-SHAKE-128f verify (RustCrypto slh-dsa)       2809.0 us   (n=708)
