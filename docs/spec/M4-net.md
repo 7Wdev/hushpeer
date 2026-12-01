@@ -1,6 +1,6 @@
 # M4 spec — `hp-net`: presence, the race, knock, anchors, tag delivery
 
-Status: **draft for approval** (2026-12-01).
+Status: **approved** (2026-12-01, `docs/spec/M4-approval.md`), with conditions P1 (probe anti-amplification, §3.4), P2 (weekly recovery tag, §6.6) and P3 (endpoint retention, §4.1) applied, and ⚑Q1–Q5 answered (§12).
 Brief: `docs/briefs/M4-net.md`. Spike: `docs/spikes/dht-punch.md` (S1, accepted). Builds on `docs/spec/M3-link-node-api.md` (with §14 as-built).
 
 ---
@@ -109,12 +109,12 @@ Bootstrap is complete when the routing table is non-empty. Target: ≤ 4 s warm 
 ### 3.2 Presence (HLD §7.2; M0 §6.7 layout unchanged)
 
 - **Epoch** `e = unix_s / PRESENCE_EPOCH` (6 h).
-- **Blinding** (rend-spec-v3 A.2), new in `hp-crypto` (`blind.rs`):
-  - `h = Scalar::from_bytes_mod_order_wide(BLAKE3-XOF(LABEL_PRESENCE_BLIND, addr_key ‖ device_id ‖ A ‖ e_be8)[..64])`, with `A = DSK_ed_pub`;
-  - `a' = h·a`, `A' = h·A`;
-  - nonce prefix `= BLAKE3-keyed(derive(LABEL_PRESENCE_PREFIX, hash_prefix), h)[..32]`.
-  - Signing is `ed25519_dalek::hazmat::raw_sign::<Sha512>` (S1). Contacts compute `A'` from `A`, `addr_key`, `device_id` and `e`.
-- **Item:** BEP-44 mutable, key `A'`, no salt, `seq = timestamp_s`. The value is `PresenceSealed` (M0 §6.7: 512 B plain value sealed with XChaCha20-Poly1305 under `derive(LABEL_PRESENCE_SEAL, addr_key ‖ e)`, fresh 24 B nonce per publication). The signable bytes are built by `hp-net` (`3:seqi<seq>e1:v<len>:<value>`), because the crate's encoder is private (S1).
+- **Blinding:** M0 already built it (`docs/spec/M0-wire-and-crypto.md` §4.3; rend-spec-v3 A.2 with Tor's clamping):
+  - `BlindingFactor::derive(addr_key, device_id, A, e)`;
+  - the device signs with `HybridSigningKey::blind_ed25519(h)` (`raw_sign`);
+  - contacts compute `A'` with `Ed25519PublicKey::blind(h)`.
+  - `hp-net` adds nothing to `hp-crypto` for this. Correction at C1: the draft described a new `blind.rs` with a different formula.
+- **Item:** BEP-44 mutable, key `A'`, no salt, `seq = timestamp_s`. The value is `PresenceSealed` (M0 §6.7: 554 B; the 512 B plain value sealed with XChaCha20-Poly1305 under `derive_key(PRESENCE_SEAL, addr_key ‖ u64_be(e))`, with a fresh 24 B nonce per publication and AAD = bytes 0..2). The signable bytes are built by `hp-net` (`3:seqi<seq>e1:v<len>:<value>`), because the crate's encoder is private (S1).
 - **Contents:**
   - the reflexive IPv4 from the DHT;
   - up to 3 global IPv6 addresses (non-temporary first);
@@ -151,6 +151,14 @@ The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
 - **Probe protocol:**
   - The device asks a connected peer (an anchor, or a contact on a direct link) with `ProbeRequest{nonce, target}` (§5) to have **another** peer send an unsolicited probe datagram to `target` (its reflexive IPv4, mapped port, or IPv6 address).
   - The asked peer forwards `ProbeAsk` to one other connected peer, which sends the probe: 1 252 B, masked with the public key, packet = `"HPPROBE" ‖ nonce ‖ 0…`. The hook recognises it before QUIC.
+  - **Anti-amplification (P1).** The asked peer refuses, and answers `ProbeDone{sent: 0}`, unless:
+    - an IPv4 `target` equals the requester's address as observed on that link (the port may differ);
+    - an IPv6 `target` shares the /64 of the requester's observed IPv6 address, or, on an IPv4 link, the peer has seen the requester on that /64 within 24 h.
+  - **Rate limits (P1):**
+    - one `ProbeRequest` accepted per link per 60 s;
+    - one `ProbeAsk` sent per 10 s per relay;
+    - exactly one probe datagram per ask.
+  - Each refusal has a test, and the `net_msg` fuzz target's semantics test checks the rules.
   - **Reachable** = a probe arrives at an address from an IP the device never sent to.
 - **Relay role** (§4.2) requires `Reachable` on at least one address, re-verified every 6 h and on any network change.
 
@@ -164,7 +172,7 @@ The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
 
 | Tier | Start condition | Action |
 |---|---|---|
-| 1 | last known endpoints (≤ 3, ≤ 24 h old) | QUIC dial to each |
+| 1 | last known endpoints (≤ 3, ≤ 24 h old; P3: kept only in the encrypted main DB, at most 3 per contact device, deleted with the contact and on a block) | QUIC dial to each |
 | 2 | presence has IPv6 or a verified mapped port | QUIC dial to each |
 | 3 | presence has anchors and the local device has an anchor link or can open one | `PunchRequest` via the peer's anchor (§4.5) |
 | 4 | always | knock (§4.4) |
@@ -323,12 +331,13 @@ Rate caps use one token bucket on relayed bytes; daily caps reset at local midni
 
 So that "the block survives phrase recovery" can be tested:
 - M4 builds the account-state backup blob **with the blocklist, the own AKS and the contact list** (the other fields wait for M5).
-- It is encrypted under `backup_key` and sent as a held bundle to the **recovery tag** (derived from `root_seed`, HLD §5.5) on the device's anchors with a 7-day reserved hold, and to mailboxes if any.
+- It is encrypted under `backup_key` and sent as a held bundle to the **recovery tag of the current week** on the device's anchors with a 7-day reserved hold, and to mailboxes if any. It is re-posted each week under the new tag.
+- **P2:** the tag rotates weekly: `recovery_tag(w) = KDF(root_seed, LABEL_RECOVERY_TAG ‖ w_be4)[..8]` with `w` the ISO week. It is never a lifetime pseudonym.
 - A recovering device:
-  1. derives the recovery tag and the recovery DHT key from the phrase;
-  2. publishes a presence record under the recovery key;
-  3. collects via `IH_held(recovery_tag)`;
-  4. restores the blocklist.
+  1. derives the recovery tags of the current week and the previous 5 from the phrase (the 7-day hold plus slack);
+  2. collects via `IH_held(recovery_tag(w))` for each;
+  3. restores the blocklist.
+- **No presence record and no recovery DHT key in M4.** Collecting through holders announce needs neither: the holder is found by `get_peers` on the held infohash. HLD §5.5's recovery presence lets mailboxes *push* the blob; that waits for M5 mailboxes.
 
 ### 6.7 `hp-api` and `hp-cli`
 
@@ -372,7 +381,7 @@ So that "the block survives phrase recovery" can be tested:
 | `REFUSED_BATCH` / `REFUSED_MAX` | 200 ms / 60 ids | new |
 | `ANCHOR_HOLD_QUOTA`, `INVITE_TAG_QUOTA`, `ANCHOR_HOLD_MAX`, `RELAY_RATE_CAP*`, `RELAY_DAILY_CAP*` | as HLD §17 | existing |
 
-Labels (`hp-crypto` `labels.rs`): `hushpeer/v1/presence/blind`, `/presence/prefix`, `/presence/seal`, `/knock`, `/relay/swarm`, `/relay/pow`, `/relay/hello`, `/tag`, `/held`, `/punch`.
+Labels (`hp-crypto` `labels.rs`): `PRESENCE_BLIND` and `PRESENCE_SEAL` exist (M0); new: `hushpeer/v1/net/knock`, `/relay/swarm`, `/relay/pow`, `/relay/hello`, `/tag`, `/held`, `/punch`, `/recovery/tag`.
 
 ---
 
@@ -467,10 +476,11 @@ These stay in the report as "not measured" until a network exists. The sim resul
 
 ---
 
-## 12. Questions (⚑)
+## 12. Questions (⚑) and answers (`docs/spec/M4-approval.md`)
 
-- **⚑Q1 — Internet links on a second IPv6 socket.** IPv6 QUIC uses its own socket (N4). Accept? The alternative, waiting for BEP-32 support in `n0-mainline`, would leave IPv6 unused.
-- **⚑Q2 — Anchor-side eviction for invite floods (N7).** Anchors cannot see request work. Proposal: postage bits, then age, with the inviter's device enforcing work as today. Alternative: a cleartext work header on the first request fragment, which reveals that a bundle is a contact request to anyone holding it. Recommend the proposal.
-- **⚑Q3 — Account-state backup scope.** M4 builds the backup with the blocklist, the own AKS and contacts only, so that block-survives-recovery can be tested (§6.6). Accept this partial backup in M4, with the rest in M5?
-- **⚑Q4 — "Prefer relays run by own contacts."** Relay keys are not linked to accounts, so a device cannot tell. Proposal: a contact may tell its contacts its current relay key inside their session (one control message). Defer to M5?
-- **⚑Q5 — `RELAY_POW_BITS`.** Set after measuring on the PC (target about 30 s desktop). The phone value is measured when the phone is back.
+- **⚑Q1 — a second IPv6 socket:** accepted.
+- **⚑Q2 — eviction at anchors:** postage bits, then age. No cleartext work header.
+- **⚑Q3 — a partial account-state backup in M4:** accepted, with P2 (§6.6). The rest waits for M5.
+- **⚑Q4 — preferring relays run by contacts:** deferred to M5. M4 uses the other ranking keys.
+- **⚑Q5 — `RELAY_POW_BITS`:** start at 11, measure on the PC, report at C1. The phone value follows when the phone is back.
+- **Also from the approval:** N6 is benchmarked as relayed-leg throughput against a direct leg (stacked congestion control). The IPv6 inbound check stays NOT MEASURED until the owner runs it with a listener started on request.

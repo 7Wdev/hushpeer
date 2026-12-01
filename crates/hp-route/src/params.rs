@@ -79,6 +79,8 @@ pub struct RouteParams {
     /// re-offers spent the receiver's tokens and cost A1 3.3 points (bisect, orchestrator
     /// decision). Production: on.
     pub(crate) m3_h_m_only: bool,
+    /// M4 §7.1: the receiver names bundles it refused for want of tokens (`Refused`). Production: on.
+    pub(crate) m4_refusal_signal: bool,
 }
 
 impl RouteParams {
@@ -137,6 +139,7 @@ impl RouteParams {
             m3_h: false,
             m3_e_requeue: true,
             m3_h_m_only: true,
+            m4_refusal_signal: true,
         }
     }
 
@@ -164,6 +167,12 @@ impl RouteParams {
     #[cfg(feature = "sim")]
     pub fn with_m3_h_on(mut self) -> Self {
         self.m3_h = true;
+        self
+    }
+    /// Simulator only: the M4 refusal signal off (before/after comparison).
+    #[cfg(feature = "sim")]
+    pub fn with_refusal_signal(mut self, on: bool) -> Self {
+        self.m4_refusal_signal = on;
         self
     }
     /// Simulator only: (h) on M-frame links only (proposal under measurement).
@@ -279,5 +288,6 @@ mod tests {
         assert!(p.m3_dprime && p.m3_f && p.m3_e_requeue, "M3 router changes (d′) (f) (e) on");
         assert!(!p.m3_h, "(h) off for M3: it broke relaying through a paused node on LAN links");
         assert!(p.m3_h_m_only, "(h) on M-frame links only (A1 bisect)");
+        assert!(p.m4_refusal_signal, "M4 §7.1 refusal signal on");
     }
 }

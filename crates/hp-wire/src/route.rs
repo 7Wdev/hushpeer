@@ -2,7 +2,7 @@
 //! messages of the contact procedure, and their carriage in link-control frames.
 
 use crate::codec::Reader;
-use crate::consts::{HEARD_BITS, ACK_COMMIT_LEN, ACK_OFFER_MAX, ACK_PUSH_MAX, GATEWAY_IDS_MAX, ACK_REQUESTS_MAX, ACK_SECRET_LEN, BLOOM_BITS_PER_ITEM, POSITION_SET_DENSE_MAX, ROUTE_MSG_PARTS_MAX, SUMMARY_MAX};
+use crate::consts::{HEARD_BITS, ACK_COMMIT_LEN, ACK_OFFER_MAX, ACK_PUSH_MAX, GATEWAY_IDS_MAX, ACK_REQUESTS_MAX, ACK_SECRET_LEN, BLOOM_BITS_PER_ITEM, POSITION_SET_DENSE_MAX, REFUSED_MAX, ROUTE_MSG_PARTS_MAX, ROUTE_VERSION, SUMMARY_MAX};
 use crate::error::{ErrorKind, Field, Result, WireError};
 
 fn oor(f: Field, at: usize) -> WireError {
@@ -324,6 +324,8 @@ pub mod msg_type {
     pub const ACK_PUSH: u8 = 0x0A;
     /// F1: bundle ids the following case-G transfers carry.
     pub const GATEWAY_IDS: u8 = 0x0B;
+    /// M4 §7.1: bundles the receiver refused for want of tokens.
+    pub const REFUSED: u8 = 0x0C;
 }
 
 /// `Hello` (spec §6.2), 16 B.
@@ -356,6 +358,8 @@ pub enum RouteMsg {
     AckPush(Vec<[u8; ACK_SECRET_LEN]>),
     /// The bundles of the following case-G transfers (run-2 answer F1): `n u16 ‖ n × id (16)`.
     GatewayIds(Vec<[u8; 16]>),
+    /// Bundles refused for want of tokens, to be re-offered (M4 §7.1): `n u16 ‖ n × id (16)`.
+    Refused(Vec<[u8; 16]>),
 }
 
 impl RouteMsg {
@@ -373,6 +377,7 @@ impl RouteMsg {
             Self::Reach { .. } => REACH,
             Self::AckPush(_) => ACK_PUSH,
             Self::GatewayIds(_) => GATEWAY_IDS,
+            Self::Refused(_) => REFUSED,
         }
     }
 
@@ -384,7 +389,7 @@ impl RouteMsg {
                 if h.battery > 3 {
                     return Err(oor(Field::Battery, 12));
                 }
-                v.push(1);
+                v.push(ROUTE_VERSION);
                 v.extend_from_slice(&h.period.to_be_bytes());
                 v.push(u8::from(h.frame_m));
                 v.push(u8::from(h.uplink) | (u8::from(h.metered) << 1));
@@ -453,6 +458,15 @@ impl RouteMsg {
                     v.extend_from_slice(x);
                 }
             }
+            Self::Refused(ids) => {
+                if ids.is_empty() || ids.len() > REFUSED_MAX as usize {
+                    return Err(oor(Field::ItemCount, 0));
+                }
+                v.extend_from_slice(&(ids.len() as u16).to_be_bytes());
+                for x in ids {
+                    v.extend_from_slice(x);
+                }
+            }
             Self::SketchRequest => {}
             Self::SketchReply(b) => {
                 for (period, set) in b.iter() {
@@ -471,7 +485,7 @@ impl RouteMsg {
         let mut r = Reader::new(data);
         let m = match msg_type {
             msg_type::HELLO => {
-                if r.u8()? != 1 {
+                if r.u8()? != ROUTE_VERSION {
                     return Err(WireError::new(ErrorKind::UnknownVersion, 0));
                 }
                 let period = r.u64()?;
@@ -528,6 +542,13 @@ impl RouteMsg {
                     return Err(oor(Field::ItemCount, 0));
                 }
                 Self::GatewayIds((0..n).map(|_| r.array::<16>().copied()).collect::<Result<_>>()?)
+            }
+            msg_type::REFUSED => {
+                let n = r.u16()?;
+                if n == 0 || u32::from(n) > REFUSED_MAX {
+                    return Err(oor(Field::ItemCount, 0));
+                }
+                Self::Refused((0..n).map(|_| r.array::<16>().copied()).collect::<Result<_>>()?)
             }
             msg_type::SKETCH_REQUEST => Self::SketchRequest,
             msg_type::SKETCH_REPLY => {

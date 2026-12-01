@@ -33,6 +33,7 @@ fn msgs() -> Vec<(&'static str, RouteMsg)> {
         ("route_reach", RouteMsg::Reach { period: 7_215_101, set: set(14, 2000, 6) }),
         ("route_ack_push", RouteMsg::AckPush((10..14u8).map(pat::<16>).collect())),
         ("route_gateway_ids", RouteMsg::GatewayIds((20..23u8).map(pat::<16>).collect())),
+        ("route_refused", RouteMsg::Refused((30..34u8).map(pat::<16>).collect())),
     ]
 }
 
@@ -119,7 +120,15 @@ fn route_messages() {
     }
     let Some((_, RouteMsg::Hello(h))) = msgs().into_iter().next() else { panic!() };
     assert_eq!(RouteMsg::Hello(h).encode().unwrap().len(), 16, "Hello is 16 B");
-    assert_eq!(RouteMsg::decode(0x0C, &[]).unwrap_err().kind, ErrorKind::UnknownType);
+    assert_eq!(RouteMsg::decode(0x0D, &[]).unwrap_err().kind, ErrorKind::UnknownType);
+    // M4 §7.1: Refused carries 1..=REFUSED_MAX ids; Hello carries ROUTE_VERSION 2
+    assert!(RouteMsg::Refused(vec![]).encode().is_err());
+    assert!(RouteMsg::Refused(vec![[0; 16]; 61]).encode().is_err());
+    assert!(RouteMsg::Refused(vec![[0; 16]; 60]).encode().is_ok());
+    let mut h1 = RouteMsg::Hello(Hello { period: 1, frame_m: true, uplink: false, metered: false, battery: 0, store_free_kib: 0 }).encode().unwrap();
+    assert_eq!(h1[0], 2, "route version 2");
+    h1[0] = 1;
+    assert_eq!(RouteMsg::decode(0x01, &h1).unwrap_err().kind, ErrorKind::UnknownVersion, "a version-1 Hello is refused");
     assert!(RouteMsg::GatewayIds(vec![]).encode().is_err());
     assert!(RouteMsg::GatewayIds(vec![[0; 16]; 65]).encode().is_err());
     assert!(RouteMsg::AckPush(vec![[0; 16]; 65]).encode().is_err());

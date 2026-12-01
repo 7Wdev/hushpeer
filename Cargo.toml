@@ -18,6 +18,7 @@ members = [
     "crates/hp-node",
     "crates/hp-api",
     "crates/hp-cli",
+    "crates/hp-net",
 ]
 
 [workspace.package]
@@ -76,10 +77,16 @@ if-addrs = "=0.13.4"
 webpki-roots = "=1.0.12"
 # M3 decision 10: hp-cli only (clap, serde_json for its JSON lines); never on the wire.
 clap = { version = "4", features = ["derive"] }
+# M4 (owner approval 2026-12-01, spike S1): the Mainline DHT with a socket shared with QUIC,
+# UPnP IGD, and PCP/NAT-PMP.
+n0-mainline = "=0.8.0"
+igd-next = { version = "=0.18.0", default-features = false, features = ["aio_tokio"] }
+crab_nat = "0.8.1"
 serde_json = "1"
 hp-link = { path = "crates/hp-link" }
 hp-node = { path = "crates/hp-node" }
 hp-api = { path = "crates/hp-api" }
+hp-net = { path = "crates/hp-net" }
 # M1 (brief decision 5, step-0 answer 9; versions: docs/spec/M1a-store-and-identity.md §1).
 hp-platform = { path = "crates/hp-platform" }
 hp-store = { path = "crates/hp-store" }
@@ -135,6 +142,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.hp-cli]
+opt-level = 3
+
+[profile.release.package.hp-net]
 opt-level = 3
 [profile.release.package.libcrux-ml-kem]
 opt-level = 3

@@ -34,6 +34,7 @@ Get-NetFirewallRule -PolicyStore PersistentStore -Direction Inbound | Where-Obje
 The M4 spike and tests create UDP port mappings (UPnP IGD, PCP or NAT-PMP) described `hushpeer-spike-s1` or `hushpeer-*`. Each run removes its own mapping and checks; anything left is listed here until it is gone.
 
 - 2026-12-01, spike S1 `portmap`: one UPnP UDP mapping (port 55743 → 10.0.0.38:55743, lease 3600 s), removed by the same run. Listing afterwards: 0 `hushpeer` entries. Nothing outstanding. (NAT-PMP and PCP: no answer; nothing created.)
+- 2026-12-01, after the ISP removed the CGNAT: spike `portmap` re-run: one UPnP UDP mapping (52287 → 10.0.0.38:52287, lease 3600 s), removed by the same run; 0 `hushpeer` entries left. Router external address 109.67.149.103 = the DHT reflexive address (no CGNAT). Nothing outstanding.
 
 ## PC: IPv6 on the Ethernet adapter
 

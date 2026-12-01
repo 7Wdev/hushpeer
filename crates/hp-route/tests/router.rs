@@ -361,3 +361,118 @@ fn a_copy_received_by_an_online_device_is_terminal_on_radio() {
     }
     assert!(!moved, "a via-gateway copy is terminal on radio");
 }
+
+/// M4 §7.1: a receiver out of tokens names the refused bundles (`Refused`), and the sender
+/// re-offers exactly those as tokens return, well before the 30 s re-evaluation would.
+/// Returns how many of 100 bundles reached B within 25 s.
+fn refusal_run(signal: bool) -> usize {
+    let mut rng = TestRng::seeded(7);
+    let p = || RouteParams::production().with_min_postage(4, 4).with_refusal_signal(signal);
+    let mut a = Router::new(p(), T0);
+    let mut b = Router::new(p(), T0);
+    a.step(Input::SetSources { own: TagSource { tag_key: key(1), device_id: [1; 16] }, duties: vec![] }, T0, &mut rng);
+    b.step(Input::SetSources { own: TagSource { tag_key: key(2), device_id: [2; 16] }, duties: vec![] }, T0, &mut rng);
+    for i in 0..100u8 {
+        let x = bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], i, 8, 2, T0);
+        a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    }
+    let l = 1;
+    for r in [&mut a, &mut b] {
+        r.step(Input::LinkUp { link: l, frame: FrameSize::S, link_secret: [7; 32], uplink: false, metered: false }, T0, &mut rng);
+    }
+    let mut delivered = std::collections::BTreeSet::new();
+    // 25 s in 250 ms steps; both sides tick and exchange whatever they have
+    let mut now = T0;
+    while now <= T0 + 25_000 {
+        for r in [&mut a, &mut b] {
+            r.step(Input::Tick, now, &mut rng);
+        }
+        for _round in 0..20 {
+            let mut any = false;
+            for side in 0..2 {
+                let (src, dst) = if side == 0 { (&mut a, &mut b) } else { (&mut b, &mut a) };
+                for o in src.step(Input::Pull { link: l, max_frames: 1000 }, now, &mut rng) {
+                    if let Output::Frame { plaintext, .. } = o {
+                        any = true;
+                        for back in dst.step(Input::Frame { link: l, plaintext }, now, &mut rng) {
+                            if let Output::ToSession { bundle_id, .. } = back {
+                                delivered.insert(bundle_id);
+                                dst.step(Input::DecryptFailed { bundle_id }, now, &mut rng);
+                            }
+                        }
+                    }
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        now += 250;
+    }
+    delivered.len()
+}
+
+#[test]
+fn refused_bundles_are_named_and_re_offered() {
+    let with = refusal_run(true);
+    let without = refusal_run(false);
+    eprintln!("delivered within 25 s: with the refusal signal {with}/100, without {without}/100");
+    assert_eq!(with, 100, "every refused bundle is re-offered once tokens return");
+    assert!(without < 100, "without the signal the refused ones wait for the re-evaluation");
+}
+
+/// M4 §7.2 ("sendable but not queued"): a relay that held a foreign bundle while paused plans
+/// a contact with nothing to send; when it resumes, the bundle must go out at once, not at the
+/// next re-evaluation (30 s).
+#[test]
+fn a_relay_resuming_from_paused_sends_what_became_sendable() {
+    let mut rng = TestRng::seeded(9);
+    let mut a = node(1, vec![]);
+    let mut b = node(2, vec![]);
+    let mut c = node(3, vec![]);
+    // B (full) receives A's bundle for C on link 1
+    let x = bundle([dev_tag(3, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 1, 8, 2, T0);
+    let id = *x.bundle_id();
+    a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    let _ = contact(&mut [&mut a, &mut b], 1, T0, &mut rng, &|_, _| None);
+    assert!(b.holds(&id), "B carries A's bundle");
+    // B pauses; C connects (link 2): the plan has nothing B may send
+    b.step(Input::SetContribution(hp_route::Contribution::Paused), T0 + 5_000, &mut rng);
+    let now = T0 + 10_000;
+    for r in [&mut b, &mut c] {
+        r.step(Input::LinkUp { link: 2, frame: FrameSize::S, link_secret: [8; 32], uplink: false, metered: false }, now, &mut rng);
+    }
+    let mut delivered = false;
+    let exchange = |b: &mut Router, c: &mut Router, now: u64, delivered: &mut bool, rng: &mut TestRng| {
+        for _ in 0..20 {
+            let mut any = false;
+            for side in 0..2 {
+                let (src, dst) = if side == 0 { (&mut *b, &mut *c) } else { (&mut *c, &mut *b) };
+                for o in src.step(Input::Pull { link: 2, max_frames: 1000 }, now, rng) {
+                    if let Output::Frame { plaintext, .. } = o {
+                        any = true;
+                        for back in dst.step(Input::Frame { link: 2, plaintext }, now, rng) {
+                            if let Output::ToSession { bundle_id, .. } = back {
+                                *delivered |= bundle_id == id;
+                            }
+                        }
+                    }
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+    };
+    exchange(&mut b, &mut c, now, &mut delivered, &mut rng);
+    assert!(!delivered, "nothing carried while paused");
+    // B resumes 2 s later, well before its 30 s re-evaluation
+    let now = now + 2_000;
+    b.step(Input::SetContribution(hp_route::Contribution::Full), now, &mut rng);
+    for t in [now, now + 500, now + 1_000, now + 3_000] {
+        b.step(Input::Tick, t, &mut rng);
+        c.step(Input::Tick, t, &mut rng);
+        exchange(&mut b, &mut c, t, &mut delivered, &mut rng);
+    }
+    assert!(delivered, "the bundle went out within 3 s of resuming");
+}

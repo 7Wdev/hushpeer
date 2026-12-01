@@ -1,0 +1,22 @@
+[package]
+name = "hp-net"
+description = "Hushpeer internet overlay: DHT, presence, NAT, the race, anchors (HLD §7; docs/spec/M4-net.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hp-crypto = { workspace = true }
+hp-wire = { workspace = true }
+hp-link = { workspace = true }
+n0-mainline = { workspace = true }
+quinn = { workspace = true }
+tokio = { workspace = true }
+rand_core = { workspace = true }
+zeroize = { workspace = true }
+futures-lite = "2"
+ed25519-dalek = { workspace = true }
+
+[dev-dependencies]
+hp-crypto = { workspace = true, features = ["test-rng"] }
