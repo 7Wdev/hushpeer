@@ -208,3 +208,10 @@ path = "fuzz_targets/route_frame_body.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "net_msg"
+path = "fuzz_targets/net_msg.rs"
+test = false
+doc = false
+bench = false

@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (Implementor: gym package dry-run tested at home (5 dry runs; fixed: adb detach, PC dir, graceful stop, collect safety); friend package ready to push. Next: anchors.)
+Last updated: 2026-12-01 (Implementor: net channel wire built (hp-wire::net, 17 types, 18 golden vectors, fuzz target net_msg); next: hp-net traits + hp-netsim, then the NAT matrix, then anchors.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -218,6 +218,16 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
   - **Silent phone node:** 0 occurrences in 12 runs since the heartbeat and the contacts trace (5 more tonight: 13.5/43.2/9.5/16.3/14.0 s, 100/100 each way).
     - Likely explanation of the 2 earlier cases: the phone (the joiner) had no contact device (the driver stopped it 3 s after the contact, before the inviter's manifest arrived; now 10 s), and its DHT had not yet learned the reflexive address. So it neither looked up nor published: silent.
     - Not proven; the new trace lines would show it if it recurs.
+- **Anchors / C2 remainder (implementor, started 2026-12-01 night), plan:**
+  1. **Net channel wire: DONE (uncommitted).**
+     - `crates/hp-wire/src/net.rs`: 17 types, `NetPart` on channel 0x02 with the route part header, `NetReassembly`; unknown types are ignored (`Ok(None)`).
+     - Consts: `NET_VERSION`, `REGISTER_MAX`, `INVITE_BUNDLE_MAX`, and the derived `PUNCH_PLAIN_LEN`/`PUNCH_SEALED_LEN` (the punch plaintext has a fixed layout, so the sealed length is fixed: 151 B).
+     - Endpoints are M0's 18 B type (the spec table said 19 B: corrected).
+     - Tests `tests/net_wire.rs` (4), 18 vectors `net_*.hex`, fuzz target `net_msg` (not yet run in WSL).
+  2. **Next:** `hp-net` behind the §2.1 traits (`DhtApi`, `Datagrams`), so the actor runs on the live DHT and in the simulator.
+  3. `crates/hp-netsim` (§9.1): virtual hosts, NAT boxes, an in-memory DHT, real quinn over virtual datagrams. Then the NAT matrix for tiers 1/2/4.
+  4. Anchors: relay role (key, PoW, `IH_relay` announce, `RelayHello`); client (find, choose, `Register`); tier 3 (`PunchRequest`/`PunchForward`); tier 5 (`RelayOpen`, stream tunnelling); the matrix with relays.
+  5. Engine: net-channel frames (control frames whose first byte is 0x02) go to the net actor, not the router; today a 0x02 control frame would close the link (`RoutePart::decode` fails).
 - **The phone left mid-run (about 21:10):** `/data/local/tmp/hp-cli-m4-net` and `hp-internet-data` are still on it. Remove them first when it is back (`cleanup.md`). Its UPnP mapping expires by about 23:10.
 - **The router does not list UPnP mappings** (`GetGenericPortMappingEntry` unanswered). Earlier "0 entries left" checks prove nothing; removal evidence is the remove call's Ok, now traced.
 - **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.

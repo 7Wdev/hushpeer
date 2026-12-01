@@ -22,6 +22,7 @@ pub mod identity;
 pub mod invite;
 pub mod manifest;
 pub mod presence;
+pub mod net;
 pub mod route;
 pub mod session;
 

@@ -58,6 +58,12 @@ pub enum Field {
     RouteChannel,
     RoutePart,
     Battery,
+    // M4 (docs/spec/M4-net.md §5)
+    NetChannel,
+    NetPart,
+    NetCount,
+    NetLen,
+    NetStatus,
 }
 
 /// What went wrong.
