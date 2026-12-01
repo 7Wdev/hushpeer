@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (Implementor: race tiers 1/2 built and run PC-only and PC↔phone (spec §14.2). The phone left mid-run: files on it are OUTSTANDING (cleanup.md).)
+Last updated: 2026-12-01 (Implementor: orch order 1–2 done (network-change refresh, PRESENCE_LOOKUP_RETRY); gym package written, untested on the phone (away). Next: the knock and internet invites.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -188,8 +188,13 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
   - Files: `crates/hp-link/src/{lib,manager}.rs`, `crates/hp-link/tests/link.rs`, `crates/hp-net/src/{race,node,portmap}.rs`, `crates/hp-net/tests/race_local.rs`, `crates/hp-net/Cargo.toml` (+igd-next), `crates/hp-node/{Cargo.toml,src/engine.rs,src/lib.rs}`, `crates/hp-api/{src/lib.rs,tests/headless.rs}`, `crates/hp-cli/src/main.rs`, `tools/phone/internet.py`.
   - Spec deviation N9 (orch-approved): "mapped, unverified" ports.
   - Live: PC-only 2/2 runs; PC↔phone 6/6 since the last fixes (about 35 s to link after a simultaneous restart).
-  - Open: the silent phone node (1 in 10); the reflexive address is not refreshed on a network change (needed for the gym run).
-  - Not yet: clippy on these changes, the full regression.
+  - Since then (uncommitted):
+    - the network-change refresh (reflexive re-read every 10 s; on a change: unmap, re-map, republish);
+    - `PRESENCE_LOOKUP_RETRY` 5/10/20 s (consts.rs + HLD §17; orch). PC simultaneous restart now links in 10–13 s (was 36–39 s);
+    - `Attach` boxed (clippy). Clippy is clean on all hp-* crates.
+  - **Open, must be explained before C2 (orch):** the silent phone node (1 in 10). The heartbeat (`net: Alive`) stays.
+  - **Gym package written, not yet run** (`tools/phone/gym/`: README, setup.py, run-phone.sh, pc-echo.py, collect.py; script syntax checked). Needs the phone: first re-measure the internet path, then the gym run.
+  - **Orch's order:** network-change refresh (done), gym package (written), then the knock and internet invites (unlocks the friend package), then anchors/punch/relay.
 - **The phone left mid-run (about 21:10):** `/data/local/tmp/hp-cli-m4-net` and `hp-internet-data` are still on it. Remove them first when it is back (`cleanup.md`). Its UPnP mapping expires by about 23:10.
 - **The router does not list UPnP mappings** (`GetGenericPortMappingEntry` unanswered). Earlier "0 entries left" checks prove nothing; removal evidence is the remove call's Ok, now traced.
 - **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.
