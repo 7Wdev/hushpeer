@@ -75,8 +75,9 @@ pub struct RouteParams {
     pub(crate) m3_f: bool,
     pub(crate) m3_h: bool,
     pub(crate) m3_e_requeue: bool,
-    /// Proposal under measurement: (h) only on M-frame links (LAN/QUIC). Production: off until
-    /// the orchestrator decides.
+    /// (h) only on M-frame links (LAN/QUIC): on Bluetooth (S frames, 2 tokens/s) the expiry's
+    /// re-offers spent the receiver's tokens and cost A1 3.3 points (bisect, orchestrator
+    /// decision). Production: on.
     pub(crate) m3_h_m_only: bool,
 }
 
@@ -133,7 +134,7 @@ impl RouteParams {
             m3_f: true,
             m3_h: true,
             m3_e_requeue: true,
-            m3_h_m_only: false,
+            m3_h_m_only: true,
         }
     }
 
@@ -266,5 +267,7 @@ mod tests {
         assert!(!p.diag_focus_fresh && !p.diag_focus_dev_only && p.diag_sat_guard_pct.is_none());
         assert!(p.summary_released && p.summary_released_ms == 6 * 3600 * 1000, "summary lists released ids (G1)");
         assert_eq!((p.ack_push_max, p.ack_gossip_max, p.gossip_life_ms), (64, 20_000, 72 * 3_600_000));
+        assert!(p.m3_dprime && p.m3_f && p.m3_h && p.m3_e_requeue, "M3 router changes (d′) (f) (h) (e) on");
+        assert!(p.m3_h_m_only, "(h) on M-frame links only (A1 bisect)");
     }
 }

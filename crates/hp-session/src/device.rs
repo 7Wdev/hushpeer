@@ -250,7 +250,16 @@ impl Device {
     /// (no lazy check elsewhere); an entry goes when `now − stored > limit`:
     /// skipped keys and unsealed post-quantum receive chains (30 d), `seen_envelope` entries
     /// (30 d), held envelopes, fragments and held chunks (72 h).
+    /// Drops the kept setup messages of sessions that are no longer `Initiated` (or are gone): a
+    /// setup is kept only to re-send it until the peer answers (M3 benchmark finding: they were
+    /// never removed, so the `engine_state` rest grew by about 2.8 KB per contact).
+    pub fn prune_setups(&mut self) {
+        let sessions = &self.sessions;
+        self.setups.retain(|sid, _| sessions.iter().any(|s| s.id == *sid && s.status == Status::Initiated));
+    }
+
     pub fn tick(&mut self, now_ms: u64) {
+        self.prune_setups();
         let life = hp_wire::consts::SKIPPED_KEY_LIFETIME.as_millis() as u64;
         let alive = |t: u64, limit: u64| now_ms.saturating_sub(t) <= limit;
         let ids: Vec<[u8; 16]> = self.sessions.iter().map(|s| s.id).collect();
