@@ -383,7 +383,7 @@ So that "the block survives phrase recovery" can be tested:
 | `REFUSED_BATCH` / `REFUSED_MAX` | 200 ms / 60 ids | new |
 | `ANCHOR_HOLD_QUOTA`, `INVITE_TAG_QUOTA`, `ANCHOR_HOLD_MAX`, `RELAY_RATE_CAP*`, `RELAY_DAILY_CAP*` | as HLD §17 | existing |
 
-Labels (`hp-crypto` `labels.rs`): `PRESENCE_BLIND` and `PRESENCE_SEAL` exist (M0); new: `hushpeer/v1/net/knock`, `/relay/swarm`, `/relay/pow`, `/relay/hello`, `/tag`, `/held`, `/punch`, `/recovery/tag`.
+Labels (`hp-crypto` `labels.rs`): `PRESENCE_BLIND` and `PRESENCE_SEAL` exist (M0); new: `hushpeer/v1/net/knock`, `net/relay-swarm`, `net/relay-pow`, `net/relay-hello`, `net/tag`, `net/held`, `net/punch`, `net/recovery-tag`. (Corrected at C2: labels have exactly four parts, `hushpeer/v1/<area>/<name>`, so `/relay/swarm` became `relay-swarm`. The relay PoW's Argon2id salt is the first 16 B of BLAKE3(`net/relay-pow`), because the profile takes a 16-byte salt.)
 
 ---
 
@@ -653,3 +653,32 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
   - *Both know each other* (21 pairs): **all match**. Every pair connects through the knock in 0.5–3.5 s simulated (requirement ≤ 40 s), except symmetric↔symmetric, symmetric↔port-restricted and symmetric↔CGNAT, which need tier 5. When both race, their simultaneous Initials open the NATs; the punch is not needed.
   - *One-sided* (only A knows B; 36 directions): **all match**; connected in 0.5–6.5 s.
   - **Mutation check:** with the target's punch disabled, the 16 directions into address-restricted, port-restricted and CGNAT targets fail, as they must. So the harness detects a broken punch.
+
+### 14.5 Anchors (relay role, client), net-channel dispatch, tier 3 (2026-12-02)
+
+- **Labels:** `net/relay-swarm`, `net/relay-pow`, `net/relay-hello`, `net/punch` (four-part rule, §8).
+- **Consts:** `RELAY_POW_BITS` = 11, `RELAY_ANNOUNCE` = 20 min.
+- **`hp-net::relay`:**
+  - Week = `unix_s / 604 800`; `IH_relay(day)`.
+  - PoW `Argon2id(relay_key ‖ week ‖ nonce)` with the salt BLAKE3(label)[..16], `RELAY_POW_BITS` leading zeros.
+  - `RelayHello` signs `LABEL ‖ link node_key ‖ week` with the weekly Ed25519 relay key (`ed25519-dalek`). It is checked against the link's peer key, the current or previous week, and the PoW.
+- **`hp-net::punch`:** the sealed punch plaintext (fixed 111 B), XChaCha20-Poly1305 under `derive_key(NET_PUNCH, addr_key ‖ epoch)`. Opened for the current or previous epoch; timestamp ± 60 s.
+- **Relay role** (`NetConfig::relay`, tests only):
+  - The probe protocol of §3.4 is not built, so production never takes the role yet.
+  - The identity and PoW are made on a blocking thread at start.
+  - `RelayHello` is sent on every internet link; the relay announces on `IH_relay(today)` every `RELAY_ANNOUNCE`, with the mapped port if any.
+- **Client:**
+  - While it has fewer than `ANCHORS_MIN` anchors, it gets the peers of `IH_relay` for today and yesterday every 30 s and dials up to `ANCHORS_MAX` candidates.
+  - A candidate becomes an anchor only after a valid hello within 10 s.
+  - Anchors are published in presence (address, relay link key); a change republishes. A lost anchor link triggers a new search.
+  - `Register` and tag serving are C3 (§6.1).
+- **Net channel in the engine:** control frames whose first byte is `CHANNEL_NET` go to the internet node (`NetCmd::NetFrame`), never to the router. The node keeps reassembly and a sequence number per link; a malformed message closes the link.
+- **Tier 3** (§4.5):
+  - When the knock toward a contact starts and its presence lists anchors, a sealed `PunchRequest` goes to the first anchor (an existing link is reused, otherwise the anchor is dialed, expecting its presence key, and the request waits for the link).
+  - The relay forwards `PunchForward{observed, sealed}` on the link whose peer key is the target; `observed` is the requester's remote address as recorded at accept or dial.
+  - The target opens it with its own address key and punches toward `observed` and the candidates for `PUNCH_WINDOW`.
+- **Sim tests:**
+  - `anchors.rs`: a client behind a symmetric NAT finds the relay, anchors, and its presence lists the anchor.
+  - `tier3.rs`: 36 one-sided directions with B anchored and polling only every 30 s. **All match** the knock's RFC 4787 reachability, and link in **0.6–4.1 s**. B acted on a forwarded request in every case.
+  - **Mutation:** with the forwarded punch disabled, the 16 directions into restricted targets fail.
+- **Correction to §9.2 item 1:** "tier 3 succeeds wherever the NATs are not both symmetric" is too strong. A punch cannot open a port-restricted NAT (or CGNAT) for packets from a *symmetric* NAT, whose mapping toward the target differs from the observed one. Symmetric → port-restricted and symmetric → CGNAT fail at tiers 3 and 4, as predicted; they need tier 5 (relay), like symmetric ↔ symmetric.

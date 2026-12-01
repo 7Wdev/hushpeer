@@ -22,15 +22,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hp_crypto::{Ed25519PublicKey, HybridSigningKey, SecretBytes};
 use hp_link::identity::instance_name;
 use hp_link::{CloseReason, LinkId, LinkKind, ManagerHandle, NodeId, NodeIdentity, QuicNode};
-use hp_wire::consts::{KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW};
-use hp_wire::presence::{NatClass, PresencePlain};
+use hp_wire::consts::{ANCHORS_MAX, ANCHORS_MIN, FRAME_M_PLAIN, KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW, RELAY_ANNOUNCE};
+use hp_wire::net::{NetMsg, NetPart, NetReassembly, CAP_DATA_RELAY, CHANNEL_NET};
+use hp_wire::presence::{Anchor, NatClass, PresencePlain};
+use hp_wire::{Endpoint, Frame, FrameSize};
 use n0_mainline::Dht;
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
 use crate::race::{self, Candidates, Race};
 use crate::dht::DhtApi;
+use crate::punch::{self, PunchPlain};
+use crate::relay::{self as relay_id, RelayIdentity};
 use crate::{knock, portmap, presence, HookSocket};
+
+/// A client looks for relays this often while it has fewer than `ANCHORS_MIN` anchors.
+const ANCHOR_SEARCH: Duration = Duration::from_secs(30);
+/// A dialed relay candidate must send a valid `RelayHello` within this time.
+const HELLO_WAIT: Duration = Duration::from_secs(10);
 
 /// The knock's initiator sends Initials this long (spec §4.4: 35 s, a little more than
 /// `KNOCK_POLL`, so a target polling every 30 s sees the announcement in time).
@@ -70,6 +79,18 @@ pub struct NetConfig {
     /// Tests only: publish this address as the reflexive IPv4 and its port as the mapped port,
     /// instead of learning them (a localhost DHT has no reflexive address; no UPnP).
     pub advertise: Option<SocketAddrV4>,
+    /// Tests only (`hp-netsim`): take the relay role without the probe-verified reachability of
+    /// §3.4 (the probe protocol is not built yet, so production never takes the role).
+    pub relay: bool,
+    /// The relay proof of work's bits: `RELAY_POW_BITS` in production; tests use fewer.
+    pub pow_bits: u32,
+}
+
+impl NetConfig {
+    /// Production defaults: no fixed port, the public DHT, no test overrides.
+    pub fn new(portmap: bool) -> Self {
+        Self { portmap, bootstrap: None, port: 0, advertise: None, relay: false, pow_bits: hp_wire::consts::RELAY_POW_BITS }
+    }
 }
 
 pub enum NetCmd {
@@ -77,6 +98,8 @@ pub enum NetCmd {
     SetOwn(Own),
     LinkUp { id: LinkId, peer: NodeId },
     LinkDown { id: LinkId },
+    /// A link-control frame body on the net channel (first byte `CHANNEL_NET`), from link `link`.
+    NetFrame { link: LinkId, body: Vec<u8> },
     /// M4 §6.2: the `invite_knock` infohashes of open single-use invites (own) and of single-use
     /// invites being joined. The node announces on them and polls them; each address found there
     /// is punched toward and dialed, accepting any key (the invite exchange authenticates).
@@ -115,6 +138,22 @@ pub enum NetEvent {
     /// Every 10 s: the actor runs; counts of contact devices and links; own data and the
     /// reflexive address known.
     Alive { peers: usize, linked: usize, own: bool, reflexive: bool },
+    /// The relay identity is ready (proof of work found in `ms`).
+    RelayReady { ms: u64 },
+    /// Relays found in the swarm.
+    RelaysFound { n: usize },
+    /// An anchor link is established (a verified `RelayHello`); anchors now.
+    Anchored { anchors: usize },
+    /// An anchor link was lost; anchors now.
+    AnchorLost { anchors: usize },
+    /// A net-channel message could not be decoded; the link was closed.
+    NetFrameError,
+    /// Tier 3: a punch request was sent toward a contact's anchor.
+    PunchRequested,
+    /// Relay: a punch request was forwarded to its target (or dropped: no such client).
+    PunchForwarded { ok: bool },
+    /// Target: a forwarded punch request opened and was acted on (punches sent).
+    PunchedOnRequest,
 }
 
 #[derive(Clone)]
@@ -144,6 +183,8 @@ struct Peer {
     next_lookup_ms: u64,
     /// Lookups in a row that found nothing fresh (PRESENCE_LOOKUP_RETRY).
     misses: usize,
+    /// The device's anchors, from its latest presence (tier 3).
+    anchors: Vec<Anchor>,
 }
 
 enum Internal {
@@ -156,6 +197,26 @@ enum Internal {
     /// Addresses found on an `invite_knock` infohash.
     InviteFound(Vec<SocketAddrV4>),
     Published,
+    RelayReady(Box<RelayIdentity>, u64),
+    Relays(Vec<SocketAddrV4>),
+    /// A relay candidate was dialed: its link `node_key` and address (its hello is awaited).
+    RelayDialed(NodeId, SocketAddrV4),
+    /// The remote address of a link about to be attached (by its peer's `node_key`).
+    Remote(NodeId, SocketAddr),
+}
+
+/// The net-channel state of one internet link.
+struct NetLink {
+    peer: NodeId,
+    reasm: NetReassembly,
+    seq: u16,
+}
+
+/// A verified anchor link (client side).
+struct AnchorLink {
+    link: LinkId,
+    relay_node_key: NodeId,
+    addr: SocketAddrV4,
 }
 
 /// Starts the internet node on the current tokio runtime. Links it makes or accepts go to `links`.
@@ -191,16 +252,18 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
         let quic = quic.clone();
         let links = links.clone();
         let events = events.clone();
+        let itx = itx.clone();
         tokio::spawn(async move {
             while let Some(r) = quic.accept().await {
                 if let Ok(l) = r {
                     let _ = events.send(NetEvent::Accepted);
+                    let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
                     links.attach(l, LinkKind::Internet, node_key);
                 }
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), itx, t0 };
+    let actor = Actor { cfg, dht, quic, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), waiting: HashMap::new(), itx, t0 };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -229,6 +292,18 @@ struct Actor<D: DhtApi> {
     last_poll_ms: u64,
     invite_announced_ms: u64,
     invite_dialed: HashMap<SocketAddrV4, u64>,
+    relay: Option<RelayIdentity>,
+    relay_announced_ms: u64,
+    netlinks: HashMap<LinkId, NetLink>,
+    anchors: Vec<AnchorLink>,
+    /// Dialed relay candidates awaiting their hello: link `node_key` → (address, deadline).
+    anchor_pending: HashMap<NodeId, (SocketAddrV4, u64)>,
+    anchor_search_ms: u64,
+    published_anchors: Vec<(SocketAddrV4, NodeId)>,
+    /// Remote addresses of links, by the peer's `node_key` (a relay forwards it as `observed`).
+    remote_of: HashMap<NodeId, SocketAddr>,
+    /// Net messages waiting for a link to a `node_key` (an anchor being dialed).
+    waiting: HashMap<NodeId, Vec<NetMsg>>,
     itx: mpsc::UnboundedSender<Internal>,
     t0: u64,
 }
@@ -242,6 +317,19 @@ impl<D: DhtApi> Actor<D> {
             self.mapped = Some(a.port());
         } else {
             self.learn_reflexive().await;
+        }
+        if self.cfg.relay {
+            // the weekly relay identity and its proof of work (about 43 s at 11 bits)
+            let bits = self.cfg.pow_bits;
+            let itx = self.itx.clone();
+            let mut seed = [0u8; 32];
+            rand_core::Rng::fill_bytes(&mut hp_link::rng::OsRng, &mut seed);
+            let week = relay_id::week_of(now_ms() / 1000);
+            tokio::task::spawn_blocking(move || {
+                let t = std::time::Instant::now();
+                let id = RelayIdentity::new(seed, week, bits);
+                let _ = itx.send(Internal::RelayReady(Box::new(id), t.elapsed().as_millis() as u64));
+            });
         }
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut alive = tokio::time::interval(Duration::from_secs(10));
@@ -282,6 +370,15 @@ impl<D: DhtApi> Actor<D> {
                         }
                     }
                     Some(NetCmd::LinkUp { id, peer }) => {
+                        self.netlinks.insert(id, NetLink { peer, reasm: NetReassembly::default(), seq: 0 });
+                        for m in self.waiting.remove(&peer).unwrap_or_default() {
+                            self.send_net(id, m);
+                        }
+                        // a relay introduces itself on every internet link
+                        if let Some(r) = &self.relay {
+                            let h = r.hello(&self.node_key, CAP_DATA_RELAY, 256);
+                            self.send_net(id, NetMsg::RelayHello(Box::new(h)));
+                        }
                         if let Some(k) = self.peers.iter().find(|(_, p)| p.node_key == Some(peer)).map(|(k, _)| *k) {
                             self.by_link.insert(id, k);
                             // a link to that device (dialed, or inbound): its race is done
@@ -291,7 +388,14 @@ impl<D: DhtApi> Actor<D> {
                             }
                         }
                     }
+                    Some(NetCmd::NetFrame { link, body }) => self.on_net_frame(link, body),
                     Some(NetCmd::LinkDown { id }) => {
+                        self.netlinks.remove(&id);
+                        if let Some(i) = self.anchors.iter().position(|a| a.link == id) {
+                            self.anchors.remove(i);
+                            self.anchor_search_ms = 0;
+                            let _ = self.events.send(NetEvent::AnchorLost { anchors: self.anchors.len() });
+                        }
                         if let Some(k) = self.by_link.remove(&id)
                             && let Some(p) = self.peers.get_mut(&k)
                         {
@@ -320,6 +424,7 @@ impl<D: DhtApi> Actor<D> {
                                 p.race = Race::new();
                             }
                             p.node_key = Some(pl.node_key);
+                            p.anchors = pl.anchors.clone();
                             let mut c = Candidates::default();
                             if let (Some((ip, _)), Some(mp)) = (pl.ipv4, pl.mapped_port) {
                                 c.mapped.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), mp)));
@@ -367,6 +472,23 @@ impl<D: DhtApi> Actor<D> {
                         }
                     }
                     Internal::Published => {}
+                    Internal::RelayReady(id, ms) => {
+                        let _ = self.events.send(NetEvent::RelayReady { ms });
+                        let links: Vec<LinkId> = self.netlinks.keys().copied().collect();
+                        let hello = id.hello(&self.node_key, CAP_DATA_RELAY, 256);
+                        for l in links {
+                            self.send_net(l, NetMsg::RelayHello(Box::new(hello.clone())));
+                        }
+                        self.relay = Some(*id);
+                        self.relay_announced_ms = 0;
+                    }
+                    Internal::Relays(v) => self.dial_relays(v),
+                    Internal::Remote(peer, addr) => {
+                        self.remote_of.insert(peer, addr);
+                    }
+                    Internal::RelayDialed(peer, addr) => {
+                        self.anchor_pending.insert(peer, (addr, now_ms() + HELLO_WAIT.as_millis() as u64));
+                    }
                 },
                 _ = alive.tick() => {
                     // a network change shows as a new reflexive address: re-map and republish
@@ -484,6 +606,24 @@ impl<D: DhtApi> Actor<D> {
         });
     }
 
+    /// Punch datagrams for `PUNCH_WINDOW` toward `to` (a forwarded punch request: no dedup).
+    fn punch_now(&mut self, to: Vec<SocketAddrV4>) {
+        if to.is_empty() {
+            return;
+        }
+        let dht = self.dht.clone();
+        tokio::spawn(async move {
+            let mut rng = hp_link::rng::OsRng;
+            let end = tokio::time::Instant::now() + PUNCH_WINDOW;
+            while tokio::time::Instant::now() < end {
+                for a in &to {
+                    dht.send_datagram(knock::punch_datagram(&mut rng), *a).await;
+                }
+                tokio::time::sleep(PUNCH_EVERY).await;
+            }
+        });
+    }
+
     /// Punch datagrams for `PUNCH_WINDOW` from the DHT socket toward new announcers, so the
     /// initiator's Initials get through this device's NAT.
     fn punch(&mut self, from: Vec<SocketAddrV4>) {
@@ -544,17 +684,161 @@ impl<D: DhtApi> Actor<D> {
         }
     }
 
+    // ------------------------------------------------------------------ net channel, anchors
+
+    /// Sends a net message on `link`, split into link-control frames.
+    fn send_net(&mut self, link: LinkId, m: NetMsg) {
+        let Some(nl) = self.netlinks.get_mut(&link) else { return };
+        let seq = nl.seq;
+        nl.seq = nl.seq.wrapping_add(1);
+        let Ok(parts) = hp_wire::net::split(&m, seq, FrameSize::M.cap()) else { return };
+        for p in parts {
+            let Ok(body) = p.encode() else { return };
+            let Ok(pt) = Frame::Control(body).encode(FrameSize::M) else { return };
+            let Ok(b) = <Box<[u8; FRAME_M_PLAIN]>>::try_from(pt.into_boxed_slice()) else { return };
+            self.links.send(link, b);
+        }
+    }
+
+    /// A net-channel frame body from `link`: reassembled, then handled. A malformed message
+    /// closes the link (M3 rule); unknown types are ignored.
+    fn on_net_frame(&mut self, link: LinkId, body: Vec<u8>) {
+        if body.first() != Some(&CHANNEL_NET) {
+            return;
+        }
+        let Some(nl) = self.netlinks.get_mut(&link) else { return };
+        let msg = NetPart::decode(&body).and_then(|p| nl.reasm.push(p));
+        match msg {
+            Err(_) => {
+                let _ = self.events.send(NetEvent::NetFrameError);
+                self.links.close(link);
+            }
+            Ok(Some(Some(m))) => self.on_net_msg(link, m),
+            Ok(_) => {}
+        }
+    }
+
+    fn on_net_msg(&mut self, link: LinkId, m: NetMsg) {
+        let Some(peer) = self.netlinks.get(&link).map(|n| n.peer) else { return };
+        if let NetMsg::PunchRequest { target, sealed } = m {
+            // relay: forward to the target's link with the requester's address as seen here
+            if self.relay.is_none() {
+                return;
+            }
+            let observed = match self.remote_of.get(&peer) {
+                Some(SocketAddr::V4(a)) => *a,
+                _ => return,
+            };
+            let to = self.netlinks.iter().find(|(_, n)| n.peer == target).map(|(l, _)| *l);
+            let _ = self.events.send(NetEvent::PunchForwarded { ok: to.is_some() });
+            if let Some(to) = to {
+                self.send_net(to, NetMsg::PunchForward { observed: Endpoint::ipv4(observed.ip().octets(), observed.port()), sealed });
+            }
+            return;
+        }
+        if let NetMsg::PunchForward { observed, sealed } = m {
+            // target: only a request sealed to this device's address key is acted on
+            let Some(own) = &self.own else { return };
+            let now_s = now_ms() / 1000;
+            let Some(p) = punch::open(&sealed, &own.addr_key, presence::epoch_of(now_s), now_s) else { return };
+            let mut to = p.candidates;
+            if observed.addr[..10] == [0; 10] && observed.addr[10..12] == [0xff, 0xff] {
+                to.push(SocketAddrV4::new(Ipv4Addr::new(observed.addr[12], observed.addr[13], observed.addr[14], observed.addr[15]), observed.port));
+            }
+            to.retain(|a| Some(*a) != self.reflexive);
+            to.sort();
+            to.dedup();
+            let _ = self.events.send(NetEvent::PunchedOnRequest);
+            self.punch_now(to);
+            return;
+        }
+        if let NetMsg::RelayHello(h) = m {
+            // a client takes as anchors only relays it dialed for that purpose, after checking
+            // the hello: the proof of work, and the signature binding the relay key to this link
+            if self.relay.is_some() || self.anchors.iter().any(|a| a.link == link) {
+                return;
+            }
+            let Some((addr, _)) = self.anchor_pending.remove(&peer) else { return };
+            let week = relay_id::week_of(now_ms() / 1000);
+            if !relay_id::verify_hello(&h, &peer, week, self.cfg.pow_bits) {
+                self.links.close(link);
+                return;
+            }
+            if self.anchors.len() < usize::from(ANCHORS_MAX) {
+                self.anchors.push(AnchorLink { link, relay_node_key: peer, addr });
+                let _ = self.events.send(NetEvent::Anchored { anchors: self.anchors.len() });
+            }
+        }
+    }
+
+    /// Relay: announce on today's swarm every `RELAY_ANNOUNCE` (with the mapped port if any).
+    /// Client: look for relays while below `ANCHORS_MIN`; drop candidates that sent no hello.
+    fn tick_anchors(&mut self, now: u64) {
+        if self.relay.is_some() {
+            if now >= self.relay_announced_ms + RELAY_ANNOUNCE.as_millis() as u64 {
+                self.relay_announced_ms = now;
+                let ih = relay_id::swarm_infohash(relay_id::day_of(now / 1000));
+                let dht = self.dht.clone();
+                let port = self.mapped;
+                tokio::spawn(async move {
+                    let _ = dht.announce(ih, port).await;
+                });
+            }
+            return;
+        }
+        let expired: Vec<NodeId> = self.anchor_pending.iter().filter(|(_, (_, d))| now >= *d).map(|(k, _)| *k).collect();
+        for k in expired {
+            self.anchor_pending.remove(&k);
+        }
+        if self.anchors.len() >= usize::from(ANCHORS_MIN) || self.reflexive.is_none() || now < self.anchor_search_ms {
+            return;
+        }
+        self.anchor_search_ms = now + ANCHOR_SEARCH.as_millis() as u64;
+        let day = relay_id::day_of(now / 1000);
+        let dht = self.dht.clone();
+        let itx = self.itx.clone();
+        let ev = self.events.clone();
+        tokio::spawn(async move {
+            let mut v = dht.get_peers(relay_id::swarm_infohash(day)).await;
+            v.extend(dht.get_peers(relay_id::swarm_infohash(day.saturating_sub(1))).await);
+            v.sort();
+            v.dedup();
+            let _ = ev.send(NetEvent::RelaysFound { n: v.len() });
+            let _ = itx.send(Internal::Relays(v));
+        });
+    }
+
+    /// Dials relay candidates (any key; the hello is checked on arrival).
+    fn dial_relays(&mut self, v: Vec<SocketAddrV4>) {
+        let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).collect();
+        let room = usize::from(ANCHORS_MAX).saturating_sub(self.anchors.len() + self.anchor_pending.len());
+        for addr in v.into_iter().filter(|a| Some(*a) != self.reflexive && !busy.contains(a)).take(room) {
+            let quic = self.quic.clone();
+            let links = self.links.clone();
+            let itx = self.itx.clone();
+            let own = self.node_key;
+            tokio::spawn(async move {
+                if let Ok(Ok(l)) = tokio::time::timeout(Duration::from_secs(10), quic.connect(SocketAddr::V4(addr))).await {
+                    let _ = itx.send(Internal::RelayDialed(*l.peer(), addr));
+                    let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
+                    links.attach(l, LinkKind::Internet, own);
+                }
+            });
+        }
+    }
+
     fn set_contacts(&mut self, v: Vec<ContactDevice>) {
         let keys: Vec<([u8; 32], [u8; 16])> = v.iter().map(|d| (d.account, d.device_id)).collect();
         self.peers.retain(|k, _| keys.contains(k));
         for d in v {
             let k = (d.account, d.device_id);
-            self.peers.entry(k).or_insert(Peer { dev: d, race: Race::new(), node_key: None, next_lookup_ms: 0, misses: 0 });
+            self.peers.entry(k).or_insert(Peer { dev: d, race: Race::new(), node_key: None, next_lookup_ms: 0, misses: 0, anchors: Vec::new() });
         }
     }
 
     fn tick(&mut self) {
         let now = now_ms();
+        self.tick_anchors(now);
         // the knock and invite-knock polls: KNOCK_POLL_FAST or KNOCK_POLL
         let every = if self.poll_fast { KNOCK_POLL_FAST } else { KNOCK_POLL }.as_millis() as u64;
         if now >= self.last_poll_ms + every {
@@ -565,13 +849,16 @@ impl<D: DhtApi> Actor<D> {
         // presence: republish period, epoch start, or a new mapped port
         let epoch = presence::epoch_of(now / 1000);
         let mapped = self.mapped;
+        let anchors: Vec<(SocketAddrV4, NodeId)> = self.anchors.iter().map(|a| (a.addr, a.relay_node_key)).collect();
         if let (Some(own), Some(refl)) = (&self.own, self.reflexive)
-            && (self.published_ms == 0 || now >= self.published_ms + PRESENCE_REPUBLISH.as_millis() as u64 || epoch != self.published_epoch || mapped != self.published_mapped)
+            && (self.published_ms == 0 || now >= self.published_ms + PRESENCE_REPUBLISH.as_millis() as u64 || epoch != self.published_epoch || mapped != self.published_mapped || anchors != self.published_anchors)
         {
             self.published_ms = now;
             self.published_epoch = epoch;
             self.published_mapped = mapped;
-            let plain = PresencePlain { timestamp: now / 1000, nat_class: NatClass::Unknown, ipv4: Some((refl.ip().octets(), refl.port())), mapped_port: mapped, ipv6: Vec::new(), node_key: self.node_key, anchors: Vec::new(), onion: None };
+            self.published_anchors = anchors.clone();
+            let anchors = anchors.iter().map(|(a, k)| Anchor { endpoint: Endpoint::ipv4(a.ip().octets(), a.port()), node_key: *k }).collect();
+            let plain = PresencePlain { timestamp: now / 1000, nat_class: NatClass::Unknown, ipv4: Some((refl.ip().octets(), refl.port())), mapped_port: mapped, ipv6: Vec::new(), node_key: self.node_key, anchors, onion: None };
             // sealed and signed here; only the DHT put runs in the task
             let dsk = HybridSigningKey::from_seed(SecretBytes::from_array(*own.dsk_seed.expose_secret()));
             let mut rng = hp_link::rng::OsRng;
@@ -650,7 +937,58 @@ impl<D: DhtApi> Actor<D> {
                 let _ = dht.announce(ih, None).await;
             }
         });
+        self.punch_via_anchor(key, expect);
         self.knock_connect(addr, Some(expect), Some(key));
+    }
+
+    /// Tier 3 (§4.5): a sealed punch request to the contact's first anchor, so the contact punches
+    /// toward this device at once (instead of at its next knock poll). The anchor link is reused
+    /// or dialed (expecting the anchor's `node_key` from presence).
+    fn punch_via_anchor(&mut self, key: ([u8; 32], [u8; 16]), target: NodeId) {
+        let Some(p) = self.peers.get(&key) else { return };
+        let Some(a) = p.anchors.first().copied() else { return };
+        let now = now_ms();
+        let mut cands = Vec::new();
+        if let Some(r) = self.reflexive {
+            cands.push(r);
+            if let Some(m) = self.mapped.filter(|m| *m != r.port()) {
+                cands.push(SocketAddrV4::new(*r.ip(), m));
+            }
+        }
+        let mut nonce = [0u8; 16];
+        rand_core::Rng::fill_bytes(&mut hp_link::rng::OsRng, &mut nonce);
+        let plain = PunchPlain { candidates: cands, node_key: self.node_key, nonce, timestamp: now / 1000 };
+        let mut rng = hp_link::rng::OsRng;
+        let Some(sealed) = punch::seal(&plain, &p.dev.addr_key, presence::epoch_of(now / 1000), &mut rng) else { return };
+        let msg = NetMsg::PunchRequest { target, sealed: Box::new(sealed) };
+        let _ = self.events.send(NetEvent::PunchRequested);
+        if let Some(l) = self.netlinks.iter().find(|(_, n)| n.peer == a.node_key).map(|(l, _)| *l) {
+            self.send_net(l, msg);
+            return;
+        }
+        let first = !self.waiting.contains_key(&a.node_key);
+        self.waiting.entry(a.node_key).or_default().push(msg);
+        if !first {
+            return;
+        }
+        let e = a.endpoint;
+        if e.addr[..10] != [0; 10] || e.addr[10..12] != [0xff, 0xff] {
+            return;
+        }
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(e.addr[12], e.addr[13], e.addr[14], e.addr[15]), e.port));
+        let expect = a.node_key;
+        let quic = self.quic.clone();
+        let links = self.links.clone();
+        let itx = self.itx.clone();
+        let own = self.node_key;
+        tokio::spawn(async move {
+            if let Ok(Ok(l)) = tokio::time::timeout(Duration::from_secs(10), quic.connect(addr)).await
+                && *l.peer() == expect
+            {
+                let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
+                links.attach(l, LinkKind::Internet, own);
+            }
+        });
     }
 
     /// Starts a QUIC connection to `addr` every 500 ms for 35 s; the first that completes (and
@@ -694,6 +1032,7 @@ impl<D: DhtApi> Actor<D> {
             }
             let ok = won.is_some();
             if let Some(l) = won {
+                let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
                 links.attach(l, LinkKind::Internet, own);
             }
             let _ = ev.send(NetEvent::Dialed { tier: if report.is_some() { race::Tier::Knock } else { race::Tier::Invite }, ok, ms: now_ms().saturating_sub(t) });
@@ -718,6 +1057,7 @@ impl<D: DhtApi> Actor<D> {
             let t = now_ms();
             let ok = match tokio::time::timeout(Duration::from_secs(10), quic.connect(addr)).await {
                 Ok(Ok(l)) if *l.peer() == expect => {
+                    let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
                     links.attach(l, LinkKind::Internet, own);
                     true
                 }

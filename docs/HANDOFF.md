@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-02 (UI session: round 11 (numbers follow the language being typed: the keyboard layout and the last letter typed; insertions inside one token; stress test +1 780 typed-number cases, 0 problems) merged into main with the owner's approval; test build 10 handed to the owner. Round 10 (islands) is in main. Round 9 (every line's bidi levels pinned, Windows-verified, run 46727505419) is in main. Round 8 (sentences no longer turn while typed, on-device direction learning, word keys, upright style chip) is in main; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: hp-netsim built; NAT matrix without a relay matches RFC 4787 reasoning (spec §14.4). Next: anchors (relay role, client, tiers 3 and 5).)
+Last updated: 2026-12-02 (UI session: round 11 (numbers follow the language being typed: the keyboard layout and the last letter typed; insertions inside one token; stress test +1 780 typed-number cases, 0 problems) merged into main with the owner's approval; test build 10 handed to the owner. Round 10 (islands) is in main. Round 9 (every line's bidi levels pinned, Windows-verified, run 46727505419) is in main. Round 8 (sentences no longer turn while typed, on-device direction learning, word keys, upright style chip) is in main; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: hp-netsim built; NAT matrix without a relay matches RFC 4787 reasoning (spec §14.4). Next: anchors (relay role, client, tiers 3 and 5).) [Also: 2026-12-02 (Implementor: anchors (relay role, client) and tier 3 built and sim-tested (spec §14.5). Next: tier 5 (data relay), IPv6 in the sim, then the C2 matrix with relays.)]
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -226,8 +226,11 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
      - Tests `tests/net_wire.rs` (4), 18 vectors `net_*.hex`, fuzz target `net_msg` (not yet run in WSL).
   2. **DONE:** `hp-net::dht::DhtApi`; `node::start_with`; the node's clock follows the runtime (paused in the sim).
   3. **DONE:** `crates/hp-netsim` and the matrix without a relay: 21 mutual pairs and 36 one-sided directions all match RFC 4787 reasoning; a mutation check proves the harness detects a broken punch (spec §14.4). Run with `cargo test -p hp-netsim --release`.
-  4. Anchors: relay role (key, PoW, `IH_relay` announce, `RelayHello`); client (find, choose, `Register`); tier 3 (`PunchRequest`/`PunchForward`); tier 5 (`RelayOpen`, stream tunnelling); the matrix with relays.
-  5. Engine: net-channel frames (control frames whose first byte is 0x02) go to the net actor, not the router; today a 0x02 control frame would close the link (`RoutePart::decode` fails).
+  4. **DONE (spec §14.5):** the relay role (forced in tests; production waits for the probe protocol), the client anchoring, the engine dispatch of net frames, and tier 3.
+     - Sim tests: `anchors.rs`; `tier3.rs` (36 directions match, 0.6–4.1 s; mutation-checked).
+     - `hp-netsim::harness::SimNode` does the engine's link-event routing.
+  5. **Next:** tier 5 (`RelayOpen`, `StreamDatagrams`, cap accounting), IPv6 hosts and firewalls in the sim (orch), the full C2 matrix with relays (symmetric pairs through tier 5), the C2 fuzz batch in WSL, then the C2 report.
+  - Not yet: `Register`/tag serving (C3), the probe protocol (§3.4), the weekly relay-key rotation, anchor keep-alives by network type.
 - **The phone left mid-run (about 21:10):** `/data/local/tmp/hp-cli-m4-net` and `hp-internet-data` are still on it. Remove them first when it is back (`cleanup.md`). Its UPnP mapping expires by about 23:10.
 - **The router does not list UPnP mappings** (`GetGenericPortMappingEntry` unanswered). Earlier "0 entries left" checks prove nothing; removal evidence is the remove call's Ok, now traced.
 - **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.

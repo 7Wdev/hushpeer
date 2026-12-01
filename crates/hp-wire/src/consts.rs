@@ -488,6 +488,12 @@ pub const XNONCE_LEN: usize = 24;
 pub const PRESENCE_SEALED_LEN: usize = 2 + XNONCE_LEN + PRESENCE_PLAIN_LEN + AEAD_TAG_LEN;
 /// Anchor entry in a presence record: endpoint ‖ relay node key.
 pub const PRESENCE_ANCHOR_LEN: usize = ENDPOINT_LEN + 32;
+/// M4 §4.2: leading zero bits of the relay proof of work (Argon2id REQUEST profile, one
+/// evaluation per nonce). Measured C1: 20.8 ms per evaluation on the PC, so about 43 s; kept at
+/// 11 by the orchestrator.
+pub const RELAY_POW_BITS: u32 = 11;
+/// M4 §4.2: a relay announces on `IH_relay(day)` this often.
+pub const RELAY_ANNOUNCE: Duration = secs(20 * MIN);
 /// M4 §5: the net channel's message format version (first byte of every net message).
 pub const NET_VERSION: u8 = 1;
 /// M4 §8: tags per `Register` / `Registered` / `Unregister` message.

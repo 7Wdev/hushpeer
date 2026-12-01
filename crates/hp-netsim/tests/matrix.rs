@@ -116,7 +116,7 @@ async fn pair(a: Kind, b: Kind, mutual: bool) -> (bool, f64, Vec<String>) {
         let sock = world.bind(h, 5000);
         let dht = SimDht::new(&world, h, 5000, &store);
         let (etx, erx) = tokio::sync::mpsc::unbounded_channel::<NetEvent>();
-        let cfg = NetConfig { portmap: false, bootstrap: None, port: 5000, advertise: None };
+        let cfg = NetConfig { port: 5000, ..NetConfig::new(false) };
         let n = node::start_with(dht, 5000, sock, cfg, m.clone(), etx, 0).expect("start");
         n.send(NetCmd::SetOwn(d.own()));
         n.send(NetCmd::SetPollFast(true));

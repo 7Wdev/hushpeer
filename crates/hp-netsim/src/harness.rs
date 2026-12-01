@@ -1,0 +1,77 @@
+//! A simulated node: a link manager and an `hp-net` node on a virtual host, with the event
+//! routing the engine does in production (`hp-node`): internet links' `Up`/`Down` and
+//! net-channel frames go to the internet node; everything else goes to the test.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
+
+use hp_link::{LinkEvent, LinkKind, LinkManager, ManagerConfig, ManagerHandle};
+use hp_net::node::{self, NetCmd, NetConfig, NetEvent, NetHandle};
+use hp_wire::net::CHANNEL_NET;
+use hp_wire::{Frame, FrameSize};
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+
+use crate::dht::{SimDht, SimDhtStore};
+use crate::net::{HostId, World};
+
+/// The port every simulated node's DHT and QUIC socket uses.
+pub const NODE_PORT: u16 = 5000;
+
+pub struct SimNode {
+    pub net: NetHandle,
+    pub links: ManagerHandle,
+    /// The node's `NetEvent`s.
+    pub events: UnboundedReceiver<NetEvent>,
+    /// Link events not consumed by the internet node (all `Up`/`Down` are copied here too).
+    pub link_events: UnboundedReceiver<LinkEvent>,
+}
+
+impl SimNode {
+    /// Starts a node on host `h` (a link manager on loopback with mDNS off, and the internet
+    /// node on the simulated socket and DHT). `cfg.port` is set to `NODE_PORT`.
+    pub fn start(world: &World, store: &SimDhtStore, h: HostId, mut cfg: NetConfig, _seed: u64) -> Self {
+        let mut mc = ManagerConfig::lan(Vec::new());
+        mc.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        mc.discovery = false;
+        mc.rotation = Duration::from_secs(3600);
+        let (links, lrx) = LinkManager::start(mc, Box::new(hp_link::rng::OsRng), 0).expect("link manager");
+        let sock = world.bind(h, NODE_PORT);
+        let dht = SimDht::new(world, h, NODE_PORT, store);
+        let (etx, events) = mpsc::unbounded_channel::<NetEvent>();
+        cfg.port = NODE_PORT;
+        let net = node::start_with(dht, NODE_PORT, sock, cfg, links.clone(), etx, 0).expect("internet node");
+        let link_events = pump(lrx, net.clone());
+        Self { net, links, events, link_events }
+    }
+
+    pub fn shutdown(&self) {
+        self.net.send(NetCmd::Shutdown(None));
+        self.links.shutdown();
+    }
+}
+
+/// The engine's routing of link events, for the simulator.
+pub fn pump(mut rx: UnboundedReceiver<LinkEvent>, net: NetHandle) -> UnboundedReceiver<LinkEvent> {
+    let (tx, out) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(e) = rx.recv().await {
+            match &e {
+                LinkEvent::Up { id, peer, kind: LinkKind::Internet, .. } => net.send(NetCmd::LinkUp { id: *id, peer: *peer }),
+                LinkEvent::Down { id, .. } => net.send(NetCmd::LinkDown { id: *id }),
+                LinkEvent::Frame { id, plain } => {
+                    if let Ok(Frame::Control(body)) = Frame::decode(FrameSize::M, &plain[..])
+                        && body.first() == Some(&CHANNEL_NET)
+                    {
+                        net.send(NetCmd::NetFrame { link: *id, body });
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            if tx.send(e).is_err() {
+                break;
+            }
+        }
+    });
+    out
+}
