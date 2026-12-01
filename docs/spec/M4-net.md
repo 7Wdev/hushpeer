@@ -607,3 +607,27 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
   - the silent-node failure (1 run of 10 since the fix; the heartbeat will show whether the actor stops or never gets its contacts);
   - the reflexive address is read only until first known, so it is not refreshed on a network change. Needed for the gym run.
 - **Not built:** tiers 3–5, the knock, anchors, invites over the internet, IPv6 sockets, last-known endpoints (P3), the 24 h internet identity rotation, NAT class in presence (sent as `Unknown`).
+
+### 14.3 Tier 4 (the knock), single-use invites over the internet, re-link speed (2026-12-01)
+
+- **Knock (§4.4):** `hp-net::knock` (infohash, slots, punch datagram) with the new label `hushpeer/v1/net/knock` (`NET_KNOCK`, approved in §8).
+  - *Initiator:* announces on the target's infohash (the current slot, plus the next in the slot's last minute), then starts a QUIC connection every 500 ms for 35 s; the first that reaches the presence `node_key` is attached.
+  - *Target:* polls its own infohash (current and previous slot) every `KNOCK_POLL`, at start-up and on a network change. Each new announcer gets 1 252 B random punch datagrams every 200 ms for `PUNCH_WINDOW` (never starting with `d`, so the DHT hook does not take them for KRPC).
+  - *Race:* the knock runs beside tiers 1 and 2 and holds nothing back. The unverified mapped ports wait only for tier 1 and IPv6 (N9 is an ordering within tier 2). An address that is also a mapped port is dialed as the mapped port. Race unit tests: 6.
+  - *Live:* signalling works on the live DHT (announcer found, punches sent). Between two nodes behind the **same** home router no dial succeeded (2/2 runs, `--no-portmap`): the router does not hairpin dynamic NAT entries. The knock can be proven only across two networks: the friend's PC, the gym phone, or the NAT simulator. The S1 spike already showed it across providers (17/20, median 5.9 s, `docs/spikes/dht-punch.md`).
+- **Single-use invites over the internet (§6.2, the `invite_knock` part):**
+  - The engine gives the node the `invite_knock` of every open single-use invite (`hp-identity::account::invite_knock`) and of every single-use invite being joined.
+  - The node announces on each, every 5 min, with the **mapped port** when it has one (otherwise the implied port), and polls each every `KNOCK_POLL` and when the set changes.
+  - Each address found (not its own) is punched and dialed with any key accepted, at most once per 2 min. The invite exchange authenticates.
+  - The link then carries the M3 invite flow unchanged.
+  - Reusable invites have no knock (§6.2). Anchors, `CacheBundle` and the DHT invite items are not built yet.
+  - **Live, PC, two `hp-cli`, `--internet --no-discovery`, no address given:** contact made in 9.9–16.3 s after `OpenInvite` (11 runs). Then both restart, re-link through presence and the race, and deliver 20/20 each way, every run.
+- **Re-link after a simultaneous restart.** A contact's previous presence record (dead `node_key` and port) is often what the first lookup returns. Three changes:
+  - lookups follow `PRESENCE_LOOKUP_RETRY` while unlinked, whatever they found (the counter resets on a link);
+  - a record with a new `node_key` restarts the race;
+  - a failed dial brings the next lookup forward.
+  - PC re-link: 8.2 / 16.2 / 12.2 s (it was 34–39 s).
+- **Other fixes:**
+  - presence is republished only when its material changed (the engine resends it on every contact or invite change, which republished every few seconds), compared with `subtle`;
+  - the `net: contacts announced …, with address keys …, with manifest …` trace line;
+  - the test driver waits 10 s before restarting, because the joiner receives the inviter's manifest last, and a joiner stopped before it arrives has no device to look up.

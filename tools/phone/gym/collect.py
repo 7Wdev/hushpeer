@@ -25,10 +25,15 @@ if pid:
 for f in ("events.log", "trace.log"):
     adb("pull", f"{D}/{f}", os.path.join(work, f"phone-{f}"))
 adb("shell", f"rm -rf {D}")
+# the Doze whitelist entry (setup.py --doze-whitelist) is removed in any case, and checked
+adb("shell", "dumpsys deviceidle whitelist -com.android.shell")
+wl = adb("shell", "dumpsys deviceidle whitelist").stdout
+print(f"Doze whitelist: com.android.shell {'STILL LISTED' if 'com.android.shell' in wl else 'not listed (clean)'}")
 left = adb("shell", f"ls {D} 2>&1").stdout.strip()
 print(f"phone cleaned: {D} {'removed' if 'No such file' in left else 'STILL PRESENT: ' + left}")
 
 g = json.load(open(os.path.join(work, "gym.json")))
+print(f"leg ran with the Doze whitelist: {g.get('doze_whitelist', False)}")
 sent, got_echo, links_ph = {}, {}, []
 for line in open(os.path.join(work, "phone-events.log"), encoding="utf-8", errors="replace"):
     ts, _, js = line.partition(" ")

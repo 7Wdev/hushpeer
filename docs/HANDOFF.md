@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (UI session: round 9 (every line's bidi levels pinned by Hushpeer, because Windows' DirectWrite ignores Unicode isolates and drew "eعديb" as "b … e" in the owner's build 7) pushed to main as the owner asked and verified on a GitHub Windows runner (run 46727505419, 23/23); test build 8 handed to the owner. Round 8 (sentences no longer turn while typed, on-device direction learning, word keys, upright style chip) is in main; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: orch order 1–2 done (network-change refresh, PRESENCE_LOOKUP_RETRY); gym package written, untested on the phone (away). Next: the knock and internet invites.)
+Last updated: 2026-12-01 (UI session: round 9 (bidi levels pinned by Hushpeer because DirectWrite ignores Unicode isolates) pushed to main and verified on a GitHub Windows runner (run 46727505419, 23/23); test build 8 with the owner; round 8 in main; the remote UI branch still exists (the proxy refuses ref deletion). Implementor: the knock (tier 4) and single-use internet invites are built (spec §14.3); contact over the internet works PC-only. Next: the partial friend package (Phase 2 on issue #1), then anchors/punch/relay. The phone's leftover files are OUTSTANDING.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -194,7 +194,12 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
     - `Attach` boxed (clippy). Clippy is clean on all hp-* crates.
   - **Open, must be explained before C2 (orch):** the silent phone node (1 in 10). The heartbeat (`net: Alive`) stays.
   - **Gym package written, not yet run** (`tools/phone/gym/`: README, setup.py, run-phone.sh, pc-echo.py, collect.py; script syntax checked). Needs the phone: first re-measure the internet path, then the gym run.
-  - **Orch's order:** network-change refresh (done), gym package (written), then the knock and internet invites (unlocks the friend package), then anchors/punch/relay.
+  - **Orch's order:**
+    - network-change refresh: done;
+    - gym package: written;
+    - **knock and single-use internet invites: done (spec §14.3, uncommitted).** Contact over the internet in 10–16 s, re-link 8–16 s, PC-only. Same-router knock cannot succeed (no hairpin of dynamic entries); needs two networks;
+    - next: anchors/punch/relay.
+  - The friend package's cases 4 (offline first contact) and 3/5 need anchors.
 - **The phone left mid-run (about 21:10):** `/data/local/tmp/hp-cli-m4-net` and `hp-internet-data` are still on it. Remove them first when it is back (`cleanup.md`). Its UPnP mapping expires by about 23:10.
 - **The router does not list UPnP mappings** (`GetGenericPortMappingEntry` unanswered). Earlier "0 entries left" checks prove nothing; removal evidence is the remove call's Ok, now traced.
 - **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.

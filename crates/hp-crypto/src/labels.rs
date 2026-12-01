@@ -24,6 +24,8 @@ pub const SIG_PREKEY: Label = Label("hushpeer/v1/identity/prekey-sig");
 pub const ROUTE_SALT: Label = Label("hushpeer/v1/route/salt");
 pub const PRESENCE_BLIND: Label = Label("hushpeer/v1/net/presence-blind");
 pub const PRESENCE_SEAL: Label = Label("hushpeer/v1/net/presence-seal");
+/// M4 §4.4: the knock infohash `BLAKE3(label ‖ addr_key ‖ device_id ‖ slot_be8)[..20]`.
+pub const NET_KNOCK: Label = Label("hushpeer/v1/net/knock");
 pub const INVITE_PSK: Label = Label("hushpeer/v1/invite/psk");
 pub const INVITE_TAG: Label = Label("hushpeer/v1/invite/tag");
 pub const INVITE_REPLY: Label = Label("hushpeer/v1/invite/reply");
@@ -87,6 +89,7 @@ pub const ALL: &[Label] = &[
     ROUTE_SALT,
     PRESENCE_BLIND,
     PRESENCE_SEAL,
+    NET_KNOCK,
     INVITE_PSK,
     INVITE_TAG,
     INVITE_REPLY,

@@ -1,7 +1,11 @@
 """M4 gym test, step 1 (at home, phone on USB): pair a PC node and a phone node over the LAN,
 then install and start the self-running phone side (run-phone.sh, under setsid nohup).
 
-Usage: setup.py <pc hp-cli.exe> <pc data dir> <adb serial> <phone hp-cli (local file)> [count] [interval_s]
+Usage: setup.py <pc hp-cli.exe> <pc data dir> <adb serial> <phone hp-cli (local file)> [count] [interval_s] [--doze-whitelist]
+
+--doze-whitelist: exempt the shell package (uid 2000, the adb shell process) from Doze with
+`dumpsys deviceidle whitelist +com.android.shell`; collect.py removes it again. Run one gym leg
+with it and one without, so Doze's effect is measured (orchestrator, 2026-12-01).
 
 Writes <pc data dir>/../gym.json (the PC's conversation id, for pc-echo.py). The phone keeps
 running after it is unplugged; start pc-echo.py right after this.
@@ -10,9 +14,11 @@ passphrase is stored there in plain text for the script, and deleted with the di
 """
 import json, os, queue, secrets, subprocess, sys, threading, time
 
-pc_exe, pc_dir, serial, ph_local = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-count = int(sys.argv[5]) if len(sys.argv) > 5 else 90
-interval = int(sys.argv[6]) if len(sys.argv) > 6 else 60
+doze = "--doze-whitelist" in sys.argv
+argv = [a for a in sys.argv if a != "--doze-whitelist"]
+pc_exe, pc_dir, serial, ph_local = argv[1], argv[2], argv[3], argv[4]
+count = int(argv[5]) if len(argv) > 5 else 90
+interval = int(argv[6]) if len(argv) > 6 else 60
 env = dict(os.environ, MSYS_NO_PATHCONV="1")
 D = "/data/local/tmp/hp-gym"
 here = os.path.dirname(os.path.abspath(__file__))
@@ -93,7 +99,12 @@ with open(tmp, "w", newline="\n") as f:
 adb("push", tmp, f"{D}/pass")
 os.remove(tmp)
 with open(os.path.join(os.path.dirname(os.path.abspath(pc_dir)), "gym.json"), "w") as f:
-    json.dump({"conv": conv_pc, "pass": pc_pass, "dir": pc_dir, "started": int(time.time()), "count": count, "interval": interval}, f)
+    json.dump({"conv": conv_pc, "pass": pc_pass, "dir": pc_dir, "started": int(time.time()), "count": count, "interval": interval, "doze_whitelist": doze}, f)
+if doze:
+    r = adb("shell", "dumpsys deviceidle whitelist +com.android.shell", check=False)
+    print("Doze whitelist: " + (r.stdout.strip() or r.stderr.strip()), flush=True)
+else:
+    print("Doze whitelist: not set (the leg measures Doze's effect)", flush=True)
 adb("shell", f"cd {D} && setsid nohup sh {D}/run-phone.sh > /dev/null 2>&1 < /dev/null &")
 time.sleep(3)
 print("phone side running, pid " + adb("shell", f"cat {D}/pid", check=False).stdout.strip(), flush=True)
