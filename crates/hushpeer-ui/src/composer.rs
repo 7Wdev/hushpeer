@@ -2015,7 +2015,15 @@ fn render_normal_floating_toolbar(
     let max_lines = visible_line_limit(tools_h);
     let lines = lines_at(cols).unwrap_or(line_count);
     let pill_h = (PILL_CHROME_V + LINE_H * lines.min(max_lines) as f32).max(48.0);
-    let target_h = pill_h.max(tools_h);
+    // Expanded, the style chip stands upright above the emoji button: the bar is at least tall
+    // enough for both.
+    let has_style = app.composer_fx != ComposerFxMode::Auto;
+    let chip_label = app.composer_fx.short_label();
+    let chip_len = upright_chip_length(chip_label, window);
+    // The pill's padding and border, a little air under its rounded top, the chip, the gap and
+    // the emoji button.
+    let upright_h = 8.0 + 2.0 + 6.0 + chip_len + UPRIGHT_CHIP_GAP + EMOJI_BUTTON;
+    let target_h = pill_h.max(tools_h).max(if has_style && rows > 1 { upright_h } else { 0.0 });
 
     let tool_motion = Transition::new(TOOL_SPRING.duration()).ease(TOOL_SPRING.ease());
     let pill_w = transition("composer-pill-w", pill_target_w(cols), tool_motion.clone(), window, cx);
@@ -2099,9 +2107,8 @@ fn render_normal_floating_toolbar(
     }
 
     // The style chip: inline and centred with the emoji button while the tools are in one row;
-    // once they fold (the composer is expanded), it springs up onto the input's top edge as a
-    // floating label, so the text keeps the whole width.
-    let has_style = app.composer_fx != ComposerFxMode::Auto;
+    // once they fold (the composer is expanded), it stands up above the emoji button, turned a
+    // quarter turn, so the text keeps the whole width.
     let float_t = transition(
         "composer-chip-float",
         if rows > 1 { 1.0f32 } else { 0.0 },
@@ -2110,35 +2117,60 @@ fn render_normal_floating_toolbar(
         cx,
     );
     let inline_t = (1.0 - float_t).clamp(0.0, 1.0);
-    let style_chip = |id: &'static str, floating: bool, cx: &mut Context<HushpeerApp>| {
+    fn cycle_style(cx: &mut Context<HushpeerApp>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.composer_fx = this.composer_fx.cycle();
+            this.composer_state.update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+        })
+    }
+    let inline_chip = div()
+        .id("composer-fx-cycle")
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded_full()
+        .bg(color(ColorRole::PRIMARY_CONTAINER))
+        .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
+        .text_size(px(CHIP_TEXT))
+        .font_weight(FontWeight::BOLD)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .child(chip_label)
+        .on_click(cycle_style(cx));
+    // Upright: it grows up out of the emoji button on the bar's spring (overshooting a little),
+    // its label turned to read from top to bottom.
+    let upright_chip = {
+        let ink = color(ColorRole::ON_PRIMARY);
+        let label = upright_label(chip_label, chip_len, ink, window.scale_factor());
+        let grow = float_t.max(0.0);
         div()
-            .id(id)
-            .flex()
             .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .h(px(if floating { 22.0 } else { 28.0 }))
-            .px(px(10.0))
-            .rounded_full()
-            .when(floating, |d| {
-                d.bg(color(ColorRole::PRIMARY))
-                    .text_color(color(ColorRole::ON_PRIMARY))
+            .w(px(UPRIGHT_CHIP_W))
+            .h(px(chip_len * grow))
+            .mb(px(UPRIGHT_CHIP_GAP * grow.min(1.0)))
+            .opacity(grow.min(1.0))
+            .child(
+                div()
+                    .id("composer-fx-upright")
+                    .absolute()
+                    .bottom_0()
+                    .w(px(UPRIGHT_CHIP_W))
+                    .h(px(chip_len))
+                    .rounded_full()
+                    .bg(color(ColorRole::PRIMARY))
                     .shadow(elevation::level(1))
-            })
-            .when(!floating, |d| {
-                d.bg(color(ColorRole::PRIMARY_CONTAINER))
-                    .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
-            })
-            .text_size(px(11.0))
-            .font_weight(FontWeight::BOLD)
-            .whitespace_nowrap()
-            .cursor_pointer()
-            .child(app.composer_fx.short_label())
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.composer_fx = this.composer_fx.cycle();
-                this.composer_state.update(cx, |input, cx| input.focus(window, cx));
-                cx.notify();
-            }))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(img(label).w(px(UPRIGHT_CHIP_W)).h(px(chip_len)))
+                    .on_click(cycle_style(cx)),
+            )
+            .relative()
     };
 
     // The text sits on the pill's bottom edge, with the line being typed, so a growing pill
@@ -2169,37 +2201,29 @@ fn render_normal_floating_toolbar(
         .child(
             div()
                 .flex()
+                .flex_col()
                 .flex_shrink_0()
                 .items_center()
-                .when(has_style && inline_t > 0.001, |d| {
-                    // Collapses smoothly (width and fade) as the chip lifts out.
-                    d.child(
-                        div()
-                            .flex()
-                            .overflow_hidden()
-                            .max_w(px(120.0 * inline_t))
-                            .pr(px(6.0 * inline_t))
-                            .opacity(inline_t)
-                            .child(style_chip("composer-fx-cycle", false, cx)),
-                    )
-                })
-                .child(emoji_btn),
+                .when(has_style && float_t > 0.001, |d| d.child(upright_chip))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .when(has_style && inline_t > 0.001, |d| {
+                            // Collapses smoothly (width and fade) as the chip stands up.
+                            d.child(
+                                div()
+                                    .flex()
+                                    .overflow_hidden()
+                                    .max_w(px(120.0 * inline_t))
+                                    .pr(px(6.0 * inline_t))
+                                    .opacity(inline_t)
+                                    .child(inline_chip),
+                            )
+                        })
+                        .child(emoji_btn),
+                ),
         );
-    // The pill with the floating chip on its top edge, sliding up into place.
-    let nested_input_pill = div()
-        .relative()
-        .flex_shrink_0()
-        .child(nested_input_pill)
-        .when(has_style && float_t > 0.001, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .right(px(18.0))
-                    .top(px(-11.0 + 16.0 * (1.0 - float_t)))
-                    .opacity(float_t.clamp(0.0, 1.0))
-                    .child(style_chip("composer-fx-float", true, cx)),
-            )
-        });
 
     let action_fab = if is_editing {
         Fab::new("tb-save-edit-fab", Symbol::CHECK, "Save edited message")
@@ -2248,6 +2272,88 @@ fn render_normal_floating_toolbar(
         )
         .child(div().pb(px(4.0)).child(action_fab))
         .into_any_element()
+}
+
+/// The style chip's text size, the upright chip's width, its gap to the emoji button, its
+/// padding at each end of the label, and the emoji button's size.
+const CHIP_TEXT: f32 = 11.0;
+const UPRIGHT_CHIP_W: f32 = 22.0;
+const UPRIGHT_CHIP_GAP: f32 = 4.0;
+const UPRIGHT_CHIP_PAD: f32 = 10.0;
+const EMOJI_BUTTON: f32 = 40.0;
+
+/// The upright chip's length: its label's width in the chip's bold text, plus padding.
+fn upright_chip_length(label: &'static str, window: &mut Window) -> f32 {
+    thread_local! {
+        static WIDTHS: std::cell::RefCell<Vec<(&'static str, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(w) = WIDTHS.with(|c| c.borrow().iter().find(|(l, _)| *l == label).map(|e| e.1)) {
+        return w;
+    }
+    let mut font = window.text_style().font();
+    font.weight = FontWeight::BOLD;
+    let run = TextRun { len: label.len(), font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+    let width = f32::from(window.text_system().shape_line(label.into(), px(CHIP_TEXT), &[run], None).width);
+    let length = (width + 2.0 * UPRIGHT_CHIP_PAD).ceil();
+    WIDTHS.with(|c| c.borrow_mut().push((label, length)));
+    length
+}
+
+/// `label` turned a quarter turn clockwise (reading top to bottom) in a `UPRIGHT_CHIP_W` by
+/// `length` box, as an SVG drawn at the window's `scale` so it is as sharp as upright text.
+/// GPUI cannot rotate text; its SVG renderer draws `<text>` with the system's fonts, and the
+/// label is stretched to its measured width so it sits exactly in the chip.
+fn upright_label(label: &'static str, length: f32, ink: Rgba, scale: f32) -> std::sync::Arc<Image> {
+    type Key = (&'static str, u32, u32, u32);
+    thread_local! {
+        static LABELS: std::cell::RefCell<Vec<(Key, std::sync::Arc<Image>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let rgba = ink;
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let packed = to_u8(rgba.r) << 24 | to_u8(rgba.g) << 16 | to_u8(rgba.b) << 8 | to_u8(rgba.a);
+    let key: Key = (label, packed, length.to_bits(), scale.to_bits());
+    if let Some(image) = LABELS.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|e| e.1.clone())) {
+        return image;
+    }
+    let (w, h) = (UPRIGHT_CHIP_W * scale, length * scale);
+    let text_len = (length - 2.0 * UPRIGHT_CHIP_PAD) * scale;
+    let escaped: String = label
+        .chars()
+        .map(|c| match c {
+            '&' => "&amp;".to_string(),
+            '<' => "&lt;".to_string(),
+            '>' => "&gt;".to_string(),
+            c => c.to_string(),
+        })
+        .collect();
+    let svg = format!(
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">"#,
+            r#"<text transform="translate({cx} {cy}) rotate(90)" text-anchor="middle" dy="0.36em" "#,
+            r#"textLength="{tl}" lengthAdjust="spacingAndGlyphs" "#,
+            r#"font-family="Segoe UI, SF Pro Text, Helvetica Neue, IBM Plex Sans, Noto Sans, DejaVu Sans, sans-serif" "#,
+            r##"font-size="{fs}" font-weight="700" fill="#{rgb:06x}" fill-opacity="{a}">{t}</text></svg>"##
+        ),
+        w = w,
+        h = h,
+        cx = w / 2.0,
+        cy = h / 2.0,
+        tl = text_len,
+        fs = CHIP_TEXT * scale,
+        rgb = packed >> 8,
+        a = rgba.a,
+        t = escaped,
+    );
+    let image = std::sync::Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()));
+    LABELS.with(|c| {
+        let mut c = c.borrow_mut();
+        // A label per style, theme and scale; a handful at most.
+        if c.len() > 64 {
+            c.clear();
+        }
+        c.push((key, image.clone()));
+    });
+    image
 }
 
 /// How much a held tool grows, as a fraction of its pill (`ToolbarButtonGroup`'s default).
