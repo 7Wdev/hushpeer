@@ -104,6 +104,7 @@ pub fn commit_rows(
     extra: impl FnOnce(&hp_store::sql::Transaction<'_>) -> Result<(), StoreError>,
 ) -> Result<CommitStats, StoreError> {
     let mut stats = CommitStats::default();
+    dev.prune_setups();
     let rest = zeroize::Zeroizing::new(dev.save_rest());
     stats.rest_len = rest.len();
     let rows = dev.take_rows();

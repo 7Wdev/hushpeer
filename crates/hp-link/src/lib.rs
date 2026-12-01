@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod envelope;
+pub mod frames;
 pub mod identity;
 pub mod manager;
 pub mod mdns;

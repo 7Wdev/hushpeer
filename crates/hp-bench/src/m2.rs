@@ -128,7 +128,7 @@ pub fn run() {
     let q = Quotas { own: 1 << 20, relay: n * ITEM_SIZE, mailbox_owner: 1 << 20, mailbox_total: 1 << 20 };
     let mut st = Stores::default();
     let mut ev = Vec::new();
-    let held = |b: Bundle, seq: u64| Held { copies: 8, store: StoreKind::Relay, stored_expiry_min: b.expiry(), from: From::Internet, arrival_seq: seq, eligible_at_ms: 0, uplinked: false, postage_bits: (seq % 20) as u8, handed: BTreeSet::new(), via_gateway: false, bundle: b };
+    let held = |b: Bundle, seq: u64| Held { copies: 8, store: StoreKind::Relay, stored_expiry_min: b.expiry(), from: From::Internet, arrival_seq: seq, eligible_at_ms: 0, uplinked: false, postage_bits: (seq % 20) as u8, handed: BTreeSet::new(), via_gateway: false, unsent: false, bundle: b };
     for i in 0..n {
         let b = mk(i, (i % 8) as u8);
         let seq = st.next_seq();

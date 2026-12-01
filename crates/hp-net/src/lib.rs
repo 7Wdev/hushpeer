@@ -1,0 +1,23 @@
+//! `hp-net` (M4, `docs/spec/M4-net.md`): the internet overlay. C1 contents: presence on the
+//! DHT, NAT classification, and `HookSocket` (QUIC on the DHT's socket).
+
+#![forbid(unsafe_code)]
+
+pub mod hook;
+pub mod nat;
+pub mod presence;
+
+pub use hook::HookSocket;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NetError {
+    Encode,
+    Dht(String),
+    Io(String),
+}
+
+impl std::fmt::Display for NetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}

@@ -68,6 +68,30 @@ pub struct RouteParams {
     /// G2 (h) diagnostic, simulator only: a heard-sketch bucket fuller than this percentage
     /// counts as unknown, in both the own and the peer's sketch.
     pub(crate) diag_sat_guard_pct: Option<u32>,
+    /// M3 router changes (spec §14 item 4), on in production; switchable in the simulator to
+    /// measure each one: (d′) summary test skipped for fresh foreign bundles, (f) foreign bundles
+    /// decided on arrival, (h) "sent since" expiry, and the (e) re-queue on a newer summary.
+    pub(crate) m3_dprime: bool,
+    /// M4 (C2): an own bundle not yet sent on any link skips the summary Bloom test.
+    pub(crate) m4_unsent_skips_summary: bool,
+    /// M4 (C2): copies handed over by L, F and R are deleted only once the peer's next summary
+    /// lists them; otherwise (or when the link ends first) they are restored.
+    pub(crate) m4_deferred_delete: bool,
+    /// Variant under measurement: a link that ends before the confirming summary restores the
+    /// handed copies (orch's rule) or counts them as delivered (the M3 behaviour).
+    pub(crate) m4_dd_restore_on_down: bool,
+    /// M4 (C2): a paused node announces `store_free_kib` = 0 in `Hello`; toward a peer at 0,
+    /// senders skip L, G, R and F (D and D′ stay).
+    pub(crate) m4_announce_full: bool,
+    pub(crate) m3_f: bool,
+    pub(crate) m3_h: bool,
+    pub(crate) m3_e_requeue: bool,
+    /// (h) only on M-frame links (LAN/QUIC): on Bluetooth (S frames, 2 tokens/s) the expiry's
+    /// re-offers spent the receiver's tokens and cost A1 3.3 points (bisect, orchestrator
+    /// decision). Production: on.
+    pub(crate) m3_h_m_only: bool,
+    /// M4 §7.1: the receiver names bundles it refused for want of tokens (`Refused`). Production: on.
+    pub(crate) m4_refusal_signal: bool,
 }
 
 impl RouteParams {
@@ -119,6 +143,19 @@ impl RouteParams {
             summary_released: true,
             summary_released_ms: SUMMARY_RELEASED_S * 1000,
             diag_sat_guard_pct: None,
+            m3_dprime: true,
+            m4_unsent_skips_summary: true,
+            m4_deferred_delete: true,
+            // orch (C2): a link drop counts as delivered; "restore on drop" gave 99.7% at 1.9x tx
+            m4_dd_restore_on_down: false,
+            m4_announce_full: true,
+            m3_f: true,
+            // (h) off for M3 (orchestrator): on LAN links it broke relaying through a node that had
+            // been paused (two_nodes::a_paused_relay_carries_only_its_own_traffic). M4 item.
+            m3_h: false,
+            m3_e_requeue: true,
+            m3_h_m_only: true,
+            m4_refusal_signal: true,
         }
     }
 
@@ -132,6 +169,54 @@ impl RouteParams {
         self.hops_initial
     }
 
+    /// Simulator only: switch the M3 router changes off one by one (A1 bisect).
+    #[cfg(feature = "sim")]
+    /// Each flag can only switch a production change off (the production value stays the default).
+    pub fn with_m3(mut self, dprime: bool, f: bool, h: bool, e_requeue: bool) -> Self {
+        self.m3_dprime &= dprime;
+        self.m3_f &= f;
+        self.m3_h &= h;
+        self.m3_e_requeue &= e_requeue;
+        self
+    }
+    /// Simulator only: turn (h) on again (it is off in production for M3).
+    #[cfg(feature = "sim")]
+    pub fn with_m3_h_on(mut self) -> Self {
+        self.m3_h = true;
+        self
+    }
+    /// Simulator only: the M4 deferred delete off (before/after comparison).
+    #[cfg(feature = "sim")]
+    pub fn with_deferred_delete(mut self, on: bool) -> Self {
+        self.m4_deferred_delete = on;
+        self
+    }
+    /// Simulator only: the "paused = no free store" announcement off (tests of deferred delete
+    /// alone).
+    #[cfg(feature = "sim")]
+    pub fn with_announce_full(mut self, on: bool) -> Self {
+        self.m4_announce_full = on;
+        self
+    }
+    /// Simulator only: orch's first rule, where a link drop restores handed copies (measured:
+    /// 99.7% delivered at about 1.9x tx; not adopted).
+    #[cfg(feature = "sim")]
+    pub fn with_dd_restore_on_down(mut self, on: bool) -> Self {
+        self.m4_dd_restore_on_down = on;
+        self
+    }
+    /// Simulator only: the M4 refusal signal off (before/after comparison).
+    #[cfg(feature = "sim")]
+    pub fn with_refusal_signal(mut self, on: bool) -> Self {
+        self.m4_refusal_signal = on;
+        self
+    }
+    /// Simulator only: (h) on M-frame links only (proposal under measurement).
+    #[cfg(feature = "sim")]
+    pub fn with_m3_h_m_only(mut self, on: bool) -> Self {
+        self.m3_h_m_only = on;
+        self
+    }
     /// Simulator only: minimum postage bits (spec Q6).
     #[cfg(feature = "sim")]
     pub fn with_min_postage(mut self, msg: u8, symbol: u8) -> Self {
@@ -236,5 +321,13 @@ mod tests {
         assert!(!p.diag_focus_fresh && !p.diag_focus_dev_only && p.diag_sat_guard_pct.is_none());
         assert!(p.summary_released && p.summary_released_ms == 6 * 3600 * 1000, "summary lists released ids (G1)");
         assert_eq!((p.ack_push_max, p.ack_gossip_max, p.gossip_life_ms), (64, 20_000, 72 * 3_600_000));
+        assert!(p.m3_dprime && p.m3_f && p.m3_e_requeue, "M3 router changes (d′) (f) (e) on");
+        assert!(!p.m3_h, "(h) off for M3: it broke relaying through a paused node on LAN links");
+        assert!(p.m3_h_m_only, "(h) on M-frame links only (A1 bisect)");
+        assert!(p.m4_refusal_signal, "M4 §7.1 refusal signal on");
+        assert!(p.m4_unsent_skips_summary, "M4: unsent own bundles skip the summary Bloom test");
+        assert!(p.m4_deferred_delete, "M4: deferred delete of handed-over copies");
+        assert!(!p.m4_dd_restore_on_down, "M4: a link drop counts a handover as delivered");
+        assert!(p.m4_announce_full, "M4: a paused node announces no free store");
     }
 }

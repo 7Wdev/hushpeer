@@ -71,7 +71,7 @@ mod tests {
         // idempotent
         assert_eq!(migrate(&mut c, Db::Main).unwrap(), MAIN_SCHEMA_VERSION);
         c.execute("UPDATE schema_version SET version = 99", []).unwrap();
-        assert!(matches!(migrate(&mut c, Db::Main), Err(StoreError::TooNew { found: 99, known: 1 })));
+        assert!(matches!(migrate(&mut c, Db::Main), Err(StoreError::TooNew { found: 99, known }) if known == MAIN_SCHEMA_VERSION));
         let mut r = Connection::open_in_memory().unwrap();
         assert_eq!(migrate(&mut r, Db::Relay).unwrap(), RELAY_SCHEMA_VERSION);
     }

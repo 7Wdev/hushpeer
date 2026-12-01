@@ -279,6 +279,15 @@ impl State {
             let old_client = client_inst(old.link.is_client);
             if new_client >= old_client {
                 link.close(CloseReason::Duplicate);
+                // the link this one was to replace (a rotation or a re-homing) is still retired: the
+                // surviving duplicate already joins the same pair from the current identity.
+                // Without this, a simultaneous rotation leaked the replaced link (M3 acceptance,
+                // `simultaneous_rotation`, intermittent on Linux)
+                if let Some(r) = rotation_of
+                    && let Some(e) = self.links.get_mut(&r)
+                {
+                    e.retire_at.get_or_insert(Instant::now() + ROTATE_OVERLAP);
+                }
                 return;
             }
             old.link.close(CloseReason::Duplicate);
@@ -442,6 +451,14 @@ impl State {
                     MdnsEvent::Resolved { instance, addrs } => {
                         let d = self.disc.entry(instance.clone()).or_insert(Disc { addrs: Vec::new(), attempts: 0, next_try: None, dialing: false });
                         d.addrs = addrs;
+                        // a fresh announcement of a peer whose dials failed (it came back, e.g. after
+                        // Wi-Fi off and on): the redial backoff restarts, so it is dialed at once
+                        // (orchestrator, M3). Without failures nothing changes: resetting `next_try`
+                        // on every announcement would keep postponing the higher instance's dial.
+                        if d.attempts > 0 {
+                            d.attempts = 0;
+                            d.next_try = None;
+                        }
                         self.consider(&instance);
                     }
                     MdnsEvent::Removed { instance } => {

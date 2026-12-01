@@ -384,6 +384,10 @@ fn clean(s: &str, max: usize) -> String {
                 }
                 out.push(ch);
             }
+            // the separator fitted but nothing of the word did (fuzz finding, preview_html)
+            while out.ends_with(' ') {
+                out.pop();
+            }
             break;
         }
         if !out.is_empty() {
@@ -428,5 +432,16 @@ mod tests {
         let long = format!("<title>{}</title>", "x".repeat(1000));
         assert_eq!(scan_html(long.as_bytes()).0.len(), 200);
         assert_eq!(scan_html(b"<<<<>>>>&&&;"), (String::new(), String::new()));
+    }
+
+    /// The fuzz finding: a title cut at 200 bytes right after a separator ended with a space.
+    #[test]
+    fn truncation_leaves_no_trailing_space() {
+        let input = include_bytes!("../tests/vectors/preview_html_trailing_space.bin");
+        let (t, d) = scan_html(input);
+        assert!(t.len() <= PREVIEW_TITLE_MAX && d.len() <= PREVIEW_DESC_MAX);
+        assert!(!t.starts_with(' ') && !t.ends_with(' '), "{t:?}");
+        let long = format!("<title>{} {}</title>", "a".repeat(198), "\u{fffd}".repeat(5));
+        assert_eq!(scan_html(long.as_bytes()).0, "a".repeat(198));
     }
 }

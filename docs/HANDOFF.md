@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (UI session: round 7 (in-word insertions and numbers keep their direction in mixed Arabic/Hebrew + English, `bidi_intent::framed_words`) merged into main with the owner's approval; test build 6 with the owner; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: M3 checkpoint 2 sent to orch; UI seam removed from M3 by the owner and reverted; waiting for orch on the two relay findings, then acceptance.)
+Last updated: 2026-12-01 (UI session: round 7 (in-word insertions and numbers keep their direction in mixed Arabic/Hebrew + English, `bidi_intent::framed_words`) merged into main with the owner's approval; test build 6 with the owner; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: C2 step 1 done: flaky paused-relay test fixed, 20/20 (spec §14.1). Next: the PC↔phone p95 run tonight, both builds to be prepared; then the race, tiers 1/2.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -166,51 +166,59 @@ The human owner relays between the two and makes product decisions. When the imp
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-0. **Implementor, M3 build in progress** (spec approved with K1–K2, `docs/spec/M3-approval.md`; HLD §6.5, §7.1, §14, §16, §17 updated).
-   - **Checkpoint 1 passed (PC↔phone `hp-link`):**
-     - mDNS discovery with no address: link up in 1.05 s;
-     - 1 000 frames in order each way; RTT median 10 ms;
-     - 50 000 bulk frames each way at about 170 Mbit/s;
-     - both sides rotated mid-run with 200/200 frames in order;
-     - the tap shows only 1 252 B datagrams on both ends.
+**M4 (implementor, 2026-12-01): spec approved (`docs/spec/M4-approval.md`, P1–P3 applied; N1–N8 in HLD); checkpoint C1 done (spec §13).**
+- **Next, C2 (spec §10):**
+  - `crates/hp-netsim` (NAT harness), the race (tiers 1, 2, 4, then 3 and 5), the net channel (§5), the anchors, the NAT matrix;
+  - owner and orch: a **"no LAN shortcut" mode** (no mDNS, no on-link dial), with the phone on Wi-Fi reaching the PC only via the public IPv4 x.x.x.x and a UPnP mapping. Report it as hairpinning at the home router, not crossing the internet;
+  - no 4G run (owner);
+  - the refusal-signal PC↔phone LAN p95, now that the phone is back.
+- **C3 adds:** `hushpeer-friend-test.zip` per `docs/testing/friend-internet-test.md` (`hp-cli.exe`, `run-test.cmd`, README with the firewall undo). The M4 report's not-measured section points to that doc.
+- **C1 accepted** (orch, commit 976c88e): `RELAY_POW_BITS` stays 11; the §7.2 revert and "harmless" accepted.
+- **In progress (C2 step 1):** the paused-relay two-node test is intermittent (about 1 in 10 full-suite runs) and **must be 20/20 by C3**.
+  - Orch proposed sizing the summary Bloom per link class (about 0.01% FP on M links, radio unchanged), to be measured first.
+  - But the one failing trace (scratchpad `traces-m4/c1b/run2.txt`) shows no Bloom false positive: A got 12 of C's 13 request fragments, and B held 3 it judged "tag not in peer interest".
+  - Diagnosis used a **temporary** id trace: `diag()` and `HP_DIAG_IDS` in `crates/hp-node/src/engine.rs`, marked `TEMP-DIAG`. **Remove it before the C2 report.**
+  - **Done (spec §14.1, orch decisions):**
+    - three router rules, all pinned on: `m4_unsent_skips_summary`; `m4_deferred_delete` with `m4_dd_restore_on_down` = false; `m4_announce_full` (a paused node sends `Hello` with `store_free_kib` = 0).
+    - Results: A1 98.2 / 99.2 / 99.6 % at 28.9 / 30.6 / 24.7 tx; chain suite 20/20; clippy clean; `TEMP-DIAG` removed.
+    - Orch's "restore on drop" rule is kept as a data point: 99.7% at about 1.9× tx (sim `--dd-restore-on-down`).
+- **Tonight, with the phone:**
+  - The refusal-signal before/after p95 on the PC↔phone LAN (M3: 24–29 s), with two Android hp-cli builds: signal on, and signal off (a temporary edit of `m4_refusal_signal`).
+  - **Ready:**
+    - driver `tools/phone/pcphone.py` (usage in its header);
+    - build script `tools/phone/android-build.sh <out> [--no-refusal-signal]` (WSL; patches only its copy of the tree);
+    - both binaries built on 2026-12-01 in the implementor's scratchpad (`hp-cli-m4-on`, `hp-cli-m4-off`; they differ). Rebuild with the script if the scratchpad is gone.
+  - Run: push each binary to `/data/local/tmp/`, then 2 runs each of `pcphone.py <pc hp-cli-pc-X.exe> <pc dir> R5CY71MXT6Z 100 /data/local/tmp/<hp-cli-m4-X>`, X = on or off. Compare p95 on vs off, and against M3's 24–29 s.
+  - Clean the phone afterwards (`rm` the binaries and `/data/local/tmp/hp-pcphone-data`).
+  - PC binaries, also in the scratchpad: `hp-cli-pc-on.exe` and `hp-cli-pc-off.exe` (built from c2c0e40; "off" by a temporary edit of `params.rs`, reverted and checked). The "off" run uses both "off" binaries.
+- **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.
+- **Previously:** It has deviations N1–N8 at the top and questions ⚑Q1–Q5 at the end; checkpoints C1–C3 are in §10. On approval, build in the order of spec §10, starting with C1 (the refusal signal, "sendable but not queued", A1).
+- The S1 IPv6 inbound port check is NOT DONE: this session's permission rules blocked sending the PC's address to `check-host.net` (the approval came via orch). The listener is stopped; the python.exe firewall rules are listed in `cleanup.md`. It needs the owner directly.
+- The phone is away with the owner (clean, checked). There is no phone for M4 runs until it returns.
 
-     The example is `crates/hp-link/examples/lan_test.rs`.
-   - **Built and tested:**
-     - `crates/hp-link`: envelope, identity, TLS, masked socket with hold, QUIC, mDNS, manager, tap, `OsRng`. 13 tests, among them: no loss at the switch, uniformity and independence of the masked bytes, no SNI, classical-only refused, duplicates, rotation.
-     - `hp-platform` LAN hooks (`DefaultLanInterfaces`, K2; `Multicast`).
-     - `hp-crypto` `keyed_xof` plus the link labels.
-     - The M3 constants in `consts.rs`.
+**M4 S1 (accepted):**
+   - Result: `docs/spikes/dht-punch.md`; code `spikes/dht-punch/`.
+   - Key facts:
+     - the home connection is behind CGNAT (UPnP external address x.x.x.x; public x.x.x.x), so "PC as relay by port mapping" is impossible on IPv4;
+     - IPv6 is disabled on the PC's Ethernet adapter (the owner's decision is pending; do not change it);
+     - the phone must stay on Wi-Fi (owner: weak 4G; no network toggles without asking orch);
+     - real tiers 3/4/5 are NOT MEASURED; acceptance for them goes to the NAT sim harness until a reachable network exists (orch).
+   - DHT crate recommended: `n0-mainline` 0.8.0 (socket shared via a datagram hook). Blinded BEP-44 presence works on the live DHT. PC: lookup 250 ms, publish 3.8 s, `get_peers` 234 ms.
+   - Changes on the owner's machines are all reverted (one UPnP mapping, the phone's Wi-Fi/auto_wifi, the spike binary); `cleanup.md` is current.
 
-     As-built notes are in spec §13.
-   - **Since checkpoint 1:**
-     - Persistence split done. The M1 crash, deletion and transcript tests pass.
-     - Wire additions (`0x0A`, `0x0B`, dtype `0x05`, fragment `0x03`).
-     - `hp-session`: request hand-off, invite-bundle events, `send_ack`, `send_ephemeral`.
-     - `hp-identity` accessors.
-     - `hp-route`: extra tags, contribution, `links_for_tags`, and router fixes (a)–(c) of spec §14. A1 re-run passes.
-     - `crates/hp-node` (engine, view rules, policy, outbound, API types): `tests/two_nodes.rs` passes. Single-use invite over the LAN → contact in about 7.5 s → chat both ways.
-   - **Debugging aid:** set `HP_NODE_TRACE=1` (stages and counts only).
-   - **§6.5 tests (all pass):**
-     - View-rule unit tests, 10/10 (`cargo test -p hp-node --lib`).
-     - `crates/hp-node/tests/two_nodes.rs`: `invite_contact`, `message_features_end_to_end` (reply, reaction, edit, refused and accepted delete, forward with a new id, read receipts both ways, typing with no bundle built (via `Command::Stats`), the disappearing timer reaching the peer) and `receiver_makes_no_request_for_a_link_preview`.
-   - **Flaky first contact: fixed.** Cause: summary-vector Bloom false positives on fresh own bundles, which then waited for the 30 s re-evaluation. Router fix (d), then (e) at the orchestrator's request (no re-send on a link before a newer summary). Both are in spec §14 item 4, with the timings: 10/10 contacts in 5.0–7.3 s; 26–40 refused duplicates per run (150–268 before (e)). Diagnostic `Router::why_not(link)` is printed in the `HP_NODE_TRACE` "after own" line.
-   - **Built since:** the link-preview fetcher (`hp-node/src/preview.rs`, `tests/preview.rs`), `crates/hp-api` (`tests/headless.rs`: two nodes through commands and events only, restart, wrong passphrase), `crates/hp-cli` (`tests/cli.rs`: two processes chat; the D17 test). Spec §14 items 7–10, with the deviation "no hyper". Clippy clean on hp-identity, hp-link, hp-route, hp-session, hp-node, hp-api, hp-cli. Dead code removed.
-   - **UI seam: removed from M3 (owner decision, 2026-11-30).** A prototype was built, run live against `hp-cli` and then reverted: `hushpeer-desktop/Cargo.toml`, `src/main.rs`, `src/engine.rs` (deleted), `hushpeer-ui/src/app.rs`, `src/lib.rs` restored with `git checkout --` after checking that their diffs held only the seam; its two screenshots deleted. No UI file differs from `main` now. Design notes kept in spec §9 for a later milestone. Do not touch UI crates in M3.
-   - **Policy tests pass** (spec §14 item 11), plus `a_reusable_invite_serves_a_second_opener`.
-   - **A1 with (d)+(e)** (`cargo run --release -p hp-sim -- a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both`): BtDevice/production 98.5 % / 27.9, 99.2 % / 29.8, 99.3 % / 24.2 tx/msg at 0 / 10 / 30 % online. Gates pass (0 %: ≥ 97 % at ≤ 35; 30 %: ≥ 98 % at ≤ 27).
-   - **Waiting for orch** on spec §14 item 12: relayed bundles wait for the 30 s re-evaluation (relay contact 157 s); a relay that itself opened a reusable invite does not pass the invite bundle on (router (a)).
-   - **Next (acceptance):** an `hp-cli` Android build and the PC↔phone runs (100 messages each way through `hp-cli`; Wi-Fi off/on); tap checks; benchmarks; fuzz targets in WSL (masked_datagram, content types, device_message, link_frame_stream, preview_html, the last not yet written); full workspace tests on Windows and WSL; clippy on every hp-* crate; `docs/reports/M3.md`.
-   - **Report items** (orchestrator): the occasional 30 s fragment wait (cause found: (d)) and the refused duplicates (counts above) go in the report.
-   - **Live progress:** use `tools/live/run.sh` and `tools/live/say.sh` (orchestrator request).
-   - **`TOKEN_RATE_LAN`:** not added (orchestrator decision).
-1. **Implementor, M3 step 0** (sent 2026-11-30). Brief: `docs/briefs/M3-link-node-api.md`. Step 0 is spike S6 (`spikes/quic-lan/`): post-quantum QUIC between the PC and the phone, fixed-size datagrams, mDNS from `adb shell`, aws-lc-rs builds. It reports to `orch` before the spec.
-
-```
-M2 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M3-link-node-api.md, and do step 0 (spike S6). The phone is on adb. Report to the orchestrator (session "orch") before writing the spec. Do not commit.
-```
-2. (none)
-3. **Reference session:** idle.
-4. **Owner, UI workstream: rounds 4 to 6 are in `main`; builds 3 to 5 are with the owner.** Merged on 2026-11-30 with the owner's approval, from branch `claude/festive-shannon-hp24yx` (commits `8e422b4` Windows right-to-left fix and CI, `9c30fc3` its measured numbers, `aa581fb` folding composer toolbar and centred style chip, `a5d4587` matched styled-text fonts, wave and emoji changes, style matrix preview).
+0. **M3 accepted (orch, 2026-12-01).** Report: `docs/reports/M3.md` (failures first). As-built: spec §14. Router timing/duplicate rules are folded into `docs/ALGORITHMS.md` §4.4.
+   - PC↔phone over LAN (mDNS, PQ QUIC, 1 252 B datagrams only): 100 messages each way, exactly once and in order; Wi-Fi off/on: 10/10 queued each way, delivered after reconnect, link back 9.6 s after Wi-Fi on.
+   - First contact 5–12 s. Latency p50 0.5–3.3 s, **p95 24–29 s** (known cost; the 5 s re-offer (h) was dropped because it broke relaying through a paused node and cost 3.3 points on radio).
+   - A1 with production values: 98.0% / 28.4 tx (0%), 99.1% / 30.0 (10%), 99.5% / 24.4 (30%). Gates pass.
+   - Crash points 20/20; tap uniform; fuzz clean (one cosmetic preview-title bug fixed); Windows 60/60 test binaries, WSL hp-* all pass after the `simultaneous_rotation` dedupe fix; clippy clean.
+   - Phone: link set-up 0.95 s, RTT 10 ms, ~200 Mbit/s, node start 135 ms. Phone cleaned.
+   - UI seam removed from M3 by the owner: no UI crate is touched; `hp-api` is tested headless. UI wiring is a late milestone.
+   - **M4 open items from M3:** a refusal signal (receiver names ids refused for tokens) to fix the latency tail; the "sendable but not queued" state seen in the paused-relay trace (traces kept).
+1. **Implementor, M4 step 0 (spike S1)**, sent 2026-12-01. Brief: `docs/briefs/M4-net.md`. Owner decisions: the phone on mobile data via **USB adb**; the PC as the relay through router port mapping; every machine change goes in `docs/handoff/cleanup.md`. No UI work.
+2. **Reference session: spike S7** (`docs/briefs/S7-pq-diversity.md`): HQC and SLH-DSA as a second post-quantum family, after the reported ML-KEM attack (2026-11-30, unpublished). Owner decision: spike now, adopt after M3, so the result feeds a crypto change before or alongside M4.
+3. **Cleanup on the owner's machines** is tracked in `docs/handoff/cleanup.md` (firewall rules, phone files, wireless debugging).
+4. **Live progress feed:** `tools/live/say.sh <who> "<line>"` and `tools/live/run.sh <who> "<what>" <cmd…>` write to `.live/status.log` (PC window: `tools/live/watch.ps1`) and post a phone notification when adb is up. All sessions use it.
+5. **Owner, UI workstream: rounds 4 to 6 are in `main`; builds 3 to 5 are with the owner.** Merged on 2026-11-30 with the owner's approval, from branch `claude/festive-shannon-hp24yx` (commits `8e422b4` Windows right-to-left fix and CI, `9c30fc3` its measured numbers, `aa581fb` folding composer toolbar and centred style chip, `a5d4587` matched styled-text fonts, wave and emoji changes, style matrix preview).
    - The Windows fix is verified: `.github/workflows/windows-text.yml` run 46468875962 passed all 22 tests of `gpui-pre-windows` on a GitHub Windows runner and measured the cause (`vendor/gpui-pre-windows/HUSHPEER_PATCH.md`); the owner's test build 2 shows Arabic again.
    - The composer and style changes are verified on Linux only (unit tests, headless screenshots with typed input, every style in 20 languages on `--preview-menu=funky-matrix-<0..4>`, `docs/ui/screenshots/style-matrix-*.png`); `cargo check --target x86_64-pc-windows-msvc` passes. Test build 3 (`Hushpeer-Windows-test-3.zip`, MinGW cross-build of `a5d4587`) was handed to the owner and has not been run on Windows.
    - *Round 5, merged into `main` on 2026-11-30 with the owner's approval (commits `f48ae46` caret, `2d1a86a` press effect; owner requests after build 3):* the composer caret in mixed-direction text (`crates/hushpeer-ui/src/smart_input.rs`: `Affinity` Before/After/Typed, `attached_glyph`, `typed_run_end`, `visual_step`, wrap-aware `line_index`, direction flag in paint; tests `caret_tests`), and the button-group press effect in the row, grid and column (`composer.rs`: `composer_tool_probes` in `app.rs`, `toolbar_grid_deltas`, `PRESS_RATIO`, test `a_held_tool_grows_across_its_row_and_along_its_column`; owner-approved change to `vendor/gpui-kit-material/material/src/components/toolbar.rs` and `mod.rs`, documented in `vendor/gpui-kit-material/HUSHPEER_PATCH.md`). Docs: `docs/ui/bidi-intent.md` section 4, `docs/ui/text-rendering.md`, screenshots `docs/ui/screenshots/composer-caret-*.png`, `composer-press-group.png`. Verified on Linux (unit tests; typing the owner's sentence "تجربة الكتابة مع انجليزي hello madam بل" and deleting into "madam" with xdotool; holding tools in each layout); `cargo check --target x86_64-pc-windows-msvc` passes. Test build 4 (`Hushpeer-Windows-test-4.zip`) was handed to the owner, not run on Windows.
@@ -219,6 +227,8 @@ M2 is accepted. Read CLAUDE.md, docs/HANDOFF.md and docs/briefs/M3-link-node-api
    - *Next:* hear what builds 3 to 6 show on Windows (folding toolbar, press effect, caret in mixed Arabic/Hebrew + English, wrapping, swipe badge, the matrix pages, and `hushpeer-perf.txt` from `--preview-menu=perf-styled-20`); fix what they reveal. A further speed-up would split the sidebar and timeline into their own cached GPUI views so a scrolled frame stops re-rendering the whole window (not started). Cross-build command: `vendor/gpui-pre-windows/HUSHPEER_PATCH.md`. The UI branch `claude/festive-shannon-hp24yx` was removed after the round 6 merge (see the merge note below if the remote deletion was refused).
 
 ## Open items the next people must know
+
+0. **Real-internet test with a friend's computer: pending (owner, 2026-12-01).** Cross-provider tiers 3/4/5, offline first contact across networks, and real latency can't be measured at home (one router; 4G unusable at the PC). Procedure and package: `docs/testing/friend-internet-test.md`; the implementor builds the package at M4 C3. Until it runs, these stay NOT MEASURED in the M4 report.
 
 1. **Hole-punching through the DHT is unproven on real networks** (spike S1 in `HLD.md` §16). Run it before M4; it is the result most likely to change the design.
 2. **Bluetooth across Android, iOS and Windows** (spike S2) and **Tor onion hosting on a phone** (spike S3) are also unproven.
