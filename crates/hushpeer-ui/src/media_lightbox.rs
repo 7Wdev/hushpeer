@@ -437,6 +437,14 @@ pub fn render_media_lightbox_overlay(
                                     cur_pan_x,
                                     cur_pan_y,
                                 ));
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        if let Some(lb) = this.media_lightbox.as_mut() {
+                            if lb.dragging_pan.take().is_some() {
+                                cx.notify();
                             }
                         }
                     }))

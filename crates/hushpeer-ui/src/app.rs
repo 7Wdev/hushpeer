@@ -2970,6 +2970,96 @@ impl HushpeerApp {
         crate::frame_pace::request_vsync_frame(window, cx);
     }
 
+    /// Capture-phase window mouse listener active strictly while scrubbing a voice/video bar
+    /// or panning a zoomed lightbox image/video. Runs in `DispatchPhase::Capture` so releasing
+    /// over any child (`on_click`, `.occlude()`, buttons) or outside the window never leaves
+    /// a drag stuck to the cursor.
+    fn drag_capture_guard(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let is_scrubbing = self.active_scrub_drag.is_some();
+        let is_panning = self
+            .media_lightbox
+            .as_ref()
+            .is_some_and(|lb| lb.dragging_pan.is_some());
+        if !is_scrubbing && !is_panning {
+            return None;
+        }
+        let view = cx.entity().clone();
+        Some(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let v_move = view.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        if !event.dragging() {
+                            v_move.update(cx, |this, cx| {
+                                this.end_scrub_drag(cx);
+                                if let Some(lb) = this.media_lightbox.as_mut() {
+                                    if lb.dragging_pan.take().is_some() {
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                            return;
+                        }
+                        let pos = event.position;
+                        let handled = v_move.update(cx, |this, cx| {
+                            if this.active_scrub_drag.is_some() {
+                                this.update_scrub_drag(f32::from(pos.x), cx);
+                                true
+                            } else if let Some(lb) = this.media_lightbox.as_mut() {
+                                if let Some((sx, sy, px0, py0)) = lb.dragging_pan {
+                                    let max_pan = (lb.zoom - 1.0).max(0.0) * 340.0;
+                                    lb.pan_x = (px0 + f32::from(pos.x) - sx).clamp(-max_pan, max_pan);
+                                    lb.pan_y = (py0 + f32::from(pos.y) - sy).clamp(-max_pan, max_pan);
+                                    cx.notify();
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        });
+                        if handled {
+                            cx.stop_propagation();
+                        }
+                    });
+
+                    let v_up = view.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                            return;
+                        }
+                        let handled = v_up.update(cx, |this, cx| {
+                            let mut ended = false;
+                            if this.active_scrub_drag.take().is_some() {
+                                ended = true;
+                            }
+                            if let Some(lb) = this.media_lightbox.as_mut() {
+                                if lb.dragging_pan.take().is_some() {
+                                    ended = true;
+                                }
+                            }
+                            if ended {
+                                cx.notify();
+                            }
+                            ended
+                        });
+                        if handled {
+                            cx.stop_propagation();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+            .into_any_element(),
+        )
+    }
+
     /// The probe painted last in the window: records the frame's CPU time.
     fn perf_probe(&self) -> Option<AnyElement> {
         let run = self.perf_run.as_ref().filter(|run| !run.done)?;
@@ -3109,13 +3199,32 @@ impl Render for HushpeerApp {
                 .bg(root_bg)
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                     if this.active_scrub_drag.is_some() {
-                        this.update_scrub_drag(f32::from(e.position.x), cx);
+                        if e.dragging() {
+                            this.update_scrub_drag(f32::from(e.position.x), cx);
+                        } else {
+                            this.end_scrub_drag(cx);
+                        }
                     } else if let Some(lb) = this.media_lightbox.as_mut() {
                         if let Some((sx, sy, px0, py0)) = lb.dragging_pan {
-                            let max_pan = (lb.zoom - 1.0).max(0.0) * 340.0;
-                            lb.pan_x = (px0 + f32::from(e.position.x) - sx).clamp(-max_pan, max_pan);
-                            lb.pan_y = (py0 + f32::from(e.position.y) - sy).clamp(-max_pan, max_pan);
-                            cx.notify();
+                            if e.dragging() {
+                                let max_pan = (lb.zoom - 1.0).max(0.0) * 340.0;
+                                lb.pan_x = (px0 + f32::from(e.position.x) - sx).clamp(-max_pan, max_pan);
+                                lb.pan_y = (py0 + f32::from(e.position.y) - sy).clamp(-max_pan, max_pan);
+                                cx.notify();
+                            } else {
+                                lb.dragging_pan = None;
+                                cx.notify();
+                            }
+                        }
+                    }
+                }))
+                .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, cx| {
+                    if e.button == MouseButton::Left {
+                        this.end_scrub_drag(cx);
+                        if let Some(lb) = this.media_lightbox.as_mut() {
+                            if lb.dragging_pan.take().is_some() {
+                                cx.notify();
+                            }
                         }
                     }
                 }))
@@ -3276,6 +3385,7 @@ impl Render for HushpeerApp {
                 .child(render_forward_message_dialog(self, window, cx))
                 .child(render_read_receipts_dialog(self, cx))
                 .child(render_settings_dialog(self, window, cx))
+                .children(self.drag_capture_guard(cx))
                 .into_any_element();
         }
 
@@ -3346,13 +3456,32 @@ impl Render for HushpeerApp {
             .bg(root_bg)
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if this.active_scrub_drag.is_some() {
-                    this.update_scrub_drag(f32::from(e.position.x), cx);
+                    if e.dragging() {
+                        this.update_scrub_drag(f32::from(e.position.x), cx);
+                    } else {
+                        this.end_scrub_drag(cx);
+                    }
                 } else if let Some(lb) = this.media_lightbox.as_mut() {
                     if let Some((sx, sy, px0, py0)) = lb.dragging_pan {
-                        let max_pan = (lb.zoom - 1.0).max(0.0) * 340.0;
-                        lb.pan_x = (px0 + f32::from(e.position.x) - sx).clamp(-max_pan, max_pan);
-                        lb.pan_y = (py0 + f32::from(e.position.y) - sy).clamp(-max_pan, max_pan);
-                        cx.notify();
+                        if e.dragging() {
+                            let max_pan = (lb.zoom - 1.0).max(0.0) * 340.0;
+                            lb.pan_x = (px0 + f32::from(e.position.x) - sx).clamp(-max_pan, max_pan);
+                            lb.pan_y = (py0 + f32::from(e.position.y) - sy).clamp(-max_pan, max_pan);
+                            cx.notify();
+                        } else {
+                            lb.dragging_pan = None;
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, cx| {
+                if e.button == MouseButton::Left {
+                    this.end_scrub_drag(cx);
+                    if let Some(lb) = this.media_lightbox.as_mut() {
+                        if lb.dragging_pan.take().is_some() {
+                            cx.notify();
+                        }
                     }
                 }
             }))
@@ -3545,6 +3674,7 @@ impl Render for HushpeerApp {
         .child(render_forward_message_dialog(self, window, cx))
         .child(render_read_receipts_dialog(self, cx))
         .child(render_settings_dialog(self, window, cx))
+        .children(self.drag_capture_guard(cx))
         .children(self.perf_probe())
         .into_any_element()
     }
