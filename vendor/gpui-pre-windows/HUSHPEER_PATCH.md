@@ -80,6 +80,19 @@ right width (32.06 px for "سلام" at 16 px) and the first character at x = 65
   DirectWrite reports for infinite and finite boxes (`DWRITE-DIAG` lines).
 - `.github/workflows/windows-text.yml` runs this crate's tests on a GitHub Windows runner.
 
+## Fourth change: Google Rambler voice-wave blur & halftone HLSL shader (2026-12-01)
+
+Added a real-time DirectX 11 (`ps_4_1`) fragment shader (`rambler_wave_shader`) inside
+`src/shaders.hlsl` for the voice recording capsule. Activated exclusively when a `LinearGradient`
+quad carries a sentinel angle `<= -10000.0` (impossible for normal CSS gradients, zero ABI change):
+
+- `phase_time = -10000.0 - angle`, `voice_level = colors[0].percentage`, `band_low = colors[0].color.a`,
+  `band_high = colors[1].color.a`, and `style_mode = colors[1].percentage` (`0.0` dark capsule, `1.0`
+  light capsule, `2.0` outer atmospheric wave bloom).
+- Evaluates live 3-band microphone vocal lobes + multi-swell voice noise with a 9-tap spatial Gaussian
+  wave blur, smooth vertical optical Gaussian falloff, seamless bottom-arc pill corner glow, fine
+  45-degree shimmering halftone micro-dot texture, and Bayer 4x4 dithering at native display VSync Hz.
+
 ## Status
 
 Type-checked with `cargo check -p gpui-pre-windows --target x86_64-pc-windows-msvc --tests` on
