@@ -30,8 +30,8 @@ Get-NetFirewallRule -PolicyStore PersistentStore -Direction Inbound | Where-Obje
 ## Phone (Galaxy S25 Ultra)
 
 - Files under `/data/local/tmp/` (hp-cli, its data directories, and the logs). Each agent removes its own after each session. Check with `adb shell ls /data/local/tmp`.
-  - Implementor, M3: `hp-cli-m3`, `lan_test-m3`, `hpm3-data/`, `hpw-*`. To be removed at the end of the phone runs.
-- Stay awake (implementor, M3 Wi-Fi test): `svc power stayon true` during the run, so a doze does not stretch the outage. The test sets it back with `svc power stayon false`; if a run was interrupted, run that once (`adb shell svc power stayon false`).
+  - Implementor, M3: all removed on 2026-12-01 (`hp-cli-m3`, `lan_test-m3`, `hpm3-data/`, `hpw-*`, `hpsu-*`); checked with `ls`.
+- Stay awake: the M3 Wi-Fi test set `svc power stayon true` during the run; restored to 0 (the value before) on 2026-12-01 and checked with `settings get global stay_on_while_plugged_in`.
 - Wireless debugging: turned on by the owner. Turn it off when done.
 - Notifications posted by `tools/live/say.sh` (tags `hushpeer-*`). They are harmless; dismiss them.
 
