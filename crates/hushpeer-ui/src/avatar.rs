@@ -3,6 +3,7 @@
 use crate::theme_state::avatar_tone_colors;
 use gpui::{prelude::*, *};
 use gpui_kit_material::color::ColorRole;
+use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::shapes::polygon_path;
 use gpui_kit_material::theme::color;
@@ -21,9 +22,12 @@ static PHOTO_JASMINE: OnceLock<Arc<RenderImage>> = OnceLock::new();
 static PHOTO_ARIA: OnceLock<Arc<RenderImage>> = OnceLock::new();
 static PHOTO_ALEX: OnceLock<Arc<RenderImage>> = OnceLock::new();
 
+const MORPH_DIM: u32 = 96;
+
 static SHAPE_MASKS: OnceLock<Mutex<HashMap<(ShapeKind, u32), Arc<Vec<u8>>>>> = OnceLock::new();
 static SHAPED_PHOTOS: OnceLock<Mutex<HashMap<(&'static str, ShapeKind), Arc<RenderImage>>>> =
     OnceLock::new();
+static MORPH_BASE_BGRA: OnceLock<Mutex<HashMap<&'static str, Arc<Vec<u8>>>>> = OnceLock::new();
 
 fn decode_embedded_jpeg(bytes: &[u8]) -> Arc<RenderImage> {
     Image::from_bytes(ImageFormat::Jpeg, bytes.to_vec())
@@ -56,45 +60,49 @@ pub fn avatar_photo_for_initials(initials: &str) -> Option<Arc<RenderImage>> {
     }
 }
 
-/// Rasterizes an antialiased `dim x dim` alpha mask for any Material 3 Expressive `ShapeKind`
-/// using exact cubic flattening + 4x vertical supersampled analytical scanline coverage,
-/// matching `MaterialShape`'s centering and scale.
-fn shape_alpha_mask(shape: ShapeKind, dim: u32) -> Arc<Vec<u8>> {
-    let cache = SHAPE_MASKS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(existing) = cache.lock().unwrap().get(&(shape, dim)).cloned() {
-        return existing;
-    }
-
-    let cubics = shape.polygon().cubics();
+/// Rasterizes an antialiased `dim x dim` alpha mask for any closed cubic Bézier outline
+/// (either a resting `ShapeKind` polygon or an interpolated `Morph` frame) using exact cubic
+/// flattening + 4x vertical supersampled analytical scanline coverage, matching
+/// `MaterialShape`'s centering and scale.
+fn rasterize_outline_mask(each: impl Fn(&mut dyn FnMut([f32; 8])), dim: u32) -> Vec<u8> {
     let mut ctrl_min_x = f32::MAX;
     let mut ctrl_min_y = f32::MAX;
     let mut ctrl_max_x = f32::MIN;
     let mut ctrl_max_y = f32::MIN;
-    for c in cubics {
-        let p = c.points;
+    let mut cubic_count = 0usize;
+    each(&mut |p| {
+        cubic_count += 1;
         for i in (0..8).step_by(2) {
             ctrl_min_x = ctrl_min_x.min(p[i]);
             ctrl_min_y = ctrl_min_y.min(p[i + 1]);
             ctrl_max_x = ctrl_max_x.max(p[i]);
             ctrl_max_y = ctrl_max_y.max(p[i + 1]);
         }
+    });
+    let w = dim as usize;
+    let h = dim as usize;
+    if cubic_count == 0 || w == 0 || h == 0 {
+        return vec![0u8; w * h];
     }
+
     let mid_x = (ctrl_min_x + ctrl_max_x) * 0.5;
     let mid_y = (ctrl_min_y + ctrl_max_y) * 0.5;
 
     // Flatten each cubic into 12 sub-segments and measure actual curve span around `mid`.
     const SUBDIV: usize = 12;
-    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(cubics.len() * SUBDIV + 1);
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(cubic_count * SUBDIV + 1);
     let mut max_dx = 0.5_f32;
     let mut max_dy = 0.5_f32;
-    for (ci, c) in cubics.iter().enumerate() {
-        let [a0x, a0y, c0x, c0y, c1x, c1y, a1x, a1y] = c.points;
-        if ci == 0 {
+    let mut first = true;
+    each(&mut |p| {
+        let [a0x, a0y, c0x, c0y, c1x, c1y, a1x, a1y] = p;
+        if first {
             let dx = a0x - mid_x;
             let dy = a0y - mid_y;
             max_dx = max_dx.max(dx.abs());
             max_dy = max_dy.max(dy.abs());
             pts.push((dx, dy));
+            first = false;
         }
         for s in 1..=SUBDIV {
             let t = s as f32 / SUBDIV as f32;
@@ -111,7 +119,7 @@ fn shape_alpha_mask(shape: ShapeKind, dim: u32) -> Arc<Vec<u8>> {
             max_dy = max_dy.max(dy.abs());
             pts.push((dx, dy));
         }
-    }
+    });
 
     // Leave a 1px antialiasing safety margin around the perimeter so curved lobes never clip.
     let half_dim = dim as f32 * 0.5;
@@ -135,8 +143,6 @@ fn shape_alpha_mask(shape: ShapeKind, dim: u32) -> Arc<Vec<u8>> {
     }
 
     const SUB_Y: usize = 4;
-    let w = dim as usize;
-    let h = dim as usize;
     let mut mask = vec![0u8; w * h];
     let mut row_cov = vec![0.0_f32; w];
     let mut xs: Vec<f32> = Vec::with_capacity(32);
@@ -174,6 +180,22 @@ fn shape_alpha_mask(shape: ShapeKind, dim: u32) -> Arc<Vec<u8>> {
         }
     }
 
+    mask
+}
+
+fn shape_alpha_mask(shape: ShapeKind, dim: u32) -> Arc<Vec<u8>> {
+    let cache = SHAPE_MASKS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = cache.lock().unwrap().get(&(shape, dim)).cloned() {
+        return existing;
+    }
+    let mask = rasterize_outline_mask(
+        |visit| {
+            for c in shape.polygon().cubics() {
+                visit(c.points);
+            }
+        },
+        dim,
+    );
     let arc = Arc::new(mask);
     cache.lock().unwrap().insert((shape, dim), arc.clone());
     arc
@@ -240,6 +262,109 @@ fn adler32(data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
+fn build_masked_render_image(bgra: &[u8], mask: &[u8], dim: u32) -> Option<Arc<RenderImage>> {
+    let w_usize = dim as usize;
+    let h_usize = dim as usize;
+    if bgra.len() < w_usize * h_usize * 4 || mask.len() < w_usize * h_usize {
+        return None;
+    }
+    let mut scanlines = Vec::with_capacity((w_usize * 4 + 1) * h_usize);
+    for y in 0..h_usize {
+        scanlines.push(0); // PNG filter type 0 (None)
+        let row_pix = y * w_usize;
+        for x in 0..w_usize {
+            let p = row_pix + x;
+            let src = p * 4;
+            // Convert GPUI BGRA -> straight-alpha RGBA, keeping RGB intact on edge pixels
+            // so GPU bilinear filtering never introduces dark fringe artifacts.
+            scanlines.push(bgra[src + 2]);
+            scanlines.push(bgra[src + 1]);
+            scanlines.push(bgra[src]);
+            scanlines.push(mask[p]);
+        }
+    }
+    let png = encode_rgba_png(dim, dim, &scanlines);
+    Image::from_bytes(ImageFormat::Png, png)
+        .to_image_data(SvgRenderer::new(Arc::new(())))
+        .ok()
+}
+
+/// Returns a 2x2 box-filtered `96x96` BGRA copy of an avatar photo for ultra-fast (~0.2ms)
+/// display-Hz live Material Shape morph frames.
+fn morph_base_bgra(key: &'static str) -> Option<Arc<Vec<u8>>> {
+    let cache = MORPH_BASE_BGRA.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = cache.lock().unwrap().get(key).cloned() {
+        return Some(existing);
+    }
+
+    let base = avatar_photo_for_initials(key)?;
+    let src = base.as_bytes(0)?;
+    let size = base.size(0);
+    let sw = size.width.0 as usize;
+    let sh = size.height.0 as usize;
+    let dw = MORPH_DIM as usize;
+    let dh = MORPH_DIM as usize;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+
+    let mut dst = vec![0u8; dw * dh * 4];
+    if sw == dw * 2 && sh == dh * 2 {
+        for y in 0..dh {
+            let sy = y * 2;
+            for x in 0..dw {
+                let sx = x * 2;
+                let i00 = (sy * sw + sx) * 4;
+                let i10 = i00 + 4;
+                let i01 = ((sy + 1) * sw + sx) * 4;
+                let i11 = i01 + 4;
+                let di = (y * dw + x) * 4;
+                for c in 0..4 {
+                    let sum = src[i00 + c] as u32
+                        + src[i10 + c] as u32
+                        + src[i01 + c] as u32
+                        + src[i11 + c] as u32;
+                    dst[di + c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+    } else {
+        for y in 0..dh {
+            let sy = (y * sh / dh).min(sh - 1);
+            for x in 0..dw {
+                let sx = (x * sw / dw).min(sw - 1);
+                let si = (sy * sw + sx) * 4;
+                let di = (y * dw + x) * 4;
+                dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            }
+        }
+    }
+
+    let arc = Arc::new(dst);
+    cache.lock().unwrap().insert(key, arc.clone());
+    Some(arc)
+}
+
+/// Generates one live display-Hz morphed avatar `RenderImage` at `progress` between `from` and
+/// `to` (matching `MaterialShape`'s `Morph::for_each_cubic`, including spring overshoot).
+pub fn morphed_avatar_photo(
+    initials: &str,
+    from: ShapeKind,
+    to: ShapeKind,
+    progress: f32,
+) -> Option<Arc<RenderImage>> {
+    let key = canonical_photo_key(initials)?;
+    let bgra = morph_base_bgra(key)?;
+    let morph = from.morph_to(to);
+    let mask = rasterize_outline_mask(
+        |visit| {
+            morph.for_each_cubic(progress, |c| visit(c.points));
+        },
+        MORPH_DIM,
+    );
+    build_masked_render_image(&bgra, &mask, MORPH_DIM)
+}
+
 /// Returns the contact's profile photo cleanly masked to an exact Material 3 Expressive
 /// `ShapeKind` silhouette (cached forever as a zero-latency `Arc<RenderImage>`).
 pub fn shaped_avatar_photo(initials: &str, shape: ShapeKind) -> Option<Arc<RenderImage>> {
@@ -259,40 +384,23 @@ pub fn shaped_avatar_photo(initials: &str, shape: ShapeKind) -> Option<Arc<Rende
     }
 
     let mask = shape_alpha_mask(shape, w);
-    let w_usize = w as usize;
-    let h_usize = h as usize;
-    let mut scanlines = Vec::with_capacity((w_usize * 4 + 1) * h_usize);
-    for y in 0..h_usize {
-        scanlines.push(0); // PNG filter type 0 (None)
-        let row_pix = y * w_usize;
-        for x in 0..w_usize {
-            let p = row_pix + x;
-            let src = p * 4;
-            // Convert GPUI BGRA -> straight-alpha RGBA, keeping RGB intact on edge pixels
-            // so GPU bilinear filtering never introduces dark fringe artifacts.
-            scanlines.push(bgra[src + 2]);
-            scanlines.push(bgra[src + 1]);
-            scanlines.push(bgra[src]);
-            scanlines.push(mask[p]);
-        }
-    }
-
-    let png = encode_rgba_png(w, h, &scanlines);
-    let shaped = Image::from_bytes(ImageFormat::Png, png)
-        .to_image_data(SvgRenderer::new(Arc::new(())))
-        .ok()?;
+    let shaped = build_masked_render_image(bgra, &mask, w)?;
     cache.lock().unwrap().insert((key, shape), shaped.clone());
     Some(shaped)
 }
 
-/// Synchronously pre-decodes all embedded profile photos and initial Material-Shape masks at
-/// app startup (~8ms total) so every avatar renders immediately on Frame 0 with zero lag.
+/// Synchronously pre-decodes all embedded profile photos, morph bases, and initial
+/// Material-Shape masks at app startup (~10ms total) so every avatar renders immediately
+/// on Frame 0 and morphs with zero hitch on first click.
 pub fn prewarm_avatars() {
     for key in ["EV", "MC", "JK", "AP", "AX"] {
         let _ = avatar_photo_for_initials(key);
+        let _ = morph_base_bgra(key);
     }
-    for shape in CONSTELLATION_SHAPES {
+    for (idx, shape) in CONSTELLATION_SHAPES.into_iter().enumerate() {
         let _ = shape_alpha_mask(shape, 192);
+        let next = CONSTELLATION_SHAPES[(idx + 1) % CONSTELLATION_SHAPES.len()];
+        let _ = shape.morph_to(next);
     }
     // Pre-build the default resting/intro shaped slots (`s0 = Cookie9Sided`, `s4 = Flower`)
     // for all photo contacts so opening any group chat has 0.0ms first-frame decode latency.
@@ -411,6 +519,166 @@ pub fn render_tonal_avatar(
         .child(label)
 }
 
+const MORPH_HISTORY: usize = 8;
+
+struct MorphPhotoState {
+    kinds: [ShapeKind; MORPH_HISTORY],
+    generation: usize,
+    active_frame: Option<Arc<RenderImage>>,
+    retire_frame: Option<Arc<RenderImage>>,
+    last_key: Option<(ShapeKind, ShapeKind, i32)>,
+}
+
+impl MorphPhotoState {
+    fn new(kind: ShapeKind) -> Self {
+        Self {
+            kinds: [kind; MORPH_HISTORY],
+            generation: 0,
+            active_frame: None,
+            retire_frame: None,
+            last_key: None,
+        }
+    }
+
+    fn current(&self) -> ShapeKind {
+        self.kinds[self.generation % MORPH_HISTORY]
+    }
+
+    fn advance(&mut self, kind: ShapeKind) -> usize {
+        if self.current() != kind {
+            self.generation += 1;
+            self.kinds[self.generation % MORPH_HISTORY] = kind;
+        }
+        self.generation
+    }
+
+    fn resolve_frame(&self, shown: f32) -> (ShapeKind, ShapeKind, f32) {
+        if self.generation == 0 {
+            let k = self.current();
+            return (k, k, 1.0);
+        }
+        let oldest = self.generation.saturating_sub(MORPH_HISTORY - 1);
+        let last = (shown.ceil().max(0.0) as usize).clamp(oldest + 1, self.generation);
+        let progress = shown - (last - 1) as f32;
+        let from = self.kinds[(last - 1) % MORPH_HISTORY];
+        let to = self.kinds[last % MORPH_HISTORY];
+        let clamped = if last == oldest + 1 {
+            progress.max(0.0)
+        } else {
+            progress
+        };
+        (from, to, clamped)
+    }
+}
+
+/// Display-Hz spring-morphing Material-Shape-masked profile photo synchronized lock-step
+/// with `MaterialShape::animated(true)` (`MotionToken::DefaultSpatial`), with safe 1-frame-
+/// delayed GPU atlas eviction so repeated morphs leak zero atlas memory.
+#[derive(IntoElement)]
+struct MorphingShapedAvatar {
+    id: ElementId,
+    initials: &'static str,
+    shape: ShapeKind,
+    size_px: f32,
+}
+
+impl MorphingShapedAvatar {
+    fn new(id: impl Into<ElementId>, initials: &'static str, shape: ShapeKind, size_px: f32) -> Self {
+        Self {
+            id: id.into(),
+            initials,
+            shape,
+            size_px,
+        }
+    }
+}
+
+impl RenderOnce for MorphingShapedAvatar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(
+            (self.id.clone(), self.initials),
+            cx,
+            |_, _| MorphPhotoState::new(self.shape),
+        );
+
+        let generation = {
+            let held = state.read(cx);
+            if held.current() == self.shape {
+                held.generation
+            } else {
+                state.update(cx, |s, _| s.advance(self.shape))
+            }
+        };
+
+        let shown = motion::token_value(
+            (self.id.clone(), self.initials),
+            generation as f32,
+            MotionToken::DefaultSpatial,
+            window,
+            cx,
+        );
+
+        let (from, to, progress) = state.read(cx).resolve_frame(shown);
+        let settled = from == to
+            || ((shown - generation as f32).abs() < 0.004 && (progress - 1.0).abs() < 0.004);
+
+        let image = if settled {
+            // Drop any finished transient morph frames cleanly from the GPU sprite atlas.
+            let mut to_drop: [Option<Arc<RenderImage>>; 2] = [None, None];
+            let needs_cleanup = {
+                let s = state.read(cx);
+                s.active_frame.is_some() || s.retire_frame.is_some()
+            };
+            if needs_cleanup {
+                state.update(cx, |s, _| {
+                    to_drop[0] = s.retire_frame.take();
+                    to_drop[1] = s.active_frame.take();
+                    s.last_key = None;
+                });
+                for img_opt in to_drop.into_iter().flatten() {
+                    let _ = window.drop_image(img_opt);
+                }
+            }
+            shaped_avatar_photo(self.initials, to)
+        } else {
+            let q = (progress * 240.0).round() as i32;
+            let frame_key = (from, to, q);
+            let cached_same = {
+                let s = state.read(cx);
+                if s.last_key == Some(frame_key) {
+                    s.active_frame.clone()
+                } else {
+                    None
+                }
+            };
+            if let Some(existing) = cached_same {
+                Some(existing)
+            } else if let Some(fresh) = morphed_avatar_photo(self.initials, from, to, progress) {
+                let retired = state.update(cx, |s, _| {
+                    let drop_now = s.retire_frame.take();
+                    s.retire_frame = s.active_frame.replace(fresh.clone());
+                    s.last_key = Some(frame_key);
+                    drop_now
+                });
+                if let Some(old) = retired {
+                    let _ = window.drop_image(old);
+                }
+                Some(fresh)
+            } else {
+                shaped_avatar_photo(self.initials, to)
+            }
+        };
+
+        div()
+            .relative()
+            .flex_shrink_0()
+            .size(px(self.size_px))
+            .when_some(image, |d, photo| {
+                d.child(img(photo).size_full().object_fit(ObjectFit::Contain))
+            })
+    }
+}
+
 fn shape_monogram_badge(
     id: impl Into<ElementId>,
     shape: ShapeKind,
@@ -418,14 +686,10 @@ fn shape_monogram_badge(
     bg_role: ColorRole,
     fg_role: ColorRole,
     text: Option<SharedString>,
-) -> Div {
+) -> AnyElement {
     if let Some(ref initials) = text {
-        if let Some(photo) = shaped_avatar_photo(initials.as_ref(), shape) {
-            return div()
-                .relative()
-                .flex_shrink_0()
-                .size(px(size_px))
-                .child(img(photo).size_full().object_fit(ObjectFit::Contain));
+        if let Some(key) = canonical_photo_key(initials.as_ref()) {
+            return MorphingShapedAvatar::new(id, key, shape, size_px).into_any_element();
         }
     }
 
@@ -454,6 +718,7 @@ fn shape_monogram_badge(
                     .child(label),
             )
         })
+        .into_any_element()
 }
 
 /// 2x2 expressive mini collage badge for group chats in the sidebar.
@@ -1233,6 +1498,19 @@ mod tests {
                 &base_b[center_off..center_off + 3],
                 "shaped BGRA channels must match base photo exactly for {shape:?}"
             );
+        }
+
+        // Verify live mid-morph & spring-overshoot photo rasterization
+        for p in [0.0_f32, 0.25, 0.5, 0.75, 1.0, 1.08] {
+            let morphed = morphed_avatar_photo("JK", ShapeKind::Cookie9Sided, ShapeKind::Sunny, p)
+                .expect("morphed avatar frame must build");
+            let sz = morphed.size(0);
+            assert_eq!(sz.width.0, MORPH_DIM as i32);
+            assert_eq!(sz.height.0, MORPH_DIM as i32);
+            let mb = morphed.as_bytes(0).unwrap();
+            assert_eq!(mb[3], 0, "corner pixel at morph progress {p} should be transparent");
+            let mid = ((MORPH_DIM as usize / 2) * MORPH_DIM as usize + (MORPH_DIM as usize / 2)) * 4;
+            assert_eq!(mb[mid + 3], 255, "center pixel at morph progress {p} should be opaque");
         }
     }
 }

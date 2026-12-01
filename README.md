@@ -30,18 +30,19 @@ Most messengers still depend on company-owned servers to store your account, loo
 
 ---
 
-## How Hushpeer Connects (Mesh + Mixnet + P2P + Tor)
+## How Hushpeer Connects (One Unified Peer Mesh)
 
-Instead of relying on a single server, Hushpeer combines **four complementary network paths** into one seamless layer. You never have to pick a mode manually — your device automatically chooses the best available private route and upgrades to a faster path mid-conversation without dropping your chat or call.
+Instead of separate modes or company-run servers, **every Hushpeer device is a peer node in one unified network**. Each hop between two devices automatically uses whichever link is available right now — and a single message can even **chain multiple link types together** on its way to your friend:
 
 <p align="center">
-  <img src="assets/hybrid-network.svg" alt="Hushpeer Hybrid Mesh, Mixnet, Direct P2P, and Tor Network Illustration" width="100%" />
+  <img src="assets/hybrid-network.svg" alt="Hushpeer Unified Peer-to-Peer Mesh, Mixnet, Direct P2P, and Tor Network Illustration" width="100%" />
 </p>
 
-1. **Offline & Nearby Mesh** — When there's no internet (concerts, flights, outages, or rural areas), devices pass fixed-size sealed packets over **Bluetooth LE, Wi-Fi Aware, and local Wi-Fi**. Friends' devices also act automatically as mutual encrypted mailboxes so offline messages wait safely until your friend reconnects.
-2. **Adaptive Onion Mixnet** — Over the internet, chats and media travel through **3 encrypted onion hops** with subtle random delays (and cover traffic when plugged in on Wi-Fi) so outside observers can't easily correlate who is messaging whom or when.
-3. **Direct Peer-to-Peer Fast Lane** — For live voice & video calls or large media transfers, Hushpeer establishes direct encrypted peer-to-peer links (via public DHT discovery and NAT traversal) with zero artificial delay, seamlessly upgrading from slower links whenever a faster one appears.
-4. **Built-in Tor Bridge Fallback** — On strict firewalls or censored networks where direct or peer-relayed routes are blocked, Hushpeer automatically bridges over **Tor** so your conversations stay reachable.
+- **Offline Radio Mesh → Internet Bridge** — Have no signal at a concert, underground, or during an outage? Your phone passes tiny fixed-size encrypted bundles over **Bluetooth LE or Wi-Fi Aware** to any nearby Hushpeer device. As soon as a carrier walks into Wi-Fi or cellular coverage, that gateway node seamlessly bridges the sealed packet onto the internet without ever knowing who sent it or what's inside.
+- **3-Hop Adaptive Onion Mixnet** — Over the internet, chats and media hop through **3 peer relay nodes** with subtle random delays (and cover traffic when plugged in on Wi-Fi) so no single relay or network observer can link who is talking to whom or when.
+- **Mutual Offline Mailboxes** — Your friends' devices automatically act as mutual encrypted mailboxes for one another (zero prompts, zero servers). Even if both you and your friend are never online at the same moment, sealed messages wait safely at their mailboxes and anchors until their device comes back online or passes nearby over Bluetooth.
+- **Direct Peer-to-Peer Fast Lane & Seamless Upgrades** — For live voice/video calls or large media transfers, devices discover each other via the public DHT and punch directly through NAT with encrypted **QUIC** — even upgrading seamlessly mid-call from a slower relayed or local path without dropping audio or video.
+- **Automatic Tor Bridge Fallback** — Whenever a strict firewall or censored network blocks direct UDP/QUIC connections, Hushpeer automatically bridges over **built-in Tor (Arti)** right back into the mesh or directly to your friend.
 
 ---
 
