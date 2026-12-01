@@ -102,8 +102,8 @@ Run through the friend-test channel (GitHub issue #1; `docs/testing/friend-inter
 | Side | Succeeded | Time to the peer's ack: median / p95 / min / max | Address learned from the DHT |
 |---|---|---|---|
 | a (owner) | **17/20** | 5.86 / 8.27 / 4.96 / 8.27 s | 11/20, median 6.88 s |
-| b (friend) | (posted on the issue) | | |
+| b (friend) | **20/20** | 3.10 / 5.54 / 1.64 / 5.54 s | 20/20 via `get_peers`, median 2.56 s, p95 3.61 s |
 
-- The 3 failures were attempts 4, 6 and 8. In each, both addresses were learned and probes arrived, but the handshake did not complete in the window.
+- **The two sides disagree.** Side b got the peer's ack in all 20 windows; side a in 17. In side a's 3 failures (attempts 4, 6 and 8), a learned b's address and received b's probes, but never registered an ack. So the path was open in 20 of 20 windows from b's side, and the gap is a lost or late ack on a's side in the spike's simple ack exchange. M4's real race (QUIC with retransmission) should close it; Phase 2 measures that.
 - The HLD §16 M4 gate (tier 4 ≤ 40 s) is met with a wide margin.
 - The mobile cases (home ↔ mobile, mobile ↔ mobile) are still not measured.
