@@ -1,0 +1,28 @@
+[package]
+name = "hp-node-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Outside the main workspace (M2 spec §9.3).
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hp-node = { path = ".." }
+hp-wire = { path = "../../hp-wire" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "preview_html"
+path = "fuzz_targets/preview_html.rs"
+test = false
+doc = false
+bench = false

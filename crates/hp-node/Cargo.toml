@@ -10,6 +10,8 @@ publish = false
 default = []
 # Test-only: the link tap (M3 spec §2.8).
 tap = ["hp-link/tap"]
+# Test-only: stop the engine dead at a persist point (M3 spec §10.7; tests/crash.rs).
+crash-points = []
 
 [dependencies]
 hp-wire = { workspace = true }
@@ -29,3 +31,7 @@ webpki-roots = { workspace = true }
 [dev-dependencies]
 hp-crypto = { workspace = true, features = ["test-rng"] }
 hp-store = { workspace = true, features = ["insecure-plain-for-tests"] }
+
+[[test]]
+name = "crash"
+required-features = ["crash-points"]

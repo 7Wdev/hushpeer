@@ -101,7 +101,7 @@ fn event(e: &Event) -> Value {
         Event::LinkStateChanged { lan_links } => json!({"ev": "LinkStateChanged", "lan_links": lan_links}),
         Event::ContributionChanged { level, reason } => json!({"ev": "ContributionChanged", "level": format!("{level:?}"), "reason": reason}),
         Event::Error { command, kind, detail } => json!({"ev": "Error", "command": command, "kind": format!("{kind:?}"), "detail": detail}),
-        Event::Stats { outbox, built, flow_sent } => json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent}),
+        Event::Stats { outbox, built, flow_sent, commits, busy_us } => json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent, "commits": commits, "busy_us": busy_us}),
         Event::Stopped => json!({"ev": "Stopped"}),
         other => json!({"ev": format!("{other:?}")}),
     }

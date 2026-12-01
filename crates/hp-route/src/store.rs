@@ -58,6 +58,9 @@ pub struct Held {
     /// E2: received from a radio neighbour while this device is online; terminal on radio
     /// (oracle exchange and case D to its own recipient only).
     pub via_gateway: bool,
+    /// M4: an own bundle not yet sent on any link (since it was handed to the router). No peer
+    /// can hold it, so a summary Bloom hit for it is a false positive.
+    pub unsent: bool,
 }
 
 impl Held {

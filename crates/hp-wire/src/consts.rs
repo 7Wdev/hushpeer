@@ -311,6 +311,11 @@ pub const ACK_PUSH_MAX: u32 = 64;
 pub const ACK_GOSSIP_MAX: u32 = 20_000;
 /// Bundle ids in one `GatewayIds` message (M2 run-2 answer F1).
 pub const GATEWAY_IDS_MAX: u32 = 64;
+/// Version of the route channel, the first byte of `Hello` (M4 §7.1: 2 adds `Refused`).
+pub const ROUTE_VERSION: u8 = 2;
+/// M4 §7.1: at most this many ids in one `Refused` message, sent at most every `REFUSED_BATCH`.
+pub const REFUSED_MAX: u32 = 60;
+pub const REFUSED_BATCH: Duration = Duration::from_millis(200);
 /// Bundle ids in a summary vector (M2 §3.6).
 pub const SUMMARY_MAX: u32 = 2_000;
 /// How long a released bundle_id stays listed in the summary vector, seconds (M2 scale answer G1).
