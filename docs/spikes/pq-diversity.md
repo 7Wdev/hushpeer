@@ -274,3 +274,16 @@ Sources (secondary; the primary text was not read):
    - **Constants:** `PREKEY` sizes and an `HQC_REKEY_EPOCHS = 30` would be new §17 constants.
    - **Relay quota:** the reserved-tag quota then holds 10 requests, not 18. The owner may want to raise it.
 5. **TLS has no HQC group**, so QUIC links stay lattice + X25519 under both options.
+
+## Owner decision (2026-12-01)
+
+**Option B is adopted:**
+- HQC-128, as an X-Wing+HQC combined KEM, on the signed prekey and the invite prekey;
+- an HQC rekey of the Braid every 30 epochs;
+- SLH-DSA-SHA2-128s as a third signature on the AIK.
+
+Two things come before building:
+- a constant-time review of `hqc-kem`, because its ARM carry-less multiply is not access-uniform;
+- the phone timings.
+
+It is scheduled as its own milestone right after M4 (call it M4c, the crypto diversity milestone), so it does not collide with the M4 work in `hp-session` and `hp-identity`.
