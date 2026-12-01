@@ -74,6 +74,9 @@ struct DirectXResources {
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
+    // Hushpeer patch: lazy GPU framebuffer snapshot texture for real backdrop Gaussian blur quads
+    backdrop_texture: Option<ID3D11Texture2D>,
+    backdrop_srv: Option<ID3D11ShaderResourceView>,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -96,6 +99,8 @@ struct DirectXGlobalElements {
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
+    // Hushpeer patch: clamp-to-edge linear sampler for real backdrop Gaussian blur
+    backdrop_sampler: Option<ID3D11SamplerState>,
 }
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
@@ -417,7 +422,7 @@ impl DirectXRenderer {
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
+                    self.draw_quads(&scene.quads, range.start, range.len())
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -583,6 +588,8 @@ impl DirectXRenderer {
         let resources = self.resources.as_mut().context("resources missing")?;
         resources.render_target.take();
         resources.render_target_view.take();
+        resources.backdrop_texture.take();
+        resources.backdrop_srv.take();
 
         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
         // The app might have moved to a monitor that's attached to a different graphics device.
@@ -716,20 +723,169 @@ impl DirectXRenderer {
         )
     }
 
-    fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
-        if len == 0 {
+    fn ensure_backdrop_texture(&mut self) -> Result<()> {
+        let resources = self.resources.as_mut().context("resources missing")?;
+        if resources.backdrop_texture.is_some() && resources.backdrop_srv.is_some() {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.quad_pipeline.draw_range(
-            &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            start as u32,
-            len as u32,
-        )
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: self.width.max(1),
+            Height: self.height.max(1),
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: RENDER_TARGET_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        unsafe { devices.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+            .context("Creating backdrop blur snapshot texture")?;
+        let tex = tex.context("backdrop texture missing")?;
+        let mut srv = None;
+        unsafe {
+            devices
+                .device
+                .CreateShaderResourceView(&tex, None, Some(&mut srv))
+        }
+        .context("Creating backdrop blur SRV")?;
+        resources.backdrop_texture = Some(tex);
+        resources.backdrop_srv = srv;
+        Ok(())
+    }
+
+    fn draw_quads(&mut self, quads: &[Quad], start: usize, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = start + len;
+        let has_blur = quads[start..end]
+            .iter()
+            .any(|q| backdrop_blur_radius(&q.background).is_some());
+        if !has_blur {
+            let devices = self.devices.as_ref().context("devices missing")?;
+            return self.pipelines.quad_pipeline.draw_range(
+                &devices.device_context,
+                self.globals
+                    .batch_params_buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                start as u32,
+                len as u32,
+            );
+        }
+
+        // Hushpeer patch: split batch around backdrop-blur quads so each blur run snapshots
+        // only the padded framebuffer region right beneath it via GPU-local CopySubresourceRegion.
+        let mut i = start;
+        while i < end {
+            let is_blur = backdrop_blur_radius(&quads[i].background).is_some();
+            let run_start = i;
+            let mut max_radius = 0.0f32;
+            while i < end {
+                let r_opt = backdrop_blur_radius(&quads[i].background);
+                if r_opt.is_some() != is_blur {
+                    break;
+                }
+                if let Some(r) = r_opt {
+                    max_radius = max_radius.max(r);
+                }
+                i += 1;
+            }
+            let run_len = i - run_start;
+            if !is_blur {
+                let devices = self.devices.as_ref().context("devices missing")?;
+                self.pipelines.quad_pipeline.draw_range(
+                    &devices.device_context,
+                    self.globals
+                        .batch_params_buffer
+                        .as_ref()
+                        .context("batch params buffer missing")?,
+                    run_start as u32,
+                    run_len as u32,
+                )?;
+            } else {
+                self.ensure_backdrop_texture()?;
+                let pad = max_radius.ceil() as i32 + 4;
+                let max_w = self.width as i32;
+                let max_h = self.height as i32;
+                let mut min_x = max_w;
+                let mut min_y = max_h;
+                let mut max_x = 0i32;
+                let mut max_y = 0i32;
+                for q in &quads[run_start..i] {
+                    let x0 = q.bounds.origin.x.as_f32().floor() as i32 - pad;
+                    let y0 = q.bounds.origin.y.as_f32().floor() as i32 - pad;
+                    let x1 =
+                        (q.bounds.origin.x.as_f32() + q.bounds.size.width.as_f32()).ceil() as i32
+                            + pad;
+                    let y1 =
+                        (q.bounds.origin.y.as_f32() + q.bounds.size.height.as_f32()).ceil() as i32
+                            + pad;
+                    min_x = min_x.min(x0);
+                    min_y = min_y.min(y0);
+                    max_x = max_x.max(x1);
+                    max_y = max_y.max(y1);
+                }
+                let left = min_x.clamp(0, max_w) as u32;
+                let top = min_y.clamp(0, max_h) as u32;
+                let right = max_x.clamp(0, max_w) as u32;
+                let bottom = max_y.clamp(0, max_h) as u32;
+
+                let devices = self.devices.as_ref().context("devices missing")?;
+                let resources = self.resources.as_ref().context("resources missing")?;
+                if left < right && top < bottom {
+                    if let (Some(rt), Some(backdrop_tex)) = (
+                        resources.render_target.as_ref(),
+                        resources.backdrop_texture.as_ref(),
+                    ) {
+                        let src_box = D3D11_BOX {
+                            left,
+                            top,
+                            front: 0,
+                            right,
+                            bottom,
+                            back: 1,
+                        };
+                        unsafe {
+                            devices.device_context.CopySubresourceRegion(
+                                backdrop_tex,
+                                0,
+                                left,
+                                top,
+                                0,
+                                rt,
+                                0,
+                                Some(&src_box),
+                            );
+                        }
+                    }
+                }
+                self.pipelines.quad_pipeline.draw_range_with_texture(
+                    &devices.device_context,
+                    slice::from_ref(&resources.backdrop_srv),
+                    self.globals
+                        .batch_params_buffer
+                        .as_ref()
+                        .context("batch params buffer missing")?,
+                    slice::from_ref(&self.globals.backdrop_sampler),
+                    run_start as u32,
+                    run_len as u32,
+                )?;
+                unsafe {
+                    devices
+                        .device_context
+                        .PSSetShaderResources(0, Some(&[None]));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn draw_paths(&mut self, tile_range: Range<usize>) -> Result<()> {
@@ -933,6 +1089,8 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
+            backdrop_texture: None,
+            backdrop_srv: None,
             viewport,
         })
     }
@@ -955,6 +1113,8 @@ impl DirectXResources {
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
+        self.backdrop_texture = None;
+        self.backdrop_srv = None;
         self.viewport = viewport;
         Ok(())
     }
@@ -1076,11 +1236,55 @@ impl DirectXGlobalElements {
             output
         };
 
+        let backdrop_sampler = unsafe {
+            let desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: D3D11_FLOAT32_MAX,
+            };
+            let mut output = None;
+            device.CreateSamplerState(&desc, Some(&mut output))?;
+            output
+        };
+
         Ok(Self {
             global_params_buffer,
             batch_params_buffer,
             sampler,
+            backdrop_sampler,
         })
+    }
+}
+
+/// Hushpeer patch: mirror of `gpui::Background`'s `#[repr(C)]` GPU layout for detecting
+/// backdrop-blur quads (`tag == LinearGradient` and `angle <= -20000.0`).
+#[repr(C)]
+struct RawBackground {
+    tag: u32,
+    color_space: u32,
+    solid: [f32; 4],
+    gradient_angle_or_pattern_height: f32,
+    colors: [[f32; 5]; 2],
+    pad: u32,
+}
+
+#[inline]
+fn backdrop_blur_radius(bg: &Background) -> Option<f32> {
+    const {
+        assert!(std::mem::size_of::<RawBackground>() == std::mem::size_of::<Background>());
+    }
+    let raw = unsafe { &*(bg as *const Background as *const RawBackground) };
+    if raw.tag == 1 && raw.gradient_angle_or_pattern_height <= -20000.0 {
+        Some((-20000.0 - raw.gradient_angle_or_pattern_height).clamp(2.0, 48.0))
+    } else {
+        None
     }
 }
 
