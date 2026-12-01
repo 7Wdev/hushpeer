@@ -47,6 +47,16 @@ enum Sub {
         /// Tests only: fixed port of the first link identity.
         #[arg(long, default_value_t = 0)]
         port: u16,
+        /// M4: join the internet overlay (DHT presence, the race; a UPnP port mapping unless
+        /// --no-portmap). With --no-discovery the node has no LAN shortcut at all.
+        #[arg(long)]
+        internet: bool,
+        /// M4: no UPnP port mapping.
+        #[arg(long)]
+        no_portmap: bool,
+        /// M4: fixed port of the internet (DHT) socket.
+        #[arg(long, default_value_t = 0)]
+        net_port: u16,
     },
 }
 
@@ -183,7 +193,7 @@ fn out(v: &Value) {
 
 fn main() {
     let cli = Cli::parse();
-    let Sub::Run { dir, passphrase_file, passphrase_stdin, mobile, sim_power, peer, no_discovery, port } = cli.cmd;
+    let Sub::Run { dir, passphrase_file, passphrase_stdin, mobile, sim_power, peer, no_discovery, port, internet, no_portmap, net_port } = cli.cmd;
     let passphrase = match (passphrase_file, passphrase_stdin) {
         (Some(f), _) => match std::fs::read_to_string(&f) {
             Ok(p) => p.trim_end_matches(['\r', '\n']).to_string(),
@@ -211,7 +221,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let opts = NodeOptions { dir, passphrase, mobile, power, peers: peer, discovery: !no_discovery, port, label: String::new() };
+    let internet = internet.then(|| hp_api::InternetConfig { portmap: !no_portmap, port: net_port, ..Default::default() });
+    let opts = NodeOptions { dir, passphrase, mobile, power, peers: peer, discovery: !no_discovery, port, label: String::new(), internet };
     let (tx, mut rx) = match hp_api::start(opts) {
         Ok(x) => x,
         Err(e) => {

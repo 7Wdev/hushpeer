@@ -19,6 +19,7 @@ Brief: `docs/briefs/M4-net.md`. Spike: `docs/spikes/dht-punch.md` (S1, accepted)
 | N6 | HLD §7.4 tier 5 "a flow through a publicly reachable Hushpeer device" | A relayed leg is an **end-to-end QUIC connection whose masked datagrams are carried inside one QUIC stream** of each of the two anchor links (§4.6). The anchor sees only opaque 1 252 B datagrams. | The M-frame link cannot carry a 1 252 B datagram in a 1 024 B frame. A stream needs no extra framing because every datagram is 1 252 B. |
 | N7 | HLD §7.4 holding "the anchor verifies request work and evicts the lowest work level first" | An anchor **cannot** see request work: a request travels as 13 sealed fragments. Anchors evict reserved-tag holds by **postage bits, then age**. Work is verified on the inviter's device (M1). See ⚑Q2. | The bundles are sealed end to end. |
 | N8 | `docs/spec/M3-link-node-api.md` §2.2 `LinkKind` | `LinkKind` gains `Internet` and `PeerRelay` (§2.3); frames and the router are unchanged. | M3 had only `Lan`. |
+| N9 (C2, amends N2) | §3.2 presence contents "the mapped port only if §3.4 verified it"; §4.1 tier 2 | A port mapping is published as **"mapped, unverified"** when all three hold: the UPnP mapping succeeded; the gateway's external IPv4 equals the DHT reflexive address; and that address is not in 100.64/10 or RFC 1918. Tier 2 dials verified candidates first, then unverified ones. M0's presence layout has no spare flag (the decoder rejects reserved bits), so in M4 a published `mapped_port` **means unverified**; no wire change. A successful inbound QUIC handshake on the mapped port, from a peer that dialed it, is verification evidence for that port, but **not** for the relay role, which still needs a probe-verified Reachable (§3.4, §4.2). | The probe protocol needs a third peer (P1); a two-device home test cannot verify. Orchestrator decision, 2026-12-01. |
 
 ### 0.2 Decisions of the brief recorded here (not reopened)
 
@@ -495,7 +496,19 @@ These stay in the report as "not measured" until a network exists. The sim resul
    - Flag `m4_refusal_signal`, on, pinned.
    - Router test: within 25 s, 100/100 bundles reach the receiver with the signal and 64/100 without.
    - A1 is unchanged (98.0 / 99.1 / 99.5 % at 28.4 / 30.0 / 24.4 tx): the simulator has no token refusals.
-   - Loopback p95 (`hp-api` bench, 100 each way at 20 msg/s): 4.83 s (M3: 5.5 s). The PC↔phone LAN p95 (M3: 24–29 s) is to be measured with the phone.
+   - Loopback p95 (`hp-api` bench, 100 each way at 20 msg/s): 4.83 s (M3: 5.5 s).
+   - **PC↔phone LAN (2026-12-01, `tools/phone/pcphone.py`, 100 messages each way, 2 runs per variant; both ends built from c2c0e40, "off" with `m4_refusal_signal` false on both ends):**
+
+     | variant | PC→phone p50 / p95 / max | phone→PC p50 / p95 / max |
+     |---|---|---|
+     | signal on, run 1 | 2.73 / **7.39** / 8.42 s | 0.45 / **3.53** / 4.98 s |
+     | signal on, run 2 | 3.20 / **8.64** / 9.36 s | 0.85 / **4.44** / 5.10 s |
+     | signal off, run 1 | 4.39 / 8.40 / 28.59 s | 0.46 / 27.19 / 28.50 s |
+     | signal off, run 2 | 2.32 / 28.63 / 29.68 s | 0.57 / 25.34 / 84.15 s |
+
+     - Every run: 100/100 each way, 0 duplicates, graph order equals send order on both sides; contact 5.3–7.8 s.
+     - "Off" reproduces M3's 24–29 s tail. "On" brings p95 to 3.5–8.6 s and the maximum to 9.4 s.
+     - Token-bucket refusals per run were similar (34–59), so the gain comes from re-offering refused bundles, not from fewer refusals.
 2. **"Sendable but not queued" (§7.2).**
    - Reproduced with a detector over the 5 s diagnostics: a link where held bundles are sendable while every queue is empty, in two consecutive samples.
    - One cause found: a relay that **resumed from Paused** did not re-decide what had become sendable while it was paused (a peer's interest that arrived during the pause), so those bundles waited for the next plan (≤ 30 s).
@@ -557,3 +570,40 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
    - Peak held+parked per node: 21 / 60 / 32 (C1: 21 / 60 / 31).
    - Full `two_nodes` suite **20/20**; C's request through B 8.8–40.4 s after B resumed.
    - Clippy is clean on all `hp-*` crates. The temporary id trace is removed.
+
+### 14.2 Race tiers 1–2, the internet node, attach (2026-12-01)
+
+- **`hp-link`:**
+  - `LinkKind::{Lan, Internet, PeerRelay}`; `LinkEvent::Up` carries `kind`.
+  - `ManagerHandle::attach(link, kind, own_node_key)`. Attached links get a sentinel generation: LAN rotation neither re-homes nor retires them. Duplicates resolve by the M3 rule, using the internet endpoint's own instance name.
+  - Test `attached_internet_link_carries_frames_and_survives_rotation`.
+- **`hp-net::race`:** the pure planner for tiers 1–2.
+  - Tier 1 (last known) and IPv6 candidates are dialed at once. N9 "mapped, unverified" ports are dialed only after the rest of the round failed, or at once if there is nothing else.
+  - Failed rounds back off from `LEG_REPROBE` to `LEG_REPROBE_MAX`. A link stops the race; its loss restarts it with the backoff reset.
+  - 3 unit tests.
+- **`hp-net::node`:** the internet actor, one DHT (`n0-mainline`) whose socket carries QUIC (`HookSocket`).
+  - The reflexive address is polled until the DHT learns it (on the phone it sometimes came seconds after start-up). Then the UPnP mapping under N9's conditions is made (`hp-net::portmap`), renewed at half-life, and removed at shutdown with the result traced (`net: unmapped ok`).
+  - Presence is published at start, every `PRESENCE_REPUBLISH`, at epoch change and on a new mapped port.
+  - Contact devices are looked up (e, e−1) every `LEG_REPROBE` while unlinked; candidates feed the race.
+  - Dials obey the M3 dial rule by instance name: the lower instance dials at once, the higher one after `LINK_DIAL_BACKOFF` unless linked by then. Dials must reach the presence `node_key`; inbound connections are attached too.
+  - Timeouts guard `dht.info()` (2 s) and every gateway call (15 s / 4 s), because `igd-next`'s HTTP calls have none.
+  - Events (counts and stages only) go to the node trace, including a 10 s heartbeat.
+- **`hp-node`:** `Config::internet` (`InternetConfig`).
+  - The engine starts the node after the link manager, gives it this device's presence material and every announced contact's devices (manifest DSK, latest address key set), and forwards `Up`/`Down` of `Internet` links.
+  - Shutdown waits up to 5 s for the mapping's removal.
+  - `hp-api::NodeOptions::internet`; `hp-cli run --internet [--no-portmap] [--net-port N]`.
+- **Tests and runs:**
+  - Local DHT testnet (`hp-net/tests/race_local.rs`): link in 0.5 s, exactly one link, 100 frames in order, re-link 1.2 ms after a close (warm localhost handshake).
+  - **PC, two `hp-cli` on the live DHT, `--internet --no-discovery`, no address given** (`tools/phone/internet.py … pc`): linked via the public IPv4 109.67.149.103 and the UPnP-mapped port (hairpin at the home router). 20/20 each way, 0 duplicates, in 2 runs; link 36–39 s after a simultaneous restart.
+  - **PC ↔ phone, same setup, phone on Wi-Fi** (13 runs, 2026-12-01; hairpins at the home router, does not cross the internet):
+    - Runs 1–3 (before the reflexive-address fix): 2 linked (212 s, 36 s), 1 no link (the phone's node never learned its reflexive address, so it neither mapped nor published).
+    - Runs 4–6 (with the fix and timeouts): 2 linked (190 s, 6.8 s), 1 no link (the phone's node went silent after start-up; cause not found).
+    - Runs 7–12 (with the heartbeat): 6/6 linked (34.4–38.4 s; 10.4 s in run 11).
+    - Run 13: linked in 7.4 s; cut short when the phone was unplugged.
+    - Every completed run: 100/100 each way, 0 duplicates. Latency p50 0.4–7.1 s, p95 3.3–10.8 s.
+    - Both sides mapped UPnP ports. The phone's DHT is less reliable than the PC's: its publication failed in 2 runs, and its lookups often fail fast.
+  - **About 35 s to link after a simultaneous restart:** each side's first lookup comes before the other has published, and the next lookup is `LEG_REPROBE` later. When one side is already up, the link takes 7–10 s.
+- **Open:**
+  - the silent-node failure (1 run of 10 since the fix; the heartbeat will show whether the actor stops or never gets its contacts);
+  - the reflexive address is read only until first known, so it is not refreshed on a network change. Needed for the gym run.
+- **Not built:** tiers 3–5, the knock, anchors, invites over the internet, IPv6 sockets, last-known endpoints (P3), the 24 h internet identity rotation, NAT class in presence (sent as `Unknown`).

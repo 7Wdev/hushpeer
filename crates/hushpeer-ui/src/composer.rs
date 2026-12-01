@@ -2117,15 +2117,17 @@ fn render_normal_floating_toolbar(
         cx,
     );
     let inline_t = (1.0 - float_t).clamp(0.0, 1.0);
-    fn cycle_style(cx: &mut Context<HushpeerApp>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    // Clicking the active style chip clears forced styling (returning to default Auto/unstyled
+    // so the chip disappears); the sparkle toolbar button remains dedicated to cycling styles.
+    fn clear_style(cx: &mut Context<HushpeerApp>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         cx.listener(|this, _: &ClickEvent, window, cx| {
-            this.composer_fx = this.composer_fx.cycle();
+            this.composer_fx = ComposerFxMode::Auto;
             this.composer_state.update(cx, |input, cx| input.focus(window, cx));
             cx.notify();
         })
     }
     let inline_chip = div()
-        .id("composer-fx-cycle")
+        .id("composer-fx-clear")
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -2134,13 +2136,14 @@ fn render_normal_floating_toolbar(
         .px(px(10.0))
         .rounded_full()
         .bg(color(ColorRole::PRIMARY_CONTAINER))
+        .hover(|s| s.opacity(0.84))
         .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
         .text_size(px(CHIP_TEXT))
         .font_weight(FontWeight::BOLD)
         .whitespace_nowrap()
         .cursor_pointer()
         .child(chip_label)
-        .on_click(cycle_style(cx));
+        .on_click(clear_style(cx));
     // Upright: it grows up out of the emoji button on the bar's spring (overshooting a little),
     // its label turned to read from top to bottom.
     let upright_chip = {
@@ -2162,13 +2165,14 @@ fn render_normal_floating_toolbar(
                     .h(px(chip_len))
                     .rounded_full()
                     .bg(color(ColorRole::PRIMARY))
+                    .hover(|s| s.opacity(0.86))
                     .shadow(elevation::level(1))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(img(label).w(px(UPRIGHT_CHIP_W)).h(px(chip_len)))
-                    .on_click(cycle_style(cx)),
+                    .on_click(clear_style(cx)),
             )
             .relative()
     };
@@ -2441,183 +2445,63 @@ fn visible_line_limit(tools_h: f32) -> usize {
     fit.max(BASE_MAX_LINES)
 }
 
-/// Hardware-accelerated Google "Rambler" luminous dotted aurora wave painted on GPU:
-/// - Exact mathematical pill-cap clipping (`y_top`, `y_bot`) so zero aurora or dot bleeds past rounded caps
-/// - Multi-layer iridescent aurora horizon ribbons (`PRIMARY` / `TERTIARY` / luminous white crest)
-/// - Staggered hexagonal halftone mist dot-matrix whose size, glow, and sparkle ride live speech waves
-/// - 100% Display-Hz native (60/120/144/240/360Hz+ via wall-clock `elapsed_sec`, zero FPS cap)
-fn render_rambler_wave_canvas(elapsed_sec: f32, paused: bool) -> AnyElement {
+/// Sentinel base angle activating the DirectX 11 HLSL Google Rambler wave-blur + halftone
+/// fragment shader in `vendor/gpui-pre-windows/src/shaders.hlsl`.
+#[cfg(target_os = "windows")]
+const RAMBLER_SHADER_ANGLE_BASE: f32 = -10000.0;
+
+#[cfg(target_os = "windows")]
+fn rambler_shader_bg(voice: crate::mic_meter::MicVoiceFrame, style_mode: f32) -> Background {
     let primary = color(ColorRole::PRIMARY);
     let tertiary = color(ColorRole::TERTIARY);
-    let secondary = color(ColorRole::SECONDARY);
-    let glow_white: Rgba = rgb(0xffffff).into();
-
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
-            let w = f32::from(bounds.size.width);
-            let h = f32::from(bounds.size.height);
-            if w <= 12.0 || h <= 8.0 {
-                return;
-            }
-            let r = (h * 0.5).min(w * 0.5);
-
-            // Exact pill-contour vertical interior bounds at horizontal coordinate `lx`
-            let pill_y_bounds = |lx: f32| -> (f32, f32) {
-                let dx = if lx < r {
-                    r - lx
-                } else if lx > w - r {
-                    lx - (w - r)
-                } else {
-                    0.0
-                };
-                let half_h = (r * r - dx * dx).max(0.0).sqrt();
-                (r - half_h, r + half_h)
-            };
-
-            // Paint one smooth layered aurora ribbon anchored to the bottom pill edge
-            let steps = 56usize;
-            let paint_aurora_band = |height_scale: f32,
-                                     phase_shift: f32,
-                                     col: Rgba,
-                                     window: &mut Window| {
-                let mut b = PathBuilder::fill();
-                let mut first = true;
-                for i in 0..=steps {
-                    let nx = (i as f32) / (steps as f32);
-                    let lx = 0.5 + nx * (w - 1.0);
-                    let (top_y, bot_y) = pill_y_bounds(lx);
-                    let env = frame_pace::rambler_wave_envelope(
-                        nx,
-                        elapsed_sec + phase_shift,
-                        paused,
-                    );
-                    let wave_h = env * h * height_scale;
-                    let lo = (top_y + 1.0).min(bot_y);
-                    let y = (bot_y - wave_h).clamp(lo, bot_y);
-                    let pt = point(px(ox + lx), px(oy + y));
-                    if first {
-                        b.move_to(pt);
-                        first = false;
-                    } else {
-                        b.line_to(pt);
-                    }
-                }
-                for i in (0..=steps).rev() {
-                    let nx = (i as f32) / (steps as f32);
-                    let lx = 0.5 + nx * (w - 1.0);
-                    let (_, bot_y) = pill_y_bounds(lx);
-                    b.line_to(point(px(ox + lx), px(oy + bot_y)));
-                }
-                b.close();
-                if let Ok(path) = b.build() {
-                    window.paint_path(path, col);
-                }
-            };
-
-            let aurora_a = blend(primary, tertiary, 0.42);
-            let aurora_b = blend(tertiary, secondary, 0.35);
-            let rim_col = blend(glow_white, primary, 0.38);
-
-            // 1. Wide ambient mist halo rising softly behind the dots
-            paint_aurora_band(
-                0.76,
-                0.0,
-                aurora_a.opacity(if paused { 0.14 } else { 0.24 }),
-                window,
-            );
-            // 2. Mid iridescent aurora swell offset in phase for fluid liquid motion
-            paint_aurora_band(
-                0.52,
-                0.42,
-                aurora_b.opacity(if paused { 0.18 } else { 0.32 }),
-                window,
-            );
-            // 3. Bright luminous bottom horizon glow (signature Google Rambler edge bloom)
-            paint_aurora_band(
-                0.28,
-                -0.18,
-                rim_col.opacity(if paused { 0.28 } else { 0.52 }),
-                window,
-            );
-            paint_aurora_band(
-                0.12,
-                0.10,
-                glow_white.opacity(if paused { 0.28 } else { 0.68 }),
-                window,
-            );
-
-            // 4. Signature Google Rambler Staggered Halftone Dot-Matrix Mist Field
-            let dx_grid = 5.0_f32;
-            let dy_grid = 4.4_f32;
-            let rows = ((h * 0.88) / dy_grid).ceil() as usize;
-            let cols = (w / dx_grid).ceil() as usize;
-
-            for row in 0..rows {
-                let y_from_bot = 2.0 + (row as f32) * dy_grid;
-                let row_shift = if row % 2 == 1 { dx_grid * 0.5 } else { 0.0 };
-                for col in 0..=cols {
-                    let lx = 2.5 + (col as f32) * dx_grid + row_shift;
-                    if lx <= 2.5 || lx >= w - 2.5 {
-                        continue;
-                    }
-                    let (top_y, bot_y) = pill_y_bounds(lx);
-                    let ly = bot_y - y_from_bot;
-                    if ly <= top_y + 2.5 || ly >= bot_y - 1.0 {
-                        continue;
-                    }
-
-                    let nx = (lx / w).clamp(0.0, 1.0);
-                    let env = frame_pace::rambler_wave_envelope(nx, elapsed_sec, paused);
-                    let mist_h = (env * h * 0.84).max(7.0);
-                    let v = y_from_bot / mist_h;
-                    if v >= 1.12 {
-                        continue;
-                    }
-
-                    // Smooth radial-mist falloff: dense glowing dots at bottom ridge, fine stardust at crest
-                    let falloff = (1.0 - v / 1.12).clamp(0.0, 1.0).powf(1.35);
-                    let sparkle = if paused {
-                        0.82
-                    } else {
-                        0.72 + 0.28
-                            * (nx * 19.0 - elapsed_sec * 7.2 + (row as f32) * 1.45)
-                                .sin()
-                                .abs()
-                    };
-                    let intensity = (falloff * sparkle).clamp(0.0, 1.0);
-                    if intensity < 0.05 {
-                        continue;
-                    }
-
-                    // Smooth horizontal iridescence across the pill (PRIMARY <-> TERTIARY <-> bright white core)
-                    let hue_mix =
-                        0.5 + 0.5 * (nx * std::f32::consts::PI * 1.6 - elapsed_sec * 1.1).sin();
-                    let wave_tint = blend(primary, tertiary, hue_mix * 0.65);
-                    let white_lift = (1.0 - v).clamp(0.0, 1.0).powf(1.45) * 0.72;
-                    let dot_col = blend(wave_tint, glow_white, white_lift)
-                        .opacity((intensity * if paused { 0.58 } else { 0.94 }).clamp(0.0, 0.96));
-
-                    let diameter = (1.2 + 1.55 * intensity).clamp(1.15, 2.75);
-                    let rad = diameter * 0.5;
-                    window.paint_quad(
-                        fill(
-                            Bounds {
-                                origin: point(px(ox + lx - rad), px(oy + ly - rad)),
-                                size: size(px(diameter), px(diameter)),
-                            },
-                            dot_col,
-                        )
-                        .corner_radii(px(rad)),
-                    );
-                }
-            }
-        },
+    linear_gradient(
+        RAMBLER_SHADER_ANGLE_BASE - voice.phase_time.max(0.0),
+        linear_color_stop(
+            primary.opacity(voice.band_low.clamp(0.0, 1.0)),
+            voice.level.clamp(0.0, 1.0),
+        ),
+        linear_color_stop(
+            tertiary.opacity(voice.band_high.clamp(0.0, 1.0)),
+            style_mode,
+        ),
     )
-    .size_full()
-    .into_any_element()
+}
+
+/// Hardware-accelerated Google "Rambler" wave-blur + diagonal halftone GPU shader background.
+/// On Windows, runs a real DirectX 11 (`ps_4_1`) per-pixel fragment shader driven live by
+/// 3-band microphone audio (`level`, `band_low`, `band_high`) with 9-tap spatial Gaussian wave
+/// blur, smooth optical vertical falloff, bottom-arc glow, and a 45-degree halftone mesh.
+fn render_rambler_wave_layer(voice: crate::mic_meter::MicVoiceFrame, is_dark: bool) -> AnyElement {
+    #[cfg(target_os = "windows")]
+    {
+        let style_mode = if is_dark { 0.0 } else { 1.0 };
+        return div()
+            .size_full()
+            .rounded_full()
+            .bg(rambler_shader_bg(voice, style_mode))
+            .into_any_element();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let primary = color(ColorRole::PRIMARY);
+        let glow_white: Rgba = rgb(0xffffff).into();
+        let base_bg = if is_dark {
+            blend(rgb(0x090a0c).into(), color(ColorRole::PRIMARY_CONTAINER), 0.10)
+        } else {
+            blend(rgb(0xf4f7f5).into(), primary, 0.08)
+        };
+        let energy = (0.28 + voice.level * 0.72).clamp(0.0, 1.0);
+        div()
+            .size_full()
+            .rounded_full()
+            .bg(linear_gradient(
+                0.0,
+                linear_color_stop(blend(glow_white, primary, 0.25).opacity(0.92 * energy), 0.0),
+                linear_color_stop(base_bg, 0.78),
+            ))
+            .into_any_element()
+    }
 }
 
 fn render_voice_recording_toolbar(
@@ -2627,8 +2511,9 @@ fn render_voice_recording_toolbar(
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let elapsed_ms = rec.elapsed_ms();
-    let elapsed_sec = (elapsed_ms as f32) / 1000.0;
-    if !rec.paused {
+    let voice = rec.live_voice_frame();
+    // Stay display-Hz native while recording, and smoothly glide down to calm when paused.
+    if !rec.paused || voice.level > 0.004 || voice.band_low > 0.004 || voice.band_high > 0.004 {
         frame_pace::request_vsync_frame(window, cx);
     }
     let mins = elapsed_ms / 60_000;
@@ -2638,7 +2523,8 @@ fn render_voice_recording_toolbar(
 
     let wave_pill_w = (pane_w - 36.0 - 224.0).clamp(220.0, 480.0);
     let spatial = motion::curve(MotionToken::FastSpatial);
-    let eq_sym = Symbol::named("graphic_eq").unwrap_or(Symbol::MIC);
+    let surface = color(ColorRole::SURFACE);
+    let is_dark = (surface.r * 0.2126 + surface.g * 0.7152 + surface.b * 0.0722) < 0.45;
 
     let cancel_btn = ToolbarButton::icon(
         "vr-cancel",
@@ -2675,27 +2561,27 @@ fn render_voice_recording_toolbar(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(14.0))
+        .size(px(13.0))
         .when(!paused, |d| {
             d.child(
                 div()
                     .absolute()
                     .inset_0()
                     .rounded_full()
-                    .bg(color(ColorRole::ERROR).opacity(0.32))
+                    .bg(color(ColorRole::ERROR).opacity(0.36))
                     .with_animation(
                         "vr-rec-halo",
                         Animation::new(Duration::from_millis(1050)).repeat(),
                         |el, t| {
                             let s = (t * std::f32::consts::TAU).sin().abs();
-                            el.opacity(0.15 + 0.45 * s)
+                            el.opacity(0.18 + 0.48 * s)
                         },
                     ),
             )
         })
         .child(
             div()
-                .size(px(8.5))
+                .size(px(8.0))
                 .rounded_full()
                 .bg(if paused {
                     color(ColorRole::TERTIARY)
@@ -2716,78 +2602,89 @@ fn render_voice_recording_toolbar(
                 ),
         );
 
-    let capsule_bg = blend(rgb(0x111018).into(), color(ColorRole::PRIMARY_CONTAINER), 0.14);
+    let hud_pill_bg: Rgba = if is_dark {
+        rgba(0x0a0b0ea6).into()
+    } else {
+        rgba(0xffffffcc).into()
+    };
+    let hud_pill_border: Rgba = if is_dark {
+        rgba(0xffffff1a).into()
+    } else {
+        color(ColorRole::OUTLINE_VARIANT).opacity(0.35)
+    };
+    let hud_time_fg: Rgba = if is_dark {
+        rgb(0xf7f9fa).into()
+    } else {
+        color(ColorRole::ON_SURFACE)
+    };
 
-    let waveform_pill = div()
+    let waveform_capsule = div()
         .relative()
         .flex()
-        .items_start()
-        .justify_between()
+        .items_center()
         .w(px(wave_pill_w))
-        .h(px(54.0))
+        .h(px(56.0))
         .rounded_full()
-        .bg(capsule_bg)
-        .border_1()
-        .border_color(if paused {
-            color(ColorRole::TERTIARY).opacity(0.42)
-        } else {
-            color(ColorRole::PRIMARY).opacity(0.42)
-        })
         .overflow_hidden()
-        // Full-bleed Google Rambler luminous dot-matrix aurora wave along the capsule bottom edge
+        // Full-bleed live mic-reactive DirectX 11 HLSL Google Rambler wave-blur shader
         .child(
             div()
                 .absolute()
                 .inset_0()
-                .child(render_rambler_wave_canvas(elapsed_sec, paused)),
+                .child(render_rambler_wave_layer(voice, is_dark)),
         )
-        // Floating high-contrast recording HUD over the upper zone of the capsule
+        // Vertically centered smoked-glass recording timer chip
         .child(
             div()
                 .relative()
                 .flex()
                 .items_center()
-                .justify_between()
-                .w_full()
-                .px(px(16.0))
-                .pt(px(9.0))
+                .h_full()
+                .px(px(14.0))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(6.5))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(hud_pill_bg)
+                        .border_1()
+                        .border_color(hud_pill_border)
                         .child(rec_dot)
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(px(12.5))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0xf6f3ff))
+                                .text_color(hud_time_fg)
                                 .child(time_label),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            gpui_kit_material::icons::Icon::from(eq_sym)
-                                .size(px(14.5))
-                                .color(if paused {
-                                    color(ColorRole::TERTIARY)
-                                } else {
-                                    color(ColorRole::PRIMARY)
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xe8e3f5).opacity(0.86))
-                                .child(if paused { "Paused" } else { "Listening" }),
                         ),
                 ),
         );
+
+    #[cfg(target_os = "windows")]
+    let waveform_pill = {
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            // Live mic-synced outer atmospheric Gaussian bloom strictly along the glowing lower arc
+            .child(
+                div()
+                    .absolute()
+                    .left(px(-9.0))
+                    .right(px(-9.0))
+                    .top(px(-4.0))
+                    .bottom(px(-8.0))
+                    .bg(rambler_shader_bg(voice, 2.0)),
+            )
+            .child(waveform_capsule)
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let waveform_pill = waveform_capsule;
 
     let send_voice_fab = Fab::new("vr-send-fab", Symbol::SEND, "Send voice message")
         .color(FabColor::Primary)

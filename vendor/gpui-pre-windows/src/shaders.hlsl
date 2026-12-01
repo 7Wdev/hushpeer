@@ -344,6 +344,201 @@ float dither_offset(float2 position) {
     return (float(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
 }
 
+// Hushpeer patch: real-time GPU Google Rambler voice-wave blur + halftone fragment shader.
+// Triggered only by LinearGradient with sentinel angle <= -10000.0:
+//   phase_time  = -10000.0 - background.gradient_angle_or_pattern_height (voice-accelerated phase)
+//   voice_level = saturate(background.colors[0].percentage)  (live mic overall loudness 0..1)
+//   band_low    = saturate(prepared.color0.a)                (live mic bass/fundamental < 350 Hz)
+//   band_high   = saturate(prepared.color1.a)                (live mic consonants/highs > 1800 Hz)
+//   style_mode  = background.colors[1].percentage            (0.0 = dark capsule, 1.0 = light capsule, 2.0 = outer bloom)
+//   color0.rgb  = theme PRIMARY (sRGB), color1.rgb = theme TERTIARY (sRGB)
+float rambler_hash(float2 p) {
+    p = frac(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return frac(p.x * p.y);
+}
+
+float rambler_vnoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = rambler_hash(i);
+    float b = rambler_hash(i + float2(1.0, 0.0));
+    float c = rambler_hash(i + float2(0.0, 1.0));
+    float d = rambler_hash(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float rambler_wave_raw(float nx, float t, float voice, float band_low, float band_high) {
+    // Calm idle horizon when silent (~0.17..0.24), gently breathing so the capsule looks alive
+    float idle_ripple = 0.035 * sin(nx * 6.2831853 * 1.4 - t * 1.2)
+                      + 0.025 * cos(nx * 6.2831853 * 2.3 + t * 0.9);
+    float idle_h = 0.20 + idle_ripple;
+
+    // 3 live vocal-band Gaussian mountain swells that surge and travel with real mic audio!
+    float c_low  = 0.25 + 0.08 * sin(t * 1.15 + 0.3);
+    float c_mid  = 0.53 + 0.10 * cos(t * 1.42 - 0.6);
+    float c_high = 0.78 + 0.07 * sin(t * 1.78 + 1.4);
+
+    float lobe_low  = exp(-((nx - c_low)  * (nx - c_low))  / 0.048) * band_low;
+    float lobe_mid  = exp(-((nx - c_mid)  * (nx - c_mid))  / 0.068) * voice;
+    float lobe_high = exp(-((nx - c_high) * (nx - c_high)) / 0.044) * band_high;
+
+    // Organic traveling speech waves & 2-octave noise modulated directly by voice amplitude
+    float s1 = 0.5 + 0.5 * sin(nx * 6.2831853 * 1.45 - t * 2.25 + 0.45);
+    float s2 = 0.5 + 0.5 * sin(nx * 6.2831853 * 2.35 + t * 2.95 - 1.15);
+    float n1 = rambler_vnoise(float2(nx * 3.8 - t * 0.80, t * 0.46));
+    float n2 = rambler_vnoise(float2(nx * 7.4 + t * 1.15, t * 0.86 + 7.3));
+    float turb = n1 * 0.65 + n2 * 0.35;
+
+    float carrier = (0.44 * s1 + 0.30 * s2 + 0.26 * turb);
+    float voice_lift = voice * (0.28 + 0.44 * carrier)
+                     + lobe_low * 0.32
+                     + lobe_mid * 0.34
+                     + lobe_high * 0.28;
+
+    return saturate(idle_h + voice_lift * 0.88);
+}
+
+float rambler_wave_blurred(float nx, float t, float voice, float band_low, float band_high, float radius) {
+    // True 9-tap spatial Gaussian horizontal blur across the live voice wave contour
+    static const float w[5] = { 0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216 };
+    float acc = rambler_wave_raw(nx, t, voice, band_low, band_high) * w[0];
+    [unroll]
+    for (int k = 1; k <= 4; ++k) {
+        float off = float(k) * radius * 0.25;
+        acc += (rambler_wave_raw(nx - off, t, voice, band_low, band_high)
+              + rambler_wave_raw(nx + off, t, voice, band_low, band_high)) * w[k];
+    }
+    return acc;
+}
+
+float4 rambler_wave_shader(PreparedBackground prepared, Background background, Bounds bounds, float2 position) {
+    float t = -10000.0 - background.gradient_angle_or_pattern_height;
+    float voice = saturate(background.colors[0].percentage);
+    float band_low = saturate(prepared.color0.a);
+    float band_high = saturate(prepared.color1.a);
+    float style_mode = background.colors[1].percentage;
+    float energy = saturate(max(voice, max(band_low * 0.85, band_high * 0.85)));
+
+    float2 size = max(bounds.size, float2(1.0, 1.0));
+    float2 local = position - bounds.origin;
+    float2 uv = saturate(local / size);
+
+    float3 primary_col = prepared.color0.rgb;
+    float3 tertiary_col = prepared.color1.rgb;
+    // Keep faithful to Material You PRIMARY glow with a subtle organic TERTIARY shimmer on consonants
+    float hue_wave = 0.5 + 0.5 * sin(uv.x * 4.4 - t * 1.15);
+    float3 aurora_tint = lerp(primary_col, tertiary_col, hue_wave * (0.14 + 0.14 * band_high));
+    float3 bright_tint = saturate(lerp(aurora_tint, float3(1.0, 1.0, 1.0), 0.36 + 0.10 * energy));
+    float3 white_core = saturate(lerp(float3(1.0, 1.0, 1.0), aurora_tint, 0.14));
+
+    // Mode 2.0: Soft outer Gaussian atmospheric wave-bloom halo strictly around the glowing lower arc
+    if (style_mode >= 1.5) {
+        float2 pad = float2(9.0, 7.0) * max(size.y / 70.0, 1.0);
+        float2 inner_half = max(size * 0.5 - pad, float2(1.0, 1.0));
+        float inner_r = min(inner_half.x, inner_half.y);
+        float2 p_rel = local - size * 0.5;
+        float2 q = abs(p_rel) - inner_half + inner_r;
+        float d_pill = max(0.0, length(max(q, 0.0)) + min(0.0, max(q.x, q.y)) - inner_r);
+        float blur_px = max(pad.y * 0.62, 3.5);
+        float radial_falloff = exp(-(d_pill * d_pill) / (2.0 * blur_px * blur_px));
+        float h_halo = rambler_wave_blurred(uv.x, t, voice, band_low, band_high, 0.07);
+        float vert_bias = smoothstep(0.46, 0.94, uv.y);
+        float edge_kill = smoothstep(0.0, 0.16, uv.x) * smoothstep(0.0, 0.16, 1.0 - uv.x)
+                        * smoothstep(0.0, 0.22, 1.0 - uv.y);
+        float halo_a = radial_falloff * vert_bias * edge_kill * lerp(0.10, 0.36, energy) * (0.62 + 0.50 * h_halo);
+        float3 halo_rgb = lerp(aurora_tint, bright_tint, 0.52);
+        float dither = dither_offset(position) * (1.0 / 255.0);
+        return float4(saturate(halo_rgb + dither), saturate(halo_a));
+    }
+
+    // Distance from bottom edge with seamless wrap around the bottom semicircular corners (zero side horns!)
+    float r_cap = min(size.x, size.y) * 0.5;
+    float2 cap_half = size * 0.5;
+    float2 q_cap = abs(local - cap_half) - cap_half + r_cap;
+    float sdf_in = max(0.0, -(length(max(q_cap, 0.0)) + min(0.0, max(q_cap.x, q_cap.y)) - r_cap));
+
+    float y_flat = 1.0 - uv.y;       // 0.0 at bottom, 1.0 at top
+    float y_edge = sdf_in / size.y;  // 0.0 along capsule edge
+    float bot_wrap = smoothstep(0.44, 0.06, y_flat);
+    float y_eff = lerp(y_flat, min(y_flat, y_edge), bot_wrap * 0.78);
+
+    // Multi-scale Gaussian-blurred live speech wave heights
+    float h_blur = rambler_wave_blurred(uv.x, t, voice, band_low, band_high, 0.052);
+    float h_wide = rambler_wave_blurred(uv.x, t * 0.94 + 0.22, voice, band_low, band_high, 0.13);
+
+    // 1. Wide atmospheric optical Gaussian mist expanding organically with voice loudness
+    float sigma_wide = lerp(0.14, 0.30, energy);
+    float d_wide = max(0.0, y_eff - h_wide * 0.58);
+    float glow_wide = exp(-(d_wide * d_wide) / (2.0 * sigma_wide * sigma_wide));
+
+    // 2. Main Gaussian-blurred luminous wave mass (C-infinity smooth optical blur profile)
+    float sigma_body = lerp(0.10, 0.20, energy);
+    float body_field = 1.0 / (1.0 + exp((y_eff - h_blur * 0.74) / (sigma_body * 0.54)));
+    body_field *= (1.0 - smoothstep(0.84, 1.02, y_eff));
+
+    // 3. Incandescent creamy white-hot bottom core + glowing lower horizon rim (swells on voice!)
+    float core_h = lerp(0.09, 0.34, energy) * (0.58 + 0.58 * h_blur);
+    float d_core = max(0.0, y_eff - core_h * 0.24);
+    float core_sigma = max(core_h * 0.50, 0.036);
+    float core_field = exp(-(d_core * d_core) / (2.0 * core_sigma * core_sigma));
+    float rim_glow = exp(-(y_eff * y_eff) / (2.0 * 0.042 * 0.042)) * lerp(0.42, 0.98, energy);
+
+    // 4. Signature Google Rambler silky-fine 45-degree diagonal halftone micro-grain inside the blur
+    float dpi_scale = max(size.y / 56.0, 1.0);
+    float pitch = 2.75 * dpi_scale;
+    float2 rp = float2(local.x + local.y, local.y - local.x) * 0.70710678;
+    // Halftone rises smoothly with live voice energy & consonant shimmer
+    rp.y += t * 5.8 * dpi_scale;
+    float2 cell_id = floor(rp / pitch);
+    float2 cell_uv = frac(rp / pitch) - 0.5;
+    float dot_dist = length(cell_uv);
+
+    float h_dot = rambler_hash(cell_id);
+    float shimmer_amp = lerp(0.10, 0.28, saturate(energy * 0.65 + band_high * 0.55));
+    float sparkle = (1.0 - shimmer_amp * 0.5) + shimmer_amp * sin(h_dot * 6.2831853 + t * (3.6 + h_dot * 3.4));
+    float local_lum = saturate(body_field * 0.85 + core_field * 0.40);
+    float dot_r = lerp(0.17, 0.39, local_lum);
+    float dot_aa = 1.25 / pitch;
+    float dot_mask = smoothstep(dot_r + dot_aa, dot_r - dot_aa, dot_dist);
+
+    float mid_band = saturate((body_field * 0.94 + glow_wide * 0.38) * (1.0 - core_field * 0.62));
+    float halftone_mod = lerp(1.0, lerp(0.75, 1.20, dot_mask * sparkle), mid_band * 0.85);
+
+    bool is_light = (style_mode >= 0.5);
+    float3 final_rgb;
+    if (!is_light) {
+        float3 base_void = lerp(float3(0.018, 0.020, 0.024), primary_col * 0.06, 0.30);
+        float3 col = base_void;
+        col += aurora_tint * (glow_wide * lerp(0.20, 0.48, energy));
+        float3 body_rgb = lerp(aurora_tint * 0.88, bright_tint, saturate(body_field * 0.86));
+        col = lerp(col, body_rgb, saturate(body_field * lerp(0.68, 0.97, energy)));
+        col *= halftone_mod;
+        float upper_spark = glow_wide * (1.0 - body_field) * dot_mask * sparkle * lerp(0.06, 0.24, saturate(energy + band_high * 0.4));
+        col += bright_tint * upper_spark;
+        float core_amt = saturate(core_field * lerp(0.46, 0.94, energy) + rim_glow * 0.66);
+        col = lerp(col, white_core, core_amt);
+        col += white_core * (rim_glow * 0.16);
+        final_rgb = saturate(col);
+    } else {
+        float3 base_light = lerp(float3(0.962, 0.968, 0.972), primary_col, 0.07);
+        float3 vivid_tint = saturate(lerp(aurora_tint, primary_col, 0.55) * 0.86);
+        float3 col = base_light;
+        col = lerp(col, lerp(base_light, vivid_tint, 0.50), glow_wide * lerp(0.32, 0.76, energy));
+        col = lerp(col, vivid_tint, saturate(body_field * lerp(0.48, 0.88, energy)));
+        float light_ht = lerp(1.0, lerp(0.88, 1.14, dot_mask * sparkle), mid_band * 0.82);
+        col *= light_ht;
+        float core_amt = saturate(core_field * lerp(0.44, 0.88, energy) + rim_glow * 0.58);
+        col = lerp(col, float3(0.99, 1.0, 0.995), core_amt);
+        final_rgb = saturate(col);
+    }
+
+    float dither = dither_offset(position) * (1.25 / 255.0);
+    final_rgb = saturate(final_rgb + dither);
+    return float4(final_rgb, 1.0);
+}
+
 float4 background_color(PreparedBackground prepared, Background background, Bounds bounds,
                         float2 position) {
     float4 color = prepared.color0;
@@ -353,6 +548,10 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
 
     switch (prepared.tag) {
         case 1: {
+            // Hushpeer patch: Google Rambler GPU wave-blur + halftone shader sentinel
+            if (background.gradient_angle_or_pattern_height <= -10000.0) {
+                return rambler_wave_shader(prepared, background, bounds, position);
+            }
             // -90 degrees to match the CSS gradient angle.
             float radians = (fmod(background.gradient_angle_or_pattern_height, 360.0) - 90.0)
                 * (M_PI_F / 180.0);

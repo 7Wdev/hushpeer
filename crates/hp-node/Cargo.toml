@@ -22,6 +22,7 @@ hp-identity = { workspace = true }
 hp-session = { workspace = true, features = ["store", "opener"] }
 hp-route = { workspace = true }
 hp-link = { workspace = true }
+hp-net = { workspace = true }
 tokio = { workspace = true }
 rand_core = { workspace = true }
 zeroize = { workspace = true }

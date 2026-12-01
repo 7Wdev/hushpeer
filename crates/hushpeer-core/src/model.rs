@@ -719,7 +719,6 @@ pub const SUPPORTED_LANGUAGES: [Language; 73] = {
 pub enum ComposerFxMode {
     #[default]
     Auto,
-    Plain,
     FunkySlant,
     FunkyExtrude,
     FunkyWave,
@@ -735,9 +734,8 @@ pub enum ComposerFxMode {
 }
 
 impl ComposerFxMode {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 13] = [
         Self::Auto,
-        Self::Plain,
         Self::FunkySlant,
         Self::FunkyExtrude,
         Self::FunkyWave,
@@ -755,7 +753,6 @@ impl ComposerFxMode {
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Auto => "Auto FX",
-            Self::Plain => "Plain",
             Self::FunkySlant => "Slant",
             Self::FunkyExtrude => "3D Pop",
             Self::FunkyWave => "Wave",
@@ -773,7 +770,7 @@ impl ComposerFxMode {
 
     pub const fn funky_style(self) -> Option<FunkyStyle> {
         match self {
-            Self::Auto | Self::Plain => None,
+            Self::Auto => None,
             Self::FunkySlant => Some(FunkyStyle::Slant),
             Self::FunkyExtrude => Some(FunkyStyle::Extrude),
             Self::FunkyWave => Some(FunkyStyle::Wave),
@@ -791,7 +788,6 @@ impl ComposerFxMode {
 
     pub fn encode_outgoing(self, text: &str) -> (MsgKind, String) {
         match self {
-            Self::Plain => (MsgKind::Regular, text.to_string()),
             Self::Auto => {
                 if let Some(style) = should_auto_funky(text) {
                     style.encode(text)
@@ -819,8 +815,7 @@ impl ComposerFxMode {
             Self::FunkyMono => Self::FunkyRibbon,
             Self::FunkyRibbon => Self::FunkyGlitch,
             Self::FunkyGlitch => Self::FunkyRainbow,
-            Self::FunkyRainbow => Self::Plain,
-            Self::Plain => Self::Auto,
+            Self::FunkyRainbow => Self::Auto,
         }
     }
 }

@@ -360,7 +360,7 @@ mod tests {
             FunkyStyle::decode(MsgKind::FunkyStyled, "FX|hologram|hi"),
             Some((FunkyStyle::Neon, "FX|hologram|hi"))
         );
-        // Every composer mode except Auto/Plain maps to a distinct style, and cycling visits all.
+        // Every composer mode except Auto maps to a distinct style, and cycling visits all.
         let mut seen = Vec::new();
         let mut mode = ComposerFxMode::Auto;
         for _ in 0..ComposerFxMode::ALL.len() {

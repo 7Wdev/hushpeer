@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 pub use hp_node::api::*;
 pub use hp_node::power::{PowerSnapshot, SimulatedPower};
-pub use hp_node::{CommandSender, EventReceiver, StartError};
+pub use hp_node::{CommandSender, EventReceiver, InternetConfig, StartError};
 
 /// Where and how the node runs.
 pub struct NodeOptions {
@@ -27,13 +27,15 @@ pub struct NodeOptions {
     pub port: u16,
     /// A label for the engine thread (traces).
     pub label: String,
+    /// M4: the internet overlay; `None` = LAN only.
+    pub internet: Option<InternetConfig>,
 }
 
 /// Starts a node with the platform defaults (passphrase vault, system clock, OS randomness, LAN
 /// interfaces per K2, the OS network for link previews).
 pub fn start(o: NodeOptions) -> Result<(CommandSender, EventReceiver), StartError> {
     let cfg = hp_node::Config::new(o.dir);
-    let cfg = hp_node::Config { mobile: o.mobile, peers: o.peers, discovery: o.discovery, port: o.port, label: o.label, ..cfg };
+    let cfg = hp_node::Config { mobile: o.mobile, peers: o.peers, discovery: o.discovery, port: o.port, label: o.label, internet: o.internet, ..cfg };
     let plat = hp_node::Platform {
         vault: Box::new(hp_platform::PassphraseVault),
         auth: Box::new(hp_platform::FixedAuth::new(&o.passphrase)),

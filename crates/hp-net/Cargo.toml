@@ -17,6 +17,7 @@ rand_core = { workspace = true }
 zeroize = { workspace = true }
 futures-lite = "2"
 ed25519-dalek = { workspace = true }
+igd-next = { workspace = true }
 
 [dev-dependencies]
 hp-crypto = { workspace = true, features = ["test-rng"] }
