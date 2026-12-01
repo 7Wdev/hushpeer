@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (Implementor: PC↔phone refusal p95 run done (spec §13 item 1); phone cleaned. Next: race tiers 1/2, then the gym and friend packages. Reference session: S7 phone timings done, phone cleaned; hqc-kem constant-time review done (patch, see Next action item 2).)
+Last updated: 2026-12-01 (Implementor: race tiers 1/2 built and run PC-only and PC↔phone (spec §14.2). The phone left mid-run: files on it are OUTSTANDING (cleanup.md).)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -184,6 +184,14 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
     - Orch's "restore on drop" rule is kept as a data point: 99.7% at about 1.9× tx (sim `--dd-restore-on-down`).
 - **PC↔phone refusal p95: done (2026-12-01).** Signal on: p95 3.5–8.6 s, max 9.4 s. Off: p95 8.4–28.6 s, max 84 s. 100/100 each way, 0 duplicates, in order. Numbers in spec §13 item 1; phone cleaned (`cleanup.md`).
   - Tools: `tools/phone/pcphone.py` and `tools/phone/android-build.sh` (uncommitted).
+- **Race tiers 1/2 (C2): built, uncommitted (spec §14.2).**
+  - Files: `crates/hp-link/src/{lib,manager}.rs`, `crates/hp-link/tests/link.rs`, `crates/hp-net/src/{race,node,portmap}.rs`, `crates/hp-net/tests/race_local.rs`, `crates/hp-net/Cargo.toml` (+igd-next), `crates/hp-node/{Cargo.toml,src/engine.rs,src/lib.rs}`, `crates/hp-api/{src/lib.rs,tests/headless.rs}`, `crates/hp-cli/src/main.rs`, `tools/phone/internet.py`.
+  - Spec deviation N9 (orch-approved): "mapped, unverified" ports.
+  - Live: PC-only 2/2 runs; PC↔phone 6/6 since the last fixes (about 35 s to link after a simultaneous restart).
+  - Open: the silent phone node (1 in 10); the reflexive address is not refreshed on a network change (needed for the gym run).
+  - Not yet: clippy on these changes, the full regression.
+- **The phone left mid-run (about 21:10):** `/data/local/tmp/hp-cli-m4-net` and `hp-internet-data` are still on it. Remove them first when it is back (`cleanup.md`). Its UPnP mapping expires by about 23:10.
+- **The router does not list UPnP mappings** (`GetGenericPortMappingEntry` unanswered). Earlier "0 entries left" checks prove nothing; removal evidence is the remove call's Ok, now traced.
 - **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.
 - **Previously:** It has deviations N1–N8 at the top and questions ⚑Q1–Q5 at the end; checkpoints C1–C3 are in §10. On approval, build in the order of spec §10, starting with C1 (the refusal signal, "sendable but not queued", A1).
 - The S1 IPv6 inbound port check is NOT DONE: this session's permission rules blocked sending the PC's address to `check-host.net` (the approval came via orch). The listener is stopped; the python.exe firewall rules are listed in `cleanup.md`. It needs the owner directly.

@@ -49,6 +49,8 @@ pub struct Config {
     pub port: u16,
     /// A label for the engine thread's name (traces, tests).
     pub label: String,
+    /// M4: the internet overlay (`hp-net`); `None` = LAN only.
+    pub internet: Option<InternetConfig>,
     /// Tests only (M3 spec §10.7): stop dead at this persist point, as if the process were killed.
     #[cfg(feature = "crash-points")]
     pub crash: Option<CrashAt>,
@@ -68,8 +70,21 @@ pub enum CrashAt {
 
 impl Config {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, mobile: false, discovery: true, bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), peers: Vec::new(), rotation: hp_wire::consts::NODE_KEY_ROTATION_LAN, lan: None, port: 0, label: String::new(), #[cfg(feature = "crash-points")] crash: None }
+        Self { dir, mobile: false, discovery: true, bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), peers: Vec::new(), rotation: hp_wire::consts::NODE_KEY_ROTATION_LAN, lan: None, port: 0, label: String::new(), internet: None, #[cfg(feature = "crash-points")] crash: None }
     }
+}
+
+/// M4 internet overlay settings (`hp_net::node::NetConfig`).
+#[derive(Clone, Debug, Default)]
+pub struct InternetConfig {
+    /// Try a UPnP port mapping (spec N9).
+    pub portmap: bool,
+    /// DHT bootstrap nodes; `None` = the public ones.
+    pub bootstrap: Option<Vec<String>>,
+    /// The DHT socket's port (0 = random).
+    pub port: u16,
+    /// Tests only: the address to publish as reflexive and mapped (no UPnP).
+    pub advertise: Option<std::net::SocketAddrV4>,
 }
 
 /// Platform services (HLD §15), injected.
@@ -90,6 +105,9 @@ pub(crate) enum EngineInput {
     Tick,
     Built(Vec<(i64, Bundle)>),
     Preview(Result<(String, String, String), (String, String)>),
+    /// M4: the internet node started.
+    NetReady(hp_net::node::NetHandle),
+    Net(hp_net::node::NetEvent),
 }
 
 /// The contact layer's view of a peer.
@@ -177,6 +195,8 @@ pub(crate) struct Engine {
     ev: mpsc::UnboundedSender<Event>,
     links: Option<ManagerHandle>,
     lan_links: BTreeSet<u64>,
+    /// M4: the internet node, once started.
+    net: Option<hp_net::node::NetHandle>,
     live: Option<Live>,
     /// Crash-point counters (main commits, relay commits, BundlesBuilt) and the stop flag.
     crash_n: [u32; 3],
@@ -228,7 +248,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), live: None, crash_n: [0; 3], crashed: false, busy_us: 0 }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, live: None, crash_n: [0; 3], crashed: false, busy_us: 0 }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt) and
@@ -300,6 +320,16 @@ impl Engine {
             }
             if stop {
                 break;
+            }
+        }
+        if let Some(n) = &self.net {
+            // the port mapping is removed before the node reports Stopped
+            let (tx, rx) = std::sync::mpsc::channel();
+            n.send(hp_net::node::NetCmd::Shutdown(Some(tx)));
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Some(ok)) => trace(format_args!("net: unmapped {}", if ok { "ok" } else { "FAILED" })),
+                Ok(None) => {}
+                Err(_) => trace(format_args!("net: shutdown not acknowledged in 5 s")),
             }
         }
         if let Some(l) = &self.links {
@@ -418,6 +448,26 @@ impl Engine {
                             }
                         }
                     });
+                    if let Some(ic) = self.cfg.internet.clone() {
+                        // M4: the internet node attaches its links to the same manager
+                        let links = h.clone();
+                        let me = self.me.clone();
+                        self.rt.spawn(async move {
+                            let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel();
+                            let cfg = hp_net::node::NetConfig { portmap: ic.portmap, bootstrap: ic.bootstrap, port: ic.port, advertise: ic.advertise };
+                            match hp_net::node::start(cfg, links, etx).await {
+                                Ok(n) => {
+                                    let _ = me.send(EngineInput::NetReady(n));
+                                    while let Some(e) = erx.recv().await {
+                                        if me.send(EngineInput::Net(e)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(e) => trace(format_args!("net: start failed: {e}")),
+                            }
+                        });
+                    }
                     self.links = Some(h);
                 }
                 Err(e) => err(&self.ev, None, ErrorKind::Storage, &format!("links: {e}")),
@@ -504,6 +554,37 @@ impl Engine {
             }
         }
         live.dev.known = known;
+        self.net_sync();
+    }
+
+    /// M4: gives the internet node this device's presence material and the contact devices to
+    /// keep reachable (non-provisional contacts with an address key set and a manifest).
+    fn net_sync(&mut self) {
+        let (Some(n), Some(live)) = (&self.net, self.live.as_ref()) else { return };
+        let latest_aks = |acc: &[u8; 32]| {
+            let ver: Option<i64> = live.store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = ?1", [&acc[..]], |r| r.get(0)).ok().flatten();
+            ver.and_then(|v| account::load_aks(&live.store, acc, v as u64).ok().flatten())
+        };
+        let me = live.account.account_id;
+        if let Some(aks) = latest_aks(&me) {
+            n.send(hp_net::node::NetCmd::SetOwn(hp_net::node::Own {
+                dsk_seed: SecretBytes::from_array(*live.account.device.dsk_seed.expose_secret()),
+                addr_key: SecretBytes::from_array(*aks.addr_key.expose_secret()),
+                device_id: live.account.device.device_id,
+            }));
+        }
+        let mut devs = Vec::new();
+        for (acc, c) in &live.contacts {
+            if !c.announced {
+                continue;
+            }
+            let (Some(aks), Ok(Some((m, _)))) = (latest_aks(acc), account::load_manifest(&live.store, acc)) else { continue };
+            for d in &m.devices {
+                let Ok(vk) = hp_crypto::HybridVerifyingKey::from_bytes(&d.dsk_pub) else { continue };
+                devs.push(hp_net::node::ContactDevice { account: *acc, device_id: d.device_id, a: vk.ed25519(), addr_key: SecretBytes::from_array(*aks.addr_key.expose_secret()) });
+            }
+        }
+        n.send(hp_net::node::NetCmd::SetContacts(devs));
     }
 
     /// Router extra tags (M3 §5.6): own open invites' invite tags; joiners' LAN bundle and reply tags.
@@ -545,6 +626,11 @@ impl Engine {
         match i {
             EngineInput::Command(id, c) => self.command(id, c),
             EngineInput::Link(e) => self.link(e, now),
+            EngineInput::NetReady(h) => {
+                self.net = Some(h);
+                self.net_sync();
+            }
+            EngineInput::Net(e) => trace(format_args!("net: {e:?}")),
             EngineInput::Tick => self.tick(now),
             EngineInput::Built(v) => {
                 if let Some(live) = self.live.as_mut() {
@@ -570,13 +656,21 @@ impl Engine {
     fn link(&mut self, e: LinkEvent, now: u64) {
         let Some(live) = self.live.as_mut() else { return };
         match e {
-            LinkEvent::Up { id, link_secret, metered, .. } => {
+            LinkEvent::Up { id, link_secret, metered, kind, peer, .. } => {
+                if kind == hp_link::LinkKind::Internet
+                    && let Some(n) = &self.net
+                {
+                    n.send(hp_net::node::NetCmd::LinkUp { id, peer });
+                }
                 self.lan_links.insert(id);
                 let outs = live.router.step(RIn::LinkUp { link: id, frame: FrameSize::M, link_secret, uplink: false, metered }, now, &mut *self.plat.rng);
                 live.handle_router(outs, now, &mut *self.plat.rng);
                 let _ = self.ev.send(Event::LinkStateChanged { lan_links: self.lan_links.len() as u32 });
             }
             LinkEvent::Down { id, .. } => {
+                if let Some(n) = &self.net {
+                    n.send(hp_net::node::NetCmd::LinkDown { id });
+                }
                 live.pace.remove(&id);
                 if self.lan_links.remove(&id) {
                     let outs = live.router.step(RIn::LinkDown { link: id }, now, &mut *self.plat.rng);

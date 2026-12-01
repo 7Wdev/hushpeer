@@ -36,6 +36,10 @@ The M4 spike and tests create UDP port mappings (UPnP IGD, PCP or NAT-PMP) descr
 - 2026-12-01, spike S1 `portmap`: one UPnP UDP mapping (port 55743 → 10.0.0.38:55743, lease 3600 s), removed by the same run. Listing afterwards: 0 `hushpeer` entries. Nothing outstanding. (NAT-PMP and PCP: no answer; nothing created.)
 - 2026-12-01, after the ISP removed the CGNAT: spike `portmap` re-run: one UPnP UDP mapping (52287 → 10.0.0.38:52287, lease 3600 s), removed by the same run; 0 `hushpeer` entries left. Router external address 109.67.149.103 = the DHT reflexive address (no CGNAT). Nothing outstanding.
 
+- **Correction (2026-12-01, implementor): the router does not answer UPnP `GetGenericPortMappingEntry`.** Even the spike's own fresh mapping is not listed, so every earlier "0 `hushpeer` entries left" check (S1 included) proves nothing. The evidence for removal is only that the remove call returned Ok. Mappings also expire with their lease (spike: 1 h; `hp-cli`: 2 h). The router's web UI may show them.
+- From 2026-12-01 (M4 C2): `hp-cli --internet` creates one UPnP UDP mapping per node (description `hushpeer`, lease 2 h) and removes it at a graceful shutdown (the trace says `net: unmapped ok`). A killed node leaves its mapping until the lease ends.
+  - **Possibly outstanding:** the phone's mapping from the internet-path run that was cut short when the phone was unplugged (about 21:10 on 2026-12-01). It expires by about 23:10. Nothing else is known to be outstanding.
+
 ## PC: IPv6 on the Ethernet adapter
 
 - Enabled by orch on 2026-12-01, with the owner's approval (M4: the PC as an IPv6 relay). It was disabled before. To revert, in an elevated PowerShell: `Disable-NetAdapterBinding -Name "Ethernet 2" -ComponentID ms_tcpip6`. The owner may prefer to keep it on, since it is the Windows default.
@@ -49,6 +53,8 @@ The M4 spike and tests create UDP port mappings (UPnP IGD, PCP or NAT-PMP) descr
 - Wi-Fi and Samsung "auto turn on Wi-Fi": switched off by the implementor during spike S1 on 2026-12-01, then **restored on the owner's instruction** the same day (`wifi_on` 1, `auto_wifi` 1, both checked). No phone network toggles without asking the orchestrator first.
 - M4 files under `/data/local/tmp/`: `dht-punch-s1` (spike S1), removed on 2026-12-01 (checked with `ls`).
 - **Checked again before the phone left (2026-12-01):** only files that are not ours remain in `/data/local/tmp`; `wifi_on` 1, `auto_wifi` 1, `stay_on_while_plugged_in` 0.
+- M4 C2 refusal p95 run (implementor, 2026-12-01): `/data/local/tmp/hp-cli-m4-on`, `hp-cli-m4-off`, data dir `hp-pcphone-data`. All removed after the run (checked with `ls`). No settings changed.
+- **OUTSTANDING:** M4 C2 internet-path runs (implementor, 2026-12-01): `/data/local/tmp/hp-cli-m4-net` and the data dir `hp-internet-data` are still on the phone, because it was unplugged mid-run. Remove when it is back: `adb shell rm -rf /data/local/tmp/hp-cli-m4-net /data/local/tmp/hp-internet-data`, then check with `ls`.
 - Notifications posted by `tools/live/say.sh` (tags `hushpeer-*`). They are harmless; dismiss them.
 
 ## Other
