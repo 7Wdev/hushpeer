@@ -476,3 +476,71 @@ fn a_relay_resuming_from_paused_sends_what_became_sendable() {
     }
     assert!(delivered, "the bundle went out within 3 s of resuming");
 }
+
+/// Spray from A to a paused B over a standing link: the number of R transfers of the bundle,
+/// and A's copies after the first contact and after B's next summary (30 s).
+fn paused_peer_run(announce: bool) -> (u32, u8, u32, u8) {
+    let mut rng = TestRng::seeded(10);
+    let mk = |i: u8, rng: &mut TestRng| {
+        let mut r = Router::new(params().with_announce_full(announce), T0);
+        r.step(Input::SetSources { own: TagSource { tag_key: key(i), device_id: [i; 16] }, duties: vec![] }, T0, rng);
+        r
+    };
+    let mut a = mk(1, &mut rng);
+    let mut b = mk(2, &mut rng);
+    b.step(Input::SetContribution(hp_route::Contribution::Paused), T0, &mut rng);
+    let x = bundle([dev_tag(9, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 2, 8, 2, T0);
+    let id = *x.bundle_id();
+    a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    for r in [&mut a, &mut b] {
+        r.step(Input::LinkUp { link: 1, frame: FrameSize::S, link_secret: [8; 32], uplink: false, metered: false }, T0, &mut rng);
+    }
+    let mut sprayed = 0;
+    let run = |a: &mut Router, b: &mut Router, now: u64, rng: &mut TestRng, sprayed: &mut u32| {
+        a.step(Input::Tick, now, rng);
+        b.step(Input::Tick, now, rng);
+        for _ in 0..20 {
+            let mut any = false;
+            for side in 0..2 {
+                let (src, dst) = if side == 0 { (&mut *a, &mut *b) } else { (&mut *b, &mut *a) };
+                for o in src.step(Input::Pull { link: 1, max_frames: 1000 }, now, rng) {
+                    match o {
+                        Output::Frame { plaintext, .. } => {
+                            any = true;
+                            dst.step(Input::Frame { link: 1, plaintext }, now, rng);
+                        }
+                        Output::Event(RouteEvent::Transfer { bundle_id, case: Case::R, .. }) if bundle_id == id => *sprayed += 1,
+                        _ => {}
+                    }
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+    };
+    run(&mut a, &mut b, T0, &mut rng, &mut sprayed);
+    assert!(!b.holds(&id), "paused B holds no foreign bundle");
+    let (s1, c1) = (sprayed, a.stores().held[&id].copies);
+    // the link stays up; B's re-evaluation summary (30 s) does not list the bundle
+    for t in [T0 + 10_000, T0 + 20_000, T0 + 31_000] {
+        run(&mut a, &mut b, t, &mut rng, &mut sprayed);
+    }
+    assert!(!b.holds(&id));
+    (s1, c1, sprayed, a.stores().held[&id].copies)
+}
+
+/// M4 deferred delete (C2), without the announcement: copies handed to a paused peer, which
+/// refuses foreign bundles, come back when its next summary does not list them. R: A gives 4 of
+/// 8; B's summary does not list it, the 4 come back (8) and the re-decision sprays again (4).
+/// Without deferred delete A is left with 2.
+#[test]
+fn copies_refused_by_a_paused_peer_come_back_at_its_next_summary() {
+    assert_eq!(paused_peer_run(false), (1, 4, 2, 4));
+}
+
+/// M4 (C2): a paused peer announces no free store, so nothing foreign is offered to it.
+#[test]
+fn a_paused_peer_is_offered_nothing_foreign() {
+    assert_eq!(paused_peer_run(true), (0, 8, 0, 8));
+}

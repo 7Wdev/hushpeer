@@ -75,6 +75,9 @@ pub struct Config {
     pub symbols_per_step: usize,
     /// F3: case G costs a spray token.
     pub g_costs_token: bool,
+    /// M4 C2 deferred delete (production on); off for the before/after comparison.
+    pub deferred_delete: bool,
+    pub dd_restore_on_down: bool,
     /// Check-6 diagnostics: focus margin (production 0) and focus only at recency 0.
     pub diag_focus_margin: usize,
     pub diag_focus_fresh: bool,
@@ -90,7 +93,7 @@ pub struct Config {
 
 impl Config {
     pub fn a1(seed: u64, roam: f64, online: f64, mode: LinkMode, acks: AckRule) -> Self {
-        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, diag_sat_guard_pct: None, m3_off: 0, m3_h_m_only: true }
+        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, diag_sat_guard_pct: None, m3_off: 0, m3_h_m_only: true, deferred_delete: true, dd_restore_on_down: false }
     }
 }
 
@@ -130,6 +133,11 @@ pub struct Metrics {
     pub acks_pushed: u64,
     /// Mean fill of the heard sketch's current bucket at the end of each hour, percent.
     pub sketch_fill: (f64, u64),
+    /// M4 C2: peak over nodes and hourly samples of held bundles, of held + parked (deferred
+    /// delete), and the peak number parked on one node.
+    pub peak_held: usize,
+    pub peak_held_parked: usize,
+    pub peak_parked: usize,
     /// Check 4: evictions of message and symbol bundles, and message evictions while the node
     /// held a symbol bundle (must be 0).
     pub evicted_msgs: u64,
@@ -330,7 +338,7 @@ impl Sim {
             .collect();
         // routers with their duties
         let mut params = RouteParams::production().with_min_postage(SIM_MIN_POSTAGE, SIM_MIN_POSTAGE);
-        params = params.with_relearn_standing(cfg.relearn_standing).with_no_account_in_filter(cfg.diag_no_account_filter).with_f2(cfg.diag_tbf, cfg.diag_exact, cfg.diag_keep_last).with_g_costs_token(cfg.g_costs_token).with_m3(cfg.m3_off & 1 == 0, cfg.m3_off & 2 == 0, cfg.m3_off & 4 == 0, cfg.m3_off & 8 == 0).with_m3_h_m_only(cfg.m3_h_m_only);
+        params = params.with_relearn_standing(cfg.relearn_standing).with_no_account_in_filter(cfg.diag_no_account_filter).with_f2(cfg.diag_tbf, cfg.diag_exact, cfg.diag_keep_last).with_g_costs_token(cfg.g_costs_token).with_m3(cfg.m3_off & 1 == 0, cfg.m3_off & 2 == 0, cfg.m3_off & 4 == 0, cfg.m3_off & 8 == 0).with_m3_h_m_only(cfg.m3_h_m_only).with_deferred_delete(cfg.deferred_delete).with_dd_restore_on_down(cfg.dd_restore_on_down);
         if cfg.diag_focus_margin != 0 || cfg.diag_focus_fresh {
             params = params.with_focus_diag(cfg.diag_focus_margin, cfg.diag_focus_fresh);
         }
@@ -716,6 +724,10 @@ impl Sim {
                     if let Some(r) = n.router.as_ref() {
                         self.metrics.sketch_fill.0 += f64::from(r.sketch_fill_pct());
                         self.metrics.sketch_fill.1 += 1;
+                        let (h, p) = r.occupancy();
+                        self.metrics.peak_held = self.metrics.peak_held.max(h);
+                        self.metrics.peak_held_parked = self.metrics.peak_held_parked.max(h + p);
+                        self.metrics.peak_parked = self.metrics.peak_parked.max(p);
                     }
                 }
             }

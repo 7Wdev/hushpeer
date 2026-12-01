@@ -508,3 +508,52 @@ These stay in the report as "not measured" until a network exists. The sim resul
 4. **`HookSocket`.** QUIC (M3 PQ TLS, masked envelope) on the DHT's own socket: handshake 20 ms and 10 000 frames in order in 68 ms on localhost; afterwards the same socket still answers KRPC. `hp-link` gained `QuicNode::with_socket`.
 5. **NAT classification.** `hp-net::nat::{classify, sweep}`. Live: `PortRestricted` (endpoint-independent mapping) from 7 agreeing reports. After the ISP removed the CGNAT, the router's external address x.x.x.x equals the DHT reflexive address (22 reports): no CGNAT. A UPnP mapping was added and removed (`cleanup.md`).
 6. **⚑Q5 `RELAY_POW_BITS`:** Argon2id REQUEST profile, 20.8 ms per evaluation on the PC, so 11 bits takes about **43 s** expected (10 bits about 21 s). Kept at 11 for the orchestrator's decision.
+
+## 14. As built (checkpoint C2, in progress)
+
+### 14.1 The intermittent paused-relay test: two causes, two router rules
+
+The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; it failed in about 1 of 10 full-suite runs. Both causes were found with a temporary id trace.
+
+1. **Unsent own bundles skip the summary Bloom** (`m4_unsent_skips_summary`, accepted by orch, pinned on).
+   - The M3 rule "an own bundle created after the peer's summary skips its Bloom test" compares `eligible_at > summary_at`. A summary that arrives in the same engine iteration as a batch of own bundles has an equal time, so the rule missed it.
+   - One bundle hit a false positive (about 1%) and waited for the next summary (54 s).
+   - Rule: an own bundle that has not yet been sent on any link (`Held::unsent`) skips every summary Bloom test, because no peer can hold it. This is exact (0 false positives for this case), needs no wire change, and costs no bytes.
+   - After a restart, an own bundle that a peer already holds may be offered once more; the peer refuses it as a duplicate.
+2. **Deferred delete of handed-over copies** (`m4_deferred_delete`).
+   - **The problem:** L and F hand all copies to the peer and delete the sender's entry; R gives half. A paused peer refuses every foreign bundle ("paused") and says nothing, so an L or F handover to it destroyed the bundle (an invite fragment in the failing run), and R's given copies were lost.
+   - **Rule:** a Message bundle handed over by L, F or R is recorded as *handed* to that link: the copies given, and for L and F the sender's whole entry. When the peer's next summary arrives, a handed bundle it lists is confirmed and forgotten. One it does not list is restored: the copies go back to the held entry, or the whole entry is admitted again and removed from the released set (unless acked or expired). It is then decided again on every link.
+   - **Symbol bundles are excluded:** summaries do not list Symbols, so they keep the immediate delete. They are erasure-coded, so a lost Symbol costs little.
+   - **The end of a contact (orch's rule, as asked):** if the link ends before a newer summary from that peer, the handed copies are restored. Measured on A1, this **misses the tx gates**:
+
+     | online | delivered | tx/msg | peak held+parked |
+     |---|---|---|---|
+     | 0% | 99.7% | 53.8 | 35 |
+     | 10% | 99.7% | 52.1 | 64 |
+     | 30% | 99.7% | 39.5 | 39 |
+
+     Gates: 0% ≥ 97% at ≤ 35 tx; 30% ≥ 98% at ≤ 27 tx. Baseline (C1): 98.1% / 28.4, 99.1% / 30.0, 99.5% / 24.4; peak held 21 / 60 / 31. Most Bluetooth contacts end before the next summary (every 30 s, `CONTACT_REEVALUATE`), so R's copies come back and copies multiply. This rule can also create an extra copy when the peer did receive the bundle.
+   - **Adopted by orch: the variant** (`m4_dd_restore_on_down` = false, pinned): a link that ends before the confirming summary counts the handover as delivered (the M3 behaviour). Only a newer summary that does not list the bundle restores it. A paused relay keeps its link and keeps sending summaries, so its refusals are still caught.
+
+     | online | delivered | tx/msg | peak held+parked |
+     |---|---|---|---|
+     | 0% | 98.2% | 28.9 | 21 |
+     | 10% | 99.2% | 30.6 | 60 |
+     | 30% | 99.6% | 24.7 | 32 |
+
+     All gates pass, and occupancy is at the C1 level. Orch's first rule is kept as a data point: **99.7% delivered at about 1.9× tx** (sim switch `--dd-restore-on-down`).
+   - **Chain test with rule 1 and the variant:** the full `two_nodes` suite passed **20/20** (C's request through B in 9–41 s). With rule 1 alone it was 19/20, the failure being cause 2.
+   - Router test `copies_refused_by_a_paused_peer_come_back_at_its_next_summary`: A keeps 4 copies after the second spray (restored to 8, then halved). With deferred delete off it fails with 2.
+   - **Residual:** a handover that the peer refused, followed by the link ending before its next summary, is still lost, as before M4.
+3. **A paused node announces no free store** (`m4_announce_full`, orch, pinned on). No wire change.
+   - A paused node sends `Hello` with `store_free_kib = 0`, and re-sends `Hello` on every link when it enters or leaves Paused. A repeated `Hello` replaces the stored one.
+   - Toward a peer whose latest `Hello` says 0, whether paused or genuinely full, senders use only D and D′ (to the peer's own tags), never L, G, R or F.
+   - A new flag would have been a wire change, because the flags byte rejects reserved bits.
+   - This closes the residual above, except for bundles handed over before the peer's new `Hello` arrives; deferred delete covers those while the link lasts.
+   - It tells neighbours no more than refusals already do.
+   - Router tests: `a_paused_peer_is_offered_nothing_foreign`, and `copies_refused_by_a_paused_peer_come_back_at_its_next_summary` (which switches the announcement off to test deferred delete alone).
+4. **Final measurements, rules 1–3 together (production values):**
+   - A1 BtDevice: 98.2% / 28.9 tx, 99.2% / 30.6, 99.6% / 24.7. Gates pass; the simulator has no paused nodes, so rule 3 does not change A1.
+   - Peak held+parked per node: 21 / 60 / 32 (C1: 21 / 60 / 31).
+   - Full `two_nodes` suite **20/20**; C's request through B 8.8–40.4 s after B resumed.
+   - Clippy is clean on all `hp-*` crates. The temporary id trace is removed.

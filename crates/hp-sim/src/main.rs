@@ -207,6 +207,8 @@ fn main() {
     let d_keep = !args.iter().any(|a| a == "--diag-drop-last");
     // F3 is production; --no-f3 shows the rule without it
     let g_token = !args.iter().any(|a| a == "--no-f3");
+    let deferred = !args.iter().any(|a| a == "--no-deferred-delete");
+    let dd_down = args.iter().any(|a| a == "--dd-restore-on-down");
     let d_devonly = args.iter().any(|a| a == "--focus-dev-only");
     let d_norevisit = !args.iter().any(|a| a == "--allow-revisit");
     let sat_guard: Option<u32> = arg(&args, "--sat-guard").and_then(|s| s.parse().ok());
@@ -235,6 +237,8 @@ fn main() {
                     c.diag_exact = d_exact;
                     c.diag_keep_last = d_keep;
                     c.g_costs_token = g_token;
+                    c.deferred_delete = deferred;
+                    c.dd_restore_on_down = dd_down;
                     c.diag_focus_dev_only = d_devonly;
                     c.diag_no_revisit = d_norevisit;
                     c.diag_sat_guard_pct = sat_guard;
@@ -244,7 +248,7 @@ fn main() {
                     let hs: Vec<_> = seeds.iter().map(|&s| sc.spawn(move || run(s))).collect();
                     hs.into_iter().map(|h| h.join().expect("seed thread")).collect()
                 });
-                let name = (if m3_off != 0 { format!("[M3 off: {m3_off_s}] ") } else { String::new() }) + if !h_m_only { "[(h) on all links] " } else { "" } + &format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" } + if d_devonly { ", DIAG (d) device tag" } else { "" } + if !d_norevisit { ", without G1 (revisits allowed)" } else { "" } + &sat_guard.map(|g| format!(", DIAG guard {g}%")).unwrap_or_default();
+                let name = (if m3_off != 0 { format!("[M3 off: {m3_off_s}] ") } else { String::new() }) + if !h_m_only { "[(h) on all links] " } else { "" } + &format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" } + if !deferred { ", without deferred delete" } else { "" } + if dd_down { ", DD: restore on drop" } else { "" } + if d_devonly { ", DIAG (d) device tag" } else { "" } + if !d_norevisit { ", without G1 (revisits allowed)" } else { "" } + &sat_guard.map(|g| format!(", DIAG guard {g}%")).unwrap_or_default();
                 line(&name, &ms, t.elapsed().as_secs_f64());
                 for (s, m) in seeds.iter().zip(&ms) {
                     let cases: Vec<String> = m.tx_by_case.iter().map(|(k, v)| format!("{k} {:.2}", *v as f64 / m.msgs as f64)).collect();
@@ -266,7 +270,7 @@ fn main() {
                         &hex(&m.result_hash())[..16]
                     );
                     let u = m.undelivered_diag;
-                    println!("    seed {s}: undelivered {} (held by someone {}, by a chosen mailbox {}, holders {})  acks pushed {}  board posts {} lookups {} hits {}  sketch fill {:.1}%", u.0, u.1, u.2, u.3, m.acks_pushed, m.board_posts, m.board_lookups, m.board_hits, m.sketch_fill.0 / m.sketch_fill.1.max(1) as f64);
+                    println!("    seed {s}: undelivered {} (held by someone {}, by a chosen mailbox {}, holders {})  acks pushed {}  board posts {} lookups {} hits {}  sketch fill {:.1}%  peak held {} held+parked {} parked {}", u.0, u.1, u.2, u.3, m.acks_pushed, m.board_posts, m.board_lookups, m.board_hits, m.sketch_fill.0 / m.sketch_fill.1.max(1) as f64, m.peak_held, m.peak_held_parked, m.peak_parked);
                     for h in m.tap_hits.iter().take(3) {
                         println!("    TAP: {h}");
                     }
