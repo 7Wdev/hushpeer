@@ -445,8 +445,9 @@ pub fn normalize_rtl(word: &str) -> String {
 }
 
 fn is_rtl_function(word: &str) -> bool {
+    static NORMALISED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let n = normalize_rtl(word);
-    RTL_FUNCTION.iter().any(|f| normalize_rtl(f) == n)
+    NORMALISED.get_or_init(|| RTL_FUNCTION.iter().map(|f| normalize_rtl(f)).collect()).contains(&n)
 }
 
 fn is_ltr_function(word: &str) -> bool {
@@ -516,8 +517,13 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
         .collect();
     let rtl_words = words.iter().filter(|w| w.1).count();
     let ltr_words = words.len() - rtl_words;
-    let rtl_function = words.iter().filter(|(w, r)| *r && is_rtl_function(w)).count();
-    let ltr_function = words.iter().filter(|(w, r)| !*r && is_ltr_function(w)).count();
+    // Function words are grammar only where their language has more than one word: a lone
+    // foreign word ("e" typed into an Arabic sentence, Italian "and" by spelling) is an
+    // embedded word, not the matrix language.
+    let rtl_function =
+        if rtl_words >= 2 { words.iter().filter(|(w, r)| *r && is_rtl_function(w)).count() } else { 0 };
+    let ltr_function =
+        if ltr_words >= 2 { words.iter().filter(|(w, r)| !*r && is_ltr_function(w)).count() } else { 0 };
     let total_words = (rtl_words + ltr_words).max(1) as f32;
     let total_function = (rtl_function + ltr_function) as f32;
     let dir = |rtl: bool| if rtl { 1.0 } else { -1.0 };
@@ -606,6 +612,9 @@ pub enum DirectionSource {
     Model,
     /// No letters at all: the conversation prior (or left to right) decided.
     Prior,
+    /// The paragraph starts with an explicit direction mark (RLM, ALM or LRM), as the composer
+    /// adds when it kept a direction the text alone would not give.
+    Explicit,
 }
 
 /// A paragraph's resolved direction.
@@ -624,7 +633,10 @@ pub fn paragraph_intent(text: &str, prior: f32) -> ParagraphIntent {
 }
 
 pub fn paragraph_intent_with(model: &Model, text: &str, prior: f32) -> ParagraphIntent {
-    let tokens = tokenize(text);
+    if let Some(rtl) = explicit_direction(text) {
+        return ParagraphIntent { rtl, p_rtl: if rtl { 1.0 } else { 0.0 }, source: DirectionSource::Explicit };
+    }
+    let tokens = word_tokens(text);
     let ev = evidence(text, &tokens, prior);
     match (ev.rtl_words, ev.ltr_words) {
         (0, 0) => {
@@ -639,18 +651,197 @@ pub fn paragraph_intent_with(model: &Model, text: &str, prior: f32) -> Paragraph
         (0, _) => ParagraphIntent { rtl: false, p_rtl: 0.0, source: DirectionSource::Uniform },
         _ => {
             let p = model.probability_rtl(&ev.features);
-            ParagraphIntent { rtl: p >= 0.5, p_rtl: p, source: DirectionSource::Model }
+            // A paragraph that opens with two words of one language is written in it: words of
+            // the other language typed into it are insertions, and do not turn it around while
+            // it is being typed. Only a clear takeover (more words of the other language, and
+            // the model sure of it) does.
+            let rtl = match established_direction(text, &tokens) {
+                Some(frame) if !other_language_took_over(&tokens, frame, p) => frame,
+                _ => p >= 0.5,
+            };
+            ParagraphIntent { rtl, p_rtl: p, source: DirectionSource::Model }
         }
     }
+}
+
+/// How many words of one direction a paragraph must open with to be established in it.
+const ESTABLISHING_WORDS: usize = 2;
+/// How many more words the other direction needs, and how sure the model must be of it, to take
+/// an established paragraph over.
+const TAKEOVER_MARGIN: usize = 3;
+const TAKEOVER_CONFIDENCE: f32 = 0.9;
+
+/// Greetings, vocatives, blessings and thanks: set phrases that open a paragraph in any language
+/// ("يا جماعة the food is ready", "מזל טוב on your wedding", "Good morning يا جماعة، كيف الحال؟")
+/// and say nothing about the language the rest is written in. Right-to-left entries are
+/// normalised by [`normalize_rtl`] when compared; left-to-right ones are lower case.
+const OPENING_FORMULAS: &[&str] = &[
+    // Arabic
+    "ان شاء الله", "انشالله", "انشاءالله", "ان شاءالله", "الحمد لله", "الحمدلله", "ما شاء الله",
+    "ماشاء الله", "ماشالله", "السلام عليكم", "سلام عليكم", "وعليكم السلام", "صباح الخير",
+    "صباح النور", "مساء الخير", "مساء النور", "تصبح علي خير", "مرحبا", "مرحبتين", "اهلا",
+    "اهلين", "اهلا وسهلا", "هلا", "هلا والله", "يلا", "يالله", "والله", "بسم الله",
+    "سبحان الله", "الله يعطيك العافيه", "يعطيك العافيه", "مبروك", "الف مبروك", "شكرا",
+    "شكرا جزيلا", "تسلم", "تسلمي", "حبيبي", "حبيبتي", "عيد مبارك", "رمضان كريم", "جمعه مباركه",
+    "سلام",
+    // Hebrew
+    "מזל טוב", "שבת שלום", "שלום", "בוקר טוב", "ערב טוב", "לילה טוב", "צהריים טובים", "תודה",
+    "תודה רבה", "בהצלחה", "חג שמח", "שנה טובה", "אחי", "יאללה", "סבבה", "אהלן", "היי",
+    // Persian and Urdu
+    "سلام علیکم", "خداحافظ", "مرسی", "ممنون", "شکریہ",
+    // Left to right
+    "good morning", "good evening", "good afternoon", "good night", "hi", "hello", "hey",
+    "hey guys", "hi guys", "hello guys", "hi all", "hello everyone", "hi everyone", "guys",
+    "thanks", "thank you", "thx", "ok", "okay", "yes", "no", "lol", "omg", "bro", "dear",
+    "congrats", "congratulations", "happy birthday", "welcome", "sorry", "bonjour", "salut",
+    "hola", "ciao", "merci", "gracias", "danke", "hallo",
+];
+
+/// [`OPENING_FORMULAS`] split into words, normalised once.
+fn opening_formulas() -> &'static [Vec<String>] {
+    static FORMULAS: std::sync::OnceLock<Vec<Vec<String>>> = std::sync::OnceLock::new();
+    FORMULAS.get_or_init(|| {
+        OPENING_FORMULAS
+            .iter()
+            .map(|f| f.split(' ').map(|w| normalize_rtl(&w.to_lowercase())).collect())
+            .collect()
+    })
+}
+
+/// The direction a paragraph is written in, once its opening shows it: the first
+/// [`ESTABLISHING_WORDS`] words after any opening formulas (see [`OPENING_FORMULAS`]), vocatives
+/// ("يا" and the word it calls) and leading names (two or more capitalised Latin words, "Google
+/// Drive"), when they share one direction.
+fn established_direction(text: &str, tokens: &[Token]) -> Option<bool> {
+    let words: Vec<(String, bool, bool)> = tokens
+        .iter()
+        .filter_map(|t| {
+            let w = &text[t.range.clone()];
+            match t.kind {
+                TokenKind::RtlWord => Some((normalize_rtl(w), true, false)),
+                TokenKind::LtrWord => {
+                    let capital = w.chars().next().is_some_and(char::is_uppercase);
+                    Some((w.to_lowercase().replace('’', "'"), false, capital))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let mut i = 0;
+    'skip: loop {
+        // The longest opening formula at `i`.
+        let mut best = 0;
+        for parts in opening_formulas() {
+            if parts.len() > best
+                && words.len() >= i + parts.len()
+                && parts.iter().zip(&words[i..]).all(|(p, w)| *p == w.0)
+            {
+                best = parts.len();
+            }
+        }
+        if best > 0 {
+            i += best;
+            continue 'skip;
+        }
+        match words.get(i) {
+            // A vocative and the one it calls: "يا جماعة", "يا شباب", "يا حبيبي".
+            Some((w, true, _)) if w == "يا" => {
+                i += 2;
+                continue 'skip;
+            }
+            // A name of capitalised Latin words ("Google Drive", "New York") that is not a
+            // sentence: no function word in it.
+            Some((w, false, true)) if !is_ltr_function(w) => {
+                let n = words[i..]
+                    .iter()
+                    .take_while(|(w, rtl, capital)| !*rtl && *capital && !is_ltr_function(w))
+                    .count();
+                if n >= 2 {
+                    i += n;
+                    continue 'skip;
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    let opening = words.get(i..i + ESTABLISHING_WORDS)?;
+    let first = opening.first()?.1;
+    opening.iter().all(|w| w.1 == first).then_some(first)
+}
+
+/// Whether the other direction has taken over a paragraph established in `frame`: it has
+/// [`TAKEOVER_MARGIN`] more words, and the model gives it at least [`TAKEOVER_CONFIDENCE`].
+fn other_language_took_over(tokens: &[Token], frame: bool, p_rtl: f32) -> bool {
+    let (mut same, mut other) = (0usize, 0usize);
+    for t in tokens {
+        let rtl = match t.kind {
+            TokenKind::RtlWord => true,
+            TokenKind::LtrWord => false,
+            _ => continue,
+        };
+        if rtl == frame {
+            same += 1;
+        } else {
+            other += 1;
+        }
+    }
+    let p_other = if frame { 1.0 - p_rtl } else { p_rtl };
+    other >= same + TAKEOVER_MARGIN && p_other >= TAKEOVER_CONFIDENCE
+}
+
+/// `text`'s tokens as the direction model reads them: a word with an insertion of the other
+/// direction ("eعديb") is one word of its outer direction, as it is displayed; its fragments are
+/// not words of their own.
+fn word_tokens(text: &str) -> Vec<Token> {
+    let raw = tokenize(text);
+    let frames = framed_words(&raw);
+    collapse_framed(raw, &frames)
+}
+
+/// The model's features for a paragraph whose direction the model decides (letters of both
+/// directions, no leading direction mark); `None` for any other paragraph.
+pub fn mixed_features(text: &str, prior: f32) -> Option<Features> {
+    if explicit_direction(text).is_some() {
+        return None;
+    }
+    let ev = evidence(text, &word_tokens(text), prior);
+    (ev.rtl_words > 0 && ev.ltr_words > 0).then_some(ev.features)
+}
+
+/// The direction a paragraph's leading mark gives it: RLM or ALM right to left, LRM left to
+/// right (after any leading spaces).
+pub fn explicit_direction(text: &str) -> Option<bool> {
+    match text.trim_start_matches([' ', '\t']).chars().next() {
+        Some('\u{200F}' | '\u{061C}') => Some(true),
+        Some('\u{200E}') => Some(false),
+        _ => None,
+    }
+}
+
+/// The mark that pins a paragraph to a direction (see [`explicit_direction`]).
+pub fn direction_mark(rtl: bool) -> char {
+    if rtl { '\u{200F}' } else { '\u{200E}' }
 }
 
 /// Direction of a whole message: each paragraph is resolved on its own, with the message's
 /// overall evidence as the prior of short paragraphs. Returns one intent per paragraph
 /// (split at `\n`).
 pub fn message_intents(text: &str, prior: f32) -> Vec<ParagraphIntent> {
-    let whole = paragraph_intent(&text.replace('\n', " "), prior);
-    let message_prior = (prior + if whole.rtl { 0.6 } else { -0.6 }).clamp(-1.0, 1.0);
-    text.split('\n').map(|p| paragraph_intent(p, message_prior)).collect()
+    message_intents_with(&MODEL, text, prior)
+}
+
+/// [`message_intents`] with the given model.
+pub fn message_intents_with(model: &Model, text: &str, prior: f32) -> Vec<ParagraphIntent> {
+    let whole = paragraph_intent_with(model, &text.replace('\n', " "), prior);
+    let message_prior = message_prior(prior, whole.rtl);
+    text.split('\n').map(|p| paragraph_intent_with(model, p, message_prior)).collect()
+}
+
+/// The prior each paragraph of a message is resolved with: the conversation's, moved towards
+/// the direction of the message as a whole.
+pub fn message_prior(prior: f32, message_rtl: bool) -> f32 {
+    (prior + if message_rtl { 0.6 } else { -0.6 }).clamp(-1.0, 1.0)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1169,5 +1360,68 @@ mod tests {
         );
         // In an English sentence, a number after an Arabic phrase reads with it.
         assert_eq!(shown("the verse سورة 5 says", false), "the verse <R>سورة 5</> says");
+    }
+
+    #[test]
+    fn a_lone_foreign_word_never_flips_a_paragraph() {
+        // Typing "eb" (and an Arabic word inside it) into an Arabic sentence, letter by letter.
+        for text in ["كتابة انجليزي e", "كتابة انجليزي eb", "كتابة انجليزي eع", "كتابة انجليزي eعديb"] {
+            assert!(paragraph_intent(text, 0.0).rtl, "{text}");
+        }
+        // "e", "a", "I" are function words only next to other words of their language.
+        assert!(!paragraph_intent("I think e la vita", 0.0).rtl);
+    }
+
+    /// The direction of each word-by-word state of typing `sentence`, from its second word.
+    fn typed(sentence: &str) -> Vec<bool> {
+        let words: Vec<&str> = sentence.split(' ').collect();
+        (2..=words.len()).map(|n| paragraph_intent(&words[..n].join(" "), 0.0).rtl).collect()
+    }
+
+    #[test]
+    fn an_established_paragraph_does_not_turn_while_it_is_typed() {
+        // Opened with two words of one language, every state of typing keeps that direction.
+        for (sentence, rtl) in [
+            ("كتابة انجليزي eعديb hello world", true),
+            ("قال لي hello how are you ثم ذهب", true),
+            ("أنا رايح the meeting بكرة", true),
+            ("אני בדרך to the airport עכשיו", true),
+            ("I wrote كتابة عربي today in class", false),
+            ("Please send me الملف الجديد", false),
+            ("Hey حبيبي كيف حالك اليوم", true),
+        ] {
+            let states = typed(sentence);
+            let from = if sentence.starts_with("Hey") { 1 } else { 0 };
+            assert!(states[from..].iter().all(|&r| r == rtl), "{sentence}: {states:?}");
+        }
+        // A clear takeover (three more words of the other language, the model sure) still
+        // turns it: the paragraph has become English.
+        assert!(!paragraph_intent("كتابة انجليزي hello world how are you doing today", 0.0).rtl);
+        assert!(!paragraph_intent("قال لي hello how are you doing tonight my friend", 0.0).rtl);
+    }
+
+    #[test]
+    fn greetings_vocatives_and_names_do_not_establish_a_direction() {
+        // The opening says nothing about the language the rest is in.
+        for (text, rtl) in [
+            ("يا جماعة the food is ready", false),
+            ("إن شاء الله we will win the game", false),
+            ("מזל טוב on your wedding!", false),
+            ("שבת שלום to all my friends", false),
+            ("Good morning يا جماعة، كيف الحال؟", true),
+            ("Google Drive مليان، لازم أمسح ملفات", true),
+            ("Hello everyone الحفلة الليلة الساعة ثمانية", true),
+        ] {
+            assert_eq!(paragraph_intent(text, 0.0).rtl, rtl, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_leading_direction_mark_decides() {
+        assert!(paragraph_intent("\u{200F}hello world مرحبا", 0.0).rtl);
+        assert!(!paragraph_intent("\u{200E}مرحبا بكم hello", 0.0).rtl);
+        assert_eq!(paragraph_intent("\u{200F}hello", 0.0).source, DirectionSource::Explicit);
+        let intents = message_intents("\u{200F}hello world\nhow are you", 0.0);
+        assert!(intents[0].rtl && !intents[1].rtl);
     }
 }

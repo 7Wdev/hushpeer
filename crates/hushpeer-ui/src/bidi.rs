@@ -10,11 +10,22 @@
 //! here comes from `hushpeer_core::bidi_intent`: the paragraph's matrix language (function words,
 //! prefixes, punctuation, word balance) with the conversation's recent direction as a prior, and
 //! each displayed line gets Unicode isolates around embedded phrases, numbers and links.
+//!
+//! What the person types is laid out with their own adjustment of that model
+//! (`hushpeer_core::bidi_learn`), learnt on this device from their direction corrections and
+//! from the messages they send. Where it and the shared model disagree on a paragraph being
+//! sent, the paragraph starts with a direction mark, so every receiver sees what the sender saw.
 
+use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 pub use hushpeer_core::bidi_intent::{Isolated, isolate_line, strong_direction};
-use hushpeer_core::bidi_intent::{message_intents, paragraph_intent};
+use hushpeer_core::bidi_intent::{
+    direction_mark, explicit_direction, message_intents, message_intents_with, message_prior,
+    paragraph_intent, paragraph_intent_with,
+};
+use hushpeer_core::bidi_learn::Personal;
 
 /// Conversation prior in thousandths (-1000 left to right ... +1000 right to left).
 static CONVERSATION_PRIOR: AtomicI32 = AtomicI32::new(0);
@@ -46,6 +57,130 @@ pub fn paragraph_directions(text: &str) -> Vec<bool> {
     message_intents(text, conversation_prior()).into_iter().map(|p| p.rtl).collect()
 }
 
+// ---------------------------------------------------------------------------------------------
+// The person's own direction model.
+// ---------------------------------------------------------------------------------------------
+
+/// The person's adjustment of the direction model, and where it is kept (none in tests).
+static PERSONAL: Mutex<Option<Personal>> = Mutex::new(None);
+static PERSONAL_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn with_personal<R>(f: impl FnOnce(&mut Personal) -> R) -> R {
+    let mut guard = PERSONAL.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(Personal::new))
+}
+
+/// Where the person's direction learning is kept: next to the app's state.
+pub fn default_learning_path() -> PathBuf {
+    hushpeer_core::storage::default_state_path().with_file_name("direction.hpdir")
+}
+
+/// Loads the direction learning kept at `path` (a missing or unreadable record starts afresh)
+/// and keeps later lessons there. Call once at startup.
+pub fn init_learning(path: PathBuf) {
+    let personal = std::fs::read(&path).ok().and_then(|b| Personal::decode(&b).ok()).unwrap_or_default();
+    *PERSONAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(personal);
+    *PERSONAL_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+}
+
+fn save_learning(personal: &Personal) {
+    let path = PERSONAL_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(path) = path {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // Written aside and renamed, so a crash never leaves half a record.
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, personal.encode()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// The direction of each paragraph of `text` as the person writing it means it: `forced` when
+/// they set one by hand, else their own model's.
+pub fn composer_directions(text: &str, forced: Option<bool>) -> Vec<bool> {
+    let personal = with_personal(|p| p.clone());
+    directions_with(&personal, text, forced, conversation_prior())
+}
+
+fn directions_with(personal: &Personal, text: &str, forced: Option<bool>, prior: f32) -> Vec<bool> {
+    if let Some(rtl) = forced {
+        return text.split('\n').map(|p| explicit_direction(p).unwrap_or(rtl)).collect();
+    }
+    message_intents_with(&personal.model(), text, prior).into_iter().map(|p| p.rtl).collect()
+}
+
+/// The text to send for what the composer shows: each paragraph whose direction the shared
+/// model would not give starts with a direction mark. Learns from it: a correction when the
+/// person set the direction by hand (`forced`), else the sent paragraphs' typing states.
+pub fn prepare_for_send(text: &str, forced: Option<bool>) -> String {
+    let prior = conversation_prior();
+    with_personal(|personal| {
+        let out = prepare_with(personal, text, forced, prior);
+        save_learning(personal);
+        out
+    })
+}
+
+fn prepare_with(personal: &mut Personal, text: &str, forced: Option<bool>, prior: f32) -> String {
+    let shown = directions_with(personal, text, forced, prior);
+    let shared = message_intents(text, prior);
+    let model = personal.model();
+    let whole_rtl = match forced {
+        Some(rtl) => rtl,
+        None => paragraph_intent_with(&model, &text.replace('\n', " "), prior).rtl,
+    };
+    let paragraph_prior = message_prior(prior, whole_rtl);
+    let mut out = String::with_capacity(text.len() + 8);
+    for (i, paragraph) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let rtl = shown.get(i).copied().unwrap_or(false);
+        let has_letters = paragraph.chars().any(|c| strong_direction(c).is_some());
+        if has_letters && shared.get(i).is_some_and(|s| s.rtl != rtl) {
+            out.push(direction_mark(rtl));
+        }
+        out.push_str(paragraph);
+        if has_letters && explicit_direction(paragraph).is_none() {
+            if forced.is_some() {
+                personal.learn_correction(paragraph, paragraph_prior, rtl);
+            } else {
+                personal.learn_sent(paragraph, paragraph_prior, rtl);
+            }
+        }
+    }
+    out
+}
+
+/// `text` without the direction marks [`prepare_for_send`] put at its paragraphs' starts, and
+/// the direction the first one forced, when the person's own model would not give it (for
+/// editing a sent message in the composer).
+pub fn strip_direction_marks(text: &str) -> (String, Option<bool>) {
+    let personal = with_personal(|p| p.clone());
+    strip_with(&personal, text, conversation_prior())
+}
+
+fn strip_with(personal: &Personal, text: &str, prior: f32) -> (String, Option<bool>) {
+    let mut forced = None;
+    let mut out = String::with_capacity(text.len());
+    for (i, paragraph) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let bare = paragraph.trim_start_matches(['\u{200E}', '\u{200F}', '\u{061C}']);
+        if i == 0
+            && let Some(rtl) = explicit_direction(paragraph)
+            && paragraph_intent_with(&personal.model(), bare, prior).rtl != rtl
+        {
+            forced = Some(rtl);
+        }
+        out.push_str(bare);
+    }
+    (out, forced)
+}
+
 /// True when `s` contains any right-to-left letter.
 pub fn contains_rtl(s: &str) -> bool {
     s.chars().any(|c| strong_direction(c) == Some(true))
@@ -71,6 +206,27 @@ mod tests {
         assert!(!is_rtl_paragraph("🎉 2026"));
         set_conversation_prior(0.0);
         assert_eq!(paragraph_directions("Hello there\nمرحبا بكم"), vec![false, true]);
+    }
+
+    #[test]
+    fn a_forced_direction_is_sent_with_a_mark_and_comes_back_for_editing() {
+        let mut personal = Personal::new();
+        // Agreeing with the shared model: nothing added.
+        assert_eq!(prepare_with(&mut personal, "Hey حبيبي كيف حالك", None, 0.0), "Hey حبيبي كيف حالك");
+        // Forced against it: the paragraph carries the direction to every receiver ...
+        let sent = prepare_with(&mut personal, "محمد said he'll be late", Some(true), 0.0);
+        assert_eq!(sent, "\u{200F}محمد said he'll be late");
+        assert!(paragraph_intent(&sent, 0.0).rtl);
+        // ... the correction was learnt ...
+        assert!(personal.lessons() == 2 && personal.model() != Personal::new().model());
+        // ... and an edit opens with the text alone, the direction forced only if the person's
+        // model would not give it by now.
+        let fresh = Personal::new();
+        assert_eq!(strip_with(&fresh, &sent, 0.0), ("محمد said he'll be late".to_string(), Some(true)));
+        assert_eq!(strip_with(&fresh, "plain\ntext", 0.0), ("plain\ntext".to_string(), None));
+        // A paragraph with no letters carries no mark.
+        assert_eq!(prepare_with(&mut personal, "🎉🎉", Some(true), 0.0), "🎉🎉");
+        assert_eq!(directions_with(&fresh, "a\nب", Some(false), 0.0), vec![false, false]);
     }
 
     #[test]

@@ -253,7 +253,7 @@ fn read_str(buf: &[u8], cur: &mut usize) -> Option<String> {
     String::from_utf8(slice.to_vec()).ok()
 }
 
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
         crc ^= b as u32;
