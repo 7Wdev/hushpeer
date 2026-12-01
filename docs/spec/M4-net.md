@@ -1,0 +1,476 @@
+# M4 spec — `hp-net`: presence, the race, knock, anchors, tag delivery
+
+Status: **draft for approval** (2026-12-01).
+Brief: `docs/briefs/M4-net.md`. Spike: `docs/spikes/dht-punch.md` (S1, accepted). Builds on `docs/spec/M3-link-node-api.md` (with §14 as-built).
+
+---
+
+## 0. Deviations, decisions and questions
+
+### 0.1 Deviations from `HLD.md` and earlier specs (to be written into the HLD with the approval)
+
+| # | Where | Deviation | Why |
+|---|---|---|---|
+| N1 | HLD §16 row M4 "two machines behind different NATs" | Real-network tiers 3, 4 and 5 are proven in a **NAT sim harness** (§9); real runs are added when a reachable network exists. | S1: the owner's home is behind CGNAT, the carrier NAT does not hairpin, and the phone cannot stay on mobile data. Orchestrator decision. |
+| N2 | HLD §7.4 "publicly reachable (open IPv6, successful port mapping, or full-cone NAT verified by an unsolicited probe)" | Reachability is **only** from a verified inbound probe (§3.4). A successful port mapping is not enough: behind CGNAT, a mapping exists but does not reach the internet. | S1 (UPnP external x.x.x.x against public x.x.x.x). Orchestrator decision. |
+| N3 | HLD §7.3 tier 1 "QUIC 0-RTT resumption" | Tier 1 dials the last known addresses with a **full 1-RTT handshake**. No 0-RTT. | 0-RTT data is replayable, and the TLS setup uses raw public keys with no session tickets; the gain is one round trip. |
+| N4 | HLD §7.1 "one UDP socket shared with the DHT" | The DHT owns the internet socket (`n0-mainline`). QUIC for internet links runs on it through a `quinn` socket adapter over the DHT's datagram hook (§2.2). LAN links keep their M3 sockets. | `n0-mainline` is the only candidate that shares a socket (S1). LAN discovery is per interface (M3 K2). |
+| N5 | HLD §7.4 punch signalling "both sides send QUIC Initials simultaneously" | The initiator sends QUIC Initials. The responder first sends **punch datagrams** (random 1 252 B, indistinguishable from masked envelopes) toward the initiator's candidates, then accepts. | Only one side can be the QUIC client. The responder's datagrams open its NAT toward the initiator. |
+| N6 | HLD §7.4 tier 5 "a flow through a publicly reachable Hushpeer device" | A relayed leg is an **end-to-end QUIC connection whose masked datagrams are carried inside one QUIC stream** of each of the two anchor links (§4.6). The anchor sees only opaque 1 252 B datagrams. | The M-frame link cannot carry a 1 252 B datagram in a 1 024 B frame. A stream needs no extra framing because every datagram is 1 252 B. |
+| N7 | HLD §7.4 holding "the anchor verifies request work and evicts the lowest work level first" | An anchor **cannot** see request work: a request travels as 13 sealed fragments. Anchors evict reserved-tag holds by **postage bits, then age**. Work is verified on the inviter's device (M1). See ⚑Q2. | The bundles are sealed end to end. |
+| N8 | `docs/spec/M3-link-node-api.md` §2.2 `LinkKind` | `LinkKind` gains `Internet` and `PeerRelay` (§2.3); frames and the router are unchanged. | M3 had only `Lan`. |
+
+### 0.2 Decisions of the brief recorded here (not reopened)
+
+1. **Machines.** The PC on home Ethernet (behind CGNAT, IPv6 enabled by the owner on 2026-12-01). The phone is not available for M4 runs (owner). No machine is publicly reachable yet; the owner has asked the ISP for a static IP.
+2. **Every change on the owner's machines** goes in `docs/handoff/cleanup.md` as it happens. Port mappings are removed at the end of each session, and the test checks that they are gone.
+3. **Live feed:** `tools/live/run.sh` and `say.sh`; owner needs are posted as `OWNER: …`. A missing owner is never a test failure.
+4. **No project-run infrastructure.** Bootstrap: cached nodes, then the public hosts that answer (S1: `dht.transmissionbt.com:6881`, `dht.libtorrent.org:25401`). `router.bittorrent.com` and `router.utorrent.com` never answered (S1); they are tried last.
+5. **M3 carry-overs:** the refusal signal (§7.1), and the "sendable but not queued" state (§7.2). A1 must pass its gates.
+6. **Crypto may change after S7.** `hp-net` uses `hp-crypto` interfaces only. Sizes live in `params.rs` and `consts.rs`.
+7. **Dependencies approved (owner, 2026-12-01):** `n0-mainline` 0.8.0, `igd-next` 0.18.0, `crab_nat` 0.8.x.
+8. **No UI work.**
+
+### 0.3 Questions (⚑) are at the end, §12.
+
+---
+
+## 1. Scope
+
+In:
+- **`hp-net`** (new crate): the DHT, presence, NAT classification, port mapping, the race (tiers 1–5), the knock, anchors and the relay role, tag delivery, holding, holders announce, punch signalling, data relay, legs and `ResumeAt`.
+- **`hp-node` wiring:** start-up, reachability, contribution caps for internet duties, invites end to end (caching, revocation, the address-privacy rule), flooding at relays, blocking with key rotation, and the account-state backup's blocklist (§6.6).
+- **`hp-route`:** the refusal signal; anchor holding as a duty kind.
+- **`hp-wire`:** the net channel messages and the route message `Refused` (version bump).
+- **Sim harness** (`crates/hp-netsim`) for NAT types and abuse.
+- `hp-api` and `hp-cli` additions.
+
+Out (brief): Tor (M9), mix circuits and `DhtProxyGet` (M8: lookups go direct in M4), the realtime path upgrade (M10), Bluetooth (M6), groups and multi-device (M5), UI.
+
+---
+
+## 2. `hp-net` structure
+
+### 2.1 Crate
+
+`crates/hp-net`, `edition = 2024`, MIT, `#![forbid(unsafe_code)]`.
+- Depends on `hp-crypto`, `hp-wire`, `hp-link`, `hp-route` (types only), `n0-mainline`, `igd-next`, `crab_nat`, `quinn`, `tokio`.
+- Pure state machines (the race planner, the anchor table, flood and hold accounting) are `step(state, input) -> (state, outputs)` with injected time and randomness. The I/O shell (the DHT, sockets, QUIC) is separate and swappable for the sim (§9).
+
+Two traits isolate the I/O:
+
+```rust
+trait DhtApi: Send + Sync {          // production: n0-mainline; sim: in-memory DHT
+    async fn bootstrapped(&self) -> bool;
+    async fn public_v4(&self) -> Option<SocketAddrV4>;
+    async fn announce(&self, ih: [u8; 20]) -> Result<(), NetError>;                 // implied port
+    async fn get_peers(&self, ih: [u8; 20], first_only: bool) -> Vec<SocketAddrV4>;
+    async fn put_mutable(&self, item: SignedItem) -> Result<(), NetError>;
+    async fn get_mutable(&self, key: [u8; 32], salt: Option<&[u8]>) -> Option<SignedItem>; // first valid
+}
+trait Datagrams: Send + Sync {       // the socket shared with the DHT
+    async fn send(&self, to: SocketAddr, d: &[u8]) -> io::Result<()>;
+    fn set_sink(&self, sink: Box<dyn FnMut(&[u8], SocketAddr) -> bool + Send>);    // non-KRPC datagrams
+    fn local(&self) -> SocketAddr;
+}
+```
+
+### 2.2 The shared socket (N4)
+
+- **Production:** one `n0-mainline` `Dht` in client mode, or server mode while the device is reachable. Its datagram hook takes every non-KRPC datagram (KRPC starts with `d`). Datagrams of exactly `QUIC_DATAGRAM_LEN` (1 252 B) go to the internet QUIC endpoint; anything else is dropped.
+- **`HookSocket`** implements `quinn::AsyncUdpSocket`: `poll_recv` drains a bounded channel filled by the hook; `try_send` calls `Dht::send_datagram`, which is queued to the actor. No GSO and no batching on this path (rates are capped, §6.5).
+- The M3 masked envelope (`hp-link::envelope`, `MaskTable`, hold and keys) wraps `HookSocket` unchanged. Internet links therefore look exactly like LAN links on the wire.
+- **IPv6:** `n0-mainline` is IPv4 only (BEP-5). IPv6 QUIC uses a second socket bound to `[::]` on the internet endpoint. HLD §7.1's "same socket" rule concerns NAT mappings, and IPv6 has no NAT here.
+
+### 2.3 `hp-link` additions
+
+- `LinkKind::{Internet, PeerRelay}` (N8).
+- `LinkManager::attach(conn: QuicLink, kind, expect: Option<[u8; 32]>)` hands a connection made by `hp-net` to the manager.
+  - It gets the M3 lifecycle: frame stream, keep-alive, duplicates, close reasons.
+  - `expect` is the peer's `node_key` from presence (or the relay's key); a mismatch closes with `NAME_MISMATCH`.
+- Keep-alive by kind:
+  - LAN: `LINK_KEEPALIVE` (10 s);
+  - anchor links: `ANCHOR_KEEPALIVE_WIFI` (25 s) or `_MOBILE` (55 s), chosen from the platform's metered flag;
+  - other internet links: 25 s.
+- Node identity on internet links rotates every 24 h (`NODE_KEY_ROTATION_INTERNET`, HLD §7.1), with the M3 overlap and re-homing.
+
+---
+
+## 3. DHT, presence, NAT and port mapping
+
+### 3.1 Bootstrap and the node cache
+
+1. Cached nodes from `net_nodes` (main DB, at most 64 rows, refreshed every hour while online).
+2. The nodes in an invite link, if one is being opened.
+3. The public hosts, the answering ones first (decision 4).
+
+Bootstrap is complete when the routing table is non-empty. Target: ≤ 4 s warm (S1 PC: 3.0–3.2 s cold).
+
+### 3.2 Presence (HLD §7.2; M0 §6.7 layout unchanged)
+
+- **Epoch** `e = unix_s / PRESENCE_EPOCH` (6 h).
+- **Blinding** (rend-spec-v3 A.2), new in `hp-crypto` (`blind.rs`):
+  - `h = Scalar::from_bytes_mod_order_wide(BLAKE3-XOF(LABEL_PRESENCE_BLIND, addr_key ‖ device_id ‖ A ‖ e_be8)[..64])`, with `A = DSK_ed_pub`;
+  - `a' = h·a`, `A' = h·A`;
+  - nonce prefix `= BLAKE3-keyed(derive(LABEL_PRESENCE_PREFIX, hash_prefix), h)[..32]`.
+  - Signing is `ed25519_dalek::hazmat::raw_sign::<Sha512>` (S1). Contacts compute `A'` from `A`, `addr_key`, `device_id` and `e`.
+- **Item:** BEP-44 mutable, key `A'`, no salt, `seq = timestamp_s`. The value is `PresenceSealed` (M0 §6.7: 512 B plain value sealed with XChaCha20-Poly1305 under `derive(LABEL_PRESENCE_SEAL, addr_key ‖ e)`, fresh 24 B nonce per publication). The signable bytes are built by `hp-net` (`3:seqi<seq>e1:v<len>:<value>`), because the crate's encoder is private (S1).
+- **Contents:**
+  - the reflexive IPv4 from the DHT;
+  - up to 3 global IPv6 addresses (non-temporary first);
+  - the mapped port only if §3.4 verified it;
+  - the NAT class (§3.3);
+  - the current internet `node_key`;
+  - up to 3 anchors (address, port, relay `node_key`);
+  - no onion (M9);
+  - the timestamp.
+- **Republish** every `PRESENCE_REPUBLISH` (45 min), on any address or anchor change, and at each epoch start. Not published while the contribution level is `Suspended`.
+- **Lookup:** for epochs `e` and `e−1`, in parallel; first valid result wins; a newer `timestamp` replaces an older one. Target: ≤ 1 s warm (S1: 250 ms median).
+- **Lookups go direct in M4** (brief): no `DhtProxyGet` until M8. The storing and answering DHT nodes see the looker-up's IP next to an opaque key.
+
+### 3.3 NAT classification (HLD §7.3)
+
+At start-up and on every network-change event:
+
+1. **Mapping.** KRPC `ping` to up to 16 routing-table nodes of distinct /16s, from a *separate* ephemeral socket (the DHT's own replies do not expose per-node `ip` fields). Compare the reported reflexive addresses:
+   - all equal → `EndpointIndependent`;
+   - different ports → `Symmetric`;
+   - reflexive address equals the local address → `NoNat`;
+   - fewer than 4 reports → `Unknown`.
+2. **Filtering.** Learned only from §3.4 probes. An inbound probe from a never-contacted IP gives `FullCone`; from a contacted IP with a new port, `AddressRestricted`; otherwise `PortRestricted`, the default for EIM.
+
+The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
+
+### 3.4 Reachability and port mapping (N2)
+
+- **Port mapping:**
+  - UPnP IGD (`igd-next`): SSDP bound to the interface of the default route; S1 found it timed out from `0.0.0.0` on a multi-homed PC.
+  - PCP, then NAT-PMP (`crab_nat`, each called directly, because `crab_nat` does not fall back after a PCP timeout).
+  - Lease `PORTMAP_LEASE` (2 h), renewed at half-life, removed on shutdown, with description `hushpeer`.
+  - If the gateway's external address differs from the DHT reflexive address, or lies in 100.64/10 or RFC 1918, the mapping is **not used** and is removed at once (CGNAT, S1).
+- **Probe protocol:**
+  - The device asks a connected peer (an anchor, or a contact on a direct link) with `ProbeRequest{nonce, target}` (§5) to have **another** peer send an unsolicited probe datagram to `target` (its reflexive IPv4, mapped port, or IPv6 address).
+  - The asked peer forwards `ProbeAsk` to one other connected peer, which sends the probe: 1 252 B, masked with the public key, packet = `"HPPROBE" ‖ nonce ‖ 0…`. The hook recognises it before QUIC.
+  - **Reachable** = a probe arrives at an address from an IP the device never sent to.
+- **Relay role** (§4.2) requires `Reachable` on at least one address, re-verified every 6 h and on any network change.
+
+---
+
+## 4. Connecting: the race, the knock, anchors
+
+### 4.1 The race (HLD §7.3 tiers 1–5; 0 is M3, 6 is M9)
+
+`hp-net::Race` is a pure planner. Input: the target (contact device: `addr_key`, `device_id`, `A`), local state, and the contact's presence. Output: dial actions. It starts every applicable tier at once:
+
+| Tier | Start condition | Action |
+|---|---|---|
+| 1 | last known endpoints (≤ 3, ≤ 24 h old) | QUIC dial to each |
+| 2 | presence has IPv6 or a verified mapped port | QUIC dial to each |
+| 3 | presence has anchors and the local device has an anchor link or can open one | `PunchRequest` via the peer's anchor (§4.5) |
+| 4 | always | knock (§4.4) |
+| 5 | tier 3 is not done in `PUNCH_WINDOW` + 1 s, or both NAT classes are `Symmetric` | `RelayOpen` via the peer's anchor (§4.6) |
+
+- **The first leg** to complete the handshake with the expected `node_key` is attached (§2.3).
+- **Later legs** keep running for 30 s, then re-run every 30 s (backing off to 2 min) and on network change (`LEG_REPROBE`).
+- **A better leg** (lower tier number, or a measured RTT better by `LEG_UPGRADE_MARGIN`) becomes the active link; the old one retires after the M3 overlap. M10 extends the scoring.
+
+### 4.2 The relay role and relay identity
+
+- A **reachable** device (§3.4) whose contribution level is `Full` or `FullMetered` takes the relay role. `SignalAndHold` keeps signalling and holding but no data relay.
+- **Relay key:** an Ed25519 key per ISO week, `relay_key`.
+- **Proof of work** (HLD §7.4): `nonce` such that `Argon2id(relay_key ‖ week_be4 ‖ nonce_be8, salt = LABEL_RELAY_POW, profile REQUEST: 64 MiB)` has `RELAY_POW_BITS` leading zero bits. Target: about 30 s on a desktop. The constant is measured in the build and reported; the initial value is 11.
+- **Announce** on `IH_relay(day) = BLAKE3(LABEL_RELAY_SWARM ‖ day_be4)[..20]` every 20 min, with the port implied.
+
+### 4.3 Anchors (HLD §7.4)
+
+- A non-reachable device keeps `ANCHORS` (2–3) anchor links. Relays are found with `get_peers(IH_relay(today))` and yesterday's.
+- **Choice** (ALGORITHMS §8 unmetered-first): unmetered first; then relays run by own contacts (none are recognisable in M4, since relay keys are not linked to accounts; ⚑Q4); then distinct /16 (IPv4) or /32 (IPv6) prefixes; then lowest RTT.
+- **On link-up** the relay sends `RelayHello` (§5); the client checks the PoW and the binding signature, then sends `Register` with its current tags (§6.1).
+
+### 4.4 The knock (tier 4)
+
+- **Infohash:** `IH_knock(dev, slot) = BLAKE3(LABEL_KNOCK ‖ addr_key ‖ device_id ‖ slot_be8)[..20]`, with `slot = unix_s / KNOCK_SLOT` (10 min).
+- **For invites:** `invite_knock = KDF(seed, "knock")[..20]` (HLD §5.3).
+- **Initiator:** announces on the target's `IH_knock` for the current slot (and the next one in the last minute of a slot), then sends QUIC Initials to the target's presence candidates every 500 ms for 35 s.
+- **Target:** while reachable, polls `get_peers(own IH_knock)` every `KNOCK_POLL` (30 s), and also on network change and right after start-up. For each new announcer address it sends punch datagrams for `PUNCH_WINDOW` (5 s) and accepts the initiator's Initial.
+- **S1:** the announce-to-learn step worked on the live DHT in 1.3–8.2 s. The punch itself is proven in the sim (N1).
+
+### 4.5 Punch signalling (tier 3)
+
+1. A opens (or reuses) a link to one of B's anchors.
+2. A sends `PunchRequest{target_node_key, sealed}`. `sealed` is XChaCha20-Poly1305 under `derive(LABEL_PUNCH, addr_key_B ‖ e)` and contains A's candidates, A's `node_key`, a 16 B nonce and a timestamp.
+3. The anchor sends `PunchForward{sealed, observed_A}` down B's registered link. `observed_A` is the reflexive address of A's link as the anchor sees it.
+4. B validates the timestamp (± 60 s) and sends punch datagrams to `observed_A` and the candidates for `PUNCH_WINDOW`. A sends QUIC Initials to B's presence candidates at the same time.
+
+### 4.6 Data relay (tier 5; N6)
+
+- A sends `RelayOpen{circuit_id, target_node_key}` to B's anchor. The anchor sends `RelayIncoming{circuit_id}` to B, and B answers `RelayAccept{circuit_id}` or `RelayClose`.
+- **Data path:**
+  - A and B each open one bidirectional QUIC stream on their anchor link, beginning `"HPRC" ‖ circuit_id_be4`.
+  - The anchor joins the two streams.
+  - Each side runs an end-to-end QUIC connection through a `StreamDatagrams` socket adapter. Its 1 252 B masked datagrams are written back to back; no length prefix is needed.
+- **Accounting:** the anchor counts relayed bytes against `RELAY_RATE_CAP` and `RELAY_DAILY_CAP` (or the metered caps), and closes with `RelayClose{reason: Cap}` when they are exceeded.
+- The relayed leg is attached as `LinkKind::PeerRelay`. The race keeps looking for a direct leg.
+
+### 4.7 Legs, flows and `ResumeAt` (HLD §7.6, reliable flows only)
+
+- **Flow** = (`flow_id` 16 B random, peer device); legs are the links to that peer.
+- Reliable flows carry `Flow` frames:
+  - `FlowOpen{flow_id, kind}`;
+  - `FlowData{flow_id, offset_be8, len_be2, data}`;
+  - `ResumeAt{flow_id, offset_be8}`;
+  - `FlowEnd{flow_id, total_be8}`.
+- On a leg change, the receiver sends `ResumeAt` with its contiguous offset on the new leg. The old leg finishes in-flight frames, then closes.
+- **M4 has no product user** of reliable flows; bulk media is M7. They are built and tested with a synthetic 50 MB transfer across a leg change (§9.3).
+
+---
+
+## 5. Wire: the net channel (`hp-wire`, new; version bump)
+
+Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`**, with the same part header (channel, `msg_type`, `msg_seq`, `part`, `parts`), so long messages span frames.
+- `NET_VERSION = 1` is the first byte of every net message body.
+- Unknown types are ignored; a malformed known type closes the link with `FrameError` (M3 rule).
+- Endpoints use M0's `Endpoint` (family u8, address 16 B, port u16 = 19 B).
+
+| type | name | direction | body after the version byte |
+|---|---|---|---|
+| 0x01 | `RelayHello` | relay → client | `relay_key` 32, `week` u32, `pow_nonce` u64, `caps` u8 (bit0 metered, bit1 data relay, bit2 holding), `rate_cap_kbit` u32, `sig` 64 = Ed25519(`relay_key`, `LABEL_RELAY_HELLO` ‖ link `node_key` ‖ week) |
+| 0x02 | `Register` | client → anchor | `n` u8 (≤ `REGISTER_MAX` = 20), then n × { `tag` 8, `hold_until_min` u32 (0 = default), `flags` u8 (bit0 reserved invite tag, bit1 invite bundle follows) } |
+| 0x03 | `Registered` | anchor → client | `n` u8, n × { `tag` 8, `status` u8 (0 ok, 1 quota full, 2 refused), `hold_until_min` u32 } |
+| 0x04 | `Unregister` | client → anchor | `n` u8, n × `tag` 8 |
+| 0x05 | `CacheBundle` | client → anchor | `invite_tag` 8, `len` u16 (≤ `INVITE_BUNDLE_MAX`), sealed invite bundle |
+| 0x06 | `FetchBundle` | any → anchor | `invite_tag` 8 |
+| 0x07 | `BundleReply` | anchor → any | `invite_tag` 8, `found` u8, then (if found) `len` u16 and the bytes |
+| 0x08 | `DropBundle` | client → anchor | `invite_tag` 8 (revocation) |
+| 0x09 | `PunchRequest` | A → anchor | `target` 32, `len` u16, `sealed` (§4.5) |
+| 0x0A | `PunchForward` | anchor → B | `observed` Endpoint 19, `len` u16, `sealed` |
+| 0x0B | `RelayOpen` | A → anchor | `circuit_id` u32, `target` 32 |
+| 0x0C | `RelayIncoming` | anchor → B | `circuit_id` u32 |
+| 0x0D | `RelayAccept` | B → anchor → A | `circuit_id` u32 |
+| 0x0E | `RelayClose` | any | `circuit_id` u32, `reason` u8 (0 done, 1 refused, 2 cap, 3 gone) |
+| 0x0F | `ProbeRequest` | device → peer | `nonce` 16, `target` Endpoint 19 |
+| 0x10 | `ProbeAsk` | peer → other peer | `nonce` 16, `target` Endpoint 19 |
+| 0x11 | `ProbeDone` | peer → device | `nonce` 16, `sent` u8 |
+
+- **Flow frames** (§4.7) use the M3 `Frame::Flow` body with a 1-byte `flow_type` (0x01 open, 0x02 data, 0x03 resume, 0x04 end).
+- **Route channel:** `Refused` (§7.1) is `msg_type 0x0C`; `ROUTE_VERSION` goes from 1 to 2.
+- **Golden vectors** for every type are regenerated in the same commit.
+- **Fuzz targets:** `net_msg` (all types), `flow_frame`, `route_refused`.
+
+---
+
+## 6. `hp-node` wiring
+
+### 6.1 Tag delivery and anchor holding
+
+- **Client side.** The client registers its current tags with each anchor: device tags for the current and listen epochs (M2), `reply_tag`s of pending joins, and reserved invite tags with their hold.
+  - A **reachable** device registers with at least one relay other than itself and does **not** announce its own tags (HLD §7.4).
+- **Anchor side.** Registered tags become a router **duty**:
+  - `hp-route` gains `Input::SetServedTags(Vec<Served{tag, client_link, hold_until_min, class}>)` and a `StoreKind::Anchor(client)`.
+  - Bundles on served tags are pushed on the client's link (case D: the client's interest filter holds them).
+  - If the client is disconnected, the bundles are held until the bundle's expiry or the hold, within the quotas: `ANCHOR_HOLD_QUOTA` (256 KB per client); and `INVITE_TAG_QUOTA` (128 KB per reserved tag), which evicts by postage bits then age (N7).
+- **Tag announcements.** The anchor announces `IH_tag(T) = BLAKE3(LABEL_TAG ‖ T)[..20]` for served tags with a connected client. After a client disconnects, it announces `IH_held(T)` (`LABEL_HELD`) for tags with held bundles (holders announce).
+- **Senders.** A sender with a bundle whose recipient is not on a link resolves `get_peers(IH_tag(tag0))`, then `IH_held`. It connects to the first answering address and hands the bundle over through the router (case D on that link, because the anchor's interest filter includes served tags).
+- **Coming online.** A device runs `get_peers(IH_held(T))` for its current and recent tags (batched, at most 32 per minute), connects to the holders, and collects through ordinary case D.
+
+### 6.2 Invites end to end (HLD §5.3, §7.5)
+
+- **Creating an invite.** The inviter caches the sealed invite bundle:
+  - on each anchor (`CacheBundle` with a reserved hold of up to 7 days);
+  - on its mailboxes (they hold the bundle as a bundle on `invite_tag`, M2 duty);
+  - for **single-use** invites only, on the DHT as M0 `InviteBundleSealed` items (≤ 900 B each, key `invite_dht_key`, salts 0..n), republished while online.
+  - It also announces `invite_knock` (single-use only).
+- **Opening an invite.** Sources are raced: `get_peers(IH_tag(invite_tag))` or `IH_held`, then `FetchBundle`; the DHT items; or a direct link via `invite_knock` (single-use only).
+- **Single-use:** the first valid request wins (M1); later ones are rejected and answered with nothing.
+- **Reusable:**
+  - each request needs confirmation (M1 lanes);
+  - **no knock and no DHT items**, and the inviter never dials a requester before acceptance;
+  - a publicly reachable inviter registers `invite_tag` with another relay (address-privacy rule, tested with the tap, §9.2).
+- **Revocation:** `DropBundle` and `Unregister` on every anchor; the M1 prekeys are deleted; held requests for the tag are dropped.
+
+### 6.3 Flooding (HLD §5.3 item 4–6, ALGORITHMS §14)
+
+- **M1 already has:** the lanes, escalating work (`w` 5 → 12, retry after 6 h), and protected mode.
+- **M4 adds:**
+  - on the requester's device, the re-send schedule over the network;
+  - at anchors, the 128 KB reserved-tag quota with N7's eviction;
+  - on the inviter's return, draining the relays (§6.1).
+- **Protected mode** republishes the cached bundle with `min_work + 3`.
+
+### 6.4 Blocking (HLD §5.6)
+
+A block:
+1. adds the account to the blocklist (M1);
+2. **rotates the own address key set** (new `addr_key` and `tag_key`) and sends it to every remaining contact in their sessions (M1 AKS path), so the blocked account can no longer compute presence keys or tags;
+3. republishes presence under the new blinding;
+4. unregisters the old tags at the anchors once `AKS_OLD_LISTEN` has passed.
+
+The blocked account's bundles fail at the session (M1). Its presence lookups fail because it cannot derive `A'`.
+
+### 6.5 Contribution policy for internet duties (HLD §7.4 table, ALGORITHMS §8)
+
+| Level | Relay role | Anchor holding and signalling | Data relay | Caps |
+|---|---|---|---|---|
+| `Full` | yes, if reachable | yes | yes | 256 kbit/s, 2 GB/day |
+| `FullMetered` | yes, if reachable; chosen last (unmetered first) | yes | yes | 128 kbit/s, 300 MB/day; `metered` bit set |
+| `SignalAndHold` | holding and signalling only | yes | no | — |
+| `Paused`, `Suspended` | no | own traffic only | no | — |
+| `RadioOnly` (roaming) | no | no | no | — |
+
+Rate caps use one token bucket on relayed bytes; daily caps reset at local midnight.
+
+### 6.6 Account-state backup: the blocklist (HLD §5.5; ⚑Q3)
+
+So that "the block survives phrase recovery" can be tested:
+- M4 builds the account-state backup blob **with the blocklist, the own AKS and the contact list** (the other fields wait for M5).
+- It is encrypted under `backup_key` and sent as a held bundle to the **recovery tag** (derived from `root_seed`, HLD §5.5) on the device's anchors with a 7-day reserved hold, and to mailboxes if any.
+- A recovering device:
+  1. derives the recovery tag and the recovery DHT key from the phrase;
+  2. publishes a presence record under the recovery key;
+  3. collects via `IH_held(recovery_tag)`;
+  4. restores the blocklist.
+
+### 6.7 `hp-api` and `hp-cli`
+
+- **Event** `NetState { dht: bool, nat: NatClassApi, reachable: bool, relay_role: bool, anchors: u8, metered: bool }`, sent on change. No addresses, as in M3.
+- **No new user commands.** D17: nothing turns relaying off.
+- **`hp-cli` test flags:** `--bootstrap <host:port>,…`, `--no-internet`, `--sim-net <harness socket>` (§9).
+
+---
+
+## 7. M3 carry-overs (built first)
+
+### 7.1 The refusal signal
+
+- A receiver that refuses bundles for want of tokens collects their ids and sends `RouteMsg::Refused { ids: Vec<[u8; 16]> }` (route `0x0C`, at most 60 ids, batched every 200 ms) on that link.
+- The sender removes each id from the link's "sent since" set and re-decides it once its pacer has tokens (M3 (e) path). Nothing else is re-sent.
+- **Measured:** the M3 PC↔phone p95 was 24–29 s. With the phone unavailable, it is measured on the PC with two `hp-cli` nodes over a lossy-pacing harness link, and on the PC↔phone LAN when the phone is back. Before and after are reported.
+- **A1 must pass its gates.** In the sim the signal applies to S links too.
+
+### 7.2 "Sendable but not queued"
+
+- Reproduce with the M3 trace (`traces-m4/paused-relay-with-h-fail.txt`), with `why_not_all` extended to also report bundles that are sendable but absent from every queue, and why the last plan skipped them.
+- Fix it, or show it is harmless (only transient between plans). The finding and the test are recorded in the as-built.
+
+---
+
+## 8. Constants (new; `consts.rs`, HLD §17)
+
+| Name | Value | Note |
+|---|---|---|
+| `NODE_KEY_ROTATION_INTERNET` | 24 h | HLD §7.1 |
+| `ANCHOR_KEEPALIVE_WIFI` / `_MOBILE` | 25 s / 55 s | HLD §7.4 |
+| `KNOCK_SLOT` / `KNOCK_POLL` | 10 min / 30 s | HLD §17 |
+| `PUNCH_WINDOW` | 5 s | HLD §17 |
+| `PRESENCE_EPOCH` / `PRESENCE_REPUBLISH` | 6 h / 45 min | HLD §17 |
+| `PORTMAP_LEASE` | 2 h | new |
+| `RELAY_POW_BITS` | 11 (measured, then set) | new; Argon2id REQUEST profile |
+| `RELAY_ANNOUNCE` | 20 min | new |
+| `REGISTER_MAX` | 20 tags per message | new |
+| `INVITE_BUNDLE_MAX` | 6 144 B | new; the invite bundle is about 4.5 KB |
+| `NODE_CACHE` | 64 nodes | new |
+| `REFUSED_BATCH` / `REFUSED_MAX` | 200 ms / 60 ids | new |
+| `ANCHOR_HOLD_QUOTA`, `INVITE_TAG_QUOTA`, `ANCHOR_HOLD_MAX`, `RELAY_RATE_CAP*`, `RELAY_DAILY_CAP*` | as HLD §17 | existing |
+
+Labels (`hp-crypto` `labels.rs`): `hushpeer/v1/presence/blind`, `/presence/prefix`, `/presence/seal`, `/knock`, `/relay/swarm`, `/relay/pow`, `/relay/hello`, `/tag`, `/held`, `/punch`.
+
+---
+
+## 9. Tests
+
+### 9.1 Sim harness `crates/hp-netsim` (N1)
+
+A deterministic in-process network with an injected clock:
+- **Virtual hosts** with IPv4 and/or IPv6 addresses.
+- **NAT boxes**, composable for CGNAT chains:
+  - mapping: endpoint-independent, address-dependent, address-and-port-dependent (symmetric);
+  - filtering: endpoint-independent, address-restricted, port-restricted;
+  - hairpinning on or off;
+  - mapping lifetime.
+- **IPv6** with a stateful firewall (open or blocking).
+- **An in-memory DHT** implementing `DhtApi`: BEP-5 stores the observed source address; BEP-44 checks the signature and seq.
+- **`Datagrams`** over the virtual network, so the real `quinn` stack and the M3 masked envelope run unmodified.
+
+`hp-net` runs against it through §2.1's traits. Each scenario reports the tier that connected, the time, and the bytes relayed.
+
+### 9.2 Acceptance (brief step 3, adapted by N1)
+
+1. **NAT matrix (sim):**
+   - every pair of {no NAT, full cone, address-restricted, port-restricted, symmetric, CGNAT without hairpin, IPv6-open, IPv6-firewalled};
+   - with a relay: tier 3 succeeds wherever the NATs are not both symmetric;
+   - without one: tier 4 succeeds in ≤ 40 s simulated time wherever it can;
+   - symmetric ↔ symmetric falls back to tier 5.
+   - Real runs are added when a reachable network exists (N1).
+2. **Presence on the live DHT** (PC, two processes): publish and lookup, warm lookup ≤ 1 s, 20 runs.
+3. **Offline first contact (§7.5), sim:**
+   - A creates an invite and goes offline;
+   - B opens it, sends a request and a message, and goes offline;
+   - A returns through a different relay and receives both;
+   - B returns and receives A's reply;
+   - then the same with no relays and both online, through tier 4.
+4. **Invites (sim, plus `hp-node` two-process on the PC):**
+   - a second single-use request is rejected;
+   - three accounts join through one reusable link, each confirmed;
+   - after revocation a fourth request fails;
+   - **tap:** the inviter's addresses never appear in any datagram, DHT reply or net message a reusable-link requester receives before acceptance.
+5. **Abuse (sim):** 10 000 junk requests while the inviter is offline.
+   - A mutual-contact-proof request is delivered on return.
+   - A stranger's request is delivered within its escalation schedule.
+   - Held ordinary messages are unaffected (separate quota).
+   - Protected mode triggers.
+6. **Blocking (sim and `hp-node`):** after a block and the AKS rotation, the blocked account's bundles are undeliverable and its presence lookups fail; after phrase recovery the blocklist is restored (§6.6).
+7. **Carry-overs:** the refusal signal (before and after), A1 gates, and §7.2.
+8. **Regression:**
+   - all earlier tests on Windows and in WSL;
+   - clippy on all `hp-*` crates;
+   - fuzz targets 10 min each in WSL;
+   - port mappings removed (the test lists the router's `hushpeer` entries at the end);
+   - `cleanup.md` current.
+9. **Benchmarks (PC; the phone when it is back):**
+   - start-up to "reachable" or "anchored";
+   - presence publish and lookup;
+   - time to connect per tier (sim and real where possible);
+   - relay throughput through `StreamDatagrams`;
+   - the relay PoW time.
+
+### 9.3 Unit and property tests
+
+- **Blinding:** `A'` from the public side equals the signing side; signatures verify with `A'`; different epochs give unlinkable keys.
+- **Presence:** sealing round trip.
+- **The race planner** over a table of states.
+- **The knock infohash** and slot rollover.
+- **Net messages:** round trip, rejection and golden vectors for every type.
+- **`HookSocket` and `StreamDatagrams`:** QUIC handshake and 10 000 frames in order.
+- **`ResumeAt`:** a synthetic 50 MB transfer survives a leg change with no gap or duplicate.
+- **Anchor quotas and N7 eviction.**
+- **Port mapping:** CGNAT detection refuses to use a mapping.
+
+---
+
+## 10. Build order and checkpoints
+
+| Checkpoint | Content | Message to orch |
+|---|---|---|
+| **C1** | §7 carry-overs with A1; `hp-crypto` blinding; presence publish and lookup on the live DHT (PC); `HookSocket`; NAT classification | numbers: refusal before and after, A1, presence timings |
+| **C2** | `hp-netsim`; the race tiers 1, 2, 4; tiers 3 and 5 with anchors; net channel; the NAT matrix | the matrix table |
+| **C3** | tag delivery, holding, holders announce; invites end to end; offline first contact; flooding; blocking with recovery; benchmarks; the M4 report | the acceptance list |
+
+---
+
+## 11. Not measured, and why
+
+- Real home ↔ mobile, mobile ↔ mobile and home ↔ home across routers: no second network (S1, owner).
+- The router's IPv6 inbound policy: the port check was not completed (S1).
+- Mobile NAT class and mobile DHT timings: the phone is unavailable.
+
+These stay in the report as "not measured" until a network exists. The sim results carry acceptance (N1).
+
+---
+
+## 12. Questions (⚑)
+
+- **⚑Q1 — Internet links on a second IPv6 socket.** IPv6 QUIC uses its own socket (N4). Accept? The alternative, waiting for BEP-32 support in `n0-mainline`, would leave IPv6 unused.
+- **⚑Q2 — Anchor-side eviction for invite floods (N7).** Anchors cannot see request work. Proposal: postage bits, then age, with the inviter's device enforcing work as today. Alternative: a cleartext work header on the first request fragment, which reveals that a bundle is a contact request to anyone holding it. Recommend the proposal.
+- **⚑Q3 — Account-state backup scope.** M4 builds the backup with the blocklist, the own AKS and contacts only, so that block-survives-recovery can be tested (§6.6). Accept this partial backup in M4, with the rest in M5?
+- **⚑Q4 — "Prefer relays run by own contacts."** Relay keys are not linked to accounts, so a device cannot tell. Proposal: a contact may tell its contacts its current relay key inside their session (one control message). Defer to M5?
+- **⚑Q5 — `RELAY_POW_BITS`.** Set after measuring on the PC (target about 30 s desktop). The phone value is measured when the phone is back.

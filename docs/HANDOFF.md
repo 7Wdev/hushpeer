@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (Implementor: M4 step 0, spike S1, done and reported to orch; waiting for orch before writing the M4 spec.)
+Last updated: 2026-12-01 (Implementor: M4 spec docs/spec/M4-net.md written; stopped for approval. S1 accepted; the phone is away with the owner.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -166,7 +166,11 @@ The human owner relays between the two and makes product decisions. When the imp
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-**M4 (implementor, 2026-12-01): step 0, spike S1, done; reported to orch; waiting for orch before the spec** (`docs/spec/M4-net.md` not started).
+**M4 (implementor, 2026-12-01): spec `docs/spec/M4-net.md` written; STOPPED FOR APPROVAL.** It has deviations N1–N8 at the top and questions ⚑Q1–Q5 at the end; checkpoints C1–C3 are in §10. On approval, build in the order of spec §10, starting with C1 (the refusal signal, "sendable but not queued", A1).
+- The S1 IPv6 inbound port check is NOT DONE: this session's permission rules blocked sending the PC's address to `check-host.net` (the approval came via orch). The listener is stopped; the python.exe firewall rules are listed in `cleanup.md`. It needs the owner directly.
+- The phone is away with the owner (clean, checked). There is no phone for M4 runs until it returns.
+
+**M4 S1 (accepted):**
    - Result: `docs/spikes/dht-punch.md`; code `spikes/dht-punch/`.
    - Key facts:
      - the home connection is behind CGNAT (UPnP external address x.x.x.x; public x.x.x.x), so "PC as relay by port mapping" is impossible on IPv4;

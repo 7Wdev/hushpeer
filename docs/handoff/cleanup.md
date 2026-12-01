@@ -13,6 +13,8 @@ The owner accepted these Windows prompts. Each one created a TCP and a UDP rule.
 - `target\release\build\hp-api\4537e7c02a7a58a5\out\headless-4537e7c02a7a58a5.exe`
 - `target\release\build\hp-api\6f5065286da16263\out\headless-6f5065286da16263.exe`
 
+- `C:\Program Files\Python314\python.exe` (implementor, M4 spike S1 IPv6 inbound test on port 47900, 2026-12-01). Two inbound **Allow** rules named "Python" exist (checked); the test listener is stopped and nothing listens on 47900. It is outside the repository, so the commands below do not list it; remove it with `Get-NetFirewallRule -PolicyStore PersistentStore -Direction Inbound | Where-Object { ($_ | Get-NetFirewallApplicationFilter).Program -like '*Python314\python.exe' } | Remove-NetFirewallRule` (elevated).
+
 Test binaries get a new hash each rebuild and may prompt again; re-list with the command below.
 
 List them:
@@ -45,6 +47,7 @@ The M4 spike and tests create UDP port mappings (UPnP IGD, PCP or NAT-PMP) descr
 - Wireless debugging: turned on by the owner. Turn it off when done.
 - Wi-Fi and Samsung "auto turn on Wi-Fi": switched off by the implementor during spike S1 on 2026-12-01, then **restored on the owner's instruction** the same day (`wifi_on` 1, `auto_wifi` 1, both checked). No phone network toggles without asking the orchestrator first.
 - M4 files under `/data/local/tmp/`: `dht-punch-s1` (spike S1), removed on 2026-12-01 (checked with `ls`).
+- **Checked again before the phone left (2026-12-01):** only files that are not ours remain in `/data/local/tmp`; `wifi_on` 1, `auto_wifi` 1, `stay_on_while_plugged_in` 0.
 - Notifications posted by `tools/live/say.sh` (tags `hushpeer-*`). They are harmless; dismiss them.
 
 ## Other

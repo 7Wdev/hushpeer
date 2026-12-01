@@ -81,6 +81,10 @@ The time to the first QUIC handshake was not reached; the `quinn`-over-hook adap
 - Home: global IPv6 present (router RA, `x:x::x/64`). PC: IPv6 **disabled** on its Ethernet adapter (owner's decision pending).
 - Mobile: global IPv6 present (`x:x::x…/64` on `rmnet_data7`).
 - Direct IPv6 PC ↔ phone: **NOT MEASURED**.
+- **IPv6 inbound on the PC (the router's IPv6 firewall): NOT MEASURED.** The owner enabled IPv6 on the PC (2026-12-01) and chose an online port check.
+  - A TCP and UDP echo listener ran on the PC's stable global address, port 47900.
+  - `check-host.net` rejected the IPv6 literal (`invalid_url`), and a further request was blocked by this session's permission rules: it sends the PC's address to a third party, and the approval had come through the orchestrator, not from the owner directly. The listener was stopped. The earlier, rejected requests did carry the address to `check-host.net`.
+  - To finish: the owner runs a port check directly, or grants this session the permission, or a second network becomes available.
 
 ## Consequences for the M4 spec (proposed; the orchestrator decides)
 
