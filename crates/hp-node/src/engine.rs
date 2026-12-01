@@ -456,7 +456,7 @@ impl Engine {
                         let me = self.me.clone();
                         self.rt.spawn(async move {
                             let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel();
-                            let cfg = hp_net::node::NetConfig { portmap: ic.portmap, bootstrap: ic.bootstrap, port: ic.port, advertise: ic.advertise };
+                            let cfg = hp_net::node::NetConfig { portmap: ic.portmap, bootstrap: ic.bootstrap, port: ic.port, advertise: ic.advertise, ..hp_net::node::NetConfig::new(ic.portmap) };
                             match hp_net::node::start(cfg, links, etx).await {
                                 Ok(n) => {
                                     let _ = me.send(EngineInput::NetReady(n));
@@ -712,6 +712,16 @@ impl Engine {
                 }
             }
             LinkEvent::Frame { id, plain } => {
+                // M4 §5: net-channel control frames go to the internet node, never to the router
+                // (the router knows only the route channel and would close the link)
+                if let Ok(Frame::Control(body)) = Frame::decode(FrameSize::M, &plain[..])
+                    && body.first() == Some(&hp_wire::net::CHANNEL_NET)
+                {
+                    if let Some(n) = &self.net {
+                        n.send(hp_net::node::NetCmd::NetFrame { link: id, body });
+                    }
+                    return;
+                }
                 // typing travels in Flow frames on the link, outside the router (V6)
                 if let Ok(Frame::Flow(body)) = Frame::decode(FrameSize::M, &plain[..]) {
                     if let Some(env) = body.get(..ENVELOPE_LEN) {
