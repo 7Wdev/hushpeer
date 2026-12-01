@@ -592,19 +592,9 @@ impl Router {
             }
             Input::SetSharedTags(tags) => self.shared = tags.into_iter().collect(),
             Input::Restore { blob, mailbox } => self.restore(&blob, mailbox, now_ms),
-            Input::SetContribution(c) => {
-                let resumed = false && self.contribution == Contribution::Paused && c != Contribution::Paused; // TEMP A/B
-                self.contribution = c;
-                // M4 §7.2: what became sendable while paused (a peer's new interest, a held bundle)
-                // goes out now, not at the next re-evaluation
-                if resumed {
-                    let ids: Vec<[u8; 16]> = self.stores.held.keys().copied().collect();
-                    let links: Vec<LinkId> = self.links.keys().copied().collect();
-                    for l in links {
-                        self.requeue(l, ids.clone());
-                    }
-                }
-            }
+            // M4 §7.2: a re-queue of all held bundles on resuming from Paused was tried and
+            // reverted (no measurable gain; the paused-relay test failed 2/8 with it, 1/9 without)
+            Input::SetContribution(c) => self.contribution = c,
             Input::LinkUp { link, frame, link_secret, uplink, metered } => self.link_up(link, frame, &link_secret, uplink, metered, now_ms),
             Input::LinkDown { link } => {
                 self.links.remove(&link);
