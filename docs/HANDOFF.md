@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (Implementor: M4 spec docs/spec/M4-net.md written; stopped for approval. S1 accepted; the phone is away with the owner.)
+Last updated: 2026-12-01 (Implementor: M4 checkpoint C1 built and reported to orch (spec §13 as-built); next C2. No CGNAT any more (static IP). The phone is back on USB, Wi-Fi only.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -166,7 +166,15 @@ The human owner relays between the two and makes product decisions. When the imp
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
-**M4 (implementor, 2026-12-01): spec `docs/spec/M4-net.md` written; STOPPED FOR APPROVAL.** It has deviations N1–N8 at the top and questions ⚑Q1–Q5 at the end; checkpoints C1–C3 are in §10. On approval, build in the order of spec §10, starting with C1 (the refusal signal, "sendable but not queued", A1).
+**M4 (implementor, 2026-12-01): spec approved (`docs/spec/M4-approval.md`, P1–P3 applied; N1–N8 in HLD); checkpoint C1 done (spec §13).**
+- **Next, C2 (spec §10):**
+  - `crates/hp-netsim` (NAT harness), the race (tiers 1, 2, 4, then 3 and 5), the net channel (§5), the anchors, the NAT matrix;
+  - owner and orch: a **"no LAN shortcut" mode** (no mDNS, no on-link dial), with the phone on Wi-Fi reaching the PC only via the public IPv4 x.x.x.x and a UPnP mapping. Report it as hairpinning at the home router, not crossing the internet;
+  - no 4G run (owner);
+  - the refusal-signal PC↔phone LAN p95, now that the phone is back.
+- **C3 adds:** `hushpeer-friend-test.zip` per `docs/testing/friend-internet-test.md` (`hp-cli.exe`, `run-test.cmd`, README with the firewall undo). The M4 report's not-measured section points to that doc.
+- **Open (C1):** the paused-relay two-node test is intermittent (about 1 in 10 full-suite runs; spec §13 item 2).
+- **Previously:** It has deviations N1–N8 at the top and questions ⚑Q1–Q5 at the end; checkpoints C1–C3 are in §10. On approval, build in the order of spec §10, starting with C1 (the refusal signal, "sendable but not queued", A1).
 - The S1 IPv6 inbound port check is NOT DONE: this session's permission rules blocked sending the PC's address to `check-host.net` (the approval came via orch). The listener is stopped; the python.exe firewall rules are listed in `cleanup.md`. It needs the owner directly.
 - The phone is away with the owner (clean, checked). There is no phone for M4 runs until it returns.
 

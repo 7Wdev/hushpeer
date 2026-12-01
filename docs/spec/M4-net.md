@@ -484,3 +484,27 @@ These stay in the report as "not measured" until a network exists. The sim resul
 - **⚑Q4 — preferring relays run by contacts:** deferred to M5. M4 uses the other ranking keys.
 - **⚑Q5 — `RELAY_POW_BITS`:** start at 11, measure on the PC, report at C1. The phone value follows when the phone is back.
 - **Also from the approval:** N6 is benchmarked as relayed-leg throughput against a direct leg (stacked congestion control). The IPv6 inbound check stays NOT MEASURED until the owner runs it with a listener started on request.
+
+---
+
+## 13. As built (checkpoint C1, 2026-12-01)
+
+1. **Refusal signal (§7.1).**
+   - `RouteMsg::Refused` (0x0C, `n u16 ‖ n × id`, 1..=60) and `ROUTE_VERSION` 2: a version-1 `Hello` is refused. Golden vectors are regenerated (`route_hello`, `route_part_first`, new `route_refused`).
+   - The router collects ids refused at the token bucket per link and sends them at each `Tick` (at most every 200 ms) or as soon as 60 are pending. The sender clears them from "sent since" and re-decides them (`requeue`).
+   - Flag `m4_refusal_signal`, on, pinned.
+   - Router test: within 25 s, 100/100 bundles reach the receiver with the signal and 64/100 without.
+   - A1 is unchanged (98.0 / 99.1 / 99.5 % at 28.4 / 30.0 / 24.4 tx): the simulator has no token refusals.
+   - Loopback p95 (`hp-api` bench, 100 each way at 20 msg/s): 4.83 s (M3: 5.5 s). The PC↔phone LAN p95 (M3: 24–29 s) is to be measured with the phone.
+2. **"Sendable but not queued" (§7.2).**
+   - Reproduced with a detector over the 5 s diagnostics: a link where held bundles are sendable while every queue is empty, in two consecutive samples.
+   - One cause found: a relay that **resumed from Paused** did not re-decide what had become sendable while it was paused (a peer's interest that arrived during the pause), so those bundles waited for the next plan (≤ 30 s).
+   - A fix (re-queue all held bundles on every link when leaving Paused) was tried and **reverted**. It gave no measurable gain: slow chain runs were 2/5 before and 2/10 after. The paused-relay test in the full parallel suite failed 2/8 with it and 1/9 without, indistinguishable.
+   - Remaining "sendable" residues are bundles sendable by a non-D case that the planner legitimately does not plan.
+   - **Judged harmless:** the next plan clears it.
+   - **Open:** the paused-relay test is intermittent (about 1 in 10 full-suite runs): C's request occasionally takes more than the test's 120 s through B. This is consistent with the M3 open item (summary Bloom false positives on fragments created before the peer's summary).
+3. **Presence.** M0's blinding (§4.3) and seal (§6.7) are used as they are (§3.2 corrected). `hp-net::presence`: `seal`, `open`, `signable`, `signed_item`, `publish`, `lookup`. Unit tests: seal round trip, wrong key or epoch, fresh nonce, blinded item verifies under the contact-derived `A'`.
+   - **Live DHT (PC, two nodes, 20 runs):** found 20/20; lookup median **268 ms**, p95 **419 ms** (target ≤ 1 s); publish median 3.3 s, p95 4.5 s.
+4. **`HookSocket`.** QUIC (M3 PQ TLS, masked envelope) on the DHT's own socket: handshake 20 ms and 10 000 frames in order in 68 ms on localhost; afterwards the same socket still answers KRPC. `hp-link` gained `QuicNode::with_socket`.
+5. **NAT classification.** `hp-net::nat::{classify, sweep}`. Live: `PortRestricted` (endpoint-independent mapping) from 7 agreeing reports. After the ISP removed the CGNAT, the router's external address x.x.x.x equals the DHT reflexive address (22 reports): no CGNAT. A UPnP mapping was added and removed (`cleanup.md`).
+6. **⚑Q5 `RELAY_POW_BITS`:** Argon2id REQUEST profile, 20.8 ms per evaluation on the PC, so 11 bits takes about **43 s** expected (10 bits about 21 s). Kept at 11 for the orchestrator's decision.
