@@ -184,8 +184,13 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
     - Orch's "restore on drop" rule is kept as a data point: 99.7% at about 1.9× tx (sim `--dd-restore-on-down`).
 - **Tonight, with the phone:**
   - The refusal-signal before/after p95 on the PC↔phone LAN (M3: 24–29 s), with two Android hp-cli builds: signal on, and signal off (a temporary edit of `m4_refusal_signal`).
-  - Driver: the M3 `pcphone.py` (in the implementor's scratchpad `live/`; not in the repo). The Android build script is the scratchpad's `android-m3.sh` (WSL, NDK r28c).
-  - Clean the phone afterwards.
+  - **Ready:**
+    - driver `tools/phone/pcphone.py` (usage in its header);
+    - build script `tools/phone/android-build.sh <out> [--no-refusal-signal]` (WSL; patches only its copy of the tree);
+    - both binaries built on 2026-12-01 in the implementor's scratchpad (`hp-cli-m4-on`, `hp-cli-m4-off`; they differ). Rebuild with the script if the scratchpad is gone.
+  - Run: push each binary to `/data/local/tmp/`, then 2 runs each of `pcphone.py <pc hp-cli-pc-X.exe> <pc dir> R5CY71MXT6Z 100 /data/local/tmp/<hp-cli-m4-X>`, X = on or off. Compare p95 on vs off, and against M3's 24–29 s.
+  - Clean the phone afterwards (`rm` the binaries and `/data/local/tmp/hp-pcphone-data`).
+  - PC binaries, also in the scratchpad: `hp-cli-pc-on.exe` and `hp-cli-pc-off.exe` (built from c2c0e40; "off" by a temporary edit of `params.rs`, reverted and checked). The "off" run uses both "off" binaries.
 - **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.
 - **Previously:** It has deviations N1–N8 at the top and questions ⚑Q1–Q5 at the end; checkpoints C1–C3 are in §10. On approval, build in the order of spec §10, starting with C1 (the refusal signal, "sendable but not queued", A1).
 - The S1 IPv6 inbound port check is NOT DONE: this session's permission rules blocked sending the PC's address to `check-host.net` (the approval came via orch). The listener is stopped; the python.exe firewall rules are listed in `cleanup.md`. It needs the owner directly.
