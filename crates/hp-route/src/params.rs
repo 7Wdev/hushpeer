@@ -132,7 +132,9 @@ impl RouteParams {
             diag_sat_guard_pct: None,
             m3_dprime: true,
             m3_f: true,
-            m3_h: true,
+            // (h) off for M3 (orchestrator): on LAN links it broke relaying through a node that had
+            // been paused (two_nodes::a_paused_relay_carries_only_its_own_traffic). M4 item.
+            m3_h: false,
             m3_e_requeue: true,
             m3_h_m_only: true,
         }
@@ -150,11 +152,18 @@ impl RouteParams {
 
     /// Simulator only: switch the M3 router changes off one by one (A1 bisect).
     #[cfg(feature = "sim")]
+    /// Each flag can only switch a production change off (the production value stays the default).
     pub fn with_m3(mut self, dprime: bool, f: bool, h: bool, e_requeue: bool) -> Self {
-        self.m3_dprime = dprime;
-        self.m3_f = f;
-        self.m3_h = h;
-        self.m3_e_requeue = e_requeue;
+        self.m3_dprime &= dprime;
+        self.m3_f &= f;
+        self.m3_h &= h;
+        self.m3_e_requeue &= e_requeue;
+        self
+    }
+    /// Simulator only: turn (h) on again (it is off in production for M3).
+    #[cfg(feature = "sim")]
+    pub fn with_m3_h_on(mut self) -> Self {
+        self.m3_h = true;
         self
     }
     /// Simulator only: (h) on M-frame links only (proposal under measurement).
@@ -267,7 +276,8 @@ mod tests {
         assert!(!p.diag_focus_fresh && !p.diag_focus_dev_only && p.diag_sat_guard_pct.is_none());
         assert!(p.summary_released && p.summary_released_ms == 6 * 3600 * 1000, "summary lists released ids (G1)");
         assert_eq!((p.ack_push_max, p.ack_gossip_max, p.gossip_life_ms), (64, 20_000, 72 * 3_600_000));
-        assert!(p.m3_dprime && p.m3_f && p.m3_h && p.m3_e_requeue, "M3 router changes (d′) (f) (h) (e) on");
+        assert!(p.m3_dprime && p.m3_f && p.m3_e_requeue, "M3 router changes (d′) (f) (e) on");
+        assert!(!p.m3_h, "(h) off for M3: it broke relaying through a paused node on LAN links");
         assert!(p.m3_h_m_only, "(h) on M-frame links only (A1 bisect)");
     }
 }
