@@ -1,0 +1,412 @@
+//! A stress test of mixed-direction display: thousands of generated lines (Arabic, Hebrew,
+//! Persian and Urdu sentences with English and French words, brands with numbers, quantities,
+//! dates, times, phone numbers, money, percentages, ranges, negative numbers, sums, ordinals,
+//! links, mentions, emoji, Arabic-Indic and Persian digits, and the reverse; insertions inside
+//! words and inside phrases), each checked for what a reader would notice:
+//!
+//! 1. no word, number or link is ever scrambled or split on screen: its characters stay together,
+//!    left to right for Latin words and digit groups, right to left for Arabic and Hebrew words;
+//!    a number's sign stays before its digits;
+//! 2. words of an embedded phrase read in the phrase's direction, and a number stays with the
+//!    word it belongs to ("iPhone 15", "5 GB");
+//! 3. an island (a phrase with an insertion typed inside it) reads in its own direction;
+//! 4. the line looks the same on engines that follow isolates and on those that do not, and
+//!    every offset maps there and back.
+
+use crate::bidi_intent::{Token, TokenKind, display_line, isolate_line, strong_direction, tokenize};
+use crate::bidi_islands::{Island, adjust_islands, display_line_with, insertion_island, isolate_with_islands, line_islands};
+use std::collections::HashMap;
+use unicode_bidi::{BidiInfo, Level};
+
+/// The on-screen rank (left to right) of every character of `text` (by byte offset), as an
+/// engine following the Unicode Bidirectional Algorithm draws `display` (its display form).
+fn ranks(text: &str, display: &crate::bidi_intent::Isolated, rtl: bool, isolates: bool) -> HashMap<usize, usize> {
+    let shown: String = if isolates {
+        display.text.clone()
+    } else {
+        display.text.chars().map(|c| if matches!(c, '\u{2066}'..='\u{2069}') { '\u{2060}' } else { c }).collect()
+    };
+    let info = BidiInfo::new(&shown, Some(if rtl { Level::rtl() } else { Level::ltr() }));
+    let Some(para) = info.paragraphs.first() else {
+        return HashMap::new();
+    };
+    let levels = info.reordered_levels_per_char(para, para.range.clone());
+    let order = BidiInfo::reorder_visual(&levels);
+    let starts: Vec<usize> = shown.char_indices().map(|(i, _)| i).collect();
+    // Display offsets of the text's own characters.
+    let content: HashMap<usize, usize> =
+        text.char_indices().map(|(i, _)| (display.to_display(i), i)).collect();
+    let mut out = HashMap::new();
+    let mut rank = 0;
+    for &logical_char in &order {
+        if let Some(&d) = starts.get(logical_char)
+            && let Some(&offset) = content.get(&d)
+        {
+            out.insert(offset, rank);
+            rank += 1;
+        }
+    }
+    out
+}
+
+fn token_dir(text: &str, t: &Token) -> Option<bool> {
+    match t.kind {
+        TokenKind::RtlWord => Some(true),
+        TokenKind::LtrWord | TokenKind::Number => Some(false),
+        // Links, addresses and codes read left to right; mentions and tags by their first letter.
+        TokenKind::Technical => {
+            let s = &text[t.range.clone()];
+            Some((s.starts_with('@') || s.starts_with('#')) && s.chars().find_map(strong_direction).unwrap_or(false))
+        }
+        _ => None,
+    }
+}
+
+/// The runs of `s` by direction: right-to-left letters (with their marks), and everything
+/// between them (left to right).
+fn direction_runs(s: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut out: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    for (i, c) in s.char_indices() {
+        let rtl = match strong_direction(c) {
+            Some(d) => d,
+            None if crate::bidi_intent::is_combining_mark(c) => out.last().is_some_and(|r| r.1),
+            None => false,
+        };
+        match out.last_mut() {
+            Some((r, d)) if *d == rtl => r.end = i + c.len_utf8(),
+            _ => out.push((i..i + c.len_utf8(), rtl)),
+        }
+    }
+    out
+}
+
+fn is_digit(c: char) -> bool {
+    c.is_ascii_digit() || ('\u{0660}'..='\u{0669}').contains(&c) || ('\u{06F0}'..='\u{06F9}').contains(&c)
+}
+
+/// The problems a reader would see in `text` shown in a paragraph of direction `rtl` with
+/// `islands`.
+fn problems(text: &str, rtl: bool, islands: &[Island]) -> Vec<String> {
+    let mut out = Vec::new();
+    let display = display_line_with(text, rtl, islands, None);
+    let r = ranks(text, &display, rtl, true);
+    let rank = |o: usize| r.get(&o).copied();
+    let span = |range: &std::ops::Range<usize>| -> Vec<usize> {
+        text[range.clone()].char_indices().filter_map(|(i, _)| rank(range.start + i)).collect()
+    };
+    let in_order = |v: &[usize], ltr: bool| v.windows(2).all(|w| if ltr { w[1] == w[0] + 1 } else { w[0] == w[1] + 1 });
+    let tokens = tokenize(text);
+
+    // 1. Tokens stay whole and in their own order.
+    for t in &tokens {
+        let s = &text[t.range.clone()];
+        match t.kind {
+            TokenKind::RtlWord | TokenKind::LtrWord | TokenKind::Technical => {
+                let Some(dir_rtl) = token_dir(text, t) else { continue };
+                // A token with letters of both directions (a link with an Arabic segment, an
+                // insertion in a code): each run of one direction stays whole in its own
+                // order, and the runs follow one another in the token's order.
+                let segments = direction_runs(s);
+                if segments.len() <= 1 {
+                    if !in_order(&span(&t.range), !dir_rtl) {
+                        out.push(format!("word {s:?} scrambled"));
+                    }
+                    continue;
+                }
+                let mut blocks: Vec<(usize, usize)> = Vec::new();
+                for (seg, seg_rtl) in &segments {
+                    let range = t.range.start + seg.start..t.range.start + seg.end;
+                    let v: Vec<usize> = text[range.clone()]
+                        .char_indices()
+                        .filter(|&(_, c)| c.is_alphanumeric())
+                        .filter_map(|(i, _)| rank(range.start + i))
+                        .collect();
+                    let sorted_ok = v.windows(2).all(|w| if *seg_rtl { w[0] > w[1] } else { w[0] < w[1] });
+                    if !sorted_ok {
+                        out.push(format!("segment {:?} of {s:?} scrambled", &text[range.clone()]));
+                    }
+                    if let (Some(lo), Some(hi)) = (v.iter().min(), v.iter().max()) {
+                        blocks.push((*lo, *hi));
+                    }
+                }
+                let ordered = blocks.windows(2).all(|w| if dir_rtl { w[1].1 < w[0].0 } else { w[0].1 < w[1].0 });
+                if !ordered {
+                    out.push(format!("segments of {s:?} out of order"));
+                }
+            }
+            TokenKind::Number => {
+                // Every group of digits (with the separators inside it) left to right, the
+                // token in one piece; a leading sign before its digits.
+                let v = span(&t.range);
+                let (lo, hi) = (v.iter().min().copied().unwrap_or(0), v.iter().max().copied().unwrap_or(0));
+                if hi - lo + 1 != v.len() {
+                    out.push(format!("number {s:?} split"));
+                }
+                let mut group: Vec<usize> = Vec::new();
+                let chars: Vec<(usize, char)> = s.char_indices().collect();
+                for (k, &(i, c)) in chars.iter().enumerate() {
+                    let inner_sep = matches!(c, '.' | ',' | ':' | '/' | '-' | '٫' | '٬')
+                        && k > 0
+                        && chars.get(k + 1).is_some_and(|n| is_digit(n.1))
+                        && is_digit(chars[k - 1].1);
+                    if is_digit(c) || inner_sep {
+                        group.extend(rank(t.range.start + i));
+                    } else {
+                        if !in_order(&group, true) {
+                            out.push(format!("digits of {s:?} reversed"));
+                        }
+                        group.clear();
+                    }
+                }
+                if !in_order(&group, true) {
+                    out.push(format!("digits of {s:?} reversed"));
+                }
+                if let Some(&(_, sign)) = chars.first()
+                    && matches!(sign, '-' | '+' | '−')
+                    && chars.get(1).is_some_and(|c| is_digit(c.1))
+                    && let (Some(a), Some(b)) = (rank(t.range.start), rank(t.range.start + sign.len_utf8()))
+                    && a > b
+                {
+                    out.push(format!("sign of {s:?} after its digits"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Words and numbers with what lies between them.
+    let items: Vec<(&Token, bool)> =
+        tokens.iter().filter_map(|t| token_dir(text, t).map(|d| (t, d))).collect();
+    let only_spaces = |a: &Token, b: &Token| text[a.range.end..b.range.start].chars().all(|c| c == ' ');
+    let single_space = |a: &Token, b: &Token| &text[a.range.end..b.range.start] == " ";
+    let inside_island = |t: &Token| islands.iter().any(|i| i.range.start <= t.range.start && t.range.end <= i.range.end);
+    let before = |a: &Token, b: &Token, ltr: bool| -> bool {
+        // `a` comes before `b` in reading order `ltr`.
+        let (va, vb) = (span(&a.range), span(&b.range));
+        let (amax, amin) = (va.iter().max().copied().unwrap_or(0), va.iter().min().copied().unwrap_or(0));
+        let (bmin, bmax) = (vb.iter().min().copied().unwrap_or(0), vb.iter().max().copied().unwrap_or(0));
+        if ltr { amax < bmin } else { bmax < amin }
+    };
+    for w in items.windows(2) {
+        let ((a, da), (b, db)) = (w[0], w[1]);
+        if inside_island(a) || inside_island(b) {
+            continue;
+        }
+        let words = |t: &Token| matches!(t.kind, TokenKind::RtlWord | TokenKind::LtrWord);
+        // 2. Two words of the other direction in a row read in that direction.
+        if words(a) && words(b) && da == db && da != rtl && only_spaces(a, b) && !before(a, b, !da) {
+            out.push(format!("phrase {:?} {:?} out of order", &text[a.range.clone()], &text[b.range.clone()]));
+        }
+        // A number after a word of the other direction stays with it ("iPhone 15"), unless
+        // it is one of a run of numbers.
+        let lone = |t: &Token| {
+            let k = items.iter().position(|(x, _)| std::ptr::eq(*x, t)).unwrap_or(0);
+            let num = |j: usize| items.get(j).is_some_and(|(x, _)| x.kind == TokenKind::Number);
+            !(num(k + 1) && single_space(t, items[k + 1].0)) && !(k > 0 && num(k - 1) && single_space(items[k - 1].0, t))
+        };
+        if words(a) && da != rtl && b.kind == TokenKind::Number && single_space(a, b) && lone(b) && !before(a, b, !da) {
+            out.push(format!("number {:?} left its word {:?}", &text[b.range.clone()], &text[a.range.clone()]));
+        }
+        // Inside Arabic or Hebrew, a number before an English word is its quantity ("5 GB").
+        if rtl && a.kind == TokenKind::Number && words(b) && !db && single_space(a, b) && lone(a) && !before(a, b, true) {
+            out.push(format!("quantity {:?} {:?} out of order", &text[a.range.clone()], &text[b.range.clone()]));
+        }
+    }
+
+    // 3. Islands read in their own direction, word after word.
+    for island in islands {
+        let inner: Vec<&Token> = tokens
+            .iter()
+            .filter(|t| matches!(t.kind, TokenKind::RtlWord | TokenKind::LtrWord) && island.range.start <= t.range.start && t.range.end <= island.range.end)
+            .collect();
+        for w in inner.windows(2) {
+            if only_spaces(w[0], w[1]) && !before(w[0], w[1], !island.rtl) {
+                out.push(format!("island {:?}: {:?} {:?} out of order", &text[island.range.clone()], &text[w[0].range.clone()], &text[w[1].range.clone()]));
+            }
+        }
+    }
+
+    // 4. The same on engines without isolates; offsets map there and back.
+    let all = line_islands(text, rtl, islands, None);
+    let intended = ranks(text, &isolate_with_islands(text, rtl, &all), rtl, true);
+    if ranks(text, &display, rtl, false) != intended || r != intended {
+        out.push("differs from the isolated layout".to_string());
+    }
+    for (i, _) in text.char_indices() {
+        if display.to_logical(display.to_display(i)) != i {
+            out.push(format!("offset {i} does not map back"));
+            break;
+        }
+    }
+    out
+}
+
+const RTL_FRAMES: &[&str] = &[
+    "اشتريت {} أمس", "{} هو الأفضل", "قال لي إن {} وصل اليوم", "عندي {}", "دفعت 50$ مقابل {} يا جماعة",
+    "الاجتماع {} في المكتب", "קניתי {} אתמול", "{} זה הכי טוב", "יש לי {} בבית", "من {} را خریدم",
+    "میں نے {} خریدا", "شو رأيك ب {}؟", "الموعد {} إن شاء الله", "سعر {} صار ٢٠٠ ريال",
+    "صار عمري ٢٥ سنة و {}", "ב-2026 {} יהיה מוכן", "({}) مهم جداً", "قال «{}» وضحك", "😂 {} 😂",
+    "{} 🔥🔥 يا شباب", "الرقم {}، تمام؟", "اكتب {} هنا: ١٠ مرات", "בשעה 10:30 {} נפגשים",
+];
+
+const LTR_FRAMES: &[&str] =
+    &[
+        "I bought {} yesterday", "{} is the best", "Meet me at {} tomorrow", "J'ai acheté {} hier", "The word {} means hello",
+        "Total: {} only", "Ich habe {} gekauft", "Compré {} en 2026", "Bugün {} aldım", "({}) is important", "He said «{}» and left",
+        "🔥 {} 🔥", "Room 12, {}, floor 3",
+    ];
+
+const LTR_THINGS: &[&str] = &[
+    "iPhone 15 Pro", "Windows 11", "PS5", "COVID-19", "GPT-4o", "Python 3.12", "5 GB", "100 km",
+    "3.5 kg", "10:30 PM", "2026-12-01", "01/12/2026", "+972-50-123-4567", "050 123 4567", "$50",
+    "50%", "€1,200.50", "10-20", "-5", "2+2=4", "1st place", "v2.0", "#2026", "@ali_99",
+    "https://example.com/a/1", "the new MacBook Air", "hello world", "e-mail", "don't", "😀 2 times",
+    "Google Meet", "AirPods Pro 2", "3 iPhones", "Chapter 7", "item #42", "x2", "4K TV", "Room 101B",
+    "1,000,000", "0.5", "5°C", "\u{2212}5", "≈5", "½ kg", "5k", "10am", "+1 (555) 123-4567", "12:00–14:00",
+    "Straße 5", "año 2026", "İstanbul 34", "ext. 123", "№5", "Level 3 of 10", "e.g. 2 or 3", "A/B testing",
+    "C++ 20", "user@mail.com", "R2-D2", "Mac OS X 10.15", "Model 3 vs Model Y", "3-2-1 go",
+];
+
+const RTL_THINGS: &[&str] = &[
+    "مرحبا بالعالم", "الساعة ٨ مساءً", "١٠٠ ريال", "٣:٤٥", "٢٠٢٦/١٢/٠١", "שלום עולם", "ב-10:30",
+    "۱۲۳ تومان", "٥٠٪", "@محمد", "#يلا", "سورة 5", "الفصل ٣", "شارع 15", "-٥ درجات",
+    "١٢٫٥ كيلو", "۱۴۰۲/۰۸/۱۵", "٣:٤٥ م", "ال 5 الأوائل", "طابق ٣ من ١٠", "ج.م 500", "عمارة ١٢ شقة ٤",
+    "שעה 10:30 בערב", "מחיר ₪50", "פרק 3",
+];
+
+/// Every line of the corpus, with its paragraph direction.
+fn corpus() -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for frame in RTL_FRAMES {
+        for thing in LTR_THINGS {
+            out.push((frame.replace("{}", thing), true));
+        }
+    }
+    for frame in LTR_FRAMES {
+        for thing in RTL_THINGS {
+            out.push((frame.replace("{}", thing), false));
+        }
+    }
+    // Two things in one line, and things next to each other.
+    for (k, a) in LTR_THINGS.iter().enumerate() {
+        let b = LTR_THINGS[(k * 7 + 3) % LTR_THINGS.len()];
+        out.push((format!("قارنت {a} مع {b} اليوم"), true));
+        out.push((format!("עדיף {a} או {b}?"), true));
+    }
+    for (k, a) in RTL_THINGS.iter().enumerate() {
+        let b = RTL_THINGS[(k * 5 + 2) % RTL_THINGS.len()];
+        out.push((format!("Compare {a} and {b} please"), false));
+    }
+    // Every typing state of each line (word by word).
+    let mut states = Vec::new();
+    for (line, rtl) in &out {
+        let words: Vec<&str> = line.split(' ').collect();
+        for n in 1..words.len() {
+            states.push((words[..n].join(" "), *rtl));
+        }
+    }
+    out.extend(states);
+    out
+}
+
+#[test]
+fn mixed_lines_read_right_in_every_combination() {
+    let corpus = corpus();
+    let mut failures: Vec<String> = Vec::new();
+    for (text, rtl) in &corpus {
+        for p in problems(text, *rtl, &[]) {
+            failures.push(format!("[{}] {text}: {p}", if *rtl { "R" } else { "L" }));
+        }
+    }
+    failures.sort();
+    failures.dedup();
+    for f in failures.iter() {
+        println!("{f}");
+    }
+    println!("{} lines, {} problems", corpus.len(), failures.len());
+    assert!(failures.is_empty());
+}
+
+/// Types `typed` at `at`, as the composer does.
+fn type_into(text: &mut String, islands: &mut Vec<Island>, at: usize, typed: &str, rtl: bool) {
+    let new = insertion_island(text, at, typed, rtl, islands);
+    text.insert_str(at, typed);
+    islands.extend(new);
+    adjust_islands(islands, text, at..at, typed.len());
+}
+
+#[test]
+fn insertions_read_right_in_every_combination() {
+    let mut failures: Vec<String> = Vec::new();
+    let mut lines = 0;
+    // An Arabic word typed between the words, or inside a word, of every multi-part thing in
+    // an Arabic sentence; an English word typed inside every Arabic thing in an English one.
+    for (frames, things, rtl, word) in
+        [(RTL_FRAMES, LTR_THINGS, true, "عربي"), (LTR_FRAMES, RTL_THINGS, false, "big")]
+    {
+        for frame in frames.iter().take(6) {
+            for thing in things.iter() {
+                let line = frame.replace("{}", thing);
+                let start = line.find(thing).unwrap_or(0);
+                // Every offset strictly inside the thing that is a word boundary or inside a
+                // word.
+                let offsets: Vec<usize> = thing.char_indices().map(|(i, _)| start + i).filter(|&o| o > start).collect();
+                for at in offsets {
+                    let mut text = line.clone();
+                    let mut islands = Vec::new();
+                    let typed = if text[..at].ends_with(' ') { format!("{word} ") } else { word.to_string() };
+                    type_into(&mut text, &mut islands, at, &typed, rtl);
+                    lines += 1;
+                    for p in problems(&text, rtl, &islands) {
+                        failures.push(format!("[{}] {text} (island {:?}): {p}", if rtl { "R" } else { "L" }, islands.iter().map(|i| &text[i.range.clone()]).collect::<Vec<_>>()));
+                    }
+                }
+            }
+        }
+    }
+    failures.sort();
+    failures.dedup();
+    for f in failures.iter() {
+        println!("{f}");
+    }
+    println!("{lines} insertions, {} problems", failures.len());
+    assert!(failures.is_empty());
+}
+
+#[test]
+fn the_display_corpus_checks_its_own_checks() {
+    // The checks catch what they are meant to: a line shown without its isolates on an
+    // engine that ignores them scrambles the inserted word's order.
+    let text = "كتابة عربي وانجليزي eعديb";
+    let plain = isolate_line(text, true);
+    let without = ranks(text, &plain, true, false);
+    let e = text.find('e').unwrap_or(0);
+    let b = text.find('b').unwrap_or(0);
+    assert!(without[&e] > without[&b], "an engine without isolates puts b left of e");
+    assert!(problems(text, true, &[]).is_empty());
+    let pinned = display_line(text, true);
+    let shown = ranks(text, &pinned, true, false);
+    assert!(shown[&e] < shown[&b]);
+}
+
+/// Time per line of the display pipeline (run in release: `cargo test --release -p
+/// hushpeer-core --lib display_timing -- --ignored --nocapture`).
+#[test]
+#[ignore]
+fn display_timing() {
+    let corpus = corpus();
+    let time = |f: &dyn Fn(&str, bool)| {
+        let start = std::time::Instant::now();
+        for (text, rtl) in &corpus {
+            f(text, *rtl);
+        }
+        start.elapsed().as_secs_f64() * 1e6 / corpus.len() as f64
+    };
+    let iso = time(&|t, r| {
+        std::hint::black_box(isolate_line(t, r));
+    });
+    let full = time(&|t, r| {
+        std::hint::black_box(display_line(t, r));
+    });
+    println!("TIMING {} lines: isolate_line {iso:.1} µs/line, display_line (islands, inference, pinning) {full:.1} µs/line", corpus.len());
+}
