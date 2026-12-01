@@ -239,7 +239,7 @@ The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
 Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`**, with the same part header (channel, `msg_type`, `msg_seq`, `part`, `parts`), so long messages span frames.
 - `NET_VERSION = 1` is the first byte of every net message body.
 - Unknown types are ignored; a malformed known type closes the link with `FrameError` (M3 rule).
-- Endpoints use M0's `Endpoint` (family u8, address 16 B, port u16 = 19 B).
+- Endpoints use M0's `Endpoint`: address 16 B (IPv4 as IPv4-mapped IPv6) ‖ port u16 = **18 B**. (Corrected at C2; this line said "family u8 ‖ 16 B ‖ port = 19 B".)
 
 | type | name | direction | body after the version byte |
 |---|---|---|---|
@@ -251,14 +251,14 @@ Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`
 | 0x06 | `FetchBundle` | any → anchor | `invite_tag` 8 |
 | 0x07 | `BundleReply` | anchor → any | `invite_tag` 8, `found` u8, then (if found) `len` u16 and the bytes |
 | 0x08 | `DropBundle` | client → anchor | `invite_tag` 8 (revocation) |
-| 0x09 | `PunchRequest` | A → anchor | `target` 32, `len` u16, `sealed` (§4.5) |
-| 0x0A | `PunchForward` | anchor → B | `observed` Endpoint 19, `len` u16, `sealed` |
+| 0x09 | `PunchRequest` | A → anchor | `target` 32, `len` u16 (= `PUNCH_SEALED_LEN`, 151: the plaintext has a fixed layout, `PUNCH_PLAIN_LEN` = 111), `sealed` (§4.5) |
+| 0x0A | `PunchForward` | anchor → B | `observed` Endpoint 18, `len` u16 (= `PUNCH_SEALED_LEN`, 151), `sealed` |
 | 0x0B | `RelayOpen` | A → anchor | `circuit_id` u32, `target` 32 |
 | 0x0C | `RelayIncoming` | anchor → B | `circuit_id` u32 |
 | 0x0D | `RelayAccept` | B → anchor → A | `circuit_id` u32 |
 | 0x0E | `RelayClose` | any | `circuit_id` u32, `reason` u8 (0 done, 1 refused, 2 cap, 3 gone) |
-| 0x0F | `ProbeRequest` | device → peer | `nonce` 16, `target` Endpoint 19 |
-| 0x10 | `ProbeAsk` | peer → other peer | `nonce` 16, `target` Endpoint 19 |
+| 0x0F | `ProbeRequest` | device → peer | `nonce` 16, `target` Endpoint 18 |
+| 0x10 | `ProbeAsk` | peer → other peer | `nonce` 16, `target` Endpoint 18 |
 | 0x11 | `ProbeDone` | peer → device | `nonce` 16, `sent` u8 |
 
 - **Flow frames** (§4.7) use the M3 `Frame::Flow` body with a 1-byte `flow_type` (0x01 open, 0x02 data, 0x03 resume, 0x04 end).
@@ -632,3 +632,24 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
   - presence is republished only when its material changed (the engine resends it on every contact or invite change, which republished every few seconds), compared with `subtle`;
   - the `net: contacts announced …, with address keys …, with manifest …` trace line;
   - the test driver waits 10 s before restarting, because the joiner receives the inviter's manifest last, and a joiner stopped before it arrives has no device to look up.
+
+### 14.4 Net channel wire, the `DhtApi` trait, `hp-netsim`, the NAT matrix without a relay (2026-12-01)
+
+- **Net channel** (`hp-wire::net`): see §5 (corrected to 18 B endpoints and the fixed `PUNCH_SEALED_LEN` = 151).
+  - Tests `tests/net_wire.rs` (4); golden vectors `net_*.hex` (18); fuzz target `net_msg` (the WSL run is pending).
+- **`hp-net::dht::DhtApi`** (§2.1): `bootstrapped`, `public_v4`, `local_port`, `announce`, `get_peers`, `put_mutable`, `get_mutable_first` (the first item a predicate accepts, so a presence lookup still returns at the first record that opens: live 20/20, median 292 ms), `send_datagram`.
+  - Implemented for `n0_mainline::Dht`.
+  - The internet node is generic over it: `node::start_with(dht, port, socket, …)`; `node::start` builds the production pair.
+  - The node's clock is the runtime's: the wall clock read once, plus tokio's elapsed time. So in the simulator (paused tokio clock) lookups, slots and timeouts follow simulated time.
+- **`crates/hp-netsim`** (§9.1, N1):
+  - Realms (the internet, or inside a NAT; NATs nest for CGNAT).
+  - RFC 4787 NAT boxes: mapping EIM, ADM, APDM; filtering EIF, ADF, APDF; hairpin; lifetime.
+  - `SimSocket` implements `quinn::AsyncUdpSocket`, so real quinn and the M3 envelope run unchanged.
+  - `SimDht`: every operation is a packet from the node's socket to the DHT's public address, so it opens the same NAT mapping QUIC then uses, and records the observed address (BEP-5) as a real DHT does.
+  - 20 ms per packet one way; tokio paused clock.
+  - Not yet: IPv6 hosts and firewalls; relays (tier 3/5).
+- **NAT matrix without a relay** (`hp-netsim/tests/matrix.rs`; no port mappings or IPv6 in the sim, so the knock is the only path). Kinds: no NAT, full cone, address-restricted, port-restricted, symmetric, CGNAT (port-restricted home NAT inside a port-restricted carrier NAT, no hairpin).
+  - *Expected outcome* (RFC 4787 reasoning, checked by the test): a knock from X reaches Y when Y's mapping is endpoint-independent (its reflexive address holds toward X), and Y's filter admits X's packets after Y punched X's announced address. That is always for full cone, by IP for address-restricted, and by IP and port (so only if X's mapping is endpoint-independent) for port-restricted and CGNAT.
+  - *Both know each other* (21 pairs): **all match**. Every pair connects through the knock in 0.5–3.5 s simulated (requirement ≤ 40 s), except symmetric↔symmetric, symmetric↔port-restricted and symmetric↔CGNAT, which need tier 5. When both race, their simultaneous Initials open the NATs; the punch is not needed.
+  - *One-sided* (only A knows B; 36 directions): **all match**; connected in 0.5–6.5 s.
+  - **Mutation check:** with the target's punch disabled, the 16 directions into address-restricted, port-restricted and CGNAT targets fail, as they must. So the harness detects a broken punch.

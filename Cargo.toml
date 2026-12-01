@@ -19,6 +19,7 @@ members = [
     "crates/hp-api",
     "crates/hp-cli",
     "crates/hp-net",
+    "crates/hp-netsim",
 ]
 
 [workspace.package]
@@ -90,6 +91,7 @@ hp-link = { path = "crates/hp-link" }
 hp-node = { path = "crates/hp-node" }
 hp-api = { path = "crates/hp-api" }
 hp-net = { path = "crates/hp-net" }
+hp-netsim = { path = "crates/hp-netsim" }
 # M1 (brief decision 5, step-0 answer 9; versions: docs/spec/M1a-store-and-identity.md §1).
 hp-platform = { path = "crates/hp-platform" }
 hp-store = { path = "crates/hp-store" }
@@ -148,6 +150,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.hp-net]
+opt-level = 3
+
+[profile.release.package.hp-netsim]
 opt-level = 3
 [profile.release.package.libcrux-ml-kem]
 opt-level = 3

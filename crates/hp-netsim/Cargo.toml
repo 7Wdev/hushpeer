@@ -1,0 +1,19 @@
+[package]
+name = "hp-netsim"
+description = "Hushpeer M4 NAT and DHT simulator (docs/spec/M4-net.md §9.1, N1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hp-net = { workspace = true }
+quinn = { workspace = true }
+tokio = { workspace = true }
+n0-mainline = { workspace = true }
+
+[dev-dependencies]
+hp-crypto = { workspace = true, features = ["test-rng"] }
+hp-link = { workspace = true }
+hp-wire = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

@@ -3836,6 +3836,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hp-netsim"
+version = "0.1.0"
+dependencies = [
+ "hp-crypto",
+ "hp-link",
+ "hp-net",
+ "hp-wire",
+ "n0-mainline",
+ "quinn",
+ "tokio",
+]
+
+[[package]]
 name = "hp-node"
 version = "0.1.0"
 dependencies = [
