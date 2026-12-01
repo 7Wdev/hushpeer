@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dht;
 pub mod hook;
 pub mod knock;
 pub mod nat;

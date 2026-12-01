@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (Implementor: net channel wire built (hp-wire::net, 17 types, 18 golden vectors, fuzz target net_msg); next: hp-net traits + hp-netsim, then the NAT matrix, then anchors.)
+Last updated: 2026-12-01 (Implementor: hp-netsim built; NAT matrix without a relay matches RFC 4787 reasoning (spec §14.4). Next: anchors (relay role, client, tiers 3 and 5).)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -224,8 +224,8 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
      - Consts: `NET_VERSION`, `REGISTER_MAX`, `INVITE_BUNDLE_MAX`, and the derived `PUNCH_PLAIN_LEN`/`PUNCH_SEALED_LEN` (the punch plaintext has a fixed layout, so the sealed length is fixed: 151 B).
      - Endpoints are M0's 18 B type (the spec table said 19 B: corrected).
      - Tests `tests/net_wire.rs` (4), 18 vectors `net_*.hex`, fuzz target `net_msg` (not yet run in WSL).
-  2. **Next:** `hp-net` behind the §2.1 traits (`DhtApi`, `Datagrams`), so the actor runs on the live DHT and in the simulator.
-  3. `crates/hp-netsim` (§9.1): virtual hosts, NAT boxes, an in-memory DHT, real quinn over virtual datagrams. Then the NAT matrix for tiers 1/2/4.
+  2. **DONE:** `hp-net::dht::DhtApi`; `node::start_with`; the node's clock follows the runtime (paused in the sim).
+  3. **DONE:** `crates/hp-netsim` and the matrix without a relay: 21 mutual pairs and 36 one-sided directions all match RFC 4787 reasoning; a mutation check proves the harness detects a broken punch (spec §14.4). Run with `cargo test -p hp-netsim --release`.
   4. Anchors: relay role (key, PoW, `IH_relay` announce, `RelayHello`); client (find, choose, `Register`); tier 3 (`PunchRequest`/`PunchForward`); tier 5 (`RelayOpen`, stream tunnelling); the matrix with relays.
   5. Engine: net-channel frames (control frames whose first byte is 0x02) go to the net actor, not the router; today a 0x02 control frame would close the link (`RoutePart::decode` fails).
 - **The phone left mid-run (about 21:10):** `/data/local/tmp/hp-cli-m4-net` and `hp-internet-data` are still on it. Remove them first when it is back (`cleanup.md`). Its UPnP mapping expires by about 23:10.

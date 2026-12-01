@@ -29,6 +29,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
 use crate::race::{self, Candidates, Race};
+use crate::dht::DhtApi;
 use crate::{knock, portmap, presence, HookSocket};
 
 /// The knock's initiator sends Initials this long (spec §4.4: 35 s, a little more than
@@ -127,8 +128,13 @@ impl NetHandle {
     }
 }
 
+/// Unix milliseconds, from the runtime's clock: the wall clock read once, plus tokio's elapsed
+/// time. In production this is the system clock; under a paused tokio clock (`hp-netsim`) it is
+/// simulated time, so lookups, slots and timeouts follow the simulation (determinism rule).
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    static BASE: std::sync::OnceLock<(u64, std::time::Instant)> = std::sync::OnceLock::new();
+    let (wall0, base) = *BASE.get_or_init(|| (SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0), tokio::time::Instant::now().into_std()));
+    wall0 + tokio::time::Instant::now().into_std().saturating_duration_since(base).as_millis() as u64
 }
 
 struct Peer {
@@ -168,6 +174,12 @@ pub async fn start(cfg: NetConfig, links: ManagerHandle, events: mpsc::Unbounded
     let port = dht.info().await.map_err(|e| crate::NetError::Dht(format!("{e:?}")))?.local_addr().port();
     let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
     let sock = HookSocket::install(&dht, local, |_, _| false).await.map_err(|e| crate::NetError::Io(e.to_string()))?;
+    start_with(dht, port, sock, cfg, links, events, t0)
+}
+
+/// Starts the node on any DHT and QUIC socket (production: `n0-mainline` and `HookSocket`;
+/// the simulator: its in-memory DHT and virtual sockets). `port`: the DHT socket's local port.
+pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSocket>, cfg: NetConfig, links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, t0: u64) -> Result<NetHandle, crate::NetError> {
     let mut rng = hp_link::rng::OsRng;
     let id = NodeIdentity::generate(0, now_ms(), &hp_link::tls::provider(), &mut rng).map_err(|_| crate::NetError::Io("identity".into()))?;
     let node_key = *id.node_id();
@@ -193,9 +205,9 @@ pub async fn start(cfg: NetConfig, links: ManagerHandle, events: mpsc::Unbounded
     Ok(NetHandle { tx })
 }
 
-struct Actor {
+struct Actor<D: DhtApi> {
     cfg: NetConfig,
-    dht: Dht,
+    dht: D,
     quic: Arc<QuicNode>,
     node_key: NodeId,
     links: ManagerHandle,
@@ -221,9 +233,9 @@ struct Actor {
     t0: u64,
 }
 
-impl Actor {
+impl<D: DhtApi> Actor<D> {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<NetCmd>, mut irx: mpsc::UnboundedReceiver<Internal>) {
-        let _ = self.dht.bootstrapped().await;
+        let _ = DhtApi::bootstrapped(&self.dht).await;
         let _ = self.events.send(NetEvent::Ready { bootstrap_ms: now_ms().saturating_sub(self.t0) });
         if let Some(a) = self.cfg.advertise {
             self.reflexive = Some(a);
@@ -395,9 +407,9 @@ impl Actor {
     /// Re-reads the reflexive address; if it changed (a network change), the old mapping is
     /// removed, a new one tried, and presence republished at the next tick.
     async fn refresh_reflexive(&mut self) -> bool {
-        let now = match tokio::time::timeout(Duration::from_secs(2), self.dht.info()).await {
-            Ok(Ok(i)) => i.public_address(),
-            _ => return false,
+        let now = match tokio::time::timeout(Duration::from_secs(2), self.dht.public_v4()).await {
+            Ok(a) => a,
+            Err(_) => return false,
         };
         if now.is_none() || now == self.reflexive {
             return false;
@@ -432,15 +444,9 @@ impl Actor {
         let ev = self.events.clone();
         let itx = self.itx.clone();
         tokio::spawn(async move {
-            use futures_lite::StreamExt;
             let mut found = std::collections::BTreeSet::new();
             for ih in ihs {
-                let Ok(id) = n0_mainline::Id::from_bytes(ih) else { continue };
-                if let Ok(mut st) = dht.get_peers(id).await {
-                    while let Some(v) = st.next().await {
-                        found.extend(v);
-                    }
-                }
+                found.extend(dht.get_peers(ih).await);
             }
             let _ = ev.send(NetEvent::KnockPolled { announcers: found.len() });
             let _ = itx.send(Internal::Knocked(found.into_iter().collect()));
@@ -466,18 +472,12 @@ impl Actor {
         // by the home router); otherwise the implied port (the DHT socket's reflexive one)
         let port = self.mapped;
         tokio::spawn(async move {
-            use futures_lite::StreamExt;
             let mut found = std::collections::BTreeSet::new();
             for ih in ihs {
-                let Ok(id) = n0_mainline::Id::from_bytes(ih) else { continue };
                 if announce {
-                    let _ = dht.announce_peer(id, port).await;
+                    let _ = dht.announce(ih, port).await;
                 }
-                if let Ok(mut st) = dht.get_peers(id).await {
-                    while let Some(v) = st.next().await {
-                        found.extend(v);
-                    }
-                }
+                found.extend(dht.get_peers(ih).await);
             }
             let _ = ev.send(NetEvent::InvitePolled { found: found.len() });
             let _ = itx.send(Internal::InviteFound(found.into_iter().collect()));
@@ -498,7 +498,7 @@ impl Actor {
             let end = tokio::time::Instant::now() + PUNCH_WINDOW;
             while tokio::time::Instant::now() < end {
                 for a in &new {
-                    let _ = dht.send_datagram(knock::punch_datagram(&mut rng), *a).await;
+                    dht.send_datagram(knock::punch_datagram(&mut rng), *a).await;
                 }
                 tokio::time::sleep(PUNCH_EVERY).await;
             }
@@ -507,14 +507,14 @@ impl Actor {
 
     /// Reads the reflexive address from the DHT; once known, tries the port mapping (N9).
     async fn learn_reflexive(&mut self) {
-        let info = match tokio::time::timeout(Duration::from_secs(2), self.dht.info()).await {
-            Ok(i) => i.ok(),
+        let info = match tokio::time::timeout(Duration::from_secs(2), self.dht.public_v4()).await {
+            Ok(a) => a,
             Err(_) => {
                 let _ = self.events.send(NetEvent::TimedOut { what: "dht info" });
                 None
             }
         };
-        let Some(r) = info.and_then(|i| i.public_address()) else { return };
+        let Some(r) = info else { return };
         self.reflexive = Some(r);
         let _ = self.events.send(NetEvent::Reflexive { ms: now_ms().saturating_sub(self.t0) });
         if !self.cfg.portmap {
@@ -582,7 +582,7 @@ impl Actor {
             let itx = self.itx.clone();
             tokio::spawn(async move {
                 let t = now_ms();
-                let r = dht.put_mutable(item, None).await;
+                let r = dht.put_mutable(item).await;
                 let _ = ev.send(NetEvent::Published { ok: r.is_ok(), ms: now_ms().saturating_sub(t) });
                 let _ = itx.send(Internal::Published);
             });
@@ -647,9 +647,7 @@ impl Actor {
         let dht = self.dht.clone();
         tokio::spawn(async move {
             for ih in ihs {
-                if let Ok(id) = n0_mainline::Id::from_bytes(ih) {
-                    let _ = dht.announce_peer(id, None).await;
-                }
+                let _ = dht.announce(ih, None).await;
             }
         });
         self.knock_connect(addr, Some(expect), Some(key));
