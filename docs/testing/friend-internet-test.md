@@ -83,14 +83,17 @@ The spike S1 binary already measures what the package will measure later, on the
 **Steps for the friend's agent** (each one is announced on the issue before it runs):
 1. Install Rust: `winget install Rustlang.Rustup`, then `rustup default stable`. This needs the friend's approval in his session.
 2. `git clone https://github.com/7Wdev/hushpeer` (or `git pull`), then `cd hushpeer/spikes/dht-punch` and `cargo build --release`.
-3. `targetelease\dht-punch.exe dht --runs 10`. Post the bootstrap time, the publish and lookup medians and p95, and the found count. **Remove every IP address** from the output first.
-4. `targetelease\dht-punch.exe nat`. Post the NAT class and whether the reported ports were all equal; again, no IPs.
+3. `target
+elease\dht-punch.exe dht --runs 10`. Post the bootstrap time, the publish and lookup medians and p95, and the found count. **Remove every IP address** from the output first.
+4. `target
+elease\dht-punch.exe nat`. Post the NAT class and whether the reported ports were all equal; again, no IPs.
 5. **The knock (tier 4) with the owner's PC.**
    - The orchestrator posts "ready, start at <UTC time>".
-   - At that time, run `targetelease\dht-punch.exe knock --role b --secret <SECRET> --attempts 20`.
+   - At that time, run `target
+elease\dht-punch.exe knock --role b --secret <SECRET> --attempts 20 --start <K>`, where `<K>` is the number the orchestrator posts (both sides must use the same one; attempt k runs in the 60-second window starting at unix time k×60, so the PC's clock must be synced). It takes 20 minutes.
    - `<SECRET>` comes from the owner **privately** (not on the issue). It decides the DHT key both sides meet on, so a public secret would let strangers watch that key.
    - Post the per-attempt result lines with the addresses replaced by `x.x.x.x`.
-6. Windows will show a firewall prompt for `dht-punch.exe`; the friend accepts it. Afterwards, remove it:
+6. Windows will show a firewall prompt for `dht-punch.exe` on the first run (run `dht` first, so it appears before the knock); the friend accepts it. Afterwards, remove it:
    `Get-NetFirewallRule | Where-Object { ($_ | Get-NetFirewallApplicationFilter).Program -like '*dht-punch.exe' } | Remove-NetFirewallRule` (elevated PowerShell).
 
 ## Prompt for the friend's agent (copy as is)
