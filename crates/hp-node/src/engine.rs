@@ -218,24 +218,6 @@ pub(crate) fn first_changed(prev: Option<&[[u8; 8]]>, new: &[[u8; 8]]) -> usize 
     }
 }
 
-#[cfg(test)]
-mod order_tests {
-    use super::first_changed;
-
-    #[test]
-    fn rewrite_starts_where_the_order_changed() {
-        let id = |n: u8| [n; 8];
-        let prev = [id(1), id(2), id(9), id(3)];
-        // appended at the end: only the new tail
-        assert_eq!(first_changed(Some(&prev), &[id(1), id(2), id(9), id(3), id(4)]), 4);
-        // the PC-phone failure: 9 had been placed early (its parent was missing); its parent 8
-        // arrives at the end and 9 moves after it, so 3 shifts down from index 3 to index 2
-        assert_eq!(first_changed(Some(&prev), &[id(1), id(2), id(3), id(8), id(9)]), 2);
-        // nothing known: everything
-        assert_eq!(first_changed(None, &[id(1)]), 0);
-    }
-}
-
 fn conv_of(peer: &[u8; 32]) -> [u8; 16] {
     sstore::conv_id(peer)
 }
@@ -1698,5 +1680,23 @@ impl Live {
         let mut out: Vec<api::MessageItem> = ids.iter().filter_map(|i| <[u8; 8]>::try_from(i.as_slice()).ok()).filter_map(|i| view::item(self.store.conn(), conv, &i, &own).ok().flatten()).collect();
         out.reverse();
         out
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::first_changed;
+
+    #[test]
+    fn rewrite_starts_where_the_order_changed() {
+        let id = |n: u8| [n; 8];
+        let prev = [id(1), id(2), id(9), id(3)];
+        // appended at the end: only the new tail
+        assert_eq!(first_changed(Some(&prev), &[id(1), id(2), id(9), id(3), id(4)]), 4);
+        // the PC-phone failure: 9 had been placed early (its parent was missing); its parent 8
+        // arrives at the end and 9 moves after it, so 3 shifts down from index 3 to index 2
+        assert_eq!(first_changed(Some(&prev), &[id(1), id(2), id(3), id(8), id(9)]), 2);
+        // nothing known: everything
+        assert_eq!(first_changed(None, &[id(1)]), 0);
     }
 }

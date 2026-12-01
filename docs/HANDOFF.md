@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (UI session: rounds 4 and 5 merged into main, test builds 3 and 4 with the owner. Implementor: M3 acceptance; only the phone items remain (adb needed); report drafted in docs/reports/M3.md.)
+Last updated: 2026-12-01 (UI session: rounds 4 and 5 merged into main, test builds 3 and 4 with the owner. Implementor: M3 acceptance complete; report docs/reports/M3.md sent to orch; one intermittent Linux failure (hp-link simultaneous_rotation, pre-existing) awaits orch.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -239,13 +239,14 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
      - **Windows workspace** (release, `--no-fail-fast`): 59/60 binaries; the `hp-store` schema test (mine, migration 2) was fixed afterwards. A clean re-run is due before the final report.
      - **WSL hp-* tests:** 53 binaries, all pass (`wsl-tests.sh` in the scratchpad).
      - **`docs/reports/M3.md` drafted,** pending items first.
-   - **Still to do, all needing adb** (the owner reconnects; the port changes after each Wi-Fi toggle; `adb devices` first):
-     1. read the phone's `/data/local/tmp/hpw-err.txt` and `hpw-out.jsonl` from the failed Wi-Fi re-run (did the node survive?);
-     2. rebuild the phone binary (WSL `~/android-m3.sh`; copy in the scratchpad), push it, and re-run `wifi.py` with 60 s off;
-     3. `pcphone.py` 100 each way on the production values (latency numbers);
-     4. phone benchmarks (connection set-up, RTT, throughput on core 7);
-     5. clean the phone (`hpw-*`, `hp-cli-m3`);
-     6. finish the report.
+   - **Done since:**
+     - Wi-Fi off/on re-run on the final code: PASS. Recovery 9.6 s after Wi-Fi on (was 64.6 s). The failed run before it was the phone dozing (60 s became 979 s), not the link.
+     - Second receiver-order fix (`first_changed`, unit test). PC↔phone 100 each way on the production values: PASS ×2; p50 0.5–3.3 s, p95 24–29 s.
+     - Phone benchmarks (`lan_test` ×20) and phone start-up (×10).
+     - Phone cleaned and stay-awake restored (`docs/handoff/cleanup.md` updated).
+     - Final Windows workspace: 60/60. Final WSL hp-*: 52/53.
+   - **Open:** `hp-link` `simultaneous_rotation` fails intermittently on Linux only (3/5 final code, 2/5 with the committed `manager.rs`, so pre-existing). After a simultaneous rotation both sides keep 2 live links; no frame loss. Waiting for orch.
+   - **Report:** `docs/reports/M3.md` (failures first). **Nothing committed since 972a142;** the commit is the owner's or orch's call.
    - **Live progress:** use `tools/live/run.sh` and `tools/live/say.sh` (orchestrator request).
    - **`TOKEN_RATE_LAN`:** not added (orchestrator decision).
 1. **Implementor, M3 step 0** (sent 2026-11-30). Brief: `docs/briefs/M3-link-node-api.md`. Step 0 is spike S6 (`spikes/quic-lan/`): post-quantum QUIC between the PC and the phone, fixed-size datagrams, mDNS from `adb shell`, aws-lc-rs builds. It reports to `orch` before the spec.
