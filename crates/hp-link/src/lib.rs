@@ -20,10 +20,13 @@ pub use identity::{instance_name, NodeId, NodeIdentity};
 pub use manager::{LinkEvent, LinkId, LinkManager, ManagerConfig, ManagerHandle};
 pub use quic::{CloseReason, LinkError, QuicLink, QuicNode};
 
-/// Link kinds (HLD §7.1); M3 builds `Lan`.
+/// Link kinds (HLD §7.1). M3 builds `Lan`; M4 adds the internet kinds (spec N8): a direct QUIC
+/// link over the internet, and an end-to-end link tunnelled through an anchor (tier 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkKind {
     Lan,
+    Internet,
+    PeerRelay,
 }
 
 /// Link capabilities (HLD §7.1).

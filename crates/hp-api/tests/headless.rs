@@ -22,6 +22,7 @@ fn opts(dir: &Path, port: u16, peer: Option<u16>) -> NodeOptions {
         discovery: false,
         port,
         label: format!("api{port}"),
+        internet: None,
     }
 }
 

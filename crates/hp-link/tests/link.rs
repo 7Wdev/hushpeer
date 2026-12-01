@@ -416,3 +416,73 @@ fn envelope_vectors() {
     let stored = std::fs::read_to_string(path).expect("missing vectors; run with HP_WIRE_REGEN_VECTORS=1");
     assert_eq!(stored.trim_end(), text);
 }
+
+async fn up_kind(rx: &mut UnboundedReceiver<LinkEvent>) -> (u64, hp_link::LinkKind) {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("Up").expect("closed") {
+            LinkEvent::Up { id, kind, .. } => return (id, kind),
+            _ => continue,
+        }
+    }
+}
+
+/// M4 §2.3: a connection made outside the manager (an internet endpoint) is attached; both
+/// managers report it as `Internet`, frames flow both ways, and a LAN rotation leaves it alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attached_internet_link_carries_frames_and_survives_rotation() {
+    let _g = SERIAL.lock().await;
+    let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(11)), 0).unwrap();
+    let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(12)), 0).unwrap();
+    let mut rng = TestRng::seeded(13);
+    let ia = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+    let ib = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+    let na = QuicNode::bind(ia, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let nb = Arc::new(QuicNode::bind(ib, "127.0.0.1:0".parse().unwrap()).unwrap());
+    let addr_b = nb.local_addr().unwrap();
+    let acc = {
+        let nb = nb.clone();
+        tokio::spawn(async move { nb.accept().await.expect("incoming").expect("handshake") })
+    };
+    let (ka, kb) = (*na.identity.node_id(), *nb.identity.node_id());
+    let la = na.connect(addr_b).await.unwrap();
+    let lb = acc.await.unwrap();
+    a.attach(la, hp_link::LinkKind::Internet, ka);
+    b.attach(lb, hp_link::LinkKind::Internet, kb);
+    let (ida, ka) = up_kind(&mut ae).await;
+    let (idb, kb) = up_kind(&mut be).await;
+    assert_eq!((ka, kb), (hp_link::LinkKind::Internet, hp_link::LinkKind::Internet));
+    // a LAN rotation on A must not re-home or retire the attached link
+    a.rotate_now();
+    const N: u32 = 200;
+    for i in 0..N {
+        a.send(ida, frame(i, 1));
+        b.send(idb, frame(i, 2));
+    }
+    for (rx, side) in [(&mut be, 1u8), (&mut ae, 2u8)] {
+        let mut next = 0;
+        while next < N {
+            match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap() {
+                LinkEvent::Frame { plain, .. } => {
+                    if let Some((s, i)) = decode(&plain[..]) {
+                        assert_eq!((s, i), (side, next), "in order");
+                        next += 1;
+                    }
+                }
+                LinkEvent::Down { .. } => panic!("the attached link went down"),
+                _ => {}
+            }
+        }
+    }
+    // still up well past the rotation overlap (5 s)
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    a.send(ida, frame(N, 1));
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), be.recv()).await.unwrap().unwrap() {
+            LinkEvent::Frame { plain, .. } if decode(&plain[..]) == Some((1, N)) => break,
+            LinkEvent::Down { .. } => panic!("the attached link went down after the rotation"),
+            _ => {}
+        }
+    }
+    a.shutdown();
+    b.shutdown();
+}

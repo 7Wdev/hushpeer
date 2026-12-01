@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-pub use engine::{Config, Platform};
+pub use engine::{Config, InternetConfig, Platform};
 #[cfg(feature = "crash-points")]
 pub use engine::CrashAt;
 

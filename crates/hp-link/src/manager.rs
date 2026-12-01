@@ -16,13 +16,18 @@ use tokio::sync::mpsc;
 use crate::identity::{instance_name, NodeId, NodeIdentity};
 use crate::mdns::{Mdns, MdnsEvent};
 use crate::quic::{CloseReason, LinkError, QuicLink, QuicNode};
+use crate::LinkKind;
+
+/// The generation recorded for links attached from outside (M4 internet links): they belong to
+/// no LAN identity, so LAN rotation neither re-homes nor retires them.
+const ATTACHED: u32 = u32::MAX;
 
 pub type LinkId = u64;
 
 /// What the node receives.
 #[derive(Debug)]
 pub enum LinkEvent {
-    Up { id: LinkId, peer: NodeId, link_secret: [u8; 32], rtt_ms: u32, metered: bool },
+    Up { id: LinkId, peer: NodeId, link_secret: [u8; 32], rtt_ms: u32, metered: bool, kind: LinkKind },
     Frame { id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]> },
     Down { id: LinkId, reason: Option<CloseReason> },
     /// The LAN interfaces chosen at start (K2); names and families only are logged by callers.
@@ -55,6 +60,7 @@ enum Cmd {
     Send(LinkId, Box<[u8; FRAME_M_PLAIN]>),
     Close(LinkId),
     AddPeer(SocketAddr),
+    Attach(QuicLink, LinkKind, NodeId),
     RotateNow,
     Shutdown,
 }
@@ -76,6 +82,14 @@ impl ManagerHandle {
     /// Tests only (M3 spec §3.2): dial this address as if discovered.
     pub fn add_peer(&self, a: SocketAddr) {
         let _ = self.cmd.send(Cmd::AddPeer(a));
+    }
+    /// M4 (spec §2.3): hands a connection made by `hp-net` (already checked against the expected
+    /// `node_key`) to the manager, which gives it the M3 lifecycle and reports it as `Up`.
+    /// `own` is the local `node_key` of the endpoint the link belongs to: duplicates between the
+    /// same two keys are resolved by the M3 rule (the link whose client has the lower instance
+    /// name survives), the same way on both sides.
+    pub fn attach(&self, link: QuicLink, kind: LinkKind, own: NodeId) {
+        let _ = self.cmd.send(Cmd::Attach(link, kind, own));
     }
     pub fn rotate_now(&self) {
         let _ = self.cmd.send(Cmd::RotateNow);
@@ -104,6 +118,7 @@ struct Entry {
     retire_at: Option<Instant>,
     /// A re-homing dial from the current identity is under way.
     rehoming: bool,
+    kind: LinkKind,
 }
 
 /// Old and new links both carry frames this long after a rotation, then the old one is flushed and
@@ -269,9 +284,13 @@ impl State {
     }
 
     fn add_link(&mut self, generation: u32, link: QuicLink, rotation_of: Option<LinkId>) {
+        let own_inst = self.own_instance(generation).unwrap_or_default().to_string();
+        self.add_link_kind(generation, link, rotation_of, LinkKind::Lan, own_inst);
+    }
+
+    fn add_link_kind(&mut self, generation: u32, link: QuicLink, rotation_of: Option<LinkId>, kind: LinkKind, own_inst: String) {
         let peer = *link.peer();
         let peer_instance = instance_name(&peer);
-        let own_inst = self.own_instance(generation).unwrap_or_default().to_string();
         // duplicates: same identity pair already linked
         let client_inst = |client: bool| if client { own_inst.clone() } else { peer_instance.clone() };
         let new_client = client_inst(link.is_client);
@@ -338,7 +357,7 @@ impl State {
                 }
             }
         });
-        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered });
+        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind });
         if let Some(d) = self.disc.get_mut(&peer_instance) {
             d.attempts = 0;
             d.next_try = None;
@@ -346,7 +365,7 @@ impl State {
         }
         let current = self.current().node.identity.generation;
         let remote = link.remote();
-        self.links.insert(id, Entry { link, generation, peer_instance, tx: Some(tx), retire_at: None, rehoming: false });
+        self.links.insert(id, Entry { link, generation, peer_instance, tx: Some(tx), retire_at: None, rehoming: false, kind });
         if let Some(old) = rotation_of
             && let Some(e) = self.links.get_mut(&old)
         {
@@ -355,6 +374,7 @@ impl State {
         // a link on an old identity (the peer rotated and dialed our old endpoint): re-home it at
         // once from the current identity to the address it came from (the peer's new endpoint)
         if generation != current
+            && generation != ATTACHED
             && let Some(e) = self.links.get_mut(&id)
         {
             e.rehoming = true;
@@ -391,7 +411,7 @@ impl State {
             old.retire_at.get_or_insert(retire);
         }
         self.gens.push(g);
-        let live: Vec<(LinkId, SocketAddr)> = self.links.iter().filter(|(_, e)| e.retire_at.is_none()).map(|(id, e)| (*id, e.link.remote())).collect();
+        let live: Vec<(LinkId, SocketAddr)> = self.links.iter().filter(|(_, e)| e.retire_at.is_none() && e.kind == LinkKind::Lan).map(|(id, e)| (*id, e.link.remote())).collect();
         for (id, a) in live {
             if let Some(e) = self.links.get_mut(&id) {
                 e.rehoming = true;
@@ -445,6 +465,7 @@ impl State {
                         }
                     }
                     Some(Cmd::AddPeer(a)) => self.dial(a, None, None),
+                    Some(Cmd::Attach(link, kind, own)) => self.add_link_kind(ATTACHED, link, None, kind, instance_name(&own)),
                     Some(Cmd::RotateNow) => self.rotate(),
                 },
                 Some(m) = async { match &mut mdns_rx { Some(r) => r.recv().await, None => std::future::pending().await } } => match m {
