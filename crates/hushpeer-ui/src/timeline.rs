@@ -3018,7 +3018,9 @@ pub(crate) fn render_m3e_wavy_video_scrubber(
 
     let scrub_bounds = Rc::new(Cell::new((0.0_f32, 240.0_f32)));
     let scrub_bounds_down = scrub_bounds.clone();
-    let v_scrub = view;
+    let v_scrub = view.clone();
+    let v_up = view.clone();
+    let v_click = view;
 
     div()
         .id((id_prefix, msg_id.0))
@@ -3041,9 +3043,19 @@ pub(crate) fn render_m3e_wavy_video_scrubber(
                 );
             });
         })
-        .on_click(|_, _, cx| {
-            // Prevent release after click/drag from bubbling up and toggling card play/pause.
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
+            v_up.update(cx, |this, cx| {
+                this.end_scrub_drag(cx);
+            });
+        })
+        .on_click(move |_, _, cx| {
+            // Prevent release after click/drag from bubbling up and toggling card play/pause,
+            // and always ensure scrub drag state is released.
+            cx.stop_propagation();
+            v_click.update(cx, |this, cx| {
+                this.end_scrub_drag(cx);
+            });
         })
         .child(
             canvas(
@@ -3858,6 +3870,8 @@ fn render_attachment_body(
         AttachmentData::Voice { duration_sec, bars } => {
             let v_play = view.clone();
             let v_seek = view.clone();
+            let v_seek_up = view.clone();
+            let v_seek_click = view.clone();
             let v_speed = view;
             let is_active = voice_pb.is_some();
             let is_playing = voice_pb.is_some_and(|(playing, _, _, _)| playing);
@@ -4000,8 +4014,17 @@ fn render_attachment_body(
                                                 );
                                             });
                                         })
-                                        .on_click(|_, _, cx| {
+                                        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                                             cx.stop_propagation();
+                                            v_seek_up.update(cx, |this, cx| {
+                                                this.end_scrub_drag(cx);
+                                            });
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            v_seek_click.update(cx, |this, cx| {
+                                                this.end_scrub_drag(cx);
+                                            });
                                         })
                                         .child(render_voice_waveform_canvas(
                                             bars,
