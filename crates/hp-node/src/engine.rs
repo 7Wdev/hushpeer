@@ -197,6 +197,8 @@ pub(crate) struct Engine {
     lan_links: BTreeSet<u64>,
     /// M4: the internet node, once started.
     net: Option<hp_net::node::NetHandle>,
+    /// M4: the app is in the foreground (`Command::Foreground`).
+    foreground: bool,
     live: Option<Live>,
     /// Crash-point counters (main commits, relay commits, BundlesBuilt) and the stop flag.
     crash_n: [u32; 3],
@@ -248,7 +250,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, live: None, crash_n: [0; 3], crashed: false, busy_us: 0 }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, foreground: false, live: None, crash_n: [0; 3], crashed: false, busy_us: 0 }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt) and
@@ -609,6 +611,7 @@ impl Engine {
             }
         }
         n.send(hp_net::node::NetCmd::SetInviteKnocks(knocks));
+        self.net_poll();
     }
 
     /// Router extra tags (M3 §5.6): own open invites' invite tags; joiners' LAN bundle and reply tags.
@@ -655,8 +658,12 @@ impl Engine {
             EngineInput::NetReady(h) => {
                 self.net = Some(h);
                 self.net_sync();
+                self.net_poll();
             }
-            EngineInput::Net(e) => trace(format_args!("net: {e:?}")),
+            EngineInput::Net(e) => {
+                trace(format_args!("net: {e:?}"));
+                let _ = self.ev.send(Event::NetStage { stage: format!("{e:?}") });
+            }
             EngineInput::Tick => self.tick(now),
             EngineInput::Built(v) => {
                 if let Some(live) = self.live.as_mut() {
@@ -783,12 +790,29 @@ impl Engine {
             live.level = Some(level);
             live.last_policy_ms = now;
         }
+        self.net_poll();
+    }
+
+    /// M4 (owner decision): the knock is polled fast while an own invite is open or the app is
+    /// in the foreground, unless the network is metered, the level is Paused, or battery saver
+    /// is on.
+    fn net_poll(&mut self) {
+        let (Some(n), Some(live)) = (&self.net, self.live.as_ref()) else { return };
+        let p = self.plat.power.snapshot();
+        let open: i64 = live.store.conn().query_row("SELECT count(*) FROM invite WHERE state = 1", [], |r| r.get(0)).unwrap_or(0);
+        let slow = p.metered || p.battery_saver || live.level == Some(api::Contribution::Paused);
+        n.send(hp_net::node::NetCmd::SetPollFast((self.foreground || open > 0) && !slow));
     }
 
     // ---------------------------------------------------------------------------- commands
 
     fn command(&mut self, id: CommandId, c: Command) {
         let now = self.now();
+        if let Command::Foreground(on) = c {
+            self.foreground = on;
+            self.net_poll();
+            return;
+        }
         if let Command::CreateAccount { display_name } = &c {
             if self.live.is_some() {
                 return err(&self.ev, Some(id), ErrorKind::AlreadyExists, "an account exists");

@@ -156,6 +156,9 @@ pub const MANIFEST_MAX_REVOKED: u8 = 32;
 pub const PRESENCE_REPUBLISH: Duration = secs(45 * MIN);
 /// DHT knock slot (HLD §7.3).
 pub const KNOCK_SLOT: Duration = secs(10 * MIN);
+/// Fast DHT knock poll (owner decision, M4 C2): while the device has an open invite of its own
+/// or the app is in the foreground, unless metered, Paused or in battery saver.
+pub const KNOCK_POLL_FAST: Duration = secs(3);
 /// DHT knock poll interval (HLD §7.3).
 pub const KNOCK_POLL: Duration = secs(30);
 /// Minimum anchors (HLD §7.4).

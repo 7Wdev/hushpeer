@@ -201,7 +201,7 @@ The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
 - **Infohash:** `IH_knock(dev, slot) = BLAKE3(LABEL_KNOCK ‖ addr_key ‖ device_id ‖ slot_be8)[..20]`, with `slot = unix_s / KNOCK_SLOT` (10 min).
 - **For invites:** `invite_knock = KDF(seed, "knock")[..20]` (HLD §5.3).
 - **Initiator:** announces on the target's `IH_knock` for the current slot (and the next one in the last minute of a slot), then sends QUIC Initials to the target's presence candidates every 500 ms for 35 s.
-- **Target:** while reachable, polls `get_peers(own IH_knock)` every `KNOCK_POLL` (30 s), and also on network change and right after start-up. For each new announcer address it sends punch datagrams for `PUNCH_WINDOW` (5 s) and accepts the initiator's Initial.
+- **Target:** while reachable, polls `get_peers(own IH_knock)` every `KNOCK_POLL` (30 s; `KNOCK_POLL_FAST` = 3 s while an own invite is open or in the foreground, unless metered, Paused or in battery saver, §8), and also on network change and right after start-up. For each new announcer address it sends punch datagrams for `PUNCH_WINDOW` (5 s) and accepts the initiator's Initial.
 - **S1:** the announce-to-learn step worked on the live DHT in 1.3–8.2 s. The punch itself is proven in the sim (N1).
 
 ### 4.5 Punch signalling (tier 3)
@@ -371,6 +371,7 @@ So that "the block survives phrase recovery" can be tested:
 | `NODE_KEY_ROTATION_INTERNET` | 24 h | HLD §7.1 |
 | `ANCHOR_KEEPALIVE_WIFI` / `_MOBILE` | 25 s / 55 s | HLD §7.4 |
 | `KNOCK_SLOT` / `KNOCK_POLL` | 10 min / 30 s | HLD §17 |
+| `KNOCK_POLL_FAST` | 3 s | **Owner decision (2026-12-01, C2):** the knock and invite-knock polls run every 3 s while the device has an open invite of its own or the app is in the foreground (`hp-api` `Command::Foreground(bool)`; `hp-cli` counts as foreground). Otherwise, and always on a metered network, when Paused or in battery saver, `KNOCK_POLL` (30 s). |
 | `PUNCH_WINDOW` | 5 s | HLD §17 |
 | `PRESENCE_EPOCH` / `PRESENCE_REPUBLISH` | 6 h / 45 min | HLD §17 |
 | `PORTMAP_LEASE` | 2 h | new |
