@@ -92,3 +92,18 @@ The time to the first QUIC handshake was not reached; the `quinn`-over-hook adap
 2. **Relay eligibility** must be verified, not assumed: a successful UPnP mapping is not enough behind CGNAT. Eligibility needs an unsolicited inbound probe from a peer (HLD §7.4) or a global IPv6 address that accepts inbound.
 3. **Bootstrap:** prefer cached nodes, then `dht.transmissionbt.com:6881` and `dht.libtorrent.org:25401`; skip non-answering hosts quickly.
 4. **Dependencies to approve:** `n0-mainline` 0.8.0, and `igd-next` 0.18.0 for UPnP. `crab_nat` is optional: no use on this router, but other networks have NAT-PMP or PCP.
+
+## Real cross-provider tier 4: owner's PC ↔ friend's PC (2026-12-01)
+
+Run through the friend-test channel (GitHub issue #1; `docs/testing/friend-internet-test.md`, Phase 1).
+- **Networks:** the owner's home (Bezeq, static public IPv4, port-restricted / endpoint-independent mapping) and the friend's home (a different provider, endpoint-independent mapping).
+- **Command:** this spike's `knock` with `--attempts 20 --start 29935835 --window 60`, from 18:35 to 18:55 UTC.
+
+| Side | Succeeded | Time to the peer's ack: median / p95 / min / max | Address learned from the DHT |
+|---|---|---|---|
+| a (owner) | **17/20** | 5.86 / 8.27 / 4.96 / 8.27 s | 11/20, median 6.88 s |
+| b (friend) | (posted on the issue) | | |
+
+- The 3 failures were attempts 4, 6 and 8. In each, both addresses were learned and probes arrived, but the handshake did not complete in the window.
+- The HLD §16 M4 gate (tier 4 ≤ 40 s) is met with a wide margin.
+- The mobile cases (home ↔ mobile, mobile ↔ mobile) are still not measured.
