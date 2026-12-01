@@ -191,6 +191,15 @@ struct Link {
     diag_peer_tbf: Option<(Vec<u16>, Vec<u16>)>,
 }
 
+/// M4 deferred delete: copies handed to `link` by L, F or R, not yet confirmed by its summary.
+/// `whole` holds the sender's entry when the handover removed it (L, F).
+struct Handed {
+    link: LinkId,
+    id: [u8; 16],
+    give: u8,
+    whole: Option<Held>,
+}
+
 pub struct Router {
     p: RouteParams,
     stores: Stores,
@@ -233,6 +242,9 @@ pub struct Router {
     uplinked_ids: BTreeSet<[u8; 16]>,
     /// G1: bundle_ids released by a transfer, with the time (listed in the summary vector).
     released: BTreeMap<[u8; 16], u64>,
+    /// M4 deferred delete (C2): copies handed over by L, F or R that the peer has not yet
+    /// confirmed in a newer summary. Restored when it does not list them, or when the link ends.
+    handed: Vec<Handed>,
 }
 
 fn epoch_of(ms: u64) -> u64 {
@@ -279,6 +291,7 @@ impl Router {
             tbf_period: u64::MAX,
             uplinked_ids: BTreeSet::new(),
             released: BTreeMap::new(),
+            handed: Vec::new(),
         }
     }
 
@@ -295,6 +308,11 @@ impl Router {
         &self.acks
     }
     /// Fill of the heard sketch's current bucket, percent.
+    /// Held bundles and parked handed-over bundles (whole L/F copies), for occupancy metrics.
+    pub fn occupancy(&self) -> (usize, usize) {
+        (self.stores.held.len(), self.handed.iter().filter(|h| h.whole.is_some()).count())
+    }
+
     pub fn sketch_fill_pct(&self) -> u32 {
         self.sketch.buckets.first().map(|(_, f)| f.fill_pct()).unwrap_or(0)
     }
@@ -534,7 +552,7 @@ impl Router {
         let pb = postage_bits(b.bundle_id(), b.postage_nonce()) as u8;
         // a restored bundle came over no current link
         let from = if *internet == 1 { From::Internet } else { From::Link(u64::MAX) };
-        let h = Held { copies: *copies, store, stored_expiry_min, from, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, bundle: b };
+        let h = Held { copies: *copies, store, stored_expiry_min, from, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: false, bundle: b };
         let copies = h.copies;
         let q = self.quotas();
         let mut ev = Vec::new();
@@ -594,11 +612,30 @@ impl Router {
             Input::Restore { blob, mailbox } => self.restore(&blob, mailbox, now_ms),
             // M4 §7.2: a re-queue of all held bundles on resuming from Paused was tried and
             // reverted (no measurable gain; the paused-relay test failed 2/8 with it, 1/9 without)
-            Input::SetContribution(c) => self.contribution = c,
+            Input::SetContribution(c) => {
+                let was_paused = self.contribution == Contribution::Paused;
+                self.contribution = c;
+                // M4 (C2): a change into or out of Paused is announced in a new Hello
+                if self.p.m4_announce_full && was_paused != (c == Contribution::Paused) {
+                    let links: Vec<LinkId> = self.links.keys().copied().collect();
+                    for l in links {
+                        self.queue_hello(l, now_ms);
+                    }
+                }
+            }
             Input::LinkUp { link, frame, link_secret, uplink, metered } => self.link_up(link, frame, &link_secret, uplink, metered, now_ms),
             Input::LinkDown { link } => {
                 self.links.remove(&link);
                 self.plan_needed.remove(&link);
+                // M4 deferred delete: the contact ended before a newer summary confirmed them
+                let (back, keep): (Vec<Handed>, Vec<Handed>) = std::mem::take(&mut self.handed).into_iter().partition(|h| h.link == link);
+                self.handed = keep;
+                let back = if self.p.m4_dd_restore_on_down { back } else { Vec::new() };
+                let ids = self.restore_handed(back, &mut out);
+                let links: Vec<LinkId> = self.links.keys().copied().collect();
+                for l in links {
+                    self.requeue(l, ids.clone());
+                }
             }
             Input::Frame { link, plaintext } => self.on_frame(link, &plaintext, now_ms, rng, &mut out),
             Input::Pull { link, max_frames } => self.pull(link, max_frames, now_ms, rng, &mut out),
@@ -800,9 +837,7 @@ impl Router {
             diag_peer_tbf: None,
         };
         self.links.insert(link, k);
-        let free = self.p.relay_quota.saturating_sub(self.stores.used_relay) / 1024;
-        let (up, met) = self.links.get(&link).map(|k| (k.uplink, k.metered)).unwrap_or((false, false));
-        self.queue_msg(link, RouteMsg::Hello(Hello { period: period_of(now_ms), frame_m: frame == FrameSize::M, uplink: up, metered: met, battery: 3, store_free_kib: free.min(u64::from(u32::MAX)) as u32 }));
+        self.queue_hello(link, now_ms);
         self.queue_offer(link);
         self.queue_interest(link);
         if self.links.len() > 1 {
@@ -812,6 +847,19 @@ impl Router {
     }
 
     // ------------------------------------------------------------------------ messages
+
+    /// `Hello` on `link`. M4 (C2): a paused node announces `store_free_kib` = 0, since it takes
+    /// no foreign copies; senders then use only D and D′ toward it.
+    fn queue_hello(&mut self, link: LinkId, now_ms: u64) {
+        let Some(k) = self.links.get(&link) else { return };
+        let (up, met, frame) = (k.uplink, k.metered, k.frame);
+        let free = if self.p.m4_announce_full && self.contribution == Contribution::Paused {
+            0
+        } else {
+            self.p.relay_quota.saturating_sub(self.stores.used_relay) / 1024
+        };
+        self.queue_msg(link, RouteMsg::Hello(Hello { period: period_of(now_ms), frame_m: frame == FrameSize::M, uplink: up, metered: met, battery: 3, store_free_kib: free.min(u64::from(u32::MAX)) as u32 }));
+    }
 
     /// Sends the pending `Refused` ids of `link` (at most `REFUSED_MAX` per message).
     fn flush_refused(&mut self, link: LinkId, now_ms: u64) {
@@ -968,11 +1016,25 @@ impl Router {
                 self.queue_summary(link, now_ms);
             }
             RouteMsg::Summary(b) => {
+                // M4 deferred delete: what this peer lists it received; the rest comes back
+                let (mine, keep): (Vec<Handed>, Vec<Handed>) = std::mem::take(&mut self.handed).into_iter().partition(|h| h.link == link);
+                self.handed = keep;
+                let back: Vec<Handed> = {
+                    let k = self.links.get(&link);
+                    mine.into_iter().filter(|h| k.is_none_or(|k| !bloom_test(&k.salt, &b, &h.id))).collect()
+                };
+                let restored = self.restore_handed(back, out);
                 let mut was_sent = Vec::new();
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.summary = Some(b);
                     k.peer.summary_ms = now_ms;
                     was_sent = std::mem::take(&mut k.sent_since).into_keys().collect();
+                }
+                if !restored.is_empty() {
+                    let links: Vec<LinkId> = self.links.keys().copied().filter(|l| *l != link).collect();
+                    for l in links {
+                        self.requeue(l, restored.clone());
+                    }
                 }
                 // (e) completed: what was held back for this summary is decided again at once (a
                 // copy the peer refused, e.g. while paused, is not left for the re-evaluation)
@@ -1153,7 +1215,7 @@ impl Router {
         }
         let seq = self.stores.next_seq();
         let pb = postage_bits(b.bundle_id(), b.postage_nonce()) as u8;
-        let h = Held { copies: b.copies(), store: StoreKind::Own, stored_expiry_min: b.expiry(), from: From::Own, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, bundle: b };
+        let h = Held { copies: b.copies(), store: StoreKind::Own, stored_expiry_min: b.expiry(), from: From::Own, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: true, bundle: b };
         let q = self.quotas();
         let mut ev = Vec::new();
         let _ = self.stores.admit(id, h, &q, &mut ev);
@@ -1164,6 +1226,34 @@ impl Router {
     }
 
     /// Decides `ids` again on `link` and appends the sendable ones to its own or others queue.
+    /// Gives handed-over copies back (M4 deferred delete): to the held entry if it is still
+    /// there, otherwise the parked whole entry is admitted again. Acked or expired ones are
+    /// dropped. Returns the ids restored.
+    fn restore_handed(&mut self, back: Vec<Handed>, out: &mut Vec<Output>) -> Vec<[u8; 16]> {
+        let mut ids = Vec::new();
+        for h in back {
+            if let Some(x) = self.stores.held.get_mut(&h.id) {
+                x.copies = x.copies.saturating_add(h.give);
+                ids.push(h.id);
+            } else if let Some(mut w) = h.whole {
+                if self.acks.contains(&w.commit()) || self.gossip.contains(&w.commit()) || w.stored_expiry_min <= min_of(self.now_ms) {
+                    continue;
+                }
+                w.copies = h.give;
+                self.released.remove(&h.id);
+                let q = self.quotas();
+                let mut ev = Vec::new();
+                if matches!(self.stores.admit(h.id, w, &q, &mut ev), crate::store::Admit::Stored) {
+                    ids.push(h.id);
+                }
+                for e in ev {
+                    out.push(Output::Event(RouteEvent::Evicted { bundle_id: e }));
+                }
+            }
+        }
+        ids
+    }
+
     fn requeue(&mut self, link: LinkId, ids: Vec<[u8; 16]>) {
         for id in ids {
             let c = self.stores.held.get(&id).and_then(|h| self.decide(&id, h, link, false).map(|c| (c, h.from == From::Own)));
@@ -1246,7 +1336,7 @@ impl Router {
         // receiver cannot tell case G from the others on the wire, so every such bundle is.
         // F1: a bundle is terminal only if the sender listed it in GatewayIds before sending it
         let listed = link.and_then(|l| self.links.get_mut(&l)).is_some_and(|k| k.gateway_in.remove(&id));
-        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: b.expiry(), from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), via_gateway: listed && mine.is_none(), bundle: b };
+        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: b.expiry(), from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), via_gateway: listed && mine.is_none(), unsent: false, bundle: b };
         match mine {
             Some(Mine::OwnDevice) | Some(Mine::OwnAccount) => {
                 // C3: to the session whatever the header expiry; stored only if it fails
@@ -1321,6 +1411,9 @@ impl Router {
         // is then a false positive (about 1 % per item), which would hold the bundle back until the
         // next re-evaluation (30 s)
         let in_summary = in_summary && !(h.from == From::Own && h.eligible_at_ms > k.peer.summary_ms);
+        // M4: an own bundle never sent on any link cannot be in any peer's summary (the M3 rule
+        // above misses a summary that arrives in the same engine iteration: equal times)
+        let in_summary = in_summary && !(self.p.m4_unsent_skips_summary && h.unsent);
         // (d') the same for a foreign bundle that arrived after the summary: its eligible time is
         // its arrival plus at most the mix delay, so this bound proves arrival after the summary
         // (at most one duplicate send if the peer had it by another path)
@@ -1355,7 +1448,10 @@ impl Router {
                 }
             }
         }
-        if d_only || mine.is_some() || h.bundle.hops_left() == 0 || h.via_gateway {
+        // M4 (C2): a peer announcing no free store (paused, or full) takes no foreign copies:
+        // only D and D′ (above) go to it
+        let peer_full = self.p.m4_announce_full && k.peer.hello.as_ref().is_some_and(|hh| hh.store_free_kib == 0);
+        if d_only || mine.is_some() || h.bundle.hops_left() == 0 || h.via_gateway || peer_full {
             return None;
         }
         if from_here {
@@ -1582,7 +1678,14 @@ impl Router {
         let pt = Frame::Bundles(Box::new(b), None).encode(frame).ok()?;
         // effects
         let mut delete = false;
+        // M4 deferred delete: L, F and R's given copies wait for the peer's next summary
+        let defer = self.p.m4_deferred_delete && h.bundle.kind() != BundleKind::Symbol && matches!(case, Case::L | Case::F | Case::R);
+        if defer {
+            let whole = matches!(case, Case::L | Case::F).then(|| h.clone());
+            self.handed.push(Handed { link, id: *id, give: give.max(1), whole });
+        }
         if let Some(h) = self.stores.held.get_mut(id) {
+            h.unsent = false;
             match case {
                 Case::D => {
                     if h.copies > 1 {

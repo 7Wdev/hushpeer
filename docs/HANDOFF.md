@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (Implementor: M4 checkpoint C1 built and reported to orch (spec §13 as-built); next C2. No CGNAT any more (static IP). The phone is back on USB, Wi-Fi only.)
+Last updated: 2026-12-01 (Implementor: C2 step 1 done: flaky paused-relay test fixed, 20/20 (spec §14.1). Next: the PC↔phone p95 run tonight, both builds to be prepared; then the race, tiers 1/2.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -173,7 +173,20 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
   - no 4G run (owner);
   - the refusal-signal PC↔phone LAN p95, now that the phone is back.
 - **C3 adds:** `hushpeer-friend-test.zip` per `docs/testing/friend-internet-test.md` (`hp-cli.exe`, `run-test.cmd`, README with the firewall undo). The M4 report's not-measured section points to that doc.
-- **Open (C1):** the paused-relay two-node test is intermittent (about 1 in 10 full-suite runs; spec §13 item 2).
+- **C1 accepted** (orch, commit 976c88e): `RELAY_POW_BITS` stays 11; the §7.2 revert and "harmless" accepted.
+- **In progress (C2 step 1):** the paused-relay two-node test is intermittent (about 1 in 10 full-suite runs) and **must be 20/20 by C3**.
+  - Orch proposed sizing the summary Bloom per link class (about 0.01% FP on M links, radio unchanged), to be measured first.
+  - But the one failing trace (scratchpad `traces-m4/c1b/run2.txt`) shows no Bloom false positive: A got 12 of C's 13 request fragments, and B held 3 it judged "tag not in peer interest".
+  - Diagnosis used a **temporary** id trace: `diag()` and `HP_DIAG_IDS` in `crates/hp-node/src/engine.rs`, marked `TEMP-DIAG`. **Remove it before the C2 report.**
+  - **Done (spec §14.1, orch decisions):**
+    - three router rules, all pinned on: `m4_unsent_skips_summary`; `m4_deferred_delete` with `m4_dd_restore_on_down` = false; `m4_announce_full` (a paused node sends `Hello` with `store_free_kib` = 0).
+    - Results: A1 98.2 / 99.2 / 99.6 % at 28.9 / 30.6 / 24.7 tx; chain suite 20/20; clippy clean; `TEMP-DIAG` removed.
+    - Orch's "restore on drop" rule is kept as a data point: 99.7% at about 1.9× tx (sim `--dd-restore-on-down`).
+- **Tonight, with the phone:**
+  - The refusal-signal before/after p95 on the PC↔phone LAN (M3: 24–29 s), with two Android hp-cli builds: signal on, and signal off (a temporary edit of `m4_refusal_signal`).
+  - Driver: the M3 `pcphone.py` (in the implementor's scratchpad `live/`; not in the repo). The Android build script is the scratchpad's `android-m3.sh` (WSL, NDK r28c).
+  - Clean the phone afterwards.
+- **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.
 - **Previously:** It has deviations N1–N8 at the top and questions ⚑Q1–Q5 at the end; checkpoints C1–C3 are in §10. On approval, build in the order of spec §10, starting with C1 (the refusal signal, "sendable but not queued", A1).
 - The S1 IPv6 inbound port check is NOT DONE: this session's permission rules blocked sending the PC's address to `check-host.net` (the approval came via orch). The listener is stopped; the python.exe firewall rules are listed in `cleanup.md`. It needs the owner directly.
 - The phone is away with the owner (clean, checked). There is no phone for M4 runs until it returns.

@@ -196,6 +196,14 @@ These rules were found on real links in M3 (M3 spec §14). With them, A1 is 98.0
   - a stored foreign bundle, at the first tick after its mix delay ends.
 - **Fresh bundles skip a stale summary.** A bundle that cannot be in a peer's summary vector skips that summary's Bloom test. That is an own bundle created after the summary arrived, or a foreign bundle with `eligible_at > summary_at + MIX_DELAY_MAX`. A hit there can only be a false positive (about 1% per item), and it would hold the bundle until the next summary.
 - **No re-send before a newer summary.** Each link keeps the ids sent on it since the peer's last summary, and does not send them again on that link. When a newer summary arrives, the set is cleared and those bundles are decided again at once.
+- **Refusal signal (M4):** a receiver that refuses bundles for want of tokens names them in `Refused` (route `0x0C`); the sender re-decides only those.
+- **Unsent own bundles skip every summary test (M4).** An own bundle never yet sent on any link cannot be in any peer's summary.
+- **Deferred delete (M4).** After an L or F hand-over, and for R's given copies, the sender parks the copies instead of deleting them.
+  - If the peer's next summary lists the bundle, the parked copies are deleted.
+  - If the next summary does not list it, they are restored and decided again.
+  - If the link ends first, the hand-over counts as done. Restoring on link end was measured at 99.7% delivered but about 1.9× tx (A1), which misses the tx gates.
+  - Symbol bundles are deleted at once, because summaries do not list them.
+- **A paused node announces it (M4).** It sends Hello with `store_free_kib = 0`, and sends it again when it enters or leaves Paused. Toward a peer at 0, only D and D′ are used, never L, G, R or F. With these rules, A1 is 98.2% / 28.9 tx, 99.2% / 30.6 and 99.6% / 24.7.
 - **Not adopted:** re-offering after a 5 s expiry. It cut the LAN p95 latency from 26–29 s to 8–15 s, but it cost 3.3 points of delivery on radio, and it broke relaying through a node that had been paused. The intended fix (M4) is a refusal signal: the receiver names the ids it refused for want of tokens.
 
 ## 5. Live reachability [analysed, not yet simulated]
