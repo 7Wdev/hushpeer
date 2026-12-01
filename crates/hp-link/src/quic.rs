@@ -97,6 +97,12 @@ impl QuicNode {
         let std = std::net::UdpSocket::bind(bind).map_err(|e| LinkError::Io(e.to_string()))?;
         std.set_nonblocking(true).map_err(|e| LinkError::Io(e.to_string()))?;
         let inner = quinn::Runtime::wrap_udp_socket(&TokioRuntime, std).map_err(|e| LinkError::Io(e.to_string()))?;
+        Self::with_socket(identity, inner, provider)
+    }
+
+    /// A node on a socket supplied by the caller (M4: the DHT's shared socket, `hp-net`
+    /// `HookSocket`). The masked envelope wraps it as on a bound socket.
+    pub fn with_socket(identity: NodeIdentity, inner: Arc<dyn quinn::AsyncUdpSocket>, provider: Arc<CryptoProvider>) -> Result<Self, LinkError> {
         let table = Arc::new(MaskTable::default());
         let sock = Arc::new(EnvelopeSocket::new(inner, table.clone()));
         let server_tls = tls::server_crypto(&provider, &identity).map_err(|e| LinkError::Tls(e.0))?;

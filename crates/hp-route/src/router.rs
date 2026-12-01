@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use hp_crypto::{hash, postage_bits, tag, SecretBytes, TagKind};
 use hp_wire::route::{split, Bloom, Hello, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleKind, Frame, FrameSize};
+use hp_wire::consts::{REFUSED_BATCH, REFUSED_MAX};
 use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
@@ -181,6 +182,9 @@ struct Link {
     /// newer summary arrives.
     /// (h) with the time each was sent: an entry expires after `SENT_SINCE_EXPIRY_MS`.
     sent_since: BTreeMap<[u8; 16], u64>,
+    /// M4 §7.1: bundles refused on this link for want of tokens, to be named in `Refused`.
+    refused_out: Vec<[u8; 16]>,
+    refused_sent_ms: u64,
     gateway_in: BTreeSet<[u8; 16]>,
     /// F2 diagnostics: the peer's exact held ids, and its timestamped sketch (cur, prev).
     diag_peer_ids: Option<std::collections::HashSet<[u8; 16]>>,
@@ -588,7 +592,19 @@ impl Router {
             }
             Input::SetSharedTags(tags) => self.shared = tags.into_iter().collect(),
             Input::Restore { blob, mailbox } => self.restore(&blob, mailbox, now_ms),
-            Input::SetContribution(c) => self.contribution = c,
+            Input::SetContribution(c) => {
+                let resumed = false && self.contribution == Contribution::Paused && c != Contribution::Paused; // TEMP A/B
+                self.contribution = c;
+                // M4 §7.2: what became sendable while paused (a peer's new interest, a held bundle)
+                // goes out now, not at the next re-evaluation
+                if resumed {
+                    let ids: Vec<[u8; 16]> = self.stores.held.keys().copied().collect();
+                    let links: Vec<LinkId> = self.links.keys().copied().collect();
+                    for l in links {
+                        self.requeue(l, ids.clone());
+                    }
+                }
+            }
             Input::LinkUp { link, frame, link_secret, uplink, metered } => self.link_up(link, frame, &link_secret, uplink, metered, now_ms),
             Input::LinkDown { link } => {
                 self.links.remove(&link);
@@ -647,6 +663,12 @@ impl Router {
 
     fn tick(&mut self, now_ms: u64, out: &mut Vec<Output>) {
         self.refresh_tags(now_ms);
+        // M4 §7.1: pending refusals, at most every REFUSED_BATCH per link
+        let batch = REFUSED_BATCH.as_millis() as u64;
+        let due: Vec<LinkId> = self.links.iter().filter(|(_, k)| !k.refused_out.is_empty() && now_ms >= k.refused_sent_ms + batch).map(|(l, _)| *l).collect();
+        for l in due {
+            self.flush_refused(l, now_ms);
+        }
         // (h) "sent since summary" entries expire after 5 s: a copy the receiver refused (its token
         // bucket) is offered again without waiting for its next summary
         let links: Vec<LinkId> = if self.p.m3_h { self.links.iter().filter(|(_, k)| !self.p.m3_h_m_only || k.frame == FrameSize::M).map(|(l, _)| *l).collect() } else { Vec::new() };
@@ -781,6 +803,8 @@ impl Router {
             plan_pending: false,
             announced: BTreeSet::new(),
             sent_since: BTreeMap::new(),
+            refused_out: Vec::new(),
+            refused_sent_ms: 0,
             gateway_in: BTreeSet::new(),
             diag_peer_ids: None,
             diag_peer_tbf: None,
@@ -798,6 +822,19 @@ impl Router {
     }
 
     // ------------------------------------------------------------------------ messages
+
+    /// Sends the pending `Refused` ids of `link` (at most `REFUSED_MAX` per message).
+    fn flush_refused(&mut self, link: LinkId, now_ms: u64) {
+        let ids: Vec<[u8; 16]> = match self.links.get_mut(&link) {
+            Some(k) if !k.refused_out.is_empty() => {
+                k.refused_sent_ms = now_ms;
+                let n = k.refused_out.len().min(REFUSED_MAX as usize);
+                k.refused_out.drain(..n).collect()
+            }
+            _ => return,
+        };
+        self.queue_msg(link, RouteMsg::Refused(ids));
+    }
 
     fn queue_msg(&mut self, link: LinkId, m: RouteMsg) {
         let Some(k) = self.links.get_mut(&link) else { return };
@@ -903,6 +940,15 @@ impl Router {
 
     fn on_msg(&mut self, link: LinkId, m: RouteMsg, now_ms: u64, out: &mut Vec<Output>) {
         match m {
+            RouteMsg::Refused(ids) => {
+                // M4 §7.1: re-offer exactly these once the pacer has tokens
+                if let Some(k) = self.links.get_mut(&link) {
+                    for id in &ids {
+                        k.sent_since.remove(id);
+                    }
+                }
+                self.requeue(link, ids);
+            }
             RouteMsg::Hello(h) => {
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.hello = Some(h);
@@ -1169,6 +1215,17 @@ impl Router {
         if let Some(l) = link
             && !self.take_token(l, now_ms)
         {
+            // M4 §7.1: name it to the sender, so it re-offers exactly this one
+            if self.p.m4_refusal_signal
+                && let Some(k) = self.links.get_mut(&l)
+                && !k.refused_out.contains(&id)
+                && k.refused_out.len() < 4 * REFUSED_MAX as usize
+            {
+                k.refused_out.push(id);
+            }
+            if self.links.get(&l).is_some_and(|k| k.refused_out.len() >= REFUSED_MAX as usize) {
+                self.flush_refused(l, now_ms);
+            }
             return refuse(out, "token bucket");
         }
         let pb = postage_bits(b.bundle_id(), b.postage_nonce());

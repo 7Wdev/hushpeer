@@ -201,6 +201,8 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
 
 ## Open items the next people must know
 
+0. **Real-internet test with a friend's computer: pending (owner, 2026-12-01).** Cross-provider tiers 3/4/5, offline first contact across networks, and real latency can't be measured at home (one router; 4G unusable at the PC). Procedure and package: `docs/testing/friend-internet-test.md`; the implementor builds the package at M4 C3. Until it runs, these stay NOT MEASURED in the M4 report.
+
 1. **Hole-punching through the DHT is unproven on real networks** (spike S1 in `HLD.md` §16). Run it before M4; it is the result most likely to change the design.
 2. **Bluetooth across Android, iOS and Windows** (spike S2) and **Tor onion hosting on a phone** (spike S3) are also unproven.
 3. **X25519 half of an X-Wing key is reused for Diffie-Hellman in session setup** (decided: allowed under the conditions in `HLD.md` §6.1 and the M1 brief). It has no published analysis; it must be on the external audit's list. If the audit objects, the fix is a separate X25519 key in the manifest and prekey record (a wire change).
