@@ -60,7 +60,7 @@ enum Cmd {
     Send(LinkId, Box<[u8; FRAME_M_PLAIN]>),
     Close(LinkId),
     AddPeer(SocketAddr),
-    Attach(QuicLink, LinkKind, NodeId),
+    Attach(Box<QuicLink>, LinkKind, NodeId),
     RotateNow,
     Shutdown,
 }
@@ -89,7 +89,7 @@ impl ManagerHandle {
     /// same two keys are resolved by the M3 rule (the link whose client has the lower instance
     /// name survives), the same way on both sides.
     pub fn attach(&self, link: QuicLink, kind: LinkKind, own: NodeId) {
-        let _ = self.cmd.send(Cmd::Attach(link, kind, own));
+        let _ = self.cmd.send(Cmd::Attach(Box::new(link), kind, own));
     }
     pub fn rotate_now(&self) {
         let _ = self.cmd.send(Cmd::RotateNow);
@@ -465,7 +465,7 @@ impl State {
                         }
                     }
                     Some(Cmd::AddPeer(a)) => self.dial(a, None, None),
-                    Some(Cmd::Attach(link, kind, own)) => self.add_link_kind(ATTACHED, link, None, kind, instance_name(&own)),
+                    Some(Cmd::Attach(link, kind, own)) => self.add_link_kind(ATTACHED, *link, None, kind, instance_name(&own)),
                     Some(Cmd::RotateNow) => self.rotate(),
                 },
                 Some(m) = async { match &mut mdns_rx { Some(r) => r.recv().await, None => std::future::pending().await } } => match m {

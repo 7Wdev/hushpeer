@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hp_crypto::{Ed25519PublicKey, HybridSigningKey, SecretBytes};
 use hp_link::identity::instance_name;
 use hp_link::{CloseReason, LinkId, LinkKind, ManagerHandle, NodeId, NodeIdentity, QuicNode};
-use hp_wire::consts::{LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_REPUBLISH};
+use hp_wire::consts::{LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH};
 use hp_wire::presence::{NatClass, PresencePlain};
 use n0_mainline::Dht;
 use tokio::sync::mpsc;
@@ -83,6 +83,8 @@ pub enum NetEvent {
     Reflexive { ms: u64 },
     /// A step of the actor timed out (it carries on).
     TimedOut { what: &'static str },
+    /// The reflexive address changed (a network change).
+    NetworkChanged,
     /// Every 10 s: the actor runs; counts of contact devices and links; own data and the
     /// reflexive address known.
     Alive { peers: usize, linked: usize, own: bool, reflexive: bool },
@@ -108,6 +110,8 @@ struct Peer {
     race: Race,
     node_key: Option<NodeId>,
     next_lookup_ms: u64,
+    /// Lookups in a row that found nothing fresh (PRESENCE_LOOKUP_RETRY).
+    misses: usize,
 }
 
 enum Internal {
@@ -223,6 +227,7 @@ impl Actor {
                         {
                             let out = p.race.step(race::Input::LinkDown, now_ms());
                             p.next_lookup_ms = 0;
+                            p.misses = 0;
                             self.dial_all(k, out);
                         }
                     }
@@ -230,6 +235,15 @@ impl Actor {
                 Some(m) = irx.recv() => match m {
                     Internal::Looked { key, found } => {
                         let Some(p) = self.peers.get_mut(&key) else { continue };
+                        let now = now_ms();
+                        let fresh = found.as_ref().is_some_and(|pl| pl.timestamp.saturating_mul(1000) + PRESENCE_REPUBLISH.as_millis() as u64 >= now);
+                        if fresh {
+                            p.misses = 0;
+                        } else if let Some(d) = PRESENCE_LOOKUP_RETRY.get(p.misses) {
+                            // nothing (fresh) yet: the contact may be publishing right now
+                            p.next_lookup_ms = now + d.as_millis() as u64;
+                            p.misses += 1;
+                        }
                         if let Some(pl) = found {
                             p.node_key = Some(pl.node_key);
                             let mut c = Candidates::default();
@@ -257,6 +271,10 @@ impl Actor {
                     Internal::Published => {}
                 },
                 _ = alive.tick() => {
+                    // a network change shows as a new reflexive address: re-map and republish
+                    if self.reflexive.is_some() && self.cfg.advertise.is_none() {
+                        self.refresh_reflexive().await;
+                    }
                     let _ = self.events.send(NetEvent::Alive { peers: self.peers.len(), linked: self.peers.values().filter(|p| p.race.linked()).count(), own: self.own.is_some(), reflexive: self.reflexive.is_some() });
                 }
                 _ = tick.tick() => {
@@ -285,6 +303,30 @@ impl Actor {
         self.quic.close(CloseReason::Shutdown);
         if let Some(d) = done {
             let _ = d.send(unmapped);
+        }
+    }
+
+    /// Re-reads the reflexive address; if it changed (a network change), the old mapping is
+    /// removed, a new one tried, and presence republished at the next tick.
+    async fn refresh_reflexive(&mut self) {
+        let now = match tokio::time::timeout(Duration::from_secs(2), self.dht.info()).await {
+            Ok(Ok(i)) => i.public_address(),
+            _ => return,
+        };
+        if now.is_none() || now == self.reflexive {
+            return;
+        }
+        let _ = self.events.send(NetEvent::NetworkChanged);
+        if let Some(m) = self.mapping.take() {
+            let ok = tokio::time::timeout(Duration::from_secs(4), m.remove()).await.unwrap_or(false);
+            let _ = self.events.send(NetEvent::Unmapped { ok });
+        }
+        self.mapped = None;
+        self.reflexive = None;
+        self.published_ms = 0;
+        self.learn_reflexive().await;
+        for p in self.peers.values_mut() {
+            p.misses = 0;
         }
     }
 
@@ -332,7 +374,7 @@ impl Actor {
         self.peers.retain(|k, _| keys.contains(k));
         for d in v {
             let k = (d.account, d.device_id);
-            self.peers.entry(k).or_insert(Peer { dev: d, race: Race::new(), node_key: None, next_lookup_ms: 0 });
+            self.peers.entry(k).or_insert(Peer { dev: d, race: Race::new(), node_key: None, next_lookup_ms: 0, misses: 0 });
         }
     }
 
@@ -371,7 +413,7 @@ impl Actor {
             if !p.race.linked() && now >= p.next_lookup_ms {
                 p.next_lookup_ms = now + LEG_REPROBE.as_millis() as u64;
                 let dht = self.dht.clone();
-                let a = p.dev.a.clone();
+                let a = p.dev.a;
                 let addr_key = SecretBytes::from_array(*p.dev.addr_key.expose_secret());
                 let dev = p.dev.device_id;
                 let itx = self.itx.clone();
