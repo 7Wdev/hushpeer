@@ -198,7 +198,9 @@ the mark only when its first letter would give the other direction). Measured: o
 directions), the pinned line reads exactly as the isolated one, whether or not the engine follows
 isolates, and every offset maps there and back (`pinned_lines_read_the_same_as_isolated_ones_on_any_engine`).
 On Windows, `pinned_bidi_levels_are_drawn_in_order` in `vendor/gpui-pre-windows` asserts the
-order DirectWrite draws for the framed word, "iPhone 15" and "123عدي456".
+order DirectWrite draws for the framed word, "iPhone 15" and "123عدي456"; on a GitHub Windows
+runner (run 46727505419) DirectWrite drew the isolated framed word b-word-e, exactly as with no
+controls at all, and the pinned one e-word-b.
 
 ### 5. The composer (`smart_input.rs`)
 
