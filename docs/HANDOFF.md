@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (UI session: round 10 (islands: a phrase with something typed inside it, found from the edit, from grammar and from the conversation, sent as Unicode isolates; a 9 363-line + 3 786-insertion mixed-direction stress test, 0 problems) merged into main with the owner's approval; test build 9 handed to the owner. Round 9 (every line's bidi levels pinned, Windows-verified, run 46727505419) is in main. Round 8 (sentences no longer turn while typed, on-device direction learning, word keys, upright style chip) is in main; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: orch order 1–2 done (network-change refresh, PRESENCE_LOOKUP_RETRY); gym package written, untested on the phone (away). Next: the knock and internet invites.)
+Last updated: 2026-12-01 (UI session: round 10 (islands: a phrase with something typed inside it, found from the edit, from grammar and from the conversation, sent as Unicode isolates; a 9 363-line + 3 786-insertion mixed-direction stress test, 0 problems) merged into main with the owner's approval; test build 9 handed to the owner. Round 9 (every line's bidi levels pinned, Windows-verified, run 46727505419) is in main. Round 8 (sentences no longer turn while typed, on-device direction learning, word keys, upright style chip) is in main; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: hp-netsim built; NAT matrix without a relay matches RFC 4787 reasoning (spec §14.4). Next: anchors (relay role, client, tiers 3 and 5).)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -193,8 +193,41 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
     - `PRESENCE_LOOKUP_RETRY` 5/10/20 s (consts.rs + HLD §17; orch). PC simultaneous restart now links in 10–13 s (was 36–39 s);
     - `Attach` boxed (clippy). Clippy is clean on all hp-* crates.
   - **Open, must be explained before C2 (orch):** the silent phone node (1 in 10). The heartbeat (`net: Alive`) stays.
-  - **Gym package written, not yet run** (`tools/phone/gym/`: README, setup.py, run-phone.sh, pc-echo.py, collect.py; script syntax checked). Needs the phone: first re-measure the internet path, then the gym run.
-  - **Orch's order:** network-change refresh (done), gym package (written), then the knock and internet invites (unlocks the friend package), then anchors/punch/relay.
+  - **Gym package: dry-run tested at home (2026-12-01, 5 dry runs); ready for a real leg.**
+    - Fixed along the way:
+      - `adb shell … &` blocked until the remote script ended, so `setup.py` now detaches;
+      - an existing PC data dir was refused;
+      - a hard stop lost the phone's mapping, so the sender now honours a stop file and shuts down gracefully;
+      - `collect.py` once deleted the directory under a running node, so it now finds processes with `ps` and deletes only when none is left.
+    - Dry run 5: 3/3 sent, received and echoed; round trip p50 1 s; `unmapped ok`; phone clean.
+    - The shell is Doze-exempt by default on this phone (system whitelist).
+  - (earlier note) **Gym package written, not yet run** (`tools/phone/gym/`: README, setup.py, run-phone.sh, pc-echo.py, collect.py; script syntax checked). Needs the phone: first re-measure the internet path, then the gym run.
+  - **Orch's order:**
+    - network-change refresh: done;
+    - gym package: written;
+    - **knock and single-use internet invites: done (spec §14.3, uncommitted).** Contact over the internet in 10–16 s, re-link 8–16 s, PC-only. Same-router knock cannot succeed (no hairpin of dynamic entries); needs two networks;
+    - next: anchors/punch/relay.
+  - The friend package's cases 4 (offline first contact) and 3/5 need anchors.
+  - **Owner decision, built (uncommitted):** adaptive knock poll, `KNOCK_POLL_FAST` = 3 s (consts.rs, HLD §17, spec §8), `Command::Foreground(bool)`.
+  - **For after the friend run (owner, not now):** pre-walk the knock infohash's closest nodes and keep their tokens, so the announce takes one round trip. Measure the knock with and without it.
+  - **Partial friend package (orch), built, being tested:**
+    - `hp-cli friend-test --role owner|friend` (`crates/hp-cli/src/friend.rs`), `tools/friend/{run-friend.ps1, run-owner.ps1, README.md}`;
+    - new API event `NetStage` (diagnostics, no addresses);
+    - local PC runs (owner + friend on one PC, hairpin): 3 passes, contact 10.2–13.8 s, 100/100 each way, round trip p50 0.55–0.67 s, re-link 5.4–10.7 s. Order is checked by stored order (`LoadMessages`); the friend's data folder deletion retries for up to 15 s (Windows held a file just after `Stopped`).
+    - Prerequisites in the README: CMake, NASM, **Strawberry Perl** (SQLCipher builds vendored OpenSSL), `CARGO_TARGET_DIR=C:\hpt`.
+  - **Silent phone node:** 0 occurrences in 12 runs since the heartbeat and the contacts trace (5 more tonight: 13.5/43.2/9.5/16.3/14.0 s, 100/100 each way).
+    - Likely explanation of the 2 earlier cases: the phone (the joiner) had no contact device (the driver stopped it 3 s after the contact, before the inviter's manifest arrived; now 10 s), and its DHT had not yet learned the reflexive address. So it neither looked up nor published: silent.
+    - Not proven; the new trace lines would show it if it recurs.
+- **Anchors / C2 remainder (implementor, started 2026-12-01 night), plan:**
+  1. **Net channel wire: DONE (uncommitted).**
+     - `crates/hp-wire/src/net.rs`: 17 types, `NetPart` on channel 0x02 with the route part header, `NetReassembly`; unknown types are ignored (`Ok(None)`).
+     - Consts: `NET_VERSION`, `REGISTER_MAX`, `INVITE_BUNDLE_MAX`, and the derived `PUNCH_PLAIN_LEN`/`PUNCH_SEALED_LEN` (the punch plaintext has a fixed layout, so the sealed length is fixed: 151 B).
+     - Endpoints are M0's 18 B type (the spec table said 19 B: corrected).
+     - Tests `tests/net_wire.rs` (4), 18 vectors `net_*.hex`, fuzz target `net_msg` (not yet run in WSL).
+  2. **DONE:** `hp-net::dht::DhtApi`; `node::start_with`; the node's clock follows the runtime (paused in the sim).
+  3. **DONE:** `crates/hp-netsim` and the matrix without a relay: 21 mutual pairs and 36 one-sided directions all match RFC 4787 reasoning; a mutation check proves the harness detects a broken punch (spec §14.4). Run with `cargo test -p hp-netsim --release`.
+  4. Anchors: relay role (key, PoW, `IH_relay` announce, `RelayHello`); client (find, choose, `Register`); tier 3 (`PunchRequest`/`PunchForward`); tier 5 (`RelayOpen`, stream tunnelling); the matrix with relays.
+  5. Engine: net-channel frames (control frames whose first byte is 0x02) go to the net actor, not the router; today a 0x02 control frame would close the link (`RoutePart::decode` fails).
 - **The phone left mid-run (about 21:10):** `/data/local/tmp/hp-cli-m4-net` and `hp-internet-data` are still on it. Remove them first when it is back (`cleanup.md`). Its UPnP mapping expires by about 23:10.
 - **The router does not list UPnP mappings** (`GetGenericPortMappingEntry` unanswered). Earlier "0 entries left" checks prove nothing; removal evidence is the remove call's Ok, now traced.
 - **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.

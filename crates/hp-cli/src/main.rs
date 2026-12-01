@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+
+mod friend;
 use hp_api::{Command, ConvId, Delivery, Event, MessageId, MessageItem, NodeOptions, PowerSnapshot, RequestId, Setting, SimulatedPower};
 use serde_json::{json, Value};
 
@@ -57,6 +59,27 @@ enum Sub {
         /// M4: fixed port of the internet (DHT) socket.
         #[arg(long, default_value_t = 0)]
         net_port: u16,
+    },
+    /// M4 real-internet test with a friend's PC (docs/testing/friend-internet-test.md; tools/friend/).
+    FriendTest {
+        /// owner (creates the invite, answers) or friend (opens it, measures).
+        #[arg(long)]
+        role: String,
+        /// A fresh data directory for the test account (the friend's is deleted at the end).
+        #[arg(long)]
+        dir: PathBuf,
+        /// The single-use invite link: written by the owner, read by the friend.
+        #[arg(long)]
+        link_file: PathBuf,
+        /// Where the JSON result goes (timings, counts, tiers; no addresses, keys or content).
+        #[arg(long)]
+        out: PathBuf,
+        /// Messages each way.
+        #[arg(long, default_value_t = 100)]
+        n: u32,
+        /// Owner only: stop after this many minutes at the latest.
+        #[arg(long, default_value_t = 120)]
+        max_minutes: u64,
     },
 }
 
@@ -109,6 +132,7 @@ fn event(e: &Event) -> Value {
         Event::PreviewReady { url, title, description } => json!({"ev": "PreviewReady", "url": url, "title": title, "description": description}),
         Event::PreviewFailed { url, reason } => json!({"ev": "PreviewFailed", "url": url, "reason": reason}),
         Event::LinkStateChanged { lan_links } => json!({"ev": "LinkStateChanged", "lan_links": lan_links}),
+        Event::NetStage { stage } => json!({"ev": "NetStage", "stage": stage}),
         Event::ContributionChanged { level, reason } => json!({"ev": "ContributionChanged", "level": format!("{level:?}"), "reason": reason}),
         Event::Error { command, kind, detail } => json!({"ev": "Error", "command": command, "kind": format!("{kind:?}"), "detail": detail}),
         Event::Stats { outbox, built, flow_sent, commits, busy_us } => json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent, "commits": commits, "busy_us": busy_us}),
@@ -167,6 +191,7 @@ fn command(v: &Value) -> Result<Command, String> {
         "LoadMessages" => Command::LoadMessages { conv: conv(v, "conv")?, limit: v.get("limit").and_then(Value::as_u64).unwrap_or(100) as u32 },
         "Stats" => Command::Stats,
         "Shutdown" => Command::Shutdown,
+        "Foreground" => Command::Foreground(b(v, "on")?),
         other => return Err(format!("unknown command {other}")),
     })
 }
@@ -193,7 +218,20 @@ fn out(v: &Value) {
 
 fn main() {
     let cli = Cli::parse();
-    let Sub::Run { dir, passphrase_file, passphrase_stdin, mobile, sim_power, peer, no_discovery, port, internet, no_portmap, net_port } = cli.cmd;
+    let (dir, passphrase_file, passphrase_stdin, mobile, sim_power, peer, no_discovery, port, internet, no_portmap, net_port) = match cli.cmd {
+        Sub::Run { dir, passphrase_file, passphrase_stdin, mobile, sim_power, peer, no_discovery, port, internet, no_portmap, net_port } => (dir, passphrase_file, passphrase_stdin, mobile, sim_power, peer, no_discovery, port, internet, no_portmap, net_port),
+        Sub::FriendTest { role, dir, link_file, out, n, max_minutes } => {
+            match role.as_str() {
+                "owner" => friend::owner(dir, link_file, out, n, max_minutes),
+                "friend" => friend::friend(dir, link_file, out, n),
+                _ => {
+                    eprintln!("hp-cli: --role is owner or friend");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
+    };
     let passphrase = match (passphrase_file, passphrase_stdin) {
         (Some(f), _) => match std::fs::read_to_string(&f) {
             Ok(p) => p.trim_end_matches(['\r', '\n']).to_string(),
@@ -231,6 +269,8 @@ fn main() {
         }
     };
     eprintln!("hp-cli: started");
+    // hp-cli counts as an app in the foreground (owner decision, M4 C2: fast knock polls)
+    tx.send(Command::Foreground(true));
     let tx2 = tx.clone();
     std::thread::spawn(move || {
         // Stdin's buffer is shared, so a passphrase line read earlier is not read again

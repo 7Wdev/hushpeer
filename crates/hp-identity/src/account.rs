@@ -1121,6 +1121,12 @@ pub fn invite_tags(store: &Store, invite_id: i64) -> Result<([u8; 8], [u8; 8], [
     Ok((sec.invite_tag, sec.reply_tag, lan_bundle_tag(&seed)))
 }
 
+/// The `invite_knock` infohash of an own invite (HLD §5.3; M4 §6.2).
+pub fn invite_knock(store: &Store, invite_id: i64) -> Result<[u8; 20]> {
+    let seed = load_seed(store, invite_id)?;
+    Ok(crate::invite::InviteSecrets::derive(&seed).knock)
+}
+
 /// The LAN invite-bundle tag of an invite seed (M3 V8).
 pub fn lan_bundle_tag(seed: &SecretBytes<32>) -> [u8; 8] {
     let k = hp_crypto::derive_key::<32>(&hp_crypto::labels::INVITE_LAN_BUNDLE, seed.expose_secret());

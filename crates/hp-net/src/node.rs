@@ -22,13 +22,27 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hp_crypto::{Ed25519PublicKey, HybridSigningKey, SecretBytes};
 use hp_link::identity::instance_name;
 use hp_link::{CloseReason, LinkId, LinkKind, ManagerHandle, NodeId, NodeIdentity, QuicNode};
-use hp_wire::consts::{LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH};
+use hp_wire::consts::{KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW};
 use hp_wire::presence::{NatClass, PresencePlain};
 use n0_mainline::Dht;
+use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
 use crate::race::{self, Candidates, Race};
-use crate::{portmap, presence, HookSocket};
+use crate::dht::DhtApi;
+use crate::{knock, portmap, presence, HookSocket};
+
+/// The knock's initiator sends Initials this long (spec §4.4: 35 s, a little more than
+/// `KNOCK_POLL`, so a target polling every 30 s sees the announcement in time).
+const KNOCK_DIAL: Duration = Duration::from_secs(35);
+/// Interval of the knock's Initials (spec §4.4).
+const KNOCK_INITIAL_EVERY: Duration = Duration::from_millis(500);
+/// Interval of the target's punch datagrams during `PUNCH_WINDOW`.
+const PUNCH_EVERY: Duration = Duration::from_millis(200);
+/// `invite_knock` announcements are renewed this often (DHT peers keep them about 30 min).
+const INVITE_REANNOUNCE: Duration = Duration::from_secs(5 * 60);
+/// An address found on an `invite_knock` is dialed again at most this often.
+const INVITE_REDIAL: Duration = Duration::from_secs(2 * 60);
 
 /// A contact device the node keeps reachable.
 pub struct ContactDevice {
@@ -63,6 +77,13 @@ pub enum NetCmd {
     SetOwn(Own),
     LinkUp { id: LinkId, peer: NodeId },
     LinkDown { id: LinkId },
+    /// M4 §6.2: the `invite_knock` infohashes of open single-use invites (own) and of single-use
+    /// invites being joined. The node announces on them and polls them; each address found there
+    /// is punched toward and dialed, accepting any key (the invite exchange authenticates).
+    SetInviteKnocks(Vec<[u8; 20]>),
+    /// Poll the knock infohashes every `KNOCK_POLL_FAST` (true) or `KNOCK_POLL` (owner decision:
+    /// fast while an own invite is open or in the foreground, unless metered, Paused or saver).
+    SetPollFast(bool),
     /// Stops the node: the port mapping is removed and the endpoint closed, then `done` (if any)
     /// is signalled.
     Shutdown(Option<std::sync::mpsc::Sender<Option<bool>>>),
@@ -85,6 +106,12 @@ pub enum NetEvent {
     TimedOut { what: &'static str },
     /// The reflexive address changed (a network change).
     NetworkChanged,
+    /// The knock infohash was polled; announcers found (all, not only new ones).
+    KnockPolled { announcers: usize },
+    /// Punch datagrams sent toward new announcers.
+    Punching { targets: usize },
+    /// The `invite_knock` infohashes were polled; addresses found (own included).
+    InvitePolled { found: usize },
     /// Every 10 s: the actor runs; counts of contact devices and links; own data and the
     /// reflexive address known.
     Alive { peers: usize, linked: usize, own: bool, reflexive: bool },
@@ -101,8 +128,13 @@ impl NetHandle {
     }
 }
 
+/// Unix milliseconds, from the runtime's clock: the wall clock read once, plus tokio's elapsed
+/// time. In production this is the system clock; under a paused tokio clock (`hp-netsim`) it is
+/// simulated time, so lookups, slots and timeouts follow the simulation (determinism rule).
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    static BASE: std::sync::OnceLock<(u64, std::time::Instant)> = std::sync::OnceLock::new();
+    let (wall0, base) = *BASE.get_or_init(|| (SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0), tokio::time::Instant::now().into_std()));
+    wall0 + tokio::time::Instant::now().into_std().saturating_duration_since(base).as_millis() as u64
 }
 
 struct Peer {
@@ -119,6 +151,10 @@ enum Internal {
     DialDone { key: ([u8; 32], [u8; 16]), addr: SocketAddr, ok: bool },
     /// A dial held back by the dial rule is due (it is skipped if a link came up meanwhile).
     Due { key: ([u8; 32], [u8; 16]), addr: SocketAddr, tier: race::Tier },
+    /// Announcers found on this device's knock infohash.
+    Knocked(Vec<SocketAddrV4>),
+    /// Addresses found on an `invite_knock` infohash.
+    InviteFound(Vec<SocketAddrV4>),
     Published,
 }
 
@@ -138,6 +174,12 @@ pub async fn start(cfg: NetConfig, links: ManagerHandle, events: mpsc::Unbounded
     let port = dht.info().await.map_err(|e| crate::NetError::Dht(format!("{e:?}")))?.local_addr().port();
     let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
     let sock = HookSocket::install(&dht, local, |_, _| false).await.map_err(|e| crate::NetError::Io(e.to_string()))?;
+    start_with(dht, port, sock, cfg, links, events, t0)
+}
+
+/// Starts the node on any DHT and QUIC socket (production: `n0-mainline` and `HookSocket`;
+/// the simulator: its in-memory DHT and virtual sockets). `port`: the DHT socket's local port.
+pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSocket>, cfg: NetConfig, links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, t0: u64) -> Result<NetHandle, crate::NetError> {
     let mut rng = hp_link::rng::OsRng;
     let id = NodeIdentity::generate(0, now_ms(), &hp_link::tls::provider(), &mut rng).map_err(|_| crate::NetError::Io("identity".into()))?;
     let node_key = *id.node_id();
@@ -158,14 +200,14 @@ pub async fn start(cfg: NetConfig, links: ManagerHandle, events: mpsc::Unbounded
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, itx, t0 };
+    let actor = Actor { cfg, dht, quic, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), itx, t0 };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
 
-struct Actor {
+struct Actor<D: DhtApi> {
     cfg: NetConfig,
-    dht: Dht,
+    dht: D,
     quic: Arc<QuicNode>,
     node_key: NodeId,
     links: ManagerHandle,
@@ -180,13 +222,20 @@ struct Actor {
     published_ms: u64,
     published_epoch: u64,
     published_mapped: Option<u16>,
+    knock_slot: u64,
+    knock_seen: std::collections::BTreeSet<SocketAddrV4>,
+    invite_knocks: Vec<[u8; 20]>,
+    poll_fast: bool,
+    last_poll_ms: u64,
+    invite_announced_ms: u64,
+    invite_dialed: HashMap<SocketAddrV4, u64>,
     itx: mpsc::UnboundedSender<Internal>,
     t0: u64,
 }
 
-impl Actor {
+impl<D: DhtApi> Actor<D> {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<NetCmd>, mut irx: mpsc::UnboundedReceiver<Internal>) {
-        let _ = self.dht.bootstrapped().await;
+        let _ = DhtApi::bootstrapped(&self.dht).await;
         let _ = self.events.send(NetEvent::Ready { bootstrap_ms: now_ms().saturating_sub(self.t0) });
         if let Some(a) = self.cfg.advertise {
             self.reflexive = Some(a);
@@ -208,16 +257,37 @@ impl Actor {
                         break;
                     }
                     Some(NetCmd::SetOwn(o)) => {
+                        // the engine resends this on every contact or invite change: publish
+                        // again only if the presence material itself changed
+                        let same = self.own.as_ref().is_some_and(|x| x.device_id == o.device_id && bool::from(x.addr_key.ct_eq(&o.addr_key) & x.dsk_seed.ct_eq(&o.dsk_seed)));
+                        if !same {
+                            self.published_ms = 0;
+                        }
                         self.own = Some(o);
-                        self.published_ms = 0;
                     }
                     Some(NetCmd::SetContacts(v)) => self.set_contacts(v),
+                    Some(NetCmd::SetPollFast(f)) => {
+                        let was = self.poll_fast;
+                        self.poll_fast = f;
+                        if f && !was {
+                            self.last_poll_ms = 0;
+                        }
+                    }
+                    Some(NetCmd::SetInviteKnocks(v)) => {
+                        let fresh = v.iter().any(|ih| !self.invite_knocks.contains(ih));
+                        self.invite_knocks = v;
+                        if fresh {
+                            self.invite_announced_ms = 0;
+                            self.poll_invites();
+                        }
+                    }
                     Some(NetCmd::LinkUp { id, peer }) => {
                         if let Some(k) = self.peers.iter().find(|(_, p)| p.node_key == Some(peer)).map(|(k, _)| *k) {
                             self.by_link.insert(id, k);
                             // a link to that device (dialed, or inbound): its race is done
                             if let Some(p) = self.peers.get_mut(&k) {
                                 p.race.mark_linked();
+                                p.misses = 0;
                             }
                         }
                     }
@@ -235,20 +305,27 @@ impl Actor {
                 Some(m) = irx.recv() => match m {
                     Internal::Looked { key, found } => {
                         let Some(p) = self.peers.get_mut(&key) else { continue };
+                        // while unlinked, lookups follow PRESENCE_LOOKUP_RETRY whatever they found: a
+                        // record may be the contact's previous run (a dead node_key and port) while
+                        // its new one is being published; the counter resets on a link
                         let now = now_ms();
-                        let fresh = found.as_ref().is_some_and(|pl| pl.timestamp.saturating_mul(1000) + PRESENCE_REPUBLISH.as_millis() as u64 >= now);
-                        if fresh {
-                            p.misses = 0;
-                        } else if let Some(d) = PRESENCE_LOOKUP_RETRY.get(p.misses) {
-                            // nothing (fresh) yet: the contact may be publishing right now
+                        if !p.race.linked() && let Some(d) = PRESENCE_LOOKUP_RETRY.get(p.misses) {
                             p.next_lookup_ms = now + d.as_millis() as u64;
                             p.misses += 1;
                         }
                         if let Some(pl) = found {
+                            // a new node_key (the contact restarted): earlier rounds dialed a dead
+                            // key; the race starts over even if the addresses are the same
+                            if p.node_key.is_some_and(|k| k != pl.node_key) && !p.race.linked() {
+                                p.race = Race::new();
+                            }
                             p.node_key = Some(pl.node_key);
                             let mut c = Candidates::default();
                             if let (Some((ip, _)), Some(mp)) = (pl.ipv4, pl.mapped_port) {
                                 c.mapped.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), mp)));
+                            }
+                            if let Some((ip, port)) = pl.ipv4 {
+                                c.reflexive.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), port)));
                             }
                             for e in &pl.ipv6 {
                                 c.ipv6.push(SocketAddr::new(std::net::IpAddr::V6(e.addr.into()), e.port));
@@ -259,6 +336,11 @@ impl Actor {
                     }
                     Internal::DialDone { key, addr, ok } => {
                         if let Some(p) = self.peers.get_mut(&key) {
+                            // a failed dial may mean an outdated presence record: look again soon
+                            if !ok && !p.race.linked() && let Some(d) = PRESENCE_LOOKUP_RETRY.get(p.misses) {
+                                p.next_lookup_ms = p.next_lookup_ms.min(now_ms() + d.as_millis() as u64);
+                                p.misses += 1;
+                            }
                             let out = p.race.step(race::Input::DialDone { addr, ok }, now_ms());
                             self.dial_all(key, out);
                         }
@@ -268,12 +350,28 @@ impl Actor {
                             self.dial_now(key, addr, tier);
                         }
                     }
+                    Internal::Knocked(v) => self.punch(v),
+                    Internal::InviteFound(v) => {
+                        let now = now_ms();
+                        for a in v {
+                            if Some(a) == self.reflexive {
+                                continue;
+                            }
+                            // once per address per INVITE_REDIAL
+                            if self.invite_dialed.get(&a).is_some_and(|t| now < t + INVITE_REDIAL.as_millis() as u64) {
+                                continue;
+                            }
+                            self.invite_dialed.insert(a, now);
+                            self.punch(vec![a]);
+                            self.knock_connect(SocketAddr::V4(a), None, None);
+                        }
+                    }
                     Internal::Published => {}
                 },
                 _ = alive.tick() => {
                     // a network change shows as a new reflexive address: re-map and republish
-                    if self.reflexive.is_some() && self.cfg.advertise.is_none() {
-                        self.refresh_reflexive().await;
+                    if self.reflexive.is_some() && self.cfg.advertise.is_none() && self.refresh_reflexive().await {
+                        self.poll_knocks();
                     }
                     let _ = self.events.send(NetEvent::Alive { peers: self.peers.len(), linked: self.peers.values().filter(|p| p.race.linked()).count(), own: self.own.is_some(), reflexive: self.reflexive.is_some() });
                 }
@@ -308,13 +406,13 @@ impl Actor {
 
     /// Re-reads the reflexive address; if it changed (a network change), the old mapping is
     /// removed, a new one tried, and presence republished at the next tick.
-    async fn refresh_reflexive(&mut self) {
-        let now = match tokio::time::timeout(Duration::from_secs(2), self.dht.info()).await {
-            Ok(Ok(i)) => i.public_address(),
-            _ => return,
+    async fn refresh_reflexive(&mut self) -> bool {
+        let now = match tokio::time::timeout(Duration::from_secs(2), self.dht.public_v4()).await {
+            Ok(a) => a,
+            Err(_) => return false,
         };
         if now.is_none() || now == self.reflexive {
-            return;
+            return false;
         }
         let _ = self.events.send(NetEvent::NetworkChanged);
         if let Some(m) = self.mapping.take() {
@@ -328,18 +426,95 @@ impl Actor {
         for p in self.peers.values_mut() {
             p.misses = 0;
         }
+        true
+    }
+
+    /// The target side of the knock (§4.4): polls this device's knock infohash (current and
+    /// previous slot); announcers not yet seen in this slot get punch datagrams (`punch`).
+    fn poll_knocks(&mut self) {
+        let Some(own) = &self.own else { return };
+        let unix_s = now_ms() / 1000;
+        let ihs: Vec<[u8; 20]> = knock::poll_slots(unix_s).iter().map(|s| knock::infohash(&own.addr_key, &own.device_id, *s)).collect();
+        let slot = knock::slot_of(unix_s);
+        if self.knock_slot != slot {
+            self.knock_slot = slot;
+            self.knock_seen.clear();
+        }
+        let dht = self.dht.clone();
+        let ev = self.events.clone();
+        let itx = self.itx.clone();
+        tokio::spawn(async move {
+            let mut found = std::collections::BTreeSet::new();
+            for ih in ihs {
+                found.extend(dht.get_peers(ih).await);
+            }
+            let _ = ev.send(NetEvent::KnockPolled { announcers: found.len() });
+            let _ = itx.send(Internal::Knocked(found.into_iter().collect()));
+        });
+    }
+
+    /// M4 §6.2, single-use invites: announce on each `invite_knock` (renewed every
+    /// `INVITE_REANNOUNCE`) and poll it; addresses found are punched and dialed.
+    fn poll_invites(&mut self) {
+        if self.invite_knocks.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let announce = now >= self.invite_announced_ms + INVITE_REANNOUNCE.as_millis() as u64;
+        if announce {
+            self.invite_announced_ms = now;
+        }
+        let ihs = self.invite_knocks.clone();
+        let dht = self.dht.clone();
+        let itx = self.itx.clone();
+        let ev = self.events.clone();
+        // with a port mapping, announce the mapped port (reachable from outside, and hairpinned
+        // by the home router); otherwise the implied port (the DHT socket's reflexive one)
+        let port = self.mapped;
+        tokio::spawn(async move {
+            let mut found = std::collections::BTreeSet::new();
+            for ih in ihs {
+                if announce {
+                    let _ = dht.announce(ih, port).await;
+                }
+                found.extend(dht.get_peers(ih).await);
+            }
+            let _ = ev.send(NetEvent::InvitePolled { found: found.len() });
+            let _ = itx.send(Internal::InviteFound(found.into_iter().collect()));
+        });
+    }
+
+    /// Punch datagrams for `PUNCH_WINDOW` from the DHT socket toward new announcers, so the
+    /// initiator's Initials get through this device's NAT.
+    fn punch(&mut self, from: Vec<SocketAddrV4>) {
+        let new: Vec<SocketAddrV4> = from.into_iter().filter(|a| Some(*a) != self.reflexive && self.knock_seen.insert(*a)).collect();
+        if new.is_empty() {
+            return;
+        }
+        let _ = self.events.send(NetEvent::Punching { targets: new.len() });
+        let dht = self.dht.clone();
+        tokio::spawn(async move {
+            let mut rng = hp_link::rng::OsRng;
+            let end = tokio::time::Instant::now() + PUNCH_WINDOW;
+            while tokio::time::Instant::now() < end {
+                for a in &new {
+                    dht.send_datagram(knock::punch_datagram(&mut rng), *a).await;
+                }
+                tokio::time::sleep(PUNCH_EVERY).await;
+            }
+        });
     }
 
     /// Reads the reflexive address from the DHT; once known, tries the port mapping (N9).
     async fn learn_reflexive(&mut self) {
-        let info = match tokio::time::timeout(Duration::from_secs(2), self.dht.info()).await {
-            Ok(i) => i.ok(),
+        let info = match tokio::time::timeout(Duration::from_secs(2), self.dht.public_v4()).await {
+            Ok(a) => a,
             Err(_) => {
                 let _ = self.events.send(NetEvent::TimedOut { what: "dht info" });
                 None
             }
         };
-        let Some(r) = info.and_then(|i| i.public_address()) else { return };
+        let Some(r) = info else { return };
         self.reflexive = Some(r);
         let _ = self.events.send(NetEvent::Reflexive { ms: now_ms().saturating_sub(self.t0) });
         if !self.cfg.portmap {
@@ -380,6 +555,13 @@ impl Actor {
 
     fn tick(&mut self) {
         let now = now_ms();
+        // the knock and invite-knock polls: KNOCK_POLL_FAST or KNOCK_POLL
+        let every = if self.poll_fast { KNOCK_POLL_FAST } else { KNOCK_POLL }.as_millis() as u64;
+        if now >= self.last_poll_ms + every {
+            self.last_poll_ms = now;
+            self.poll_knocks();
+            self.poll_invites();
+        }
         // presence: republish period, epoch start, or a new mapped port
         let epoch = presence::epoch_of(now / 1000);
         let mapped = self.mapped;
@@ -400,7 +582,7 @@ impl Actor {
             let itx = self.itx.clone();
             tokio::spawn(async move {
                 let t = now_ms();
-                let r = dht.put_mutable(item, None).await;
+                let r = dht.put_mutable(item).await;
                 let _ = ev.send(NetEvent::Published { ok: r.is_ok(), ms: now_ms().saturating_sub(t) });
                 let _ = itx.send(Internal::Published);
             });
@@ -455,8 +637,78 @@ impl Actor {
         }
     }
 
+    /// The initiator side of the knock (§4.4): announce on the target's knock infohash (the
+    /// current slot, and the next in its last minute), then start a QUIC connection to `addr`
+    /// every 500 ms for 35 s; the first that reaches `expect` is attached, the rest are dropped.
+    fn knock_dial(&mut self, key: ([u8; 32], [u8; 16]), addr: SocketAddr, expect: NodeId) {
+        let Some(p) = self.peers.get(&key) else { return };
+        let unix_s = now_ms() / 1000;
+        let ihs: Vec<[u8; 20]> = knock::announce_slots(unix_s).iter().map(|s| knock::infohash(&p.dev.addr_key, &p.dev.device_id, *s)).collect();
+        let dht = self.dht.clone();
+        tokio::spawn(async move {
+            for ih in ihs {
+                let _ = dht.announce(ih, None).await;
+            }
+        });
+        self.knock_connect(addr, Some(expect), Some(key));
+    }
+
+    /// Starts a QUIC connection to `addr` every 500 ms for 35 s; the first that completes (and
+    /// reaches `expect`, if given) is attached. `report`: the race to tell the outcome.
+    fn knock_connect(&mut self, addr: SocketAddr, expect: Option<NodeId>, report: Option<([u8; 32], [u8; 16])>) {
+        let own = self.node_key;
+        let quic = self.quic.clone();
+        let links = self.links.clone();
+        let itx = self.itx.clone();
+        let ev = self.events.clone();
+        tokio::spawn(async move {
+            let t = now_ms();
+            let (rtx, mut rrx) = mpsc::unbounded_channel();
+            let mut tries = Vec::new();
+            let end = tokio::time::Instant::now() + KNOCK_DIAL;
+            let mut every = tokio::time::interval(KNOCK_INITIAL_EVERY);
+            let mut won = None;
+            loop {
+                tokio::select! {
+                    _ = every.tick(), if tokio::time::Instant::now() < end => {
+                        let quic = quic.clone();
+                        let rtx = rtx.clone();
+                        tries.push(tokio::spawn(async move {
+                            if let Ok(Ok(l)) = tokio::time::timeout(KNOCK_DIAL, quic.connect(addr)).await {
+                                let _ = rtx.send(l);
+                            }
+                        }));
+                    }
+                    Some(l) = rrx.recv() => {
+                        if expect.is_none_or(|e| *l.peer() == e) {
+                            won = Some(l);
+                            break;
+                        }
+                        l.close(CloseReason::NameMismatch);
+                    }
+                    _ = tokio::time::sleep_until(end + Duration::from_secs(1)) => break,
+                }
+            }
+            for h in tries {
+                h.abort();
+            }
+            let ok = won.is_some();
+            if let Some(l) = won {
+                links.attach(l, LinkKind::Internet, own);
+            }
+            let _ = ev.send(NetEvent::Dialed { tier: if report.is_some() { race::Tier::Knock } else { race::Tier::Invite }, ok, ms: now_ms().saturating_sub(t) });
+            if let Some(key) = report {
+                let _ = itx.send(Internal::DialDone { key, addr, ok });
+            }
+        });
+    }
+
     fn dial_now(&mut self, key: ([u8; 32], [u8; 16]), addr: SocketAddr, tier: race::Tier) {
         let Some(expect) = self.peers.get(&key).and_then(|p| p.node_key) else { return };
+        if tier == race::Tier::Knock {
+            self.knock_dial(key, addr, expect);
+            return;
+        }
         let own = self.node_key;
         let quic = self.quic.clone();
         let links = self.links.clone();

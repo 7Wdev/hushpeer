@@ -2,12 +2,14 @@
 "gym N" message from the phone with "echo N". Logs link changes, receptions and echoes with
 timestamps to <work>/pc-events.log, and the node trace to <work>/pc-trace.log.
 
-Usage: pc-echo.py <pc hp-cli.exe> <work dir containing gym.json>
-Stops when the phone's last message has been echoed and 10 minutes have passed, or on Ctrl+C.
+Usage: pc-echo.py <pc hp-cli.exe> <work dir containing gym.json> [max_minutes]
+Stops (gracefully: its port mapping is removed) when the phone's last message has been echoed
+and 10 minutes have passed, after max_minutes, or on Ctrl+C.
 """
 import json, os, subprocess, sys, threading, time
 
 pc_exe, work = sys.argv[1], sys.argv[2]
+deadline = time.time() + float(sys.argv[3]) * 60 if len(sys.argv) > 3 else float("inf")
 g = json.load(open(os.path.join(work, "gym.json")))
 env = dict(os.environ, HP_NODE_TRACE="1")
 err = open(os.path.join(work, "pc-trace.log"), "a", encoding="utf-8")
@@ -45,7 +47,7 @@ try:
                 log.write(f"{time.time():.3f} ECHO {n}\n"); log.flush()
             if int(n) == g["count"] - 1:
                 last = t
-        if last and time.time() > last + 600:
+        if (last and time.time() > last + 600) or time.time() > deadline:
             break
 except KeyboardInterrupt:
     pass

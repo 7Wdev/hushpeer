@@ -2602,21 +2602,17 @@ fn render_voice_recording_toolbar(
                 ),
         );
 
-    let hud_pill_bg: Rgba = if is_dark {
-        rgba(0x0a0b0ea6).into()
+    let hud_pill_tint: Rgba = if is_dark {
+        rgba(0x1e20246e).into()
     } else {
-        rgba(0xffffffcc).into()
-    };
-    let hud_pill_border: Rgba = if is_dark {
-        rgba(0xffffff1a).into()
-    } else {
-        color(ColorRole::OUTLINE_VARIANT).opacity(0.35)
+        rgba(0xf4f6fa80).into()
     };
     let hud_time_fg: Rgba = if is_dark {
         rgb(0xf7f9fa).into()
     } else {
         color(ColorRole::ON_SURFACE)
     };
+    let hud_blur_bg = crate::backdrop_blur_bg(hud_pill_tint, 15.0, window.scale_factor());
 
     let waveform_capsule = div()
         .relative()
@@ -2633,7 +2629,7 @@ fn render_voice_recording_toolbar(
                 .inset_0()
                 .child(render_rambler_wave_layer(voice, is_dark)),
         )
-        // Vertically centered smoked-glass recording timer chip
+        // Vertically centered strokeless Google frosted backdrop-blur timer chip
         .child(
             div()
                 .relative()
@@ -2646,12 +2642,10 @@ fn render_voice_recording_toolbar(
                         .flex()
                         .items_center()
                         .gap(px(6.5))
-                        .px(px(10.0))
-                        .py(px(4.0))
+                        .px(px(10.5))
+                        .py(px(4.5))
                         .rounded_full()
-                        .bg(hud_pill_bg)
-                        .border_1()
-                        .border_color(hud_pill_border)
+                        .bg(hud_blur_bg)
                         .child(rec_dot)
                         .child(
                             div()
