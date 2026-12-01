@@ -80,7 +80,7 @@ fn cached_layout(
         .hash(&mut h);
     emoji.flag.hash(&mut h);
     emoji.color.hash(&mut h);
-    ((bidi::conversation_prior() * 1000.0).round() as i32).hash(&mut h);
+    bidi::context_fingerprint(text).hash(&mut h);
     hash_width(&mut h, max_width.map(f32::from));
     let key = h.finish();
     if let Some(layout) = PARAGRAPH_CACHE.with(|c| c.borrow_mut().get(key)) {
@@ -106,7 +106,23 @@ fn shape(
     font_size: Pixels,
     window: &mut Window,
 ) -> ShapedLine {
-    let display = DisplayLine::new(text, paragraph_rtl);
+    shape_display(DisplayLine::new(text, paragraph_rtl), style, emoji, font_size, window)
+}
+
+/// Shapes the line `range` of `text`, so an isolate a wrap splits stays one on both lines.
+fn shape_in(
+    text: &str,
+    range: Range<usize>,
+    paragraph_rtl: bool,
+    style: &TextStyle,
+    emoji: &EmojiFonts,
+    font_size: Pixels,
+    window: &mut Window,
+) -> ShapedLine {
+    shape_display(DisplayLine::new_in(text, range, paragraph_rtl, &[]), style, emoji, font_size, window)
+}
+
+fn shape_display(display: DisplayLine, style: &TextStyle, emoji: &EmojiFonts, font_size: Pixels, window: &mut Window) -> ShapedLine {
     let runs = line_runs(&display.text, style, emoji);
     window.text_system().shape_line(display.text, font_size, &runs, None)
 }
@@ -167,7 +183,7 @@ fn compute_layout(
 
     let mut ranges = wrap_lines(text, if nowrap { None } else { max_width }, break_chars, |r| {
         let rtl = direction_at(r.start);
-        shape(&text[r], rtl, style, emoji, font_size, window).width
+        shape_in(text, r, rtl, style, emoji, font_size, window).width
     });
     if nowrap {
         // One line; newlines are shown as spaces.
@@ -192,18 +208,26 @@ fn compute_layout(
     for (ix, range) in ranges.into_iter().enumerate() {
         let range = trim_end(text, range);
         let rtl = if nowrap { directions.first().copied().unwrap_or(false) } else { direction_at(range.start) };
+        let has_newline = text[range.clone()].contains('\n');
         let mut line_text = text[range.clone()].replace('\n', " ");
+        let mut truncated = false;
         if ix == last
             && let (Some(ellipsis), Some(avail)) = (&ellipsis, max_width)
         {
             let full = shape(&line_text, rtl, style, emoji, font_size, window);
             if full.width > avail || (clamped && ix == last) {
-                line_text = truncate_end(text, range, ellipsis, avail, |candidate| {
+                line_text = truncate_end(text, range.clone(), ellipsis, avail, |candidate| {
                     shape(candidate, rtl, style, emoji, font_size, window).width
                 });
+                truncated = true;
             }
         }
-        lines.push((shape(&line_text, rtl, style, emoji, font_size, window), rtl));
+        let shaped = if truncated || has_newline {
+            shape(&line_text, rtl, style, emoji, font_size, window)
+        } else {
+            shape_in(text, range, rtl, style, emoji, font_size, window)
+        };
+        lines.push((shaped, rtl));
     }
     let width = lines.iter().map(|(l, _)| l.width).fold(px(0.0), Pixels::max);
     ParagraphLayout {

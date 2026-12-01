@@ -17,10 +17,11 @@
 //! sent, the paragraph starts with a direction mark, so every receiver sees what the sender saw.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
 pub use hushpeer_core::bidi_intent::{Isolated, display_line, isolate_line, strong_direction};
+pub use hushpeer_core::bidi_islands::{Island, PhraseMemory};
 use hushpeer_core::bidi_intent::{
     direction_mark, explicit_direction, message_intents, message_intents_with, message_prior,
     paragraph_intent, paragraph_intent_with,
@@ -40,6 +41,33 @@ pub fn set_conversation_prior(prior: f32) {
 /// The conversation prior set by [`set_conversation_prior`].
 pub fn conversation_prior() -> f32 {
     CONVERSATION_PRIOR.load(Ordering::Relaxed) as f32 / 1000.0
+}
+
+/// Word pairs of the conversation on screen (`hushpeer_core::bidi_islands::PhraseMemory`), in
+/// memory only, and a fingerprint of them for layout caches.
+static PHRASES: RwLock<Option<PhraseMemory>> = RwLock::new(None);
+static PHRASES_FINGERPRINT: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the word pairs of the conversation on screen, from its recent messages.
+pub fn set_conversation_phrases(memory: PhraseMemory) {
+    PHRASES_FINGERPRINT.store(memory.fingerprint(), Ordering::Relaxed);
+    *PHRASES.write().unwrap_or_else(|e| e.into_inner()) = Some(memory);
+}
+
+/// Runs `f` with the conversation's word pairs.
+pub fn with_phrase_memory<R>(f: impl FnOnce(Option<&PhraseMemory>) -> R) -> R {
+    let guard = PHRASES.read().unwrap_or_else(|e| e.into_inner());
+    f(guard.as_ref())
+}
+
+/// Changes whenever the conversation context that shapes the layout of `text` does: the prior,
+/// and for text with letters of both directions the word pairs. Part of the text layout cache
+/// keys, so a new message re-lays out only the mixed-direction lines it can affect.
+pub fn context_fingerprint(text: &str) -> u64 {
+    let prior = (CONVERSATION_PRIOR.load(Ordering::Relaxed) as u64).rotate_left(17);
+    let mut directions = text.chars().filter_map(strong_direction);
+    let mixed = directions.next().is_some_and(|first| directions.any(|d| d != first));
+    if mixed { prior ^ PHRASES_FINGERPRINT.load(Ordering::Relaxed) } else { prior }
 }
 
 /// Direction of the first strong character of `s` (UAX #9 rules P2-P3), if it has one.

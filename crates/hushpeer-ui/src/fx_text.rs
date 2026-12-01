@@ -150,6 +150,7 @@ fn cached_layout(spec: &FxSpec, max_width: Option<Pixels>, window: &mut Window) 
     hash_f32(&mut h, spec.emoji_scale);
     spec.emoji.flag.hash(&mut h);
     spec.emoji.color.hash(&mut h);
+    crate::bidi::context_fingerprint(&spec.text).hash(&mut h);
     hash_width(&mut h, max_width.map(f32::from));
     let key = h.finish();
     if let Some(layout) = FX_CACHE.with(|c| c.borrow_mut().get(key)) {
@@ -569,8 +570,8 @@ fn shape_range(
     font_size: Pixels,
     window: &mut Window,
 ) -> (ShapedLine, DisplayLine) {
-    let slice = spec.text[range].trim_end_matches(['\n', '\r']);
-    let display = DisplayLine::new(slice, spec.rtl);
+    let slice = spec.text[range.clone()].trim_end_matches(['\n', '\r']);
+    let display = DisplayLine::new_in(&spec.text, range.start..range.start + slice.len(), spec.rtl, &[]);
     let runs = text_runs(&display.text, &spec.font, &spec.emoji);
     let shaped = window
         .text_system()
@@ -590,7 +591,33 @@ pub(crate) struct DisplayLine {
 
 impl DisplayLine {
     pub fn new(line: &str, paragraph_rtl: bool) -> Self {
-        let isolated = bidi::display_line(line, paragraph_rtl);
+        Self::new_in(line, 0..line.len(), paragraph_rtl, &[])
+    }
+
+    /// The line `range` of `text` (which may hold several paragraphs), with `islands` (in
+    /// `text`, from the composer) and the isolates `text` carries, cut to the line, so an
+    /// island that a soft wrap splits stays one on both lines; plus the islands grammar and the
+    /// conversation's word pairs infer (`hushpeer_core::bidi_islands`).
+    pub fn new_in(text: &str, range: Range<usize>, paragraph_rtl: bool, islands: &[bidi::Island]) -> Self {
+        let line = &text[range.clone()];
+        let p_start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+        let p_end = text[range.end..].find('\n').map_or(text.len(), |i| range.end + i);
+        let carried = hushpeer_core::bidi_islands::content_islands(&text[p_start..p_end]).into_iter().map(|i| bidi::Island {
+            range: i.range.start + p_start..i.range.end + p_start,
+            rtl: i.rtl,
+        });
+        let clipped: Vec<bidi::Island> = islands
+            .iter()
+            .cloned()
+            .chain(carried)
+            .filter_map(|i| {
+                let (s, e) = (i.range.start.max(range.start), i.range.end.min(range.end));
+                (s < e).then(|| bidi::Island { range: s - range.start..e - range.start, rtl: i.rtl })
+            })
+            .collect();
+        let isolated = bidi::with_phrase_memory(|memory| {
+            hushpeer_core::bidi_islands::display_line_with(line, paragraph_rtl, &clipped, memory)
+        });
         let text: SharedString = if isolated.is_plain() {
             SharedString::from(line.to_string())
         } else {

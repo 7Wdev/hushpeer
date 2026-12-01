@@ -202,6 +202,76 @@ order DirectWrite draws for the framed word, "iPhone 15" and "123عدي456"; on 
 runner (run 46727505419) DirectWrite drew the isolated framed word b-word-e, exactly as with no
 controls at all, and the pinned one e-word-b.
 
+### 4b. Islands: a phrase with something typed inside it (`bidi_islands.rs`, round 10)
+
+"hello عربي world" inside an Arabic sentence is either two English words with an Arabic word
+between them (read right to left with the sentence: "world", "عربي", "hello" from the left) or
+the English phrase "hello world" with an Arabic word put inside it (read "hello عربي world" from
+the left). The characters are the same; what differs is how the text was made and what it means.
+An **island** is a phrase that reads as one unit in its own direction, whatever is inside it.
+Hushpeer finds islands from three kinds of knowledge, strongest first:
+
+1. **How it was written** (`insertion_island`, `adjust_islands`; `SmartInput`). The composer sees
+   edits. Typing the language of the caret's context (the paragraph's, or an island's) between
+   letters of the other direction puts it inside a phrase of that direction: the phrase, from the
+   letter after the nearest letter of the context's direction to the letter before the next one,
+   snapped to whole tokens ("-٥", never "٥" alone), becomes an island. Typing at a phrase's end, or
+   in order, makes none. Islands follow every edit like a text attribute (an insertion strictly
+   inside grows one, one at either end stays outside, deletions shrink it; an island whose
+   insertion is deleted disappears), and take part in undo and redo.
+2. **Grammar** (`inferred_islands`), for text with no history (received, pasted). By the
+   matrix-language frame model of code-switching (Myers-Scotton), a stretch of the embedded
+   language is a well-formed phrase of it: English inside Arabic cannot end on "the", "my", "of",
+   "and", "is" (`LTR_CONTINUING`), nor Arabic or Hebrew inside English on "في", "من", "على", "של",
+   "עם" (`RTL_CONTINUING`). When such a stretch is followed by one to three words of the
+   paragraph's language and then the other language again, those words are inside the phrase:
+   "شفت the عربي version امبارح", "part of الخطة الجديدة plan", "the חדש car". A score combines the
+   cues (dangling word +3.5, a pair the conversation knows +3.0, one inserted word +0.6, a
+   grammar word of the paragraph's language inside −1.2, threshold 2.5); it never reaches across
+   sentence punctuation, around more than three words, or between one-letter labels ("a أو b").
+3. **The conversation** (`PhraseMemory`). Adjacent word pairs of the last 300 messages of the
+   chat on screen, hashed, in memory only (never stored): "hello world" said earlier makes a later
+   "hello عربي world" an island. Only lines with letters of both directions are laid out again
+   when the memory changes (`bidi::context_fingerprint`).
+
+**Islands travel with the message** (`serialize`, `extract`). On send, each island becomes a
+Unicode isolate (LRI or RLI ... PDI) around the phrase, so every reader, on any device and in
+any app that follows isolates, sees what the writer saw; editing the message gets the bare text
+and its islands back. Isolates already in a text are islands too (`content_islands`), also when a
+soft wrap splits them across lines (`DisplayLine::new_in` clips the paragraph's islands to each
+line).
+
+**Layout with islands** (`isolate_with_islands`). Outside an island, `isolate_line`'s phrase
+rules see it as one word of its direction (a stand-in word of the same byte length keeps every
+offset); inside, it is laid out as a paragraph of its own direction, recursively, so islands
+nest. Inside links, addresses, codes and tags, letters of the other direction are isolated too,
+like an insertion inside a word: "https://example.com/عربي/1" keeps "/1" last, and in
+"@عربيali_99" the "ali_99" stays whole.
+
+**Pinning keeps every separator** (found by the stress test below): isolate characters have a
+bidi level of their own and separate the runs around them; `pin_levels` keeps each as a
+zero-width mark at its level, so two runs at one level that an isolate separated ("٨" and
+"big" in "الساعة ٨big مساءً") are not merged and swapped.
+
+**Stress test** (`bidi_stress.rs`). Generated lines: 23 Arabic, Hebrew, Persian and Urdu sentence
+frames × 62 English, German, Spanish, Turkish and French things (brands with numbers, quantities,
+dates, times, phone numbers, money, percentages, ranges, negative numbers with "-" and "−", sums,
+ordinals, fractions, versions, links, addresses, mentions, tags, emoji), 13 English, French,
+German, Spanish and Turkish frames × 25 Arabic, Hebrew and Persian things (Arabic-Indic and
+Persian digits, "١٢٫٥", "٥٠٪", "-٥", "₪50"), pairs of things in one line, and every word-by-word
+typing state of each: 9 363 lines. Then the other language typed at every offset inside every
+thing (between its words and inside its words, letters and numbers): 3 786 insertions. Every line
+is checked for what a reader would notice: no word, number or link scrambled or split (Latin
+words and digit groups left to right, Arabic and Hebrew words right to left, a sign before its
+digits; a token with both directions in runs that keep their order), words of an embedded phrase
+in the phrase's order, a number with the word it belongs to ("iPhone 15", "5 GB"), islands in
+their own order, the same picture on engines with and without isolate support, every offset
+mapped there and back. Result: 0 problems in 9 363 lines and 3 786 insertions (after fixing the
+three faults it found: segments of other-direction letters inside links and tags, islands cut
+through a number, pinning merging runs an isolate separated). Cost, release build: 9.1 µs per
+line for the whole display pipeline (2.4 µs for `isolate_line` alone), paid only when a line is
+laid out anew.
+
 ### 5. The composer (`smart_input.rs`)
 
 The composer lays out text exactly like the bubble (same line breaking, direction, isolation,
@@ -257,6 +327,16 @@ Not legal advice; a patent attorney should search before any filing. Known prior
 - HTML `dir="auto"` (first strong letter), and isolating user-generated content with
   `<bdi>`/FSI in some web apps.
 
+Islands (round 10) relate to: the matrix-language frame model's embedded-language islands
+(Myers-Scotton 1993) and the equivalence constraint (Poplack 1980), which describe where
+code-switches occur, not how to display them; word processors that store a direction per run,
+taken from the keyboard used (typing provenance per character, not phrase structure); and
+Unicode isolates themselves. What appears to be new: inferring a phrase's bidi structure from
+the **edit that put text inside it**, carrying it in the message as standard isolates, inferring
+it for text without history from **embedded-language island well-formedness** and from the
+**conversation's own word pairs**, and **pinning resolved levels** so engines without isolate
+support draw it too.
+
 What appears to be new in combination: direction from the **matrix language** (function words,
 affixes, prefix-hyphen patterns, script-specific punctuation) with a **conversation prior**, a
 **trained** combiner, **phrase-level isolation** of embedded runs with punctuation attachment
@@ -270,10 +350,14 @@ message.
   Uyghur, Dhivehi, Syriac, N'Ko) fall back to word balance.
 - The labelled set is small (86 messages) and written by the implementor; a larger, native-speaker
   labelled set would give a better estimate.
-- An Arabic word typed between two English words separated by spaces ("hello عربي world" inside
-  Arabic) keeps the default order (each English word on its own): from the text alone it cannot
-  be told apart from two separate English words in an Arabic sentence. Inside one word (no
-  spaces) the insertion is unambiguous and is handled.
+- Words typed in order ("hello", then "عربي", then "world", inside Arabic), with no grammar cue
+  and no earlier "hello world" in the chat, read as the sentence does: in order, nothing says
+  they are one English phrase. Typing the Arabic word inside an existing "hello world" makes the
+  island. There is no command yet to make or undo an island by hand.
+- Islands reach other apps as Unicode isolates; apps that ignore isolates (like DirectWrite
+  without Hushpeer's pinning) show the default order there.
+- The grammar lists (`LTR_CONTINUING`, `RTL_CONTINUING`) cover English, the main Latin-script
+  languages, Arabic, Persian and Hebrew.
 - A number after an English name inside Arabic always joins the name ("John 3 مرات" shows
   "John 3"), as plain Unicode does; it cannot be told apart from "iPhone 15".
 - The opening formulas are a hand-made list (Arabic, Hebrew, Persian, Urdu, English and a few

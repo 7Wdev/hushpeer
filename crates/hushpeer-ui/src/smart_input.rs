@@ -153,6 +153,7 @@ pub enum SmartInputEvent {
 struct Snapshot {
     content: String,
     selection: Range<usize>,
+    islands: Vec<bidi::Island>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -246,6 +247,9 @@ pub struct SmartInput {
     emoji: EmojiFonts,
     /// The direction the person set by hand ([`ToggleDirection`]), until the text is cleared.
     forced_direction: Option<bool>,
+    /// Phrases with something of the other direction typed inside them
+    /// (`hushpeer_core::bidi_islands`), in `content`.
+    islands: Vec<bidi::Island>,
 }
 
 impl EventEmitter<SmartInputEvent> for SmartInput {}
@@ -281,6 +285,7 @@ impl SmartInput {
                 color: crate::color_emoji_font_family(),
             },
             forced_direction: None,
+            islands: Vec::new(),
         }
     }
 
@@ -355,6 +360,18 @@ impl SmartInput {
         }
     }
 
+    /// Phrases with an insertion of the other direction, in [`SmartInput::value`].
+    pub fn islands(&self) -> &[bidi::Island] {
+        &self.islands
+    }
+
+    /// Sets the islands of the current value (after [`SmartInput::set_value`], for editing a
+    /// message that carried them).
+    pub fn set_islands(&mut self, islands: Vec<bidi::Island>, cx: &mut Context<Self>) {
+        self.islands = islands;
+        cx.notify();
+    }
+
     /// The direction of each paragraph as shown.
     pub fn directions(&self) -> Vec<bool> {
         bidi::composer_directions(&self.content, self.forced_direction)
@@ -367,6 +384,7 @@ impl SmartInput {
         }
         self.push_undo(EditKind::Other);
         self.content = text;
+        self.islands.clear();
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
         self.marked_range = None;
@@ -396,6 +414,7 @@ impl SmartInput {
             self.undo_stack.push(Snapshot {
                 content: self.content.clone(),
                 selection: self.selected_range.clone(),
+                islands: self.islands.clone(),
             });
             if self.undo_stack.len() > 200 {
                 self.undo_stack.remove(0);
@@ -407,7 +426,18 @@ impl SmartInput {
 
     fn replace(&mut self, range: Range<usize>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let range = self.clamp(range.start)..self.clamp(range.end);
+        // Typing the paragraph's language inside a phrase of the other one puts it inside that
+        // phrase (`bidi_islands::insertion_island`): the phrase becomes an island.
+        let island = if range.is_empty() {
+            let paragraph = self.content[..range.start].matches('\n').count();
+            let rtl = self.directions().get(paragraph).copied().unwrap_or(false);
+            hushpeer_core::bidi_islands::insertion_island(&self.content, range.start, text, rtl, &self.islands)
+        } else {
+            None
+        };
         self.content.replace_range(range.clone(), text);
+        self.islands.extend(island);
+        hushpeer_core::bidi_islands::adjust_islands(&mut self.islands, &self.content, range.clone(), text.len());
         let caret = range.start + text.len();
         self.selected_range = caret..caret;
         self.selection_reversed = false;
@@ -994,6 +1024,7 @@ impl SmartInput {
             self.redo_stack.push(Snapshot {
                 content: std::mem::replace(&mut self.content, s.content),
                 selection: self.selected_range.clone(),
+                islands: std::mem::replace(&mut self.islands, s.islands),
             });
             self.selected_range = self.clamp(s.selection.start)..self.clamp(s.selection.end);
             self.affinity = Affinity::Before;
@@ -1007,6 +1038,7 @@ impl SmartInput {
             self.undo_stack.push(Snapshot {
                 content: std::mem::replace(&mut self.content, s.content),
                 selection: self.selected_range.clone(),
+                islands: std::mem::replace(&mut self.islands, s.islands),
             });
             self.selected_range = self.clamp(s.selection.start)..self.clamp(s.selection.end);
             self.affinity = Affinity::Before;
@@ -1501,6 +1533,7 @@ fn layout_text(
     width: Pixels,
     probes: &[Pixels],
     directions: &[bool],
+    islands: &[bidi::Island],
     window: &mut Window,
 ) -> InputLayout {
     let _span = crate::perf_spans::span("composer layout");
@@ -1527,8 +1560,9 @@ fn layout_text(
         }
         run
     };
-    let shape = |line: &str, rtl: bool, marked: Option<Range<usize>>, window: &mut Window| {
-        let display = DisplayLine::new(line, rtl);
+    let islands: &[bidi::Island] = if is_placeholder { &[] } else { islands };
+    let shape = |r: Range<usize>, rtl: bool, marked: Option<Range<usize>>, window: &mut Window| {
+        let display = DisplayLine::new_in(shown, r, rtl, islands);
         let mut runs = runs_with_overrides(
             display.text.len(),
             &base,
@@ -1543,7 +1577,7 @@ fn layout_text(
 
     let ranges = wrap_lines(shown, Some(width), false, |r| {
         let rtl = direction_at(r.start);
-        shape(&shown[r], rtl, None, window).0.width
+        shape(r, rtl, None, window).0.width
     });
     // Shaped lines are cached by the text system, so the probes mostly reuse the shapes above.
     let probe_lines = probes
@@ -1555,7 +1589,7 @@ fn layout_text(
             let probe_width = (width + delta).max(px(1.0));
             wrap_lines(shown, Some(probe_width), false, |r| {
                 let rtl = direction_at(r.start);
-                shape(&shown[r], rtl, None, window).0.width
+                shape(r, rtl, None, window).0.width
             })
             .len()
             .max(1)
@@ -1573,7 +1607,7 @@ fn layout_text(
             let e = m.end.min(range.end);
             (s < e).then(|| (s - range.start)..(e - range.start))
         });
-        let (shaped, display) = shape(&shown[range.clone()], rtl, line_marked, window);
+        let (shaped, display) = shape(range.clone(), rtl, line_marked, window);
         let width_used = shaped.width;
         let glyphs = caret_glyphs(&shaped, &display, &range, shown, rtl);
         let x = if rtl { (width - width_used).max(px(0.0)) } else { px(0.0) };
@@ -1581,7 +1615,7 @@ fn layout_text(
         lines.push(InputLine { range, shaped, rtl, x, glyphs });
     }
     if lines.is_empty() {
-        let (shaped, _) = shape("", directions.first().copied().unwrap_or(false), None, window);
+        let (shaped, _) = shape(0..0, directions.first().copied().unwrap_or(false), None, window);
         lines.push(InputLine { range: 0..0, shaped, rtl: directions.first().copied().unwrap_or(false), x: px(0.0), glyphs: Vec::new() });
     }
     if is_placeholder {
@@ -1735,6 +1769,7 @@ impl Element for SmartInputElement {
         // The person's own direction model, or the direction they set; the text is sent with
         // marks wherever a bubble would not show the same (`bidi::prepare_for_send`).
         let directions = input.directions();
+        let islands = input.islands.clone();
         let content = input.content.clone();
         let placeholder = input.placeholder.clone();
         let marked = input.marked_range.clone();
@@ -1769,8 +1804,9 @@ impl Element for SmartInputElement {
                     hash_width(&mut h, Some(f32::from(*p)));
                 }
                 (emoji.flag.clone(), emoji.color.clone()).hash(&mut h);
-                ((bidi::conversation_prior() * 1000.0).round() as i32).hash(&mut h);
+                bidi::context_fingerprint(&content).hash(&mut h);
                 directions.hash(&mut h);
+                islands.hash(&mut h);
                 h.finish()
             };
             let cached = INPUT_LAYOUT_MEMO.with(|m| {
@@ -1780,7 +1816,7 @@ impl Element for SmartInputElement {
                 Some(layout) => layout,
                 None => {
                     let layout = layout_text(
-                        &content, &placeholder, marked.clone(), &style, &emoji, width, &probes, &directions, window,
+                        &content, &placeholder, marked.clone(), &style, &emoji, width, &probes, &directions, &islands, window,
                     );
                     INPUT_LAYOUT_MEMO.with(|m| *m.borrow_mut() = Some((key, layout.clone())));
                     layout

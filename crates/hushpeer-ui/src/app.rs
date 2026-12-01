@@ -786,8 +786,10 @@ impl HushpeerApp {
         self.last_edit_preview = Some(preview);
 
         let (editable, forced) = crate::bidi::strip_direction_marks(&editable);
+        let (editable, islands) = hushpeer_core::bidi_islands::extract(&editable);
         self.composer_state.update(cx, |s, cx| {
             s.set_value(editable.clone(), window, cx);
+            s.set_islands(islands, cx);
             s.set_forced_direction(forced, cx);
             s.focus(window, cx);
         });
@@ -1633,7 +1635,10 @@ impl HushpeerApp {
         }
         let (raw_buf, forced) = {
             let input = self.composer_state.read(cx);
-            (input.value().to_string(), input.forced_direction())
+            // Phrases with an insertion typed inside them go out as Unicode isolates, so every
+            // reader sees them as the writer did (`hushpeer_core::bidi_islands`).
+            let with_islands = hushpeer_core::bidi_islands::serialize(input.value(), input.islands());
+            (with_islands, input.forced_direction())
         };
         let raw = crate::decode_emojis_from_input(&raw_buf).into_owned();
         // Each paragraph goes out in the direction the composer showed it (with a direction
@@ -2591,24 +2596,29 @@ impl HushpeerApp {
         self.direction_prior_key = Some(key);
         let mut sum = 0.0f32;
         let mut n = 0.0f32;
-        for m in conv.messages.iter().rev().take(60) {
+        // The conversation's word pairs, for phrases that come back with an insertion
+        // (`bidi_islands::PhraseMemory`; in memory only).
+        let mut phrases = hushpeer_core::bidi_islands::PhraseMemory::new();
+        for (i, m) in conv.messages.iter().rev().take(300).enumerate() {
             let raw = self.store.arena.get(m.text_span());
             let text = match hushpeer_core::FunkyStyle::decode(m.kind(), raw) {
                 Some((_, body)) => body,
                 None if m.kind() == hushpeer_core::MsgKind::Regular => raw,
                 None => continue,
             };
+            phrases.remember(text);
+            if i >= 60 || n >= 30.0 {
+                continue;
+            }
             let intent = hushpeer_core::bidi_intent::paragraph_intent(&text.replace('\n', " "), 0.0);
             if intent.source == hushpeer_core::bidi_intent::DirectionSource::Prior {
                 continue;
             }
             sum += if intent.rtl { 1.0 } else { -1.0 };
             n += 1.0;
-            if n >= 30.0 {
-                break;
-            }
         }
         crate::bidi::set_conversation_prior(if n > 0.0 { sum / n } else { 0.0 });
+        crate::bidi::set_conversation_phrases(phrases);
     }
 }
 
