@@ -24,6 +24,7 @@
 //! Stored text never changes: isolates are added at display time only ([`isolate_line`]).
 
 use std::ops::Range;
+use unicode_bidi::{BidiInfo, Level};
 
 /// Direction of a strong character: `Some(true)` right to left, `Some(false)` left to right,
 /// `None` for weak and neutral characters (digits, punctuation, marks, spaces, emoji).
@@ -1045,6 +1046,105 @@ pub fn isolate_line(text: &str, rtl: bool) -> Isolated {
     Isolated { text: out, inserts }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Pinned levels: the same order on every text engine.
+// ---------------------------------------------------------------------------------------------
+
+const LRM: char = '\u{200E}';
+const RLM: char = '\u{200F}';
+const LRO: char = '\u{202D}';
+const RLO: char = '\u{202E}';
+const PDF: char = '\u{202C}';
+/// Stands in for an explicit formatting character of the text itself in [`display_line`]'s
+/// output: the same length, invisible, and ignored by the bidi algorithm.
+const WORD_JOINER: char = '\u{2060}';
+
+fn is_explicit_formatting(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// The deepest level [`display_line`] pins; deeper lines (which the isolates never produce) keep
+/// their isolates.
+const MAX_PINNED_LEVEL: u8 = 60;
+
+/// One line (no newlines) for display in a paragraph of direction `rtl`, drawn in the same order
+/// by every text engine.
+///
+/// [`isolate_line`] says how the line should read, with isolates; not every engine follows
+/// isolates (Windows' DirectWrite draws "eعديb" as "b, the Arabic word, e" with them, as if they
+/// were not there). So the line is resolved here with the Unicode Bidirectional Algorithm
+/// (`unicode-bidi`, UAX #9 with isolates and the line rules), and each run of one level is
+/// handed over with that level pinned: inside directional overrides (LRO/RLO ... PDF) up to its
+/// level, or, at the paragraph's own level, between marks of the paragraph's direction. Engines
+/// have followed overrides and marks since the first version of the algorithm, and with every
+/// character's direction and level fixed they have nothing left to decide. The line starts with
+/// the paragraph's mark, so its direction does not depend on its first letter either.
+///
+/// A line all of the paragraph's direction comes back unchanged (with the mark only when its
+/// first letter would give the other direction).
+pub fn display_line(text: &str, rtl: bool) -> Isolated {
+    let isolated = isolate_line(text, rtl);
+    let para = u8::from(rtl);
+    let para_mark = if rtl { RLM } else { LRM };
+    let info = BidiInfo::new(&isolated.text, Some(if rtl { Level::rtl() } else { Level::ltr() }));
+    let levels: Vec<u8> = match info.paragraphs.as_slice() {
+        [p] => info.reordered_levels(p, p.range.clone()).iter().map(Level::number).collect(),
+        _ => return isolated,
+    };
+    let level_at = |logical: usize| levels.get(isolated.to_display(logical)).copied().unwrap_or(para);
+    let chars: Vec<(usize, char, u8)> = text.char_indices().map(|(i, c)| (i, c, level_at(i))).collect();
+    if chars.iter().any(|&(_, _, l)| l > MAX_PINNED_LEVEL) {
+        return isolated;
+    }
+
+    if chars.iter().all(|&(_, _, l)| l == para) {
+        // One direction: only the paragraph direction may need saying.
+        let first = text.chars().find_map(strong_direction);
+        let needs_mark = first.map_or(rtl, |f| f != rtl);
+        if !needs_mark {
+            return Isolated { text: text.to_string(), inserts: Vec::new() };
+        }
+        let mut out = String::with_capacity(text.len() + 3);
+        out.push(para_mark);
+        out.push_str(text);
+        return Isolated { text: out, inserts: vec![(0, 0, para_mark.len_utf8())] };
+    }
+
+    let mut out = String::with_capacity(text.len() + 24);
+    let mut inserts = Vec::new();
+    let mut insert = |out: &mut String, logical: usize, controls: &str| {
+        if !controls.is_empty() {
+            inserts.push((logical, out.len(), controls.len()));
+            out.push_str(controls);
+        }
+    };
+    insert(&mut out, 0, para_mark.encode_utf8(&mut [0; 4]));
+    let mut k = 0;
+    while k < chars.len() {
+        let level = chars[k].2;
+        let start = chars[k].0;
+        let mut m = k;
+        while m < chars.len() && chars[m].2 == level {
+            m += 1;
+        }
+        let end = chars.get(m).map_or(text.len(), |c| c.0);
+        // Up to the run's level, one level at a time: RLO opens the next odd level, LRO the next
+        // even one; the innermost decides the direction of every character in the run.
+        let (open, close): (String, String) = if level == para {
+            (para_mark.to_string(), para_mark.to_string())
+        } else {
+            ((para..level).map(|l| if l % 2 == 0 { RLO } else { LRO }).collect(), std::iter::repeat_n(PDF, usize::from(level - para)).collect())
+        };
+        insert(&mut out, start, &open);
+        for &(_, c, _) in &chars[k..m] {
+            out.push(if is_explicit_formatting(c) { WORD_JOINER } else { c });
+        }
+        insert(&mut out, end, &close);
+        k = m;
+    }
+    Isolated { text: out, inserts }
+}
+
 /// A word (no spaces) whose first and last letters or digits share a direction, with letters
 /// of the other direction between them: "eعربيb" (an Arabic word typed into "eb"),
 /// "123عدي456", "عرebبي". It is shown in its outer direction, with the inner runs in theirs.
@@ -1398,6 +1498,108 @@ mod tests {
         // turns it: the paragraph has become English.
         assert!(!paragraph_intent("كتابة انجليزي hello world how are you doing today", 0.0).rtl);
         assert!(!paragraph_intent("قال لي hello how are you doing tonight my friend", 0.0).rtl);
+    }
+
+    /// What a reader sees, left to right, when an engine that follows the Unicode Bidirectional
+    /// Algorithm (here `unicode-bidi`) draws `display` in a paragraph of direction `rtl`; with
+    /// `isolates: false`, as drawn by an engine that ignores isolates (DirectWrite).
+    fn seen(display: &str, rtl: bool, isolates: bool) -> String {
+        let shown: String = if isolates {
+            display.to_string()
+        } else {
+            display.chars().filter(|c| !matches!(c, '\u{2066}'..='\u{2069}')).collect()
+        };
+        let info = BidiInfo::new(&shown, Some(if rtl { Level::rtl() } else { Level::ltr() }));
+        let Some(para) = info.paragraphs.first() else {
+            return String::new();
+        };
+        info.reorder_line(para, para.range.clone())
+            .chars()
+            .filter(|&c| !is_explicit_formatting(c) && !matches!(c, LRM | RLM | WORD_JOINER))
+            .collect()
+    }
+
+    /// Lines of every kind the display handles, each with every typing state (word prefix).
+    fn display_corpus() -> Vec<String> {
+        let mut texts: Vec<String> = crate::intent_corpus::LABELLED.iter().map(|(t, _)| t.to_string()).collect();
+        texts.extend(
+            [
+                "كتابة عربي وانجليزي eعديb", "كتابة انجليزي eعديb hello world", "123عدي456",
+                "عندي iPhone 15 جديد", "اشتريت Windows 11 و 5 GB", "the verse سورة 5 says", "e-عر-بي-b",
+                "عرebبي", "שלום ב-Zoom מחר ב-10:30", "رابط https://example.com/a?b=1 هنا", "@محمد قال hi",
+                "#يلا go", "hello عربي world", "مرحبا (hello) 😀 كيف", "price: 5,000 ريال", "eعديb",
+                "test 1-2-3 تجربة", "👨‍👩‍👧 عائلتي and me 🇸🇦", "مَرْحَبًا Hello, world! كيف حالك؟",
+                "\u{200F}محمد said he'll be late", "a\u{2067}b\u{2069}c عربي",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        let mut out = Vec::new();
+        for t in texts {
+            let words: Vec<&str> = t.split(' ').collect();
+            for n in 1..=words.len() {
+                out.push(words[..n].join(" "));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pinned_lines_read_the_same_as_isolated_ones_on_any_engine() {
+        let mut lines = 0;
+        for text in display_corpus() {
+            for rtl in [true, false] {
+                let isolated = isolate_line(&text, rtl);
+                let pinned = display_line(&text, rtl);
+                // No isolate is left for an engine to ignore ...
+                assert!(!pinned.text.contains(|c| matches!(c, '\u{2066}'..='\u{2069}')), "{text:?}");
+                // ... and the line reads as the isolates say, whether or not isolates are followed.
+                let intended = seen(&isolated.text, rtl, true);
+                assert_eq!(seen(&pinned.text, rtl, true), intended, "{text:?} rtl={rtl}");
+                assert_eq!(seen(&pinned.text, rtl, false), intended, "{text:?} rtl={rtl}");
+                // Every offset of the text maps there and back.
+                for (i, _) in text.char_indices() {
+                    let d = pinned.to_display(i);
+                    assert_eq!(pinned.to_logical(d), i, "{text:?} at {i}");
+                    assert_eq!(pinned.text[d..].chars().next(), text[i..].chars().next().map(|c| if is_explicit_formatting(c) { WORD_JOINER } else { c }));
+                }
+                lines += 1;
+            }
+        }
+        println!("{lines} lines read the same pinned and isolated");
+        assert!(lines > 900, "{lines}");
+    }
+
+    #[test]
+    fn an_insertion_inside_a_word_reads_in_order_on_every_engine() {
+        // The owner's line on Windows: "b عدي e" because DirectWrite ignores isolates.
+        let text = "كتابة عربي وانجليزي eعديb";
+        let order = |seen: &str| {
+            let at = |c: char| seen.find(c).unwrap_or(usize::MAX);
+            (at('e'), at('ع'), at('b'))
+        };
+        let (e, ain, b) = order(&seen(&isolate_line(text, true).text, true, false));
+        assert!(b < ain && ain < e, "the isolates alone, without isolate support: b, the word, e");
+        let pinned = display_line(text, true);
+        for isolates in [true, false] {
+            let (e, ain, b) = order(&seen(&pinned.text, true, isolates));
+            assert!(e < ain && ain < b, "pinned: e, the word, b (isolates followed: {isolates})");
+        }
+        // Numbers and names likewise.
+        let seen_line = seen(&display_line("عندي iPhone 15 جديد", true).text, true, false);
+        assert!(seen_line.contains("iPhone 15"), "{seen_line}");
+        let seen_line = seen(&display_line("123عدي456", false).text, false, false);
+        assert!(seen_line.starts_with("123") && seen_line.ends_with("456"), "{seen_line}");
+    }
+
+    #[test]
+    fn a_line_of_one_direction_is_left_alone() {
+        assert!(display_line("مرحبا بكم", true).is_plain());
+        assert!(display_line("hello there", false).is_plain());
+        // Its first letter would give the other direction: only the paragraph's mark.
+        let marked = display_line("😀 😂", true);
+        assert_eq!(marked.text, "\u{200F}😀 😂");
+        assert_eq!(marked.to_logical(marked.to_display(0)), 0);
     }
 
     #[test]

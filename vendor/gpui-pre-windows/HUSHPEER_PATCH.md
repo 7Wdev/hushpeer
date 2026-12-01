@@ -80,6 +80,19 @@ right width (32.06 px for "سلام" at 16 px) and the first character at x = 65
   DirectWrite reports for infinite and finite boxes (`DWRITE-DIAG` lines).
 - `.github/workflows/windows-text.yml` runs this crate's tests on a GitHub Windows runner.
 
+## Fourth change: a test of bidi order (2026-12-01)
+
+The owner's test build 7 drew "eعديb" (an Arabic word typed inside "eb") inside an Arabic line as
+"b, the Arabic word, e": DirectWrite does not follow the isolates (LRI/RLI/PDI) Hushpeer puts
+around such insertions. Hushpeer now pins every run's bidi level itself
+(`hushpeer_core::bidi_intent::display_line`, marks and LRO/RLO ... PDF) instead of relying on
+isolates; nothing in this crate's code changed for it.
+
+- Test `pinned_bidi_levels_are_drawn_in_order`: shapes the lines `display_line` produces for the
+  framed word, "iPhone 15" inside Arabic and "123عدي456", and asserts the left-to-right order of
+  their glyphs. It also prints (`DWRITE-DIAG bidi`) how the same lines come out with isolates and
+  with embeddings, for the record.
+
 ## Status
 
 Type-checked with `cargo check -p gpui-pre-windows --target x86_64-pc-windows-msvc --tests` on

@@ -27,6 +27,9 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+# UAX #9 bidi resolution for display (hushpeer-core `bidi_intent::display_line`); already in the
+# build through gpui-base and cosmic-text. Owner-approved 2026-12-01.
+unicode-bidi = "0.3.18"
 gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false }
 gpui-kit = { version = "0.11.0", default-features = false, features = ["component"] }
 gpui-base = "0.11.0"
