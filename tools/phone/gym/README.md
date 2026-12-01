@@ -21,9 +21,13 @@ The phone runs a Hushpeer node by itself while the owner is away (gym Wi-Fi or 4
 - UPnP mappings: the PC's and the phone's at home, and the gym network's if its router answers UPnP. Each is removed at a graceful stop, otherwise it expires after 2 h.
 
 **Doze:**
-- Android may suspend a background shell process's network when the screen is off.
-- `setup.py … --doze-whitelist` exempts `com.android.shell` (uid 2000, the adb shell process) with `dumpsys deviceidle whitelist +com.android.shell`. `collect.py` always removes the entry and checks it.
-- Run one leg with the whitelist and, time allowing, one without, so Doze's effect is measured (orchestrator). The gaps in the logs are then a result.
+- On the Galaxy S25 Ultra, `com.android.shell` (uid 2000, the adb shell process) is on the **system** Doze whitelist by default (`system,com.android.shell,2000`). So the phone side is Doze-exempt in every leg.
+- `--doze-whitelist` (`dumpsys deviceidle whitelist +com.android.shell`) is a no-op there. `collect.py` still removes any *user* entry and checks it.
+- A "with vs without" comparison is not possible this way on this phone.
+
+**Stopping early:**
+- `collect.py` creates `/data/local/tmp/hp-gym/stop`. The phone's sender then sends `Shutdown`, so `hp-cli` stops gracefully and removes its port mapping.
+- `collect.py` finds the phone processes with `ps`, and deletes the directory only when none is left.
 
 **Known limits:**
 - The phone timestamps have 1 s resolution.

@@ -4,8 +4,9 @@ then install and start the self-running phone side (run-phone.sh, under setsid n
 Usage: setup.py <pc hp-cli.exe> <pc data dir> <adb serial> <phone hp-cli (local file)> [count] [interval_s] [--doze-whitelist]
 
 --doze-whitelist: exempt the shell package (uid 2000, the adb shell process) from Doze with
-`dumpsys deviceidle whitelist +com.android.shell`; collect.py removes it again. Run one gym leg
-with it and one without, so Doze's effect is measured (orchestrator, 2026-12-01).
+`dumpsys deviceidle whitelist +com.android.shell`; collect.py removes it again. On the S25 the
+shell is already on the SYSTEM whitelist (`system,com.android.shell,2000`), so this is a no-op
+there and the shell process is Doze-exempt in every leg.
 
 Writes <pc data dir>/../gym.json (the PC's conversation id, for pc-echo.py). The phone keeps
 running after it is unplugged; start pc-echo.py right after this.
@@ -73,7 +74,8 @@ adb("shell", f"rm -rf {D} && mkdir -p {D}")
 adb("push", ph_local, f"{D}/hp-cli")
 adb("push", os.path.join(here, "run-phone.sh"), f"{D}/run-phone.sh")
 adb("shell", f"chmod 755 {D}/hp-cli {D}/run-phone.sh")
-os.makedirs(pc_dir, exist_ok=True)
+# only the parent: the node creates its own data directory (an existing one is refused)
+os.makedirs(os.path.dirname(os.path.abspath(pc_dir)), exist_ok=True)
 pc = Node("pc", [pc_exe, "run", "--passphrase-stdin", "--dir", pc_dir], pc_pass)
 ph = Node("phone", ["adb", "-s", serial, "shell", f"{D}/hp-cli run --passphrase-stdin --dir {D}/data"], ph_pass)
 pc.wait("Started", 30); ph.wait("Started", 60)
@@ -105,7 +107,15 @@ if doze:
     print("Doze whitelist: " + (r.stdout.strip() or r.stderr.strip()), flush=True)
 else:
     print("Doze whitelist: not set (the leg measures Doze's effect)", flush=True)
-adb("shell", f"cd {D} && setsid nohup sh {D}/run-phone.sh > /dev/null 2>&1 < /dev/null &")
-time.sleep(3)
-print("phone side running, pid " + adb("shell", f"cat {D}/pid", check=False).stdout.strip(), flush=True)
+# `adb shell ... &` does not return while the remote script runs (seen: it waited the whole
+# run), so the local adb process is ended after a few seconds; setsid keeps the script alive
+p = subprocess.Popen(["adb", "-s", serial, "shell", f"cd {D} && setsid nohup sh {D}/run-phone.sh > /dev/null 2>&1 < /dev/null &"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(5)
+p.kill()
+time.sleep(2)
+pid = adb("shell", f"cat {D}/pid", check=False).stdout.strip()
+alive = pid and adb("shell", f"kill -0 {pid} && echo alive", check=False).stdout.strip() == "alive"
+print(f"phone side {'running, pid ' + pid if alive else 'NOT RUNNING'}", flush=True)
+if not alive:
+    sys.exit(1)
 print(f"now run pc-echo.py; the phone sends {count} messages, one every {interval} s, starting in 60 s", flush=True)
