@@ -38,6 +38,7 @@ actions!(
         Backspace,
         Delete,
         DeleteWordLeft,
+        DeleteWordRight,
         Left,
         Right,
         Up,
@@ -63,6 +64,7 @@ actions!(
         Enter,
         NewLine,
         ShowCharacterPalette,
+        ToggleDirection,
     ]
 );
 
@@ -90,6 +92,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Enter, ctx),
         KeyBinding::new("shift-enter", NewLine, ctx),
     ]);
+    // Turns what is being written to the other direction, and back to automatic.
+    let toggle = if cfg!(target_os = "macos") { "cmd-shift-d" } else { "ctrl-shift-d" };
+    cx.bind_keys([KeyBinding::new(toggle, ToggleDirection, ctx)]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([
             KeyBinding::new("cmd-a", SelectAll, ctx),
@@ -103,6 +108,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("alt-shift-left", SelectWordLeft, ctx),
             KeyBinding::new("alt-shift-right", SelectWordRight, ctx),
             KeyBinding::new("alt-backspace", DeleteWordLeft, ctx),
+            KeyBinding::new("alt-delete", DeleteWordRight, ctx),
             KeyBinding::new("cmd-left", Home, ctx),
             KeyBinding::new("cmd-right", End, ctx),
             KeyBinding::new("alt-enter", NewLine, ctx),
@@ -125,6 +131,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("ctrl-shift-left", SelectWordLeft, ctx),
             KeyBinding::new("ctrl-shift-right", SelectWordRight, ctx),
             KeyBinding::new("ctrl-backspace", DeleteWordLeft, ctx),
+            KeyBinding::new("ctrl-delete", DeleteWordRight, ctx),
             KeyBinding::new("ctrl-enter", NewLine, ctx),
         ]);
     }
@@ -237,6 +244,8 @@ pub struct SmartInput {
     preferred_x: Option<Pixels>,
     scroll_to_cursor: bool,
     emoji: EmojiFonts,
+    /// The direction the person set by hand ([`ToggleDirection`]), until the text is cleared.
+    forced_direction: Option<bool>,
 }
 
 impl EventEmitter<SmartInputEvent> for SmartInput {}
@@ -271,6 +280,7 @@ impl SmartInput {
                 flag: crate::flag_font_family(),
                 color: crate::color_emoji_font_family(),
             },
+            forced_direction: None,
         }
     }
 
@@ -332,6 +342,24 @@ impl SmartInput {
     }
 
     /// Replaces the whole text and puts the caret at its end.
+    /// The direction the person set by hand, if any (see [`ToggleDirection`]).
+    pub fn forced_direction(&self) -> Option<bool> {
+        self.forced_direction
+    }
+
+    /// Sets (or, with `None`, clears) the direction set by hand.
+    pub fn set_forced_direction(&mut self, forced: Option<bool>, cx: &mut Context<Self>) {
+        if self.forced_direction != forced {
+            self.forced_direction = forced;
+            cx.notify();
+        }
+    }
+
+    /// The direction of each paragraph as shown.
+    pub fn directions(&self) -> Vec<bool> {
+        bidi::composer_directions(&self.content, self.forced_direction)
+    }
+
     pub fn set_value(&mut self, text: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
         let text = text.into();
         if text == self.content {
@@ -392,6 +420,10 @@ impl SmartInput {
     }
 
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A direction set by hand belongs to what was written; a new message starts automatic.
+        if self.content.is_empty() {
+            self.forced_direction = None;
+        }
         self.scroll_to_cursor = true;
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(SmartInputEvent::Change);
@@ -657,7 +689,7 @@ impl SmartInput {
     /// Direction of the text the caret belongs to.
     fn rtl_at(&self, offset: usize) -> bool {
         let Some(layout) = self.layout.as_ref() else {
-            return bidi::is_rtl_paragraph(&self.content);
+            return self.directions().first().copied().unwrap_or(false);
         };
         let ix = Self::line_index(layout, offset, self.affinity);
         let line = &layout.lines[ix];
@@ -887,6 +919,39 @@ impl SmartInput {
         self.replace(start..end, "", window, cx);
     }
 
+    /// Automatic → the other direction than the one shown at the caret → automatic.
+    fn toggle_direction(&mut self, _: &ToggleDirection, window: &mut Window, cx: &mut Context<Self>) {
+        let forced = match self.forced_direction {
+            Some(_) => None,
+            None => {
+                let c = self.cursor();
+                let paragraph = self.content[..c].matches('\n').count();
+                let shown = self.directions().get(paragraph).copied().unwrap_or(false);
+                Some(!shown)
+            }
+        };
+        self.forced_direction = forced;
+        self.preferred_x = None;
+        self.scroll_to_cursor = true;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn delete_word_right(&mut self, _: &DeleteWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_undo(EditKind::Other);
+        let c = self.cursor();
+        let (start, end) = if self.selected_range.is_empty() {
+            (c, self.next_word_boundary(c))
+        } else {
+            (self.selected_range.start, self.selected_range.end)
+        };
+        self.replace(start..end, "", window, cx);
+        // The caret stays with what follows, as with Delete.
+        if start < self.content.len() {
+            self.affinity = Affinity::After;
+        }
+    }
+
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(SmartInputEvent::PressEnter);
     }
@@ -1084,20 +1149,144 @@ fn backspace_start(text: &str, offset: usize) -> usize {
     }
 }
 
-fn previous_word(text: &str, offset: usize) -> usize {
-    text[..offset]
-        .trim_end()
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace())
-        .map_or(0, |(b, c)| b + c.len_utf8())
+/// What a character is to word steps, word deletion and double-click selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WordClass {
+    Space,
+    /// Right-to-left letters.
+    Rtl,
+    /// Left-to-right letters.
+    Ltr,
+    /// Digits: part of the word they touch ("iPhone15", "عدد٣").
+    Digit,
+    /// Punctuation and symbols: a word of their own (", " after "hello").
+    Punct,
+    /// One emoji (a whole sequence): a word of its own.
+    Emoji,
 }
 
+fn word_class(c: char) -> WordClass {
+    if c.is_whitespace() {
+        WordClass::Space
+    } else if c.is_numeric() {
+        WordClass::Digit
+    } else {
+        match bidi::strong_direction(c) {
+            Some(true) => WordClass::Rtl,
+            Some(false) => WordClass::Ltr,
+            None => WordClass::Punct,
+        }
+    }
+}
+
+/// Characters that join the letters on both sides of them into one word: "don't", "e-mail",
+/// "snake_case".
+fn is_word_joiner(c: char) -> bool {
+    matches!(c, '\'' | '’' | '-' | '_' | '\u{05F3}' | '\u{05F4}' | '\u{2010}' | '\u{2011}')
+}
+
+/// The clusters of `text` with their word classes (a cluster's class is its first character's).
+fn word_clusters(text: &str) -> Vec<(Range<usize>, WordClass)> {
+    let emoji = emoji_spans(text);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        if let Some((r, _)) = emoji.iter().find(|(r, _)| r.start == i) {
+            out.push((r.clone(), WordClass::Emoji));
+            i = r.end.max(i + 1);
+            continue;
+        }
+        let end = next_cluster(text, i);
+        let class = text[i..].chars().next().map_or(WordClass::Punct, word_class);
+        out.push((i..end, class));
+        i = end;
+    }
+    out
+}
+
+/// Whether a word of letters of `class` (or digits, `None` so far) goes on with `next`.
+fn continues_word(class: &mut Option<WordClass>, next: WordClass) -> bool {
+    match (next, *class) {
+        (WordClass::Digit, _) => true,
+        (WordClass::Rtl | WordClass::Ltr, None) => {
+            *class = Some(next);
+            true
+        }
+        (WordClass::Rtl | WordClass::Ltr, Some(c)) => c == next,
+        _ => false,
+    }
+}
+
+/// The run of clusters `clusters[from..]` (stepping by `step`, ±1) that makes one word: letters
+/// of one direction with their digits and inner joiners, a run of punctuation, or one emoji.
+/// Returns the index of its last cluster.
+fn word_run(text: &str, clusters: &[(Range<usize>, WordClass)], from: usize, forward: bool) -> usize {
+    let at = |i: usize| clusters.get(i).map(|c| c.1);
+    let step = |i: usize| if forward { i.checked_add(1) } else { i.checked_sub(1) };
+    let Some(first) = at(from) else {
+        return from;
+    };
+    let mut last = from;
+    match first {
+        WordClass::Emoji | WordClass::Space => {}
+        WordClass::Punct => {
+            while let Some(n) = step(last).filter(|&n| at(n) == Some(WordClass::Punct)) {
+                last = n;
+            }
+        }
+        WordClass::Rtl | WordClass::Ltr | WordClass::Digit => {
+            let mut letters = (first != WordClass::Digit).then_some(first);
+            while let Some((n, class)) = step(last).and_then(|n| Some((n, at(n)?))) {
+                let mut probe = letters;
+                if continues_word(&mut probe, class) {
+                    letters = probe;
+                    last = n;
+                    continue;
+                }
+                // A joiner between two letters of the same word ("don't", not "ב-10").
+                let joiner = class == WordClass::Punct
+                    && clusters.get(n).is_some_and(|(r, _)| text[r.clone()].chars().all(is_word_joiner));
+                let here = at(last);
+                let after = step(n).and_then(at);
+                if joiner && matches!(here, Some(WordClass::Rtl | WordClass::Ltr)) && after == here {
+                    last = n;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    last
+}
+
+/// Where a word step back (or word deletion) from `offset` ends: back over spaces, then over one
+/// word (see [`word_run`]).
+fn previous_word(text: &str, offset: usize) -> usize {
+    let clusters = word_clusters(text);
+    let mut i = clusters.partition_point(|(r, _)| r.end <= offset);
+    while i > 0 && clusters[i - 1].1 == WordClass::Space {
+        i -= 1;
+    }
+    if i == 0 {
+        return 0;
+    }
+    let first = word_run(text, &clusters, i - 1, false);
+    clusters[first].0.start
+}
+
+/// Where a word step forward (or forward word deletion) from `offset` ends: over spaces, then
+/// over one word.
 fn next_word(text: &str, offset: usize) -> usize {
-    let after = &text[offset..];
-    let skip = after.len() - after.trim_start().len();
-    let rest = &after[skip..];
-    offset + skip + rest.find(char::is_whitespace).unwrap_or(rest.len())
+    let clusters = word_clusters(text);
+    let mut i = clusters.partition_point(|(r, _)| r.start < offset);
+    while i < clusters.len() && clusters[i].1 == WordClass::Space {
+        i += 1;
+    }
+    if i >= clusters.len() {
+        return text.len();
+    }
+    let last = word_run(text, &clusters, i, true);
+    clusters[last].0.end
 }
 
 impl EntityInputHandler for SmartInput {
@@ -1262,6 +1451,8 @@ impl Render for SmartInput {
             .on_action(cx.listener(Self::enter))
             .on_action(cx.listener(Self::new_line))
             .on_action(cx.listener(Self::show_character_palette))
+            .on_action(cx.listener(Self::toggle_direction))
+            .on_action(cx.listener(Self::delete_word_right))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1309,6 +1500,7 @@ fn layout_text(
     emoji: &EmojiFonts,
     width: Pixels,
     probes: &[Pixels],
+    directions: &[bool],
     window: &mut Window,
 ) -> InputLayout {
     let _span = crate::perf_spans::span("composer layout");
@@ -1319,11 +1511,7 @@ fn layout_text(
 
     let is_placeholder = content.is_empty();
     let shown: &str = if is_placeholder { placeholder.as_ref() } else { content };
-    let directions = if is_placeholder {
-        vec![prior > 0.3]
-    } else {
-        bidi::paragraph_directions(content)
-    };
+    let directions = if is_placeholder { vec![prior > 0.3] } else { directions.to_vec() };
     let starts: Vec<usize> = std::iter::once(0)
         .chain(shown.match_indices('\n').map(|(b, _)| b + 1))
         .collect();
@@ -1544,6 +1732,9 @@ impl Element for SmartInputElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let input = self.input.read(cx);
+        // The person's own direction model, or the direction they set; the text is sent with
+        // marks wherever a bubble would not show the same (`bidi::prepare_for_send`).
+        let directions = input.directions();
         let content = input.content.clone();
         let placeholder = input.placeholder.clone();
         let marked = input.marked_range.clone();
@@ -1579,6 +1770,7 @@ impl Element for SmartInputElement {
                 }
                 (emoji.flag.clone(), emoji.color.clone()).hash(&mut h);
                 ((bidi::conversation_prior() * 1000.0).round() as i32).hash(&mut h);
+                directions.hash(&mut h);
                 h.finish()
             };
             let cached = INPUT_LAYOUT_MEMO.with(|m| {
@@ -1588,7 +1780,7 @@ impl Element for SmartInputElement {
                 Some(layout) => layout,
                 None => {
                     let layout = layout_text(
-                        &content, &placeholder, marked.clone(), &style, &emoji, width, &probes, window,
+                        &content, &placeholder, marked.clone(), &style, &emoji, width, &probes, &directions, window,
                     );
                     INPUT_LAYOUT_MEMO.with(|m| *m.borrow_mut() = Some((key, layout.clone())));
                     layout
@@ -1903,6 +2095,37 @@ mod tests {
         assert_eq!(next_word(t, 0), "مرحبا".len());
         assert_eq!(previous_word(t, t.len()), "مرحبا  بكم ".len());
         assert_eq!(previous_word(t, "مرحبا  بكم".len()), "مرحبا  ".len());
+    }
+
+    /// The pieces successive word deletions take off the end of `t`.
+    fn deleted_words(t: &str) -> Vec<String> {
+        let mut t = t.to_string();
+        let mut out = Vec::new();
+        while !t.is_empty() {
+            let start = previous_word(&t, t.len());
+            out.push(t[start..].to_string());
+            t.truncate(start);
+        }
+        out
+    }
+
+    #[test]
+    fn words_end_where_the_writing_direction_or_punctuation_changes() {
+        // An Arabic word typed into an English one is a word of its own ...
+        assert_eq!(deleted_words("eعديb"), ["b", "عدي", "e"]);
+        let caret = "eعدي".len();
+        assert_eq!(previous_word("eعديb", caret), 1);
+        assert_eq!(next_word("eعديb", 1), caret);
+        // ... digits and inner joiners belong to their word ...
+        assert_eq!(deleted_words("iPhone15 don't e-mail"), ["e-mail", "don't ", "iPhone15 "]);
+        assert_eq!(deleted_words("عدد٣ قطع"), ["قطع", "عدد٣ "]);
+        // ... punctuation and each emoji are words of their own, diacritics stay on their letter.
+        assert_eq!(deleted_words("hello, world!"), ["!", "world", ", ", "hello"]);
+        assert_eq!(deleted_words("يا 🎉🎉"), ["🎉", "🎉", "يا "]);
+        assert_eq!(deleted_words("مَرْحَبًا"), ["مَرْحَبًا"]);
+        assert_eq!(deleted_words("👨‍👩‍👧 ok"), ["ok", "👨‍👩‍👧 "]);
+        // A hyphen before a number is not inside a word: "ב-10" is "ב", "-", "10".
+        assert_eq!(deleted_words("ב-10"), ["10", "-", "ב"]);
     }
 
     #[test]

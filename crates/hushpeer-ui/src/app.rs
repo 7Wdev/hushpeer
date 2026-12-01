@@ -369,6 +369,8 @@ impl HushpeerApp {
     pub fn new(initial_theme: ThemeController, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut store = create_seeded_store(560.0);
         let loaded_prefs = load_state(&mut store, 560.0);
+        // The person's own writing-direction learning, kept beside the state.
+        crate::bidi::init_learning(crate::bidi::default_learning_path());
         let theme = loaded_prefs
             .map(ThemeController::from_prefs)
             .unwrap_or(initial_theme);
@@ -764,8 +766,10 @@ impl HushpeerApp {
         self.editing_msg = Some((conv_id, msg_id));
         self.last_edit_preview = Some(preview);
 
+        let (editable, forced) = crate::bidi::strip_direction_marks(&editable);
         self.composer_state.update(cx, |s, cx| {
             s.set_value(editable.clone(), window, cx);
+            s.set_forced_direction(forced, cx);
             s.focus(window, cx);
         });
         cx.notify();
@@ -1578,9 +1582,14 @@ impl HushpeerApp {
         {
             return;
         }
-        let raw_buf = self.composer_state.read(cx).value().to_string();
+        let (raw_buf, forced) = {
+            let input = self.composer_state.read(cx);
+            (input.value().to_string(), input.forced_direction())
+        };
         let raw = crate::decode_emojis_from_input(&raw_buf).into_owned();
-        let trimmed = raw.trim().to_string();
+        // Each paragraph goes out in the direction the composer showed it (with a direction
+        // mark where the receiver's model would not give it), and the person's model learns.
+        let trimmed = crate::bidi::prepare_for_send(raw.trim(), forced);
 
         if let Some((edit_cid, edit_mid)) = self.editing_msg {
             let is_media = self

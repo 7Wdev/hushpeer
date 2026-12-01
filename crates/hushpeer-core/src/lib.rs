@@ -2,6 +2,7 @@
 
 pub mod arena;
 pub mod bidi_intent;
+pub mod bidi_learn;
 #[cfg(test)]
 mod intent_corpus;
 pub mod model;

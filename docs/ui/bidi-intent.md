@@ -47,7 +47,35 @@ Features (`Features`, each in [-1, 1], positive meaning right to left):
 | conversation prior | direction of the conversation's last 30 messages (`HushpeerApp::refresh_direction_prior`) |
 
 A logistic model combines them (`MODEL`). Text with letters of only one direction never reaches
-the model; text with no letters takes the conversation prior.
+the model; text with no letters takes the conversation prior; a paragraph that starts with a
+direction mark (RLM or ALM: right to left; LRM: left to right) takes that direction
+(`explicit_direction`).
+
+Function words count only where their language has at least two words: a lone "e" typed into an
+Arabic sentence is an embedded letter, not Italian "and". A word with an insertion of the other
+direction ("eعديb") counts as one word of its outer direction, as it is displayed.
+
+**An established paragraph keeps its direction while it is typed** (`established_direction`).
+A paragraph that opens with two words of one language is written in that language: words of the
+other language typed after them are insertions and do not turn the line around mid-sentence
+(the owner's report: "كتابة انجليزي eb" turned left to right at the "e"). Only a clear takeover
+turns it: the other language has three more words than the opening one *and* the model gives it
+at least 0.9 ("كتابة انجليزي hello world how are you" turns at "are"; "قال لي hello how are you ثم
+ذهب" never turns). Openings that say nothing about the rest are skipped before the two words are
+counted:
+
+- greetings, vocatives, blessings and thanks (`OPENING_FORMULAS`): "يا جماعة the food is ready",
+  "إن شاء الله we will win", "מזל טוב on your wedding", "Good morning يا جماعة، كيف الحال؟";
+- "يا" and the word it calls;
+- names of two or more capitalised Latin words without a function word: "Google Drive مليان".
+
+Typing states measured word by word (R right to left, L left to right, from the second word):
+
+| Sentence | Before | Now |
+|---|---|---|
+| كتابة انجليزي eعديb hello world | R **L** **L** **L** | R R R R |
+| قال لي hello how are you ثم ذهب | R R **L** **L** **L** R R | R R R R R R R |
+| يا جماعة the food is ready | R R L L L | R R L L L (English after a greeting) |
 
 **Training.** `train_intent_model` (an ignored test, pure Rust, no dependencies) generates 1 750
 mixed sentences from Arabic, Hebrew, Persian and English templates with embedded words, brands,
@@ -69,16 +97,46 @@ deliberately rich in the cases UAX #9 gets wrong):
 | Hushpeer intent model | 100 % |
 
 On paragraph direction alone, the word-ratio heuristic is already strong on this set; the model's
-margin over it is two messages. The larger difference is in step 3 below, which neither baseline
+margin over it is two messages. The larger difference is in step 4 below, which neither baseline
 does.
 
-### 2. Context
+### 2. Learning on the device (`bidi_learn.rs`)
+
+The shared model is the same on every device, so a message reads the same everywhere. What the
+person types is laid out with their own adjustment of it (`Personal`), learnt on their device:
+
+- **Corrections.** Ctrl+Shift+D (⌘⇧D on macOS) turns what is being written to the other
+  direction, and pressed again returns to automatic. When such a message is sent, each paragraph
+  is learnt until the model agrees with it (probability at least 0.75, at most 25 steps of rate
+  0.4) and its typing states a little (rate 0.1).
+- **Sent messages.** Every typing state of a sent paragraph (each prefix ending at a word) should
+  have shown the direction the whole paragraph got; each is learnt with rate 0.08. The whole
+  paragraph is not: its direction came from this model, and learning it would only confirm it.
+
+What is learnt is eleven numbers added to the shared bias and weights, each bounded by ±1.5 and
+pulled back towards zero with every step (0.2 %); no words or text are kept. They are stored in
+`direction.hpdir` beside the app's state (59 bytes: magic `HPDIR1`, version, lesson count, bias,
+ten weights, CRC-32; any other length, magic, version, checksum or an out-of-bounds value is
+rejected and learning starts afresh).
+
+Where the person's model and the shared one disagree on a paragraph being sent, that paragraph
+starts with a direction mark, so every receiver sees the direction the sender saw. Editing a sent
+message removes the marks and keeps the direction forced only if the person's model would not
+give it now.
+
+Measured (`bidi_learn` tests): after three corrections of "name + Arabic" messages to right to
+left, a new one ("Omar جاب الأكل معه") follows and the labelled set stays at ≥ 95 %; 20 rounds of
+sending all 86 labelled messages keep it at 100 %; 30 deliberately wrong corrections in a row
+leave it at 74 %; typing states of greeting-led English messages ("يا جماعة the …") shown in the
+wrong direction go from 3 to 0 within 25 sent messages.
+
+### 3. Context
 
 Messages are resolved per paragraph; a short or letterless paragraph inherits the message's
 overall direction, and the conversation's recent direction breaks ties (weight 1.07 against 2.2
 for word balance), so "😂😂" or "10:30" in an Arabic chat aligns right.
 
-### 3. Isolation for display (`isolate_line`)
+### 4. Isolation for display (`isolate_line`)
 
 At display time only (stored text never changes), each line gets Unicode isolates:
 
@@ -115,7 +173,7 @@ the number insertion, versions, quantities, phone numbers, "iOS 18 beta", "hello
 "الiPhone"; see the tests `a_word_keeps_its_direction_around_an_insertion_of_the_other` and
 `numbers_stay_with_the_english_words_they_belong_to`.
 
-### 4. The composer (`smart_input.rs`)
+### 5. The composer (`smart_input.rs`)
 
 The composer lays out text exactly like the bubble (same line breaking, direction, isolation,
 alignment), so what you type is what is sent. It grows line by line, then scrolls with a
@@ -141,6 +199,12 @@ other direction is typed.
 screen in the arrow's direction, through runs of either direction, and continues on the next or
 previous line at a line's end. Up and Down keep the horizontal position; Ctrl+arrows move by
 words in the direction of the text under the caret.
+
+**Words** (word steps, Ctrl+Backspace, Ctrl+Delete, double-click) end at spaces, at punctuation
+and where the writing direction changes: Ctrl+Backspace after the Arabic inserted into "eعديb"
+removes "عدي" alone. Digits belong to the word they touch ("iPhone15", "عدد٣"), an apostrophe or
+hyphen between letters joins them ("don't", "e-mail", but "ב-10" is three pieces), a run of
+punctuation is a word, and each emoji sequence is one.
 
 **Direction flag**: in a line that mixes directions, a small flag on top of the caret points
 the way the run it belongs to is written, which is where the next letter of that run will go.
@@ -183,6 +247,11 @@ message.
   spaces) the insertion is unambiguous and is handled.
 - A number after an English name inside Arabic always joins the name ("John 3 مرات" shows
   "John 3"), as plain Unicode does; it cannot be told apart from "iPhone 15".
+- The opening formulas are a hand-made list (Arabic, Hebrew, Persian, Urdu, English and a few
+  European greetings); an unlisted greeting followed by the other language still establishes its
+  own direction for the first words.
+- On touch devices there is no direction shortcut yet, so the person's model learns only from
+  sent messages there.
 - The composer cannot know the keyboard's language, so after spaces typed at a run boundary the
   caret assumes the run continues; the first letter typed in the other direction appears on the
   far side and the caret follows it.
