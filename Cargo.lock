@@ -3828,6 +3828,7 @@ dependencies = [
  "n0-mainline",
  "quinn",
  "rand_core 0.10.1",
+ "subtle",
  "tokio",
  "zeroize",
 ]

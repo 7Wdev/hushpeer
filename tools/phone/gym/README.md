@@ -20,6 +20,10 @@ The phone runs a Hushpeer node by itself while the owner is away (gym Wi-Fi or 4
 - the phone directory (removed by `collect.py`);
 - UPnP mappings: the PC's and the phone's at home, and the gym network's if its router answers UPnP. Each is removed at a graceful stop, otherwise it expires after 2 h.
 
+**Doze:**
+- Android may suspend a background shell process's network when the screen is off.
+- `setup.py … --doze-whitelist` exempts `com.android.shell` (uid 2000, the adb shell process) with `dumpsys deviceidle whitelist +com.android.shell`. `collect.py` always removes the entry and checks it.
+- Run one leg with the whitelist and, time allowing, one without, so Doze's effect is measured (orchestrator). The gaps in the logs are then a result.
+
 **Known limits:**
-- Android may suspend a background shell process's network when the screen is off (Doze). If so, the logs show long gaps, and that is a result.
 - The phone timestamps have 1 s resolution.

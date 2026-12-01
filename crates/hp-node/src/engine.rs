@@ -574,17 +574,41 @@ impl Engine {
             }));
         }
         let mut devs = Vec::new();
+        let (mut n_ann, mut n_aks, mut n_man) = (0, 0, 0);
         for (acc, c) in &live.contacts {
             if !c.announced {
                 continue;
             }
-            let (Some(aks), Ok(Some((m, _)))) = (latest_aks(acc), account::load_manifest(&live.store, acc)) else { continue };
+            n_ann += 1;
+            let aks = latest_aks(acc);
+            let man = account::load_manifest(&live.store, acc);
+            n_aks += usize::from(aks.is_some());
+            n_man += usize::from(matches!(man, Ok(Some(_))));
+            let (Some(aks), Ok(Some((m, _)))) = (aks, man) else { continue };
             for d in &m.devices {
                 let Ok(vk) = hp_crypto::HybridVerifyingKey::from_bytes(&d.dsk_pub) else { continue };
                 devs.push(hp_net::node::ContactDevice { account: *acc, device_id: d.device_id, a: vk.ed25519(), addr_key: SecretBytes::from_array(*aks.addr_key.expose_secret()) });
             }
         }
+        trace(format_args!("net: contacts announced {n_ann}, with address keys {n_aks}, with manifest {n_man}; devices {}", devs.len()));
         n.send(hp_net::node::NetCmd::SetContacts(devs));
+        // M4 §6.2: invite knocks of open single-use invites and of single-use joins
+        let mut knocks = Vec::new();
+        let ids: Vec<i64> = live.store.conn().prepare("SELECT invite_id FROM invite WHERE state = 1 AND kind = 1").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
+        for id in ids {
+            if let Ok(k) = account::invite_knock(&live.store, id) {
+                knocks.push(k);
+            }
+        }
+        let joins: Vec<Vec<u8>> = live.store.conn().prepare("SELECT link_sealed FROM joining WHERE state < 4").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
+        for ls in joins {
+            if let Some(link) = open_link(&live.store, &ls)
+                && link.kind == hp_wire::InviteKind::SingleUse
+            {
+                knocks.push(hp_identity::invite::InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret())).knock);
+            }
+        }
+        n.send(hp_net::node::NetCmd::SetInviteKnocks(knocks));
     }
 
     /// Router extra tags (M3 §5.6): own open invites' invite tags; joiners' LAN bundle and reply tags.
@@ -617,6 +641,8 @@ impl Engine {
         // (g) invite bundles are for every opener: a consumed one is carried on for the others
         let outs = live.router.step(RIn::SetSharedTags(shared), now, &mut *self.plat.rng);
         live.handle_router(outs, now, &mut *self.plat.rng);
+        // M4: open invites and joins changed, so do their invite knocks
+        self.net_sync();
     }
 
     // ---------------------------------------------------------------------------- inputs

@@ -3,8 +3,10 @@
 //!
 //! - Tier 1: last known endpoints (P3: at most 3, at most 24 h old; the caller filters).
 //! - Tier 2: presence addresses: global IPv6 and the mapped IPv4 port. N9: a mapped port is
-//!   "unverified" in M4, so it is dialed only after every tier-1 and IPv6 dial of the round has
-//!   failed (or at once if the round has none of those).
+//!   "unverified" in M4, so it is dialed only after every tier-1, IPv6 and knock dial of the
+//!   round has failed (or at once if the round has none of those).
+//! - Tier 4: the knock toward the reflexive IPv4 address, started with tiers 1 and IPv6. The
+//!   shell runs it (announce, then Initials for 35 s) and reports it like a dial.
 //! - A round dials every candidate once. A round that ends without a link is retried after
 //!   `LEG_REPROBE`, doubling to `LEG_REPROBE_MAX`. A new candidate set starts a new round at once.
 //! - The first handshake with the expected `node_key` wins (the shell checks the key). While a
@@ -23,6 +25,10 @@ pub enum Tier {
     Ipv6,
     /// Presence: the mapped IPv4 port, unverified (tier 2, N9).
     MappedUnverified,
+    /// Tier 4: the knock toward the presence's reflexive IPv4 address.
+    Knock,
+    /// An address found on a single-use invite's `invite_knock` (M4 §6.2; not raced).
+    Invite,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,6 +36,8 @@ pub struct Candidates {
     pub last_known: Vec<SocketAddr>,
     pub ipv6: Vec<SocketAddr>,
     pub mapped: Vec<SocketAddr>,
+    /// Tier 4 (the knock): the reflexive IPv4 address from presence.
+    pub reflexive: Vec<SocketAddr>,
 }
 
 #[derive(Debug)]
@@ -62,8 +70,12 @@ enum Phase {
 pub struct Race {
     cands: Candidates,
     phase: Phase,
+    /// Tier-1 and IPv6 dials (and, once released, the mapped ports) of the current round.
     pending: BTreeSet<SocketAddr>,
+    /// Unverified mapped ports, released when `pending` is empty (N9).
     later: Vec<SocketAddr>,
+    /// Knocks of the current round; they run beside the rest and hold nothing back.
+    knocks: BTreeSet<SocketAddr>,
     backoff_ms: u64,
 }
 
@@ -75,7 +87,7 @@ impl Default for Race {
 
 impl Race {
     pub fn new() -> Self {
-        Self { cands: Candidates::default(), phase: Phase::Waiting { at: 0 }, pending: BTreeSet::new(), later: Vec::new(), backoff_ms: LEG_REPROBE.as_millis() as u64 }
+        Self { cands: Candidates::default(), phase: Phase::Waiting { at: 0 }, pending: BTreeSet::new(), later: Vec::new(), knocks: BTreeSet::new(), backoff_ms: LEG_REPROBE.as_millis() as u64 }
     }
 
     pub fn linked(&self) -> bool {
@@ -87,6 +99,7 @@ impl Race {
         self.phase = Phase::Linked;
         self.pending.clear();
         self.later.clear();
+        self.knocks.clear();
         self.backoff_ms = LEG_REPROBE.as_millis() as u64;
     }
 
@@ -102,21 +115,15 @@ impl Race {
             }
             Input::DialDone { addr, ok } => {
                 self.pending.remove(&addr);
+                self.knocks.remove(&addr);
                 if ok {
-                    self.phase = Phase::Linked;
-                    self.pending.clear();
-                    self.later.clear();
-                    self.backoff_ms = LEG_REPROBE.as_millis() as u64;
+                    self.mark_linked();
                 } else if self.phase == Phase::Racing && self.pending.is_empty() {
-                    if self.later.is_empty() {
+                    // N9: the unverified mapped ports, once tier 1 and IPv6 failed
+                    self.release_later(&mut out);
+                    if self.pending.is_empty() && self.knocks.is_empty() {
                         self.phase = Phase::Waiting { at: now_ms + self.backoff_ms };
                         self.backoff_ms = (self.backoff_ms * 2).min(LEG_REPROBE_MAX.as_millis() as u64);
-                    } else {
-                        // N9: the unverified mapped ports, after the rest of the round failed
-                        for a in std::mem::take(&mut self.later) {
-                            self.pending.insert(a);
-                            out.push(Output::Dial { addr: a, tier: Tier::MappedUnverified });
-                        }
                     }
                 }
             }
@@ -137,10 +144,21 @@ impl Race {
         out
     }
 
+    fn release_later(&mut self, out: &mut Vec<Output>) {
+        for a in std::mem::take(&mut self.later) {
+            self.pending.insert(a);
+            out.push(Output::Dial { addr: a, tier: Tier::MappedUnverified });
+        }
+    }
+
     fn start_round(&mut self, out: &mut Vec<Output>) {
         self.pending.clear();
         self.later.clear();
+        self.knocks.clear();
         let mut seen = BTreeSet::new();
+        // every applicable tier at once (spec 4.1); the unverified mapped ports after tier 1
+        // and IPv6 (N9, an ordering within tier 2); the knock beside them. An address that is
+        // also a mapped port is dialed as the mapped port.
         for (tier, list) in [(Tier::LastKnown, &self.cands.last_known), (Tier::Ipv6, &self.cands.ipv6)] {
             for a in list {
                 if seen.insert(*a) {
@@ -154,14 +172,17 @@ impl Race {
                 self.later.push(*a);
             }
         }
-        if self.pending.is_empty() {
-            for a in std::mem::take(&mut self.later) {
-                self.pending.insert(a);
-                out.push(Output::Dial { addr: a, tier: Tier::MappedUnverified });
+        for a in &self.cands.reflexive {
+            if seen.insert(*a) {
+                self.knocks.insert(*a);
+                out.push(Output::Dial { addr: *a, tier: Tier::Knock });
             }
         }
+        if self.pending.is_empty() {
+            self.release_later(out);
+        }
         // nothing to dial: wait for candidates (a new set starts a round)
-        self.phase = if self.pending.is_empty() { Phase::Waiting { at: u64::MAX } } else { Phase::Racing };
+        self.phase = if self.pending.is_empty() && self.knocks.is_empty() { Phase::Waiting { at: u64::MAX } } else { Phase::Racing };
     }
 }
 
@@ -180,7 +201,7 @@ mod tests {
     #[test]
     fn verified_first_then_unverified_then_backoff() {
         let mut r = Race::new();
-        let c = Candidates { last_known: vec![a("1.2.3.4:5")], ipv6: vec![a("[2001:db8::1]:5")], mapped: vec![a("9.9.9.9:7")] };
+        let c = Candidates { last_known: vec![a("1.2.3.4:5")], ipv6: vec![a("[2001:db8::1]:5")], mapped: vec![a("9.9.9.9:7")], reflexive: Vec::new() };
         let o = r.step(Input::Candidates(c.clone()), 0);
         assert_eq!(dials(&o), vec![(a("1.2.3.4:5"), Tier::LastKnown), (a("[2001:db8::1]:5"), Tier::Ipv6)]);
         assert!(r.step(Input::DialDone { addr: a("1.2.3.4:5"), ok: false }, 100).is_empty(), "the mapped port waits for the IPv6 dial");
@@ -209,6 +230,31 @@ mod tests {
         assert!(r.step(Input::Candidates(Candidates { mapped: vec![a("9.9.9.9:8")], ..Default::default() }), 1_000_000).is_empty(), "idle while linked");
         // the link drops: a round at once
         assert_eq!(dials(&r.step(Input::LinkDown, 2_000_000)), vec![(a("9.9.9.9:8"), Tier::MappedUnverified)]);
+    }
+
+    #[test]
+    fn the_knock_runs_beside_and_holds_nothing_back() {
+        let mut r = Race::new();
+        let c = Candidates { last_known: vec![a("1.2.3.4:5")], mapped: vec![a("9.9.9.9:7")], reflexive: vec![a("9.9.9.9:6")], ..Default::default() };
+        let o = r.step(Input::Candidates(c), 0);
+        assert_eq!(dials(&o), vec![(a("1.2.3.4:5"), Tier::LastKnown), (a("9.9.9.9:6"), Tier::Knock)]);
+        // tier 1 failed: the mapped port goes now, while the knock still runs
+        assert_eq!(dials(&r.step(Input::DialDone { addr: a("1.2.3.4:5"), ok: false }, 10)), vec![(a("9.9.9.9:7"), Tier::MappedUnverified)]);
+        assert!(r.step(Input::DialDone { addr: a("9.9.9.9:7"), ok: false }, 20).is_empty());
+        // the round fails only when the knock is done too
+        assert!(r.step(Input::Tick, 30_000).is_empty());
+        r.step(Input::DialDone { addr: a("9.9.9.9:6"), ok: false }, 35_000);
+        assert!(r.step(Input::Tick, 35_000 + 29_000).is_empty());
+        assert_eq!(r.step(Input::Tick, 35_000 + 30_000).len(), 2);
+    }
+
+    #[test]
+    fn a_knock_alone_is_a_round() {
+        let mut r = Race::new();
+        let o = r.step(Input::Candidates(Candidates { reflexive: vec![a("9.9.9.9:6")], ..Default::default() }), 0);
+        assert_eq!(dials(&o), vec![(a("9.9.9.9:6"), Tier::Knock)]);
+        r.step(Input::DialDone { addr: a("9.9.9.9:6"), ok: true }, 5_000);
+        assert!(r.linked());
     }
 
     #[test]

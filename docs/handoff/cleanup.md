@@ -55,6 +55,7 @@ The M4 spike and tests create UDP port mappings (UPnP IGD, PCP or NAT-PMP) descr
 - **Checked again before the phone left (2026-12-01):** only files that are not ours remain in `/data/local/tmp`; `wifi_on` 1, `auto_wifi` 1, `stay_on_while_plugged_in` 0.
 - M4 C2 refusal p95 run (implementor, 2026-12-01): `/data/local/tmp/hp-cli-m4-on`, `hp-cli-m4-off`, data dir `hp-pcphone-data`. All removed after the run (checked with `ls`). No settings changed.
 - **OUTSTANDING:** M4 C2 internet-path runs (implementor, 2026-12-01): `/data/local/tmp/hp-cli-m4-net` and the data dir `hp-internet-data` are still on the phone, because it was unplugged mid-run. Remove when it is back: `adb shell rm -rf /data/local/tmp/hp-cli-m4-net /data/local/tmp/hp-internet-data`, then check with `ls`.
+- Gym test (M4 C2, when run): `/data/local/tmp/hp-gym` (removed by `tools/phone/gym/collect.py`), and, with `--doze-whitelist`, the Doze whitelist entry `com.android.shell` (removed and checked by `collect.py`; by hand: `adb shell dumpsys deviceidle whitelist -com.android.shell`). Not yet run.
 - Notifications posted by `tools/live/say.sh` (tags `hushpeer-*`). They are harmless; dismiss them.
 
 ## Other

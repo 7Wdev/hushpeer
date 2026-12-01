@@ -9,7 +9,8 @@ Usage:
   internet.py <pc hp-cli.exe> <work dir> pc <n>                       two nodes on this PC
   internet.py <pc hp-cli.exe> <work dir> <adb serial> <n> <phone bin>   PC <-> phone
 
-Env: TRACE_DIR (default: the work dir) receives a.trace and b.trace (HP_NODE_TRACE: stages and
+Env: EXTRA (phase-2 flags added to both nodes, e.g. "--no-portmap" to leave only the knock);
+TRACE_DIR (default: the work dir) receives a.trace and b.trace (HP_NODE_TRACE: stages and
 counts only). Port mappings are removed by each node at shutdown ("net: Unmapped" in the traces).
 """
 import json, os, queue, subprocess, sys, threading, time
@@ -80,8 +81,13 @@ def argv(name, extra):
 if mode != "pc":
     subprocess.run(["adb", "-s", mode, "shell", f"rm -rf {PH_DIR}"], env=env)
 
-# phase 1: contact over a direct link
-if mode == "pc":
+# phase 1: contact over a direct link, or (INVITE_NET=1) over the internet only: a single-use
+# invite found through its invite_knock on the DHT (M4 §6.2)
+inet_invite = os.environ.get("INVITE_NET") == "1"
+if inet_invite:
+    a = Node("a", argv("a", ["--no-discovery", "--internet"]), "p1")
+    b = Node("b", argv("b", ["--no-discovery", "--internet"]), "p1")
+elif mode == "pc":
     a = Node("a", argv("a", ["--no-discovery", "--port", "47511"]), "p1")
     b = Node("b", argv("b", ["--no-discovery", "--port", "47512", "--peer", "127.0.0.1:47511"]), "p1")
 else:
@@ -93,17 +99,19 @@ a.wait("AccountReady", 60); b.wait("AccountReady", 120)
 a.send({"cmd": "CreateInvite", "reusable": False})
 link = a.wait("InviteCreated", 30)["link"]
 b.send({"cmd": "OpenInvite", "link": link})
+tj = time.time()
 cb = b.wait("ContactAdded", 300)["conv"]
 ca = a.wait("ContactAdded", 300)["conv"]
-log("phase 1: contact made over a direct link")
-time.sleep(3)  # let the address key sets settle
+log(f"phase 1: contact made {'over the internet (invite knock)' if inet_invite else 'over a direct link'}, {time.time()-tj:.1f} s after OpenInvite")
+time.sleep(10)  # let the address key sets and manifests arrive (the joiner gets the manifest last)
 a.stop(); b.stop()
 log("phase 1: both stopped")
 
 # phase 2: internet only
 tr = time.time()
-a = Node("a", argv("a", ["--no-discovery", "--internet"]), "p2")
-b = Node("b", argv("b", ["--no-discovery", "--internet"]), "p2")
+extra = os.environ.get("EXTRA", "").split()
+a = Node("a", argv("a", ["--no-discovery", "--internet"] + extra), "p2")
+b = Node("b", argv("b", ["--no-discovery", "--internet"] + extra), "p2")
 a.wait("Started", 30); b.wait("Started", 60)
 log("phase 2: both started with --internet --no-discovery")
 up = lambda v: v.get("lan_links", 0) >= 1
