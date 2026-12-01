@@ -7,6 +7,7 @@ publish = false
 
 # Throw-away spike S7 (docs/briefs/S7-pq-diversity.md); outside the workspace.
 [workspace]
+exclude = ["hqc-kem-ct"]
 
 [dependencies]
 hqc-kem = "=0.1.0-rc.0"
@@ -19,3 +20,7 @@ rand = "0.10"
 [profile.release]
 opt-level = 3
 debug = false
+
+# Constant-time patch of S7 §8 (spike review): uncomment to link the patched copy.
+# [patch.crates-io]
+# hqc-kem = { path = "hqc-kem-ct" }

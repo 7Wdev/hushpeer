@@ -88,6 +88,14 @@ fn main() {
     let b = Duration::from_millis(if quick { 300 } else { 2000 });
     let slow_min = if quick { 3 } else { 11 };
 
+    let hqc_only = std::env::args().any(|a| a == "--hqc");
+    if hqc_only {
+        println!("== HQC only (hqc-kem as linked)");
+        hqc!("HQC-128", hqc_kem::Hqc128, b);
+        hqc!("HQC-192", hqc_kem::Hqc192, b);
+        hqc!("HQC-256", hqc_kem::Hqc256, b);
+        return;
+    }
     println!("== baseline: libcrux 0.0.12 (portable/auto as built)");
     {
         use libcrux_ml_kem::mlkem768;
