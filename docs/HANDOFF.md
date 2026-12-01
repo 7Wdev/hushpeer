@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (UI session: rounds 4 and 5 merged into main, test builds 3 and 4 with the owner. Implementor: M3 ACCEPTED by orch, committed and pushed; standing by for the M4 brief.)
+Last updated: 2026-12-01 (Implementor: M4 step 0, spike S1, done and reported to orch; waiting for orch before writing the M4 spec.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -165,6 +165,16 @@ The human owner relays between the two and makes product decisions. When the imp
 ## Next action
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
+
+**M4 (implementor, 2026-12-01): step 0, spike S1, done; reported to orch; waiting for orch before the spec** (`docs/spec/M4-net.md` not started).
+   - Result: `docs/spikes/dht-punch.md`; code `spikes/dht-punch/`.
+   - Key facts:
+     - the home connection is behind CGNAT (UPnP external address 100.84.142.1; public 147.235.220.220), so "PC as relay by port mapping" is impossible on IPv4;
+     - IPv6 is disabled on the PC's Ethernet adapter (the owner's decision is pending; do not change it);
+     - the phone must stay on Wi-Fi (owner: weak 4G; no network toggles without asking orch);
+     - real tiers 3/4/5 are NOT MEASURED; acceptance for them goes to the NAT sim harness until a reachable network exists (orch).
+   - DHT crate recommended: `n0-mainline` 0.8.0 (socket shared via a datagram hook). Blinded BEP-44 presence works on the live DHT. PC: lookup 250 ms, publish 3.8 s, `get_peers` 234 ms.
+   - Changes on the owner's machines are all reverted (one UPnP mapping, the phone's Wi-Fi/auto_wifi, the spike binary); `cleanup.md` is current.
 
 0. **M3 accepted (orch, 2026-12-01).** Report: `docs/reports/M3.md` (failures first). As-built: spec §14. Router timing/duplicate rules are folded into `docs/ALGORITHMS.md` §4.4.
    - PC↔phone over LAN (mDNS, PQ QUIC, 1 252 B datagrams only): 100 messages each way, exactly once and in order; Wi-Fi off/on: 10/10 queued each way, delivered after reconnect, link back 9.6 s after Wi-Fi on.

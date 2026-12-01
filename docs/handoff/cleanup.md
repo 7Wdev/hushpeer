@@ -27,12 +27,24 @@ Remove them all (elevated PowerShell):
 Get-NetFirewallRule -PolicyStore PersistentStore -Direction Inbound | Where-Object { ($_ | Get-NetFirewallApplicationFilter).Program -like 'D:\git-repos\hushpeer\*' } | Remove-NetFirewallRule
 ```
 
+## Home router (10.0.0.138): port mappings
+
+The M4 spike and tests create UDP port mappings (UPnP IGD, PCP or NAT-PMP) described `hushpeer-spike-s1` or `hushpeer-*`. Each run removes its own mapping and checks; anything left is listed here until it is gone.
+
+- 2026-12-01, spike S1 `portmap`: one UPnP UDP mapping (port 55743 → 10.0.0.38:55743, lease 3600 s), removed by the same run. Listing afterwards: 0 `hushpeer` entries. Nothing outstanding. (NAT-PMP and PCP: no answer; nothing created.)
+
+## PC: IPv6 on the Ethernet adapter
+
+- Enabled by orch on 2026-12-01, with the owner's approval (M4: the PC as an IPv6 relay). It was disabled before. To revert, in an elevated PowerShell: `Disable-NetAdapterBinding -Name "Ethernet 2" -ComponentID ms_tcpip6`. The owner may prefer to keep it on, since it is the Windows default.
+
 ## Phone (Galaxy S25 Ultra)
 
 - Files under `/data/local/tmp/` (hp-cli, its data directories, and the logs). Each agent removes its own after each session. Check with `adb shell ls /data/local/tmp`.
   - Implementor, M3: all removed on 2026-12-01 (`hp-cli-m3`, `lan_test-m3`, `hpm3-data/`, `hpw-*`, `hpsu-*`); checked with `ls`.
 - Stay awake: the M3 Wi-Fi test set `svc power stayon true` during the run; restored to 0 (the value before) on 2026-12-01 and checked with `settings get global stay_on_while_plugged_in`.
 - Wireless debugging: turned on by the owner. Turn it off when done.
+- Wi-Fi and Samsung "auto turn on Wi-Fi": switched off by the implementor during spike S1 on 2026-12-01, then **restored on the owner's instruction** the same day (`wifi_on` 1, `auto_wifi` 1, both checked). No phone network toggles without asking the orchestrator first.
+- M4 files under `/data/local/tmp/`: `dht-punch-s1` (spike S1), removed on 2026-12-01 (checked with `ls`).
 - Notifications posted by `tools/live/say.sh` (tags `hushpeer-*`). They are harmless; dismiss them.
 
 ## Other
