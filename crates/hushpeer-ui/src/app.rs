@@ -6,12 +6,13 @@ use crate::call_ui::{render_minimized_call_bar, render_voice_call_overlay};
 use crate::camera_ui::{CameraCaptureState, render_camera_overlay, write_live_snapshot_png};
 use crate::dialogs::{
     render_add_contacts_dialog, render_forward_message_dialog, render_invite_link_dialog,
-    render_new_chat_dialog, render_read_receipts_dialog, render_settings_dialog,
+    render_new_chat_dialog, render_read_receipts_dialog,
 };
 use crate::frame_pace;
 use crate::info_drawer::render_info_drawer;
 use crate::lru_strings::SharedStringCache;
 use crate::media_lightbox::render_media_lightbox_overlay;
+use crate::settings_page::render_settings_page;
 use crate::sidebar::{render_chat_context_menu_overlay, render_sidebar};
 use crate::theme_state::{FEATURED_WORLDS, ThemeController};
 use crate::timeline::render_timeline_pane;
@@ -44,11 +45,17 @@ pub fn voice_speed_label(idx: usize) -> &'static str {
     }
 }
 
-const REPLY_VARIATIONS: [&str; 4] = [
-    "Haha love that energy!! 🙌",
-    "Wait till you see the encore clip I got 🎬",
-    "Absolute keeper honestly 📸",
-    "Hop on voice whenever you're free 🎧",
+const REPLY_VARIATIONS: [&str; 10] = [
+    "Haha honestly same, love that vibe 🙌",
+    "For real!! Let's definitely do that soon ☕",
+    "No way 😂 tell me everything later",
+    "Sounds super chill, I'm totally down ✨",
+    "Wait that's actually such a good idea",
+    "Just put some music on and relaxing now 🎧",
+    "Haha I needed to hear that today tbh",
+    "Count me in! Just say when 🌙",
+    "So good!! Catch up properly tonight?",
+    "Vibes are immaculate today ngl 😌",
 ];
 
 #[derive(Clone, Debug)]
@@ -410,6 +417,8 @@ pub struct HushpeerApp {
     pub smooth_scroll: SmoothScrollState,
     pub sidebar_smooth_scroll: SmoothScrollState,
     pub info_drawer_smooth_scroll: SmoothScrollState,
+    pub settings_smooth_scroll: SmoothScrollState,
+    pub composer_bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub last_timeline_pads: (f32, f32),
     pub sidebar_scroll: ScrollHandle,
     pub sidebar_last_sel_y: f32,
@@ -444,6 +453,10 @@ pub struct HushpeerApp {
     pub constellation_anim_started: Option<Instant>,
     pub featured_world_idx: usize,
     pub auto_reply_enabled: bool,
+    pub sound_notifications: bool,
+    pub desktop_notifications: bool,
+    pub read_receipts_enabled: bool,
+    pub typing_indicators_enabled: bool,
     pub reply_variation_step: usize,
 }
 
@@ -639,6 +652,8 @@ impl HushpeerApp {
             smooth_scroll: SmoothScrollState::default(),
             sidebar_smooth_scroll: SmoothScrollState::default(),
             info_drawer_smooth_scroll: SmoothScrollState::default(),
+            settings_smooth_scroll: SmoothScrollState::default(),
+            composer_bar_bounds: Rc::new(Cell::new(None)),
             last_timeline_pads: (0.0, 0.0),
             sidebar_scroll: ScrollHandle::new(),
             sidebar_last_sel_y: 28.0,
@@ -665,6 +680,10 @@ impl HushpeerApp {
             constellation_anim_started: None,
             featured_world_idx: 0,
             auto_reply_enabled: true,
+            sound_notifications: true,
+            desktop_notifications: true,
+            read_receipts_enabled: true,
+            typing_indicators_enabled: true,
             reply_variation_step: 0,
         }
     }
@@ -2019,11 +2038,11 @@ impl HushpeerApp {
                     this.reply_variation_step = step.wrapping_add(1);
 
                     let reply_text = if is_media {
-                        "Received cleanly! Looks awesome on my screen 🔥"
+                        "Aww love that!! Looks so good ✨"
                     } else if reply_seed.to_lowercase().contains("photo")
                         || reply_seed.to_lowercase().contains("video")
                     {
-                        "Uploading the full-res clips right now!"
+                        "Sending over the pics right now 📸"
                     } else {
                         REPLY_VARIATIONS[step % REPLY_VARIATIONS.len()]
                     };
@@ -2202,6 +2221,20 @@ impl HushpeerApp {
     pub fn step_info_drawer_smooth_scroll(&mut self, window: &mut Window, cx: &Context<Self>) {
         self.info_drawer_smooth_scroll
             .step_scroll_handle(&self.info_drawer_scroll, window, cx);
+    }
+
+    pub fn enqueue_settings_scroll(
+        &mut self,
+        delta: ScrollDelta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_smooth_scroll.enqueue(delta, window, cx);
+    }
+
+    pub fn step_settings_smooth_scroll(&mut self, window: &mut Window, cx: &Context<Self>) {
+        self.settings_smooth_scroll
+            .step_scroll_handle(&self.settings_scroll, window, cx);
     }
 
     /// Advances smooth chat scrolling by exact wall-clock `dt` on every native display VSync frame
@@ -2648,11 +2681,14 @@ impl HushpeerApp {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn render_desktop_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let active_title: SharedString = self
-            .store
-            .conv(self.active_conv)
-            .map(|c| c.title.clone().into())
-            .unwrap_or_else(|| "Hushpeer".into());
+        let active_title: SharedString = if self.settings_dialog_open {
+            "Settings".into()
+        } else {
+            self.store
+                .conv(self.active_conv)
+                .map(|c| c.title.clone().into())
+                .unwrap_or_else(|| "Hushpeer".into())
+        };
         let is_dark = self.theme.mode == ThemeMode::Dark;
         let mode_symbol = if is_dark {
             Symbol::named("light_mode").unwrap_or(Symbol::AUTO_AWESOME)
@@ -3293,6 +3329,8 @@ impl Render for HushpeerApp {
                             this.emoji_picker_open = false;
                             this.media_tray_open = false;
                             this.voice_recording = None;
+                        } else if this.settings_dialog_open {
+                            this.settings_dialog_open = false;
                         } else if this.show_info_drawer {
                             this.show_info_drawer = false;
                         } else if this.mobile_in_chat {
@@ -3305,86 +3343,121 @@ impl Render for HushpeerApp {
             {
                 compact_root = compact_root.child(self.render_desktop_title_bar(cx));
             }
+            let compact_body: AnyElement = if self.settings_dialog_open {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(render_settings_page(self, true, window, cx)),
+                    )
+                    .child(
+                        NavigationBar::new("mobile-nav-bar-settings", "Navigation")
+                            .items(nav_items.clone())
+                            .selected(selected_nav)
+                            .on_change(cx.listener(|this, val: &SharedString, _, cx| {
+                                if val.as_ref() == "settings" {
+                                    this.settings_dialog_open = true;
+                                } else {
+                                    this.settings_dialog_open = false;
+                                    this.nav_tab = match val.as_ref() {
+                                        "direct" => "direct",
+                                        "groups" => "groups",
+                                        _ => "all",
+                                    };
+                                    this.mobile_in_chat = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    // Layer 1: Chats Menu + Bottom NavigationBar as one flush full-height screen
+                    .when_some(list_el, |stage, el| {
+                        let shift_x = -vp_w * 0.24 * chat_t.clamp(0.0, 1.15);
+                        stage.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(shift_x))
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .opacity((1.0 - 0.42 * chat_a).clamp(0.0, 1.0))
+                                .child(div().flex_1().min_h_0().w_full().child(el))
+                                .child(
+                                    NavigationBar::new("mobile-nav-bar", "Navigation")
+                                        .items(nav_items.clone())
+                                        .selected(selected_nav)
+                                        .on_change(cx.listener(
+                                            |this, val: &SharedString, _, cx| {
+                                                if val.as_ref() == "settings" {
+                                                    this.settings_dialog_open = true;
+                                                } else {
+                                                    this.settings_dialog_open = false;
+                                                    this.nav_tab = match val.as_ref() {
+                                                        "direct" => "direct",
+                                                        "groups" => "groups",
+                                                        _ => "all",
+                                                    };
+                                                    this.mobile_in_chat = false;
+                                                }
+                                                cx.notify();
+                                            },
+                                        )),
+                                ),
+                        )
+                    })
+                    // Layer 2: Active Chat (pure horizontal right -> left slide at constant full height!)
+                    .when_some(chat_el, |stage, el| {
+                        let enter_x = vp_w * (1.0 - chat_t);
+                        let shift_info = -vp_w * 0.20 * info_t.clamp(0.0, 1.15);
+                        let x = enter_x + shift_info;
+                        let moving = chat_t < 0.99 || info_t > 0.01;
+                        stage.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(x))
+                                .w_full()
+                                .opacity((1.0 - 0.35 * info_a).clamp(0.0, 1.0))
+                                .when(moving, |d| d.shadow(elevation::level(4)))
+                                .child(el),
+                        )
+                    })
+                    // Layer 3: Conversation Info (pure horizontal right -> left slide over active chat)
+                    .when_some(info_el, |stage, el| {
+                        let x = vp_w * (1.0 - info_t);
+                        stage.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(x))
+                                .w_full()
+                                .shadow(elevation::level(4))
+                                .child(el),
+                        )
+                    })
+                    .into_any_element()
+            };
             return compact_root
                 .children(render_minimized_call_bar(self, cx))
-                // Constant-Height Spring Stage: Pure horizontal Left <-> Right slide (zero vertical shift!)
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_hidden()
-                        // Layer 1: Chats Menu + Bottom NavigationBar as one flush full-height screen
-                        .when_some(list_el, |stage, el| {
-                            let shift_x = -vp_w * 0.24 * chat_t.clamp(0.0, 1.15);
-                            stage.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(px(shift_x))
-                                    .w_full()
-                                    .flex()
-                                    .flex_col()
-                                    .opacity((1.0 - 0.42 * chat_a).clamp(0.0, 1.0))
-                                    .child(div().flex_1().min_h_0().w_full().child(el))
-                                    .child(
-                                        NavigationBar::new("mobile-nav-bar", "Navigation")
-                                            .items(nav_items.clone())
-                                            .selected(selected_nav)
-                                            .on_change(cx.listener(
-                                                |this, val: &SharedString, _, cx| {
-                                                    if val.as_ref() == "settings" {
-                                                        this.settings_dialog_open = true;
-                                                    } else {
-                                                        this.settings_dialog_open = false;
-                                                        this.nav_tab = match val.as_ref() {
-                                                            "direct" => "direct",
-                                                            "groups" => "groups",
-                                                            _ => "all",
-                                                        };
-                                                        this.mobile_in_chat = false;
-                                                    }
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    ),
-                            )
-                        })
-                        // Layer 2: Active Chat (pure horizontal right -> left slide at constant full height!)
-                        .when_some(chat_el, |stage, el| {
-                            let enter_x = vp_w * (1.0 - chat_t);
-                            let shift_info = -vp_w * 0.20 * info_t.clamp(0.0, 1.15);
-                            let x = enter_x + shift_info;
-                            let moving = chat_t < 0.99 || info_t > 0.01;
-                            stage.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(px(x))
-                                    .w_full()
-                                    .opacity((1.0 - 0.35 * info_a).clamp(0.0, 1.0))
-                                    .when(moving, |d| d.shadow(elevation::level(4)))
-                                    .child(el),
-                            )
-                        })
-                        // Layer 3: Conversation Info (pure horizontal right -> left slide over active chat)
-                        .when_some(info_el, |stage, el| {
-                            let x = vp_w * (1.0 - info_t);
-                            stage.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(px(x))
-                                    .w_full()
-                                    .shadow(elevation::level(4))
-                                    .child(el),
-                            )
-                        }),
-                )
+                .child(compact_body)
                 .children(render_chat_context_menu_overlay(self, window, cx))
                 .children(render_voice_call_overlay(self, window, cx))
                 .children(render_camera_overlay(self, window, cx))
@@ -3394,7 +3467,6 @@ impl Render for HushpeerApp {
                 .child(render_add_contacts_dialog(self, cx))
                 .child(render_forward_message_dialog(self, window, cx))
                 .child(render_read_receipts_dialog(self, cx))
-                .child(render_settings_dialog(self, window, cx))
                 .children(self.drag_capture_guard(cx))
                 .into_any_element();
         }
@@ -3542,6 +3614,11 @@ impl Render for HushpeerApp {
                             return;
                         }
                     }
+                    if this.settings_dialog_open {
+                        this.settings_dialog_open = false;
+                        cx.notify();
+                        return;
+                    }
                     if this.in_chat_search_open {
                         this.close_in_chat_search(window, cx);
                         return;
@@ -3581,17 +3658,17 @@ impl Render for HushpeerApp {
             root = root.child(self.render_desktop_title_bar(cx));
         }
 
-        root.children(render_minimized_call_bar(self, cx)).child(
+        let main_workspace: AnyElement = if self.settings_dialog_open {
+            render_settings_page(self, false, window, cx)
+        } else {
             div()
                 .relative()
                 .flex()
                 .flex_row()
                 .flex_1()
+                .min_w_0()
+                .h_full()
                 .min_h_0()
-                .w_full()
-                .pr(px(8.0))
-                .pb(px(8.0))
-                .child(rail)
                 .child(
                     div()
                         .flex()
@@ -3672,7 +3749,22 @@ impl Render for HushpeerApp {
                                     .child(render_info_drawer(self, false, window, cx)),
                             ),
                     )
-                }),
+                })
+                .into_any_element()
+        };
+
+        root.children(render_minimized_call_bar(self, cx)).child(
+            div()
+                .relative()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .pr(px(8.0))
+                .pb(px(8.0))
+                .child(rail)
+                .child(main_workspace),
         )
         .children(render_chat_context_menu_overlay(self, window, cx))
         .children(render_voice_call_overlay(self, window, cx))
@@ -3683,7 +3775,6 @@ impl Render for HushpeerApp {
         .child(render_add_contacts_dialog(self, cx))
         .child(render_forward_message_dialog(self, window, cx))
         .child(render_read_receipts_dialog(self, cx))
-        .child(render_settings_dialog(self, window, cx))
         .children(self.drag_capture_guard(cx))
         .children(self.perf_probe())
         .into_any_element()

@@ -27,7 +27,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
             initials: "AX".into(),
             tone_slot: 0,
             online: true,
-            status_text: "Building with GPUI".into(),
+            status_text: "Listening to lo-fi ☕".into(),
         },
         User {
             id: jasmine,
@@ -36,7 +36,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
             initials: "JK".into(),
             tone_slot: 1,
             online: true,
-            status_text: "Making shared albums".into(),
+            status_text: "Making shared albums 📸".into(),
         },
         User {
             id: mia,
@@ -45,7 +45,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
             initials: "MR".into(),
             tone_slot: 2,
             online: true,
-            status_text: "At the indie venue".into(),
+            status_text: "At the coffee shop".into(),
         },
         User {
             id: elena,
@@ -54,7 +54,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
             initials: "EV".into(),
             tone_slot: 1,
             online: true,
-            status_text: "Motion & M3 Expressive".into(),
+            status_text: "Weekend hikes & iced matcha 🍵".into(),
         },
         User {
             id: marcus,
@@ -63,7 +63,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
             initials: "MC".into(),
             tone_slot: 2,
             online: true,
-            status_text: "Vulkan / wgpu renderer".into(),
+            status_text: "Cooking pasta tonight 🍝".into(),
         },
         User {
             id: aria,
@@ -81,7 +81,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
             initials: "DB".into(),
             tone_slot: 4,
             online: true,
-            status_text: "Android NDK & iOS Metal".into(),
+            status_text: "Out for a run 🏃".into(),
         },
         User {
             id: leo,
@@ -90,7 +90,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
             initials: "LO".into(),
             tone_slot: 4,
             online: true,
-            status_text: "Synth & vinyl night".into(),
+            status_text: "Vinyl & chill night 🎧".into(),
         },
         User {
             id: sam,
@@ -99,7 +99,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
             initials: "SK".into(),
             tone_slot: 5,
             online: false,
-            status_text: "In a studio session".into(),
+            status_text: "In a jam session 🎸".into(),
         },
     ];
 
@@ -367,7 +367,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     let m1 = store.append_message(
         elena_cid,
         elena,
-        "Just reviewed the new Material 3 Expressive spring curves.",
+        "Hey! Just got back from that little bakery downtown 🥐",
         MsgKind::Regular,
         None,
         DeliveryState::Read,
@@ -377,7 +377,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         elena_cid,
         elena,
-        "The Cookie9Sided + Sunny avatar constellation on top feels so alive!",
+        "Their pistachio croissant is unreal, saved you one if you're around later",
         MsgKind::Regular,
         None,
         DeliveryState::Read,
@@ -387,7 +387,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         elena_cid,
         me,
-        "Yes! Hop on a quick voice call whenever you're free 🎧",
+        "No way, I'll swing by in 20!! Putting the kettle on ☕",
         MsgKind::Regular,
         m1,
         DeliveryState::Read,
@@ -411,10 +411,10 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     );
     let (elena_p_kind, elena_p_payload) = AttachmentData::Photo {
         path: String::new(),
-        name: "M3E_Spring_Sheet.png".into(),
+        name: "Sunset_Boardwalk.jpg".into(),
         size_label: "1.2 MB".into(),
     }
-    .encode("Expressive spring damping tokens");
+    .encode("Golden hour walk by the water earlier ✨");
     store.append_message(
         elena_cid,
         elena,
@@ -428,7 +428,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         elena_cid,
         elena,
-        "Want to try all 20 md3.io color themes across Windows, Linux, and Android?",
+        "Also are we still on for grabbing tacos on Friday?",
         MsgKind::Regular,
         None,
         DeliveryState::Read,
@@ -436,13 +436,13 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         wrap_width_px,
     );
 
-    // 3. Group: #gpui-expressive-design
-    let design_cid = store.alloc_conv_id();
+    // 3. Group: Weekend Roadtrip
+    let roadtrip_cid = store.alloc_conv_id();
     store.convs.push(Conversation {
-        id: design_cid,
-        title: "#gpui-expressive-design".into(),
+        id: roadtrip_cid,
+        title: "Weekend Roadtrip".into(),
         kind: ConvKind::Group {
-            description: "Unified GPUI + Material 3 Expressive shapes, typography & adaptive panes".into(),
+            description: "Coast highway playlist, coffee stops & cabin plans 🚗🌊".into(),
             members: vec![
                 (me, GroupRole::Owner),
                 (elena, GroupRole::Admin),
@@ -469,9 +469,9 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         draft: String::new(),
     });
     let pin_m = store.append_message(
-        design_cid,
+        roadtrip_cid,
         elena,
-        "v0.4.0 shapes + spring theme transitions are wired into our single shared hushpeer-ui crate.",
+        "Booked the cabin by the coast for Saturday! Check-in is at 2pm and there's a firepit outside 🏕️",
         MsgKind::Regular,
         None,
         DeliveryState::Read,
@@ -479,12 +479,12 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         wrap_width_px,
     );
     if let Some(pm) = pin_m {
-        store.toggle_pin_message(design_cid, pm);
+        store.toggle_pin_message(roadtrip_cid, pm);
     }
     store.append_message(
-        design_cid,
+        roadtrip_cid,
         marcus,
-        "Group voice calls + 2x voice note playback speed are feeling super crisp 🔥",
+        "I'm bringing the portable speaker and way too many snacks for the drive 🔥",
         MsgKind::Regular,
         None,
         DeliveryState::Read,
@@ -492,9 +492,9 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         wrap_width_px,
     );
     store.append_message(
-        design_cid,
+        roadtrip_cid,
         me,
-        "BOOM",
+        "ROADTRIP!",
         MsgKind::FunkyWave,
         None,
         DeliveryState::Read,
@@ -530,7 +530,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         marcus_cid,
         marcus,
-        "The O(log N) prefix-sum virtualizer slices 100k messages in under 50 nanoseconds.",
+        "Just tried that new ramen spot on 5th, the spicy miso broth hits different 🍜",
         MsgKind::Regular,
         None,
         DeliveryState::Read,
@@ -540,7 +540,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         marcus_cid,
         me,
-        "24 bytes per CompactMessage + zero per-message heap allocations.",
+        "Adding it to the list immediately, we have to go this week",
         MsgKind::Regular,
         None,
         DeliveryState::Delivered,
@@ -548,13 +548,13 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         wrap_width_px,
     );
 
-    // 5. Group: #rust-mobile-ndk
-    let mobile_cid = store.alloc_conv_id();
+    // 5. Group: Friday Movie Night
+    let movie_cid = store.alloc_conv_id();
     store.convs.push(Conversation {
-        id: mobile_cid,
-        title: "#rust-mobile-ndk".into(),
+        id: movie_cid,
+        title: "Friday Movie Night".into(),
         kind: ConvKind::Group {
-            description: "Android Vulkan (arm64-v8a), Linux Wayland/X11, Windows, macOS & iOS Metal".into(),
+            description: "Popcorn, late-night movies & zero spoilers 🎬🍿".into(),
             members: vec![
                 (me, GroupRole::Owner),
                 (devon, GroupRole::Admin),
@@ -580,9 +580,9 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         draft: String::new(),
     });
     store.append_message(
-        mobile_cid,
+        movie_cid,
         devon,
-        "GpuiInputActivity gives us full multistage IME composition on Android with Vulkan rendering.",
+        "Are we watching Dune tonight or going with a chill comedy?",
         MsgKind::Regular,
         None,
         DeliveryState::Read,
@@ -590,9 +590,9 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         wrap_width_px,
     );
     store.append_message(
-        mobile_cid,
+        movie_cid,
         sam,
-        "And XcodeGen + AppDelegate.swift targets aarch64-apple-ios on Metal.",
+        "Down for whatever as long as we order pizza before 8 🍕",
         MsgKind::Regular,
         None,
         DeliveryState::Read,
@@ -600,13 +600,13 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         wrap_width_px,
     );
 
-    // 6. Group: #gpu-systems-bench (50k History) — Pre-seeded with 50,000 messages!
-    let bench_cid = store.alloc_conv_id();
+    // 6. Group: College Crew (long chat history — 50,000 messages pre-seeded)
+    let crew_cid = store.alloc_conv_id();
     store.convs.push(Conversation {
-        id: bench_cid,
-        title: "#gpu-systems-bench (50k)".into(),
+        id: crew_cid,
+        title: "College Crew".into(),
         kind: ConvKind::Group {
-            description: "50,000-message live GPU virtualization & low-RAM benchmark timeline".into(),
+            description: "Years of group chat memories, coffee runs & weekend plans".into(),
             members: vec![
                 (me, GroupRole::Owner),
                 (marcus, GroupRole::Admin),
@@ -632,18 +632,18 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
         user_created: false,
         draft: String::new(),
     });
-    store.inject_stress_messages(bench_cid, 50_000, wrap_width_px);
+    store.inject_stress_messages(crew_cid, 50_000, wrap_width_px);
     store.append_message(
-        bench_cid,
+        crew_cid,
         marcus,
-        "50,000 messages loaded into contiguous TextArena — scroll at native display Hz or inject +50k more!",
+        "Can't believe this group chat goes all the way back to freshman year 😂",
         MsgKind::Regular,
         None,
         DeliveryState::Read,
         false,
         wrap_width_px,
     );
-    store.mark_read(bench_cid);
+    store.mark_read(crew_cid);
 
     // 7. Direct Chat: Aria Patel
     let aria_cid = store.alloc_conv_id();
@@ -673,7 +673,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         aria_cid,
         aria,
-        "Loved the Obsidian Lavender + Forest Mint theme presets!",
+        "Just finished that book you recommended, the ending had me speechless 📚✨",
         MsgKind::Regular,
         None,
         DeliveryState::Read,
@@ -709,7 +709,7 @@ pub fn create_seeded_store(wrap_width_px: f32) -> ChatStore {
     store.append_message(
         devon_cid,
         devon,
-        "Stripped release profile keeps binary compact with zero SQLite bloat.",
+        "Morning! Heading out for a trail run, catch up with you this afternoon 🌲",
         MsgKind::Regular,
         None,
         DeliveryState::Read,

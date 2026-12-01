@@ -2508,18 +2508,18 @@ impl ChatStore {
             return;
         }
         const SNIPPETS: [&str; 12] = [
-            "GPUI quad batching kept frame time under 1.8 ms on Vulkan.",
-            "PrefixHeightIndex partition_point sliced 50k rows in 42 ns.",
-            "Material 3 Expressive chained corners look super crisp on OLED.",
+            "Anyone up for iced coffee after work today?",
+            "Just got home, today was such a long one 😮‍💨",
+            "Wait that song has been stuck in my head all morning",
             "NICE",
-            "Contiguous TextArena uses zero per-message heap allocations!",
-            "Memory footprint stays tiny even past 100,000 messages.",
-            "Did you test the search scanner on 100k history? Sub-2 ms!",
-            "BOOM",
-            "Sharing the updated adaptive rail + bottom bar layout PR.",
-            "Vulkan swapchain + DirectWrite glyphs are buttery smooth.",
-            "let slice = index.visible_range(scroll_y, viewport_h, 6);",
-            "EPIC!",
+            "Sending good vibes for the weekend everyone ✨",
+            "Who's down for late-night tacos or burgers?",
+            "That sunset sky looked unreal outside my window",
+            "VIBE",
+            "Let's plan a chill picnic at the park on Sunday 🧺",
+            "Grabbing extra coffee and snacks on the way over right now.",
+            "Just put on a lo-fi playlist and finally relaxing 🎧",
+            "CHILL!",
         ];
 
         let Some(c_idx) = self.conv_index(conv_id) else {

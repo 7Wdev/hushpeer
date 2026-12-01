@@ -309,12 +309,14 @@ pub fn render_timeline_pane(
         && app.context_menu.is_none()
         && app.chat_context_menu.is_none()
         && app.camera_capture.is_none()
+        && app.media_lightbox.is_none()
         && !(app.show_info_drawer && !drawer_inline)
         && !app.settings_dialog_open
         && !app.new_chat_dialog_open
         && app.active_call.as_ref().is_none_or(|c| c.minimized);
     let view_wheel = cx.entity();
     let view_sb_cancel = cx.entity();
+    let composer_bounds_wheel = app.composer_bar_bounds.clone();
 
     let timeline_viewport = div()
         .relative()
@@ -324,6 +326,8 @@ pub fn render_timeline_pane(
         .overflow_hidden()
         .child(message_list)
         // Capture-phase wheel/trackpad smooth-scroll interceptor (zero hitbox blocking!)
+        // Yields whenever the pointer is hovering inside the floating composer bar so
+        // scrolling over the text box scrolls the input instead of the chat behind it.
         .child(
             div()
                 .absolute()
@@ -336,9 +340,11 @@ pub fn render_timeline_pane(
                                 return;
                             }
                             let vw = view_wheel.clone();
+                            let cb = composer_bounds_wheel.clone();
                             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                                 if phase == DispatchPhase::Capture
                                     && bounds.contains(&event.position)
+                                    && !cb.get().is_some_and(|b| b.contains(&event.position))
                                 {
                                     cx.stop_propagation();
                                     vw.update(cx, |this, cx| {
