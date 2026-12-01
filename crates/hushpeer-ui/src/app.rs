@@ -340,6 +340,7 @@ pub struct HushpeerApp {
     pub info_drawer_smooth_scroll: SmoothScrollState,
     pub last_timeline_pads: (f32, f32),
     pub sidebar_scroll: ScrollHandle,
+    pub sidebar_last_sel_y: f32,
     pub info_drawer_scroll: ScrollHandle,
     pub string_cache: SharedStringCache,
     /// (conversation, message count) the writing-direction prior was last computed for.
@@ -566,6 +567,7 @@ impl HushpeerApp {
             info_drawer_smooth_scroll: SmoothScrollState::default(),
             last_timeline_pads: (0.0, 0.0),
             sidebar_scroll: ScrollHandle::new(),
+            sidebar_last_sel_y: 28.0,
             info_drawer_scroll: ScrollHandle::new(),
             string_cache: SharedStringCache::with_default_capacity(),
             direction_prior_key: None,

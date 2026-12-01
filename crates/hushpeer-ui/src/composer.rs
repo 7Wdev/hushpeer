@@ -2117,15 +2117,17 @@ fn render_normal_floating_toolbar(
         cx,
     );
     let inline_t = (1.0 - float_t).clamp(0.0, 1.0);
-    fn cycle_style(cx: &mut Context<HushpeerApp>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    // Clicking the active style chip clears forced styling (returning to default Auto/unstyled
+    // so the chip disappears); the sparkle toolbar button remains dedicated to cycling styles.
+    fn clear_style(cx: &mut Context<HushpeerApp>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         cx.listener(|this, _: &ClickEvent, window, cx| {
-            this.composer_fx = this.composer_fx.cycle();
+            this.composer_fx = ComposerFxMode::Auto;
             this.composer_state.update(cx, |input, cx| input.focus(window, cx));
             cx.notify();
         })
     }
     let inline_chip = div()
-        .id("composer-fx-cycle")
+        .id("composer-fx-clear")
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -2134,13 +2136,14 @@ fn render_normal_floating_toolbar(
         .px(px(10.0))
         .rounded_full()
         .bg(color(ColorRole::PRIMARY_CONTAINER))
+        .hover(|s| s.opacity(0.84))
         .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
         .text_size(px(CHIP_TEXT))
         .font_weight(FontWeight::BOLD)
         .whitespace_nowrap()
         .cursor_pointer()
         .child(chip_label)
-        .on_click(cycle_style(cx));
+        .on_click(clear_style(cx));
     // Upright: it grows up out of the emoji button on the bar's spring (overshooting a little),
     // its label turned to read from top to bottom.
     let upright_chip = {
@@ -2162,13 +2165,14 @@ fn render_normal_floating_toolbar(
                     .h(px(chip_len))
                     .rounded_full()
                     .bg(color(ColorRole::PRIMARY))
+                    .hover(|s| s.opacity(0.86))
                     .shadow(elevation::level(1))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(img(label).w(px(UPRIGHT_CHIP_W)).h(px(chip_len)))
-                    .on_click(cycle_style(cx)),
+                    .on_click(clear_style(cx)),
             )
             .relative()
     };
