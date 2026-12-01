@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (UI session: round 8 (the composer no longer turns a sentence around while it is typed; on-device learning of the writing direction; smarter word steps and deletion; upright style chip above the emoji button) merged into main with the owner's approval; test build 7 handed to the owner; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: C2 step 1 done: flaky paused-relay test fixed, 20/20 (spec §14.1). Next: the PC↔phone p95 run tonight, both builds to be prepared; then the race, tiers 1/2.)
+Last updated: 2026-12-01 (Implementor: PC↔phone refusal p95 run done (spec §13 item 1); phone cleaned. Next: race tiers 1/2, then the gym and friend packages. Reference session: S7 phone timings done, phone cleaned; constant-time review of hqc-kem in progress, see Next action item 2.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -182,15 +182,8 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
     - three router rules, all pinned on: `m4_unsent_skips_summary`; `m4_deferred_delete` with `m4_dd_restore_on_down` = false; `m4_announce_full` (a paused node sends `Hello` with `store_free_kib` = 0).
     - Results: A1 98.2 / 99.2 / 99.6 % at 28.9 / 30.6 / 24.7 tx; chain suite 20/20; clippy clean; `TEMP-DIAG` removed.
     - Orch's "restore on drop" rule is kept as a data point: 99.7% at about 1.9× tx (sim `--dd-restore-on-down`).
-- **Tonight, with the phone:**
-  - The refusal-signal before/after p95 on the PC↔phone LAN (M3: 24–29 s), with two Android hp-cli builds: signal on, and signal off (a temporary edit of `m4_refusal_signal`).
-  - **Ready:**
-    - driver `tools/phone/pcphone.py` (usage in its header);
-    - build script `tools/phone/android-build.sh <out> [--no-refusal-signal]` (WSL; patches only its copy of the tree);
-    - both binaries built on 2026-12-01 in the implementor's scratchpad (`hp-cli-m4-on`, `hp-cli-m4-off`; they differ). Rebuild with the script if the scratchpad is gone.
-  - Run: push each binary to `/data/local/tmp/`, then 2 runs each of `pcphone.py <pc hp-cli-pc-X.exe> <pc dir> R5CY71MXT6Z 100 /data/local/tmp/<hp-cli-m4-X>`, X = on or off. Compare p95 on vs off, and against M3's 24–29 s.
-  - Clean the phone afterwards (`rm` the binaries and `/data/local/tmp/hp-pcphone-data`).
-  - PC binaries, also in the scratchpad: `hp-cli-pc-on.exe` and `hp-cli-pc-off.exe` (built from c2c0e40; "off" by a temporary edit of `params.rs`, reverted and checked). The "off" run uses both "off" binaries.
+- **PC↔phone refusal p95: done (2026-12-01).** Signal on: p95 3.5–8.6 s, max 9.4 s. Off: p95 8.4–28.6 s, max 84 s. 100/100 each way, 0 duplicates, in order. Numbers in spec §13 item 1; phone cleaned (`cleanup.md`).
+  - Tools: `tools/phone/pcphone.py` and `tools/phone/android-build.sh` (uncommitted).
 - **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.
 - **Previously:** It has deviations N1–N8 at the top and questions ⚑Q1–Q5 at the end; checkpoints C1–C3 are in §10. On approval, build in the order of spec §10, starting with C1 (the refusal signal, "sendable but not queued", A1).
 - The S1 IPv6 inbound port check is NOT DONE: this session's permission rules blocked sending the PC's address to `check-host.net` (the approval came via orch). The listener is stopped; the python.exe firewall rules are listed in `cleanup.md`. It needs the owner directly.
@@ -215,7 +208,19 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
    - UI seam removed from M3 by the owner: no UI crate is touched; `hp-api` is tested headless. UI wiring is a late milestone.
    - **M4 open items from M3:** a refusal signal (receiver names ids refused for tokens) to fix the latency tail; the "sendable but not queued" state seen in the paused-relay trace (traces kept).
 1. **Implementor, M4 step 0 (spike S1)**, sent 2026-12-01. Brief: `docs/briefs/M4-net.md`. Owner decisions: the phone on mobile data via **USB adb**; the PC as the relay through router port mapping; every machine change goes in `docs/handoff/cleanup.md`. No UI work.
-2. **Reference session: spike S7** (`docs/briefs/S7-pq-diversity.md`): HQC and SLH-DSA as a second post-quantum family, after the reported ML-KEM attack (2026-11-30, unpublished). Owner decision: spike now, adopt after M3, so the result feeds a crypto change before or alongside M4.
+2. **Reference session: spike S7 done; the constant-time review of `hqc-kem` is in progress** (`docs/briefs/S7-pq-diversity.md`). Result: `docs/spikes/pq-diversity.md`; code and raw runs in `spikes/pq-diversity/`.
+   - **Owner chose option (B)** (2026-12-01):
+     - HQC-128, as an X-Wing+HQC combined KEM, on the signed prekey and the invite prekey only;
+     - one HQC ciphertext in each setup and contact request;
+     - the ML-KEM Braid unchanged, plus an HQC rekey every 30 epochs;
+     - SLH-DSA-SHA2-128s as a third signature on the AIK only.
+   - **Costs:** setup 7 → 19 bundles; contact request 13 → 24 bundles (requests per reserved tag 18 → 10); prekey record +2 241 B; manifest +7 888 B. Chat messages and HLink are unchanged.
+   - **Crates:**
+     - RustCrypto `hqc-kem` 0.1.0-rc.0: its KATs pass; conditional on the constant-time review (spike §8) and on FIPS 207, which has no public draft yet.
+     - RustCrypto `slh-dsa` 0.2.0-rc.5: chosen over `fips205` after the phone run. `fips205` hashes SHA-256 in software on ARM, 0.63 s per signature against 0.13 s.
+   - **Phone (cpu7):** an HQC-128 exchange takes about 0.8 ms.
+   - **The attack papers** were published on 2026-11-30: asymptotic, impractical at ML-KEM/ML-DSA parameters.
+   - **Next:** M4c (the crypto change) follows M4; the orchestrator will brief it.
 3. **Cleanup on the owner's machines** is tracked in `docs/handoff/cleanup.md` (firewall rules, phone files, wireless debugging).
 4. **Live progress feed:** `tools/live/say.sh <who> "<line>"` and `tools/live/run.sh <who> "<what>" <cmd…>` write to `.live/status.log` (PC window: `tools/live/watch.ps1`) and post a phone notification when adb is up. All sessions use it.
 5. **Owner, UI workstream: rounds 4 to 6 are in `main`; builds 3 to 5 are with the owner.** Merged on 2026-11-30 with the owner's approval, from branch `claude/festive-shannon-hp24yx` (commits `8e422b4` Windows right-to-left fix and CI, `9c30fc3` its measured numbers, `aa581fb` folding composer toolbar and centred style chip, `a5d4587` matched styled-text fonts, wave and emoji changes, style matrix preview).

@@ -4,8 +4,14 @@ Date: 2026-12-01. Brief: `docs/briefs/S7-pq-diversity.md`. Code: `spikes/pq-dive
 
 ## Status, first
 
-- **Done:** library review, sizes, desktop timings (two runs, within 4% except SLH-DSA keygen at 14%), the cost model and the options.
-- **Not done: phone timings.** The phone was away and then in use by the implementor. The Android binary is built with NEON off, as Hushpeer builds it. The commands are in `spikes/pq-diversity/README.md`. The phone figures will be added to §3 when run.
+- **Done:**
+  - library review and sizes;
+  - desktop timings (two runs, within 4% except SLH-DSA keygen at 14%);
+  - **phone timings** on the S25 Ultra's cpu7 (two runs on 2026-12-01, within 10% except the SHAKE rows, up to 28%; binary removed afterwards);
+  - the cost model and the options.
+- **The owner chose option (B)** (orchestrator, 2026-12-01).
+- **The phone changed one recommendation:** the SLH-DSA crate is now RustCrypto `slh-dsa`, not `fips205` (§1, §3).
+- **The constant-time review of `hqc-kem`** is §8.
 - **The attack papers were published on 2026-11-30** (§6). I read the authors' abstract as quoted in reports, and several secondary write-ups. I did not read the 283-page paper itself. On the abstract's own statement, the attack does not change the recommendation; it lowers the urgency.
 
 ## Recommendation
@@ -16,8 +22,8 @@ Date: 2026-12-01. Brief: `docs/briefs/S7-pq-diversity.md`. Code: `spikes/pq-dive
 - **Ratchet:** the ML-KEM Braid stays as it is, plus an **HQC rekey every 30 post-quantum epochs**.
 - **SLH-DSA-SHA2-128s:** added as a third signature **on the account key (AIK) only**.
 - **Crates:**
-  - RustCrypto `hqc-kem`, after its ARM timing issue (§1) is resolved and FIPS 207 is final;
-  - `fips205` for SLH-DSA.
+  - RustCrypto `hqc-kem`, after its ARM timing issue (§1, §8) is resolved and FIPS 207 is final;
+  - RustCrypto `slh-dsa` for SLH-DSA (revised after the phone run, §3).
 
 Why this is enough against "record now, decrypt later": every key of a session descends from the setup secret.
 
@@ -84,7 +90,12 @@ It has the same "experimental" standing that the owner accepted for libcrux's in
 | RustCrypto `slh-dsa` | 0.2.0-rc.5 (2026-04-28) | Apache-2.0 OR MIT | none found | not claimed | in repo | README: "never been independently audited". `rand_core` 0.10 matches the workspace. **1.6× faster** at SHA2-128s signing on the desktop. |
 | `pqcrypto-sphincsplus` | 0.7.2 | MIT OR Apache-2.0 | FFI | — | — | SPHINCS+ round 3, **not FIPS 205**: excluded. |
 
-**Recommendation: `fips205`.** It is stable, has no unsafe code and has an explicit constant-time claim with evidence. Its speed gap does not matter for the one rare object it would sign. Use RustCrypto `slh-dsa` only if the duplicate `rand_core` is unacceptable.
+**Recommendation (revised after the phone run): RustCrypto `slh-dsa`.**
+
+- **Speed on ARM.** On the phone, `fips205` signs SLH-DSA-SHA2-128s in 0.63 s against `slh-dsa`'s 0.13 s (4.9×; 1.6× on the desktop). The cause: `fips205` depends on `sha2` **0.10**, which uses the ARMv8 SHA-2 instructions only with its `asm` feature, a C/assembly crate (`sha2-asm`). Without it SHA-256 runs in software. `slh-dsa` uses `sha2` **0.11**, the version the workspace already has, which uses the instructions natively.
+- **Fewer duplicate dependencies.** `slh-dsa` also shares the workspace's `rand_core` 0.10.
+- **The cost:** `slh-dsa` makes no constant-time claim and is a release candidate. In SLH-DSA, secret data enters only as hash inputs, and the tree and leaf indices are public in the signature, so the review is small. It should still be done; add it to the M4c brief.
+- **When to prefer `fips205`:** if a documented constant-time claim outweighs a C/asm dependency, `fips205` with `sha2/asm` enabled is the alternative.
 
 ## 2. Sizes (B; "M" = 1024 B link frames)
 
@@ -125,12 +136,33 @@ It has the same "experimental" standing that the owner accepted for libcrux's in
 This run's libcrux figures agree with S4's desktop figures (ML-KEM 9.8–10.8 µs, ML-DSA verify 38.2 µs).
 
 - **HQC-128 costs about 0.5 ms for a full exchange** (keygen + encaps + decaps). Per setup that is nothing, so CPU stays irrelevant, as HLD §2.1 concluded.
-- **SHA2 beats SHAKE by 6–10× for SLH-DSA** on this CPU (SHA-NI). The same is expected on ARMv8 cores with the SHA-2 extensions; the phone run will show it.
-- **SLH-DSA-128s signing takes 0.1–0.17 s on the desktop.** It is acceptable only for rare objects. The phone figure decides whether group operations could carry it too.
+- **SHA2 beats SHAKE by 6–10× for SLH-DSA** on this CPU (SHA-NI). On the phone, RustCrypto's SHA2-128s signs 6× faster than SHAKE-128s (0.13 vs 0.69–0.76 s), because it uses the ARMv8 SHA-2 instructions. `fips205` does not use them (§1, §3).
+- **SLH-DSA-128s signing takes 0.1–0.17 s on the desktop.** It takes 0.13 s on the phone (RustCrypto). That is acceptable for rare objects, and would be tolerable for group operations too; their bytes, not their CPU, are the reason to leave them out (§4.5).
 
-### Phone (Galaxy S25 Ultra, core 7), pending
+### Phone (Galaxy S25 Ultra, cpu7 at 4.47 GHz, `taskset 80`), median µs, two runs, 2026-12-01
 
-The binary is built with `LIBCRUX_DISABLE_SIMD128=1`; it contains no NEON symbols, only libcrux's portable code. HQC runs its non-x86 path there, the one flagged in §1. That run will give both the speed and a first look at that path. Compare against S4's phone core-7 portable figures: ML-KEM 10.4–14.5 µs, ML-DSA verify 51.6 µs.
+The binary is built with `LIBCRUX_DISABLE_SIMD128=1` and has no NEON symbols, so libcrux runs its portable code, as Hushpeer does. HQC runs its non-x86 multiply (§8).
+
+| Operation | Run 1 | Run 2 | phone / desktop |
+|---|---|---|---|
+| ML-KEM-768 keygen / encaps / decaps (libcrux portable) | 20.3 / 20.3 / 24.2 | 19.1 / 21.6 / 27.1 | 1.6–2.0 |
+| ML-DSA-65 sign / verify | 208.0 / 50.3 | 211.4 / 50.3 | 2.1 / 1.3 |
+| **HQC-128 keygen / encaps / decaps** | **129.8 / 259.4 / 418.4** | 130.2 / 268.2 / 430.0 | 1.6–1.7 |
+| HQC-192 | 403.4 / 812.0 / 1 270.5 | 417.3 / 837.7 / 1 302.7 | 1.7–1.8 |
+| HQC-256 | 771.0 / 1 552.3 / 2 400.0 | 795.1 / 1 590.9 / 2 463.1 | 1.8 |
+| SLH-DSA-SHA2-128s keygen / sign / verify, `fips205` | 72 500 / 625 523 / 580 | 73 707 / 636 714 / 618 | 2.7 / 3.7 / 3.5 |
+| **SLH-DSA-SHA2-128s sign / verify, RustCrypto** | **126 983 / 125** | 126 382 / 123 | 1.2 / 1.1 |
+| SLH-DSA-SHA2-128f, `fips205` | 1 270 / 28 246 / 1 666 | 1 270 / 30 066 / 1 799 | 3.4–3.7 |
+| SLH-DSA-SHA2-128f sign / verify, RustCrypto | 5 740 / 348 | 6 078 / 363 | 1.1 |
+| SLH-DSA-SHAKE-128s, `fips205` | 111 863 / 861 319 / 1 076 | 113 039 / 875 123 / 922 | 0.8–1.1 |
+| SLH-DSA-SHAKE-128s sign / verify, RustCrypto | 761 195 / 687 | 685 249 / 809 | 0.7 |
+| SLH-DSA-SHAKE-128f, `fips205` | 1 917 / 45 820 / 2 521 | 2 376 / 51 861 / 3 087 | 0.9 |
+| SLH-DSA-SHAKE-128f sign / verify, RustCrypto | 30 124 / 1 744 | 37 685 / 2 231 | 0.6 |
+
+- This run's libcrux figures agree with S4's phone core-7 portable figures (ML-KEM 10.4–14.5 µs; ML-DSA verify 51.6 µs) within about 1.5–2×. This spike measures single calls and S4 measured batches, so read ratios, not absolute values.
+- **HQC-128 on the phone: a full exchange costs about 0.8 ms, about 13× ML-KEM.** That is still nothing for once-per-setup work, and the bytes stay the cost. Note that this is the table-indexed multiply of §8, whose speed a constant-time replacement may change.
+- **SLH-DSA-SHA2-128s signing: 0.13 s on the phone with RustCrypto**, fine for manifests and recovery objects. With `fips205` it is 0.63 s, because it hashes in software (§1).
+- **On ARM, SHA2 is not faster than SHAKE when the SHA-2 instructions are not used:** `fips205`'s SHA2 and SHAKE sets cost about the same there.
 
 ## 4. Cost in Hushpeer (computed, not built; `spikes/pq-diversity/costs.py`, output in `costs-output.txt`)
 
@@ -206,7 +238,7 @@ Per epoch today: header 2 + `ek_vector` 36 + `ct1` 30 + `ct2` 4 = **72 pieces** 
 
 **DSK signatures (prekey records, group operations) are left out.**
 
-- Prekey records are weekly and fan out to every contact; group operations are frequent in active groups. Signing them would cost 2–3× in bytes, and 0.1–0.2 s of CPU per signature (desktop; phone pending).
+- Prekey records are weekly and fan out to every contact; group operations are frequent in active groups. Signing them would cost 2–3× in bytes, and 0.13 s of CPU per signature on the phone (RustCrypto, SHA2-128s).
 - Signatures are not exposed to "record now, decrypt later". A forgery needs a working attack at the time it is used. A DSK upgrade can therefore follow later, through `suite_id`, before such an attack is practical.
 
 **The 128s sets, not 128f.** Half the bytes for 20× the signing time, which is the right trade for rare objects. Within 128s, SHA2 is 6–10× faster than SHAKE.
@@ -266,8 +298,8 @@ Sources (secondary; the primary text was not read):
 
 ## 7. Open items
 
-1. **Phone timings** (§3), when the phone is free.
-2. **`hqc-kem` on ARM:** a constant-time review of the non-x86 multiply; a KAT cross-check against pqc-hqc.org; FIPS 207 status.
+1. ~~Phone timings~~: done (§3).
+2. **`hqc-kem` on ARM** (review in §8): a constant-time review of the non-x86 multiply; a KAT cross-check against pqc-hqc.org; FIPS 207 status.
 3. **The X-Wing+HQC combiner** is a Hushpeer construction and goes on the audit list.
 4. **If (B) is adopted:**
    - **Wire changes:** the prekey record, the invite bundle, `SetupMessage` and `ContactRequest` grow, and the ratchet gets a rekey message, each with a version bump.
