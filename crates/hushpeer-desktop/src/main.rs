@@ -893,9 +893,9 @@ fn main() {
                                 .store
                                 .convs
                                 .iter()
-                                .find(|c| c.title.contains("50k"))
+                                .find(|c| c.messages.len() >= 50_000)
                                 .map(|c| c.id)
-                                .expect("50k bench chat present");
+                                .expect("50k history chat present");
                             app.select_conversation(bench_cid, window, cx);
                             app.inject_50k_stress(window, cx);
                             let stats = app.store.memory_stats();

@@ -659,9 +659,23 @@ pub fn render_floating_composer(
         // Centered Floating Material 3 Expressive Toolbar + Paired FAB with elastic catapult recoil
         .child({
             let pulse_seq = app.send_pulse_seq;
+            let bar_bounds_out = app.composer_bar_bounds.clone();
             let base = div()
                 .relative()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                // Track live floating composer bounds so the timeline's capture-phase wheel
+                // interceptor yields whenever the cursor is inside the composer box.
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, _, _| {
+                            bar_bounds_out.set(Some(bounds));
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 .child(toolbar_row);
             if pulse_seq > 0 {
                 base.with_animation(
@@ -2194,6 +2208,14 @@ fn render_normal_floating_toolbar(
         .bg(color(ColorRole::SURFACE))
         .border_1()
         .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.35))
+        // Forward wheel/trackpad scrolling anywhere inside the input pill padding directly
+        // into the multiline text box and prevent scroll from leaking into the chat behind it.
+        .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
+            cx.stop_propagation();
+            this.composer_state.update(cx, |input, cx| {
+                input.scroll_by_wheel(e.delta, cx);
+            });
+        }))
         .child(
             div()
                 .flex_1()

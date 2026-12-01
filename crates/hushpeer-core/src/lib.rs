@@ -43,8 +43,8 @@ mod tests {
         let bench_cid = store
             .convs
             .iter()
-            .find(|c| c.title.contains("50k"))
-            .expect("bench chat exists")
+            .find(|c| c.messages.len() >= 50_000)
+            .expect("long history chat exists")
             .id;
 
         let t_inject = Instant::now();
@@ -85,7 +85,7 @@ mod tests {
 
         // Full-text search across 100k+ messages
         let t_search = Instant::now();
-        let hits = search_conversation(&store.arena, &conv.messages, "vulkan", 500);
+        let hits = search_conversation(&store.arena, &conv.messages, "coffee", 500);
         let search_elapsed = t_search.elapsed();
         println!("search hits={} elapsed={:?}", hits.len(), search_elapsed);
         assert_eq!(hits.len(), 500);

@@ -598,7 +598,6 @@ fn render_conv_row(
         ("No messages yet".to_string(), "".to_string())
     };
 
-    let msg_count = conv.messages.len();
     let unread = conv.unread_count;
     let muted = conv.is_effectively_muted();
     let is_blocked = conv.is_blocked;
@@ -833,20 +832,6 @@ fn render_conv_row(
                                         color(ColorRole::ON_PRIMARY)
                                     })
                                     .child(format!("{unread}")),
-                            )
-                        })
-                        .when(unread == 0 && !is_blocked && !is_left && msg_count >= 1000, |d| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(6.0))
-                                    .py(px(1.5))
-                                    .rounded_full()
-                                    .bg(color(ColorRole::TERTIARY_CONTAINER))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
-                                    .child(format!("{}k", msg_count / 1000)),
                             )
                         }),
                 ),

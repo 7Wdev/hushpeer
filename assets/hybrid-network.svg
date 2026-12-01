@@ -1,0 +1,327 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 636" width="1120" height="636" fill="none">
+  <defs>
+    <!-- Soft floating elevation shadows (works identically on Light & Dark GitHub themes) -->
+    <filter id="cardShadow" x="-16%" y="-18%" width="132%" height="148%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#090711" flood-opacity="0.28"/>
+    </filter>
+    <filter id="pillShadow" x="-14%" y="-24%" width="128%" height="160%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#090711" flood-opacity="0.22"/>
+    </filter>
+    <filter id="softGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="3.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Node surface gradients -->
+    <linearGradient id="nodeBase" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#221D31"/>
+      <stop offset="100%" stop-color="#151220"/>
+    </linearGradient>
+    <linearGradient id="heroYou" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#152B2B"/>
+      <stop offset="100%" stop-color="#171625"/>
+    </linearGradient>
+    <linearGradient id="heroFriend" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#251B38"/>
+      <stop offset="100%" stop-color="#171625"/>
+    </linearGradient>
+    <linearGradient id="gatewayStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <linearGradient id="anchorStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="bridgeGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <linearGradient id="p2pGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+
+    <!-- Crisp arrowheads -->
+    <marker id="arrTeal" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.5 5 L 1.5 8.2 z" fill="#14B8A6"/>
+    </marker>
+    <marker id="arrPurple" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.5 5 L 1.5 8.2 z" fill="#A855F7"/>
+    </marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.5 5 L 1.5 8.2 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.5 5 L 1.5 8.2 z" fill="#F59E0B"/>
+    </marker>
+  </defs>
+
+  <!-- NOTE: Intentionally transparent background (no backdrop rect) for both Light & Dark themes -->
+
+  <!-- Top floating caption pill -->
+  <g filter="url(#pillShadow)">
+    <rect x="314" y="10" width="492" height="32" rx="16" fill="#191526" stroke="#A855F7" stroke-opacity="0.45" stroke-width="1.2"/>
+    <circle cx="334" cy="26" r="4.5" fill="#2DD4BF"/>
+    <text x="568" y="30.5" text-anchor="middle" fill="#EDE9FE" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" letter-spacing="0.4">ONE UNIFIED PEER MESH · EVERY DEVICE CAN BRIDGE ANY LINK</text>
+  </g>
+
+  <!-- ==================== NETWORK EDGES (DRAWN BEHIND NODES) ==================== -->
+
+  <!-- Subtle background cross-mesh peer links showing organic mesh connectivity -->
+  <path d="M 340 168 C 345 204, 345 216, 345 248" stroke="#14B8A6" stroke-opacity="0.30" stroke-width="1.8" stroke-dasharray="4 5"/>
+  <path d="M 608 150 C 662 184, 712 214, 744 248" stroke="url(#bridgeGrad)" stroke-opacity="0.48" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrPurple)"/>
+  <path d="M 646 480 C 696 444, 738 394, 766 332" stroke="#F59E0B" stroke-opacity="0.52" stroke-width="2" stroke-dasharray="3 6" stroke-linecap="round" marker-end="url(#arrAmber)"/>
+
+  <!-- 1. Local Radio Mesh & Offline Carrier / Mailbox Links (Teal dashed) -->
+  <!-- Your Device -> Nearby Phone -->
+  <path d="M 152 232 C 176 162, 204 128, 245 126" stroke="#14B8A6" stroke-width="2.8" stroke-dasharray="8 6" stroke-linecap="round" marker-end="url(#arrTeal)"/>
+  <!-- Nearby Phone -> Gateway Device -->
+  <path d="M 392 120 C 424 114, 448 110, 480 108" stroke="#14B8A6" stroke-width="2.8" stroke-dasharray="8 6" stroke-linecap="round" marker-end="url(#arrTeal)"/>
+  <!-- Gateway Device -> Friend's Mailbox -->
+  <path d="M 636 108 C 668 110, 692 114, 722 120" stroke="#14B8A6" stroke-width="2.8" stroke-dasharray="8 6" stroke-linecap="round" marker-end="url(#arrTeal)"/>
+  <!-- Friend's Mailbox -> Your Friend -->
+  <path d="M 875 126 C 916 128, 944 162, 968 232" stroke="#14B8A6" stroke-width="2.8" stroke-dasharray="8 6" stroke-linecap="round" marker-end="url(#arrTeal)"/>
+
+  <!-- Key Cross-Layer Bridge: Gateway Device (offline radio) -> Relay 2 (internet mixnet) -->
+  <path d="M 560 151 L 560 245" stroke="url(#bridgeGrad)" stroke-width="3" stroke-linecap="round" marker-end="url(#arrPurple)"/>
+
+  <!-- Key Cross-Layer Bridge: Relay 3 (Anchor) -> Friend's Mailbox (offline hold) -->
+  <path d="M 792 248 C 796 220, 798 198, 799 172" stroke="#2DD4BF" stroke-width="2.4" stroke-dasharray="6 5" stroke-linecap="round" marker-end="url(#arrTeal)"/>
+
+  <!-- 2. 3-Hop Onion Mixnet Relays (Purple solid) -->
+  <!-- Your Device -> Relay 1 -->
+  <path d="M 184 294 C 218 292, 244 289, 274 288" stroke="#A855F7" stroke-width="3" stroke-linecap="round" marker-end="url(#arrPurple)"/>
+  <!-- Relay 1 -> Relay 2 -->
+  <path d="M 413 288 L 485 288" stroke="#A855F7" stroke-width="3" stroke-linecap="round" marker-end="url(#arrPurple)"/>
+  <!-- Relay 2 -> Relay 3 -->
+  <path d="M 631 288 L 699 288" stroke="#A855F7" stroke-width="3" stroke-linecap="round" marker-end="url(#arrPurple)"/>
+  <!-- Relay 3 -> Your Friend -->
+  <path d="M 847 288 C 878 289, 904 292, 932 294" stroke="#A855F7" stroke-width="3" stroke-linecap="round" marker-end="url(#arrPurple)"/>
+
+  <!-- 3. Direct P2P Fast Lane (Sky-Blue bidirectional sweeping arc) -->
+  <path d="M 186 358 C 310 426, 810 426, 934 358" stroke="url(#p2pGrad)" stroke-width="3.4" stroke-linecap="round" marker-start="url(#arrBlue)" marker-end="url(#arrBlue)" filter="url(#softGlow)"/>
+
+  <!-- 4. Tor Bridge Fallback (Amber dotted arc) -->
+  <path d="M 134 399 C 176 492, 294 522, 456 516" stroke="#F59E0B" stroke-width="2.8" stroke-dasharray="3 7" stroke-linecap="round" marker-end="url(#arrAmber)"/>
+  <path d="M 664 516 C 826 522, 944 492, 986 399" stroke="#F59E0B" stroke-width="2.8" stroke-dasharray="3 7" stroke-linecap="round" marker-end="url(#arrAmber)"/>
+
+  <!-- ==================== HERO ENDPOINT NODES ==================== -->
+
+  <!-- Left Hero: Your Device -->
+  <g filter="url(#cardShadow)">
+    <rect x="26" y="233" width="156" height="164" rx="24" fill="url(#heroYou)" stroke="#2DD4BF" stroke-width="2.2"/>
+    <!-- Icon medallion -->
+    <rect x="78" y="250" width="52" height="38" rx="11" fill="#14B8A6" fill-opacity="0.16" stroke="#2DD4BF" stroke-width="1.6"/>
+    <!-- Phone + laptop minimalist icon -->
+    <rect x="88" y="259" width="22" height="15" rx="2.5" stroke="#5EEAD4" stroke-width="1.6"/>
+    <line x1="85" y1="278" x2="113" y2="278" stroke="#5EEAD4" stroke-width="1.6" stroke-linecap="round"/>
+    <rect x="114" y="258" width="10" height="20" rx="2.5" fill="#152B2B" stroke="#5EEAD4" stroke-width="1.6"/>
+    <circle cx="119" cy="274" r="1" fill="#5EEAD4"/>
+
+    <text x="104" y="313" text-anchor="middle" fill="#F8FAFC" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="16" font-weight="700">Your Device</text>
+    <text x="104" y="333" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="12">Phone · Desktop</text>
+    <rect x="44" y="352" width="120" height="26" rx="13" fill="#14B8A6" fill-opacity="0.18" stroke="#2DD4BF" stroke-opacity="0.45" stroke-width="1"/>
+    <text x="104" y="369" text-anchor="middle" fill="#5EEAD4" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="11" font-weight="700">Post-Quantum Lock</text>
+  </g>
+
+  <!-- Right Hero: Your Friend -->
+  <g filter="url(#cardShadow)">
+    <rect x="938" y="233" width="156" height="164" rx="24" fill="url(#heroFriend)" stroke="#C084FC" stroke-width="2.2"/>
+    <!-- Icon medallion -->
+    <rect x="990" y="250" width="52" height="38" rx="11" fill="#A855F7" fill-opacity="0.18" stroke="#C084FC" stroke-width="1.6"/>
+    <!-- Friend / group silhouette icon -->
+    <circle cx="1011" cy="264" r="5" stroke="#E9D5FF" stroke-width="1.6"/>
+    <path d="M 1002 278 C 1002 272.5, 1020 272.5, 1020 278" stroke="#E9D5FF" stroke-width="1.6" stroke-linecap="round"/>
+    <circle cx="1024" cy="265.5" r="3.5" stroke="#C084FC" stroke-width="1.4"/>
+    <path d="M 1021 278 C 1022 274, 1031 274, 1031 278" stroke="#C084FC" stroke-width="1.4" stroke-linecap="round"/>
+
+    <text x="1016" y="313" text-anchor="middle" fill="#F8FAFC" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="16" font-weight="700">Your Friend</text>
+    <text x="1016" y="333" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="12">1:1 or Group (250)</text>
+    <rect x="956" y="352" width="120" height="26" rx="13" fill="#A855F7" fill-opacity="0.20" stroke="#C084FC" stroke-opacity="0.45" stroke-width="1"/>
+    <text x="1016" y="369" text-anchor="middle" fill="#E9D5FF" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="11" font-weight="700">Only They Can Read</text>
+  </g>
+
+  <!-- ==================== PEER MESH NODES ==================== -->
+
+  <!-- Node 1: Nearby Phone (Offline Carrier) -->
+  <g filter="url(#cardShadow)">
+    <rect x="246" y="86" width="150" height="80" rx="18" fill="url(#nodeBase)" stroke="#14B8A6" stroke-width="1.8"/>
+    <circle cx="268" cy="112" r="11.5" fill="#14B8A6" fill-opacity="0.18"/>
+    <!-- Radio waves icon -->
+    <circle cx="268" cy="112" r="2.2" fill="#5EEAD4"/>
+    <path d="M 263.5 107.5 A 6.5 6.5 0 0 0 263.5 116.5 M 272.5 107.5 A 6.5 6.5 0 0 1 272.5 116.5" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round"/>
+    <text x="286" y="111" fill="#F8FAFC" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700">Nearby Phone</text>
+    <text x="286" y="126.5" fill="#5EEAD4" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600">Zero Internet</text>
+    <text x="321" y="151" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5">Carries sealed 480 B bundles</text>
+  </g>
+
+  <!-- Node 2: Gateway Phone (Radio -> Internet Uplink) -->
+  <g filter="url(#cardShadow)">
+    <rect x="480" y="66" width="160" height="84" rx="18" fill="url(#nodeBase)" stroke="url(#gatewayStroke)" stroke-width="2"/>
+    <circle cx="502" cy="94" r="11.5" fill="#2DD4BF" fill-opacity="0.18"/>
+    <!-- Uplink arrow icon -->
+    <path d="M 502 99.5 L 502 89 M 498 93 L 502 88.5 L 506 93" stroke="#5EEAD4" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="520" y="93" fill="#F8FAFC" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700">Gateway Node</text>
+    <text x="520" y="108.5" fill="#C4B5FD" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600">Has Wi-Fi / Signal</text>
+    <text x="560" y="135" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5">Bridges radio mesh → internet</text>
+  </g>
+
+  <!-- Node 3: Friend's Contact Mailbox -->
+  <g filter="url(#cardShadow)">
+    <rect x="724" y="86" width="154" height="80" rx="18" fill="url(#nodeBase)" stroke="#10B981" stroke-width="1.8"/>
+    <circle cx="746" cy="112" r="11.5" fill="#10B981" fill-opacity="0.18"/>
+    <!-- Sealed mailbox icon -->
+    <rect x="739.5" y="107.5" width="13" height="9" rx="1.8" stroke="#6EE7B7" stroke-width="1.4"/>
+    <path d="M 740.5 108.5 L 746 113 L 751.5 108.5" stroke="#6EE7B7" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="764" y="111" fill="#F8FAFC" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700">Friend Mailbox</text>
+    <text x="764" y="126.5" fill="#6EE7B7" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600">Mutual Contact</text>
+    <text x="801" y="151" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5">Holds offline mail (blinded)</text>
+  </g>
+
+  <!-- Node 4: Mixnet Relay 1 (Guard) -->
+  <g filter="url(#cardShadow)">
+    <rect x="276" y="250" width="138" height="76" rx="18" fill="url(#nodeBase)" stroke="#A855F7" stroke-width="1.8"/>
+    <circle cx="298" cy="276" r="11.5" fill="#A855F7" fill-opacity="0.22"/>
+    <text x="298" y="280" text-anchor="middle" fill="#E9D5FF" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="800">1</text>
+    <text x="316" y="275" fill="#F8FAFC" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700">Guard Peer</text>
+    <text x="316" y="290" fill="#D8B4FE" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600">Onion Layer 1</text>
+    <text x="345" y="313" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5">Hides destination</text>
+  </g>
+
+  <!-- Node 5: Mixnet Relay 2 (Mix Hop) -->
+  <g filter="url(#cardShadow)">
+    <rect x="488" y="250" width="144" height="76" rx="18" fill="url(#nodeBase)" stroke="#A855F7" stroke-width="1.8"/>
+    <circle cx="510" cy="276" r="11.5" fill="#A855F7" fill-opacity="0.22"/>
+    <text x="510" y="280" text-anchor="middle" fill="#E9D5FF" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="800">2</text>
+    <text x="528" y="275" fill="#F8FAFC" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700">Mix Peer</text>
+    <text x="528" y="290" fill="#D8B4FE" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600">Onion Layer 2</text>
+    <text x="560" y="313" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5">Random delay + cover</text>
+  </g>
+
+  <!-- Node 6: Mixnet Relay 3 (Anchor / Exit) -->
+  <g filter="url(#cardShadow)">
+    <rect x="702" y="250" width="146" height="76" rx="18" fill="url(#nodeBase)" stroke="url(#anchorStroke)" stroke-width="1.9"/>
+    <circle cx="724" cy="276" r="11.5" fill="#A855F7" fill-opacity="0.22"/>
+    <text x="724" y="280" text-anchor="middle" fill="#E9D5FF" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="800">3</text>
+    <text x="742" y="275" fill="#F8FAFC" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700">Anchor Peer</text>
+    <text x="742" y="290" fill="#93C5FD" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600">Onion Layer 3</text>
+    <text x="775" y="313" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5">Hides sender · Tag push</text>
+  </g>
+
+  <!-- Floating Direct P2P Fast-Lane Center Pill -->
+  <g filter="url(#cardShadow)">
+    <rect x="366" y="388" width="388" height="48" rx="24" fill="#102133" stroke="#38BDF8" stroke-width="1.8"/>
+    <circle cx="392" cy="412" r="13" fill="#38BDF8" fill-opacity="0.18"/>
+    <!-- Bolt icon -->
+    <path d="M 393.5 405 L 388 413 L 392 413 L 390.5 419 L 396 411 L 392 411 Z" fill="#7DD3FC"/>
+    <text x="413" y="409" fill="#F0F9FF" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700">Direct P2P Fast Lane · QUIC + DHT Hole-Punch</text>
+    <text x="413" y="425" fill="#7DD3FC" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="11">Live voice/video calls &amp; big media · Seamless mid-call upgrade</text>
+  </g>
+
+  <!-- Node 7: Tor Bridge (Arti) -->
+  <g filter="url(#cardShadow)">
+    <rect x="460" y="480" width="200" height="72" rx="20" fill="url(#nodeBase)" stroke="#F59E0B" stroke-width="1.9"/>
+    <circle cx="489" cy="516" r="15" fill="#F59E0B" fill-opacity="0.18"/>
+    <!-- Concentric onion rings icon -->
+    <circle cx="489" cy="516" r="8.5" stroke="#FBBF24" stroke-width="1.4" stroke-dasharray="18 5"/>
+    <circle cx="489" cy="516" r="5" stroke="#FCD34D" stroke-width="1.4"/>
+    <circle cx="489" cy="516" r="1.8" fill="#FEF3C7"/>
+    <text x="513" y="512" fill="#FFFBEB" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="13.5" font-weight="700">Tor Bridge (Arti)</text>
+    <text x="513" y="529" fill="#FCD34D" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="11">Automatic fallback if</text>
+    <text x="513" y="542" fill="#94A3B8" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5">firewalls block direct UDP</text>
+  </g>
+
+  <!-- ==================== CRISP SELF-CONTAINED EDGE LABELS ==================== -->
+
+  <!-- BLE / Wi-Fi Aware -->
+  <g filter="url(#pillShadow)">
+    <rect x="130" y="150" width="106" height="22" rx="11" fill="#132527" stroke="#14B8A6" stroke-width="1.1"/>
+    <text x="183" y="164.5" text-anchor="middle" fill="#99F6E4" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="700">BLE · Wi-Fi Aware</text>
+  </g>
+
+  <!-- Mesh Hop -->
+  <g filter="url(#pillShadow)">
+    <rect x="404" y="84" width="68" height="21" rx="10.5" fill="#132527" stroke="#14B8A6" stroke-width="1.1"/>
+    <text x="438" y="98" text-anchor="middle" fill="#99F6E4" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="700">Radio Hop</text>
+  </g>
+
+  <!-- Tag Sync -->
+  <g filter="url(#pillShadow)">
+    <rect x="646" y="84" width="70" height="21" rx="10.5" fill="#132527" stroke="#10B981" stroke-width="1.1"/>
+    <text x="681" y="98" text-anchor="middle" fill="#A7F3D0" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="700">Carry / Sync</text>
+  </g>
+
+  <!-- Uplink to Mixnet -->
+  <g filter="url(#pillShadow)">
+    <rect x="498" y="186" width="124" height="22" rx="11" fill="#1C182D" stroke="url(#gatewayStroke)" stroke-width="1.2"/>
+    <text x="560" y="200.5" text-anchor="middle" fill="#E9D5FF" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="700">Uplink → Mixnet</text>
+  </g>
+
+  <!-- Hold if Offline -->
+  <g filter="url(#pillShadow)">
+    <rect x="748" y="196" width="94" height="21" rx="10.5" fill="#132527" stroke="#2DD4BF" stroke-width="1.1"/>
+    <text x="795" y="210" text-anchor="middle" fill="#99F6E4" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10" font-weight="700">Hold if Offline</text>
+  </g>
+
+  <!-- Deliver Online / BLE -->
+  <g filter="url(#pillShadow)">
+    <rect x="886" y="150" width="110" height="22" rx="11" fill="#132527" stroke="#10B981" stroke-width="1.1"/>
+    <text x="941" y="164.5" text-anchor="middle" fill="#A7F3D0" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="700">Online / Local BLE</text>
+  </g>
+
+  <!-- Onion Hops -->
+  <g filter="url(#pillShadow)">
+    <rect x="196" y="262" width="62" height="20" rx="10" fill="#1E1730" stroke="#A855F7" stroke-width="1.1"/>
+    <text x="227" y="275.5" text-anchor="middle" fill="#E9D5FF" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10" font-weight="700">Onion 1</text>
+  </g>
+  <g filter="url(#pillShadow)">
+    <rect x="421" y="262" width="60" height="20" rx="10" fill="#1E1730" stroke="#A855F7" stroke-width="1.1"/>
+    <text x="451" y="275.5" text-anchor="middle" fill="#E9D5FF" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10" font-weight="700">Onion 2</text>
+  </g>
+  <g filter="url(#pillShadow)">
+    <rect x="637" y="262" width="60" height="20" rx="10" fill="#1E1730" stroke="#A855F7" stroke-width="1.1"/>
+    <text x="667" y="275.5" text-anchor="middle" fill="#E9D5FF" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10" font-weight="700">Onion 3</text>
+  </g>
+  <g filter="url(#pillShadow)">
+    <rect x="859" y="262" width="66" height="20" rx="10" fill="#1E1730" stroke="#A855F7" stroke-width="1.1"/>
+    <text x="892" y="275.5" text-anchor="middle" fill="#E9D5FF" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10" font-weight="700">Tag Push</text>
+  </g>
+
+  <!-- Tor Fallback labels -->
+  <g filter="url(#pillShadow)">
+    <rect x="218" y="486" width="126" height="22" rx="11" fill="#271E12" stroke="#F59E0B" stroke-width="1.1"/>
+    <text x="281" y="500.5" text-anchor="middle" fill="#FDE68A" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="700">Firewall / Blocked</text>
+  </g>
+  <g filter="url(#pillShadow)">
+    <rect x="780" y="486" width="118" height="22" rx="11" fill="#271E12" stroke="#F59E0B" stroke-width="1.1"/>
+    <text x="839" y="500.5" text-anchor="middle" fill="#FDE68A" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="700">Tor Onion Circuit</text>
+  </g>
+
+  <!-- ==================== FLOATING LEGEND CHIPS (TRANSPARENT BACKDROP) ==================== -->
+  <g filter="url(#pillShadow)">
+    <!-- Chip 1: Radio Mesh -->
+    <rect x="64" y="588" width="228" height="32" rx="16" fill="#181525" stroke="#14B8A6" stroke-opacity="0.55" stroke-width="1.2"/>
+    <line x1="80" y1="604" x2="106" y2="604" stroke="#14B8A6" stroke-width="2.8" stroke-dasharray="6 4" stroke-linecap="round"/>
+    <text x="115" y="608" fill="#CCFBF1" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="600">Radio Mesh &amp; Mailboxes</text>
+
+    <!-- Chip 2: Mixnet -->
+    <rect x="308" y="588" width="234" height="32" rx="16" fill="#181525" stroke="#A855F7" stroke-opacity="0.55" stroke-width="1.2"/>
+    <line x1="324" y1="604" x2="350" y2="604" stroke="#A855F7" stroke-width="2.8" stroke-linecap="round"/>
+    <text x="359" y="608" fill="#F3E8FF" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="600">3-Hop Onion Mixnet (QUIC)</text>
+
+    <!-- Chip 3: Direct P2P -->
+    <rect x="558" y="588" width="246" height="32" rx="16" fill="#181525" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.2"/>
+    <line x1="574" y1="604" x2="600" y2="604" stroke="#38BDF8" stroke-width="3" stroke-linecap="round"/>
+    <text x="609" y="608" fill="#E0F2FE" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="600">Direct P2P (Calls &amp; Big Media)</text>
+
+    <!-- Chip 4: Tor Bridge -->
+    <rect x="820" y="588" width="236" height="32" rx="16" fill="#181525" stroke="#F59E0B" stroke-opacity="0.55" stroke-width="1.2"/>
+    <line x1="836" y1="604" x2="862" y2="604" stroke="#F59E0B" stroke-width="2.8" stroke-dasharray="2.5 5.5" stroke-linecap="round"/>
+    <text x="871" y="608" fill="#FEF3C7" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="600">Tor Bridge Fallback (Arti)</text>
+  </g>
+</svg>

@@ -21,6 +21,7 @@ pub mod mic_meter;
 pub mod paragraph;
 pub mod perf_spans;
 pub mod scrollbar;
+pub mod settings_page;
 pub mod sidebar;
 pub mod smart_input;
 pub mod style_matrix;
@@ -1162,6 +1163,7 @@ pub fn init_hushpeer(cx: &mut App, controller: ThemeController) {
     let _ = RESOLVED_BRAND_FAMILY.set(detected_brand.into());
     let _ = RESOLVED_FLAG_FAMILY.set(detected_flag.into());
     let _ = RESOLVED_COLOR_EMOJI_FAMILY.set(detected_color_emoji);
+    avatar::prewarm_avatars();
     theme::init_component_theme(controller.scheme(), controller.scale, cx);
 }
 
