@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-01 (orch: M3 accepted; next the M4 brief. Reference: spike S7 (HQC, SLH-DSA). UI session: round 6 merged into main, test build 5 with the owner.)
+Last updated: 2026-12-01 (UI session: rounds 4 and 5 merged into main, test builds 3 and 4 with the owner. Implementor: M3 ACCEPTED by orch, committed and pushed; standing by for the M4 brief.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -174,7 +174,7 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
    - Phone: link set-up 0.95 s, RTT 10 ms, ~200 Mbit/s, node start 135 ms. Phone cleaned.
    - UI seam removed from M3 by the owner: no UI crate is touched; `hp-api` is tested headless. UI wiring is a late milestone.
    - **M4 open items from M3:** a refusal signal (receiver names ids refused for tokens) to fix the latency tail; the "sendable but not queued" state seen in the paused-relay trace (traces kept).
-1. **Next for orch: write the M4 brief** (internet: presence, DHT, anchors, NAT traversal; HLD §16 row M4). Spike S1 (DHT hole-punching) comes first. No UI work.
+1. **Implementor, M4 step 0 (spike S1)**, sent 2026-12-01. Brief: `docs/briefs/M4-net.md`. Owner decisions: the phone on mobile data via **USB adb**; the PC as the relay through router port mapping; every machine change goes in `docs/handoff/cleanup.md`. No UI work.
 2. **Reference session: spike S7** (`docs/briefs/S7-pq-diversity.md`): HQC and SLH-DSA as a second post-quantum family, after the reported ML-KEM attack (2026-11-30, unpublished). Owner decision: spike now, adopt after M3, so the result feeds a crypto change before or alongside M4.
 3. **Cleanup on the owner's machines** is tracked in `docs/handoff/cleanup.md` (firewall rules, phone files, wireless debugging).
 4. **Live progress feed:** `tools/live/say.sh <who> "<line>"` and `tools/live/run.sh <who> "<what>" <cmd…>` write to `.live/status.log` (PC window: `tools/live/watch.ps1`) and post a phone notification when adb is up. All sessions use it.
