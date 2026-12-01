@@ -403,7 +403,7 @@ fn main() {
                                     }
                                     "voice-rec" => {
                                         app.mobile_in_chat = true;
-                                        app.start_voice_recording(cx);
+                                        app.start_voice_recording_preview(cx);
                                     }
                                     "voice-playing" => {
                                         app.mobile_in_chat = true;

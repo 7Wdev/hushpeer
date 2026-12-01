@@ -16,6 +16,7 @@ pub mod fx_text;
 pub mod info_drawer;
 pub mod layout_cache;
 pub mod lru_strings;
+pub mod mic_meter;
 pub mod paragraph;
 pub mod perf_spans;
 pub mod scrollbar;

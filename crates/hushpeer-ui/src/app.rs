@@ -55,6 +55,8 @@ pub struct VoiceRecordingState {
     pub started_at: Instant,
     pub accumulated_ms: u64,
     pub paused: bool,
+    pub mic: Option<std::sync::Arc<crate::mic_meter::MicMeter>>,
+    pub preview_demo_voice: bool,
 }
 
 impl VoiceRecordingState {
@@ -68,6 +70,21 @@ impl VoiceRecordingState {
 
     pub fn elapsed_secs(&self) -> u16 {
         (self.elapsed_ms() / 1000) as u16
+    }
+
+    pub fn live_voice_frame(&self) -> crate::mic_meter::MicVoiceFrame {
+        let elapsed_sec = (self.elapsed_ms() as f32) / 1000.0;
+        if let Some(mic) = &self.mic {
+            mic.sample_frame(self.paused, self.preview_demo_voice, elapsed_sec)
+        } else {
+            crate::mic_meter::MicVoiceFrame {
+                level: 0.0,
+                band_low: 0.0,
+                band_high: 0.0,
+                phase_time: elapsed_sec,
+                live_mic: false,
+            }
+        }
     }
 }
 
@@ -323,6 +340,7 @@ pub struct HushpeerApp {
     pub info_drawer_smooth_scroll: SmoothScrollState,
     pub last_timeline_pads: (f32, f32),
     pub sidebar_scroll: ScrollHandle,
+    pub sidebar_last_sel_y: f32,
     pub info_drawer_scroll: ScrollHandle,
     pub string_cache: SharedStringCache,
     /// (conversation, message count) the writing-direction prior was last computed for.
@@ -549,6 +567,7 @@ impl HushpeerApp {
             info_drawer_smooth_scroll: SmoothScrollState::default(),
             last_timeline_pads: (0.0, 0.0),
             sidebar_scroll: ScrollHandle::new(),
+            sidebar_last_sel_y: 28.0,
             info_drawer_scroll: ScrollHandle::new(),
             string_cache: SharedStringCache::with_default_capacity(),
             direction_prior_key: None,
@@ -1116,15 +1135,31 @@ impl HushpeerApp {
     }
 
     pub fn start_voice_recording(&mut self, cx: &mut Context<Self>) {
+        self.start_voice_recording_inner(false, cx);
+    }
+
+    /// Preview hook for `--preview-menu=voice-rec` captures (skips hardware mic, drives demo cadence).
+    pub fn start_voice_recording_preview(&mut self, cx: &mut Context<Self>) {
+        self.start_voice_recording_inner(true, cx);
+    }
+
+    fn start_voice_recording_inner(&mut self, demo_preview: bool, cx: &mut Context<Self>) {
         self.media_tray_open = false;
         self.emoji_picker_open = false;
+        if let Some(prev) = self.voice_recording.take() {
+            if let Some(mic) = prev.mic {
+                mic.stop();
+            }
+        }
         self.voice_rec_seq = self.voice_rec_seq.wrapping_add(1);
-        // Live timer & 24-bar waveform render continuously on native display VSync
-        // (60/120/144/240/360Hz+) inside `render_voice_recording_toolbar` — zero stepped timer!
+        // Live timer & real-time mic-reactive GPU Rambler shader render continuously on native
+        // display VSync (60/120/144/240/360Hz+) inside `render_voice_recording_toolbar`.
         self.voice_recording = Some(VoiceRecordingState {
             started_at: Instant::now(),
             accumulated_ms: 0,
             paused: false,
+            mic: Some(crate::mic_meter::MicMeter::start(demo_preview)),
+            preview_demo_voice: demo_preview,
         });
         cx.notify();
     }
@@ -1138,12 +1173,19 @@ impl HushpeerApp {
                 rec.accumulated_ms += rec.started_at.elapsed().as_millis() as u64;
                 rec.paused = true;
             }
+            if let Some(mic) = &rec.mic {
+                mic.set_paused(rec.paused);
+            }
             cx.notify();
         }
     }
 
     pub fn cancel_voice_recording(&mut self, cx: &mut Context<Self>) {
-        self.voice_recording = None;
+        if let Some(rec) = self.voice_recording.take() {
+            if let Some(mic) = rec.mic {
+                mic.stop();
+            }
+        }
         cx.notify();
     }
 
@@ -1153,11 +1195,18 @@ impl HushpeerApp {
         };
         let elapsed_sec = (rec.elapsed_ms() as f32) / 1000.0;
         let duration_sec = rec.elapsed_secs().max(1);
-        let mut bars = [4u8; 16];
-        for (i, slot) in bars.iter_mut().enumerate() {
-            let level = frame_pace::live_voice_bar_level(elapsed_sec, i, 16);
-            *slot = (3.0 + level * 13.0).round().clamp(3.0, 16.0) as u8;
-        }
+        let recorded_bars = rec.mic.as_ref().and_then(|m| {
+            m.stop();
+            m.recorded_waveform_bars()
+        });
+        let bars = recorded_bars.unwrap_or_else(|| {
+            let mut fallback = [4u8; 16];
+            for (i, slot) in fallback.iter_mut().enumerate() {
+                let level = frame_pace::live_voice_bar_level(elapsed_sec, i, 16);
+                *slot = (3.0 + level * 13.0).round().clamp(3.0, 16.0) as u8;
+            }
+            fallback
+        });
         let voice = AttachmentData::Voice { duration_sec, bars };
         let (kind, encoded) = voice.encode("");
         self.dispatch_outgoing(&encoded, kind, window, cx);

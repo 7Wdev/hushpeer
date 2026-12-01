@@ -5,7 +5,10 @@
 
 pub mod hook;
 pub mod nat;
+pub mod node;
+pub mod portmap;
 pub mod presence;
+pub mod race;
 
 pub use hook::HookSocket;
 

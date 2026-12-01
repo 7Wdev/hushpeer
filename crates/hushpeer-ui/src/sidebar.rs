@@ -329,8 +329,75 @@ pub fn render_sidebar(
                         })),
                 )
         })
-        // Scrollable conversation list with Pinned + Recent sections (display-Hz smooth scroll, no scrollbar)
+        // Scrollable conversation list with Pinned + Recent sections and M3 Expressive
+        // spring-physics sliding selection pill (matching the segmented filter bar).
         .child({
+            const ROW_H: f32 = 64.0;
+            const HEADER_H: f32 = 24.0;
+            const LIST_GAP: f32 = 4.0;
+
+            // Compute exact deterministic Y coordinate of the active conversation row
+            let mut y = 0.0f32;
+            let mut count = 0usize;
+            let mut target_y: Option<f32> = None;
+            let mut advance = |h: f32| -> f32 {
+                if count > 0 {
+                    y += LIST_GAP;
+                }
+                let start = y;
+                y += h;
+                count += 1;
+                start
+            };
+            if !pinned_ids.is_empty() {
+                advance(HEADER_H);
+                for &cid in &pinned_ids {
+                    let row_y = advance(ROW_H);
+                    if cid == app.active_conv {
+                        target_y = Some(row_y);
+                    }
+                }
+            }
+            if !recent_ids.is_empty() {
+                advance(HEADER_H);
+                for &cid in &recent_ids {
+                    let row_y = advance(ROW_H);
+                    if cid == app.active_conv {
+                        target_y = Some(row_y);
+                    }
+                }
+            }
+            let content_h = y;
+
+            let is_visible = target_y.is_some();
+            if let Some(ty) = target_y {
+                app.sidebar_last_sel_y = ty;
+            }
+            let anim_target_y = app.sidebar_last_sel_y;
+            let smooth_y = motion::token_value(
+                "sb-active-conv-y",
+                anim_target_y,
+                MotionToken::FastSpatial,
+                window,
+                cx,
+            );
+            let pill_alpha = motion::token_value(
+                "sb-active-conv-alpha",
+                if is_visible { 1.0 } else { 0.0 },
+                MotionToken::FastEffects,
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
+
+            // Expressive mid-flight elastic stretch & horizontal squeeze while gliding across chats
+            let travel = (anim_target_y - smooth_y).abs();
+            let flight = (travel / 120.0).clamp(0.0, 1.0);
+            let pill_h = ROW_H + 6.0 * flight;
+            let pill_inset_x = 3.5 * flight;
+            let pill_radius = 26.0 - 4.5 * flight;
+            let pill_top = (smooth_y - 3.0 * flight).clamp(0.0, (content_h - pill_h).max(0.0));
+
             let sidebar_wheel_allowed = !app.settings_dialog_open
                 && !app.new_chat_dialog_open
                 && app.camera_capture.is_none()
@@ -352,45 +419,71 @@ pub fn render_sidebar(
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&app.sidebar_scroll)
-                        .gap(px(4.0))
-                        .when(filtered_ids.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .justify_center()
-                                    .py(px(36.0))
-                                    .gap(px(6.0))
-                                    .child(
-                                        gpui_kit_material::icons::Icon::from(Symbol::FORUM)
-                                            .size(px(28.0))
-                                            .color(
-                                                color(ColorRole::ON_SURFACE_VARIANT).opacity(0.6),
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .gap(px(LIST_GAP))
+                                // Gliding Material 3 Expressive spring selection pill behind chat rows
+                                .when(pill_alpha > 0.005 && !filtered_ids.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(pill_inset_x))
+                                            .right(px(pill_inset_x))
+                                            .top(px(pill_top))
+                                            .h(px(pill_h))
+                                            .rounded(px(pill_radius))
+                                            .bg(
+                                                color(ColorRole::SECONDARY_CONTAINER)
+                                                    .opacity(pill_alpha),
                                             ),
                                     )
-                                    .child(
+                                })
+                                .when(filtered_ids.is_empty(), |d| {
+                                    d.child(
                                         div()
-                                            .text_size(px(13.0))
-                                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                            .child("No matching conversations"),
-                                    ),
-                            )
-                        })
-                        .when(!pinned_ids.is_empty(), |d| {
-                            d.child(section_header("PINNED")).children(
-                                pinned_ids
-                                    .into_iter()
-                                    .map(|cid| render_conv_row(app, cid, window, cx)),
-                            )
-                        })
-                        .when(!recent_ids.is_empty(), |d| {
-                            d.child(section_header("RECENT")).children(
-                                recent_ids
-                                    .into_iter()
-                                    .map(|cid| render_conv_row(app, cid, window, cx)),
-                            )
-                        }),
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_center()
+                                            .py(px(36.0))
+                                            .gap(px(6.0))
+                                            .child(
+                                                gpui_kit_material::icons::Icon::from(Symbol::FORUM)
+                                                    .size(px(28.0))
+                                                    .color(
+                                                        color(ColorRole::ON_SURFACE_VARIANT)
+                                                            .opacity(0.6),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(color(
+                                                        ColorRole::ON_SURFACE_VARIANT,
+                                                    ))
+                                                    .child("No matching conversations"),
+                                            ),
+                                    )
+                                })
+                                .when(!pinned_ids.is_empty(), |d| {
+                                    d.child(section_header("PINNED")).children(
+                                        pinned_ids
+                                            .into_iter()
+                                            .map(|cid| render_conv_row(app, cid, window, cx)),
+                                    )
+                                })
+                                .when(!recent_ids.is_empty(), |d| {
+                                    d.child(section_header("RECENT")).children(
+                                        recent_ids
+                                            .into_iter()
+                                            .map(|cid| render_conv_row(app, cid, window, cx)),
+                                    )
+                                }),
+                        ),
                 )
                 .child(
                     div().absolute().inset_0().child(
@@ -428,9 +521,13 @@ pub fn render_sidebar(
 
 fn section_header(label: &'static str) -> Div {
     div()
+        .relative()
+        .flex()
+        .items_end()
+        .flex_shrink_0()
+        .h(px(24.0))
         .px(px(10.0))
-        .pt(px(6.0))
-        .pb(px(2.0))
+        .pb(px(3.0))
         .text_size(px(10.5))
         .font_weight(FontWeight::BOLD)
         .text_color(color(ColorRole::ON_SURFACE_VARIANT).opacity(0.8))
@@ -529,7 +626,7 @@ fn render_conv_row(
         sel_fade,
     );
 
-    let row_radius = (14.0 + 10.0 * sel_morph).clamp(14.0, 26.0);
+    let row_radius = (18.0 + 8.0 * sel_morph).clamp(18.0, 26.0);
     let mute_medallion_bg = blend(
         color(ColorRole::TERTIARY_CONTAINER),
         color(ColorRole::PRIMARY_CONTAINER),
@@ -541,12 +638,12 @@ fn render_conv_row(
         .relative()
         .flex()
         .items_center()
+        .flex_shrink_0()
         .w_full()
+        .h(px(64.0))
         .gap(px(12.0))
         .px(px(11.0))
-        .py(px(9.5))
         .rounded(px(row_radius))
-        .bg(row_bg)
         .border_1()
         .border_color(if ctx_active {
             color(ColorRole::PRIMARY).opacity(0.6)
@@ -556,7 +653,7 @@ fn render_conv_row(
         .cursor_pointer()
         .hover(|s| {
             if !selected {
-                s.bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
+                s.bg(color(ColorRole::ON_SURFACE).opacity(0.06))
             } else {
                 s
             }

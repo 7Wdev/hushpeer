@@ -1,0 +1,63 @@
+
+===== HQC-128: pk 2241, ct 4433
+combined KEM (X-Wing+HQC): pk 3457 B (3.38 M), ct 5553 B (5.42 M)
+HLink msg1: 1248 -> 3489 B; S frames 3 -> 8; M frames 2 -> 4
+HLink msg2 (e + KEM ct only, lower bound): 1152 -> 5585 B; S frames 3 -> 12
+contact setup, HQC on both legs (SPK, DIK): 2751 -> 11617 B; bundles 7 -> 30
+contact setup, HQC on the SPK leg only: 2751 -> 7184 B; bundles 7 -> 19
+contact request (invite), both legs + DIK_A pub in I: 4877 -> 15984 B; bundles 13 -> 41
+   reserved-tag quota 128 KiB: 18 -> 5 requests (bytes only: 21 -> 6)
+contact request (invite), prekey leg only + DIK_A pub: 4877 -> 11551 B; bundles 13 -> 30
+   reserved-tag quota 128 KiB: 18 -> 8 requests (bytes only: 21 -> 9)
+contact request (invite), prekey leg only, DIK stays X-Wing (option B): 4877 -> 9310 B; bundles 13 -> 24
+   reserved-tag quota 128 KiB: 18 -> 10 requests (bytes only: 21 -> 11)
+invite bundle plaintext: 4870 -> 9384 B; sealed +42; DHT items (900 B) 6 -> 11
+invite bundle, option B (invite prekey only + SLH AIK pub): 4870 -> 7143 B; DHT items 6 -> 8
+manifest 1 dev, option B (DIK unchanged, SLH-DSA-SHA2-128s on AIK): 8625 -> 16513 B (chunks 24 -> 45)
+manifest 8 dev, option B (DIK unchanged, SLH-DSA-SHA2-128s on AIK): 31705 -> 39593 B (chunks 86 -> 108)
+Braid per epoch: 72 pieces (2304 B); +HQC in every epoch: +210 pieces -> 282 (3.9x messages to heal)
+   periodic HQC rekey every 5 epochs: +42.0 pieces/epoch (1.58x)
+   periodic HQC rekey every 10 epochs: +21.0 pieces/epoch (1.29x)
+   periodic HQC rekey every 30 epochs: +7.0 pieces/epoch (1.10x)
+prekey record 4619 -> 6860 B (+HQC SPK); with SLH-DSA-SHA2-128s on DSK too: 14716 B; chunks 13 -> 19 / 40
+manifest 1 dev: 8625 -> +HQC DIK 10866 -> +SLH-DSA-SHA2-128s on AIK 18754 B (chunks 24 -> 51)
+manifest 1 dev: 8625 -> +HQC DIK 10866 -> +SLH-DSA-SHA2-128f on AIK 27986 B (chunks 24 -> 76)
+manifest 8 dev: 31705 -> +HQC DIK 49633 -> +SLH-DSA-SHA2-128s on AIK 57521 B (chunks 86 -> 156)
+manifest 8 dev: 31705 -> +HQC DIK 49633 -> +SLH-DSA-SHA2-128f on AIK 66753 B (chunks 86 -> 181)
+
+===== HQC-192: pk 4514, ct 8978
+combined KEM (X-Wing+HQC): pk 5730 B (5.60 M), ct 10098 B (9.86 M)
+HLink msg1: 1248 -> 5762 B; S frames 3 -> 12; M frames 2 -> 6
+HLink msg2 (e + KEM ct only, lower bound): 1152 -> 10130 B; S frames 3 -> 21
+contact setup, HQC on both legs (SPK, DIK): 2751 -> 20707 B; bundles 7 -> 53
+contact setup, HQC on the SPK leg only: 2751 -> 11729 B; bundles 7 -> 30
+contact request (invite), both legs + DIK_A pub in I: 4877 -> 27347 B; bundles 13 -> 70
+   reserved-tag quota 128 KiB: 18 -> 3 requests (bytes only: 21 -> 3)
+contact request (invite), prekey leg only + DIK_A pub: 4877 -> 18369 B; bundles 13 -> 47
+   reserved-tag quota 128 KiB: 18 -> 5 requests (bytes only: 21 -> 5)
+contact request (invite), prekey leg only, DIK stays X-Wing (option B): 4877 -> 13855 B; bundles 13 -> 36
+   reserved-tag quota 128 KiB: 18 -> 6 requests (bytes only: 21 -> 7)
+invite bundle plaintext: 4870 -> 13930 B; sealed +42; DHT items (900 B) 6 -> 16
+invite bundle, option B (invite prekey only + SLH AIK pub): 4870 -> 9416 B; DHT items 6 -> 11
+manifest 1 dev, option B (DIK unchanged, SLH-DSA-SHA2-128s on AIK): 8625 -> 16513 B (chunks 24 -> 45)
+manifest 8 dev, option B (DIK unchanged, SLH-DSA-SHA2-128s on AIK): 31705 -> 39593 B (chunks 86 -> 108)
+Braid per epoch: 72 pieces (2304 B); +HQC in every epoch: +423 pieces -> 495 (6.9x messages to heal)
+   periodic HQC rekey every 5 epochs: +84.6 pieces/epoch (2.17x)
+   periodic HQC rekey every 10 epochs: +42.3 pieces/epoch (1.59x)
+   periodic HQC rekey every 30 epochs: +14.1 pieces/epoch (1.20x)
+prekey record 4619 -> 9133 B (+HQC SPK); with SLH-DSA-SHA2-128s on DSK too: 16989 B; chunks 13 -> 25 / 46
+manifest 1 dev: 8625 -> +HQC DIK 13139 -> +SLH-DSA-SHA2-128s on AIK 21027 B (chunks 24 -> 57)
+manifest 1 dev: 8625 -> +HQC DIK 13139 -> +SLH-DSA-SHA2-128f on AIK 30259 B (chunks 24 -> 82)
+manifest 8 dev: 31705 -> +HQC DIK 67817 -> +SLH-DSA-SHA2-128s on AIK 75705 B (chunks 86 -> 205)
+manifest 8 dev: 31705 -> +HQC DIK 67817 -> +SLH-DSA-SHA2-128f on AIK 84937 B (chunks 86 -> 230)
+
+===== signatures
+Ed25519+ML-DSA-65 3373 -> +SLH-DSA-SHA2-128s 11229 B (10.97 M); group op signature chunks +21
+Ed25519+ML-DSA-65 3373 -> +SLH-DSA-SHA2-128f 20461 B (19.98 M); group op signature chunks +46
+
+===== radio (BLE S frames, 6-12 kbit/s as in HLD §12)
+contact request today (13 bundles): 6656 B on air -> 4.4-8.9 s
+contact request +HQC-128 both legs (41): 20992 B on air -> 14.0-28.0 s
+contact request +HQC-128 prekey leg, DIK unchanged (24): 12288 B on air -> 8.2-16.4 s
+HLink msg1+msg2 today (3+3 S): 3072 B on air -> 2.0-4.1 s
+HLink msg1+msg2 +HQC-128 (8+12 S): 10240 B on air -> 6.8-13.7 s

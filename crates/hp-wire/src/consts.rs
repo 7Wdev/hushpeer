@@ -359,6 +359,9 @@ pub const GROUP_LINK_APPROVAL_REQUIRED: bool = true;
 pub const LEG_REPROBE: Duration = secs(30);
 /// Leg re-probe backoff limit (HLD §7.6).
 pub const LEG_REPROBE_MAX: Duration = secs(2 * MIN);
+/// M4 C2 (orchestrator): a contact's presence lookup that found nothing, or only a stale record
+/// (older than `PRESENCE_REPUBLISH`), is retried after these delays before `LEG_REPROBE` takes over.
+pub const PRESENCE_LOOKUP_RETRY: [Duration; 3] = [secs(5), secs(10), secs(20)];
 /// Elective upgrade margin, relative part (ALGORITHMS §7).
 pub const LEG_UPGRADE_MARGIN_RATIO: (u32, u32) = (20, 100);
 /// Elective upgrade margin, absolute floor (ALGORITHMS §7).
