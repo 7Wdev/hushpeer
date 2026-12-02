@@ -40,6 +40,8 @@ The M4 spike and tests create UDP port mappings (UPnP IGD, PCP or NAT-PMP) descr
 - From 2026-12-01 (M4 C2): `hp-cli --internet` creates one UPnP UDP mapping per node (description `hushpeer`, lease 2 h) and removes it at a graceful shutdown (the trace says `net: unmapped ok`). A killed node leaves its mapping until the lease ends.
   - **Possibly outstanding:** the phone's mapping from the internet-path run that was cut short when the phone was unplugged (about 21:10 on 2026-12-01). It expires by about 23:10. Nothing else is known to be outstanding.
 
+- 2026-12-02, friend Phase 2 (orchestrator): a debug owner instance (PID 37380) was stopped hard, so its UPnP mapping (description `hushpeer`, lease 2 h) was not removed; it expires by about 04:10. The first owner instance (started 01:49, killed with its tool call) may also have left one, expiring by about 03:50.
+
 ## PC: IPv6 on the Ethernet adapter
 
 - Enabled by orch on 2026-12-01, with the owner's approval (M4: the PC as an IPv6 relay). It was disabled before. To revert, in an elevated PowerShell: `Disable-NetAdapterBinding -Name "Ethernet 2" -ComponentID ms_tcpip6`. The owner may prefer to keep it on, since it is the Windows default.
