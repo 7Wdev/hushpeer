@@ -15,7 +15,7 @@
 //! last-known endpoints (P3), NAT classification in presence (sent as `Unknown`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,7 +23,7 @@ use hp_crypto::{Ed25519PublicKey, HybridSigningKey, SecretBytes};
 use hp_link::identity::instance_name;
 use hp_link::{CloseReason, LinkId, LinkKind, ManagerHandle, NodeId, NodeIdentity, QuicNode};
 use hp_wire::consts::{ANCHORS_MAX, ANCHORS_MIN, FRAME_M_PLAIN, KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW, RELAY_ANNOUNCE};
-use hp_wire::net::{NetMsg, NetPart, NetReassembly, CAP_DATA_RELAY, CHANNEL_NET};
+use hp_wire::net::{CloseReason as RelayCloseReason, NetMsg, NetPart, NetReassembly, CAP_DATA_RELAY, CHANNEL_NET};
 use hp_wire::presence::{Anchor, NatClass, PresencePlain};
 use hp_wire::{Endpoint, Frame, FrameSize};
 use n0_mainline::Dht;
@@ -33,6 +33,7 @@ use tokio::sync::mpsc;
 use crate::race::{self, Candidates, Race};
 use crate::dht::DhtApi;
 use crate::punch::{self, PunchPlain};
+use crate::stream_dgram::{StreamDatagrams, CIRCUIT_PEER};
 use crate::relay::{self as relay_id, RelayIdentity};
 use crate::{knock, portmap, presence, HookSocket};
 
@@ -40,6 +41,8 @@ use crate::{knock, portmap, presence, HookSocket};
 const ANCHOR_SEARCH: Duration = Duration::from_secs(30);
 /// A dialed relay candidate must send a valid `RelayHello` within this time.
 const HELLO_WAIT: Duration = Duration::from_secs(10);
+/// The header of a relayed circuit's stream: "HPRC" ‖ circuit_id (§4.6).
+const CIRCUIT_MAGIC: &[u8; 4] = b"HPRC";
 
 /// The knock's initiator sends Initials this long (spec §4.4: 35 s, a little more than
 /// `KNOCK_POLL`, so a target polling every 30 s sees the announcement in time).
@@ -52,6 +55,9 @@ const PUNCH_EVERY: Duration = Duration::from_millis(200);
 const INVITE_REANNOUNCE: Duration = Duration::from_secs(5 * 60);
 /// An address found on an `invite_knock` is dialed again at most this often.
 const INVITE_REDIAL: Duration = Duration::from_secs(2 * 60);
+
+/// A contact device's key: (account, device id).
+type DevKey = ([u8; 32], [u8; 16]);
 
 /// A contact device the node keeps reachable.
 pub struct ContactDevice {
@@ -100,6 +106,8 @@ pub enum NetCmd {
     LinkDown { id: LinkId },
     /// A link-control frame body on the net channel (first byte `CHANNEL_NET`), from link `link`.
     NetFrame { link: LinkId, body: Vec<u8> },
+    /// An extra stream the peer opened on link `link` (a relayed circuit, §4.6).
+    Stream { link: LinkId, send: quinn::SendStream, recv: quinn::RecvStream },
     /// M4 §6.2: the `invite_knock` infohashes of open single-use invites (own) and of single-use
     /// invites being joined. The node announces on them and polls them; each address found there
     /// is punched toward and dialed, accepting any key (the invite exchange authenticates).
@@ -154,6 +162,14 @@ pub enum NetEvent {
     PunchForwarded { ok: bool },
     /// Target: a forwarded punch request opened and was acted on (punches sent).
     PunchedOnRequest,
+    /// Tier 5: a relayed circuit was requested (initiator), offered (target), or joined (relay).
+    RelayOpened,
+    RelayIncoming,
+    CircuitJoined,
+    /// Relay: bytes carried by a circuit when it ended.
+    CircuitEnded { bytes: u64 },
+    /// A step of a circuit (diagnostics).
+    CircuitStage(&'static str),
 }
 
 #[derive(Clone)]
@@ -203,6 +219,20 @@ enum Internal {
     RelayDialed(NodeId, SocketAddrV4),
     /// The remote address of a link about to be attached (by its peer's `node_key`).
     Remote(NodeId, SocketAddr),
+    /// Tier 5 is due for a contact (the knock/punch did not link within PUNCH_WINDOW + 1 s).
+    RelayDue([u8; 32], [u8; 16]),
+    /// Relay: a circuit stream with its header read.
+    CircuitStream(u32, LinkId, quinn::SendStream, quinn::RecvStream),
+    /// An end-to-end endpoint of a relayed leg, kept while the node runs.
+    KeepNode(Arc<QuicNode>),
+}
+
+/// Relay side of a circuit: the initiator's and the target's anchor links, and their streams.
+struct RelayCircuit {
+    a: LinkId,
+    b: LinkId,
+    a_stream: Option<(quinn::SendStream, quinn::RecvStream)>,
+    b_stream: Option<(quinn::SendStream, quinn::RecvStream)>,
 }
 
 /// The net-channel state of one internet link.
@@ -217,6 +247,24 @@ struct AnchorLink {
     link: LinkId,
     relay_node_key: NodeId,
     addr: SocketAddrV4,
+}
+
+/// An IPv6 socket for the node (N4: IPv6 QUIC on its own socket, the DHT being IPv4 only), and
+/// the global addresses to publish in presence (at most `PRESENCE_MAX_IPV6`).
+pub struct Ipv6Socket {
+    pub socket: Arc<dyn quinn::AsyncUdpSocket>,
+    pub addrs: Vec<SocketAddrV6>,
+}
+
+/// The local address of the default IPv6 route if it is global unicast (2000::/3), as the
+/// source the OS would pick toward the internet (no packet is sent).
+pub fn default_route_ipv6() -> Option<Ipv6Addr> {
+    let s = std::net::UdpSocket::bind("[::]:0").ok()?;
+    s.connect("[2001:4860:4860::8888]:53").ok()?;
+    match s.local_addr().ok()?.ip() {
+        std::net::IpAddr::V6(v) if (v.segments()[0] & 0xe000) == 0x2000 => Some(v),
+        _ => None,
+    }
 }
 
 /// Starts the internet node on the current tokio runtime. Links it makes or accepts go to `links`.
@@ -235,21 +283,34 @@ pub async fn start(cfg: NetConfig, links: ManagerHandle, events: mpsc::Unbounded
     let port = dht.info().await.map_err(|e| crate::NetError::Dht(format!("{e:?}")))?.local_addr().port();
     let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
     let sock = HookSocket::install(&dht, local, |_, _| false).await.map_err(|e| crate::NetError::Io(e.to_string()))?;
-    start_with(dht, port, sock, cfg, links, events, t0)
+    // IPv6: a second socket on the same port number if free, when the host has a global address
+    let v6 = default_route_ipv6().and_then(|ip| {
+        let s = std::net::UdpSocket::bind(SocketAddr::new(std::net::IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)).ok()?;
+        s.set_nonblocking(true).ok()?;
+        let p = s.local_addr().ok()?.port();
+        let socket = quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, s).ok()?;
+        Some(Ipv6Socket { socket, addrs: vec![SocketAddrV6::new(ip, p, 0, 0)] })
+    });
+    start_with(dht, port, sock, v6, cfg, links, events, t0)
 }
 
 /// Starts the node on any DHT and QUIC socket (production: `n0-mainline` and `HookSocket`;
 /// the simulator: its in-memory DHT and virtual sockets). `port`: the DHT socket's local port.
-pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSocket>, cfg: NetConfig, links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, t0: u64) -> Result<NetHandle, crate::NetError> {
+#[allow(clippy::too_many_arguments)]
+pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSocket>, v6: Option<Ipv6Socket>, cfg: NetConfig, links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, t0: u64) -> Result<NetHandle, crate::NetError> {
     let mut rng = hp_link::rng::OsRng;
     let id = NodeIdentity::generate(0, now_ms(), &hp_link::tls::provider(), &mut rng).map_err(|_| crate::NetError::Io("identity".into()))?;
     let node_key = *id.node_id();
     let quic = Arc::new(QuicNode::with_socket(id, sock, hp_link::tls::provider()).map_err(|e| crate::NetError::Io(format!("{e:?}")))?);
+    // the IPv6 endpoint has the same identity, so contacts check the same node_key
+    let (quic6, v6_addrs) = match v6 {
+        Some(v) => (Some(Arc::new(QuicNode::with_socket_shared(quic.identity.clone(), v.socket, hp_link::tls::provider()).map_err(|e| crate::NetError::Io(format!("{e:?}")))?)), v.addrs),
+        None => (None, Vec::new()),
+    };
     let (tx, rx) = mpsc::unbounded_channel();
     let (itx, irx) = mpsc::unbounded_channel();
-    // inbound connections: attached as they come (any peer, as on the LAN)
-    {
-        let quic = quic.clone();
+    // inbound connections: attached as they come (any peer, as on the LAN), on both endpoints
+    for quic in std::iter::once(quic.clone()).chain(quic6.clone()) {
         let links = links.clone();
         let events = events.clone();
         let itx = itx.clone();
@@ -263,7 +324,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), waiting: HashMap::new(), itx, t0 };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_nodes: Vec::new(), itx, t0 };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -272,6 +333,9 @@ struct Actor<D: DhtApi> {
     cfg: NetConfig,
     dht: D,
     quic: Arc<QuicNode>,
+    /// The IPv6 endpoint (same identity), if the host has a global IPv6 address.
+    quic6: Option<Arc<QuicNode>>,
+    v6_addrs: Vec<SocketAddrV6>,
     node_key: NodeId,
     links: ManagerHandle,
     events: mpsc::UnboundedSender<NetEvent>,
@@ -304,6 +368,12 @@ struct Actor<D: DhtApi> {
     remote_of: HashMap<NodeId, SocketAddr>,
     /// Net messages waiting for a link to a `node_key` (an anchor being dialed).
     waiting: HashMap<NodeId, Vec<NetMsg>>,
+    /// Relay: circuits by id.
+    circuits: HashMap<u32, RelayCircuit>,
+    /// Initiator: circuits it opened, by id: the contact and its expected `node_key`.
+    my_circuits: HashMap<u32, (DevKey, NodeId)>,
+    /// End-to-end endpoints of relayed legs (kept while the node runs).
+    circuit_nodes: Vec<Arc<QuicNode>>,
     itx: mpsc::UnboundedSender<Internal>,
     t0: u64,
 }
@@ -389,6 +459,7 @@ impl<D: DhtApi> Actor<D> {
                         }
                     }
                     Some(NetCmd::NetFrame { link, body }) => self.on_net_frame(link, body),
+                    Some(NetCmd::Stream { link, send, recv }) => self.on_stream(link, send, recv),
                     Some(NetCmd::LinkDown { id }) => {
                         self.netlinks.remove(&id);
                         if let Some(i) = self.anchors.iter().position(|a| a.link == id) {
@@ -483,6 +554,9 @@ impl<D: DhtApi> Actor<D> {
                         self.relay_announced_ms = 0;
                     }
                     Internal::Relays(v) => self.dial_relays(v),
+                    Internal::RelayDue(acc, dev) => self.relay_open((acc, dev)),
+                    Internal::KeepNode(n) => self.circuit_nodes.push(n),
+                    Internal::CircuitStream(cid, link, send, recv) => self.on_circuit_stream(cid, link, send, recv),
                     Internal::Remote(peer, addr) => {
                         self.remote_of.insert(peer, addr);
                     }
@@ -736,6 +810,57 @@ impl<D: DhtApi> Actor<D> {
             }
             return;
         }
+        match m {
+            NetMsg::RelayOpen { circuit_id, target } => {
+                // relay: offer the circuit to the target's link
+                if self.relay.is_none() {
+                    return;
+                }
+                match self.netlinks.iter().find(|(_, n)| n.peer == target).map(|(l, _)| *l) {
+                    Some(b) => {
+                        self.circuits.insert(circuit_id, RelayCircuit { a: link, b, a_stream: None, b_stream: None });
+                        self.send_net(b, NetMsg::RelayIncoming { circuit_id });
+                    }
+                    None => self.send_net(link, NetMsg::RelayClose { circuit_id, reason: RelayCloseReason::Gone }),
+                }
+                return;
+            }
+            NetMsg::RelayIncoming { circuit_id } => {
+                // target: accept; open this end's stream to the relay and listen on it
+                let _ = self.events.send(NetEvent::RelayIncoming);
+                self.send_net(link, NetMsg::RelayAccept { circuit_id });
+                self.circuit_end(link, circuit_id, None);
+                return;
+            }
+            NetMsg::RelayAccept { circuit_id } => {
+                if self.relay.is_some() {
+                    // relay: from the target, to the initiator
+                    match self.circuits.get(&circuit_id).filter(|c| c.b == link) {
+                        Some(c) => {
+                            let a = c.a;
+                            let _ = self.events.send(NetEvent::CircuitStage("accept forwarded"));
+                            self.send_net(a, NetMsg::RelayAccept { circuit_id });
+                        }
+                        None => {
+                            let _ = self.events.send(NetEvent::CircuitStage("accept for an unknown circuit"));
+                        }
+                    }
+                } else if let Some((key, expect)) = self.my_circuits.remove(&circuit_id) {
+                    // initiator: open this end's stream and dial through it
+                    self.circuit_end(link, circuit_id, Some((key, expect)));
+                }
+                return;
+            }
+            NetMsg::RelayClose { circuit_id, .. } => {
+                if let Some(c) = self.circuits.remove(&circuit_id) {
+                    let other = if c.a == link { c.b } else { c.a };
+                    self.send_net(other, NetMsg::RelayClose { circuit_id, reason: RelayCloseReason::Gone });
+                }
+                self.my_circuits.remove(&circuit_id);
+                return;
+            }
+            _ => {}
+        }
         if let NetMsg::PunchForward { observed, sealed } = m {
             // target: only a request sealed to this device's address key is acted on
             let Some(own) = &self.own else { return };
@@ -827,6 +952,137 @@ impl<D: DhtApi> Actor<D> {
         }
     }
 
+    // ------------------------------------------------------------------ tier 5 (relay)
+
+    /// Initiator: asks the contact's anchor for a circuit (if still unlinked).
+    fn relay_open(&mut self, key: ([u8; 32], [u8; 16])) {
+        let Some(p) = self.peers.get(&key) else { return };
+        let (Some(expect), Some(a)) = (p.node_key, p.anchors.first().copied()) else { return };
+        if p.race.linked() || self.my_circuits.values().any(|(k, _)| *k == key) {
+            return;
+        }
+        let mut b = [0u8; 4];
+        rand_core::Rng::fill_bytes(&mut hp_link::rng::OsRng, &mut b);
+        let circuit_id = u32::from_be_bytes(b);
+        self.my_circuits.insert(circuit_id, (key, expect));
+        let _ = self.events.send(NetEvent::RelayOpened);
+        self.send_to_anchor(a, NetMsg::RelayOpen { circuit_id, target: expect });
+    }
+
+    /// One end of a circuit: opens a stream on the anchor link, sends the header, and runs the
+    /// end-to-end QUIC connection over it with this device's internet identity. The initiator
+    /// (`dial` = the contact and its key) connects; the target accepts. The leg is attached as
+    /// `PeerRelay`.
+    fn circuit_end(&mut self, link: LinkId, circuit_id: u32, dial: Option<(DevKey, NodeId)>) {
+        let links = self.links.clone();
+        let identity = self.quic.identity.clone();
+        let own = self.node_key;
+        let itx = self.itx.clone();
+        let ev = self.events.clone();
+        tokio::spawn(async move {
+            let t = now_ms();
+            let Some((mut send, recv)) = links.open_stream(link).await else {
+                let _ = ev.send(NetEvent::CircuitStage("no stream"));
+                return;
+            };
+            let mut hdr = CIRCUIT_MAGIC.to_vec();
+            hdr.extend_from_slice(&circuit_id.to_be_bytes());
+            if send.write_all(&hdr).await.is_err() {
+                let _ = ev.send(NetEvent::CircuitStage("header not sent"));
+                return;
+            }
+            let _ = ev.send(NetEvent::CircuitStage("stream open"));
+            let sock = Arc::new(StreamDatagrams::new(send, recv));
+            let Ok(node) = QuicNode::with_socket_shared(identity, sock, hp_link::tls::provider()) else { return };
+            let node = Arc::new(node);
+            // the actor keeps the endpoint while the node runs
+            let _ = itx.send(Internal::KeepNode(node.clone()));
+            match dial {
+                Some((key, expect)) => {
+                    let ok = match tokio::time::timeout(Duration::from_secs(15), node.connect(CIRCUIT_PEER)).await {
+                        Ok(Ok(l)) if *l.peer() == expect => {
+                            links.attach(l, LinkKind::PeerRelay, own);
+                            true
+                        }
+                        Ok(Ok(l)) => {
+                            l.close(CloseReason::NameMismatch);
+                            false
+                        }
+                        _ => false,
+                    };
+                    let _ = ev.send(NetEvent::Dialed { tier: race::Tier::Relay, ok, ms: now_ms().saturating_sub(t) });
+                    let _ = itx.send(Internal::DialDone { key, addr: CIRCUIT_PEER, ok });
+                }
+                None => {
+                    if let Ok(Some(Ok(l))) = tokio::time::timeout(Duration::from_secs(20), node.accept()).await {
+                        links.attach(l, LinkKind::PeerRelay, own);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Relay: an extra stream on a link; its header names the circuit.
+    fn on_stream(&mut self, link: LinkId, send: quinn::SendStream, mut recv: quinn::RecvStream) {
+        if self.relay.is_none() {
+            return;
+        }
+        let _ = self.events.send(NetEvent::CircuitStage("stream arrived"));
+        let itx = self.itx.clone();
+        tokio::spawn(async move {
+            let mut hdr = [0u8; 8];
+            if tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut hdr)).await.ok().and_then(|r| r.ok()).is_none() || &hdr[..4] != CIRCUIT_MAGIC {
+                return;
+            }
+            let cid = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let _ = itx.send(Internal::CircuitStream(cid, link, send, recv));
+        });
+    }
+
+    /// Relay: when both ends' streams are in, they are joined; bytes are counted against
+    /// `RELAY_DAILY_CAP` (§4.6), after which the circuit is closed (`RelayClose{Cap}`).
+    fn on_circuit_stream(&mut self, cid: u32, link: LinkId, send: quinn::SendStream, recv: quinn::RecvStream) {
+        let Some(c) = self.circuits.get_mut(&cid) else { return };
+        if link == c.a {
+            c.a_stream = Some((send, recv));
+        } else if link == c.b {
+            c.b_stream = Some((send, recv));
+        } else {
+            return;
+        }
+        if c.a_stream.is_none() || c.b_stream.is_none() {
+            return;
+        }
+        let (Some((mut a_send, mut a_recv)), Some((mut b_send, mut b_recv))) = (c.a_stream.take(), c.b_stream.take()) else { return };
+        let _ = self.events.send(NetEvent::CircuitJoined);
+        let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cap = hp_wire::consts::RELAY_DAILY_CAP;
+        let ev = self.events.clone();
+        let (b1, b2) = (bytes.clone(), bytes.clone());
+        tokio::spawn(async move {
+            let ab = async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                while let Ok(Some(n)) = a_recv.read(&mut buf).await {
+                    if b1.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed) + n as u64 > cap || b_send.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = b_send.finish();
+            };
+            let ba = async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                while let Ok(Some(n)) = b_recv.read(&mut buf).await {
+                    if b2.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed) + n as u64 > cap || a_send.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = a_send.finish();
+            };
+            tokio::join!(ab, ba);
+            let _ = ev.send(NetEvent::CircuitEnded { bytes: bytes.load(std::sync::atomic::Ordering::Relaxed) });
+        });
+    }
+
     fn set_contacts(&mut self, v: Vec<ContactDevice>) {
         let keys: Vec<([u8; 32], [u8; 16])> = v.iter().map(|d| (d.account, d.device_id)).collect();
         self.peers.retain(|k, _| keys.contains(k));
@@ -858,7 +1114,8 @@ impl<D: DhtApi> Actor<D> {
             self.published_mapped = mapped;
             self.published_anchors = anchors.clone();
             let anchors = anchors.iter().map(|(a, k)| Anchor { endpoint: Endpoint::ipv4(a.ip().octets(), a.port()), node_key: *k }).collect();
-            let plain = PresencePlain { timestamp: now / 1000, nat_class: NatClass::Unknown, ipv4: Some((refl.ip().octets(), refl.port())), mapped_port: mapped, ipv6: Vec::new(), node_key: self.node_key, anchors, onion: None };
+            let ipv6 = self.v6_addrs.iter().take(usize::from(hp_wire::consts::PRESENCE_MAX_IPV6)).map(|a| Endpoint { addr: a.ip().octets(), port: a.port() }).collect();
+            let plain = PresencePlain { timestamp: now / 1000, nat_class: NatClass::Unknown, ipv4: Some((refl.ip().octets(), refl.port())), mapped_port: mapped, ipv6, node_key: self.node_key, anchors, onion: None };
             // sealed and signed here; only the DHT put runs in the task
             let dsk = HybridSigningKey::from_seed(SecretBytes::from_array(*own.dsk_seed.expose_secret()));
             let mut rng = hp_link::rng::OsRng;
@@ -939,6 +1196,12 @@ impl<D: DhtApi> Actor<D> {
         });
         self.punch_via_anchor(key, expect);
         self.knock_connect(addr, Some(expect), Some(key));
+        // tier 5 if tiers 3/4 have not linked within PUNCH_WINDOW + 1 s (§4.1)
+        let itx = self.itx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PUNCH_WINDOW + Duration::from_secs(1)).await;
+            let _ = itx.send(Internal::RelayDue(key.0, key.1));
+        });
     }
 
     /// Tier 3 (§4.5): a sealed punch request to the contact's first anchor, so the contact punches
@@ -962,6 +1225,12 @@ impl<D: DhtApi> Actor<D> {
         let Some(sealed) = punch::seal(&plain, &p.dev.addr_key, presence::epoch_of(now / 1000), &mut rng) else { return };
         let msg = NetMsg::PunchRequest { target, sealed: Box::new(sealed) };
         let _ = self.events.send(NetEvent::PunchRequested);
+        self.send_to_anchor(a, msg);
+    }
+
+    /// Sends `msg` to the anchor `a` (a contact's, from presence): on an existing link to its
+    /// `node_key`, or after dialing it (expecting that key).
+    fn send_to_anchor(&mut self, a: Anchor, msg: NetMsg) {
         if let Some(l) = self.netlinks.iter().find(|(_, n)| n.peer == a.node_key).map(|(l, _)| *l) {
             self.send_net(l, msg);
             return;
@@ -1049,7 +1318,15 @@ impl<D: DhtApi> Actor<D> {
             return;
         }
         let own = self.node_key;
-        let quic = self.quic.clone();
+        // IPv6 candidates through the IPv6 endpoint (none: nothing to dial them from)
+        let quic = match (addr, &self.quic6) {
+            (SocketAddr::V6(_), Some(q6)) => q6.clone(),
+            (SocketAddr::V6(_), None) => {
+                let _ = self.itx.send(Internal::DialDone { key, addr, ok: false });
+                return;
+            }
+            _ => self.quic.clone(),
+        };
         let links = self.links.clone();
         let itx = self.itx.clone();
         let ev = self.events.clone();

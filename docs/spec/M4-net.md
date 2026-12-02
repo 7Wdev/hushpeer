@@ -408,7 +408,7 @@ A deterministic in-process network with an injected clock:
 
 1. **NAT matrix (sim):**
    - every pair of {no NAT, full cone, address-restricted, port-restricted, symmetric, CGNAT without hairpin, IPv6-open, IPv6-firewalled};
-   - with a relay: tier 3 succeeds wherever the NATs are not both symmetric;
+   - **tiers 3 and 4 succeed exactly where RFC 4787 reasoning allows; every remaining pair connects through tier 5** (orchestrator, C2; it replaces "with a relay: tier 3 succeeds wherever the NATs are not both symmetric", which was too strong, §14.5);
    - without one: tier 4 succeeds in ≤ 40 s simulated time wherever it can;
    - symmetric ↔ symmetric falls back to tier 5.
    - Real runs are added when a reachable network exists (N1).
@@ -682,3 +682,33 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
   - `tier3.rs`: 36 one-sided directions with B anchored and polling only every 30 s. **All match** the knock's RFC 4787 reachability, and link in **0.6–4.1 s**. B acted on a forwarded request in every case.
   - **Mutation:** with the forwarded punch disabled, the 16 directions into restricted targets fail.
 - **Correction to §9.2 item 1:** "tier 3 succeeds wherever the NATs are not both symmetric" is too strong. A punch cannot open a port-restricted NAT (or CGNAT) for packets from a *symmetric* NAT, whose mapping toward the target differs from the observed one. Symmetric → port-restricted and symmetric → CGNAT fail at tiers 3 and 4, as predicted; they need tier 5 (relay), like symmetric ↔ symmetric.
+
+### 14.6 Tier 5 (data relay), IPv6, the C2 matrix with a relay (2026-12-02)
+
+- **`hp-link`:**
+  - `QuicNode::with_socket_shared` (a second endpoint with the same identity);
+  - `QuicLink::open_extra`/`accept_extra`;
+  - `ManagerHandle::open_stream` and `LinkEvent::Stream` (internet links only).
+  - Internet endpoints allow 17 bidirectional streams: the frame stream plus 16 circuits. **LAN endpoints keep 1** (M3). The cause of the first tier-5 failure was `open_bi` waiting forever on a peer that allowed one stream.
+- **`hp-net::stream_dgram::StreamDatagrams`:** a `quinn` socket over one stream. Datagrams of exactly 1 252 B are written back to back and cut in 1 252 B pieces; anything else is dropped as lost. Placeholder addresses.
+- **Tier 5** (§4.6):
+  - The initiator asks for a circuit (`RelayOpen`) through the contact's anchor if tiers 3/4 have not linked within `PUNCH_WINDOW` + 1 s.
+  - The relay offers it (`RelayIncoming`) on the target's link; the target accepts; the relay forwards `RelayAccept`.
+  - Each end opens a stream to the relay with the header `"HPRC" ‖ circuit_id`. The relay joins the two streams once both are in, and counts bytes against `RELAY_DAILY_CAP` (closing the circuit when it is exceeded; no rate cap yet).
+  - The end-to-end QUIC connection runs over the joined streams with each side's internet identity: the initiator dials and checks the contact's presence key, the target accepts. Both attach the leg as `LinkKind::PeerRelay`.
+  - Engine and harness forward `Up` for `PeerRelay` links and `Stream` events to the internet node.
+- **IPv6** (N4):
+  - The node takes an optional IPv6 socket (production: `[::]:0` when the default IPv6 route's source is global unicast). It runs a second QUIC endpoint on it with the same identity, accepts on it, dials IPv6 candidates through it, and publishes its global addresses in presence (≤ 3).
+  - `hp-netsim::net6`: IPv6 hosts, open or behind a stateful firewall (outbound opens a pinhole for that exact peer).
+- **Sim tests:**
+  - `tier5.rs`: symmetric ↔ symmetric (one-sided, B anchored). Relayed leg 9.7 s after A learned of B (6 s of it the punch window); the relay joined the circuit; 100 frames in order over the leg.
+  - `matrix.rs::nat_matrix_with_a_relay`, the C2 acceptance matrix: both anchored, both know each other. **All 21 pairs link**:
+    - the 18 pairs RFC 4787 allows through tiers 3/4 in 0.4–3.4 s;
+    - port-restricted–symmetric, symmetric–symmetric and symmetric–CGNAT through tier 5 in 6.5–6.6 s.
+  - `ipv6.rs`: both open → linked through IPv6; both firewalled and mutual → linked (simultaneous dials open both pinholes); firewalled target, one-sided → no link without a relay (tier 5's case).
+- **Not yet:**
+  - the relay rate cap, and accounting by metered network;
+  - circuits' end-to-end endpoints are kept until shutdown;
+  - an IPv6 firewall cannot be punched by tier 3 (the punch goes to IPv4);
+  - temporary vs stable IPv6 address choice (the default-route source is used).
+- **C2 fuzz batch** (WSL, nightly libFuzzer, 10 min each, 2026-12-02): `net_msg` 253 841 871 runs and `route_msg` 99 559 441 runs, no crash, no artifacts.

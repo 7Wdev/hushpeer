@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-02 (UI session: round 11 (numbers follow the language being typed: the keyboard layout and the last letter typed; insertions inside one token; stress test +1 780 typed-number cases, 0 problems) merged into main with the owner's approval; test build 10 handed to the owner. Round 10 (islands) is in main. Round 9 (every line's bidi levels pinned, Windows-verified, run 46727505419) is in main. Round 8 (sentences no longer turn while typed, on-device direction learning, word keys, upright style chip) is in main; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: hp-netsim built; NAT matrix without a relay matches RFC 4787 reasoning (spec §14.4). Next: anchors (relay role, client, tiers 3 and 5).) [Also: 2026-12-02 (Implementor: anchors (relay role, client) and tier 3 built and sim-tested (spec §14.5). Next: tier 5 (data relay), IPv6 in the sim, then the C2 matrix with relays.)]
+Last updated: 2026-12-02 (Implementor: tier 5, IPv6 and the C2 matrix with a relay built and sim-tested (spec §14.6, uncommitted). The full regression was stopped for orch's friend Phase-2 owner run; re-run it after. Then the C2 fuzz batch (WSL) and the C2 message.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -229,7 +229,11 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
   4. **DONE (spec §14.5):** the relay role (forced in tests; production waits for the probe protocol), the client anchoring, the engine dispatch of net frames, and tier 3.
      - Sim tests: `anchors.rs`; `tier3.rs` (36 directions match, 0.6–4.1 s; mutation-checked).
      - `hp-netsim::harness::SimNode` does the engine's link-event routing.
-  5. **Next:** tier 5 (`RelayOpen`, `StreamDatagrams`, cap accounting), IPv6 hosts and firewalls in the sim (orch), the full C2 matrix with relays (symmetric pairs through tier 5), the C2 fuzz batch in WSL, then the C2 report.
+  5. **DONE (spec §14.6, uncommitted):** tier 5, IPv6 (node and sim), and the C2 matrix with a relay (all 21 pairs link; the tier split matches RFC 4787).
+     - **Remaining for C2:**
+       - the full regression (stopped at about 01:45 for orch's owner run; it had rebuilt `target\release\hp-cli.exe` from the working tree at 01:39, and orch was told);
+       - the C2 fuzz batch in WSL: **done**, `net_msg` 253.8 M runs and `route_msg` 99.6 M runs, 10 min each, clean (spec §14.6; script: the implementor's scratchpad `fuzz-m4c2.sh`);
+       - the C2 message with the matrix tables.
   - Not yet: `Register`/tag serving (C3), the probe protocol (§3.4), the weekly relay-key rotation, anchor keep-alives by network type.
 - **The phone left mid-run (about 21:10):** `/data/local/tmp/hp-cli-m4-net` and `hp-internet-data` are still on it. Remove them first when it is back (`cleanup.md`). Its UPnP mapping expires by about 23:10.
 - **The router does not list UPnP mappings** (`GetGenericPortMappingEntry` unanswered). Earlier "0 entries left" checks prove nothing; removal evidence is the remove call's Ok, now traced.
