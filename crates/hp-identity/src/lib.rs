@@ -13,6 +13,7 @@
 
 pub mod account;
 pub mod aks;
+pub mod backup;
 pub mod error;
 pub mod invite;
 pub mod keys;

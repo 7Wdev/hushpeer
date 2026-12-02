@@ -76,10 +76,32 @@ pub enum Setting {
     DisplayName(String),
 }
 
+/// The 24 recovery words (M1a §4). Wiped when dropped; `Debug` never shows them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Phrase(pub String);
+
+impl Drop for Phrase {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+impl fmt::Debug for Phrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Phrase({} words)", self.0.split_whitespace().count())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Command {
     CreateAccount { display_name: String },
+    /// M4 §6.6 (owner decision, 2026-12-02): an account restored from its 24 words on a new
+    /// device (same account, new device keys). The device then looks for its account-state
+    /// backup on the recent weeks' recovery tags and restores the blocklist (`BackupRestored`).
+    RestoreAccount { words: Phrase, display_name: String },
+    /// The account's 24 words (`Event::Phrase`; needs user authentication on a real device).
+    ShowPhrase,
     CreateInvite { reusable: bool },
     RevokeInvite { id: i64 },
     OpenInvite { link: String },
@@ -168,6 +190,10 @@ pub enum Event {
     /// M4 §6.4: the account of `conv` was blocked (its sessions are gone and this device's
     /// address keys rotate) or unblocked (talking again needs a new invite).
     Blocked { conv: ConvId, blocked: bool },
+    /// The answer to `ShowPhrase`.
+    Phrase(Phrase),
+    /// M4 §6.6: a restored account found its backup; `blocked` accounts are blocked again.
+    BackupRestored { blocked: u32 },
     Conversations(Vec<ConversationItem>),
     Messages { conv: ConvId, items: Vec<MessageItem> },
     MessageReceived { conv: ConvId, item: MessageItem },

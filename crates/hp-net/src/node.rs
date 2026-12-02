@@ -23,7 +23,7 @@ use hp_crypto::{Ed25519PublicKey, HybridSigningKey, SecretBytes};
 use hp_link::identity::instance_name;
 use hp_link::{CloseReason, LinkId, LinkKind, ManagerHandle, NodeId, NodeIdentity, QuicNode};
 use hp_wire::consts::{ANCHORS_MAX, ANCHORS_MIN, FRAME_M_PLAIN, KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW, RELAY_ANNOUNCE};
-use hp_wire::net::{CloseReason as RelayCloseReason, NetMsg, NetPart, NetReassembly, RegStatus, RegisterItem, RegisteredItem, CAP_DATA_RELAY, CHANNEL_NET};
+use hp_wire::net::{CloseReason as RelayCloseReason, NetMsg, NetPart, NetReassembly, RegStatus, RegisterItem, RegisteredItem, CAP_DATA_RELAY, CHANNEL_NET, REG_INVITE_BUNDLE_FOLLOWS, REG_RESERVED_INVITE_TAG};
 use hp_wire::presence::{Anchor, NatClass, PresencePlain};
 use hp_wire::{Endpoint, Frame, FrameSize};
 use n0_mainline::Dht;
@@ -153,6 +153,10 @@ pub enum NetCmd {
     /// itself, and a publicly reachable (relay) inviter caches it on another relay (address
     /// privacy, §6.2).
     SetInviteCache(Vec<([u8; 8], Sealed, bool)>),
+    /// M4 §6.6: this device's sealed account-state backup on this week's recovery tag, parked at
+    /// every anchor with a `RECOVERY_BACKUP_HOLD` reservation (`Register` with
+    /// `REG_INVITE_BUNDLE_FOLLOWS`, then `CacheBundle`). A new tag drops the previous one there.
+    SetBackup(Option<([u8; 8], Sealed)>),
     /// §6.2, joiner: invite tags whose bundle is still missing; their anchors are looked up
     /// (`IH_tag`/`IH_held`) and asked (`FetchBundle`), as are this device's own anchors.
     FetchInvites(Tags),
@@ -229,6 +233,8 @@ pub enum NetEvent {
     InviteBundle(Sealed),
     /// Inviter: an anchor answered a `CacheBundle` (diagnostics).
     InviteCached,
+    /// M4 §6.6: an anchor answered the backup's `CacheBundle` (diagnostics).
+    BackupCached,
     /// The links to this device's anchors (changed); the engine shows private tags on them.
     AnchorLinks(Vec<LinkId>),
     /// Anchor: an inviter revoked invites; the requests held on these tags are dropped (router
@@ -408,7 +414,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), fetching: Vec::new(), fetch_sought: HashMap::new(), invite_dht: Vec::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), invite_dht: Vec::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -466,6 +472,8 @@ struct Actor<D: DhtApi> {
     /// Inviter: own open invites' sealed bundles by invite tag, and whether reusable (cached on
     /// every anchor).
     invite_cache: Vec<([u8; 8], Vec<u8>, bool)>,
+    /// M4 §6.6: the current backup (recovery tag, sealed bytes).
+    backup: Option<([u8; 8], Vec<u8>)>,
     /// Joiner: invite tags whose bundles are wanted, and their lookup backoff.
     fetching: Vec<[u8; 8]>,
     fetch_sought: HashMap<[u8; 8], (u64, u64)>,
@@ -564,6 +572,22 @@ impl<D: DhtApi> Actor<D> {
                         // a relay's invite tags are registered with the anchor it takes for them
                         if self.relay.is_some() {
                             self.register_all();
+                        }
+                    }
+                    Some(NetCmd::SetBackup(b)) => {
+                        let new = b.map(|(t, s)| (t, s.0));
+                        if new != self.backup {
+                            if let Some((old, _)) = self.backup.clone()
+                                && new.as_ref().is_none_or(|(t, _)| *t != old)
+                            {
+                                self.tell_anchors(|| NetMsg::DropBundle { invite_tag: old });
+                                self.tell_anchors(|| NetMsg::Unregister(vec![old]));
+                            }
+                            self.backup = new;
+                            let links: Vec<LinkId> = self.anchors.iter().map(|a| a.link).collect();
+                            for l in links {
+                                self.post_backup(l);
+                            }
                         }
                     }
                     Some(NetCmd::FetchInvites(Tags(v))) => self.fetch(v),
@@ -989,11 +1013,18 @@ impl<D: DhtApi> Actor<D> {
                     return;
                 }
                 let now = now_ms();
-                let until = now + hp_wire::consts::ANCHOR_HOLD_MAX.as_millis() as u64;
+                let default_until = now + hp_wire::consts::ANCHOR_HOLD_MAX.as_millis() as u64;
                 let mut reply = Vec::new();
                 for i in &items {
                     // a tag served for another client is not taken over
                     let free = self.served.get(&i.tag).is_none_or(|(k, _)| *k == peer);
+                    // §6.6: a client may ask a longer hold for a tag whose bundle follows (its
+                    // account-state backup), up to RECOVERY_BACKUP_HOLD
+                    let until = if i.flags & REG_INVITE_BUNDLE_FOLLOWS != 0 && i.hold_until_min != 0 {
+                        (u64::from(i.hold_until_min) * 60_000).clamp(default_until, now + hp_wire::consts::RECOVERY_BACKUP_HOLD.as_millis() as u64)
+                    } else {
+                        default_until
+                    };
                     if free {
                         self.served.insert(i.tag, (peer, until));
                     }
@@ -1022,7 +1053,9 @@ impl<D: DhtApi> Actor<D> {
                 if (used + bundle.len()) as u64 > hp_wire::consts::ANCHOR_HOLD_QUOTA {
                     return;
                 }
-                let until = now_ms() + hp_wire::consts::ANCHOR_HOLD_MAX_RESERVED.as_millis() as u64;
+                // the reserved hold, or the longer one the client registered for a backup (§6.6)
+                let registered = self.served.get(&invite_tag).filter(|(k, _)| *k == peer).map(|(_, u)| *u).unwrap_or(0);
+                let until = (now_ms() + hp_wire::consts::ANCHOR_HOLD_MAX_RESERVED.as_millis() as u64).max(registered);
                 let reserved_new = self.cached.insert(invite_tag, (peer, until, bundle)).is_none();
                 let fresh = self.served.insert(invite_tag, (peer, until)).is_none();
                 self.served_announced_ms = 0;
@@ -1057,6 +1090,9 @@ impl<D: DhtApi> Actor<D> {
                     }
                     None if self.invite_cache.iter().any(|(t, _, _)| *t == invite_tag) => {
                         let _ = self.events.send(NetEvent::InviteCached);
+                    }
+                    None if self.backup.as_ref().is_some_and(|(t, _)| *t == invite_tag) => {
+                        let _ = self.events.send(NetEvent::BackupCached);
                     }
                     _ => {}
                 }
@@ -1153,6 +1189,7 @@ impl<D: DhtApi> Actor<D> {
                 for (t, b, _) in self.invite_cache.clone() {
                     self.send_net(link, NetMsg::CacheBundle { invite_tag: t, bundle: b });
                 }
+                self.post_backup(link);
             }
         }
     }
@@ -1454,6 +1491,16 @@ impl<D: DhtApi> Actor<D> {
     }
 
     /// Sends a message to every anchor.
+    /// §6.6: parks the backup at the anchor on `link`: a `Register` asking the long hold, then
+    /// the sealed bytes.
+    fn post_backup(&mut self, link: LinkId) {
+        let Some((t, b)) = self.backup.clone() else { return };
+        let hold = (now_ms() + hp_wire::consts::RECOVERY_BACKUP_HOLD.as_millis() as u64) / 60_000;
+        let item = RegisterItem { tag: t, hold_until_min: hold as u32, flags: REG_RESERVED_INVITE_TAG | REG_INVITE_BUNDLE_FOLLOWS };
+        self.send_net(link, NetMsg::Register(vec![item]));
+        self.send_net(link, NetMsg::CacheBundle { invite_tag: t, bundle: b });
+    }
+
     /// Anchor: the cached invites changed; their tags are the router's reserved tags (§6.3).
     fn reserved_changed(&self) {
         let _ = self.events.send(NetEvent::ReservedTags(Tags(self.cached.keys().copied().collect())));
