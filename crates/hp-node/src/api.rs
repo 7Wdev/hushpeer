@@ -184,6 +184,8 @@ pub enum Event {
     /// Answer to `Stats`: outbox rows, bundles built so far, envelopes sent on links as Flow
     /// frames (typing).
     /// `commits`: main-DB commits so far; `busy_us`: engine time spent in iterations (benchmarks).
-    Stats { outbox: u32, built: u64, flow_sent: u64, commits: u32, busy_us: u64 },
+    /// `own_off_anchor`: bundles for this device that arrived over a link other than its anchors'
+    /// while it had anchors (M4 §6.2 tap: a relay inviter's requests must come through its anchor).
+    Stats { outbox: u32, built: u64, flow_sent: u64, commits: u32, busy_us: u64, own_off_anchor: u64 },
     Stopped,
 }

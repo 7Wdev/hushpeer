@@ -332,8 +332,8 @@ fn a_single_use_bundle_is_fetched_from_the_dht_while_the_inviter_is_offline() {
 /// - no datagram from A's address reaches B other than on that anchor link (same source address);
 /// - no DHT answer B gets, other than the relay swarm's, contains A's address;
 /// - B gets no punch request;
-/// - B's request reaches A. (That B's router cannot hand it to A directly, because A's link
-///   to B does not show the invite tag, is the router test `private_tags_are_shown_only_on_their_links`.)
+/// - B's request reaches A, and no bundle for A arrives over A's link to B: all come through A's
+///   anchor R2 (`own_off_anchor` = 0; the router side is `private_tags_are_shown_only_on_their_links`).
 #[test]
 fn a_reusable_link_requester_never_sees_the_inviters_address_before_acceptance() {
     let world = World::new();
@@ -378,6 +378,10 @@ fn a_reusable_link_requester_never_sees_the_inviters_address_before_acceptance()
     assert!(from_a.iter().all(|s| before.contains(s)), "a datagram from a new address of A reached B before acceptance");
     assert!(dht_a.is_empty(), "the DHT gave B A's address under an invite lookup");
     assert!(!punched, "B was asked to punch before acceptance");
+    a.tx.send(Command::Stats);
+    let off = a.wait(10, "A's stats", |e| if let Event::Stats { own_off_anchor, .. } = e { Some(*own_off_anchor) } else { None });
+    eprintln!("[tap] bundles for A that arrived outside its anchor link before acceptance: {off}");
+    assert_eq!(off, 0, "B's request reached A over B's direct link to A");
     a.tx.send(Command::AnswerRequest { id: req, accept: true });
     b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     eprintln!("[tap] contact {:?} after B opened the link", t.elapsed());

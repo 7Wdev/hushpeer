@@ -86,6 +86,13 @@ fn contact(rs: &mut [&mut Router; 2], l: u64, now: u64, rng: &mut TestRng, decry
                         }
                     }
                     Output::Event(RouteEvent::Transfer { bundle_id, case, .. }) => seen.transfers.push((side, bundle_id, case)),
+                    // the sender's own session (M4 §6.2: a cloaked bundle released on hand-over)
+                    Output::ToSession { bundle_id, .. } => {
+                        seen.to_session.push((side, bundle_id));
+                        let ack = decrypt(side, &bundle_id);
+                        let r2 = if ack.is_some() { Input::AckProduced { bundle_id, ack_secret: ack } } else { Input::DecryptFailed { bundle_id } };
+                        rs[side].step(r2, now, rng);
+                    }
                     _ => {}
                 }
             }
@@ -607,4 +614,31 @@ fn private_tags_are_shown_only_on_their_links() {
     a.step(Input::Own { bundle: y, ack_secret: None }, T0, &mut rng);
     let s = contact(&mut [&mut a, &mut b], 1, T0 + 1_000, &mut rng, &|_, _| None);
     assert!(s.transfers.iter().any(|tr| tr.1 == id2 && tr.2 == Case::D), "its own link does: {:?}", s.transfers);
+}
+
+#[test]
+fn an_own_bundle_on_a_private_tag_from_another_link_is_carried_to_the_anchor_first() {
+    let mut rng = TestRng::seeded(24);
+    let mut b = node(2, vec![]); // the requester
+    let mut a = node(1, vec![]); // the inviter (a relay); its anchor is r, on link 7
+    let mut r = node(3, vec![]);
+    let t = rand_tag(&mut rng);
+    a.step(Input::SetExtraTags(vec![t]), T0, &mut rng);
+    a.step(Input::SetPrivateTags { tags: vec![t], links: vec![7] }, T0, &mut rng);
+    r.step(Input::SetServedTags(vec![t]), T0, &mut rng);
+    // B carries it to A by a carry case (B sees no interest for t on its link to A)
+    let x = bundle([t, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 5, 8, 2, T0);
+    let id = *x.bundle_id();
+    b.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    let s1 = contact(&mut [&mut b, &mut a], 1, T0, &mut rng, &|_, _| None);
+    if s1.transfers.iter().any(|tr| tr.1 == id) {
+        assert!(s1.to_session.iter().all(|ts| ts.1 != id), "A does not take it over B's link: {:?}", s1.to_session);
+        assert!(a.holds(&id), "A carries it like any relay");
+        // A meets its anchor: hands it over by case D, and only then takes it itself
+        let s2 = contact(&mut [&mut a, &mut r], 7, T0 + 5_000, &mut rng, &|_, _| None);
+        assert!(s2.transfers.iter().any(|tr| tr.0 == 0 && tr.1 == id && tr.2 == Case::D), "A hands it to its anchor by D: {:?}", s2.transfers);
+        assert!(s2.to_session.iter().any(|ts| ts.0 == 0 && ts.1 == id), "then A's session gets it");
+    } else {
+        panic!("B did not carry its bundle to A at all; the test needs a carry case: {:?}", s1.transfers);
+    }
 }

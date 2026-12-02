@@ -774,5 +774,16 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
     - 0 DHT answers outside the relay swarm contained A's address;
     - no punch request reached B;
     - the request reached A in 2.5 s; contact 6.6 s after opening.
-  - **Interpretation, for the owner:** a requester that already uses the inviting relay as its own relay sees that relay's address, but nothing ties it to the invite. The test counts that link as allowed.
+  - **Interpretation of acceptance 4 (accepted by the orchestrator, 2026-12-03; to be confirmed by the owner):**
+    - Traffic on a link the requester already had to a public relay, which it chose as its own anchor from the swarm, does not reveal that relay as the inviter, provided nothing on that link differs because of the invite:
+      - no interest-filter entry (the private-tags fix);
+      - no bundle served (a reusable bundle never comes from the inviter);
+      - no request delivered over it: the request reaches the inviter through the inviter's anchor, so no timing response is tied to that link.
+    - The tap test checks the last point with `Event::Stats::own_off_anchor`: bundles for the inviter that reached its session from a link other than its anchors' without passing an anchor. It must stay 0 before acceptance.
+  - **Second gap found by that check:** the first run counted 13 off-anchor bundles, the whole request. B's router gave its own request bundles to A as a carrier (a carry case, not D), and A, seeing its own tag, took them at once. Refusing them would mark A as special, since a normal relay accepts carry copies.
+  - **Fix, router "cloak":**
+    - An own bundle on a private tag that arrives over a non-private link is held as an ordinary relay copy (`cloaked`), forwarded like any foreign bundle (by case D to the anchor that serves the tag), and released to the session only when it passes a private link: handed to the anchor, or arriving from it.
+    - Cloaked bundles are left out of the summaries sent on private links, so the anchor, which usually has them from the sender too, hands them over. Without this the two sides deadlocked ("in peer summary" both ways).
+    - Router test `an_own_bundle_on_a_private_tag_from_another_link_is_carried_to_the_anchor_first`. The test helper `contact` now also records a `ToSession` produced on the sending side.
+  - **Cost, measured (tap test, 6 runs):** the request reached A in 4.2, 4.3, 4.8, 5.3, 7.2 and 30.9 s, against 2.5–3.0 s before the cloak, when it took the leaking direct path. Contact followed 4–6 s after acceptance. The 30.9 s run waited for the anchor's `CONTACT_REEVALUATE` (30 s). This is for the latency pass; no constant was changed.
 - **Not yet:** `INVITE_TAG_QUOTA` and N7's eviction (§6.3).
