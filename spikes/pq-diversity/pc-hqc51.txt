@@ -1,0 +1,132 @@
+== orig run 1
+HQC-128 public key                              2241 B    2.19 M frames
+HQC-128 secret key (as stored by crate)         2321 B    2.27 M frames
+HQC-128 ciphertext                              4433 B    4.33 M frames
+HQC-128 shared secret                             32 B    0.03 M frames
+HQC-128 keygen                                       77.5 us   (n=2000)
+HQC-128 encaps                                      154.1 us   (n=2000)
+HQC-128 decaps                                      256.7 us   (n=2000)
+HQC-192 public key                              4514 B    4.41 M frames
+HQC-192 secret key (as stored by crate)         4602 B    4.49 M frames
+HQC-192 ciphertext                              8978 B    8.77 M frames
+HQC-192 shared secret                             32 B    0.03 M frames
+HQC-192 keygen                                      229.2 us   (n=2000)
+HQC-192 encaps                                      458.6 us   (n=2000)
+HQC-192 decaps                                      724.5 us   (n=2000)
+HQC-256 public key                              7237 B    7.07 M frames
+HQC-256 secret key (as stored by crate)         7333 B    7.16 M frames
+HQC-256 ciphertext                             14421 B   14.08 M frames
+HQC-256 shared secret                             32 B    0.03 M frames
+HQC-256 keygen                                      431.3 us   (n=2000)
+HQC-256 encaps                                      862.6 us   (n=2000)
+HQC-256 decaps                                     1363.3 us   (n=1451)
+== ct run 1
+HQC-128 public key                              2241 B    2.19 M frames
+HQC-128 secret key (as stored by crate)         2321 B    2.27 M frames
+HQC-128 ciphertext                              4433 B    4.33 M frames
+HQC-128 shared secret                             32 B    0.03 M frames
+HQC-128 keygen                                       87.0 us   (n=2000)
+HQC-128 encaps                                      166.8 us   (n=2000)
+HQC-128 decaps                                      280.0 us   (n=2000)
+HQC-192 public key                              4514 B    4.41 M frames
+HQC-192 secret key (as stored by crate)         4602 B    4.49 M frames
+HQC-192 ciphertext                              8978 B    8.77 M frames
+HQC-192 shared secret                             32 B    0.03 M frames
+HQC-192 keygen                                      256.9 us   (n=2000)
+HQC-192 encaps                                      498.0 us   (n=2000)
+HQC-192 decaps                                      778.6 us   (n=2000)
+HQC-256 public key                              7237 B    7.07 M frames
+HQC-256 secret key (as stored by crate)         7333 B    7.16 M frames
+HQC-256 ciphertext                             14421 B   14.08 M frames
+HQC-256 shared secret                             32 B    0.03 M frames
+HQC-256 keygen                                      487.0 us   (n=2000)
+HQC-256 encaps                                      947.8 us   (n=2000)
+HQC-256 decaps                                     1480.7 us   (n=1338)
+== v51 run 1
+HQC-128 public key                              2241 B    2.19 M frames
+HQC-128 secret key (as stored by crate)           32 B    0.03 M frames
+HQC-128 ciphertext                              4433 B    4.33 M frames
+HQC-128 shared secret                             32 B    0.03 M frames
+HQC-128 keygen                                       87.1 us   (n=2000)
+HQC-128 encaps                                      167.0 us   (n=2000)
+HQC-128 decaps                                      353.9 us   (n=2000)
+HQC-192 public key                              4514 B    4.41 M frames
+HQC-192 secret key (as stored by crate)           32 B    0.03 M frames
+HQC-192 ciphertext                              8978 B    8.77 M frames
+HQC-192 shared secret                             32 B    0.03 M frames
+HQC-192 keygen                                      257.6 us   (n=2000)
+HQC-192 encaps                                      498.9 us   (n=2000)
+HQC-192 decaps                                     1021.5 us   (n=1938)
+HQC-256 public key                              7237 B    7.07 M frames
+HQC-256 secret key (as stored by crate)           32 B    0.03 M frames
+HQC-256 ciphertext                             14421 B   14.08 M frames
+HQC-256 shared secret                             32 B    0.03 M frames
+HQC-256 keygen                                      481.9 us   (n=2000)
+HQC-256 encaps                                      933.2 us   (n=2000)
+HQC-256 decaps                                     1907.6 us   (n=1039)
+== orig run 2
+HQC-128 public key                              2241 B    2.19 M frames
+HQC-128 secret key (as stored by crate)         2321 B    2.27 M frames
+HQC-128 ciphertext                              4433 B    4.33 M frames
+HQC-128 shared secret                             32 B    0.03 M frames
+HQC-128 keygen                                       77.6 us   (n=2000)
+HQC-128 encaps                                      154.1 us   (n=2000)
+HQC-128 decaps                                      257.0 us   (n=2000)
+HQC-192 public key                              4514 B    4.41 M frames
+HQC-192 secret key (as stored by crate)         4602 B    4.49 M frames
+HQC-192 ciphertext                              8978 B    8.77 M frames
+HQC-192 shared secret                             32 B    0.03 M frames
+HQC-192 keygen                                      229.1 us   (n=2000)
+HQC-192 encaps                                      459.7 us   (n=2000)
+HQC-192 decaps                                     1474.1 us   (n=1352)
+HQC-256 public key                              7237 B    7.07 M frames
+HQC-256 secret key (as stored by crate)         7333 B    7.16 M frames
+HQC-256 ciphertext                             14421 B   14.08 M frames
+HQC-256 shared secret                             32 B    0.03 M frames
+HQC-256 keygen                                      876.8 us   (n=2000)
+HQC-256 encaps                                      865.3 us   (n=1920)
+HQC-256 decaps                                     1367.4 us   (n=1266)
+== ct run 2
+HQC-128 public key                              2241 B    2.19 M frames
+HQC-128 secret key (as stored by crate)         2321 B    2.27 M frames
+HQC-128 ciphertext                              4433 B    4.33 M frames
+HQC-128 shared secret                             32 B    0.03 M frames
+HQC-128 keygen                                       90.3 us   (n=2000)
+HQC-128 encaps                                      166.7 us   (n=2000)
+HQC-128 decaps                                      274.8 us   (n=2000)
+HQC-192 public key                              4514 B    4.41 M frames
+HQC-192 secret key (as stored by crate)         4602 B    4.49 M frames
+HQC-192 ciphertext                              8978 B    8.77 M frames
+HQC-192 shared secret                             32 B    0.03 M frames
+HQC-192 keygen                                      257.0 us   (n=2000)
+HQC-192 encaps                                      498.0 us   (n=2000)
+HQC-192 decaps                                      779.9 us   (n=2000)
+HQC-256 public key                              7237 B    7.07 M frames
+HQC-256 secret key (as stored by crate)         7333 B    7.16 M frames
+HQC-256 ciphertext                             14421 B   14.08 M frames
+HQC-256 shared secret                             32 B    0.03 M frames
+HQC-256 keygen                                      487.4 us   (n=2000)
+HQC-256 encaps                                      951.0 us   (n=1552)
+HQC-256 decaps                                     1485.4 us   (n=1060)
+== v51 run 2
+HQC-128 public key                              2241 B    2.19 M frames
+HQC-128 secret key (as stored by crate)           32 B    0.03 M frames
+HQC-128 ciphertext                              4433 B    4.33 M frames
+HQC-128 shared secret                             32 B    0.03 M frames
+HQC-128 keygen                                       86.9 us   (n=2000)
+HQC-128 encaps                                      166.5 us   (n=2000)
+HQC-128 decaps                                      352.5 us   (n=2000)
+HQC-192 public key                              4514 B    4.41 M frames
+HQC-192 secret key (as stored by crate)           32 B    0.03 M frames
+HQC-192 ciphertext                              8978 B    8.77 M frames
+HQC-192 shared secret                             32 B    0.03 M frames
+HQC-192 keygen                                      257.0 us   (n=2000)
+HQC-192 encaps                                      498.7 us   (n=2000)
+HQC-192 decaps                                     1019.5 us   (n=1942)
+HQC-256 public key                              7237 B    7.07 M frames
+HQC-256 secret key (as stored by crate)           32 B    0.03 M frames
+HQC-256 ciphertext                             14421 B   14.08 M frames
+HQC-256 shared secret                             32 B    0.03 M frames
+HQC-256 keygen                                      481.2 us   (n=2000)
+HQC-256 encaps                                      932.6 us   (n=2000)
+HQC-256 decaps                                     1906.4 us   (n=1039)

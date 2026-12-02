@@ -462,6 +462,96 @@ Every one of these changes the bytes.
 
 ---
 
+### 8.5 Port to HQC v5.1.0: `spikes/pq-diversity/hqc51/` (2026-12-02)
+
+**Result: the port passes every official v5.1.0 vector at all three levels.** The constant-time review is redone on it, and it costs the same as the patched crate except in decapsulation, which is 28–40% slower (below).
+
+**What it is.** A copy of `hqc-kem` 0.1.0-rc.0, keeping its MIT OR Apache-2.0 licence, ported to the official reference **v5.1.0**:
+
+- tag `v5.1.0`, commit `06567ccba`;
+- source archive SHA-256 `66fa3238403dc45bf3b63d097c05d307407d6bf5655582d536ced4c2a0464c7f`;
+- public domain.
+
+Provenance and a per-file table are in `hqc51/PROVENANCE.md`.
+
+| Changed | From → to |
+|---|---|
+| Weights `w / w_r / w_e` | 66/75/75 → **67/76/76** (and 101/114/114, 132/150/150) |
+| Secret key | `pk ‖ dk_pke ‖ sigma ‖ seed_kem` (2 321 B) → **`seed_kem`, 32 B**. Decapsulation re-derives `seed_pke`, `sigma` and the PKE key pair. |
+| XOF | always `SHAKE256(seed ‖ 0x01)` → plain `SHAKE256(seed)` for PKE seeds and θ; `SHAKE256(seed_kem ‖ k)` for the KEM seed |
+| GF(2⁸) | 0x11D, α = 2 → **0x11B, α = 3**; new RS generator polynomials |
+| RS decoding | additive FFT over all positions → evaluation at the k message positions, Forney with one batched inverse (`fft.rs` removed) |
+| RM(1,7) | new generator-matrix masks; decoder reads bit `bit ^ 7`; peak sign strictly `> 0` |
+| Samplers | rewritten from v5.1.0 `vector.c` (below) |
+
+- The size of the change: 10 source files changed (about 400 lines added), 2 added (a 20-line generated table file and a 226-line test module), and 1 removed (`fft.rs`, 274 lines).
+- The tables are copied from the reference headers by `gen_tables.py`. The script also recomputes them independently (generator polynomial as ∏(x − αⁱ), every α power), and aborts on any difference.
+
+**Vectors passed** (`cargo test --release`: 19 tests pass with default features, 28 with `--all-features`, including the crate's own; its 2 dudect timing tests stay ignored, as upstream; clippy clean):
+
+| Vector set (official, v5.1.0) | Result |
+|---|---|
+| `kats/ref/hqc-{1,3,5}/PQCkemKAT_32.rsp`, 100 records per level | **300/300**. Checked per record: `seed`, `pk`, `sk`, `ct`, `ss`, decapsulation, and the public key re-derived from `sk`. The `seed` check validates the harness's NIST AES-256 CTR_DRBG (`lib/nist-rng/rng.c`). |
+| `kats/ref/hqc-{1,3,5}/intermediates_values`, one run per level | **28/28 values per level**: `seed_pke`, `seed_dk`, `seed_ek`, `y`, `x`, `h`, `s`, `ek_pke`, `dk_pke`, `H(ek)`, `θ`, concatenated code word, `r1`, `r2`, `e`, `u`, `v`, `c_kem`, `K`, `sigma`, `m'`, `H(ek_pke)`, `θ'`, `K'` candidate, `K_bar`, `K'` |
+| `kats/rs/hqc-{1,3,5}/rs.tv`, 8 scenarios × 100 per level | **2 400/2 400**. Encoding; then, on the corrupted word: syndromes, error-locator polynomial, error positions and decoded message. This includes "exceeds t errors" and "full codeword corruption", so the decoder matches the reference beyond its correction capacity too. |
+
+SHA-256 of the nine vector files:
+
+| File | SHA-256 |
+|---|---|
+| `hqc-1.rsp` | `c3f6ce304a00685e3aa356ef7cd81dbb35d985a1ff7123610bed9582e3638c1e` |
+| `hqc-3.rsp` | `7dcb2b670d1e108c0d7dc0c88b466c63c121de5ac4f96fd2e868c7040065a4ff` |
+| `hqc-5.rsp` | `e5066df4ec3dbe012d60a4a66ce5e0c2f1996d11af8a8eb66333f15b51095edb` |
+| `intermediates-1.txt` | `03be64cc6b556347b982ba6f3e52aebb694a2b12def4c8856ac86d9b433b449c` |
+| `intermediates-3.txt` | `10c5f7aa37be8130ac87db0ee863f8c5f97b59103e384643dc7e21b6b1ac6c95` |
+| `intermediates-5.txt` | `9b1f4baae29a7f6661481e694d805789e40066ddf9b0cb186cc26d4491bb2dd8` |
+| `rs-1.tv` | `745b727bbbd679649346d41e799bd8d07afd9fab1e955c5a4c8371786b41c2a3` |
+| `rs-3.tv` | `57b316d844a53d47dcdc9ee6e120cbe30d815bec4ac0aa753d8c10d0dcc81f76` |
+| `rs-5.tv` | `c84b656037b87e1d880ddbee6297a06bb23ebcf4a715da738835947c0be07785` |
+
+The vectors (12 MB) are not committed: `hqc51/fetch_vectors.sh` downloads them and checks these hashes (`kat51/SHA256SUMS`). A fresh fetch was verified.
+
+**Constant-time review, redone on the port:**
+
+1. **Samplers.** v5.1.0 fixed the two leaks of §8.1 itself:
+   - `vect_write_support_to_vector` builds every vector by scanning all words for all positions;
+   - the rejection sampler checks duplicates by masked comparison against the support list.
+
+   The port follows both. It also writes the support list by a masked scan, because the reference writes `support[i]` at the secret count `i`; the outputs are identical. Residual, as before: the rejection loop's iteration count is a per-key constant, the same as in the reference. **No separate patch is needed any more.**
+2. **Reed-Solomon decoder** (new code):
+   - syndromes use public-index tables and the bitwise `gf_mul`;
+   - Berlekamp-Massey has fixed loop bounds and masked updates (the reference's `volatile` is ported as `black_box`);
+   - error positions, the batched inverse (`is_zero` masks, a fixed inversion chain) and the corrections are all masks.
+
+   No secret-dependent branch or address was found.
+3. **Reed-Muller and GF(2⁸):** masks and bitwise arithmetic only.
+4. **Multiply:** unchanged. The secret operand is first at all four call sites, including the key re-derivation inside decapsulation. **The convention is now pinned:** a doc note on `vect_mul`, and the test `vect_mul_secret_operand_first`, which parses `pke.rs` and fails if any call's first operand is not `y`/`r2` or its second is not `h`/`s`/`u`.
+5. **FO comparison and implicit rejection:** unchanged (`ctutils`).
+
+**Timings** (desktop 9800X3D, median µs, two runs alternating the three binaries; raw output in `spikes/pq-diversity/pc-hqc51.txt`):
+
+| HQC-128 | crate 0.1.0-rc.0 | crate + §8.2 patch | **hqc51 (v5.1.0)** |
+|---|---|---|---|
+| keygen | 77.5 / 77.6 | 87.0 / 90.3 | **87.1 / 86.9** |
+| encaps | 154.1 / 154.1 | 166.8 / 166.7 | **167.0 / 166.5** |
+| decaps | 256.7 / 257.0 | 280.0 / 274.8 | **353.9 / 352.5** |
+| HQC-192 decaps | 724.5 / 1 474* | 778.6 / 779.9 | 1 021.5 / 1 019.5 |
+| HQC-256 decaps | 1 363.3 / 1 367.4 | 1 480.7 / 1 485.4 | 1 907.6 / 1 906.4 |
+
+\* An outlier, as is the crate's HQC-256 keygen in its run 2 (877 µs); run 1 is clean.
+
+- Keygen and encapsulation cost the same as the constant-time-patched crate.
+- **Decapsulation is 28–40% slower.** This is inherent to v5.1.0's 32 B secret key: every decapsulation re-runs the PKE key generation, which samples `y`, `x` and `h` and multiplies `y·h`.
+- Hushpeer can keep the 32 B seed as the stored key and cache the expanded key in memory, the way it already holds X-Wing keys. That recovers the old figure at the cost of keeping `y` in RAM, which is the same exposure as the 2 321 B format had.
+- Phone timings were not run (the phone stayed idle tonight, as asked). Expect about 1.6–1.8× the desktop, as in §3.
+
+**For M4c** (revises §8.3 and §9.8):
+
+- Vendor `hqc51` rather than the crate. It is the only Rust implementation shown to match a published HQC.
+- Offer it upstream to RustCrypto/KEMs as "HQC v5.1.0".
+- Re-check when FIPS 207 is published.
+- The XWH design of §9 is unaffected: same public-key and ciphertext sizes, and §9 already assumed the 32 B seed.
+
 ## 9. Design note for M4c (option B), for the M4c spec to adopt or change
 
 Everything here uses M1b's terms (`docs/spec/M1b-session.md`) and M0/M1a layouts. Items marked ⚑ are choices made in this note that the M4c spec must confirm. The HQC below is **v5.1.0, HQC-1 (HQC-128)**:
@@ -718,7 +808,7 @@ Cryptographic sizes go in `hp-crypto/src/params.rs`: XWH 3 457 / 5 553, HQC 2 24
 
 ### 9.8 Open points for the M4c spec
 
-1. Port HQC v5.1.0 and redo the constant-time patch (§8.4). This is the largest item: about 3 500 lines of Rust to adjust, verified against the official KATs, intermediates and RS vectors.
+1. ~~Port HQC v5.1.0 and redo the constant-time review~~: **done in the spike** (§8.5, `spikes/pq-diversity/hqc51/`). M4c vendors it; the remaining item is the in-memory cache of the expanded decapsulation key.
 2. Confirm the ⚑ choices: the labels, the combiner input order, the rekey payload placement, `KDF_OK_HQC`, the hedged SLH-DSA, retiring suite `0x01`.
 3. Decide the reserved-tag quota: it now holds 10 requests, not 18.
 4. The Python reference needs HQC v5.1.0, SLH-DSA (only for M1a-level vectors, not transcripts) and XWH.
