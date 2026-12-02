@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-02 (Implementor: C3 §6.1 and §6.2 done, all sim-tested with full engines, including the tap test (spec §15, uncommitted). Next: §6.3, §6.4, §6.6, then the latency pass; the C2 tables go into the C3 report (orch).)
+Last updated: 2026-12-03 (Implementor: C3 §6.1 and §6.2 done, including the tap test with the off-anchor check and the router cloak (spec §15.4, uncommitted). Next: §6.3 flooding, §6.4, §6.6, then the latency pass (the tap request latency is one input); the C2 tables go into the C3 report.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -242,6 +242,7 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
   - **§6.2 invites through anchors: DONE in part (uncommitted; spec §15.4).** Covered: `CacheBundle`, `FetchBundle`, `DropBundle`, `Unregister`; a reusable invite works while the inviter is offline; revocation drops the bundle. The three remaining gaps are closed too: single-use DHT items, the address-privacy rule with the tap test (spec §15.4, including the interest-filter gap the tap found and the private-tags fix), and dropping held requests on revocation.
   - The self-dial fix from the friend test (spec §15.3) is in `hp-net/src/node.rs` `is_self`.
   - Windows regression after `is_self` and §6.1: 65 groups pass. The one failure was the tag-directory test, fixed by the lookup backoff (spec §15.2).
+  - Tap extra check (orch, 2026-12-03): a second leak was found (B's request carried to A by a carry case) and fixed with the router "cloak" (spec §15.4). Tap 6/6 clean. Cost: request latency 4–7 s, one 31 s outlier (anchor `CONTACT_REEVALUATE`), for the latency pass. The Windows regression before the cloak: 66 groups pass; it has not been re-run since the cloak (router, app and clippy are green).
   - **Next:** §6.3 flooding (INVITE_TAG_QUOTA, N7 eviction, re-send schedule), §6.4 blocking (AKS rotation, Unregister after AKS_OLD_LISTEN), §6.6 recovery tag; then the latency pass.
   - **Step 1 (uncommitted, builds in WSL):** `hp_net::node::NetFactory` (`ProductionNet`) injected through `hp_node::Platform::internet`; `InternetConfig` gains the tests-only `relay`/`pow_bits`.
   - Builds and tests run via the implementor's scratchpad `wsl-cargo.sh` (copy in `~/hp-m4c3`) until orch says "over".

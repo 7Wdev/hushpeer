@@ -170,6 +170,11 @@ struct Live {
     net_tags: Vec<[u8; 8]>,
     /// M4 §6.2: links to this device's anchors (private tags are shown on them only).
     anchor_links: Vec<u64>,
+    /// M4 §6.2 tap: the link each received bundle came on (or the anchor it was handed to, for a
+    /// cloaked one), until it reaches the session; and the count of own bundles that reached the
+    /// session from a non-anchor link without passing an anchor, while there were anchors.
+    recv_link: BTreeMap<[u8; 16], u64>,
+    own_off_anchor: u64,
     /// Conversations whose graph gained messages since the last commit (graph positions are
     /// rewritten from the first one that moved).
     reorder: BTreeMap<[u8; 32], Vec<[u8; 8]>>,
@@ -406,6 +411,8 @@ impl Engine {
             last_net_tags_ms: 0,
             net_tags: Vec::new(),
             anchor_links: Vec::new(),
+            recv_link: BTreeMap::new(),
+            own_off_anchor: 0,
             reorder: BTreeMap::new(),
             last_order: HashMap::new(),
             out: Vec::new(),
@@ -1171,7 +1178,7 @@ impl Engine {
             }
             Command::Stats => {
                 let outbox: i64 = live.store.conn().query_row("SELECT count(*) FROM outbox", [], |r| r.get(0)).unwrap_or(0);
-                let _ = self.ev.send(Event::Stats { outbox: outbox as u32, built: live.stats_built, flow_sent: live.stats_flow, commits: self.crash_n[0], busy_us: self.busy_us });
+                let _ = self.ev.send(Event::Stats { outbox: outbox as u32, built: live.stats_built, flow_sent: live.stats_flow, commits: self.crash_n[0], busy_us: self.busy_us, own_off_anchor: live.own_off_anchor });
             }
             Command::LoadMessages { conv, limit } => {
                 let items = live.messages(&conv.0, limit);
@@ -1585,6 +1592,12 @@ impl Live {
                 ROut::Frame { link, plaintext } => self.frames.push((link, plaintext)),
                 ROut::ToSession { envelope, bundle_id, .. } => {
                     trace(format_args!("bundle to the session layer"));
+                    if let Some(l) = self.recv_link.remove(&bundle_id)
+                        && !self.anchor_links.is_empty()
+                        && !self.anchor_links.contains(&l)
+                    {
+                        self.own_off_anchor += 1;
+                    }
                     let tag = self.next_tag;
                     self.next_tag += 1;
                     self.tag_bundle.insert(tag, bundle_id);
@@ -1603,8 +1616,21 @@ impl Live {
                     // events go to the API through the commit's effects; typing uses no channel
                     self.pending_session(evs, now);
                 }
-                ROut::Event(RouteEvent::Transfer { bundle_id, .. }) => self.carried.push(bundle_id),
+                ROut::Event(RouteEvent::Transfer { bundle_id, link, .. }) => {
+                    self.carried.push(bundle_id);
+                    // M4 §6.2: a cloaked own bundle reaches the session right after its hand-over
+                    // to an anchor; it counts as having come through that anchor
+                    if self.anchor_links.contains(&link) && self.recv_link.contains_key(&bundle_id) {
+                        self.recv_link.insert(bundle_id, link);
+                    }
+                }
                 ROut::Event(RouteEvent::Purged { bundle_id }) => self.purged.push(bundle_id),
+                ROut::Event(RouteEvent::Received { bundle_id, link: Some(l) }) => {
+                    if self.recv_link.len() > 4096 {
+                        self.recv_link.clear();
+                    }
+                    self.recv_link.insert(bundle_id, l);
+                }
                 ROut::Event(RouteEvent::Refused { reason, .. }) => trace(format_args!("router refused a bundle: {reason}")),
                 ROut::Event(_) => {}
             }
