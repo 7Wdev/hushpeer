@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-02 (UI session: round 12 (what is typed appears where the caret is drawn: caret from exact bidi levels, structure chosen so continuing text lands at the caret; 41 264 keystrokes at every caret position, 0 elsewhere) merged into main with the owner's approval; test build 11 handed to the owner. Round 11 (numbers follow the typing language) is in main. Round 9 (every line's bidi levels pinned, Windows-verified, run 46727505419) is in main. Round 8 (sentences no longer turn while typed, on-device direction learning, word keys, upright style chip) is in main; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: hp-netsim built; NAT matrix without a relay matches RFC 4787 reasoning (spec §14.4). Next: anchors (relay role, client, tiers 3 and 5).)
+Last updated: 2026-12-03 (UI session: round 12 (what is typed appears where the caret is drawn: caret from exact bidi levels, structure chosen so continuing text lands at the caret; 41 264 keystrokes at every caret position, 0 elsewhere) merged into main with the owner's approval; test build 11 handed to the owner. Round 11 (numbers follow the typing language) is in main. Round 9 (every line's bidi levels pinned, Windows-verified, run 46727505419) is in main. Round 8 (sentences no longer turn while typed, on-device direction learning, word keys, upright style chip) is in main; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: Implementor: C3 §6.1 and §6.2 done, including the tap test with the off-anchor check and the router cloak (spec §15.4, uncommitted). Next: §6.3 flooding, §6.4, §6.6, then the latency pass (the tap request latency is one input); the C2 tables go into the C3 report.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -226,8 +226,33 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
      - Tests `tests/net_wire.rs` (4), 18 vectors `net_*.hex`, fuzz target `net_msg` (not yet run in WSL).
   2. **DONE:** `hp-net::dht::DhtApi`; `node::start_with`; the node's clock follows the runtime (paused in the sim).
   3. **DONE:** `crates/hp-netsim` and the matrix without a relay: 21 mutual pairs and 36 one-sided directions all match RFC 4787 reasoning; a mutation check proves the harness detects a broken punch (spec §14.4). Run with `cargo test -p hp-netsim --release`.
-  4. Anchors: relay role (key, PoW, `IH_relay` announce, `RelayHello`); client (find, choose, `Register`); tier 3 (`PunchRequest`/`PunchForward`); tier 5 (`RelayOpen`, stream tunnelling); the matrix with relays.
-  5. Engine: net-channel frames (control frames whose first byte is 0x02) go to the net actor, not the router; today a 0x02 control frame would close the link (`RoutePart::decode` fails).
+  4. **DONE (spec §14.5):** the relay role (forced in tests; production waits for the probe protocol), the client anchoring, the engine dispatch of net frames, and tier 3.
+     - Sim tests: `anchors.rs`; `tier3.rs` (36 directions match, 0.6–4.1 s; mutation-checked).
+     - `hp-netsim::harness::SimNode` does the engine's link-event routing.
+  5. **DONE (spec §14.6, uncommitted):** tier 5, IPv6 (node and sim), and the C2 matrix with a relay (all 21 pairs link; the tier split matches RFC 4787).
+     - **Remaining for C2:**
+       - the full regression (stopped at about 01:45 for orch's owner run; it had rebuilt `target\release\hp-cli.exe` from the working tree at 01:39, and orch was told);
+       - the C2 fuzz batch in WSL: **done**, `net_msg` 253.8 M runs and `route_msg` 99.6 M runs, 10 min each, clean (spec §14.6; script: the implementor's scratchpad `fuzz-m4c2.sh`);
+       - the C2 message with the matrix tables.
+  - Not yet: `Register`/tag serving (C3), the probe protocol (§3.4), the weekly relay-key rotation, anchor keep-alives by network type.
+- **C3 (started 2026-12-02 night, in WSL while Windows builds are held):**
+  - Order: §6.1 tag delivery and anchor holding, §6.2 invites end to end (reusable, revocation), §6.3 flooding, §6.4 blocking, §6.6 recovery-tag backup (P2). All sim-tested with full `hp-node` engines on simulated hosts.
+  - **§6.1 tag delivery and anchor holding: DONE (uncommitted; spec §15.2).** Engine tests in `hp-netsim/tests/app.rs`: offline delivery both ways (direct and through the tag directory), about 0.5 s after the client returns.
+  - WSL regression of the C2 tree: 65 groups, 0 failures.
+  - **§6.2 invites through anchors: DONE in part (uncommitted; spec §15.4).** Covered: `CacheBundle`, `FetchBundle`, `DropBundle`, `Unregister`; a reusable invite works while the inviter is offline; revocation drops the bundle. The three remaining gaps are closed too: single-use DHT items, the address-privacy rule with the tap test (spec §15.4, including the interest-filter gap the tap found and the private-tags fix), and dropping held requests on revocation.
+  - The self-dial fix from the friend test (spec §15.3) is in `hp-net/src/node.rs` `is_self`.
+  - Windows regression after `is_self` and §6.1: 65 groups pass. The one failure was the tag-directory test, fixed by the lookup backoff (spec §15.2).
+  - Tap extra check (orch, 2026-12-03): a second leak was found (B's request carried to A by a carry case) and fixed with the router "cloak" (spec §15.4). Tap 6/6 clean. Cost: request latency 4–7 s, one 31 s outlier (anchor `CONTACT_REEVALUATE`), for the latency pass. The Windows regression before the cloak: 66 groups pass; it has not been re-run since the cloak (router, app and clippy are green).
+  - **Next:** §6.3 flooding (INVITE_TAG_QUOTA, N7 eviction, re-send schedule), §6.4 blocking (AKS rotation, Unregister after AKS_OLD_LISTEN), §6.6 recovery tag; then the latency pass.
+  - **Step 1 (uncommitted, builds in WSL):** `hp_net::node::NetFactory` (`ProductionNet`) injected through `hp_node::Platform::internet`; `InternetConfig` gains the tests-only `relay`/`pow_bits`.
+  - Builds and tests run via the implementor's scratchpad `wsl-cargo.sh` (copy in `~/hp-m4c3`) until orch says "over".
+  - **Then a LATENCY PASS (owner via orch, 2026-12-02):** targets, adjustable by the owner:
+    - re-link to a known contact p50 ≤ 1 s, p95 ≤ 3 s;
+    - first contact via an invite p50 ≤ 5 s, p95 ≤ 8 s;
+    - a pair that needs tier 5 ≤ 2 s;
+    - the knock p50 ≤ 3 s.
+    - Levers, each measured alone, before/after: (a) start tier 5 at once when the NAT classes predict tiers 3/4 fail; (b) pre-walk the knock and announce infohashes (nodes plus tokens); (c) dial last-known endpoints and cached presence at start; (d) for invites, start the joiner's knock announce and presence lookup in parallel with the bundle fetch; (e) profile the identity exchange (bundle pacing, manifest-last).
+    - No constant changes without orch.
 - **The phone left mid-run (about 21:10):** `/data/local/tmp/hp-cli-m4-net` and `hp-internet-data` are still on it. Remove them first when it is back (`cleanup.md`). Its UPnP mapping expires by about 23:10.
 - **The router does not list UPnP mappings** (`GetGenericPortMappingEntry` unanswered). Earlier "0 entries left" checks prove nothing; removal evidence is the remove call's Ok, now traced.
 - **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.

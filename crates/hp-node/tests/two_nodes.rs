@@ -58,6 +58,7 @@ pub fn node_full(name: &str, port: u16, peers: &[u16], seed: u64, net: Arc<dyn h
         clock: Arc::new(SystemClock),
         rng: Box::new(hp_link::rng::OsRng),
         net,
+        internet: Arc::new(hp_node::ProductionNet),
     };
     let (tx, rx) = start(cfg, plat).unwrap();
     Node { tx, rx, log: Vec::new(), dir }

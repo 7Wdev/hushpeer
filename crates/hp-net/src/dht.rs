@@ -25,6 +25,8 @@ pub trait DhtApi: Clone + Send + Sync + 'static {
     /// BEP-44 get (no salt): the first valid item that `accept` takes, as items arrive (a
     /// presence lookup returns at the first record that opens: about 250 ms, S1).
     fn get_mutable_first<F: FnMut(&MutableItem) -> bool + Send + 'static>(&self, key: [u8; 32], accept: F) -> impl Future<Output = Option<MutableItem>> + Send;
+    /// BEP-44 get with a salt: the first valid item (the invite bundle's DHT items, §6.2).
+    fn get_mutable_salted(&self, key: [u8; 32], salt: Vec<u8>) -> impl Future<Output = Option<MutableItem>> + Send;
     /// A raw datagram from the DHT socket (punch datagrams).
     fn send_datagram(&self, d: Vec<u8>, to: SocketAddrV4) -> impl Future<Output = ()> + Send;
 }
@@ -74,6 +76,12 @@ impl DhtApi for Dht {
             }
         }
         None
+    }
+
+    async fn get_mutable_salted(&self, key: [u8; 32], salt: Vec<u8>) -> Option<MutableItem> {
+        use futures_lite::StreamExt;
+        let mut s = Dht::get_mutable(self, &key, Some(&salt), None).await.ok()?;
+        s.next().await
     }
 
     async fn send_datagram(&self, d: Vec<u8>, to: SocketAddrV4) {

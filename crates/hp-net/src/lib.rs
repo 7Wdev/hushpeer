@@ -5,12 +5,17 @@
 
 pub mod dht;
 pub mod hook;
+pub mod invitedht;
 pub mod knock;
 pub mod nat;
 pub mod node;
 pub mod portmap;
 pub mod presence;
+pub mod punch;
 pub mod race;
+pub mod relay;
+pub mod stream_dgram;
+pub mod tagdir;
 
 pub use hook::HookSocket;
 

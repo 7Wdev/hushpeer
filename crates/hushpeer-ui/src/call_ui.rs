@@ -12,7 +12,7 @@ use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
-use gpui_kit_material::theme::color;
+use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
 use std::time::Duration;
 
@@ -39,11 +39,31 @@ fn format_call_timer(call: &ActiveVoiceCall) -> String {
 /// Floating minimized live call bar rendered at the top of the workspace so users can keep chatting.
 pub fn render_minimized_call_bar(
     app: &HushpeerApp,
+    window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> Option<AnyElement> {
-    let call = app.active_call.as_ref()?;
-    if !call.minimized {
+    let show_bar = app.active_call.as_ref().is_some_and(|c| c.minimized);
+    let bar_t = motion::token_value(
+        "mini-call-bar-t",
+        if show_bar { 1.0 } else { 0.0 },
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    );
+    let bar_a = motion::token_value(
+        "mini-call-bar-a",
+        if show_bar { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+    if bar_t <= 0.015 && bar_a <= 0.015 {
         return None;
+    }
+    let call = app.active_call.as_ref()?;
+    if call.connected {
+        frame_pace::request_vsync_frame(window, cx);
     }
     let timer = format_call_timer(call);
     let label = if call.is_video {
@@ -75,16 +95,42 @@ pub fn render_minimized_call_bar(
     let muted = call.muted;
     let fg = color(ColorRole::ON_PRIMARY_CONTAINER);
 
+    let (pill_fx, pill_st) = frame_pace::sample_interactive("mini-call-pill", window, cx);
+    let (mute_fx, mute_st) = frame_pace::sample_interactive("mini-call-mute", window, cx);
+    let (_, mute_e) = frame_pace::sample_selected("mini-call-mute-sel", muted, window, cx);
+    let (end_fx, end_st) = frame_pace::sample_interactive("mini-call-end", window, cx);
+
+    let pill_bg = blend(
+        color(ColorRole::PRIMARY_CONTAINER),
+        fg,
+        pill_fx.state_layer_alpha() * 0.75,
+    );
+    let mute_base = blend(
+        color(ColorRole::SURFACE).opacity(0.28),
+        color(ColorRole::ERROR_CONTAINER),
+        mute_e,
+    );
+    let mute_fg = blend(fg, color(ColorRole::ON_ERROR_CONTAINER), mute_e);
+    let mute_bg = blend(mute_base, mute_fg, mute_fx.state_layer_alpha());
+    let end_bg = blend(
+        color(ColorRole::ERROR),
+        color(ColorRole::ON_ERROR),
+        end_fx.state_layer_alpha(),
+    );
+    let bar_h = (48.0 * bar_t).clamp(0.0, 52.0);
+
     Some(
         div()
             .flex()
             .items_center()
             .justify_center()
             .w_full()
+            .h(px(bar_h))
+            .overflow_hidden()
+            .opacity(bar_a)
             .px(px(12.0))
-            .py(px(5.0))
             .bg(color(ColorRole::SURFACE_CONTAINER_LOWEST))
-            .child(
+            .child(frame_pace::bind_interactive(
                 div()
                     .id("mini-call-pill")
                     .flex()
@@ -96,8 +142,8 @@ pub fn render_minimized_call_bar(
                     .pl(px(12.0))
                     .pr(px(8.0))
                     .py(px(5.0))
-                    .rounded_full()
-                    .bg(color(ColorRole::PRIMARY_CONTAINER))
+                    .rounded(px(pill_fx.morph_radius(20.0, 14.0)))
+                    .bg(pill_bg)
                     .shadow(elevation::level(2))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -149,20 +195,16 @@ pub fn render_minimized_call_bar(
                             .items_center()
                             .flex_shrink_0()
                             .gap(px(6.0))
-                            .child(
+                            .child(frame_pace::bind_interactive(
                                 div()
                                     .id("mini-call-mute")
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .size(px(28.0))
-                                    .rounded_full()
+                                    .rounded(px(mute_fx.morph_radius(14.0, 8.0)))
                                     .cursor_pointer()
-                                    .bg(if muted {
-                                        color(ColorRole::ERROR_CONTAINER)
-                                    } else {
-                                        color(ColorRole::SURFACE).opacity(0.28)
-                                    })
+                                    .bg(mute_bg)
                                     .child(
                                         gpui_kit_material::icons::Icon::from(if muted {
                                             Symbol::MIC_OFF
@@ -170,18 +212,15 @@ pub fn render_minimized_call_bar(
                                             Symbol::MIC
                                         })
                                         .size(px(15.0))
-                                        .color(if muted {
-                                            color(ColorRole::ON_ERROR_CONTAINER)
-                                        } else {
-                                            fg
-                                        }),
+                                        .color(mute_fg),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.toggle_call_mute(cx);
                                     })),
-                            )
-                            .child(
+                                mute_st,
+                            ))
+                            .child(frame_pace::bind_interactive(
                                 div()
                                     .id("mini-call-end")
                                     .flex()
@@ -189,9 +228,9 @@ pub fn render_minimized_call_bar(
                                     .justify_center()
                                     .px(px(11.0))
                                     .h(px(28.0))
-                                    .rounded_full()
+                                    .rounded(px(end_fx.morph_radius(14.0, 8.0)))
                                     .cursor_pointer()
-                                    .bg(color(ColorRole::ERROR))
+                                    .bg(end_bg)
                                     .child(
                                         gpui_kit_material::icons::Icon::from(Symbol::CALL_END)
                                             .size(px(15.0))
@@ -201,9 +240,11 @@ pub fn render_minimized_call_bar(
                                         cx.stop_propagation();
                                         this.end_voice_call(window, cx);
                                     })),
-                            ),
+                                end_st,
+                            )),
                     ),
-            )
+                pill_st,
+            ))
             .into_any_element(),
     )
 }
@@ -383,17 +424,14 @@ pub fn render_voice_call_overlay(
                                             "call-mute-btn",
                                             if muted { Symbol::MIC_OFF } else { Symbol::MIC },
                                             if muted { "Muted" } else { "Mute" },
-                                            if muted {
-                                                color(ColorRole::ERROR_CONTAINER)
-                                            } else {
-                                                color(ColorRole::SURFACE_CONTAINER_HIGHEST)
-                                            },
-                                            if muted {
-                                                color(ColorRole::ON_ERROR_CONTAINER)
-                                            } else {
-                                                color(ColorRole::ON_SURFACE)
-                                            },
+                                            color(ColorRole::SURFACE_CONTAINER_HIGHEST),
+                                            color(ColorRole::ERROR_CONTAINER),
+                                            color(ColorRole::ON_SURFACE),
+                                            color(ColorRole::ON_ERROR_CONTAINER),
+                                            muted,
                                             52.0,
+                                            window,
+                                            cx,
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_call_mute(cx);
@@ -414,17 +452,14 @@ pub fn render_voice_call_overlay(
                                             } else {
                                                 "Cam Off"
                                             },
-                                            if camera_on && is_video {
-                                                color(ColorRole::PRIMARY_CONTAINER)
-                                            } else {
-                                                color(ColorRole::SURFACE_CONTAINER_HIGHEST)
-                                            },
-                                            if camera_on && is_video {
-                                                color(ColorRole::ON_PRIMARY_CONTAINER)
-                                            } else {
-                                                color(ColorRole::ON_SURFACE)
-                                            },
+                                            color(ColorRole::SURFACE_CONTAINER_HIGHEST),
+                                            color(ColorRole::PRIMARY_CONTAINER),
+                                            color(ColorRole::ON_SURFACE),
+                                            color(ColorRole::ON_PRIMARY_CONTAINER),
+                                            camera_on && is_video,
                                             52.0,
+                                            window,
+                                            cx,
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_call_camera(cx);
@@ -440,17 +475,14 @@ pub fn render_voice_call_overlay(
                                                 Symbol::VOLUME_OFF
                                             },
                                             if speaker { "Speaker" } else { "Quiet" },
-                                            if speaker {
-                                                color(ColorRole::SECONDARY_CONTAINER)
-                                            } else {
-                                                color(ColorRole::SURFACE_CONTAINER_HIGHEST)
-                                            },
-                                            if speaker {
-                                                color(ColorRole::ON_SECONDARY_CONTAINER)
-                                            } else {
-                                                color(ColorRole::ON_SURFACE)
-                                            },
+                                            color(ColorRole::SURFACE_CONTAINER_HIGHEST),
+                                            color(ColorRole::SECONDARY_CONTAINER),
+                                            color(ColorRole::ON_SURFACE),
+                                            color(ColorRole::ON_SECONDARY_CONTAINER),
+                                            speaker,
                                             52.0,
+                                            window,
+                                            cx,
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_call_speaker(cx);
@@ -463,8 +495,13 @@ pub fn render_voice_call_overlay(
                                             Symbol::FORUM,
                                             "Chat",
                                             color(ColorRole::SURFACE_CONTAINER_HIGHEST),
+                                            color(ColorRole::SURFACE_CONTAINER_HIGHEST),
                                             color(ColorRole::ON_SURFACE),
+                                            color(ColorRole::ON_SURFACE),
+                                            false,
                                             52.0,
+                                            window,
+                                            cx,
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_call_minimize(cx);
@@ -477,8 +514,13 @@ pub fn render_voice_call_overlay(
                                             Symbol::CALL_END,
                                             if is_group { "Leave" } else { "End" },
                                             color(ColorRole::ERROR),
+                                            color(ColorRole::ERROR),
                                             color(ColorRole::ON_ERROR),
+                                            color(ColorRole::ON_ERROR),
+                                            false,
                                             70.0,
+                                            window,
+                                            cx,
                                         )
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.end_voice_call(window, cx);
@@ -1081,42 +1123,59 @@ fn render_group_video_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement {
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_action_btn(
     id: impl Into<ElementId>,
     symbol: Symbol,
     label: &'static str,
-    bg: Rgba,
-    fg: Rgba,
+    idle_bg: Rgba,
+    active_bg: Rgba,
+    idle_fg: Rgba,
+    active_fg: Rgba,
+    selected: bool,
     width: f32,
+    window: &mut Window,
+    cx: &mut App,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(5.0))
-        .cursor_pointer()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(width))
-                .h(px(48.0))
-                .rounded_full()
-                .bg(bg)
-                .hover(|s| s.opacity(0.9))
-                .child(
-                    gpui_kit_material::icons::Icon::from(symbol)
-                        .size(px(21.0))
-                        .color(fg),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                .child(label),
-        )
+    let id = id.into();
+    let (fx, st) = frame_pace::sample_interactive(id.clone(), window, cx);
+    let (sel_s, sel_e) = frame_pace::sample_selected((id.clone(), "sel"), selected, window, cx);
+    let base_bg = blend(idle_bg, active_bg, sel_e);
+    let fg = blend(idle_fg, active_fg, sel_e);
+    let bg = blend(base_bg, fg, fx.state_layer_alpha());
+    let rest_r = 24.0 - 6.0 * sel_s.clamp(0.0, 1.0);
+    let r = fx.morph_radius(rest_r, 12.0);
+
+    frame_pace::bind_interactive(
+        div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(5.0))
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(width))
+                    .h(px(48.0))
+                    .rounded(px(r))
+                    .bg(bg)
+                    .child(
+                        gpui_kit_material::icons::Icon::from(symbol)
+                            .size(px(21.0))
+                            .color(fg),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                    .child(label),
+            ),
+        st,
+    )
 }

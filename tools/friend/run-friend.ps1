@@ -7,7 +7,10 @@ param(
     [string]$Out = "result.json",
     [int]$N = 100
 )
-$ErrorActionPreference = "Stop"
+# "Continue", not "Stop": in Windows PowerShell 5.1, a native program's stderr (cargo's
+# progress and warnings, hp-cli's status lines) becomes a terminating error under "Stop" when
+# the output is captured. Failures are checked with $LASTEXITCODE instead.
+$ErrorActionPreference = "Continue"
 
 # Prerequisites: Rust (cargo); CMake and NASM (aws-lc-rs); Perl (the vendored OpenSSL of
 # SQLCipher). See tools/friend/README.md.
@@ -32,6 +35,8 @@ $exe = "C:\hpt\release\hp-cli.exe"
 $data = Join-Path $env:TEMP ("hushpeer-friend-test-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 Write-Host "Running the test. Windows may ask to allow hp-cli through the firewall: allow it."
 & $exe friend-test --role friend --dir $data --link-file $LinkFile --out $Out --n $N
+if ($LASTEXITCODE -ne 0) { Write-Host "hp-cli exited with code $LASTEXITCODE." }
+if (-not (Test-Path $Out)) { Write-Host "No result file was written."; exit 1 }
 Write-Host ""
 Write-Host "Result ($Out):"
 Get-Content $Out

@@ -29,6 +29,8 @@ pub enum Tier {
     Knock,
     /// An address found on a single-use invite's `invite_knock` (M4 §6.2; not raced).
     Invite,
+    /// Tier 5: an end-to-end connection relayed through the contact's anchor (not raced).
+    Relay,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

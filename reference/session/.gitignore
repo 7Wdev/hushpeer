@@ -1,2 +1,4 @@
 .venv/
 __pycache__/
+vectors/hqc51/*.rsp
+vectors/hqc51/*.tv

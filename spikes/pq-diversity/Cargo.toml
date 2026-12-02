@@ -7,7 +7,7 @@ publish = false
 
 # Throw-away spike S7 (docs/briefs/S7-pq-diversity.md); outside the workspace.
 [workspace]
-exclude = ["hqc-kem-ct"]
+exclude = ["hqc-kem-ct", "hqc51"]
 
 [dependencies]
 hqc-kem = "=0.1.0-rc.0"

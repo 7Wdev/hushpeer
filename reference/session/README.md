@@ -74,3 +74,19 @@ Signal's three specifications were fetched on 2026-11-29. The PDFs match the SHA
 - It does not persist anything, has no `SessionState` serialisation (§5.10 says so) and no hint index (§6.3). It finds the session by trial decryption over every candidate key, which gives the same result: only the right key opens a header.
 - Gap requests, re-sends with `orig_device`, content types other than Text, manifests, `Stale version`, retirement after 7 days, and the `UnknownInitiator` retry are not exercised by the harness (§13.4) and are not implemented.
 - Readings of the spec that a transcript depends on are listed in `reference/QUESTIONS.md`.
+
+## HQC v5.1.0 (for M4c, added 2026-12-02)
+
+`hqc.py` is HQC v5.1.0 (KEM, all three levels), written in Python from the official reference implementation: https://gitlab.com/pqc-hqc/hqc tag `v5.1.0`, commit `06567ccba`, public domain. It uses only `hashlib` (SHA3-256/512, SHAKE256) and Python integers for GF(2)[x]. It is not constant time; it is a test reference only.
+
+```
+./fetch_hqc_vectors.sh                 # official vectors into vectors/hqc51/, checked against SHA256SUMS
+.venv/Scripts/python kat_hqc.py        # all levels, about 15 s; or: kat_hqc.py 1
+```
+
+| Check (official v5.1.0 vectors) | Result |
+|---|---|
+| KEM KATs `kats/ref/hqc-N/PQCkemKAT_32.rsp`, 100 per level. The NIST AES-256 CTR_DRBG of `lib/nist-rng/rng.c` is reimplemented in `kat_hqc.py`. Per record: `seed`, `pk`, `sk`, `ct`, `ss`, decapsulation. | 300/300 (HQC-128, -192, -256) |
+| Reed-Solomon vectors `kats/rs/hqc-N/rs.tv`, 800 per level. Per sample: encoding, syndromes, σ, error positions, decoded message, including the more-than-t and full-corruption scenarios. | 2 400/2 400 |
+
+**Independence.** `hqc.py` was written from the C reference and does not use the Rust port in `spikes/pq-diversity/hqc51/`. The same session wrote both, though, so they are not independent in the M1 sense (O1). They agree because both match the official vectors. For M4c's transcripts, the cross-check is against the spec and these vectors, not between two authors.

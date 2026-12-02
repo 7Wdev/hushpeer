@@ -18,6 +18,9 @@ use crate::net::{HostId, World};
 /// The DHT's public address on the virtual internet.
 pub const DHT_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 6881);
 
+/// One answer recorded by the tap: (infohash, address).
+pub type TapEntry = ([u8; 20], SocketAddrV4);
+
 /// The shared store of one simulated DHT.
 #[derive(Clone, Default)]
 pub struct SimDhtStore {
@@ -27,13 +30,26 @@ pub struct SimDhtStore {
 #[derive(Default)]
 struct Store {
     peers: HashMap<[u8; 20], Vec<SocketAddrV4>>,
-    mutable: HashMap<[u8; 32], MutableItem>,
+    /// The tap: a host whose `get_peers` answers are recorded, with their infohashes.
+    tap: Option<(HostId, Vec<TapEntry>)>,
+    /// Items by (public key, salt); "no salt" is the empty salt.
+    mutable: HashMap<([u8; 32], Vec<u8>), MutableItem>,
 }
 
 impl SimDhtStore {
     pub fn new(world: &World) -> Self {
         world.add_sink(DHT_ADDR);
         Self::default()
+    }
+
+    /// Starts recording every address the DHT returns to host `h` (§9.2 item 4).
+    pub fn tap(&self, h: HostId) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).tap = Some((h, Vec::new()));
+    }
+
+    /// The (infohash, address) answers recorded by the tap so far.
+    pub fn tapped(&self) -> Vec<TapEntry> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).tap.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
     }
 }
 
@@ -92,7 +108,15 @@ impl DhtApi for SimDht {
         if self.observed().is_none() {
             return Vec::new();
         }
-        self.lock().peers.get(&ih).cloned().unwrap_or_default()
+        let mut s = self.lock();
+        let v = s.peers.get(&ih).cloned().unwrap_or_default();
+        let host = self.host;
+        if let Some((t, rec)) = s.tap.as_mut()
+            && *t == host
+        {
+            rec.extend(v.iter().map(|a| (ih, *a)));
+        }
+        v
     }
 
     async fn put_mutable(&self, item: MutableItem) -> Result<(), NetError> {
@@ -100,7 +124,7 @@ impl DhtApi for SimDht {
             return Err(NetError::Dht("unreachable".into()));
         }
         let mut s = self.lock();
-        let key = *item.key();
+        let key = (*item.key(), item.salt().unwrap_or_default().to_vec());
         let newer = s.mutable.get(&key).is_none_or(|old| item.seq() >= old.seq());
         if newer {
             s.mutable.insert(key, item);
@@ -110,8 +134,13 @@ impl DhtApi for SimDht {
 
     async fn get_mutable_first<F: FnMut(&MutableItem) -> bool + Send + 'static>(&self, key: [u8; 32], mut accept: F) -> Option<MutableItem> {
         self.observed()?;
-        let item = self.lock().mutable.get(&key).cloned()?;
+        let item = self.lock().mutable.get(&(key, Vec::new())).cloned()?;
         accept(&item).then_some(item)
+    }
+
+    async fn get_mutable_salted(&self, key: [u8; 32], salt: Vec<u8>) -> Option<MutableItem> {
+        self.observed()?;
+        self.lock().mutable.get(&(key, salt)).cloned()
     }
 
     async fn send_datagram(&self, d: Vec<u8>, to: SocketAddrV4) {

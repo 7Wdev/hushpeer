@@ -15,22 +15,60 @@
 //! last-known endpoints (P3), NAT classification in presence (sent as `Unknown`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hp_crypto::{Ed25519PublicKey, HybridSigningKey, SecretBytes};
 use hp_link::identity::instance_name;
 use hp_link::{CloseReason, LinkId, LinkKind, ManagerHandle, NodeId, NodeIdentity, QuicNode};
-use hp_wire::consts::{KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW};
-use hp_wire::presence::{NatClass, PresencePlain};
+use hp_wire::consts::{ANCHORS_MAX, ANCHORS_MIN, FRAME_M_PLAIN, KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW, RELAY_ANNOUNCE};
+use hp_wire::net::{CloseReason as RelayCloseReason, NetMsg, NetPart, NetReassembly, RegStatus, RegisterItem, RegisteredItem, CAP_DATA_RELAY, CHANNEL_NET};
+use hp_wire::presence::{Anchor, NatClass, PresencePlain};
+use hp_wire::{Endpoint, Frame, FrameSize};
 use n0_mainline::Dht;
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
 use crate::race::{self, Candidates, Race};
 use crate::dht::DhtApi;
+use crate::punch::{self, PunchPlain};
+use crate::stream_dgram::{StreamDatagrams, CIRCUIT_PEER};
+use crate::tagdir::{self, Sealed, Tags};
+use crate::relay::{self as relay_id, RelayIdentity};
 use crate::{knock, portmap, presence, HookSocket};
+
+/// A client looks for relays this often while it has fewer than `ANCHORS_MIN` anchors.
+const ANCHOR_SEARCH: Duration = Duration::from_secs(30);
+/// A dialed relay candidate must send a valid `RelayHello` within this time.
+const HELLO_WAIT: Duration = Duration::from_secs(10);
+/// A client collects from holders (`IH_held` of its tags) this often (§6.1).
+const COLLECT_EVERY: Duration = Duration::from_secs(60);
+/// A sender looks up a still-unlinked tag again after 5 s, doubling to this (a tag that stops
+/// being requested, i.e. became linked, is forgotten, so its next loss is looked up at once).
+const SEEK_EVERY: Duration = Duration::from_secs(60);
+const SEEK_FIRST_RETRY: Duration = Duration::from_secs(5);
+/// At most this many `IH_held` lookups per collection (§6.1: batched, at most 32 per minute).
+const COLLECT_BATCH: usize = 32;
+/// The tags of `tags` due for a lookup now, with backoff: after 5 s, doubling to 60 s. Tags no
+/// longer requested are forgotten, so a tag requested again is looked up at once.
+fn due_tags<K: Copy + Eq + std::hash::Hash>(state: &mut HashMap<K, (u64, u64)>, tags: &[K], now: u64) -> Vec<K> {
+    state.retain(|t, _| tags.contains(t));
+    let mut due = Vec::new();
+    for t in tags {
+        let (next, gap) = state.get(t).copied().unwrap_or((0, 0));
+        if now < next {
+            continue;
+        }
+        let gap = if gap == 0 { SEEK_FIRST_RETRY.as_millis() as u64 } else { (gap * 2).min(SEEK_EVERY.as_millis() as u64) };
+        state.insert(*t, (now + gap, gap));
+        due.push(*t);
+    }
+    due
+}
+
+/// The header of a relayed circuit's stream: "HPRC" ‖ circuit_id (§4.6).
+const CIRCUIT_MAGIC: &[u8; 4] = b"HPRC";
 
 /// The knock's initiator sends Initials this long (spec §4.4: 35 s, a little more than
 /// `KNOCK_POLL`, so a target polling every 30 s sees the announcement in time).
@@ -43,6 +81,9 @@ const PUNCH_EVERY: Duration = Duration::from_millis(200);
 const INVITE_REANNOUNCE: Duration = Duration::from_secs(5 * 60);
 /// An address found on an `invite_knock` is dialed again at most this often.
 const INVITE_REDIAL: Duration = Duration::from_secs(2 * 60);
+
+/// A contact device's key: (account, device id).
+type DevKey = ([u8; 32], [u8; 16]);
 
 /// A contact device the node keeps reachable.
 pub struct ContactDevice {
@@ -70,6 +111,21 @@ pub struct NetConfig {
     /// Tests only: publish this address as the reflexive IPv4 and its port as the mapped port,
     /// instead of learning them (a localhost DHT has no reflexive address; no UPnP).
     pub advertise: Option<SocketAddrV4>,
+    /// Tests only (`hp-netsim`): take the relay role without the probe-verified reachability of
+    /// §3.4 (the probe protocol is not built yet, so production never takes the role).
+    pub relay: bool,
+    /// The relay proof of work's bits: `RELAY_POW_BITS` in production; tests use fewer.
+    pub pow_bits: u32,
+    /// Look for anchors (production: always). Tests switch it off to make a node that is linked
+    /// to no relay (a sender that must use the tag directory).
+    pub anchors: bool,
+}
+
+impl NetConfig {
+    /// Production defaults: no fixed port, the public DHT, no test overrides.
+    pub fn new(portmap: bool) -> Self {
+        Self { portmap, bootstrap: None, port: 0, advertise: None, relay: false, pow_bits: hp_wire::consts::RELAY_POW_BITS, anchors: true }
+    }
 }
 
 pub enum NetCmd {
@@ -77,10 +133,34 @@ pub enum NetCmd {
     SetOwn(Own),
     LinkUp { id: LinkId, peer: NodeId },
     LinkDown { id: LinkId },
+    /// A link-control frame body on the net channel (first byte `CHANNEL_NET`), from link `link`.
+    NetFrame { link: LinkId, body: Vec<u8> },
+    /// An extra stream the peer opened on link `link` (a relayed circuit, §4.6).
+    Stream { link: LinkId, send: quinn::SendStream, recv: quinn::RecvStream },
     /// M4 §6.2: the `invite_knock` infohashes of open single-use invites (own) and of single-use
     /// invites being joined. The node announces on them and polls them; each address found there
     /// is punched toward and dialed, accepting any key (the invite exchange authenticates).
     SetInviteKnocks(Vec<[u8; 20]>),
+    /// §6.1, client: the tags to register with anchors and to collect from holders (the
+    /// router's listen tags).
+    SetMyTags(Tags),
+    /// §6.1, sender: tags of own bundles that no link can take now; their anchors or holders are
+    /// looked up and dialed (the router then hands the bundles over by case D).
+    SeekTags(Tags),
+    /// §6.2, inviter: the sealed bundles of its open invites, by invite tag, to cache on every
+    /// anchor (`CacheBundle`); an invite that leaves the list is dropped there (`DropBundle`).
+    /// `true` marks a reusable invite: a reusable bundle is never handed out by the inviter
+    /// itself, and a publicly reachable (relay) inviter caches it on another relay (address
+    /// privacy, §6.2).
+    SetInviteCache(Vec<([u8; 8], Sealed, bool)>),
+    /// §6.2, joiner: invite tags whose bundle is still missing; their anchors are looked up
+    /// (`IH_tag`/`IH_held`) and asked (`FetchBundle`), as are this device's own anchors.
+    FetchInvites(Tags),
+    /// §6.2, inviter: the signed DHT items of its open single-use invites' bundles, published
+    /// now and every `PRESENCE_REPUBLISH` while online (they lapse about 2 h after it goes away).
+    SetInviteDht(Vec<n0_mainline::MutableItem>),
+    /// §6.2, joiner: `invite_dht_key` public keys of single-use joins still without a bundle.
+    FetchInviteDht(Vec<[u8; 32]>),
     /// Poll the knock infohashes every `KNOCK_POLL_FAST` (true) or `KNOCK_POLL` (owner decision:
     /// fast while an own invite is open or in the foreground, unless metered, Paused or saver).
     SetPollFast(bool),
@@ -115,6 +195,45 @@ pub enum NetEvent {
     /// Every 10 s: the actor runs; counts of contact devices and links; own data and the
     /// reflexive address known.
     Alive { peers: usize, linked: usize, own: bool, reflexive: bool },
+    /// The relay identity is ready (proof of work found in `ms`).
+    RelayReady { ms: u64 },
+    /// Relays found in the swarm.
+    RelaysFound { n: usize },
+    /// An anchor link is established (a verified `RelayHello`); anchors now.
+    Anchored { anchors: usize },
+    /// An anchor link was lost; anchors now.
+    AnchorLost { anchors: usize },
+    /// A net-channel message could not be decoded; the link was closed.
+    NetFrameError,
+    /// Tier 3: a punch request was sent toward a contact's anchor.
+    PunchRequested,
+    /// Relay: a punch request was forwarded to its target (or dropped: no such client).
+    PunchForwarded { ok: bool },
+    /// Target: a forwarded punch request opened and was acted on (punches sent).
+    PunchedOnRequest,
+    /// Tier 5: a relayed circuit was requested (initiator), offered (target), or joined (relay).
+    RelayOpened,
+    RelayIncoming,
+    CircuitJoined,
+    /// Relay: bytes carried by a circuit when it ended.
+    CircuitEnded { bytes: u64 },
+    /// A step of a circuit (diagnostics).
+    CircuitStage(&'static str),
+    /// Anchor: the tags it now serves for its clients (to the router: `SetServedTags`).
+    ServedTags(Tags),
+    /// Client: tags registered with an anchor (count of `Registered` ok answers).
+    Registered { ok: usize, refused: usize },
+    /// Sender or collector: holders/anchors found for a lookup, and dialed.
+    TagPeers { found: usize },
+    /// Joiner: an invite bundle fetched from an anchor (§6.2).
+    InviteBundle(Sealed),
+    /// Inviter: an anchor answered a `CacheBundle` (diagnostics).
+    InviteCached,
+    /// The links to this device's anchors (changed); the engine shows private tags on them.
+    AnchorLinks(Vec<LinkId>),
+    /// Anchor: an inviter revoked invites; the requests held on these tags are dropped (router
+    /// `DropTags`).
+    DroppedTags(Tags),
 }
 
 #[derive(Clone)]
@@ -144,6 +263,8 @@ struct Peer {
     next_lookup_ms: u64,
     /// Lookups in a row that found nothing fresh (PRESENCE_LOOKUP_RETRY).
     misses: usize,
+    /// The device's anchors, from its latest presence (tier 3).
+    anchors: Vec<Anchor>,
 }
 
 enum Internal {
@@ -156,6 +277,75 @@ enum Internal {
     /// Addresses found on an `invite_knock` infohash.
     InviteFound(Vec<SocketAddrV4>),
     Published,
+    RelayReady(Box<RelayIdentity>, u64),
+    Relays(Vec<SocketAddrV4>),
+    /// A relay candidate was dialed: its link `node_key` and address (its hello is awaited).
+    RelayDialed(NodeId, SocketAddrV4),
+    /// The remote address of a link about to be attached (by its peer's `node_key`).
+    Remote(NodeId, SocketAddr),
+    /// Tier 5 is due for a contact (the knock/punch did not link within PUNCH_WINDOW + 1 s).
+    RelayDue([u8; 32], [u8; 16]),
+    /// Relay: a circuit stream with its header read.
+    CircuitStream(u32, LinkId, quinn::SendStream, quinn::RecvStream),
+    /// An end-to-end endpoint of a relayed leg, kept while the node runs.
+    KeepNode(Arc<QuicNode>),
+    /// Addresses of anchors or holders found for tags (to dial).
+    TagPeers(Vec<SocketAddrV4>),
+}
+
+/// Relay side of a circuit: the initiator's and the target's anchor links, and their streams.
+struct RelayCircuit {
+    a: LinkId,
+    b: LinkId,
+    a_stream: Option<(quinn::SendStream, quinn::RecvStream)>,
+    b_stream: Option<(quinn::SendStream, quinn::RecvStream)>,
+}
+
+/// The net-channel state of one internet link.
+struct NetLink {
+    peer: NodeId,
+    reasm: NetReassembly,
+    seq: u16,
+}
+
+/// A verified anchor link (client side).
+struct AnchorLink {
+    link: LinkId,
+    relay_node_key: NodeId,
+    addr: SocketAddrV4,
+}
+
+/// An IPv6 socket for the node (N4: IPv6 QUIC on its own socket, the DHT being IPv4 only), and
+/// the global addresses to publish in presence (at most `PRESENCE_MAX_IPV6`).
+pub struct Ipv6Socket {
+    pub socket: Arc<dyn quinn::AsyncUdpSocket>,
+    pub addrs: Vec<SocketAddrV6>,
+}
+
+/// The local address of the default IPv6 route if it is global unicast (2000::/3), as the
+/// source the OS would pick toward the internet (no packet is sent).
+pub fn default_route_ipv6() -> Option<Ipv6Addr> {
+    let s = std::net::UdpSocket::bind("[::]:0").ok()?;
+    s.connect("[2001:4860:4860::8888]:53").ok()?;
+    match s.local_addr().ok()?.ip() {
+        std::net::IpAddr::V6(v) if (v.segments()[0] & 0xe000) == 0x2000 => Some(v),
+        _ => None,
+    }
+}
+
+/// How the engine starts its internet node (HLD §15 injection): production uses the public DHT
+/// and real sockets ([`ProductionNet`]); `hp-netsim` supplies a node on a simulated host.
+pub trait NetFactory: Send + Sync {
+    fn start(&self, cfg: NetConfig, links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<NetHandle, crate::NetError>> + Send>>;
+}
+
+/// The production internet node: `n0-mainline` on a real socket, IPv6 if available.
+pub struct ProductionNet;
+
+impl NetFactory for ProductionNet {
+    fn start(&self, cfg: NetConfig, links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<NetHandle, crate::NetError>> + Send>> {
+        Box::pin(start(cfg, links, events))
+    }
 }
 
 /// Starts the internet node on the current tokio runtime. Links it makes or accepts go to `links`.
@@ -174,33 +364,48 @@ pub async fn start(cfg: NetConfig, links: ManagerHandle, events: mpsc::Unbounded
     let port = dht.info().await.map_err(|e| crate::NetError::Dht(format!("{e:?}")))?.local_addr().port();
     let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
     let sock = HookSocket::install(&dht, local, |_, _| false).await.map_err(|e| crate::NetError::Io(e.to_string()))?;
-    start_with(dht, port, sock, cfg, links, events, t0)
+    // IPv6: a second socket on the same port number if free, when the host has a global address
+    let v6 = default_route_ipv6().and_then(|ip| {
+        let s = std::net::UdpSocket::bind(SocketAddr::new(std::net::IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)).ok()?;
+        s.set_nonblocking(true).ok()?;
+        let p = s.local_addr().ok()?.port();
+        let socket = quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, s).ok()?;
+        Some(Ipv6Socket { socket, addrs: vec![SocketAddrV6::new(ip, p, 0, 0)] })
+    });
+    start_with(dht, port, sock, v6, cfg, links, events, t0)
 }
 
 /// Starts the node on any DHT and QUIC socket (production: `n0-mainline` and `HookSocket`;
 /// the simulator: its in-memory DHT and virtual sockets). `port`: the DHT socket's local port.
-pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSocket>, cfg: NetConfig, links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, t0: u64) -> Result<NetHandle, crate::NetError> {
+#[allow(clippy::too_many_arguments)]
+pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSocket>, v6: Option<Ipv6Socket>, cfg: NetConfig, links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, t0: u64) -> Result<NetHandle, crate::NetError> {
     let mut rng = hp_link::rng::OsRng;
     let id = NodeIdentity::generate(0, now_ms(), &hp_link::tls::provider(), &mut rng).map_err(|_| crate::NetError::Io("identity".into()))?;
     let node_key = *id.node_id();
     let quic = Arc::new(QuicNode::with_socket(id, sock, hp_link::tls::provider()).map_err(|e| crate::NetError::Io(format!("{e:?}")))?);
+    // the IPv6 endpoint has the same identity, so contacts check the same node_key
+    let (quic6, v6_addrs) = match v6 {
+        Some(v) => (Some(Arc::new(QuicNode::with_socket_shared(quic.identity.clone(), v.socket, hp_link::tls::provider()).map_err(|e| crate::NetError::Io(format!("{e:?}")))?)), v.addrs),
+        None => (None, Vec::new()),
+    };
     let (tx, rx) = mpsc::unbounded_channel();
     let (itx, irx) = mpsc::unbounded_channel();
-    // inbound connections: attached as they come (any peer, as on the LAN)
-    {
-        let quic = quic.clone();
+    // inbound connections: attached as they come (any peer, as on the LAN), on both endpoints
+    for quic in std::iter::once(quic.clone()).chain(quic6.clone()) {
         let links = links.clone();
         let events = events.clone();
+        let itx = itx.clone();
         tokio::spawn(async move {
             while let Some(r) = quic.accept().await {
                 if let Ok(l) = r {
                     let _ = events.send(NetEvent::Accepted);
+                    let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
                     links.attach(l, LinkKind::Internet, node_key);
                 }
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), itx, t0 };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), fetching: Vec::new(), fetch_sought: HashMap::new(), invite_dht: Vec::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -209,6 +414,9 @@ struct Actor<D: DhtApi> {
     cfg: NetConfig,
     dht: D,
     quic: Arc<QuicNode>,
+    /// The IPv6 endpoint (same identity), if the host has a global IPv6 address.
+    quic6: Option<Arc<QuicNode>>,
+    v6_addrs: Vec<SocketAddrV6>,
     node_key: NodeId,
     links: ManagerHandle,
     events: mpsc::UnboundedSender<NetEvent>,
@@ -229,6 +437,45 @@ struct Actor<D: DhtApi> {
     last_poll_ms: u64,
     invite_announced_ms: u64,
     invite_dialed: HashMap<SocketAddrV4, u64>,
+    relay: Option<RelayIdentity>,
+    relay_announced_ms: u64,
+    netlinks: HashMap<LinkId, NetLink>,
+    anchors: Vec<AnchorLink>,
+    /// Dialed relay candidates awaiting their hello: link `node_key` → (address, deadline).
+    anchor_pending: HashMap<NodeId, (SocketAddrV4, u64)>,
+    anchor_search_ms: u64,
+    published_anchors: Vec<(SocketAddrV4, NodeId)>,
+    /// Remote addresses of links, by the peer's `node_key` (a relay forwards it as `observed`).
+    remote_of: HashMap<NodeId, SocketAddr>,
+    /// Net messages waiting for a link to a `node_key` (an anchor being dialed).
+    waiting: HashMap<NodeId, Vec<NetMsg>>,
+    /// Relay: circuits by id.
+    circuits: HashMap<u32, RelayCircuit>,
+    /// Initiator: circuits it opened, by id: the contact and its expected `node_key`.
+    my_circuits: HashMap<u32, (DevKey, NodeId)>,
+    /// End-to-end endpoints of relayed legs (kept while the node runs).
+    circuit_nodes: Vec<Arc<QuicNode>>,
+    /// Client: own tags to register and collect.
+    my_tags: Vec<[u8; 8]>,
+    collected_ms: u64,
+    /// Sender: per sought tag, when it may be looked up next, and the current retry gap (ms).
+    sought: HashMap<[u8; 8], (u64, u64)>,
+    /// Inviter: own open invites' sealed bundles by invite tag, and whether reusable (cached on
+    /// every anchor).
+    invite_cache: Vec<([u8; 8], Vec<u8>, bool)>,
+    /// Joiner: invite tags whose bundles are wanted, and their lookup backoff.
+    fetching: Vec<[u8; 8]>,
+    fetch_sought: HashMap<[u8; 8], (u64, u64)>,
+    /// Inviter: the DHT items of open single-use invites, and when they were last published.
+    invite_dht: Vec<n0_mainline::MutableItem>,
+    invite_dht_ms: u64,
+    /// Joiner: DHT keys of wanted bundles, and their lookup backoff.
+    dht_sought: HashMap<[u8; 32], (u64, u64)>,
+    /// Anchor: cached invite bundles by invite tag → (the inviter's `node_key`, hold until, bundle).
+    cached: HashMap<[u8; 8], (NodeId, u64, Vec<u8>)>,
+    /// Anchor: served tags → (the client's `node_key`, hold until, Unix ms).
+    served: HashMap<[u8; 8], (NodeId, u64)>,
+    served_announced_ms: u64,
     itx: mpsc::UnboundedSender<Internal>,
     t0: u64,
 }
@@ -242,6 +489,19 @@ impl<D: DhtApi> Actor<D> {
             self.mapped = Some(a.port());
         } else {
             self.learn_reflexive().await;
+        }
+        if self.cfg.relay {
+            // the weekly relay identity and its proof of work (about 43 s at 11 bits)
+            let bits = self.cfg.pow_bits;
+            let itx = self.itx.clone();
+            let mut seed = [0u8; 32];
+            rand_core::Rng::fill_bytes(&mut hp_link::rng::OsRng, &mut seed);
+            let week = relay_id::week_of(now_ms() / 1000);
+            tokio::task::spawn_blocking(move || {
+                let t = std::time::Instant::now();
+                let id = RelayIdentity::new(seed, week, bits);
+                let _ = itx.send(Internal::RelayReady(Box::new(id), t.elapsed().as_millis() as u64));
+            });
         }
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut alive = tokio::time::interval(Duration::from_secs(10));
@@ -273,6 +533,55 @@ impl<D: DhtApi> Actor<D> {
                             self.last_poll_ms = 0;
                         }
                     }
+                    Some(NetCmd::SetMyTags(Tags(v))) => {
+                        if v != self.my_tags {
+                            // tags dropped (a revoked invite, rotated tags) are unregistered
+                            let gone: Vec<[u8; 8]> = self.my_tags.iter().filter(|t| !v.contains(t)).copied().collect();
+                            self.my_tags = v;
+                            if !gone.is_empty() {
+                                self.tell_anchors(|| NetMsg::Unregister(gone.clone()));
+                            }
+                            self.register_all();
+                            self.collected_ms = 0;
+                        }
+                    }
+                    Some(NetCmd::SetInviteCache(v)) => {
+                        let v: Vec<([u8; 8], Vec<u8>, bool)> = v.into_iter().map(|(t, s, r)| (t, s.0, r)).collect();
+                        let gone: Vec<[u8; 8]> = self.invite_cache.iter().filter(|(t, _, _)| !v.iter().any(|(u, _, _)| u == t)).map(|(t, _, _)| *t).collect();
+                        let new: Vec<([u8; 8], Vec<u8>)> = v.iter().filter(|(t, _, _)| !self.invite_cache.iter().any(|(u, _, _)| u == t)).map(|(t, b, _)| (*t, b.clone())).collect();
+                        self.invite_cache = v;
+                        for t in gone {
+                            self.tell_anchors(|| NetMsg::DropBundle { invite_tag: t });
+                        }
+                        for (t, b) in new {
+                            self.tell_anchors(|| NetMsg::CacheBundle { invite_tag: t, bundle: b.clone() });
+                        }
+                        // a relay's invite tags are registered with the anchor it takes for them
+                        if self.relay.is_some() {
+                            self.register_all();
+                        }
+                    }
+                    Some(NetCmd::FetchInvites(Tags(v))) => self.fetch(v),
+                    Some(NetCmd::SetInviteDht(v)) => {
+                        let changed = v.len() != self.invite_dht.len() || v.iter().zip(&self.invite_dht).any(|(a, b)| a.target() != b.target() || a.value() != b.value());
+                        if changed {
+                            self.invite_dht = v;
+                            self.invite_dht_ms = 0;
+                        }
+                    }
+                    Some(NetCmd::FetchInviteDht(keys)) => {
+                        let due = due_tags(&mut self.dht_sought, &keys, now_ms());
+                        for k in due {
+                            let dht = self.dht.clone();
+                            let ev = self.events.clone();
+                            tokio::spawn(async move {
+                                if let Some(b) = crate::invitedht::fetch(&dht, k).await {
+                                    let _ = ev.send(NetEvent::InviteBundle(Sealed(b)));
+                                }
+                            });
+                        }
+                    }
+                    Some(NetCmd::SeekTags(Tags(v))) => self.seek(v),
                     Some(NetCmd::SetInviteKnocks(v)) => {
                         let fresh = v.iter().any(|ih| !self.invite_knocks.contains(ih));
                         self.invite_knocks = v;
@@ -282,6 +591,19 @@ impl<D: DhtApi> Actor<D> {
                         }
                     }
                     Some(NetCmd::LinkUp { id, peer }) => {
+                        self.netlinks.insert(id, NetLink { peer, reasm: NetReassembly::default(), seq: 0 });
+                        // joiner: every new internet link may be an anchor holding a wanted bundle
+                        for t in self.fetching.clone() {
+                            self.send_net(id, NetMsg::FetchBundle { invite_tag: t });
+                        }
+                        for m in self.waiting.remove(&peer).unwrap_or_default() {
+                            self.send_net(id, m);
+                        }
+                        // a relay introduces itself on every internet link
+                        if let Some(r) = &self.relay {
+                            let h = r.hello(&self.node_key, CAP_DATA_RELAY, 256);
+                            self.send_net(id, NetMsg::RelayHello(Box::new(h)));
+                        }
                         if let Some(k) = self.peers.iter().find(|(_, p)| p.node_key == Some(peer)).map(|(k, _)| *k) {
                             self.by_link.insert(id, k);
                             // a link to that device (dialed, or inbound): its race is done
@@ -291,7 +613,23 @@ impl<D: DhtApi> Actor<D> {
                             }
                         }
                     }
+                    Some(NetCmd::NetFrame { link, body }) => self.on_net_frame(link, body),
+                    Some(NetCmd::Stream { link, send, recv }) => self.on_stream(link, send, recv),
                     Some(NetCmd::LinkDown { id }) => {
+                        // anchor: a client gone means its served tags are now held: announce
+                        // IH_held at the next tick (§6.1)
+                        if let Some(n) = self.netlinks.get(&id)
+                            && self.served.values().any(|(k, _)| *k == n.peer)
+                        {
+                            self.served_announced_ms = 0;
+                        }
+                        self.netlinks.remove(&id);
+                        if let Some(i) = self.anchors.iter().position(|a| a.link == id) {
+                            self.anchors.remove(i);
+                            self.anchor_search_ms = 0;
+                            let _ = self.events.send(NetEvent::AnchorLost { anchors: self.anchors.len() });
+                            let _ = self.events.send(NetEvent::AnchorLinks(self.anchors.iter().map(|a| a.link).collect()));
+                        }
                         if let Some(k) = self.by_link.remove(&id)
                             && let Some(p) = self.peers.get_mut(&k)
                         {
@@ -320,6 +658,7 @@ impl<D: DhtApi> Actor<D> {
                                 p.race = Race::new();
                             }
                             p.node_key = Some(pl.node_key);
+                            p.anchors = pl.anchors.clone();
                             let mut c = Candidates::default();
                             if let (Some((ip, _)), Some(mp)) = (pl.ipv4, pl.mapped_port) {
                                 c.mapped.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), mp)));
@@ -354,7 +693,7 @@ impl<D: DhtApi> Actor<D> {
                     Internal::InviteFound(v) => {
                         let now = now_ms();
                         for a in v {
-                            if Some(a) == self.reflexive {
+                            if self.is_self(a) {
                                 continue;
                             }
                             // once per address per INVITE_REDIAL
@@ -367,6 +706,27 @@ impl<D: DhtApi> Actor<D> {
                         }
                     }
                     Internal::Published => {}
+                    Internal::RelayReady(id, ms) => {
+                        let _ = self.events.send(NetEvent::RelayReady { ms });
+                        let links: Vec<LinkId> = self.netlinks.keys().copied().collect();
+                        let hello = id.hello(&self.node_key, CAP_DATA_RELAY, 256);
+                        for l in links {
+                            self.send_net(l, NetMsg::RelayHello(Box::new(hello.clone())));
+                        }
+                        self.relay = Some(*id);
+                        self.relay_announced_ms = 0;
+                    }
+                    Internal::Relays(v) => self.dial_relays(v),
+                    Internal::RelayDue(acc, dev) => self.relay_open((acc, dev)),
+                    Internal::KeepNode(n) => self.circuit_nodes.push(n),
+                    Internal::TagPeers(v) => self.dial_holders(v),
+                    Internal::CircuitStream(cid, link, send, recv) => self.on_circuit_stream(cid, link, send, recv),
+                    Internal::Remote(peer, addr) => {
+                        self.remote_of.insert(peer, addr);
+                    }
+                    Internal::RelayDialed(peer, addr) => {
+                        self.anchor_pending.insert(peer, (addr, now_ms() + HELLO_WAIT.as_millis() as u64));
+                    }
                 },
                 _ = alive.tick() => {
                     // a network change shows as a new reflexive address: re-map and republish
@@ -484,10 +844,29 @@ impl<D: DhtApi> Actor<D> {
         });
     }
 
+    /// Punch datagrams for `PUNCH_WINDOW` toward `to` (a forwarded punch request: no dedup).
+    fn punch_now(&mut self, to: Vec<SocketAddrV4>) {
+        if to.is_empty() {
+            return;
+        }
+        let dht = self.dht.clone();
+        tokio::spawn(async move {
+            let mut rng = hp_link::rng::OsRng;
+            let end = tokio::time::Instant::now() + PUNCH_WINDOW;
+            while tokio::time::Instant::now() < end {
+                for a in &to {
+                    dht.send_datagram(knock::punch_datagram(&mut rng), *a).await;
+                }
+                tokio::time::sleep(PUNCH_EVERY).await;
+            }
+        });
+    }
+
     /// Punch datagrams for `PUNCH_WINDOW` from the DHT socket toward new announcers, so the
     /// initiator's Initials get through this device's NAT.
     fn punch(&mut self, from: Vec<SocketAddrV4>) {
-        let new: Vec<SocketAddrV4> = from.into_iter().filter(|a| Some(*a) != self.reflexive && self.knock_seen.insert(*a)).collect();
+        let others: Vec<SocketAddrV4> = from.into_iter().filter(|a| !self.is_self(*a)).collect();
+        let new: Vec<SocketAddrV4> = others.into_iter().filter(|a| self.knock_seen.insert(*a)).collect();
         if new.is_empty() {
             return;
         }
@@ -544,17 +923,579 @@ impl<D: DhtApi> Actor<D> {
         }
     }
 
+    // ------------------------------------------------------------------ net channel, anchors
+
+    /// Sends a net message on `link`, split into link-control frames.
+    fn send_net(&mut self, link: LinkId, m: NetMsg) {
+        let Some(nl) = self.netlinks.get_mut(&link) else { return };
+        let seq = nl.seq;
+        nl.seq = nl.seq.wrapping_add(1);
+        let Ok(parts) = hp_wire::net::split(&m, seq, FrameSize::M.cap()) else { return };
+        for p in parts {
+            let Ok(body) = p.encode() else { return };
+            let Ok(pt) = Frame::Control(body).encode(FrameSize::M) else { return };
+            let Ok(b) = <Box<[u8; FRAME_M_PLAIN]>>::try_from(pt.into_boxed_slice()) else { return };
+            self.links.send(link, b);
+        }
+    }
+
+    /// A net-channel frame body from `link`: reassembled, then handled. A malformed message
+    /// closes the link (M3 rule); unknown types are ignored.
+    fn on_net_frame(&mut self, link: LinkId, body: Vec<u8>) {
+        if body.first() != Some(&CHANNEL_NET) {
+            return;
+        }
+        let Some(nl) = self.netlinks.get_mut(&link) else { return };
+        let msg = NetPart::decode(&body).and_then(|p| nl.reasm.push(p));
+        match msg {
+            Err(_) => {
+                let _ = self.events.send(NetEvent::NetFrameError);
+                self.links.close(link);
+            }
+            Ok(Some(Some(m))) => self.on_net_msg(link, m),
+            Ok(_) => {}
+        }
+    }
+
+    fn on_net_msg(&mut self, link: LinkId, m: NetMsg) {
+        let Some(peer) = self.netlinks.get(&link).map(|n| n.peer) else { return };
+        if let NetMsg::PunchRequest { target, sealed } = m {
+            // relay: forward to the target's link with the requester's address as seen here
+            if self.relay.is_none() {
+                return;
+            }
+            let observed = match self.remote_of.get(&peer) {
+                Some(SocketAddr::V4(a)) => *a,
+                _ => return,
+            };
+            let to = self.netlinks.iter().find(|(_, n)| n.peer == target).map(|(l, _)| *l);
+            let _ = self.events.send(NetEvent::PunchForwarded { ok: to.is_some() });
+            if let Some(to) = to {
+                self.send_net(to, NetMsg::PunchForward { observed: Endpoint::ipv4(observed.ip().octets(), observed.port()), sealed });
+            }
+            return;
+        }
+        match m {
+            NetMsg::Register(items) => {
+                // anchor: serve these tags for this client (§6.1)
+                if self.relay.is_none() {
+                    let reply: Vec<RegisteredItem> = items.iter().map(|i| RegisteredItem { tag: i.tag, status: RegStatus::Refused, hold_until_min: 0 }).collect();
+                    self.send_net(link, NetMsg::Registered(reply));
+                    return;
+                }
+                let now = now_ms();
+                let until = now + hp_wire::consts::ANCHOR_HOLD_MAX.as_millis() as u64;
+                let mut reply = Vec::new();
+                for i in &items {
+                    // a tag served for another client is not taken over
+                    let free = self.served.get(&i.tag).is_none_or(|(k, _)| *k == peer);
+                    if free {
+                        self.served.insert(i.tag, (peer, until));
+                    }
+                    reply.push(RegisteredItem { tag: i.tag, status: if free { RegStatus::Ok } else { RegStatus::Refused }, hold_until_min: (until / 60_000) as u32 });
+                }
+                self.send_net(link, NetMsg::Registered(reply));
+                self.served_announced_ms = 0;
+                let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
+                return;
+            }
+            NetMsg::Unregister(tags) => {
+                let before = self.served.len();
+                self.served.retain(|t, (k, _)| !(tags.contains(t) && *k == peer));
+                if self.served.len() != before {
+                    let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
+                }
+                return;
+            }
+            NetMsg::CacheBundle { invite_tag, bundle } => {
+                // anchor: hold an invite bundle for its inviter (reserved hold, §6.2); the tag is
+                // served for the inviter, so requests sent to it are held here too
+                if self.relay.is_none() || self.served.get(&invite_tag).is_some_and(|(k, _)| *k != peer) {
+                    return;
+                }
+                let used: usize = self.cached.iter().filter(|(t, (k, _, _))| *k == peer && **t != invite_tag).map(|(_, (_, _, b))| b.len()).sum();
+                if (used + bundle.len()) as u64 > hp_wire::consts::ANCHOR_HOLD_QUOTA {
+                    return;
+                }
+                let until = now_ms() + hp_wire::consts::ANCHOR_HOLD_MAX_RESERVED.as_millis() as u64;
+                self.cached.insert(invite_tag, (peer, until, bundle));
+                let fresh = self.served.insert(invite_tag, (peer, until)).is_none();
+                self.served_announced_ms = 0;
+                if fresh {
+                    let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
+                }
+                self.send_net(link, NetMsg::BundleReply { invite_tag, bundle: None });
+                return;
+            }
+            NetMsg::DropBundle { invite_tag } => {
+                if self.cached.get(&invite_tag).is_some_and(|(k, _, _)| *k == peer) {
+                    self.cached.remove(&invite_tag);
+                    let _ = self.events.send(NetEvent::DroppedTags(Tags(vec![invite_tag])));
+                }
+                return;
+            }
+            NetMsg::FetchBundle { invite_tag } => {
+                // an anchor answers from its cache; an inviter from its own single-use invites
+                // (a reusable bundle never comes from the inviter itself: address privacy)
+                let b = self.cached.get(&invite_tag).map(|(_, _, b)| b.clone()).or_else(|| self.invite_cache.iter().find(|(t, _, r)| *t == invite_tag && !*r).map(|(_, b, _)| b.clone()));
+                self.send_net(link, NetMsg::BundleReply { invite_tag, bundle: b });
+                return;
+            }
+            NetMsg::BundleReply { invite_tag, bundle } => {
+                match bundle {
+                    Some(b) if self.fetching.contains(&invite_tag) => {
+                        let _ = self.events.send(NetEvent::InviteBundle(Sealed(b)));
+                    }
+                    None if self.invite_cache.iter().any(|(t, _, _)| *t == invite_tag) => {
+                        let _ = self.events.send(NetEvent::InviteCached);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            NetMsg::Registered(items) => {
+                let ok = items.iter().filter(|i| i.status == RegStatus::Ok).count();
+                let _ = self.events.send(NetEvent::Registered { ok, refused: items.len() - ok });
+                return;
+            }
+            NetMsg::RelayOpen { circuit_id, target } => {
+                // relay: offer the circuit to the target's link
+                if self.relay.is_none() {
+                    return;
+                }
+                match self.netlinks.iter().find(|(_, n)| n.peer == target).map(|(l, _)| *l) {
+                    Some(b) => {
+                        self.circuits.insert(circuit_id, RelayCircuit { a: link, b, a_stream: None, b_stream: None });
+                        self.send_net(b, NetMsg::RelayIncoming { circuit_id });
+                    }
+                    None => self.send_net(link, NetMsg::RelayClose { circuit_id, reason: RelayCloseReason::Gone }),
+                }
+                return;
+            }
+            NetMsg::RelayIncoming { circuit_id } => {
+                // target: accept; open this end's stream to the relay and listen on it
+                let _ = self.events.send(NetEvent::RelayIncoming);
+                self.send_net(link, NetMsg::RelayAccept { circuit_id });
+                self.circuit_end(link, circuit_id, None);
+                return;
+            }
+            NetMsg::RelayAccept { circuit_id } => {
+                if self.relay.is_some() {
+                    // relay: from the target, to the initiator
+                    match self.circuits.get(&circuit_id).filter(|c| c.b == link) {
+                        Some(c) => {
+                            let a = c.a;
+                            let _ = self.events.send(NetEvent::CircuitStage("accept forwarded"));
+                            self.send_net(a, NetMsg::RelayAccept { circuit_id });
+                        }
+                        None => {
+                            let _ = self.events.send(NetEvent::CircuitStage("accept for an unknown circuit"));
+                        }
+                    }
+                } else if let Some((key, expect)) = self.my_circuits.remove(&circuit_id) {
+                    // initiator: open this end's stream and dial through it
+                    self.circuit_end(link, circuit_id, Some((key, expect)));
+                }
+                return;
+            }
+            NetMsg::RelayClose { circuit_id, .. } => {
+                if let Some(c) = self.circuits.remove(&circuit_id) {
+                    let other = if c.a == link { c.b } else { c.a };
+                    self.send_net(other, NetMsg::RelayClose { circuit_id, reason: RelayCloseReason::Gone });
+                }
+                self.my_circuits.remove(&circuit_id);
+                return;
+            }
+            _ => {}
+        }
+        if let NetMsg::PunchForward { observed, sealed } = m {
+            // target: only a request sealed to this device's address key is acted on
+            let Some(own) = &self.own else { return };
+            let now_s = now_ms() / 1000;
+            let Some(p) = punch::open(&sealed, &own.addr_key, presence::epoch_of(now_s), now_s) else { return };
+            let mut to = p.candidates;
+            if observed.addr[..10] == [0; 10] && observed.addr[10..12] == [0xff, 0xff] {
+                to.push(SocketAddrV4::new(Ipv4Addr::new(observed.addr[12], observed.addr[13], observed.addr[14], observed.addr[15]), observed.port));
+            }
+            to.retain(|a| !self.is_self(*a));
+            to.sort();
+            to.dedup();
+            let _ = self.events.send(NetEvent::PunchedOnRequest);
+            self.punch_now(to);
+            return;
+        }
+        if let NetMsg::RelayHello(h) = m {
+            // a client takes as anchors only relays it dialed for that purpose, after checking
+            // the hello: the proof of work, and the signature binding the relay key to this link
+            if !self.wants_anchors() || self.anchors.iter().any(|a| a.link == link) {
+                return;
+            }
+            let Some((addr, _)) = self.anchor_pending.remove(&peer) else { return };
+            let week = relay_id::week_of(now_ms() / 1000);
+            if !relay_id::verify_hello(&h, &peer, week, self.cfg.pow_bits) {
+                self.links.close(link);
+                return;
+            }
+            if self.anchors.len() < usize::from(ANCHORS_MAX) {
+                self.anchors.push(AnchorLink { link, relay_node_key: peer, addr });
+                let _ = self.events.send(NetEvent::Anchored { anchors: self.anchors.len() });
+                let _ = self.events.send(NetEvent::AnchorLinks(self.anchors.iter().map(|a| a.link).collect()));
+                self.register(link);
+                for (t, b, _) in self.invite_cache.clone() {
+                    self.send_net(link, NetMsg::CacheBundle { invite_tag: t, bundle: b });
+                }
+            }
+        }
+    }
+
+    /// Relay: announce on today's swarm every `RELAY_ANNOUNCE` (with the mapped port if any).
+    /// Client: look for relays while below `ANCHORS_MIN`; drop candidates that sent no hello.
+    fn tick_anchors(&mut self, now: u64) {
+        if self.relay.is_some() && now >= self.relay_announced_ms + RELAY_ANNOUNCE.as_millis() as u64 {
+            self.relay_announced_ms = now;
+            let ih = relay_id::swarm_infohash(relay_id::day_of(now / 1000));
+            let dht = self.dht.clone();
+            let port = self.mapped;
+            tokio::spawn(async move {
+                let _ = dht.announce(ih, port).await;
+            });
+        }
+        if !self.cfg.anchors || !self.wants_anchors() {
+            return;
+        }
+        let expired: Vec<NodeId> = self.anchor_pending.iter().filter(|(_, (_, d))| now >= *d).map(|(k, _)| *k).collect();
+        for k in expired {
+            self.anchor_pending.remove(&k);
+        }
+        if self.anchors.len() >= usize::from(ANCHORS_MIN) || self.reflexive.is_none() || now < self.anchor_search_ms {
+            return;
+        }
+        self.anchor_search_ms = now + ANCHOR_SEARCH.as_millis() as u64;
+        let day = relay_id::day_of(now / 1000);
+        let dht = self.dht.clone();
+        let itx = self.itx.clone();
+        let ev = self.events.clone();
+        tokio::spawn(async move {
+            let mut v = dht.get_peers(relay_id::swarm_infohash(day)).await;
+            v.extend(dht.get_peers(relay_id::swarm_infohash(day.saturating_sub(1))).await);
+            v.sort();
+            v.dedup();
+            let _ = ev.send(NetEvent::RelaysFound { n: v.len() });
+            let _ = itx.send(Internal::Relays(v));
+        });
+    }
+
+    /// Dials relay candidates (any key; the hello is checked on arrival).
+    fn dial_relays(&mut self, v: Vec<SocketAddrV4>) {
+        let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).collect();
+        let room = usize::from(ANCHORS_MAX).saturating_sub(self.anchors.len() + self.anchor_pending.len());
+        for addr in v.into_iter().filter(|a| !self.is_self(*a) && !busy.contains(a)).take(room) {
+            let quic = self.quic.clone();
+            let links = self.links.clone();
+            let itx = self.itx.clone();
+            let own = self.node_key;
+            tokio::spawn(async move {
+                if let Ok(Ok(l)) = tokio::time::timeout(Duration::from_secs(10), quic.connect(SocketAddr::V4(addr))).await {
+                    let _ = itx.send(Internal::RelayDialed(*l.peer(), addr));
+                    let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
+                    links.attach(l, LinkKind::Internet, own);
+                }
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------ tier 5 (relay)
+
+    /// Initiator: asks the contact's anchor for a circuit (if still unlinked).
+    fn relay_open(&mut self, key: ([u8; 32], [u8; 16])) {
+        let Some(p) = self.peers.get(&key) else { return };
+        let (Some(expect), Some(a)) = (p.node_key, p.anchors.first().copied()) else { return };
+        if p.race.linked() || self.my_circuits.values().any(|(k, _)| *k == key) {
+            return;
+        }
+        let mut b = [0u8; 4];
+        rand_core::Rng::fill_bytes(&mut hp_link::rng::OsRng, &mut b);
+        let circuit_id = u32::from_be_bytes(b);
+        self.my_circuits.insert(circuit_id, (key, expect));
+        let _ = self.events.send(NetEvent::RelayOpened);
+        self.send_to_anchor(a, NetMsg::RelayOpen { circuit_id, target: expect });
+    }
+
+    /// One end of a circuit: opens a stream on the anchor link, sends the header, and runs the
+    /// end-to-end QUIC connection over it with this device's internet identity. The initiator
+    /// (`dial` = the contact and its key) connects; the target accepts. The leg is attached as
+    /// `PeerRelay`.
+    fn circuit_end(&mut self, link: LinkId, circuit_id: u32, dial: Option<(DevKey, NodeId)>) {
+        let links = self.links.clone();
+        let identity = self.quic.identity.clone();
+        let own = self.node_key;
+        let itx = self.itx.clone();
+        let ev = self.events.clone();
+        tokio::spawn(async move {
+            let t = now_ms();
+            let Some((mut send, recv)) = links.open_stream(link).await else {
+                let _ = ev.send(NetEvent::CircuitStage("no stream"));
+                return;
+            };
+            let mut hdr = CIRCUIT_MAGIC.to_vec();
+            hdr.extend_from_slice(&circuit_id.to_be_bytes());
+            if send.write_all(&hdr).await.is_err() {
+                let _ = ev.send(NetEvent::CircuitStage("header not sent"));
+                return;
+            }
+            let _ = ev.send(NetEvent::CircuitStage("stream open"));
+            let sock = Arc::new(StreamDatagrams::new(send, recv));
+            let Ok(node) = QuicNode::with_socket_shared(identity, sock, hp_link::tls::provider()) else { return };
+            let node = Arc::new(node);
+            // the actor keeps the endpoint while the node runs
+            let _ = itx.send(Internal::KeepNode(node.clone()));
+            match dial {
+                Some((key, expect)) => {
+                    let ok = match tokio::time::timeout(Duration::from_secs(15), node.connect(CIRCUIT_PEER)).await {
+                        Ok(Ok(l)) if *l.peer() == expect => {
+                            links.attach(l, LinkKind::PeerRelay, own);
+                            true
+                        }
+                        Ok(Ok(l)) => {
+                            l.close(CloseReason::NameMismatch);
+                            false
+                        }
+                        _ => false,
+                    };
+                    let _ = ev.send(NetEvent::Dialed { tier: race::Tier::Relay, ok, ms: now_ms().saturating_sub(t) });
+                    let _ = itx.send(Internal::DialDone { key, addr: CIRCUIT_PEER, ok });
+                }
+                None => {
+                    if let Ok(Some(Ok(l))) = tokio::time::timeout(Duration::from_secs(20), node.accept()).await {
+                        links.attach(l, LinkKind::PeerRelay, own);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Relay: an extra stream on a link; its header names the circuit.
+    fn on_stream(&mut self, link: LinkId, send: quinn::SendStream, mut recv: quinn::RecvStream) {
+        if self.relay.is_none() {
+            return;
+        }
+        let _ = self.events.send(NetEvent::CircuitStage("stream arrived"));
+        let itx = self.itx.clone();
+        tokio::spawn(async move {
+            let mut hdr = [0u8; 8];
+            if tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut hdr)).await.ok().and_then(|r| r.ok()).is_none() || &hdr[..4] != CIRCUIT_MAGIC {
+                return;
+            }
+            let cid = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let _ = itx.send(Internal::CircuitStream(cid, link, send, recv));
+        });
+    }
+
+    /// Relay: when both ends' streams are in, they are joined; bytes are counted against
+    /// `RELAY_DAILY_CAP` (§4.6), after which the circuit is closed (`RelayClose{Cap}`).
+    fn on_circuit_stream(&mut self, cid: u32, link: LinkId, send: quinn::SendStream, recv: quinn::RecvStream) {
+        let Some(c) = self.circuits.get_mut(&cid) else { return };
+        if link == c.a {
+            c.a_stream = Some((send, recv));
+        } else if link == c.b {
+            c.b_stream = Some((send, recv));
+        } else {
+            return;
+        }
+        if c.a_stream.is_none() || c.b_stream.is_none() {
+            return;
+        }
+        let (Some((mut a_send, mut a_recv)), Some((mut b_send, mut b_recv))) = (c.a_stream.take(), c.b_stream.take()) else { return };
+        let _ = self.events.send(NetEvent::CircuitJoined);
+        let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cap = hp_wire::consts::RELAY_DAILY_CAP;
+        let ev = self.events.clone();
+        let (b1, b2) = (bytes.clone(), bytes.clone());
+        tokio::spawn(async move {
+            let ab = async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                while let Ok(Some(n)) = a_recv.read(&mut buf).await {
+                    if b1.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed) + n as u64 > cap || b_send.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = b_send.finish();
+            };
+            let ba = async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                while let Ok(Some(n)) = b_recv.read(&mut buf).await {
+                    if b2.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed) + n as u64 > cap || a_send.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = a_send.finish();
+            };
+            tokio::join!(ab, ba);
+            let _ = ev.send(NetEvent::CircuitEnded { bytes: bytes.load(std::sync::atomic::Ordering::Relaxed) });
+        });
+    }
+
+    // ------------------------------------------------------------------ tag delivery (§6.1)
+
+    /// Whether `a` is one of this device's own public addresses: its reflexive address, or its
+    /// public IP with the mapped port (what it announces when it has a mapping). Without the
+    /// second, a node with a port mapping found its own invite-knock announcement and kept
+    /// dialing itself (friend test, owner side: 15 failed "Invite" dials).
+    fn is_self(&self, a: SocketAddrV4) -> bool {
+        match self.reflexive {
+            Some(r) => a == r || (a.ip() == r.ip() && Some(a.port()) == self.mapped),
+            None => false,
+        }
+    }
+
+    /// Client: registers its tags with every anchor.
+    fn register_all(&mut self) {
+        let links: Vec<LinkId> = self.anchors.iter().map(|a| a.link).collect();
+        for l in links {
+            self.register(l);
+        }
+    }
+
+    /// A client always anchors; a relay only for its reusable invites, which it must not serve
+    /// from its own (public) address (§6.2, address privacy).
+    fn wants_anchors(&self) -> bool {
+        self.relay.is_none() || self.invite_cache.iter().any(|(_, _, r)| *r)
+    }
+
+    fn register(&mut self, link: LinkId) {
+        // a relay registers only its reusable invites' tags
+        let tags: Vec<[u8; 8]> = if self.relay.is_some() { self.invite_cache.iter().filter(|(_, _, r)| *r).map(|(t, _, _)| *t).collect() } else { self.my_tags.clone() };
+        for chunk in tags.chunks(hp_wire::consts::REGISTER_MAX as usize) {
+            let items = chunk.iter().map(|t| RegisterItem { tag: *t, hold_until_min: 0, flags: 0 }).collect();
+            self.send_net(link, NetMsg::Register(items));
+        }
+    }
+
+    /// Anchor: announces `IH_tag` for tags whose client is linked and `IH_held` for the others
+    /// (every `RELAY_ANNOUNCE` and after a registration); drops expired holds.
+    /// Client: collects from holders (`IH_held` of its tags) every `COLLECT_EVERY`.
+    fn tick_tags(&mut self, now: u64) {
+        // inviter: the single-use bundles' DHT items, republished while online (§6.2)
+        if !self.invite_dht.is_empty() && (self.invite_dht_ms == 0 || now >= self.invite_dht_ms + PRESENCE_REPUBLISH.as_millis() as u64) {
+            self.invite_dht_ms = now;
+            let items = self.invite_dht.clone();
+            let dht = self.dht.clone();
+            tokio::spawn(async move {
+                for it in items {
+                    let _ = dht.put_mutable(it).await;
+                }
+            });
+        }
+        if self.relay.is_some() {
+            let before = self.served.len();
+            self.served.retain(|_, (_, until)| *until > now);
+            self.cached.retain(|_, (_, until, _)| *until > now);
+            if self.served.len() != before {
+                let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
+            }
+            if !self.served.is_empty() && now >= self.served_announced_ms + RELAY_ANNOUNCE.as_millis() as u64 {
+                self.served_announced_ms = now;
+                let linked: std::collections::HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
+                let ihs: Vec<[u8; 20]> = self.served.iter().map(|(t, (client, _))| if linked.contains(client) { tagdir::tag_infohash(t) } else { tagdir::held_infohash(t) }).collect();
+                let dht = self.dht.clone();
+                let port = self.mapped;
+                tokio::spawn(async move {
+                    for ih in ihs {
+                        let _ = dht.announce(ih, port).await;
+                    }
+                });
+            }
+        }
+        if !self.my_tags.is_empty() && now >= self.collected_ms + COLLECT_EVERY.as_millis() as u64 {
+            self.collected_ms = now;
+            let ihs: Vec<[u8; 20]> = self.my_tags.iter().take(COLLECT_BATCH).map(tagdir::held_infohash).collect();
+            self.lookup_dial(ihs);
+        }
+    }
+
+    /// Sender: looks up the anchors (`IH_tag`) and holders (`IH_held`) of tags no link takes.
+    fn seek(&mut self, tags: Vec<[u8; 8]>) {
+        let due = due_tags(&mut self.sought, &tags, now_ms());
+        let ihs: Vec<[u8; 20]> = due.iter().flat_map(|t| [tagdir::tag_infohash(t), tagdir::held_infohash(t)]).collect();
+        if !ihs.is_empty() {
+            self.lookup_dial(ihs);
+        }
+    }
+
+    /// Joiner: asks the own anchors for the wanted bundles, and looks up the inviter's anchors
+    /// (`IH_tag`/`IH_held` of the invite tag); every link that comes up is asked too.
+    fn fetch(&mut self, tags: Vec<[u8; 8]>) {
+        self.fetching = tags.clone();
+        let due = due_tags(&mut self.fetch_sought, &tags, now_ms());
+        if due.is_empty() {
+            return;
+        }
+        let links: Vec<LinkId> = self.netlinks.keys().copied().collect();
+        for l in links {
+            for t in &due {
+                self.send_net(l, NetMsg::FetchBundle { invite_tag: *t });
+            }
+        }
+        let ihs: Vec<[u8; 20]> = due.iter().flat_map(|t| [tagdir::tag_infohash(t), tagdir::held_infohash(t)]).collect();
+        self.lookup_dial(ihs);
+    }
+
+    /// Sends a message to every anchor.
+    fn tell_anchors(&mut self, m: impl Fn() -> NetMsg) {
+        let links: Vec<LinkId> = self.anchors.iter().map(|a| a.link).collect();
+        for l in links {
+            self.send_net(l, m());
+        }
+    }
+
+    fn lookup_dial(&mut self, ihs: Vec<[u8; 20]>) {
+        let dht = self.dht.clone();
+        let itx = self.itx.clone();
+        let ev = self.events.clone();
+        tokio::spawn(async move {
+            let mut found = std::collections::BTreeSet::new();
+            for ih in ihs {
+                found.extend(dht.get_peers(ih).await);
+            }
+            let _ = ev.send(NetEvent::TagPeers { found: found.len() });
+            let _ = itx.send(Internal::TagPeers(found.into_iter().collect()));
+        });
+    }
+
+    /// Dials anchors or holders found for tags (any key: the router decides what to hand over),
+    /// skipping this device and addresses already linked.
+    fn dial_holders(&mut self, v: Vec<SocketAddrV4>) {
+        let linked: Vec<SocketAddr> = self.remote_of.iter().filter(|(k, _)| self.netlinks.values().any(|n| n.peer == **k)).map(|(_, a)| *a).collect();
+        for a in v {
+            if self.is_self(a) || linked.contains(&SocketAddr::V4(a)) {
+                continue;
+            }
+            let quic = self.quic.clone();
+            let links = self.links.clone();
+            let itx = self.itx.clone();
+            let own = self.node_key;
+            tokio::spawn(async move {
+                if let Ok(Ok(l)) = tokio::time::timeout(Duration::from_secs(10), quic.connect(SocketAddr::V4(a))).await {
+                    let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
+                    links.attach(l, LinkKind::Internet, own);
+                }
+            });
+        }
+    }
+
     fn set_contacts(&mut self, v: Vec<ContactDevice>) {
         let keys: Vec<([u8; 32], [u8; 16])> = v.iter().map(|d| (d.account, d.device_id)).collect();
         self.peers.retain(|k, _| keys.contains(k));
         for d in v {
             let k = (d.account, d.device_id);
-            self.peers.entry(k).or_insert(Peer { dev: d, race: Race::new(), node_key: None, next_lookup_ms: 0, misses: 0 });
+            self.peers.entry(k).or_insert(Peer { dev: d, race: Race::new(), node_key: None, next_lookup_ms: 0, misses: 0, anchors: Vec::new() });
         }
     }
 
     fn tick(&mut self) {
         let now = now_ms();
+        self.tick_anchors(now);
+        self.tick_tags(now);
         // the knock and invite-knock polls: KNOCK_POLL_FAST or KNOCK_POLL
         let every = if self.poll_fast { KNOCK_POLL_FAST } else { KNOCK_POLL }.as_millis() as u64;
         if now >= self.last_poll_ms + every {
@@ -565,13 +1506,17 @@ impl<D: DhtApi> Actor<D> {
         // presence: republish period, epoch start, or a new mapped port
         let epoch = presence::epoch_of(now / 1000);
         let mapped = self.mapped;
+        let anchors: Vec<(SocketAddrV4, NodeId)> = self.anchors.iter().map(|a| (a.addr, a.relay_node_key)).collect();
         if let (Some(own), Some(refl)) = (&self.own, self.reflexive)
-            && (self.published_ms == 0 || now >= self.published_ms + PRESENCE_REPUBLISH.as_millis() as u64 || epoch != self.published_epoch || mapped != self.published_mapped)
+            && (self.published_ms == 0 || now >= self.published_ms + PRESENCE_REPUBLISH.as_millis() as u64 || epoch != self.published_epoch || mapped != self.published_mapped || anchors != self.published_anchors)
         {
             self.published_ms = now;
             self.published_epoch = epoch;
             self.published_mapped = mapped;
-            let plain = PresencePlain { timestamp: now / 1000, nat_class: NatClass::Unknown, ipv4: Some((refl.ip().octets(), refl.port())), mapped_port: mapped, ipv6: Vec::new(), node_key: self.node_key, anchors: Vec::new(), onion: None };
+            self.published_anchors = anchors.clone();
+            let anchors = anchors.iter().map(|(a, k)| Anchor { endpoint: Endpoint::ipv4(a.ip().octets(), a.port()), node_key: *k }).collect();
+            let ipv6 = self.v6_addrs.iter().take(usize::from(hp_wire::consts::PRESENCE_MAX_IPV6)).map(|a| Endpoint { addr: a.ip().octets(), port: a.port() }).collect();
+            let plain = PresencePlain { timestamp: now / 1000, nat_class: NatClass::Unknown, ipv4: Some((refl.ip().octets(), refl.port())), mapped_port: mapped, ipv6, node_key: self.node_key, anchors, onion: None };
             // sealed and signed here; only the DHT put runs in the task
             let dsk = HybridSigningKey::from_seed(SecretBytes::from_array(*own.dsk_seed.expose_secret()));
             let mut rng = hp_link::rng::OsRng;
@@ -650,7 +1595,70 @@ impl<D: DhtApi> Actor<D> {
                 let _ = dht.announce(ih, None).await;
             }
         });
+        self.punch_via_anchor(key, expect);
         self.knock_connect(addr, Some(expect), Some(key));
+        // tier 5 if tiers 3/4 have not linked within PUNCH_WINDOW + 1 s (§4.1)
+        let itx = self.itx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PUNCH_WINDOW + Duration::from_secs(1)).await;
+            let _ = itx.send(Internal::RelayDue(key.0, key.1));
+        });
+    }
+
+    /// Tier 3 (§4.5): a sealed punch request to the contact's first anchor, so the contact punches
+    /// toward this device at once (instead of at its next knock poll). The anchor link is reused
+    /// or dialed (expecting the anchor's `node_key` from presence).
+    fn punch_via_anchor(&mut self, key: ([u8; 32], [u8; 16]), target: NodeId) {
+        let Some(p) = self.peers.get(&key) else { return };
+        let Some(a) = p.anchors.first().copied() else { return };
+        let now = now_ms();
+        let mut cands = Vec::new();
+        if let Some(r) = self.reflexive {
+            cands.push(r);
+            if let Some(m) = self.mapped.filter(|m| *m != r.port()) {
+                cands.push(SocketAddrV4::new(*r.ip(), m));
+            }
+        }
+        let mut nonce = [0u8; 16];
+        rand_core::Rng::fill_bytes(&mut hp_link::rng::OsRng, &mut nonce);
+        let plain = PunchPlain { candidates: cands, node_key: self.node_key, nonce, timestamp: now / 1000 };
+        let mut rng = hp_link::rng::OsRng;
+        let Some(sealed) = punch::seal(&plain, &p.dev.addr_key, presence::epoch_of(now / 1000), &mut rng) else { return };
+        let msg = NetMsg::PunchRequest { target, sealed: Box::new(sealed) };
+        let _ = self.events.send(NetEvent::PunchRequested);
+        self.send_to_anchor(a, msg);
+    }
+
+    /// Sends `msg` to the anchor `a` (a contact's, from presence): on an existing link to its
+    /// `node_key`, or after dialing it (expecting that key).
+    fn send_to_anchor(&mut self, a: Anchor, msg: NetMsg) {
+        if let Some(l) = self.netlinks.iter().find(|(_, n)| n.peer == a.node_key).map(|(l, _)| *l) {
+            self.send_net(l, msg);
+            return;
+        }
+        let first = !self.waiting.contains_key(&a.node_key);
+        self.waiting.entry(a.node_key).or_default().push(msg);
+        if !first {
+            return;
+        }
+        let e = a.endpoint;
+        if e.addr[..10] != [0; 10] || e.addr[10..12] != [0xff, 0xff] {
+            return;
+        }
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(e.addr[12], e.addr[13], e.addr[14], e.addr[15]), e.port));
+        let expect = a.node_key;
+        let quic = self.quic.clone();
+        let links = self.links.clone();
+        let itx = self.itx.clone();
+        let own = self.node_key;
+        tokio::spawn(async move {
+            if let Ok(Ok(l)) = tokio::time::timeout(Duration::from_secs(10), quic.connect(addr)).await
+                && *l.peer() == expect
+            {
+                let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
+                links.attach(l, LinkKind::Internet, own);
+            }
+        });
     }
 
     /// Starts a QUIC connection to `addr` every 500 ms for 35 s; the first that completes (and
@@ -694,6 +1702,7 @@ impl<D: DhtApi> Actor<D> {
             }
             let ok = won.is_some();
             if let Some(l) = won {
+                let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
                 links.attach(l, LinkKind::Internet, own);
             }
             let _ = ev.send(NetEvent::Dialed { tier: if report.is_some() { race::Tier::Knock } else { race::Tier::Invite }, ok, ms: now_ms().saturating_sub(t) });
@@ -710,7 +1719,15 @@ impl<D: DhtApi> Actor<D> {
             return;
         }
         let own = self.node_key;
-        let quic = self.quic.clone();
+        // IPv6 candidates through the IPv6 endpoint (none: nothing to dial them from)
+        let quic = match (addr, &self.quic6) {
+            (SocketAddr::V6(_), Some(q6)) => q6.clone(),
+            (SocketAddr::V6(_), None) => {
+                let _ = self.itx.send(Internal::DialDone { key, addr, ok: false });
+                return;
+            }
+            _ => self.quic.clone(),
+        };
         let links = self.links.clone();
         let itx = self.itx.clone();
         let ev = self.events.clone();
@@ -718,6 +1735,7 @@ impl<D: DhtApi> Actor<D> {
             let t = now_ms();
             let ok = match tokio::time::timeout(Duration::from_secs(10), quic.connect(addr)).await {
                 Ok(Ok(l)) if *l.peer() == expect => {
+                    let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
                     links.attach(l, LinkKind::Internet, own);
                     true
                 }

@@ -135,6 +135,16 @@ pub fn render_funky_word(
         dark,
     };
 
+    let chrome_w = match style {
+        FunkyStyle::Neon => 24.0,
+        FunkyStyle::Brush => 20.0,
+        FunkyStyle::Editorial => 28.0,
+        FunkyStyle::Mono => 28.0 + 6.0 + (font_px * 0.42).round(),
+        FunkyStyle::Ribbon => 36.0 + 16.0 + 32.0,
+        _ => 8.0,
+    };
+    let text_max_width = max_width.map(|w| px((w - chrome_w).max(60.0)));
+
     let spec = |face: Rgba, center: bool| FxSpec {
         text: text.clone(),
         font: Font {
@@ -161,6 +171,7 @@ pub fn render_funky_word(
         emoji_scale: (base / font_px).min(1.0),
         break_chars: scripts.iter().any(|s| s.breaks_between_characters()),
         center,
+        max_width: text_max_width,
         emoji: EmojiFonts {
             flag: flag_font_family(),
             color: color_emoji_font_family(),
@@ -177,6 +188,7 @@ pub fn render_funky_word(
                 div()
                     .flex()
                     .min_w_0()
+                    .when(is_outgoing, |d| d.justify_end())
                     .when_some(max_width, |d, w| d.max_w(px(w)))
                     .child(inner),
             )

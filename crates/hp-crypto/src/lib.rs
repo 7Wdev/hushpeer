@@ -45,7 +45,7 @@ pub use postage::{postage_bits, postage_mint, postage_verify};
 pub use ratchet::{aead_open, aead_seal, hkdf_sha256, hmac_sha256, sha256, sha3_256, X25519Secret};
 pub use secret::{SecretBytes, SecretVec};
 pub use shamir::Share;
-pub use sig::{BlindedSigningKey, BlindingFactor, Ed25519PublicKey, Ed25519Signature, HybridSignature, HybridSigningKey, HybridVerifyingKey};
+pub use sig::{BlindedSigningKey, BlindingFactor, Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, HybridSignature, HybridSigningKey, HybridVerifyingKey};
 pub use xwing::{SharedSecret, XWingCiphertext, XWingKeyPair, XWingPublicKey, XWingSecretKey};
 
 /// Crate-internal hooks used by known-answer tests and `hp-bench`. Not part of the API.

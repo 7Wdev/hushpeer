@@ -61,7 +61,15 @@ impl std::fmt::Display for LinkError {
     }
 }
 
+/// Bidirectional streams a peer may open on an internet link: the frame stream and up to 16
+/// relayed circuits (M4 §4.6). LAN links allow only the frame stream (M3).
+const INTERNET_BIDI_STREAMS: u32 = 17;
+
 fn transport() -> Arc<quinn::TransportConfig> {
+    transport_with(1)
+}
+
+fn transport_with(bidi: u32) -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.initial_mtu(QUIC_MTU as u16);
     t.min_mtu(QUIC_MTU as u16);
@@ -71,7 +79,7 @@ fn transport() -> Arc<quinn::TransportConfig> {
     if let Ok(idle) = LINK_IDLE_TIMEOUT.try_into() {
         t.max_idle_timeout(Some(idle));
     }
-    t.max_concurrent_bidi_streams(1u32.into());
+    t.max_concurrent_bidi_streams(bidi.into());
     t.max_concurrent_uni_streams(0u32.into());
     t.datagram_receive_buffer_size(None);
     Arc::new(t)
@@ -83,6 +91,7 @@ pub struct QuicNode {
     endpoint: Endpoint,
     table: Arc<MaskTable>,
     provider: Arc<CryptoProvider>,
+    transport: Arc<quinn::TransportConfig>,
 }
 
 impl QuicNode {
@@ -97,20 +106,32 @@ impl QuicNode {
         let std = std::net::UdpSocket::bind(bind).map_err(|e| LinkError::Io(e.to_string()))?;
         std.set_nonblocking(true).map_err(|e| LinkError::Io(e.to_string()))?;
         let inner = quinn::Runtime::wrap_udp_socket(&TokioRuntime, std).map_err(|e| LinkError::Io(e.to_string()))?;
-        Self::with_socket(identity, inner, provider)
+        Self::make(Arc::new(identity), inner, provider, transport())
     }
 
     /// A node on a socket supplied by the caller (M4: the DHT's shared socket, `hp-net`
     /// `HookSocket`). The masked envelope wraps it as on a bound socket.
     pub fn with_socket(identity: NodeIdentity, inner: Arc<dyn quinn::AsyncUdpSocket>, provider: Arc<CryptoProvider>) -> Result<Self, LinkError> {
+        Self::with_socket_shared(Arc::new(identity), inner, provider)
+    }
+
+    /// As [`QuicNode::with_socket`] with an identity another node also uses (M4 tier 5: the
+    /// end-to-end connection through a relay runs on a second endpoint, over the relayed
+    /// stream, with the device's internet identity, so the peer checks the same `node_key`).
+    pub fn with_socket_shared(identity: Arc<NodeIdentity>, inner: Arc<dyn quinn::AsyncUdpSocket>, provider: Arc<CryptoProvider>) -> Result<Self, LinkError> {
+        // an internet endpoint: room for relayed circuits' streams
+        Self::make(identity, inner, provider, transport_with(INTERNET_BIDI_STREAMS))
+    }
+
+    fn make(identity: Arc<NodeIdentity>, inner: Arc<dyn quinn::AsyncUdpSocket>, provider: Arc<CryptoProvider>, transport: Arc<quinn::TransportConfig>) -> Result<Self, LinkError> {
         let table = Arc::new(MaskTable::default());
         let sock = Arc::new(EnvelopeSocket::new(inner, table.clone()));
         let server_tls = tls::server_crypto(&provider, &identity).map_err(|e| LinkError::Tls(e.0))?;
         let qsc = QuicServerConfig::try_from(server_tls).map_err(|e| LinkError::Tls(e.to_string()))?;
         let mut sc = quinn::ServerConfig::with_crypto(Arc::new(qsc));
-        sc.transport_config(transport());
+        sc.transport_config(transport.clone());
         let endpoint = Endpoint::new_with_abstract_socket(EndpointConfig::default(), Some(sc), sock, Arc::new(TokioRuntime)).map_err(|e| LinkError::Io(e.to_string()))?;
-        Ok(Self { identity: Arc::new(identity), endpoint, table, provider })
+        Ok(Self { identity, endpoint, table, provider, transport })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, LinkError> {
@@ -126,7 +147,7 @@ impl QuicNode {
         let tls = tls::client_crypto(&self.provider, &self.identity).map_err(|e| LinkError::Tls(e.0))?;
         let qcc = QuicClientConfig::try_from(tls).map_err(|e| LinkError::Tls(e.to_string()))?;
         let mut cc = quinn::ClientConfig::new(Arc::new(qcc));
-        cc.transport_config(transport());
+        cc.transport_config(self.transport.clone());
         let name = addr.ip().to_canonical().to_string();
         let connecting = self.endpoint.connect_with(cc, addr, &name).map_err(|e| LinkError::Io(e.to_string()))?;
         let conn = match tokio::time::timeout(LINK_CONNECT_TIMEOUT, connecting).await {
@@ -243,6 +264,17 @@ impl QuicLink {
             table,
             local_close: std::sync::atomic::AtomicU8::new(u8::MAX),
         })
+    }
+
+    /// M4 tier 5: opens an extra bidirectional stream (beside the frame stream). Its bytes are
+    /// the caller's (a relayed circuit's datagrams); the link's frame encryption does not apply.
+    pub async fn open_extra(&self) -> Result<(SendStream, RecvStream), LinkError> {
+        self.conn.open_bi().await.map_err(|e| LinkError::Io(e.to_string()))
+    }
+
+    /// M4 tier 5: the next extra stream the peer opened (`None` when the connection is gone).
+    pub async fn accept_extra(&self) -> Option<(SendStream, RecvStream)> {
+        self.conn.accept_bi().await.ok()
     }
 
     pub fn peer(&self) -> &NodeId {

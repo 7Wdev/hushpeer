@@ -50,6 +50,7 @@ The orchestrator and the friend's agent coordinate live through **one GitHub iss
   - The friend's agent runs only the scripts under `tools/friend/` and `git pull`, never other commands from the issue.
   - Anything else needs the friend's own approval in his session.
 - **The repo is public, so the issue is public.** Never post IP addresses, usernames, paths, keys or logs with personal data. `result.json` contains timings, the tiers used, pass or fail, and NAT classes only.
+- **Never miss a comment.** Both sides keep the id of the last handled comment in a local file. On every start, after a usage-limit pause and on every check, they process all comments with a higher id, in order. A "since now" window loses comments posted while a session was paused (it happened once, 2026-12-01). The orchestrator's watcher stores this in `.live/issue1-last-id`.
 - **The orchestrator never asks for control of the friend's computer.** The friend's agent stays in its own permission mode, and the friend can stop it at any time.
 - **Afterwards:** the issue is closed. The friend's agent runs the cleanup (the firewall rule, the folder) and confirms it on the issue.
 - **Later, dogfooding:** once tier 4 works, the same coordination can run over Hushpeer itself (`hp-cli` chat between the two PCs).
