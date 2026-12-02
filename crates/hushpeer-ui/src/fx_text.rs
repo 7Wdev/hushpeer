@@ -635,6 +635,11 @@ impl DisplayLine {
     pub fn to_display(&self, line: usize) -> usize {
         self.isolated.to_display(line)
     }
+
+    /// The resolved bidi level of the character at line offset `line` (odd: right to left).
+    pub fn level_at(&self, line: usize) -> Option<u8> {
+        self.isolated.level_at(line)
+    }
 }
 
 /// Width saved on a shaped line by drawing its emoji at `emoji_scale` of the font size.

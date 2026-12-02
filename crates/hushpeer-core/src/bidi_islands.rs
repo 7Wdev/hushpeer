@@ -24,7 +24,7 @@
 //! as a paragraph of its own (recursively, so islands nest).
 
 use crate::bidi_intent::{
-    Isolated, TokenKind, is_ltr_function, is_rtl_function, isolate_line, normalize_rtl, pin_levels,
+    Isolated, TokenKind, is_ltr_function, is_rtl_function, isolate_line_framed, normalize_rtl, pin_levels,
     strong_direction, word_tokens,
 };
 use std::collections::{HashMap, HashSet};
@@ -376,12 +376,28 @@ pub fn typed_number_island(
         .take_while(|&(_, c)| is_number_char(c))
         .last()
         .map_or(typed.start, |(i, _)| lo + i);
-    if !text[number_start..typed.end].chars().any(char::is_numeric) {
+    // ... and on after what was typed, over digits typed in this language before ("8" typed
+    // before the "7" of the island "عربي7" makes "87"), not over a number that was there ("75"
+    // typed into "#2|026" leaves "026" to the tag).
+    let typed_before_end = islands
+        .iter()
+        .filter(|i| i.rtl == typing_rtl && i.range.start < typed.start && i.range.end > typed.end)
+        .map(|i| i.range.end)
+        .min()
+        .unwrap_or(typed.end);
+    let number_end = text[typed.end..typed_before_end.min(hi)]
+        .char_indices()
+        .find(|&(_, c)| !is_number_char(c))
+        .map_or(typed_before_end.min(hi), |(i, _)| typed.end + i);
+    if !text[number_start..number_end].chars().any(char::is_numeric) {
         return None;
     }
     let anchor_end = number_start;
-    let mut anchor = text[lo..anchor_end].char_indices().rev().find(|&(_, c)| !crate::bidi_intent::is_combining_mark(c));
-    let (a, letter) = anchor.take().map(|(i, c)| (lo + i, c))?;
+    let (a, letter) = text[lo..anchor_end]
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !crate::bidi_intent::is_combining_mark(c))
+        .map(|(i, c)| (lo + i, c))?;
     if strong_direction(letter) != Some(typing_rtl) {
         return None;
     }
@@ -395,7 +411,7 @@ pub fn typed_number_island(
         let ranks = |r: Range<usize>| -> Option<Vec<usize>> {
             para[r.clone()].char_indices().map(|(i, _)| order.get(&(r.start + i)).copied()).collect()
         };
-        let (Some(word), Some(mut number)) = (ranks(a - lo..anchor_end - lo), ranks(number_start - lo..typed.end - lo)) else {
+        let (Some(word), Some(mut number)) = (ranks(a - lo..anchor_end - lo), ranks(number_start - lo..number_end - lo)) else {
             return false;
         };
         number.sort_unstable();
@@ -415,7 +431,7 @@ pub fn typed_number_island(
     // that direction it already ends.
     let existing = islands
         .iter()
-        .filter(|i| i.rtl == typing_rtl && i.range.start <= a && (i.range.end == anchor_end || i.range.end == typed.start))
+        .filter(|i| i.rtl == typing_rtl && i.range.start <= a && i.range.end >= anchor_end && i.range.end <= number_end)
         .min_by_key(|i| i.range.start);
     let start = match existing {
         Some(i) => i.range.start,
@@ -426,10 +442,212 @@ pub fn typed_number_island(
             .last()
             .map_or(a, |(i, _)| lo + i),
     };
-    let island = Island { range: start..typed.end, rtl: typing_rtl };
+    let island = Island { range: start..number_end, rtl: typing_rtl };
     let mut trial: Vec<Island> = in_para.into_iter().filter(|i| !(i.rtl == typing_rtl && i.range.start == start - lo)).collect();
     trial.push(local(&island));
     attached(&trial).then_some(island)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Typing appears where the caret is.
+// ---------------------------------------------------------------------------------------------
+
+/// Where a caret is drawn: against a character, on one of its sides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaretSpot {
+    /// The character the caret belongs to, with its combining marks.
+    pub anchor: Range<usize>,
+    /// The caret is on the anchor's right edge (else on its left edge).
+    pub right: bool,
+}
+
+/// The paragraph (between newlines) around offset `at`.
+fn paragraph_bounds(text: &str, at: usize) -> (usize, usize) {
+    let at = at.min(text.len());
+    let lo = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let hi = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    (lo, hi)
+}
+
+/// `islands` inside the paragraph `lo..hi`, in its coordinates.
+fn local_islands(islands: &[Island], lo: usize, hi: usize) -> Vec<Island> {
+    islands
+        .iter()
+        .filter(|i| lo <= i.range.start && i.range.end <= hi)
+        .map(|i| Island { range: i.range.start - lo..i.range.end - lo, rtl: i.rtl })
+        .collect()
+}
+
+/// Where the caret at `at` is drawn, as the composer draws it: against the character before
+/// `at` (`before`: after typing, Backspace, or a click on that character's trailing side) on
+/// that character's trailing edge, else against the character after it on its leading edge;
+/// trailing and leading by the character's resolved direction (odd level: right to left).
+pub fn caret_spot(text: &str, paragraph_rtl: bool, islands: &[Island], memory: Option<&PhraseMemory>, at: usize, before: bool) -> Option<CaretSpot> {
+    if at > text.len() || !text.is_char_boundary(at) {
+        return None;
+    }
+    let (lo, hi) = paragraph_bounds(text, at);
+    let is_mark = crate::bidi_intent::is_combining_mark;
+    let anchor = if before {
+        let start = text[lo..at].char_indices().rev().find(|&(_, c)| !is_mark(c)).map(|(i, _)| lo + i)?;
+        start..at
+    } else {
+        let mut chars = text[at..hi].char_indices();
+        chars.next()?;
+        let end = chars.find(|&(_, c)| !is_mark(c)).map_or(hi, |(i, _)| at + i);
+        at..end
+    };
+    let paragraph = &text[lo..hi];
+    let display = display_line_with(paragraph, paragraph_rtl, &local_islands(islands, lo, hi), memory);
+    let rtl = display.level_at(anchor.start - lo).map_or(paragraph_rtl, |l| l % 2 == 1);
+    Some(CaretSpot { anchor, right: if before { !rtl } else { rtl } })
+}
+
+/// Whether typing `typed` (in the language `typing_rtl`) against the caret's anchor `anchor`
+/// continues it: a letter in the anchor letter's own language, or a digit next to a digit or
+/// to a letter of the language being typed. Text that continues what the caret touches must
+/// appear at the caret; text that starts a run of the other language (an English letter typed
+/// against an Arabic word, anything typed against a space) is placed by the phrase rules.
+pub fn continues_at_caret(anchor: &str, typed: &str, typing_rtl: Option<bool>) -> bool {
+    let Some(a) = anchor.chars().next() else {
+        return false;
+    };
+    let digit = |c: char| c.is_numeric();
+    let typed_digit = typed.chars().any(digit) && !typed.chars().any(|c| strong_direction(c).is_some());
+    match (strong_direction(a), typed.chars().find_map(strong_direction)) {
+        // A number continues a number.
+        (None, _) if digit(a) => typed_digit,
+        // A letter continues a word of its own language.
+        (Some(dir), Some(t)) => dir == t,
+        // A number continues a word of the language being typed.
+        (Some(dir), None) => typed_digit && typing_rtl == Some(dir),
+        _ => false,
+    }
+}
+
+/// Whether `inserted` (in `text`, after the insertion) is drawn right next to `spot` (in `text`
+/// too), on the spot's side.
+pub fn appears_at(text: &str, paragraph_rtl: bool, islands: &[Island], memory: Option<&PhraseMemory>, inserted: &Range<usize>, spot: &CaretSpot) -> bool {
+    let (lo, hi) = paragraph_bounds(text, inserted.start);
+    if spot.anchor.start < lo || spot.anchor.end > hi || inserted.end > hi {
+        return false;
+    }
+    let order = screen_order(&text[lo..hi], paragraph_rtl, &local_islands(islands, lo, hi), memory);
+    let ranks = |r: &Range<usize>| -> Vec<usize> {
+        text[r.clone()].char_indices().filter_map(|(i, _)| order.get(&(r.start + i - lo)).copied()).collect()
+    };
+    let (anchor, mut typed) = (ranks(&spot.anchor), ranks(inserted));
+    typed.sort_unstable();
+    let (Some(&a_lo), Some(&a_hi)) = (anchor.iter().min(), anchor.iter().max()) else {
+        return false;
+    };
+    let contiguous = typed.windows(2).all(|w| w[1] == w[0] + 1);
+    contiguous
+        && if spot.right {
+            typed.first().is_some_and(|&t| t == a_hi + 1)
+        } else {
+            typed.last().is_some_and(|&t| t + 1 == a_lo)
+        }
+}
+
+/// The islands after `typed` is typed at `at`, as the composer types it.
+///
+/// 1. Typing inside a phrase of the other direction makes it an island
+///    ([`insertion_island`]); islands follow the edit ([`adjust_islands`]).
+/// 2. A number follows the language being typed (`typing_rtl`; [`typed_number_island`]).
+/// 3. **What is typed appears where the caret is drawn** (`caret_before`: the caret belonged to
+///    the character before `at`). When letters or digits typed would land elsewhere, the
+///    smallest change of structure that puts them at the caret is taken: an island that begins
+///    or ends at `at` takes them in. Changes that keep the language being typed with its own
+///    kind come first.
+#[allow(clippy::too_many_arguments)]
+pub fn islands_after_typing(
+    before: &str,
+    after: &str,
+    islands: &[Island],
+    at: usize,
+    typed: &str,
+    paragraph_rtl: (bool, bool),
+    typing_rtl: Option<bool>,
+    caret_before: bool,
+    memory: Option<&PhraseMemory>,
+) -> Vec<Island> {
+    let inserted = at..at + typed.len();
+    let mut adjusted: Vec<Island> = islands.to_vec();
+    adjusted.extend(insertion_island(before, at, typed, paragraph_rtl.0, islands));
+    adjust_islands(&mut adjusted, after, at..at, typed.len());
+    let mut proposed = adjusted.clone();
+    if !typed.chars().any(|c| strong_direction(c).is_some())
+        && let Some(rtl) = typing_rtl
+        && let Some(island) = typed_number_island(after, paragraph_rtl.1, &adjusted, memory, inserted.clone(), rtl)
+    {
+        proposed.retain(|i| !(i.rtl == island.rtl && i.range.start == island.range.start));
+        proposed.push(island);
+    }
+    // Only text that continues what the caret touches is placed at the caret
+    // ([`continues_at_caret`]); spaces, punctuation and the start of a run of the other language
+    // keep their rules.
+    let Some(spot) = caret_spot(before, paragraph_rtl.0, islands, memory, at, caret_before) else {
+        return proposed;
+    };
+    if typed.starts_with(char::is_whitespace) || !continues_at_caret(&before[spot.anchor.clone()], typed, typing_rtl) {
+        return proposed;
+    }
+    let shift = |x: usize| if x >= at && !caret_before { x + typed.len() } else { x };
+    let spot = CaretSpot { anchor: shift(spot.anchor.start)..shift(spot.anchor.end), right: spot.right };
+    let fits = |set: &[Island]| appears_at(after, paragraph_rtl.1, set, memory, &inserted, &spot);
+    if fits(&proposed) {
+        return proposed;
+    }
+    // Islands that begin or end where the text was typed, taking it in.
+    let mut candidates: Vec<(bool, Vec<Island>)> = Vec::new();
+    for base in [&proposed, &adjusted] {
+        for (k, island) in base.iter().enumerate() {
+            let grown = if island.range.start == inserted.end {
+                Some(inserted.start..island.range.end)
+            } else if island.range.end == inserted.start {
+                Some(island.range.start..inserted.end)
+            } else {
+                None
+            };
+            if let Some(range) = grown {
+                let mut set = base.clone();
+                if let Some(i) = set.get_mut(k) {
+                    i.range = range;
+                }
+                let own_kind = typing_rtl.is_none_or(|t| t == island.rtl);
+                candidates.push((own_kind, set));
+            }
+        }
+    }
+    // A new island: the word the caret is against, with what was typed, in the language being
+    // typed (a number typed before an Arabic word belongs to it as one after it does).
+    if let Some(dir) = typing_rtl.or_else(|| typed.chars().find_map(strong_direction)) {
+        let (lo, hi) = paragraph_bounds(after, inserted.start);
+        // The word: the number being typed, then the letters of that language next to it
+        // (never digits of a word beyond them).
+        let letter = |c: char| strong_direction(c) == Some(dir) || crate::bidi_intent::is_combining_mark(c);
+        let back = |from: usize, keep: &dyn Fn(char) -> bool| {
+            after[lo..from].char_indices().rev().take_while(|&(_, c)| keep(c)).last().map_or(from, |(i, _)| lo + i)
+        };
+        let forward = |from: usize, keep: &dyn Fn(char) -> bool| {
+            after[from..hi].char_indices().find(|&(_, c)| !keep(c)).map_or(hi, |(i, _)| from + i)
+        };
+        let (start, end) = if caret_before {
+            (back(back(inserted.start, &|c| is_number_char(c)), &letter), inserted.end)
+        } else {
+            (inserted.start, forward(forward(inserted.end, &|c| is_number_char(c)), &letter))
+        };
+        if start < inserted.start || end > inserted.end {
+            for base in [&proposed, &adjusted] {
+                let mut set = base.clone();
+                set.push(Island { range: start..end, rtl: dir });
+                candidates.push((true, set));
+            }
+        }
+    }
+    candidates.sort_by_key(|(own, _)| !own);
+    candidates.into_iter().map(|(_, set)| set).find(|set| fits(set)).unwrap_or(proposed)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -463,6 +681,12 @@ pub fn line_islands(text: &str, rtl: bool, islands: &[Island], memory: Option<&P
 /// its direction; inside, each is laid out as a paragraph of its own direction, in an isolate.
 /// Islands that carry their own controls in `text` get no second isolate.
 pub fn isolate_with_islands(text: &str, rtl: bool, islands: &[Island]) -> Isolated {
+    isolate_islands(text, rtl, islands, false)
+}
+
+/// [`isolate_with_islands`]; `inside` an island, only letters frame a word: the island's
+/// direction decides that of its digits ("8عربي7" typed in Arabic is not "123عدي456").
+fn isolate_islands(text: &str, rtl: bool, islands: &[Island], inside: bool) -> Isolated {
     let all = well_formed(text, islands);
     // The outermost islands; the others are laid out inside them.
     let mut top: Vec<Island> = Vec::new();
@@ -472,7 +696,7 @@ pub fn isolate_with_islands(text: &str, rtl: bool, islands: &[Island]) -> Isolat
         }
     }
     if top.is_empty() {
-        return isolate_line(text, rtl);
+        return isolate_line_framed(text, rtl, !inside);
     }
     // Each island becomes a word of its direction of the same length, so offsets stay put.
     let mut stand_in = String::with_capacity(text.len());
@@ -483,7 +707,7 @@ pub fn isolate_with_islands(text: &str, rtl: bool, islands: &[Island]) -> Isolat
         cursor = island.range.end;
     }
     stand_in.push_str(&text[cursor..]);
-    let outer = isolate_line(&stand_in, rtl);
+    let outer = isolate_line_framed(&stand_in, rtl, !inside);
 
     let mut out = String::with_capacity(outer.text.len() + top.len() * 6);
     let mut inserts: Vec<(usize, usize, usize)> = Vec::new();
@@ -497,7 +721,7 @@ pub fn isolate_with_islands(text: &str, rtl: bool, islands: &[Island]) -> Isolat
             .filter(|i| *i != island && island.range.start <= i.range.start && i.range.end <= island.range.end)
             .map(|i| Island { range: i.range.start - island.range.start..i.range.end - island.range.start, rtl: i.rtl })
             .collect();
-        let inner = isolate_with_islands(&text[island.range.clone()], island.rtl, &inner_islands);
+        let inner = isolate_islands(&text[island.range.clone()], island.rtl, &inner_islands, true);
         if !carried {
             inserts.push((island.range.start, out.len(), 3));
             out.push(if island.rtl { RLI } else { LRI });
@@ -523,7 +747,7 @@ pub fn isolate_with_islands(text: &str, rtl: bool, islands: &[Island]) -> Isolat
         }
     }
     emit_until(text, &outer, &mut next, &mut out, &mut inserts, &mut cursor, text.len());
-    Isolated { text: out, inserts }
+    Isolated { text: out, inserts, ..Isolated::default() }
 }
 
 /// Copies `text` from `cursor` up to `upto` into `out`, with the controls of `outer` (the

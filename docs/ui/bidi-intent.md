@@ -249,6 +249,33 @@ its first letter, or the island it already ends) and the number become an island
 direction, which later digits and separators extend ("7", "78", "7.5"). Only numbers follow the
 keyboard; sentence punctuation stays the sentence's (section 4).
 
+**What is typed appears where the caret is drawn** (`islands_after_typing`, round 12; the
+owner's report: the caret drawn on the right of "اشغال", before the word in Arabic reading,
+and "8" typed with the Arabic keyboard landed on the far side of the "7"). Every keystroke goes
+through one pipeline, shared by the composer and the tests:
+
+1. the caret's spot before the edit (`caret_spot`): the character it belongs to (the one
+   before it after typing, Backspace or a click on its trailing side, else the one after it)
+   and the edge it is drawn on, from that character's **resolved level** (the composer draws
+   the caret from the same levels, `DisplayLine::level_at`, so a digit next to Arabic has its
+   caret on the side the next digit goes);
+2. the island rules above (an insertion inside a phrase or a token; a number in the language
+   being typed);
+3. when what is typed **continues** what the caret touches (`continues_at_caret`: a letter in
+   that letter's language, a digit next to a digit, a digit next to a letter of the language
+   being typed) but would not be drawn right there (`appears_at`, from `screen_order`), the
+   smallest change of structure that puts it there is taken: an island that begins or ends at
+   the caret takes it in, or the word the caret is against and what was typed become an island
+   of the language being typed. Changes that keep the language being typed with its own kind
+   come first. Spaces, punctuation and text that starts a run of the other language keep the
+   phrase rules (an English letter typed against an Arabic word joins the English phrase that
+   follows; a sentence's last punctuation is its own).
+
+Two rules came out of checking every caret position: inside an island, only letters frame a word
+(`framed_words_with`; digits have no direction of their own, so "8عربي7" typed in Arabic is not
+"123عدي456"), and a number grows forward only over digits already typed in that language ("75"
+typed into "#2|026" leaves "026" to the tag).
+
 Typing the other language **inside one token** (a word, number, code or tag) of the other
 direction is an insertion even with no letter after it: "#4|2" at the end of a line makes
 "item #4…2" an island, so the tag keeps its direction instead of turning with its first letter.
@@ -291,7 +318,12 @@ through a number, pinning merging runs an isolate separated). Then, after each i
 a word, a number typed in the inserted language and the sentence continued: 1 780 cases, each
 checked that the number reads on from the inserted word and for everything above: 0 problems
 (after fixing three faults: a crash on a multi-byte last character, islands dropped by the next
-edit when they held only digits, and a tag that turned with its first letter). Cost, release build: 9.1 µs per
+edit when they held only digits, and a tag that turned with its first letter). Then **every caret
+position**: in 502 states (generated lines, the same lines with an insertion inside a word and a
+number typed in the inserted language, and the owner's line), at every offset, with the caret on
+either side, a digit in either language, an Arabic letter and a Latin letter are typed, and the
+text that continues what the caret touches is checked to appear right at the caret: 41 264
+keystrokes, 0 elsewhere (the regular test runs every ninth state: 4 776). Cost, release build: 9.1 µs per
 line for the whole display pipeline (2.4 µs for `isolate_line` alone), paid only when a line is
 laid out anew.
 

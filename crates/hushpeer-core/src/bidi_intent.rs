@@ -861,6 +861,11 @@ pub struct Isolated {
     pub text: String,
     /// (logical offset, display offset, length) of every inserted control character, in order.
     pub(crate) inserts: Vec<(usize, usize, usize)>,
+    /// The resolved bidi level of each of the line's own characters (logical offset, level),
+    /// in order, when the line was resolved ([`display_line`]); a line all at its paragraph's
+    /// level keeps only that level in `base`.
+    pub(crate) levels: Vec<(usize, u8)>,
+    pub(crate) base: Option<u8>,
 }
 
 impl Isolated {
@@ -894,6 +899,16 @@ impl Isolated {
     pub fn is_plain(&self) -> bool {
         self.inserts.is_empty()
     }
+
+    /// The resolved bidi level of the character at logical offset `logical` (odd: right to
+    /// left), when the line was resolved.
+    pub fn level_at(&self, logical: usize) -> Option<u8> {
+        match self.levels.binary_search_by_key(&logical, |&(o, _)| o) {
+            Ok(k) => self.levels.get(k).map(|&(_, l)| l),
+            Err(_) if self.levels.is_empty() => self.base,
+            Err(_) => None,
+        }
+    }
 }
 
 /// Prepares one line (no newlines) for display in a paragraph of direction `rtl`:
@@ -908,10 +923,15 @@ impl Isolated {
 ///   the phrase's last word stays with it when the sentence continues after it; at the end of
 ///   the paragraph it stays the sentence's own.
 pub fn isolate_line(text: &str, rtl: bool) -> Isolated {
+    isolate_line_framed(text, rtl, true)
+}
+
+/// [`isolate_line`]; with `digit_frames` false, only letters frame a word ([`framed_words_with`]).
+pub(crate) fn isolate_line_framed(text: &str, rtl: bool, digit_frames: bool) -> Isolated {
     let raw = tokenize(text);
     // Words with an insertion of the other direction keep their own direction, and the
     // phrase rules below see each as one word of that direction.
-    let frames = framed_words(&raw);
+    let frames = framed_words_with(&raw, digit_frames);
     let tokens = collapse_framed(raw, &frames);
     // (start, end, opener)
     let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
@@ -1054,7 +1074,7 @@ pub fn isolate_line(text: &str, rtl: bool) -> Isolated {
     }
 
     if spans.is_empty() {
-        return Isolated { text: text.to_string(), inserts: Vec::new() };
+        return Isolated { text: text.to_string(), ..Isolated::default() };
     }
     // Spans nest (an inner run inside a framed word, a framed word inside a phrase): insert
     // every opener and closer in text order, closers first where one span ends and another
@@ -1075,7 +1095,7 @@ pub fn isolate_line(text: &str, rtl: bool) -> Isolated {
         cursor = at;
     }
     out.push_str(&text[cursor..]);
-    Isolated { text: out, inserts }
+    Isolated { text: out, inserts, ..Isolated::default() }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1157,14 +1177,15 @@ pub(crate) fn pin_levels(text: &str, rtl: bool, isolated: Isolated) -> Isolated 
         let first = text.chars().find_map(strong_direction);
         let needs_mark = first.map_or(rtl, |f| f != rtl);
         if !needs_mark {
-            return Isolated { text: text.to_string(), inserts: Vec::new() };
+            return Isolated { text: text.to_string(), base: Some(para), ..Isolated::default() };
         }
         let mut out = String::with_capacity(text.len() + 3);
         out.push(para_mark);
         out.push_str(text);
-        return Isolated { text: out, inserts: vec![(0, 0, para_mark.len_utf8())] };
+        return Isolated { text: out, inserts: vec![(0, 0, para_mark.len_utf8())], base: Some(para), ..Isolated::default() };
     }
 
+    let levels: Vec<(usize, u8)> = units.iter().filter(|u| u.content.is_some()).map(|u| (u.logical, u.level)).collect();
     let mut out = String::with_capacity(text.len() + 24);
     let mut inserts = Vec::new();
     let mut insert = |out: &mut String, logical: usize, controls: &str| {
@@ -1200,7 +1221,7 @@ pub(crate) fn pin_levels(text: &str, rtl: bool, isolated: Isolated) -> Isolated 
         insert(&mut out, end, &close);
         k = m;
     }
-    Isolated { text: out, inserts }
+    Isolated { text: out, inserts, levels, base: Some(para) }
 }
 
 /// A word (no spaces) whose first and last letters or digits share a direction, with letters
@@ -1218,9 +1239,16 @@ pub struct FramedWord {
 
 /// The framed words among `tokens` (see [`FramedWord`]).
 pub fn framed_words(tokens: &[Token]) -> Vec<FramedWord> {
+    framed_words_with(tokens, true)
+}
+
+/// [`framed_words`]; with `digit_ends` false only letters frame a word (digits have no direction
+/// of their own: inside an island, its direction decides theirs).
+pub fn framed_words_with(tokens: &[Token], digit_ends: bool) -> Vec<FramedWord> {
     let dir = |t: &Token| match t.kind {
         TokenKind::RtlWord => Some(true),
-        TokenKind::LtrWord | TokenKind::Number => Some(false),
+        TokenKind::LtrWord => Some(false),
+        TokenKind::Number if digit_ends => Some(false),
         _ => None,
     };
     let mut out = Vec::new();
