@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use hp_crypto::test_rng::TestRng;
 use hp_node::api::{Command, ConvId, Event};
-use hp_node::power::{SimulatedPower, SystemClock};
+use hp_node::power::{Clock, SimulatedPower, SystemClock};
 use hp_node::{start, CommandSender, Config, EventReceiver, InternetConfig, Platform};
 use hp_netsim::{Filtering, HostId, Mapping, NatCfg, SimDhtStore, SimNetFactory, World};
 use hp_platform::{DefaultLanInterfaces, InMemoryVault, NoAuth};
@@ -28,6 +28,17 @@ pub struct App {
     name: String,
     keep: bool,
     no_anchors: bool,
+    clock: Arc<dyn Clock>,
+}
+
+/// The system clock plus an offset the test can move forward (the engine's injected clock; the
+/// simulated network and the runtime keep real time).
+pub struct OffsetClock(pub std::sync::atomic::AtomicU64);
+
+impl Clock for OffsetClock {
+    fn now_ms(&self) -> u64 {
+        SystemClock.now_ms() + self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// What `App::stop` returns, to `App::reopen` later.
@@ -40,6 +51,7 @@ pub struct Stopped {
     seed: u64,
     dir: PathBuf,
     no_anchors: bool,
+    clock: Arc<dyn Clock>,
 }
 
 impl Drop for App {
@@ -56,14 +68,21 @@ impl App {
     pub fn start(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, seed: u64) -> Self {
         let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Self::open(name, world, store, host, relay, false, seed, dir)
+        Self::open(name, world, store, host, relay, false, seed, dir, Arc::new(SystemClock))
+    }
+
+    /// As `start`, with the engine's clock given (M4 §6.3: a clock the test moves forward).
+    pub fn start_with_clock(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64, clock: Arc<dyn Clock>) -> Self {
+        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self::open(name, world, store, host, false, false, seed, dir, clock)
     }
 
     /// As `start`, for a node that looks for no anchors (tests of the tag directory).
     pub fn start_unanchored(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64) -> Self {
         let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Self::open(name, world, store, host, false, true, seed, dir)
+        Self::open(name, world, store, host, false, true, seed, dir, Arc::new(SystemClock))
     }
 
     /// Stops the engine, keeping its store for `reopen` (the device goes offline).
@@ -71,16 +90,16 @@ impl App {
         self.keep = true;
         self.tx.send(Command::Shutdown);
         self.wait(30, "stopped", |e| matches!(e, Event::Stopped).then_some(()));
-        Stopped { name: self.name.clone(), world: self.world.clone(), store: self.store.clone(), host: self.host, relay: self.relay, seed: self.seed, dir: self.dir.clone(), no_anchors: self.no_anchors }
+        Stopped { name: self.name.clone(), world: self.world.clone(), store: self.store.clone(), host: self.host, relay: self.relay, seed: self.seed, dir: self.dir.clone(), no_anchors: self.no_anchors, clock: self.clock.clone() }
     }
 
     /// Starts a stopped engine again on its store (the device comes back).
     pub fn reopen(s: Stopped) -> Self {
-        Self::open(&s.name, &s.world, &s.store, s.host, s.relay, s.no_anchors, s.seed, s.dir)
+        Self::open(&s.name, &s.world, &s.store, s.host, s.relay, s.no_anchors, s.seed, s.dir, s.clock)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, no_anchors: bool, seed: u64, dir: PathBuf) -> Self {
+    fn open(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, no_anchors: bool, seed: u64, dir: PathBuf, clock: Arc<dyn Clock>) -> Self {
         let mut cfg = Config::new(dir.clone());
         cfg.discovery = false;
         cfg.bind = std::net::IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -94,14 +113,14 @@ impl App {
             auth: Box::new(NoAuth),
             power: Arc::new(SimulatedPower::full()),
             lan_interfaces: Box::new(DefaultLanInterfaces),
-            clock: Arc::new(SystemClock),
+            clock: clock.clone(),
             rng: Box::new(hp_link::rng::OsRng),
             net: Arc::new(hp_node::preview::OsNet),
             internet: Arc::new(SimNetFactory { world: world.clone(), store: store.clone(), host, v6: None }),
         };
         let (tx, rx) = start(cfg, plat).expect("engine");
         tx.send(Command::Foreground(true));
-        Self { tx, rx, log: Vec::new(), dir, world: world.clone(), store: store.clone(), host, relay, seed, name: name.to_string(), keep: false, no_anchors }
+        Self { tx, rx, log: Vec::new(), dir, world: world.clone(), store: store.clone(), host, relay, seed, name: name.to_string(), keep: false, no_anchors, clock }
     }
 
     pub fn wait<T>(&mut self, secs: u64, what: &str, mut f: impl FnMut(&Event) -> Option<T>) -> T {
@@ -436,4 +455,72 @@ fn a_block_rotates_the_keys_and_cuts_the_blocked_account_off() {
     let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.wait(1, "B's message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "from B").then_some(()))));
     assert!(shown.is_err(), "a message from the blocked account was shown");
     eprintln!("[block] C still talks to A after {:?}; B's message was not shown", t.elapsed());
+}
+
+/// The `built` count of `n`'s stats (bundles built so far).
+fn built(n: &mut App) -> u64 {
+    n.log.retain(|e| !matches!(e, Event::Stats { .. }));
+    n.tx.send(Command::Stats);
+    n.wait(10, "stats", |e| if let Event::Stats { built, .. } = e { Some(*built) } else { None })
+}
+
+/// M4 §6.3, the requester's re-send schedule (HLD §5.3 item 4): A caches a reusable invite at its
+/// anchor R and goes offline. B opens the link and sends its request, which R holds for A; no
+/// fragment is acknowledged. Nothing is re-sent before `REQUEST_RETRY_ESCALATE`; once B's clock
+/// has passed it, B rebuilds the request with `w + 1` and sends its fragments again. A comes back
+/// and gets one request.
+#[test]
+fn an_unacknowledged_request_is_sent_again_with_more_work_after_6_hours() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 201), None);
+    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 31));
+    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 32));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let clock = Arc::new(OffsetClock(std::sync::atomic::AtomicU64::new(0)));
+    let mut r = App::start("rs-relay", &world, &store, hr, true, 9);
+    let mut a = App::start("rs-a", &world, &store, ha, false, 1);
+    let mut b = App::start_with_clock("rs-b", &world, &store, hb, 2, clock.clone());
+    for (n, name) in [(&mut r, "R"), (&mut a, "A"), (&mut b, "B")] {
+        n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+        n.tx.send(Command::CreateAccount { display_name: name.into() });
+        n.wait(60, "account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    a.wait(120, "A registered at an anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+    a.tx.send(Command::CreateInvite { reusable: true });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    a.wait(60, "the anchor cached the bundle", |e| matches!(e, Event::NetStage { stage } if stage == "InviteCached").then_some(()));
+    let saved = a.stop();
+    let before = built(&mut b);
+    b.tx.send(Command::OpenInvite { link });
+    b.wait(60, "the bundle from the anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("InviteBundle(")).then_some(()));
+    // the first send: its fragments are built
+    let t = Instant::now();
+    let mut first = before;
+    while t.elapsed() < Duration::from_secs(60) && first < before + 13 {
+        std::thread::sleep(Duration::from_secs(1));
+        first = built(&mut b);
+    }
+    assert!(first >= before + 13, "the request was built: {before} -> {first}");
+    // within 6 h nothing is re-sent (the check runs every minute)
+    std::thread::sleep(Duration::from_secs(70));
+    let still = built(&mut b);
+    assert_eq!(still, first, "nothing re-sent before REQUEST_RETRY_ESCALATE");
+    // B's clock passes 6 h: the request is rebuilt with w + 1 and sent again
+    clock.0.store(hp_wire::consts::REQUEST_RETRY_ESCALATE.as_millis() as u64 + 120_000, std::sync::atomic::Ordering::Relaxed);
+    let t = Instant::now();
+    let mut again = still;
+    while t.elapsed() < Duration::from_secs(120) && again < still + 13 {
+        std::thread::sleep(Duration::from_secs(1));
+        again = built(&mut b);
+    }
+    eprintln!("[resend] re-sent after the clock jump in {:?}: built {still} -> {again}", t.elapsed());
+    assert!(again >= still + 13, "the request was sent again: {still} -> {again}");
+    // A comes back and gets the request (once)
+    let mut a = App::reopen(saved);
+    a.wait(120, "the request at A", |e| matches!(e, Event::ContactRequest { .. }).then_some(()));
+    std::thread::sleep(Duration::from_secs(10));
+    let n = a.log.iter().filter(|e| matches!(e, Event::ContactRequest { .. })).count();
+    assert_eq!(n, 1, "one request at A, the re-sent one replacing the first");
 }
