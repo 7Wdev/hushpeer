@@ -66,3 +66,52 @@ async fn a_client_behind_a_symmetric_nat_anchors_to_a_relay() {
     r.shutdown();
     c.shutdown();
 }
+
+/// M4 §6.3: a cached invite's tag is a reserved tag at the anchor (the router keeps it within
+/// `INVITE_TAG_QUOTA`), and a re-sealed bundle (protected mode's `min_work + 3`) replaces the
+/// cached one: a joiner then fetches the new bytes. Dropping the invite releases the tag.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_changed_invite_bundle_is_cached_again_and_its_tag_is_reserved() {
+    use hp_net::tagdir::{Sealed, Tags};
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 50), None);
+    let na = world.add_nat(NatCfg::new(Mapping::EndpointIndependent, Filtering::AddressPortDependent), Ipv4Addr::new(192, 0, 2, 61), None);
+    let ha = world.add_host(Ipv4Addr::new(10, 0, 0, 2), Some(na));
+    let nb = world.add_nat(NatCfg::new(Mapping::EndpointIndependent, Filtering::AddressPortDependent), Ipv4Addr::new(192, 0, 2, 62), None);
+    let hb = world.add_host(Ipv4Addr::new(10, 0, 0, 3), Some(nb));
+    let mut rcfg = NetConfig::new(false);
+    rcfg.relay = true;
+    rcfg.pow_bits = 4;
+    let mut acfg = NetConfig::new(false);
+    acfg.pow_bits = 4;
+    let mut bcfg = NetConfig::new(false);
+    bcfg.pow_bits = 4;
+    let mut r = SimNode::start(&world, &store, hr, rcfg, 1);
+    let mut a = SimNode::start(&world, &store, ha, acfg, 2);
+    let mut b = SimNode::start(&world, &store, hb, bcfg, 3);
+    r.net.send(NetCmd::SetOwn(own(1)));
+    a.net.send(NetCmd::SetOwn(own(2)));
+    b.net.send(NetCmd::SetOwn(own(3)));
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some(), "relay identity");
+    assert!(wait_for(&mut a.events, 120, |e| matches!(e, NetEvent::Anchored { .. })).await.is_some(), "A anchors");
+    assert!(wait_for(&mut b.events, 120, |e| matches!(e, NetEvent::Anchored { .. })).await.is_some(), "B anchors");
+    let t = [0x5a; 8];
+    let first = vec![1u8; 300];
+    let second = vec![2u8; 300];
+    a.net.send(NetCmd::SetInviteCache(vec![(t, Sealed(first.clone()), true)]));
+    assert!(wait_for(&mut a.events, 30, |e| matches!(e, NetEvent::InviteCached)).await.is_some(), "the anchor cached the first bundle");
+    assert!(wait_for(&mut r.events, 5, |e| matches!(e, NetEvent::ReservedTags(Tags(v)) if v == &vec![t])).await.is_some(), "the cached tag is reserved at the anchor");
+    // the bundle changes for the same tag (protected mode re-seals it)
+    a.net.send(NetCmd::SetInviteCache(vec![(t, Sealed(second.clone()), true)]));
+    assert!(wait_for(&mut a.events, 30, |e| matches!(e, NetEvent::InviteCached)).await.is_some(), "the changed bundle is cached again");
+    b.net.send(NetCmd::FetchInvites(Tags(vec![t])));
+    let got = wait_for(&mut b.events, 30, |e| matches!(e, NetEvent::InviteBundle(Sealed(x)) if x == &second)).await;
+    assert!(got.is_some(), "the joiner gets the new bundle");
+    // revoked: the anchor drops it and the tag is no longer reserved
+    a.net.send(NetCmd::SetInviteCache(vec![]));
+    assert!(wait_for(&mut r.events, 30, |e| matches!(e, NetEvent::ReservedTags(Tags(v)) if v.is_empty())).await.is_some(), "the tag is released");
+    r.shutdown();
+    a.shutdown();
+    b.shutdown();
+}

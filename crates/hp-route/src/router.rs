@@ -86,6 +86,10 @@ pub enum Input {
     /// filter, so senders hand such bundles over by case D; they are not this device's own
     /// (bundles on them are held as relay copies and go on to the client by case D).
     SetServedTags(Vec<[u8; 8]>),
+    /// M4 §6.3 (anchor): the served tags that carry a reserved hold (cached invites). Relay
+    /// copies on each are kept within `INVITE_TAG_QUOTA`, evicting by postage bits, then age
+    /// (N7). Replaces the set.
+    SetReservedTags(Vec<[u8; 8]>),
     /// M4 §6.2, address privacy: tags that enter the interest filter only on `links` (a
     /// publicly reachable inviter's reusable invite tags, shown only to its own anchors). They
     /// must also be listen tags (extra tags) for bundles on them to be taken.
@@ -222,6 +226,8 @@ pub struct Router {
     extra: Vec<[u8; 8]>,
     /// M4 §6.1: tags served for anchor clients (interest only).
     served: Vec<[u8; 8]>,
+    /// M4 §6.3: see `Input::SetReservedTags`.
+    reserved: BTreeSet<[u8; 8]>,
     /// M4 §6.2: see `Input::SetPrivateTags`; `interest_private` is the filter with them.
     private: Vec<[u8; 8]>,
     private_links: Vec<LinkId>,
@@ -295,6 +301,7 @@ impl Router {
             duty_dev: HashMap::new(),
             extra: Vec::new(),
             served: Vec::new(),
+            reserved: BTreeSet::new(),
             private: Vec::new(),
             private_links: Vec::new(),
             interest_private: BitFilter::new(15),
@@ -665,6 +672,7 @@ impl Router {
                 self.period = u64::MAX;
                 self.tick(now_ms, &mut out);
             }
+            Input::SetReservedTags(tags) => self.reserved = tags.into_iter().collect(),
             Input::SetPrivateTags { tags, links } => {
                 if tags != self.private || links != self.private_links {
                     self.private = tags;
@@ -1448,6 +1456,13 @@ impl Router {
         let q = self.quotas();
         let mut ev = Vec::new();
         let eligible = h.eligible_at_ms;
+        // M4 §6.3 (anchor): requests held for a reserved invite tag stay within its quota (N7)
+        if h.store == StoreKind::Relay
+            && self.reserved.contains(&h.bundle.tags()[0])
+            && let Err(r) = self.stores.make_room_on_tag(&h.bundle.tags()[0], h.tag_key(), self.p.invite_tag_quota, &mut ev)
+        {
+            return refuse(out, r);
+        }
         let admitted = self.stores.admit(id, h, &q, &mut ev);
         if cloak && matches!(admitted, Admit::Stored) {
             self.cloaked.insert(id);

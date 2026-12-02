@@ -595,6 +595,51 @@ fn a_revoked_invite_tag_purges_the_requests_held_for_it() {
 }
 
 #[test]
+fn an_anchor_keeps_each_reserved_invite_tag_within_its_quota_by_postage_then_age() {
+    // M4 §6.3, N7: room for 5 requests' bundles on the reserved tag; 12 arrive
+    let item = hp_wire::consts::BUNDLE_LEN as u64 + hp_wire::consts::STORE_ITEM_OVERHEAD;
+    let mut rng = TestRng::seeded(31);
+    let mut r = Router::new(params().with_invite_tag_quota(5 * item), T0);
+    r.step(Input::SetSources { own: TagSource { tag_key: key(2), device_id: [2; 16] }, duties: vec![] }, T0, &mut rng);
+    let t = rand_tag(&mut rng);
+    let u = rand_tag(&mut rng);
+    r.step(Input::SetServedTags(vec![t, u]), T0, &mut rng);
+    r.step(Input::SetReservedTags(vec![t]), T0, &mut rng);
+    // (postage bits, arrival) of each bundle on t; some carry much more postage than others
+    let mut keys = Vec::new();
+    let mut refused = 0;
+    let mut evicted = 0;
+    for i in 0..12u8 {
+        let mut b = bundle([t, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 40 + i, 8, 2, T0);
+        let bits = if i % 4 == 1 { 9 } else { 4 };
+        b.set_postage_nonce(postage_mint(b.bundle_id(), bits).unwrap());
+        let pb = hp_crypto::postage_bits(b.bundle_id(), b.postage_nonce());
+        keys.push((pb, i, *b.bundle_id()));
+        let out = r.step(Input::OracleBundle { bundle: b }, T0 + u64::from(i) * 1_000, &mut rng);
+        refused += out.iter().filter(|o| matches!(o, Output::Event(RouteEvent::Refused { reason: "invite tag quota", .. }))).count();
+        evicted += out.iter().filter(|o| matches!(o, Output::Event(RouteEvent::Evicted { .. }))).count();
+    }
+    // a streaming top 5 by (postage bits, arrival) is the top 5 of all twelve
+    keys.sort();
+    let kept: Vec<[u8; 16]> = keys.iter().rev().take(5).map(|k| k.2).collect();
+    let gone: Vec<[u8; 16]> = keys.iter().rev().skip(5).map(|k| k.2).collect();
+    for id in &kept {
+        assert!(r.holds(id), "a top-5 bundle is held: {keys:?}");
+    }
+    for id in &gone {
+        assert!(!r.holds(id), "a lower bundle is not held: {keys:?}");
+    }
+    assert_eq!(r.stores().relay_bytes_on_tag(&t), 5 * item);
+    assert_eq!(refused + evicted, 7, "each of the 7 extra bundles was either refused or displaced one");
+    // a served tag without a reserved hold is not limited by the invite quota
+    for i in 0..8u8 {
+        let b = bundle([u, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 80 + i, 8, 2, T0);
+        r.step(Input::OracleBundle { bundle: b }, T0 + 20_000, &mut rng);
+    }
+    assert_eq!(r.stores().relay_bytes_on_tag(&u), 8 * item);
+}
+
+#[test]
 fn private_tags_are_shown_only_on_their_links() {
     let mut rng = TestRng::seeded(23);
     let mut a = node(1, vec![]);

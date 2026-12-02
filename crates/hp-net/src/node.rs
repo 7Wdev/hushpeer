@@ -234,6 +234,9 @@ pub enum NetEvent {
     /// Anchor: an inviter revoked invites; the requests held on these tags are dropped (router
     /// `DropTags`).
     DroppedTags(Tags),
+    /// Anchor: the served tags that carry a reserved hold, i.e. cached invites (§6.3; router
+    /// `SetReservedTags`, which keeps each within `INVITE_TAG_QUOTA`).
+    ReservedTags(Tags),
 }
 
 #[derive(Clone)]
@@ -548,7 +551,9 @@ impl<D: DhtApi> Actor<D> {
                     Some(NetCmd::SetInviteCache(v)) => {
                         let v: Vec<([u8; 8], Vec<u8>, bool)> = v.into_iter().map(|(t, s, r)| (t, s.0, r)).collect();
                         let gone: Vec<[u8; 8]> = self.invite_cache.iter().filter(|(t, _, _)| !v.iter().any(|(u, _, _)| u == t)).map(|(t, _, _)| *t).collect();
-                        let new: Vec<([u8; 8], Vec<u8>)> = v.iter().filter(|(t, _, _)| !self.invite_cache.iter().any(|(u, _, _)| u == t)).map(|(t, b, _)| (*t, b.clone())).collect();
+                        // §6.3: a bundle that changed for a tag already cached (protected mode's
+                        // min_work + 3, a prekey rotation) is cached again; the anchor replaces it
+                        let new: Vec<([u8; 8], Vec<u8>)> = v.iter().filter(|(t, b, _)| !self.invite_cache.iter().any(|(u, c, _)| u == t && c == b)).map(|(t, b, _)| (*t, b.clone())).collect();
                         self.invite_cache = v;
                         for t in gone {
                             self.tell_anchors(|| NetMsg::DropBundle { invite_tag: t });
@@ -1018,11 +1023,14 @@ impl<D: DhtApi> Actor<D> {
                     return;
                 }
                 let until = now_ms() + hp_wire::consts::ANCHOR_HOLD_MAX_RESERVED.as_millis() as u64;
-                self.cached.insert(invite_tag, (peer, until, bundle));
+                let reserved_new = self.cached.insert(invite_tag, (peer, until, bundle)).is_none();
                 let fresh = self.served.insert(invite_tag, (peer, until)).is_none();
                 self.served_announced_ms = 0;
                 if fresh {
                     let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
+                }
+                if reserved_new {
+                    self.reserved_changed();
                 }
                 self.send_net(link, NetMsg::BundleReply { invite_tag, bundle: None });
                 return;
@@ -1031,6 +1039,7 @@ impl<D: DhtApi> Actor<D> {
                 if self.cached.get(&invite_tag).is_some_and(|(k, _, _)| *k == peer) {
                     self.cached.remove(&invite_tag);
                     let _ = self.events.send(NetEvent::DroppedTags(Tags(vec![invite_tag])));
+                    self.reserved_changed();
                 }
                 return;
             }
@@ -1388,10 +1397,14 @@ impl<D: DhtApi> Actor<D> {
         }
         if self.relay.is_some() {
             let before = self.served.len();
+            let cached_before = self.cached.len();
             self.served.retain(|_, (_, until)| *until > now);
             self.cached.retain(|_, (_, until, _)| *until > now);
             if self.served.len() != before {
                 let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
+            }
+            if self.cached.len() != cached_before {
+                self.reserved_changed();
             }
             if !self.served.is_empty() && now >= self.served_announced_ms + RELAY_ANNOUNCE.as_millis() as u64 {
                 self.served_announced_ms = now;
@@ -1441,6 +1454,11 @@ impl<D: DhtApi> Actor<D> {
     }
 
     /// Sends a message to every anchor.
+    /// Anchor: the cached invites changed; their tags are the router's reserved tags (§6.3).
+    fn reserved_changed(&self) {
+        let _ = self.events.send(NetEvent::ReservedTags(Tags(self.cached.keys().copied().collect())));
+    }
+
     fn tell_anchors(&mut self, m: impl Fn() -> NetMsg) {
         let links: Vec<LinkId> = self.anchors.iter().map(|a| a.link).collect();
         for l in links {
