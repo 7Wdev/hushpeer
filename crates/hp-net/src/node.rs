@@ -589,7 +589,7 @@ impl<D: DhtApi> Actor<D> {
                     Internal::InviteFound(v) => {
                         let now = now_ms();
                         for a in v {
-                            if Some(a) == self.reflexive {
+                            if self.is_self(a) {
                                 continue;
                             }
                             // once per address per INVITE_REDIAL
@@ -761,7 +761,8 @@ impl<D: DhtApi> Actor<D> {
     /// Punch datagrams for `PUNCH_WINDOW` from the DHT socket toward new announcers, so the
     /// initiator's Initials get through this device's NAT.
     fn punch(&mut self, from: Vec<SocketAddrV4>) {
-        let new: Vec<SocketAddrV4> = from.into_iter().filter(|a| Some(*a) != self.reflexive && self.knock_seen.insert(*a)).collect();
+        let others: Vec<SocketAddrV4> = from.into_iter().filter(|a| !self.is_self(*a)).collect();
+        let new: Vec<SocketAddrV4> = others.into_iter().filter(|a| self.knock_seen.insert(*a)).collect();
         if new.is_empty() {
             return;
         }
@@ -958,7 +959,7 @@ impl<D: DhtApi> Actor<D> {
             if observed.addr[..10] == [0; 10] && observed.addr[10..12] == [0xff, 0xff] {
                 to.push(SocketAddrV4::new(Ipv4Addr::new(observed.addr[12], observed.addr[13], observed.addr[14], observed.addr[15]), observed.port));
             }
-            to.retain(|a| Some(*a) != self.reflexive);
+            to.retain(|a| !self.is_self(*a));
             to.sort();
             to.dedup();
             let _ = self.events.send(NetEvent::PunchedOnRequest);
@@ -1026,7 +1027,7 @@ impl<D: DhtApi> Actor<D> {
     fn dial_relays(&mut self, v: Vec<SocketAddrV4>) {
         let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).collect();
         let room = usize::from(ANCHORS_MAX).saturating_sub(self.anchors.len() + self.anchor_pending.len());
-        for addr in v.into_iter().filter(|a| Some(*a) != self.reflexive && !busy.contains(a)).take(room) {
+        for addr in v.into_iter().filter(|a| !self.is_self(*a) && !busy.contains(a)).take(room) {
             let quic = self.quic.clone();
             let links = self.links.clone();
             let itx = self.itx.clone();
@@ -1174,6 +1175,17 @@ impl<D: DhtApi> Actor<D> {
 
     // ------------------------------------------------------------------ tag delivery (§6.1)
 
+    /// Whether `a` is one of this device's own public addresses: its reflexive address, or its
+    /// public IP with the mapped port (what it announces when it has a mapping). Without the
+    /// second, a node with a port mapping found its own invite-knock announcement and kept
+    /// dialing itself (friend test, owner side: 15 failed "Invite" dials).
+    fn is_self(&self, a: SocketAddrV4) -> bool {
+        match self.reflexive {
+            Some(r) => a == r || (a.ip() == r.ip() && Some(a.port()) == self.mapped),
+            None => false,
+        }
+    }
+
     /// Client: registers its tags with every anchor.
     fn register_all(&mut self) {
         let links: Vec<LinkId> = self.anchors.iter().map(|a| a.link).collect();
@@ -1257,7 +1269,7 @@ impl<D: DhtApi> Actor<D> {
     fn dial_holders(&mut self, v: Vec<SocketAddrV4>) {
         let linked: Vec<SocketAddr> = self.remote_of.iter().filter(|(k, _)| self.netlinks.values().any(|n| n.peer == **k)).map(|(_, a)| *a).collect();
         for a in v {
-            if Some(a) == self.reflexive || linked.contains(&SocketAddr::V4(a)) {
+            if self.is_self(a) || linked.contains(&SocketAddr::V4(a)) {
                 continue;
             }
             let quic = self.quic.clone();
