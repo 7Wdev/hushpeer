@@ -34,7 +34,7 @@ use crate::race::{self, Candidates, Race};
 use crate::dht::DhtApi;
 use crate::punch::{self, PunchPlain};
 use crate::stream_dgram::{StreamDatagrams, CIRCUIT_PEER};
-use crate::tagdir::{self, Tags};
+use crate::tagdir::{self, Sealed, Tags};
 use crate::relay::{self as relay_id, RelayIdentity};
 use crate::{knock, portmap, presence, HookSocket};
 
@@ -44,10 +44,29 @@ const ANCHOR_SEARCH: Duration = Duration::from_secs(30);
 const HELLO_WAIT: Duration = Duration::from_secs(10);
 /// A client collects from holders (`IH_held` of its tags) this often (§6.1).
 const COLLECT_EVERY: Duration = Duration::from_secs(60);
-/// A sender looks up the same tag's anchor or holder at most this often.
+/// A sender looks up a still-unlinked tag again after 5 s, doubling to this (a tag that stops
+/// being requested, i.e. became linked, is forgotten, so its next loss is looked up at once).
 const SEEK_EVERY: Duration = Duration::from_secs(60);
+const SEEK_FIRST_RETRY: Duration = Duration::from_secs(5);
 /// At most this many `IH_held` lookups per collection (§6.1: batched, at most 32 per minute).
 const COLLECT_BATCH: usize = 32;
+/// The tags of `tags` due for a lookup now, with backoff: after 5 s, doubling to 60 s. Tags no
+/// longer requested are forgotten, so a tag requested again is looked up at once.
+fn due_tags(state: &mut HashMap<[u8; 8], (u64, u64)>, tags: &[[u8; 8]], now: u64) -> Vec<[u8; 8]> {
+    state.retain(|t, _| tags.contains(t));
+    let mut due = Vec::new();
+    for t in tags {
+        let (next, gap) = state.get(t).copied().unwrap_or((0, 0));
+        if now < next {
+            continue;
+        }
+        let gap = if gap == 0 { SEEK_FIRST_RETRY.as_millis() as u64 } else { (gap * 2).min(SEEK_EVERY.as_millis() as u64) };
+        state.insert(*t, (now + gap, gap));
+        due.push(*t);
+    }
+    due
+}
+
 /// The header of a relayed circuit's stream: "HPRC" ‖ circuit_id (§4.6).
 const CIRCUIT_MAGIC: &[u8; 4] = b"HPRC";
 
@@ -97,12 +116,15 @@ pub struct NetConfig {
     pub relay: bool,
     /// The relay proof of work's bits: `RELAY_POW_BITS` in production; tests use fewer.
     pub pow_bits: u32,
+    /// Look for anchors (production: always). Tests switch it off to make a node that is linked
+    /// to no relay (a sender that must use the tag directory).
+    pub anchors: bool,
 }
 
 impl NetConfig {
     /// Production defaults: no fixed port, the public DHT, no test overrides.
     pub fn new(portmap: bool) -> Self {
-        Self { portmap, bootstrap: None, port: 0, advertise: None, relay: false, pow_bits: hp_wire::consts::RELAY_POW_BITS }
+        Self { portmap, bootstrap: None, port: 0, advertise: None, relay: false, pow_bits: hp_wire::consts::RELAY_POW_BITS, anchors: true }
     }
 }
 
@@ -125,6 +147,12 @@ pub enum NetCmd {
     /// §6.1, sender: tags of own bundles that no link can take now; their anchors or holders are
     /// looked up and dialed (the router then hands the bundles over by case D).
     SeekTags(Tags),
+    /// §6.2, inviter: the sealed bundles of its open invites, by invite tag, to cache on every
+    /// anchor (`CacheBundle`); an invite that leaves the list is dropped there (`DropBundle`).
+    SetInviteCache(Vec<([u8; 8], Sealed)>),
+    /// §6.2, joiner: invite tags whose bundle is still missing; their anchors are looked up
+    /// (`IH_tag`/`IH_held`) and asked (`FetchBundle`), as are this device's own anchors.
+    FetchInvites(Tags),
     /// Poll the knock infohashes every `KNOCK_POLL_FAST` (true) or `KNOCK_POLL` (owner decision:
     /// fast while an own invite is open or in the foreground, unless metered, Paused or saver).
     SetPollFast(bool),
@@ -189,6 +217,10 @@ pub enum NetEvent {
     Registered { ok: usize, refused: usize },
     /// Sender or collector: holders/anchors found for a lookup, and dialed.
     TagPeers { found: usize },
+    /// Joiner: an invite bundle fetched from an anchor (§6.2).
+    InviteBundle(Sealed),
+    /// Inviter: an anchor answered a `CacheBundle` (diagnostics).
+    InviteCached,
 }
 
 #[derive(Clone)]
@@ -360,7 +392,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), fetching: Vec::new(), fetch_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -413,8 +445,15 @@ struct Actor<D: DhtApi> {
     /// Client: own tags to register and collect.
     my_tags: Vec<[u8; 8]>,
     collected_ms: u64,
-    /// Sender: when each sought tag was last looked up.
-    sought: HashMap<[u8; 8], u64>,
+    /// Sender: per sought tag, when it may be looked up next, and the current retry gap (ms).
+    sought: HashMap<[u8; 8], (u64, u64)>,
+    /// Inviter: own open invites' sealed bundles by invite tag (cached on every anchor).
+    invite_cache: Vec<([u8; 8], Vec<u8>)>,
+    /// Joiner: invite tags whose bundles are wanted, and their lookup backoff.
+    fetching: Vec<[u8; 8]>,
+    fetch_sought: HashMap<[u8; 8], (u64, u64)>,
+    /// Anchor: cached invite bundles by invite tag → (the inviter's `node_key`, hold until, bundle).
+    cached: HashMap<[u8; 8], (NodeId, u64, Vec<u8>)>,
     /// Anchor: served tags → (the client's `node_key`, hold until, Unix ms).
     served: HashMap<[u8; 8], (NodeId, u64)>,
     served_announced_ms: u64,
@@ -477,11 +516,29 @@ impl<D: DhtApi> Actor<D> {
                     }
                     Some(NetCmd::SetMyTags(Tags(v))) => {
                         if v != self.my_tags {
+                            // tags dropped (a revoked invite, rotated tags) are unregistered
+                            let gone: Vec<[u8; 8]> = self.my_tags.iter().filter(|t| !v.contains(t)).copied().collect();
                             self.my_tags = v;
+                            if !gone.is_empty() {
+                                self.tell_anchors(|| NetMsg::Unregister(gone.clone()));
+                            }
                             self.register_all();
                             self.collected_ms = 0;
                         }
                     }
+                    Some(NetCmd::SetInviteCache(v)) => {
+                        let v: Vec<([u8; 8], Vec<u8>)> = v.into_iter().map(|(t, s)| (t, s.0)).collect();
+                        let gone: Vec<[u8; 8]> = self.invite_cache.iter().filter(|(t, _)| !v.iter().any(|(u, _)| u == t)).map(|(t, _)| *t).collect();
+                        let new: Vec<([u8; 8], Vec<u8>)> = v.iter().filter(|(t, _)| !self.invite_cache.iter().any(|(u, _)| u == t)).cloned().collect();
+                        self.invite_cache = v;
+                        for t in gone {
+                            self.tell_anchors(|| NetMsg::DropBundle { invite_tag: t });
+                        }
+                        for (t, b) in new {
+                            self.tell_anchors(|| NetMsg::CacheBundle { invite_tag: t, bundle: b.clone() });
+                        }
+                    }
+                    Some(NetCmd::FetchInvites(Tags(v))) => self.fetch(v),
                     Some(NetCmd::SeekTags(Tags(v))) => self.seek(v),
                     Some(NetCmd::SetInviteKnocks(v)) => {
                         let fresh = v.iter().any(|ih| !self.invite_knocks.contains(ih));
@@ -493,6 +550,10 @@ impl<D: DhtApi> Actor<D> {
                     }
                     Some(NetCmd::LinkUp { id, peer }) => {
                         self.netlinks.insert(id, NetLink { peer, reasm: NetReassembly::default(), seq: 0 });
+                        // joiner: every new internet link may be an anchor holding a wanted bundle
+                        for t in self.fetching.clone() {
+                            self.send_net(id, NetMsg::FetchBundle { invite_tag: t });
+                        }
                         for m in self.waiting.remove(&peer).unwrap_or_default() {
                             self.send_net(id, m);
                         }
@@ -895,6 +956,58 @@ impl<D: DhtApi> Actor<D> {
                 let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
                 return;
             }
+            NetMsg::Unregister(tags) => {
+                let before = self.served.len();
+                self.served.retain(|t, (k, _)| !(tags.contains(t) && *k == peer));
+                if self.served.len() != before {
+                    let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
+                }
+                return;
+            }
+            NetMsg::CacheBundle { invite_tag, bundle } => {
+                // anchor: hold an invite bundle for its inviter (reserved hold, §6.2); the tag is
+                // served for the inviter, so requests sent to it are held here too
+                if self.relay.is_none() || self.served.get(&invite_tag).is_some_and(|(k, _)| *k != peer) {
+                    return;
+                }
+                let used: usize = self.cached.iter().filter(|(t, (k, _, _))| *k == peer && **t != invite_tag).map(|(_, (_, _, b))| b.len()).sum();
+                if (used + bundle.len()) as u64 > hp_wire::consts::ANCHOR_HOLD_QUOTA {
+                    return;
+                }
+                let until = now_ms() + hp_wire::consts::ANCHOR_HOLD_MAX_RESERVED.as_millis() as u64;
+                self.cached.insert(invite_tag, (peer, until, bundle));
+                let fresh = self.served.insert(invite_tag, (peer, until)).is_none();
+                self.served_announced_ms = 0;
+                if fresh {
+                    let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
+                }
+                self.send_net(link, NetMsg::BundleReply { invite_tag, bundle: None });
+                return;
+            }
+            NetMsg::DropBundle { invite_tag } => {
+                if self.cached.get(&invite_tag).is_some_and(|(k, _, _)| *k == peer) {
+                    self.cached.remove(&invite_tag);
+                }
+                return;
+            }
+            NetMsg::FetchBundle { invite_tag } => {
+                // an anchor answers from its cache; an inviter from its own open invites
+                let b = self.cached.get(&invite_tag).map(|(_, _, b)| b.clone()).or_else(|| self.invite_cache.iter().find(|(t, _)| *t == invite_tag).map(|(_, b)| b.clone()));
+                self.send_net(link, NetMsg::BundleReply { invite_tag, bundle: b });
+                return;
+            }
+            NetMsg::BundleReply { invite_tag, bundle } => {
+                match bundle {
+                    Some(b) if self.fetching.contains(&invite_tag) => {
+                        let _ = self.events.send(NetEvent::InviteBundle(Sealed(b)));
+                    }
+                    None if self.invite_cache.iter().any(|(t, _)| *t == invite_tag) => {
+                        let _ = self.events.send(NetEvent::InviteCached);
+                    }
+                    _ => {}
+                }
+                return;
+            }
             NetMsg::Registered(items) => {
                 let ok = items.iter().filter(|i| i.status == RegStatus::Ok).count();
                 let _ = self.events.send(NetEvent::Registered { ok, refused: items.len() - ok });
@@ -982,6 +1095,9 @@ impl<D: DhtApi> Actor<D> {
                 self.anchors.push(AnchorLink { link, relay_node_key: peer, addr });
                 let _ = self.events.send(NetEvent::Anchored { anchors: self.anchors.len() });
                 self.register(link);
+                for (t, b) in self.invite_cache.clone() {
+                    self.send_net(link, NetMsg::CacheBundle { invite_tag: t, bundle: b });
+                }
             }
         }
     }
@@ -999,6 +1115,9 @@ impl<D: DhtApi> Actor<D> {
                     let _ = dht.announce(ih, port).await;
                 });
             }
+            return;
+        }
+        if !self.cfg.anchors {
             return;
         }
         let expired: Vec<NodeId> = self.anchor_pending.iter().filter(|(_, (_, d))| now >= *d).map(|(k, _)| *k).collect();
@@ -1209,6 +1328,7 @@ impl<D: DhtApi> Actor<D> {
         if self.relay.is_some() {
             let before = self.served.len();
             self.served.retain(|_, (_, until)| *until > now);
+            self.cached.retain(|_, (_, until, _)| *until > now);
             if self.served.len() != before {
                 let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
             }
@@ -1234,19 +1354,36 @@ impl<D: DhtApi> Actor<D> {
 
     /// Sender: looks up the anchors (`IH_tag`) and holders (`IH_held`) of tags no link takes.
     fn seek(&mut self, tags: Vec<[u8; 8]>) {
-        let now = now_ms();
-        let mut ihs = Vec::new();
-        for t in tags {
-            if self.sought.get(&t).is_some_and(|at| now < at + SEEK_EVERY.as_millis() as u64) {
-                continue;
-            }
-            self.sought.insert(t, now);
-            ihs.push(tagdir::tag_infohash(&t));
-            ihs.push(tagdir::held_infohash(&t));
-        }
-        self.sought.retain(|_, at| now < *at + 10 * SEEK_EVERY.as_millis() as u64);
+        let due = due_tags(&mut self.sought, &tags, now_ms());
+        let ihs: Vec<[u8; 20]> = due.iter().flat_map(|t| [tagdir::tag_infohash(t), tagdir::held_infohash(t)]).collect();
         if !ihs.is_empty() {
             self.lookup_dial(ihs);
+        }
+    }
+
+    /// Joiner: asks the own anchors for the wanted bundles, and looks up the inviter's anchors
+    /// (`IH_tag`/`IH_held` of the invite tag); every link that comes up is asked too.
+    fn fetch(&mut self, tags: Vec<[u8; 8]>) {
+        self.fetching = tags.clone();
+        let due = due_tags(&mut self.fetch_sought, &tags, now_ms());
+        if due.is_empty() {
+            return;
+        }
+        let links: Vec<LinkId> = self.netlinks.keys().copied().collect();
+        for l in links {
+            for t in &due {
+                self.send_net(l, NetMsg::FetchBundle { invite_tag: *t });
+            }
+        }
+        let ihs: Vec<[u8; 20]> = due.iter().flat_map(|t| [tagdir::tag_infohash(t), tagdir::held_infohash(t)]).collect();
+        self.lookup_dial(ihs);
+    }
+
+    /// Sends a message to every anchor.
+    fn tell_anchors(&mut self, m: impl Fn() -> NetMsg) {
+        let links: Vec<LinkId> = self.anchors.iter().map(|a| a.link).collect();
+        for l in links {
+            self.send_net(l, m());
         }
     }
 

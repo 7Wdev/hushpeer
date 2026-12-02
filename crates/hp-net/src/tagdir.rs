@@ -35,6 +35,17 @@ impl std::fmt::Debug for Tags {
     }
 }
 
+/// A sealed invite bundle passed between the engine and the internet node; `Debug` prints only
+/// its length.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Sealed(pub Vec<u8>);
+
+impl std::fmt::Debug for Sealed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Sealed({} B)", self.0.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,5 +56,6 @@ mod tests {
         assert_ne!(tag_infohash(&a), tag_infohash(&b));
         assert_ne!(tag_infohash(&a), held_infohash(&a));
         assert_eq!(format!("{:?}", Tags(vec![a, b])), "Tags(2)");
+        assert_eq!(format!("{:?}", Sealed(vec![7; 5])), "Sealed(5 B)");
     }
 }

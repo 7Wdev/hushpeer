@@ -1,6 +1,6 @@
 # Handoff — where Hushpeer stands and how to continue
 
-Last updated: 2026-12-02 (Implementor: tier 5, IPv6 and the C2 matrix with a relay built and sim-tested (spec §14.6, uncommitted). The full regression was stopped for orch's friend Phase-2 owner run; re-run it after. Then the C2 fuzz batch (WSL) and the C2 message.)
+Last updated: 2026-12-02 (Implementor: C3 §6.1 done, §6.2 mostly done, all sim-tested with full engines (spec §15, uncommitted); self-dial fix from the friend test (§15.3); Windows and WSL regressions pass (65 groups). Next: the rest of §6.2, §6.3, §6.4, §6.6, then the latency pass. The C2 message to orch with the matrix tables is still owed.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
@@ -239,7 +239,10 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
   - Order: §6.1 tag delivery and anchor holding, §6.2 invites end to end (reusable, revocation), §6.3 flooding, §6.4 blocking, §6.6 recovery-tag backup (P2). All sim-tested with full `hp-node` engines on simulated hosts.
   - **§6.1 tag delivery and anchor holding: DONE (uncommitted; spec §15.2).** Engine tests in `hp-netsim/tests/app.rs`: offline delivery both ways (direct and through the tag directory), about 0.5 s after the client returns.
   - WSL regression of the C2 tree: 65 groups, 0 failures.
-  - **Next:** §6.2 (CacheBundle/FetchBundle on anchors, reusable invites, revocation, offline first contact), §6.3, §6.4, §6.6; then the latency pass.
+  - **§6.2 invites through anchors: DONE in part (uncommitted; spec §15.4).** Covered: `CacheBundle`, `FetchBundle`, `DropBundle`, `Unregister`; a reusable invite works while the inviter is offline; revocation drops the bundle. Still to do: single-use DHT items, the address-privacy rule, dropping held requests on revocation.
+  - The self-dial fix from the friend test (spec §15.3) is in `hp-net/src/node.rs` `is_self`.
+  - Windows regression after `is_self` and §6.1: 65 groups pass. The one failure was the tag-directory test, fixed by the lookup backoff (spec §15.2).
+  - **Next:** the rest of §6.2 (single-use DHT items, address-privacy rule), §6.3 flooding (INVITE_TAG_QUOTA, N7 eviction, re-send schedule), §6.4 blocking (AKS rotation, Unregister after AKS_OLD_LISTEN), §6.6 recovery tag; then the latency pass.
   - **Step 1 (uncommitted, builds in WSL):** `hp_net::node::NetFactory` (`ProductionNet`) injected through `hp_node::Platform::internet`; `InternetConfig` gains the tests-only `relay`/`pow_bits`.
   - Builds and tests run via the implementor's scratchpad `wsl-cargo.sh` (copy in `~/hp-m4c3`) until orch says "over".
   - **Then a LATENCY PASS (owner via orch, 2026-12-02):** targets, adjustable by the owner:

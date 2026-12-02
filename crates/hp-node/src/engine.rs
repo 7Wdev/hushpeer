@@ -89,6 +89,8 @@ pub struct InternetConfig {
     pub relay: bool,
     /// Tests only: the relay proof of work's bits (`None`: `RELAY_POW_BITS`).
     pub pow_bits: Option<u32>,
+    /// Tests only: do not look for anchors.
+    pub no_anchors: bool,
 }
 
 /// Platform services (HLD §15), injected.
@@ -470,6 +472,7 @@ impl Engine {
                             let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel();
                             let mut cfg = hp_net::node::NetConfig { portmap: ic.portmap, bootstrap: ic.bootstrap, port: ic.port, advertise: ic.advertise, ..hp_net::node::NetConfig::new(ic.portmap) };
                             cfg.relay = ic.relay;
+                            cfg.anchors = !ic.no_anchors;
                             if let Some(b) = ic.pow_bits {
                                 cfg.pow_bits = b;
                             }
@@ -627,6 +630,16 @@ impl Engine {
             }
         }
         n.send(hp_net::node::NetCmd::SetInviteKnocks(knocks));
+        // M4 §6.2 (inviter): the sealed bundles of open invites, cached on the anchors
+        let mut cache = Vec::new();
+        if let Ok(inv) = account::open_invites(&live.store) {
+            for (id, t, _, _) in inv {
+                if let Ok(s) = account::invite_bundle_sealed(&live.store, id) {
+                    cache.push((t, hp_net::tagdir::Sealed(s)));
+                }
+            }
+        }
+        n.send(hp_net::node::NetCmd::SetInviteCache(cache));
         self.net_poll();
     }
 
@@ -684,6 +697,13 @@ impl Engine {
                 {
                     let outs = live.router.step(RIn::SetServedTags(t.0.clone()), now, &mut *self.plat.rng);
                     live.handle_router(outs, now, &mut *self.plat.rng);
+                }
+                // M4 §6.2 (joiner): a bundle fetched from an anchor opens like one from the router
+                if let hp_net::node::NetEvent::InviteBundle(s) = &e
+                    && let Some(live) = self.live.as_mut()
+                {
+                    live.identity.push(IdOp::Bundle(s.0.clone()));
+                    live.dirty = true;
                 }
                 let _ = self.ev.send(Event::NetStage { stage: format!("{e:?}") });
             }
@@ -789,6 +809,10 @@ impl Engine {
             if !seek.is_empty() {
                 n.send(hp_net::node::NetCmd::SeekTags(hp_net::tagdir::Tags(seek)));
             }
+            // M4 §6.2 (joiner): invite tags of joins whose bundle is still missing
+            let joins: Vec<Vec<u8>> = live.store.conn().prepare("SELECT link_sealed FROM joining WHERE state = 1").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
+            let want: Vec<[u8; 8]> = joins.iter().filter_map(|ls| open_link(&live.store, ls)).map(|l| hp_identity::invite::InviteSecrets::derive(&SecretBytes::from_array(*l.seed.expose_secret())).invite_tag).collect();
+            n.send(hp_net::node::NetCmd::FetchInvites(hp_net::tagdir::Tags(want)));
         }
         // diagnostics (HP_NODE_TRACE): every 5 s, per link, why held bundles are not sendable
         if tracing() && (now / 5000) != (live.last_diag_ms / 5000) {
