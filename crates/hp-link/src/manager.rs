@@ -129,11 +129,22 @@ struct Entry {
     /// A re-homing dial from the current identity is under way.
     rehoming: bool,
     kind: LinkKind,
+    /// When the link came up (M4 latency pass: duplicate resolution prefers a fresh link over
+    /// one that has been up longer than `DUPLICATE_FRESH`).
+    since: Instant,
 }
 
 /// Old and new links both carry frames this long after a rotation, then the old one is flushed and
 /// closed (no frame queued on it is lost).
 const ROTATE_OVERLAP: Duration = Duration::from_secs(5);
+
+/// Two links of one identity pair that both came up within this time are simultaneous dials,
+/// resolved by the instance tie-break. A new link to a peer whose existing link is older than this
+/// replaces it: the peer dialed again because it lost the old one (it restarted, or its network
+/// changed), and the old link is dead or about to be (M4 latency pass, stand-in 2026-12-02;
+/// provisional for orch). Before, the tie-break could keep the dead link and close every new one
+/// until the dead link's idle timeout, so a restarted contact did not re-link for about 36 s.
+const DUPLICATE_FRESH: Duration = Duration::from_secs(10);
 
 struct Disc {
     addrs: Vec<SocketAddr>,
@@ -306,7 +317,11 @@ impl State {
         let new_client = client_inst(link.is_client);
         if let Some((&old_id, old)) = self.links.iter().find(|(_, e)| e.generation == generation && *e.link.peer() == peer) {
             let old_client = client_inst(old.link.is_client);
-            if new_client >= old_client {
+            let old_is_stale = old.since.elapsed() > DUPLICATE_FRESH && rotation_of.is_none();
+            // a direct link is kept over a relayed one (tier 5 may start before a punch succeeds)
+            let (new_relayed, old_relayed) = (kind == LinkKind::PeerRelay, old.kind == LinkKind::PeerRelay);
+            let keep_old = if new_relayed != old_relayed { new_relayed } else { !old_is_stale && new_client >= old_client };
+            if keep_old {
                 link.close(CloseReason::Duplicate);
                 // the link this one was to replace (a rotation or a re-homing) is still retired: the
                 // surviving duplicate already joins the same pair from the current identity.
@@ -387,7 +402,7 @@ impl State {
         }
         let current = self.current().node.identity.generation;
         let remote = link.remote();
-        self.links.insert(id, Entry { link, generation, peer_instance, tx: Some(tx), retire_at: None, rehoming: false, kind });
+        self.links.insert(id, Entry { link, generation, peer_instance, tx: Some(tx), retire_at: None, rehoming: false, kind, since: Instant::now() });
         if let Some(old) = rotation_of
             && let Some(e) = self.links.get_mut(&old)
         {
