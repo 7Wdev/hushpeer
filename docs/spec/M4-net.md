@@ -849,3 +849,33 @@ Until now the engine answered `Command::Block` with "blocking end to end is M4".
 - Sim test `a_block_survives_phrase_recovery_through_the_backup_at_the_anchor` (full engines, release): A and B become contacts; A shows its phrase (Debug does not reveal it), blocks B, and the backup is parked at R. A's device is deleted. A2 restores from the 24 words and gets `BackupRestored { blocked: 1 }`.
 - **Runs (Windows, release):** the `hp-netsim` app suite 10/10 (with the new test), anchors 2/2, `hp-net`, `hp-wire` 44, `hp-identity` backup 3, `hp-crypto` labels. Clippy `-D warnings` clean on `hp-crypto`, `hp-wire`, `hp-identity`, `hp-net`, `hp-node`, `hp-netsim`, `hp-api`, `hp-cli`.
 - **Not covered:** the 90-day expiry itself and an anchor restart (in-memory cache) are not tested; restoring after the old device posted to several anchors over weeks is not tested.
+
+### 15.9 Latency pass, part 1: baseline and the knock re-punch (2026-12-02; stand-in session)
+
+**Harness.** Ignored tests in `hp-netsim/tests/app.rs` (full engines, release), run with `cargo test -p hp-netsim --release --test app latency -- --ignored --nocapture --test-threads 1`. The simulated internet has **no delay or loss model**, so these numbers show protocol round trips, timers and sequencing only; real networks add their round trips on top.
+- `latency_first_contact_through_a_single_use_invite`: 6 fresh pairs behind port-restricted cone NATs, no relay. The first link (the invite knock) and the contact at both sides, from `OpenInvite`.
+- `latency_relink_to_a_known_contact`: B restarts 8 times; time from the restart (engine start included) to B's first link.
+- `latency_relink_through_a_relay_behind_symmetric_nats`: both behind symmetric NATs with a relay; time from B's restart to its relayed link to A.
+- `latency_relink_timeline`: diagnostic, both sides' events with timestamps after each restart.
+
+**Baseline (before any change):**
+
+| Target (owner) | Measured | |
+|---|---|---|
+| Knock p50 ≤ 3 s | first link 0.53 s p50, 0.58 s p95 | met |
+| First contact via invite p50 ≤ 5 s, p95 ≤ 8 s | 3.84 s / 4.13 s (both sides) | met in the sim |
+| Re-link to a known contact p50 ≤ 1 s, p95 ≤ 3 s | 5.17 s / 5.69 s; two modes: 3.1 s (knock dial 78 ms) and 5.2 s (knock dial about 5.15 s) | missed |
+| Tier-5 pair ≤ 2 s | 9.28 s p50, 40.7 s worst | missed |
+
+**Finding and fix: the knock re-punch.** The target side punched each knock announcer **once per 10-minute slot** (`knock_seen`). A contact that restarted within the slot behind the same NAT mapping came back with the same reflexive address and was never punched again; its knock could only succeed by luck until the slot changed (the timeline showed no link within 60 s on 4 of 4 restarts). Now an announcer is punched again once the previous `PUNCH_WINDOW` has passed **while no link to its address exists** (the linked check keeps peers that stay in the DHT's announce list, about 30 min, from being punched over and over). No constant changed. *Provisional, for orch.*
+
+**After the fix:**
+
+| | Before | After |
+|---|---|---|
+| Re-link to a known contact | 5.17 s p50 / 5.69 s p95 | **3.62 s / 3.63 s** (all 8 runs 3.30–3.63 s) |
+| Tier-5 re-link | 9.28 s p50 / 40.7 s worst | 9.79 s / 9.80 s (6.80–9.80 s, no outlier) |
+
+**Open, not explained yet:** in `latency_relink_timeline`, B still did not re-link within 60 s after the fix, although both sides now punch each other every ~6.5 s and B's presence lookups succeed. B's knock dial ends `ok: false` after 36 s. The measurement test, with the same setup, links in about 3.6 s every time. Something deterministic differs between the two tests; a QUIC Initial retransmission schedule that misses the other side's punch windows is one candidate. To be found before the latency targets are claimed.
+
+**Where the remaining time goes (from the timelines):** at a restart, B's DHT bootstrap, reflexive address and first presence lookup finish within about 0.5 s; the link then waits for the knock exchange (the other side's `KNOCK_POLL_FAST` = 3 s poll, then a punch window). The relink target of p50 ≤ 1 s cannot be met by the knock alone with a 3 s poll. Levers left: (c) dial last-known endpoints at start (tier 1; `Candidates.last_known` is **never filled** today, so tier 1 is effectively unbuilt), with the linked side keeping a punch toward a lost peer's last address for a while; (a) start tier 5 at once when the NAT classes predict tiers 3/4 fail (the symmetric pair's 6.8–9.8 s is mostly the race waiting before tier 5); (b) pre-walk the knock infohashes.

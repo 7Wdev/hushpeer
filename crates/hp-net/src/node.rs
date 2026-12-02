@@ -414,7 +414,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: std::collections::BTreeSet::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), invite_dht: Vec::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), invite_dht: Vec::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -440,7 +440,9 @@ struct Actor<D: DhtApi> {
     published_epoch: u64,
     published_mapped: Option<u16>,
     knock_slot: u64,
-    knock_seen: std::collections::BTreeSet<SocketAddrV4>,
+    /// Knock announcers punched toward, with the time of the last punch (latency pass: an
+    /// announcer is punched again once its window has passed while no link to it exists).
+    knock_seen: HashMap<SocketAddrV4, u64>,
     invite_knocks: Vec<[u8; 20]>,
     poll_fast: bool,
     last_poll_ms: u64,
@@ -895,7 +897,22 @@ impl<D: DhtApi> Actor<D> {
     /// initiator's Initials get through this device's NAT.
     fn punch(&mut self, from: Vec<SocketAddrV4>) {
         let others: Vec<SocketAddrV4> = from.into_iter().filter(|a| !self.is_self(*a)).collect();
-        let new: Vec<SocketAddrV4> = others.into_iter().filter(|a| self.knock_seen.insert(*a)).collect();
+        // Latency pass (stand-in, 2026-12-02; provisional for orch): an announcer is punched again
+        // once the previous punch window has passed while no link to its address exists. With a
+        // once-per-slot rule, a contact that restarted within the 10 min slot behind the same
+        // NAT mapping (the same reflexive address) was never punched again, and its knock failed
+        // until the slot changed.
+        let now = now_ms();
+        let linked: std::collections::HashSet<SocketAddr> = self.netlinks.values().filter_map(|n| self.remote_of.get(&n.peer).copied()).collect();
+        let window = PUNCH_WINDOW.as_millis() as u64;
+        let new: Vec<SocketAddrV4> = others
+            .into_iter()
+            .filter(|a| !linked.contains(&SocketAddr::V4(*a)))
+            .filter(|a| self.knock_seen.get(a).is_none_or(|last| now >= last + window))
+            .collect();
+        for a in &new {
+            self.knock_seen.insert(*a, now);
+        }
         if new.is_empty() {
             return;
         }
