@@ -20,9 +20,10 @@
 
 use crate::bidi;
 use crate::fx_text::{
-    DisplayLine, EmojiFonts, emoji_spans, font_overrides, is_cluster_extender, runs_with_overrides,
+    DisplayLine, EmojiFonts, emoji_spans, font_overrides, runs_with_overrides,
     wrap_lines,
 };
+use hushpeer_core::edit_units::{backspace_start, graphemes, is_symbol_gesture, next_cluster, previous_cluster};
 use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
 use gpui_kit_material::color::ColorRole;
@@ -159,6 +160,9 @@ pub enum SmartInputEvent {
 struct Snapshot {
     content: String,
     selection: Range<usize>,
+    reversed: bool,
+    affinity: Affinity,
+    forced_direction: Option<bool>,
     islands: Vec<bidi::Island>,
 }
 
@@ -236,6 +240,8 @@ pub struct SmartInput {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
+    // Range in the undo snapshot from immediately before IME composition began.
+    composition_origin: Option<(Range<usize>, Option<bool>)>,
     is_selecting: bool,
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
@@ -280,6 +286,7 @@ impl SmartInput {
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
+            composition_origin: None,
             is_selecting: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -302,9 +309,13 @@ impl SmartInput {
                 let this = cx.entity().downgrade();
                 cx.on_keyboard_layout_change(move |cx| {
                     let rtl = keyboard_direction(cx);
-                    let _ = this.update(cx, |input, _| {
+                    let _ = this.update(cx, |input, cx| {
                         if rtl.is_some() {
                             input.typing_rtl = rtl;
+                            if let Some((_, original_language)) = &mut input.composition_origin {
+                                *original_language = rtl;
+                            }
+                            cx.notify();
                         }
                     });
                 })
@@ -433,6 +444,7 @@ impl SmartInput {
         self.marked_range = None;
         self.preferred_x = None;
         self.affinity = Affinity::Before;
+        self.composition_origin = None;
         self.changed(window, cx);
     }
 
@@ -457,6 +469,9 @@ impl SmartInput {
             self.undo_stack.push(Snapshot {
                 content: self.content.clone(),
                 selection: self.selected_range.clone(),
+                reversed: self.selection_reversed,
+                affinity: self.affinity,
+                forced_direction: self.forced_direction,
                 islands: self.islands.clone(),
             });
             if self.undo_stack.len() > 200 {
@@ -468,21 +483,32 @@ impl SmartInput {
     }
 
     fn replace(&mut self, range: Range<usize>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_edit(range, text);
+        self.changed(window, cx);
+    }
+
+    fn apply_edit(&mut self, range: Range<usize>, text: &str) {
+        self.composition_origin = None;
         let range = self.clamp(range.start)..self.clamp(range.end);
         // The language being typed: a letter says it (else the keyboard's, or the last letter's).
         if let Some(rtl) = text.chars().rev().find_map(bidi::strong_direction) {
             self.typing_rtl = Some(rtl);
         }
-        if range.is_empty() {
+        let replaces_digits = hushpeer_core::bidi_islands::replaces_inner_digits(&self.content, &range, text);
+        if range.is_empty() || replaces_digits {
             // Typing: islands for insertions into phrases, numbers in the language being typed,
             // and what is typed appearing where the caret is drawn
             // (`bidi_islands::islands_after_typing`).
             let paragraph = self.content[..range.start].matches('\n').count();
             let rtl_before = self.directions().get(paragraph).copied().unwrap_or(false);
             let caret_before = self.affinity != Affinity::After;
-            let before = std::mem::take(&mut self.content);
+            let mut before = std::mem::take(&mut self.content);
+            if replaces_digits {
+                before.replace_range(range.clone(), "");
+                hushpeer_core::bidi_islands::adjust_islands(&mut self.islands, &before, range.clone(), 0);
+            }
             let mut after = before.clone();
-            after.replace_range(range.clone(), text);
+            after.insert_str(range.start, text);
             self.content = after;
             let rtl_after = self.directions().get(paragraph).copied().unwrap_or(rtl_before);
             let (content, islands, typing) = (&self.content, &self.islands, self.typing_rtl);
@@ -504,7 +530,25 @@ impl SmartInput {
         // The caret stays with the text just typed, or with the character Backspace removes
         // next, wherever the bidi layout puts it.
         self.affinity = if caret == 0 { Affinity::After } else { Affinity::Typed };
-        self.changed(window, cx);
+    }
+
+    // Re-evaluate each revision against the same original caret and islands.
+    // Otherwise an IME that sends several previews followed by a commit would
+    // produce different phrase structure from a keyboard that commits once.
+    fn composition_range(&mut self, range: Range<usize>, kind: EditKind) -> Range<usize> {
+        if self.marked_range.as_ref() == Some(&range)
+            && let Some((original, language)) = self.composition_origin.take()
+            && let Some(snapshot) = self.undo_stack.last()
+        {
+            self.content.clone_from(&snapshot.content);
+            self.islands.clone_from(&snapshot.islands);
+            self.affinity = snapshot.affinity;
+            self.forced_direction = snapshot.forced_direction;
+            self.typing_rtl = language;
+            return original;
+        }
+        self.push_undo(kind);
+        range
     }
 
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -535,6 +579,7 @@ impl SmartInput {
     }
 
     fn move_to(&mut self, offset: usize, keep_x: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_edit = None;
         let o = self.clamp(offset);
         // A logical move forward ends after the characters it passed, a move back before them.
         let c = self.cursor();
@@ -554,6 +599,7 @@ impl SmartInput {
     }
 
     fn select_to(&mut self, offset: usize, keep_x: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_edit = None;
         let o = self.clamp(offset);
         let c = self.cursor();
         if o > c {
@@ -643,9 +689,9 @@ impl SmartInput {
             return line.x + x;
         }
         if affinity == Affinity::Typed
-            && let Some(x) = Self::typed_run_end(layout, line, offset)
+            && let Some(g) = Self::typed_run_end(layout, line, offset)
         {
-            return line.x + x;
+            return line.x + if g.rtl { g.x } else { g.x + g.width };
         }
         match Self::attached_glyph(line, offset, affinity) {
             // Trailing edge of the character before.
@@ -671,11 +717,12 @@ impl SmartInput {
     /// follow the last letter before it, and the paragraph's direction put them on the other
     /// side of the screen: at the end of that letter's run (its trailing edge), where the next
     /// letter of that run will appear.
-    fn typed_run_end(layout: &InputLayout, line: &InputLine, offset: usize) -> Option<Pixels> {
+    fn typed_run_end<'a>(layout: &InputLayout, line: &'a InputLine, offset: usize) -> Option<&'a CaretGlyph> {
         let text = layout.content.get(line.range.start..offset)?;
         let mut neutral = None;
-        for (i, c) in text.char_indices().rev() {
-            if c.is_numeric() || hushpeer_core::bidi_intent::is_combining_mark(c) {
+        for (i, cluster) in graphemes(text).rev() {
+            let c = cluster.chars().next()?;
+            if c.is_numeric() || is_symbol_gesture(cluster) {
                 return None;
             }
             match bidi::strong_direction(c) {
@@ -688,11 +735,32 @@ impl SmartInput {
                     if space.rtl == letter_rtl {
                         return None;
                     }
-                    return Some(if letter.rtl { letter.x } else { letter.x + letter.width });
+                    return Some(letter);
                 }
             }
         }
         None
+    }
+
+    fn effective_affinity(&self, layout: &InputLayout) -> Affinity {
+        let offset = self.cursor();
+        if self.affinity == Affinity::Typed
+            && let Some(line) = layout.lines.get(Self::line_index(layout, offset, self.affinity))
+            && let Some(word) = Self::typed_run_end(layout, line, offset)
+            && self.typing_rtl.is_some_and(|rtl| rtl != word.rtl)
+        {
+            return Affinity::Before;
+        }
+        self.affinity
+    }
+
+    fn caret_direction(layout: &InputLayout, line: &InputLine, offset: usize, affinity: Affinity) -> bool {
+        if affinity == Affinity::Typed
+            && let Some(word) = Self::typed_run_end(layout, line, offset)
+        {
+            return word.rtl;
+        }
+        Self::attached_glyph(line, offset, affinity).map_or(line.rtl, |g| g.rtl)
     }
 
     /// One visual step of the caret to the right or left: it crosses exactly one character on
@@ -781,14 +849,14 @@ impl SmartInput {
         };
         let ix = Self::line_index(layout, offset, self.affinity);
         let line = &layout.lines[ix];
-        Self::attached_glyph(line, offset, self.affinity).map_or(line.rtl, |g| g.rtl)
+        Self::caret_direction(layout, line, offset, self.effective_affinity(layout))
     }
 
     fn vertical_target(&mut self, down: bool) -> Option<(usize, Affinity)> {
         let layout = self.layout.clone()?;
         let cursor = self.cursor();
         let ix = Self::line_index(&layout, cursor, self.affinity);
-        let x = self.preferred_x.unwrap_or_else(|| Self::caret_x(&layout, ix, cursor, self.affinity));
+        let x = self.preferred_x.unwrap_or_else(|| Self::caret_x(&layout, ix, cursor, self.effective_affinity(&layout)));
         self.preferred_x = Some(x);
         if down {
             if ix + 1 >= layout.lines.len() {
@@ -819,7 +887,7 @@ impl SmartInput {
         if layout.content != self.content || layout.placeholder {
             return None;
         }
-        Some(Self::visual_step(layout, self.cursor(), self.affinity, right))
+        Some(Self::visual_step(layout, self.cursor(), self.effective_affinity(layout), right))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1077,31 +1145,32 @@ impl SmartInput {
         }
     }
 
+    fn restore(&mut self, mut snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) -> Snapshot {
+        std::mem::swap(&mut self.content, &mut snapshot.content);
+        std::mem::swap(&mut self.islands, &mut snapshot.islands);
+        std::mem::swap(&mut self.selected_range, &mut snapshot.selection);
+        std::mem::swap(&mut self.selection_reversed, &mut snapshot.reversed);
+        std::mem::swap(&mut self.affinity, &mut snapshot.affinity);
+        std::mem::swap(&mut self.forced_direction, &mut snapshot.forced_direction);
+        self.last_edit = None;
+        self.marked_range = None;
+        self.composition_origin = None;
+        self.preferred_x = None;
+        self.changed(window, cx);
+        snapshot
+    }
+
     fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(s) = self.undo_stack.pop() {
-            self.redo_stack.push(Snapshot {
-                content: std::mem::replace(&mut self.content, s.content),
-                selection: self.selected_range.clone(),
-                islands: std::mem::replace(&mut self.islands, s.islands),
-            });
-            self.selected_range = self.clamp(s.selection.start)..self.clamp(s.selection.end);
-            self.affinity = Affinity::Before;
-            self.last_edit = None;
-            self.changed(window, cx);
+        if let Some(snapshot) = self.undo_stack.pop() {
+            let redo = self.restore(snapshot, window, cx);
+            self.redo_stack.push(redo);
         }
     }
 
     fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(s) = self.redo_stack.pop() {
-            self.undo_stack.push(Snapshot {
-                content: std::mem::replace(&mut self.content, s.content),
-                selection: self.selected_range.clone(),
-                islands: std::mem::replace(&mut self.islands, s.islands),
-            });
-            self.selected_range = self.clamp(s.selection.start)..self.clamp(s.selection.end);
-            self.affinity = Affinity::Before;
-            self.last_edit = None;
-            self.changed(window, cx);
+        if let Some(snapshot) = self.redo_stack.pop() {
+            let undo = self.restore(snapshot, window, cx);
+            self.undo_stack.push(undo);
         }
     }
 
@@ -1115,6 +1184,7 @@ impl SmartInput {
         let Some(layout) = self.layout.clone() else {
             return;
         };
+        self.last_edit = None;
         let local = event.position - layout.origin;
         let (offset, affinity) = Self::offset_at(&layout, local.x, local.y);
         match event.click_count {
@@ -1153,6 +1223,7 @@ impl SmartInput {
         let Some(layout) = self.layout.clone() else {
             return;
         };
+        self.last_edit = None;
         let local = event.position - layout.origin;
         let hit = Self::offset_at(&layout, local.x, local.y);
         self.extend(hit, false, window, cx);
@@ -1185,57 +1256,18 @@ impl SmartInput {
     }
 }
 
-/// Next cluster boundary after `offset`: a letter with all its diacritics, or a whole emoji
-/// sequence, is one step.
-fn next_cluster(text: &str, offset: usize) -> usize {
-    let len = text.len();
-    if offset >= len {
-        return len;
+/// A soft keyboard can ask to erase just the last scalar of a family emoji.
+/// Honour larger requested ranges and apply the hardware-key policy at the caret.
+fn ime_deletion(text: &str, range: Range<usize>, caret: usize) -> Range<usize> {
+    if range.is_empty() {
+        return range;
     }
-    for (r, _) in emoji_spans(text) {
-        if r.start <= offset && offset < r.end {
-            return r.end;
-        }
-    }
-    let mut i = offset + text[offset..].chars().next().map_or(1, char::len_utf8);
-    while let Some(c) = text[i..].chars().next() {
-        if !is_cluster_extender(c) {
-            break;
-        }
-        i += c.len_utf8();
-    }
-    i
-}
-
-/// Previous cluster boundary before `offset`.
-fn previous_cluster(text: &str, offset: usize) -> usize {
-    if offset == 0 {
-        return 0;
-    }
-    for (r, _) in emoji_spans(text) {
-        if r.start < offset && offset <= r.end {
-            return r.start;
-        }
-    }
-    let mut i = offset;
-    loop {
-        let Some((b, c)) = text[..i].char_indices().next_back() else {
-            return 0;
-        };
-        i = b;
-        if !is_cluster_extender(c) || i == 0 {
-            return i;
-        }
-    }
-}
-
-/// Where Backspace at `offset` deletes from: a diacritic on its own (so a vowel can be
-/// corrected without retyping its letter), anything else as a whole cluster.
-fn backspace_start(text: &str, offset: usize) -> usize {
-    let in_emoji = emoji_spans(text).iter().any(|(r, _)| r.start < offset && offset <= r.end);
-    match text[..offset].char_indices().next_back() {
-        Some((b, c)) if !in_emoji && is_cluster_extender(c) => b,
-        _ => previous_cluster(text, offset),
+    if range.end == caret {
+        range.start.min(backspace_start(text, caret))..caret
+    } else if range.start == caret {
+        caret..range.end.max(next_cluster(text, caret))
+    } else {
+        range
     }
 }
 
@@ -1277,21 +1309,21 @@ fn is_word_joiner(c: char) -> bool {
 
 /// The clusters of `text` with their word classes (a cluster's class is its first character's).
 fn word_clusters(text: &str) -> Vec<(Range<usize>, WordClass)> {
-    let emoji = emoji_spans(text);
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < text.len() {
-        if let Some((r, _)) = emoji.iter().find(|(r, _)| r.start == i) {
-            out.push((r.clone(), WordClass::Emoji));
-            i = r.end.max(i + 1);
-            continue;
-        }
-        let end = next_cluster(text, i);
-        let class = text[i..].chars().next().map_or(WordClass::Punct, word_class);
-        out.push((i..end, class));
-        i = end;
-    }
-    out
+    let spans = emoji_spans(text);
+    let mut emoji = spans.iter().peekable();
+    graphemes(text)
+        .map(|(start, cluster)| {
+            while emoji.peek().is_some_and(|(r, _)| r.end <= start) {
+                emoji.next();
+            }
+            let class = if emoji.peek().is_some_and(|(r, _)| r.contains(&start)) {
+                WordClass::Emoji
+            } else {
+                cluster.chars().next().map_or(WordClass::Punct, word_class)
+            };
+            (start..start + cluster.len(), class)
+        })
+        .collect()
 }
 
 /// Whether a word of letters of `class` (or digits, `None` so far) goes on with `next`.
@@ -1406,6 +1438,11 @@ impl EntityInputHandler for SmartInput {
 
     fn set_selected_text_range(&mut self, range_utf16: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let r = self.range_from_utf16(&range_utf16);
+        if r != self.selected_range {
+            self.last_edit = None;
+            self.preferred_x = None;
+            self.affinity = if r.end >= self.cursor() { Affinity::Before } else { Affinity::After };
+        }
         self.selected_range = self.clamp(r.start)..self.clamp(r.end);
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -1422,6 +1459,7 @@ impl EntityInputHandler for SmartInput {
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.composition_origin = None;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -1438,7 +1476,12 @@ impl EntityInputHandler for SmartInput {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        self.push_undo(EditKind::Typing);
+        let range = if new_text.is_empty() && self.marked_range.is_none() && self.selected_range.is_empty() {
+            ime_deletion(&self.content, range, self.cursor())
+        } else {
+            range
+        };
+        let range = self.composition_range(range, EditKind::Typing);
         self.replace(range, new_text, window, cx);
     }
 
@@ -1456,7 +1499,10 @@ impl EntityInputHandler for SmartInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
         let range = self.clamp(range.start)..self.clamp(range.end);
-        self.content.replace_range(range.clone(), new_text);
+        let range = self.composition_range(range, EditKind::Other);
+        let original_language = self.typing_rtl;
+        self.apply_edit(range.clone(), new_text);
+        self.composition_origin = (!new_text.is_empty()).then(|| (range.clone(), original_language));
         self.marked_range = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
         let start16 = self.offset_to_utf16(range.start);
         let len16 = new_text.encode_utf16().count();
@@ -1483,9 +1529,13 @@ impl EntityInputHandler for SmartInput {
             return None;
         }
         let r = self.range_from_utf16(&range_utf16);
-        let ix = Self::line_index(layout, r.start, Affinity::After);
-        let x0 = Self::caret_x(layout, ix, r.start, Affinity::After);
-        let x1 = Self::caret_x(layout, ix, r.end, Affinity::Before);
+        // An IME candidate window for the active caret needs the same edge as
+        // the painted caret, including its side of a soft wrap.
+        let active = r.is_empty() && r.start == self.cursor();
+        let affinity = if active { self.effective_affinity(layout) } else { Affinity::After };
+        let ix = Self::line_index(layout, r.start, affinity);
+        let x0 = Self::caret_x(layout, ix, r.start, affinity);
+        let x1 = if r.is_empty() { x0 } else { Self::caret_x(layout, ix, r.end, Affinity::Before) };
         let y = layout.line_height * ix as f32;
         Some(Bounds::from_corners(
             layout.origin + point(x0.min(x1), y),
@@ -1735,6 +1785,7 @@ fn underline_range(runs: Vec<TextRun>, range: Range<usize>) -> Vec<TextRun> {
 fn caret_glyphs(shaped: &ShapedLine, display: &DisplayLine, range: &Range<usize>, text: &str, rtl_line: bool) -> Vec<CaretGlyph> {
     // (x, content offset) for every glyph that belongs to a character of the line (glyphs of
     // inserted controls and marks are skipped).
+    let starts: Vec<_> = graphemes(&text[range.clone()]).map(|(i, _)| i).collect();
     let mut raw: Vec<(Pixels, usize)> = Vec::new();
     for run in shaped.runs.iter() {
         for g in &run.glyphs {
@@ -1742,7 +1793,9 @@ fn caret_glyphs(shaped: &ShapedLine, display: &DisplayLine, range: &Range<usize>
             if display.to_display(line_off) != g.index {
                 continue;
             }
-            raw.push((g.position.x, range.start + line_off));
+            if line_off >= range.len() { continue; }
+            let cluster = starts.partition_point(|&s| s <= line_off) - 1;
+            raw.push((g.position.x, range.start + starts[cluster]));
         }
     }
     raw.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
@@ -1928,7 +1981,7 @@ impl Element for SmartInputElement {
                 input.focus_handle.clone(),
                 input.selected_range.clone(),
                 input.cursor(),
-                input.affinity,
+                input.effective_affinity(&layout),
                 layout.content != input.content,
                 input.scroll_to_cursor,
                 input.scroll.clone(),
@@ -2000,7 +2053,7 @@ impl Element for SmartInputElement {
             if let Some(line) = layout.lines.get(ix) {
                 let mixed = line.glyphs.iter().any(|g| g.rtl) && line.glyphs.iter().any(|g| !g.rtl);
                 if mixed {
-                    let rtl = SmartInput::attached_glyph(line, cursor, affinity).map_or(line.rtl, |g| g.rtl);
+                    let rtl = SmartInput::caret_direction(&layout, line, cursor, affinity);
                     let flag_x = if rtl { x - px(3.0) } else { x + px(2.0) };
                     window.paint_quad(fill(
                         Bounds::new(point(bounds.origin.x + flag_x, y + px(2.0)), size(px(3.0), px(2.0))),
@@ -2128,8 +2181,10 @@ mod caret_tests {
         // far side of the English word, but the caret stays at the word's end, where the next
         // English letter will appear.
         assert_eq!(x_of(&layout, 8, Affinity::Typed), 50.0);
+        assert!(!SmartInput::caret_direction(&layout, &layout.lines[0], 8, Affinity::Typed));
         // Moving with the arrows, the same offset is the space's own edge.
         assert_eq!(x_of(&layout, 8, Affinity::Before), 20.0);
+        assert!(SmartInput::caret_direction(&layout, &layout.lines[0], 8, Affinity::Before));
         // After a letter, typing behaves as `Before`.
         assert_eq!(x_of(&layout, 7, Affinity::Typed), 50.0);
         assert_eq!(x_of(&layout, 4, Affinity::Typed), x_of(&layout, 4, Affinity::Before));
@@ -2191,6 +2246,29 @@ mod tests {
         // Emoji sequences go as a whole, skin tone and ZWJ included.
         let e = "hi 👩🏽‍💻";
         assert_eq!(backspace_start(e, e.len()), 3);
+    }
+
+    #[test]
+    fn software_keyboard_deletions_match_the_hardware_keys() {
+        use super::ime_deletion;
+        for cluster in ["1️⃣", "👨‍👩‍👧", "👩🏽‍💻", "🇮🇱", "क्ष"] {
+            let line = format!("שלום{cluster}ok");
+            let start = "שלום".len();
+            let end = start + cluster.len();
+            let last = line[..end].char_indices().next_back().unwrap().0;
+            assert_eq!(ime_deletion(&line, last..end, end), start..end);
+            assert_eq!(
+                ime_deletion(
+                    &line,
+                    start..start + cluster.chars().next().unwrap().len_utf8(),
+                    start
+                ),
+                start..end
+            );
+        }
+        let text = "بَّ";
+        let mark = text.char_indices().next_back().unwrap().0;
+        assert_eq!(ime_deletion(text, mark..text.len(), text.len()), mark..text.len());
     }
 
     #[test]

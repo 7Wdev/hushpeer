@@ -427,6 +427,9 @@ pub fn is_cluster_extender(c: char) -> bool {
 
 /// Start offsets of the units of `text`, ascending. Emoji sequences are always one unit.
 fn unit_starts(text: &str, word_units: bool) -> Vec<usize> {
+    if !word_units {
+        return hushpeer_core::edit_units::graphemes(text).map(|(i, _)| i).collect();
+    }
     let emoji = emoji_spans(text);
     let in_emoji = |b: usize| emoji.iter().any(|(r, _)| r.start < b && b < r.end);
     let mut starts = Vec::new();
@@ -437,12 +440,10 @@ fn unit_starts(text: &str, word_units: bool) -> Vec<usize> {
             Some(p) => {
                 if in_emoji(b) {
                     false
-                } else if word_units {
+                } else {
                     // A word starts after whitespace; an emoji is a word of its own.
                     (p.is_whitespace() && !c.is_whitespace())
                         || emoji.iter().any(|(r, _)| r.start == b || r.end == b)
-                } else {
-                    !is_cluster_extender(c)
                 }
             }
         };

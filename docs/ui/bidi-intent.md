@@ -1,5 +1,8 @@
 # Writing-direction intent for mixed-language text
 
+The [December editing and model update](mixed-edit-disclosure.md) covers symbol insertion,
+grapheme editing, IME composition, undo affinity and the learned quotation feature.
+
 Status: built 2026-11-30 (UI session, owner request). Code: `crates/hushpeer-core/src/bidi_intent.rs`,
 corpus and trainer `crates/hushpeer-core/src/intent_corpus.rs`, display in
 `crates/hushpeer-ui/src/{bidi,paragraph,fx_text,smart_input}.rs`. Verified on Linux (unit tests,
@@ -420,6 +423,5 @@ message.
   own direction for the first words.
 - On touch devices there is no direction shortcut yet, so the person's model learns only from
   sent messages there.
-- The composer cannot know the keyboard's language, so after spaces typed at a run boundary the
-  caret assumes the run continues; the first letter typed in the other direction appears on the
-  far side and the caret follows it.
+- When the platform reports a keyboard layout change, the caret after trailing spaces follows
+  the new typing direction. Unknown layouts fall back to the most recently typed letter.

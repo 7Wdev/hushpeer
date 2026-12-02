@@ -24,12 +24,13 @@
 //! as a paragraph of its own (recursively, so islands nest).
 
 use crate::bidi_intent::{
-    Isolated, TokenKind, is_ltr_function, is_rtl_function, isolate_line_framed, normalize_rtl, pin_levels,
+    Isolated, MAX_PINNED_LEVEL, TokenKind, is_decimal_digit, is_ltr_function, is_rtl_function, isolate_line_framed, normalize_rtl, pin_levels,
     strong_direction, word_tokens,
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 const LRI: char = '\u{2066}';
 const RLI: char = '\u{2067}';
@@ -309,7 +310,12 @@ pub fn adjust_islands(islands: &mut Vec<Island>, text: &str, replaced: Range<usi
             && text.is_char_boundary(i.range.end)
             // Something that reads another way is still inside: letters of the other direction,
             // or digits (a number typed in the island's language).
-            && text[i.range.clone()].chars().any(|c| strong_direction(c) == Some(!i.rtl) || c.is_numeric())
+            && {
+                let inside = &text[i.range.clone()];
+                inside.chars().any(|c| strong_direction(c) == Some(!i.rtl) || c.is_numeric())
+                    || (numeric_gap(&text[..i.range.start], &text[i.range.end..]) && inside.chars().all(word_part))
+                    || crate::edit_units::graphemes(inside).any(|(_, g)| crate::edit_units::is_symbol_gesture(g))
+            }
     });
 }
 
@@ -487,17 +493,19 @@ pub fn caret_spot(text: &str, paragraph_rtl: bool, islands: &[Island], memory: O
         return None;
     }
     let (lo, hi) = paragraph_bounds(text, at);
-    let is_mark = crate::bidi_intent::is_combining_mark;
-    let anchor = if before {
-        let start = text[lo..at].char_indices().rev().find(|&(_, c)| !is_mark(c)).map(|(i, _)| lo + i)?;
-        start..at
-    } else {
-        let mut chars = text[at..hi].char_indices();
-        chars.next()?;
-        let end = chars.find(|&(_, c)| !is_mark(c)).map_or(hi, |(i, _)| at + i);
-        at..end
-    };
     let paragraph = &text[lo..hi];
+    let local = at - lo;
+    // An IME can supply a scalar boundary inside an extended grapheme. Such an
+    // offset has no independently drawable edge for the predictor to attach to.
+    let anchor = if before {
+        let start = crate::edit_units::previous_cluster(paragraph, local);
+        if start == local || crate::edit_units::next_cluster(paragraph, start) != local { return None; }
+        lo + start..at
+    } else {
+        let end = crate::edit_units::next_cluster(paragraph, local);
+        if end == local || crate::edit_units::previous_cluster(paragraph, end) != local { return None; }
+        at..lo + end
+    };
     let display = display_line_with(paragraph, paragraph_rtl, &local_islands(islands, lo, hi), memory);
     let rtl = display.level_at(anchor.start - lo).map_or(paragraph_rtl, |l| l % 2 == 1);
     Some(CaretSpot { anchor, right: if before { !rtl } else { rtl } })
@@ -550,6 +558,181 @@ pub fn appears_at(text: &str, paragraph_rtl: bool, islands: &[Island], memory: O
         }
 }
 
+/// Required (post-edit logical byte, post-edit visual rank) for each old scalar.
+/// Offsets are local to the paragraph. Equal digits still have distinct identities.
+fn survivor_ranks(
+    old: &str, rtl: bool, islands: &[Island], memory: Option<&PhraseMemory>,
+    anchor: Range<usize>, right: bool, offset: usize, typed: &str,
+) -> Option<Vec<(usize, usize)>> {
+    let order = screen_order(old, rtl, islands, memory);
+    if order.len() != old.chars().count() { return None; }
+    let ranks = old[anchor.clone()].char_indices().map(|(i, _)| order[&(anchor.start + i)]);
+    let gap = if right { ranks.max()? + 1 } else { ranks.min()? };
+    let added = typed.chars().count();
+    Some(order.into_iter().map(|(byte, rank)| {
+        (if byte < offset { byte } else { byte + typed.len() },
+         if rank < gap { rank } else { rank + added })
+    }).collect())
+}
+
+fn matches_ranks(order: &HashMap<usize, usize>, expected: &[(usize, usize)], added: usize) -> bool {
+    order.len() == expected.len() + added && expected.iter().all(|(byte, rank)| order.get(byte) == Some(rank))
+}
+
+/// Insert a symbol at the visual gap indicated by the old caret. Only accept a
+/// repair if erasing the inserted ranks from its layout recovers the entire old
+/// visual permutation. This rejects repairs that move a different word or number.
+#[allow(clippy::too_many_arguments)]
+fn place_symbol(
+    before: &str,
+    after: &str,
+    at: usize,
+    typed: &str,
+    rtl: (bool, bool),
+    original: &[Island],
+    adjusted: &[Island],
+    spot: &CaretSpot,
+    trailing: bool,
+    memory: Option<&PhraseMemory>,
+) -> Option<Vec<Island>> {
+    let (lo, hi) = paragraph_bounds(before, at);
+    let old = &before[lo..hi];
+    let line = &after[lo..hi + typed.len()];
+    let offset = at - lo;
+    if crate::edit_units::next_cluster(line, offset) != offset + typed.len()
+        || crate::edit_units::previous_cluster(line, offset + typed.len()) != offset
+    {
+        return None; // The gesture joined an existing cluster.
+    }
+    let anchor = &before[spot.anchor.clone()];
+    let dir = if trailing { !spot.right } else { spot.right };
+    let base = anchor.chars().next()?;
+    if strong_direction(base).is_none() && !base.is_numeric() && !crate::edit_units::is_symbol_gesture(anchor)
+    {
+        return None;
+    }
+    let expected = survivor_ranks(old, rtl.0, &local_islands(original, lo, hi), memory,
+        spot.anchor.start - lo..spot.anchor.end - lo, spot.right, offset, typed)?;
+    let added = typed.chars().count();
+    let fits = |set: &[Island]| {
+        let order = screen_order(line, rtl.1, &local_islands(set, lo, hi + typed.len()), memory);
+        matches_ranks(&order, &expected, added)
+    };
+    if fits(adjusted) {
+        return None;
+    }
+
+    // Extend the innermost adjoining phrase, or bind the symbol to the word it
+    // touched. Try the shortest span first and never displace a crossing island.
+    let mut candidates: Vec<(Range<usize>, Option<usize>)> = adjusted
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.rtl == dir)
+        .filter_map(|(k, i)| {
+            if trailing && i.range.end == at {
+                Some((i.range.start..at + typed.len(), Some(k)))
+            } else if !trailing && i.range.start == at + typed.len() {
+                Some((at..i.range.end, Some(k)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let word = |c: char| {
+        strong_direction(c) == Some(dir) || c.is_numeric() || crate::bidi_intent::is_combining_mark(c)
+    };
+    if !crate::edit_units::is_symbol_gesture(anchor) {
+        let scope = if trailing {
+            let start = before[lo..at].trim_end_matches(word).len() + lo;
+            start..at + typed.len()
+        } else {
+            let end = hi - before[at..hi].trim_start_matches(word).len();
+            at..end + typed.len()
+        };
+        candidates.push((scope, None));
+    }
+    candidates.sort_by_key(|(range, _)| range.len());
+    for (range, extend) in candidates {
+        let mut trial = adjusted.to_vec();
+        if let Some(k) = extend {
+            trial[k].range = range;
+        } else {
+            trial.push(Island { range, rtl: dir });
+        }
+        if well_formed(after, &trial).len() == trial.len() && fits(&trial) {
+            return Some(trial);
+        }
+    }
+    None
+}
+
+fn word_part(c: char) -> bool {
+    matches!(c.general_category_group(), GeneralCategoryGroup::Letter | GeneralCategoryGroup::Mark)
+        || matches!(c, '\u{200c}' | '\u{200d}')
+}
+
+fn numeric_insertion_word(text: &str) -> bool {
+    let stem = text.trim_end_matches(is_decimal_digit);
+    !stem.is_empty() && stem.chars().all(word_part)
+}
+
+/// A separator belongs to the number only when a digit touches its other side.
+fn numeric_gap(left: &str, right: &str) -> bool {
+    let separator = |c| matches!(c, '.' | ',' | ':' | '/' | '-' | '\'' | '’' | '٫' | '٬' | '\u{a0}' | '\u{202f}');
+    let mut before = left.chars().rev();
+    let mut after = right.chars();
+    let (Some(a), Some(b)) = (before.next(), after.next()) else { return false; };
+    (is_decimal_digit(a) && (is_decimal_digit(b) || (separator(b) && after.next().is_some_and(is_decimal_digit))))
+        || (is_decimal_digit(b) && separator(a) && before.next().is_some_and(is_decimal_digit))
+}
+
+/// The word being inserted or extended between the parts of a number. The
+/// range is empty when a new word is started. Offsets are logical UTF-8 bytes.
+fn split_number_word(text: &str, at: usize) -> Option<Range<usize>> {
+    let left = text[..at].trim_end_matches(word_part);
+    let right = text[at..].trim_start_matches(word_part);
+    numeric_gap(left, right).then_some(left.len()..text.len() - right.len())
+}
+
+/// A selection wholly inside a number can be replaced by a word at the same gap.
+pub fn replaces_inner_digits(text: &str, range: &Range<usize>, replacement: &str) -> bool {
+    !range.is_empty() && numeric_insertion_word(replacement)
+        && text.get(range.clone()).is_some_and(|s| s.chars().all(is_decimal_digit))
+        && numeric_gap(&text[..range.start], &text[range.end..])
+}
+
+/// Preserve the old visual gap even when a letter changes a weak number into
+/// several directional runs. Record an attachment only when projecting a
+/// proposed layout onto the old scalars reproduces their entire visual order.
+#[allow(clippy::too_many_arguments)]
+fn place_in_number(
+    before: &str, after: &str, at: usize, typed: &str, rtl: (bool, bool),
+    original: &[Island], proposed: &[Island], trailing: bool, memory: Option<&PhraseMemory>,
+    word: Range<usize>,
+) -> Option<Vec<Island>> {
+    let spot = caret_spot(before, rtl.0, original, memory, at, trailing)?;
+    let (lo, hi) = paragraph_bounds(before, at);
+    let expected = survivor_ranks(&before[lo..hi], rtl.0, &local_islands(original, lo, hi), memory,
+        spot.anchor.start - lo..spot.anchor.end - lo, spot.right, at - lo, typed)?;
+    let end = hi + typed.len();
+    let added = typed.chars().count();
+    let fits = |set: &[Island]| matches_ranks(
+        &screen_order(&after[lo..end], rtl.1, &local_islands(set, lo, end), memory), &expected, added,
+    );
+    if fits(proposed) { return None; }
+    let mut base = original.to_vec();
+    adjust_islands(&mut base, after, at..at, typed.len());
+    if base != proposed && fits(&base) { return Some(base); }
+    let inner = word.start..word.end + typed.len();
+    let word_rtl = after[inner.clone()].chars().find_map(strong_direction)?;
+    // Record just the edited word. Its two untouched numeric neighbours supply
+    // its original embedding level when the paragraph is next drawn.
+    let mut anchored = base.clone();
+    anchored.retain(|i| !(inner.start <= i.range.start && i.range.end <= inner.end));
+    anchored.push(Island { range: inner.clone(), rtl: word_rtl });
+    (well_formed(after, &anchored).len() == anchored.len() && fits(&anchored)).then_some(anchored)
+}
+
 /// The islands after `typed` is typed at `at`, as the composer types it.
 ///
 /// 1. Typing inside a phrase of the other direction makes it an island
@@ -572,10 +755,34 @@ pub fn islands_after_typing(
     caret_before: bool,
     memory: Option<&PhraseMemory>,
 ) -> Vec<Island> {
+    let proposed = typing_layout(before, after, islands, at, typed, paragraph_rtl, typing_rtl, caret_before, memory);
+    if numeric_insertion_word(typed)
+        && let Some(word) = split_number_word(before, at)
+        && let Some(repaired) = place_in_number(before, after, at, typed, paragraph_rtl, islands, &proposed,
+            caret_before, memory, word)
+    {
+        return repaired;
+    }
+    proposed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn typing_layout(
+    before: &str, after: &str, islands: &[Island], at: usize, typed: &str, paragraph_rtl: (bool, bool),
+    typing_rtl: Option<bool>, caret_before: bool, memory: Option<&PhraseMemory>,
+) -> Vec<Island> {
     let inserted = at..at + typed.len();
     let mut adjusted: Vec<Island> = islands.to_vec();
     adjusted.extend(insertion_island(before, at, typed, paragraph_rtl.0, islands));
     adjust_islands(&mut adjusted, after, at..at, typed.len());
+    if typed.is_empty() || typed.contains('\n') {
+        return adjusted;
+    }
+    if crate::edit_units::is_symbol_gesture(typed) {
+        let repair = caret_spot(before, paragraph_rtl.0, islands, memory, at, caret_before)
+            .and_then(|spot| place_symbol(before, after, at, typed, paragraph_rtl, islands, &adjusted, &spot, caret_before, memory));
+        return repair.unwrap_or(adjusted);
+    }
     let mut proposed = adjusted.clone();
     if !typed.chars().any(|c| strong_direction(c).is_some())
         && let Some(rtl) = typing_rtl
@@ -659,8 +866,8 @@ pub fn islands_after_typing(
 /// where nothing else says. Every run's level is pinned, for every text engine.
 pub fn display_line_with(text: &str, rtl: bool, islands: &[Island], memory: Option<&PhraseMemory>) -> Isolated {
     let all = line_islands(text, rtl, islands, memory);
-    let isolated = isolate_with_islands(text, rtl, &all);
-    pin_levels(text, rtl, isolated)
+    numeric_word_layout(text, rtl, &all)
+        .unwrap_or_else(|| pin_levels(text, rtl, isolate_islands(text, rtl, &all, false)))
 }
 
 /// Every island of a line: `islands`, the isolates the text carries, and those inferred where
@@ -681,7 +888,97 @@ pub fn line_islands(text: &str, rtl: bool, islands: &[Island], memory: Option<&P
 /// its direction; inside, each is laid out as a paragraph of its own direction, in an isolate.
 /// Islands that carry their own controls in `text` get no second isolate.
 pub fn isolate_with_islands(text: &str, rtl: bool, islands: &[Island]) -> Isolated {
-    isolate_islands(text, rtl, islands, false)
+    numeric_word_layout(text, rtl, islands).unwrap_or_else(|| isolate_islands(text, rtl, islands, false))
+}
+
+/// Resolve the pre-existing numbers and their surrounding text first, then
+/// put each explicitly attached word into the digit run at its logical gap.
+/// UAX #9 reorders a deeper run as a unit inside its parent. Keeping the old
+/// levels therefore keeps both numeric halves in their original visual order,
+/// even for RTL digits (N'Ko/Adlam) or an Arabic-Indic number inside Latin text.
+fn numeric_word_layout(text: &str, rtl: bool, islands: &[Island]) -> Option<Isolated> {
+    use crate::bidi_intent::{Unit, pin_units, resolved_units};
+    struct Word {
+        original: Range<usize>,
+        content: Range<usize>,
+        gap: usize,
+        rtl: bool,
+    }
+    let mut words: Vec<Word> = Vec::new();
+    for island in islands {
+        let inside = text.get(island.range.clone())?;
+        let mut original = island.range.clone();
+        if island_has_controls(text, &original) {
+            if !text[original.end..].starts_with(PDI) { continue; }
+            original.start -= LRI.len_utf8();
+            original.end += PDI.len_utf8();
+        }
+        if !numeric_gap(&text[..original.start], &text[original.end..])
+            || !numeric_insertion_word(inside) || inside.chars().find_map(strong_direction) != Some(island.rtl)
+        {
+            continue;
+        }
+        words.push(Word { original, content: island.range.clone(), gap: 0, rtl: island.rtl });
+    }
+    if words.is_empty() { return None; }
+    words.sort_by_key(|w| w.original.start);
+    words.dedup_by(|a,b| a.original == b.original);
+    let mut skeleton = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for word in &mut words {
+        skeleton.push_str(text.get(cursor..word.original.start)?);
+        word.gap = skeleton.len();
+        cursor = word.original.end;
+    }
+    skeleton.push_str(&text[cursor..]);
+    let project = |offset: usize| {
+        let n = words.partition_point(|w| w.original.start <= offset);
+        if n == 0 { offset } else {
+            let w = &words[n - 1];
+            w.gap + offset.saturating_sub(w.original.end)
+        }
+    };
+    let others: Vec<_> = islands.iter().filter_map(|i| {
+        let range = project(i.range.start)..project(i.range.end);
+        (!range.is_empty()).then_some(Island { range, rtl: i.rtl })
+    }).collect();
+    let isolated = isolate_islands(&skeleton, rtl, &others, false);
+    let original_units = resolved_units(&isolated, rtl)?;
+    let mut units = Vec::with_capacity(original_units.len());
+    let mut words = words.iter().peekable();
+    let mut shift = 0;
+    let mut preceding_level = None;
+    for mut unit in original_units {
+        if unit.content.is_some() && let Some(w) = words.next_if(|w| w.gap == unit.logical) {
+            // Use the next higher level of the word's parity. The digit's own
+            // level determines which way the two halves flank the insertion.
+            let parent = unit.level.min(preceding_level.unwrap_or(unit.level));
+            let level = parent + if (parent % 2 == 1) == w.rtl { 2 } else { 1 };
+            if level > MAX_PINNED_LEVEL { return None; }
+            // A separator may resolve deeper than its digits. Bound the new
+            // run at their common level so it cannot merge with the separator.
+            units.push(Unit { logical: w.original.start, content: None, level: parent });
+            let base = unicode_bidi::Level::new(u8::from(w.rtl)).ok()?;
+            let inner = unicode_bidi::BidiInfo::new(&text[w.content.clone()], Some(base));
+            for (i, c) in text[w.original.clone()].char_indices() {
+                let logical = w.original.start + i;
+                // Digits subsequently typed as part of the word follow its
+                // reading direction, while keeping their own internal order.
+                let depth = if w.content.contains(&logical) {
+                    inner.levels.get(logical - w.content.start)?.number() - base.number()
+                } else { 0 };
+                let level = level.checked_add(depth).filter(|n| *n <= MAX_PINNED_LEVEL)?;
+                units.push(Unit { logical, content: Some(c), level });
+            }
+            units.push(Unit { logical: w.original.end, content: None, level: parent });
+            shift += w.original.len();
+        }
+        if unit.content.is_some() { preceding_level = Some(unit.level); }
+        unit.logical += shift;
+        units.push(unit);
+    }
+    if words.peek().is_some() { return None; }
+    Some(pin_units(text, rtl, &units))
 }
 
 /// [`isolate_with_islands`]; `inside` an island, only letters frame a word: the island's
@@ -996,6 +1293,67 @@ pub fn inferred_islands(text: &str, rtl: bool, memory: Option<&PhraseMemory>) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn symbols_follow_the_chosen_word_edge_without_reordering_survivors() {
+        let mut fixed = 0;
+        let mut total = 0;
+        for (text, word, rtl) in [
+            ("כתבו כאן hello עכשיו", "hello", true),
+            ("اكتب هنا hello الآن", "hello", true),
+            ("please type שָׁלוֹם here", "שָׁלוֹם", false),
+            ("please type عَرَبِيّ here", "عَرَبِيّ", false),
+        ] {
+            let start = text.find(word).unwrap();
+            for trailing in [false, true] {
+                let at = if trailing { start + word.len() } else { start };
+                for symbol in ["🙂", "👩🏽‍💻", "🇮🇱", "1️⃣", "∞", "⚙️", "€"] {
+                    let mut after = text.to_owned();
+                    after.insert_str(at, symbol);
+                    let old = screen_order(text, rtl, &[], None);
+                    let spot = caret_spot(text, rtl, &[], None, at, trailing).unwrap();
+                    let ranks = text[spot.anchor.clone()]
+                        .char_indices()
+                        .map(|(i, _)| old[&(spot.anchor.start + i)]);
+                    let gap = if spot.right {
+                        ranks.max().unwrap() + 1
+                    } else {
+                        ranks.min().unwrap()
+                    };
+                    let count = symbol.chars().count();
+                    let expected = |set: &[Island]| {
+                        let order = screen_order(&after, rtl, set, None);
+                        old.iter().all(|(&i, &rank)| {
+                            let key = if i >= at { i + symbol.len() } else { i };
+                            order[&key] == if rank >= gap { rank + count } else { rank }
+                        })
+                    };
+                    fixed += usize::from(!expected(&[]));
+                    let islands = islands_after_typing(
+                        text,
+                        &after,
+                        &[],
+                        at,
+                        symbol,
+                        (rtl, rtl),
+                        Some(rtl),
+                        trailing,
+                        None,
+                    );
+                    assert!(expected(&islands), "{text:?} {trailing} {symbol} {islands:?}");
+                    let (bare, restored) = extract(&serialize(&after, &islands));
+                    assert_eq!(bare, after);
+                    assert!(expected(&restored));
+                    // A later unrelated edit keeps the newly attached symbol in its phrase.
+                    let mut updated = islands.clone();
+                    adjust_islands(&mut updated, &format!("{after}."), after.len()..after.len(), 1);
+                    assert_eq!(updated, islands);
+                    total += 1;
+                }
+            }
+        }
+        println!("{total} symbol gestures, {fixed} corrections to the default layout");
+        assert!(fixed > 0);
+    }
     use super::*;
     use unicode_bidi::{BidiInfo, Level};
 

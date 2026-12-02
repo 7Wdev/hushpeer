@@ -214,7 +214,7 @@ fn strip_with(personal: &Personal, text: &str, prior: f32) -> (String, Option<bo
 /// ("com.apple.keylayout.Arabic") or a Linux layout ("ara", "Hebrew") by name.
 pub fn keyboard_rtl(id: &str, name: &str) -> Option<bool> {
     let both = format!("{id} {name}").to_lowercase();
-    if both.trim().is_empty() || both.contains("unknown") {
+    if [id, name].iter().all(|s| s.trim().is_empty() || s.eq_ignore_ascii_case("unknown")) {
         return None;
     }
     // Windows: the language is the low 10 bits of the layout id's low word.
@@ -225,13 +225,27 @@ pub fn keyboard_rtl(id: &str, name: &str) -> Option<bool> {
         // Central Kurdish.
         return Some(matches!(klid & 0x3FF, 0x01 | 0x0D | 0x20 | 0x29 | 0x3D | 0x59 | 0x5A | 0x63 | 0x65 | 0x80 | 0x8C | 0x92));
     }
+    let layout = id.trim().to_ascii_lowercase();
+    let mut subtags = layout.split(['-', '_']);
+    let language = subtags.next().unwrap_or("");
+    if let Some(script) = subtags.next().filter(|s| s.len() == 4 && s.bytes().all(|c| c.is_ascii_alphabetic())) {
+        match script {
+            "arab" | "hebr" | "syrc" | "thaa" | "nkoo" | "adlm" | "rohg" | "mand" | "samr" => return Some(true),
+            "latn" | "cyrl" | "deva" | "guru" | "beng" | "grek" | "thai" | "hans" | "hant" => return Some(false),
+            _ => {}
+        }
+    }
+    if matches!(language, "ar" | "fa" | "he" | "iw" | "ur" | "ps" | "yi" | "dv" | "ug" | "ckb" | "nqo") {
+        return Some(true);
+    }
     const NAMES: &[&str] = &[
         "arab", "hebrew", "persian", "farsi", "urdu", "pashto", "sorani", "uyghur", "sindhi", "dhivehi", "thaana",
-        "syriac", "yiddish", "dari",
+        "syriac", "yiddish", "dari", "adlam", "n'ko", "n’ko", "rohingya",
     ];
     const CODES: &[&str] = &["ara", "il", "ir", "pk", "af", "syc", "mv", "iq"];
-    let words: Vec<&str> = both.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    Some(NAMES.iter().any(|n| both.contains(n)) || words.iter().any(|w| CODES.contains(w)))
+    // An XKB layout can be named for a country. The region in a language tag
+    // describes where the language is used and cannot determine direction.
+    Some(NAMES.iter().any(|n| both.contains(n)) || CODES.contains(&layout.as_str()) || CODES.contains(&name.trim()))
 }
 
 /// True when `s` contains any right-to-left letter.
@@ -300,6 +314,12 @@ mod tests {
         assert_eq!(keyboard_rtl("us", "English (US)"), Some(false));
         assert_eq!(keyboard_rtl("unknown", "unknown"), None);
         assert_eq!(keyboard_rtl("", ""), None);
+        for id in ["pa-Arab", "ff-Adlm", "nqo", "fa-IR", "he-IL", "az_Arab_IR"] {
+            assert_eq!(keyboard_rtl(id, "unknown"), Some(true), "{id}");
+        }
+        for id in ["en-IL", "en-PK", "az-Latn", "pa-Guru", "sd-Deva"] {
+            assert_eq!(keyboard_rtl(id, ""), Some(false), "{id}");
+        }
     }
 
     #[test]

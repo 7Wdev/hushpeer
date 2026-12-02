@@ -14,6 +14,8 @@ android/build/
 *.aab
 *.ap_
 *.dex
+# Vendored AccessKit 0.7.5 runtime delegate, embedded by the Android platform crate.
+!vendor/gpui-mobile/src/android/accesskit_classes.dex
 local.properties
 
 # iOS / Xcode user state

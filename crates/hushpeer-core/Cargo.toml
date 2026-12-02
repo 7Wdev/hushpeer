@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 unicode-bidi.workspace = true
+unicode-properties.workspace = true
+unicode-segmentation.workspace = true

@@ -30,33 +30,20 @@ use unicode_bidi::{BidiInfo, Level};
 /// `None` for weak and neutral characters (digits, punctuation, marks, spaces, emoji).
 #[inline]
 pub fn strong_direction(c: char) -> Option<bool> {
-    let u = c as u32;
-    match u {
-        // Explicit marks and embeddings.
-        0x200F | 0x202B | 0x202E | 0x2067 => Some(true),
-        0x200E | 0x202A | 0x202D | 0x2066 => Some(false),
-        // Weak or neutral characters inside the right-to-left blocks: Hebrew points, Arabic
-        // marks and digits, Syriac, Thaana and N'Ko marks.
-        0x0591..=0x05C7
-        | 0x0600..=0x0605
-        | 0x060C
-        | 0x0610..=0x061A
-        | 0x064B..=0x066C
-        | 0x0670
-        | 0x06D6..=0x06ED
-        | 0x06F0..=0x06F9
-        | 0x0711
-        | 0x0730..=0x074A
-        | 0x07A6..=0x07B0
-        | 0x07EB..=0x07F3
-        | 0x0816..=0x082D
-        | 0x0859..=0x085B
-        | 0x0898..=0x089F
-        | 0x08CA..=0x08FF => None,
-        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE => Some(true),
-        0x10800..=0x10FFF | 0x1E800..=0x1EFFF => Some(true),
-        _ if c.is_alphabetic() => Some(false),
-        _ => None,
+    use unicode_bidi::{BidiClass, bidi_class};
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
+    match c {
+        // Explicit directional controls also participate in layout.
+        '\u{061c}' | '\u{200f}' | '\u{202b}' | '\u{202e}' | '\u{2067}' => Some(true),
+        '\u{200e}' | '\u{202a}' | '\u{202d}' | '\u{2066}' => Some(false),
+        _ if c.is_ascii_alphabetic() => Some(false),
+        _ if c.is_ascii() || c.general_category_group() != GeneralCategoryGroup::Letter => None,
+        _ => match bidi_class(c) {
+            BidiClass::R | BidiClass::AL => Some(true),
+            BidiClass::L => Some(false),
+            _ => None,
+        },
     }
 }
 
@@ -136,6 +123,11 @@ pub fn needs_complete_marks(word: &str) -> Option<CompleteMarks> {
 }
 
 #[inline]
+pub(crate) fn is_decimal_digit(c: char) -> bool {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+    c.general_category() == GeneralCategory::DecimalNumber
+}
+
 fn is_any_digit(c: char) -> bool {
     c.is_ascii_digit() || matches!(c as u32, 0x0660..=0x0669 | 0x06F0..=0x06F9) || c.is_numeric()
 }
@@ -209,7 +201,8 @@ fn is_technical(core: &str) -> bool {
         }
     }
     if core.starts_with('#') && chars[1].is_alphanumeric() {
-        return true;
+        // A numbered reference stays with its label ("item #42").
+        return !chars[1..].iter().copied().all(is_decimal_digit);
     }
     if core.contains("::") || core.contains("()") || core.contains("=>") || core.contains("->")
         || core.starts_with('`')
@@ -479,6 +472,8 @@ pub struct Features {
     pub ltr_embedded: f32,
     /// Conversation prior, from recent messages.
     pub prior: f32,
+    /// Direction balance of the surrounding sentence when it contains quoted words.
+    pub quote_frame: f32,
 }
 
 impl Features {
@@ -574,8 +569,51 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
         rtl_digits: f32::from(u8::from(text.chars().any(is_rtl_digit))),
         ltr_embedded,
         prior: prior.clamp(-1.0, 1.0),
+        quote_frame: quote_frame(text, tokens),
     };
     Evidence { rtl_words, ltr_words, features }
+}
+
+/// Quotation delimiters in punctuation tokens count; apostrophes, Hebrew
+/// abbreviations and quotes inside technical tokens do not. A half-written quote
+/// needs two preceding words before it is evidence about the outer sentence.
+fn quote_frame(text: &str, tokens: &[Token]) -> f32 {
+    if !text.contains(['"', '«', '“', '‹']) {
+        return 0.0;
+    }
+    let mut closing = Vec::new();
+    let (mut left, mut right, mut quoted) = (0usize, 0usize, 0usize);
+    for t in tokens {
+        match t.kind {
+            TokenKind::Punct => {
+                for (i, c) in text[t.range.clone()].char_indices() {
+                    if closing.last() == Some(&c) {
+                        closing.pop();
+                    } else if c == '"' && text[..t.range.start + i].ends_with(char::is_alphanumeric) {
+                        // Inch marks and abbreviated words do not open a quotation.
+                        continue;
+                    } else if let Some(end) = match c {
+                        '"' => Some('"'),
+                        '«' => Some('»'),
+                        '“' => Some('”'),
+                        '‹' => Some('›'),
+                        _ => None,
+                    } {
+                        closing.push(end);
+                    }
+                }
+            }
+            TokenKind::RtlWord | TokenKind::LtrWord if !closing.is_empty() => quoted += 1,
+            TokenKind::RtlWord => right += 1,
+            TokenKind::LtrWord => left += 1,
+            _ => {}
+        }
+    }
+    let outer = left + right;
+    if quoted == 0 || outer == 0 || (!closing.is_empty() && outer < 2) {
+        return 0.0;
+    }
+    (right as f32 - left as f32) / outer as f32
 }
 
 /// Logistic model over [`Features`]: `p(rtl) = sigmoid(bias + weights · features)`.
@@ -588,10 +626,15 @@ pub struct Model {
 impl Model {
     pub fn probability_rtl(&self, f: &Features) -> f32 {
         let x = f.as_array();
-        let z = self.bias + self.weights.iter().zip(x).map(|(w, v)| w * v).sum::<f32>();
+        let z = self.bias + self.weights.iter().zip(x).map(|(w, v)| w * v).sum::<f32>()
+            + QUOTE_WEIGHT * f.quote_frame;
         1.0 / (1.0 + (-z).exp())
     }
 }
+
+// Fitted residual on the frozen base model; older on-device adjustments retain
+// their ten original coordinates and storage format.
+const QUOTE_WEIGHT: f32 = 17.8042;
 
 /// Trained weights (`cargo test -p hushpeer-core --release -- --ignored train_intent_model
 /// --nocapture` prints them; see `intent_corpus.rs`).
@@ -641,11 +684,9 @@ pub fn paragraph_intent_with(model: &Model, text: &str, prior: f32) -> Paragraph
     let ev = evidence(text, &tokens, prior);
     match (ev.rtl_words, ev.ltr_words) {
         (0, 0) => {
-            // No words: a strong letter inside a link or mention, else the prior.
-            let rtl = match text.chars().find_map(strong_direction) {
-                Some(r) => r,
-                None => prior > 0.0,
-            };
+            // A link, address or mention is an embedded object even when it is
+            // the entire message. Align it with the chat when context exists.
+            let rtl = if prior != 0.0 { prior > 0.0 } else { text.chars().find_map(strong_direction).unwrap_or(false) };
             ParagraphIntent { rtl, p_rtl: if rtl { 1.0 } else { 0.0 }, source: DirectionSource::Prior }
         }
         (_, 0) => ParagraphIntent { rtl: true, p_rtl: 1.0, source: DirectionSource::Uniform },
@@ -656,9 +697,13 @@ pub fn paragraph_intent_with(model: &Model, text: &str, prior: f32) -> Paragraph
             // the other language typed into it are insertions, and do not turn it around while
             // it is being typed. Only a clear takeover (more words of the other language, and
             // the model sure of it) does.
-            let rtl = match established_direction(text, &tokens) {
-                Some(frame) if !other_language_took_over(&tokens, frame, p) => frame,
-                _ => p >= 0.5,
+            let rtl = if ev.features.quote_frame == 0.0
+                && let Some(frame) = established_direction(text, &tokens)
+                && !other_language_took_over(&tokens, frame, p)
+            {
+                frame
+            } else {
+                p >= 0.5
             };
             ParagraphIntent { rtl, p_rtl: p, source: DirectionSource::Model }
         }
@@ -966,7 +1011,13 @@ pub(crate) fn isolate_line_framed(text: &str, rtl: bool, digit_frames: bool) -> 
                 }
                 // A number right after the phrase belongs to it ("iPhone 15", "Windows 11",
                 // "Python 3.12"), as the Unicode algorithm itself would show it.
-                if single_space(last_word + 1) && lone_number(last_word + 2) {
+                // Keep a numbered identifier with its LTR label ("Room 101B").
+                let numbered_id = rtl && tokens.get(last_word + 2).is_some_and(|next| {
+                    let s = &text[next.range.clone()];
+                    next.kind == TokenKind::Technical && s.starts_with(is_decimal_digit)
+                        && s.chars().all(|c| is_decimal_digit(c) || strong_direction(c) == Some(false))
+                });
+                if single_space(last_word + 1) && (lone_number(last_word + 2) || numbered_id) {
                     last_word += 2;
                 }
                 let start = phrase_start.take().unwrap_or(t.range.start);
@@ -1117,7 +1168,7 @@ fn is_explicit_formatting(c: char) -> bool {
 
 /// The deepest level [`display_line`] pins; deeper lines (which the isolates never produce) keep
 /// their isolates.
-const MAX_PINNED_LEVEL: u8 = 60;
+pub(crate) const MAX_PINNED_LEVEL: u8 = 60;
 
 /// One line (no newlines) for display in a paragraph of direction `rtl`, drawn in the same order
 /// by every text engine.
@@ -1141,37 +1192,48 @@ pub fn display_line(text: &str, rtl: bool) -> Isolated {
 /// [`display_line`]'s second half: resolves `isolated` (the isolated form of `text`) and pins
 /// every run's level.
 pub(crate) fn pin_levels(text: &str, rtl: bool, isolated: Isolated) -> Isolated {
-    let para = u8::from(rtl);
-    let para_mark = if rtl { RLM } else { LRM };
+    match resolved_units(&isolated, rtl) {
+        Some(units) => pin_units(text, rtl, &units),
+        None => isolated,
+    }
+}
+
+pub(crate) struct Unit {
+    pub logical: usize,
+    pub content: Option<char>,
+    pub level: u8,
+}
+
+pub(crate) fn resolved_units(isolated: &Isolated, rtl: bool) -> Option<Vec<Unit>> {
     let info = BidiInfo::new(&isolated.text, Some(if rtl { Level::rtl() } else { Level::ltr() }));
     let levels: Vec<u8> = match info.paragraphs.as_slice() {
         [p] => info.reordered_levels(p, p.range.clone()).iter().map(Level::number).collect(),
-        _ => return isolated,
+        _ => return None,
     };
     // Every character of the isolated line in order, with its level: the text's own
     // characters, and the isolates, which are kept as zero-width marks at their level so that
     // runs they separate stay separate.
-    struct Unit {
-        logical: usize,
-        content: Option<char>,
-        level: u8,
-    }
     let mut units: Vec<Unit> = Vec::with_capacity(isolated.text.len());
     let mut ins = isolated.inserts.iter().peekable();
     for (d, c) in isolated.text.char_indices() {
         while ins.peek().is_some_and(|&&(_, start, len)| start + len <= d) {
             ins.next();
         }
-        let level = levels.get(d).copied().unwrap_or(para);
+        let level = levels.get(d).copied()?;
         match ins.peek() {
             Some(&&(logical, start, _)) if start <= d => units.push(Unit { logical, content: None, level }),
             _ => units.push(Unit { logical: isolated.to_logical(d), content: Some(c), level }),
         }
     }
     if units.iter().any(|u| u.level > MAX_PINNED_LEVEL) {
-        return isolated;
+        return None;
     }
+    Some(units)
+}
 
+pub(crate) fn pin_units(text: &str, rtl: bool, units: &[Unit]) -> Isolated {
+    let para = u8::from(rtl);
+    let para_mark = if rtl { RLM } else { LRM };
     if units.iter().all(|u| u.level == para) {
         // One direction: only the paragraph direction may need saying.
         let first = text.chars().find_map(strong_direction);
@@ -1385,6 +1447,38 @@ mod tests {
         // No letters: the prior decides.
         assert!(paragraph_intent("😂😂 10:30", 0.7).rtl);
         assert!(!paragraph_intent("😂😂 10:30", -0.7).rtl);
+    }
+
+    #[test]
+    fn neutral_objects_do_not_vote_as_sentence_words() {
+        for text in ["ހ", "א", "ب", "𞤀"] {
+            assert_eq!(text.chars().find_map(strong_direction), Some(true));
+        }
+        for text in ["𞥑", "߁", "؛", "؟", "١", "€", "🇮🇱", "👩🏽‍💻"] {
+            assert!(text.chars().all(|c| strong_direction(c).is_none()), "{text}");
+        }
+        for text in ["https://example.com", "@נועה", "𞥑 ١ ₪ 👩🏽‍💻", "؟"] {
+            assert!(paragraph_intent(text, 0.8).rtl, "{text}");
+            assert!(!paragraph_intent(text, -0.8).rtl, "{text}");
+        }
+        assert!(paragraph_intent("@נועה", 0.0).rtl);
+    }
+
+    #[test]
+    fn quotations_need_a_surrounding_sentence() {
+        for s in [
+            "6\" מסך with HDMI",
+            "הוא צה\"ל officer",
+            "«the train just left»",
+            "said “הוא בדרך",
+        ] {
+            assert_eq!(evidence(s, &word_tokens(s), 0.0).features.quote_frame, 0.0, "{s}");
+        }
+        let nested = "היא כתבה «please say “good luck” today»";
+        assert_eq!(
+            evidence(nested, &word_tokens(nested), 0.0).features.quote_frame,
+            1.0
+        );
     }
 
     #[test]

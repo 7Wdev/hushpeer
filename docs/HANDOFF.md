@@ -1,5 +1,7 @@
 # Handoff — where Hushpeer stands and how to continue
 
+Composer update of 2026-12-02, integrated with `bdb138a`. Includes the correction for words inserted into numbers. Earlier milestones follow.
+
 Last updated: 2026-12-03 (UI session: round 12 (what is typed appears where the caret is drawn: caret from exact bidi levels, structure chosen so continuing text lands at the caret; 41 264 keystrokes at every caret position, 0 elsewhere) merged into main with the owner's approval; test build 11 handed to the owner. Round 11 (numbers follow the typing language) is in main. Round 9 (every line's bidi levels pinned, Windows-verified, run 46727505419) is in main. Round 8 (sentences no longer turn while typed, on-device direction learning, word keys, upright style chip) is in main; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: Implementor: C3 §6.1 and §6.2 done, including the tap test with the off-anchor check and the router cloak (spec §15.4, uncommitted). Next: §6.3 flooding, §6.4, §6.6, then the latency pass (the tap request latency is one input); the C2 tables go into the C3 report.)
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
@@ -32,6 +34,12 @@ Two roles, normally two separate Claude sessions:
 The human owner relays between the two and makes product decisions. When the implementor asks questions, give them to the orchestrator; paste the orchestrator's answers back.
 
 ## Current state
+
+Inside a mixed-direction draft, inserting letters between digits now checks every surviving character against its original visual order. The Windows tests cover twelve inserted words across nine decimal numeral systems, including N’Ko and Adlam. They check incremental typing, whole words and the message display after serialization. Windows composer input-handler checks also measured glyph-range positions after English, Arabic and Japanese input, including selection replacement and IME preview/commit.
+
+The composer and shared model update is documented in [the editing disclosure](ui/mixed-edit-disclosure.md). The new quotation coefficient fits the existing personal-profile format. The new symbol placement check applies to edits in all platform entry points. The Windows core and UI suites pass. A real Windows composer check exercised IME preview and commit, measured adjacency on the shaped line, restored the caret rectangle through undo, then checked redo and emoji deletion. The full letter/digit stress run checked 41,252 eligible gestures. Grapheme-internal offsets have no drawable edge and are excluded.
+
+The mobile renderer passes the surface configuration required by the locked version of WGPU. The missing Android runtime delegate was restored from the locked `accesskit_android-0.7.5` crate's `classes.dex` (SHA-256 `7927a7b44248ec83f67f9c3e65adaf37c1d5674eb85eb352d3da4a1f2bbbeefd`); its Java source is already vendored with attribution.
 
 - **Design**: complete for a first implementation. Decisions D1–D20 recorded.
 - **M0 (foundation: `hp-wire`, `hp-crypto`, `hp-bench`)**: **complete and accepted** by the orchestrator on 2026-11-29. The orchestrator re-ran the tests, clippy and `hp-bench --check` on the desktop (all pass, same numbers as the report) and read `xwing.rs`, `sig.rs` and `labels.rs`. One hardening item was carried into the M1 brief (temporary copies of lattice private keys). Full results: `docs/reports/M0.md`.
@@ -163,6 +171,10 @@ The human owner relays between the two and makes product decisions. When the imp
   - Verified on Linux: `cargo test -p hushpeer-ui -p hushpeer-core` (13 + 8 pass), clippy shows no findings in the changed files, and headless screenshots of all preview menus, light and dark. Type-checked for Windows: `cargo check -p hushpeer-desktop --target x86_64-pc-windows-msvc` and `cargo check -p gpui-pre-windows --target x86_64-pc-windows-msvc --tests`. **Not run on Windows, macOS or a phone.**
 
 ## Next action
+
+To reproduce the numeric regression, run `cargo test --locked --release -p hushpeer-core --lib words_inserted_into_numbers_keep_both_halves_at_the_caret -- --nocapture`. In the Windows composer, type an Arabic phrase followed by 123456, click between 3 and 4, and enter an English word. Repeat with an Arabic word. Both halves should stay on their original sides.
+
+Try the Windows build with everyday Arabic–English and Hebrew–English drafts. The training and verification commands are in the disclosure. The invention disclosure is a draft for review.
 
 The three sessions run on one machine and talk directly with `SendMessage`: the orchestrator is `orch`, the others are `implementor` and `reference implementor`. If those sessions are gone, start new ones with the prompts below.
 
@@ -314,6 +326,10 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
    - *Next:* hear what builds 3 to 11 show on Windows (folding toolbar, press effect, caret in mixed Arabic/Hebrew + English, wrapping, swipe badge, the matrix pages, and `hushpeer-perf.txt` from `--preview-menu=perf-styled-20`); fix what they reveal. A further speed-up would split the sidebar and timeline into their own cached GPUI views so a scrolled frame stops re-rendering the whole window (not started). Cross-build command: `vendor/gpui-pre-windows/HUSHPEER_PATCH.md`. The UI branch `claude/festive-shannon-hp24yx` was removed after the round 6 merge (see the merge note below if the remote deletion was refused).
 
 ## Open items the next people must know
+
+The numeric tests measure visual ordering and the Windows composer measures shaped bounds on a single line. Native input methods and rendering on the other supported operating systems remain unverified for this change.
+
+The 16 quotation cases and 56 symbol insertions are constructed regression cases. Native-speaker evaluation, soft-wrap intent and native Apple keyboard validation remain open. The full Windows vendor test suite had three sandbox failures in clipboard and Credential Manager tests. All seven DirectWrite layout tests passed.
 
 0. **Real-internet test with a friend's computer: pending (owner, 2026-12-01).** Cross-provider tiers 3/4/5, offline first contact across networks, and real latency can't be measured at home (one router; 4G unusable at the PC). Procedure and package: `docs/testing/friend-internet-test.md`; the implementor builds the package at M4 C3. Until it runs, these stay NOT MEASURED in the M4 report.
 

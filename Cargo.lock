@@ -3996,6 +3996,8 @@ name = "hushpeer-core"
 version = "0.1.0"
 dependencies = [
  "unicode-bidi",
+ "unicode-properties",
+ "unicode-segmentation",
 ]
 
 [[package]]
