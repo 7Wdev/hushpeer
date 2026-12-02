@@ -2349,12 +2349,13 @@ fn render_normal_floating_toolbar(
             .relative()
     };
 
-    // The text sits on the pill's bottom edge, with the line being typed, so a growing pill
-    // reveals earlier lines at its top. The style chip and the emoji button share one centre.
+    // The first line always starts cleanly from the pill's top padding (zero wasted space above
+    // when the pill grows taller for folded tools), while the emoji button and upright style chip
+    // stay anchored at the bottom-right corner.
     let nested_input_pill = div()
         .flex()
         .flex_shrink_0()
-        .items_end()
+        .items_stretch()
         .w(px(pill_w))
         .h(px(bar_h))
         .overflow_hidden()
@@ -2376,10 +2377,18 @@ fn render_normal_floating_toolbar(
         }))
         .child(
             div()
+                .flex()
+                .flex_col()
+                .justify_start()
                 .flex_1()
                 .min_w_0()
+                .h_full()
                 .py(px(9.5))
+                .cursor(CursorStyle::IBeam)
                 .text_color(color(ColorRole::ON_SURFACE))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    this.composer_state.update(cx, |input, cx| input.focus(window, cx));
+                }))
                 .child(app.composer_state.clone()),
         )
         .child(
@@ -2387,6 +2396,8 @@ fn render_normal_floating_toolbar(
                 .flex()
                 .flex_col()
                 .flex_shrink_0()
+                .h_full()
+                .justify_end()
                 .items_center()
                 .when(has_style && float_t > 0.001, |d| d.child(upright_chip))
                 .child(
