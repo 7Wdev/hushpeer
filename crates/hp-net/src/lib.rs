@@ -5,6 +5,7 @@
 
 pub mod dht;
 pub mod hook;
+pub mod invitedht;
 pub mod knock;
 pub mod nat;
 pub mod node;

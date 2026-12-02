@@ -168,6 +168,8 @@ struct Live {
     /// M4 §6.1: when the tags were last given to the internet node, and which.
     last_net_tags_ms: u64,
     net_tags: Vec<[u8; 8]>,
+    /// M4 §6.2: links to this device's anchors (private tags are shown on them only).
+    anchor_links: Vec<u64>,
     /// Conversations whose graph gained messages since the last commit (graph positions are
     /// rewritten from the first one that moved).
     reorder: BTreeMap<[u8; 32], Vec<[u8; 8]>>,
@@ -403,6 +405,7 @@ impl Engine {
             last_diag_ms: 0,
             last_net_tags_ms: 0,
             net_tags: Vec::new(),
+            anchor_links: Vec::new(),
             reorder: BTreeMap::new(),
             last_order: HashMap::new(),
             out: Vec::new(),
@@ -634,12 +637,22 @@ impl Engine {
         let mut cache = Vec::new();
         if let Ok(inv) = account::open_invites(&live.store) {
             for (id, t, _, _) in inv {
+                let kind: i64 = live.store.conn().query_row("SELECT kind FROM invite WHERE invite_id = ?1", [id], |r| r.get(0)).unwrap_or(1);
                 if let Ok(s) = account::invite_bundle_sealed(&live.store, id) {
-                    cache.push((t, hp_net::tagdir::Sealed(s)));
+                    cache.push((t, hp_net::tagdir::Sealed(s), kind != 1));
                 }
             }
         }
         n.send(hp_net::node::NetCmd::SetInviteCache(cache));
+        // M4 §6.2 (inviter): single-use bundles also on the DHT, signed with `invite_dht_key`
+        let mut items = Vec::new();
+        let single: Vec<i64> = live.store.conn().prepare("SELECT invite_id FROM invite WHERE state = 1 AND kind = 1").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
+        for id in single {
+            if let (Ok(signer), Ok(s)) = (account::invite_dht_signer(&live.store, id), account::invite_bundle_sealed(&live.store, id)) {
+                items.extend(hp_net::invitedht::items(&signer, &s));
+            }
+        }
+        n.send(hp_net::node::NetCmd::SetInviteDht(items));
         self.net_poll();
     }
 
@@ -673,8 +686,26 @@ impl Engine {
         // (g) invite bundles are for every opener: a consumed one is carried on for the others
         let outs = live.router.step(RIn::SetSharedTags(shared), now, &mut *self.plat.rng);
         live.handle_router(outs, now, &mut *self.plat.rng);
+        self.set_private_tags();
         // M4: open invites and joins changed, so do their invite knocks
         self.net_sync();
+    }
+
+    /// M4 §6.2, address privacy: a publicly reachable (relay) inviter shows its reusable invite
+    /// tags only to its own anchors, so a requester linked to it directly cannot tell it is the
+    /// inviter; requests reach it through the anchor that holds them.
+    fn set_private_tags(&mut self) {
+        let relay = self.cfg.internet.as_ref().is_some_and(|i| i.relay);
+        let Some(live) = self.live.as_mut() else { return };
+        let tags: Vec<[u8; 8]> = if relay {
+            let ids: Vec<(i64, Vec<u8>)> = live.store.conn().prepare("SELECT invite_id, invite_tag FROM invite WHERE state IN (1, 2) AND kind = 2").and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect())).unwrap_or_default();
+            ids.into_iter().filter_map(|(_, t)| <[u8; 8]>::try_from(t.as_slice()).ok()).collect()
+        } else {
+            Vec::new()
+        };
+        let now = self.plat.clock.now_ms();
+        let outs = live.router.step(RIn::SetPrivateTags { tags, links: live.anchor_links.clone() }, now, &mut *self.plat.rng);
+        live.handle_router(outs, now, &mut *self.plat.rng);
     }
 
     // ---------------------------------------------------------------------------- inputs
@@ -696,6 +727,20 @@ impl Engine {
                     && let Some(live) = self.live.as_mut()
                 {
                     let outs = live.router.step(RIn::SetServedTags(t.0.clone()), now, &mut *self.plat.rng);
+                    live.handle_router(outs, now, &mut *self.plat.rng);
+                }
+                // M4 §6.2: the anchor links changed; private tags follow them
+                if let hp_net::node::NetEvent::AnchorLinks(v) = &e {
+                    if let Some(live) = self.live.as_mut() {
+                        live.anchor_links = v.clone();
+                    }
+                    self.set_private_tags();
+                }
+                // M4 §6.2 (anchor): a revoked invite's held requests are dropped
+                if let hp_net::node::NetEvent::DroppedTags(t) = &e
+                    && let Some(live) = self.live.as_mut()
+                {
+                    let outs = live.router.step(RIn::DropTags(t.0.clone()), now, &mut *self.plat.rng);
                     live.handle_router(outs, now, &mut *self.plat.rng);
                 }
                 // M4 §6.2 (joiner): a bundle fetched from an anchor opens like one from the router
@@ -811,8 +856,13 @@ impl Engine {
             }
             // M4 §6.2 (joiner): invite tags of joins whose bundle is still missing
             let joins: Vec<Vec<u8>> = live.store.conn().prepare("SELECT link_sealed FROM joining WHERE state = 1").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
-            let want: Vec<[u8; 8]> = joins.iter().filter_map(|ls| open_link(&live.store, ls)).map(|l| hp_identity::invite::InviteSecrets::derive(&SecretBytes::from_array(*l.seed.expose_secret())).invite_tag).collect();
+            let links: Vec<_> = joins.iter().filter_map(|ls| open_link(&live.store, ls)).collect();
+            let secs: Vec<_> = links.iter().map(|l| (l.kind, hp_identity::invite::InviteSecrets::derive(&SecretBytes::from_array(*l.seed.expose_secret())))).collect();
+            let want: Vec<[u8; 8]> = secs.iter().map(|(_, s)| s.invite_tag).collect();
             n.send(hp_net::node::NetCmd::FetchInvites(hp_net::tagdir::Tags(want)));
+            // single-use joins also look on the DHT
+            let keys: Vec<[u8; 32]> = secs.iter().filter(|(k, _)| *k == hp_wire::InviteKind::SingleUse).map(|(_, s)| *s.dht_public.as_bytes()).collect();
+            n.send(hp_net::node::NetCmd::FetchInviteDht(keys));
         }
         // diagnostics (HP_NODE_TRACE): every 5 s, per link, why held bundles are not sendable
         if tracing() && (now / 5000) != (live.last_diag_ms / 5000) {

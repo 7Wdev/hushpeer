@@ -86,6 +86,13 @@ pub enum Input {
     /// filter, so senders hand such bundles over by case D; they are not this device's own
     /// (bundles on them are held as relay copies and go on to the client by case D).
     SetServedTags(Vec<[u8; 8]>),
+    /// M4 §6.2, address privacy: tags that enter the interest filter only on `links` (a
+    /// publicly reachable inviter's reusable invite tags, shown only to its own anchors). They
+    /// must also be listen tags (extra tags) for bundles on them to be taken.
+    SetPrivateTags { tags: Vec<[u8; 8]>, links: Vec<LinkId> },
+    /// M4 §6.2 (anchor): a revoked invite. Held relay copies whose first tag is one of these are
+    /// purged (the requests held for it); own bundles are kept.
+    DropTags(Vec<[u8; 8]>),
     /// The contribution level of the policy engine (M3 §5.8).
     SetContribution(Contribution),
     /// A bundle received over the internet oracle (spec §12.6).
@@ -215,6 +222,10 @@ pub struct Router {
     extra: Vec<[u8; 8]>,
     /// M4 §6.1: tags served for anchor clients (interest only).
     served: Vec<[u8; 8]>,
+    /// M4 §6.2: see `Input::SetPrivateTags`; `interest_private` is the filter with them.
+    private: Vec<[u8; 8]>,
+    private_links: Vec<LinkId>,
+    interest_private: BitFilter,
     /// (g) See `Input::SetSharedTags`.
     shared: BTreeSet<[u8; 8]>,
     /// (f) Foreign bundles stored and not yet decided: (eligible at, id).
@@ -279,6 +290,9 @@ impl Router {
             duty_dev: HashMap::new(),
             extra: Vec::new(),
             served: Vec::new(),
+            private: Vec::new(),
+            private_links: Vec::new(),
+            interest_private: BitFilter::new(15),
             shared: BTreeSet::new(),
             arrived: Vec::new(),
             persisted: BTreeMap::new(),
@@ -593,6 +607,7 @@ impl Router {
             let acct: Vec<[u8; 8]> = (0..self.p.listen_epochs).map(|k| tag(&own.tag_key, TagKind::Account, e.saturating_sub(k))).collect();
             tags.retain(|t| !acct.contains(t));
         }
+        tags.retain(|t| !self.private.contains(t));
         let salt = self.salt(period);
         let mut f = BitFilter::new(15);
         for t in &tags {
@@ -600,7 +615,14 @@ impl Router {
                 f.set(p);
             }
         }
+        let mut fp = f.clone();
+        for t in &self.private {
+            for p in positions_with(&salt, t) {
+                fp.set(p);
+            }
+        }
         self.interest = f;
+        self.interest_private = fp;
         self.period = period;
     }
 
@@ -631,6 +653,21 @@ impl Router {
                 self.served = tags;
                 self.period = u64::MAX;
                 self.tick(now_ms, &mut out);
+            }
+            Input::SetPrivateTags { tags, links } => {
+                if tags != self.private || links != self.private_links {
+                    self.private = tags;
+                    self.private_links = links;
+                    self.period = u64::MAX;
+                    self.tick(now_ms, &mut out);
+                }
+            }
+            Input::DropTags(tags) => {
+                let gone: Vec<[u8; 16]> = self.stores.held.iter().filter(|(_, h)| h.from != From::Own && tags.contains(&h.bundle.tags()[0])).map(|(id, _)| *id).collect();
+                for id in gone {
+                    self.stores.remove(&id);
+                    out.push(Output::Event(RouteEvent::Purged { bundle_id: id }));
+                }
             }
             Input::Restore { blob, mailbox } => self.restore(&blob, mailbox, now_ms),
             // M4 §7.2: a re-queue of all held bundles on resuming from Paused was tried and
@@ -925,7 +962,7 @@ impl Router {
     }
 
     fn queue_interest(&mut self, link: LinkId) {
-        let set = self.interest.to_set();
+        let set = if self.private_links.contains(&link) { self.interest_private.to_set() } else { self.interest.to_set() };
         let period = self.period;
         if let Some(k) = self.links.get_mut(&link) {
             k.interest_period = period;

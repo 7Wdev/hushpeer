@@ -757,4 +757,22 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
 - **Engine tests:**
   - `a_reusable_invite_works_while_the_inviter_is_offline`: A caches a reusable invite at R and goes offline. B fetched the bundle in 1.8 s; its request reached A 0.9 s after A came back; contact 6.9 s after that; a message followed.
   - `a_revoked_invite_is_dropped_at_the_anchor`: after revocation, B gets no bundle within 40 s.
-- **Not yet:** the single-use DHT items (`InviteBundleSealed`); the address-privacy rule for a publicly reachable reusable inviter (register `invite_tag` with another relay; tap test §9.2); dropping held requests on revocation (they now expire with the hold); `INVITE_TAG_QUOTA` and N7's eviction (§6.3).
+- **Single-use bundles on the DHT** (`hp-net::invitedht`):
+  - The sealed bundle is cut into pieces of at most `INVITE_DHT_PIECE` = 900 B (HLD §5.3). Each piece is a BEP-44 mutable item under `invite_dht_key` (new `hp_crypto::Ed25519SigningKey`, from `derive_key(INVITE_DHT, seed)`), salt `"0"`, `"1"`, …, `seq` 1, with no header.
+  - The joiner gets all `⌈INVITE_BUNDLE_MAX / 900⌉` = 7 salts at once and joins the pieces up to the first missing one; the bundle's AEAD decides whether they belong together.
+  - **Republishing:** the inviter republishes every `PRESENCE_REPUBLISH` (45 min) while online, a reuse of an existing constant (HLD §5.3 says only "re-published while online"; items lapse about 2 h after the inviter goes away).
+  - **Tests:** the unit test checks the items against `n0_mainline`'s own signer (identical signatures and targets). The `DhtApi` gains `get_mutable_salted`, and the sim DHT keys items by (key, salt).
+  - **Engine test:** with no relay anywhere and A offline, B fetched the bundle from the DHT in 1.8 s; contact through the knock 5.3 s after A came back.
+- **Revocation drops held requests:** the anchor emits `NetEvent::DroppedTags` on `DropBundle`, and the router (`Input::DropTags`) purges held relay copies whose first tag is the invite tag; own bundles are kept. Router test `a_revoked_invite_tag_purges_the_requests_held_for_it`.
+- **Address privacy (publicly reachable inviter):**
+  - A relay normally anchors nowhere. With an open reusable invite it now looks for anchors (other relays; `is_self` excludes itself), registers there only its reusable invite tags, and caches the bundle there.
+  - It never answers `FetchBundle` for a reusable invite itself.
+  - **Gap found by the tap:** a requester may use the inviter as one of its own anchors, since the inviter is a public relay found in the swarm. The router's interest filter then showed the invite tag on that link, so the requester could tell which relay was the inviter.
+  - **Fix:** `Input::SetPrivateTags { tags, links }`. Private tags enter the interest filter only on the given links: the inviter's reusable invite tags, in relay mode, only on its anchor links (`NetEvent::AnchorLinks`). Requests still reach the inviter through the anchor that holds them. Router test `private_tags_are_shown_only_on_their_links`.
+  - **Tap test** (`a_reusable_link_requester_never_sees_the_inviters_address_before_acceptance`): B is anchored at A and R2. From opening the link until acceptance:
+    - 16 of 40 datagrams came from A, all on B's existing anchor link to it;
+    - 0 DHT answers outside the relay swarm contained A's address;
+    - no punch request reached B;
+    - the request reached A in 2.5 s; contact 6.6 s after opening.
+  - **Interpretation, for the owner:** a requester that already uses the inviting relay as its own relay sees that relay's address, but nothing ties it to the invite. The test counts that link as allowed.
+- **Not yet:** `INVITE_TAG_QUOTA` and N7's eviction (§6.3).

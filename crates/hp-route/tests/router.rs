@@ -567,3 +567,44 @@ fn an_anchor_holds_bundles_for_its_clients_tags_and_delivers_them() {
     assert!(s2.transfers.iter().any(|t| t.0 == 0 && t.1 == id && t.2 == Case::D), "the anchor hands it to C by case D");
     assert!(s2.to_session.iter().any(|t| t.0 == 1 && t.1 == id), "C's session receives it");
 }
+
+#[test]
+fn a_revoked_invite_tag_purges_the_requests_held_for_it() {
+    let mut rng = TestRng::seeded(22);
+    let mut a = node(1, vec![]);
+    let mut r = node(2, vec![]);
+    let t = dev_tag(3, T0);
+    r.step(Input::SetServedTags(vec![t]), T0, &mut rng);
+    let x = bundle([t, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 5, 8, 2, T0);
+    let id = *x.bundle_id();
+    a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    contact(&mut [&mut a, &mut r], 1, T0, &mut rng, &|_, _| None);
+    assert!(r.holds(&id), "the anchor holds it");
+    let out = r.step(Input::DropTags(vec![t]), T0 + 1_000, &mut rng);
+    assert!(!r.holds(&id), "purged at the anchor");
+    assert!(out.iter().any(|o| matches!(o, Output::Event(RouteEvent::Purged { bundle_id }) if *bundle_id == id)));
+    a.step(Input::DropTags(vec![t]), T0 + 1_000, &mut rng);
+    assert!(a.holds(&id), "an own bundle is kept");
+}
+
+#[test]
+fn private_tags_are_shown_only_on_their_links() {
+    let mut rng = TestRng::seeded(23);
+    let mut a = node(1, vec![]);
+    let mut b = node(2, vec![]);
+    let mut c = node(3, vec![]);
+    let t = rand_tag(&mut rng);
+    // R (b) is A's anchor: link 1 in the first contact; C is a stranger
+    b.step(Input::SetExtraTags(vec![t]), T0, &mut rng);
+    b.step(Input::SetPrivateTags { tags: vec![t], links: vec![1] }, T0, &mut rng);
+    let x = bundle([t, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 5, 8, 2, T0);
+    let id = *x.bundle_id();
+    c.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    let s = contact(&mut [&mut c, &mut b], 2, T0, &mut rng, &|_, _| None);
+    assert!(!s.transfers.iter().any(|tr| tr.1 == id && tr.2 == Case::D), "a stranger's link does not see the private tag: {:?}", s.transfers);
+    let y = bundle([t, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 5, 8, 2, T0);
+    let id2 = *y.bundle_id();
+    a.step(Input::Own { bundle: y, ack_secret: None }, T0, &mut rng);
+    let s = contact(&mut [&mut a, &mut b], 1, T0 + 1_000, &mut rng, &|_, _| None);
+    assert!(s.transfers.iter().any(|tr| tr.1 == id2 && tr.2 == Case::D), "its own link does: {:?}", s.transfers);
+}
