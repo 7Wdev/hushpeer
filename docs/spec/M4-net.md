@@ -712,3 +712,28 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
   - an IPv6 firewall cannot be punched by tier 3 (the punch goes to IPv4);
   - temporary vs stable IPv6 address choice (the default-route source is used).
 - **C2 fuzz batch** (WSL, nightly libFuzzer, 10 min each, 2026-12-02): `net_msg` 253 841 871 runs and `route_msg` 99 559 441 runs, no crash, no artifacts.
+
+
+## 15. As built (checkpoint C3, in progress)
+
+### 15.1 Test vehicle: full engines on the simulated internet (2026-12-02)
+
+- `hp_net::node::NetFactory` (`ProductionNet` in production) is injected through `hp_node::Platform::internet` (HLD §15). `hp_netsim::SimNetFactory` starts an engine's internet node on a simulated host.
+- `InternetConfig` gains the tests-only `relay` and `pow_bits`.
+- `hp-netsim/tests/app.rs` runs full `hp-node` engines (router, sessions, identity, stores) whose only network is the simulated internet, in real time.
+  - Harness check: a single-use invite opened over the simulated internet, then messages both ways. Contact in 4.8–5.8 s.
+- Linux regression of all `hp-*` crates (WSL, C2 tree): **65 test groups pass, 0 fail.**
+
+### 15.2 Tag delivery and anchor holding (§6.1)
+
+- **Router:** `Input::SetServedTags`. Served tags enter the interest filter, so senders hand such bundles over by case D, but they are not the device's own. The bundles are held as ordinary relay copies and go on to the client by case D. No new store kind is needed: the relay store already holds them.
+  - Test `an_anchor_holds_bundles_for_its_clients_tags_and_delivers_them`.
+  - `Router::own_unlinked_tags()`: the first tags of held own bundles that no link's interest covers.
+- **Labels:** `net/tag` and `net/held`; `hp-net::tagdir` (`IH_tag`, `IH_held`, and `Tags`, whose `Debug` shows only a count).
+- **Client:** `NetCmd::SetMyTags` (the router's listen tags, every 2 s when changed). It registers them with every anchor (`Register` in chunks of `REGISTER_MAX`), and collects every 60 s with `get_peers(IH_held(T))` (≤ 32 lookups) and dials the holders.
+- **Anchor:** `Register` adds tags to its served table (hold `ANCHOR_HOLD_MAX`; a tag served for another client is refused) and answers `Registered`. `NetEvent::ServedTags` goes to the router. It announces `IH_tag(T)` while the client is linked and `IH_held(T)` after it leaves (at once on the client's link-down, then every `RELAY_ANNOUNCE`), and drops expired holds.
+- **Sender:** `NetCmd::SeekTags` (the unlinked tags, every 2 s); `get_peers(IH_tag)` and `get_peers(IH_held)` at most once per tag per 60 s; the addresses found are dialed (any key), and the router hands the bundles over by case D.
+- **Engine tests** (`app.rs`): B anchors at R and goes offline; A sends; B comes back.
+  - A anchored at R: delivered 0.6 s after B came back.
+  - A a relay, so not anchored: A finds R through the tag directory; delivered 0.5 s after B came back.
+- **Not yet:** the per-client quota (`ANCHOR_HOLD_QUOTA`) and per-reserved-tag quota (`INVITE_TAG_QUOTA`, N7 eviction); `IH_held` only for tags that actually hold bundles (today: all served tags of a departed client); `Unregister`.

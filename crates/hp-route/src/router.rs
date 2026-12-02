@@ -82,6 +82,10 @@ pub enum Input {
     /// tag): a consumed one stays in the relay store for the other recipients instead of being
     /// released.
     SetSharedTags(Vec<[u8; 8]>),
+    /// M4 §6.1 (anchor): tags this device serves for its anchor clients. They enter the interest
+    /// filter, so senders hand such bundles over by case D; they are not this device's own
+    /// (bundles on them are held as relay copies and go on to the client by case D).
+    SetServedTags(Vec<[u8; 8]>),
     /// The contribution level of the policy engine (M3 §5.8).
     SetContribution(Contribution),
     /// A bundle received over the internet oracle (spec §12.6).
@@ -209,6 +213,8 @@ pub struct Router {
     links: BTreeMap<LinkId, Link>,
     own: Option<TagSource>,
     extra: Vec<[u8; 8]>,
+    /// M4 §6.1: tags served for anchor clients (interest only).
+    served: Vec<[u8; 8]>,
     /// (g) See `Input::SetSharedTags`.
     shared: BTreeSet<[u8; 8]>,
     /// (f) Foreign bundles stored and not yet decided: (eligible at, id).
@@ -272,6 +278,7 @@ impl Router {
             mine: HashMap::new(),
             duty_dev: HashMap::new(),
             extra: Vec::new(),
+            served: Vec::new(),
             shared: BTreeSet::new(),
             arrived: Vec::new(),
             persisted: BTreeMap::new(),
@@ -414,6 +421,16 @@ impl Router {
     }
 
     /// Links whose peer's interest filter holds any of `tags` (M3 §6.7: a direct link to a device).
+    /// M4 §6.1, sender: the first tag of each held own bundle that no current link's interest
+    /// covers (its recipient is not on a link): the internet node looks up its anchor or holder.
+    pub fn own_unlinked_tags(&self) -> Vec<[u8; 8]> {
+        let mut v: Vec<[u8; 8]> = self.stores.held.values().filter(|h| h.from == From::Own).map(|h| h.bundle.tags()[0]).collect();
+        v.sort();
+        v.dedup();
+        v.retain(|t| self.links_for_tags(&[*t]).is_empty());
+        v
+    }
+
     pub fn links_for_tags(&self, tags: &[[u8; 8]]) -> Vec<LinkId> {
         self.links
             .iter()
@@ -568,6 +585,7 @@ impl Router {
 
     fn rebuild_interest(&mut self, period: u64) {
         let mut tags = self.listen_tags();
+        tags.extend_from_slice(&self.served);
         if self.p.diag_no_account_in_filter
             && let Some(own) = &self.own
         {
@@ -609,6 +627,11 @@ impl Router {
                 self.tick(now_ms, &mut out);
             }
             Input::SetSharedTags(tags) => self.shared = tags.into_iter().collect(),
+            Input::SetServedTags(tags) => {
+                self.served = tags;
+                self.period = u64::MAX;
+                self.tick(now_ms, &mut out);
+            }
             Input::Restore { blob, mailbox } => self.restore(&blob, mailbox, now_ms),
             // M4 §7.2: a re-queue of all held bundles on resuming from Paused was tried and
             // reverted (no measurable gain; the paused-relay test failed 2/8 with it, 1/9 without)

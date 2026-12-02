@@ -44,6 +44,7 @@ pub fn start(o: NodeOptions) -> Result<(CommandSender, EventReceiver), StartErro
         clock: Arc::new(hp_node::power::SystemClock),
         rng: Box::new(hp_link::rng::OsRng),
         net: Arc::new(hp_node::preview::OsNet),
+        internet: Arc::new(hp_node::ProductionNet),
     };
     hp_node::start(cfg, plat)
 }

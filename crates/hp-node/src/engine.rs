@@ -85,6 +85,10 @@ pub struct InternetConfig {
     pub port: u16,
     /// Tests only: the address to publish as reflexive and mapped (no UPnP).
     pub advertise: Option<std::net::SocketAddrV4>,
+    /// Tests only: take the relay role (the probe protocol of M4 §3.4 is not built).
+    pub relay: bool,
+    /// Tests only: the relay proof of work's bits (`None`: `RELAY_POW_BITS`).
+    pub pow_bits: Option<u32>,
 }
 
 /// Platform services (HLD §15), injected.
@@ -97,6 +101,8 @@ pub struct Platform {
     pub rng: Box<dyn CryptoRng + Send>,
     /// The socket hook (M3 spec §5.10): the preview fetcher's every resolution and connection.
     pub net: Arc<dyn crate::preview::Net>,
+    /// M4: how the internet node starts (production: `hp_net::node::ProductionNet`).
+    pub internet: Arc<dyn hp_net::node::NetFactory>,
 }
 
 pub(crate) enum EngineInput {
@@ -157,6 +163,9 @@ struct Live {
     level: Option<api::Contribution>,
     last_policy_ms: u64,
     last_diag_ms: u64,
+    /// M4 §6.1: when the tags were last given to the internet node, and which.
+    last_net_tags_ms: u64,
+    net_tags: Vec<[u8; 8]>,
     /// Conversations whose graph gained messages since the last commit (graph positions are
     /// rewritten from the first one that moved).
     reorder: BTreeMap<[u8; 32], Vec<[u8; 8]>>,
@@ -390,6 +399,8 @@ impl Engine {
             router,
             contacts: BTreeMap::new(),
             last_diag_ms: 0,
+            last_net_tags_ms: 0,
+            net_tags: Vec::new(),
             reorder: BTreeMap::new(),
             last_order: HashMap::new(),
             out: Vec::new(),
@@ -454,10 +465,15 @@ impl Engine {
                         // M4: the internet node attaches its links to the same manager
                         let links = h.clone();
                         let me = self.me.clone();
+                        let factory = self.plat.internet.clone();
                         self.rt.spawn(async move {
                             let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel();
-                            let cfg = hp_net::node::NetConfig { portmap: ic.portmap, bootstrap: ic.bootstrap, port: ic.port, advertise: ic.advertise, ..hp_net::node::NetConfig::new(ic.portmap) };
-                            match hp_net::node::start(cfg, links, etx).await {
+                            let mut cfg = hp_net::node::NetConfig { portmap: ic.portmap, bootstrap: ic.bootstrap, port: ic.port, advertise: ic.advertise, ..hp_net::node::NetConfig::new(ic.portmap) };
+                            cfg.relay = ic.relay;
+                            if let Some(b) = ic.pow_bits {
+                                cfg.pow_bits = b;
+                            }
+                            match factory.start(cfg, links, etx).await {
                                 Ok(n) => {
                                     let _ = me.send(EngineInput::NetReady(n));
                                     while let Some(e) = erx.recv().await {
@@ -662,6 +678,13 @@ impl Engine {
             }
             EngineInput::Net(e) => {
                 trace(format_args!("net: {e:?}"));
+                // M4 §6.1 (anchor): the tags served for clients enter the router's interest
+                if let hp_net::node::NetEvent::ServedTags(t) = &e
+                    && let Some(live) = self.live.as_mut()
+                {
+                    let outs = live.router.step(RIn::SetServedTags(t.0.clone()), now, &mut *self.plat.rng);
+                    live.handle_router(outs, now, &mut *self.plat.rng);
+                }
                 let _ = self.ev.send(Event::NetStage { stage: format!("{e:?}") });
             }
             EngineInput::Tick => self.tick(now),
@@ -751,6 +774,22 @@ impl Engine {
         let Some(live) = self.live.as_mut() else { return };
         let outs = live.router.step(RIn::Tick, now, &mut *self.plat.rng);
         live.handle_router(outs, now, &mut *self.plat.rng);
+        // M4 §6.1: every 2 s, the internet node learns this device's tags (to register with its
+        // anchors and collect from holders) and the tags of own bundles no link takes (to seek)
+        if let Some(n) = &self.net
+            && (now / 2000) != (live.last_net_tags_ms / 2000)
+        {
+            live.last_net_tags_ms = now;
+            let mine = live.router.listen_tags();
+            if mine != live.net_tags {
+                live.net_tags = mine.clone();
+                n.send(hp_net::node::NetCmd::SetMyTags(hp_net::tagdir::Tags(mine)));
+            }
+            let seek = live.router.own_unlinked_tags();
+            if !seek.is_empty() {
+                n.send(hp_net::node::NetCmd::SeekTags(hp_net::tagdir::Tags(seek)));
+            }
+        }
         // diagnostics (HP_NODE_TRACE): every 5 s, per link, why held bundles are not sendable
         if tracing() && (now / 5000) != (live.last_diag_ms / 5000) {
             live.last_diag_ms = now;

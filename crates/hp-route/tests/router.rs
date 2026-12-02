@@ -544,3 +544,26 @@ fn copies_refused_by_a_paused_peer_come_back_at_its_next_summary() {
 fn a_paused_peer_is_offered_nothing_foreign() {
     assert_eq!(paused_peer_run(true), (0, 8, 0, 8));
 }
+
+/// M4 §6.1: an anchor R serves its client C's device tag. A sender A hands a bundle for C to R
+/// by case D (R's interest holds the served tag); R holds it as a relay copy (not delivered to
+/// R's own session) and hands it to C by case D, where it reaches C's session.
+#[test]
+fn an_anchor_holds_bundles_for_its_clients_tags_and_delivers_them() {
+    let mut rng = TestRng::seeded(21);
+    let mut a = node(1, vec![]);
+    let mut r = node(2, vec![]);
+    let mut c = node(3, vec![]);
+    let t3 = dev_tag(3, T0);
+    r.step(Input::SetServedTags(vec![t3]), T0, &mut rng);
+    let x = bundle([t3, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 5, 8, 2, T0);
+    let id = *x.bundle_id();
+    a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    let s1 = contact(&mut [&mut a, &mut r], 1, T0, &mut rng, &|_, _| None);
+    assert!(s1.transfers.iter().any(|t| t.0 == 0 && t.1 == id && t.2 == Case::D), "A hands it to the anchor by case D: {:?}", s1.transfers);
+    assert!(s1.to_session.is_empty(), "the anchor does not take it for itself");
+    assert!(r.holds(&id), "the anchor holds it");
+    let s2 = contact(&mut [&mut r, &mut c], 2, T0 + 5_000, &mut rng, &|_, _| None);
+    assert!(s2.transfers.iter().any(|t| t.0 == 0 && t.1 == id && t.2 == Case::D), "the anchor hands it to C by case D");
+    assert!(s2.to_session.iter().any(|t| t.0 == 1 && t.1 == id), "C's session receives it");
+}

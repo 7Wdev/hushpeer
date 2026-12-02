@@ -80,6 +80,7 @@ fn node(dir: &Path, i: usize, crash: Option<CrashAt>) -> Node {
         clock: Arc::new(SystemClock),
         rng: Box::new(hp_link::rng::OsRng),
         net: Arc::new(hp_node::preview::OsNet),
+        internet: Arc::new(hp_node::ProductionNet),
     };
     let (tx, rx) = start(cfg, plat).expect("start");
     let mut n = Node { tx, rx };
