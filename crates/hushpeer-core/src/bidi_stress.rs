@@ -21,6 +21,77 @@ use crate::bidi_islands::{
 use std::collections::HashMap;
 use unicode_bidi::{BidiInfo, Level};
 
+#[test]
+fn words_inserted_into_numbers_keep_both_halves_at_the_caret() {
+    use crate::bidi_islands::{extract, serialize};
+    let mut checked = 0;
+    let mut failures = Vec::new();
+    for (template, rtl) in [
+        ("تجربة الكتابة fgfg7عربي{}ffgfg", true), ("تجربة الكتابة عربي{}", true),
+        ("תומר כתב לפני{}אחרי", true), ("این نسخه v{}عربی", true),
+        ("ٹیسٹ ({}) 🙂", true), ("номер {} готов", false), ("αξία {} €", false),
+        ("राशि {} रुपये", false), ("รหัส {} วันนี้", false), ("版本 {} 完成", false),
+        ("تجربة الكتابة v{}عربي", true), ("التوقيت 09:{}:30", true),
+        ("المبلغ −12,{}.50 €", true),
+    ] {
+        for digits in ["123456", "٨٨٨٨٨٨", "۱۲۳۴۵۶", "१२३४५६", "১২৩৪৫৬", "๑๒๓๔๕๖", "１２３４５６", "߁߂߃߄߅߆", "𞥑𞥒𞥓𞥔𞥕𞥖"] {
+            let before = template.replace("{}", digits);
+            let start = before.find(digits).unwrap();
+            let old = screen_order(&before, rtl, &[], None);
+            for index in [1, 3, 5] {
+                let at = start + digits.char_indices().nth(index).unwrap().0;
+                let prev = before[..at].char_indices().next_back().unwrap().0;
+                let gap = old[&prev].max(old[&at]);
+                assert_eq!(old[&prev].abs_diff(old[&at]), 1);
+                for word in ["test", "عَرَبي", "שלום", "فارسی", "اردو", "тест", "λέξη", "हिन्दी", "বাংলা", "ไทย", "日本語", "한국어"] {
+                    for whole in [true, false] {
+                        let mut text = before.clone();
+                        let mut islands = Vec::new();
+                        let mut typed_bytes = 0;
+                        let mut typing_rtl = false; // Start on an English keyboard.
+                        for (i, c) in word.char_indices() {
+                            let chunk = if whole { word } else { &word[i..i + c.len_utf8()] };
+                            // Alternate first-click affinity. Subsequent keystrokes belong to the preceding character.
+                            typing_rtl = chunk.chars().rev().find_map(strong_direction).unwrap_or(typing_rtl);
+                            type_at(&mut text, &mut islands, at + typed_bytes, chunk, rtl, typing_rtl, typed_bytes > 0 || index == 3);
+                            typed_bytes += chunk.len();
+                            let order = screen_order(&text, rtl, &islands, None);
+                            let added = word[..typed_bytes].chars().count();
+                            let preserved = old.iter().all(|(&b, &rank)| {
+                                let mapped = if b < at { b } else { b + typed_bytes };
+                                order[&mapped] == if rank < gap { rank } else { rank + added }
+                            });
+                            if !preserved {
+                                if failures.len() < 10 {
+                                    failures.push(format!("{before} at {index}, typed {:?}, {whole}, {islands:?}", &word[..typed_bytes]));
+                                }
+                                break;
+                            }
+                            checked += 1;
+                            if whole { break; }
+                        }
+                        let wire = serialize(&text, &islands);
+                        let (bare, reloaded) = extract(&wire);
+                        assert_eq!(bare, text);
+                        assert_eq!(screen_order(&bare, rtl, &reloaded, None), screen_order(&text, rtl, &islands, None));
+                        if !islands.is_empty() {
+                            let visible = |s: &str, spans: &[Island]| {
+                                let ranks = screen_order(s, rtl, spans, None);
+                                let mut chars: Vec<_> = s.char_indices().filter(|(_, c)| !matches!(c, '\u{2066}'..='\u{2069}')).collect();
+                                chars.sort_by_key(|(i, _)| ranks[i]);
+                                chars.into_iter().map(|(_, c)| c).collect::<String>()
+                            };
+                            assert_eq!(visible(&text, &islands), visible(&wire, &[]), "{text}, {islands:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{checked} word insertion states preserve both numeric halves and all surrounding characters");
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// The on-screen rank (left to right) of every character of `text` (by byte offset), as an
 /// engine following the Unicode Bidirectional Algorithm draws `display` (its display form).
 fn ranks(text: &str, display: &crate::bidi_intent::Isolated, rtl: bool, isolates: bool) -> HashMap<usize, usize> {
@@ -50,6 +121,34 @@ fn ranks(text: &str, display: &crate::bidi_intent::Isolated, rtl: bool, isolates
         }
     }
     out
+}
+
+#[test]
+fn edit_either_side_of_a_number_separator_then_delete_the_word() {
+    for number in ["12:34", "12/34", "12.34", "12,34", "12-34", "١٢٫٣٤", "۱۲٬۳۴", "12\u{202f}34"] {
+        let original = format!("السعر {number} اليوم");
+        let separator = original.find(|c| matches!(c, ':' | '/' | '.' | ',' | '-' | '٫' | '٬' | '\u{202f}')).unwrap();
+        let old = screen_order(&original, true, &[], None);
+        for at in [separator, separator + original[separator..].chars().next().unwrap().len_utf8()] {
+            for word in ["x", "ب", "code42", "ب٧٥", "aב"] {
+                let mut text = original.clone();
+                let mut spans = Vec::new();
+                type_at(&mut text, &mut spans, at, word, true, word.chars().rev().find_map(strong_direction).unwrap(), true);
+                let ranks = screen_order(&text, true, &spans, None);
+                let prev = original[..at].char_indices().next_back().unwrap().0;
+                let gap = old[&prev].max(old[&at]);
+                assert_eq!(old[&prev].abs_diff(old[&at]), 1);
+                for (&offset, &rank) in &old {
+                    let new = if offset < at { offset } else { offset + word.len() };
+                    let displaced = if rank >= gap { word.chars().count() } else { 0 };
+                    assert_eq!(ranks[&new], rank + displaced, "{number} {word} at {at}");
+                }
+                text.replace_range(at..at + word.len(), "");
+                adjust_islands(&mut spans, &text, at..at + word.len(), 0);
+                assert_eq!(screen_order(&text, true, &spans, None), old);
+            }
+        }
+    }
 }
 
 fn token_dir(text: &str, t: &Token) -> Option<bool> {
@@ -684,4 +783,5 @@ fn typing_everywhere_full() {
         println!("{f}");
     }
     println!("{cases} keystrokes at every caret position, {} not at the caret", failures.len());
+    assert!(failures.is_empty());
 }

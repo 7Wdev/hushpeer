@@ -3,6 +3,7 @@
 pub mod arena;
 pub mod bidi_intent;
 pub mod bidi_islands;
+pub mod edit_units;
 #[cfg(test)]
 mod bidi_stress;
 pub mod bidi_learn;

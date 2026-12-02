@@ -245,6 +245,36 @@ fn accuracy(f: impl Fn(&str) -> bool) -> f32 {
     right as f32 / LABELLED.len() as f32
 }
 
+// Hand-authored evaluation only. The label describes the sentence containing the
+// quotation. The final four cases exercise drafts and text with no outer sentence.
+#[test]
+fn quoted_speech_and_typing_prefixes() {
+    let cases = [
+        ("הוא כתב «the last train has already left»", true),
+        ("وصلني “please check if the room is open”", true),
+        ("«we have to change the date» היא אמרה", true),
+        ("“are you on the way home” كانت رسالته", true),
+        ("שמעת “the lights are on in the hall”?", true),
+        ("كتب «the green key is in the lock» اليوم", true),
+        ("She replied «אני כבר עומדת ליד הכניסה לתחנה»", false),
+        ("Read “هل من الممكن أن نصل إلى هناك”", false),
+        ("«אנחנו כבר בדרך אל הבית החדש» sounded familiar", false),
+        ("“لا أستطيع أن أجد هذا المكان” means what?", false),
+        ("Transcribe «יש לי הרבה זמן עד הערב» please", false),
+        ("He muttered “لا أعرف أين ذهب الجميع” twice", false),
+        ("היא שאלה “do we have enough time to", true),
+        ("They wrote «יש עוד כמה דקות עד סוף", false),
+        ("«هل يمكنك أن تصل قبل الغروب؟»", true),
+        ("“the room is already open”", false),
+    ];
+    let correct = cases
+        .iter()
+        .filter(|(t, rtl)| paragraph_intent_with(&MODEL, t, 0.0).rtl == *rtl)
+        .count();
+    println!("Quoted-speech challenge: {correct}/{}", cases.len());
+    assert_eq!(correct, cases.len());
+}
+
 #[test]
 fn intent_model_beats_baselines() {
     let model = accuracy(|t| paragraph_intent_with(&MODEL, t, 0.0).rtl);
@@ -266,6 +296,86 @@ fn intent_model_beats_baselines() {
     }
     assert!(model >= 0.95, "model accuracy {model}");
     assert!(model > first && model > ratio);
+}
+
+#[test]
+#[ignore]
+fn train_quote_residual() {
+    // Distinct outer sentences and quote bodies from the evaluation corpus.
+    // Train only the new coefficient, including examples with mixed outer text.
+    let mut samples = Vec::new();
+    for (rtl, frames, bodies) in [
+        (
+            true,
+            &[
+                "אמרו {}",
+                "{} כך כתוב",
+                "قالت لي {}",
+                "تقول {} الآن",
+                "הודעה מ Dana {}",
+                "أرسل Sam لي {}",
+            ][..],
+            &[
+                "this is the end of the road",
+                "we need to get back now",
+                "I can do it if you want",
+                "the appointment starts at six",
+            ][..],
+        ),
+        (
+            false,
+            &[
+                "Remember {}",
+                "{} was his answer",
+                "Whisper {}",
+                "It says {} here",
+                "Ask רון about {}",
+                "I heard علي repeat {}",
+            ][..],
+            &[
+                "מה יש לעשות אם זה כבר נסגר",
+                "لم أكن أعرف أن هذا صحيح",
+                "הם באו אלינו ממש בזמן",
+                "كان من المفترض أن نعود معا",
+            ][..],
+        ),
+    ] {
+        for frame in frames {
+            for body in bodies {
+                for (open, close) in [("“", "”"), ("«", "»"), ("\"", "\"")] {
+                    let sentence = frame.replace("{}", &format!("{open}{body}{close}"));
+                    let tokens = crate::bidi_intent::word_tokens(&sentence);
+                    for prior in [-0.6, 0.0, 0.6] {
+                        let f = evidence(&sentence, &tokens, prior).features;
+                        let base = MODEL.bias
+                            + MODEL
+                                .weights
+                                .iter()
+                                .zip(f.as_array())
+                                .map(|(w, x)| w * x)
+                                .sum::<f32>();
+                        samples.push((base, f.quote_frame, f32::from(rtl)));
+                    }
+                }
+            }
+        }
+    }
+    // Convex logistic loss plus L2 penalty. Newton updates use the exact scalar Hessian.
+    let mut w = 0.0_f32;
+    for _ in 0..20 {
+        let regularizer = samples.len() as f32 * 0.001;
+        let (mut gradient, mut curvature) = (regularizer * w, regularizer);
+        for &(base, x, y) in &samples {
+            let p = 1.0 / (1.0 + (-(base + w * x)).exp());
+            gradient += (p - y) * x;
+            curvature += p * (1.0 - p) * x * x;
+        }
+        w -= (gradient / curvature).clamp(-2.0, 2.0);
+    }
+    println!(
+        "{} generated training observations; QUOTE_WEIGHT = {w:.4}",
+        samples.len()
+    );
 }
 
 #[test]

@@ -136,11 +136,7 @@ fn truncate_end(
     mut width_of: impl FnMut(&str) -> Pixels,
 ) -> String {
     let slice = &text[range];
-    let mut cuts: Vec<usize> = slice
-        .char_indices()
-        .filter(|&(_, c)| !crate::fx_text::is_cluster_extender(c))
-        .map(|(b, _)| b)
-        .collect();
+    let mut cuts: Vec<usize> = hushpeer_core::edit_units::graphemes(slice).map(|(i, _)| i).collect();
     cuts.push(slice.len());
     let candidate = |n: usize| format!("{}{ellipsis}", slice[..cuts[n]].trim_end());
     let (mut lo, mut hi) = (0usize, cuts.len() - 1);
