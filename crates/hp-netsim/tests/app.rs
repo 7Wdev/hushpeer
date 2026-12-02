@@ -386,3 +386,54 @@ fn a_reusable_link_requester_never_sees_the_inviters_address_before_acceptance()
     b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     eprintln!("[tap] contact {:?} after B opened the link", t.elapsed());
 }
+
+/// M4 §6.4: A has two contacts, B and C, and blocks B. A reports the block, its address key set
+/// rotates and goes to C; A and C keep talking both ways; a message B sends to A afterwards is
+/// never shown at A.
+/// Not covered here (real time): the end of the old set's listening period (`AKS_OLD_LISTEN`
+/// epochs) and the lapse of A's presence under the old `addr_key`.
+#[test]
+fn a_block_rotates_the_keys_and_cuts_the_blocked_account_off() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 21));
+    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 22));
+    let hc = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 23));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut a = App::start("blk-a", &world, &store, ha, false, 1);
+    let mut b = App::start("blk-b", &world, &store, hb, false, 2);
+    let mut c = App::start("blk-c", &world, &store, hc, false, 3);
+    for (n, name) in [(&mut a, "A"), (&mut b, "B"), (&mut c, "C")] {
+        n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+        n.tx.send(Command::CreateAccount { display_name: name.into() });
+        n.wait(60, "account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    let mut convs = Vec::new();
+    for (peer, name) in [(&mut b, "B"), (&mut c, "C")] {
+        a.tx.send(Command::CreateInvite { reusable: false });
+        let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+        a.log.clear();
+        peer.tx.send(Command::OpenInvite { link });
+        let at_peer: ConvId = peer.wait(120, "contact at the peer", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
+        let at_a: ConvId = a.wait(60, "contact at A", |e| if let Event::ContactAdded { conv, display_name } = e { (display_name == name).then_some(*conv) } else { None });
+        convs.push((at_a, at_peer));
+    }
+    let ((ab, ba), (ac, ca)) = (convs[0], convs[1]);
+    a.tx.send(Command::SendText { conv: ac, text: "before".into(), reply_to: None, preview: None });
+    c.wait(60, "A's first message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "before").then_some(()));
+    let t = Instant::now();
+    a.tx.send(Command::Block { conv: ab });
+    a.wait(10, "the block", |e| matches!(e, Event::Blocked { conv, blocked: true } if *conv == ab).then_some(()));
+    eprintln!("[block] blocked after {:?}", t.elapsed());
+    // the remaining contact gets the new set and keeps talking both ways
+    a.tx.send(Command::SendText { conv: ac, text: "after".into(), reply_to: None, preview: None });
+    c.wait(60, "A's message after the block", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "after").then_some(()));
+    c.tx.send(Command::SendText { conv: ca, text: "from C".into(), reply_to: None, preview: None });
+    b.tx.send(Command::SendText { conv: ba, text: "from B".into(), reply_to: None, preview: None });
+    a.wait(60, "C's message after the block", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "from C").then_some(()));
+    std::thread::sleep(Duration::from_secs(20));
+    let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.wait(1, "B's message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "from B").then_some(()))));
+    assert!(shown.is_err(), "a message from the blocked account was shown");
+    eprintln!("[block] C still talks to A after {:?}; B's message was not shown", t.elapsed());
+}

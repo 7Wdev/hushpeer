@@ -165,6 +165,9 @@ pub enum Event {
     InviteCreated { id: i64, link: String },
     ContactRequest { id: RequestId, display_name: String },
     ContactAdded { conv: ConvId, display_name: String },
+    /// M4 §6.4: the account of `conv` was blocked (its sessions are gone and this device's
+    /// address keys rotate) or unblocked (talking again needs a new invite).
+    Blocked { conv: ConvId, blocked: bool },
     Conversations(Vec<ConversationItem>),
     Messages { conv: ConvId, items: Vec<MessageItem> },
     MessageReceived { conv: ConvId, item: MessageItem },
