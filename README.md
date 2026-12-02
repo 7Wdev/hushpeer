@@ -30,6 +30,8 @@ Most messengers still depend on company-owned servers to store your account, loo
 
 ---
 
+*Current Progress:* M4 / M12
+
 ## How Hushpeer Connects (One Unified Peer Mesh)
 
 Instead of separate modes or company-run servers, **every Hushpeer device is a peer node in one unified network**. Each hop between two devices automatically uses whichever link is available right now — and a single message can even **chain multiple link types together** on its way to your friend:
