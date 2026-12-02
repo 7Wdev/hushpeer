@@ -16,4 +16,7 @@ n0-mainline = { workspace = true }
 
 [dev-dependencies]
 hp-crypto = { workspace = true, features = ["test-rng"] }
+hp-node = { workspace = true }
+hp-platform = { workspace = true }
+hp-store = { workspace = true, features = ["insecure-plain-for-tests"] }
 tokio = { workspace = true, features = ["test-util"] }

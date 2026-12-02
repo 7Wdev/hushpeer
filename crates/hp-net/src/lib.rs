@@ -14,6 +14,7 @@ pub mod punch;
 pub mod race;
 pub mod relay;
 pub mod stream_dgram;
+pub mod tagdir;
 
 pub use hook::HookSocket;
 

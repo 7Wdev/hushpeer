@@ -235,6 +235,20 @@ The three sessions run on one machine and talk directly with `SendMessage`: the 
        - the C2 fuzz batch in WSL: **done**, `net_msg` 253.8 M runs and `route_msg` 99.6 M runs, 10 min each, clean (spec §14.6; script: the implementor's scratchpad `fuzz-m4c2.sh`);
        - the C2 message with the matrix tables.
   - Not yet: `Register`/tag serving (C3), the probe protocol (§3.4), the weekly relay-key rotation, anchor keep-alives by network type.
+- **C3 (started 2026-12-02 night, in WSL while Windows builds are held):**
+  - Order: §6.1 tag delivery and anchor holding, §6.2 invites end to end (reusable, revocation), §6.3 flooding, §6.4 blocking, §6.6 recovery-tag backup (P2). All sim-tested with full `hp-node` engines on simulated hosts.
+  - **§6.1 tag delivery and anchor holding: DONE (uncommitted; spec §15.2).** Engine tests in `hp-netsim/tests/app.rs`: offline delivery both ways (direct and through the tag directory), about 0.5 s after the client returns.
+  - WSL regression of the C2 tree: 65 groups, 0 failures.
+  - **Next:** §6.2 (CacheBundle/FetchBundle on anchors, reusable invites, revocation, offline first contact), §6.3, §6.4, §6.6; then the latency pass.
+  - **Step 1 (uncommitted, builds in WSL):** `hp_net::node::NetFactory` (`ProductionNet`) injected through `hp_node::Platform::internet`; `InternetConfig` gains the tests-only `relay`/`pow_bits`.
+  - Builds and tests run via the implementor's scratchpad `wsl-cargo.sh` (copy in `~/hp-m4c3`) until orch says "over".
+  - **Then a LATENCY PASS (owner via orch, 2026-12-02):** targets, adjustable by the owner:
+    - re-link to a known contact p50 ≤ 1 s, p95 ≤ 3 s;
+    - first contact via an invite p50 ≤ 5 s, p95 ≤ 8 s;
+    - a pair that needs tier 5 ≤ 2 s;
+    - the knock p50 ≤ 3 s.
+    - Levers, each measured alone, before/after: (a) start tier 5 at once when the NAT classes predict tiers 3/4 fail; (b) pre-walk the knock and announce infohashes (nodes plus tokens); (c) dial last-known endpoints and cached presence at start; (d) for invites, start the joiner's knock announce and presence lookup in parallel with the bundle fetch; (e) profile the identity exchange (bundle pacing, manifest-last).
+    - No constant changes without orch.
 - **The phone left mid-run (about 21:10):** `/data/local/tmp/hp-cli-m4-net` and `hp-internet-data` are still on it. Remove them first when it is back (`cleanup.md`). Its UPnP mapping expires by about 23:10.
 - **The router does not list UPnP mappings** (`GetGenericPortMappingEntry` unanswered). Earlier "0 entries left" checks prove nothing; removal evidence is the remove call's Ok, now traced.
 - **Orch requests for C2/C3:** a self-running phone test (Android hp-cli plus a setsid/nohup script; results logged on the phone and read back after replug), built right after race tiers 1/2 work on the PC.
