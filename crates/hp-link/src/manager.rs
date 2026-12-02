@@ -140,10 +140,11 @@ const ROTATE_OVERLAP: Duration = Duration::from_secs(5);
 
 /// Two links of one identity pair that both came up within this time are simultaneous dials,
 /// resolved by the instance tie-break. A new link to a peer whose existing link is older than this
-/// replaces it: the peer dialed again because it lost the old one (it restarted, or its network
-/// changed), and the old link is dead or about to be (M4 latency pass, stand-in 2026-12-02;
-/// provisional for orch). Before, the tie-break could keep the dead link and close every new one
-/// until the dead link's idle timeout, so a restarted contact did not re-link for about 36 s.
+/// replaces it: the peer dialed again with the same identity because it lost the old link (its
+/// network changed), and the old link is dead or about to be; the tie-break could keep the dead
+/// link and close every new one until its idle timeout (M4 latency pass, stand-in 2026-12-02;
+/// provisional for orch). A restarted device has a new internet node key, so it is not a
+/// duplicate at all.
 const DUPLICATE_FRESH: Duration = Duration::from_secs(10);
 
 struct Disc {
