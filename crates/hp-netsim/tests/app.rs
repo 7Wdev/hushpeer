@@ -524,3 +524,52 @@ fn an_unacknowledged_request_is_sent_again_with_more_work_after_6_hours() {
     let n = a.log.iter().filter(|e| matches!(e, Event::ContactRequest { .. })).count();
     assert_eq!(n, 1, "one request at A, the re-sent one replacing the first");
 }
+
+/// M4 §6.6 and HLD §16 M4 "the block survives phrase recovery": A (anchored at R) and B are
+/// contacts; A blocks B, and its account-state backup, sealed on this week's recovery tag, is
+/// parked at R with the long hold. A's device is lost. The account is restored from its 24 words
+/// on a new device A2, which looks up the recent weeks' recovery tags, fetches the backup from R
+/// and blocks B again.
+#[test]
+fn a_block_survives_phrase_recovery_through_the_backup_at_the_anchor() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 202), None);
+    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 41));
+    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 42));
+    let ha2 = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 43));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut r = App::start("bk-relay", &world, &store, hr, true, 9);
+    let mut a = App::start("bk-a", &world, &store, ha, false, 1);
+    let mut b = App::start("bk-b", &world, &store, hb, false, 2);
+    for (n, name) in [(&mut r, "R"), (&mut a, "A"), (&mut b, "B")] {
+        n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+        n.tx.send(Command::CreateAccount { display_name: name.into() });
+        n.wait(60, "account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    a.wait(120, "A registered at an anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link });
+    b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    let ab: ConvId = a.wait(60, "contact at A", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
+    a.tx.send(Command::ShowPhrase);
+    let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
+    assert_eq!(words.0.split_whitespace().count(), 24);
+    assert!(!format!("{words:?}").contains(words.0.split_whitespace().next().unwrap_or("x")), "Debug never shows the words");
+    a.tx.send(Command::Block { conv: ab });
+    a.wait(10, "the block", |e| matches!(e, Event::Blocked { blocked: true, .. }).then_some(()));
+    a.log.clear();
+    a.wait(60, "the backup with the block parked at the anchor", |e| matches!(e, Event::NetStage { stage } if stage == "BackupCached").then_some(()));
+    // the device is lost: its data goes with it
+    drop(a);
+    let t = Instant::now();
+    let mut a2 = App::start("bk-a2", &world, &store, ha2, false, 4);
+    a2.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+    a2.tx.send(Command::RestoreAccount { words, display_name: "A".into() });
+    a2.wait(60, "account restored", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    let n = a2.wait(180, "the backup restored", |e| if let Event::BackupRestored { blocked } = e { Some(*blocked) } else { None });
+    eprintln!("[backup] restored on the new device after {:?}: {n} blocked", t.elapsed());
+    assert_eq!(n, 1, "B is blocked again on the restored device");
+}

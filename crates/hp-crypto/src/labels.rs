@@ -39,6 +39,10 @@ pub const NET_PUNCH: Label = Label("hushpeer/v1/net/punch");
 pub const NET_TAG: Label = Label("hushpeer/v1/net/tag");
 /// M4 §6.1: `IH_held(T)`, announced by a device holding bundles on T for a disconnected client.
 pub const NET_HELD: Label = Label("hushpeer/v1/net/held");
+/// M4 §6.6 (P2): the weekly recovery tag, `keyed_hash(derive_key(NET_RECOVERY_TAG, root_seed), week_be4)[..8]`.
+pub const NET_RECOVERY_TAG: Label = Label("hushpeer/v1/net/recovery-tag");
+/// M4 §6.6: associated data of the sealed account-state backup (with its recovery tag).
+pub const NET_RECOVERY_BACKUP: Label = Label("hushpeer/v1/net/recovery-backup");
 pub const INVITE_PSK: Label = Label("hushpeer/v1/invite/psk");
 pub const INVITE_TAG: Label = Label("hushpeer/v1/invite/tag");
 pub const INVITE_REPLY: Label = Label("hushpeer/v1/invite/reply");
@@ -109,6 +113,8 @@ pub const ALL: &[Label] = &[
     NET_PUNCH,
     NET_TAG,
     NET_HELD,
+    NET_RECOVERY_TAG,
+    NET_RECOVERY_BACKUP,
     INVITE_PSK,
     INVITE_TAG,
     INVITE_REPLY,

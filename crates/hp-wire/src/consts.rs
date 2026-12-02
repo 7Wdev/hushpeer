@@ -401,6 +401,14 @@ pub const CALL_RING_TIMEOUT: Duration = secs(45);
 pub const ANCHOR_HOLD_MAX: Duration = secs(72 * HOUR);
 /// Longest hold at an anchor for reserved tags (HLD §7.4).
 pub const ANCHOR_HOLD_MAX_RESERVED: Duration = secs(7 * DAY);
+/// Longest hold at an anchor for an account-state backup (M4 §6.6): a device asks for it with
+/// `RegisterItem.hold_until_min` and `REG_INVITE_BUNDLE_FOLLOWS`, and re-posts weekly under the
+/// new recovery tag. Owner decision (2026-12-02): longer than the 7-day reserved hold, so a lost
+/// device's blocklist can still be recovered months later.
+pub const RECOVERY_BACKUP_HOLD: Duration = secs(90 * DAY);
+/// Weeks of recovery tags a restoring device looks up (M4 §6.6): `RECOVERY_BACKUP_HOLD` plus a
+/// week of slack.
+pub const RECOVERY_LOOKBACK_WEEKS: u32 = 14;
 /// Display name length (HLD §5.3).
 pub const DISPLAY_NAME_MAX: usize = 64;
 
