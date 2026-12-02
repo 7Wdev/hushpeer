@@ -289,3 +289,96 @@ fn a_revoked_invite_is_dropped_at_the_anchor() {
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.wait(40, "a bundle", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("InviteBundle(")).then_some(()))));
     assert!(got.is_err(), "B fetched the bundle of a revoked invite");
 }
+
+/// §6.2, single-use: no relay anywhere. A creates an invite, publishes its bundle on the DHT and
+/// goes offline. B opens the link and fetches the bundle from the DHT items; A comes back, the
+/// invite knock links them, and they become contacts.
+#[test]
+fn a_single_use_bundle_is_fetched_from_the_dht_while_the_inviter_is_offline() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 11));
+    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 12));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut a = App::start("adht", &world, &store, ha, false, 1);
+    let mut b = App::start("bdht", &world, &store, hb, false, 2);
+    for (n, name) in [(&mut a, "A"), (&mut b, "B")] {
+        n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+        n.tx.send(Command::CreateAccount { display_name: name.into() });
+        n.wait(60, "account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    std::thread::sleep(Duration::from_secs(5));
+    let saved = a.stop();
+    let t = Instant::now();
+    b.tx.send(Command::OpenInvite { link });
+    b.wait(60, "the bundle from the DHT", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("InviteBundle(")).then_some(()));
+    eprintln!("[dht] B fetched the bundle from the DHT after {:?}", t.elapsed());
+    let mut a = App::reopen(saved);
+    let t = Instant::now();
+    b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    a.wait(60, "contact at A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    eprintln!("[dht] contact {:?} after A came back", t.elapsed());
+    a.keep = false;
+}
+
+/// §9.2 item 4, the tap: A is publicly reachable (a relay) and creates a reusable invite. By the
+/// address-privacy rule it caches the bundle on another relay R2, registers the invite tag there,
+/// and shows the tag in its interest filter only to R2. B, behind a NAT, opens the link.
+/// B also uses A as one of its two anchors (A is a public relay, found in the relay swarm before
+/// the link was opened): that link's datagrams are allowed. Until A accepts:
+/// - no datagram from A's address reaches B other than on that anchor link (same source address);
+/// - no DHT answer B gets, other than the relay swarm's, contains A's address;
+/// - B gets no punch request;
+/// - B's request reaches A. (That B's router cannot hand it to A directly, because A's link
+///   to B does not show the invite tag, is the router test `private_tags_are_shown_only_on_their_links`.)
+#[test]
+fn a_reusable_link_requester_never_sees_the_inviters_address_before_acceptance() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let a_ip = Ipv4Addr::new(203, 0, 113, 11);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 200), None);
+    let ha = world.add_host(a_ip, None);
+    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 12));
+    world.tap(hb);
+    store.tap(hb);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut r = App::start("relaytap", &world, &store, hr, true, 9);
+    let mut a = App::start("atap", &world, &store, ha, true, 1);
+    let mut b = App::start("btap", &world, &store, hb, false, 2);
+    for (n, name) in [(&mut r, "R2"), (&mut a, "A"), (&mut b, "B")] {
+        n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+        n.tx.send(Command::CreateAccount { display_name: name.into() });
+        n.wait(60, "account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    a.tx.send(Command::CreateInvite { reusable: true });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    a.wait(120, "the relay inviter cached its bundle on another relay", |e| matches!(e, Event::NetStage { stage } if stage == "InviteCached").then_some(()));
+    b.wait(120, "B anchored", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+    std::thread::sleep(Duration::from_secs(3));
+    let before: std::collections::BTreeSet<std::net::SocketAddrV4> = world.tapped().into_iter().filter(|s| *s.ip() == a_ip).collect();
+    let (n_dg, n_dht) = (world.tapped().len(), store.tapped().len());
+    let t = Instant::now();
+    b.tx.send(Command::OpenInvite { link });
+    b.wait(90, "the bundle", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("InviteBundle(")).then_some(()));
+    let req = a.wait(120, "B's request", |e| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+    eprintln!("[tap] B's request reached A after {:?}", t.elapsed());
+    let dg: Vec<_> = world.tapped().into_iter().skip(n_dg).collect();
+    let dh: Vec<_> = store.tapped().into_iter().skip(n_dht).collect();
+    let day = hp_net::relay::day_of(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+    let swarm = [hp_net::relay::swarm_infohash(day), hp_net::relay::swarm_infohash(day.saturating_sub(1))];
+    let from_a: Vec<_> = dg.iter().filter(|s| *s.ip() == a_ip).collect();
+    let dht_a: Vec<_> = dh.iter().filter(|(ih, s)| *s.ip() == a_ip && !swarm.contains(ih)).collect();
+    let punched = b.log.iter().any(|e| matches!(e, Event::NetStage { stage } if stage.starts_with("PunchedOnRequest")));
+    eprintln!("[tap] after opening: {} datagrams ({} from A, on B's anchor link to it: {}), {} DHT answers ({} of A outside the relay swarm)", dg.len(), from_a.len(), from_a.iter().all(|s| before.contains(s)), dh.len(), dht_a.len());
+    assert!(!dg.is_empty(), "the tap recorded traffic");
+    assert!(from_a.iter().all(|s| before.contains(s)), "a datagram from a new address of A reached B before acceptance");
+    assert!(dht_a.is_empty(), "the DHT gave B A's address under an invite lookup");
+    assert!(!punched, "B was asked to punch before acceptance");
+    a.tx.send(Command::AnswerRequest { id: req, accept: true });
+    b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    eprintln!("[tap] contact {:?} after B opened the link", t.elapsed());
+}

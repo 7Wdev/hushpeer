@@ -101,6 +101,8 @@ struct Inner {
     sinks: HashSet<SocketAddrV4>,
     delivered: u64,
     dropped: u64,
+    /// The tap (§9.2 item 4): a host whose received datagrams' source addresses are recorded.
+    tap: Option<(HostId, Vec<SocketAddrV4>)>,
 }
 
 /// The whole network. Cheap to clone.
@@ -153,6 +155,16 @@ impl World {
         self.lock().hosts[h.0].ip
     }
 
+    /// Starts recording the source address of every datagram host `h` receives.
+    pub fn tap(&self, h: HostId) {
+        self.lock().tap = Some((h, Vec::new()));
+    }
+
+    /// The source addresses recorded by the tap so far.
+    pub fn tapped(&self) -> Vec<SocketAddrV4> {
+        self.lock().tap.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
+    }
+
     /// (delivered, dropped) packets so far.
     pub fn counts(&self) -> (u64, u64) {
         let w = self.lock();
@@ -188,7 +200,16 @@ impl World {
             Arrival::Dropped => None,
             Arrival::Sink(seen) => Some(seen),
             Arrival::Socket(realm, dst, seen) => {
-                let tx = self.lock().sockets.get(&(realm, dst)).cloned();
+                let tx = {
+                    let mut w = self.lock();
+                    let host = w.hosts.iter().position(|x| x.realm == realm && x.ip == *dst.ip());
+                    if let (Some(hh), Some((t, v))) = (host, w.tap.as_mut())
+                        && t.0 == hh
+                    {
+                        v.push(seen);
+                    }
+                    w.sockets.get(&(realm, dst)).cloned()
+                };
                 if let Some(tx) = tx {
                     tokio::spawn(async move {
                         tokio::time::sleep(LATENCY).await;

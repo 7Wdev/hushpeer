@@ -182,6 +182,35 @@ impl BlindedSigningKey {
     }
 }
 
+// ------------------------------------------------------------------------------- plain Ed25519
+
+/// A plain Ed25519 signing key from a 32-byte seed (RFC 8032): the invite DHT key, which signs
+/// the cached invite bundle's BEP-44 items (HLD §5.3; M4 §6.2). Secret: zeroized on drop by
+/// ed25519-dalek's `zeroize` feature; neither `Clone` nor `Debug`-revealing.
+pub struct Ed25519SigningKey(SigningKey);
+
+impl ZeroizeOnDrop for Ed25519SigningKey {}
+
+impl core::fmt::Debug for Ed25519SigningKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Ed25519SigningKey(<redacted>)")
+    }
+}
+
+impl Ed25519SigningKey {
+    pub fn from_seed(seed: &SecretBytes<32>) -> Self {
+        Self(SigningKey::from_bytes(seed.expose_secret()))
+    }
+
+    pub fn public_key(&self) -> Ed25519PublicKey {
+        Ed25519PublicKey(self.0.verifying_key().to_bytes())
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> Ed25519Signature {
+        Ed25519Signature(self.0.sign(msg).to_bytes())
+    }
+}
+
 // ------------------------------------------------------------------------------------ hybrid
 
 /// Hybrid verifying key, `ed (32) ‖ mldsa (1952)`.
