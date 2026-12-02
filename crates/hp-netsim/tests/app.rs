@@ -774,3 +774,46 @@ fn latency_relink_timeline() {
         }
     }
 }
+
+/// Target: re-link to a known contact p50 ≤ 1 s, p95 ≤ 3 s, in the usual setup: both behind
+/// port-restricted cone NATs and anchored at a relay R, so a restarted device's knock also sends a
+/// tier-3 punch request through the contact's anchor (the contact punches at once instead of at
+/// its next knock poll).
+#[test]
+#[ignore]
+fn latency_relink_with_anchors() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 211), None);
+    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 59));
+    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 60));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut r = App::start("lra-relay", &world, &store, hr, true, 9);
+    let mut a = App::start("lra-a", &world, &store, ha, false, 1);
+    let mut b = App::start("lra-b", &world, &store, hb, false, 2);
+    accounts(&mut [&mut r, &mut a, &mut b], &["R", "A", "B"]);
+    a.wait(120, "A anchored", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link });
+    b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    a.wait(60, "contact at A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    std::thread::sleep(Duration::from_secs(5));
+    // B's first link after a restart that is not its anchor link: to A, dialed or accepted
+    let mut from_start = Vec::new();
+    for i in 0..8 {
+        let saved = b.stop();
+        std::thread::sleep(Duration::from_secs(2));
+        let t = Instant::now();
+        b = App::reopen(saved);
+        let l = b.wait(90, "a link to A after the restart", |e| match e {
+            Event::NetStage { stage } if (stage.starts_with("Dialed { tier: Knock") || stage.starts_with("Dialed { tier: LastKnown") || stage.starts_with("Dialed { tier: Relay")) && stage.contains("ok: true") => Some(stage.clone()),
+            Event::NetStage { stage } if stage == "PunchedOnRequest" => None,
+            _ => None,
+        });
+        from_start.push(t.elapsed().as_secs_f64());
+        eprintln!("[latency] re-link with anchors run {i}: {:.2} s ({l})", from_start[i]);
+    }
+    report("re-link to a known contact (cone NATs, anchored at a relay)", &from_start, "p50 ≤ 1 s, p95 ≤ 3 s");
+}

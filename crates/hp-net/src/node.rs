@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hp_crypto::{Ed25519PublicKey, HybridSigningKey, SecretBytes};
-use hp_link::identity::instance_name;
 use hp_link::{CloseReason, LinkId, LinkKind, ManagerHandle, NodeId, NodeIdentity, QuicNode};
+use hp_link::identity::instance_name;
 use hp_wire::consts::{ANCHORS_MAX, ANCHORS_MIN, FRAME_M_PLAIN, KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW, RELAY_ANNOUNCE};
 use hp_wire::net::{CloseReason as RelayCloseReason, NetMsg, NetPart, NetReassembly, RegStatus, RegisterItem, RegisteredItem, CAP_DATA_RELAY, CHANNEL_NET, REG_INVITE_BUNDLE_FOLLOWS, REG_RESERVED_INVITE_TAG};
 use hp_wire::presence::{Anchor, NatClass, PresencePlain};
@@ -77,6 +77,7 @@ const KNOCK_DIAL: Duration = Duration::from_secs(35);
 const KNOCK_INITIAL_EVERY: Duration = Duration::from_millis(500);
 /// Interval of the target's punch datagrams during `PUNCH_WINDOW`.
 const PUNCH_EVERY: Duration = Duration::from_millis(200);
+
 /// `invite_knock` announcements are renewed this often (DHT peers keep them about 30 min).
 const INVITE_REANNOUNCE: Duration = Duration::from_secs(5 * 60);
 /// An address found on an `invite_knock` is dialed again at most this often.
@@ -279,8 +280,6 @@ struct Peer {
 enum Internal {
     Looked { key: ([u8; 32], [u8; 16]), found: Option<PresencePlain> },
     DialDone { key: ([u8; 32], [u8; 16]), addr: SocketAddr, ok: bool },
-    /// A dial held back by the dial rule is due (it is skipped if a link came up meanwhile).
-    Due { key: ([u8; 32], [u8; 16]), addr: SocketAddr, tier: race::Tier },
     /// Announcers found on this device's knock infohash.
     Knocked(Vec<SocketAddrV4>),
     /// Addresses found on an `invite_knock` infohash.
@@ -290,10 +289,15 @@ enum Internal {
     Relays(Vec<SocketAddrV4>),
     /// A relay candidate was dialed: its link `node_key` and address (its hello is awaited).
     RelayDialed(NodeId, SocketAddrV4),
+    /// A dial to a relay address ended (either path), so another may start; on failure the
+    /// messages waiting for that relay are dropped (a later request dials afresh).
+    RelayDialDone(SocketAddrV4, bool),
     /// The remote address of a link about to be attached (by its peer's `node_key`).
     Remote(NodeId, SocketAddr),
     /// Tier 5 is due for a contact (the knock/punch did not link within PUNCH_WINDOW + 1 s).
     RelayDue([u8; 32], [u8; 16]),
+    /// A dial held back by the dial rule is due (it is skipped if a link came up meanwhile).
+    Due { key: ([u8; 32], [u8; 16]), addr: SocketAddr, tier: race::Tier },
     /// Relay: a circuit stream with its header read.
     CircuitStream(u32, LinkId, quinn::SendStream, quinn::RecvStream),
     /// An end-to-end endpoint of a relayed leg, kept while the node runs.
@@ -399,22 +403,29 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
     };
     let (tx, rx) = mpsc::unbounded_channel();
     let (itx, irx) = mpsc::unbounded_channel();
-    // inbound connections: attached as they come (any peer, as on the LAN), on both endpoints
+    // inbound connections: attached as they come (any peer, as on the LAN), on both endpoints.
+    // Latency pass (stand-in, 2026-12-02): each one completes in its own task. The serial
+    // `QuicNode::accept` (tests only) waited up to LINK_CONNECT_TIMEOUT twice per incoming
+    // connection; a knock dial starts a connection every 500 ms and abandons the losers, so each
+    // abandoned one blocked the next for up to 20 s: restarts re-linked in 5 s, or failed for 36 s.
     for quic in std::iter::once(quic.clone()).chain(quic6.clone()) {
         let links = links.clone();
         let events = events.clone();
         let itx = itx.clone();
         tokio::spawn(async move {
-            while let Some(r) = quic.accept().await {
-                if let Ok(l) = r {
-                    let _ = events.send(NetEvent::Accepted);
-                    let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
-                    links.attach(l, LinkKind::Internet, node_key);
-                }
+            while let Some(inc) = quic.incoming().await {
+                let (links, events, itx, table) = (links.clone(), events.clone(), itx.clone(), quic.table());
+                tokio::spawn(async move {
+                    if let Ok(l) = QuicNode::complete(table, inc).await {
+                        let _ = events.send(NetEvent::Accepted);
+                        let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
+                        links.attach(l, LinkKind::Internet, node_key);
+                    }
+                });
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), invite_dht: Vec::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), invite_dht: Vec::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -458,6 +469,13 @@ struct Actor<D: DhtApi> {
     published_anchors: Vec<(SocketAddrV4, NodeId)>,
     /// Remote addresses of links, by the peer's `node_key` (a relay forwards it as `observed`).
     remote_of: HashMap<NodeId, SocketAddr>,
+    /// Relay addresses with a dial in flight, from the anchor search or `send_to_anchor` (latency
+    /// pass: two concurrent dials to one relay made two links with the same client, which the two
+    /// ends could resolve differently, losing both links and the punch or circuit request queued
+    /// for the relay).
+    relay_dialing: std::collections::HashSet<SocketAddrV4>,
+    /// The relay address of each `waiting` entry.
+    waiting_addr: HashMap<NodeId, SocketAddrV4>,
     /// Net messages waiting for a link to a `node_key` (an anchor being dialed).
     waiting: HashMap<NodeId, Vec<NetMsg>>,
     /// Relay: circuits by id.
@@ -627,6 +645,7 @@ impl<D: DhtApi> Actor<D> {
                         for t in self.fetching.clone() {
                             self.send_net(id, NetMsg::FetchBundle { invite_tag: t });
                         }
+                        self.waiting_addr.remove(&peer);
                         for m in self.waiting.remove(&peer).unwrap_or_default() {
                             self.send_net(id, m);
                         }
@@ -754,6 +773,16 @@ impl<D: DhtApi> Actor<D> {
                     Internal::CircuitStream(cid, link, send, recv) => self.on_circuit_stream(cid, link, send, recv),
                     Internal::Remote(peer, addr) => {
                         self.remote_of.insert(peer, addr);
+                    }
+                    Internal::RelayDialDone(addr, ok) => {
+                        self.relay_dialing.remove(&addr);
+                        if !ok {
+                            let gone: Vec<NodeId> = self.waiting_addr.iter().filter(|(_, a)| **a == addr).map(|(k, _)| *k).collect();
+                            for k in gone {
+                                self.waiting.remove(&k);
+                                self.waiting_addr.remove(&k);
+                            }
+                        }
                     }
                     Internal::RelayDialed(peer, addr) => {
                         self.anchor_pending.insert(peer, (addr, now_ms() + HELLO_WAIT.as_millis() as u64));
@@ -1250,19 +1279,24 @@ impl<D: DhtApi> Actor<D> {
 
     /// Dials relay candidates (any key; the hello is checked on arrival).
     fn dial_relays(&mut self, v: Vec<SocketAddrV4>) {
-        let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).collect();
+        let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).chain(self.relay_dialing.iter().copied()).collect();
         let room = usize::from(ANCHORS_MAX).saturating_sub(self.anchors.len() + self.anchor_pending.len());
-        for addr in v.into_iter().filter(|a| !self.is_self(*a) && !busy.contains(a)).take(room) {
+        let picked: Vec<SocketAddrV4> = v.into_iter().filter(|a| !self.is_self(*a) && !busy.contains(a)).take(room).collect();
+        for addr in picked {
+            self.relay_dialing.insert(addr);
             let quic = self.quic.clone();
             let links = self.links.clone();
             let itx = self.itx.clone();
             let own = self.node_key;
             tokio::spawn(async move {
+                let mut ok = false;
                 if let Ok(Ok(l)) = tokio::time::timeout(Duration::from_secs(10), quic.connect(SocketAddr::V4(addr))).await {
                     let _ = itx.send(Internal::RelayDialed(*l.peer(), addr));
                     let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
                     links.attach(l, LinkKind::Internet, own);
+                    ok = true;
                 }
+                let _ = itx.send(Internal::RelayDialDone(addr, ok));
             });
         }
     }
@@ -1727,19 +1761,29 @@ impl<D: DhtApi> Actor<D> {
         if e.addr[..10] != [0; 10] || e.addr[10..12] != [0xff, 0xff] {
             return;
         }
-        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(e.addr[12], e.addr[13], e.addr[14], e.addr[15]), e.port));
+        let v4 = SocketAddrV4::new(Ipv4Addr::new(e.addr[12], e.addr[13], e.addr[14], e.addr[15]), e.port);
+        self.waiting_addr.insert(a.node_key, v4);
+        // a dial to that relay is already under way (the anchor search): the message waits for
+        // its link (flushed on LinkUp of the relay's node_key)
+        if !self.relay_dialing.insert(v4) {
+            return;
+        }
+        let addr = SocketAddr::V4(v4);
         let expect = a.node_key;
         let quic = self.quic.clone();
         let links = self.links.clone();
         let itx = self.itx.clone();
         let own = self.node_key;
         tokio::spawn(async move {
+            let mut ok = false;
             if let Ok(Ok(l)) = tokio::time::timeout(Duration::from_secs(10), quic.connect(addr)).await
                 && *l.peer() == expect
             {
                 let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
                 links.attach(l, LinkKind::Internet, own);
+                ok = true;
             }
+            let _ = itx.send(Internal::RelayDialDone(v4, ok));
         });
     }
 
