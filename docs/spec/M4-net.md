@@ -732,8 +732,29 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
 - **Labels:** `net/tag` and `net/held`; `hp-net::tagdir` (`IH_tag`, `IH_held`, and `Tags`, whose `Debug` shows only a count).
 - **Client:** `NetCmd::SetMyTags` (the router's listen tags, every 2 s when changed). It registers them with every anchor (`Register` in chunks of `REGISTER_MAX`), and collects every 60 s with `get_peers(IH_held(T))` (≤ 32 lookups) and dials the holders.
 - **Anchor:** `Register` adds tags to its served table (hold `ANCHOR_HOLD_MAX`; a tag served for another client is refused) and answers `Registered`. `NetEvent::ServedTags` goes to the router. It announces `IH_tag(T)` while the client is linked and `IH_held(T)` after it leaves (at once on the client's link-down, then every `RELAY_ANNOUNCE`), and drops expired holds.
-- **Sender:** `NetCmd::SeekTags` (the unlinked tags, every 2 s); `get_peers(IH_tag)` and `get_peers(IH_held)` at most once per tag per 60 s; the addresses found are dialed (any key), and the router hands the bundles over by case D.
+- **Sender:** `NetCmd::SeekTags` (the unlinked tags, every 2 s); `get_peers(IH_tag)` and `get_peers(IH_held)`; the addresses found are dialed (any key), and the router hands the bundles over by case D.
+  - A tag still unlinked is looked up again after 5 s, doubling to 60 s. A tag no longer requested (it became linked) is forgotten, so its next loss is looked up at once.
+  - The first version (a flat "once per tag per 60 s") failed under load: a lookup made while the contact was being set up blocked the lookup for the later message.
+- **Tests-only:** `NetConfig::anchors` (`InternetConfig::no_anchors`) makes a node that anchors nowhere, for the tag-directory test.
 - **Engine tests** (`app.rs`): B anchors at R and goes offline; A sends; B comes back.
   - A anchored at R: delivered 0.6 s after B came back.
   - A a relay, so not anchored: A finds R through the tag directory; delivered 0.5 s after B came back.
 - **Not yet:** the per-client quota (`ANCHOR_HOLD_QUOTA`) and per-reserved-tag quota (`INVITE_TAG_QUOTA`, N7 eviction); `IH_held` only for tags that actually hold bundles (today: all served tags of a departed client); `Unregister`.
+
+### 15.3 Fix from the friend test: a node dialed itself (2026-12-02)
+
+- **Symptom** (owner side of the friend's Phase 2, with no friend running): 15 failed "Invite" dials and 4 punches.
+- **Cause:** a node with a UPnP mapping announces its `invite_knock` with the mapped port (public IP : mapped port), but the "skip myself" filters compared only with the reflexive address (public IP : reflexive port). The node found its own announcement on every poll, and dialed and punched itself.
+- **Fix:** `is_self(a)` (the reflexive address, or the public IP with the mapped port), used by every such filter: invite dials, knock punches, forwarded punches, relay candidates, tag holders.
+- **Verified on the PC** (live DHT, UPnP): an open invite for 3 min with no partner. 57 polls each found only itself; 0 invite dials (was 15); 0 punches (was 4); mapping removed at shutdown.
+- **Remaining by design:** stale announcers from earlier runs (BEP-5 entries have no timestamp and expire after about 30 min) cost at most one dial per address per 2 min.
+
+### 15.4 Invites through anchors (§6.2, 2026-12-02)
+
+- **Inviter:** `NetCmd::SetInviteCache` (the engine's open invites with their sealed bundles, on every net sync). It sends `CacheBundle` to every anchor, and to each new anchor; an invite leaving the list is dropped with `DropBundle`. The invite tag is one of its listen tags, so it is registered too, and a dropped tag is `Unregister`ed.
+- **Anchor:** `CacheBundle` is held for `ANCHOR_HOLD_MAX_RESERVED` (7 days) within `ANCHOR_HOLD_QUOTA` per client; the invite tag becomes served for the inviter, so requests sent to it are held like any served tag (§15.2). It answers `CacheBundle` with an empty `BundleReply` (an acknowledgement; diagnostics `InviteCached`) and `FetchBundle` from its cache. An inviter answers `FetchBundle` from its own open invites.
+- **Joiner:** `NetCmd::FetchInvites` (invite tags of joins still without a bundle, every 2 s). It sends `FetchBundle` on every internet link (and on each new one), and looks up `IH_tag`/`IH_held` of the invite tag (backoff 5 s doubling to 60 s) and dials what it finds. A bundle comes back as `NetEvent::InviteBundle` (`Sealed`, whose `Debug` shows only the length) and opens exactly like a bundle from the router.
+- **Engine tests:**
+  - `a_reusable_invite_works_while_the_inviter_is_offline`: A caches a reusable invite at R and goes offline. B fetched the bundle in 1.8 s; its request reached A 0.9 s after A came back; contact 6.9 s after that; a message followed.
+  - `a_revoked_invite_is_dropped_at_the_anchor`: after revocation, B gets no bundle within 40 s.
+- **Not yet:** the single-use DHT items (`InviteBundleSealed`); the address-privacy rule for a publicly reachable reusable inviter (register `invite_tag` with another relay; tap test §9.2); dropping held requests on revocation (they now expire with the hold); `INVITE_TAG_QUOTA` and N7's eviction (§6.3).
