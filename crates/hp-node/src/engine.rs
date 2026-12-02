@@ -175,6 +175,10 @@ struct Live {
     /// session from a non-anchor link without passing an anchor, while there were anchors.
     recv_link: BTreeMap<[u8; 16], u64>,
     own_off_anchor: u64,
+    /// M4 §6.4: the tag epoch the router's extra tags were last computed for (previous own
+    /// address key sets are listened to per epoch), and the last rotation check.
+    extra_epoch: u64,
+    rotation_checked_ms: u64,
     /// Conversations whose graph gained messages since the last commit (graph positions are
     /// rewritten from the first one that moved).
     reorder: BTreeMap<[u8; 32], Vec<[u8; 8]>>,
@@ -257,6 +261,12 @@ pub(crate) fn first_changed(prev: Option<&[[u8; 8]]>, new: &[[u8; 8]]) -> usize 
         None => 0,
     }
 }
+
+/// `blocklist.source` of a block made on a contact (M1a schema: 1 contact, 2 group member, 3 request).
+const BLOCK_SOURCE_CONTACT: u8 = 1;
+
+/// M4 §6.4: how often a pending (batched) address-key-set rotation is checked.
+const ROTATION_CHECK_MS: u64 = 60_000;
 
 fn conv_of(peer: &[u8; 32]) -> [u8; 16] {
     sstore::conv_id(peer)
@@ -413,6 +423,8 @@ impl Engine {
             anchor_links: Vec::new(),
             recv_link: BTreeMap::new(),
             own_off_anchor: 0,
+            extra_epoch: u64::MAX,
+            rotation_checked_ms: 0,
             reorder: BTreeMap::new(),
             last_order: HashMap::new(),
             out: Vec::new(),
@@ -663,10 +675,15 @@ impl Engine {
         self.net_poll();
     }
 
-    /// Router extra tags (M3 §5.6): own open invites' invite tags; joiners' LAN bundle and reply tags.
+    /// Router extra tags (M3 §5.6): own open invites' invite tags; joiners' LAN bundle and reply tags;
+    /// M4 §6.4: the device and account tags of previous own address key sets still in their
+    /// listening period (`AKS_OLD_LISTEN`), for contacts that have not yet switched.
     fn refresh_extra_tags(&mut self) {
         let Some(live) = self.live.as_mut() else { return };
         let mut tags = Vec::new();
+        let now_ms = self.plat.clock.now_ms();
+        live.extra_epoch = outbound::epoch_of(now_ms);
+        tags.extend(live.old_own_tags(now_ms));
         if let Ok(inv) = account::open_invites(&live.store) {
             for (_, t, _, _) in inv {
                 tags.push(t);
@@ -850,6 +867,20 @@ impl Engine {
 
     fn tick(&mut self, now: u64) {
         self.policy(false);
+        // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
+        let (mut rotated, mut new_epoch) = (false, false);
+        if let Some(live) = self.live.as_mut() {
+            if now >= live.rotation_checked_ms.saturating_add(ROTATION_CHECK_MS) {
+                live.rotation_checked_ms = now;
+                rotated = live.rotate_keys(now, &mut *self.plat.rng);
+            }
+            new_epoch = outbound::epoch_of(now) != live.extra_epoch;
+        }
+        if rotated {
+            self.after_key_rotation();
+        } else if new_epoch {
+            self.refresh_extra_tags();
+        }
         let Some(live) = self.live.as_mut() else { return };
         let outs = live.router.step(RIn::Tick, now, &mut *self.plat.rng);
         live.handle_router(outs, now, &mut *self.plat.rng);
@@ -991,6 +1022,7 @@ impl Engine {
         let Some(live) = self.live.as_mut() else { return err(&self.ev, Some(id), ErrorKind::NoAccount, "no account") };
         let rng = &mut *self.plat.rng;
         live.dirty = true;
+        let mut keys_changed = false;
         match c {
             Command::CreateInvite { reusable } => {
                 let kind = if reusable { InviteKind::Reusable } else { InviteKind::SingleUse };
@@ -1064,9 +1096,30 @@ impl Engine {
                 }
                 self.refresh_contacts();
             }
-            Command::Block { conv } | Command::Unblock { conv } => {
-                let _ = conv;
-                err(&self.ev, Some(id), ErrorKind::NotYet, "blocking end to end is M4");
+            // M4 §6.4: the blocklist and the dropped sessions (M1), then the own address key set
+            // rotates (batched, at most one per KEY_ROTATION_BATCH) and goes to every remaining
+            // contact; presence follows the new addr_key and the old tags lapse after AKS_OLD_LISTEN
+            Command::Block { conv } => {
+                let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                if peer == live.account.account_id {
+                    return err(&self.ev, Some(id), ErrorKind::Invalid, "own account");
+                }
+                if let Err(e) = account::block(&mut live.store, &peer, BLOCK_SOURCE_CONTACT, now) {
+                    return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}"));
+                }
+                live.dev.block(peer);
+                live.contacts.remove(&peer);
+                keys_changed = live.rotate_keys(now, rng);
+                let _ = self.ev.send(Event::Blocked { conv, blocked: true });
+            }
+            Command::Unblock { conv } => {
+                let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                if let Err(e) = account::unblock(&mut live.store, &peer) {
+                    return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}"));
+                }
+                // the keys were rotated: talking again needs a new invite (HLD §5.6)
+                live.dev.blocked.remove(&peer);
+                let _ = self.ev.send(Event::Blocked { conv, blocked: false });
             }
             Command::SendText { conv, text, reply_to, preview } => {
                 let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
@@ -1193,6 +1246,18 @@ impl Engine {
             }
             _ => err(&self.ev, Some(id), ErrorKind::NotYet, "not in M3"),
         }
+        if keys_changed {
+            self.after_key_rotation();
+        }
+    }
+
+    /// M4 §6.4: after the own address key set rotated, the contacts' view, the router's extra
+    /// tags (the previous set's tags during `AKS_OLD_LISTEN`) and presence (the new `addr_key`)
+    /// follow.
+    fn after_key_rotation(&mut self) {
+        self.refresh_contacts();
+        self.refresh_extra_tags();
+        self.net_sync();
     }
 
     // ---------------------------------------------------------------------------- commit
@@ -1779,6 +1844,56 @@ impl Live {
     }
 
     /// Sends this account's manifest, prekey record and address key set to `peer` (M1a §6.9).
+    /// M4 §6.4: runs a due address-key-set rotation (M1a §8.2, batched to one per
+    /// `KEY_ROTATION_BATCH`): the new set goes to every remaining final contact in its session,
+    /// and the router listens on the new tags at once (the previous set's tags stay as extra tags
+    /// until `AKS_OLD_LISTEN` has passed, `old_own_tags`). True if a rotation ran.
+    fn rotate_keys(&mut self, now: u64, rng: &mut dyn CryptoRng) -> bool {
+        let rot = match account::rotation_tick(&mut self.store, &self.account, now, rng) {
+            Ok(Some(r)) => r,
+            Ok(None) => return false,
+            Err(e) => {
+                trace(format_args!("rotation: {e:?}"));
+                return false;
+            }
+        };
+        if let Ok(mut b) = rot.aks.encode() {
+            for acc in &rot.notify {
+                self.send_obj(acc, ctype::ADDRESS_KEY_SET, b.clone(), now, rng);
+            }
+            zeroize::Zeroize::zeroize(&mut b);
+        }
+        let own = TagSource { tag_key: SecretBytes::from_array(*rot.aks.tag_key.expose_secret()), device_id: self.account.device.device_id };
+        let outs = self.router.step(RIn::SetSources { own, duties: Vec::new() }, now, rng);
+        self.handle_router(outs, now, rng);
+        self.dirty = true;
+        trace(format_args!("rotation: address key set v{} sent to {} contacts", rot.aks.aks_version, rot.notify.len()));
+        true
+    }
+
+    /// M4 §6.4: device and account tags of previous own address key sets still in their
+    /// listening period, for the epochs the router listens to.
+    fn old_own_tags(&self, now: u64) -> Vec<[u8; 8]> {
+        let e = outbound::epoch_of(now);
+        let vers: Vec<i64> = self
+            .store
+            .conn()
+            .prepare("SELECT aks_version FROM address_key_set WHERE account_id = ?1 AND listen_until_epoch IS NOT NULL AND listen_until_epoch >= ?2")
+            .and_then(|mut st| st.query_map(params![&self.account.account_id[..], e as i64], |r| r.get(0)).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        let mut v = Vec::new();
+        for ver in vers {
+            let Ok(Some(set)) = account::load_aks(&self.store, &self.account.account_id, ver as u64) else { continue };
+            let k = SecretBytes::from_array(*set.tag_key.expose_secret());
+            for back in 0..u64::from(hp_wire::consts::TAG_LISTEN_EPOCHS) {
+                let ep = e.saturating_sub(back);
+                v.push(hp_crypto::tag(&k, hp_crypto::TagKind::Device(&self.account.device.device_id), ep));
+                v.push(hp_crypto::tag(&k, hp_crypto::TagKind::Account, ep));
+            }
+        }
+        v
+    }
+
     fn send_identity(&mut self, peer: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
         let own = self.account.account_id;
         if let Ok(Some((_, bytes))) = account::load_manifest(&self.store, &own) {
