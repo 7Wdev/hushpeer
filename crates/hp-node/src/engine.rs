@@ -690,7 +690,7 @@ impl Engine {
         let Some(live) = self.live.as_mut() else { return };
         match e {
             LinkEvent::Up { id, link_secret, metered, kind, peer, .. } => {
-                if kind == hp_link::LinkKind::Internet
+                if kind != hp_link::LinkKind::Lan
                     && let Some(n) = &self.net
                 {
                     n.send(hp_net::node::NetCmd::LinkUp { id, peer });
@@ -709,6 +709,12 @@ impl Engine {
                     let outs = live.router.step(RIn::LinkDown { link: id }, now, &mut *self.plat.rng);
                     live.handle_router(outs, now, &mut *self.plat.rng);
                     let _ = self.ev.send(Event::LinkStateChanged { lan_links: self.lan_links.len() as u32 });
+                }
+            }
+            LinkEvent::Stream { id, send, recv } => {
+                // M4 §4.6: a relayed circuit's stream (this node may be a relay)
+                if let Some(n) = &self.net {
+                    n.send(hp_net::node::NetCmd::Stream { link: id, send, recv });
                 }
             }
             LinkEvent::Frame { id, plain } => {

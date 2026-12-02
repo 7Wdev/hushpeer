@@ -34,6 +34,8 @@ pub enum LinkEvent {
     Interfaces(Vec<LanIf>),
     /// A new identity took over (generation).
     Rotated { generation: u32 },
+    /// M4 tier 5: the peer opened an extra stream on link `id` (a relayed circuit).
+    Stream { id: LinkId, send: quinn::SendStream, recv: quinn::RecvStream },
 }
 
 pub struct ManagerConfig {
@@ -61,6 +63,7 @@ enum Cmd {
     Close(LinkId),
     AddPeer(SocketAddr),
     Attach(Box<QuicLink>, LinkKind, NodeId),
+    OpenStream(LinkId, tokio::sync::oneshot::Sender<Option<(quinn::SendStream, quinn::RecvStream)>>),
     RotateNow,
     Shutdown,
 }
@@ -91,6 +94,13 @@ impl ManagerHandle {
     pub fn attach(&self, link: QuicLink, kind: LinkKind, own: NodeId) {
         let _ = self.cmd.send(Cmd::Attach(Box::new(link), kind, own));
     }
+    /// M4 tier 5: opens an extra stream on link `id` (`None` if the link is gone or refuses).
+    pub async fn open_stream(&self, id: LinkId) -> Option<(quinn::SendStream, quinn::RecvStream)> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd.send(Cmd::OpenStream(id, tx)).ok()?;
+        rx.await.ok().flatten()
+    }
+
     pub fn rotate_now(&self) {
         let _ = self.cmd.send(Cmd::RotateNow);
     }
@@ -331,6 +341,18 @@ impl State {
                 w.finish_and_close(CloseReason::Rotated).await;
             }
         });
+        // M4 tier 5: extra streams the peer opens on an internet link
+        if kind != LinkKind::Lan {
+            let x = link.clone();
+            let ev = self.ev.clone();
+            tokio::spawn(async move {
+                while let Some((send, recv)) = x.accept_extra().await {
+                    if ev.send(LinkEvent::Stream { id, send, recv }).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         // reader
         let r = link.clone();
         let ev = self.ev.clone();
@@ -466,6 +488,19 @@ impl State {
                     }
                     Some(Cmd::AddPeer(a)) => self.dial(a, None, None),
                     Some(Cmd::Attach(link, kind, own)) => self.add_link_kind(ATTACHED, *link, None, kind, instance_name(&own)),
+                    Some(Cmd::OpenStream(id, reply)) => {
+                        match self.links.get(&id) {
+                            Some(e) => {
+                                let l = e.link.clone();
+                                tokio::spawn(async move {
+                                    let _ = reply.send(l.open_extra().await.ok());
+                                });
+                            }
+                            None => {
+                                let _ = reply.send(None);
+                            }
+                        }
+                    }
                     Some(Cmd::RotateNow) => self.rotate(),
                 },
                 Some(m) = async { match &mut mdns_rx { Some(r) => r.recv().await, None => std::future::pending().await } } => match m {
