@@ -15,8 +15,8 @@
 
 use crate::bidi_intent::{Token, TokenKind, display_line, isolate_line, strong_direction, tokenize};
 use crate::bidi_islands::{
-    Island, adjust_islands, display_line_with, insertion_island, isolate_with_islands, line_islands, screen_order,
-    typed_number_island,
+    Island, adjust_islands, appears_at, caret_spot, display_line_with, insertion_island, isolate_with_islands,
+    islands_after_typing, line_islands, screen_order,
 };
 use std::collections::HashMap;
 use unicode_bidi::{BidiInfo, Level};
@@ -459,16 +459,15 @@ fn display_timing() {
 /// Types `typed` at `at` as the composer does, with a keyboard of direction `typing_rtl`: an
 /// insertion inside a phrase makes an island, a number follows the language being typed.
 fn type_with(text: &mut String, islands: &mut Vec<Island>, at: usize, typed: &str, para_rtl: bool, typing_rtl: bool) {
-    let new = insertion_island(text, at, typed, para_rtl, islands);
+    type_at(text, islands, at, typed, para_rtl, typing_rtl, true);
+}
+
+/// Types `typed` at `at` with the caret against the character before it (`caret_before`) or
+/// after it, as the composer does (`islands_after_typing`).
+fn type_at(text: &mut String, islands: &mut Vec<Island>, at: usize, typed: &str, para_rtl: bool, typing_rtl: bool, caret_before: bool) {
+    let before = text.clone();
     text.insert_str(at, typed);
-    islands.extend(new);
-    adjust_islands(islands, text, at..at, typed.len());
-    if !typed.chars().any(|c| strong_direction(c).is_some())
-        && let Some(island) = typed_number_island(text, para_rtl, islands, None, at..at + typed.len(), typing_rtl)
-    {
-        islands.retain(|i| !(i.rtl == island.rtl && i.range.start == island.range.start));
-        islands.push(island);
-    }
+    *islands = islands_after_typing(&before, text, islands, at, typed, (para_rtl, para_rtl), Some(typing_rtl), caret_before, None);
 }
 
 /// Whether the characters at `number` sit right next to those at `word`, on the side the
@@ -577,4 +576,112 @@ fn numbers_typed_follow_the_language_being_typed() {
     type_with(&mut t, &mut islands, at, "5", false, true);
     let word = t.find('ع').unwrap_or(0)..at;
     assert!(reads_on(&t, false, &islands, word, at..t.len(), true), "{t}: {islands:?}");
+}
+
+/// States to type into: lines with an insertion inside a word and a number typed in the
+/// inserted language (islands of both kinds), and plain lines. `step` thins them out.
+fn typing_states(step: usize) -> Vec<(String, Vec<Island>, bool)> {
+    let mut out = Vec::new();
+    for (frames, things, rtl, word) in [(RTL_FRAMES, LTR_THINGS, true, "عربي"), (LTR_FRAMES, RTL_THINGS, false, "big")] {
+        for frame in frames.iter().take(3) {
+            for (k, thing) in things.iter().enumerate() {
+                if k % step != 0 {
+                    continue;
+                }
+                let line = frame.replace("{}", thing);
+                out.push((line.clone(), Vec::new(), rtl));
+                let start = line.find(thing).unwrap_or(0);
+                let Some(at0) = thing
+                    .char_indices()
+                    .find(|&(i, c)| i > 0 && c.is_alphanumeric() && thing[..i].chars().next_back().is_some_and(char::is_alphanumeric))
+                    .map(|(i, _)| start + i)
+                else {
+                    continue;
+                };
+                let mut text = line.clone();
+                let mut islands = Vec::new();
+                let mut at = at0;
+                for c in word.chars().map(String::from).chain(["7".to_string()]) {
+                    type_with(&mut text, &mut islands, at, &c, rtl, rtl);
+                    at += c.len();
+                }
+                out.push((text, islands, rtl));
+            }
+        }
+    }
+    // The owner's lines.
+    let mut text = "تجربة كتابة العربي مع english".to_string();
+    let mut islands = Vec::new();
+    let mut at = text.find("lish").unwrap_or(0);
+    for c in ["ا", "ش", "غ", "ا", "ل", "7"] {
+        type_with(&mut text, &mut islands, at, c, true, true);
+        at += c.len();
+    }
+    out.push((text, islands, true));
+    out
+}
+
+/// Types a digit (in either language), an Arabic letter and a Latin letter at every caret
+/// position of every state, with the caret on either side, and returns what did not appear
+/// at the caret.
+fn typing_at_every_caret(step: usize) -> (usize, Vec<String>) {
+    let mut failures = Vec::new();
+    let mut cases = 0;
+    for (text, islands, rtl) in typing_states(step) {
+        let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())).collect();
+        for &at in &offsets {
+            for caret_before in [true, false] {
+                if caret_spot(&text, rtl, &islands, None, at, caret_before).is_none() {
+                    continue;
+                }
+                for (typed, typing_rtl) in [("8", true), ("8", false), ("ب", true), ("x", false)] {
+                    let spot = caret_spot(&text, rtl, &islands, None, at, caret_before);
+                    let mut t = text.clone();
+                    let mut isl = islands.clone();
+                    type_at(&mut t, &mut isl, at, typed, rtl, typing_rtl, caret_before);
+                    let Some(spot) = spot else { continue };
+                    if !crate::bidi_islands::continues_at_caret(&text[spot.anchor.clone()], typed, Some(typing_rtl)) {
+                        continue;
+                    }
+                    let shift = |x: usize| if x >= at && !caret_before { x + typed.len() } else { x };
+                    let spot = crate::bidi_islands::CaretSpot { anchor: shift(spot.anchor.start)..shift(spot.anchor.end), right: spot.right };
+                    cases += 1;
+                    if !appears_at(&t, rtl, &isl, None, &(at..at + typed.len()), &spot) {
+                        failures.push(format!(
+                            "[{}] {:?} at {at} ({}, {} keyboard), after {:?} on its {} side -> {t}",
+                            if rtl { "R" } else { "L" },
+                            typed,
+                            if caret_before { "after" } else { "before" },
+                            if typing_rtl { "RTL" } else { "LTR" },
+                            t.get(spot.anchor.clone()).unwrap_or("?"),
+                            if spot.right { "right" } else { "left" },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    (cases, failures)
+}
+
+#[test]
+fn typing_appears_where_the_caret_is() {
+    let (cases, failures) = typing_at_every_caret(9);
+    for f in failures.iter().take(40) {
+        println!("{f}");
+    }
+    println!("{cases} keystrokes at every caret position, {} not at the caret", failures.len());
+    assert!(failures.is_empty());
+}
+
+/// The full run (`cargo test --release -p hushpeer-core --lib typing_everywhere_full -- --ignored --nocapture`).
+#[test]
+#[ignore]
+fn typing_everywhere_full() {
+    println!("{} states", typing_states(1).len());
+    let (cases, failures) = typing_at_every_caret(1);
+    for f in failures.iter().take(80) {
+        println!("{f}");
+    }
+    println!("{cases} keystrokes at every caret position, {} not at the caret", failures.len());
 }

@@ -469,37 +469,32 @@ impl SmartInput {
 
     fn replace(&mut self, range: Range<usize>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let range = self.clamp(range.start)..self.clamp(range.end);
-        // Typing the paragraph's language inside a phrase of the other one puts it inside that
-        // phrase (`bidi_islands::insertion_island`): the phrase becomes an island.
-        let island = if range.is_empty() {
-            let paragraph = self.content[..range.start].matches('\n').count();
-            let rtl = self.directions().get(paragraph).copied().unwrap_or(false);
-            hushpeer_core::bidi_islands::insertion_island(&self.content, range.start, text, rtl, &self.islands)
-        } else {
-            None
-        };
-        self.content.replace_range(range.clone(), text);
-        self.islands.extend(island);
-        hushpeer_core::bidi_islands::adjust_islands(&mut self.islands, &self.content, range.clone(), text.len());
-        // The language being typed: a letter says it. A number typed in it reads on from the
-        // word before it, on that word's side (`bidi_islands::typed_number_island`).
+        // The language being typed: a letter says it (else the keyboard's, or the last letter's).
         if let Some(rtl) = text.chars().rev().find_map(bidi::strong_direction) {
             self.typing_rtl = Some(rtl);
-        } else if range.is_empty()
-            && let Some(typing_rtl) = self.typing_rtl
-        {
+        }
+        if range.is_empty() {
+            // Typing: islands for insertions into phrases, numbers in the language being typed,
+            // and what is typed appearing where the caret is drawn
+            // (`bidi_islands::islands_after_typing`).
             let paragraph = self.content[..range.start].matches('\n').count();
-            let rtl = self.directions().get(paragraph).copied().unwrap_or(false);
-            let typed = range.start..range.start + text.len();
-            let content = &self.content;
-            let islands = &self.islands;
-            let found = bidi::with_phrase_memory(|memory| {
-                hushpeer_core::bidi_islands::typed_number_island(content, rtl, islands, memory, typed, typing_rtl)
+            let rtl_before = self.directions().get(paragraph).copied().unwrap_or(false);
+            let caret_before = self.affinity != Affinity::After;
+            let before = std::mem::take(&mut self.content);
+            let mut after = before.clone();
+            after.replace_range(range.clone(), text);
+            self.content = after;
+            let rtl_after = self.directions().get(paragraph).copied().unwrap_or(rtl_before);
+            let (content, islands, typing) = (&self.content, &self.islands, self.typing_rtl);
+            let next = bidi::with_phrase_memory(|memory| {
+                hushpeer_core::bidi_islands::islands_after_typing(
+                    &before, content, islands, range.start, text, (rtl_before, rtl_after), typing, caret_before, memory,
+                )
             });
-            if let Some(island) = found {
-                self.islands.retain(|i| !(i.rtl == island.rtl && i.range.start == island.range.start));
-                self.islands.push(island);
-            }
+            self.islands = next;
+        } else {
+            self.content.replace_range(range.clone(), text);
+            hushpeer_core::bidi_islands::adjust_islands(&mut self.islands, &self.content, range.clone(), text.len());
         }
         let caret = range.start + text.len();
         self.selected_range = caret..caret;
@@ -1778,9 +1773,16 @@ fn caret_glyphs(shaped: &ShapedLine, display: &DisplayLine, range: &Range<usize>
     // Direction: a strong letter's own; else from its neighbours' order (digits and
     // punctuation in a right-to-left run run right to left when their neighbours do).
     let n = glyphs.len();
+    // The resolved level when the line has one (digits next to Arabic read as they are drawn);
+    // else a strong letter's own direction.
     let mut dirs: Vec<Option<bool>> = glyphs
         .iter()
-        .map(|g| text[g.start..].chars().next().and_then(bidi::strong_direction))
+        .map(|g| {
+            display
+                .level_at(g.start.saturating_sub(range.start))
+                .map(|l| l % 2 == 1)
+                .or_else(|| text[g.start..].chars().next().and_then(bidi::strong_direction))
+        })
         .collect();
     for i in 0..n {
         if dirs[i].is_none() {
