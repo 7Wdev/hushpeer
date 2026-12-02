@@ -12,6 +12,8 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Position, Rgba,
     ScrollHandle, Style, Window, fill, point, px, relative, size,
 };
+use gpui_kit_material::motion::{self, MotionToken};
+use gpui_kit_material::theme::blend;
 use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone)]
@@ -195,6 +197,8 @@ pub struct PrecisionScrollbarPrepaint {
     travel: f32,
     thumb_len: f32,
     max_scroll: f32,
+    hover_t: f32,
+    drag_t: f32,
     state: DragState,
 }
 
@@ -250,6 +254,8 @@ impl Element for PrecisionScrollbar {
                 travel: 0.0,
                 thumb_len: 0.0,
                 max_scroll: 0.0,
+                hover_t: 0.0,
+                drag_t: 0.0,
                 state,
             };
         }
@@ -267,11 +273,33 @@ impl Element for PrecisionScrollbar {
         );
 
         let inner = state.0.get();
-        let thumb_w = if inner.dragging || inner.hovered {
-            self.thumb_width_active
-        } else {
-            self.thumb_width_idle
-        };
+        let active_target = if inner.dragging || inner.hovered { 1.0 } else { 0.0 };
+        let width_t = motion::token_value(
+            (self.id.clone(), "sb-w"),
+            active_target,
+            MotionToken::FastSpatial,
+            window,
+            cx,
+        );
+        let hover_t = motion::token_value(
+            (self.id.clone(), "sb-h"),
+            active_target,
+            MotionToken::FastEffects,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        let drag_t = motion::token_value(
+            (self.id.clone(), "sb-d"),
+            if inner.dragging { 1.0 } else { 0.0 },
+            MotionToken::FastEffects,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        let thumb_w = (self.thumb_width_idle
+            + (self.thumb_width_active - self.thumb_width_idle) * width_t)
+            .clamp(self.thumb_width_idle.min(self.thumb_width_active), self.track_width);
         let thumb_x = f32::from(bounds.origin.x + bounds.size.width) - self.right_margin - thumb_w;
         let thumb_y = track_top + frac * travel;
         let thumb_bounds = Bounds::new(point(px(thumb_x), px(thumb_y)), size(px(thumb_w), px(thumb_len)));
@@ -288,6 +316,8 @@ impl Element for PrecisionScrollbar {
             travel,
             thumb_len,
             max_scroll,
+            hover_t,
+            drag_t,
             state,
         }
     }
@@ -307,26 +337,27 @@ impl Element for PrecisionScrollbar {
         };
 
         let inner = prepaint.state.0.get();
-        let show_thumb = self.always_visible || inner.hovered || inner.dragging;
+        let show_thumb = self.always_visible || prepaint.hover_t > 0.01 || inner.dragging;
         if inner.hovered || inner.dragging {
             window.set_cursor_style(CursorStyle::PointingHand, &bar_hitbox);
         }
 
-        if inner.hovered || inner.dragging {
-            if self.track_hover.a > 0.001 {
-                window.paint_quad(
-                    fill(prepaint.bar_bounds, self.track_hover)
-                        .corner_radii(px(self.track_width * 0.5)),
-                );
-            }
+        if prepaint.hover_t > 0.005 && self.track_hover.a > 0.001 {
+            window.paint_quad(
+                fill(
+                    prepaint.bar_bounds,
+                    self.track_hover.opacity(prepaint.hover_t),
+                )
+                .corner_radii(px(self.track_width * 0.5)),
+            );
         }
         if show_thumb {
-            let thumb_col = if inner.dragging {
-                self.thumb_active
-            } else if inner.hovered {
-                self.thumb_hover
+            let base_col = blend(self.thumb_idle, self.thumb_hover, prepaint.hover_t);
+            let thumb_col = blend(base_col, self.thumb_active, prepaint.drag_t);
+            let thumb_col = if self.always_visible {
+                thumb_col
             } else {
-                self.thumb_idle
+                thumb_col.opacity(prepaint.hover_t.max(prepaint.drag_t))
             };
             let r = (f32::from(prepaint.thumb_bounds.size.width) * 0.5).max(2.0);
             window.paint_quad(fill(prepaint.thumb_bounds, thumb_col).corner_radii(px(r)));

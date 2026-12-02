@@ -186,41 +186,63 @@ pub fn render_floating_composer(
                                     .flex_shrink_0()
                                     .gap(px(6.0))
                                     .when(is_blocked, |d| {
+                                        let (ub_im, ub_state) = frame_pace::sample_interactive(
+                                            "composer-unblock-btn",
+                                            window,
+                                            cx,
+                                        );
                                         d.child(
+                                            frame_pace::bind_interactive(
+                                                div()
+                                                    .id("composer-unblock-btn")
+                                                    .px(px(12.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(ub_im.morph_radius(16.0, 9.0)))
+                                                    .bg(blend(
+                                                        color(ColorRole::PRIMARY),
+                                                        color(ColorRole::ON_PRIMARY),
+                                                        ub_im.state_layer_alpha(),
+                                                    ))
+                                                    .cursor_pointer()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(color(ColorRole::ON_PRIMARY))
+                                                    .child("Unblock"),
+                                                ub_state,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_block_contact(cid, cx);
+                                            })),
+                                        )
+                                    })
+                                    .child({
+                                        let (del_im, del_state) = frame_pace::sample_interactive(
+                                            "composer-delete-chat-btn",
+                                            window,
+                                            cx,
+                                        );
+                                        frame_pace::bind_interactive(
                                             div()
-                                                .id("composer-unblock-btn")
+                                                .id("composer-delete-chat-btn")
                                                 .px(px(12.0))
                                                 .py(px(6.0))
-                                                .rounded_full()
-                                                .bg(color(ColorRole::PRIMARY))
-                                                .hover(|s| s.opacity(0.9))
+                                                .rounded(px(del_im.morph_radius(16.0, 9.0)))
+                                                .bg(blend(
+                                                    color(ColorRole::ERROR_CONTAINER),
+                                                    color(ColorRole::ON_ERROR_CONTAINER),
+                                                    del_im.state_layer_alpha(),
+                                                ))
                                                 .cursor_pointer()
                                                 .text_size(px(12.0))
                                                 .font_weight(FontWeight::BOLD)
-                                                .text_color(color(ColorRole::ON_PRIMARY))
-                                                .child("Unblock")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_block_contact(cid, cx);
-                                                })),
+                                                .text_color(color(ColorRole::ON_ERROR_CONTAINER))
+                                                .child("Delete chat"),
+                                            del_state,
                                         )
-                                    })
-                                    .child(
-                                        div()
-                                            .id("composer-delete-chat-btn")
-                                            .px(px(12.0))
-                                            .py(px(6.0))
-                                            .rounded_full()
-                                            .bg(color(ColorRole::ERROR_CONTAINER))
-                                            .hover(|s| s.opacity(0.9))
-                                            .cursor_pointer()
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(color(ColorRole::ON_ERROR_CONTAINER))
-                                            .child("Delete chat")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.delete_chat(cid, window, cx);
-                                            })),
-                                    ),
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_chat(cid, window, cx);
+                                        }))
+                                    }),
                             )
                         }),
                 )
@@ -433,7 +455,7 @@ pub fn render_floating_composer(
                                     .justify_start()
                                     .opacity(media_alpha)
                                     .mb(px(-lift))
-                                    .child(render_media_hub(app, pane_w, cx)),
+                                    .child(render_media_hub(app, pane_w, window, cx)),
                             )
                         })
                         // Bi-Directional Spring Editing Message Banner
@@ -615,34 +637,45 @@ pub fn render_floating_composer(
                                                         ))
                                                         .child(att.short_label()),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .id(("rm-att", i))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .size(px(18.0))
-                                                        .rounded_full()
-                                                        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                                                        .cursor_pointer()
-                                                        .hover(|s| {
-                                                            s.bg(color(ColorRole::ERROR_CONTAINER))
-                                                        })
-                                                        .child(
-                                                            gpui_kit_material::icons::Icon::from(
-                                                                Symbol::CLOSE,
-                                                            )
-                                                            .size(px(12.0))
-                                                            .color(color(ColorRole::ON_SURFACE)),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.remove_staged_attachment(
-                                                                    i, cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
+                                                .child({
+                                                    let rid = ("rm-att", i);
+                                                    let (rm_im, rm_state) =
+                                                        frame_pace::sample_interactive(
+                                                            rid, window, cx,
+                                                        );
+                                                    let rm_bg = blend(
+                                                        color(ColorRole::SURFACE_CONTAINER_HIGH),
+                                                        color(ColorRole::ERROR_CONTAINER),
+                                                        rm_im.blend_factor(),
+                                                    );
+                                                    let rm_fg = blend(
+                                                        color(ColorRole::ON_SURFACE),
+                                                        color(ColorRole::ON_ERROR_CONTAINER),
+                                                        rm_im.blend_factor(),
+                                                    );
+                                                    frame_pace::bind_interactive(
+                                                        div()
+                                                            .id(rid)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size(px(18.0))
+                                                            .rounded(px(rm_im.morph_radius(9.0, 5.0)))
+                                                            .bg(rm_bg)
+                                                            .cursor_pointer()
+                                                            .child(
+                                                                gpui_kit_material::icons::Icon::from(
+                                                                    Symbol::CLOSE,
+                                                                )
+                                                                .size(px(12.0))
+                                                                .color(rm_fg),
+                                                            ),
+                                                        rm_state,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.remove_staged_attachment(i, cx);
+                                                    }))
+                                                })
                                         },
                                     ))
                                     .with_animation(
@@ -798,6 +831,7 @@ fn render_emoji_studio(
                                id_salt: usize,
                                header_offset_px: f32,
                                grid_base_y: f32,
+                               window: &mut Window,
                                cx: &mut Context<HushpeerApp>|
      -> AnyElement {
         let total_rows = entries.len().div_ceil(EMOJI_COLS);
@@ -841,6 +875,7 @@ fn render_emoji_studio(
                     rendered,
                     entry.name,
                     cell_a,
+                    window,
                     cx,
                 ));
             }
@@ -934,7 +969,7 @@ fn render_emoji_studio(
                 )
             })
             .when(!search_results.is_empty(), |d| {
-                d.child(render_virtual_grid(&search_results, 99, 28.0, 0.20, cx))
+                d.child(render_virtual_grid(&search_results, 99, 28.0, 0.20, window, cx))
             })
         })
         .when(!searching, |d| {
@@ -982,6 +1017,7 @@ fn render_emoji_studio(
                                             glyph.to_string(),
                                             name,
                                             cell_a,
+                                            window,
                                             cx,
                                         )
                                     },
@@ -1024,6 +1060,7 @@ fn render_emoji_studio(
                 cat_idx + 1,
                 header_offset,
                 grid_base_y,
+                window,
                 cx,
             ))
         });
@@ -1038,26 +1075,30 @@ fn render_emoji_studio(
                 .color(color(ColorRole::ON_SURFACE_VARIANT)),
         );
     if searching {
+        let (clr_im, clr_state) = frame_pace::sample_interactive("clear-emoji-search", window, cx);
         search_field = search_field.trailing(
-            div()
-                .id("clear-emoji-search")
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(26.0))
-                .rounded_full()
-                .cursor_pointer()
-                .hover(|s| s.bg(color(ColorRole::ON_SURFACE).opacity(0.08)))
-                .child(
-                    gpui_kit_material::icons::Icon::from(Symbol::CLOSE)
-                        .size(px(15.0))
-                        .color(color(ColorRole::ON_SURFACE_VARIANT)),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.emoji_search_state
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                    cx.notify();
-                })),
+            frame_pace::bind_interactive(
+                div()
+                    .id("clear-emoji-search")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(26.0))
+                    .rounded(px(clr_im.morph_radius(13.0, 8.0)))
+                    .bg(color(ColorRole::ON_SURFACE).opacity(clr_im.state_layer_alpha()))
+                    .cursor_pointer()
+                    .child(
+                        gpui_kit_material::icons::Icon::from(Symbol::CLOSE)
+                            .size(px(15.0))
+                            .color(color(ColorRole::ON_SURFACE_VARIANT)),
+                    ),
+                clr_state,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.emoji_search_state
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                cx.notify();
+            })),
         );
     }
 
@@ -1269,27 +1310,34 @@ fn render_emoji_studio(
                         .opacity(preview_right_a)
                         .children(SKIN_TONES.iter().enumerate().map(|(ti, opt)| {
                             let active = tone == ti;
-                            div()
-                                .id(("skin-tone", ti))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(18.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .when(active, |d| {
-                                    d.border_2().border_color(color(ColorRole::PRIMARY))
-                                })
-                                .child(
-                                    div()
-                                        .size(px(if active { 11.0 } else { 13.0 }))
-                                        .rounded_full()
-                                        .bg(rgb(opt.swatch_hex)),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.emoji_skin_tone = ti;
-                                    cx.notify();
-                                }))
+                            let sid = ("skin-tone", ti);
+                            let (im, im_state) = frame_pace::sample_interactive(sid, window, cx);
+                            let (sel_s, sel_e) = frame_pace::sample_selected(sid, active, window, cx);
+                            let dot_sz = (13.0 - 2.0 * sel_s + 1.5 * im.hover - 1.5 * im.press)
+                                .clamp(9.5, 14.5);
+                            frame_pace::bind_interactive(
+                                div()
+                                    .id(sid)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(18.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .border_2()
+                                    .border_color(color(ColorRole::PRIMARY).opacity(sel_e))
+                                    .child(
+                                        div()
+                                            .size(px(dot_sz))
+                                            .rounded_full()
+                                            .bg(rgb(opt.swatch_hex)),
+                                    ),
+                                im_state,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.emoji_skin_tone = ti;
+                                cx.notify();
+                            }))
                         })),
                 ),
         )
@@ -1344,43 +1392,45 @@ fn render_emoji_studio(
                                 PICKER_H,
                                 reveal_t,
                             );
-                            div()
-                                .id(("em-dock", i))
-                                .relative()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_1()
-                                .h_full()
-                                .rounded_full()
-                                .opacity(dock_item_a)
-                                .cursor_pointer()
-                                .hover(|s| {
-                                    if !active {
-                                        s.bg(color(ColorRole::ON_SURFACE).opacity(0.06))
-                                    } else {
-                                        s
-                                    }
-                                })
-                                .child(
-                                    gpui_kit_material::icons::Icon::from(c.symbol)
-                                        .size(px(17.5))
-                                        .color(if active {
-                                            color(ColorRole::ON_PRIMARY_CONTAINER)
-                                        } else {
-                                            color(ColorRole::ON_SURFACE_VARIANT)
-                                        }),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.emoji_cat_idx = i;
-                                    this.hovered_emoji = None;
-                                    this.emoji_scroll.set_offset(point(px(0.0), px(0.0)));
-                                    if !this.emoji_search_state.read(cx).value().is_empty() {
-                                        this.emoji_search_state
-                                            .update(cx, |s, cx| s.set_value("", window, cx));
-                                    }
-                                    cx.notify();
-                                }))
+                            let did = ("em-dock", i);
+                            let (im, im_state) = frame_pace::sample_interactive(did, window, cx);
+                            let (_, sel_e) = frame_pace::sample_selected(did, active, window, cx);
+                            let ic_fg = blend(
+                                color(ColorRole::ON_SURFACE_VARIANT),
+                                color(ColorRole::ON_PRIMARY_CONTAINER),
+                                sel_e,
+                            );
+                            frame_pace::bind_interactive(
+                                div()
+                                    .id(did)
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_1()
+                                    .h_full()
+                                    .rounded(px(im.morph_radius(18.0, 11.0)))
+                                    .bg(color(ColorRole::ON_SURFACE)
+                                        .opacity(im.state_layer_alpha() * (1.0 - sel_e * 0.55)))
+                                    .opacity(dock_item_a)
+                                    .cursor_pointer()
+                                    .child(
+                                        gpui_kit_material::icons::Icon::from(c.symbol)
+                                            .size(px(17.5))
+                                            .color(ic_fg),
+                                    ),
+                                im_state,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.emoji_cat_idx = i;
+                                this.hovered_emoji = None;
+                                this.emoji_scroll.set_offset(point(px(0.0), px(0.0)));
+                                if !this.emoji_search_state.read(cx).value().is_empty() {
+                                    this.emoji_search_state
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                }
+                                cx.notify();
+                            }))
                         })),
                 ),
         )
@@ -1499,10 +1549,11 @@ fn paint_radial_emoji_reveal(
 }
 
 fn emoji_cell(
-    id: impl Into<ElementId>,
+    id: impl Into<ElementId> + Clone,
     glyph: String,
     name: &'static str,
     cell_alpha: f32,
+    window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> Stateful<Div> {
     let glyph_click = glyph.clone();
@@ -1511,21 +1562,27 @@ fn emoji_cell(
     let name_hover: SharedString = name.into();
 
     let float_dy = (1.0 - cell_alpha) * 5.0;
+    let eid: ElementId = id.into();
+    let (im, im_state) = frame_pace::sample_interactive(eid.clone(), window, cx);
+    let hover_bg = color(ColorRole::PRIMARY_CONTAINER).opacity(im.hover);
+    let cell_bg = blend(hover_bg, color(ColorRole::SECONDARY_CONTAINER), im.press);
+    let im_hover = im_state.clone();
+    let im_down = im_state.clone();
+    let im_up = im_state;
 
     div()
-        .id(id)
+        .id(eid)
         .relative()
         .flex()
         .items_center()
         .justify_center()
         .w_full()
         .h(px(38.0))
-        .rounded(px(11.0))
+        .rounded(px(im.morph_radius(11.0, 7.0)))
+        .bg(cell_bg)
         .top(px(float_dy))
         .opacity(cell_alpha)
         .cursor_pointer()
-        .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
-        .active(|s| s.bg(color(ColorRole::SECONDARY_CONTAINER)))
         .text_size(px(21.5))
         .map(|d| {
             if is_flag_emoji_glyph(&glyph) {
@@ -1538,11 +1595,44 @@ fn emoji_cell(
         })
         .child(glyph_display)
         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            let changed = im_hover.update(cx, |f, cx| {
+                let mut diff = false;
+                if f.hovered != *hovered {
+                    f.hovered = *hovered;
+                    diff = true;
+                }
+                if !*hovered && f.pressed {
+                    f.pressed = false;
+                    diff = true;
+                }
+                if diff {
+                    cx.notify();
+                }
+                diff
+            });
             if *hovered {
                 this.hovered_emoji = Some((glyph_hover.clone(), name_hover.clone()));
                 cx.notify();
+            } else if changed {
+                cx.notify();
             }
         }))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            im_down.update(cx, |f, cx| {
+                if !f.pressed {
+                    f.pressed = true;
+                    cx.notify();
+                }
+            });
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+            im_up.update(cx, |f, cx| {
+                if f.pressed {
+                    f.pressed = false;
+                    cx.notify();
+                }
+            });
+        })
         .on_click(cx.listener(move |this, _, window, cx| {
             this.insert_emoji(glyph_click.clone(), window, cx);
         }))
@@ -1553,6 +1643,7 @@ fn emoji_cell(
 fn render_media_hub(
     app: &HushpeerApp,
     pane_w: f32,
+    window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let hub_w = (pane_w - 32.0).clamp(300.0, 456.0);
@@ -1644,6 +1735,8 @@ fn render_media_hub(
                         "PNG · JPG · WEBP",
                         ColorRole::PRIMARY_CONTAINER,
                         ColorRole::ON_PRIMARY_CONTAINER,
+                        window,
+                        cx,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.pick_media_files(false, window, cx);
@@ -1657,6 +1750,8 @@ fn render_media_hub(
                         "MP4 · MOV · WEBM",
                         ColorRole::SECONDARY_CONTAINER,
                         ColorRole::ON_SECONDARY_CONTAINER,
+                        window,
+                        cx,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.pick_media_files(true, window, cx);
@@ -1670,6 +1765,8 @@ fn render_media_hub(
                         "Record audio",
                         ColorRole::TERTIARY_CONTAINER,
                         ColorRole::ON_TERTIARY_CONTAINER,
+                        window,
+                        cx,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.start_voice_recording(cx);
@@ -1683,6 +1780,8 @@ fn render_media_hub(
                         call_subtitle,
                         ColorRole::PRIMARY_CONTAINER,
                         ColorRole::ON_PRIMARY_CONTAINER,
+                        window,
+                        cx,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         let cid = this.active_conv;
@@ -1746,26 +1845,46 @@ fn render_media_hub(
                                 .gap(px(5.5))
                                 .children(ComposerFxMode::ALL.into_iter().map(|mode| {
                                     let active = app.composer_fx == mode;
-                                    let chip_hover = color(ColorRole::SECONDARY_CONTAINER);
-                                    let chip_base = color(ColorRole::SURFACE_CONTAINER_HIGH);
-                                    let mut chip = div()
-                                        .id(("fx-mode", mode as u32))
-                                        .px(px(10.5))
-                                        .py(px(4.5))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(if active {
-                                            color(ColorRole::PRIMARY)
-                                        } else {
-                                            chip_base
-                                        })
-                                        .hover(move |s| if !active { s.bg(chip_hover) } else { s })
-                                        .text_size(px(11.5))
-                                        .text_color(if active {
+                                    let fid = ("fx-mode", mode as u32);
+                                    let (im, im_state) =
+                                        frame_pace::sample_interactive(fid, window, cx);
+                                    let (_, sel_e) =
+                                        frame_pace::sample_selected(fid, active, window, cx);
+                                    let base_bg = blend(
+                                        color(ColorRole::SURFACE_CONTAINER_HIGH),
+                                        color(ColorRole::PRIMARY),
+                                        sel_e,
+                                    );
+                                    let chip_bg = blend(
+                                        base_bg,
+                                        if active {
                                             color(ColorRole::ON_PRIMARY)
                                         } else {
-                                            color(ColorRole::ON_SURFACE)
-                                        });
+                                            color(ColorRole::SECONDARY_CONTAINER)
+                                        },
+                                        if active {
+                                            im.state_layer_alpha()
+                                        } else {
+                                            im.blend_factor()
+                                        },
+                                    );
+                                    let chip_fg = blend(
+                                        color(ColorRole::ON_SURFACE),
+                                        color(ColorRole::ON_PRIMARY),
+                                        sel_e,
+                                    );
+                                    let mut chip = frame_pace::bind_interactive(
+                                        div()
+                                            .id(fid)
+                                            .px(px(10.5))
+                                            .py(px(4.5))
+                                            .rounded(px(im.morph_radius(14.0, 8.0)))
+                                            .cursor_pointer()
+                                            .bg(chip_bg)
+                                            .text_size(px(11.5))
+                                            .text_color(chip_fg),
+                                        im_state,
+                                    );
                                     // Give each explicit style chip its own live typographic hint
                                     if let Some(style) = mode.funky_style() {
                                         // Each chip previews its style's Latin face, in that face's own weight,
@@ -1823,33 +1942,48 @@ fn render_media_hub(
                                         .children(SHOUTOUT_LANGS.into_iter().enumerate().map(
                                             |(li, label)| {
                                                 let sel = lang_idx == li;
-                                                div()
-                                                    .id(("shout-lang", li))
-                                                    .px(px(7.5))
-                                                    .py(px(2.0))
-                                                    .rounded_full()
-                                                    .cursor_pointer()
-                                                    .bg(if sel {
-                                                        color(ColorRole::SECONDARY_CONTAINER)
-                                                    } else {
-                                                        color(ColorRole::SURFACE_CONTAINER_HIGH)
-                                                    })
-                                                    .text_size(px(10.0))
-                                                    .font_weight(if sel {
-                                                        FontWeight::BOLD
-                                                    } else {
-                                                        FontWeight::MEDIUM
-                                                    })
-                                                    .text_color(if sel {
-                                                        color(ColorRole::ON_SECONDARY_CONTAINER)
-                                                    } else {
-                                                        color(ColorRole::ON_SURFACE_VARIANT)
-                                                    })
-                                                    .child(crate::render_flag_text(label))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.shoutout_lang_idx = li;
-                                                        cx.notify();
-                                                    }))
+                                                let lid = ("shout-lang", li);
+                                                let (im, im_state) =
+                                                    frame_pace::sample_interactive(lid, window, cx);
+                                                let (_, sel_e) =
+                                                    frame_pace::sample_selected(lid, sel, window, cx);
+                                                let base_bg = blend(
+                                                    color(ColorRole::SURFACE_CONTAINER_HIGH),
+                                                    color(ColorRole::SECONDARY_CONTAINER),
+                                                    sel_e,
+                                                );
+                                                let pill_bg = blend(
+                                                    base_bg,
+                                                    color(ColorRole::ON_SURFACE),
+                                                    im.state_layer_alpha(),
+                                                );
+                                                let pill_fg = blend(
+                                                    color(ColorRole::ON_SURFACE_VARIANT),
+                                                    color(ColorRole::ON_SECONDARY_CONTAINER),
+                                                    sel_e,
+                                                );
+                                                frame_pace::bind_interactive(
+                                                    div()
+                                                        .id(lid)
+                                                        .px(px(7.5))
+                                                        .py(px(2.0))
+                                                        .rounded(px(im.morph_radius(11.0, 6.0)))
+                                                        .cursor_pointer()
+                                                        .bg(pill_bg)
+                                                        .text_size(px(10.0))
+                                                        .font_weight(if sel {
+                                                            FontWeight::BOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(pill_fg)
+                                                        .child(crate::render_flag_text(label)),
+                                                    im_state,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.shoutout_lang_idx = li;
+                                                    cx.notify();
+                                                }))
                                             },
                                         )),
                                 ),
@@ -1865,24 +1999,34 @@ fn render_media_hub(
                                     let (fam, wt, is_it, sc) =
                                         resolve_funky_typography(style, script);
                                     let pill_px = (13.0 * sc.clamp(0.92, 1.32)).clamp(12.0, 17.5);
-                                    div()
-                                        .id(("shout", lang_idx * 16 + i))
-                                        .px(px(12.0))
-                                        .py(px(4.5))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(color(ColorRole::TERTIARY_CONTAINER))
-                                        .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
-                                        .font_family(fam)
-                                        .font_weight(wt)
-                                        .when(is_it, |d| d.italic())
-                                        .text_size(px(pill_px))
-                                        .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
-                                        .child(crate::render_flag_text(word))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.media_tray_open = false;
-                                            this.send_quick_funky(word, style, window, cx);
-                                        }))
+                                    let sid = ("shout", lang_idx * 16 + i);
+                                    let (im, im_state) =
+                                        frame_pace::sample_interactive(sid, window, cx);
+                                    let pill_bg = blend(
+                                        color(ColorRole::TERTIARY_CONTAINER),
+                                        color(ColorRole::PRIMARY_CONTAINER),
+                                        im.blend_factor(),
+                                    );
+                                    frame_pace::bind_interactive(
+                                        div()
+                                            .id(sid)
+                                            .px(px(12.0))
+                                            .py(px(4.5))
+                                            .rounded(px(im.morph_radius(16.0, 9.0)))
+                                            .cursor_pointer()
+                                            .bg(pill_bg)
+                                            .font_family(fam)
+                                            .font_weight(wt)
+                                            .when(is_it, |d| d.italic())
+                                            .text_size(px(pill_px))
+                                            .text_color(color(ColorRole::ON_TERTIARY_CONTAINER))
+                                            .child(crate::render_flag_text(word)),
+                                        im_state,
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.media_tray_open = false;
+                                        this.send_quick_funky(word, style, window, cx);
+                                    }))
                                 })),
                         ),
                 ),
@@ -2140,30 +2284,38 @@ fn render_normal_floating_toolbar(
             cx.notify();
         })
     }
-    let inline_chip = div()
-        .id("composer-fx-clear")
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .h(px(28.0))
-        .px(px(10.0))
-        .rounded_full()
-        .bg(color(ColorRole::PRIMARY_CONTAINER))
-        .hover(|s| s.opacity(0.84))
-        .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
-        .text_size(px(CHIP_TEXT))
-        .font_weight(FontWeight::BOLD)
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .child(chip_label)
-        .on_click(clear_style(cx));
+    let (ic_im, ic_state) = frame_pace::sample_interactive("composer-fx-clear", window, cx);
+    let inline_chip = frame_pace::bind_interactive(
+        div()
+            .id("composer-fx-clear")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(ic_im.morph_radius(14.0, 8.0)))
+            .bg(blend(
+                color(ColorRole::PRIMARY_CONTAINER),
+                color(ColorRole::ON_PRIMARY_CONTAINER),
+                ic_im.state_layer_alpha(),
+            ))
+            .text_color(color(ColorRole::ON_PRIMARY_CONTAINER))
+            .text_size(px(CHIP_TEXT))
+            .font_weight(FontWeight::BOLD)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .child(chip_label),
+        ic_state,
+    )
+    .on_click(clear_style(cx));
     // Upright: it grows up out of the emoji button on the bar's spring (overshooting a little),
     // its label turned to read from top to bottom.
     let upright_chip = {
         let ink = color(ColorRole::ON_PRIMARY);
         let label = upright_label(chip_label, chip_len, ink, window.scale_factor());
         let grow = float_t.max(0.0);
+        let (uc_im, uc_state) = frame_pace::sample_interactive("composer-fx-upright", window, cx);
         div()
             .flex_shrink_0()
             .w(px(UPRIGHT_CHIP_W))
@@ -2171,22 +2323,28 @@ fn render_normal_floating_toolbar(
             .mb(px(UPRIGHT_CHIP_GAP * grow.min(1.0)))
             .opacity(grow.min(1.0))
             .child(
-                div()
-                    .id("composer-fx-upright")
-                    .absolute()
-                    .bottom_0()
-                    .w(px(UPRIGHT_CHIP_W))
-                    .h(px(chip_len))
-                    .rounded_full()
-                    .bg(color(ColorRole::PRIMARY))
-                    .hover(|s| s.opacity(0.86))
-                    .shadow(elevation::level(1))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(img(label).w(px(UPRIGHT_CHIP_W)).h(px(chip_len)))
-                    .on_click(clear_style(cx)),
+                frame_pace::bind_interactive(
+                    div()
+                        .id("composer-fx-upright")
+                        .absolute()
+                        .bottom_0()
+                        .w(px(UPRIGHT_CHIP_W))
+                        .h(px(chip_len))
+                        .rounded(px(uc_im.morph_radius(14.0, 8.0)))
+                        .bg(blend(
+                            color(ColorRole::PRIMARY),
+                            color(ColorRole::ON_PRIMARY),
+                            uc_im.state_layer_alpha(),
+                        ))
+                        .shadow(elevation::level(1))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(img(label).w(px(UPRIGHT_CHIP_W)).h(px(chip_len))),
+                    uc_state,
+                )
+                .on_click(clear_style(cx)),
             )
             .relative()
     };
@@ -2730,68 +2888,82 @@ fn render_voice_recording_toolbar(
 }
 
 fn attach_tile(
-    id: impl Into<ElementId>,
+    id: impl Into<ElementId> + Clone,
     symbol: Symbol,
     title: &'static str,
     subtitle: &'static str,
     bg_role: ColorRole,
     fg_role: ColorRole,
+    window: &mut Window,
+    cx: &mut Context<HushpeerApp>,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .w_full()
-        .min_w_0()
-        .gap(px(7.0))
-        .px(px(8.0))
-        .py(px(12.0))
-        .rounded(px(18.0))
-        .bg(color(ColorRole::SURFACE_CONTAINER))
-        .border_1()
-        .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.38))
-        .cursor_pointer()
-        .hover(|s| {
-            s.bg(color(ColorRole::SECONDARY_CONTAINER))
-                .border_color(color(ColorRole::PRIMARY).opacity(0.5))
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(42.0))
-                .rounded(px(14.0))
-                .bg(color(bg_role))
-                .child(
-                    gpui_kit_material::icons::Icon::from(symbol)
-                        .size(px(21.0))
-                        .color(color(fg_role)),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .w_full()
-                .gap(px(1.5))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(color(ColorRole::ON_SURFACE))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                        .child(subtitle),
-                ),
-        )
+    let eid: ElementId = id.into();
+    let (im, im_state) = frame_pace::sample_interactive(eid.clone(), window, cx);
+    let mix = im.blend_factor();
+    let tile_bg = blend(
+        color(ColorRole::SURFACE_CONTAINER),
+        color(ColorRole::SECONDARY_CONTAINER),
+        mix,
+    );
+    let tile_bd = blend(
+        color(ColorRole::OUTLINE_VARIANT).opacity(0.38),
+        color(ColorRole::PRIMARY).opacity(0.5),
+        mix,
+    );
+    frame_pace::bind_interactive(
+        div()
+            .id(eid)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .min_w_0()
+            .gap(px(7.0))
+            .px(px(8.0))
+            .py(px(12.0))
+            .rounded(px(im.morph_radius(18.0, 12.0)))
+            .bg(tile_bg)
+            .border_1()
+            .border_color(tile_bd)
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(42.0))
+                    .rounded(px(im.morph_radius(14.0, 10.0)))
+                    .bg(color(bg_role))
+                    .child(
+                        gpui_kit_material::icons::Icon::from(symbol)
+                            .size(px(21.0))
+                            .color(color(fg_role)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .w_full()
+                    .gap(px(1.5))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(color(ColorRole::ON_SURFACE))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                            .child(subtitle),
+                    ),
+            ),
+        im_state,
+    )
 }
 
 // ============================================================================

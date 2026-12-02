@@ -11,8 +11,141 @@
 //!    (uses `window.on_next_frame` with explicit `EntityId`, so it is safe both inside `render()`
 //!    and inside mouse/scroll/keyboard event handlers).
 
-use gpui::{Context, EntityId, Window};
+use gpui::{
+    App, Context, ElementId, Entity, EntityId, InteractiveElement, MouseButton, Stateful,
+    StatefulInteractiveElement, Window,
+};
+use gpui_kit_material::motion::{self, MotionToken};
 use std::time::Instant;
+
+/// Tracks live hover & pointer-press state for any custom interactive icon, chip, pill,
+/// card, or button so its visual feedback animates smoothly at the display's full hardware
+/// VSync refresh rate (60Hz–480Hz+) with 0% idle CPU cost.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct InteractiveFlags {
+    pub hovered: bool,
+    pub pressed: bool,
+}
+
+/// Display-Hz sampled hover (`FastEffects`) & press (`FastSpatial`) progress values.
+#[derive(Clone, Copy, Debug)]
+pub struct InteractiveMotion {
+    /// Smoothly animated `0.0..=1.0` hover intensity (`MotionToken::FastEffects`).
+    pub hover: f32,
+    /// Smoothly animated `0.0..~1.1` spring press intensity (`MotionToken::FastSpatial`).
+    pub press: f32,
+}
+
+impl InteractiveMotion {
+    /// Smooth M3 state-layer overlay opacity (`0.08` hover, `0.14` press).
+    #[inline]
+    pub fn state_layer_alpha(self) -> f32 {
+        (self.hover * 0.08 + self.press.clamp(0.0, 1.0) * 0.08).clamp(0.0, 0.18)
+    }
+
+    /// Smooth spring-interpolated corner radius morphing from `rest_px` toward `pressed_px`.
+    #[inline]
+    pub fn morph_radius(self, rest_px: f32, pressed_px: f32) -> f32 {
+        let p = self.press.clamp(0.0, 1.12);
+        (rest_px + (pressed_px - rest_px) * p).max(2.0)
+    }
+
+    /// Combined hover + press blend weight (`0.0..=1.0`) for tonal container transitions.
+    #[inline]
+    pub fn blend_factor(self) -> f32 {
+        (self.hover * 0.85 + self.press.clamp(0.0, 1.0) * 0.25).clamp(0.0, 1.0)
+    }
+}
+
+/// Samples display-Hz hover (`FastEffects`) and press (`FastSpatial`) channels for a custom
+/// interactive control, returning the sampled motion plus the keyed state entity to attach
+/// via [`bind_interactive`].
+pub fn sample_interactive(
+    id: impl Into<ElementId>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (InteractiveMotion, Entity<InteractiveFlags>) {
+    let id = id.into();
+    let state = window.use_keyed_state((id.clone(), "fx-i"), cx, |_, _| {
+        InteractiveFlags::default()
+    });
+    let flags = *state.read(cx);
+    let hover = motion::token_value(
+        (id.clone(), "fx-h"),
+        if flags.hovered { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+    let press = motion::token_value(
+        (id, "fx-p"),
+        if flags.pressed { 1.0 } else { 0.0 },
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.15);
+    (InteractiveMotion { hover, press }, state)
+}
+
+/// Samples display-Hz selection progress returning `(spatial_t, effect_t)`:
+/// - `spatial_t` (`FastSpatial`): for corner-radius morphing, pill slides, or subtle bounce.
+/// - `effect_t` (`FastEffects`, clamped `0.0..=1.0`): for background, border, and ink color blends.
+#[inline]
+pub fn sample_selected(
+    id: impl Into<ElementId>,
+    selected: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> (f32, f32) {
+    let id = id.into();
+    let target = if selected { 1.0 } else { 0.0 };
+    let spatial = motion::token_value((id.clone(), "fx-ss"), target, MotionToken::FastSpatial, window, cx);
+    let effect = motion::token_value((id, "fx-se"), target, MotionToken::FastEffects, window, cx)
+        .clamp(0.0, 1.0);
+    (spatial, effect)
+}
+
+/// Attaches non-intrusive hover & press listeners to any `Stateful<Div>` (or compatible stateful
+/// element) so `sample_interactive` animates at full display Hz without blocking `on_click`.
+pub fn bind_interactive<E>(el: Stateful<E>, state: Entity<InteractiveFlags>) -> Stateful<E>
+where
+    E: InteractiveElement + 'static,
+    Stateful<E>: StatefulInteractiveElement,
+{
+    let st_hover = state.clone();
+    let st_down = state.clone();
+    let st_up = state;
+    el.on_hover(move |hovered, _, cx| {
+        let h = *hovered;
+        let cur = *st_hover.read(cx);
+        let next_pressed = if h { cur.pressed } else { false };
+        if cur.hovered != h || cur.pressed != next_pressed {
+            st_hover.update(cx, |s, cx| {
+                s.hovered = h;
+                s.pressed = next_pressed;
+                cx.notify();
+            });
+        }
+    })
+    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        if !st_down.read(cx).pressed {
+            st_down.update(cx, |s, cx| {
+                s.pressed = true;
+                cx.notify();
+            });
+        }
+    })
+    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+        if st_up.read(cx).pressed {
+            st_up.update(cx, |s, cx| {
+                s.pressed = false;
+                cx.notify();
+            });
+        }
+    })
+}
 
 /// Schedules the owning view to redraw on the very next hardware VSync frame
 /// (works at 60Hz, 120Hz, 144Hz, 240Hz, 360Hz, 480Hz+ with zero FPS cap, and is
