@@ -33,3 +33,16 @@ adb -d shell 'rm /data/local/tmp/pq-diversity'       # clean up
 ```
 
 `taskset 80` pins to cpu7. Run only after checking `.live/status.log` that the implementor is not using the phone.
+
+## Official HQC KATs (§8.4 of the result)
+
+Not stored here (19 MB). Fetch and check:
+
+```
+P='https://gitlab.com/api/v4/projects/pqc-hqc%2Fhqc/repository/files'
+for i in 1 3 5; do
+  curl -sS "$P/kats%2Fref%2Fhqc-$i%2FPQCkemKAT_32.rsp/raw?ref=v5.1.0" -o v5.1.0-hqc-$i.rsp
+done
+# v5.0.0: PQCkemKAT_2321 / _4602 / _7333 (levels 1 / 3 / 5), ref=v5.0.0
+sha256sum *.rsp      # compare with docs/spikes/pq-diversity.md §8.4
+```

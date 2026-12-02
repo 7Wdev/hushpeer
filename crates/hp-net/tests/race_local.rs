@@ -73,7 +73,7 @@ async fn two_nodes_find_and_link_over_the_dht_and_relink_after_a_drop() {
         let bootstrap = net.bootstrap.clone();
         async move {
             let (etx, erx) = tokio::sync::mpsc::unbounded_channel::<NetEvent>();
-            let cfg = NetConfig { portmap: false, bootstrap: Some(bootstrap), port, advertise: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)) };
+            let cfg = NetConfig { bootstrap: Some(bootstrap), port, advertise: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)), ..NetConfig::new(false) };
             (node::start(cfg, links, etx).await.expect("start"), erx)
         }
     };

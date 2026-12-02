@@ -82,6 +82,17 @@ pub enum Input {
     /// tag): a consumed one stays in the relay store for the other recipients instead of being
     /// released.
     SetSharedTags(Vec<[u8; 8]>),
+    /// M4 §6.1 (anchor): tags this device serves for its anchor clients. They enter the interest
+    /// filter, so senders hand such bundles over by case D; they are not this device's own
+    /// (bundles on them are held as relay copies and go on to the client by case D).
+    SetServedTags(Vec<[u8; 8]>),
+    /// M4 §6.2, address privacy: tags that enter the interest filter only on `links` (a
+    /// publicly reachable inviter's reusable invite tags, shown only to its own anchors). They
+    /// must also be listen tags (extra tags) for bundles on them to be taken.
+    SetPrivateTags { tags: Vec<[u8; 8]>, links: Vec<LinkId> },
+    /// M4 §6.2 (anchor): a revoked invite. Held relay copies whose first tag is one of these are
+    /// purged (the requests held for it); own bundles are kept.
+    DropTags(Vec<[u8; 8]>),
     /// The contribution level of the policy engine (M3 §5.8).
     SetContribution(Contribution),
     /// A bundle received over the internet oracle (spec §12.6).
@@ -209,6 +220,17 @@ pub struct Router {
     links: BTreeMap<LinkId, Link>,
     own: Option<TagSource>,
     extra: Vec<[u8; 8]>,
+    /// M4 §6.1: tags served for anchor clients (interest only).
+    served: Vec<[u8; 8]>,
+    /// M4 §6.2: see `Input::SetPrivateTags`; `interest_private` is the filter with them.
+    private: Vec<[u8; 8]>,
+    private_links: Vec<LinkId>,
+    interest_private: BitFilter,
+    /// M4 §6.2: own bundles on a private tag that arrived over a non-private link. They are
+    /// treated as foreign relay copies (carried like any carrier would) and reach this device's
+    /// session only when handed over a private link, so the sender cannot tie the delivery (the
+    /// ack's timing) to its link to this device.
+    cloaked: BTreeSet<[u8; 16]>,
     /// (g) See `Input::SetSharedTags`.
     shared: BTreeSet<[u8; 8]>,
     /// (f) Foreign bundles stored and not yet decided: (eligible at, id).
@@ -272,6 +294,11 @@ impl Router {
             mine: HashMap::new(),
             duty_dev: HashMap::new(),
             extra: Vec::new(),
+            served: Vec::new(),
+            private: Vec::new(),
+            private_links: Vec::new(),
+            interest_private: BitFilter::new(15),
+            cloaked: BTreeSet::new(),
             shared: BTreeSet::new(),
             arrived: Vec::new(),
             persisted: BTreeMap::new(),
@@ -414,6 +441,16 @@ impl Router {
     }
 
     /// Links whose peer's interest filter holds any of `tags` (M3 §6.7: a direct link to a device).
+    /// M4 §6.1, sender: the first tag of each held own bundle that no current link's interest
+    /// covers (its recipient is not on a link): the internet node looks up its anchor or holder.
+    pub fn own_unlinked_tags(&self) -> Vec<[u8; 8]> {
+        let mut v: Vec<[u8; 8]> = self.stores.held.values().filter(|h| h.from == From::Own).map(|h| h.bundle.tags()[0]).collect();
+        v.sort();
+        v.dedup();
+        v.retain(|t| self.links_for_tags(&[*t]).is_empty());
+        v
+    }
+
     pub fn links_for_tags(&self, tags: &[[u8; 8]]) -> Vec<LinkId> {
         self.links
             .iter()
@@ -469,7 +506,7 @@ impl Router {
                 "not yet eligible"
             } else if k.peer.summary.as_ref().is_some_and(|s| bloom_test(&k.salt, s, id)) {
                 "in peer summary"
-            } else if self.mine_of(&h.bundle).is_some() {
+            } else if self.mine_held(id, &h.bundle).is_some() {
                 "mine"
             } else if k.peer.interest.is_none() {
                 "no peer interest"
@@ -568,6 +605,7 @@ impl Router {
 
     fn rebuild_interest(&mut self, period: u64) {
         let mut tags = self.listen_tags();
+        tags.extend_from_slice(&self.served);
         if self.p.diag_no_account_in_filter
             && let Some(own) = &self.own
         {
@@ -575,6 +613,7 @@ impl Router {
             let acct: Vec<[u8; 8]> = (0..self.p.listen_epochs).map(|k| tag(&own.tag_key, TagKind::Account, e.saturating_sub(k))).collect();
             tags.retain(|t| !acct.contains(t));
         }
+        tags.retain(|t| !self.private.contains(t));
         let salt = self.salt(period);
         let mut f = BitFilter::new(15);
         for t in &tags {
@@ -582,8 +621,20 @@ impl Router {
                 f.set(p);
             }
         }
+        let mut fp = f.clone();
+        for t in &self.private {
+            for p in positions_with(&salt, t) {
+                fp.set(p);
+            }
+        }
         self.interest = f;
+        self.interest_private = fp;
         self.period = period;
+    }
+
+    /// `mine_of` for a held bundle: a cloaked one is foreign until handed over a private link.
+    fn mine_held(&self, id: &[u8; 16], b: &Bundle) -> Option<Mine> {
+        if self.cloaked.contains(id) { None } else { self.mine_of(b) }
     }
 
     fn mine_of(&self, b: &Bundle) -> Option<Mine> {
@@ -609,6 +660,26 @@ impl Router {
                 self.tick(now_ms, &mut out);
             }
             Input::SetSharedTags(tags) => self.shared = tags.into_iter().collect(),
+            Input::SetServedTags(tags) => {
+                self.served = tags;
+                self.period = u64::MAX;
+                self.tick(now_ms, &mut out);
+            }
+            Input::SetPrivateTags { tags, links } => {
+                if tags != self.private || links != self.private_links {
+                    self.private = tags;
+                    self.private_links = links;
+                    self.period = u64::MAX;
+                    self.tick(now_ms, &mut out);
+                }
+            }
+            Input::DropTags(tags) => {
+                let gone: Vec<[u8; 16]> = self.stores.held.iter().filter(|(_, h)| h.from != From::Own && tags.contains(&h.bundle.tags()[0])).map(|(id, _)| *id).collect();
+                for id in gone {
+                    self.stores.remove(&id);
+                    out.push(Output::Event(RouteEvent::Purged { bundle_id: id }));
+                }
+            }
             Input::Restore { blob, mailbox } => self.restore(&blob, mailbox, now_ms),
             // M4 §7.2: a re-queue of all held bundles on resuming from Paused was tried and
             // reverted (no measurable gain; the paused-relay test failed 2/8 with it, 1/9 without)
@@ -902,7 +973,7 @@ impl Router {
     }
 
     fn queue_interest(&mut self, link: LinkId) {
-        let set = self.interest.to_set();
+        let set = if self.private_links.contains(&link) { self.interest_private.to_set() } else { self.interest.to_set() };
         let period = self.period;
         if let Some(k) = self.links.get_mut(&link) {
             k.interest_period = period;
@@ -923,7 +994,10 @@ impl Router {
         if !self.links.contains_key(&link) {
             return;
         }
-        let mut ids: Vec<(u64, [u8; 16])> = self.stores.held.iter().filter(|(_, h)| h.bundle.kind() != BundleKind::Symbol).map(|(id, h)| (h.arrival_seq, *id)).collect();
+        // M4 §6.2: cloaked bundles are left out of the summary for a private link, so the anchor,
+        // which has them from the sender too, hands them over (and they are released then)
+        let hide = self.private_links.contains(&link);
+        let mut ids: Vec<(u64, [u8; 16])> = self.stores.held.iter().filter(|(id, h)| h.bundle.kind() != BundleKind::Symbol && !(hide && self.cloaked.contains(*id))).map(|(id, h)| (h.arrival_seq, *id)).collect();
         ids.sort_by(|a, b| b.cmp(a));
         ids.truncate(self.p.summary_max);
         if self.p.summary_released {
@@ -1314,6 +1388,16 @@ impl Router {
         }
         // a bundle this node held and released, or consumed itself, within SUMMARY_RELEASED_S is a
         // duplicate too (M3: otherwise a re-sent copy is delivered to the session again)
+        // M4 §6.2: a cloaked bundle coming back through a private link (its anchor had it from
+        // the sender too) is released to the session
+        if let Some(l) = link
+            && self.private_links.contains(&l)
+            && self.cloaked.contains(&id)
+        {
+            out.push(Output::Event(RouteEvent::Received { bundle_id: id, link }));
+            self.release_cloaked(&id, None, out);
+            return;
+        }
         if self.holds(&id) || self.released.contains_key(&id) {
             return refuse(out, "duplicate");
         }
@@ -1325,7 +1409,9 @@ impl Router {
         }
         out.push(Output::Event(RouteEvent::Received { bundle_id: id, link }));
         let now_min = min_of(now_ms);
-        let mine = self.mine_of(&b);
+        // M4 §6.2: an own bundle on a private tag from a non-private link is carried, not taken
+        let cloak = link.is_some_and(|l| !self.private_links.contains(&l)) && self.private.contains(&b.tags()[0]) && self.mine_of(&b).is_some();
+        let mine = if cloak { None } else { self.mine_of(&b) };
         let seq = self.stores.next_seq();
         let delay = self.p.mix_delay_min_ms + u64::from(rng.next_u32()) % (self.p.mix_delay_max_ms - self.p.mix_delay_min_ms + 1);
         let from = match link {
@@ -1362,7 +1448,11 @@ impl Router {
         let q = self.quotas();
         let mut ev = Vec::new();
         let eligible = h.eligible_at_ms;
-        match self.stores.admit(id, h, &q, &mut ev) {
+        let admitted = self.stores.admit(id, h, &q, &mut ev);
+        if cloak && matches!(admitted, Admit::Stored) {
+            self.cloaked.insert(id);
+        }
+        match admitted {
             // (f) decided once its mix delay ends, not at the next re-evaluation
             Admit::Stored if self.p.m3_f => self.arrived.push((eligible, id)),
             Admit::Stored => {}
@@ -1422,7 +1512,7 @@ impl Router {
             return None;
         }
         let tags: Vec<[u8; 8]> = h.bundle.tags()[..4].to_vec();
-        let mine = self.mine_of(&h.bundle);
+        let mine = self.mine_held(id, &h.bundle);
         let (period, pi) = k.peer.interest.as_ref().map(|(p, f)| (*p, Some(f))).unwrap_or((0, None));
         let peer_i = |ts: &[[u8; 8]]| -> bool {
             let Some(f) = pi else { return false };
@@ -1658,6 +1748,7 @@ impl Router {
         let _ = now_ms;
         let h = self.stores.held.get(id)?;
         let case = self.decide(id, h, link, d_only)?;
+        let cloaked_copy = (self.cloaked.contains(id) && self.private_links.contains(&link)).then(|| h.clone());
         let focus = if case == Case::F { self.focus_info(h, link) } else { None };
         if let Some(k) = self.links.get_mut(&link) {
             k.sent_since.insert(*id, self.now_ms);
@@ -1728,7 +1819,34 @@ impl Router {
             }
         }
         out.push(Output::Event(RouteEvent::Transfer { bundle_id: *id, case, link, hops_left: hops, focus }));
+        // M4 §6.2: a cloaked own bundle handed over a private link (to this device's anchor)
+        // now goes to the session, as if it had come back through the anchor
+        if self.private_links.contains(&link) {
+            self.release_cloaked(id, cloaked_copy, out);
+        }
         Some(pt)
+    }
+
+    /// M4 §6.2: a cloaked bundle goes to the session (it passed, or came back through, an anchor):
+    /// the held copy if any, else `copy`.
+    fn release_cloaked(&mut self, id: &[u8; 16], copy: Option<Held>, out: &mut Vec<Output>) {
+        if !self.cloaked.remove(id) {
+            return;
+        }
+        let held = self.stores.held.get(id).cloned();
+        if held.is_some() {
+            self.stores.remove(id);
+        }
+        let Some(mut h) = held.or(copy) else { return };
+        h.store = StoreKind::Relay;
+        let mut env = Box::new([0u8; 408]);
+        if let hp_wire::Payload::Sealed(p) = h.bundle.payload() {
+            env.copy_from_slice(&p[..]);
+        }
+        let hops_left = h.bundle.hops_left();
+        self.released.remove(id);
+        self.pending_session.insert(*id, h);
+        out.push(Output::ToSession { envelope: env, bundle_id: *id, hops_left });
     }
 
     // ------------------------------------------------------------------------ oracle
@@ -1778,7 +1896,7 @@ impl Router {
                     }
                 }
                 _ => {
-                    if self.mine_of(&h.bundle).is_some() {
+                    if self.mine_held(&id, &h.bundle).is_some() {
                         continue;
                     }
                     let tags = h.bundle.tags();

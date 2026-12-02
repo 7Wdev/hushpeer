@@ -116,8 +116,8 @@ async fn pair(a: Kind, b: Kind, mutual: bool) -> (bool, f64, Vec<String>) {
         let sock = world.bind(h, 5000);
         let dht = SimDht::new(&world, h, 5000, &store);
         let (etx, erx) = tokio::sync::mpsc::unbounded_channel::<NetEvent>();
-        let cfg = NetConfig { portmap: false, bootstrap: None, port: 5000, advertise: None };
-        let n = node::start_with(dht, 5000, sock, cfg, m.clone(), etx, 0).expect("start");
+        let cfg = NetConfig { port: 5000, ..NetConfig::new(false) };
+        let n = node::start_with(dht, 5000, sock, None, cfg, m.clone(), etx, 0).expect("start");
         n.send(NetCmd::SetOwn(d.own()));
         n.send(NetCmd::SetPollFast(true));
         nodes.push((n, m));
@@ -203,4 +203,98 @@ async fn one_sided_knock_needs_the_targets_punch() {
         }
     }
     assert!(wrong.is_empty(), "outcomes differ: {wrong:#?}");
+}
+
+/// The C2 matrix with a relay (§9.2 item 1, as corrected): both sides know each other and are
+/// anchored at a public relay. Every pair connects: through tiers 3/4 exactly where RFC 4787
+/// reasoning allows (`expect`), through tier 5 (the relay) otherwise.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn nat_matrix_with_a_relay() {
+    use hp_netsim::SimNode;
+    let mut rows = Vec::new();
+    let mut wrong = Vec::new();
+    for (i, a) in KINDS.iter().enumerate() {
+        for b in &KINDS[i..] {
+            let world = World::new();
+            let store = SimDhtStore::new(&world);
+            let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 200), None);
+            let (ha, hb) = (place(&world, *a, 1), place(&world, *b, 2));
+            let cfg = |relay| {
+                let mut c = NetConfig::new(false);
+                c.relay = relay;
+                c.pow_bits = 4;
+                c
+            };
+            let mut r = SimNode::start(&world, &store, hr, cfg(true), 9);
+            let mut na = SimNode::start(&world, &store, ha, cfg(false), 1);
+            let mut nb = SimNode::start(&world, &store, hb, cfg(false), 2);
+            let (da, db) = (Dev { seed: 1 }, Dev { seed: 2 });
+            r.net.send(NetCmd::SetOwn(Dev { seed: 9 }.own()));
+            na.net.send(NetCmd::SetOwn(da.own()));
+            nb.net.send(NetCmd::SetOwn(db.own()));
+            for (n, what) in [(&mut r.events, "relay"), (&mut na.events, "A"), (&mut nb.events, "B")] {
+                let f: fn(&NetEvent) -> bool = if what == "relay" { |e| matches!(e, NetEvent::RelayReady { .. }) } else { |e| matches!(e, NetEvent::Anchored { .. }) };
+                let ok = tokio::time::timeout(Duration::from_secs(120), async {
+                    while let Some(e) = n.recv().await {
+                        if f(&e) {
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .await
+                .unwrap_or(false);
+                assert!(ok, "{a:?}-{b:?}: {what} ready/anchored");
+            }
+            // presences carry the anchors
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            while na.link_events.try_recv().is_ok() {}
+            while nb.link_events.try_recv().is_ok() {}
+            let t0 = tokio::time::Instant::now();
+            na.net.send(NetCmd::SetContacts(vec![db.contact()]));
+            nb.net.send(NetCmd::SetContacts(vec![da.contact()]));
+            // the link between A and B: an Up on B's side that is not B's anchor link (already up)
+            let end = t0 + Duration::from_secs(60);
+            let mut linked = false;
+            loop {
+                match tokio::time::timeout_at(end, nb.link_events.recv()).await {
+                    Ok(Some(LinkEvent::Up { kind: LinkKind::Internet | LinkKind::PeerRelay, .. })) => {
+                        linked = true;
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            let secs = t0.elapsed().as_secs_f64();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let mut tiers = Vec::new();
+            for e in [&mut na.events, &mut nb.events] {
+                while let Ok(x) = e.try_recv() {
+                    if let NetEvent::Dialed { tier, ok: true, .. } = x {
+                        tiers.push(format!("{tier:?}"));
+                    }
+                }
+            }
+            let relayed = tiers.iter().any(|t| t == "Relay");
+            let punched = tiers.iter().any(|t| t == "Knock");
+            let exp_direct = expect(*a, *b);
+            rows.push(format!("{:<18} {:<18} {:<6} {:>5.1} s  {}", format!("{a:?}"), format!("{b:?}"), linked, secs, tiers.join(",")));
+            if !linked {
+                wrong.push(format!("{a:?} - {b:?}: no link"));
+            } else if exp_direct && !punched {
+                wrong.push(format!("{a:?} - {b:?}: tiers 3/4 should have linked (tiers {tiers:?})"));
+            } else if !exp_direct && !relayed {
+                wrong.push(format!("{a:?} - {b:?}: only tier 5 can link this pair (tiers {tiers:?})"));
+            }
+            for n in [&r, &na, &nb] {
+                n.shutdown();
+            }
+        }
+    }
+    eprintln!("A                  B                  linked  time   tiers that dialed successfully");
+    for r in &rows {
+        eprintln!("{r}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

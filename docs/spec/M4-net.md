@@ -383,7 +383,7 @@ So that "the block survives phrase recovery" can be tested:
 | `REFUSED_BATCH` / `REFUSED_MAX` | 200 ms / 60 ids | new |
 | `ANCHOR_HOLD_QUOTA`, `INVITE_TAG_QUOTA`, `ANCHOR_HOLD_MAX`, `RELAY_RATE_CAP*`, `RELAY_DAILY_CAP*` | as HLD §17 | existing |
 
-Labels (`hp-crypto` `labels.rs`): `PRESENCE_BLIND` and `PRESENCE_SEAL` exist (M0); new: `hushpeer/v1/net/knock`, `/relay/swarm`, `/relay/pow`, `/relay/hello`, `/tag`, `/held`, `/punch`, `/recovery/tag`.
+Labels (`hp-crypto` `labels.rs`): `PRESENCE_BLIND` and `PRESENCE_SEAL` exist (M0); new: `hushpeer/v1/net/knock`, `net/relay-swarm`, `net/relay-pow`, `net/relay-hello`, `net/tag`, `net/held`, `net/punch`, `net/recovery-tag`. (Corrected at C2: labels have exactly four parts, `hushpeer/v1/<area>/<name>`, so `/relay/swarm` became `relay-swarm`. The relay PoW's Argon2id salt is the first 16 B of BLAKE3(`net/relay-pow`), because the profile takes a 16-byte salt.)
 
 ---
 
@@ -408,7 +408,7 @@ A deterministic in-process network with an injected clock:
 
 1. **NAT matrix (sim):**
    - every pair of {no NAT, full cone, address-restricted, port-restricted, symmetric, CGNAT without hairpin, IPv6-open, IPv6-firewalled};
-   - with a relay: tier 3 succeeds wherever the NATs are not both symmetric;
+   - **tiers 3 and 4 succeed exactly where RFC 4787 reasoning allows; every remaining pair connects through tier 5** (orchestrator, C2; it replaces "with a relay: tier 3 succeeds wherever the NATs are not both symmetric", which was too strong, §14.5);
    - without one: tier 4 succeeds in ≤ 40 s simulated time wherever it can;
    - symmetric ↔ symmetric falls back to tier 5.
    - Real runs are added when a reachable network exists (N1).
@@ -653,3 +653,137 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
   - *Both know each other* (21 pairs): **all match**. Every pair connects through the knock in 0.5–3.5 s simulated (requirement ≤ 40 s), except symmetric↔symmetric, symmetric↔port-restricted and symmetric↔CGNAT, which need tier 5. When both race, their simultaneous Initials open the NATs; the punch is not needed.
   - *One-sided* (only A knows B; 36 directions): **all match**; connected in 0.5–6.5 s.
   - **Mutation check:** with the target's punch disabled, the 16 directions into address-restricted, port-restricted and CGNAT targets fail, as they must. So the harness detects a broken punch.
+
+### 14.5 Anchors (relay role, client), net-channel dispatch, tier 3 (2026-12-02)
+
+- **Labels:** `net/relay-swarm`, `net/relay-pow`, `net/relay-hello`, `net/punch` (four-part rule, §8).
+- **Consts:** `RELAY_POW_BITS` = 11, `RELAY_ANNOUNCE` = 20 min.
+- **`hp-net::relay`:**
+  - Week = `unix_s / 604 800`; `IH_relay(day)`.
+  - PoW `Argon2id(relay_key ‖ week ‖ nonce)` with the salt BLAKE3(label)[..16], `RELAY_POW_BITS` leading zeros.
+  - `RelayHello` signs `LABEL ‖ link node_key ‖ week` with the weekly Ed25519 relay key (`ed25519-dalek`). It is checked against the link's peer key, the current or previous week, and the PoW.
+- **`hp-net::punch`:** the sealed punch plaintext (fixed 111 B), XChaCha20-Poly1305 under `derive_key(NET_PUNCH, addr_key ‖ epoch)`. Opened for the current or previous epoch; timestamp ± 60 s.
+- **Relay role** (`NetConfig::relay`, tests only):
+  - The probe protocol of §3.4 is not built, so production never takes the role yet.
+  - The identity and PoW are made on a blocking thread at start.
+  - `RelayHello` is sent on every internet link; the relay announces on `IH_relay(today)` every `RELAY_ANNOUNCE`, with the mapped port if any.
+- **Client:**
+  - While it has fewer than `ANCHORS_MIN` anchors, it gets the peers of `IH_relay` for today and yesterday every 30 s and dials up to `ANCHORS_MAX` candidates.
+  - A candidate becomes an anchor only after a valid hello within 10 s.
+  - Anchors are published in presence (address, relay link key); a change republishes. A lost anchor link triggers a new search.
+  - `Register` and tag serving are C3 (§6.1).
+- **Net channel in the engine:** control frames whose first byte is `CHANNEL_NET` go to the internet node (`NetCmd::NetFrame`), never to the router. The node keeps reassembly and a sequence number per link; a malformed message closes the link.
+- **Tier 3** (§4.5):
+  - When the knock toward a contact starts and its presence lists anchors, a sealed `PunchRequest` goes to the first anchor (an existing link is reused, otherwise the anchor is dialed, expecting its presence key, and the request waits for the link).
+  - The relay forwards `PunchForward{observed, sealed}` on the link whose peer key is the target; `observed` is the requester's remote address as recorded at accept or dial.
+  - The target opens it with its own address key and punches toward `observed` and the candidates for `PUNCH_WINDOW`.
+- **Sim tests:**
+  - `anchors.rs`: a client behind a symmetric NAT finds the relay, anchors, and its presence lists the anchor.
+  - `tier3.rs`: 36 one-sided directions with B anchored and polling only every 30 s. **All match** the knock's RFC 4787 reachability, and link in **0.6–4.1 s**. B acted on a forwarded request in every case.
+  - **Mutation:** with the forwarded punch disabled, the 16 directions into restricted targets fail.
+- **Correction to §9.2 item 1:** "tier 3 succeeds wherever the NATs are not both symmetric" is too strong. A punch cannot open a port-restricted NAT (or CGNAT) for packets from a *symmetric* NAT, whose mapping toward the target differs from the observed one. Symmetric → port-restricted and symmetric → CGNAT fail at tiers 3 and 4, as predicted; they need tier 5 (relay), like symmetric ↔ symmetric.
+
+### 14.6 Tier 5 (data relay), IPv6, the C2 matrix with a relay (2026-12-02)
+
+- **`hp-link`:**
+  - `QuicNode::with_socket_shared` (a second endpoint with the same identity);
+  - `QuicLink::open_extra`/`accept_extra`;
+  - `ManagerHandle::open_stream` and `LinkEvent::Stream` (internet links only).
+  - Internet endpoints allow 17 bidirectional streams: the frame stream plus 16 circuits. **LAN endpoints keep 1** (M3). The cause of the first tier-5 failure was `open_bi` waiting forever on a peer that allowed one stream.
+- **`hp-net::stream_dgram::StreamDatagrams`:** a `quinn` socket over one stream. Datagrams of exactly 1 252 B are written back to back and cut in 1 252 B pieces; anything else is dropped as lost. Placeholder addresses.
+- **Tier 5** (§4.6):
+  - The initiator asks for a circuit (`RelayOpen`) through the contact's anchor if tiers 3/4 have not linked within `PUNCH_WINDOW` + 1 s.
+  - The relay offers it (`RelayIncoming`) on the target's link; the target accepts; the relay forwards `RelayAccept`.
+  - Each end opens a stream to the relay with the header `"HPRC" ‖ circuit_id`. The relay joins the two streams once both are in, and counts bytes against `RELAY_DAILY_CAP` (closing the circuit when it is exceeded; no rate cap yet).
+  - The end-to-end QUIC connection runs over the joined streams with each side's internet identity: the initiator dials and checks the contact's presence key, the target accepts. Both attach the leg as `LinkKind::PeerRelay`.
+  - Engine and harness forward `Up` for `PeerRelay` links and `Stream` events to the internet node.
+- **IPv6** (N4):
+  - The node takes an optional IPv6 socket (production: `[::]:0` when the default IPv6 route's source is global unicast). It runs a second QUIC endpoint on it with the same identity, accepts on it, dials IPv6 candidates through it, and publishes its global addresses in presence (≤ 3).
+  - `hp-netsim::net6`: IPv6 hosts, open or behind a stateful firewall (outbound opens a pinhole for that exact peer).
+- **Sim tests:**
+  - `tier5.rs`: symmetric ↔ symmetric (one-sided, B anchored). Relayed leg 9.7 s after A learned of B (6 s of it the punch window); the relay joined the circuit; 100 frames in order over the leg.
+  - `matrix.rs::nat_matrix_with_a_relay`, the C2 acceptance matrix: both anchored, both know each other. **All 21 pairs link**:
+    - the 18 pairs RFC 4787 allows through tiers 3/4 in 0.4–3.4 s;
+    - port-restricted–symmetric, symmetric–symmetric and symmetric–CGNAT through tier 5 in 6.5–6.6 s.
+  - `ipv6.rs`: both open → linked through IPv6; both firewalled and mutual → linked (simultaneous dials open both pinholes); firewalled target, one-sided → no link without a relay (tier 5's case).
+- **Not yet:**
+  - the relay rate cap, and accounting by metered network;
+  - circuits' end-to-end endpoints are kept until shutdown;
+  - an IPv6 firewall cannot be punched by tier 3 (the punch goes to IPv4);
+  - temporary vs stable IPv6 address choice (the default-route source is used).
+- **C2 fuzz batch** (WSL, nightly libFuzzer, 10 min each, 2026-12-02): `net_msg` 253 841 871 runs and `route_msg` 99 559 441 runs, no crash, no artifacts.
+
+
+## 15. As built (checkpoint C3, in progress)
+
+### 15.1 Test vehicle: full engines on the simulated internet (2026-12-02)
+
+- `hp_net::node::NetFactory` (`ProductionNet` in production) is injected through `hp_node::Platform::internet` (HLD §15). `hp_netsim::SimNetFactory` starts an engine's internet node on a simulated host.
+- `InternetConfig` gains the tests-only `relay` and `pow_bits`.
+- `hp-netsim/tests/app.rs` runs full `hp-node` engines (router, sessions, identity, stores) whose only network is the simulated internet, in real time.
+  - Harness check: a single-use invite opened over the simulated internet, then messages both ways. Contact in 4.8–5.8 s.
+- Linux regression of all `hp-*` crates (WSL, C2 tree): **65 test groups pass, 0 fail.**
+
+### 15.2 Tag delivery and anchor holding (§6.1)
+
+- **Router:** `Input::SetServedTags`. Served tags enter the interest filter, so senders hand such bundles over by case D, but they are not the device's own. The bundles are held as ordinary relay copies and go on to the client by case D. No new store kind is needed: the relay store already holds them.
+  - Test `an_anchor_holds_bundles_for_its_clients_tags_and_delivers_them`.
+  - `Router::own_unlinked_tags()`: the first tags of held own bundles that no link's interest covers.
+- **Labels:** `net/tag` and `net/held`; `hp-net::tagdir` (`IH_tag`, `IH_held`, and `Tags`, whose `Debug` shows only a count).
+- **Client:** `NetCmd::SetMyTags` (the router's listen tags, every 2 s when changed). It registers them with every anchor (`Register` in chunks of `REGISTER_MAX`), and collects every 60 s with `get_peers(IH_held(T))` (≤ 32 lookups) and dials the holders.
+- **Anchor:** `Register` adds tags to its served table (hold `ANCHOR_HOLD_MAX`; a tag served for another client is refused) and answers `Registered`. `NetEvent::ServedTags` goes to the router. It announces `IH_tag(T)` while the client is linked and `IH_held(T)` after it leaves (at once on the client's link-down, then every `RELAY_ANNOUNCE`), and drops expired holds.
+- **Sender:** `NetCmd::SeekTags` (the unlinked tags, every 2 s); `get_peers(IH_tag)` and `get_peers(IH_held)`; the addresses found are dialed (any key), and the router hands the bundles over by case D.
+  - A tag still unlinked is looked up again after 5 s, doubling to 60 s. A tag no longer requested (it became linked) is forgotten, so its next loss is looked up at once.
+  - The first version (a flat "once per tag per 60 s") failed under load: a lookup made while the contact was being set up blocked the lookup for the later message.
+- **Tests-only:** `NetConfig::anchors` (`InternetConfig::no_anchors`) makes a node that anchors nowhere, for the tag-directory test.
+- **Engine tests** (`app.rs`): B anchors at R and goes offline; A sends; B comes back.
+  - A anchored at R: delivered 0.6 s after B came back.
+  - A a relay, so not anchored: A finds R through the tag directory; delivered 0.5 s after B came back.
+- **Not yet:** the per-client quota (`ANCHOR_HOLD_QUOTA`) and per-reserved-tag quota (`INVITE_TAG_QUOTA`, N7 eviction); `IH_held` only for tags that actually hold bundles (today: all served tags of a departed client); `Unregister`.
+
+### 15.3 Fix from the friend test: a node dialed itself (2026-12-02)
+
+- **Symptom** (owner side of the friend's Phase 2, with no friend running): 15 failed "Invite" dials and 4 punches.
+- **Cause:** a node with a UPnP mapping announces its `invite_knock` with the mapped port (public IP : mapped port), but the "skip myself" filters compared only with the reflexive address (public IP : reflexive port). The node found its own announcement on every poll, and dialed and punched itself.
+- **Fix:** `is_self(a)` (the reflexive address, or the public IP with the mapped port), used by every such filter: invite dials, knock punches, forwarded punches, relay candidates, tag holders.
+- **Verified on the PC** (live DHT, UPnP): an open invite for 3 min with no partner. 57 polls each found only itself; 0 invite dials (was 15); 0 punches (was 4); mapping removed at shutdown.
+- **Remaining by design:** stale announcers from earlier runs (BEP-5 entries have no timestamp and expire after about 30 min) cost at most one dial per address per 2 min.
+
+### 15.4 Invites through anchors (§6.2, 2026-12-02)
+
+- **Inviter:** `NetCmd::SetInviteCache` (the engine's open invites with their sealed bundles, on every net sync). It sends `CacheBundle` to every anchor, and to each new anchor; an invite leaving the list is dropped with `DropBundle`. The invite tag is one of its listen tags, so it is registered too, and a dropped tag is `Unregister`ed.
+- **Anchor:** `CacheBundle` is held for `ANCHOR_HOLD_MAX_RESERVED` (7 days) within `ANCHOR_HOLD_QUOTA` per client; the invite tag becomes served for the inviter, so requests sent to it are held like any served tag (§15.2). It answers `CacheBundle` with an empty `BundleReply` (an acknowledgement; diagnostics `InviteCached`) and `FetchBundle` from its cache. An inviter answers `FetchBundle` from its own open invites.
+- **Joiner:** `NetCmd::FetchInvites` (invite tags of joins still without a bundle, every 2 s). It sends `FetchBundle` on every internet link (and on each new one), and looks up `IH_tag`/`IH_held` of the invite tag (backoff 5 s doubling to 60 s) and dials what it finds. A bundle comes back as `NetEvent::InviteBundle` (`Sealed`, whose `Debug` shows only the length) and opens exactly like a bundle from the router.
+- **Engine tests:**
+  - `a_reusable_invite_works_while_the_inviter_is_offline`: A caches a reusable invite at R and goes offline. B fetched the bundle in 1.8 s; its request reached A 0.9 s after A came back; contact 6.9 s after that; a message followed.
+  - `a_revoked_invite_is_dropped_at_the_anchor`: after revocation, B gets no bundle within 40 s.
+- **Single-use bundles on the DHT** (`hp-net::invitedht`):
+  - The sealed bundle is cut into pieces of at most `INVITE_DHT_PIECE` = 900 B (HLD §5.3). Each piece is a BEP-44 mutable item under `invite_dht_key` (new `hp_crypto::Ed25519SigningKey`, from `derive_key(INVITE_DHT, seed)`), salt `"0"`, `"1"`, …, `seq` 1, with no header.
+  - The joiner gets all `⌈INVITE_BUNDLE_MAX / 900⌉` = 7 salts at once and joins the pieces up to the first missing one; the bundle's AEAD decides whether they belong together.
+  - **Republishing:** the inviter republishes every `PRESENCE_REPUBLISH` (45 min) while online, a reuse of an existing constant (HLD §5.3 says only "re-published while online"; items lapse about 2 h after the inviter goes away).
+  - **Tests:** the unit test checks the items against `n0_mainline`'s own signer (identical signatures and targets). The `DhtApi` gains `get_mutable_salted`, and the sim DHT keys items by (key, salt).
+  - **Engine test:** with no relay anywhere and A offline, B fetched the bundle from the DHT in 1.8 s; contact through the knock 5.3 s after A came back.
+- **Revocation drops held requests:** the anchor emits `NetEvent::DroppedTags` on `DropBundle`, and the router (`Input::DropTags`) purges held relay copies whose first tag is the invite tag; own bundles are kept. Router test `a_revoked_invite_tag_purges_the_requests_held_for_it`.
+- **Address privacy (publicly reachable inviter):**
+  - A relay normally anchors nowhere. With an open reusable invite it now looks for anchors (other relays; `is_self` excludes itself), registers there only its reusable invite tags, and caches the bundle there.
+  - It never answers `FetchBundle` for a reusable invite itself.
+  - **Gap found by the tap:** a requester may use the inviter as one of its own anchors, since the inviter is a public relay found in the swarm. The router's interest filter then showed the invite tag on that link, so the requester could tell which relay was the inviter.
+  - **Fix:** `Input::SetPrivateTags { tags, links }`. Private tags enter the interest filter only on the given links: the inviter's reusable invite tags, in relay mode, only on its anchor links (`NetEvent::AnchorLinks`). Requests still reach the inviter through the anchor that holds them. Router test `private_tags_are_shown_only_on_their_links`.
+  - **Tap test** (`a_reusable_link_requester_never_sees_the_inviters_address_before_acceptance`): B is anchored at A and R2. From opening the link until acceptance:
+    - 16 of 40 datagrams came from A, all on B's existing anchor link to it;
+    - 0 DHT answers outside the relay swarm contained A's address;
+    - no punch request reached B;
+    - the request reached A in 2.5 s; contact 6.6 s after opening.
+  - **Interpretation of acceptance 4 (accepted by the orchestrator, 2026-12-03; to be confirmed by the owner):**
+    - Traffic on a link the requester already had to a public relay, which it chose as its own anchor from the swarm, does not reveal that relay as the inviter, provided nothing on that link differs because of the invite:
+      - no interest-filter entry (the private-tags fix);
+      - no bundle served (a reusable bundle never comes from the inviter);
+      - no request delivered over it: the request reaches the inviter through the inviter's anchor, so no timing response is tied to that link.
+    - The tap test checks the last point with `Event::Stats::own_off_anchor`: bundles for the inviter that reached its session from a link other than its anchors' without passing an anchor. It must stay 0 before acceptance.
+  - **Second gap found by that check:** the first run counted 13 off-anchor bundles, the whole request. B's router gave its own request bundles to A as a carrier (a carry case, not D), and A, seeing its own tag, took them at once. Refusing them would mark A as special, since a normal relay accepts carry copies.
+  - **Fix, router "cloak":**
+    - An own bundle on a private tag that arrives over a non-private link is held as an ordinary relay copy (`cloaked`), forwarded like any foreign bundle (by case D to the anchor that serves the tag), and released to the session only when it passes a private link: handed to the anchor, or arriving from it.
+    - Cloaked bundles are left out of the summaries sent on private links, so the anchor, which usually has them from the sender too, hands them over. Without this the two sides deadlocked ("in peer summary" both ways).
+    - Router test `an_own_bundle_on_a_private_tag_from_another_link_is_carried_to_the_anchor_first`. The test helper `contact` now also records a `ToSession` produced on the sending side.
+  - **Cost, measured (tap test, 6 runs):** the request reached A in 4.2, 4.3, 4.8, 5.3, 7.2 and 30.9 s, against 2.5–3.0 s before the cloak, when it took the leaking direct path. Contact followed 4–6 s after acceptance. The 30.9 s run waited for the anchor's `CONTACT_REEVALUATE` (30 s). This is for the latency pass; no constant was changed.
+- **Not yet:** `INVITE_TAG_QUOTA` and N7's eviction (§6.3).

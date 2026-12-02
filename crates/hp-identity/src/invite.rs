@@ -43,6 +43,11 @@ impl InviteSecrets {
     }
 }
 
+/// The signing half of `invite_dht_key` (M4 §6.2); `InviteSecrets::dht_public` is its public key.
+pub fn dht_signer(seed: &SecretBytes<32>) -> hp_crypto::Ed25519SigningKey {
+    hp_crypto::Ed25519SigningKey::from_seed(&derive_key(&INVITE_DHT, seed.expose_secret()))
+}
+
 fn copy(k: &SecretBytes<32>) -> SecretBytes<32> {
     SecretBytes::from_array(*k.expose_secret())
 }

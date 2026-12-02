@@ -26,6 +26,19 @@ pub const PRESENCE_BLIND: Label = Label("hushpeer/v1/net/presence-blind");
 pub const PRESENCE_SEAL: Label = Label("hushpeer/v1/net/presence-seal");
 /// M4 §4.4: the knock infohash `BLAKE3(label ‖ addr_key ‖ device_id ‖ slot_be8)[..20]`.
 pub const NET_KNOCK: Label = Label("hushpeer/v1/net/knock");
+/// M4 §4.2: the relay swarm infohash `BLAKE3(label ‖ day_be4)[..20]`.
+pub const NET_RELAY_SWARM: Label = Label("hushpeer/v1/net/relay-swarm");
+/// M4 §4.2: the relay proof of work (its Argon2id salt is the first 16 B of BLAKE3(label)).
+pub const NET_RELAY_POW: Label = Label("hushpeer/v1/net/relay-pow");
+/// M4 §5: `RelayHello` signature context.
+pub const NET_RELAY_HELLO: Label = Label("hushpeer/v1/net/relay-hello");
+/// M4 §4.5: the punch request's sealing key.
+pub const NET_PUNCH: Label = Label("hushpeer/v1/net/punch");
+/// M4 §6.1: `IH_tag(T) = BLAKE3(label ‖ T)[..20]`, announced by an anchor serving T for a
+/// connected client.
+pub const NET_TAG: Label = Label("hushpeer/v1/net/tag");
+/// M4 §6.1: `IH_held(T)`, announced by a device holding bundles on T for a disconnected client.
+pub const NET_HELD: Label = Label("hushpeer/v1/net/held");
 pub const INVITE_PSK: Label = Label("hushpeer/v1/invite/psk");
 pub const INVITE_TAG: Label = Label("hushpeer/v1/invite/tag");
 pub const INVITE_REPLY: Label = Label("hushpeer/v1/invite/reply");
@@ -90,6 +103,12 @@ pub const ALL: &[Label] = &[
     PRESENCE_BLIND,
     PRESENCE_SEAL,
     NET_KNOCK,
+    NET_RELAY_SWARM,
+    NET_RELAY_POW,
+    NET_RELAY_HELLO,
+    NET_PUNCH,
+    NET_TAG,
+    NET_HELD,
     INVITE_PSK,
     INVITE_TAG,
     INVITE_REPLY,

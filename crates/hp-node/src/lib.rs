@@ -18,6 +18,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub use engine::{Config, InternetConfig, Platform};
+pub use hp_net::node::{NetFactory, ProductionNet};
 #[cfg(feature = "crash-points")]
 pub use engine::CrashAt;
 

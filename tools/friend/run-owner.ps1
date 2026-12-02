@@ -10,7 +10,8 @@ param(
     [int]$N = 100,
     [int]$MaxMinutes = 120
 )
-$ErrorActionPreference = "Stop"
+# "Continue", not "Stop": see run-friend.ps1 (PowerShell 5.1 and native stderr).
+$ErrorActionPreference = "Continue"
 if (-not (Test-Path $Exe)) {
     Write-Host "Build first: cargo build --release -p hp-cli"
     exit 1
@@ -18,6 +19,7 @@ if (-not (Test-Path $Exe)) {
 $data = Join-Path $env:TEMP ("hushpeer-owner-test-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 Write-Host "Owner side running; the invite link will be in $LinkFile within about 10 s."
 & $Exe friend-test --role owner --dir $data --link-file $LinkFile --out $Out --n $N --max-minutes $MaxMinutes
-Get-Content $Out
+if ($LASTEXITCODE -ne 0) { Write-Host "hp-cli exited with code $LASTEXITCODE." }
+if (Test-Path $Out) { Get-Content $Out } else { Write-Host "No result file was written." }
 Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
 Write-Host "Owner test data deleted."

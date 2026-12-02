@@ -78,6 +78,9 @@ pub struct FxSpec {
     pub break_chars: bool,
     /// Centre every line (Editorial).
     pub center: bool,
+    /// Optional cap on line width so `MaxContent` sizing wraps to the actual tight box width
+    /// instead of stretching a `.max_w(...)` container wider than the wrapped lines.
+    pub max_width: Option<Pixels>,
     pub emoji: EmojiFonts,
 }
 
@@ -802,11 +805,19 @@ impl Element for FxText {
             move |known, available, window, _cx| {
                 // Min-content: break as narrowly as possible (a long word splits between
                 // letters), so the message never forces its parent wider than its room.
-                let max_width = known.width.or(match available.width {
+                // Cap MaxContent by `spec.max_width` so wrapped styled messages report their
+                // tight wrapped width rather than leaving empty gap inside a `.max_w(...)` box.
+                let avail_w = known.width.or(match available.width {
                     AvailableSpace::Definite(w) => Some(w),
                     AvailableSpace::MinContent => Some(px(0.0)),
                     AvailableSpace::MaxContent => None,
                 });
+                let max_width = match (avail_w, spec.max_width) {
+                    (Some(a), Some(cap)) => Some(a.min(cap)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(cap)) => Some(cap),
+                    (None, None) => None,
+                };
                 let layout = cached_layout(&spec, max_width, window);
                 let size = layout.total_size();
                 *state.borrow_mut() = Some(layout);
@@ -826,15 +837,29 @@ impl Element for FxText {
         _cx: &mut App,
     ) {
         // The last measurement may have been for another width (min-content, say).
+        // Skip re-layout when the stored layout already produced `bounds.size.width`.
+        let cap = match self.spec.max_width {
+            Some(c) => bounds.size.width.min(c),
+            None => bounds.size.width,
+        };
         let stale = match &*self.layout.borrow() {
             None => true,
-            Some(l) => match l.max_width {
-                Some(w) => (w - bounds.size.width).abs() > px(0.5),
-                None => l.total_size().width > bounds.size.width + px(0.5),
-            },
+            Some(l) => {
+                let total_w = l.total_size().width;
+                if (total_w - bounds.size.width).abs() <= px(0.5)
+                    && l.max_width.is_some_and(|w| w >= cap - px(0.5))
+                {
+                    false
+                } else {
+                    match l.max_width {
+                        Some(w) => (w - cap).abs() > px(0.5),
+                        None => total_w > cap + px(0.5),
+                    }
+                }
+            }
         };
         if stale {
-            let layout = cached_layout(&self.spec, Some(bounds.size.width), window);
+            let layout = cached_layout(&self.spec, Some(cap), window);
             *self.layout.borrow_mut() = Some(layout);
         }
     }
@@ -855,10 +880,18 @@ impl Element for FxText {
         let _span = crate::perf_spans::span("fx_text paint");
         let previous_mode = cx.text_rendering_mode();
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
+        let free = (bounds.size.width - layout.total_size().width).max(px(0.0));
+        let align_x = if self.spec.center {
+            free / 2.0
+        } else if self.spec.rtl {
+            free
+        } else {
+            px(0.0)
+        };
         let painter = Painter {
             spec: &self.spec,
             layout: &layout,
-            origin: bounds.origin + point(layout.pad.left, layout.pad.top),
+            origin: bounds.origin + point(layout.pad.left + align_x, layout.pad.top),
             scale: window.scale_factor(),
         };
         painter.paint(window);

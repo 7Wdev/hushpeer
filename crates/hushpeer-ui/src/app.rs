@@ -22,7 +22,7 @@ use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionScheme};
 use gpui_kit_material::prelude::*;
-use gpui_kit_material::theme::color;
+use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{
     AttachmentData, ChatFilter, ChatStore, ComposerFxMode, ConvId, ConvKind, DeliveryState,
@@ -80,8 +80,16 @@ impl VoiceRecordingState {
         (self.elapsed_ms() / 1000) as u16
     }
 
+    pub fn elapsed_secs_f32(&self) -> f32 {
+        if self.paused {
+            (self.accumulated_ms as f32) * 0.001
+        } else {
+            (self.accumulated_ms as f32) * 0.001 + self.started_at.elapsed().as_secs_f32()
+        }
+    }
+
     pub fn live_voice_frame(&self) -> crate::mic_meter::MicVoiceFrame {
-        let elapsed_sec = (self.elapsed_ms() as f32) / 1000.0;
+        let elapsed_sec = self.elapsed_secs_f32();
         if let Some(mic) = &self.mic {
             mic.sample_frame(self.paused, self.preview_demo_voice, elapsed_sec)
         } else {
@@ -404,6 +412,8 @@ pub struct HushpeerApp {
     pub video_playback: Option<VideoPlaybackState>,
     pub active_scrub_drag: Option<ActiveScrubDrag>,
     pub media_lightbox: Option<MediaLightboxState>,
+    pub last_media_lightbox: Option<MediaLightboxState>,
+    pub info_media_cache: Option<crate::info_drawer::InfoMediaCache>,
     pub voice_recording: Option<VoiceRecordingState>,
     pub voice_rec_seq: u64,
 
@@ -641,6 +651,8 @@ impl HushpeerApp {
             video_playback: None,
             active_scrub_drag: None,
             media_lightbox: None,
+            last_media_lightbox: None,
+            info_media_cache: None,
             voice_recording: None,
             voice_rec_seq: 0,
             active_call: None,
@@ -1522,19 +1534,22 @@ impl HushpeerApp {
         }
         self.context_menu = None;
         self.chat_context_menu = None;
-        self.media_lightbox = Some(MediaLightboxState {
+        let state = MediaLightboxState {
             msg_id,
             media,
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
             dragging_pan: None,
-        });
+        };
+        self.last_media_lightbox = Some(state.clone());
+        self.media_lightbox = Some(state);
         cx.notify();
     }
 
     pub fn close_media_lightbox(&mut self, cx: &mut Context<Self>) {
-        if self.media_lightbox.take().is_some() {
+        if let Some(lb) = self.media_lightbox.take() {
+            self.last_media_lightbox = Some(lb);
             cx.notify();
         }
     }
@@ -2680,7 +2695,7 @@ impl HushpeerApp {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn render_desktop_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_desktop_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active_title: SharedString = if self.settings_dialog_open {
             "Settings".into()
         } else {
@@ -2696,6 +2711,25 @@ impl HushpeerApp {
             Symbol::named("dark_mode").unwrap_or(Symbol::AUTO_AWESOME)
         };
 
+        let (theme_fx, theme_st) = frame_pace::sample_interactive("tb-theme-toggle", window, cx);
+        let (set_fx, set_st) = frame_pace::sample_interactive("tb-settings-btn", window, cx);
+        let (set_sel_s, set_sel_e) =
+            frame_pace::sample_selected("tb-settings-sel", self.settings_dialog_open, window, cx);
+
+        let on_surf = color(ColorRole::ON_SURFACE);
+        let on_surf_var = color(ColorRole::ON_SURFACE_VARIANT);
+        let sec_cont = color(ColorRole::SECONDARY_CONTAINER);
+        let on_sec_cont = color(ColorRole::ON_SECONDARY_CONTAINER);
+        let tb_base = color(ColorRole::SURFACE_CONTAINER_LOWEST);
+
+        let theme_bg = blend(tb_base, on_surf, theme_fx.state_layer_alpha());
+        let theme_r = theme_fx.morph_radius(8.0, 5.0);
+
+        let set_base = blend(tb_base, sec_cont, set_sel_e);
+        let set_bg = blend(set_base, on_surf, set_fx.state_layer_alpha());
+        let set_fg = blend(on_surf_var, on_sec_cont, set_sel_e);
+        let set_r = set_fx.morph_radius(8.0 + 5.0 * set_sel_s.clamp(0.0, 1.0), 5.0);
+
         let labels = CaptionLabels {
             minimize: "Minimize".into(),
             maximize: "Maximize".into(),
@@ -2705,7 +2739,7 @@ impl HushpeerApp {
 
         TitleBar::new("hushpeer-titlebar", px(crate::TITLE_BAR_HEIGHT), labels)
             .w_full()
-            .bg(color(ColorRole::SURFACE_CONTAINER_LOWEST))
+            .bg(tb_base)
             .gap(px(10.0))
             // Left: Embedded Hushpeer logo + brand name
             .child(
@@ -2725,7 +2759,7 @@ impl HushpeerApp {
                             .font_family(crate::brand_font_family())
                             .text_size(px(14.5))
                             .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_color(color(ColorRole::ON_SURFACE))
+                            .text_color(on_surf)
                             .child("Hushpeer"),
                     ),
             )
@@ -2763,13 +2797,13 @@ impl HushpeerApp {
                                         .text_ellipsis()
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                        .text_color(on_surf_var)
                                         .child(active_title),
                                 ),
                         )
                     }),
             )
-            // Right quick utility icons right beside Windows caption buttons
+            // Right quick utility icons right beside Windows caption buttons (display-Hz hover/press/selection)
             .child(
                 div()
                     .flex()
@@ -2777,53 +2811,50 @@ impl HushpeerApp {
                     .flex_shrink_0()
                     .gap(px(2.0))
                     .child(title_bar_control(
-                        div()
-                            .id("tb-theme-toggle")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(26.0))
-                            .rounded(px(8.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(color(ColorRole::ON_SURFACE).opacity(0.08)))
-                            .active(|s| s.bg(color(ColorRole::ON_SURFACE).opacity(0.14)))
-                            .child(
-                                gpui_kit_material::icons::Icon::from(mode_symbol)
-                                    .size(px(15.5))
-                                    .color(color(ColorRole::ON_SURFACE_VARIANT)),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.theme.toggle_mode();
-                                this.start_theme_transition(window, cx);
-                            })),
+                        frame_pace::bind_interactive(
+                            div()
+                                .id("tb-theme-toggle")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(26.0))
+                                .rounded(px(theme_r))
+                                .bg(theme_bg)
+                                .cursor_pointer()
+                                .child(
+                                    gpui_kit_material::icons::Icon::from(mode_symbol)
+                                        .size(px(15.5))
+                                        .color(blend(on_surf_var, on_surf, theme_fx.hover * 0.4)),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.theme.toggle_mode();
+                                    this.start_theme_transition(window, cx);
+                                })),
+                            theme_st,
+                        ),
                     ))
                     .child(title_bar_control(
-                        div()
-                            .id("tb-settings-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(26.0))
-                            .rounded(px(8.0))
-                            .cursor_pointer()
-                            .when(self.settings_dialog_open, |d| {
-                                d.bg(color(ColorRole::SECONDARY_CONTAINER))
-                            })
-                            .hover(|s| s.bg(color(ColorRole::ON_SURFACE).opacity(0.08)))
-                            .active(|s| s.bg(color(ColorRole::ON_SURFACE).opacity(0.14)))
-                            .child(
-                                gpui_kit_material::icons::Icon::from(Symbol::SETTINGS)
-                                    .size(px(15.5))
-                                    .color(if self.settings_dialog_open {
-                                        color(ColorRole::ON_SECONDARY_CONTAINER)
-                                    } else {
-                                        color(ColorRole::ON_SURFACE_VARIANT)
-                                    }),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_dialog_open = !this.settings_dialog_open;
-                                cx.notify();
-                            })),
+                        frame_pace::bind_interactive(
+                            div()
+                                .id("tb-settings-btn")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(26.0))
+                                .rounded(px(set_r))
+                                .bg(set_bg)
+                                .cursor_pointer()
+                                .child(
+                                    gpui_kit_material::icons::Icon::from(Symbol::SETTINGS)
+                                        .size(px(15.5))
+                                        .color(set_fg),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_dialog_open = !this.settings_dialog_open;
+                                    cx.notify();
+                                })),
+                            set_st,
+                        ),
                     )),
             )
             .into_any_element()
@@ -3141,14 +3172,26 @@ impl Render for HushpeerApp {
         let wrap_w = self.current_wrap_width();
         self.refresh_direction_prior();
 
-        // Advance active video playback smoothly at native display VSync Hz
-        // (covers inline timeline player, compact mode, and fullscreen lightbox alike).
+        // Advance active video & voice playback smoothly at native display VSync Hz
+        // (covers inline timeline players, Info Drawer voice list, compact mode, and lightbox alike).
         if let Some(vp) = &mut self.video_playback {
             if vp.playing {
                 let total_ms = (vp.duration_sec.max(1) as f32) * 1000.0;
                 if vp.live_elapsed_ms() >= total_ms {
                     vp.base_elapsed_ms = total_ms;
                     vp.playing = false;
+                } else {
+                    frame_pace::request_vsync_frame(window, cx);
+                }
+            }
+        }
+        if let Some(pb) = &self.voice_playback {
+            if pb.playing {
+                let speed =
+                    VOICE_PLAYBACK_SPEEDS[self.voice_playback_speed_idx % VOICE_PLAYBACK_SPEEDS.len()];
+                let total_ms = (pb.duration_sec.max(1) as f32) * 1000.0;
+                if pb.live_elapsed_ms(speed) >= total_ms {
+                    self.voice_playback = None;
                 } else {
                     frame_pace::request_vsync_frame(window, cx);
                 }
@@ -3341,43 +3384,27 @@ impl Render for HushpeerApp {
                 }));
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                compact_root = compact_root.child(self.render_desktop_title_bar(cx));
+                compact_root = compact_root.child(self.render_desktop_title_bar(window, cx));
             }
-            let compact_body: AnyElement = if self.settings_dialog_open {
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .child(render_settings_page(self, true, window, cx)),
-                    )
-                    .child(
-                        NavigationBar::new("mobile-nav-bar-settings", "Navigation")
-                            .items(nav_items.clone())
-                            .selected(selected_nav)
-                            .on_change(cx.listener(|this, val: &SharedString, _, cx| {
-                                if val.as_ref() == "settings" {
-                                    this.settings_dialog_open = true;
-                                } else {
-                                    this.settings_dialog_open = false;
-                                    this.nav_tab = match val.as_ref() {
-                                        "direct" => "direct",
-                                        "groups" => "groups",
-                                        _ => "all",
-                                    };
-                                    this.mobile_in_chat = false;
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element()
-            } else {
+            let set_t = motion::token_value(
+                "compact-settings-t",
+                if self.settings_dialog_open { 1.0 } else { 0.0 },
+                motion::MotionToken::DefaultSpatial,
+                window,
+                cx,
+            );
+            let set_a = motion::token_value(
+                "compact-settings-a",
+                if self.settings_dialog_open { 1.0 } else { 0.0 },
+                motion::MotionToken::FastEffects,
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
+            let show_settings_layer = set_t > 0.005 || set_a > 0.005;
+            let show_chats_layer = set_t < 0.995 || set_a < 0.995;
+
+            let chats_stage = show_chats_layer.then(|| {
                 div()
                     .relative()
                     .flex_1()
@@ -3453,10 +3480,58 @@ impl Render for HushpeerApp {
                                 .child(el),
                         )
                     })
-                    .into_any_element()
-            };
+            });
+
+            let settings_stage = show_settings_layer.then(|| {
+                let lift_y = ((1.0 - set_t) * 18.0).clamp(-8.0, 22.0);
+                div()
+                    .absolute()
+                    .inset_0()
+                    .top(px(lift_y))
+                    .opacity(set_a)
+                    .flex()
+                    .flex_col()
+                    .bg(root_bg)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(render_settings_page(self, true, window, cx)),
+                    )
+                    .child(
+                        NavigationBar::new("mobile-nav-bar-settings", "Navigation")
+                            .items(nav_items.clone())
+                            .selected(selected_nav)
+                            .on_change(cx.listener(|this, val: &SharedString, _, cx| {
+                                if val.as_ref() == "settings" {
+                                    this.settings_dialog_open = true;
+                                } else {
+                                    this.settings_dialog_open = false;
+                                    this.nav_tab = match val.as_ref() {
+                                        "direct" => "direct",
+                                        "groups" => "groups",
+                                        _ => "all",
+                                    };
+                                    this.mobile_in_chat = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+            });
+
+            let compact_body = div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .children(chats_stage)
+                .children(settings_stage);
             return compact_root
-                .children(render_minimized_call_bar(self, cx))
+                .children(render_minimized_call_bar(self, window, cx))
                 .child(compact_body)
                 .children(render_chat_context_menu_overlay(self, window, cx))
                 .children(render_voice_call_overlay(self, window, cx))
@@ -3464,10 +3539,11 @@ impl Render for HushpeerApp {
                 .children(render_media_lightbox_overlay(self, window, cx))
                 .child(render_new_chat_dialog(self, window, cx))
                 .child(render_invite_link_dialog(self, cx))
-                .child(render_add_contacts_dialog(self, cx))
+                .child(render_add_contacts_dialog(self, window, cx))
                 .child(render_forward_message_dialog(self, window, cx))
                 .child(render_read_receipts_dialog(self, cx))
                 .children(self.drag_capture_guard(cx))
+                .children(self.perf_probe())
                 .into_any_element();
         }
 
@@ -3655,14 +3731,33 @@ impl Render for HushpeerApp {
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            root = root.child(self.render_desktop_title_bar(cx));
+            root = root.child(self.render_desktop_title_bar(window, cx));
         }
 
-        let main_workspace: AnyElement = if self.settings_dialog_open {
-            render_settings_page(self, false, window, cx)
-        } else {
+        let settings_t = motion::token_value(
+            "desktop-settings-t",
+            if self.settings_dialog_open { 1.0 } else { 0.0 },
+            motion::MotionToken::DefaultSpatial,
+            window,
+            cx,
+        );
+        let settings_a = motion::token_value(
+            "desktop-settings-a",
+            if self.settings_dialog_open { 1.0 } else { 0.0 },
+            motion::MotionToken::FastEffects,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        let show_settings_pane = settings_t > 0.005 || settings_a > 0.005;
+        let show_chats_pane = settings_t < 0.995 || settings_a < 0.995;
+
+        let chats_workspace = show_chats_pane.then(|| {
+            let chat_shift_x = -(settings_t * 16.0).clamp(-4.0, 20.0);
             div()
                 .relative()
+                .left(px(chat_shift_x))
+                .opacity((1.0 - settings_a).clamp(0.0, 1.0))
                 .flex()
                 .flex_row()
                 .flex_1()
@@ -3750,10 +3845,34 @@ impl Render for HushpeerApp {
                             ),
                     )
                 })
-                .into_any_element()
-        };
+        });
 
-        root.children(render_minimized_call_bar(self, cx)).child(
+        let settings_workspace = show_settings_pane.then(|| {
+            let enter_x = ((1.0 - settings_t) * 22.0).clamp(-8.0, 26.0);
+            div()
+                .absolute()
+                .inset_0()
+                .left(px(enter_x))
+                .opacity(settings_a)
+                .flex()
+                .flex_row()
+                .bg(root_bg)
+                .child(render_settings_page(self, false, window, cx))
+        });
+
+        let main_workspace = div()
+            .relative()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .children(chats_workspace)
+            .children(settings_workspace);
+
+        root.children(render_minimized_call_bar(self, window, cx)).child(
             div()
                 .relative()
                 .flex()
@@ -3772,7 +3891,7 @@ impl Render for HushpeerApp {
         .children(render_media_lightbox_overlay(self, window, cx))
         .child(render_new_chat_dialog(self, window, cx))
         .child(render_invite_link_dialog(self, cx))
-        .child(render_add_contacts_dialog(self, cx))
+        .child(render_add_contacts_dialog(self, window, cx))
         .child(render_forward_message_dialog(self, window, cx))
         .child(render_read_receipts_dialog(self, cx))
         .children(self.drag_capture_guard(cx))
