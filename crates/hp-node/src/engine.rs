@@ -115,8 +115,22 @@ pub(crate) enum EngineInput {
     Preview(Result<(String, String, String), (String, String)>),
     /// M4: the internet node started.
     NetReady(hp_net::node::NetHandle),
+    /// M4 §6.3: a request rebuilt off the engine thread for its re-send (inviter, request, work).
+    RequestBuilt([u8; 32], Vec<u8>, u8),
     Net(hp_net::node::NetEvent),
 }
+
+/// M4 §6.3: a sent request due for a re-send (`Live::due_resends`).
+struct Resend {
+    inviter: [u8; 32],
+    kind: InviteKind,
+    invite_tag: [u8; 8],
+    work: u8,
+    setup: Vec<u8>,
+}
+
+/// A `joining` row of a sent request: inviter, sealed link, last send, work level, setup message.
+type JoiningSent = (Vec<u8>, Vec<u8>, i64, i64, Vec<u8>);
 
 /// The contact layer's view of a peer.
 struct Contact {
@@ -179,6 +193,8 @@ struct Live {
     /// address key sets are listened to per epoch), and the last rotation check.
     extra_epoch: u64,
     rotation_checked_ms: u64,
+    /// M4 §6.3: inviters whose request is being rebuilt for a re-send.
+    resending: BTreeSet<[u8; 32]>,
     /// Conversations whose graph gained messages since the last commit (graph positions are
     /// rewritten from the first one that moved).
     reorder: BTreeMap<[u8; 32], Vec<[u8; 8]>>,
@@ -264,6 +280,10 @@ pub(crate) fn first_changed(prev: Option<&[[u8; 8]]>, new: &[[u8; 8]]) -> usize 
 
 /// `blocklist.source` of a block made on a contact (M1a schema: 1 contact, 2 group member, 3 request).
 const BLOCK_SOURCE_CONTACT: u8 = 1;
+
+/// M4 §6.3: fragment indexes whose ack commitments are looked up for a sent request (a request
+/// is 13 fragments, 24 with HQC; an index beyond the last finds nothing).
+const REQUEST_FRAGMENTS_CHECKED: u8 = 32;
 
 /// M4 §6.4: how often a pending (batched) address-key-set rotation is checked.
 const ROTATION_CHECK_MS: u64 = 60_000;
@@ -425,6 +445,7 @@ impl Engine {
             own_off_anchor: 0,
             extra_epoch: u64::MAX,
             rotation_checked_ms: 0,
+            resending: BTreeSet::new(),
             reorder: BTreeMap::new(),
             last_order: HashMap::new(),
             out: Vec::new(),
@@ -784,6 +805,11 @@ impl Engine {
                 let _ = self.ev.send(Event::NetStage { stage: format!("{e:?}") });
             }
             EngineInput::Tick => self.tick(now),
+            EngineInput::RequestBuilt(inviter, req, w) => {
+                if let Some(live) = self.live.as_mut() {
+                    live.resend_request(inviter, &req, w, now);
+                }
+            }
             EngineInput::Built(v) => {
                 if let Some(live) = self.live.as_mut() {
                     for (row, b) in v {
@@ -873,6 +899,16 @@ impl Engine {
             if now >= live.rotation_checked_ms.saturating_add(ROTATION_CHECK_MS) {
                 live.rotation_checked_ms = now;
                 rotated = live.rotate_keys(now, &mut *self.plat.rng);
+                // M4 §6.3: requests to re-send are rebuilt off the engine thread (the work)
+                for r in live.due_resends(now) {
+                    live.resending.insert(r.inviter);
+                    let me = self.me.clone();
+                    self.rt.spawn_blocking(move || {
+                        if let Ok((req, _)) = build_request(r.kind, r.invite_tag, r.work, r.setup) {
+                            let _ = me.send(EngineInput::RequestBuilt(r.inviter, req, r.work));
+                        }
+                    });
+                }
             }
             new_epoch = outbound::epoch_of(now) != live.extra_epoch;
         }
@@ -2059,23 +2095,98 @@ impl Live {
         let Ok(keys) = Account::load(&self.store) else { return };
         let Ok((sess, setup_bytes, setup_secret)) = setup::initiate_full(&self.account.account_id, &self.account.device.device_id, &keys.device.dik, &to, None, now, rng, &mut NoTrace) else { return };
         let w = if reusable { b.min_work } else { 0 };
-        let Ok((req, _)) = build_request(link.kind, sec.invite_tag, w, setup_bytes) else { return };
-        let oid = {
-            let k = hp_crypto::derive_key::<8>(&hp_crypto::labels::SESSION_OBJECT_ID, &req);
-            *k.expose_secret()
-        };
-        let Ok(frags) = hp_session::device::fragment(0x02, &req) else { return };
+        let Ok((req, _)) = build_request(link.kind, sec.invite_tag, w, setup_bytes.clone()) else { return };
+        // M4 §6.3: kept for the re-send schedule (`due_resends`)
+        let sealed = self.store.sealer().seal(rng, "joining", "setup_secret_sealed", &link.account_id, setup_secret.expose_secret());
+        if let Ok(sealed) = sealed {
+            let _ = self.store.transaction(|tx, _| {
+                tx.execute(
+                    "UPDATE joining SET request_ms = ?1, work_level = ?2, setup = ?3, setup_secret_sealed = ?4 WHERE inviter_account = ?5",
+                    params![now as i64, i64::from(w), setup_bytes, sealed, &link.account_id[..]],
+                )?;
+                Ok(())
+            });
+        }
+        self.push_request(sec.invite_tag, &req, &setup_secret, now);
+        self.dev.insert_session(sess);
+        self.dirty = true;
+    }
+
+    /// The request's fragments to the invite tag, each with its ack secret from the setup secret
+    /// (M1a §6.6). A re-sent request carries the same ack secrets, so one ack clears every copy.
+    fn push_request(&mut self, invite_tag: [u8; 8], req: &[u8], setup_secret: &SecretBytes<128>, now: u64) {
+        let Ok(frags) = hp_session::device::fragment(0x02, req) else { return };
         for (i, f) in frags.into_iter().enumerate() {
             let mut r = OutRow::bare(f);
             r.kind = 2;
-            r.tag0 = Some(sec.invite_tag);
-            r.ack_secret = Some(setup::fragment_ack(&setup_secret, i as u8));
+            r.tag0 = Some(invite_tag);
+            r.ack_secret = Some(setup::fragment_ack(setup_secret, i as u8));
             r.expiry_ms = now + outbound::LIFETIME_MS;
             self.out.push(r);
         }
-        let _ = oid;
-        self.dev.insert_session(sess);
+    }
+
+    /// The setup secret kept for `inviter`'s request.
+    fn request_secret(&self, inviter: &[u8; 32]) -> Option<SecretBytes<128>> {
+        let sealed: Vec<u8> = self.store.conn().query_row("SELECT setup_secret_sealed FROM joining WHERE inviter_account = ?1", [&inviter[..]], |r| r.get(0)).ok()?;
+        let v = self.store.sealer().open("joining", "setup_secret_sealed", inviter, &sealed).ok()?;
+        <[u8; 128]>::try_from(v.expose_secret()).ok().map(SecretBytes::from_array)
+    }
+
+    /// M4 §6.3 (HLD §5.3 item 4): sent requests that no fragment ack has cleared within
+    /// `REQUEST_RETRY_ESCALATE`, with the work level of the next send (reusable links escalate by
+    /// `lanes::next_work_level`; single-use ones are sent again as they were, until the link
+    /// expires). "Acknowledged" is read as the fragments' delivery ack: the router no longer holds
+    /// an own bundle with any of their ack commitments (provisional, spec §15.5).
+    fn due_resends(&self, now: u64) -> Vec<Resend> {
+        let rows: Vec<JoiningSent> = self
+            .store
+            .conn()
+            .prepare("SELECT inviter_account, link_sealed, request_ms, work_level, setup FROM joining WHERE state = 2 AND setup IS NOT NULL AND request_ms > 0")
+            .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        let mut v = Vec::new();
+        for (acc, ls, sent, w, setup_bytes) in rows {
+            let Ok(acc) = <[u8; 32]>::try_from(acc.as_slice()) else { continue };
+            if self.resending.contains(&acc) || now < (sent as u64).saturating_add(hp_wire::consts::REQUEST_RETRY_ESCALATE.as_millis() as u64) {
+                continue;
+            }
+            let Some(link) = open_link(&self.store, &ls) else { continue };
+            if link.expiry != 0 && now / 60_000 > u64::from(link.expiry) {
+                continue;
+            }
+            let Some(secret) = self.request_secret(&acc) else { continue };
+            // held own fragments: none means every fragment was acknowledged (or never built)
+            let held = (0..REQUEST_FRAGMENTS_CHECKED).any(|i| !self.router.stores().ids_with_commit(&hp_route::commit_of(&setup::fragment_ack(&secret, i))).is_empty());
+            if !held {
+                continue;
+            }
+            let w = w as u8;
+            let next = if link.kind == InviteKind::Reusable { hp_identity::lanes::next_work_level(w, false, sent as u64, now).unwrap_or(w) } else { w };
+            let sec = InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret()));
+            v.push(Resend { inviter: acc, kind: link.kind, invite_tag: sec.invite_tag, work: next, setup: setup_bytes });
+        }
+        v
+    }
+
+    /// M4 §6.3: a rebuilt request goes out again under the same ack secrets.
+    fn resend_request(&mut self, inviter: [u8; 32], req: &[u8], w: u8, now: u64) {
+        self.resending.remove(&inviter);
+        let state: Option<i64> = self.store.conn().query_row("SELECT state FROM joining WHERE inviter_account = ?1", [&inviter[..]], |r| r.get(0)).ok();
+        let Some(secret) = self.request_secret(&inviter) else { return };
+        let ls: Option<Vec<u8>> = self.store.conn().query_row("SELECT link_sealed FROM joining WHERE inviter_account = ?1", [&inviter[..]], |r| r.get(0)).ok();
+        let Some(link) = ls.and_then(|ls| open_link(&self.store, &ls)) else { return };
+        if state != Some(2) {
+            return;
+        }
+        let sec = InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret()));
+        self.push_request(sec.invite_tag, req, &secret, now);
+        let _ = self.store.transaction(|tx, _| {
+            tx.execute("UPDATE joining SET request_ms = ?1, work_level = ?2 WHERE inviter_account = ?3", params![now as i64, i64::from(w), &inviter[..]])?;
+            Ok(())
+        });
         self.dirty = true;
+        trace(format_args!("request re-sent with work {w}"));
     }
 
     fn conversations(&self) -> Vec<ConversationItem> {
