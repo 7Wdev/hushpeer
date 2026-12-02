@@ -6,6 +6,7 @@
 
 use crate::app::{HushpeerApp, VOICE_PLAYBACK_SPEEDS, voice_speed_label};
 use crate::avatar::render_tonal_avatar;
+use crate::frame_pace;
 use crate::scrollbar::PrecisionScrollbar;
 use crate::theme_state::{
     FEATURED_WORLDS, ThemeController, human_theme_name, scheme_preview_swatches,
@@ -16,7 +17,7 @@ use gpui_kit_material::color::themes::{Contrast, ThemeMode};
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
-use gpui_kit_material::theme::color;
+use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
 use hushpeer_core::{ComposerFxMode, ScriptKind};
 
@@ -127,9 +128,9 @@ pub fn render_settings_page(
     };
 
     let detail_content: AnyElement = match active_tab.as_ref() {
-        "chat" => render_chat_section(app, smooth_voice_speed, cx),
+        "chat" => render_chat_section(app, smooth_voice_speed, window, cx),
         "account" => render_account_section(app, &me_handle, &me_initials, &me_status, lock_sym),
-        "privacy" => render_privacy_section(app, cx),
+        "privacy" => render_privacy_section(app, window, cx),
         "about" => render_about_section(app),
         _ => render_appearance_section(
             app,
@@ -137,6 +138,7 @@ pub fn render_settings_page(
             smooth_contrast,
             light_sym,
             dark_sym,
+            window,
             cx,
         ),
     };
@@ -299,50 +301,60 @@ pub fn render_settings_page(
                     .border_color(color(ColorRole::OUTLINE_VARIANT).opacity(0.3))
                     .children(SETTINGS_CATS.into_iter().enumerate().map(|(ci, (id, label, _))| {
                         let active = active_tab.as_ref() == id;
-                        div()
-                            .id(("set-mob-cat", ci))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded_full()
-                            .cursor_pointer()
-                            .bg(if active {
-                                color(ColorRole::SECONDARY_CONTAINER)
-                            } else {
-                                color(ColorRole::SURFACE_CONTAINER_HIGH)
-                            })
-                            .child(
-                                gpui_kit_material::icons::Icon::from(cat_icon(id))
-                                    .size(px(15.0))
-                                    .color(if active {
-                                        color(ColorRole::ON_SECONDARY_CONTAINER)
-                                    } else {
-                                        color(ColorRole::ON_SURFACE_VARIANT)
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(if active {
-                                        FontWeight::BOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if active {
-                                        color(ColorRole::ON_SECONDARY_CONTAINER)
-                                    } else {
-                                        color(ColorRole::ON_SURFACE)
-                                    })
-                                    .child(label),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings_tab = id.into();
-                                this.settings_smooth_scroll.cancel();
-                                this.settings_scroll.set_offset(point(px(0.0), px(0.0)));
-                                cx.notify();
-                            }))
+                        let cid = ("set-mob-cat", ci);
+                        let (im, im_state) = frame_pace::sample_interactive(cid, window, cx);
+                        let (_, sel_e) = frame_pace::sample_selected(cid, active, window, cx);
+                        let base_bg = blend(
+                            color(ColorRole::SURFACE_CONTAINER_HIGH),
+                            color(ColorRole::SECONDARY_CONTAINER),
+                            sel_e,
+                        );
+                        let pill_bg = blend(base_bg, color(ColorRole::ON_SURFACE), im.state_layer_alpha());
+                        let ic_fg = blend(
+                            color(ColorRole::ON_SURFACE_VARIANT),
+                            color(ColorRole::ON_SECONDARY_CONTAINER),
+                            sel_e,
+                        );
+                        let tx_fg = blend(
+                            color(ColorRole::ON_SURFACE),
+                            color(ColorRole::ON_SECONDARY_CONTAINER),
+                            sel_e,
+                        );
+                        frame_pace::bind_interactive(
+                            div()
+                                .id(cid)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(im.morph_radius(16.0, 9.0)))
+                                .cursor_pointer()
+                                .bg(pill_bg)
+                                .child(
+                                    gpui_kit_material::icons::Icon::from(cat_icon(id))
+                                        .size(px(15.0))
+                                        .color(ic_fg),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(if active {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(tx_fg)
+                                        .child(label),
+                                ),
+                            im_state,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings_tab = id.into();
+                            this.settings_smooth_scroll.cancel();
+                            this.settings_scroll.set_offset(point(px(0.0), px(0.0)));
+                            cx.notify();
+                        }))
                     })),
             )
             .child(detail_scroll_view)
@@ -378,96 +390,114 @@ pub fn render_settings_page(
                         .text_color(color(ColorRole::ON_SURFACE))
                         .child("Settings"),
                 )
-                .child(
-                    div()
-                        .id("settings-back-chats")
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(11.0))
-                        .py(px(6.0))
-                        .rounded_full()
-                        .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                        .hover(|s| s.bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST)))
-                        .cursor_pointer()
-                        .child(
-                            gpui_kit_material::icons::Icon::from(back_sym)
-                                .size(px(14.5))
-                                .color(color(ColorRole::ON_SURFACE)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color(ColorRole::ON_SURFACE))
-                                .child("Chats"),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_dialog_open = false;
-                            cx.notify();
-                        })),
-                ),
+                .child({
+                    let (back_im, back_state) =
+                        frame_pace::sample_interactive("settings-back-chats", window, cx);
+                    let back_bg = blend(
+                        color(ColorRole::SURFACE_CONTAINER_HIGH),
+                        color(ColorRole::SURFACE_CONTAINER_HIGHEST),
+                        back_im.blend_factor(),
+                    );
+                    frame_pace::bind_interactive(
+                        div()
+                            .id("settings-back-chats")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(11.0))
+                            .py(px(6.0))
+                            .rounded(px(back_im.morph_radius(16.0, 9.0)))
+                            .bg(back_bg)
+                            .cursor_pointer()
+                            .child(
+                                gpui_kit_material::icons::Icon::from(back_sym)
+                                    .size(px(14.5))
+                                    .color(color(ColorRole::ON_SURFACE)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(ColorRole::ON_SURFACE))
+                                    .child("Chats"),
+                            ),
+                        back_state,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_dialog_open = false;
+                        cx.notify();
+                    }))
+                }),
         )
         // Profile summary hero card
-        .child(
-            div()
-                .id("settings-profile-summary")
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .p(px(12.0))
-                .rounded(px(20.0))
-                .bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                .hover(|s| s.bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST)))
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings_tab = "account".into();
-                    this.settings_smooth_scroll.cancel();
-                    this.settings_scroll.set_offset(point(px(0.0), px(0.0)));
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .relative()
-                        .flex_shrink_0()
-                        .child(render_tonal_avatar("set-rail-me", me_initials, 0, 48.0, None))
-                        .child(
-                            div()
-                                .absolute()
-                                .right(px(0.0))
-                                .bottom(px(0.0))
-                                .size(px(13.0))
-                                .rounded_full()
-                                .bg(rgb(0x46d18a))
-                                .border_2()
-                                .border_color(color(ColorRole::SURFACE_CONTAINER_HIGH)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .flex_1()
-                        .gap(px(1.5))
-                        .child(
-                            div()
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(color(ColorRole::ON_SURFACE))
-                                .child("Alex Rivera"),
-                        )
-                        .child(
-                            div()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(11.5))
-                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                .child(format!("{me_handle} · {me_status}")),
-                        ),
-                ),
-        )
+        .child({
+            let (prof_im, prof_state) =
+                frame_pace::sample_interactive("settings-profile-summary", window, cx);
+            let prof_bg = blend(
+                color(ColorRole::SURFACE_CONTAINER_HIGH),
+                color(ColorRole::SURFACE_CONTAINER_HIGHEST),
+                prof_im.blend_factor(),
+            );
+            frame_pace::bind_interactive(
+                div()
+                    .id("settings-profile-summary")
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .p(px(12.0))
+                    .rounded(px(prof_im.morph_radius(20.0, 13.0)))
+                    .bg(prof_bg)
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .child(render_tonal_avatar("set-rail-me", me_initials, 0, 48.0, None))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right(px(0.0))
+                                    .bottom(px(0.0))
+                                    .size(px(13.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x46d18a))
+                                    .border_2()
+                                    .border_color(prof_bg),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(1.5))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(color(ColorRole::ON_SURFACE))
+                                    .child("Alex Rivera"),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.5))
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child(format!("{me_handle} · {me_status}")),
+                            ),
+                    ),
+                prof_state,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings_tab = "account".into();
+                this.settings_smooth_scroll.cancel();
+                this.settings_scroll.set_offset(point(px(0.0), px(0.0)));
+                cx.notify();
+            }))
+        })
         // Expressive category rail with springy sliding pill indicator
         .child(
             div()
@@ -488,91 +518,94 @@ pub fn render_settings_page(
                 )
                 .children(SETTINGS_CATS.into_iter().enumerate().map(|(ci, (id, title, sub))| {
                     let active = active_tab.as_ref() == id;
-                    let icon_bg = if active {
-                        color(ColorRole::PRIMARY)
-                    } else {
-                        color(ColorRole::SURFACE_CONTAINER_HIGH)
-                    };
-                    let icon_fg = if active {
-                        color(ColorRole::ON_PRIMARY)
-                    } else {
-                        color(ColorRole::ON_SURFACE_VARIANT)
-                    };
-                    div()
-                        .id(("set-cat", ci))
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .w_full()
-                        .h(px(CAT_ROW_H))
-                        .px(px(12.0))
-                        .rounded(px(18.0))
-                        .cursor_pointer()
-                        .hover(|s| {
-                            if !active {
-                                s.bg(color(ColorRole::ON_SURFACE).opacity(0.05))
-                            } else {
-                                s
-                            }
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .size(px(34.0))
-                                .rounded(px(12.0))
-                                .bg(icon_bg)
-                                .child(
-                                    gpui_kit_material::icons::Icon::from(cat_icon(id))
-                                        .size(px(18.0))
-                                        .color(icon_fg),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .flex_1()
-                                .gap(px(1.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.5))
-                                        .font_weight(if active {
-                                            FontWeight::BOLD
-                                        } else {
-                                            FontWeight::SEMIBOLD
-                                        })
-                                        .text_color(if active {
-                                            color(ColorRole::ON_SECONDARY_CONTAINER)
-                                        } else {
-                                            color(ColorRole::ON_SURFACE)
-                                        })
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(px(11.0))
-                                        .text_color(if active {
-                                            color(ColorRole::ON_SECONDARY_CONTAINER).opacity(0.78)
-                                        } else {
-                                            color(ColorRole::ON_SURFACE_VARIANT)
-                                        })
-                                        .child(sub),
-                                ),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings_tab = id.into();
-                            this.settings_smooth_scroll.cancel();
-                            this.settings_scroll.set_offset(point(px(0.0), px(0.0)));
-                            cx.notify();
-                        }))
+                    let cid = ("set-cat", ci);
+                    let (im, im_state) = frame_pace::sample_interactive(cid, window, cx);
+                    let (_, sel_e) = frame_pace::sample_selected(cid, active, window, cx);
+                    let icon_bg = blend(
+                        color(ColorRole::SURFACE_CONTAINER_HIGH),
+                        color(ColorRole::PRIMARY),
+                        sel_e,
+                    );
+                    let icon_fg = blend(
+                        color(ColorRole::ON_SURFACE_VARIANT),
+                        color(ColorRole::ON_PRIMARY),
+                        sel_e,
+                    );
+                    let title_fg = blend(
+                        color(ColorRole::ON_SURFACE),
+                        color(ColorRole::ON_SECONDARY_CONTAINER),
+                        sel_e,
+                    );
+                    let sub_fg = blend(
+                        color(ColorRole::ON_SURFACE_VARIANT),
+                        color(ColorRole::ON_SECONDARY_CONTAINER).opacity(0.78),
+                        sel_e,
+                    );
+                    let hover_alpha = im.state_layer_alpha() * (1.0 - sel_e * 0.45);
+                    frame_pace::bind_interactive(
+                        div()
+                            .id(cid)
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .w_full()
+                            .h(px(CAT_ROW_H))
+                            .px(px(12.0))
+                            .rounded(px(im.morph_radius(18.0, 12.0)))
+                            .bg(color(ColorRole::ON_SURFACE).opacity(hover_alpha))
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .size(px(34.0))
+                                    .rounded(px(im.morph_radius(12.0, 9.0)))
+                                    .bg(icon_bg)
+                                    .child(
+                                        gpui_kit_material::icons::Icon::from(cat_icon(id))
+                                            .size(px(18.0))
+                                            .color(icon_fg),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(if active {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::SEMIBOLD
+                                            })
+                                            .text_color(title_fg)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(11.0))
+                                            .text_color(sub_fg)
+                                            .child(sub),
+                                    ),
+                            ),
+                        im_state,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_tab = id.into();
+                        this.settings_smooth_scroll.cancel();
+                        this.settings_scroll.set_offset(point(px(0.0), px(0.0)));
+                        cx.notify();
+                    }))
                 })),
         );
 
@@ -628,6 +661,7 @@ fn render_appearance_section(
     smooth_contrast: f32,
     light_sym: Symbol,
     dark_sym: Symbol,
+    window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let world_rows: Vec<_> = FEATURED_WORLDS
@@ -652,92 +686,99 @@ fn render_appearance_section(
                         },
                         app.theme.contrast,
                     );
-                    div()
-                        .id(("set-page-world", i))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .flex_1()
-                        .min_w(px(210.0))
-                        .px(px(14.0))
-                        .py(px(12.0))
-                        .rounded(px(18.0))
-                        .cursor_pointer()
-                        .bg(if active {
-                            color(ColorRole::SECONDARY_CONTAINER)
+                    let wid = ("set-page-world", i);
+                    let (im, im_state) = frame_pace::sample_interactive(wid, window, cx);
+                    let (_, sel_e) = frame_pace::sample_selected(wid, active, window, cx);
+                    let base_bg = blend(
+                        color(ColorRole::SURFACE_CONTAINER),
+                        color(ColorRole::SECONDARY_CONTAINER),
+                        sel_e,
+                    );
+                    let card_bg = blend(
+                        base_bg,
+                        color(ColorRole::SURFACE_CONTAINER_HIGH),
+                        im.blend_factor() * (1.0 - sel_e * 0.7),
+                    );
+                    let card_bd = blend(
+                        color(ColorRole::OUTLINE_VARIANT).opacity(0.36),
+                        color(ColorRole::PRIMARY),
+                        sel_e,
+                    );
+                    let label_fg = blend(
+                        color(ColorRole::ON_SURFACE),
+                        color(ColorRole::ON_SECONDARY_CONTAINER),
+                        sel_e,
+                    );
+                    frame_pace::bind_interactive(
+                        div()
+                            .id(wid)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_w(px(210.0))
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .rounded(px(im.morph_radius(18.0, 11.0)))
+                            .cursor_pointer()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(card_bd)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .flex_shrink_0()
+                                            .children(swatches.into_iter().map(|c| {
+                                                div().size(px(11.0)).rounded_full().bg(c)
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(13.0))
+                                            .font_weight(if active {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(label_fg)
+                                            .child(label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(2.5))
+                                    .rounded_full()
+                                    .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child(if dark { "Dark" } else { "Light" }),
+                            ),
+                        im_state,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.theme.theme_id = tid;
+                        this.theme.mode = if dark {
+                            ThemeMode::Dark
                         } else {
-                            color(ColorRole::SURFACE_CONTAINER)
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            color(ColorRole::PRIMARY)
-                        } else {
-                            color(ColorRole::OUTLINE_VARIANT).opacity(0.36)
-                        })
-                        .hover(|s| {
-                            if !active {
-                                s.bg(color(ColorRole::SURFACE_CONTAINER_HIGH))
-                            } else {
-                                s
-                            }
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(3.0))
-                                        .flex_shrink_0()
-                                        .children(swatches.into_iter().map(|c| {
-                                            div().size(px(11.0)).rounded_full().bg(c)
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(px(13.0))
-                                        .font_weight(if active {
-                                            FontWeight::BOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if active {
-                                            color(ColorRole::ON_SECONDARY_CONTAINER)
-                                        } else {
-                                            color(ColorRole::ON_SURFACE)
-                                        })
-                                        .child(label),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(8.0))
-                                .py(px(2.5))
-                                .rounded_full()
-                                .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                .child(if dark { "Dark" } else { "Light" }),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.theme.theme_id = tid;
-                            this.theme.mode = if dark {
-                                ThemeMode::Dark
-                            } else {
-                                ThemeMode::Light
-                            };
-                            this.start_theme_transition(window, cx);
-                        }))
+                            ThemeMode::Light
+                        };
+                        this.start_theme_transition(window, cx);
+                    }))
                 }))
         })
         .collect();
@@ -885,6 +926,8 @@ fn render_appearance_section(
                                         light_sym,
                                         "Light",
                                         app.theme.mode == ThemeMode::Light,
+                                        window,
+                                        cx,
                                     )
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
@@ -899,6 +942,8 @@ fn render_appearance_section(
                                         dark_sym,
                                         "Dark",
                                         app.theme.mode == ThemeMode::Dark,
+                                        window,
+                                        cx,
                                     )
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
@@ -975,32 +1020,43 @@ fn render_appearance_section(
                                     .enumerate()
                                     .map(|(ci, (level, label))| {
                                         let selected = app.theme.contrast == level;
-                                        div()
-                                            .id(("set-page-contrast", ci))
-                                            .relative()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .flex_1()
-                                            .h_full()
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .text_size(px(11.5))
-                                            .font_weight(if selected {
-                                                FontWeight::BOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if selected {
-                                                color(ColorRole::ON_PRIMARY)
-                                            } else {
-                                                color(ColorRole::ON_SURFACE_VARIANT)
-                                            })
-                                            .child(label)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.theme.contrast = level;
-                                                this.start_theme_transition(window, cx);
-                                            }))
+                                        let cid = ("set-page-contrast", ci);
+                                        let (im, im_state) =
+                                            frame_pace::sample_interactive(cid, window, cx);
+                                        let (_, sel_e) =
+                                            frame_pace::sample_selected(cid, selected, window, cx);
+                                        let fg = blend(
+                                            color(ColorRole::ON_SURFACE_VARIANT),
+                                            color(ColorRole::ON_PRIMARY),
+                                            sel_e,
+                                        );
+                                        frame_pace::bind_interactive(
+                                            div()
+                                                .id(cid)
+                                                .relative()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_1()
+                                                .h_full()
+                                                .rounded_full()
+                                                .bg(color(ColorRole::ON_SURFACE)
+                                                    .opacity(im.hover * 0.06 * (1.0 - sel_e)))
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .font_weight(if selected {
+                                                    FontWeight::BOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(fg)
+                                                .child(label),
+                                            im_state,
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.theme.contrast = level;
+                                            this.start_theme_transition(window, cx);
+                                        }))
                                     }),
                                 ),
                         ),
@@ -1033,46 +1089,56 @@ fn render_appearance_section(
                 .children(ThemeController::all_themes().iter().enumerate().map(|(i, &tid)| {
                     let active = app.theme.theme_id == tid;
                     let dot = scheme_preview_swatches(tid, app.theme.mode, app.theme.contrast)[0];
-                    div()
-                        .id(("set-page-tid", i))
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .px(px(12.0))
-                        .py(px(6.5))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .bg(if active {
-                            color(ColorRole::PRIMARY_CONTAINER)
-                        } else {
-                            color(ColorRole::SURFACE_CONTAINER_HIGH)
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            color(ColorRole::PRIMARY)
-                        } else {
-                            color(ColorRole::OUTLINE_VARIANT).opacity(0.4)
-                        })
-                        .child(div().size(px(10.0)).rounded_full().bg(dot))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(if active {
-                                    FontWeight::BOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if active {
-                                    color(ColorRole::ON_PRIMARY_CONTAINER)
-                                } else {
-                                    color(ColorRole::ON_SURFACE)
-                                })
-                                .child(human_theme_name(tid)),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.theme.theme_id = tid;
-                            this.start_theme_transition(window, cx);
-                        }))
+                    let pid = ("set-page-tid", i);
+                    let (im, im_state) = frame_pace::sample_interactive(pid, window, cx);
+                    let (_, sel_e) = frame_pace::sample_selected(pid, active, window, cx);
+                    let base_bg = blend(
+                        color(ColorRole::SURFACE_CONTAINER_HIGH),
+                        color(ColorRole::PRIMARY_CONTAINER),
+                        sel_e,
+                    );
+                    let chip_bg = blend(base_bg, color(ColorRole::ON_SURFACE), im.state_layer_alpha());
+                    let chip_bd = blend(
+                        color(ColorRole::OUTLINE_VARIANT).opacity(0.4),
+                        color(ColorRole::PRIMARY),
+                        sel_e,
+                    );
+                    let chip_fg = blend(
+                        color(ColorRole::ON_SURFACE),
+                        color(ColorRole::ON_PRIMARY_CONTAINER),
+                        sel_e,
+                    );
+                    frame_pace::bind_interactive(
+                        div()
+                            .id(pid)
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .px(px(12.0))
+                            .py(px(6.5))
+                            .rounded(px(im.morph_radius(16.0, 9.0)))
+                            .cursor_pointer()
+                            .bg(chip_bg)
+                            .border_1()
+                            .border_color(chip_bd)
+                            .child(div().size(px(10.0)).rounded_full().bg(dot))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(if active {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(chip_fg)
+                                    .child(human_theme_name(tid)),
+                            ),
+                        im_state,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.theme.theme_id = tid;
+                        this.start_theme_transition(window, cx);
+                    }))
                 })),
         );
 
@@ -1091,6 +1157,7 @@ fn render_appearance_section(
 fn render_chat_section(
     app: &HushpeerApp,
     smooth_voice_speed: f32,
+    window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let messaging_card = settings_card()
@@ -1120,6 +1187,7 @@ fn render_chat_section(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
@@ -1127,6 +1195,8 @@ fn render_chat_section(
                     div()
                         .flex()
                         .flex_col()
+                        .flex_1()
+                        .min_w(px(180.0))
                         .gap(px(2.0))
                         .child(
                             div()
@@ -1144,6 +1214,7 @@ fn render_chat_section(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .w(px(192.0))
                         .p(px(3.0))
                         .rounded_full()
@@ -1171,31 +1242,42 @@ fn render_chat_section(
                                     let selected =
                                         (app.voice_playback_speed_idx % VOICE_PLAYBACK_SPEEDS.len())
                                             == si;
-                                    div()
-                                        .id(("set-page-voice-spd", si))
-                                        .relative()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_1()
-                                        .h_full()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .text_size(px(12.0))
-                                        .font_weight(if selected {
-                                            FontWeight::BOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if selected {
-                                            color(ColorRole::ON_PRIMARY)
-                                        } else {
-                                            color(ColorRole::ON_SURFACE_VARIANT)
-                                        })
-                                        .child(voice_speed_label(si))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_voice_speed(si, cx);
-                                        }))
+                                    let sid = ("set-page-voice-spd", si);
+                                    let (im, im_state) =
+                                        frame_pace::sample_interactive(sid, window, cx);
+                                    let (_, sel_e) =
+                                        frame_pace::sample_selected(sid, selected, window, cx);
+                                    let fg = blend(
+                                        color(ColorRole::ON_SURFACE_VARIANT),
+                                        color(ColorRole::ON_PRIMARY),
+                                        sel_e,
+                                    );
+                                    frame_pace::bind_interactive(
+                                        div()
+                                            .id(sid)
+                                            .relative()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_1()
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(color(ColorRole::ON_SURFACE)
+                                                .opacity(im.hover * 0.06 * (1.0 - sel_e)))
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .font_weight(if selected {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(fg)
+                                            .child(voice_speed_label(si)),
+                                        im_state,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_voice_speed(si, cx);
+                                    }))
                                 })),
                         ),
                 ),
@@ -1231,30 +1313,44 @@ fn render_chat_section(
                 .gap(px(7.0))
                 .children(ComposerFxMode::ALL.into_iter().map(|mode| {
                     let active = app.composer_fx == mode;
-                    let mut chip = div()
-                        .id(("set-page-fx", mode as u32))
-                        .px(px(13.0))
-                        .py(px(6.5))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .bg(if active {
-                            color(ColorRole::PRIMARY)
-                        } else {
-                            color(ColorRole::SURFACE_CONTAINER_HIGH)
-                        })
-                        .hover(|s| {
-                            if !active {
-                                s.bg(color(ColorRole::SECONDARY_CONTAINER))
-                            } else {
-                                s
-                            }
-                        })
-                        .text_size(px(12.0))
-                        .text_color(if active {
+                    let fid = ("set-page-fx", mode as u32);
+                    let (im, im_state) = frame_pace::sample_interactive(fid, window, cx);
+                    let (_, sel_e) = frame_pace::sample_selected(fid, active, window, cx);
+                    let base_bg = blend(
+                        color(ColorRole::SURFACE_CONTAINER_HIGH),
+                        color(ColorRole::PRIMARY),
+                        sel_e,
+                    );
+                    let chip_bg = blend(
+                        base_bg,
+                        if active {
                             color(ColorRole::ON_PRIMARY)
                         } else {
-                            color(ColorRole::ON_SURFACE)
-                        });
+                            color(ColorRole::SECONDARY_CONTAINER)
+                        },
+                        if active {
+                            im.state_layer_alpha()
+                        } else {
+                            im.blend_factor()
+                        },
+                    );
+                    let chip_fg = blend(
+                        color(ColorRole::ON_SURFACE),
+                        color(ColorRole::ON_PRIMARY),
+                        sel_e,
+                    );
+                    let mut chip = frame_pace::bind_interactive(
+                        div()
+                            .id(fid)
+                            .px(px(13.0))
+                            .py(px(6.5))
+                            .rounded(px(im.morph_radius(16.0, 9.0)))
+                            .cursor_pointer()
+                            .bg(chip_bg)
+                            .text_size(px(12.0))
+                            .text_color(chip_fg),
+                        im_state,
+                    );
                     if let Some(style) = mode.funky_style() {
                         let (fam, wt, is_it, _) =
                             crate::resolve_funky_typography(style, ScriptKind::Latin);
@@ -1410,6 +1506,7 @@ fn render_account_section(
 
 fn render_privacy_section(
     app: &HushpeerApp,
+    window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let muted_convs: Vec<_> = app
@@ -1542,23 +1639,32 @@ fn render_privacy_section(
                                 .child("Muted"),
                         ),
                 )
-                .child(
-                    div()
-                        .id(("set-unmute", cid.0))
-                        .px(px(11.0))
-                        .py(px(5.0))
-                        .rounded_full()
-                        .bg(color(ColorRole::SECONDARY_CONTAINER))
-                        .hover(|s| s.opacity(0.88))
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color(ColorRole::ON_SECONDARY_CONTAINER))
-                        .child("Unmute")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_conv_mute(cid, None, cx);
-                        })),
-                )
+                .child({
+                    let uid = ("set-unmute", cid.0);
+                    let (im, im_state) = frame_pace::sample_interactive(uid, window, cx);
+                    let pill_bg = blend(
+                        color(ColorRole::SECONDARY_CONTAINER),
+                        color(ColorRole::ON_SECONDARY_CONTAINER),
+                        im.state_layer_alpha(),
+                    );
+                    frame_pace::bind_interactive(
+                        div()
+                            .id(uid)
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .rounded(px(im.morph_radius(14.0, 8.0)))
+                            .bg(pill_bg)
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(ColorRole::ON_SECONDARY_CONTAINER))
+                            .child("Unmute"),
+                        im_state,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_conv_mute(cid, None, cx);
+                    }))
+                })
         }))
         .children(blocked_convs.into_iter().map(|(cid, title)| {
             div()
@@ -1589,23 +1695,32 @@ fn render_privacy_section(
                                 .child("Blocked"),
                         ),
                 )
-                .child(
-                    div()
-                        .id(("set-unblock", cid.0))
-                        .px(px(11.0))
-                        .py(px(5.0))
-                        .rounded_full()
-                        .bg(color(ColorRole::PRIMARY))
-                        .hover(|s| s.opacity(0.88))
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color(ColorRole::ON_PRIMARY))
-                        .child("Unblock")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_block_contact(cid, cx);
-                        })),
-                )
+                .child({
+                    let bid = ("set-unblock", cid.0);
+                    let (im, im_state) = frame_pace::sample_interactive(bid, window, cx);
+                    let pill_bg = blend(
+                        color(ColorRole::PRIMARY),
+                        color(ColorRole::ON_PRIMARY),
+                        im.state_layer_alpha(),
+                    );
+                    frame_pace::bind_interactive(
+                        div()
+                            .id(bid)
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .rounded(px(im.morph_radius(14.0, 8.0)))
+                            .bg(pill_bg)
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(ColorRole::ON_PRIMARY))
+                            .child("Unblock"),
+                        im_state,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_block_contact(cid, cx);
+                    }))
+                })
         }));
 
     div()
@@ -1709,43 +1824,52 @@ fn render_about_section(app: &HushpeerApp) -> AnyElement {
 }
 
 fn mode_seg_btn(
-    id: impl Into<ElementId>,
+    id: impl Into<ElementId> + Clone,
     symbol: Symbol,
     label: &'static str,
     selected: bool,
+    window: &mut Window,
+    cx: &mut Context<HushpeerApp>,
 ) -> Stateful<Div> {
-    let fg = if selected {
-        color(ColorRole::ON_PRIMARY)
-    } else {
-        color(ColorRole::ON_SURFACE_VARIANT)
-    };
-    div()
-        .id(id)
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_1()
-        .h_full()
-        .gap(px(6.0))
-        .rounded_full()
-        .cursor_pointer()
-        .child(
-            gpui_kit_material::icons::Icon::from(symbol)
-                .size(px(15.0))
-                .color(fg),
-        )
-        .child(
-            div()
-                .text_size(px(12.0))
-                .font_weight(if selected {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(fg)
-                .child(label),
-        )
+    let eid: ElementId = id.into();
+    let (im, im_state) = frame_pace::sample_interactive(eid.clone(), window, cx);
+    let (_, sel_e) = frame_pace::sample_selected(eid.clone(), selected, window, cx);
+    let fg = blend(
+        color(ColorRole::ON_SURFACE_VARIANT),
+        color(ColorRole::ON_PRIMARY),
+        sel_e,
+    );
+    frame_pace::bind_interactive(
+        div()
+            .id(eid)
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_1()
+            .h_full()
+            .gap(px(6.0))
+            .rounded_full()
+            .bg(color(ColorRole::ON_SURFACE).opacity(im.hover * 0.06 * (1.0 - sel_e)))
+            .cursor_pointer()
+            .child(
+                gpui_kit_material::icons::Icon::from(symbol)
+                    .size(px(15.0))
+                    .color(fg),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(if selected {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(fg)
+                    .child(label),
+            ),
+        im_state,
+    )
 }
 
 fn info_row(label: &'static str, value: String) -> Div {

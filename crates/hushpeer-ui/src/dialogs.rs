@@ -4,6 +4,7 @@
 
 use crate::app::HushpeerApp;
 use crate::avatar::render_tonal_avatar;
+use crate::frame_pace;
 use crate::sidebar::format_short_time;
 use gpui::{prelude::*, *};
 use gpui_kit_material::color::ColorRole;
@@ -92,6 +93,8 @@ pub fn render_new_chat_dialog(
                                         Symbol::PERSON,
                                         "Direct Message",
                                         !is_group,
+                                        window,
+                                        cx,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.new_chat_is_group = false;
@@ -104,6 +107,8 @@ pub fn render_new_chat_dialog(
                                         Symbol::GROUPS,
                                         "Group Chat",
                                         is_group,
+                                        window,
+                                        cx,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.new_chat_is_group = true;
@@ -293,50 +298,52 @@ pub fn render_new_chat_dialog(
 }
 
 fn mode_pill(
-    id: impl Into<ElementId>,
+    id: impl Into<ElementId> + Clone,
     symbol: Symbol,
     label: &'static str,
     selected: bool,
+    window: &mut Window,
+    cx: &mut Context<HushpeerApp>,
 ) -> Stateful<Div> {
-    let fg = if selected {
-        color(ColorRole::ON_SECONDARY_CONTAINER)
-    } else {
-        color(ColorRole::ON_SURFACE_VARIANT)
-    };
-    div()
-        .id(id)
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_1()
-        .h_full()
-        .gap(px(7.0))
-        .rounded_full()
-        .cursor_pointer()
-        .hover(|s| {
-            if !selected {
-                s.bg(color(ColorRole::ON_SURFACE).opacity(0.05))
-            } else {
-                s
-            }
-        })
-        .child(
-            gpui_kit_material::icons::Icon::from(symbol)
-                .size(px(16.0))
-                .color(fg),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(if selected {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(fg)
-                .child(label),
-        )
+    let eid: ElementId = id.into();
+    let (im, im_state) = frame_pace::sample_interactive(eid.clone(), window, cx);
+    let (_, sel_e) = frame_pace::sample_selected(eid.clone(), selected, window, cx);
+    let fg = blend(
+        color(ColorRole::ON_SURFACE_VARIANT),
+        color(ColorRole::ON_SECONDARY_CONTAINER),
+        sel_e,
+    );
+    frame_pace::bind_interactive(
+        div()
+            .id(eid)
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_1()
+            .h_full()
+            .gap(px(7.0))
+            .rounded_full()
+            .bg(color(ColorRole::ON_SURFACE).opacity(im.hover * 0.06 * (1.0 - sel_e)))
+            .cursor_pointer()
+            .child(
+                gpui_kit_material::icons::Icon::from(symbol)
+                    .size(px(16.0))
+                    .color(fg),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(if selected {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(fg)
+                    .child(label),
+            ),
+        im_state,
+    )
 }
 
 /// Material 3 Expressive Group Invite Link Dialog:
@@ -467,6 +474,7 @@ pub fn render_invite_link_dialog(
 /// Multi-select segmented contact list for adding existing Hushpeer contacts to the active group.
 pub fn render_add_contacts_dialog(
     app: &HushpeerApp,
+    window: &mut Window,
     cx: &mut Context<HushpeerApp>,
 ) -> AnyElement {
     let conv = app.store.conv(app.active_conv).filter(|c| c.is_group());
@@ -536,38 +544,47 @@ pub fn render_add_contacts_dialog(
                 } else {
                     (4.0, 4.0, 4.0, 4.0)
                 };
-                let bg = if selected { selected_row } else { base_row };
-                let name_fg = if selected {
-                    color(ColorRole::ON_PRIMARY_CONTAINER)
-                } else {
-                    color(ColorRole::ON_SURFACE)
-                };
-                let sub_fg = if selected {
-                    color(ColorRole::ON_PRIMARY_CONTAINER).opacity(0.8)
-                } else {
-                    color(ColorRole::ON_SURFACE_VARIANT)
-                };
+                let rid = ("add-contact-row", uid.0);
+                let (im, im_state) = frame_pace::sample_interactive(rid, window, cx);
+                let (_, sel_e) = frame_pace::sample_selected(rid, selected, window, cx);
+                let base_bg = blend(base_row, selected_row, sel_e);
+                let bg = blend(
+                    base_bg,
+                    hover_row,
+                    im.blend_factor() * (1.0 - sel_e * 0.75),
+                );
+                let name_fg = blend(
+                    color(ColorRole::ON_SURFACE),
+                    color(ColorRole::ON_PRIMARY_CONTAINER),
+                    sel_e,
+                );
+                let sub_fg = blend(
+                    color(ColorRole::ON_SURFACE_VARIANT),
+                    color(ColorRole::ON_PRIMARY_CONTAINER).opacity(0.8),
+                    sel_e,
+                );
 
-                div()
-                    .id(("add-contact-row", uid.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .w_full()
-                    .gap(px(12.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded_tl(px(r_tl))
-                    .rounded_tr(px(r_tr))
-                    .rounded_bl(px(r_bl))
-                    .rounded_br(px(r_br))
-                    .bg(bg)
-                    .cursor_pointer()
-                    .hover(move |s| if selected { s } else { s.bg(hover_row) })
-                    .active(|s| s.rounded(px(16.0)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_add_contact_selection(uid, cx);
-                    }))
+                frame_pace::bind_interactive(
+                    div()
+                        .id(rid)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .gap(px(12.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded_tl(px(im.morph_radius(r_tl, 16.0)))
+                        .rounded_tr(px(im.morph_radius(r_tr, 16.0)))
+                        .rounded_bl(px(im.morph_radius(r_bl, 16.0)))
+                        .rounded_br(px(im.morph_radius(r_br, 16.0)))
+                        .bg(bg)
+                        .cursor_pointer(),
+                    im_state,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_add_contact_selection(uid, cx);
+                }))
                     .child(
                         div()
                             .flex()
@@ -785,17 +802,25 @@ pub fn render_forward_message_dialog(
                 } else {
                     (4.0, 4.0, 4.0, 4.0)
                 };
-                let bg = if selected { selected_row } else { base_row };
-                let title_fg = if selected {
-                    color(ColorRole::ON_PRIMARY_CONTAINER)
-                } else {
-                    color(ColorRole::ON_SURFACE)
-                };
-                let sub_fg = if selected {
-                    color(ColorRole::ON_PRIMARY_CONTAINER).opacity(0.8)
-                } else {
-                    color(ColorRole::ON_SURFACE_VARIANT)
-                };
+                let fid = ("fwd-conv-row", cid.0);
+                let (im, im_state) = frame_pace::sample_interactive(fid, window, cx);
+                let (_, sel_e) = frame_pace::sample_selected(fid, selected, window, cx);
+                let base_bg = blend(base_row, selected_row, sel_e);
+                let bg = blend(
+                    base_bg,
+                    hover_row,
+                    im.blend_factor() * (1.0 - sel_e * 0.75),
+                );
+                let title_fg = blend(
+                    color(ColorRole::ON_SURFACE),
+                    color(ColorRole::ON_PRIMARY_CONTAINER),
+                    sel_e,
+                );
+                let sub_fg = blend(
+                    color(ColorRole::ON_SURFACE_VARIANT),
+                    color(ColorRole::ON_PRIMARY_CONTAINER).opacity(0.8),
+                    sel_e,
+                );
 
                 let (avatar_el, subtitle): (AnyElement, String) = match &conv.kind {
                     ConvKind::Direct { peer, .. } => {
@@ -838,26 +863,27 @@ pub fn render_forward_message_dialog(
                     }
                 };
 
-                div()
-                    .id(("fwd-conv-row", cid.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .w_full()
-                    .gap(px(12.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded_tl(px(r_tl))
-                    .rounded_tr(px(r_tr))
-                    .rounded_bl(px(r_bl))
-                    .rounded_br(px(r_br))
-                    .bg(bg)
-                    .cursor_pointer()
-                    .hover(move |s| if selected { s } else { s.bg(hover_row) })
-                    .active(|s| s.rounded(px(16.0)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_forward_conv(cid, cx);
-                    }))
+                frame_pace::bind_interactive(
+                    div()
+                        .id(fid)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .gap(px(12.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded_tl(px(im.morph_radius(r_tl, 16.0)))
+                        .rounded_tr(px(im.morph_radius(r_tr, 16.0)))
+                        .rounded_bl(px(im.morph_radius(r_bl, 16.0)))
+                        .rounded_br(px(im.morph_radius(r_br, 16.0)))
+                        .bg(bg)
+                        .cursor_pointer(),
+                    im_state,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_forward_conv(cid, cx);
+                }))
                     .child(
                         div()
                             .flex()

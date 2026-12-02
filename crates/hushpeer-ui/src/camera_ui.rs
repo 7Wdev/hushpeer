@@ -12,7 +12,7 @@ use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
-use gpui_kit_material::theme::color;
+use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -339,13 +339,38 @@ pub fn render_camera_overlay(
     let shutter_flash_alpha = cam
         .last_shutter_at
         .map(|at| {
-            let ms = at.elapsed().as_millis() as f32;
+            let ms = at.elapsed().as_secs_f32() * 1000.0;
             (1.0 - ms / 260.0).clamp(0.0, 1.0)
         })
         .unwrap_or(0.0);
     if shutter_flash_alpha > 0.01 {
         frame_pace::request_vsync_frame(window, cx);
     }
+
+    let zoom_scale = motion::token_value(
+        "cam-zoom-scale",
+        zoom.scale(),
+        MotionToken::FastSpatial,
+        window,
+        cx,
+    )
+    .max(0.45);
+    let front_t = motion::token_value(
+        "cam-front-t",
+        if front { 1.0 } else { 0.0 },
+        MotionToken::DefaultSpatial,
+        window,
+        cx,
+    )
+    .clamp(-0.15, 1.15);
+    let grid_a = motion::token_value(
+        "cam-grid-a",
+        if show_grid { 1.0 } else { 0.0 },
+        MotionToken::FastEffects,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
 
     let (vf_bg, orb1_col, orb2_col) = match filter {
         CameraFilter::Natural => (gpui::rgb(0x162938), gpui::rgb(0x76E8C6), gpui::rgb(0xB88AF5)),
@@ -515,8 +540,9 @@ pub fn render_camera_overlay(
                                                 )),
                                         )
                                 } else {
-                                    let orb1_x = if front { 260.0 } else { 70.0 };
-                                    let orb2_x = if front { 68.0 } else { 275.0 };
+                                    let orb1_x = 70.0 + (260.0 - 70.0) * front_t;
+                                    let orb2_x = 275.0 + (68.0 - 275.0) * front_t;
+                                    let z_sqrt = zoom_scale.sqrt();
                                     stage
                                         // Ambient studio light bokeh orbs
                                         .child(
@@ -524,7 +550,7 @@ pub fn render_camera_overlay(
                                                 .absolute()
                                                 .top(px(22.0))
                                                 .left(px(orb1_x))
-                                                .size(px(185.0 / zoom.scale().sqrt()))
+                                                .size(px(185.0 / z_sqrt))
                                                 .rounded_full()
                                                 .bg(orb1_col.opacity(0.32))
                                                 .with_animation(
@@ -543,12 +569,13 @@ pub fn render_camera_overlay(
                                                 .absolute()
                                                 .bottom(px(20.0))
                                                 .left(px(orb2_x))
-                                                .size(px(160.0 / zoom.scale().sqrt()))
+                                                .size(px(160.0 / z_sqrt))
                                                 .rounded_full()
                                                 .bg(orb2_col.opacity(0.28)),
                                         )
-                                        // Rule-of-thirds viewfinder grid
-                                        .when(show_grid, |s| {
+                                        // Rule-of-thirds viewfinder grid (smooth display-Hz fade)
+                                        .when(grid_a > 0.01, |s| {
+                                            let ga = 0.14 * grid_a;
                                             s.child(
                                                 div()
                                                     .absolute()
@@ -556,7 +583,7 @@ pub fn render_camera_overlay(
                                                     .left_0()
                                                     .right_0()
                                                     .h(px(1.0))
-                                                    .bg(gpui::white().opacity(0.14)),
+                                                    .bg(gpui::white().opacity(ga)),
                                             )
                                             .child(
                                                 div()
@@ -565,7 +592,7 @@ pub fn render_camera_overlay(
                                                     .left_0()
                                                     .right_0()
                                                     .h(px(1.0))
-                                                    .bg(gpui::white().opacity(0.14)),
+                                                    .bg(gpui::white().opacity(ga)),
                                             )
                                             .child(
                                                 div()
@@ -574,7 +601,7 @@ pub fn render_camera_overlay(
                                                     .top_0()
                                                     .bottom_0()
                                                     .w(px(1.0))
-                                                    .bg(gpui::white().opacity(0.14)),
+                                                    .bg(gpui::white().opacity(ga)),
                                             )
                                             .child(
                                                 div()
@@ -583,7 +610,7 @@ pub fn render_camera_overlay(
                                                     .top_0()
                                                     .bottom_0()
                                                     .w(px(1.0))
-                                                    .bg(gpui::white().opacity(0.14)),
+                                                    .bg(gpui::white().opacity(ga)),
                                             )
                                         })
                                         // Center autofocus reticle
@@ -596,7 +623,7 @@ pub fn render_camera_overlay(
                                                 .justify_center()
                                                 .child(
                                                     div()
-                                                        .size(px(76.0 / zoom.scale().sqrt()))
+                                                        .size(px(76.0 / z_sqrt))
                                                         .rounded(px(16.0))
                                                         .border_2()
                                                         .border_color(gpui::white().opacity(0.45)),
@@ -633,7 +660,7 @@ pub fn render_camera_overlay(
                                                         )),
                                                 ),
                                         )
-                                        // Bottom zoom pills inside viewfinder
+                                        // Bottom zoom pills inside viewfinder (smooth M3E spring selection + hover/press)
                                         .child(
                                             div()
                                                 .absolute()
@@ -654,36 +681,60 @@ pub fn render_camera_overlay(
                                                         .children(CameraZoom::ALL.into_iter().map(
                                                             |z| {
                                                                 let active = zoom == z;
-                                                                div()
-                                                                    .id(("cam-zoom", z as u32))
-                                                                    .px(px(10.0))
-                                                                    .py(px(3.0))
-                                                                    .rounded_full()
-                                                                    .cursor_pointer()
-                                                                    .bg(if active {
-                                                                        color(ColorRole::PRIMARY)
-                                                                    } else {
-                                                                        gpui::rgba(0)
-                                                                    })
-                                                                    .text_size(px(10.5))
-                                                                    .font_weight(FontWeight::BOLD)
-                                                                    .text_color(if active {
-                                                                        color(ColorRole::ON_PRIMARY)
-                                                                    } else {
-                                                                        gpui::rgba(0xFFFFFFDC)
-                                                                    })
-                                                                    .child(z.label())
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            if let Some(c) = this
-                                                                                .camera_capture
-                                                                                .as_mut()
-                                                                            {
-                                                                                c.zoom = z;
-                                                                            }
-                                                                            cx.notify();
-                                                                        },
-                                                                    ))
+                                                                let zid = ("cam-zoom", z as u32);
+                                                                let (im, im_state) =
+                                                                    frame_pace::sample_interactive(
+                                                                        zid, window, cx,
+                                                                    );
+                                                                let (_, sel_e) =
+                                                                    frame_pace::sample_selected(
+                                                                        zid, active, window, cx,
+                                                                    );
+                                                                let base_bg = blend(
+                                                                    gpui::white()
+                                                                        .opacity(
+                                                                            im.hover * 0.14
+                                                                                + im.press * 0.08,
+                                                                        )
+                                                                        .into(),
+                                                                    color(ColorRole::PRIMARY),
+                                                                    sel_e,
+                                                                );
+                                                                let fg = blend(
+                                                                    gpui::rgba(0xFFFFFFDC),
+                                                                    color(ColorRole::ON_PRIMARY),
+                                                                    sel_e,
+                                                                );
+                                                                frame_pace::bind_interactive(
+                                                                    div()
+                                                                        .id(zid)
+                                                                        .px(px(10.0))
+                                                                        .py(px(3.0))
+                                                                        .rounded(px(im
+                                                                            .morph_radius(
+                                                                                12.0, 7.0,
+                                                                            )))
+                                                                        .cursor_pointer()
+                                                                        .bg(base_bg)
+                                                                        .text_size(px(10.5))
+                                                                        .font_weight(
+                                                                            FontWeight::BOLD,
+                                                                        )
+                                                                        .text_color(fg)
+                                                                        .child(z.label()),
+                                                                    im_state,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if let Some(c) = this
+                                                                            .camera_capture
+                                                                            .as_mut()
+                                                                        {
+                                                                            c.zoom = z;
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
                                                             },
                                                         )),
                                                 ),
@@ -710,41 +761,57 @@ pub fn render_camera_overlay(
                                 .gap(px(6.0))
                                 .children(CameraFilter::ALL.into_iter().map(|f| {
                                     let active = filter == f;
-                                    div()
-                                        .id(("cam-filter", f as u32))
-                                        .px(px(12.0))
-                                        .py(px(5.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(if active {
-                                            color(ColorRole::SECONDARY_CONTAINER)
-                                        } else {
-                                            color(ColorRole::SURFACE_CONTAINER)
-                                        })
-                                        .border_1()
-                                        .border_color(if active {
-                                            color(ColorRole::PRIMARY)
-                                        } else {
-                                            color(ColorRole::OUTLINE_VARIANT).opacity(0.35)
-                                        })
-                                        .text_size(px(11.5))
-                                        .font_weight(if active {
-                                            FontWeight::BOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if active {
-                                            color(ColorRole::ON_SECONDARY_CONTAINER)
-                                        } else {
-                                            color(ColorRole::ON_SURFACE_VARIANT)
-                                        })
-                                        .child(f.label())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(c) = this.camera_capture.as_mut() {
-                                                c.filter = f;
-                                            }
-                                            cx.notify();
-                                        }))
+                                    let fid = ("cam-filter", f as u32);
+                                    let (im, im_state) =
+                                        frame_pace::sample_interactive(fid, window, cx);
+                                    let (_, sel_e) =
+                                        frame_pace::sample_selected(fid, active, window, cx);
+                                    let base_bg = blend(
+                                        color(ColorRole::SURFACE_CONTAINER),
+                                        color(ColorRole::SECONDARY_CONTAINER),
+                                        sel_e,
+                                    );
+                                    let chip_bg = blend(
+                                        base_bg,
+                                        color(ColorRole::ON_SURFACE),
+                                        im.state_layer_alpha(),
+                                    );
+                                    let chip_bd = blend(
+                                        color(ColorRole::OUTLINE_VARIANT).opacity(0.35),
+                                        color(ColorRole::PRIMARY),
+                                        sel_e,
+                                    );
+                                    let chip_fg = blend(
+                                        color(ColorRole::ON_SURFACE_VARIANT),
+                                        color(ColorRole::ON_SECONDARY_CONTAINER),
+                                        sel_e,
+                                    );
+                                    frame_pace::bind_interactive(
+                                        div()
+                                            .id(fid)
+                                            .px(px(12.0))
+                                            .py(px(5.0))
+                                            .rounded(px(im.morph_radius(14.0, 8.0)))
+                                            .cursor_pointer()
+                                            .bg(chip_bg)
+                                            .border_1()
+                                            .border_color(chip_bd)
+                                            .text_size(px(11.5))
+                                            .font_weight(if active {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(chip_fg)
+                                            .child(f.label()),
+                                        im_state,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(c) = this.camera_capture.as_mut() {
+                                            c.filter = f;
+                                        }
+                                        cx.notify();
+                                    }))
                                 })),
                         )
                     })
@@ -812,39 +879,51 @@ pub fn render_camera_overlay(
                                     this.pick_media_files(false, window, cx);
                                 })),
                             )
-                            // Tactile circular M3E Shutter button
-                            .child(
-                                div()
-                                    .id("cam-shutter-btn")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(66.0))
-                                    .rounded_full()
-                                    .border_4()
-                                    .border_color(color(ColorRole::PRIMARY))
-                                    .bg(color(ColorRole::SURFACE_CONTAINER))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(color(ColorRole::PRIMARY_CONTAINER)))
-                                    .active(|s| s.opacity(0.85))
-                                    .child(
-                                        div()
-                                            .size(px(50.0))
-                                            .rounded_full()
-                                            .bg(color(ColorRole::PRIMARY))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                gpui_kit_material::icons::Icon::from(camera_sym)
+                            // Tactile circular M3E Shutter button (smooth display-Hz press squish & hover glow)
+                            .child({
+                                let (sh_im, sh_state) =
+                                    frame_pace::sample_interactive("cam-shutter-btn", window, cx);
+                                let outer_bg = blend(
+                                    color(ColorRole::SURFACE_CONTAINER),
+                                    color(ColorRole::PRIMARY_CONTAINER),
+                                    sh_im.blend_factor(),
+                                );
+                                let inner_sz = (50.0 - 6.0 * sh_im.press).clamp(42.0, 52.0);
+                                let inner_r = sh_im.morph_radius(25.0, 14.0);
+                                frame_pace::bind_interactive(
+                                    div()
+                                        .id("cam-shutter-btn")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(66.0))
+                                        .rounded_full()
+                                        .border_4()
+                                        .border_color(color(ColorRole::PRIMARY))
+                                        .bg(outer_bg)
+                                        .cursor_pointer()
+                                        .child(
+                                            div()
+                                                .size(px(inner_sz))
+                                                .rounded(px(inner_r))
+                                                .bg(color(ColorRole::PRIMARY))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    gpui_kit_material::icons::Icon::from(
+                                                        camera_sym,
+                                                    )
                                                     .size(px(24.0))
                                                     .color(color(ColorRole::ON_PRIMARY)),
-                                            ),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.snap_live_camera_photo(cx);
-                                    })),
-                            )
+                                                ),
+                                        ),
+                                    sh_state,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.snap_live_camera_photo(cx);
+                                }))
+                            })
                             .child(
                                 IconButton::new("cam-flip", flip_sym, "Switch camera lens")
                                     .variant(IconButtonVariant::Tonal)
