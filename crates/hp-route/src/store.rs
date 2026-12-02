@@ -74,6 +74,21 @@ impl Held {
 
 pub const ITEM_SIZE: u64 = BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD;
 
+/// N7 eviction key on a reserved invite tag (M4 §6.3), lowest evicted first: fewest postage bits,
+/// then the oldest arrival. An anchor cannot see request work (the bundles are sealed), only
+/// postage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TagKey {
+    pub postage_bits: u8,
+    pub arrival_seq: u64,
+}
+
+impl Held {
+    pub fn tag_key(&self) -> TagKey {
+        TagKey { postage_bits: self.postage_bits, arrival_seq: self.arrival_seq }
+    }
+}
+
 /// Quotas (bytes).
 #[derive(Clone, Copy, Debug)]
 pub struct Quotas {
@@ -95,6 +110,9 @@ pub struct Stores {
     pub held: BTreeMap<[u8; 16], Held>,
     by_commit: BTreeMap<[u8; 8], BTreeSet<[u8; 16]>>,
     relay_keys: BTreeSet<(EvictKey, [u8; 16])>,
+    /// M4 §6.3: relay copies by their first tag, ordered for N7's eviction (postage bits, then
+    /// arrival), so an anchor can keep each reserved invite tag within `INVITE_TAG_QUOTA`.
+    relay_by_tag: BTreeMap<[u8; 8], BTreeSet<(TagKey, [u8; 16])>>,
     mailbox_keys: BTreeMap<usize, BTreeSet<(EvictKey, [u8; 16])>>,
     pub used_own: u64,
     pub used_relay: u64,
@@ -122,6 +140,7 @@ impl Stores {
             StoreKind::Relay => {
                 self.used_relay += ITEM_SIZE;
                 self.relay_keys.insert((h.key(), id));
+                self.relay_by_tag.entry(h.bundle.tags()[0]).or_default().insert((h.tag_key(), id));
             }
             StoreKind::Mailbox(o) => {
                 *self.used_mailbox.entry(o).or_default() += ITEM_SIZE;
@@ -144,6 +163,13 @@ impl Stores {
             StoreKind::Relay => {
                 self.used_relay -= ITEM_SIZE;
                 self.relay_keys.remove(&(h.key(), *id));
+                let t = h.bundle.tags()[0];
+                if let Some(s) = self.relay_by_tag.get_mut(&t) {
+                    s.remove(&(h.tag_key(), *id));
+                    if s.is_empty() {
+                        self.relay_by_tag.remove(&t);
+                    }
+                }
             }
             StoreKind::Mailbox(o) => {
                 if let Some(u) = self.used_mailbox.get_mut(&o) {
@@ -201,6 +227,35 @@ impl Stores {
         self.index(id, &h);
         self.held.insert(id, h);
         Admit::Stored
+    }
+
+    /// Bytes of relay copies held on `tag` (their first tag).
+    pub fn relay_bytes_on_tag(&self, tag: &[u8; 8]) -> u64 {
+        self.relay_by_tag.get(tag).map_or(0, |s| s.len() as u64 * ITEM_SIZE)
+    }
+
+    /// M4 §6.3, N7: makes room for one more relay copy on the reserved tag `tag` within `quota`
+    /// bytes, evicting the lowest `TagKey`s first. A bundle that ranks below every copy it would
+    /// have to displace is refused, and then nothing is evicted.
+    pub fn make_room_on_tag(&mut self, tag: &[u8; 8], new: TagKey, quota: u64, evicted: &mut Vec<[u8; 16]>) -> Result<(), &'static str> {
+        let held = self.relay_by_tag.get(tag).map_or(0, |s| s.len() as u64);
+        let fit = quota / ITEM_SIZE;
+        if held < fit {
+            return Ok(());
+        }
+        if fit == 0 {
+            return Err("invite tag quota");
+        }
+        let need = (held + 1 - fit) as usize;
+        let victims: Vec<(TagKey, [u8; 16])> = self.relay_by_tag.get(tag).map(|s| s.iter().take(need).copied().collect()).unwrap_or_default();
+        if victims.last().is_some_and(|(k, _)| new < *k) {
+            return Err("invite tag quota");
+        }
+        for (_, id) in victims {
+            self.remove(&id);
+            evicted.push(id);
+        }
+        Ok(())
     }
 
     /// `used ≤ quota` for every store (check 7).

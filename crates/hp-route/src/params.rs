@@ -24,6 +24,8 @@ pub struct RouteParams {
     pub(crate) relay_quota: u64,
     pub(crate) mailbox_owner_quota: u64,
     pub(crate) mailbox_total_quota: u64,
+    /// M4 §6.3: bytes held per reserved invite tag at an anchor (`INVITE_TAG_QUOTA`, N7).
+    pub(crate) invite_tag_quota: u64,
     pub(crate) token_burst: u32,
     pub(crate) token_rate_m: u32,
     pub(crate) token_rate_s: u32,
@@ -117,6 +119,7 @@ impl RouteParams {
             relay_quota: RELAY_STORE_DEFAULT,
             mailbox_owner_quota: MAILBOX_QUOTA_PER_OWNER,
             mailbox_total_quota: MAILBOX_TOTAL_CAP_PHONE,
+            invite_tag_quota: INVITE_TAG_QUOTA,
             token_burst: TOKEN_BURST,
             token_rate_m: TOKEN_RATE_M,
             token_rate_s: TOKEN_RATE_S,
@@ -292,6 +295,12 @@ impl RouteParams {
         self.relay_quota = relay;
         self.mailbox_owner_quota = mailbox_owner;
         self.mailbox_total_quota = mailbox_total;
+        self
+    }
+    /// Simulator and tests only: the per-reserved-tag quota (M4 §6.3).
+    #[cfg(feature = "sim")]
+    pub fn with_invite_tag_quota(mut self, bytes: u64) -> Self {
+        self.invite_tag_quota = bytes;
         self
     }
 }

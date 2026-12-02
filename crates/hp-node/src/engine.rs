@@ -743,6 +743,13 @@ impl Engine {
                     }
                     self.set_private_tags();
                 }
+                // M4 §6.3 (anchor): cached invites' tags are kept within INVITE_TAG_QUOTA (N7)
+                if let hp_net::node::NetEvent::ReservedTags(t) = &e
+                    && let Some(live) = self.live.as_mut()
+                {
+                    let outs = live.router.step(RIn::SetReservedTags(t.0.clone()), now, &mut *self.plat.rng);
+                    live.handle_router(outs, now, &mut *self.plat.rng);
+                }
                 // M4 §6.2 (anchor): a revoked invite's held requests are dropped
                 if let hp_net::node::NetEvent::DroppedTags(t) = &e
                     && let Some(live) = self.live.as_mut()
