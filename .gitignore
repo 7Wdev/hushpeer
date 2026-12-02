@@ -37,3 +37,6 @@ reference/transcripts/
 # local diagnostic build output
 target-diag*/
 .live/
+owner-link.txt
+owner-result.json
+owner-*.log
