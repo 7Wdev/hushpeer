@@ -662,9 +662,17 @@ impl Router {
                 self.tick(now_ms, &mut out);
             }
             Input::SetExtraTags(tags) => {
-                self.extra = tags;
-                self.tags_epoch = u64::MAX;
-                self.tick(now_ms, &mut out);
+                // only a change rebuilds the tags and the interest filter: an unchanged set sent
+                // again (the engine refreshes after every identity step) re-sent the interest to
+                // every link, and each peer answered by offering all its case-D bundles again,
+                // most of them already received (first contact: 30–55 duplicates per side, whose
+                // tokens delayed the bundles still missing by 4 s; M4 latency pass, stand-in
+                // 2026-12-03; provisional for orch)
+                if tags != self.extra {
+                    self.extra = tags;
+                    self.tags_epoch = u64::MAX;
+                    self.tick(now_ms, &mut out);
+                }
             }
             Input::SetSharedTags(tags) => self.shared = tags.into_iter().collect(),
             Input::SetServedTags(tags) => {
