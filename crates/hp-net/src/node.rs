@@ -74,6 +74,13 @@ const CIRCUIT_MAGIC: &[u8; 4] = b"HPRC";
 const KNOCK_DIAL: Duration = Duration::from_secs(35);
 /// Interval of the knock's Initials (spec §4.4).
 const KNOCK_INITIAL_EVERY: Duration = Duration::from_millis(500);
+/// How long after the knock dial tier 5 (the relayed circuit) starts if no direct link came up
+/// (M4 latency pass, owner-approved design, stand-in 2026-12-03; provisional for orch). Spec §4.1
+/// said `PUNCH_WINDOW` + 1 s (6 s): tier 5 for a pair that needs it then took 6.3–9.8 s against a
+/// 2 s target. A direct link that comes up later still replaces the relayed one (`hp-link`:
+/// direct beats relayed), so starting early costs a circuit at the anchor, not the direct path.
+const RELAY_GRACE: Duration = Duration::from_secs(1);
+
 /// Interval of the target's punch datagrams during `PUNCH_WINDOW`.
 const PUNCH_EVERY: Duration = Duration::from_millis(200);
 
@@ -215,6 +222,9 @@ pub enum NetEvent {
     PunchForwarded { ok: bool },
     /// Target: a forwarded punch request opened and was acted on (punches sent).
     PunchedOnRequest,
+    /// A link to a contact device is up as the engine sees it (after the link manager settled any
+    /// crossing dials); the latency tests measure to this.
+    ContactLinked,
     /// Tier 5: a relayed circuit was requested (initiator), offered (target), or joined (relay).
     RelayOpened,
     RelayIncoming,
@@ -293,7 +303,7 @@ enum Internal {
     RelayDialDone(SocketAddrV4, bool),
     /// The remote address of a link about to be attached (by its peer's `node_key`).
     Remote(NodeId, SocketAddr),
-    /// Tier 5 is due for a contact (the knock/punch did not link within PUNCH_WINDOW + 1 s).
+    /// Tier 5 is due for a contact (the knock/punch did not link within `RELAY_GRACE`).
     RelayDue([u8; 32], [u8; 16]),
     /// Relay: a circuit stream with its header read.
     CircuitStream(u32, LinkId, quinn::SendStream, quinn::RecvStream),
@@ -658,6 +668,7 @@ impl<D: DhtApi> Actor<D> {
                                 p.race.mark_linked();
                                 p.misses = 0;
                             }
+                            let _ = self.events.send(NetEvent::ContactLinked);
                         }
                     }
                     Some(NetCmd::NetFrame { link, body }) => self.on_net_frame(link, body),
@@ -677,7 +688,10 @@ impl<D: DhtApi> Actor<D> {
                             let _ = self.events.send(NetEvent::AnchorLost { anchors: self.anchors.len() });
                             let _ = self.events.send(NetEvent::AnchorLinks(self.anchors.iter().map(|a| a.link).collect()));
                         }
+                        // a replaced link going down while its replacement is up (a duplicate or a
+                        // rotation retired) leaves the contact linked: no new race
                         if let Some(k) = self.by_link.remove(&id)
+                            && !self.by_link.values().any(|v| *v == k)
                             && let Some(p) = self.peers.get_mut(&k)
                         {
                             let out = p.race.step(race::Input::LinkDown, now_ms());
@@ -706,6 +720,17 @@ impl<D: DhtApi> Actor<D> {
                             }
                             p.node_key = Some(pl.node_key);
                             p.anchors = pl.anchors.clone();
+                            // a link to that node_key may already be up: it came up before this
+                            // contact existed (the invite's link). The race is done; a second
+                            // connection would replace that link and lose what was in flight on
+                            // it (M4 latency pass, stand-in 2026-12-03; provisional for orch)
+                            if let Some(id) = self.netlinks.iter().find(|(_, n)| n.peer == pl.node_key).map(|(l, _)| *l) {
+                                self.by_link.insert(id, key);
+                                p.race.mark_linked();
+                                p.misses = 0;
+                                let _ = self.events.send(NetEvent::ContactLinked);
+                                continue;
+                            }
                             let mut c = Candidates::default();
                             if let (Some((ip, _)), Some(mp)) = (pl.ipv4, pl.mapped_port) {
                                 c.mapped.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), mp)));
@@ -1702,10 +1727,10 @@ impl<D: DhtApi> Actor<D> {
         });
         self.punch_via_anchor(key, expect);
         self.knock_connect(addr, Some(expect), Some(key));
-        // tier 5 if tiers 3/4 have not linked within PUNCH_WINDOW + 1 s (§4.1)
+        // tier 5 if tiers 3/4 have not linked within RELAY_GRACE (§4.1 as changed by §15.13)
         let itx = self.itx.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(PUNCH_WINDOW + Duration::from_secs(1)).await;
+            tokio::time::sleep(RELAY_GRACE).await;
             let _ = itx.send(Internal::RelayDue(key.0, key.1));
         });
     }
