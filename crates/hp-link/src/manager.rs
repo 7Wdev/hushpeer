@@ -64,7 +64,8 @@ impl ManagerConfig {
 }
 
 enum Cmd {
-    Send(LinkId, Box<[u8; FRAME_M_PLAIN]>),
+    /// A frame for a link; `true` = urgent (see `ManagerHandle::send_urgent`).
+    Send(LinkId, Box<[u8; FRAME_M_PLAIN]>, bool),
     Close(LinkId),
     AddPeer(SocketAddr),
     Attach(Box<QuicLink>, LinkKind, NodeId),
@@ -82,7 +83,13 @@ pub struct ManagerHandle {
 
 impl ManagerHandle {
     pub fn send(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
-        let _ = self.cmd.send(Cmd::Send(id, plain));
+        let _ = self.cmd.send(Cmd::Send(id, plain, false));
+    }
+    /// As `send`, ahead of the link's queued non-urgent frames (M4 latency pass, stand-in
+    /// 2026-12-03; provisional for orch): for small control messages whose delay costs latency,
+    /// such as a relayed circuit's set-up. Frames of one kind keep their order.
+    pub fn send_urgent(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
+        let _ = self.cmd.send(Cmd::Send(id, plain, true));
     }
     pub fn close(&self, id: LinkId) {
         let _ = self.cmd.send(Cmd::Close(id));
@@ -128,7 +135,7 @@ struct Entry {
     link: Arc<QuicLink>,
     generation: u32,
     peer_instance: String,
-    tx: Option<mpsc::UnboundedSender<Box<[u8; FRAME_M_PLAIN]>>>,
+    tx: Option<mpsc::UnboundedSender<(bool, Box<[u8; FRAME_M_PLAIN]>)>>,
     /// A replacement is up: close gracefully at this time (rotation overlap).
     retire_at: Option<Instant>,
     /// A re-homing dial from the current identity is under way.
@@ -137,6 +144,27 @@ struct Entry {
     /// When the link came up (M4 latency pass: duplicate resolution prefers a fresh link over
     /// one that has been up longer than `DUPLICATE_FRESH`).
     since: RtInstant,
+}
+
+/// A link writer's queue: urgent frames before the others, each kind in order.
+#[derive(Default)]
+struct WriteQueue {
+    urgent: std::collections::VecDeque<Box<[u8; FRAME_M_PLAIN]>>,
+    other: std::collections::VecDeque<Box<[u8; FRAME_M_PLAIN]>>,
+}
+
+impl WriteQueue {
+    fn push(&mut self, urgent: bool, p: Box<[u8; FRAME_M_PLAIN]>) {
+        if urgent {
+            self.urgent.push_back(p);
+        } else {
+            self.other.push_back(p);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Box<[u8; FRAME_M_PLAIN]>> {
+        self.urgent.pop_front().or_else(|| self.other.pop_front())
+    }
 }
 
 /// Old and new links both carry frames this long after a rotation, then the old one is flushed and
@@ -411,13 +439,34 @@ impl State {
         let id = self.next_id;
         self.next_id += 1;
         let link = Arc::new(link);
-        let (tx, mut wrx) = mpsc::unbounded_channel::<Box<[u8; FRAME_M_PLAIN]>>();
-        // writer: when its channel closes (graceful retire), it flushes, finishes the stream and
-        // closes the link with ROTATED
+        let (tx, mut wrx) = mpsc::unbounded_channel::<(bool, Box<[u8; FRAME_M_PLAIN]>)>();
+        // writer: urgent frames first (`WriteQueue`); QUIC buffers about one congestion window,
+        // so the rest waits here. When its channel closes (graceful retire), it flushes, finishes
+        // the stream and closes the link with ROTATED
         let w = link.clone();
         tokio::spawn(async move {
             let mut ok = true;
-            while let Some(p) = wrx.recv().await {
+            let mut q = WriteQueue::default();
+            let mut open = true;
+            loop {
+                while open {
+                    match wrx.try_recv() {
+                        Ok((u, p)) => q.push(u, p),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => open = false,
+                    }
+                }
+                let Some(p) = q.pop() else {
+                    if !open {
+                        break;
+                    }
+                    match wrx.recv().await {
+                        Some((u, p)) => q.push(u, p),
+                        None => open = false,
+                    }
+                    continue;
+                };
+                w.fit_send_window();
                 if w.send_plain(&p[..]).await.is_err() {
                     ok = false;
                     break;
@@ -564,11 +613,11 @@ impl State {
                 _ = tokio::time::sleep_until(hold_end.unwrap_or_else(RtInstant::now)), if hold_end.is_some() => self.release_held(),
                 c = cmd.recv() => match c {
                     None | Some(Cmd::Shutdown) => break,
-                    Some(Cmd::Send(id, p)) => {
+                    Some(Cmd::Send(id, p, urgent)) => {
                         if let Some(e) = self.links.get(&id)
                             && let Some(tx) = &e.tx
                         {
-                            let _ = tx.send(p);
+                            let _ = tx.send((urgent, p));
                         }
                     }
                     Some(Cmd::Close(id)) => {
@@ -666,5 +715,24 @@ impl State {
         if let Some(m) = self.mdns.take() {
             m.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(n: u8) -> Box<[u8; FRAME_M_PLAIN]> {
+        Box::new([n; FRAME_M_PLAIN])
+    }
+
+    #[test]
+    fn urgent_frames_go_first_and_each_kind_keeps_its_order() {
+        let mut q = WriteQueue::default();
+        for (u, n) in [(false, 1), (false, 2), (true, 10), (false, 3), (true, 11)] {
+            q.push(u, frame(n));
+        }
+        let order: Vec<u8> = std::iter::from_fn(|| q.pop()).map(|p| p[0]).collect();
+        assert_eq!(order, vec![10, 11, 1, 2, 3]);
     }
 }

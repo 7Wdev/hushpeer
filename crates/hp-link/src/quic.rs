@@ -61,6 +61,11 @@ impl std::fmt::Display for LinkError {
     }
 }
 
+/// `QuicLink::fit_send_window`: unacknowledged data allowed beyond the congestion window, and the
+/// least window (implementation constants, not HLD §17).
+const SEND_WINDOW_MARGIN: u64 = 8 * 1024;
+const SEND_WINDOW_MIN: u64 = 16 * 1024;
+
 /// Bidirectional streams a peer may open on an internet link: the frame stream and up to 16
 /// relayed circuits (M4 §4.6). LAN links allow only the frame stream (M3).
 const INTERNET_BIDI_STREAMS: u32 = 17;
@@ -294,6 +299,18 @@ impl QuicLink {
 
     pub fn link_secret(&self) -> [u8; 32] {
         *self.link_secret.expose_secret()
+    }
+
+    /// Keeps QUIC's buffer of unacknowledged data near the congestion window (M4 latency pass,
+    /// stand-in 2026-12-03; provisional for orch). Without it every frame handed to the link went
+    /// straight into QUIC's buffer, so a control message queued behind whatever was written before
+    /// it: after a link came up its first burst of bundles (about 50 KB) took up to 1.5 s to drain
+    /// at a 280 ms round trip, and a relayed circuit's set-up waited behind it. With the window
+    /// fitted the backlog waits in the link writer, where urgent frames go first. The window stays
+    /// above the congestion window, so the path is still kept full.
+    pub fn fit_send_window(&self) {
+        let cwnd = self.conn.stats().path.cwnd;
+        self.conn.set_send_window(cwnd.saturating_add(SEND_WINDOW_MARGIN).max(SEND_WINDOW_MIN));
     }
 
     pub fn rtt_ms(&self) -> u32 {
