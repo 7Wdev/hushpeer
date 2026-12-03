@@ -22,6 +22,11 @@ use crate::LinkKind;
 /// no LAN identity, so LAN rotation neither re-homes nor retires them.
 const ATTACHED: u32 = u32::MAX;
 
+/// The runtime's clock: real time in use, the paused clock in the simulation tests. The M4
+/// crossing hold and duplicate age run on it, so the tests see what a device sees; the M3 timers
+/// keep `std::time::Instant`.
+type RtInstant = tokio::time::Instant;
+
 pub type LinkId = u64;
 
 /// What the node receives.
@@ -131,7 +136,7 @@ struct Entry {
     kind: LinkKind,
     /// When the link came up (M4 latency pass: duplicate resolution prefers a fresh link over
     /// one that has been up longer than `DUPLICATE_FRESH`).
-    since: Instant,
+    since: RtInstant,
 }
 
 /// Old and new links both carry frames this long after a rotation, then the old one is flushed and
@@ -146,6 +151,18 @@ const ROTATE_OVERLAP: Duration = Duration::from_secs(5);
 /// provisional for orch). A restarted device has a new internet node key, so it is not a
 /// duplicate at all.
 const DUPLICATE_FRESH: Duration = Duration::from_secs(10);
+
+/// How long an outbound internet link that would lose a crossing dial is held before it is
+/// reported (M4 latency pass, owner-approved design, stand-in 2026-12-02; provisional for orch).
+const CROSS_HOLD: Duration = Duration::from_millis(250);
+
+/// An outbound internet link held back (see `add_link_kind`).
+struct HeldLink {
+    link: QuicLink,
+    kind: LinkKind,
+    own_inst: String,
+    until: RtInstant,
+}
 
 struct Disc {
     addrs: Vec<SocketAddr>,
@@ -186,6 +203,7 @@ impl LinkManager {
             rng,
             gens: vec![first],
             links: HashMap::new(),
+            held: Vec::new(),
             disc: BTreeMap::new(),
             next_id: 1,
             ev: ev_tx,
@@ -213,6 +231,8 @@ struct State {
     rng: Box<dyn CryptoRng + Send>,
     gens: Vec<Gen>,
     links: HashMap<LinkId, Entry>,
+    /// Outbound internet links held for `CROSS_HOLD` (crossing dials).
+    held: Vec<HeldLink>,
     disc: BTreeMap<String, Disc>,
     next_id: LinkId,
     ev: mpsc::UnboundedSender<LinkEvent>,
@@ -311,6 +331,46 @@ impl State {
     }
 
     fn add_link_kind(&mut self, generation: u32, link: QuicLink, rotation_of: Option<LinkId>, kind: LinkKind, own_inst: String) {
+        // Crossing internet dials (M4 latency pass, owner-approved design; provisional for orch).
+        // Both ends keep the link whose client has the lower instance (the rule in `admit`). A
+        // link that would lose such a crossing (its client is the higher instance of the pair),
+        // whichever way it came, is held for CROSS_HOLD before it is reported; if the other
+        // direction's link arrives meanwhile, that one is kept and the held one closed. Both ends
+        // hold the same link (they agree on its client), so the app sees one link on each end and
+        // no replacement (M3's invariant, `race_local`). A link dialed by the lower instance is
+        // reported at once.
+        if generation == ATTACHED && kind == LinkKind::Internet {
+            let peer = *link.peer();
+            let peer_instance = instance_name(&peer);
+            let (client, other) = if link.is_client { (&own_inst, &peer_instance) } else { (&peer_instance, &own_inst) };
+            let linked = self.links.values().any(|e| e.generation == generation && *e.link.peer() == peer);
+            if client > other {
+                if !linked && !self.held.iter().any(|h| *h.link.peer() == peer) {
+                    self.held.push(HeldLink { link, kind, own_inst, until: RtInstant::now() + CROSS_HOLD });
+                    return;
+                }
+            } else if let Some(i) = self.held.iter().position(|h| *h.link.peer() == peer) {
+                self.held.remove(i).link.close(CloseReason::Duplicate);
+            }
+        }
+        self.admit(generation, link, rotation_of, kind, own_inst);
+    }
+
+    /// Held outbound links whose hold has passed are reported now.
+    fn release_held(&mut self) {
+        let now = RtInstant::now();
+        let mut i = 0;
+        while i < self.held.len() {
+            if self.held[i].until <= now {
+                let h = self.held.remove(i);
+                self.admit(ATTACHED, h.link, None, h.kind, h.own_inst);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn admit(&mut self, generation: u32, link: QuicLink, rotation_of: Option<LinkId>, kind: LinkKind, own_inst: String) {
         let peer = *link.peer();
         let peer_instance = instance_name(&peer);
         // duplicates: same identity pair already linked
@@ -403,7 +463,7 @@ impl State {
         }
         let current = self.current().node.identity.generation;
         let remote = link.remote();
-        self.links.insert(id, Entry { link, generation, peer_instance, tx: Some(tx), retire_at: None, rehoming: false, kind, since: Instant::now() });
+        self.links.insert(id, Entry { link, generation, peer_instance, tx: Some(tx), retire_at: None, rehoming: false, kind, since: RtInstant::now() });
         if let Some(old) = rotation_of
             && let Some(e) = self.links.get_mut(&old)
         {
@@ -487,7 +547,10 @@ impl State {
         self.spawn_accept(&g0);
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
+            // a held link is reported as soon as its hold ends, not at the next tick
+            let hold_end = self.held.iter().map(|h| h.until).min();
             tokio::select! {
+                _ = tokio::time::sleep_until(hold_end.unwrap_or_else(RtInstant::now)), if hold_end.is_some() => self.release_held(),
                 c = cmd.recv() => match c {
                     None | Some(Cmd::Shutdown) => break,
                     Some(Cmd::Send(id, p)) => {
@@ -563,6 +626,7 @@ impl State {
                     Internal::Gone(id, reason) => self.gone(id, reason),
                 },
                 _ = tick.tick() => {
+                    self.release_held();
                     if self.rotated_at.elapsed() >= self.cfg.rotation {
                         self.rotate();
                     }
