@@ -756,14 +756,15 @@ impl Engine {
                 tags.push(t);
             }
         }
-        let joins: Vec<(Vec<u8>, Vec<u8>, i64)> = {
-            let Ok(mut st) = live.store.conn().prepare("SELECT link_sealed, reply_tag, state FROM joining WHERE state < 4") else { return };
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
-        };
+        let Some(joins) = listened_joins(live.store.conn(), now_ms) else { return };
         let mut shared = Vec::new();
-        for (ls, rt, _) in joins {
+        for (ls, rt, state) in joins {
             if let Ok(t) = <[u8; 8]>::try_from(rt.as_slice()) {
                 tags.push(t);
+            }
+            // a done join keeps only its reply tag (see `listened_joins`)
+            if state >= 4 {
+                continue;
             }
             if let Some(link) = open_link(&live.store, &ls) {
                 let lt = account::lan_bundle_tag(&SecretBytes::from_array(*link.seed.expose_secret()));
@@ -1603,6 +1604,33 @@ fn setting_bool(store: &Store, key: &str, default: bool) -> bool {
     store.conn().query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.first().copied()).map(|b| b != 0).unwrap_or(default)
 }
 
+/// How long a done join keeps listening on its reply tag at most, from the join's start: the
+/// inviter's `contact_route` to this device's reply tag lasts 7 days.
+const REPLY_TAG_AFTER_JOIN_MS: u64 = 7 * 86_400_000;
+
+/// A `joining` row as `listened_joins` returns it: `(link_sealed, reply_tag, state)`.
+type JoinRow = (Vec<u8>, Vec<u8>, i64);
+
+/// The joins whose tags this device listens for, as `JoinRow`s: every join
+/// under way (state < 4), and a done one (state 4) whose inviter's manifest or prekey has not
+/// arrived yet, for at most `REPLY_TAG_AFTER_JOIN_MS` after the join began. The inviter builds its
+/// identity bundles (manifest, prekey, address key set) for the reply tag, before it knows this
+/// device's address key set, and the address key set completes the join. A relay that mixes
+/// delivers them in any order, so a joiner that stopped listening at state 4 lost the manifest
+/// fragments still at the relay, and never had a device of its contact to reach (M4 latency
+/// pass, stand-in 2026-12-03, spec §15.14; provisional for orch).
+fn listened_joins(conn: &hp_store::sql::Connection, now_ms: u64) -> Option<Vec<JoinRow>> {
+    let since = now_ms.saturating_sub(REPLY_TAG_AFTER_JOIN_MS) as i64;
+    let mut st = conn
+        .prepare(
+            "SELECT link_sealed, reply_tag, state FROM joining j WHERE state < 4 OR (state = 4 AND created_ms >= ?1 AND (\
+             NOT EXISTS (SELECT 1 FROM manifest m WHERE m.account_id = j.inviter_account) OR \
+             NOT EXISTS (SELECT 1 FROM prekey p WHERE p.account_id = j.inviter_account)))",
+        )
+        .ok()?;
+    Some(st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default())
+}
+
 fn open_link(store: &Store, sealed: &[u8]) -> Option<Invite> {
     // the row key is the inviter account, which the caller does not pass: try the stored rows
     let rows: Vec<Vec<u8>> = {
@@ -2375,5 +2403,56 @@ mod order_tests {
         assert_eq!(first_changed(Some(&prev), &[id(1), id(2), id(3), id(8), id(9)]), 2);
         // nothing known: everything
         assert_eq!(first_changed(None, &[id(1)]), 0);
+    }
+}
+
+#[cfg(test)]
+mod join_tag_tests {
+    use super::{listened_joins, REPLY_TAG_AFTER_JOIN_MS};
+    use hp_crypto::test_rng::TestRng;
+    use hp_store::sql::params;
+    use hp_store::Store;
+
+    /// A done join keeps listening on its reply tag until the inviter's manifest and prekey have
+    /// both arrived, for at most `REPLY_TAG_AFTER_JOIN_MS` (spec §15.14 fix 4).
+    #[test]
+    fn a_done_join_keeps_its_reply_tag_until_the_inviters_manifest_and_prekey_arrive() {
+        let dir = std::env::temp_dir().join(format!("hp-node-join-tags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::create_plain_for_test(&dir, &mut TestRng::seeded(1)).unwrap();
+        let c = store.conn();
+        let now: u64 = 10 * 86_400_000;
+        let join = |acc: u8, state: i64, created: u64| {
+            c.execute(
+                "INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                params![&[acc; 32][..], &[acc][..], &[acc; 8][..], state, created as i64],
+            )
+            .unwrap();
+        };
+        let manifest = |acc: u8| {
+            c.execute("INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, 1, x'00', ?2, 0)", params![&[acc; 32][..], &[0u8; 32][..]]).unwrap();
+        };
+        let prekey = |acc: u8| {
+            c.execute("INSERT INTO prekey (account_id, device_id, spk_id, created_s, record) VALUES (?1, ?2, 1, 0, x'00')", params![&[acc; 32][..], &[acc; 16][..]]).unwrap();
+        };
+        let tags = || -> Vec<u8> {
+            let mut v: Vec<u8> = listened_joins(c, now).unwrap().into_iter().map(|(_, rt, _)| rt[0]).collect();
+            v.sort_unstable();
+            v
+        };
+        join(1, 2, now - 1000); // under way
+        join(2, 4, now - 1000); // done, nothing of the inviter yet
+        join(3, 4, now - 1000); // done, manifest only
+        join(4, 4, now - 1000); // done, manifest and prekey
+        join(5, 4, now - REPLY_TAG_AFTER_JOIN_MS - 1); // done, too long ago
+        manifest(3);
+        manifest(4);
+        prekey(4);
+        assert_eq!(tags(), vec![1, 2, 3]);
+        // the prekey arrives: the reply tag goes
+        prekey(3);
+        assert_eq!(tags(), vec![1, 2]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
