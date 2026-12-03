@@ -486,3 +486,61 @@ async fn attached_internet_link_carries_frames_and_survives_rotation() {
     a.shutdown();
     b.shutdown();
 }
+
+/// M4 latency pass: two internet endpoints dial each other at the same moment and attach every
+/// connection they get, both directions. Each manager reports exactly one link (no replacement),
+/// both report the same connection (the same link secret), and it carries frames. Repeated with
+/// fresh identities, so both instance orders occur.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crossing_internet_dials_leave_the_same_single_link_on_both_ends() {
+    let _g = SERIAL.lock().await;
+    for round in 0..6u64 {
+        let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(100 + round)), 0).unwrap();
+        let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(200 + round)), 0).unwrap();
+        let mut rng = TestRng::seeded(300 + round);
+        let ia = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let ib = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let na = Arc::new(QuicNode::bind(ia, "127.0.0.1:0".parse().unwrap()).unwrap());
+        let nb = Arc::new(QuicNode::bind(ib, "127.0.0.1:0".parse().unwrap()).unwrap());
+        let (addr_a, addr_b) = (na.local_addr().unwrap(), nb.local_addr().unwrap());
+        let (ka, kb) = (*na.identity.node_id(), *nb.identity.node_id());
+        let acc_a = { let na = na.clone(); tokio::spawn(async move { na.accept().await.expect("incoming").expect("handshake") }) };
+        let acc_b = { let nb = nb.clone(); tokio::spawn(async move { nb.accept().await.expect("incoming").expect("handshake") }) };
+        let (out_a, out_b) = tokio::join!(na.connect(addr_b), nb.connect(addr_a));
+        let (in_a, in_b) = (acc_a.await.unwrap(), acc_b.await.unwrap());
+        // each side attaches its outbound and its inbound connection, in either order
+        if round % 2 == 0 {
+            a.attach(out_a.unwrap(), hp_link::LinkKind::Internet, ka);
+            b.attach(in_b, hp_link::LinkKind::Internet, kb);
+            a.attach(in_a, hp_link::LinkKind::Internet, ka);
+            b.attach(out_b.unwrap(), hp_link::LinkKind::Internet, kb);
+        } else {
+            b.attach(out_b.unwrap(), hp_link::LinkKind::Internet, kb);
+            a.attach(in_a, hp_link::LinkKind::Internet, ka);
+            b.attach(in_b, hp_link::LinkKind::Internet, kb);
+            a.attach(out_a.unwrap(), hp_link::LinkKind::Internet, ka);
+        }
+        let mut ups = [Vec::new(), Vec::new()];
+        let end = tokio::time::Instant::now() + Duration::from_secs(3);
+        for (i, rx) in [&mut ae, &mut be].into_iter().enumerate() {
+            while let Ok(Some(e)) = tokio::time::timeout_at(end, rx.recv()).await {
+                if let LinkEvent::Up { id, link_secret, .. } = e {
+                    ups[i].push((id, link_secret));
+                }
+            }
+        }
+        assert_eq!(ups[0].len(), 1, "round {round}: one link reported by A, got {:?}", ups[0].len());
+        assert_eq!(ups[1].len(), 1, "round {round}: one link reported by B, got {:?}", ups[1].len());
+        assert_eq!(ups[0][0].1, ups[1][0].1, "round {round}: both ends kept the same connection");
+        a.send(ups[0][0].0, frame(1, 1));
+        let got = loop {
+            match tokio::time::timeout(Duration::from_secs(5), be.recv()).await.expect("frame").expect("open") {
+                LinkEvent::Frame { plain, .. } => break decode(&plain[..]),
+                _ => continue,
+            }
+        };
+        assert_eq!(got, Some((1, 1)), "round {round}: the kept link carries frames");
+        a.shutdown();
+        b.shutdown();
+    }
+}
