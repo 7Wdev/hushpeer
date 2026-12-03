@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use hp_crypto::test_rng::TestRng;
 use hp_node::api::{Command, ConvId, Event};
 use hp_node::power::{Clock, SimulatedPower, SystemClock};
-use hp_node::{start, CommandSender, Config, EventReceiver, InternetConfig, Platform};
+use hp_node::{start, CommandSender, Config, EventReceiver, InternetConfig, Platform, SimCpu};
 use hp_netsim::{Filtering, HostId, Mapping, NatCfg, SimDhtStore, SimNetFactory, World};
 use hp_platform::{DefaultLanInterfaces, InMemoryVault, NoAuth};
 
@@ -107,6 +107,10 @@ impl App {
         cfg.lan = Some(Vec::new());
         cfg.rotation = Duration::from_secs(3600);
         cfg.internet = Some(InternetConfig { relay, pow_bits: Some(4), no_anchors, ..Default::default() });
+        if let Some(c) = old_phone(name) {
+            cfg.mobile = true;
+            cfg.sim_cpu = Some(c);
+        }
         let mut r = TestRng::seeded(seed);
         let plat = Platform {
             vault: Box::new(InMemoryVault::new(&mut r)),
@@ -599,7 +603,10 @@ fn percentile(v: &[f64], q: f64) -> f64 {
 }
 
 fn report(what: &str, v: &[f64], target: &str) {
-    eprintln!("[latency] {what}: n={} p50 {:.2} s p95 {:.2} s min {:.2} max {:.2} (target {target}); all: {:?}", v.len(), percentile(v, 0.5), percentile(v, 0.95), percentile(v, 0.0), percentile(v, 1.0), v.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>());
+    // the conditions of the run (spec §15.14): path model, old phone and its side
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "-".into());
+    let cond = format!("paths {} seed {}; old phone {} side {}", env("HP_NETSIM_PATHS"), env("HP_NETSIM_SEED"), env("HP_SIM_OLD_PHONE"), env("HP_SIM_OLD_SIDE"));
+    eprintln!("[latency] {what}: n={} p50 {:.2} s p95 {:.2} s min {:.2} max {:.2} (target {target}) [{cond}]; all: {:?}", v.len(), percentile(v, 0.5), percentile(v, 0.95), percentile(v, 0.0), percentile(v, 1.0), v.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>());
 }
 
 /// A link to a peer came up: a successful dial or an accepted connection, with its tier.
@@ -610,12 +617,41 @@ fn linked(e: &Event) -> Option<String> {
     }
 }
 
+/// The old-phone model for app `name` (M4 latency pass; spec §15.14). `HP_SIM_OLD_PHONE` =
+/// `THREADS,SLOWDOWN` (postage threads, per-core slowdown against this machine);
+/// `HP_SIM_OLD_SIDE` = `a`, `b` or `both` (default `both`): the latency tests' apps named
+/// `…-a…` / `…-b…`. Relays are never old phones. Such an app also takes the mobile runtime
+/// (2 workers).
+fn old_phone(name: &str) -> Option<SimCpu> {
+    let v = std::env::var("HP_SIM_OLD_PHONE").ok()?;
+    let (t, s) = v.split_once(',')?;
+    let c = SimCpu { mint_threads: t.trim().parse().ok()?, slowdown: s.trim().parse().ok()? };
+    let side = std::env::var("HP_SIM_OLD_SIDE").unwrap_or_else(|_| "both".into());
+    let is = |x: &str| name.contains(&format!("-{x}"));
+    let hit = match side.as_str() {
+        "a" => is("a"),
+        "b" => is("b"),
+        _ => is("a") || is("b"),
+    };
+    (hit && !name.contains("relay")).then_some(c)
+}
+
 /// The engine's `Up` for a link to a contact device (after any crossing hold), not just a dial.
 fn contact_linked(e: &Event) -> Option<String> {
     match e {
         Event::NetStage { stage } if stage == "ContactLinked" => Some(stage.clone()),
         _ => None,
     }
+}
+
+/// Waits until each side has the other as a network contact with a link (`ContactLinked`): the
+/// contact's manifest and address keys have arrived, so a side that restarts can look it up.
+/// `ContactAdded` comes earlier, at the peer's acknowledgement and before the identity bundles;
+/// a side restarted in between has no device of its contact to look up and waits until the
+/// contact reaches it (spec §15.14). The re-link tests start from a pair past this point.
+fn reachable(a: &mut App, b: &mut App) {
+    a.wait(120, "A: its contact reachable", contact_linked);
+    b.wait(120, "B: its contact reachable", contact_linked);
 }
 
 fn accounts(apps: &mut [&mut App], names: &[&str]) {
@@ -633,6 +669,7 @@ fn accounts(apps: &mut [&mut App], names: &[&str]) {
 fn latency_first_contact_through_a_single_use_invite() {
     let runs = 6;
     let (mut at_b, mut at_a, mut knock) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut reach_b, mut reach_a) = (Vec::new(), Vec::new());
     for i in 0..runs {
         let world = World::new();
         let store = SimDhtStore::new(&world);
@@ -651,8 +688,10 @@ fn latency_first_contact_through_a_single_use_invite() {
         // both sides are read together, so each time is when that side's event arrived (waiting
         // for B first made A's time at least B's)
         let (mut k, mut cb, mut ca, mut l) = (None, None, None, String::new());
+        // and when each side has the other as a network contact (`reachable`)
+        let (mut rb, mut ra) = (None, None);
         let end = Instant::now() + Duration::from_secs(120);
-        while Instant::now() < end && (k.is_none() || cb.is_none() || ca.is_none()) {
+        while Instant::now() < end && (k.is_none() || cb.is_none() || ca.is_none() || rb.is_none() || ra.is_none()) {
             while let Some(e) = b.rx.recv_timeout(Duration::from_millis(5)) {
                 let now = t.elapsed().as_secs_f64();
                 if k.is_none() && let Some(s) = linked(&e) {
@@ -661,24 +700,34 @@ fn latency_first_contact_through_a_single_use_invite() {
                 if cb.is_none() && matches!(e, Event::ContactAdded { .. }) {
                     cb = Some(now);
                 }
+                if rb.is_none() && contact_linked(&e).is_some() {
+                    rb = Some(now);
+                }
                 b.log.push(e);
             }
             while let Some(e) = a.rx.recv_timeout(Duration::from_millis(5)) {
                 if ca.is_none() && matches!(e, Event::ContactAdded { .. }) {
                     ca = Some(t.elapsed().as_secs_f64());
                 }
+                if ra.is_none() && contact_linked(&e).is_some() {
+                    ra = Some(t.elapsed().as_secs_f64());
+                }
                 a.log.push(e);
             }
         }
-        let (Some(k), Some(cb), Some(ca)) = (k, cb, ca) else { panic!("first contact not done in 120 s: knock {k:?}, B {cb:?}, A {ca:?}") };
+        let (Some(k), Some(cb), Some(ca), Some(rb), Some(ra)) = (k, cb, ca, rb, ra) else { panic!("first contact not done in 120 s: knock {k:?}, B {cb:?}, A {ca:?}, reachable at B {rb:?}, at A {ra:?}") };
         knock.push(k);
         at_b.push(cb);
         at_a.push(ca);
-        eprintln!("[latency] run {i}: link {:.2} s ({l}), contact at B {:.2} s, at A {:.2} s", knock[i], at_b[i], at_a[i]);
+        reach_b.push(rb);
+        reach_a.push(ra);
+        eprintln!("[latency] run {i}: link {:.2} s ({l}), contact at B {:.2} s, at A {:.2} s; reachable at B {rb:.2} s, at A {ra:.2} s", knock[i], at_b[i], at_a[i]);
     }
     report("first contact, single-use invite: first link (the knock)", &knock, "knock p50 ≤ 3 s");
     report("first contact, single-use invite: contact at the joiner", &at_b, "p50 ≤ 5 s, p95 ≤ 8 s");
     report("first contact, single-use invite: contact at the inviter", &at_a, "p50 ≤ 5 s, p95 ≤ 8 s");
+    report("first contact, single-use invite: contact reachable at the joiner", &reach_b, "none; information");
+    report("first contact, single-use invite: contact reachable at the inviter", &reach_a, "none; information");
 }
 
 /// Diagnostic for the latency pass: first contacts through a single-use invite, with the timeline
@@ -765,6 +814,7 @@ fn latency_relink_to_a_known_contact() {
     b.tx.send(Command::OpenInvite { link });
     b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     a.wait(60, "contact at A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    reachable(&mut a, &mut b);
     std::thread::sleep(Duration::from_secs(5));
     relink_runs(&mut a, b, 8, "re-link to a known contact (cone NATs, no relay)", "p50 ≤ 1 s, p95 ≤ 3 s");
 }
@@ -794,6 +844,8 @@ fn latency_relink_through_a_relay_behind_symmetric_nats() {
     b.wait(180, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     a.wait(60, "contact at A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     eprintln!("[latency] symmetric pair: first contact after {:.2} s", t.elapsed().as_secs_f64());
+    reachable(&mut a, &mut b);
+    eprintln!("[latency] symmetric pair: both reachable after {:.2} s", t.elapsed().as_secs_f64());
     std::thread::sleep(Duration::from_secs(5));
     // the relayed leg to A, not B's link to its anchor
     let mut from_start = Vec::new();
@@ -832,25 +884,33 @@ fn latency_relink_timeline() {
     b.tx.send(Command::OpenInvite { link });
     b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     a.wait(60, "contact at A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    reachable(&mut a, &mut b);
     std::thread::sleep(Duration::from_secs(5));
-    timeline(&mut a, b, 4);
+    timeline(&mut a, b, None, 4);
 }
 
-/// Prints the timeline of B's and A's events after each of `restarts` restarts of B, until B's
-/// first link to A (the engine's `Up`), for at most 60 s each.
-fn timeline(a: &mut App, mut b: App, restarts: usize) {
+/// Prints the timeline of B's and A's events (and the relay R's, if given) after each of
+/// `restarts` restarts of B, until B's first link to A (the engine's `Up`), for at most 60 s each.
+fn timeline(a: &mut App, mut b: App, mut r: Option<&mut App>, restarts: usize) {
     for i in 0..restarts {
         let saved = b.stop();
         std::thread::sleep(Duration::from_secs(2));
         // A's side too: what it sees of B coming back
         while a.rx.recv_timeout(Duration::from_millis(10)).is_some() {}
+        if let Some(r) = r.as_deref_mut() {
+            while r.rx.recv_timeout(Duration::from_millis(10)).is_some() {}
+        }
         let t = Instant::now();
         b = App::reopen(saved);
         let mut tl: Vec<(f64, char, String)> = Vec::new();
         let end = Instant::now() + Duration::from_secs(60);
         let mut done = false;
         while Instant::now() < end && !done {
-            for (who, n) in [('B', &mut b), ('A', &mut *a)] {
+            let mut nodes: Vec<(char, &mut App)> = vec![('B', &mut b), ('A', &mut *a)];
+            if let Some(r) = r.as_deref_mut() {
+                nodes.push(('R', r));
+            }
+            for (who, n) in nodes {
                 while let Some(e) = n.rx.recv_timeout(Duration::from_millis(5)) {
                     let s = match &e {
                         Event::NetStage { stage } => stage.chars().take(90).collect::<String>(),
@@ -892,9 +952,38 @@ fn latency_relink_timeline_with_anchors() {
     b.tx.send(Command::OpenInvite { link });
     b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     a.wait(60, "contact at A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    reachable(&mut a, &mut b);
     std::thread::sleep(Duration::from_secs(5));
-    timeline(&mut a, b, 3);
+    timeline(&mut a, b, None, 3);
     drop(r);
+}
+
+/// Diagnostic: the timeline after a restart in the setup of
+/// `latency_relink_through_a_relay_behind_symmetric_nats` (tier 5), the relay's events included;
+/// with `HP_NETSIM_PATHS` set, under that path model (spec §15.14).
+#[test]
+#[ignore]
+fn latency_relink_timeline_tier5() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 213), None);
+    let ha = behind(&world, Mapping::AddressPortDependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 63));
+    let hb = behind(&world, Mapping::AddressPortDependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 64));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut r = App::start("ltt-relay", &world, &store, hr, true, 9);
+    let mut a = App::start("ltt-a", &world, &store, ha, false, 1);
+    let mut b = App::start("ltt-b", &world, &store, hb, false, 2);
+    accounts(&mut [&mut r, &mut a, &mut b], &["R", "A", "B"]);
+    a.wait(120, "A anchored", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link });
+    b.wait(180, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    a.wait(60, "contact at A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    reachable(&mut a, &mut b);
+    std::thread::sleep(Duration::from_secs(5));
+    timeline(&mut a, b, Some(&mut r), 3);
 }
 
 /// Target: re-link to a known contact p50 ≤ 1 s, p95 ≤ 3 s, in the usual setup: both behind
@@ -921,6 +1010,7 @@ fn latency_relink_with_anchors() {
     b.tx.send(Command::OpenInvite { link });
     b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     a.wait(60, "contact at A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    reachable(&mut a, &mut b);
     std::thread::sleep(Duration::from_secs(5));
     // B's first link after a restart that is not its anchor link: to A, dialed or accepted
     let mut from_start = Vec::new();
