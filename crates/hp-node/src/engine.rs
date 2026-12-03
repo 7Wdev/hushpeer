@@ -1552,16 +1552,23 @@ impl Engine {
             return;
         }
         trace(format_args!("building {} bundles", jobs.len()));
-        // postage is CPU-bound (about 0.1–0.4 s per bundle at 22 bits): one blocking task per
-        // bundle, so a burst uses every core
-        for (row, env, tag0, ack, expiry) in jobs {
-            let me = self.me.clone();
-            self.rt.spawn_blocking(move || {
-                let mut rng = hp_link::rng::OsRng;
-                let out: Vec<(i64, Bundle)> = outbound::build(&env, tag0, ack.as_ref(), expiry, POSTAGE_BITS_MSG, &mut rng).map(|b| (row, b)).into_iter().collect();
-                let _ = me.send(EngineInput::Built(out));
-            });
-        }
+        // postage is CPU-bound (about 0.3 s per bundle on one core at 22 bits, and random: a
+        // geometric number of tries). M4 latency pass (stand-in 2026-12-03; provisional for orch):
+        // the burst is minted in outbox order with every core on one bundle at a time, each bundle
+        // going to the router as soon as it is done. One task per bundle (before) waited for the
+        // unluckiest bundle of the burst: 13 request fragments took 1.1 s on 24 cores, the work of
+        // 0.16 s. A later burst gets its own task, so an ack is not queued behind a long burst.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let me = self.me.clone();
+        self.rt.spawn_blocking(move || {
+            let mut rng = hp_link::rng::OsRng;
+            for (row, env, tag0, ack, expiry) in jobs {
+                let out: Vec<(i64, Bundle)> = outbound::build(&env, tag0, ack.as_ref(), expiry, POSTAGE_BITS_MSG, threads, &mut rng).map(|b| (row, b)).into_iter().collect();
+                if me.send(EngineInput::Built(out)).is_err() {
+                    return;
+                }
+            }
+        });
     }
 }
 
