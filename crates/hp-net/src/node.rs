@@ -21,8 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hp_crypto::{Ed25519PublicKey, HybridSigningKey, SecretBytes};
 use hp_link::{CloseReason, LinkId, LinkKind, ManagerHandle, NodeId, NodeIdentity, QuicNode};
-use hp_link::identity::instance_name;
-use hp_wire::consts::{ANCHORS_MAX, ANCHORS_MIN, FRAME_M_PLAIN, KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, LINK_DIAL_BACKOFF, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW, RELAY_ANNOUNCE};
+use hp_wire::consts::{ANCHORS_MAX, ANCHORS_MIN, FRAME_M_PLAIN, KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW, RELAY_ANNOUNCE};
 use hp_wire::net::{CloseReason as RelayCloseReason, NetMsg, NetPart, NetReassembly, RegStatus, RegisterItem, RegisteredItem, CAP_DATA_RELAY, CHANNEL_NET, REG_INVITE_BUNDLE_FOLLOWS, REG_RESERVED_INVITE_TAG};
 use hp_wire::presence::{Anchor, NatClass, PresencePlain};
 use hp_wire::{Endpoint, Frame, FrameSize};
@@ -296,8 +295,6 @@ enum Internal {
     Remote(NodeId, SocketAddr),
     /// Tier 5 is due for a contact (the knock/punch did not link within PUNCH_WINDOW + 1 s).
     RelayDue([u8; 32], [u8; 16]),
-    /// A dial held back by the dial rule is due (it is skipped if a link came up meanwhile).
-    Due { key: ([u8; 32], [u8; 16]), addr: SocketAddr, tier: race::Tier },
     /// Relay: a circuit stream with its header read.
     CircuitStream(u32, LinkId, quinn::SendStream, quinn::RecvStream),
     /// An end-to-end endpoint of a relayed leg, kept while the node runs.
@@ -732,11 +729,6 @@ impl<D: DhtApi> Actor<D> {
                             }
                             let out = p.race.step(race::Input::DialDone { addr, ok }, now_ms());
                             self.dial_all(key, out);
-                        }
-                    }
-                    Internal::Due { key, addr, tier } => {
-                        if self.peers.get(&key).is_some_and(|p| !p.race.linked()) {
-                            self.dial_now(key, addr, tier);
                         }
                     }
                     Internal::Knocked(v) => self.punch(v),
@@ -1680,21 +1672,18 @@ impl<D: DhtApi> Actor<D> {
     }
 
     fn dial_all(&mut self, key: ([u8; 32], [u8; 16]), out: Vec<race::Output>) {
-        let Some(expect) = self.peers.get(&key).and_then(|p| p.node_key) else { return };
-        // the M3 dial rule (spec §2.7), by instance name as on the LAN: the lower instance dials
-        // at once, the higher one after LINK_DIAL_BACKOFF unless a link came up meanwhile. A
-        // duplicate then always has the higher client, and the manager closes it.
-        let first = instance_name(&self.node_key) < instance_name(&expect);
+        if self.peers.get(&key).and_then(|p| p.node_key).is_none() {
+            return;
+        }
+        // Both sides dial at once (M4 latency pass, owner-approved design, stand-in 2026-12-03;
+        // provisional for orch). The internet race no longer applies the M3 LAN dial rule's
+        // LINK_DIAL_BACKOFF to the higher instance: who waited was random per restart (a restart
+        // makes a new node key) and cost 3 s. Simultaneous dials are settled by the link
+        // manager's crossing hold before `Up`, so each end still sees one link. A device whose
+        // link to the contact still looks up does not race at all; it only punches (knock,
+        // forwarded punch request), so after a restart the restarted side is the one that dials.
         for race::Output::Dial { addr, tier } in out {
-            if first {
-                self.dial_now(key, addr, tier);
-            } else {
-                let itx = self.itx.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(LINK_DIAL_BACKOFF).await;
-                    let _ = itx.send(Internal::Due { key, addr, tier });
-                });
-            }
+            self.dial_now(key, addr, tier);
         }
     }
 
