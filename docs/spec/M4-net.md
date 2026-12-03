@@ -951,3 +951,96 @@ The owner's instruction for this pass: meet all four targets first. Everything b
 | Re-link of a pair that needs tier 5 | ≤ 2 s | 6.3–9.8 s | 1.81 / 1.97 s (6) | yes, by 0.03 s |
 
 Caveats. The runs are few and not seeded (piece 4 adds seeded, comparable runs). The sim has no delay model, so on a real network each round trip adds to these numbers. The tier-5 pair has almost no margin left: about 1 s of it is `RELAY_GRACE`, and the rest is the circuit set-up through the anchor. The full gate passed on the same tree: hp-crypto, hp-route, hp-link, hp-net, hp-node (two_nodes, crash with `crash-points`), hp-netsim (anchors, matrix, tier3, tier5, app 10/10), and clippy `--all-targets --all-features -D warnings` on those crates.
+
+### 15.14 Latency pass, part 6: realistic paths and slower phones (2026-12-03; stand-in, owner-approved plan)
+
+The owner asked for every open caveat of §15.13 to be fixed or measured, for the simulated internet to have delay and loss, and for the latency suite to run as an old phone: the earlier numbers came from a fast desktop, and the phone tests used a flagship. Everything below is **provisional, for orch to confirm**. No HLD §17 constant and no wire format changed.
+
+**Fix 1: contact step 4 reads the peer's summary (`hp-route`).** Step 4 (`decide(.., d_only = true)`) offered every case-D bundle not sent in the last 5 s, including those the peer's summary vector already listed. Once a summary has arrived, step 4 now skips what the summary lists, as the other steps do. Before the summary arrives, step 4 sends as before; it runs ahead of the summary by design. Router parameter `m4_step4_reads_summary` (true in `RouteParams::production()`, pinned in `production_values`). New router test `a_new_interest_does_not_bring_back_what_the_peers_summary_lists` (3 re-offers before the fix, 0 after). A1 before and after (`hp-sim a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both`, 18 scenarios): delivery unchanged in 17, 0.1 point lower in one (99.3 → 99.2 %), tx/msg 0.8–1.4 lower in all 18; at 0 % online 98.2 % at 27.2–28.1 tx/msg (target ≥ 97 % at ≤ 35), at 30 % online 99.5–99.6 % at 22.8–23.3 (target ≥ 98 % at ≤ 27). Commit `a10ce50`.
+
+**Network model (`hp-netsim`).** `PathModel { seed, delay_ms: (min, max), jitter_ms, loss_pct }`, set with `World::set_paths` or from the environment: `HP_NETSIM_PATHS` = `internet` or `MIN-MAX,JITTER,LOSS`, and `HP_NETSIM_SEED` (default 1).
+- Each pair of hosts draws one one-way delay in `delay_ms`, the same both ways.
+- Each packet adds a jitter in `0..=jitter_ms` and is lost with probability `loss_pct` %. A lost packet still updates the NATs it crossed.
+- A path keeps its packets in order: one queue task per directed host pair delivers at the drawn times, never before an earlier packet.
+- All draws come from the seed, and each world in a process takes the next seed after the base, so the same command draws the same paths again. Packet timing between tasks still varies with the machine.
+- `PathModel::internet` is 30–150 ms one way, 10 ms jitter, 1 % loss: wide-area paths between home networks. The DHT is in memory and is not delayed.
+- With no model every packet takes the fixed 20 ms, as before, so every other test is unchanged.
+
+Tests in `tests/paths.rs`: delays, jitter, order and loss follow the model; the same seed repeats; a lossless model delivers everything; `None` restores the fixed delay.
+
+**Old-phone model (`hp-node`, tests only).** `Config::sim_cpu: Option<SimCpu { mint_threads, slowdown }>`.
+- Postage is minted on at most `mint_threads` threads.
+- The engine thread's work and each bundle's minting take `slowdown` times as long as on the machine running the test. The difference is slept, so wall time scales without loading the machine.
+- Work on the runtime's tasks (QUIC, the DHT, the link manager) is not slowed, so the model is optimistic there.
+- In `tests/app.rs`, `HP_SIM_OLD_PHONE=THREADS,SLOWDOWN` and `HP_SIM_OLD_SIDE=a|b|both` make the latency tests' apps old phones; relays never are. An old phone also takes the mobile runtime (`mobile = true`, 2 tokio workers). In the first-contact test, `b` is the joiner; in the re-link tests, `b` restarts.
+
+**Calibration** (`spikes/mint-calib`, `docs/spikes/mint-calib.md`). A first contact's 41-bundle burst at 22 bits takes 2.57 s on a Galaxy S24 Ultra (8 threads) and 0.40 s on the test PC (24 threads). On one core it takes 12.1 s and 9.2 s, and scalar work is about the same speed on both.
+
+So the earlier suite modelled a device about 6× faster at minting than the flagship. Profiles, scaled by Geekbench 6 ratios to the S24 Ultra:
+
+| Profile | `HP_SIM_OLD_PHONE` | Burst: model / target |
+|---|---|---|
+| Flagship (S24 Ultra) | `4,1.16` | 2.41 / 2.57 s |
+| Budget 2022 (Snapdragon 680 class, about 5.5× slower per core) | `4,6.4` | 13.3 / 13.1 s |
+| Old low-end (Snapdragon 625 class, 8 × A53, 8–12× slower per core) | `5,11.1` | 18.5 / 20.7 s |
+
+**Fix 2: urgent link frames (`hp-link`, `hp-net`): relayed circuits were slow behind bundle bursts.** Under the path model, a tier-5 re-link took 2.6–4.8 s in the diagnostic, and in one latency run it did not link within 90 s. The timeline (`latency_relink_timeline_tier5`, new) showed each circuit control message (`RelayOpen`, `RelayIncoming`, `RelayAccept`) taking 0.7–1.4 s per hop on a 30–150 ms path, with or without loss.
+
+Cause:
+- Every frame handed to a link went straight into QUIC's send buffer.
+- A link that has just come up sends a burst of about 50 bundle frames (about 60 KB). In QUIC slow start at a 280 ms round trip, that takes up to 1.5 s to drain.
+- A control message written behind the burst waited for all of it on the single ordered frame stream. With the fixed 20 ms of the old sim the burst drained in tens of milliseconds.
+
+Fix:
+- **`ManagerHandle::send_urgent`.** The link writer keeps two queues; urgent frames go first, and each queue keeps its order.
+- **`QuicLink::fit_send_window`.** Before each write, QUIC's send window is set to the congestion window + 8 KiB (at least 16 KiB), so the backlog waits in the writer, not in QUIC. The window stays above the congestion window, so the path stays full.
+- **What is urgent.** `hp-net` sends its net-channel messages as urgent: circuit set-up, punch requests, registration, invite fetches. They are small. Router frames (bundles, summaries, acks) are not urgent and keep their order.
+
+The frame format, the frame order within each kind and the sealing are unchanged; only the sending order between the two kinds changes. Unit test `urgent_frames_go_first_and_each_kind_keeps_its_order`. After the fix, the circuit hops take 0.05–0.5 s and the diagnostic re-links in 3.0–3.5 s.
+
+**Fix 3: a new contact is looked up at once (`hp-net`).** `hp-net` looked up contacts only on its 500 ms tick. After a start, the engine hands over the contacts just after the first tick, so every re-link began with up to 0.5 s of waiting (`Looked` at 0.52–0.55 s in most timelines). `SetContacts` now runs the due lookups at once when it adds a device; the race's timers are time-based, so the extra step changes nothing else. Test `a_new_contact_is_looked_up_at_once` (`hp-netsim` matrix, paused time): it fails without the fix (lookup at the next tick, about 400 ms later) and passes with it.
+
+**Finding: `ContactAdded` comes before the contact can be reached.** `ContactAdded` is emitted at the peer's acknowledgement. The contact's manifest and address keys come later in its identity bundles: about 5 s later in the symmetric-NAT pair, and much later on a slow phone. Only then does the engine give `hp-net` a device to look up (`SetContacts`). A device that stops in between has nothing to look up after it restarts, and is reachable only when its contact reaches it. One diagnostic run showed exactly this: no re-link in 60 s.
+
+The re-link tests now start from a pair where both sides have reported `ContactLinked` (helper `reachable`); what they measure is unchanged. The first-contact test also reports when each side's contact becomes reachable. This is information only: no target is attached, and orch should decide whether the first-contact target should be measured there. **Open for orch:** make a contact reachable without its manifest, or emit `ContactAdded` only once it is reachable (an API and UX question).
+
+**Fix 4: a joiner keeps its reply tag until the inviter's manifest and prekey arrive (`hp-node`).** With an old phone as the joiner only (budget and old low-end profiles), the tier-5 test's setup failed both times: the joiner never reported `ContactLinked`, and 120 s after the first contact it still had no device of its contact to look up. A setup diagnostic (`diag_tier5_setup_timeline`, temporary, not committed) failed in 2 of 5 runs at the budget profile; one failing run had the engine trace. It showed why:
+- The inviter builds its identity bundles (manifest, prekey, address key set; 41 bundles) all at once, addressed to the joiner's reply tag: it does not know the joiner's address key set yet (`contact_route`, kept 7 days).
+- The joiner stopped listening on the reply tag as soon as the inviter's address key set arrived (join state 4).
+- In the symmetric pair, these bundles reach the joiner through the relay, which holds each one for its mixing delay. The address key set completed first; the 12 bundles still at the relay were on a tag no longer in the joiner's interest, so the relay never forwarded them ("tag not in peer interest": 12). When the direct relayed link came up, the inviter sent them over it, and the joiner took them as foreign bundles to carry.
+- The joiner had the contact (`ContactAdded`) but never its manifest, so it never gave `hp-net` a device to reach. The inviter linked; the joiner did not.
+
+It needs the address key set to complete while manifest fragments are still at the relay. In the suite it happened only with a slow joiner and a fast inviter (2 of 2 runs), not in the other six conditions; any joiner can hit it, so it is a real fault, not a test artefact.
+
+A done join now keeps its reply tag while the inviter's manifest or prekey is missing, for at most 7 days after the join began (`REPLY_TAG_AFTER_JOIN_MS`, the inviter's `contact_route` lifetime; an engine constant, not HLD §17). Its LAN invite-bundle tag still goes at state 4. Unit test `a_done_join_keeps_its_reply_tag_until_the_inviters_manifest_and_prekey_arrive` (hp-node, `listened_joins`). The setup diagnostic after the fix: all 6 runs linked on both sides (4 at the budget profile, 2 at the old low-end), against 2 failures in 5 before.
+
+**Results** (final tree, `HP_NETSIM_SEED=1`; 6 runs for the knock, first contact and tier 5, 8 for each re-link; p50 / worst run, in seconds; ✓ met, ✗ missed). Fixes 1–3 are in every condition. Fix 4 came after the suite. It changes only the joiner's tags after a join, so the two conditions where it mattered (an old phone as the joiner) were run again in full with it; their rows below are from that run.
+
+| Condition | Knock (p50 ≤ 3) | First contact, joiner (p50 ≤ 5, p95 ≤ 8) | First contact, inviter | Re-link (p50 ≤ 1, p95 ≤ 3) | Re-link, anchored | Tier 5 (≤ 2) |
+|---|---|---|---|---|---|---|
+| Fixed 20 ms, PC speed (as before) | 0.52 / 0.69 ✓ | 2.21 / 2.75 ✓ | 1.85 / 2.38 ✓ | 0.37 / 0.57 ✓ | 0.11 / 0.38 ✓ | 1.29 / 1.55 ✓ |
+| Internet paths (30–150 ms, 1 % loss) | 0.69 / 0.83 ✓ | 2.88 / 4.37 ✓ | 2.50 / 3.42 ✓ | 0.59 / 0.60 ✓ | 0.24 / 0.25 ✓ | 2.78 / 2.99 ✗ |
+| 30–150 ms, 3 % loss | 0.69 / 0.80 ✓ | 3.41 / 6.46 ✓ | 2.93 / 6.60 ✓ | 0.34 / 0.60 ✓ | 0.25 / 0.73 ✓ | 3.80 / 4.56 ✗ |
+| Internet, flagship on both sides | 0.71 / 0.83 ✓ | 7.45 / 9.34 ✗ | 5.28 / 6.26 ✗ (p95 ✓) | 0.58 / 0.59 ✓ | 0.24 / 0.72 ✓ | 2.24 / 2.31 ✗ |
+| Internet, budget 2022 as the joiner | 4.26 / 4.33 ✗ | 18.3 / 19.2 ✗ | 23.2 / 24.0 ✗ | 0.58 / 0.59 ✓ | 0.24 / 0.24 ✓ | 2.38 / 3.14 ✗ |
+| Internet, budget 2022 on both sides | 1.71 / 9.39 ✓ | 36.5 / 42.9 ✗ | 26.3 / 32.1 ✗ | 0.59 / 0.60 ✓ | 0.50 / 0.51 ✓ | 2.04 / 2.57 ✗ |
+| Internet, old low-end as the joiner | 4.93 / 10.4 ✗ | 30.2 / 34.2 ✗ | 37.4 / 43.0 ✗ | 0.59 / 0.61 ✓ | 0.24 / 0.51 ✓ | 1.81 / 2.21 ✗ |
+| Internet, old low-end on both sides | 0.98 / 6.59 ✓ | 46.7 / 53.3 ✗ | 34.9 / 36.3 ✗ | 0.60 / 0.65 ✓ | 0.51 / 0.54 ✓ | 1.94 / 2.98 ✗ |
+
+"Reachable" (each side's `ContactLinked`, information only) was within 0.1 s of "contact" in every run of the first-contact test, whose pair links directly.
+
+What the numbers say:
+- **Re-link meets its target in every condition**, including the old low-end phone and 3 % loss (worst run 0.83 s).
+- Before fix 4, the two old-phone-as-joiner conditions failed in the tier-5 test's setup; their first run's other numbers were close to the rows above (knock 3.8 / 4.4 s p50, first contact 20.6 / 25.1 s at the joiner).
+- **Tier 5 misses ≤ 2 s on wide-area paths**: 1.8–2.8 s p50 at 1 % loss (worst runs 2.2–3.1 s), 3.8 s at 3 %. About 1 s of it is `RELAY_GRACE` (owner-approved: tier 5 starts 1 s after the knock dial); the rest is the circuit's set-up through the relay: `RelayOpen`, `RelayIncoming`, `RelayAccept`, both streams, then the QUIC handshake over them, about 8 one-way trips of 30–150 ms each. Loss adds QUIC's retransmission timeouts. The phone's speed hardly matters here.
+- **First contact misses once real minting speed is modelled**, on every phone, the flagship included: 7.45 s p50 at the joiner on the flagship, 18–47 s on the older profiles. Each side mints its postage in turn, at `POSTAGE_BITS_MSG` = 22 bits: the joiner's 13 request bundles, then the inviter's 41 identity bundles, then the joiner's 41. On the flagship the 41-bundle burst alone is 2.6 s per side (`mint-calib`). At PC speed and with the path model, first contact still meets its target (2.9 / 4.4 s).
+- **The knock misses with a slow joiner and a fast inviter** (4.3 and 4.9 s p50), and has a slow tail in every old-phone condition. This exposes how the test measures it. The joiner opens the invite right after the inviter created it, and a new invite makes the inviter poll its invite knocks at once. A joiner that announces before that poll is found in under 1 s; one that announces after it (a slow engine) waits for the next poll, every `KNOCK_POLL_FAST` = 3 s. In real use an invite is opened long after it was created, so the knock waits for the inviter's next poll: on average about 1.5 s plus the dial in fast-poll mode, and about 15 s at `KNOCK_POLL` = 30 s. The p50 target is then met only while the inviter polls fast. The suite does not measure this yet.
+
+**Not met, and the options (for the owner; nothing below was changed).**
+- *Tier 5 on wide-area paths (≤ 2 s):* (a) a shorter `RELAY_GRACE` (owner-approved at 1 s); (b) open the circuit at once, in parallel with the knock, at the cost of a relay circuit for every re-link; (c) do (b) only when the contact's last link was relayed (needs that remembered per contact); (d) fill presence's `nat_class` (it is always `Unknown` today) and go straight to tier 5 when both sides are symmetric; (e) the joining side opens its stream to the relay together with `RelayOpen` (saves about 2 one-way trips; changes the relay protocol); (f) accept about 2.5–3 s on wide-area paths.
+- *First contact on phones (p50 ≤ 5 s, p95 ≤ 8 s):* (a) lower postage for bundles delivered over a direct link to the contact; (b) fewer or larger identity bundles (a wire change); (c) both sides mint at the same time instead of in turn; (d) count the first contact as done when the essentials have arrived (the contact can be shown and messaged) and let the rest follow; (e) accept the numbers for older phones. Changing `POSTAGE_BITS_MSG` or any other HLD §17 constant is the owner's decision.
+- *Knock:* measure it with the invite opened at a random time after its creation; whether `KNOCK_POLL` = 30 s is acceptable for an inviter waiting for a contact is the owner's decision.
+
+**Open for orch:** the `ContactAdded` question above; fix 4's rule and its 7-day bound; whether the inviter's own invite tag has the same exposure in the other direction (the joiner addresses the inviter by the invite tag until it knows the inviter's address key set; not seen in any run).
+
+**Next: the owner's direction of 2026-12-03** (relayed by the side session): meet every target on the old-phone profiles too, with no loss of security or privacy, no change to HLD §17 constants, and nothing that games the measurement. The stand-in's decisions on the side session's plan and their results go in §15.15.
