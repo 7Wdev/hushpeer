@@ -1621,9 +1621,19 @@ impl<D: DhtApi> Actor<D> {
     fn set_contacts(&mut self, v: Vec<ContactDevice>) {
         let keys: Vec<([u8; 32], [u8; 16])> = v.iter().map(|d| (d.account, d.device_id)).collect();
         self.peers.retain(|k, _| keys.contains(k));
+        let mut added = false;
         for d in v {
             let k = (d.account, d.device_id);
-            self.peers.entry(k).or_insert(Peer { dev: d, race: Race::new(), node_key: None, next_lookup_ms: 0, misses: 0, anchors: Vec::new() });
+            if let std::collections::btree_map::Entry::Vacant(e) = self.peers.entry(k) {
+                e.insert(Peer { dev: d, race: Race::new(), node_key: None, next_lookup_ms: 0, misses: 0, anchors: Vec::new() });
+                added = true;
+            }
+        }
+        // a new contact device is looked up at once, not at the next tick: after a start the
+        // contacts arrive just after the first tick, which cost up to 500 ms of every re-link
+        // (M4 latency pass, stand-in 2026-12-03; provisional for orch)
+        if added {
+            self.tick_peers(now_ms());
         }
     }
 
@@ -1667,7 +1677,12 @@ impl<D: DhtApi> Actor<D> {
                 let _ = itx.send(Internal::Published);
             });
         }
-        // lookups for unlinked contacts, and the races' timers
+        self.tick_peers(now);
+        let _ = PRESENCE_EPOCH;
+    }
+
+    /// Lookups for unlinked contacts that are due, and the races' timers.
+    fn tick_peers(&mut self, now: u64) {
         let keys: Vec<([u8; 32], [u8; 16])> = self.peers.keys().copied().collect();
         for k in keys {
             let Some(p) = self.peers.get_mut(&k) else { continue };
@@ -1695,7 +1710,6 @@ impl<D: DhtApi> Actor<D> {
             }
             self.dial_all(k, out);
         }
-        let _ = PRESENCE_EPOCH;
     }
 
     fn dial_all(&mut self, key: ([u8; 32], [u8; 16]), out: Vec<race::Output>) {
