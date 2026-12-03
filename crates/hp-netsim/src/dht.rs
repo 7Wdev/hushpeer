@@ -51,6 +51,13 @@ impl SimDhtStore {
     pub fn tapped(&self) -> Vec<TapEntry> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).tap.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
     }
+
+    /// Drops every BEP-44 item, as if their publishers had been away longer than an item lives
+    /// in the DHT (about 2 h): presence records and invite items lapse. Nodes still running put
+    /// theirs again on their own schedule; announced peers (BEP-5) are kept.
+    pub fn lapse_items(&self) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).mutable.clear();
+    }
 }
 
 /// One node's view of the DHT: its host and socket port, and the shared store.

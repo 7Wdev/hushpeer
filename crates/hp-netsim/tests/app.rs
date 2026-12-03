@@ -189,8 +189,14 @@ fn invite_and_chat_over_the_simulated_internet() {
 /// Two engines become contacts over the internet; B anchors at a relay R, then goes offline.
 /// A sends a message, which R holds; B comes back, re-anchors at R, and R delivers it.
 /// `seek` false: A is anchored at R too, so A's router hands the bundle to R directly by case D
-/// (R's interest holds B's served tags). `seek` true: A looks for no anchors, has no link to R,
-/// and finds it through the tag directory (`IH_tag`/`IH_held`).
+/// (R's interest holds B's served tags). `seek` true: A looks for no anchors, knows no way to B
+/// or R when it sends, and finds R through the tag directory (`IH_tag`/`IH_held`). A link going
+/// down starts A's race for B at once, and its tier 5 reaches R through the anchor list of B's
+/// presence record, so R would take the bundle by case D without the directory: B is away long
+/// enough for its presence record to lapse, and A restarts after that (it keeps no address or
+/// anchor of B; M4 latency pass, stand-in 2026-12-03, provisional for orch: before the pass, A
+/// never noticed the first contact's link going down, so it never re-dialed B and the directory
+/// was its only way).
 fn offline_delivery(seek: bool, tag: &str) {
     let world = World::new();
     let store = SimDhtStore::new(&world);
@@ -218,6 +224,13 @@ fn offline_delivery(seek: bool, tag: &str) {
     std::thread::sleep(Duration::from_secs(10));
     let saved = b.stop();
     std::thread::sleep(Duration::from_secs(2));
+    if seek {
+        // hours pass: B's presence record lapses; A restarts
+        let sa = a.stop();
+        store.lapse_items();
+        a = App::reopen(sa);
+        a.wait(60, "A's account after the restart", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
     a.tx.send(Command::SendText { conv: ca, text: "while you were away".into(), reply_to: None, preview: None });
     if seek {
         a.wait(90, "A found B's anchor in the tag directory", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("TagPeers { found: 1") || stage.starts_with("TagPeers { found: 2")).then_some(()));
@@ -597,6 +610,14 @@ fn linked(e: &Event) -> Option<String> {
     }
 }
 
+/// The engine's `Up` for a link to a contact device (after any crossing hold), not just a dial.
+fn contact_linked(e: &Event) -> Option<String> {
+    match e {
+        Event::NetStage { stage } if stage == "ContactLinked" => Some(stage.clone()),
+        _ => None,
+    }
+}
+
 fn accounts(apps: &mut [&mut App], names: &[&str]) {
     for (n, name) in apps.iter_mut().zip(names) {
         n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
@@ -627,17 +648,85 @@ fn latency_first_contact_through_a_single_use_invite() {
         b.log.clear();
         let t = Instant::now();
         b.tx.send(Command::OpenInvite { link });
-        let l = b.wait(60, "a link at B", linked);
-        knock.push(t.elapsed().as_secs_f64());
-        b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
-        at_b.push(t.elapsed().as_secs_f64());
-        a.wait(60, "contact at A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
-        at_a.push(t.elapsed().as_secs_f64());
+        // both sides are read together, so each time is when that side's event arrived (waiting
+        // for B first made A's time at least B's)
+        let (mut k, mut cb, mut ca, mut l) = (None, None, None, String::new());
+        let end = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < end && (k.is_none() || cb.is_none() || ca.is_none()) {
+            while let Some(e) = b.rx.recv_timeout(Duration::from_millis(5)) {
+                let now = t.elapsed().as_secs_f64();
+                if k.is_none() && let Some(s) = linked(&e) {
+                    (k, l) = (Some(now), s);
+                }
+                if cb.is_none() && matches!(e, Event::ContactAdded { .. }) {
+                    cb = Some(now);
+                }
+                b.log.push(e);
+            }
+            while let Some(e) = a.rx.recv_timeout(Duration::from_millis(5)) {
+                if ca.is_none() && matches!(e, Event::ContactAdded { .. }) {
+                    ca = Some(t.elapsed().as_secs_f64());
+                }
+                a.log.push(e);
+            }
+        }
+        let (Some(k), Some(cb), Some(ca)) = (k, cb, ca) else { panic!("first contact not done in 120 s: knock {k:?}, B {cb:?}, A {ca:?}") };
+        knock.push(k);
+        at_b.push(cb);
+        at_a.push(ca);
         eprintln!("[latency] run {i}: link {:.2} s ({l}), contact at B {:.2} s, at A {:.2} s", knock[i], at_b[i], at_a[i]);
     }
     report("first contact, single-use invite: first link (the knock)", &knock, "knock p50 ≤ 3 s");
     report("first contact, single-use invite: contact at the joiner", &at_b, "p50 ≤ 5 s, p95 ≤ 8 s");
     report("first contact, single-use invite: contact at the inviter", &at_a, "p50 ≤ 5 s, p95 ≤ 8 s");
+}
+
+/// Diagnostic for the latency pass: first contacts through a single-use invite, with the timeline
+/// of both sides' events printed for each run slower than 4.5 s at the joiner.
+#[test]
+#[ignore]
+fn latency_first_contact_timeline() {
+    for i in 0..8 {
+        let world = World::new();
+        let store = SimDhtStore::new(&world);
+        let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 63));
+        let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 64));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _g = rt.enter();
+        let mut a = App::start(&format!("lft-a{i}"), &world, &store, ha, false, 1);
+        let mut b = App::start(&format!("lft-b{i}"), &world, &store, hb, false, 2);
+        accounts(&mut [&mut a, &mut b], &["A", "B"]);
+        a.tx.send(Command::CreateInvite { reusable: false });
+        let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+        while a.rx.recv_timeout(Duration::from_millis(10)).is_some() {}
+        while b.rx.recv_timeout(Duration::from_millis(10)).is_some() {}
+        let t = Instant::now();
+        b.tx.send(Command::OpenInvite { link });
+        let mut tl: Vec<(f64, char, String)> = Vec::new();
+        let (mut at_a, mut at_b) = (None, None);
+        let end = Instant::now() + Duration::from_secs(40);
+        while Instant::now() < end && (at_a.is_none() || at_b.is_none()) {
+            for (who, n) in [('B', &mut b), ('A', &mut a)] {
+                while let Some(e) = n.rx.recv_timeout(Duration::from_millis(5)) {
+                    let now = t.elapsed().as_secs_f64();
+                    if matches!(e, Event::ContactAdded { .. }) {
+                        if who == 'A' { at_a = Some(now) } else { at_b = Some(now) }
+                    }
+                    let s = match &e {
+                        Event::NetStage { stage } => stage.chars().take(100).collect::<String>(),
+                        other => format!("{other:?}").chars().take(70).collect(),
+                    };
+                    tl.push((now, who, s));
+                }
+            }
+        }
+        eprintln!("[fct] run {i}: contact at B {at_b:?} s, at A {at_a:?} s");
+        if at_b.is_none_or(|x| x > 4.5) {
+            for (at, who, s) in tl.iter().filter(|(_, _, s)| !s.starts_with("TagPeers") && !s.starts_with("Stats") && !s.starts_with("Alive") && !s.starts_with("KnockPolled") && !s.starts_with("InvitePolled")) {
+                eprintln!("[fct]   {at:6.2} s {who} {s}");
+            }
+        }
+    }
 }
 
 /// Restarts `b` `runs` times and measures, from the restart, the first link to a peer.
@@ -649,7 +738,7 @@ fn relink_runs(a: &mut App, mut b: App, runs: usize, what: &str, target: &str) {
         a.log.clear();
         let t = Instant::now();
         b = App::reopen(saved);
-        let l = b.wait(90, "a link after the restart", linked);
+        let l = b.wait(90, "a link after the restart", contact_linked);
         from_start.push(t.elapsed().as_secs_f64());
         eprintln!("[latency] {what} run {i}: {:.2} s ({l})", from_start[i]);
     }
@@ -715,7 +804,7 @@ fn latency_relink_through_a_relay_behind_symmetric_nats() {
         b = App::reopen(saved);
         let l = b.wait(90, "a relayed link to A", |e| match e {
             // B behind a symmetric NAT takes no inbound connection except over the relayed leg
-            Event::NetStage { stage } if (stage.starts_with("Dialed { tier: Relay") && stage.contains("ok: true")) || stage == "Accepted" => Some(stage.clone()),
+            Event::NetStage { stage } if stage == "ContactLinked" => Some(stage.clone()),
             _ => None,
         });
         from_start.push(t.elapsed().as_secs_f64());
@@ -744,7 +833,13 @@ fn latency_relink_timeline() {
     b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     a.wait(60, "contact at A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     std::thread::sleep(Duration::from_secs(5));
-    for i in 0..4 {
+    timeline(&mut a, b, 4);
+}
+
+/// Prints the timeline of B's and A's events after each of `restarts` restarts of B, until B's
+/// first link to A (the engine's `Up`), for at most 60 s each.
+fn timeline(a: &mut App, mut b: App, restarts: usize) {
+    for i in 0..restarts {
         let saved = b.stop();
         std::thread::sleep(Duration::from_secs(2));
         // A's side too: what it sees of B coming back
@@ -755,13 +850,13 @@ fn latency_relink_timeline() {
         let end = Instant::now() + Duration::from_secs(60);
         let mut done = false;
         while Instant::now() < end && !done {
-            for (who, n) in [('B', &mut b), ('A', &mut a)] {
+            for (who, n) in [('B', &mut b), ('A', &mut *a)] {
                 while let Some(e) = n.rx.recv_timeout(Duration::from_millis(5)) {
                     let s = match &e {
                         Event::NetStage { stage } => stage.chars().take(90).collect::<String>(),
                         other => format!("{other:?}").chars().take(60).collect(),
                     };
-                    if who == 'B' && linked(&e).is_some() {
+                    if who == 'B' && contact_linked(&e).is_some() {
                         done = true;
                     }
                     tl.push((t.elapsed().as_secs_f64(), who, s));
@@ -773,6 +868,33 @@ fn latency_relink_timeline() {
             eprintln!("[timeline]   {at:6.2} s {who} {s}");
         }
     }
+}
+
+/// Diagnostic: the timeline after a restart in the anchored setup of `latency_relink_with_anchors`
+/// (cone NATs, both anchored at a relay R), where tier 3 should make the contact punch at once.
+#[test]
+#[ignore]
+fn latency_relink_timeline_with_anchors() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 212), None);
+    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 61));
+    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 62));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut r = App::start("lta-relay", &world, &store, hr, true, 9);
+    let mut a = App::start("lta-a", &world, &store, ha, false, 1);
+    let mut b = App::start("lta-b", &world, &store, hb, false, 2);
+    accounts(&mut [&mut r, &mut a, &mut b], &["R", "A", "B"]);
+    a.wait(120, "A anchored", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link });
+    b.wait(120, "contact at B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    a.wait(60, "contact at A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    std::thread::sleep(Duration::from_secs(5));
+    timeline(&mut a, b, 3);
+    drop(r);
 }
 
 /// Target: re-link to a known contact p50 ≤ 1 s, p95 ≤ 3 s, in the usual setup: both behind
@@ -807,11 +929,8 @@ fn latency_relink_with_anchors() {
         std::thread::sleep(Duration::from_secs(2));
         let t = Instant::now();
         b = App::reopen(saved);
-        let l = b.wait(90, "a link to A after the restart", |e| match e {
-            Event::NetStage { stage } if (stage.starts_with("Dialed { tier: Knock") || stage.starts_with("Dialed { tier: LastKnown") || stage.starts_with("Dialed { tier: Relay")) && stage.contains("ok: true") => Some(stage.clone()),
-            Event::NetStage { stage } if stage == "PunchedOnRequest" => None,
-            _ => None,
-        });
+        // measured to the engine's Up for A's link (after any crossing hold), as the others
+        let l = b.wait(90, "a link to A after the restart", contact_linked);
         from_start.push(t.elapsed().as_secs_f64());
         eprintln!("[latency] re-link with anchors run {i}: {:.2} s ({l})", from_start[i]);
     }
