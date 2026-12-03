@@ -14,8 +14,64 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-/// One-way delay of every delivered packet.
+/// One-way delay of every delivered packet when no `PathModel` is set.
 pub const LATENCY: Duration = Duration::from_millis(20);
+
+/// Conditions of the paths across the virtual internet (M4 latency pass, stand-in 2026-12-03):
+/// each pair of hosts gets a one-way delay drawn once in `delay_ms`, the same both ways; each
+/// packet adds a jitter in `0..=jitter_ms` and is lost with probability `loss_pct` %. A path
+/// keeps its packets in order (a packet never arrives before one sent earlier on that path).
+/// Every draw comes from `seed`, so runs with the same seed see the same paths and the same
+/// sequence of draws (packet timing between tasks still varies with the machine).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathModel {
+    pub seed: u64,
+    pub delay_ms: (u32, u32),
+    pub jitter_ms: u32,
+    pub loss_pct: f64,
+}
+
+impl PathModel {
+    /// Wide-area paths between home networks: 30–150 ms one way, 10 ms jitter, 1 % loss.
+    pub fn internet(seed: u64) -> Self {
+        Self { seed, delay_ms: (30, 150), jitter_ms: 10, loss_pct: 1.0 }
+    }
+
+    /// `HP_NETSIM_PATHS`: `internet`, or `MIN-MAX,JITTER,LOSS` (ms, ms, %), e.g. `30-150,10,3`;
+    /// `HP_NETSIM_SEED` (default 1) is the base seed. Unset: no model (the fixed `LATENCY`).
+    /// Each world created in the process takes the next seed after the base, so the runs of one
+    /// test draw different paths, and the same runs again draw the same ones.
+    pub fn from_env() -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static WORLDS: AtomicU64 = AtomicU64::new(0);
+        let v = std::env::var("HP_NETSIM_PATHS").ok()?;
+        let base: u64 = std::env::var("HP_NETSIM_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+        let seed = base.wrapping_mul(1_000_003).wrapping_add(WORLDS.fetch_add(1, Ordering::Relaxed));
+        if v == "internet" {
+            return Some(Self::internet(seed));
+        }
+        let mut it = v.split(',');
+        let (lo, hi) = it.next()?.split_once('-')?;
+        let delay_ms = (lo.trim().parse().ok()?, hi.trim().parse().ok()?);
+        let jitter_ms = it.next()?.trim().parse().ok()?;
+        let loss_pct = it.next()?.trim().parse().ok()?;
+        Some(Self { seed, delay_ms, jitter_ms, loss_pct })
+    }
+}
+
+/// SplitMix64: the path model's generator (no dependency, reproducible).
+fn splitmix(x: &mut u64) -> u64 {
+    *x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// A uniform draw in `[0, 1)`.
+fn unit(x: &mut u64) -> f64 {
+    (splitmix(x) >> 11) as f64 / (1u64 << 53) as f64
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HostId(pub usize);
@@ -58,6 +114,21 @@ impl NatCfg {
 
 /// A socket's receive queue: (datagram, observed source).
 type Inbox = mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>;
+
+/// A packet waiting on its path: (arrival time, datagram, observed source, receiver).
+type Job = (Instant, Vec<u8>, SocketAddr, Inbox);
+
+/// A path's delivery queue: one task delivers its packets in order, each at its arrival time.
+fn path_queue() -> mpsc::UnboundedSender<Job> {
+    let (q, mut rx) = mpsc::unbounded_channel::<Job>();
+    tokio::spawn(async move {
+        while let Some((at, data, from, tx)) = rx.recv().await {
+            tokio::time::sleep_until(at).await;
+            let _ = tx.send((data, from));
+        }
+    });
+    q
+}
 
 /// A realm: `None` is the public internet; `Some(n)` is the inside of NAT `n`.
 type Realm = Option<NatId>;
@@ -103,6 +174,15 @@ struct Inner {
     dropped: u64,
     /// The tap (§9.2 item 4): a host whose received datagrams' source addresses are recorded.
     tap: Option<(HostId, Vec<SocketAddrV4>)>,
+    /// Path conditions (`None`: every packet takes `LATENCY`), the generator's state, and per
+    /// directed host pair the arrival time of its last packet (to keep a path in order).
+    paths: Option<PathModel>,
+    draws: u64,
+    path_last: HashMap<(usize, usize), Instant>,
+    /// Per directed host pair under a path model, its delivery queue.
+    queues: HashMap<(usize, usize), mpsc::UnboundedSender<Job>>,
+    /// Packets the path model lost.
+    lost: u64,
 }
 
 /// The whole network. Cheap to clone.
@@ -124,8 +204,30 @@ enum Arrival {
 }
 
 impl World {
+    /// A network; with `HP_NETSIM_PATHS` set, under that `PathModel` (see `PathModel::from_env`).
     pub fn new() -> Self {
-        Self::default()
+        let w = Self::default();
+        w.set_paths(PathModel::from_env());
+        w
+    }
+
+    /// Path conditions for every packet from now on; `None` restores the fixed `LATENCY`.
+    pub fn set_paths(&self, m: Option<PathModel>) {
+        let mut w = self.lock();
+        w.draws = m.map_or(0, |m| m.seed);
+        w.paths = m;
+        w.path_last.clear();
+        w.queues.clear();
+    }
+
+    /// The path model in force, if any.
+    pub fn paths(&self) -> Option<PathModel> {
+        self.lock().paths
+    }
+
+    /// Packets lost by the path model so far.
+    pub fn lost(&self) -> u64 {
+        self.lock().lost
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -200,21 +302,44 @@ impl World {
             Arrival::Dropped => None,
             Arrival::Sink(seen) => Some(seen),
             Arrival::Socket(realm, dst, seen) => {
-                let tx = {
+                let (tx, at, queue) = {
                     let mut w = self.lock();
                     let host = w.hosts.iter().position(|x| x.realm == realm && x.ip == *dst.ip());
+                    let Some(at) = w.arrival(h.0, host) else {
+                        // lost on the way: the NATs saw it (their state is updated), the receiver not
+                        w.lost += 1;
+                        return Some(seen);
+                    };
                     if let (Some(hh), Some((t, v))) = (host, w.tap.as_mut())
                         && t.0 == hh
                     {
                         v.push(seen);
                     }
-                    w.sockets.get(&(realm, dst)).cloned()
+                    // under a path model a path's packets go through its queue, in order; a queue
+                    // whose task has ended (its runtime stopped: a node restarted) is replaced
+                    let queue = match (w.paths, host) {
+                        (Some(_), Some(hh)) => {
+                            let q = w.queues.entry((h.0, hh)).or_insert_with(path_queue);
+                            if q.is_closed() {
+                                *q = path_queue();
+                            }
+                            Some(q.clone())
+                        }
+                        _ => None,
+                    };
+                    (w.sockets.get(&(realm, dst)).cloned(), at, queue)
                 };
-                if let Some(tx) = tx {
-                    tokio::spawn(async move {
-                        tokio::time::sleep(LATENCY).await;
-                        let _ = tx.send((data, SocketAddr::V4(seen)));
-                    });
+                match (tx, queue) {
+                    (Some(tx), Some(q)) => {
+                        let _ = q.send((at, data, SocketAddr::V4(seen), tx));
+                    }
+                    (Some(tx), None) => {
+                        tokio::spawn(async move {
+                            tokio::time::sleep_until(at).await;
+                            let _ = tx.send((data, SocketAddr::V4(seen)));
+                        });
+                    }
+                    (None, _) => {}
                 }
                 Some(seen)
             }
@@ -223,6 +348,27 @@ impl World {
 }
 
 impl Inner {
+    /// When a packet from host `from` to host `to` arrives, or `None` if the path model loses it.
+    fn arrival(&mut self, from: usize, to: Option<usize>) -> Option<Instant> {
+        let now = Instant::now();
+        let (Some(m), Some(to)) = (self.paths, to) else { return Some(now + LATENCY) };
+        if unit(&mut self.draws) * 100.0 < m.loss_pct {
+            return None;
+        }
+        // the pair's delay: a draw of its own, the same both ways and in every run with this seed
+        let (a, b) = (from.min(to) as u64, from.max(to) as u64);
+        let mut k = m.seed ^ (a << 32 | b).wrapping_mul(0xA24B_AED4_963E_E407);
+        let span = f64::from(m.delay_ms.1.saturating_sub(m.delay_ms.0));
+        let base = f64::from(m.delay_ms.0) + unit(&mut k) * span;
+        let jitter = unit(&mut self.draws) * f64::from(m.jitter_ms);
+        let at = now + Duration::from_secs_f64((base + jitter) / 1000.0);
+        // in order on the path
+        let last = self.path_last.entry((from, to)).or_insert(at);
+        let at = at.max(*last);
+        *last = at;
+        Some(at)
+    }
+
     /// Routes a packet sent from `src` in `realm` to `to`.
     fn route(&mut self, realm: Realm, src: SocketAddrV4, to: SocketAddrV4) -> Arrival {
         let now = Instant::now();
