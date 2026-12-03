@@ -325,6 +325,24 @@ fn postage() {
     assert!(!postage_verify(&id, &n, (postage_bits(&id, &n) + 1) as u8));
 }
 
+/// The parallel minter returns the sequential minter's nonce (the first qualifying one), for any
+/// number of threads, including hits in the first block and far beyond it.
+#[test]
+fn postage_parallel_matches_sequential() {
+    for k in 0u8..12 {
+        let id = [k.wrapping_mul(29).wrapping_add(3); 16];
+        for bits in [0u8, 12, 16, 18] {
+            let n = postage_mint(&id, bits).unwrap();
+            for threads in [1usize, 2, 3, 8] {
+                assert_eq!(postage_mint_parallel(&id, bits, threads).unwrap(), n, "id {k} bits {bits} threads {threads}");
+            }
+        }
+    }
+    let id = [0x88u8; 16];
+    assert_eq!(postage_mint_parallel(&id, 22, 6).unwrap(), postage_mint(&id, 22).unwrap());
+    assert_eq!(postage_mint_parallel(&id, 33, 4).unwrap_err(), CryptoError::PostageBitsOutOfRange);
+}
+
 // ---------------------------------------------------------------------------------- Argon2
 
 #[test]

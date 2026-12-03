@@ -1,6 +1,6 @@
 //! Building a bundle from an envelope (M3 spec §5.4; the M2 simulator's rules): one pure function.
 
-use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
+use hp_crypto::{postage_mint_parallel, tag, SecretBytes, TagKind};
 use hp_route::commit_of;
 use hp_wire::consts::{BUNDLE_HOPS_INITIAL, ENVELOPE_LEN, SPRAY_COPIES};
 use hp_wire::{Bundle, BundleFields, BundleKind, Payload};
@@ -21,8 +21,8 @@ pub fn device_tag(tag_key: &SecretBytes<32>, device: &[u8; 16], now_ms: u64) -> 
 
 /// The bundle for `envelope`, addressed to `tag0`, with the routing ack commitment of `ack` in slot
 /// 4 (random when the envelope is not acknowledged) and random unused slots; postage minted at
-/// `postage_bits` (CPU-bound: call off the engine thread).
-pub fn build(envelope: &[u8; ENVELOPE_LEN], tag0: [u8; 8], ack: Option<&[u8; 16]>, expiry_ms: u64, postage_bits: u8, rng: &mut dyn CryptoRng) -> Option<Bundle> {
+/// `postage_bits` on up to `threads` threads (CPU-bound: call off the engine thread).
+pub fn build(envelope: &[u8; ENVELOPE_LEN], tag0: [u8; 8], ack: Option<&[u8; 16]>, expiry_ms: u64, postage_bits: u8, threads: usize, rng: &mut dyn CryptoRng) -> Option<Bundle> {
     let mut tags = [[0u8; 8]; 5];
     tags[0] = tag0;
     for t in tags.iter_mut().skip(1) {
@@ -44,7 +44,7 @@ pub fn build(envelope: &[u8; ENVELOPE_LEN], tag0: [u8; 8], ack: Option<&[u8; 16]
         },
     )
     .ok()?;
-    let n = postage_mint(b.bundle_id(), postage_bits).ok()?;
+    let n = postage_mint_parallel(b.bundle_id(), postage_bits, threads).ok()?;
     b.set_postage_nonce(n);
     Some(b)
 }
