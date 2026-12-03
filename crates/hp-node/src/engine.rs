@@ -51,9 +51,22 @@ pub struct Config {
     pub label: String,
     /// M4: the internet overlay (`hp-net`); `None` = LAN only.
     pub internet: Option<InternetConfig>,
+    /// Tests only: run like a slower device (see `SimCpu`).
+    pub sim_cpu: Option<SimCpu>,
     /// Tests only (M3 spec §10.7): stop dead at this persist point, as if the process were killed.
     #[cfg(feature = "crash-points")]
     pub crash: Option<CrashAt>,
+}
+
+/// A slower device for the latency tests (M4 latency pass, stand-in 2026-12-03; spec §15.14):
+/// postage is minted on at most `mint_threads` threads, and the engine thread and the minting
+/// take `slowdown` times as long as on the machine running the test. The difference is slept, so
+/// the wall time of that work scales without taking more of the machine. Work on the runtime's
+/// tasks (QUIC, the DHT) is not slowed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SimCpu {
+    pub mint_threads: usize,
+    pub slowdown: f64,
 }
 
 /// Where a crash-point test stops the engine (feature `crash-points`; M3 spec §10.7).
@@ -70,7 +83,7 @@ pub enum CrashAt {
 
 impl Config {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, mobile: false, discovery: true, bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), peers: Vec::new(), rotation: hp_wire::consts::NODE_KEY_ROTATION_LAN, lan: None, port: 0, label: String::new(), internet: None, #[cfg(feature = "crash-points")] crash: None }
+        Self { dir, mobile: false, discovery: true, bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), peers: Vec::new(), rotation: hp_wire::consts::NODE_KEY_ROTATION_LAN, lan: None, port: 0, label: String::new(), internet: None, sim_cpu: None, #[cfg(feature = "crash-points")] crash: None }
     }
 }
 
@@ -374,7 +387,14 @@ impl Engine {
             if !self.crashed {
                 self.commit_and_release();
             }
-            self.busy_us += t0.elapsed().as_micros() as u64;
+            let spent = t0.elapsed();
+            self.busy_us += spent.as_micros() as u64;
+            // tests only: a slower device's engine thread
+            if let Some(c) = self.cfg.sim_cpu
+                && c.slowdown > 1.0
+            {
+                std::thread::sleep(spent.mul_f64(c.slowdown - 1.0));
+            }
             if self.crashed {
                 // a kill: no further writes, no clean shutdown (the runtime drops the sockets)
                 return;
@@ -1558,12 +1578,19 @@ impl Engine {
         // going to the router as soon as it is done. One task per bundle (before) waited for the
         // unluckiest bundle of the burst: 13 request fragments took 1.1 s on 24 cores, the work of
         // 0.16 s. A later burst gets its own task, so an ack is not queued behind a long burst.
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let (threads, slowdown) = match self.cfg.sim_cpu {
+            Some(c) => (c.mint_threads.max(1), c.slowdown),
+            None => (std::thread::available_parallelism().map_or(1, |n| n.get()), 1.0),
+        };
         let me = self.me.clone();
         self.rt.spawn_blocking(move || {
             let mut rng = hp_link::rng::OsRng;
             for (row, env, tag0, ack, expiry) in jobs {
+                let t = std::time::Instant::now();
                 let out: Vec<(i64, Bundle)> = outbound::build(&env, tag0, ack.as_ref(), expiry, POSTAGE_BITS_MSG, threads, &mut rng).map(|b| (row, b)).into_iter().collect();
+                if slowdown > 1.0 {
+                    std::thread::sleep(t.elapsed().mul_f64(slowdown - 1.0));
+                }
                 if me.send(EngineInput::Built(out)).is_err() {
                     return;
                 }

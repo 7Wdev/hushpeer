@@ -1,0 +1,16 @@
+[package]
+name = "mint-calib"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Calibration of the old-phone model of the M4 latency tests (spec §15.14): postage minting on one
+# and on all cores, and two scalar workloads, on this machine and on a phone. Outside the workspace.
+
+[workspace]
+
+[dependencies]
+hp-crypto = { path = "../../crates/hp-crypto" }
+
+[profile.release]
+opt-level = 3

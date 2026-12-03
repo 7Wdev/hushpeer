@@ -6,3 +6,4 @@ Throw-away programs behind the measurements in `docs/ALGORITHMS.md` section 0.1.
 - `algo-bench`: cost of the per-contact decisions (A2). `cargo run --release`; cross-compile for the phone as described in `CLAUDE.md`.
 - `leg-sim`: path-selection rule against flapping scenarios (A3). `python legsim.py`
 - `libcrux-check`: spike S4, libcrux ML-KEM/ML-DSA round trips, cross-check against RustCrypto, timings. `cargo run --release`; result in `docs/spikes/libcrux-check.md`.
+- `mint-calib`: calibration of the old-phone model of the M4 latency tests: the 41-bundle 22-bit postage burst on 1–N threads, and two scalar workloads. `cargo run --release [THREADS…]`; cross-compile for the phone as described in `CLAUDE.md`; result in `docs/spikes/mint-calib.md`.
