@@ -1,0 +1,4 @@
+# Golden test vectors are compared byte for byte: keep LF line endings on every checkout
+# (core.autocrlf on Windows turned them into CRLF and failed hp-link envelope_vectors).
+# Files git detects as binary are left alone.
+crates/*/tests/vectors/** eol=lf

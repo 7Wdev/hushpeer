@@ -393,7 +393,7 @@ The 16 quotation cases and 56 symbol insertions are constructed regression cases
 
 16. **`crates/hp-node/tests/vectors/preview_html_trailing_space.bin` is not in the repository** (found by the stand-in session, 2026-12-02): `.gitignore` has `*.bin`, so the M3 fuzz vector was never committed and `hp-node`'s unit tests (`preview.rs` `include_bytes!`) do not compile on a fresh clone. Whoever has the file should commit it with `git add -f`. The integration tests and the library build are unaffected.
 
-17. **`hp-link` test `envelope_vectors` fails** (found by the stand-in session, 2026-12-02, Windows): the computed envelope vectors differ from `crates/hp-link/tests/vectors/envelope.txt` (not a line-ending issue). It fails with and without the stand-in's `hp-link` duplicate change; whether it already failed before the stand-in's commits was not checked. Either the vectors are out of date since an earlier M4 change (regenerate with `HP_WIRE_REGEN_VECTORS=1` only after confirming the change was intended) or the envelope changed by mistake. The other 14 `hp-link` tests pass.
+17. ~~**`hp-link` test `envelope_vectors` fails**~~ **Resolved 2026-12-03 (stand-in):** it was a line-ending artefact after all (the stand-in's first note said otherwise, wrongly). `core.autocrlf=true` checked the LF-committed `tests/vectors/envelope.txt` out with CRLF, and the test compares the text exactly. A new root `.gitattributes` gives every `crates/*/tests/vectors/**` file LF on checkout (binary files untouched); `envelope_vectors` and every other vector-reading suite (`hp-wire`, `hp-session` vectors/transcripts/state, `hp-identity` vectors, `hp-crypto` properties) pass on Windows. No vector content changed.
 
 ## Setting up on another machine
 
