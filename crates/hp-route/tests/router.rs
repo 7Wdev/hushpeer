@@ -197,6 +197,25 @@ fn eviction_never_drops_a_message_for_a_lower_symbol() {
     }
 }
 
+/// M4 latency pass: setting the same extra tags again changes nothing on the links (it used to
+/// re-send the interest filter, and each peer then offered all its case-D bundles again); a
+/// changed set still sends a new interest.
+#[test]
+fn unchanged_extra_tags_send_nothing_and_changed_ones_send_a_new_interest() {
+    let mut rng = TestRng::seeded(12);
+    let mut a = node(1, vec![]);
+    let extra = vec![[0x51; 8], [0x52; 8]];
+    a.step(Input::SetExtraTags(extra.clone()), T0, &mut rng);
+    a.step(Input::LinkUp { link: 1, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, T0, &mut rng);
+    let frames = |r: &mut Router, rng: &mut TestRng, now: u64| r.step(Input::Pull { link: 1, max_frames: 100 }, now, rng).iter().filter(|o| matches!(o, Output::Frame { .. })).count();
+    assert!(frames(&mut a, &mut rng, T0) > 0, "hello, offer and interest at link up");
+    assert_eq!(frames(&mut a, &mut rng, T0), 0);
+    a.step(Input::SetExtraTags(extra.clone()), T0 + 100, &mut rng);
+    assert_eq!(frames(&mut a, &mut rng, T0 + 100), 0, "the same set again: nothing to send");
+    a.step(Input::SetExtraTags(vec![[0x51; 8], [0x53; 8]]), T0 + 200, &mut rng);
+    assert!(frames(&mut a, &mut rng, T0 + 200) > 0, "a changed set: a new interest");
+}
+
 #[test]
 fn own_and_relay_alternate_starting_with_own() {
     let mut rng = TestRng::seeded(5);
