@@ -1531,7 +1531,9 @@ impl Router {
         // its arrival plus at most the mix delay, so this bound proves arrival after the summary
         // (at most one duplicate send if the peer had it by another path)
         let in_summary = in_summary && !(self.p.m3_dprime && h.from != From::Own && h.eligible_at_ms > k.peer.summary_ms + self.p.mix_delay_max_ms);
-        if !d_only && in_summary {
+        // contact step 4 (`d_only`) sends before the summary vector; once a summary has arrived it
+        // is read there too (M4 latency pass, `m4_step4_reads_summary`)
+        if in_summary && (!d_only || self.p.m4_step4_reads_summary) {
             return None;
         }
         let tags: Vec<[u8; 8]> = h.bundle.tags()[..4].to_vec();
