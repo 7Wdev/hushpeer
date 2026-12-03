@@ -544,3 +544,58 @@ async fn crossing_internet_dials_leave_the_same_single_link_on_both_ends() {
         b.shutdown();
     }
 }
+
+/// A peer that comes back from the same address while this side still holds the old link's keys
+/// (a restarted device behind the same NAT mapping, or one that died without closing) links again
+/// at once (M4 latency pass, spec §15.13). Before, once the public mask's grace had passed, its
+/// Initials were refused and this side answered under the old link's key, until the old link's
+/// keys were unregistered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_back_from_the_same_address_links_while_the_old_link_is_registered() {
+    let _g = SERIAL.lock().await;
+    let mut rng = TestRng::seeded(41);
+    let ident = |rng: &mut TestRng| NodeIdentity::generate(0, 0, &hp_link::tls::provider(), rng).unwrap();
+    let server = Arc::new(QuicNode::bind(ident(&mut rng), "127.0.0.1:0".parse().unwrap()).unwrap());
+    let saddr = server.local_addr().unwrap();
+    let (ltx, mut lrx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let s = server.clone();
+        tokio::spawn(async move {
+            while let Some(r) = s.accept().await {
+                if let Ok(l) = r {
+                    let _ = ltx.send(l);
+                }
+            }
+        });
+    }
+    let first = QuicNode::bind(ident(&mut rng), "127.0.0.1:0".parse().unwrap()).unwrap();
+    let caddr = first.local_addr().unwrap();
+    let c1 = first.connect(saddr).await.expect("first link");
+    let s1 = tokio::time::timeout(Duration::from_secs(5), lrx.recv()).await.expect("accepted").expect("open");
+    // past the public mask's grace for this address (keyed datagrams flowed: the keep-alive frame)
+    tokio::time::sleep(hp_wire::consts::MASK_PUBLIC_GRACE + Duration::from_secs(1)).await;
+    // the first client goes away; the server keeps its link (and its keys) for now
+    drop(c1);
+    first.close(CloseReason::Done);
+    first.wait_idle().await;
+    drop(first);
+    let second = {
+        let end = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match QuicNode::bind(ident(&mut rng), caddr) {
+                Ok(n) => break n,
+                Err(e) if tokio::time::Instant::now() < end => {
+                    let _ = e;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("rebind the first client's port: {e:?}"),
+            }
+        }
+    };
+    assert_eq!(second.local_addr().unwrap(), caddr);
+    let c2 = tokio::time::timeout(Duration::from_secs(3), second.connect(saddr)).await.expect("the second client links within 3 s").expect("second link");
+    let s2 = tokio::time::timeout(Duration::from_secs(3), lrx.recv()).await.expect("the server accepts within 3 s").expect("open");
+    assert_eq!(s2.peer(), second.identity.node_id());
+    assert_eq!(c2.link_secret(), s2.link_secret(), "one connection");
+    drop(s1);
+}
