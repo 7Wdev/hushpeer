@@ -298,3 +298,42 @@ async fn nat_matrix_with_a_relay() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A new contact is looked up at once, not at the node's next tick (500 ms): after a restart the
+/// node gets its contacts just after its first tick, which delayed every re-link (M4 latency pass,
+/// spec §15.14).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_new_contact_is_looked_up_at_once() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let h = place(&world, Kind::NoNat, 1);
+    let (m, _links) = LinkManager::start(mcfg(), Box::new(TestRng::seeded(1)), 0).expect("links");
+    let sock = world.bind(h, 5000);
+    let dht = SimDht::new(&world, h, 5000, &store);
+    let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel::<NetEvent>();
+    let n = node::start_with(dht, 5000, sock, None, NetConfig { port: 5000, ..NetConfig::new(false) }, m.clone(), etx, 0).expect("start");
+    n.send(NetCmd::SetOwn(Dev { seed: 1 }.own()));
+    // presence is published at a tick, so the next tick is about 500 ms away
+    let published = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(x) = erx.recv().await {
+            if matches!(x, NetEvent::Published { .. }) {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(published.is_ok(), "the node did not publish");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    n.send(NetCmd::SetContacts(vec![Dev { seed: 2 }.contact()]));
+    let looked = tokio::time::timeout(Duration::from_millis(100), async {
+        while let Some(x) = erx.recv().await {
+            if matches!(x, NetEvent::Looked { .. }) {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(looked.is_ok(), "the new contact was not looked up within 100 ms");
+    n.send(NetCmd::Shutdown(None));
+    m.shutdown();
+}
