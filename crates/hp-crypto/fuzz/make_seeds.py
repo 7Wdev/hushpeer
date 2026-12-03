@@ -48,7 +48,10 @@ def main():
         put("bip39_decode", f"seed-trezor-{i}", r["mnemonic"][len("text:"):].encode())
     # [len][x y...]*: three 4-byte shares.
     put("shamir_combine", "seed-3of5", bytes([4, 1, 9, 9, 9, 9, 2, 7, 7, 7, 7, 3, 5, 5, 5, 5]))
-    for t in ("xwing_public_key", "hybrid_verify", "bip39_decode", "shamir_combine"):
+    # bundle id ‖ first nonce: zeros, and a first nonce whose pass crosses the 2^32 carry.
+    put("postage_search", "seed-zero", bytes(24))
+    put("postage_search", "seed-carry", bytes(16) + (0xFFFFFFFE).to_bytes(8, "big"))
+    for t in ("xwing_public_key", "hybrid_verify", "bip39_decode", "shamir_combine", "postage_search"):
         print(t, len(os.listdir(os.path.join(HERE, "corpus", t))), "seeds")
 
 

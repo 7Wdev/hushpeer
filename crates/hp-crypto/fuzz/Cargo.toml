@@ -47,3 +47,10 @@ test = false
 doc = false
 bench = false
 
+
+[[bin]]
+name = "postage_search"
+path = "fuzz_targets/postage_search.rs"
+test = false
+doc = false
+bench = false
