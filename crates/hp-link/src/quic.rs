@@ -286,6 +286,12 @@ impl QuicLink {
     }
 
     /// The router's `link_secret` (M2 §3.6). Exposed only to the node, never logged.
+    /// Datagrams to this link's peer address are masked with this link's key from now on (see
+    /// `MaskTable::prefer`); the link manager calls it when it reports the link up.
+    pub fn prefer_mask(&self) {
+        self.table.prefer(self.mask_handle);
+    }
+
     pub fn link_secret(&self) -> [u8; 32] {
         *self.link_secret.expose_secret()
     }

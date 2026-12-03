@@ -376,7 +376,8 @@ impl State {
         // duplicates: same identity pair already linked
         let client_inst = |client: bool| if client { own_inst.clone() } else { peer_instance.clone() };
         let new_client = client_inst(link.is_client);
-        if let Some((&old_id, old)) = self.links.iter().find(|(_, e)| e.generation == generation && *e.link.peer() == peer) {
+        // (a link already being retired is not compared against: its replacement is)
+        if let Some((&old_id, old)) = self.links.iter().find(|(_, e)| e.generation == generation && *e.link.peer() == peer && e.retire_at.is_none()) {
             let old_client = client_inst(old.link.is_client);
             let old_is_stale = old.since.elapsed() > DUPLICATE_FRESH && rotation_of.is_none();
             // a direct link is kept over a relayed one (tier 5 may start before a punch succeeds)
@@ -395,8 +396,17 @@ impl State {
                 }
                 return;
             }
-            old.link.close(CloseReason::Duplicate);
-            let _ = old_id;
+            if old_is_stale {
+                // most likely dead (the peer dialed again because it lost it): closed at once
+                old.link.close(CloseReason::Duplicate);
+            } else if let Some(e) = self.links.get_mut(&old_id) {
+                // a live link is retired like a rotated one: both ends keep it for
+                // ROTATE_OVERLAP and the writer flushes what is queued, so frames in flight on it
+                // are delivered (M4 latency pass, stand-in 2026-12-03, provisional for orch: a
+                // crossing dial that came up after the hold replaced a working link at once and
+                // lost a fragment of a contact request; it came again only at the next summary)
+                e.retire_at.get_or_insert(Instant::now() + ROTATE_OVERLAP);
+            }
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -455,6 +465,7 @@ impl State {
                 }
             }
         });
+        link.prefer_mask();
         let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind });
         if let Some(d) = self.disc.get_mut(&peer_instance) {
             d.attempts = 0;

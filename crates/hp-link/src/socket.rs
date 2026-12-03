@@ -22,6 +22,20 @@ fn canon(a: SocketAddr) -> SocketAddr {
     SocketAddr::new(a.ip().to_canonical(), a.port())
 }
 
+/// A QUIC long-header packet (Initial, 0-RTT, Handshake, Retry): the handshake phase, which the
+/// public mask covers (M3 decision 5). The form bit is not under QUIC header protection, and the
+/// envelope leaves the QUIC bytes as they are.
+///
+/// M4 latency pass (stand-in 2026-12-03, provisional for orch; spec §15.13): handshake packets
+/// use the public mask in both directions at any time, and are accepted under it at any time. A
+/// device that comes back from an address that still has a link here (a restart behind the same
+/// NAT mapping, or a device that died without closing) could otherwise not connect again until
+/// the old link's keys were gone: its Initials were refused once `MASK_PUBLIC_GRACE` had passed,
+/// and this side answered under the old link's key. Short-header (link) packets keep the M3 rule.
+fn is_long_header(packet: &[u8]) -> bool {
+    packet.first().is_some_and(|b| b & 0x80 != 0)
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -40,6 +54,9 @@ struct Peer {
     entries: Vec<Entry>,
     /// When the first datagram under a registered key arrived (the public mask's grace starts).
     first_keyed: Option<Instant>,
+    /// The entry whose `tx_key` masks datagrams to this address: the link the manager reported up
+    /// (`MaskTable::prefer`); the newest entry when unset or gone.
+    preferred: Option<u64>,
     held: VecDeque<Held>,
 }
 
@@ -89,7 +106,10 @@ impl MaskTable {
             let p = peers.entry(peer).or_default();
             p.entries.push(Entry { handle, tx, rx });
             if p.entries.len() > 4 {
-                p.entries.remove(0);
+                // the oldest entry goes, but never the preferred one
+                if let Some(i) = p.entries.iter().position(|e| Some(e.handle) != p.preferred) {
+                    p.entries.remove(i);
+                }
             }
             p.first_keyed = None; // re-open the public grace
             let held: Vec<_> = p.held.drain(..).collect();
@@ -114,8 +134,26 @@ impl MaskTable {
         let mut peers = lock(&self.peers);
         for p in peers.values_mut() {
             p.entries.retain(|e| e.handle != handle);
+            if p.preferred == Some(handle) {
+                p.preferred = None;
+            }
         }
         peers.retain(|_, p| !p.entries.is_empty() || !p.held.is_empty());
+    }
+
+    /// Datagrams to this entry's address are masked with its `tx_key` from now on (M4 latency
+    /// pass, stand-in 2026-12-03, provisional for orch; spec §15.13). The link manager calls it
+    /// for the link it reports up. With the newest entry instead, every extra connection to the
+    /// same address (knock attempts that lost, crossing dials, held links) took over the masking
+    /// of the working link's datagrams for as long as it was registered, and the peer, which had
+    /// not registered (or had already dropped) that connection, could not open them.
+    pub fn prefer(&self, handle: u64) {
+        let mut peers = lock(&self.peers);
+        for p in peers.values_mut() {
+            if p.entries.iter().any(|e| e.handle == handle) {
+                p.preferred = Some(handle);
+            }
+        }
     }
 
     pub fn stats(&self) -> SocketStats {
@@ -129,7 +167,9 @@ impl MaskTable {
 
     fn tx_key(&self, peer: SocketAddr) -> Option<MaskKey> {
         let peers = lock(&self.peers);
-        peers.get(&canon(peer)).and_then(|p| p.entries.last()).map(|e| MaskKey::from_array(*e.tx.expose_secret()))
+        let p = peers.get(&canon(peer))?;
+        let e = p.preferred.and_then(|h| p.entries.iter().find(|e| e.handle == h)).or(p.entries.last())?;
+        Some(MaskKey::from_array(*e.tx.expose_secret()))
     }
 }
 
@@ -166,7 +206,7 @@ impl EnvelopeSocket {
             return Some(l);
         }
         if let Some(l) = unmask(&self.public, d) {
-            if p.first_keyed.is_none_or(|t| now.duration_since(t) < MASK_PUBLIC_GRACE) {
+            if d.get(2..2 + l).is_some_and(is_long_header) || p.first_keyed.is_none_or(|t| now.duration_since(t) < MASK_PUBLIC_GRACE) {
                 return Some(l);
             }
             lock(&self.table.stats).public_after_grace += 1;
@@ -210,7 +250,7 @@ impl AsyncUdpSocket for EnvelopeSocket {
     }
 
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
-        let key = self.table.tx_key(t.destination).unwrap_or_else(|| MaskKey::from_array(*self.public.expose_secret()));
+        let link_key = self.table.tx_key(t.destination);
         let seg = t.segment_size.unwrap_or(t.contents.len()).max(1);
         let n = t.contents.len().div_ceil(seg);
         let mut buf = vec![0u8; n * QUIC_DATAGRAM_LEN];
@@ -218,7 +258,11 @@ impl AsyncUdpSocket for EnvelopeSocket {
             let out: &mut [u8; QUIC_DATAGRAM_LEN] = (&mut buf[i * QUIC_DATAGRAM_LEN..(i + 1) * QUIC_DATAGRAM_LEN])
                 .try_into()
                 .map_err(|_| io::Error::other("envelope slice"))?;
-            mask(&key, chunk, out).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
+            let key = match &link_key {
+                Some(k) if !is_long_header(chunk) => k,
+                _ => &self.public,
+            };
+            mask(key, chunk, out).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
             #[cfg(feature = "tap")]
             crate::tap::record(true, t.destination, out, Some(chunk.len()));
         }
