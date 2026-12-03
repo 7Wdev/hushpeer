@@ -278,6 +278,67 @@ fn interest_filter_size() {
 }
 
 /// Sends route messages to `r` on `link` as link-control frames.
+/// Frames back and forth on an open link `l` until neither side sends; returns the transfers.
+fn exchange(rs: &mut [&mut Router; 2], l: u64, now: u64, rng: &mut TestRng, secrets: &[([u8; 16], [u8; 16])]) -> Vec<(usize, [u8; 16], Case)> {
+    let mut transfers = Vec::new();
+    for _round in 0..200 {
+        let mut any = false;
+        for side in 0..2 {
+            for o in rs[side].step(Input::Pull { link: l, max_frames: 1000 }, now, rng) {
+                match o {
+                    Output::Frame { plaintext, .. } => {
+                        any = true;
+                        for b in rs[1 - side].step(Input::Frame { link: l, plaintext }, now, rng) {
+                            if let Output::ToSession { bundle_id, .. } = b {
+                                let ack = secrets.iter().find(|(id, _)| *id == bundle_id).map(|(_, s)| *s);
+                                rs[1 - side].step(Input::AckProduced { bundle_id, ack_secret: ack }, now, rng);
+                            }
+                        }
+                    }
+                    Output::Event(RouteEvent::Transfer { bundle_id, case, .. }) => transfers.push((side, bundle_id, case)),
+                    _ => {}
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    transfers
+}
+
+/// M4 latency pass (stand-in 2026-12-03, provisional for orch): contact step 4, run on every new
+/// interest, does not offer again what the peer's summary lists. In a first contact both sides
+/// change their interest several times; each change made the other side offer every case-D
+/// bundle it held again (sent-since is cleared by the summary), each one a duplicate that costs
+/// the receiver a token (M2 §10.4).
+#[test]
+fn a_new_interest_does_not_bring_back_what_the_peers_summary_lists() {
+    let mut rng = TestRng::seeded(13);
+    let mut a = node(1, vec![]);
+    let mut b = node(2, vec![]);
+    let mut secrets = Vec::new();
+    for s in 0..3u8 {
+        let secret = [0x30 + s; 16];
+        let x = bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&secret)], 40 + s, 8, 2, T0);
+        secrets.push((*x.bundle_id(), secret));
+        a.step(Input::Own { bundle: x, ack_secret: Some(secret) }, T0, &mut rng);
+    }
+    for r in [&mut a, &mut b] {
+        r.step(Input::LinkUp { link: 1, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, T0, &mut rng);
+    }
+    let t = exchange(&mut [&mut a, &mut b], 1, T0, &mut rng, &secrets);
+    let to_b = |t: &[(usize, [u8; 16], Case)]| t.iter().filter(|(side, id, case)| *side == 0 && *case == Case::D && secrets.iter().any(|(s, _)| s == id)).count();
+    assert_eq!(to_b(&t), 3, "the three bundles reach B by case D");
+    // A's interest changes: B answers with its summary, which lists the three
+    a.step(Input::SetExtraTags(vec![[0x61; 8]]), T0 + 1_000, &mut rng);
+    let _ = exchange(&mut [&mut a, &mut b], 1, T0 + 1_000, &mut rng, &secrets);
+    // B's interest changes: A's contact step 4 runs again
+    b.step(Input::SetExtraTags(vec![[0x62; 8]]), T0 + 2_000, &mut rng);
+    let t = exchange(&mut [&mut a, &mut b], 1, T0 + 2_000, &mut rng, &secrets);
+    assert_eq!(to_b(&t), 0, "nothing B's summary lists is offered again: {t:?}");
+}
+
 fn feed(r: &mut Router, link: u64, msgs: Vec<hp_wire::route::RouteMsg>, seq0: u16, now: u64, rng: &mut TestRng) {
     for (k, m) in msgs.into_iter().enumerate() {
         for p in hp_wire::route::split(&m, seq0 + k as u16, FrameSize::S.cap()).unwrap() {
