@@ -1027,7 +1027,9 @@ impl<D: DhtApi> Actor<D> {
             let Ok(body) = p.encode() else { return };
             let Ok(pt) = Frame::Control(body).encode(FrameSize::M) else { return };
             let Ok(b) = <Box<[u8; FRAME_M_PLAIN]>>::try_from(pt.into_boxed_slice()) else { return };
-            self.links.send(link, b);
+            // net messages are small control messages (circuit set-up, punch requests,
+            // registration): ahead of the link's queued bundles (M4 latency pass, §15.14)
+            self.links.send_urgent(link, b);
         }
     }
 
