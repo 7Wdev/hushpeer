@@ -84,6 +84,9 @@ pub const SESSION_ACK: Label = Label("hushpeer/v1/session/ack");
 pub const SESSION_ACK_FRAGMENT: Label = Label("hushpeer/v1/session/ack-fragment");
 /// Per-link salt of ack offers and summary vectors (M2 spec §3.6).
 pub const ROUTE_LINK_SALT: Label = Label("hushpeer/v1/route/link-salt");
+/// M4 §15.15: a link's binding, `derive_key(label, link_secret)[..16]`, which a contact names
+/// inside the end-to-end session to show it is the other end of that link.
+pub const ROUTE_LINK_BINDING: Label = Label("hushpeer/v1/route/link-binding");
 /// Simulator streams, identities and link keys (M2 spec §2.2, §12). Simulator only.
 pub const SIM_RNG: Label = Label("hushpeer/v1/sim/rng");
 pub const SIM_KEY: Label = Label("hushpeer/v1/sim/key");
@@ -142,6 +145,7 @@ pub const ALL: &[Label] = &[
     SESSION_ACK,
     SESSION_ACK_FRAGMENT,
     ROUTE_LINK_SALT,
+    ROUTE_LINK_BINDING,
     SIM_RNG,
     SIM_KEY,
     SIM_LINK,

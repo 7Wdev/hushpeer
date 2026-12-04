@@ -571,6 +571,10 @@ pub mod ctype {
     pub const PREKEY: u8 = 0x11;
     pub const ADDRESS_KEY_SET: u8 = 0x12;
     pub const STALE_VERSION: u8 = 0x13;
+    /// M4 §15.15: a link binding, `kind (1) ‖ value (16)`: kind 0 offers this device's link
+    /// (`value = derive_key(ROUTE_LINK_BINDING, link_secret ‖ 0x00)[..16]`), kind 1 answers an
+    /// offer for the same link (`… ‖ 0x01`). A control type, never shown.
+    pub const LINK_BINDING: u8 = 0x14;
     /// Typing indicator; only inside an Ephemeral device message (M3 spec §6.2).
     pub const TYPING: u8 = 0x0A;
     /// Text with a link preview (M3 spec §6.2).
@@ -660,6 +664,7 @@ pub enum Content {
     Prekey(Vec<u8>),
     AddressKeySet(Vec<u8>),
     StaleVersion(u64),
+    LinkBinding { answer: bool, value: [u8; 16] },
     Typing(bool),
     TextPreview { text: String, url: String, title: String, description: String },
 }
@@ -744,6 +749,13 @@ impl Content {
             ctype::PREKEY => Content::Prekey(r.bytes(p.len())?.to_vec()),
             ctype::ADDRESS_KEY_SET => Content::AddressKeySet(r.bytes(p.len())?.to_vec()),
             ctype::STALE_VERSION => Content::StaleVersion(r.u64()?),
+            ctype::LINK_BINDING => {
+                let kind = r.u8()?;
+                if kind > 1 {
+                    return Err(oor(Field::Kind, 0));
+                }
+                Content::LinkBinding { answer: kind == 1, value: *r.array::<16>()? }
+            }
             ctype::TYPING => {
                 let on = r.u8()?;
                 if on > 1 {
