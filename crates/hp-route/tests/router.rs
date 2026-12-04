@@ -4,6 +4,7 @@
 use hp_crypto::test_rng::TestRng;
 use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
 use hp_route::{commit_of, Case, Input, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
+use hp_route::filter::{bloom_build, bloom_test, link_salt};
 use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload, SymbolPayload};
 
 const T0: u64 = 1_764_000_000_000;
@@ -632,6 +633,111 @@ fn a_paused_peer_is_offered_nothing_foreign() {
     assert_eq!(paused_peer_run(true), (0, 8, 0, 8));
 }
 
+/// (d') for case D (spec §15.15): a foreign bundle that reached the anchor after its client's
+/// summary is offered to the client even though that summary lists it (here truly: the client
+/// has it from the sender too; a Bloom false positive looks the same). By the old bound it waited
+/// for the next re-evaluation, as it arrived within the mix delay after the summary.
+#[test]
+fn a_bundle_that_arrived_after_the_peers_summary_is_offered_despite_a_summary_hit() {
+    let mut rng = TestRng::seeded(46);
+    let (mut a, mut r, mut b) = (node(1, vec![]), node(2, vec![]), node(3, vec![]));
+    let t1 = dev_tag(1, T0);
+    r.step(Input::SetServedTags(vec![t1]), T0, &mut rng);
+    let x = bundle([t1, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 46, 8, 2, T0);
+    let id = *x.bundle_id();
+    b.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    // A has it from B (still with its session, so its summary lists it)
+    let got = swap_frames(&mut [&mut b, &mut a], 2, T0, &mut rng, true);
+    assert_eq!(sessions_of(&got, 1), vec![id]);
+    // A's summary reaches the anchor
+    let _ = swap_frames(&mut [&mut r, &mut a], 1, T0 + 1_000, &mut rng, true);
+    // then the anchor gets it from B, 1 ms after that summary
+    let _ = swap_frames(&mut [&mut b, &mut r], 3, T0 + 1_001, &mut rng, true);
+    assert!(r.holds(&id));
+    // once its mix delay is over, it goes to A by case D at once
+    r.step(Input::Tick, T0 + 3_100, &mut rng);
+    let got = swap_frames(&mut [&mut r, &mut a], 1, T0 + 3_100, &mut rng, false);
+    assert!(transfers_of(&got, &id).iter().any(|t| t.0 == 0 && t.1 == Case::D && t.2 == 1), "offered to A: {:?}", transfers_of(&got, &id));
+}
+
+/// (d') for case D (spec §15.15): the client's summary reaches the anchor while the bundle is still
+/// in its mix delay there. The anchor could not have sent it before that summary, so a hit (true
+/// here, a Bloom false positive in the case found) does not hold it back. By the arrival time it
+/// would have, and by the old bound too.
+#[test]
+fn a_bundle_still_in_its_mix_delay_when_the_peers_summary_arrives_is_offered_despite_a_summary_hit() {
+    let mut rng = TestRng::seeded(48);
+    let (mut a, mut r, mut b) = (node(1, vec![]), node(2, vec![]), node(3, vec![]));
+    let t1 = dev_tag(1, T0);
+    r.step(Input::SetServedTags(vec![t1]), T0, &mut rng);
+    let x = bundle([t1, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 48, 8, 2, T0);
+    let id = *x.bundle_id();
+    b.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    // A has it from B (still with its session, so its summary lists it)
+    let got = swap_frames(&mut [&mut b, &mut a], 2, T0, &mut rng, true);
+    assert_eq!(sessions_of(&got, 1), vec![id]);
+    // the anchor gets it from B, and A's summary reaches the anchor 1 ms later, in its mix delay
+    let _ = swap_frames(&mut [&mut b, &mut r], 3, T0 + 1_000, &mut rng, true);
+    assert!(r.holds(&id));
+    let _ = swap_frames(&mut [&mut r, &mut a], 1, T0 + 1_001, &mut rng, true);
+    // once its mix delay is over, it goes to A by case D at once
+    r.step(Input::Tick, T0 + 3_100, &mut rng);
+    let got = swap_frames(&mut [&mut r, &mut a], 1, T0 + 3_100, &mut rng, false);
+    assert!(transfers_of(&got, &id).iter().any(|t| t.0 == 0 && t.1 == Case::D && t.2 == 1), "offered to A: {:?}", transfers_of(&got, &id));
+}
+
+/// A bundle for the peer held back only by the peer's summary (spec §15.15) is decided again when
+/// the peer's next summary arrives, not at this router's next re-evaluation. The hit is a real
+/// Bloom false positive: the bundle is picked so that A's summary of the seven bundles waiting in
+/// its session seems to list it, and A's summary after an eighth (a larger filter) does not.
+#[test]
+fn a_bundle_held_back_by_the_peers_summary_is_decided_again_at_its_next_summary() {
+    let mut rng = TestRng::seeded(47);
+    let (mut a, mut r, mut b, mut c) = (node(1, vec![]), node(2, vec![]), node(3, vec![]), node(4, vec![]));
+    let t1 = dev_tag(1, T0);
+    r.step(Input::SetServedTags(vec![t1]), T0, &mut rng);
+    let for_a = |seed: u8, rng: &mut TestRng| bundle([t1, rand_tag(rng), rand_tag(rng), rand_tag(rng), rand_tag(rng)], seed, 8, 2, T0);
+    // C hands A seven bundles; A's session does not answer them, so A's summaries list them
+    let ys: Vec<Bundle> = (60..67).map(|s| for_a(s, &mut rng)).collect();
+    let mut ids: Vec<[u8; 16]> = ys.iter().map(|y| *y.bundle_id()).collect();
+    for y in ys {
+        c.step(Input::Own { bundle: y, ack_secret: None }, T0, &mut rng);
+    }
+    let got = swap_frames(&mut [&mut c, &mut a], 4, T0, &mut rng, true);
+    assert_eq!(sessions_of(&got, 1).len(), 7);
+    let z = for_a(70, &mut rng);
+    // X: in the filter of those seven (link 1's salt), and not in the filter of the eight
+    let salt = link_salt(&[7; 32]);
+    let s7 = bloom_build(&salt, ids.iter().map(|i| &i[..]));
+    ids.push(*z.bundle_id());
+    let s8 = bloom_build(&salt, ids.iter().map(|i| &i[..]));
+    let x = (0..20_000)
+        .map(|_| for_a(47, &mut rng))
+        .find(|x| bloom_test(&salt, &s7, &x.bundle_id()[..]) && !bloom_test(&salt, &s8, &x.bundle_id()[..]))
+        .expect("a false positive of the seven-item filter");
+    let id = *x.bundle_id();
+    b.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    // the anchor links with A, then gets X from B, and its interest changes before X's mix delay ends
+    let _ = swap_frames(&mut [&mut r, &mut a], 1, T0 + 1_000, &mut rng, true);
+    let _ = swap_frames(&mut [&mut b, &mut r], 3, T0 + 1_000, &mut rng, true);
+    assert!(r.holds(&id));
+    r.step(Input::SetServedTags(vec![t1, dev_tag(9, T0)]), T0 + 1_001, &mut rng);
+    // A answers the new interest with a summary (of the seven), after X's mix delay ended
+    let _ = swap_frames(&mut [&mut r, &mut a], 1, T0 + 3_050, &mut rng, false);
+    r.step(Input::Tick, T0 + 3_100, &mut rng);
+    let got = swap_frames(&mut [&mut r, &mut a], 1, T0 + 3_100, &mut rng, false);
+    assert!(transfers_of(&got, &id).is_empty(), "held back by the false positive");
+    // A gets an eighth bundle; its re-evaluation sends a summary that does not list X, and the
+    // anchor, which has not re-evaluated, decides X again
+    c.step(Input::Own { bundle: z, ack_secret: None }, T0 + 3_200, &mut rng);
+    let got = swap_frames(&mut [&mut c, &mut a], 4, T0 + 3_200, &mut rng, false);
+    assert_eq!(sessions_of(&got, 1).len(), 1);
+    let later = T0 + 3_050 + 30_000 + 50;
+    a.step(Input::Tick, later, &mut rng);
+    let got = swap_frames(&mut [&mut a, &mut r], 1, later, &mut rng, false);
+    assert!(transfers_of(&got, &id).iter().any(|t| t.0 == 1 && t.1 == Case::D), "sent at A's new summary: {:?}", transfers_of(&got, &id));
+}
+
 /// M4 §6.1: an anchor R serves its client C's device tag. A sender A hands a bundle for C to R
 /// by case D (R's interest holds the served tag); R holds it as a relay copy (not delivered to
 /// R's own session) and hands it to C by case D, where it reaches C's session.
@@ -766,4 +872,192 @@ fn an_own_bundle_on_a_private_tag_from_another_link_is_carried_to_the_anchor_fir
     } else {
         panic!("B did not carry its bundle to A at all; the test needs a carry case: {:?}", s1.transfers);
     }
+}
+
+
+// ------------------------------------------------------------------------------------------------
+// M4 §15.15, "send first, stamp later" (provisional for orch): a bundle without postage goes only to
+// the contact device at the other end of a bound link, is taken only from such a link, and is never
+// stored or carried.
+
+/// `b` with a nonce whose postage is below the tests' minimum (4 bits).
+fn unstamp(mut b: Bundle) -> Bundle {
+    for n in 0u64.. {
+        let nonce = n.to_be_bytes();
+        if hp_crypto::postage_bits(b.bundle_id(), &nonce) < 4 {
+            b.set_postage_nonce(nonce);
+            return b;
+        }
+    }
+    unreachable!()
+}
+
+/// Brings link `l` up on both routers and exchanges frames until neither sends; returns each
+/// receiver's outputs as `(receiver, output)`, without answering `ToSession` (the caller does).
+fn swap_frames(rs: &mut [&mut Router; 2], l: u64, now: u64, rng: &mut TestRng, up: bool) -> Vec<(usize, Output)> {
+    if up {
+        for r in rs.iter_mut() {
+            r.step(Input::LinkUp { link: l, frame: FrameSize::S, link_secret: [7; 32], uplink: false, metered: false }, now, rng);
+        }
+    }
+    let mut got = Vec::new();
+    for _round in 0..200 {
+        let mut any = false;
+        for side in 0..2 {
+            for o in rs[side].step(Input::Pull { link: l, max_frames: 1000 }, now, rng) {
+                match o {
+                    Output::Frame { plaintext, .. } => {
+                        any = true;
+                        for b in rs[1 - side].step(Input::Frame { link: l, plaintext }, now, rng) {
+                            got.push((1 - side, b));
+                        }
+                    }
+                    other => got.push((side, other)),
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    got
+}
+
+fn sessions_of(got: &[(usize, Output)], who: usize) -> Vec<[u8; 16]> {
+    got.iter().filter_map(|(w, o)| match o {
+        Output::ToSession { bundle_id, .. } if *w == who => Some(*bundle_id),
+        _ => None,
+    }).collect()
+}
+
+fn transfers_of(got: &[(usize, Output)], id: &[u8; 16]) -> Vec<(usize, Case, u64)> {
+    got.iter().filter_map(|(w, o)| match o {
+        Output::Event(RouteEvent::Transfer { bundle_id, case, link, .. }) if bundle_id == id => Some((*w, *case, *link)),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn an_unstamped_bundle_goes_only_by_case_d_on_its_bound_link() {
+    let mut rng = TestRng::seeded(40);
+    let (mut a, mut b) = (node(1, vec![]), node(2, vec![]));
+    // C serves B's tag (an anchor of B's) and is an uplink: D, G and spray would all apply to it
+    let mut c = node(3, vec![]);
+    c.step(Input::SetServedTags(vec![dev_tag(2, T0)]), T0, &mut rng);
+    let secret = [5u8; 16];
+    let x = unstamp(bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&secret)], 40, 8, 2, T0));
+    let id = *x.bundle_id();
+    a.step(Input::SetBoundLinks(vec![1]), T0, &mut rng);
+    a.step(Input::OwnDirect { bundle: x, ack_secret: Some(secret), link: 1 }, T0, &mut rng);
+    assert!(a.is_direct(&id));
+    c.step(Input::LinkUp { link: 2, frame: FrameSize::S, link_secret: [8; 32], uplink: true, metered: false }, T0, &mut rng);
+    let got = swap_frames(&mut [&mut a, &mut c], 2, T0, &mut rng, false);
+    let _ = a.step(Input::LinkUp { link: 2, frame: FrameSize::S, link_secret: [8; 32], uplink: false, metered: false }, T0, &mut rng);
+    let got2 = swap_frames(&mut [&mut a, &mut c], 2, T0, &mut rng, false);
+    assert!(transfers_of(&got, &id).is_empty() && transfers_of(&got2, &id).is_empty(), "never on another link");
+    assert!(!c.holds(&id));
+    a.step(Input::LinkDown { link: 2 }, T0, &mut rng);
+    c.step(Input::LinkDown { link: 2 }, T0, &mut rng);
+    // B's side of link 1 is bound too (it learned A's binding)
+    b.step(Input::SetBoundLinks(vec![1]), T0, &mut rng);
+    let got = swap_frames(&mut [&mut a, &mut b], 1, T0, &mut rng, true);
+    assert_eq!(transfers_of(&got, &id).iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), vec![(0, Case::D)], "once, by D");
+    assert_eq!(sessions_of(&got, 1), vec![id], "B's session gets it");
+    b.step(Input::AckProduced { bundle_id: id, ack_secret: Some(secret) }, T0, &mut rng);
+    assert!(!b.holds(&id), "B's own bundle: not stored");
+}
+
+#[test]
+fn a_relay_refuses_an_unstamped_bundle_even_from_a_bound_link() {
+    let mut rng = TestRng::seeded(41);
+    let mut a = node(1, vec![]);
+    let mut c = node(3, vec![]);
+    c.step(Input::SetServedTags(vec![dev_tag(2, T0)]), T0, &mut rng);
+    // a sender breaking the rule: the bundle without postage given as an ordinary own bundle
+    let x = unstamp(bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 41, 8, 2, T0));
+    let id = *x.bundle_id();
+    a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    for r in [&mut a, &mut c] {
+        r.step(Input::SetBoundLinks(vec![1]), T0, &mut rng);
+    }
+    let got = swap_frames(&mut [&mut a, &mut c], 1, T0, &mut rng, true);
+    assert!(transfers_of(&got, &id).iter().any(|t| t.1 == Case::D), "offered to the anchor by D");
+    assert!(got.iter().any(|(w, o)| *w == 1 && matches!(o, Output::Event(RouteEvent::Refused { bundle_id, reason: "postage" }) if *bundle_id == id)), "refused for postage");
+    assert!(!c.holds(&id) && sessions_of(&got, 1).is_empty(), "not stored, not carried");
+}
+
+#[test]
+fn an_unstamped_bundle_waits_for_its_links_binding_and_a_failure_drops_it() {
+    let mut rng = TestRng::seeded(42);
+    let (mut a, mut b) = (node(1, vec![]), node(2, vec![]));
+    let x = unstamp(bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 42, 8, 2, T0));
+    let y = unstamp(bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 43, 8, 2, T0));
+    let (ix, iy) = (*x.bundle_id(), *y.bundle_id());
+    a.step(Input::SetBoundLinks(vec![1]), T0, &mut rng);
+    a.step(Input::OwnDirect { bundle: x, ack_secret: None, link: 1 }, T0, &mut rng);
+    // B has not bound link 1 yet (its binding is still with the session): x waits
+    let got = swap_frames(&mut [&mut a, &mut b], 1, T0, &mut rng, true);
+    assert!(transfers_of(&got, &ix).iter().any(|t| t.1 == Case::D));
+    assert!(sessions_of(&got, 1).is_empty() && !b.holds(&ix), "parked, not delivered or stored");
+    let out = b.step(Input::SetBoundLinks(vec![1]), T0 + 100, &mut rng);
+    assert!(out.iter().any(|o| matches!(o, Output::ToSession { bundle_id, .. } if *bundle_id == ix)), "delivered once bound");
+    // the session cannot open it: dropped, never kept for carrying
+    b.step(Input::DecryptFailed { bundle_id: ix }, T0 + 100, &mut rng);
+    assert!(!b.holds(&ix));
+    // a binding that comes too late: y is gone
+    b.step(Input::SetBoundLinks(vec![]), T0 + 100, &mut rng);
+    a.step(Input::OwnDirect { bundle: y, ack_secret: None, link: 1 }, T0 + 200, &mut rng);
+    let _ = swap_frames(&mut [&mut a, &mut b], 1, T0 + 200, &mut rng, false);
+    b.step(Input::Tick, T0 + 200 + 3_001, &mut rng);
+    let out = b.step(Input::SetBoundLinks(vec![1]), T0 + 200 + 3_001, &mut rng);
+    assert!(!out.iter().any(|o| matches!(o, Output::ToSession { bundle_id, .. } if *bundle_id == iy)), "dropped after the wait");
+    assert!(!b.holds(&iy));
+}
+
+#[test]
+fn a_stamp_makes_a_direct_bundle_an_ordinary_one() {
+    let mut rng = TestRng::seeded(43);
+    let mut a = node(1, vec![]);
+    let mut c = node(3, vec![]);
+    c.step(Input::SetServedTags(vec![dev_tag(2, T0)]), T0, &mut rng);
+    let x = unstamp(bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 44, 8, 2, T0));
+    let id = *x.bundle_id();
+    a.step(Input::SetBoundLinks(vec![1]), T0, &mut rng);
+    a.step(Input::OwnDirect { bundle: x, ack_secret: None, link: 1 }, T0, &mut rng);
+    // a nonce below the minimum changes nothing
+    let still = (0u64..).map(|n| n.to_be_bytes()).find(|n| hp_crypto::postage_bits(&id, n) < 4).unwrap();
+    a.step(Input::Stamp { bundle_id: id, nonce: still }, T0, &mut rng);
+    assert!(a.is_direct(&id));
+    a.step(Input::Stamp { bundle_id: id, nonce: postage_mint(&id, 4).unwrap() }, T0, &mut rng);
+    assert!(!a.is_direct(&id));
+    let got = swap_frames(&mut [&mut a, &mut c], 2, T0, &mut rng, true);
+    assert!(transfers_of(&got, &id).iter().any(|t| t.1 == Case::D), "now to the anchor too");
+    assert!(c.holds(&id), "and carried there");
+}
+
+#[test]
+fn a_direct_bundle_moves_to_the_replacement_of_its_bound_link() {
+    let mut rng = TestRng::seeded(44);
+    let (mut a, mut b) = (node(1, vec![]), node(2, vec![]));
+    let secret = [6u8; 16];
+    let x = unstamp(bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&secret)], 45, 8, 2, T0));
+    let id = *x.bundle_id();
+    a.step(Input::SetBoundLinks(vec![1]), T0, &mut rng);
+    a.step(Input::OwnDirect { bundle: x, ack_secret: Some(secret), link: 1 }, T0, &mut rng);
+    // link 1 goes down before the bundle went out; link 2 to the same device is up, not yet bound
+    a.step(Input::LinkDown { link: 1 }, T0, &mut rng);
+    let got = swap_frames(&mut [&mut a, &mut b], 2, T0, &mut rng, true);
+    assert!(transfers_of(&got, &id).is_empty(), "not on a link that is not bound");
+    // a repoint to a link that is not bound changes nothing
+    a.step(Input::Repoint { from: 1, to: 2 }, T0, &mut rng);
+    assert!(transfers_of(&swap_frames(&mut [&mut a, &mut b], 2, T0, &mut rng, false), &id).is_empty());
+    // both ends bind link 2: the bundle goes there, once, by D, still without postage
+    for r in [&mut a, &mut b] {
+        r.step(Input::SetBoundLinks(vec![2]), T0, &mut rng);
+    }
+    a.step(Input::Repoint { from: 1, to: 2 }, T0, &mut rng);
+    assert!(a.is_direct(&id));
+    let got = swap_frames(&mut [&mut a, &mut b], 2, T0, &mut rng, false);
+    assert_eq!(transfers_of(&got, &id).iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), vec![(0, Case::D)]);
+    assert_eq!(sessions_of(&got, 1), vec![id]);
 }
