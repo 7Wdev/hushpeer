@@ -58,3 +58,21 @@ The owner's plan called an A53-class phone "roughly 4–6× slower per core than
 Limits of the model:
 - Only the engine thread and the minting are slowed. Work on the runtime's tasks (QUIC, the DHT, the link manager) runs at PC speed, so the model is optimistic there.
 - It models no thermal throttling over a long session, no slower flash storage, and no Android scheduler effects such as a backgrounded app.
+
+## Re-measured with the lane-search minter (2026-12-04)
+
+`5393c9e` replaced the minter; it finds the same nonces. The same tool was run on the same phone (on USB power, 27 °C) and the same PC; the binary was removed from the phone afterwards (checked).
+
+| | S24 Ultra | PC | Phone / PC |
+|---|---|---|---|
+| Sort 2 M `u64` | 28.2 ms | 25.3 ms | 1.11 |
+| `BTreeMap` 300 k + 300 k | 56.5 ms | 59.3 ms | 0.95 |
+| Burst, 1 thread | 7.55 s (was 12.09) | 7.20 s (was 9.20) | 1.05 |
+| Burst, 2 threads | 4.83 s (was 6.63) | 3.49 s (was 4.11) | 1.38 |
+| Burst, 4 threads | 2.76 s (was 3.87) | 1.67 s (was 2.08) | 1.65 |
+| Burst, 8 threads | 1.90 s (was 2.57) | 0.86 s (was 1.04) | 2.21 |
+
+- The new minter is 1.60× faster on one phone core and 1.35–1.40× on 2–8 threads. On the PC it is 1.28× on one core and 1.2× on 4–8 threads in this burst. The 1.6× of spec §15.15 Decision 1 was a single-bundle measurement on this PC.
+- **The model holds and is not changed.** With the new minter, the flagship profile (4 threads, `slowdown` 1.16) mints the burst in 1.67 × 1.16 = 1.94 s, against 1.90 s measured.
+- Re-deriving the profiles by the method above would give `slowdown` 1.03 with 4 threads for the flagship (1.73 s, 9 % too fast), 5.7 for the budget profile and 9.9 for the old one. As they stand, the budget and old profiles mint the burst in 10.7 s and 16.2 s, against 9.7 s and 15.4 s for the S24 Ultra's new burst × the Geekbench ratios: 5–10 % slow. They are kept as the more cautious choice.
+- Not measured: how much the new minter gains on A73 and A53 cores. Their NEON units are narrower than the S24 Ultra's, so the Geekbench scaling may flatter them.

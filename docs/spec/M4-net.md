@@ -1066,7 +1066,7 @@ A temporary local experiment with minting removed altogether (0-bit stamps accep
 **Decision 1: a faster minter computing the same function (done, `5393c9e`).**
 - A search-only BLAKE3 compression over 4 nonces per pass, written as lane loops the compiler vectorizes. Round 1's nonce-independent column steps are computed once per bundle, and the last round is reduced to the two G steps that output word 0 reads.
 - Every nonce it finds is checked with the `blake3` crate before use. The minted nonces equal the sequential search's (golden vectors unchanged).
-- This PC: 60.4 → 38.1 ns per try (1.6×). The phone (NEON, where the crate has no SIMD for one input) is not measured yet; the S24 Ultra measurement waits for the phone.
+- This PC: 60.4 → 38.1 ns per try (1.6×). On the S24 Ultra (measured 2026-12-04, `docs/spikes/mint-calib.md`) it is 1.60× faster on one core and 1.35–1.40× on 2–8 threads: the 41-bundle burst takes 1.90 s on 8 threads, down from 2.57 s. The model's flagship profile gives 1.94 s with the new minter, so the model holds and is not changed.
 - Fuzz target `postage_search`, not run on this PC (no nightly).
 - HLD §4 names the `blake3` crate; this re-implements its compression as a filter only, and every stamp is still the crate's. For orch.
 
@@ -1227,9 +1227,10 @@ Compared with §15.14 (same conditions, same seed):
 - *First contact on the budget and old profiles:* 6.4–10.7 s p50 against 5 s. Worst runs were 7.2–12.8 s; p95 ≤ 8 s is met only at the inviter with a budget joiner. The time is the minted request plus the wide-area paths, as above. The rest needs the owner:
   - (a) send the request without postage over the knock link. This removes the inviter's only protection before a session exists, so it is not recommended;
   - (b) a confirmation screen that mints while the user reads. Times would still be reported from opening the link;
-  - (c) measure the new minter on the phone. The old-phone model scales this PC's minter, and NEON may do better or worse;
+  - (c) was done on 2026-12-04: measured on the S24 Ultra, the new minter matches the model (Decision 1), so the numbers stand;
   - (d) accept these numbers for older phones.
-- *The knock with a slow joiner* (3.9–4.1 s p50) is the test-timing effect of §15.14. The honest fix is to the test (open the invite at a random time after its creation); it is not done.
+- *The knock with a slow joiner* (3.9–4.1 s p50) is the test-timing effect of §15.14. In a trace (budget joiner, fast inviter), the inviter polled at the invite's creation and 0.4 s later. The joiner opened the link 0.6 s after creation and published its knock 0.46 s after that, just after the second poll. It was found at the next poll, 3.5 s later. Meanwhile the joiner had fetched the invite bundle from the DHT and was minting its request, so first contact did not wait on the knock. The honest fix is to the test: open the invite at a random time after its creation. It is not done.
+- *The floor.* The request is 14 mints at 22 bits, about 58.7 M tries expected. At the model's speed that is 4.3 s on the budget profile and 6.6 s on the old one; scaling the phone measurement by Geekbench gives 3.9 s and 6.2 s. With the request minted, first contact cannot reach 5 s on the old profile even with no network time at all. On the budget profile it would need the knock, the bundle and the steps after the request to take under 1 s together; they take 2.5–4 s today.
 - *Tier 5's worst runs on lossy paths* (2.3–2.9 s, about one restart in 15) come from QUIC's loss recovery on a new link, as above.
 
 **Open: stalls.** In one budget run out of about 70, first contact never finished within 120 s.
