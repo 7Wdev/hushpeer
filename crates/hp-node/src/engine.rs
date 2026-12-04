@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use hp_crypto::{SecretBytes, XWingPublicKey, XWingSecretKey};
 use hp_identity::account::{self, InviteOptions, RequestOutcome};
-use hp_identity::invite::{build_request, InviteSecrets};
+use hp_identity::invite::{build_request_on, InviteSecrets};
 use hp_identity::Account;
 use hp_link::{LinkEvent, LinkManager, ManagerConfig, ManagerHandle};
 use hp_platform::{KeyVault, LanIf, UserAuth};
@@ -25,6 +25,7 @@ use hp_wire::consts::{ENVELOPE_LEN, FRAME_M_PLAIN, POSTAGE_BITS_MSG, RECEIPT_BAT
 use hp_wire::session::{ctype, ContentObject, Envelope, SetupMode};
 use hp_wire::{AddressKeySet, Bundle, Frame, FrameSize, Invite, InviteKind, RequestBody};
 use rand_core::CryptoRng;
+use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
 use crate::api::{self, Command, CommandId, ConvId, ConversationItem, ErrorKind, Event, MessageId};
@@ -124,7 +125,10 @@ pub(crate) enum EngineInput {
     Command(CommandId, Command),
     Link(LinkEvent),
     Tick,
-    Built(Vec<(i64, Bundle)>),
+    /// Built outbox rows: (row, bundle, the bound link of a bundle sent without postage).
+    Built(Vec<(i64, Bundle, Option<u64>)>),
+    /// M4 §15.15: the postage nonce minted later for a row sent without it: (row, bundle id, nonce).
+    Stamped(i64, [u8; 16], [u8; 8]),
     Preview(Result<(String, String, String), (String, String)>),
     /// M4: the internet node started.
     NetReady(hp_net::node::NetHandle),
@@ -172,7 +176,7 @@ struct Live {
     /// Delivered bundles without an ack secret: (bundle, consumed?).
     no_ack_after: Vec<([u8; 16], bool)>,
     own_after: Vec<(Bundle, Option<[u8; 16]>)>,
-    built_rows: Vec<(i64, Bundle)>,
+    built_rows: Vec<(i64, Bundle, Option<u64>)>,
     purged: Vec<[u8; 16]>,
     carried: Vec<[u8; 16]>,
     identity: Vec<IdOp>,
@@ -222,7 +226,54 @@ struct Live {
     /// The graph order last written per conversation (graph positions are rewritten from the
     /// first index where it changed).
     last_order: HashMap<[u8; 32], Vec<[u8; 8]>>,
+    /// M4 §15.15 ("send first, stamp later"; provisional for orch): each internet link's binding
+    /// values, offer and answer, `derive_key(ROUTE_LINK_BINDING, link_secret ‖ kind)[..16]`, which
+    /// only its two ends can compute.
+    link_bind: HashMap<u64, ([u8; 16], [u8; 16])>,
+    /// Links authenticated as a contact's device: the contact named, inside the end-to-end
+    /// session, a binding value of this link. Link → contact account.
+    bound: BTreeMap<u64, [u8; 32]>,
+    /// Link bindings this device sent: (contact, link, answer?).
+    hinted: BTreeSet<([u8; 32], u64, bool)>,
+    /// Envelopes (`h16`) whose bundles are always stamped: the link bindings themselves.
+    must_stamp: BTreeSet<[u8; 16]>,
+    /// Own bundles sent without postage: outbox row → (bound link, when built).
+    direct_rows: BTreeMap<i64, (u64, u64)>,
+    /// The device key at the other end of each internet link.
+    link_node: HashMap<u64, [u8; 32]>,
+    /// A contact's device key, from the link last bound to it (to recognise a replacement link).
+    node_of: HashMap<[u8; 32], [u8; 32]>,
+    /// Bound links that went down: link → (contact, when). Their direct rows wait up to
+    /// `REBIND_MS` for another link to the same device to be bound, then are stamped.
+    lost_bound: HashMap<u64, ([u8; 32], u64)>,
+    /// M4 §15.15 (provisional for orch): the tier-5 hint, contact devices whose last link was
+    /// relayed → until when the hint holds. Kept in the settings table (`relay_hint`).
+    relay_hint: RelayHints,
+    /// Rows whose postage is being minted later.
+    stamping: BTreeSet<i64>,
+    /// Link bindings received this iteration.
+    bindings_in: Vec<BindingIn>,
+    /// The link of the bundle the session is opening now.
+    deliver_link: Option<u64>,
+    /// Postage threads (all cores; the old-phone model's in tests), for the request built on the
+    /// engine thread.
+    mint_threads: usize,
 }
+
+/// M4 §15.15: an own bundle sent without postage on a bound link is stamped (and then routed as
+/// any own bundle) when that link goes down or when it is not acknowledged within this time.
+/// Content chunks are never acknowledged, so they are always stamped after it: the same work as
+/// before, done after the contact instead of before it.
+const STAMP_LATER_MS: u64 = 20_000;
+
+/// M4 §15.15: how long the direct rows of a bound link that went down wait for a replacement link
+/// to the same device to be bound (crossing dials retire the older of two links 5 s after the
+/// newer came up, `hp-link` `ROTATE_OVERLAP`) before they are stamped instead.
+const REBIND_MS: u64 = 3_000;
+
+/// M4 §15.15: how long the tier-5 hint holds after the last relayed link to a contact device (a
+/// direct link clears it at once).
+const RELAY_HINT_MS: u64 = 7 * 86_400_000;
 
 /// A message that entered the graph this iteration, for the view rules in the commit.
 struct Arrived {
@@ -240,7 +291,8 @@ struct Pace {
 }
 
 enum IdOp {
-    Request(Vec<u8>),
+    /// A contact request, and the link its last fragment came on.
+    Request(Vec<u8>, Option<u64>),
     Bundle(Vec<u8>),
     PeerAck([u8; 32]),
     Control([u8; 32], u8, Vec<u8>),
@@ -462,6 +514,7 @@ impl Engine {
         }
         let read_receipts = setting_bool(&store, "read_receipts", true);
         let link_previews = setting_bool(&store, "link_previews", true);
+        let relay_hint = load_relay_hint(&store);
         self.live = Some(Live {
             store,
             account,
@@ -484,6 +537,22 @@ impl Engine {
             restore_until_ms: 0,
             reorder: BTreeMap::new(),
             last_order: HashMap::new(),
+            link_bind: HashMap::new(),
+            bound: BTreeMap::new(),
+            hinted: BTreeSet::new(),
+            must_stamp: BTreeSet::new(),
+            direct_rows: BTreeMap::new(),
+            link_node: HashMap::new(),
+            node_of: HashMap::new(),
+            lost_bound: HashMap::new(),
+            relay_hint,
+            stamping: BTreeSet::new(),
+            bindings_in: Vec::new(),
+            deliver_link: None,
+            mint_threads: match self.cfg.sim_cpu {
+                Some(c) => c.mint_threads.max(1),
+                None => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            },
             out: Vec::new(),
             arrivals: Vec::new(),
             extra_fx: Vec::new(),
@@ -595,13 +664,19 @@ impl Engine {
         }
         // own bundles: re-feed the committed ones, build the rest (crash recovery, §5.2)
         if let Some(live) = self.live.as_mut() {
-            type Row = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+            type Row = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
             let rows: Vec<Row> = {
-                let Ok(mut st) = live.store.conn().prepare("SELECT envelope, bundle, ack_secret_sealed FROM outbox WHERE bundle IS NOT NULL") else { return };
-                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+                let Ok(mut st) = live.store.conn().prepare("SELECT out_id, envelope, bundle, ack_secret_sealed FROM outbox WHERE bundle IS NOT NULL") else { return };
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|it| it.flatten().collect()).unwrap_or_default()
             };
-            for (env, b, ack) in rows {
+            for (row, env, b, ack) in rows {
                 let Some(b) = b.and_then(|b| Bundle::decode(&b).ok()) else { continue };
+                // M4 §15.15: a bundle sent without postage on a link of the previous run is built
+                // again (stamped: no link is bound at a start)
+                if hp_crypto::postage_bits(b.bundle_id(), b.postage_nonce()) < u32::from(POSTAGE_BITS_MSG) {
+                    let _ = live.store.conn().execute("UPDATE outbox SET bundle = NULL, bundle_id = NULL WHERE out_id = ?1", [row]);
+                    continue;
+                }
                 let ack = ack.and_then(|s| live.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
                 live.own_after.push((b, ack));
             }
@@ -702,6 +777,9 @@ impl Engine {
         }
         trace(format_args!("net: contacts announced {n_ann}, with address keys {n_aks}, with manifest {n_man}; devices {}", devs.len()));
         n.send(hp_net::node::NetCmd::SetContacts(devs));
+        // M4 §15.15: the tier-5 hint
+        let now = self.plat.clock.now_ms();
+        n.send(hp_net::node::NetCmd::SetRelayFirst(live.relay_hint.iter().filter(|(_, u)| **u > now).map(|(k, _)| *k).collect()));
         // M4 §6.2: invite knocks of open single-use invites and of single-use joins
         let mut knocks = Vec::new();
         let ids: Vec<i64> = live.store.conn().prepare("SELECT invite_id FROM invite WHERE state = 1 AND kind = 1").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
@@ -812,6 +890,14 @@ impl Engine {
                 self.net_sync();
                 self.net_poll();
             }
+            // M4 §15.15: the tier-5 hint (not traced or shown: it names a contact)
+            EngineInput::Net(hp_net::node::NetEvent::ContactPath { account, device_id, relayed }) => {
+                if let Some(live) = self.live.as_mut()
+                    && live.set_relay_hint((account, device_id), relayed, now)
+                {
+                    self.net_sync();
+                }
+            }
             EngineInput::Net(e) => {
                 trace(format_args!("net: {e:?}"));
                 // M4 §6.1 (anchor): the tags served for clients enter the router's interest
@@ -864,12 +950,17 @@ impl Engine {
             }
             EngineInput::Built(v) => {
                 if let Some(live) = self.live.as_mut() {
-                    for (row, b) in v {
+                    for (row, b, direct) in v {
                         live.stats_built += 1;
                         live.building.remove(&row);
-                        live.built_rows.push((row, b));
+                        live.built_rows.push((row, b, direct));
                     }
                     live.dirty = true;
+                }
+            }
+            EngineInput::Stamped(row, id, nonce) => {
+                if let Some(live) = self.live.as_mut() {
+                    live.stamped(row, id, nonce, now, &mut *self.plat.rng);
                 }
             }
             EngineInput::Preview(r) => match r {
@@ -890,11 +981,27 @@ impl Engine {
                 if kind != hp_link::LinkKind::Lan
                     && let Some(n) = &self.net
                 {
+                    if kind == hp_link::LinkKind::PeerRelay {
+                        n.send(hp_net::node::NetCmd::RelayedLink(id));
+                    }
                     n.send(hp_net::node::NetCmd::LinkUp { id, peer });
                 }
                 self.lan_links.insert(id);
+                // M4 §15.15: internet links only (contacts see each other's addresses through
+                // presence anyway; a radio neighbour learns nothing new)
+                if kind != hp_link::LinkKind::Lan {
+                    let v = |k: u8| -> [u8; 16] {
+                        let mut m = [0u8; 33];
+                        m[..32].copy_from_slice(&link_secret);
+                        m[32] = k;
+                        *hp_crypto::derive_key::<16>(&hp_crypto::labels::ROUTE_LINK_BINDING, &m).expose_secret()
+                    };
+                    live.link_bind.insert(id, (v(0), v(1)));
+                    live.link_node.insert(id, peer);
+                }
                 let outs = live.router.step(RIn::LinkUp { link: id, frame: FrameSize::M, link_secret, uplink: false, metered }, now, &mut *self.plat.rng);
                 live.handle_router(outs, now, &mut *self.plat.rng);
+                live.rebind_to(id, now, &mut *self.plat.rng);
                 let _ = self.ev.send(Event::LinkStateChanged { lan_links: self.lan_links.len() as u32 });
             }
             LinkEvent::Down { id, .. } => {
@@ -902,10 +1009,17 @@ impl Engine {
                     n.send(hp_net::node::NetCmd::LinkDown { id });
                 }
                 live.pace.remove(&id);
+                live.link_bind.remove(&id);
+                live.link_node.remove(&id);
+                let lost = live.bound.remove(&id);
                 if self.lan_links.remove(&id) {
                     let outs = live.router.step(RIn::LinkDown { link: id }, now, &mut *self.plat.rng);
                     live.handle_router(outs, now, &mut *self.plat.rng);
                     let _ = self.ev.send(Event::LinkStateChanged { lan_links: self.lan_links.len() as u32 });
+                }
+                if let Some(acc) = lost {
+                    live.lost_bound.insert(id, (acc, now));
+                    live.rebind(&acc, now, &mut *self.plat.rng);
                 }
             }
             LinkEvent::Stream { id, send, recv } => {
@@ -952,11 +1066,12 @@ impl Engine {
                 live.rotation_checked_ms = now;
                 rotated = live.rotate_keys(now, &mut *self.plat.rng);
                 // M4 §6.3: requests to re-send are rebuilt off the engine thread (the work)
+                let threads = live.mint_threads;
                 for r in live.due_resends(now) {
                     live.resending.insert(r.inviter);
                     let me = self.me.clone();
                     self.rt.spawn_blocking(move || {
-                        if let Ok((req, _)) = build_request(r.kind, r.invite_tag, r.work, r.setup) {
+                        if let Ok((req, _)) = build_request_on(r.kind, r.invite_tag, r.work, r.setup, threads) {
                             let _ = me.send(EngineInput::RequestBuilt(r.inviter, req, r.work));
                         }
                     });
@@ -972,6 +1087,8 @@ impl Engine {
         let Some(live) = self.live.as_mut() else { return };
         let outs = live.router.step(RIn::Tick, now, &mut *self.plat.rng);
         live.handle_router(outs, now, &mut *self.plat.rng);
+        self.stamp_later(now);
+        let Some(live) = self.live.as_mut() else { return };
         // M4 §6.1: every 2 s, the internet node learns this device's tags (to register with its
         // anchors and collect from holders) and the tags of own bundles no link takes (to seek)
         if let Some(n) = &self.net
@@ -1452,7 +1569,7 @@ impl Engine {
                     trace(format_args!("graph positions: {moved} of {} from index {} rewritten", ids.len(), ids.first().map(|x| x.0).unwrap_or(-1)));
                 }
             }
-            for (row, b) in &built {
+            for (row, b, _) in &built {
                 tx.execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], row])?;
             }
             for bid in &purged {
@@ -1500,9 +1617,16 @@ impl Engine {
             trace(format_args!("{} own bundles to the router", built.len()));
         }
         let nb = built.len();
-        for (row, b) in built {
+        for (row, b, direct) in built {
             let ack = live.row_ack(row);
-            let outs = live.router.step(RIn::Own { bundle: b, ack_secret: ack }, now, &mut *self.plat.rng);
+            let input = match direct {
+                Some(link) => {
+                    live.direct_rows.insert(row, (link, now));
+                    RIn::OwnDirect { bundle: b, ack_secret: ack, link }
+                }
+                None => RIn::Own { bundle: b, ack_secret: ack },
+            };
+            let outs = live.router.step(input, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
         }
         if nb > 0 {
@@ -1528,6 +1652,7 @@ impl Engine {
         }
         live.flush_frames(self.links.as_ref(), now);
         // identity work (its own transactions), then bundles to build
+        live.apply_bindings(now, &mut *self.plat.rng);
         let ops = std::mem::take(&mut live.identity);
         let mut refresh = false;
         for op in ops {
@@ -1543,6 +1668,51 @@ impl Engine {
         {
             let _ = self.me.send(EngineInput::Tick);
         }
+    }
+
+    /// M4 §15.15: own bundles sent without postage whose bound link went down, or that were not
+    /// acknowledged within `STAMP_LATER_MS`: their postage is minted off the engine thread, in
+    /// row order, and they are then routed as any own bundle.
+    fn stamp_later(&mut self, now: u64) {
+        let Some(live) = self.live.as_mut() else { return };
+        if live.direct_rows.is_empty() {
+            return;
+        }
+        let waiting = |l: &u64| live.lost_bound.get(l).is_some_and(|(_, t)| now < t + REBIND_MS);
+        let due: Vec<i64> = live.direct_rows.iter().filter(|(_, (l, at))| (!live.bound.contains_key(l) && !waiting(l)) || now >= at + STAMP_LATER_MS).map(|(r, _)| *r).collect();
+        live.lost_bound.retain(|_, (_, t)| now < *t + REBIND_MS);
+        let mut jobs = Vec::new();
+        for row in due {
+            live.direct_rows.remove(&row);
+            let stored: Option<Vec<u8>> = live.store.conn().query_row("SELECT bundle FROM outbox WHERE out_id = ?1", [row], |r| r.get(0)).ok().flatten();
+            // acknowledged (the row is gone) or stamped already: nothing to do
+            let Some(b) = stored.and_then(|v| Bundle::decode(&v).ok()) else { continue };
+            if !live.router.is_direct(b.bundle_id()) || !live.stamping.insert(row) {
+                continue;
+            }
+            jobs.push((row, *b.bundle_id()));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        trace(format_args!("stamping {} bundles sent without postage", jobs.len()));
+        let (threads, slowdown) = match self.cfg.sim_cpu {
+            Some(c) => (c.mint_threads.max(1), c.slowdown),
+            None => (std::thread::available_parallelism().map_or(1, |n| n.get()), 1.0),
+        };
+        let me = self.me.clone();
+        self.rt.spawn_blocking(move || {
+            for (row, id) in jobs {
+                let t = std::time::Instant::now();
+                let Ok(nonce) = hp_crypto::postage_mint_parallel(&id, POSTAGE_BITS_MSG, threads) else { continue };
+                if slowdown > 1.0 {
+                    std::thread::sleep(t.elapsed().mul_f64(slowdown - 1.0));
+                }
+                if me.send(EngineInput::Stamped(row, id, nonce)).is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     /// Outbox rows without a bundle: compute the address, mint postage off the engine thread.
@@ -1561,13 +1731,17 @@ impl Engine {
             let Ok(env) = <[u8; ENVELOPE_LEN]>::try_from(env.as_slice()) else { continue };
             let tag0 = match tag0.and_then(|t| <[u8; 8]>::try_from(t.as_slice()).ok()) {
                 Some(t) => Some(t),
-                None => to_acc.and_then(|a| <[u8; 32]>::try_from(a.as_slice()).ok()).and_then(|a| live.address(&a, to_dev.and_then(|d| <[u8; 16]>::try_from(d.as_slice()).ok()), now)),
+                None => to_acc.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok()).and_then(|a| live.address(&a, to_dev.and_then(|d| <[u8; 16]>::try_from(d.as_slice()).ok()), now)),
             };
             let Some(tag0) = tag0 else { continue };
             let ack = ack.and_then(|s| live.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
             let expiry = if expiry > 0 { expiry as u64 } else { created as u64 + outbound::LIFETIME_MS };
+            // M4 §15.15: to a contact with a bound link, without postage, on that link only (the
+            // link bindings themselves are always stamped)
+            let stamp = live.must_stamp.remove(&h16(&env));
+            let direct = if stamp { None } else { to_acc.as_deref().and_then(|a| live.bound.iter().find(|(_, p)| p.as_slice() == a).map(|(l, _)| *l)) };
             live.building.insert(row);
-            jobs.push((row, env, tag0, ack, expiry));
+            jobs.push((row, env, tag0, ack, expiry, direct));
         }
         if jobs.is_empty() {
             return;
@@ -1586,9 +1760,10 @@ impl Engine {
         let me = self.me.clone();
         self.rt.spawn_blocking(move || {
             let mut rng = hp_link::rng::OsRng;
-            for (row, env, tag0, ack, expiry) in jobs {
+            for (row, env, tag0, ack, expiry, direct) in jobs {
                 let t = std::time::Instant::now();
-                let out: Vec<(i64, Bundle)> = outbound::build(&env, tag0, ack.as_ref(), expiry, POSTAGE_BITS_MSG, threads, &mut rng).map(|b| (row, b)).into_iter().collect();
+                let bits = if direct.is_some() { 0 } else { POSTAGE_BITS_MSG };
+                let out: Vec<(i64, Bundle, Option<u64>)> = outbound::build(&env, tag0, ack.as_ref(), expiry, bits, threads, &mut rng).map(|b| (row, b, direct)).into_iter().collect();
                 if slowdown > 1.0 {
                     std::thread::sleep(t.elapsed().mul_f64(slowdown - 1.0));
                 }
@@ -1598,6 +1773,61 @@ impl Engine {
             }
         });
     }
+}
+
+/// A link binding received in a session (M4 §15.15): the contact, whether it is an answer, the
+/// value, and the link the bundle came on.
+type BindingIn = ([u8; 32], bool, [u8; 16], Option<u64>);
+
+/// M4 §15.15: the tier-5 hint from the settings table: `account (32) ‖ device (16) ‖ until_ms
+/// (8, big-endian)` per contact device.
+fn load_relay_hint(store: &Store) -> RelayHints {
+    let v: Vec<u8> = store.conn().query_row("SELECT value FROM settings WHERE key = 'relay_hint'", [], |r| r.get(0)).unwrap_or_default();
+    decode_relay_hint(&v)
+}
+
+/// The tier-5 hints, one row per contact device.
+type RelayHints = BTreeMap<([u8; 32], [u8; 16]), u64>;
+
+/// M4 §15.15: one report of a link to a contact device. A relayed link sets its hint until
+/// `now + RELAY_HINT_MS`, a direct one clears it, and lapsed hints are dropped. Returns whether the
+/// set of hinted devices changed, and whether the rows changed (to be written back).
+fn apply_relay_hint(h: &mut RelayHints, key: ([u8; 32], [u8; 16]), relayed: bool, now: u64) -> (bool, bool) {
+    // every row counts, lapsed or not, so a lapse also updates `hp-net`'s set
+    let before: BTreeSet<([u8; 32], [u8; 16])> = h.keys().copied().collect();
+    let n = h.len();
+    h.retain(|_, u| *u > now);
+    let mut dirty = h.len() != n;
+    if relayed {
+        h.insert(key, now + RELAY_HINT_MS);
+        dirty = true;
+    } else if h.remove(&key).is_some() {
+        dirty = true;
+    }
+    (before != h.keys().copied().collect::<BTreeSet<_>>(), dirty)
+}
+
+fn encode_relay_hint(h: &RelayHints) -> Vec<u8> {
+    let mut v = Vec::with_capacity(h.len() * 56);
+    for ((a, d), u) in h {
+        v.extend_from_slice(a);
+        v.extend_from_slice(d);
+        v.extend_from_slice(&u.to_be_bytes());
+    }
+    v
+}
+
+/// Rows of 56 bytes; a partial last row (a damaged value) is ignored.
+fn decode_relay_hint(v: &[u8]) -> RelayHints {
+    let (rows, _) = v.as_chunks::<56>();
+    rows.iter()
+        .filter_map(|c| {
+            let a = <[u8; 32]>::try_from(c.get(..32)?).ok()?;
+            let d = <[u8; 16]>::try_from(c.get(32..48)?).ok()?;
+            let u = u64::from_be_bytes(<[u8; 8]>::try_from(c.get(48..56)?).ok()?);
+            Some(((a, d), u))
+        })
+        .collect()
 }
 
 fn setting_bool(store: &Store, key: &str, default: bool) -> bool {
@@ -1743,6 +1973,160 @@ impl Live {
         }
     }
 
+    /// M4 §15.15: sends `peer` the offer or the answer value of link `l` (once per contact, link
+    /// and kind; internet links only), in session `sid` if given (an inviter's, before the
+    /// requester's manifest is known), else to the contact's devices. Always stamped: the receiver
+    /// has no bound link to take it on until it has read one.
+    fn send_link_binding(&mut self, peer: &[u8; 32], sid: Option<[u8; 16]>, l: u64, answer: bool, now: u64, rng: &mut dyn CryptoRng) {
+        let Some((offer, ans)) = self.link_bind.get(&l).copied() else { return };
+        if self.hinted.contains(&(*peer, l, answer)) {
+            return;
+        }
+        let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
+        let value = if answer { ans } else { offer };
+        let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: now, parents, payload: [&[u8::from(answer)][..], &value[..]].concat() };
+        let evs = match sid {
+            Some(s) => self.dev.send_in_session(&s, &c, now, rng),
+            None => self.dev.send_content(peer, &c, now, rng),
+        };
+        let Ok(evs) = evs else { return };
+        self.hinted.insert((*peer, l, answer));
+        let first = self.out.len();
+        self.emit_rows(peer, evs, now);
+        let n = self.out.len() - first;
+        for r in &self.out[first..] {
+            self.must_stamp.insert(h16(&r.envelope));
+        }
+        trace(format_args!("link binding sent ({n} envelopes)"));
+    }
+
+    /// Whether `peer` is in a first contact with this device: the inviter of a join not yet done,
+    /// or a provisional contact (an accepted request whose manifest has not confirmed it).
+    fn in_first_contact(&self, peer: &[u8; 32]) -> bool {
+        let c = self.store.conn();
+        c.query_row("SELECT 1 FROM joining WHERE inviter_account = ?1 AND state < 4", [&peer[..]], |_| Ok(())).is_ok()
+            || c.query_row("SELECT 1 FROM contact WHERE account_id = ?1 AND provisional != 0", [&peer[..]], |_| Ok(())).is_ok()
+    }
+
+    /// M4 §15.15: the link bindings received this iteration. A contact that names a binding value
+    /// of one of this device's links holds that link's secret, so it is that link's other end (the
+    /// session authenticated the contact). In a first contact, an offer that matches is answered
+    /// with the same link's answer value (which the offer did not reveal); one that matches no
+    /// link (it came through a relay, or that link closed) is met with an offer of the link the
+    /// contact's message came on.
+    fn apply_bindings(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let ins = std::mem::take(&mut self.bindings_in);
+        if ins.is_empty() {
+            return;
+        }
+        let mut changed = Vec::new();
+        for (peer, answer, value, arrived) in ins {
+            let hit = self.link_bind.iter().find(|(_, (o, a))| bool::from(if answer { a.ct_eq(&value) } else { o.ct_eq(&value) })).map(|(l, _)| *l);
+            if let Some(l) = hit
+                && self.bound.insert(l, peer) != Some(peer)
+            {
+                if let Some(n) = self.link_node.get(&l).copied() {
+                    self.node_of.insert(peer, n);
+                }
+                changed.push(peer);
+                trace(format_args!("link bound to a contact ({})", if answer { "answer" } else { "offer" }));
+            }
+            if answer || !self.in_first_contact(&peer) {
+                continue;
+            }
+            match (hit, arrived) {
+                (Some(l), _) => self.send_link_binding(&peer, None, l, true, now, rng),
+                (None, Some(a)) => self.send_link_binding(&peer, None, a, false, now, rng),
+                (None, None) => {}
+            }
+        }
+        if !changed.is_empty() {
+            let outs = self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng);
+            self.handle_router(outs, now, rng);
+            for acc in changed {
+                self.repoint(&acc, now, rng);
+            }
+        }
+    }
+
+    /// M4 §15.15: a bound link of contact `acc` went down. Its direct rows go to another bound
+    /// link of `acc` if there is one. Otherwise, in a first contact, each other link to the same
+    /// device (crossing dials leave a newer one) is offered for binding, and the rows wait up to
+    /// `REBIND_MS`; with no such link they are stamped at once.
+    fn rebind(&mut self, acc: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
+        if self.bound.values().any(|a| a == acc) {
+            self.repoint(acc, now, rng);
+            return;
+        }
+        let node = self.node_of.get(acc).copied();
+        let cands: Vec<u64> = self.link_node.iter().filter(|(_, k)| Some(**k) == node).map(|(l, _)| *l).collect();
+        if cands.is_empty() || !self.in_first_contact(acc) {
+            self.lost_bound.retain(|_, (a, _)| a != acc);
+            return;
+        }
+        for l in cands {
+            self.send_link_binding(acc, None, l, false, now, rng);
+        }
+    }
+
+    /// M4 §15.15: a new internet link `l`: if it goes to the device of a contact in a first
+    /// contact whose bound link was lost, its binding is offered.
+    fn rebind_to(&mut self, l: u64, now: u64, rng: &mut dyn CryptoRng) {
+        let Some(n) = self.link_node.get(&l).copied() else { return };
+        let accs: BTreeSet<[u8; 32]> = self.lost_bound.values().map(|(a, _)| *a).filter(|a| self.node_of.get(a) == Some(&n) && !self.bound.values().any(|b| b == a)).collect();
+        for a in accs {
+            if self.in_first_contact(&a) {
+                self.send_link_binding(&a, None, l, false, now, rng);
+            }
+        }
+    }
+
+    /// M4 §15.15: the tier-5 hint. A relayed link to a contact device sets it for
+    /// `RELAY_HINT_MS`; a direct one clears it. Returns whether the set of hinted devices changed.
+    fn set_relay_hint(&mut self, key: ([u8; 32], [u8; 16]), relayed: bool, now: u64) -> bool {
+        let (hinted_changed, dirty) = apply_relay_hint(&mut self.relay_hint, key, relayed, now);
+        if dirty {
+            let v = encode_relay_hint(&self.relay_hint);
+            let _ = self.store.transaction(|tx, _| Ok(tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('relay_hint', ?1)", params![v])?));
+        }
+        hinted_changed
+    }
+
+    /// M4 §15.15: `acc` has a bound link: the direct rows of its lost links go on it.
+    fn repoint(&mut self, acc: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
+        let Some(to) = self.bound.iter().find(|(_, a)| *a == acc).map(|(l, _)| *l) else { return };
+        let lost: Vec<u64> = self.lost_bound.iter().filter(|(_, (a, _))| a == acc).map(|(l, _)| *l).collect();
+        for from in lost {
+            self.lost_bound.remove(&from);
+            let mut n = 0;
+            for (l, _) in self.direct_rows.values_mut() {
+                if *l == from {
+                    *l = to;
+                    n += 1;
+                }
+            }
+            let outs = self.router.step(RIn::Repoint { from, to }, now, rng);
+            self.handle_router(outs, now, rng);
+            trace(format_args!("{n} bundles sent without postage moved to a replacement link"));
+        }
+    }
+
+    /// M4 §15.15: the postage minted later for outbox row `row`: the router routes the bundle as
+    /// any own bundle from now on, and the stored bundle carries the nonce.
+    fn stamped(&mut self, row: i64, id: [u8; 16], nonce: [u8; 8], now: u64, rng: &mut dyn CryptoRng) {
+        self.stamping.remove(&row);
+        let stored: Option<Vec<u8>> = self.store.conn().query_row("SELECT bundle FROM outbox WHERE out_id = ?1", [row], |r| r.get(0)).ok().flatten();
+        let Some(mut b) = stored.and_then(|v| Bundle::decode(&v).ok()) else { return };
+        if b.bundle_id() != &id {
+            return;
+        }
+        b.set_postage_nonce(nonce);
+        let _ = self.store.conn().execute("UPDATE outbox SET bundle = ?1 WHERE out_id = ?2", params![b.encode().to_vec(), row]);
+        let outs = self.router.step(RIn::Stamp { bundle_id: id, nonce }, now, rng);
+        self.handle_router(outs, now, rng);
+        self.dirty = true;
+    }
+
     fn row_ack(&self, row: i64) -> Option<[u8; 16]> {
         let (env, s): (Vec<u8>, Option<Vec<u8>>) = self.store.conn().query_row("SELECT envelope, ack_secret_sealed FROM outbox WHERE out_id = ?1", [row], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
         let s = s?;
@@ -1755,6 +2139,12 @@ impl Live {
         let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
         let c = ContentObject { ctype: ct, sent_ms: now, parents, payload };
         let evs = self.dev.send_content(peer, &c, now, rng).ok()?;
+        self.emit_rows(peer, evs, now)
+    }
+
+    /// The session's events of a send to `peer`: its envelopes become outbox rows of this
+    /// iteration, its message an arrival.
+    fn emit_rows(&mut self, peer: &[u8; 32], evs: Vec<SEv>, now: u64) -> Option<[u8; 8]> {
         self.dirty = true;
         let conv = conv_of(peer);
         let mut mid = None;
@@ -1850,12 +2240,21 @@ impl Live {
                 ROut::Frame { link, plaintext } => self.frames.push((link, plaintext)),
                 ROut::ToSession { envelope, bundle_id, .. } => {
                     trace(format_args!("bundle to the session layer"));
-                    if let Some(l) = self.recv_link.remove(&bundle_id)
+                    let rl = self.recv_link.remove(&bundle_id);
+                    if let Some(l) = rl
                         && !self.anchor_links.is_empty()
                         && !self.anchor_links.contains(&l)
                     {
                         self.own_off_anchor += 1;
                     }
+                    // M4 §15.15: without postage, only a session's messages and content chunks;
+                    // never a setup, a contact request or an invite bundle (those stay minted)
+                    if self.router.is_unstamped(&bundle_id) && !matches!(Envelope::decode(&envelope[..]), Ok(Envelope::Ratchet(_)) | Ok(Envelope::Chunk(_))) {
+                        trace(format_args!("unstamped bundle refused: not a session message"));
+                        self.no_ack_after.push((bundle_id, false));
+                        continue;
+                    }
+                    self.deliver_link = rl;
                     let tag = self.next_tag;
                     self.next_tag += 1;
                     self.tag_bundle.insert(tag, bundle_id);
@@ -1873,6 +2272,7 @@ impl Live {
                     }
                     // events go to the API through the commit's effects; typing uses no channel
                     self.pending_session(evs, now);
+                    self.deliver_link = None;
                 }
                 ROut::Event(RouteEvent::Transfer { bundle_id, link, .. }) => {
                     self.carried.push(bundle_id);
@@ -1914,6 +2314,13 @@ impl Live {
                     let c = conv_of(&conv);
                     let pos = self.dev.graphs.get(&conv).map(|g| g.order().iter().position(|x| *x == id).unwrap_or(0) as i64).unwrap_or(0);
                     self.reorder.entry(conv).or_default().push(id);
+                    // M4 §15.15: a contact's link binding (applied after the commit)
+                    if obj.ctype == ctype::LINK_BINDING {
+                        if let Ok(hp_wire::session::Content::LinkBinding { answer, value }) = hp_wire::session::Content::parse(&obj) {
+                            self.bindings_in.push((sender, answer, value, self.deliver_link));
+                        }
+                        continue;
+                    }
                     if obj.ctype >= ctype::MANIFEST {
                         self.identity.push(IdOp::Control(conv, obj.ctype, obj.payload.clone()));
                         continue;
@@ -1934,7 +2341,7 @@ impl Live {
                         self.acks_after.push((*b, ack));
                     }
                 }
-                SEv::ContactRequest { request } => self.identity.push(IdOp::Request(request)),
+                SEv::ContactRequest { request } => self.identity.push(IdOp::Request(request, self.deliver_link)),
                 SEv::InviteBundle { sealed } => self.identity.push(IdOp::Bundle(sealed)),
                 SEv::PeerAck { account, .. } => self.identity.push(IdOp::PeerAck(account)),
                 SEv::Ephemeral { account, content, .. } => {
@@ -1989,9 +2396,11 @@ impl Live {
         for (link, p) in self.pace.iter_mut() {
             p.tokens = (p.tokens + now.saturating_sub(p.at_ms) as f64 * rate / 1000.0).min(burst);
             p.at_ms = now;
+            // M4 §15.15: a bound link's receiver takes no tokens from it
+            let free = self.bound.contains_key(link);
             while let Some(front) = p.queue.front() {
                 let bundles = match Frame::decode(FrameSize::M, front) {
-                    Ok(Frame::Bundles(_, b)) => 1.0 + f64::from(u8::from(b.is_some())),
+                    Ok(Frame::Bundles(_, b)) if !free => 1.0 + f64::from(u8::from(b.is_some())),
                     _ => 0.0,
                 };
                 if bundles > p.tokens {
@@ -2124,14 +2533,14 @@ impl Live {
         trace(format_args!(
             "identity op {}",
             match &op {
-                IdOp::Request(_) => "request".to_string(),
+                IdOp::Request(..) => "request".to_string(),
                 IdOp::Bundle(_) => "invite bundle".to_string(),
                 IdOp::PeerAck(_) => "peer ack".to_string(),
                 IdOp::Control(_, c, _) => format!("control {c:#04x}"),
             }
         ));
         match op {
-            IdOp::Request(bytes) => {
+            IdOp::Request(bytes, req_link) => {
                 let mut orng = hp_link::rng::OsRng;
                 let mut opener = InviteOpener { now_ms: now, rng: &mut orng };
                 let r = account::process_request(&mut self.store, &self.account, &bytes, &mut opener, now, rng);
@@ -2158,6 +2567,11 @@ impl Live {
                                 tx.execute("INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, ?3)", params![&requester_id[..], &reply[..], (now + 7 * 86_400_000) as i64])?;
                                 Ok(())
                             });
+                            // M4 §15.15: the binding of the link the request came on, ahead of the
+                            // ack, so the joiner knows it before it sends its identity
+                            if let Some(l) = req_link {
+                                self.send_link_binding(&requester_id, Some(session_id), l, false, now, rng);
+                            }
                             if let Ok(env) = <[u8; ENVELOPE_LEN]>::try_from(ack.as_slice()) {
                                 let mut r = OutRow::bare(env);
                                 r.tag0 = Some(reply);
@@ -2268,7 +2682,9 @@ impl Live {
         let Ok(keys) = Account::load(&self.store) else { return };
         let Ok((sess, setup_bytes, setup_secret)) = setup::initiate_full(&self.account.account_id, &self.account.device.device_id, &keys.device.dik, &to, None, now, rng, &mut NoTrace) else { return };
         let w = if reusable { b.min_work } else { 0 };
-        let Ok((req, _)) = build_request(link.kind, sec.invite_tag, w, setup_bytes.clone()) else { return };
+        // M4 §15.15: its postage on every mint thread (the same nonce; on the engine thread, whose
+        // time the old-phone model stretches like any engine work)
+        let Ok((req, _)) = build_request_on(link.kind, sec.invite_tag, w, setup_bytes.clone(), self.mint_threads) else { return };
         // M4 §6.3: kept for the re-send schedule (`due_resends`)
         let sealed = self.store.sealer().seal(rng, "joining", "setup_secret_sealed", &link.account_id, setup_secret.expose_secret());
         if let Ok(sealed) = sealed {
@@ -2403,6 +2819,42 @@ mod order_tests {
         assert_eq!(first_changed(Some(&prev), &[id(1), id(2), id(3), id(8), id(9)]), 2);
         // nothing known: everything
         assert_eq!(first_changed(None, &[id(1)]), 0);
+    }
+}
+
+#[cfg(test)]
+mod relay_hint_tests {
+    use super::{apply_relay_hint, decode_relay_hint, encode_relay_hint, RelayHints, RELAY_HINT_MS};
+
+    /// The tier-5 hint (spec §15.15 decision 7): set by a relayed link for 7 days, cleared by a
+    /// direct one, dropped when it lapses, and kept across a restart as 56-byte rows.
+    #[test]
+    fn a_relayed_link_sets_the_hint_a_direct_one_clears_it_and_it_lapses() {
+        let a = ([1u8; 32], [1u8; 16]);
+        let b = ([2u8; 32], [2u8; 16]);
+        let mut h = RelayHints::new();
+        // a direct link to an unhinted device changes nothing and writes nothing
+        assert_eq!(apply_relay_hint(&mut h, a, false, 1_000), (false, false));
+        // a relayed link sets it
+        assert_eq!(apply_relay_hint(&mut h, a, true, 1_000), (true, true));
+        assert_eq!(h.get(&a), Some(&(1_000 + RELAY_HINT_MS)));
+        // a second relayed link renews it without changing the hinted set
+        assert_eq!(apply_relay_hint(&mut h, a, true, 2_000), (false, true));
+        assert_eq!(h.get(&a), Some(&(2_000 + RELAY_HINT_MS)));
+        assert_eq!(apply_relay_hint(&mut h, b, true, 3_000), (true, true));
+        // round trip through the stored form; a partial row is ignored
+        let mut v = encode_relay_hint(&h);
+        assert_eq!(v.len(), 2 * 56);
+        assert_eq!(decode_relay_hint(&v), h);
+        v.extend_from_slice(&[9; 20]);
+        assert_eq!(decode_relay_hint(&v), h);
+        assert!(decode_relay_hint(&[]).is_empty());
+        // a direct link clears it
+        assert_eq!(apply_relay_hint(&mut h, b, false, 4_000), (true, true));
+        assert!(!h.contains_key(&b));
+        // after 7 days it lapses: the next report drops it
+        assert_eq!(apply_relay_hint(&mut h, b, false, 2_000 + RELAY_HINT_MS), (true, true));
+        assert!(h.is_empty());
     }
 }
 
