@@ -566,7 +566,7 @@ For each bundle a carrier holds, on meeting neighbour N (exact decision order, c
 **Budgets and abuse control.**
 
 - Relay store: 200 MB, evict by (priority, remaining lifetime, postage bits). Per-neighbour token bucket. How much a device carries follows the contribution policy of §7.4; there is no user switch.
-- **Postage**: `BLAKE3(bundle_id ‖ nonce)` must have at least 22 leading zero bits for message-kind bundles (about 0.3 s on a phone; 18 bits measured at 18 ms) and 16 for symbol bundles (about 5 ms); more bits buy higher eviction priority. Bundles arriving over an authenticated contact session need none.
+- **Postage**: `BLAKE3(bundle_id ‖ nonce)` must have at least 22 leading zero bits for message-kind bundles (about 0.3 s on a phone; 18 bits measured at 18 ms) and 16 for symbol bundles (about 5 ms); more bits buy higher eviction priority. Bundles arriving over an authenticated contact session need none (M4 spec §15.15: a link counts as authenticated once the contact has named, inside the end-to-end session, a value derived from that link's secret; such bundles stay on that link and are stamped later if not acknowledged within 20 s or if the link goes down; provisional, for orch).
 - Random forwarding delay 0.2–2 s and shuffled transmit order per contact event (§9.1).
 
 ### 8.5 Live paths on the local mesh
