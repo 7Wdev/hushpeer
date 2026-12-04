@@ -531,6 +531,33 @@ impl Device {
         Ok(ev)
     }
 
+    /// M4 §15.15: content object `c` inline in session `sid` only, without the fan-out to the peer
+    /// account's known devices (an inviter's link binding goes to the requester's device before
+    /// its manifest, and so its device list, has arrived). Stored in the graph as `send_content`
+    /// does.
+    pub fn send_in_session(&mut self, sid: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let Some(i) = self.sessions.iter().position(|s| &s.id == sid && s.status != Status::Retired && s.ec.cks.is_some()) else { return Err(SessionError::CannotSend) };
+        let bytes = c.encode()?;
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Inline(bytes.clone()) }.encode()?;
+        if !self.sessions[i].fits(dm.len()) {
+            return Err(SessionError::TooLarge);
+        }
+        let (to_account, dev) = (self.sessions[i].peer_account, self.sessions[i].peer_device);
+        let mut ev = Vec::new();
+        let id = message_id(&self.account, &self.device_id, &bytes);
+        let node = Node { sent_ms: c.sent_ms, parents: c.parents.clone(), sender_account: self.account, sender_device: self.device_id, content: bytes.clone() };
+        if self.graphs.entry(to_account).or_default().add(id, node.clone()) {
+            self.changed.insert(to_account);
+            self.rows.push(RowChange::Message { conv: to_account, id, node });
+        }
+        ev.push(Event::Msg { conv: to_account, id, content: bytes });
+        let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
+        ev.push(Event::Emit { envelope: env, to: Some(dev) });
+        ev.push(Event::Ack { tag: None, ack });
+        self.reindex(*sid);
+        Ok(ev)
+    }
+
     /// An ephemeral content object (typing, M3 V6) to the peer account's devices that have an
     /// active session: one ratchet envelope each, nothing stored in the graph. The caller sends the
     /// envelopes on direct links only, never as bundles.
