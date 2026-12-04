@@ -53,7 +53,6 @@ Last updated: 2026-12-04, stand-in session on the friend's PC (M4 latency pass p
     - knock: met, except with a slow joiner (3.9–4.1 s p50), which is the test-timing effect of §15.14;
     - first contact: met at PC speed (1.4–3.9 s p50) and on the flagship (3.3 s p50, 6.9 s worst). Missed on the budget profile (6.4–8.2 s p50) and the old profile (9.6–10.7 s p50), down from 18–47 s in part 6. The time left is the minted request plus wide-area paths. The owner's options are in §15.15 ("Not met").
   - **Open for orch:**
-    - the phone's speed with the new minter (needs the S24 over adb);
     - fuzz target `postage_search` (WSL or Linux);
     - one stall in about 70 budget first-contact runs: neither phone had a link 5 s after a crossing dial, with no relay in the test world. It was not reproduced in 48 traced runs; the trace is in §15.15;
     - a second stall, untraced: the relayed pair's first contact on the flagship profile did not complete within 180 s, once in about 70 relayed first contacts. It did not recur in 11 traced runs;
@@ -64,7 +63,8 @@ Last updated: 2026-12-04, stand-in session on the friend's PC (M4 latency pass p
     - the early circuit stream changes the order of the relay protocol: a relay without it drops a stream that comes before its `RelayOpen`. The wire format is unchanged and nothing has shipped, so there is no version bump;
     - the reusable invite's Argon2 puzzle, which could use several cores with the same result (not done);
     - a confirmation screen that mints while the user reads, which is a product decision (not built).
-  - **Next:** when the phone is back, measure the new minter on the S24 over adb (`spikes/mint-calib`, `docs/spikes/mint-calib.md`). Orch reviews Decisions 1–9 and the fixes in §15.15, which are all provisional.
+  - **Phone measurement done (2026-12-04):** the new minter on the S24 Ultra mints the 41-bundle burst in 1.90 s (was 2.57 s), and the model's flagship profile gives 1.94 s, so the model holds (`docs/spikes/mint-calib.md`). With the request minted, first contact cannot reach 5 s on the old profile (the request alone is 6.2–6.6 s there) or, in practice, on the budget profile (3.9–4.3 s); §15.15 "Not met" has the arithmetic.
+  - **Next:** the owner decides on first contact for older phones and on the knock test's timing (§15.15 "Not met"). Orch reviews Decisions 1–9 and the fixes in §15.15, which are all provisional.
 - **Test runner note (Windows):** PowerShell's `Start-Process -Wait` also waits for processes cargo leaves behind, which made each test step take ~15 min; wait on the cargo process alone (`$p.WaitForExit()`).
 - **Open for orch:** a cap on re-sends to a revoked reusable link (spec §15.7 "Not done"); the provisional choices in spec §15.5 and §15.8 (week numbering, two-step recovery tag); whether the engine should cache the backup keys sealed instead of deriving them from the root seed (user authentication) at each start.
 - **Friend test Phase 2:** run 1 did not count (orch's side had died); run 2 waits for orch to restart `run-owner.ps1` and send the owner a fresh link privately (issue #1).
