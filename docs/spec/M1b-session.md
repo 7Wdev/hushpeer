@@ -796,6 +796,7 @@ Overhead is `13 + 8 × parent_count` bytes.
 | `0x11` | Prekey record | 4 619 B | M1a §5.4 |
 | `0x12` | Address key set | 278 B (M1a §8.4) | M1a §8.4 |
 | `0x13` | Stale version | `version u64` | M1a §0.4 (C5): rebuild with `max + 1`. **Sent** (C8) by a device that receives a manifest for an account with a lower version than the one it stores: it answers the sending device with the stored version, at most once per day per sending device. |
+| `0x14` | Link binding | `kind u8 (0 offer, 1 answer) ‖ value 16` | M4 spec §15.15 (added by the M4 latency pass, provisional for orch): a control type, never shown; another kind or length is rejected |
 
 - Forwarding is a new Text (or media) message.
 - Typing indicators are never content; they go on live flows only (M3).

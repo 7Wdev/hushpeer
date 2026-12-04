@@ -163,3 +163,20 @@ fn content_object_vector_and_parse() {
     let bad_utf8 = ContentObject { ctype: ctype::TEXT, sent_ms: 1, parents: vec![], payload: vec![0xFF, 0xFE] };
     assert!(Content::parse(&bad_utf8).is_err());
 }
+
+/// M4 §15.15: a link binding is a kind (0 offer, 1 answer) and 16 bytes.
+#[test]
+fn link_binding_round_trip_and_length() {
+    for kind in [0u8, 1] {
+        let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 1_764_000_000_123, parents: vec![pat(14)], payload: [&[kind][..], &pat::<16>(30)[..]].concat() };
+        let b = c.encode().unwrap();
+        golden(if kind == 0 { "content_link_offer" } else { "content_link_answer" }, &b);
+        assert_eq!(b.len(), 13 + 8 + 17);
+        assert_eq!(ContentObject::decode(&b).unwrap(), c);
+        assert_eq!(Content::parse(&c).unwrap(), Content::LinkBinding { answer: kind == 1, value: pat(30) });
+    }
+    for p in [vec![], vec![0; 16], vec![0; 18], [&[2u8][..], &[7; 16][..]].concat()] {
+        let bad = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 1, parents: vec![], payload: p.clone() };
+        assert!(Content::parse(&bad).is_err(), "{p:?}");
+    }
+}
