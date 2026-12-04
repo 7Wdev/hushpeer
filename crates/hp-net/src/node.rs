@@ -80,6 +80,18 @@ const KNOCK_INITIAL_EVERY: Duration = Duration::from_millis(500);
 /// 2 s target. A direct link that comes up later still replaces the relayed one (`hp-link`:
 /// direct beats relayed), so starting early costs a circuit at the anchor, not the direct path.
 const RELAY_GRACE: Duration = Duration::from_secs(1);
+/// How long an initiator waits for an answer to its `RelayOpen` (accept or close) before it gives
+/// the circuit up and asks again, and how many times it asks per tier-5 attempt (M4 §15.15,
+/// stand-in 2026-12-03; provisional for orch). The request can be lost with the link it went on;
+/// before this, an unanswered circuit stayed pending and tier 5 was never tried again for that
+/// contact until a restart.
+const CIRCUIT_RETRY: Duration = Duration::from_secs(3);
+const CIRCUIT_TRIES: u8 = 3;
+/// Relay: a circuit stream that comes before its `RelayOpen` (the initiator sends both at once,
+/// M4 §15.15) is held this long, at most `EARLY_STREAMS_PER_LINK` per link, then dropped
+/// (implementation constants, not HLD §17).
+const EARLY_STREAM_HOLD: Duration = Duration::from_secs(5);
+const EARLY_STREAMS_PER_LINK: usize = 4;
 
 /// Interval of the target's punch datagrams during `PUNCH_WINDOW`.
 const PUNCH_EVERY: Duration = Duration::from_millis(200);
@@ -140,6 +152,12 @@ pub enum NetCmd {
     SetOwn(Own),
     LinkUp { id: LinkId, peer: NodeId },
     LinkDown { id: LinkId },
+    /// The link `id`, reported up next, is a relayed leg (tier 5). M4 §15.15: the node then tells
+    /// the app which contact device it reaches (`NetEvent::ContactPath`).
+    RelayedLink(LinkId),
+    /// M4 §15.15 (provisional for orch): the contact devices whose last link was relayed. Their
+    /// tier 5 starts together with the knock dial instead of `RELAY_GRACE` after it.
+    SetRelayFirst(Vec<([u8; 32], [u8; 16])>),
     /// A link-control frame body on the net channel (first byte `CHANNEL_NET`), from link `link`.
     NetFrame { link: LinkId, body: Vec<u8> },
     /// An extra stream the peer opened on link `link` (a relayed circuit, §4.6).
@@ -225,6 +243,9 @@ pub enum NetEvent {
     /// A link to a contact device is up as the engine sees it (after the link manager settled any
     /// crossing dials); the latency tests measure to this.
     ContactLinked,
+    /// M4 §15.15: a link to this contact device came up, relayed (tier 5) or direct. The app keeps
+    /// the last kind per contact (the tier-5 hint, `NetCmd::SetRelayFirst`).
+    ContactPath { account: [u8; 32], device_id: [u8; 16], relayed: bool },
     /// Tier 5: a relayed circuit was requested (initiator), offered (target), or joined (relay).
     RelayOpened,
     RelayIncoming,
@@ -305,6 +326,11 @@ enum Internal {
     Remote(NodeId, SocketAddr),
     /// Tier 5 is due for a contact (the knock/punch did not link within `RELAY_GRACE`).
     RelayDue([u8; 32], [u8; 16]),
+    /// `CIRCUIT_RETRY` after a `RelayOpen`: the contact, the circuit, and the next try's number.
+    RelayRetry(DevKey, u32, u8),
+    /// A dial to a tag holder ended: its address and, if it connected, its `node_key` (sent
+    /// before the link is attached, as `RelayDialed`).
+    HolderDialDone(SocketAddrV4, Option<NodeId>),
     /// Relay: a circuit stream with its header read.
     CircuitStream(u32, LinkId, quinn::SendStream, quinn::RecvStream),
     /// An end-to-end endpoint of a relayed leg, kept while the node runs.
@@ -319,6 +345,13 @@ struct RelayCircuit {
     b: LinkId,
     a_stream: Option<(quinn::SendStream, quinn::RecvStream)>,
     b_stream: Option<(quinn::SendStream, quinn::RecvStream)>,
+}
+
+/// Relay: a circuit stream whose `RelayOpen` has not come yet (§15.15).
+struct EarlyStream {
+    link: LinkId,
+    stream: (quinn::SendStream, quinn::RecvStream),
+    until_ms: u64,
 }
 
 /// The net-channel state of one internet link.
@@ -432,7 +465,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), invite_dht: Vec::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -489,6 +522,16 @@ struct Actor<D: DhtApi> {
     circuits: HashMap<u32, RelayCircuit>,
     /// Initiator: circuits it opened, by id: the contact and its expected `node_key`.
     my_circuits: HashMap<u32, (DevKey, NodeId)>,
+    /// Initiator: contacts whose accepted circuit is running its end-to-end handshake.
+    circuit_dialing: std::collections::HashSet<DevKey>,
+    /// Initiator: circuits whose stream went with their `RelayOpen` (§15.15), by contact: the
+    /// circuit, its anchor link, and its dial (ended if the circuit is closed or given up first).
+    early_dials: HashMap<DevKey, (u32, LinkId, tokio::task::AbortHandle)>,
+    /// Relay: circuit streams that came before their `RelayOpen`, by circuit.
+    early_streams: HashMap<u32, EarlyStream>,
+    /// Dials to tag holders under way, and whether the anchor search wants that address too
+    /// (it then waits for this dial instead of dialing again; §15.15).
+    holder_dialing: HashMap<SocketAddrV4, bool>,
     /// End-to-end endpoints of relayed legs (kept while the node runs).
     circuit_nodes: Vec<Arc<QuicNode>>,
     /// Client: own tags to register and collect.
@@ -506,6 +549,10 @@ struct Actor<D: DhtApi> {
     fetch_sought: HashMap<[u8; 8], (u64, u64)>,
     /// Inviter: the DHT items of open single-use invites, and when they were last published.
     invite_dht: Vec<n0_mainline::MutableItem>,
+    /// Links reported as relayed legs (`NetCmd::RelayedLink`).
+    relayed_links: std::collections::HashSet<LinkId>,
+    /// Contact devices whose tier 5 starts with the knock dial (`NetCmd::SetRelayFirst`).
+    relay_first: std::collections::HashSet<([u8; 32], [u8; 16])>,
     invite_dht_ms: u64,
     /// Joiner: DHT keys of wanted bundles, and their lookup backoff.
     dht_sought: HashMap<[u8; 32], (u64, u64)>,
@@ -668,12 +715,18 @@ impl<D: DhtApi> Actor<D> {
                                 p.race.mark_linked();
                                 p.misses = 0;
                             }
+                            let _ = self.events.send(NetEvent::ContactPath { account: k.0, device_id: k.1, relayed: self.relayed_links.contains(&id) });
                             let _ = self.events.send(NetEvent::ContactLinked);
                         }
                     }
                     Some(NetCmd::NetFrame { link, body }) => self.on_net_frame(link, body),
                     Some(NetCmd::Stream { link, send, recv }) => self.on_stream(link, send, recv),
+                    Some(NetCmd::RelayedLink(id)) => {
+                        self.relayed_links.insert(id);
+                    }
+                    Some(NetCmd::SetRelayFirst(v)) => self.relay_first = v.into_iter().collect(),
                     Some(NetCmd::LinkDown { id }) => {
+                        self.relayed_links.remove(&id);
                         // anchor: a client gone means its served tags are now held: announce
                         // IH_held at the next tick (§6.1)
                         if let Some(n) = self.netlinks.get(&id)
@@ -728,6 +781,9 @@ impl<D: DhtApi> Actor<D> {
                                 self.by_link.insert(id, key);
                                 p.race.mark_linked();
                                 p.misses = 0;
+                                // the path kind too, as on `LinkUp` (§15.15: the tier-5 hint; a
+                                // first contact through a relay comes up this way)
+                                let _ = self.events.send(NetEvent::ContactPath { account: key.0, device_id: key.1, relayed: self.relayed_links.contains(&id) });
                                 let _ = self.events.send(NetEvent::ContactLinked);
                                 continue;
                             }
@@ -746,6 +802,10 @@ impl<D: DhtApi> Actor<D> {
                         }
                     }
                     Internal::DialDone { key, addr, ok } => {
+                        if addr == CIRCUIT_PEER {
+                            self.circuit_dialing.remove(&key);
+                            self.early_dials.remove(&key);
+                        }
                         if let Some(p) = self.peers.get_mut(&key) {
                             // a failed dial may mean an outdated presence record: look again soon
                             if !ok && !p.race.linked() && let Some(d) = PRESENCE_LOOKUP_RETRY.get(p.misses) {
@@ -784,7 +844,19 @@ impl<D: DhtApi> Actor<D> {
                         self.relay_announced_ms = 0;
                     }
                     Internal::Relays(v) => self.dial_relays(v),
-                    Internal::RelayDue(acc, dev) => self.relay_open((acc, dev)),
+                    Internal::RelayDue(acc, dev) => self.relay_open((acc, dev), 1),
+                    Internal::RelayRetry(key, circuit_id, next) => {
+                        // unanswered: given up, so it no longer blocks tier 5 for this contact;
+                        // a stream sent with it, and its dial, end with it (the relay frees its side)
+                        if self.my_circuits.remove(&circuit_id).is_some() {
+                            if let Some(link) = self.drop_early_dial(circuit_id) {
+                                self.send_net(link, NetMsg::RelayClose { circuit_id, reason: RelayCloseReason::Gone });
+                            }
+                            if next <= CIRCUIT_TRIES {
+                                self.relay_open(key, next);
+                            }
+                        }
+                    }
                     Internal::KeepNode(n) => self.circuit_nodes.push(n),
                     Internal::TagPeers(v) => self.dial_holders(v),
                     Internal::CircuitStream(cid, link, send, recv) => self.on_circuit_stream(cid, link, send, recv),
@@ -803,6 +875,20 @@ impl<D: DhtApi> Actor<D> {
                     }
                     Internal::RelayDialed(peer, addr) => {
                         self.anchor_pending.insert(peer, (addr, now_ms() + HELLO_WAIT.as_millis() as u64));
+                    }
+                    Internal::HolderDialDone(addr, peer) => {
+                        let wanted = self.holder_dialing.remove(&addr).unwrap_or(false);
+                        // the anchor search wanted it: a relay candidate, as if it had dialed it
+                        if let (Some(peer), true) = (peer, wanted) {
+                            self.anchor_pending.insert(peer, (addr, now_ms() + HELLO_WAIT.as_millis() as u64));
+                        }
+                        // what waited for another node at this address (or for a dial that failed)
+                        // is dropped, as after a failed relay dial; it is asked for again later
+                        let gone: Vec<NodeId> = self.waiting_addr.iter().filter(|(k, a)| **a == addr && Some(**k) != peer).map(|(k, _)| *k).collect();
+                        for k in gone {
+                            self.waiting.remove(&k);
+                            self.waiting_addr.remove(&k);
+                        }
                     }
                 },
                 _ = alive.tick() => {
@@ -1019,6 +1105,14 @@ impl<D: DhtApi> Actor<D> {
 
     /// Sends a net message on `link`, split into link-control frames.
     fn send_net(&mut self, link: LinkId, m: NetMsg) {
+        let opened = if let NetMsg::RelayOpen { circuit_id, .. } = &m { Some(*circuit_id) } else { None };
+        self.send_net_msg(link, m);
+        if let Some(circuit_id) = opened {
+            self.early_circuit(link, circuit_id);
+        }
+    }
+
+    fn send_net_msg(&mut self, link: LinkId, m: NetMsg) {
         let Some(nl) = self.netlinks.get_mut(&link) else { return };
         let seq = nl.seq;
         nl.seq = nl.seq.wrapping_add(1);
@@ -1175,10 +1269,22 @@ impl<D: DhtApi> Actor<D> {
                 }
                 match self.netlinks.iter().find(|(_, n)| n.peer == target).map(|(l, _)| *l) {
                     Some(b) => {
-                        self.circuits.insert(circuit_id, RelayCircuit { a: link, b, a_stream: None, b_stream: None });
+                        // the initiator's stream may have come first (§15.15)
+                        let a_stream = match self.early_streams.remove(&circuit_id) {
+                            Some(e) if e.link == link => Some(e.stream),
+                            Some(e) => {
+                                self.early_streams.insert(circuit_id, e);
+                                None
+                            }
+                            None => None,
+                        };
+                        self.circuits.insert(circuit_id, RelayCircuit { a: link, b, a_stream, b_stream: None });
                         self.send_net(b, NetMsg::RelayIncoming { circuit_id });
                     }
-                    None => self.send_net(link, NetMsg::RelayClose { circuit_id, reason: RelayCloseReason::Gone }),
+                    None => {
+                        self.drop_early_stream(circuit_id, link);
+                        self.send_net(link, NetMsg::RelayClose { circuit_id, reason: RelayCloseReason::Gone });
+                    }
                 }
                 return;
             }
@@ -1203,8 +1309,20 @@ impl<D: DhtApi> Actor<D> {
                         }
                     }
                 } else if let Some((key, expect)) = self.my_circuits.remove(&circuit_id) {
-                    // initiator: open this end's stream and dial through it
-                    self.circuit_end(link, circuit_id, Some((key, expect)));
+                    // initiator: open this end's stream and dial through it, unless it went with
+                    // the RelayOpen (§15.15), the contact linked meanwhile, or another circuit to
+                    // it is already being dialed
+                    if self.early_dials.get(&key).is_some_and(|(c, _, _)| *c == circuit_id) {
+                        // answered; its dial runs already
+                    } else if self.circuit_dialing.contains(&key) || self.peers.get(&key).is_some_and(|p| p.race.linked()) {
+                        self.send_net(link, NetMsg::RelayClose { circuit_id, reason: RelayCloseReason::Gone });
+                    } else {
+                        self.circuit_dialing.insert(key);
+                        self.circuit_end(link, circuit_id, Some((key, expect)));
+                    }
+                } else {
+                    // an answer to a circuit given up (`CIRCUIT_RETRY`): the relay frees it
+                    self.send_net(link, NetMsg::RelayClose { circuit_id, reason: RelayCloseReason::Gone });
                 }
                 return;
             }
@@ -1213,7 +1331,9 @@ impl<D: DhtApi> Actor<D> {
                     let other = if c.a == link { c.b } else { c.a };
                     self.send_net(other, NetMsg::RelayClose { circuit_id, reason: RelayCloseReason::Gone });
                 }
+                self.drop_early_stream(circuit_id, link);
                 self.my_circuits.remove(&circuit_id);
+                self.drop_early_dial(circuit_id);
                 return;
             }
             _ => {}
@@ -1298,8 +1418,16 @@ impl<D: DhtApi> Actor<D> {
 
     /// Dials relay candidates (any key; the hello is checked on arrival).
     fn dial_relays(&mut self, v: Vec<SocketAddrV4>) {
-        let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).chain(self.relay_dialing.iter().copied()).collect();
-        let room = usize::from(ANCHORS_MAX).saturating_sub(self.anchors.len() + self.anchor_pending.len());
+        // a holder dial to the same address is under way: it becomes the relay candidate when it
+        // connects (`HolderDialDone`), instead of a second connection (§15.15)
+        for a in &v {
+            if let Some(w) = self.holder_dialing.get_mut(a) {
+                *w = true;
+            }
+        }
+        let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).chain(self.relay_dialing.iter().copied()).chain(self.holder_dialing.keys().copied()).collect();
+        let wanted = self.holder_dialing.values().filter(|w| **w).count();
+        let room = usize::from(ANCHORS_MAX).saturating_sub(self.anchors.len() + self.anchor_pending.len() + wanted);
         let picked: Vec<SocketAddrV4> = v.into_iter().filter(|a| !self.is_self(*a) && !busy.contains(a)).take(room).collect();
         for addr in picked {
             self.relay_dialing.insert(addr);
@@ -1322,11 +1450,12 @@ impl<D: DhtApi> Actor<D> {
 
     // ------------------------------------------------------------------ tier 5 (relay)
 
-    /// Initiator: asks the contact's anchor for a circuit (if still unlinked).
-    fn relay_open(&mut self, key: ([u8; 32], [u8; 16])) {
+    /// Initiator: asks the contact's anchor for a circuit (if still unlinked, with no circuit to
+    /// it pending or being dialed). `attempt` counts the asks of this tier-5 attempt.
+    fn relay_open(&mut self, key: ([u8; 32], [u8; 16]), attempt: u8) {
         let Some(p) = self.peers.get(&key) else { return };
         let (Some(expect), Some(a)) = (p.node_key, p.anchors.first().copied()) else { return };
-        if p.race.linked() || self.my_circuits.values().any(|(k, _)| *k == key) {
+        if p.race.linked() || self.circuit_dialing.contains(&key) || self.my_circuits.values().any(|(k, _)| *k == key) {
             return;
         }
         let mut b = [0u8; 4];
@@ -1335,33 +1464,49 @@ impl<D: DhtApi> Actor<D> {
         self.my_circuits.insert(circuit_id, (key, expect));
         let _ = self.events.send(NetEvent::RelayOpened);
         self.send_to_anchor(a, NetMsg::RelayOpen { circuit_id, target: expect });
+        let itx = self.itx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(CIRCUIT_RETRY).await;
+            let _ = itx.send(Internal::RelayRetry(key, circuit_id, attempt + 1));
+        });
     }
 
     /// One end of a circuit: opens a stream on the anchor link, sends the header, and runs the
     /// end-to-end QUIC connection over it with this device's internet identity. The initiator
     /// (`dial` = the contact and its key) connects; the target accepts. The leg is attached as
     /// `PeerRelay`.
-    fn circuit_end(&mut self, link: LinkId, circuit_id: u32, dial: Option<(DevKey, NodeId)>) {
+    fn circuit_end(&mut self, link: LinkId, circuit_id: u32, dial: Option<(DevKey, NodeId)>) -> tokio::task::AbortHandle {
         let links = self.links.clone();
         let identity = self.quic.identity.clone();
         let own = self.node_key;
         let itx = self.itx.clone();
         let ev = self.events.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let t = now_ms();
+            // the initiator's dial ends here too (`circuit_dialing`)
+            let failed = |itx: &tokio::sync::mpsc::UnboundedSender<Internal>| {
+                if let Some((key, _)) = dial {
+                    let _ = itx.send(Internal::DialDone { key, addr: CIRCUIT_PEER, ok: false });
+                }
+            };
             let Some((mut send, recv)) = links.open_stream(link).await else {
                 let _ = ev.send(NetEvent::CircuitStage("no stream"));
+                failed(&itx);
                 return;
             };
             let mut hdr = CIRCUIT_MAGIC.to_vec();
             hdr.extend_from_slice(&circuit_id.to_be_bytes());
             if send.write_all(&hdr).await.is_err() {
                 let _ = ev.send(NetEvent::CircuitStage("header not sent"));
+                failed(&itx);
                 return;
             }
             let _ = ev.send(NetEvent::CircuitStage("stream open"));
             let sock = Arc::new(StreamDatagrams::new(send, recv));
-            let Ok(node) = QuicNode::with_socket_shared(identity, sock, hp_link::tls::provider()) else { return };
+            let Ok(node) = QuicNode::with_socket_shared(identity, sock, hp_link::tls::provider()) else {
+                failed(&itx);
+                return;
+            };
             let node = Arc::new(node);
             // the actor keeps the endpoint while the node runs
             let _ = itx.send(Internal::KeepNode(node.clone()));
@@ -1388,6 +1533,39 @@ impl<D: DhtApi> Actor<D> {
                 }
             }
         });
+        task.abort_handle()
+    }
+
+    /// Initiator: the circuit's stream goes with its `RelayOpen` (M4 §15.15; provisional, for orch
+    /// to confirm). The relay then joins the circuit as soon as the target's stream comes, without
+    /// the accept's trip back to the initiator and the stream's trip after it. The relay sees the
+    /// same messages and bytes as before, only sooner; a circuit given up or closed before its
+    /// answer ends this dial (`drop_early_dial`).
+    fn early_circuit(&mut self, link: LinkId, circuit_id: u32) {
+        let Some(&(key, expect)) = self.my_circuits.get(&circuit_id) else { return };
+        if self.circuit_dialing.contains(&key) || self.peers.get(&key).is_some_and(|p| p.race.linked()) {
+            return;
+        }
+        self.circuit_dialing.insert(key);
+        let h = self.circuit_end(link, circuit_id, Some((key, expect)));
+        self.early_dials.insert(key, (circuit_id, link, h));
+    }
+
+    /// Initiator: ends the dial of a circuit whose stream went with its `RelayOpen`; the circuit's
+    /// anchor link, if there was such a dial.
+    fn drop_early_dial(&mut self, circuit_id: u32) -> Option<LinkId> {
+        let key = self.early_dials.iter().find(|(_, (c, _, _))| *c == circuit_id).map(|(k, _)| *k)?;
+        let (_, link, h) = self.early_dials.remove(&key)?;
+        h.abort();
+        self.circuit_dialing.remove(&key);
+        Some(link)
+    }
+
+    /// Relay: drops a held stream of `circuit_id` that came on `link`.
+    fn drop_early_stream(&mut self, circuit_id: u32, link: LinkId) {
+        if self.early_streams.get(&circuit_id).is_some_and(|e| e.link == link) {
+            self.early_streams.remove(&circuit_id);
+        }
     }
 
     /// Relay: an extra stream on a link; its header names the circuit.
@@ -1410,7 +1588,16 @@ impl<D: DhtApi> Actor<D> {
     /// Relay: when both ends' streams are in, they are joined; bytes are counted against
     /// `RELAY_DAILY_CAP` (§4.6), after which the circuit is closed (`RelayClose{Cap}`).
     fn on_circuit_stream(&mut self, cid: u32, link: LinkId, send: quinn::SendStream, recv: quinn::RecvStream) {
-        let Some(c) = self.circuits.get_mut(&cid) else { return };
+        let Some(c) = self.circuits.get_mut(&cid) else {
+            // its RelayOpen may still be on the way (§15.15): held a while, a few per link
+            let now = now_ms();
+            self.early_streams.retain(|_, e| e.until_ms > now);
+            if !self.early_streams.contains_key(&cid) && self.early_streams.values().filter(|e| e.link == link).count() < EARLY_STREAMS_PER_LINK {
+                let _ = self.events.send(NetEvent::CircuitStage("stream before its open"));
+                self.early_streams.insert(cid, EarlyStream { link, stream: (send, recv), until_ms: now + EARLY_STREAM_HOLD.as_millis() as u64 });
+            }
+            return;
+        };
         if link == c.a {
             c.a_stream = Some((send, recv));
         } else if link == c.b {
@@ -1601,10 +1788,14 @@ impl<D: DhtApi> Actor<D> {
     /// skipping this device and addresses already linked.
     fn dial_holders(&mut self, v: Vec<SocketAddrV4>) {
         let linked: Vec<SocketAddr> = self.remote_of.iter().filter(|(k, _)| self.netlinks.values().any(|n| n.peer == **k)).map(|(_, a)| *a).collect();
+        // nor addresses already being dialed as a relay or anchor: a second connection to the same
+        // peer at start-up is a duplicate, and what was sent on the one closed was lost (§15.15)
+        let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).chain(self.relay_dialing.iter().copied()).chain(self.holder_dialing.keys().copied()).collect();
         for a in v {
-            if self.is_self(a) || linked.contains(&SocketAddr::V4(a)) {
+            if self.is_self(a) || linked.contains(&SocketAddr::V4(a)) || busy.contains(&a) {
                 continue;
             }
+            self.holder_dialing.insert(a, false);
             let quic = self.quic.clone();
             let links = self.links.clone();
             let itx = self.itx.clone();
@@ -1612,7 +1803,10 @@ impl<D: DhtApi> Actor<D> {
             tokio::spawn(async move {
                 if let Ok(Ok(l)) = tokio::time::timeout(Duration::from_secs(10), quic.connect(SocketAddr::V4(a))).await {
                     let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
+                    let _ = itx.send(Internal::HolderDialDone(a, Some(*l.peer())));
                     links.attach(l, LinkKind::Internet, own);
+                } else {
+                    let _ = itx.send(Internal::HolderDialDone(a, None));
                 }
             });
         }
@@ -1639,6 +1833,7 @@ impl<D: DhtApi> Actor<D> {
 
     fn tick(&mut self) {
         let now = now_ms();
+        self.early_streams.retain(|_, e| e.until_ms > now);
         self.tick_anchors(now);
         self.tick_tags(now);
         // the knock and invite-knock polls: KNOCK_POLL_FAST or KNOCK_POLL
@@ -1743,10 +1938,13 @@ impl<D: DhtApi> Actor<D> {
         });
         self.punch_via_anchor(key, expect);
         self.knock_connect(addr, Some(expect), Some(key));
-        // tier 5 if tiers 3/4 have not linked within RELAY_GRACE (§4.1 as changed by §15.13)
+        // tier 5 if tiers 3/4 have not linked within RELAY_GRACE (§4.1 as changed by §15.13), at
+        // once for a contact whose last link was relayed (§15.15: the tier-5 hint; tiers 3/4 still
+        // race, and a direct link that comes up replaces the relayed one in `hp-link`)
+        let grace = if self.relay_first.contains(&key) { Duration::ZERO } else { RELAY_GRACE };
         let itx = self.itx.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(RELAY_GRACE).await;
+            tokio::time::sleep(grace).await;
             let _ = itx.send(Internal::RelayDue(key.0, key.1));
         });
     }
@@ -1793,9 +1991,9 @@ impl<D: DhtApi> Actor<D> {
         }
         let v4 = SocketAddrV4::new(Ipv4Addr::new(e.addr[12], e.addr[13], e.addr[14], e.addr[15]), e.port);
         self.waiting_addr.insert(a.node_key, v4);
-        // a dial to that relay is already under way (the anchor search): the message waits for
-        // its link (flushed on LinkUp of the relay's node_key)
-        if !self.relay_dialing.insert(v4) {
+        // a dial to that relay is already under way (the anchor search, or a tag-holder dial):
+        // the message waits for its link (flushed on LinkUp of the relay's node_key)
+        if self.holder_dialing.contains_key(&v4) || !self.relay_dialing.insert(v4) {
             return;
         }
         let addr = SocketAddr::V4(v4);
