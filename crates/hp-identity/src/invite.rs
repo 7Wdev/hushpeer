@@ -2,7 +2,7 @@
 //! work puzzle and postage. Pure functions; persistence is in `account.rs`.
 
 use hp_crypto::labels::{INVITE_BUNDLE, INVITE_DHT, INVITE_KNOCK, INVITE_ONION, INVITE_PSK, INVITE_REPLY, INVITE_TAG, REQUEST_PUZZLE};
-use hp_crypto::{argon2id, derive_key, postage_mint, postage_verify, Argon2Profile, Ed25519PublicKey, HybridVerifyingKey, RandomNonceAead, SecretBytes, XWingPublicKey};
+use hp_crypto::{argon2id, derive_key, postage_mint_parallel, postage_verify, Argon2Profile, Ed25519PublicKey, HybridVerifyingKey, RandomNonceAead, SecretBytes, XWingPublicKey};
 use hp_wire::consts::{AEAD_TAG_LEN, INVITE_BUNDLE_LEN, POSTAGE_BITS_MSG, REQUEST_WORK_POSTAGE_BITS, XNONCE_LEN};
 use hp_wire::{ContactRequest, InviteBundle, InviteBundleSealed, InviteKind};
 use rand_core::CryptoRng;
@@ -152,6 +152,12 @@ pub fn postage_bits_for(kind: InviteKind) -> u8 {
 /// Builds a request around `setup`: work (reusable) then postage. Returns the encoding and the
 /// number of puzzle evaluations spent.
 pub fn build_request(kind: InviteKind, invite_tag: [u8; 8], work_level: u8, setup: Vec<u8>) -> Result<(Vec<u8>, u64)> {
+    build_request_on(kind, invite_tag, work_level, setup, 1)
+}
+
+/// `build_request` with the postage minted on up to `threads` threads (M4 §15.15): the same
+/// request, since the parallel search returns the smallest nonce, as the sequential one does.
+pub fn build_request_on(kind: InviteKind, invite_tag: [u8; 8], work_level: u8, setup: Vec<u8>, threads: usize) -> Result<(Vec<u8>, u64)> {
     let mut r = ContactRequest { kind, invite_tag, work_level, work_nonce: 0, postage_nonce: 0, setup };
     let mut evals = 0;
     if kind == InviteKind::Reusable {
@@ -160,7 +166,7 @@ pub fn build_request(kind: InviteKind, invite_tag: [u8; 8], work_level: u8, setu
         evals = e;
     }
     let id = r.request_id()?;
-    let p = postage_mint(&id, postage_bits_for(kind)).map_err(|_| IdentityError::Corrupt("postage"))?;
+    let p = postage_mint_parallel(&id, postage_bits_for(kind), threads).map_err(|_| IdentityError::Corrupt("postage"))?;
     r.postage_nonce = u64::from_be_bytes(p);
     Ok((r.encode()?, evals))
 }
