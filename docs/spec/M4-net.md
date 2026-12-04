@@ -216,6 +216,7 @@ The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
 - A sends `RelayOpen{circuit_id, target_node_key}` to B's anchor. The anchor sends `RelayIncoming{circuit_id}` to B, and B answers `RelayAccept{circuit_id}` or `RelayClose`.
 - **Data path:**
   - A and B each open one bidirectional QUIC stream on their anchor link, beginning `"HPRC" ‖ circuit_id_be4`.
+    A opens its stream as soon as it sends `RelayOpen`, without waiting for `RelayAccept`. The anchor holds a stream whose `RelayOpen` has not come yet for up to 5 s, at most 4 per link (§15.15 Decision 9; provisional, for orch to confirm).
   - The anchor joins the two streams.
   - Each side runs an end-to-end QUIC connection through a `StreamDatagrams` socket adapter. Its 1 252 B masked datagrams are written back to back; no length prefix is needed.
 - **Accounting:** the anchor counts relayed bytes against `RELAY_RATE_CAP` and `RELAY_DAILY_CAP` (or the metered caps), and closes with `RelayClose{reason: Cap}` when they are exceeded.
@@ -1044,3 +1045,200 @@ What the numbers say:
 **Open for orch:** the `ContactAdded` question above; fix 4's rule and its 7-day bound; whether the inviter's own invite tag has the same exposure in the other direction (the joiner addresses the inviter by the invite tag until it knows the inviter's address key set; not seen in any run).
 
 **Next: the owner's direction of 2026-12-03** (relayed by the side session): meet every target on the old-phone profiles too, with no loss of security or privacy, no change to HLD §17 constants, and nothing that games the measurement. The stand-in's decisions on the side session's plan and their results go in §15.15.
+
+### 15.15 Latency pass, part 7: the targets on old phones (owner direction of 2026-12-03; stand-in)
+
+The owner's direction, relayed by the side session: meet every latency target on the old-phone profiles of §15.14 too, without reducing security or privacy, without changing any HLD §17 constant, and without anything that games the measurement. The side session proposed a hybrid plan. The stand-in's decisions follow, each **provisional, for orch to confirm**.
+
+**Where first contact's time goes on an old phone.** Engine trace of the first-contact test, budget profile on both sides, internet paths, with the lane-search minter (run 0: contact at the inviter 13.4 s, at the joiner 21.4 s):
+
+| Step | Time |
+|---|---|
+| Knock | 0.6 s |
+| Invite bundle (13 bundles, minted when the invite is created; the test opens the invite at once) | about 1.4 s |
+| Joiner mints the request (13 bundles) | 2.85 s |
+| Inviter's ack (1 bundle) | 0.3 s |
+| Joiner's identity (41 bundles) | about 9 s |
+| Inviter's identity (41 bundles), sent only after the joiner's manifest arrives | about 8 s |
+
+A temporary local experiment with minting removed altogether (0-bit stamps accepted; not committed) gave 1.9 s at the joiner and 1.75 s at the inviter for the same run: **postage minting is about 90 % of first contact on an old phone.** Engine work, crypto and the network fit in the target.
+
+**Decision 1: a faster minter computing the same function (done, `5393c9e`).**
+- A search-only BLAKE3 compression over 4 nonces per pass, written as lane loops the compiler vectorizes. Round 1's nonce-independent column steps are computed once per bundle, and the last round is reduced to the two G steps that output word 0 reads.
+- Every nonce it finds is checked with the `blake3` crate before use. The minted nonces equal the sequential search's (golden vectors unchanged).
+- This PC: 60.4 → 38.1 ns per try (1.6×). The phone (NEON, where the crate has no SIMD for one input) is not measured yet; the S24 Ultra measurement waits for the phone.
+- Fuzz target `postage_search`, not run on this PC (no nightly).
+- HLD §4 names the `blake3` crate; this re-implements its compression as a filter only, and every stamp is still the crate's. For orch.
+
+**Decision 2: "send first, stamp later" on links bound to a contact.** HLD §8.4 says that bundles arriving over an authenticated contact session need no postage. This decision builds that exemption.
+
+*How a link is bound.*
+- Each end of an internet link derives two values from the link's secret: `derive_key(ROUTE_LINK_BINDING, link_secret ‖ kind)[..16]`, with kind 0 for the offer and kind 1 for the answer. Only the link's two ends can compute them. LAN links are not bound.
+- A device sends one of these values to a contact inside the end-to-end session, as a new control content type `0x14` `LINK_BINDING` (payload `kind (1) ‖ value (16)`; never shown). This is a wire addition inside `ContentObject` version `0x01`. As with M3 Q7, nothing has shipped, so there is no version bump. It has the golden vectors `content_link_offer` and `content_link_answer`, and the content fuzz target covers it.
+- The receiver compares the value with its own links' values in constant time. A matching offer binds that link and is answered with the same link's answer value. The offer did not reveal that value, so the answer proves the same link and not just any link. A matching answer binds the link.
+- An offer that matches no link (it came through a relay, or that link closed) is met with an offer of the link the contact's message came on.
+- Bindings are sent only while the contact is in a first contact: a join not yet done, or a provisional contact. Each (contact, link, kind) is sent once, and binding messages are always stamped.
+- The inviter sends its offer, for the link the request came on, in the session it has just accepted, before its acknowledgement. So the joiner can bind before it builds its identity.
+
+*Sender.*
+- An own bundle to a contact with a bound link is built without postage. It goes by case D on that link only: never on another link, never uplinked, carried or sprayed, and never given to the oracle.
+- It is stamped later, and from then on routed as any own bundle, in two cases. One is when no acknowledgement has come within `STAMP_LATER_MS` = 20 s; content chunks are never acknowledged, so they are always stamped then, which is the same work as before, done after the contact instead of before it. The other is when the bound link goes down; see Decision 4 for a replacement link.
+- After a restart, an outbox bundle without postage is rebuilt with it.
+
+*Receiver.* A bundle below the minimum postage is accepted only under all of these conditions:
+- it comes from a bound link;
+- it is addressed to this device's device or account tag, and not to a private or shared tag; symbol bundles never qualify;
+- it goes to the session only.
+
+Only ratchet and chunk envelopes are taken this way. Fragment envelopes (a setup, a contact request, an invite bundle) without postage are refused. If the session cannot open the bundle, it is dropped: it is never stored or relayed. A bundle that arrives before its link's binding is parked for up to 3 s, at most 64 per link.
+
+*Token bucket (HANDOFF item 18).* Frames on a bound link cost no tokens at the receiver, and the sender's pacer does not count them.
+
+*Why security and privacy are unchanged.*
+- The session authenticates the contact, and the binding proves, inside that session, that the contact holds this link's secret. So a bundle without postage on a bound link can only come from the contact's device at the other end.
+- Such bundles never leave that link, and no other device accepts them. Relays, carriers and the relay store see exactly what they saw before, so postage still guards the relay network.
+- The contact request stays minted: its 13 fragments and the request's own postage. Before a session exists, postage is the inviter's protection, and the owner's plan keeps it.
+- A bound contact is no longer limited by the token bucket on that link. It could already send any number of stamped bundles at the cost of its own CPU, and a block cuts it off as before.
+- The binding values are derived from the link secret under their own label. They reveal nothing about it, and only the session's two ends see them.
+
+**Decision 3: the joiner's request is minted on every mint thread.** The request's own postage nonce is the same as before (`build_request_on`, `postage_mint_parallel`). The fragments go to the router one by one as each is stamped. That was already the case; it was item 3 of the plan.
+
+**Decision 4: a replacement link is bound again.** Crossing dials retire the older of two links 5 s after the newer one came up (`hp-link` `ROTATE_OVERLAP`, §15.13 fix 3). In 2 of 36 budget runs, the joiner had bound the link that was then retired. Its 41 unstamped identity bundles fell back to stamping, and first contact took 33 s.
+
+Now, when a bound link goes down:
+- if another bound link to the same contact exists, its direct bundles move there;
+- otherwise, in a first contact, every other link to the same device key is offered for binding, and the direct bundles wait up to `REBIND_MS` = 3 s;
+- a link that comes up to that device meanwhile is offered too;
+- when the contact binds one of these links, the bundles move to it (router `Input::Repoint`, which takes effect only on a bound link);
+- with no such link, or after 3 s, they are stamped as before.
+
+Router test: `a_direct_bundle_moves_to_the_replacement_of_its_bound_link`.
+
+**Decision 5: big.LITTLE needs no change.** `postage_mint_parallel` already shares one search between its threads by work stealing, so a slow core takes fewer chunks. The old-phone model's thread count and slowdown were fitted to the whole SoC's multi-core speed (§15.14).
+
+**Decision 6: preparing earlier.**
+- The invite bundle is already minted when the invite is created.
+- The request cannot be prepared before the invite bundle arrives. Its postage covers its content, which includes the setup made from the bundle's prekey, and a stamp cannot be minted ahead because `bundle_id` covers the content.
+- A confirmation screen ("Add Alice?") could mint while the user reads it. That needs an API and UI change, so it is a product decision and is not built. If it is built, times must still be reported from opening the link, and the minting must not be counted as free.
+
+**Decision 7: the tier-5 hint.** This is option (c) of §15.14, which the owner's plan chose.
+- `hp-net` reports, for each link to a contact device, whether it is relayed (`NetEvent::ContactPath`). The engine marks a relayed leg with `NetCmd::RelayedLink` before its `LinkUp`.
+- The engine keeps, per contact device, "the last link was relayed". It holds for `RELAY_HINT_MS` = 7 days after that link and is cleared when a direct link comes up. It is kept in the settings table (`relay_hint`: `account 32 ‖ device 16 ‖ until_ms 8` per device), so it survives a restart. It is never traced or shown.
+- For these devices (`NetCmd::SetRelayFirst`), tier 5 starts together with the knock dial instead of `RELAY_GRACE` = 1 s after it. Tiers 3 and 4 still race, and a direct link that comes up replaces the relayed one (`hp-link`, direct beats relayed).
+- Cost: if the hint is stale (the NATs changed and a direct link would now work), the circuit is opened anyway. The contact's anchor then carries the start of a connection it would otherwise not have seen, and sees this device's address as on any tier-5 link. The 7-day bound and the clearing on a direct link limit that.
+
+**Decision 8: handshake and signing costs are already in the model.** The old-phone model slows the engine thread by the same factor as one minting core (§15.14). The engine thread does the session set-up, the KEM and the signatures, so their cost already scales. The QUIC handshake runs on the runtime's tasks and is not slowed. Its cost on a phone is not modelled; it is one handshake per link.
+
+**Fixes found by the hint (`hp-net`).** Starting tier 5 at once exposed three faults:
+- *The hint was set one re-link late.* A first contact through a relay brings the relayed link up before the contact exists in `hp-net`. The link was then taken as the contact's when the contact's presence was found, which reported `ContactLinked` but not the path kind. It now reports `ContactPath` there too.
+- *A duplicate dial to the relay at start-up.* A device that has just started searches for relays and for its tags' holders at the same moment. Both found the same relay and dialed it, and the link manager kept one of the two connections. `RelayOpen` (and the tier-3 punch request) had been queued for that relay and went on the connection that was closed.
+  - Each search now skips an address the other is already dialing.
+  - When the relay search finds an address that a holder dial is reaching, it waits for that dial. If it connects, the relay is taken as an anchor candidate exactly as if the relay search had dialed it; if it fails, what waited for it is dropped, as for a failed relay dial.
+  - Messages for that relay wait for the link in both cases, as they already did for a relay-search dial.
+- *A lost `RelayOpen` blocked tier 5 for good.* An initiator's circuit stayed pending until it was answered, and a pending circuit stopped every later tier-5 attempt to that contact. One lost request therefore meant no relayed link to that contact until a restart; one base-condition run of the suite hung for 90 s this way.
+  - Now an unanswered circuit is given up after `CIRCUIT_RETRY` = 3 s and asked for again, at most `CIRCUIT_TRIES` = 3 times per tier-5 attempt. These are `hp-net` constants, not HLD §17.
+  - An answer to a circuit given up is closed at the relay.
+  - A circuit that is accepted while the contact is already linked, or while another circuit to it is in its handshake, is closed too.
+  - A circuit whose handshake fails no longer blocks the next attempt.
+
+These are not covered by a dedicated test: the simulator has no way to drop one message. They were checked with repeated runs of the tier-5 latency test (below).
+
+**Decision 9: the initiator's circuit stream goes with its `RelayOpen` (option (e) of §15.14).** After the fixes above, tier 5 at PC speed still missed ≤ 2 s on internet paths: 2.04 s p50 at 1 % loss and 2.54 s at 3 %. The phone profiles met it, by the luck of the loss pattern. A trace at 3 % loss shows where the time went (seed 1, three restarts, seconds from the restart):
+
+| Step | Restart 0 | Restart 1 | Restart 2 |
+|---|---|---|---|
+| Initiator's link to the anchor up | 0.30 | 0.31 | 0.30 |
+| `RelayIncoming` at the target | 0.49 | 1.00 | 0.49 |
+| Accept forwarded by the anchor | 0.54 | 1.06 | 0.55 |
+| Initiator's stream open | 0.68 | 1.96 | 0.69 |
+| Circuit joined at the anchor | 0.82 | 2.09 | 0.83 |
+| End-to-end link up | 1.52 | 3.42 | 1.75 |
+
+- The initiator opened its stream only when the target's accept came back through the anchor. That cost two one-way trips on the initiator's new link to the anchor, and two more messages that a loss could delay. On a new link, a lost packet waits for QUIC's probe timeout, about three round trips (RFC 9002); in restart 1 the forwarded accept arrived 0.9 s late.
+- Now the initiator opens its stream on the anchor link as soon as it sends `RelayOpen`, writes the circuit header, and starts the end-to-end handshake on it.
+- The relay holds a stream whose `RelayOpen` has not come yet for `EARLY_STREAM_HOLD` = 5 s, at most `EARLY_STREAMS_PER_LINK` = 4 per link. These are `hp-net` constants, not HLD §17.
+- The circuit is joined as soon as the target's stream comes. `RelayAccept` still comes back and counts as the answer for `CIRCUIT_RETRY`.
+- A circuit given up after `CIRCUIT_RETRY`, or closed by the relay (`RelayClose`), ends its dial and frees the relay's side. The next try opens a new circuit as before.
+- *Security and privacy are unchanged.*
+  - The relay gets the same messages and the same bytes, only sooner.
+  - The target accepts or ignores the circuit as before, and the end-to-end handshake checks the same `node_key`.
+  - If the target never accepts, the initiator's first handshake packets wait at the relay until the hold or the circuit ends. They are the bytes the relay would have carried once the circuit joined.
+  - The hold is bounded per link by count and time. A link could already keep one end of a circuit open while the relay waited for the other.
+- *Compatibility:* a relay without this change drops a stream that comes before its `RelayOpen`. Nothing has shipped and the wire format is unchanged, so there is no version bump.
+- With the same trace after the change (same seed), the circuit joined at 0.60, 0.63 and 0.61 s, and the end-to-end link was up at 0.86, 1.30 and 0.86 s.
+
+**Fixes found by the faster first contact (`hp-route`, the peer's summary).** With the fixes above, the relay pair's first contact took 36–123 s in 6 of 32 runs, against 7.5–12 s otherwise. The tree before this pass had none in 10 runs.
+- Each time, the anchor had all 13 request fragments and had sent 12 to the inviter, but held one back: the inviter's summary (a Bloom filter, about 1 % false positives per item) seemed to list it. With 13 request fragments alone, about one first contact in ten has a false positive on one of them.
+- In this pass the joiner gets the invite bundle 4–6 s earlier than before, so its request reaches the anchor while the inviter's summaries are still being exchanged. The gap was there before; the new timing exposed it.
+- M3's rule (d′) skips the summary test for a foreign bundle that arrived after the peer's summary. It proved that by the bound "eligible time > summary + the largest mix delay (2 s)", so it missed every bundle that arrived within 2 s after a summary (3 runs in 10 waited 56 s for the next summary). It also does not cover a summary that arrives while the bundle is still in its mix delay at the anchor (the inviter's summary was triggered by the anchor's new interest when the joiner registered with it; 2 runs in 12 waited 30 s).
+- And M3's rule (e) re-decides, at a new summary, only what was sent on that link since the last one, not what the last summary held back. A held-back fragment waited until the anchor decided that link's bundles again for another reason (123 s in one run).
+
+The router now does two things:
+1. **For a bundle addressed to the peer (case D), (d′) asks whether the bundle was still in its mix delay when the summary arrived** (eligible time later than the summary). That is the test rule (d) already applies to own bundles: this router could not have sent it before that summary, so a hit is either a false positive or a copy the peer got by another path. The cost is the one (d′) already accepted, at most one duplicate. A client with two anchors already gets that duplicate unless its summary, built after the other anchor delivered, reaches this anchor before the bundle's mix delay ends. Carried and sprayed bundles keep the old bound, so carriers send no extra duplicates and the M2/M3 traffic figures are unaffected; the A1 runs were not repeated.
+2. **A bundle addressed to the peer whose only obstacle is the peer's summary is recorded on that link** (`summary_held`), and is decided again when the peer's next summary arrives, with the bundles of rule (e). A false positive in the next summary is independent of the last one whenever the peer's item count has changed, because the filter's size follows it. A true listing holds it back again, so nothing extra is sent.
+
+This also applies to own bundles. M3 §14 item 12 left "a summary Bloom false positive on an own fragment created before the peer's summary" among the remaining chain outliers (39–70 s), "cleared at the next summary". That was true only when something else re-decided the bundle; it holds now. The M3 chain runs were not repeated.
+
+Router tests, each failing without its part of the fix:
+- `a_bundle_that_arrived_after_the_peers_summary_is_offered_despite_a_summary_hit`;
+- `a_bundle_still_in_its_mix_delay_when_the_peers_summary_arrives_is_offered_despite_a_summary_hit`;
+- `a_bundle_held_back_by_the_peers_summary_is_decided_again_at_its_next_summary`, with a real false positive: the bundle is picked so that the peer's summary of seven items seems to list it and its summary of eight does not.
+
+**Results** (final tree with Decisions 1–9 and every fix above, `HP_NETSIM_SEED=1`; 6 runs for the knock, first contact and tier 5, 8 for each re-link; p50 / worst run, in seconds; ✓ met, ✗ missed; tier 5 is marked by its p50, and its worst runs are discussed below):
+
+| Condition | Knock (p50 ≤ 3) | First contact, joiner (p50 ≤ 5, p95 ≤ 8) | First contact, inviter | Re-link (p50 ≤ 1, p95 ≤ 3) | Re-link, anchored | Tier 5 (≤ 2) |
+|---|---|---|---|---|---|---|
+| Fixed 20 ms, PC speed | 0.52 / 0.58 ✓ | 1.43 / 1.64 ✓ | 1.23 / 1.36 ✓ | 0.29 / 0.55 ✓ | 0.38 / 0.56 ✓ | 0.48 / 0.56 ✓ |
+| Internet paths (30–150 ms, 1 % loss) | 0.70 / 0.81 ✓ | 2.60 / 3.74 ✓ | 2.52 / 2.79 ✓ | 0.58 / 0.60 ✓ | 0.50 / 0.72 ✓ | 1.21 / 2.27 ✓ |
+| 30–150 ms, 3 % loss | 0.70 / 1.10 ✓ | 3.89 / 5.15 ✓ | 3.05 / 5.01 ✓ | 0.33 / 0.60 ✓ | 0.48 / 0.50 ✓ | 1.19 / 2.90 ✓ |
+| Internet, flagship on both sides | 0.70 / 0.82 ✓ | 3.28 / 6.91 ✓ | 2.97 / 3.84 ✓ | 0.58 / 0.60 ✓ | 0.24 / 0.51 ✓ | 1.04 / 1.12 ✓ |
+| Internet, budget 2022 as the joiner | 3.90 / 4.20 ✗ | 6.70 / 8.41 ✗ | 6.36 / 7.20 ✗ | 0.60 / 0.92 ✓ | 0.50 / 0.52 ✓ | 1.12 / 1.20 ✓ |
+| Internet, budget 2022 on both sides | 0.82 / 0.88 ✓ | 8.17 / 10.72 ✗ | 7.62 / 9.27 ✗ | 0.59 / 1.11 ✓ | 0.50 / 0.51 ✓ | 1.21 / 1.31 ✓ |
+| Internet, old low-end as the joiner | 4.08 / 4.44 ✗ | 9.72 / 12.78 ✗ | 9.57 / 12.05 ✗ | 0.59 / 0.60 ✓ | 0.51 / 0.54 ✓ | 1.27 / 1.55 ✓ |
+| Internet, old low-end on both sides | 0.84 / 1.72 ✓ | 10.68 / 12.49 ✗ | 9.90 / 11.47 ✗ | 0.60 / 0.62 ✓ | 0.26 / 0.52 ✓ | 1.09 / 1.30 ✓ |
+
+Compared with §15.14 (same conditions, same seed):
+- **Tier 5** went from 1.3–3.8 s p50 to 0.5–1.3 s, and meets ≤ 2 s at p50 in every condition. Decision 9 did most of it on wide-area paths: before it, this tree measured 2.04 s p50 at 1 % loss and 2.54 s at 3 % loss. Its worst runs still exceed 2 s on lossy paths: 2.27 s at 1 % loss and 2.90 s at 3 % loss, one run of six each. In a loop on the flagship profile (seeds 1–10, 60 restarts, traced), the p50 was 0.75–1.35 s and 4 restarts took 2.37–2.58 s. In the one examined, the restarted device lost a packet on its new link to the anchor, and the anchor received the circuit's stream and `RelayOpen` 1.3 s after they were sent. That is QUIC's probe timeout on a link with one round-trip sample, about three round trips (RFC 9002). Shortening it would mean departing from RFC 9002's loss recovery; that is not done, and it is listed for orch.
+- **First contact** went from 7.5 s (flagship) and 18–47 s (budget and old) to 3.1 s and 6.7–10.7 s. It now meets its target on the flagship, and still misses on the budget and old profiles (p50 ≤ 5 s); the p95 ≤ 8 s target is missed there too, except at the inviter with a budget joiner.
+- **Re-link** meets its target everywhere, as before; worst run 1.11 s.
+- **The knock** misses only with a slow joiner and a fast inviter (3.9 and 4.1 s p50), the test-timing effect of §15.14: the joiner announces just after the inviter's first poll and waits for the next one, `KNOCK_POLL_FAST` = 3 s later. It is unchanged by this pass.
+
+**Loops.**
+- Before Decision 9, the router fixes were checked with 12 runs of the relayed first contact and the tier-5 test at fixed 20 ms paths. All 12 passed, first contact through the relay took 7.2–9.9 s, and no fragment was held back by a summary.
+- After Decision 9: the same two tests on the flagship profile with internet paths, seeds 1–10, traced. All 10 passed, and first contact through the relay took 11.4–15.1 s. The anchor held a stream that came before its `RelayOpen` 29 times, and each of those circuits joined.
+- In the suite's first run of the flagship condition, the relayed pair's first contact did not complete within 180 s, before any tier-5 restart. That run had no trace. It did not happen again in the 11 traced runs or in the re-run of the condition (the row above). It is listed under Open with the other stall.
+
+**Where first contact's time goes now (budget profile on both sides, internet paths).** Engine traces of budget runs taken before Decision 9, which does not change a first contact over a direct link:
+
+| Step | Time |
+|---|---|
+| Knock | 0.4–1.0 s |
+| Invite bundle at the joiner, after the knock | 0.1–2.2 s (usually from the inviter over the knock link; sometimes from the DHT) |
+| Joiner mints the request (its own postage, then 13 fragments, each sent as it is stamped) | 3.5–7.0 s; expected about 3.7 s (`mint-calib` at 4 threads × 6.4) |
+| Inviter's offer and acknowledgement, joiner's answer | 0.3–0.5 s, plus one mint (0.26 s) on each side |
+| Joiner's identity (41 bundles, without postage, on the bound link) | 0.3–1.5 s, mostly transfer on a 250 ms round trip |
+| Inviter's identity, sent after the joiner's manifest verifies (M1a C1) | 0.3–2 s |
+
+- The PC's 4-thread minting matches the model: 1.6–1.7 s for the 41-bundle calibration burst, alone or with a second minter running at the same time (`mint-calib 4`). The slow request runs are the geometric spread of the tries.
+- On a budget phone, the minted request alone is about 3.7 s of the 5 s budget. Knock, bundle and two transfers on wide-area paths add about 2.5–4 s.
+- The p50 ≤ 5 s target on budget and old phones would need the request itself to go without postage, for example over the knock link, which the invite authenticates. That would remove the inviter's only protection before a session exists, and the owner's plan keeps the request minted. It is not done; it is listed for the owner.
+
+**Not met (for the owner).**
+- *First contact on the budget and old profiles:* 6.4–10.7 s p50 against 5 s. Worst runs were 7.2–12.8 s; p95 ≤ 8 s is met only at the inviter with a budget joiner. The time is the minted request plus the wide-area paths, as above. The rest needs the owner:
+  - (a) send the request without postage over the knock link. This removes the inviter's only protection before a session exists, so it is not recommended;
+  - (b) a confirmation screen that mints while the user reads. Times would still be reported from opening the link;
+  - (c) measure the new minter on the phone. The old-phone model scales this PC's minter, and NEON may do better or worse;
+  - (d) accept these numbers for older phones.
+- *The knock with a slow joiner* (3.9–4.1 s p50) is the test-timing effect of §15.14. The honest fix is to the test (open the invite at a random time after its creation); it is not done.
+- *Tier 5's worst runs on lossy paths* (2.3–2.9 s, about one restart in 15) come from QUIC's loss recovery on a new link, as above.
+
+**Open: stalls.** In one budget run out of about 70, first contact never finished within 120 s.
+- The request was accepted, both sides bound the link, and the joiner sent its identity without postage.
+- About 1 s later, neither side had any link left. With no relay in the test world and the single-use invite used up, nothing could reconnect them.
+- The joiner fell back to stamping as designed, but there was no route for the stamped copies.
+- Both sides had seen two connections settle as crossing dials 4.5 s earlier (the inviter accepted two at the same instant).
+- It was not reproduced in 48 further runs with link up/down tracing. Every link close in those runs was a duplicate before binding, a `Rotated` retire after the contact was done, or the shutdown at the end of the run.
+- Before this pass, the same loss of every link would have stalled the same way. For orch: the link manager's handling of a doubled accept during a crossing.
+- A second stall, in the relayed pair's first contact on the flagship profile (Loops, above): one untraced run in about 70 relayed first contacts since the router fixes. Its last events show the invite dial failing after 36 s, as expected behind symmetric NATs, and no contact. It may be the same fault.
+
+**Seen, not investigated.** After a restart, the anchor answered most of the device's tag registrations with `refused` (for example 0 accepted, 8 refused) in these traces, as it did in traces taken before this pass. Delivery in the tests was not affected. For orch.
