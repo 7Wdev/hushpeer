@@ -34,3 +34,10 @@ path = "fuzz_targets/accept_manifest.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "backup_decode"
+path = "fuzz_targets/backup_decode.rs"
+test = false
+doc = false
+bench = false

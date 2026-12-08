@@ -44,7 +44,15 @@ def main():
         n += 1
     if n == 0:
         raise SystemExit("no manifest seeds")
-    for t in ("normalize_name", "accept_manifest"):
+    # backup_decode (M4 §6.6): version 1 ‖ n_blocked u16 ‖ ids ‖ aks_len u16 ‖ aks ‖ n_contacts u16 ‖ ids
+    def backup(blocked, aks, contacts):
+        v = bytes([1]) + len(blocked).to_bytes(2, "big") + b"".join(blocked)
+        v += len(aks).to_bytes(2, "big") + aks + len(contacts).to_bytes(2, "big") + b"".join(contacts)
+        return v
+    put("backup_decode", "seed-empty", backup([], b"", []))
+    put("backup_decode", "seed-small", backup([bytes([1]) * 32, bytes([2]) * 32], bytes([9]) * 170, [bytes([3]) * 32]))
+    put("backup_decode", "seed-contacts", backup([], bytes([7]) * 40, [bytes([i]) * 32 for i in range(1, 21)]))
+    for t in ("normalize_name", "accept_manifest", "backup_decode"):
         print(t, len(os.listdir(os.path.join(HERE, "corpus", t))), "seeds")
 
 
