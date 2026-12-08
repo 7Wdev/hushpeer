@@ -146,6 +146,28 @@ struct Entry {
     since: RtInstant,
 }
 
+/// M4 §15.16 (stand-in 2026-12-04; provisional for orch): how long the accepting side holds a
+/// second link that the same peer dialed while the first is fresh. The dialer decides which of
+/// its connections stays: it keeps its first and closes the others. The accepting side cannot
+/// tell which that is (a knock dial starts a connection every 500 ms, several can complete at
+/// once, and the two ends see them in different orders), so it holds the later ones unreported:
+/// if the link it reported goes down within the hold, a held one takes its place; a held link
+/// that the dialer closes, or whose hold runs out, is dropped. Before, each end kept the first
+/// it saw and closed the other; when those differed, neither end had a link.
+const DUP_HOLD: Duration = Duration::from_secs(3);
+/// Held duplicates in all (a peer cannot make this side keep more connections open).
+const DUP_HELD_MAX: usize = 8;
+
+/// An inbound duplicate held back (see `DUP_HOLD`); `old`: the link it would replace.
+struct DupHeld {
+    link: QuicLink,
+    kind: LinkKind,
+    own_inst: String,
+    generation: u32,
+    old: LinkId,
+    until: RtInstant,
+}
+
 /// A link writer's queue: urgent frames before the others, each kind in order.
 #[derive(Default)]
 struct WriteQueue {
@@ -232,6 +254,7 @@ impl LinkManager {
             gens: vec![first],
             links: HashMap::new(),
             held: Vec::new(),
+            dup_held: Vec::new(),
             disc: BTreeMap::new(),
             next_id: 1,
             ev: ev_tx,
@@ -261,6 +284,8 @@ struct State {
     links: HashMap<LinkId, Entry>,
     /// Outbound internet links held for `CROSS_HOLD` (crossing dials).
     held: Vec<HeldLink>,
+    /// Inbound duplicates held for `DUP_HOLD`.
+    dup_held: Vec<DupHeld>,
     disc: BTreeMap<String, Disc>,
     next_id: LinkId,
     ev: mpsc::UnboundedSender<LinkEvent>,
@@ -396,6 +421,15 @@ impl State {
                 i += 1;
             }
         }
+        // held duplicates whose hold ran out: the dialer kept the link already reported
+        let mut i = 0;
+        while i < self.dup_held.len() {
+            if self.dup_held[i].until <= now {
+                self.dup_held.remove(i).link.close(CloseReason::Duplicate);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     fn admit(&mut self, generation: u32, link: QuicLink, rotation_of: Option<LinkId>, kind: LinkKind, own_inst: String) {
@@ -410,7 +444,19 @@ impl State {
             let old_is_stale = old.since.elapsed() > DUPLICATE_FRESH && rotation_of.is_none();
             // a direct link is kept over a relayed one (tier 5 may start before a punch succeeds)
             let (new_relayed, old_relayed) = (kind == LinkKind::PeerRelay, old.kind == LinkKind::PeerRelay);
-            let keep_old = if new_relayed != old_relayed { new_relayed } else { !old_is_stale && new_client >= old_client };
+            let keep_old = if new_relayed != old_relayed {
+                new_relayed
+            } else if new_client == old_client && !old_is_stale && rotation_of.is_none() {
+                // both dialed by the same side: the dialer keeps its first; the accepting side
+                // holds the later one until it knows which the dialer kept (`DUP_HOLD`)
+                if !link.is_client && self.dup_held.len() < DUP_HELD_MAX {
+                    self.dup_held.push(DupHeld { link, kind, own_inst: own_inst.clone(), generation, old: old_id, until: RtInstant::now() + DUP_HOLD });
+                    return;
+                }
+                true
+            } else {
+                !old_is_stale && new_client >= old_client
+            };
             if keep_old {
                 link.close(CloseReason::Duplicate);
                 // the link this one was to replace (a rotation or a re-homing) is still retired: the
@@ -439,6 +485,13 @@ impl State {
         let id = self.next_id;
         self.next_id += 1;
         let link = Arc::new(link);
+        // `Up` before the reader and the stream acceptor start (M4 §15.16, stand-in 2026-12-04;
+        // provisional for orch): they send on the same channel, and a frame the peer had already
+        // sent could reach the engine ahead of `Up`. The router dropped it (no such link), took
+        // the next part of the route message for a gap (M2 §6.1) and dropped the link, while the
+        // engine kept it: a first contact stalled with its link up and nothing moving on it.
+        link.prefer_mask();
+        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind });
         let (tx, mut wrx) = mpsc::unbounded_channel::<(bool, Box<[u8; FRAME_M_PLAIN]>)>();
         // writer: urgent frames first (`WriteQueue`); QUIC buffers about one congestion window,
         // so the rest waits here. When its channel closes (graceful retire), it flushes, finishes
@@ -514,8 +567,6 @@ impl State {
                 }
             }
         });
-        link.prefer_mask();
-        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind });
         if let Some(d) = self.disc.get_mut(&peer_instance) {
             d.attempts = 0;
             d.next_try = None;
@@ -543,6 +594,20 @@ impl State {
     fn gone(&mut self, id: LinkId, reason: Option<CloseReason>) {
         let Some(e) = self.links.remove(&id) else { return };
         let _ = self.ev.send(LinkEvent::Down { id, reason });
+        // duplicates held against this link: the dialer kept one of them (the first is admitted;
+        // any other is then held against that one)
+        let mut i = 0;
+        let mut waiting = Vec::new();
+        while i < self.dup_held.len() {
+            if self.dup_held[i].old == id {
+                waiting.push(self.dup_held.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        for h in waiting {
+            self.admit(h.generation, h.link, None, h.kind, h.own_inst);
+        }
         let reconnect = !matches!(reason, Some(CloseReason::Duplicate | CloseReason::Rotated | CloseReason::Shutdown));
         if reconnect && let Some(d) = self.disc.get_mut(&e.peer_instance) {
             d.attempts += 1;
@@ -608,7 +673,7 @@ impl State {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             // a held link is reported as soon as its hold ends, not at the next tick
-            let hold_end = self.held.iter().map(|h| h.until).min();
+            let hold_end = self.held.iter().map(|h| h.until).chain(self.dup_held.iter().map(|h| h.until)).min();
             tokio::select! {
                 _ = tokio::time::sleep_until(hold_end.unwrap_or_else(RtInstant::now)), if hold_end.is_some() => self.release_held(),
                 c = cmd.recv() => match c {

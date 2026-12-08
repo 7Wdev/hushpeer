@@ -545,6 +545,74 @@ async fn crossing_internet_dials_leave_the_same_single_link_on_both_ends() {
     }
 }
 
+/// M4 §15.16: one side dials the other twice and both connections complete (a knock dial starts
+/// one every 500 ms). The two ends attach them in opposite orders, or in the same order; both
+/// must end with the same one, the one the dialer kept, and it must carry frames (`DUP_HOLD`). Before, each end kept
+/// the first it saw and closed the other, so with opposite orders neither end had a link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_dials_from_one_side_leave_the_same_link_on_both_ends_whatever_the_order() {
+    let _g = SERIAL.lock().await;
+    for round in 0..6u64 {
+        let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(500 + round)), 0).unwrap();
+        let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(600 + round)), 0).unwrap();
+        let mut rng = TestRng::seeded(700 + round);
+        let ia = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let ib = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let na = Arc::new(QuicNode::bind(ia, "127.0.0.1:0".parse().unwrap()).unwrap());
+        let nb = Arc::new(QuicNode::bind(ib, "127.0.0.1:0".parse().unwrap()).unwrap());
+        let addr_b = nb.local_addr().unwrap();
+        let (ka, kb) = (*na.identity.node_id(), *nb.identity.node_id());
+        let acc = {
+            let nb = nb.clone();
+            tokio::spawn(async move {
+                let x = nb.accept().await.expect("incoming").expect("handshake");
+                let y = nb.accept().await.expect("incoming").expect("handshake");
+                (x, y)
+            })
+        };
+        let (o1, o2) = tokio::join!(na.connect(addr_b), na.connect(addr_b));
+        let (o1, o2) = (o1.unwrap(), o2.unwrap());
+        let (x, y) = acc.await.unwrap();
+        // B's side of each of A's connections, by the link secret both ends share
+        let (i1, i2) = if x.link_secret() == o1.link_secret() { (x, y) } else { (y, x) };
+        assert_eq!(i2.link_secret(), o2.link_secret());
+        a.attach(o1, hp_link::LinkKind::Internet, ka);
+        a.attach(o2, hp_link::LinkKind::Internet, ka);
+        if round % 2 == 0 {
+            b.attach(i2, hp_link::LinkKind::Internet, kb);
+            b.attach(i1, hp_link::LinkKind::Internet, kb);
+        } else {
+            b.attach(i1, hp_link::LinkKind::Internet, kb);
+            b.attach(i2, hp_link::LinkKind::Internet, kb);
+        }
+        // past the hold and the retirement overlap of a replaced link
+        let end = tokio::time::Instant::now() + Duration::from_secs(7);
+        let mut live = [Vec::new(), Vec::new()];
+        for (i, rx) in [&mut ae, &mut be].into_iter().enumerate() {
+            while let Ok(Some(e)) = tokio::time::timeout_at(end, rx.recv()).await {
+                match e {
+                    LinkEvent::Up { id, link_secret, .. } => live[i].push((id, link_secret)),
+                    LinkEvent::Down { id, .. } => live[i].retain(|(x, _)| *x != id),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(live[0].len(), 1, "round {round}: one live link at A");
+        assert_eq!(live[1].len(), 1, "round {round}: one live link at B");
+        assert_eq!(live[0][0].1, live[1][0].1, "round {round}: both ends kept the same connection");
+        a.send(live[0][0].0, frame(1, 1));
+        let got = loop {
+            match tokio::time::timeout(Duration::from_secs(5), be.recv()).await.expect("frame").expect("open") {
+                LinkEvent::Frame { plain, .. } => break decode(&plain[..]),
+                _ => continue,
+            }
+        };
+        assert_eq!(got, Some((1, 1)), "round {round}: the kept link carries frames");
+        a.shutdown();
+        b.shutdown();
+    }
+}
+
 /// A peer that comes back from the same address while this side still holds the old link's keys
 /// (a restarted device behind the same NAT mapping, or one that died without closing) links again
 /// at once (M4 latency pass, spec §15.13). Before, once the public mask's grace had passed, its

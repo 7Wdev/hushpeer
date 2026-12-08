@@ -2016,7 +2016,8 @@ impl<D: DhtApi> Actor<D> {
     }
 
     /// Starts a QUIC connection to `addr` every 500 ms for 35 s; the first that completes (and
-    /// reaches `expect`, if given) is attached. `report`: the race to tell the outcome.
+    /// reaches `expect`, if given) is attached; the others are closed (M4 §15.16: the other
+    /// end holds them until then, `hp-link` `DUP_HOLD`). `report`: the race to tell the outcome.
     fn knock_connect(&mut self, addr: SocketAddr, expect: Option<NodeId>, report: Option<([u8; 32], [u8; 16])>) {
         let own = self.node_key;
         let quic = self.quic.clone();
@@ -2051,9 +2052,6 @@ impl<D: DhtApi> Actor<D> {
                     _ = tokio::time::sleep_until(end + Duration::from_secs(1)) => break,
                 }
             }
-            for h in tries {
-                h.abort();
-            }
             let ok = won.is_some();
             if let Some(l) = won {
                 let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
@@ -2062,6 +2060,15 @@ impl<D: DhtApi> Actor<D> {
             let _ = ev.send(NetEvent::Dialed { tier: if report.is_some() { race::Tier::Knock } else { race::Tier::Invite }, ok, ms: now_ms().saturating_sub(t) });
             if let Some(key) = report {
                 let _ = itx.send(Internal::DialDone { key, addr, ok });
+            }
+            for h in tries {
+                h.abort();
+            }
+            // M4 §15.16 (stand-in 2026-12-04; provisional for orch): attempts that completed
+            // beside the first are closed explicitly. The other end may have reported one of
+            // them and held the one kept here; the close tells it which this side kept.
+            while let Ok(l) = rrx.try_recv() {
+                l.close(CloseReason::Duplicate);
             }
         });
     }

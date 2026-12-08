@@ -881,6 +881,30 @@ fn an_own_bundle_on_a_private_tag_from_another_link_is_carried_to_the_anchor_fir
 // stored or carried.
 
 /// `b` with a nonce whose postage is below the tests' minimum (4 bits).
+#[test]
+fn a_gap_in_a_route_message_drops_the_link_and_says_so() {
+    let mut rng = TestRng::seeded(9);
+    let mut a = node(1, vec![]);
+    a.step(Input::LinkUp { link: 4, frame: FrameSize::S, link_secret: [7; 32], uplink: false, metered: false }, T0, &mut rng);
+    // message 0 never arrived: message 1 is a gap (M2 §6.1)
+    let m = hp_wire::route::RouteMsg::SketchRequest;
+    let p = hp_wire::route::split(&m, 1, FrameSize::S.cap()).unwrap().remove(0);
+    let pt = hp_wire::Frame::Control(p.encode().unwrap()).encode(FrameSize::S).unwrap();
+    let outs = a.step(Input::Frame { link: 4, plaintext: pt.clone() }, T0, &mut rng);
+    assert!(outs.iter().any(|o| matches!(o, Output::Event(RouteEvent::LinkFailed { link: 4 }))), "the failure is reported");
+    // reported once; the link is gone
+    let again = a.step(Input::Frame { link: 4, plaintext: pt }, T0, &mut rng);
+    assert!(!again.iter().any(|o| matches!(o, Output::Event(RouteEvent::LinkFailed { .. }))));
+    assert!(a.step(Input::Pull { link: 4, max_frames: 100 }, T0, &mut rng).is_empty(), "nothing is sent on it");
+    // in order, the same message is taken
+    let mut b = node(2, vec![]);
+    b.step(Input::LinkUp { link: 4, frame: FrameSize::S, link_secret: [7; 32], uplink: false, metered: false }, T0, &mut rng);
+    let p0 = hp_wire::route::split(&m, 0, FrameSize::S.cap()).unwrap().remove(0);
+    let pt0 = hp_wire::Frame::Control(p0.encode().unwrap()).encode(FrameSize::S).unwrap();
+    let outs = b.step(Input::Frame { link: 4, plaintext: pt0 }, T0, &mut rng);
+    assert!(!outs.iter().any(|o| matches!(o, Output::Event(RouteEvent::LinkFailed { .. }))));
+}
+
 fn unstamp(mut b: Bundle) -> Bundle {
     for n in 0u64.. {
         let nonce = n.to_be_bytes();

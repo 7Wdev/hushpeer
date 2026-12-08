@@ -152,6 +152,9 @@ pub enum RouteEvent {
     AckVerified { n: usize },
     AckPushed { n: usize },
     MsgSent { msg_type: u8, bytes: usize },
+    /// The peer broke the route channel on `link` (M2 §6.1: a gap or a repeat in a message's
+    /// parts). The router has dropped the link; the caller closes it.
+    LinkFailed { link: LinkId },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1170,7 +1173,11 @@ impl Router {
                     Some(Ok(Some(m))) => m,
                     Some(Ok(None)) => return,
                     _ => {
-                        self.links.remove(&link);
+                        // M4 §15.16: reported, so that the link is closed; before, the router
+                        // forgot it silently and the node kept a link nothing was sent on
+                        if self.links.remove(&link).is_some() {
+                            out.push(Output::Event(RouteEvent::LinkFailed { link }));
+                        }
                         return;
                     }
                 };
