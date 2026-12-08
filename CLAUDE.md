@@ -45,6 +45,17 @@ Write it so a reader with no chat history knows what is done, what is half-done 
 - **Wire changes** require a version bump in `hp-wire` and regenerated golden vectors in the same commit.
 - **Constants** of HLD §17 live only in `crates/hp-wire/src/consts.rs`, named as there. Cryptographic parameters of HLD §4 (Argon2id profiles, key and ciphertext sizes) live only in `crates/hp-crypto/src/params.rs`, because `hp-crypto` does not depend on `hp-wire`.
 - **Contribution is mandatory** (D17): never add a setting, flag or command that disables relaying, carrying or mailbox duty.
+- **Privacy (owner, 2026-12-08). This repository and issue #1 are public.**
+  - Never write any of these into a file, a commit message, or an issue or pull-request comment: a real IP address or network prefix, a user name, a path from anyone's machine, a key, a secret, an invite link, or a personal email address.
+  - Check raw logs and traces for these before pasting them anywhere.
+  - Write addresses as `x.x.x.x`; in tests, use the documentation ranges `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` and `2001:db8::/32`. Write paths with placeholders such as `<user>`, `$env:LOCALAPPDATA` or `~`.
+  - `tools/privacy-check.py` checks public IP addresses, paths naming a user and private key blocks.
+    - Enable its hooks once in every clone: `git config core.hooksPath .githooks`.
+    - Run `python tools/privacy-check.py --tree` before a push.
+    - CI runs it on every push.
+  - A line that must keep a public address (a well-known resolver, a boundary case in a test) carries the marker `privacy-check: allow`.
+  - Commit with the GitHub noreply email address, not a personal one.
+  - If something private was pushed, stop, tell the owner, and replace it in the next commit.
 
 ## Workspace conventions
 
