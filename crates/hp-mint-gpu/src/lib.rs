@@ -11,10 +11,15 @@
 //!
 //! `probe` returns nothing when there is no usable GPU, when the GPU's result for a known search
 //! differs from the CPU's (a driver that miscompiles the shader), or when it is too slow to help.
+//!
+//! Every GPU call is made on the GPU's own thread and has a deadline (M4 spec §15.19, orch's
+//! condition on Decision 12): a driver that hangs costs a search `CALL_TIMEOUT` at most. The
+//! call then fails, its range is searched on the CPU, and the GPU is given up for the rest of the
+//! process (an installed helper uninstalls itself).
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use hp_crypto::{MintHelper, MintHelperFailed};
@@ -30,7 +35,8 @@ const CALL_TARGET: Duration = Duration::from_millis(12);
 /// (about 1.4 M tries per second) is not used.
 const SPAN_LOG2_MIN: u32 = 14;
 const SPAN_LOG2_MAX: u32 = 22;
-/// How long a call may take before the GPU is given up for the rest of the process.
+/// How long a call may take, waiting for the GPU's thread included, before the GPU is given up
+/// for the rest of the process.
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The search shader: for invocation `i`, word 0 of the compression of the one 24-byte block
@@ -130,12 +136,29 @@ impl Gpu {
     }
 }
 
+/// One call for the GPU's thread: the smallest `i < 2^log2` whose nonce `u64_be(hi ‖ lo + i)`
+/// passes `mask`.
+struct Job {
+    id: [u8; 16],
+    hi: u32,
+    lo: u32,
+    mask: u32,
+    log2: u32,
+    reply: mpsc::SyncSender<Result<Option<u32>, MintHelperFailed>>,
+}
+
 /// A GPU that takes part in postage searches.
 pub struct GpuMinter {
-    gpu: Mutex<Gpu>,
+    /// To the thread that makes the GPU calls, one at a time. It ends when this is dropped (or
+    /// stays blocked in a hung driver, which no longer matters then).
+    jobs: mpsc::Sender<Job>,
+    /// How long a call may take (`CALL_TIMEOUT`; shorter in the tests).
+    deadline: Duration,
     span_log2: u32,
     /// Set by a device error or a call that failed: every later call fails at once.
     broken: Arc<AtomicBool>,
+    /// Set by `install`: giving up uninstalls the helper too.
+    installed: AtomicBool,
     name: String,
     rate: f64,
 }
@@ -146,6 +169,31 @@ fn mask(bits: u32) -> u32 {
 }
 
 impl GpuMinter {
+    /// A minter whose calls `run` answers on a thread of its own. `None`: no thread.
+    fn new(mut run: impl FnMut(&Job) -> Result<Option<u32>, MintHelperFailed> + Send + 'static, broken: Arc<AtomicBool>, name: String, deadline: Duration) -> Option<Self> {
+        let (jobs, rx) = mpsc::channel::<Job>();
+        let b = broken.clone();
+        std::thread::Builder::new()
+            .name("hp-mint-gpu".into())
+            .spawn(move || {
+                while let Ok(j) = rx.recv() {
+                    // a call queued behind one that failed or timed out fails at once
+                    let r = if b.load(Ordering::Relaxed) { Err(MintHelperFailed) } else { run(&j) };
+                    let _ = j.reply.send(r);
+                }
+            })
+            .ok()?;
+        Some(GpuMinter { jobs, deadline, span_log2: SPAN_LOG2_MIN, broken, installed: AtomicBool::new(false), name, rate: 0.0 })
+    }
+
+    /// No more GPU calls in this process.
+    fn give_up(&self) {
+        self.broken.store(true, Ordering::Relaxed);
+        if self.installed.swap(false, Ordering::Relaxed) {
+            hp_crypto::set_mint_helper(None);
+        }
+    }
+
     /// The adapter's name and backend (for a log line; nothing about the device's owner).
     pub fn name(&self) -> &str {
         &self.name
@@ -165,10 +213,14 @@ impl GpuMinter {
         if u64::from(lo) + (1u64 << log2) > 1u64 << 32 {
             return Err(MintHelperFailed);
         }
-        let Ok(gpu) = self.gpu.lock() else { return Err(MintHelperFailed) };
-        let r = gpu.batch(id, hi, lo, mask(bits), log2);
+        let (reply, answer) = mpsc::sync_channel(1);
+        let job = Job { id: *id, hi, lo, mask: mask(bits), log2, reply };
+        let r = match self.jobs.send(job) {
+            Ok(()) => answer.recv_timeout(self.deadline).unwrap_or(Err(MintHelperFailed)),
+            Err(_) => Err(MintHelperFailed),
+        };
         if r.is_err() || self.broken.load(Ordering::Relaxed) {
-            self.broken.store(true, Ordering::Relaxed);
+            self.give_up();
             return Err(MintHelperFailed);
         }
         r.map(|o| o.map(|i| start + u64::from(i)))
@@ -213,7 +265,8 @@ pub fn probe() -> Option<Arc<GpuMinter>> {
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: best.as_entire_binding() }],
     });
-    let mut m = GpuMinter { gpu: Mutex::new(Gpu { device, queue, pipeline, bind, params, best, read }), span_log2: SPAN_LOG2_MIN, broken, name, rate: 0.0 };
+    let gpu = Gpu { device, queue, pipeline, bind, params, best, read };
+    let mut m = GpuMinter::new(move |j: &Job| gpu.batch(&j.id, j.hi, j.lo, j.mask, j.log2), broken, name, CALL_TIMEOUT)?;
     // 1. the same answers as the CPU: for two bundle ids, the first hit of each of the first
     //    ranges at 10 bits (16 hits expected per range), with a high word on the second id
     for (k, base) in [(1u8, 0u64), (2, 5 << 32)] {
@@ -253,6 +306,61 @@ pub fn probe() -> Option<Arc<GpuMinter>> {
 pub fn install() -> Option<(String, f64)> {
     let m = probe()?;
     let r = (m.name().to_string(), m.rate());
-    hp_crypto::set_mint_helper(Some(m));
+    hp_crypto::set_mint_helper(Some(m.clone()));
+    m.installed.store(true, Ordering::Relaxed);
+    // given up in between: not left installed
+    if m.broken.load(Ordering::Relaxed) {
+        m.give_up();
+    }
     Some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    /// M4 §15.19 (orch's condition 3(b) on Decision 12, and review finding 2): a GPU call that
+    /// does not come back within its deadline fails; the GPU is given up (every later call fails at
+    /// once, without asking it, and the installed helper uninstalls itself); and a search with a
+    /// hung GPU as its helper does not wait for it, and finds the nonce the CPU alone finds.
+    #[test]
+    fn a_hung_gpu_costs_a_search_its_deadline_and_is_given_up() {
+        let deadline = Duration::from_millis(300);
+        let asked = Arc::new(AtomicU32::new(0));
+        let hung = |asked: Arc<AtomicU32>| {
+            move |_: &Job| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                // a driver that does not return (for longer than the test runs)
+                std::thread::sleep(Duration::from_secs(600));
+                Ok(None)
+            }
+        };
+        let m = Arc::new(GpuMinter::new(hung(asked.clone()), Arc::default(), "hung".into(), deadline).unwrap());
+        hp_crypto::set_mint_helper(Some(m.clone()));
+        m.installed.store(true, Ordering::Relaxed);
+        assert_eq!(Arc::strong_count(&m), 2, "installed");
+        let id = [9u8; 16];
+        let t = Instant::now();
+        assert_eq!(m.search(&id, 0, 18), Err(MintHelperFailed));
+        let took = t.elapsed();
+        assert!(took >= deadline && took < deadline * 5, "failed at its deadline ({took:?})");
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert!(m.broken.load(Ordering::Relaxed), "given up");
+        assert_eq!(Arc::strong_count(&m), 1, "uninstalled");
+        let t = Instant::now();
+        assert_eq!(m.search(&id, 1 << 14, 18), Err(MintHelperFailed));
+        assert!(t.elapsed() < deadline / 2, "a later call fails at once");
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "without asking the GPU");
+        // a search with a GPU that hangs at its first call (and a deadline longer than the search):
+        // it does not wait for the call, and its nonce is the CPU's
+        let asked2 = Arc::new(AtomicU32::new(0));
+        let m2 = Arc::new(GpuMinter::new(hung(asked2.clone()), Arc::default(), "hung".into(), Duration::from_secs(20)).unwrap());
+        let want = hp_crypto::postage_mint(&id, 18).unwrap();
+        let t = Instant::now();
+        assert_eq!(hp_crypto::postage_mint_with(&id, 18, 2, Some(m2.clone())).unwrap(), want);
+        let took = t.elapsed();
+        assert!(asked2.load(Ordering::Relaxed) <= 1);
+        assert!(took < Duration::from_secs(10), "the search did not wait for the GPU ({took:?})");
+    }
 }

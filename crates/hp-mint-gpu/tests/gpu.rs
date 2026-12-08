@@ -14,8 +14,8 @@ fn the_gpu_finds_the_cpus_nonces() {
         let id: [u8; 16] = core::array::from_fn(|i| k.wrapping_mul(41) ^ (i as u8).wrapping_mul(7) ^ 0xc3);
         let want = postage_mint(&id, 20).unwrap();
         // the GPU alone (one CPU thread shares the search), and with four
-        assert_eq!(postage_mint_with(&id, 20, 1, Some(&*g)).unwrap(), want, "id {k}");
-        assert_eq!(postage_mint_with(&id, 20, 4, Some(&*g)).unwrap(), want, "id {k}");
+        assert_eq!(postage_mint_with(&id, 20, 1, Some(g.clone())).unwrap(), want, "id {k}");
+        assert_eq!(postage_mint_with(&id, 20, 4, Some(g.clone())).unwrap(), want, "id {k}");
     }
 }
 
