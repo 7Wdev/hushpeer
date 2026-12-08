@@ -1367,3 +1367,57 @@ Now the engine keeps the bundles being built without postage (`building_direct`:
 - No run stalled, and no run stamped its identity bundles.
 
 **Open, for orch and the owner.** First contact at the joiner with a slow phone on both sides misses its p50 by 0.1–0.4 s (more with the cautious estimates). What is left to gain without touching HLD §17 is in the slow phone's minting of the request and the link-binding answer; the knock poll's period is the larger share and is the owner's to decide.
+
+**Owner decision (2026-12-08, relayed by orch on issue #1):** `KNOCK_POLL_FAST` stays at 3 s, and the p50 miss above is an **accepted miss** (owner, 2026-12-08). Part 10 (§15.18) has since met the p50 in both conditions; the sentence above about minting was wrong (§15.18, "Where the time went").
+
+### 15.18 Latency pass, part 10: the engine's tick and QUIC's slow start (2026-12-08; stand-in)
+
+**Orch's review of §15.5–§15.17 (2026-12-08, issue #1).** Everything in §15.5–§15.17 is confirmed. Four items carry conditions, which the stand-in takes after this part (§15.19):
+1. Decision 2 (send first, stamp later): a test where an unbound peer sends 64 or more unstamped bundles; parking stays bounded and frees everything after 3 s.
+2. Decisions 1 and 10 (the vectorized search): a differential test against the `blake3` crate on random ids and nonce ranges, batch edges included. Orch's implementor runs the `postage_search` fuzz target in WSL.
+3. Decision 12 (GPU minting): (a) `hp-node` and `hp-cli` built without `gpu-mint` do not pull in `wgpu`, and `hp-api`'s default can be switched off; (b) every GPU call has a deadline, and on a timeout the helper is dropped and its range goes back to the CPU.
+4. `opt-level = "z"`: try `#[inline(never)]` on the batch search entry and measure it in a z-profile build.
+
+Part 10's two decisions below are new, and **provisional, for orch to confirm**. No HLD §17 constant and no test threshold was changed.
+
+**Where the time went.** §15.17 said that what was left to gain was in the slow phone's minting. A profile said otherwise. 12 first contacts on the budget profile with a slow phone on both sides, traced with only the milestone lines (each trace line costs about 1.8 ms on the test PC, and the phone model stretches that as engine work, so a full trace slows the phones it measures). Median seconds after the joiner's request reached the inviter:
+
+| Build | Joiner's identity sent | Inviter's link bound | Inviter's identity sent | Contact at the joiner |
+|---|---|---|---|---|
+| Part 9 | 0.44 | 0.95 | 1.17 | 1.69 |
+| Decision 13 only | 0.29 | 0.80 | 0.87 | 1.27 |
+| Decision 14 only | 0.52 | 0.94 | 1.11 | 1.55 |
+| Both | 0.25 | 0.62 | 0.72 | 1.10 |
+
+Minting was a small share of this. Two waits were larger:
+- **The engine's tick.** The router queues a link's opening messages (`Hello`, `Interest`, `Summary`, and the bundles they unblock) and hands them out only when the engine pulls its links. An engine iteration with nothing to commit did not pull, so each step of that exchange waited for the next 250 ms tick, and there are several steps before the first bundle can leave.
+- **QUIC's slow start.** Each side's identity is a burst of about 44 KB. With quinn's initial congestion window of 10 packets (12 000 bytes), it takes two to three round trips. The link-binding answer is at the end of the joiner's burst, and the inviter sends its identity only after that answer.
+
+**Decision 13: an engine iteration with nothing to commit still pulls its links (`hp-node`).** If the router has store changes from this iteration, they are committed first, as on the full path; then each link is pulled, as on the full path, and the frames are flushed. The full path is unchanged.
+
+**Decision 14: QUIC's initial congestion window is 40 packets (`hp-link`, `INITIAL_WINDOW`).** quinn's Cubic controller, with `initial_window` = 40 × `QUIC_MTU` (50 000 bytes) instead of 10 packets. RFC 9002 §7.2 recommends ten packets; this departs from that recommendation, deliberately, for orch to confirm. Why it is reasonable here: a link carries one pair of peers; the window still shrinks on the first loss, and the pacer still spreads the burst over the round trip; 40 packets is what the identity burst needs to leave in one round trip. Linux has allowed raising the initial window per route for years (`initcwnd`), and RFC 6928 raised it once before, from 4 to 10.
+
+**A diagnostic that cost work without tracing.** The "after own: link queues" trace line scanned every held bundle once per built bundle, also when tracing was off. It now runs only when tracing is on.
+
+**Not changed:** the identity bursts are still sequential (the inviter sends its identity only after the joiner's manifest verifies, M1a C1); the answer binding is still at the end of the joiner's burst; the tail after a lost packet is still QUIC's loss recovery (a shorter probe timeout would depart from RFC 9002 again, and was not tried).
+
+**First contact, 30 runs per condition** (internet paths, seed 1). Seconds, p50 / p95 / worst run:
+
+| Condition | Knock (p50 ≤ 3) | At the joiner (p50 ≤ 5, p95 ≤ 8) | At the inviter | Part 9, joiner p50 |
+|---|---|---|---|---|
+| Flagship on both sides | 2.35 / 3.71 / 3.74 ✓ | 3.43 / 5.28 / 5.30 ✓ | 3.27 / 4.67 / 4.96 ✓ | 4.07 |
+| Budget 2022 as the joiner | 2.08 / 3.55 / 3.69 ✓ | 3.58 / 5.09 / 5.20 ✓ | 3.31 / 4.75 / 4.95 ✓ | 4.38 |
+| Budget 2022 on both sides | 2.50 / 3.63 / 3.75 ✓ | 3.83 / 5.60 / 5.65 ✓ | 3.50 / 4.94 / 5.08 ✓ | 5.06 |
+| Budget 2022, cautious, both sides | 2.31 / 3.67 / 3.76 ✓ | 3.78 / 4.89 / 5.27 ✓ | 3.43 / 4.53 / 4.56 ✓ | – |
+| Old low-end as the joiner | 2.23 / 3.44 / 3.66 ✓ | 4.20 / 5.51 / 5.66 ✓ | 3.91 / 5.07 / 5.10 ✓ | 4.86 |
+| Old low-end on both sides | 2.31 / 3.63 / 3.79 ✓ | 4.69 / 6.32 / 6.39 ✓ | 4.21 / 5.77 / 5.83 ✓ | 5.42 |
+| Old low-end, cautious, both sides | 2.25 / 3.23 / 3.27 ✓ | **5.42** / 7.92 / 8.04 ✗ (p50) | 4.73 / 7.26 / 7.55 ✓ | – |
+
+- **Every first-contact target is now met in every condition but one:** the old profile with the cautious estimates on both sides, at 5.42 s against 5 s at the joiner (its p95, 7.92 s, is just inside 8 s; one run of 30 took 8.04 s).
+- The two misses of §15.17 (budget and old on both sides) are now met with 1.2 s and 0.3 s to spare.
+- No run stalled, and no run stamped its identity bundles.
+- Every p50 here still includes about 2.1–2.5 s of waiting for the inviter's knock poll (`KNOCK_POLL_FAST`, which the owner keeps at 3 s; §15.17).
+
+**Re-link and tier 5** (the suite: 6–8 runs per test, at PC speed with and without internet paths, and with the budget and old profiles on both sides): re-link 0.11–0.58 s p50, worst run 0.62 s (target ≤ 1 / 3 s); anchored re-link 0.25–0.49 s p50, worst 0.55 s; tier 5 0.56–1.09 s p50, worst 1.83 s (target ≤ 2 s). All met, as in §15.16.
+
+**Open, for orch:** Decisions 13 and 14; whether the owner's acceptance of §15.17's miss covers the cautious old profile (asked on issue #1).
