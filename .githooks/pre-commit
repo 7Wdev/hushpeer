@@ -1,0 +1,11 @@
+#!/bin/sh
+# Privacy check of the staged change (CLAUDE.md, "Privacy"). Enable once per clone:
+#   git config core.hooksPath .githooks
+for c in python3 python; do
+    if "$c" -c "import sys" >/dev/null 2>&1; then PY=$c; break; fi
+done
+if [ -z "$PY" ]; then
+    echo "privacy-check: no Python found; install Python 3 to commit in this repository." >&2
+    exit 1
+fi
+exec "$PY" "$(git rev-parse --show-toplevel)/tools/privacy-check.py" --staged

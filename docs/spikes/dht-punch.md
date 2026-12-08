@@ -13,7 +13,7 @@ Code: `spikes/dht-punch/` (outside the workspace). Run on 2026-12-01 on the owne
    - A PC↔PC knock (two processes behind the same NAT) learns each other's reflexive address through the live DHT in 1.3–8.2 s, but no punch datagram arrives. The carrier NAT apparently does not hairpin.
    - Mobile ↔ home, mobile ↔ mobile and home ↔ home across routers: **NOT MEASURED**.
 3. **DHT crate: `n0-mainline` 0.8.0** (MIT OR Apache-2.0, no `unsafe` in the crate). It is the only candidate that shares one UDP socket with other traffic, through a datagram hook plus `send_datagram`, as HLD §7.1 requires. BEP-44 items signed with a Tor-style blinded key work on the live DHT.
-4. **IPv6:** the home router hands out global IPv6 (`x:x::x/64`, seen on the phone over Wi-Fi), and the carrier gives the phone global IPv6 on mobile data (`x:x:…`). IPv6 is **disabled on the PC's Ethernet adapter**; enabling it is with the owner. A direct IPv6 connection was therefore **NOT MEASURED**. IPv6 is the likeliest way for the PC to become publicly reachable (HLD §7.4, "open IPv6"), depending on the router's IPv6 firewall.
+4. **IPv6:** the home router hands out global IPv6 (`x:x:x:x::/64`, seen on the phone over Wi-Fi), and the carrier gives the phone global IPv6 on mobile data (`x:x:…`). IPv6 is **disabled on the PC's Ethernet adapter**; enabling it is with the owner. A direct IPv6 connection was therefore **NOT MEASURED**. IPv6 is the likeliest way for the PC to become publicly reachable (HLD §7.4, "open IPv6"), depending on the router's IPv6 firewall.
 
 ## 1. DHT library
 
@@ -78,8 +78,8 @@ The time to the first QUIC handshake was not reached; the `quinn`-over-hook adap
 
 ## 5. IPv6
 
-- Home: global IPv6 present (router RA, `x:x::x/64`). PC: IPv6 **disabled** on its Ethernet adapter (owner's decision pending).
-- Mobile: global IPv6 present (`x:x::x…/64` on `rmnet_data7`).
+- Home: global IPv6 present (router RA, `x:x:x:x::/64`). PC: IPv6 **disabled** on its Ethernet adapter (owner's decision pending).
+- Mobile: global IPv6 present (`x:x:176:…/64` on `rmnet_data7`).
 - Direct IPv6 PC ↔ phone: **NOT MEASURED**.
 - **IPv6 inbound on the PC (the router's IPv6 firewall): NOT MEASURED.** The owner enabled IPv6 on the PC (2026-12-01) and chose an online port check.
   - A TCP and UDP echo listener ran on the PC's stable global address, port 47900.

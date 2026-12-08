@@ -2,3 +2,5 @@
 # (core.autocrlf on Windows turned them into CRLF and failed hp-link envelope_vectors).
 # Files git detects as binary are left alone.
 crates/*/tests/vectors/** eol=lf
+# Hook scripts run under sh: keep LF on every checkout.
+.githooks/** eol=lf

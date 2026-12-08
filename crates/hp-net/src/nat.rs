@@ -88,10 +88,10 @@ mod tests {
     #[test]
     fn classes() {
         let local = a("10.0.0.38:53660");
-        assert_eq!(classify(&[a("x.x.x.x:55118"); 3], local), NatClass::Unknown, "too few");
-        assert_eq!(classify(&[a("x.x.x.x:55118"); 36], local), NatClass::PortRestricted, "S1 home: EIM");
-        let mut v = vec![a("x.x.x.x:55118"); 5];
-        v.push(a("x.x.x.x:55119"));
+        assert_eq!(classify(&[a("203.0.113.7:55118"); 3], local), NatClass::Unknown, "too few");
+        assert_eq!(classify(&[a("203.0.113.7:55118"); 36], local), NatClass::PortRestricted, "S1 home: EIM");
+        let mut v = vec![a("203.0.113.7:55118"); 5];
+        v.push(a("203.0.113.7:55119"));
         assert_eq!(classify(&v, local), NatClass::Symmetric);
         assert_eq!(classify(&[a("93.184.216.34:4000"); 5], a("93.184.216.34:4000")), NatClass::NoNat);
     }

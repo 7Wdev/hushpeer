@@ -1,0 +1,26 @@
+# Privacy check (CLAUDE.md, "Privacy"): no public IP address, path naming a user, or private
+# key in the tree or in the pushed commits. Findings name the place, never the value, since
+# this repository and its logs are public.
+name: Privacy check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  privacy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Tree
+        run: python3 tools/privacy-check.py --tree
+      - name: Pushed commits
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        run: python3 tools/privacy-check.py --log "${{ github.event.before }}..${{ github.sha }}"
+      - name: Pull request commits
+        if: github.event_name == 'pull_request'
+        run: python3 tools/privacy-check.py --log "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"

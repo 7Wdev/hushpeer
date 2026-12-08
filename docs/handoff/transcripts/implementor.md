@@ -2540,7 +2540,7 @@ The WSL run is still going; I'll pick up when it notifies.
 <tool-use-id>toolu_01HWS69Jt6dQgnTUrFiDZKrA</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bhj20gfjl.output</output-file>
 <status>completed</status>
-<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m1-final.sh &gt; ~/wsl-m1-final.sh &amp;&amp; chmod +x ~/wsl-m1-final.sh &amp;&amp; ~/wsl-m1-final.sh'" completed (exit code 0)</summary>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m1-final.sh &gt; ~/wsl-m1-final.sh &amp;&amp; chmod +x ~/wsl-m1-final.sh &amp;&amp; ~/wsl-m1-final.sh'" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -2564,12 +2564,12 @@ The report's placeholders are in place; the stored-state fuzz run and the full L
 <tool-use-id>toolu_01VNRD9ErXs49AcEdqYHuUBL</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b22kvxi73.output</output-file>
 <status>completed</status>
-<summary>Background command "cd "C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cat &gt;&gt; wsl-m1-stored.sh &lt;&lt;'EOF'
+<summary>Background command "cd "C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cat &gt;&gt; wsl-m1-stored.sh &lt;&lt;'EOF'
 cd ~/hp-m1
 cargo test --release --no-fail-fast -p hp-wire -p hp-crypto -p hp-bench -p hp-platform -p hp-store -p hp-identity -p hp-session -p hushpeer-core 2&gt;&amp;1 | grep -E "Running|test result|FAILED|panicked|^error" | sed 's/(target[^)]*)//'
 echo "test exit ${PIPESTATUS[0]}"
 EOF
-wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m1-stored.sh &gt; ~/wsl-m1-stored.sh &amp;&amp; chmod +x ~/wsl-m1-stored.sh &amp;&amp; ~/wsl-m1-stored.sh'" completed (exit code 0)</summary>
+wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m1-stored.sh &gt; ~/wsl-m1-stored.sh &amp;&amp; chmod +x ~/wsl-m1-stored.sh &amp;&amp; ~/wsl-m1-stored.sh'" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -2750,7 +2750,7 @@ Both runs are in the background. I'll update the handoff and report once their n
 <tool-use-id>toolu_01FTPLiQkN8B4LHhZcef8cqK</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\byhsjbx2l.output</output-file>
 <status>completed</status>
-<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m1-r2.sh &gt; ~/wsl-m1-r2.sh &amp;&amp; chmod +x ~/wsl-m1-r2.sh &amp;&amp; ~/wsl-m1-r2.sh'" completed (exit code 0)</summary>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m1-r2.sh &gt; ~/wsl-m1-r2.sh &amp;&amp; chmod +x ~/wsl-m1-r2.sh &amp;&amp; ~/wsl-m1-r2.sh'" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -2768,7 +2768,7 @@ Linux passes everything, and both fuzz targets ran 601 s with no crash. Waiting 
 <tool-use-id>toolu_01YPFq5h9WozgLoRWZW6dHVt</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bbba8p3l9.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; export PATH="/c/Program Files/NASM:/c/Strawberry/perl/bin:$HOME/.cargo/bin:$PATH"; cargo test --release --no-fail-fast --workspace --exclude gpui-kit-material-color --exclude gpui-kit-material --exclude gpui-pre-mobile -- --nocapture 2&gt;&amp;1 | grep -E "Running|test result|FAILED|panicked|^error|healing|engine_state|persist points|crash runs|plaintext|secure_delete|transcripts:" | sed 's/(target[^)]*)//' &gt; "C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/win-m1-r2.log"; echo "exit ${PIPESTATUS[0]}"; cat "C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/win-m1-r2.log" | grep -v "0 passed; 0 failed"" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; export PATH="/c/Program Files/NASM:/c/Strawberry/perl/bin:$HOME/.cargo/bin:$PATH"; cargo test --release --no-fail-fast --workspace --exclude gpui-kit-material-color --exclude gpui-kit-material --exclude gpui-pre-mobile -- --nocapture 2&gt;&amp;1 | grep -E "Running|test result|FAILED|panicked|^error|healing|engine_state|persist points|crash runs|plaintext|secure_delete|transcripts:" | sed 's/(target[^)]*)//' &gt; "C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/win-m1-r2.log"; echo "exit ${PIPESTATUS[0]}"; cat "C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/win-m1-r2.log" | grep -v "0 passed; 0 failed"" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -2945,7 +2945,7 @@ The orchestrator confirms the two checksum files are identical, so there's nothi
 <tool-use-id>toolu_017ppGE7LyP2PvnxQFJr33SX</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bfdq9su7a.output</output-file>
 <status>completed</status>
-<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m1-r3.sh &gt; ~/wsl-m1-r3.sh &amp;&amp; chmod +x ~/wsl-m1-r3.sh &amp;&amp; ~/wsl-m1-r3.sh'" completed (exit code 0)</summary>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m1-r3.sh &gt; ~/wsl-m1-r3.sh &amp;&amp; chmod +x ~/wsl-m1-r3.sh &amp;&amp; ~/wsl-m1-r3.sh'" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -3051,7 +3051,7 @@ The handoff is updated. Waiting for the two runs.
 <tool-use-id>toolu_019cGvkQngeVX4WesTaTqXnK</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bl1dyows7.output</output-file>
 <status>completed</status>
-<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m1-r4.sh &gt; ~/wsl-m1-r4.sh &amp;&amp; chmod +x ~/wsl-m1-r4.sh &amp;&amp; ~/wsl-m1-r4.sh'" completed (exit code 0)</summary>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m1-r4.sh &gt; ~/wsl-m1-r4.sh &amp;&amp; chmod +x ~/wsl-m1-r4.sh &amp;&amp; ~/wsl-m1-r4.sh'" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -3395,7 +3395,7 @@ The likely candidates are differences already listed as deviations: the producti
 <tool-use-id>toolu_01SsfGPJnA7Bc3P69LSvvvyB</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bn5rs311o.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; S=$(date +%s); ( ./target/release/hp-sim.exe a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; ./target/release/hp-sim.exe a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both ) &gt; "$SP/a1-r1.txt" 2&gt;&amp;1; echo "wall $(( $(date +%s) - S )) s"; grep -v "^    seed" "$SP/a1-r1.txt"" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; S=$(date +%s); ( ./target/release/hp-sim.exe a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; ./target/release/hp-sim.exe a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both ) &gt; "$SP/a1-r1.txt" 2&gt;&amp;1; echo "wall $(( $(date +%s) - S )) s"; grep -v "^    seed" "$SP/a1-r1.txt"" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -3449,7 +3449,7 @@ Clippy is clean. Waiting for the E4 diagnostics, the A1 re-run and the WSL fuzz 
 <tool-use-id>toolu_01CkzWsfYbbUhBwaoCM7imfr</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b2i0kp171.output</output-file>
 <status>completed</status>
-<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m2-fuzz.sh &gt; ~/wsl-m2-fuzz.sh &amp;&amp; chmod +x ~/wsl-m2-fuzz.sh &amp;&amp; ~/wsl-m2-fuzz.sh'" completed (exit code 0)</summary>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m2-fuzz.sh &gt; ~/wsl-m2-fuzz.sh &amp;&amp; chmod +x ~/wsl-m2-fuzz.sh &amp;&amp; ~/wsl-m2-fuzz.sh'" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -3467,7 +3467,7 @@ The four new fuzz targets ran 10 minutes each in WSL with no crash, and the Linu
 <tool-use-id>toolu_01RaxHvSBcot6RUdLrsBb4L2</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b5q3q6t9i.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-e.exe"; B="$SP/hp-sim-e.exe"; S=$(date +%s); ( for f in "" "--diag-useful3" "--diag-reeval10" "--diag-nomix" "--diag-focus-back" "--diag-useful3 --diag-reeval10 --diag-nomix --diag-focus-back"; do "$B" a1 --seeds 1,2,3 --online 0 --mode device --acks gossip --no-tap $f; done ) &gt; "$SP/e4.txt" 2&gt;&amp;1; echo "E4 wall $(( $(date +%s) - S )) s"; grep -v "^    seed\|^scenario" "$SP/e4.txt"; S=$(date +%s); ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both ) &gt; "$SP/a1-r2.txt" 2&gt;&amp;1; echo "A1 wall $(( $(date +%s) - S )) s"; grep -v "^    seed" "$SP/a1-r2.txt"" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-e.exe"; B="$SP/hp-sim-e.exe"; S=$(date +%s); ( for f in "" "--diag-useful3" "--diag-reeval10" "--diag-nomix" "--diag-focus-back" "--diag-useful3 --diag-reeval10 --diag-nomix --diag-focus-back"; do "$B" a1 --seeds 1,2,3 --online 0 --mode device --acks gossip --no-tap $f; done ) &gt; "$SP/e4.txt" 2&gt;&amp;1; echo "E4 wall $(( $(date +%s) - S )) s"; grep -v "^    seed\|^scenario" "$SP/e4.txt"; S=$(date +%s); ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both ) &gt; "$SP/a1-r2.txt" 2&gt;&amp;1; echo "A1 wall $(( $(date +%s) - S )) s"; grep -v "^    seed" "$SP/a1-r2.txt"" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -3485,7 +3485,7 @@ You've hit your 5-hour limit · resets 1:10am (Asia/Jerusalem)
 <tool-use-id>toolu_01BMWhvKz6dXwcJrUM95etb5</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\br9pb4mfb.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-c.exe"; B="$SP/hp-sim-c.exe"; ( "$B" a1 --seeds 1,2,3 --online 0 --mode device --skew-min 10; "$B" a1 --seeds 1,2,3 --online 0,0.3 --mode device --twice ) &gt; "$SP/checks59.txt" 2&gt;&amp;1; grep -v "^    seed" "$SP/checks59.txt"; grep "determinism" "$SP/checks59.txt"" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-c.exe"; B="$SP/hp-sim-c.exe"; ( "$B" a1 --seeds 1,2,3 --online 0 --mode device --skew-min 10; "$B" a1 --seeds 1,2,3 --online 0,0.3 --mode device --twice ) &gt; "$SP/checks59.txt" 2&gt;&amp;1; grep -v "^    seed" "$SP/checks59.txt"; grep "determinism" "$SP/checks59.txt"" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -3539,7 +3539,7 @@ Check 4 passes: 59 296 symbol bundles evicted, 0 message bundles evicted, 0 quot
 <tool-use-id>toolu_012gKMWsb9UQS6y5EVx5pt23</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bv6r6wpbx.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-f.exe"; B="$SP/hp-sim-f.exe"; ( for f in "" "--diag-tbf" "--diag-exact-summary" "--diag-keep-last" "--diag-tbf --diag-exact-summary --diag-keep-last"; do "$B" a1 --seeds 1,2,3 --online 0 --mode device --acks gossip --no-tap $f; done ) &gt; "$SP/f2.txt" 2&gt;&amp;1; grep -v "^scenario" "$SP/f2.txt" | grep -E "^0%|delivered [0-9]+/" | sed -E 's/  tx\/case.*//'; ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode device --acks both; "$B" a1 --seeds 1,2,3 --online 0.1,0.3 --mode unlimited --acks production ) &gt; "$SP/a1-r3.txt" 2&gt;&amp;1; grep -v "^    seed\|^scenario" "$SP/a1-r3.txt"; grep -E "seed [0-9]+: delivered" "$SP/a1-r3.txt" | sed -E 's/  probes.*//'" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-f.exe"; B="$SP/hp-sim-f.exe"; ( for f in "" "--diag-tbf" "--diag-exact-summary" "--diag-keep-last" "--diag-tbf --diag-exact-summary --diag-keep-last"; do "$B" a1 --seeds 1,2,3 --online 0 --mode device --acks gossip --no-tap $f; done ) &gt; "$SP/f2.txt" 2&gt;&amp;1; grep -v "^scenario" "$SP/f2.txt" | grep -E "^0%|delivered [0-9]+/" | sed -E 's/  tx\/case.*//'; ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode device --acks both; "$B" a1 --seeds 1,2,3 --online 0.1,0.3 --mode unlimited --acks production ) &gt; "$SP/a1-r3.txt" 2&gt;&amp;1; grep -v "^    seed\|^scenario" "$SP/a1-r3.txt"; grep -E "seed [0-9]+: delivered" "$SP/a1-r3.txt" | sed -E 's/  probes.*//'" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -3581,7 +3581,7 @@ F3 is ready behind a flag. Waiting for the A1 re-run with (7) to decide whether 
 <tool-use-id>toolu_019QoR6awEzogURyjJmaY36d</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bnjonnxr0.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-g.exe"; B="$SP/hp-sim-g.exe"; ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both ) &gt; "$SP/a1-r4.txt" 2&gt;&amp;1; grep -v "^    seed" "$SP/a1-r4.txt"; grep -E "seed [0-9]+: delivered" "$SP/a1-r4.txt" | sed -E 's/  probes.*//' | head -12" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-g.exe"; B="$SP/hp-sim-g.exe"; ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both ) &gt; "$SP/a1-r4.txt" 2&gt;&amp;1; grep -v "^    seed" "$SP/a1-r4.txt"; grep -E "seed [0-9]+: delivered" "$SP/a1-r4.txt" | sed -E 's/  probes.*//' | head -12" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -3611,7 +3611,7 @@ Clippy is clean on all nine `hp-*` crates; that one change touched only a call f
 <tool-use-id>toolu_017mqw9xv7Yw913MDzuSLUWp</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\betww71tk.output</output-file>
 <status>completed</status>
-<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m2-final.sh &gt; ~/wsl-m2-final.sh &amp;&amp; chmod +x ~/wsl-m2-final.sh &amp;&amp; ~/wsl-m2-final.sh'" completed (exit code 0)</summary>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m2-final.sh &gt; ~/wsl-m2-final.sh &amp;&amp; chmod +x ~/wsl-m2-final.sh &amp;&amp; ~/wsl-m2-final.sh'" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -3656,7 +3656,7 @@ The desktop A2 run waits for the A1 table and the 2 000-device run to finish.
 <tool-use-id>toolu_015vxExBe4MGY1Twbq7JhA8L</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b72h2zf2t.output</output-file>
 <status>completed</status>
-<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m2-ps.sh &gt; ~/wsl-m2-ps.sh &amp;&amp; chmod +x ~/wsl-m2-ps.sh &amp;&amp; ~/wsl-m2-ps.sh'" completed (exit code 0)</summary>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m2-ps.sh &gt; ~/wsl-m2-ps.sh &amp;&amp; chmod +x ~/wsl-m2-ps.sh &amp;&amp; ~/wsl-m2-ps.sh'" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -3674,7 +3674,7 @@ The fix holds: the crash input now replays cleanly, and the 10-minute re-run did
 <tool-use-id>toolu_013ahy1sa1JTg8HB6LwiCcVx</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b6dlkf1d7.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-final.exe"; B="$SP/hp-sim-final.exe"; S=$(date +%s); ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --mode device --skew-min 10; "$B" a1 --seeds 1,2,3 --online 0,0.3 --mode device --twice --no-tap ) &gt; "$SP/a1-final.txt" 2&gt;&amp;1; echo "wall $(( $(date +%s) - S )) s"; grep -v "^    seed" "$SP/a1-final.txt"; grep determinism "$SP/a1-final.txt"" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-final.exe"; B="$SP/hp-sim-final.exe"; S=$(date +%s); ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --mode device --skew-min 10; "$B" a1 --seeds 1,2,3 --online 0,0.3 --mode device --twice --no-tap ) &gt; "$SP/a1-final.txt" 2&gt;&amp;1; echo "wall $(( $(date +%s) - S )) s"; grep -v "^    seed" "$SP/a1-final.txt"; grep determinism "$SP/a1-final.txt"" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -3939,7 +3939,7 @@ The M2 report draft is written. Two parts are still placeholders:
 <tool-use-id>toolu_01BiW7YyuHJc191qrnTQCdB5</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\byro5xxjm.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-scale.exe"; S=$(date +%s); "$SP/hp-sim-scale.exe" scale --devices 2000 &gt; "$SP/scale-final.txt" 2&gt;&amp;1; echo "wall $(( $(date +%s) - S )) s"; cat "$SP/scale-final.txt"" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-scale.exe"; S=$(date +%s); "$SP/hp-sim-scale.exe" scale --devices 2000 &gt; "$SP/scale-final.txt" 2&gt;&amp;1; echo "wall $(( $(date +%s) - S )) s"; cat "$SP/scale-final.txt"" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -4028,7 +4028,7 @@ I've sent part (a) to the orchestrator and updated the handoff. The three 2 000-
 <tool-use-id>toolu_01SNrMc6CTZ9AybLj4np4whG</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bfmfvlqux.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-d.exe"; S=$(date +%s); "$B" scale --devices 2000 --no-tap &gt; "$SP/sc-prod.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --focus-margin 1 &gt; "$SP/sc-m1.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --focus-fresh &gt; "$SP/sc-fresh.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; for f in prod m1 fresh; do echo "== $f"; cat "$SP/sc-$f.txt"; done" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-d.exe"; S=$(date +%s); "$B" scale --devices 2000 --no-tap &gt; "$SP/sc-prod.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --focus-margin 1 &gt; "$SP/sc-m1.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --focus-fresh &gt; "$SP/sc-fresh.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; for f in prod m1 fresh; do echo "== $f"; cat "$SP/sc-$f.txt"; done" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -4098,7 +4098,7 @@ A1 is unchanged with the new code (389 / 396 / 393 and 396 / 400 / 398), clippy 
 <tool-use-id>toolu_01VUa1VBHUn586Pjd4TNWdj5</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b388u6he5.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-e.exe"; B="$SP/hp-sim-e.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap &gt; "$SP/k-prod.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 1000 --no-tap --focus-dev-only &gt; "$SP/k-d.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 1000 --no-tap --no-revisit &gt; "$SP/k-g.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 1000 --no-tap --focus-dev-only --no-revisit &gt; "$SP/k-dg.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; for f in prod d g dg; do echo "== $f"; cat "$SP/k-$f.txt"; done" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag/release/hp-sim.exe "$SP/hp-sim-e.exe"; B="$SP/hp-sim-e.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap &gt; "$SP/k-prod.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 1000 --no-tap --focus-dev-only &gt; "$SP/k-d.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 1000 --no-tap --no-revisit &gt; "$SP/k-g.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 1000 --no-tap --focus-dev-only --no-revisit &gt; "$SP/k-dg.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; for f in prod d g dg; do echo "== $f"; cat "$SP/k-$f.txt"; done" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -4116,7 +4116,7 @@ Running now: the ground-truth counter on production and on (d)+(g) at 1 000 devi
 <tool-use-id>toolu_01PsE15bQvTFyLxRwien9QGN</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bzt7e2b4n.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-gt.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap &gt; "$SP/gt-prod.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 1000 --no-tap --focus-dev-only --no-revisit &gt; "$SP/gt-dg.txt" 2&gt;&amp;1 &amp; for v in "--focus-dev-only" "--no-revisit" "--focus-dev-only --no-revisit"; do "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode device --acks production --no-tap $v &gt; "$SP/a1v-$(echo $v | tr -d ' -').txt" 2&gt;&amp;1 &amp; done; wait; echo "wall $(( $(date +%s) - S )) s"; for f in prod dg; do echo "== $f"; grep -E "^scale|F ground|F by comm" "$SP/gt-$f.txt"; done; for f in "$SP"/a1v-*.txt; do grep -E "online" "$f"; grep -E "seed [0-9]: delivered" "$f" | sed -E 's/  tx\/case.*//' | tr '\n' ' '; echo; done" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-gt.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap &gt; "$SP/gt-prod.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 1000 --no-tap --focus-dev-only --no-revisit &gt; "$SP/gt-dg.txt" 2&gt;&amp;1 &amp; for v in "--focus-dev-only" "--no-revisit" "--focus-dev-only --no-revisit"; do "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode device --acks production --no-tap $v &gt; "$SP/a1v-$(echo $v | tr -d ' -').txt" 2&gt;&amp;1 &amp; done; wait; echo "wall $(( $(date +%s) - S )) s"; for f in prod dg; do echo "== $f"; grep -E "^scale|F ground|F by comm" "$SP/gt-$f.txt"; done; for f in "$SP"/a1v-*.txt; do grep -E "online" "$f"; grep -E "seed [0-9]: delivered" "$f" | sed -E 's/  tx\/case.*//' | tr '\n' ' '; echo; done" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -4174,7 +4174,7 @@ Next: when the runs finish I read the fill result, then either run (h) and (i) a
 <tool-use-id>toolu_012UXDyR9TX3sh8La91xZr36</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b9u7dqab0.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-fl.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap &gt; "$SP/fl-prod.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --no-revisit &gt; "$SP/s2-g.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --focus-dev-only --no-revisit &gt; "$SP/s2-dg.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; echo "== fill (1000 prod)"; grep -E "^scale|fill \(|ground" "$SP/fl-prod.txt"; for f in g dg; do echo "== 2000 $f"; grep -v "hops used" "$SP/s2-$f.txt"; grep -oE "\(32, [0-9]+\)" "$SP/s2-$f.txt"; done" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-fl.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap &gt; "$SP/fl-prod.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --no-revisit &gt; "$SP/s2-g.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --focus-dev-only --no-revisit &gt; "$SP/s2-dg.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; echo "== fill (1000 prod)"; grep -E "^scale|fill \(|ground" "$SP/fl-prod.txt"; for f in g dg; do echo "== 2000 $f"; grep -v "hops used" "$SP/s2-$f.txt"; grep -oE "\(32, [0-9]+\)" "$SP/s2-$f.txt"; done" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -4198,7 +4198,7 @@ Round 2 is written up. Waiting for the (h)/(i) runs, about 15 minutes.
 <tool-use-id>toolu_01SFZxmXoSHwUm8pEhahPBWW</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\btgs16fz6.output</output-file>
 <status>failed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag2/release/hp-sim.exe "$SP/hp-sim-h.exe"; B="$SP/hp-sim-h.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap &gt; "$SP/h-base.txt" 2&gt;&amp;1 &amp; for g in 15 25 35 45; do "$B" scale --devices 1000 --no-tap --sat-guard $g &gt; "$SP/h-$g.txt" 2&gt;&amp;1 &amp; done; "$B" scale --devices 1000 --no-tap --sketch-bits 15 &gt; "$SP/h-i15.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; for f in base 15 25 35 45 i15; do echo "== $f"; grep -E "^scale|DIAG G2|tx/case|revisit|by receiver|ground truth" "$SP/h-$f.txt"; grep -oE "\(32, [0-9]+\)" "$SP/h-$f.txt"; done" failed with exit code 1</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag2/release/hp-sim.exe "$SP/hp-sim-h.exe"; B="$SP/hp-sim-h.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap &gt; "$SP/h-base.txt" 2&gt;&amp;1 &amp; for g in 15 25 35 45; do "$B" scale --devices 1000 --no-tap --sat-guard $g &gt; "$SP/h-$g.txt" 2&gt;&amp;1 &amp; done; "$B" scale --devices 1000 --no-tap --sketch-bits 15 &gt; "$SP/h-i15.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; for f in base 15 25 35 45 i15; do echo "== $f"; grep -E "^scale|DIAG G2|tx/case|revisit|by receiver|ground truth" "$SP/h-$f.txt"; grep -oE "\(32, [0-9]+\)" "$SP/h-$f.txt"; done" failed with exit code 1</summary>
 </task-notification>
 
 ---
@@ -4228,7 +4228,7 @@ The (i) test at 1 000 devices and the A1 rows for each variant are running; abou
 <tool-use-id>toolu_01Nm58dzWrDEXTPP7F4z2etT</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bpde5icrn.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-h2.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap --sketch-bits 15 &gt; "$SP/h-i15.txt" 2&gt;&amp;1 &amp; for v in "" "--sat-guard 15" "--sat-guard 25" "--sat-guard 35" "--sat-guard 45" "--sketch-bits 15"; do "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode device --acks production --no-tap $v &gt; "$SP/a1h-$(echo "x$v" | tr -d ' -').txt" 2&gt;&amp;1 &amp; done; wait; echo "wall $(( $(date +%s) - S )) s"; echo "== i15 1000"; grep -E "^scale|tx/case|revisit|by receiver|ground truth" "$SP/h-i15.txt"; grep -oE "\(32, [0-9]+\)" "$SP/h-i15.txt"; for f in "$SP"/a1h-*.txt; do echo "== $(basename $f)"; grep -E "online" "$f" | cut -c1-110; grep -E "seed [0-9]: delivered" "$f" | sed -E 's/  tx\/case.*//; s/ *seed [0-9]: delivered //' | tr '\n' ' '; echo; done" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-h2.exe"; S=$(date +%s); "$B" scale --devices 1000 --no-tap --sketch-bits 15 &gt; "$SP/h-i15.txt" 2&gt;&amp;1 &amp; for v in "" "--sat-guard 15" "--sat-guard 25" "--sat-guard 35" "--sat-guard 45" "--sketch-bits 15"; do "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode device --acks production --no-tap $v &gt; "$SP/a1h-$(echo "x$v" | tr -d ' -').txt" 2&gt;&amp;1 &amp; done; wait; echo "wall $(( $(date +%s) - S )) s"; echo "== i15 1000"; grep -E "^scale|tx/case|revisit|by receiver|ground truth" "$SP/h-i15.txt"; grep -oE "\(32, [0-9]+\)" "$SP/h-i15.txt"; for f in "$SP"/a1h-*.txt; do echo "== $(basename $f)"; grep -E "online" "$f" | cut -c1-110; grep -E "seed [0-9]: delivered" "$f" | sed -E 's/  tx\/case.*//; s/ *seed [0-9]: delivered //' | tr '\n' ' '; echo; done" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -4294,7 +4294,7 @@ It matches exactly. G3 is now production code. What remains waits on the 2 000-d
 <tool-use-id>toolu_01Nb1KhgHo9Sr24pUxqUs99s</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\b2js3tg5c.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-h2.exe"; S=$(date +%s); "$B" scale --devices 2000 --no-tap --sketch-bits 15 &gt; "$SP/s2-i15.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --sat-guard 35 &gt; "$SP/s2-h35.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --sketch-bits 15 --sat-guard 35 &gt; "$SP/s2-i15h35.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; for f in i15 h35 i15h35; do echo "== $f"; grep -E "^scale|contacts|tx/case|revisit|by receiver|ground truth" "$SP/s2-$f.txt" | cut -c1-260; grep -oE "\(32, [0-9]+\)" "$SP/s2-$f.txt"; done" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; B="$SP/hp-sim-h2.exe"; S=$(date +%s); "$B" scale --devices 2000 --no-tap --sketch-bits 15 &gt; "$SP/s2-i15.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --sat-guard 35 &gt; "$SP/s2-h35.txt" 2&gt;&amp;1 &amp; "$B" scale --devices 2000 --no-tap --sketch-bits 15 --sat-guard 35 &gt; "$SP/s2-i15h35.txt" 2&gt;&amp;1 &amp; wait; echo "wall $(( $(date +%s) - S )) s"; for f in i15 h35 i15h35; do echo "== $f"; grep -E "^scale|contacts|tx/case|revisit|by receiver|ground truth" "$SP/s2-$f.txt" | cut -c1-260; grep -oE "\(32, [0-9]+\)" "$SP/s2-$f.txt"; done" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -4318,7 +4318,7 @@ The report has the 2 000-device results and the G3 adoption. Waiting for the fin
 <tool-use-id>toolu_016d5kddiaQLnRNE44aubPJF</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\blemdhiff.output</output-file>
 <status>completed</status>
-<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m2-g3.sh &gt; ~/wsl-m2-g3.sh &amp;&amp; chmod +x ~/wsl-m2-g3.sh &amp;&amp; ~/wsl-m2-g3.sh'" completed (exit code 0)</summary>
+<summary>Background command "wsl -d Ubuntu-26.04 -- bash -lc 'tr -d "\r" &lt; /mnt/c/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad/wsl-m2-g3.sh &gt; ~/wsl-m2-g3.sh &amp;&amp; chmod +x ~/wsl-m2-g3.sh &amp;&amp; ~/wsl-m2-g3.sh'" completed (exit code 0)</summary>
 </task-notification>
 
 ---
@@ -4356,7 +4356,7 @@ When the A1 table finishes I'll run the Windows tests and do a final clippy pass
 <tool-use-id>toolu_01SGS11NNYixSdwy78uFTBeW</tool-use-id>
 <output-file>C:\Users\<user>\AppData\Local\Temp\claude\5f952499696ead38\bfd621e7-1ec8-496f-98cb-7c51bced87a1\tasks\bey6xlf8n.output</output-file>
 <status>completed</status>
-<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users\<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag2/release/hp-sim.exe "$SP/hp-sim-m2final.exe"; B="$SP/hp-sim-m2final.exe"; S=$(date +%s); ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --mode device --skew-min 10; "$B" a1 --seeds 1,2,3 --online 0,0.3 --mode device --twice --no-tap ) &gt; "$SP/a1-m2final.txt" 2&gt;&amp;1; echo "wall $(( $(date +%s) - S )) s"; grep -v "^    seed" "$SP/a1-m2final.txt"; awk '/^[0-9e].*online/{s=$0} /seed [0-9]: delivered/{split($0,a,"  tx/case"); print substr(s,1,48) " |" a[1]}' "$SP/a1-m2final.txt" | grep -E "BtDevice, Production|clocks"" completed (exit code 0)</summary>
+<summary>Background command "cd /d/Git-Repos/hushpeer; SP="C:/Users/<user>/AppData/Local/Temp/claude/5f952499696ead38/bfd621e7-1ec8-496f-98cb-7c51bced87a1/scratchpad"; cp target-diag2/release/hp-sim.exe "$SP/hp-sim-m2final.exe"; B="$SP/hp-sim-m2final.exe"; S=$(date +%s); ( "$B" a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --easy --mode all --acks both; "$B" a1 --seeds 1,2,3 --online 0 --mode device --skew-min 10; "$B" a1 --seeds 1,2,3 --online 0,0.3 --mode device --twice --no-tap ) &gt; "$SP/a1-m2final.txt" 2&gt;&amp;1; echo "wall $(( $(date +%s) - S )) s"; grep -v "^    seed" "$SP/a1-m2final.txt"; awk '/^[0-9e].*online/{s=$0} /seed [0-9]: delivered/{split($0,a,"  tx/case"); print substr(s,1,48) " |" a[1]}' "$SP/a1-m2final.txt" | grep -E "BtDevice, Production|clocks"" completed (exit code 0)</summary>
 </task-notification>
 
 ---
