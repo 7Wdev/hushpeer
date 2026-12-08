@@ -82,7 +82,7 @@ mod tests {
 
     #[test]
     fn public_addresses() {
-        for (s, p) in [("x.x.x.x", true), ("x.x.x.x", false), ("10.0.0.38", false), ("192.168.1.1", false), ("172.16.0.1", false), ("100.128.0.1", true), ("127.0.0.1", false), ("169.254.1.1", false)] {
+        for (s, p) in [("8.8.8.8", true), ("x.x.x.x", false), ("10.0.0.38", false), ("192.168.1.1", false), ("172.16.0.1", false), ("100.128.0.1", true), ("127.0.0.1", false), ("169.254.1.1", false)] {
             assert_eq!(is_public(s.parse().unwrap()), p, "{s}");
         }
     }
