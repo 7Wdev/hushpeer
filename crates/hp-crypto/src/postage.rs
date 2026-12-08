@@ -367,6 +367,9 @@ mod tests {
     /// With a helper, honest or not, the minted nonce is the sequential search's.
     #[test]
     fn a_mint_helper_shares_the_search_and_cannot_change_its_result() {
+        // calls to honest helpers in all: a search can end on the CPU before the helper's thread
+        // has taken its first range, so a single search does not have to call it
+        let mut used = 0;
         for k in 0u8..6 {
             let id: [u8; 16] = core::array::from_fn(|i| k.wrapping_mul(29) ^ (i as u8).wrapping_mul(53));
             let want = postage_mint(&id, 17).unwrap();
@@ -374,9 +377,11 @@ mod tests {
                 for (threads, span) in [(1, 1u64 << 12), (1, 1 << 15), (3, 1 << 14), (4, 1 << 18)] {
                     let h = Fake { span, lie, calls: Default::default() };
                     assert_eq!(postage_mint_with(&id, 17, threads, Some(&h)).unwrap(), want, "id {k} lie {lie} threads {threads} span {span}");
-                    assert!(h.calls.load(core::sync::atomic::Ordering::Relaxed) >= 1);
-                    if lie != 0 {
-                        assert_eq!(h.calls.load(core::sync::atomic::Ordering::Relaxed), 1, "a failed helper is not asked again");
+                    let calls = h.calls.load(core::sync::atomic::Ordering::Relaxed);
+                    if lie == 0 {
+                        used += calls;
+                    } else {
+                        assert!(calls <= 1, "a failed helper is not asked again");
                     }
                 }
             }
@@ -387,6 +392,7 @@ mod tests {
             assert_eq!(postage_mint_with(&id, 17, 2, Some(&h)).unwrap(), want);
             assert_eq!(h.calls.load(core::sync::atomic::Ordering::Relaxed), 0);
         }
+        assert!(used > 0, "the helper took part in the search");
     }
 
     fn xorshift(x: &mut u64) -> u64 {

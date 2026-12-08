@@ -694,7 +694,8 @@ fn invite_open_delay(i: usize) -> Duration {
 #[test]
 #[ignore]
 fn latency_first_contact_through_a_single_use_invite() {
-    let runs = 6;
+    // `HP_LATENCY_RUNS`: more runs than six, for a p95 that is more than the worst run
+    let runs = std::env::var("HP_LATENCY_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
     let (mut at_b, mut at_a, mut knock) = (Vec::new(), Vec::new(), Vec::new());
     let (mut reach_b, mut reach_a) = (Vec::new(), Vec::new());
     for i in 0..runs {

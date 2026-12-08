@@ -268,6 +268,9 @@ struct Live {
     must_stamp: BTreeSet<[u8; 16]>,
     /// Own bundles sent without postage: outbox row → (bound link, when built).
     direct_rows: BTreeMap<i64, (u64, u64)>,
+    /// Bundles being built without postage: outbox row → (the link bound when the job started,
+    /// contact). The link can go down before the bundle is built (see `direct_link_now`).
+    building_direct: BTreeMap<i64, (u64, [u8; 32])>,
     /// The device key at the other end of each internet link.
     link_node: HashMap<u64, [u8; 32]>,
     /// A contact's device key, from the link last bound to it (to recognise a replacement link).
@@ -298,6 +301,18 @@ struct Live {
 /// Content chunks are never acknowledged, so they are always stamped after it: the same work as
 /// before, done after the contact instead of before it.
 const STAMP_LATER_MS: u64 = 20_000;
+
+/// M4 §15.16: the link for a bundle built without postage for `link`, which was bound to `acc`
+/// when its build job started. If that link has gone down since and `acc` has another bound link
+/// (the rows already built were moved to it, `repoint`), the bundle goes there too. Otherwise it
+/// stays on `link`: it then waits `REBIND_MS` from the loss for a replacement, as the rows built
+/// before the loss do, and is stamped after that.
+fn direct_link_now(bound: &BTreeMap<u64, [u8; 32]>, acc: &[u8; 32], link: u64) -> u64 {
+    if bound.contains_key(&link) {
+        return link;
+    }
+    bound.iter().find(|(_, a)| *a == acc).map_or(link, |(l, _)| *l)
+}
 
 /// M4 §15.15: how long the direct rows of a bound link that went down wait for a replacement link
 /// to the same device to be bound (crossing dials retire the older of two links 5 s after the
@@ -587,6 +602,7 @@ impl Engine {
             hinted: BTreeSet::new(),
             must_stamp: BTreeSet::new(),
             direct_rows: BTreeMap::new(),
+            building_direct: BTreeMap::new(),
             link_node: HashMap::new(),
             node_of: HashMap::new(),
             lost_bound: HashMap::new(),
@@ -1707,6 +1723,10 @@ impl Engine {
             let ack = live.row_ack(row);
             let input = match direct {
                 Some(link) => {
+                    let link = match live.building_direct.remove(&row) {
+                        Some((_, acc)) => direct_link_now(&live.bound, &acc, link),
+                        None => link,
+                    };
                     live.direct_rows.insert(row, (link, now));
                     RIn::OwnDirect { bundle: b, ack_secret: ack, link }
                 }
@@ -1826,7 +1846,11 @@ impl Engine {
             // M4 §15.15: to a contact with a bound link, without postage, on that link only (the
             // link bindings themselves are always stamped)
             let stamp = live.must_stamp.remove(&h16(&env));
-            let direct = if stamp { None } else { to_acc.as_deref().and_then(|a| live.bound.iter().find(|(_, p)| p.as_slice() == a).map(|(l, _)| *l)) };
+            let direct = if stamp { None } else { to_acc.as_deref().and_then(|a| live.bound.iter().find(|(_, p)| p.as_slice() == a).map(|(l, p)| (*l, *p))) };
+            if let Some(d) = direct {
+                live.building_direct.insert(row, d);
+            }
+            let direct = direct.map(|(l, _)| l);
             live.building.insert(row);
             jobs.push((row, env, tag0, ack, expiry, direct));
         }
@@ -2195,8 +2219,13 @@ impl Live {
     /// while own bundles sent without postage wait on it. Crossing dials can retire the bound link
     /// just after the manifest confirmed the contact, when the identity bundles are still on it;
     /// with the first-contact test alone they were all stamped at once (seconds on a slow phone).
+    ///
+    /// Bundles still being built for the lost link count too. Before, a link that went down
+    /// between the start of a build job and its bundles was not replaced outside a first contact,
+    /// and those bundles were stamped as soon as they were built.
     fn wants_rebind(&self, acc: &[u8; 32]) -> bool {
-        self.direct_rows.values().any(|(l, _)| self.lost_bound.get(l).is_some_and(|(a, _)| a == acc)) || self.in_first_contact(acc)
+        let lost = |l: &u64| self.lost_bound.get(l).is_some_and(|(a, _)| a == acc);
+        self.direct_rows.values().any(|(l, _)| lost(l)) || self.building_direct.values().any(|(l, _)| lost(l)) || self.in_first_contact(acc)
     }
 
     /// M4 §15.15: the tier-5 hint. A relayed link to a contact device sets it for
@@ -2943,6 +2972,29 @@ mod order_tests {
         assert_eq!(first_changed(Some(&prev), &[id(1), id(2), id(3), id(8), id(9)]), 2);
         // nothing known: everything
         assert_eq!(first_changed(None, &[id(1)]), 0);
+    }
+}
+
+#[cfg(test)]
+mod direct_link_tests {
+    use super::direct_link_now;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_bundle_built_for_a_lost_bound_link_goes_to_the_contacts_other_bound_link() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let mut bound: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
+        bound.insert(7, a);
+        // still bound: unchanged
+        assert_eq!(direct_link_now(&bound, &a, 7), 7);
+        // lost, and no other link of the contact is bound: it stays (and waits for a replacement)
+        bound.clear();
+        bound.insert(9, b);
+        assert_eq!(direct_link_now(&bound, &a, 7), 7);
+        // lost, and a replacement is bound: there, not on another contact's link
+        bound.insert(12, a);
+        bound.insert(11, a);
+        assert_eq!(direct_link_now(&bound, &a, 7), 11);
     }
 }
 

@@ -1333,8 +1333,37 @@ The owner's direction for this part: meet the first-contact target on budget pho
 - Everything above is provisional. The points most in need of review: the GPU dependency and its place in the build (Decision 12); the dialer-decides duplicate rule and `DUP_HOLD`; `RouteEvent::LinkFailed`; the joiner taking the inviter's binding as the answer to its request.
 - The budget and old profiles' GPU rates are estimates from graphics benchmarks. A measurement on a real budget phone (`spikes/gpu-mint`) would replace them.
 - The UI crates' `opt-level = "z"` with thin LTO loses most of the vectorized CPU minter's gain (Decision 10).
-- The first-contact p95 needs more runs than six per condition.
+- ~~The first-contact p95 needs more runs than six per condition.~~ Done in §15.17.
 - `hp-mint-gpu` on iOS and macOS (Metal) has never been built or run. Mali and PowerVR phones were not looked at.
 - The GPU is probed once at start. A device lost later (driver reset) turns the helper off until the next start.
 - Fuzz target `postage_search` still not run (no nightly on this PC).
-- Seen once in a trace and not fixed: when a bound link goes down while the bundles for it are still being built, they are stamped at once instead of waiting `REBIND_MS` for a replacement. With the new duplicate rule it did not occur in about 70 first contacts.
+- ~~Seen once in a trace and not fixed: when a bound link goes down while the bundles for it are still being built, they are stamped at once instead of waiting `REBIND_MS` for a replacement.~~ Fixed in §15.17.
+
+### 15.17 Latency pass, part 9: 30 runs per condition, and bundles built after their link went down (2026-12-08; stand-in)
+
+**The owner's decision (2026-12-08):** the results of §15.16 are accepted for now. The stand-in continued with the two open items it could close alone. Both are **provisional, for orch to confirm**. No HLD §17 constant and no test threshold was changed.
+
+**A bundle built after its bound link went down (`hp-node`).** A build job notes the bound link of each bundle it builds without postage. If that link went down before the bundle came back:
+- outside a first contact the link was not replaced, because only bundles already built counted as waiting on it (`wants_rebind`), and the bundle was stamped as soon as it was built;
+- if a replacement link had been bound in the meantime, the bundle still went to the dead link and was stamped.
+
+Now the engine keeps the bundles being built without postage (`building_direct`: row → link and contact). `wants_rebind` counts them. A bundle that comes back for a link that is gone goes to the contact's other bound link if there is one (`direct_link_now`); otherwise it waits `REBIND_MS` from the loss, as the bundles built before the loss do. Unit test: `a_bundle_built_for_a_lost_bound_link_goes_to_the_contacts_other_bound_link`. The race itself was not reproduced in a test: it needs a link to go down within the build of a burst, and did not occur in the 150 first contacts below.
+
+**A test of part 8 that depended on thread timing (`hp-crypto`).** `a_mint_helper_shares_the_search_and_cannot_change_its_result` required every single search to call its helper at least once. A search can end on the CPU threads before the helper's thread has taken its first range, and the test failed once in this part's gate. It now requires that honest helpers are called at least once over all its searches, and that a failed helper is called at most once. What it proves about the result (always the sequential search's nonce) is unchanged; the minter was not changed.
+
+**First contact, 30 runs per condition** (internet paths, seed 1; `HP_LATENCY_RUNS=30`, a new setting of the first-contact test, default 6). Seconds, p50 / p95 / worst run:
+
+| Condition | Knock (p50 ≤ 3) | At the joiner (p50 ≤ 5, p95 ≤ 8) | At the inviter |
+|---|---|---|---|
+| Flagship on both sides | 2.21 / 3.56 / 3.75 ✓ | 4.07 / 5.83 / 6.78 ✓ | 3.75 / 5.39 / 5.55 ✓ |
+| Budget 2022 as the joiner | 2.54 / 3.80 / 3.82 ✓ | 4.38 / 6.71 / 7.67 ✓ | 4.03 / 6.02 / 7.12 ✓ |
+| Budget 2022 on both sides | 2.44 / 3.72 / 3.76 ✓ | **5.06** / 7.27 / 8.57 ✗ (p50) | 4.35 / 6.49 / 6.94 ✓ |
+| Old low-end as the joiner | 2.24 / 3.24 / 3.78 ✓ | 4.86 / 6.08 / 7.19 ✓ | 4.16 / 5.35 / 6.57 ✓ |
+| Old low-end on both sides | 2.53 / 3.58 / 3.67 ✓ | **5.42** / 6.93 / 8.55 ✗ (p50) | 4.79 / 6.05 / 7.46 ✓ |
+
+- **The p95 target is met in all five conditions** (5.8–7.3 s at the joiner). Two runs of 150 took longer than 8 s (8.57 and 8.55 s).
+- **The p50 is worse than the six-run figures of §15.16 said.** With a slow phone on both sides it is missed at the joiner: 5.06 s on the budget profile (§15.16: 3.85 s) and 5.42 s on the old profile (§15.16: 5.00 s). With the slow phone as the joiner only, and on the flagship, it is met. Six runs were too few for the p50 as well; these figures replace those of §15.16 for these five conditions. The cautious profiles were not rerun; they can only be slower.
+- About 2.2–2.5 s of each p50 is the wait for the inviter's knock poll (`KNOCK_POLL_FAST`, an HLD §17 constant), which the stand-in does not change.
+- No run stalled, and no run stamped its identity bundles.
+
+**Open, for orch and the owner.** First contact at the joiner with a slow phone on both sides misses its p50 by 0.1–0.4 s (more with the cautious estimates). What is left to gain without touching HLD §17 is in the slow phone's minting of the request and the link-binding answer; the knock poll's period is the larger share and is the owner's to decide.
