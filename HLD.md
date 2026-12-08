@@ -791,7 +791,7 @@ New crates under `crates/` (all `edition = "2024"`, MIT, `#![forbid(unsafe_code)
 | `hp-cli` | api | Headless node for integration tests and for desktop relays. |
 | `hp-bench` | crypto, media | T1, T3, T4 as repeatable benchmarks. |
 
-**UI seam (`hp-api`).** `Node::start(config, platform) -> (CommandSender, EventReceiver)`. Commands (`CreateAccount`, `RestoreFromPhrase`, `LinkDevice`, `RevokeDevice`, `CreateInvite{kind}`, `RevokeInvite`, `OpenInvite`, `AnswerRequest`, `Block`, `Unblock`, `SetProfile`, `SendText`, `SendAttachment`, `CreateGroup`, `GroupOp{…}`, `CreateGroupLink`, `StartCall`, `AnswerCall`, …) are plain enums; events (`MessageReceived`, `MessageStateChanged{queued, carried, in_mailbox, delivered, read}`, `TransferProgress{layer, percent}`, `ContactRequest{lane}`, `InviteFlood`, `GroupChanged`, `LinkStateChanged`, `CallState{…, leg_kind}`, …) arrive on a channel the GPUI side drains on its own executor. No `hp-*` type other than `hp-api`'s crosses into UI crates, and no GPUI type enters `hp-*`.
+**UI seam (`hp-api`).** `Node::start(config, platform) -> (CommandSender, EventReceiver)`. Commands (`CreateAccount`, `RestoreAccount{words, display_name}` and `ShowPhrase` → `Phrase` (owner, 2026-12-02, M4 spec §15.8; written `RestoreFromPhrase` here before), `LinkDevice`, `RevokeDevice`, `CreateInvite{kind}`, `RevokeInvite`, `OpenInvite`, `AnswerRequest`, `Block`, `Unblock`, `SetProfile`, `SendText`, `SendAttachment`, `CreateGroup`, `GroupOp{…}`, `CreateGroupLink`, `StartCall`, `AnswerCall`, …) are plain enums; events (`MessageReceived`, `MessageStateChanged{queued, carried, in_mailbox, delivered, read}`, `TransferProgress{layer, percent}`, `ContactRequest{lane}`, `InviteFlood`, `GroupChanged`, `LinkStateChanged`, `CallState{…, leg_kind}`, …) arrive on a channel the GPUI side drains on its own executor. No `hp-*` type other than `hp-api`'s crosses into UI crates, and no GPUI type enters `hp-*`.
 
 **Engineering rules for the implementer.**
 
@@ -895,7 +895,7 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `LEG_DEAD_AFTER` | 300 ms without packets | `CALL_RECONNECT_LIMIT` | 30 s |
 | `JITTER_TIMESCALE_MAX` | 12% | `CALL_RING_TIMEOUT` | 45 s |
 | `ANCHOR_HOLD_MAX` | 72 h (7 d for reserved tags) | `DISPLAY_NAME_MAX` | 64 B |
-| `RECOVERY_BACKUP_HOLD` | 90 d (anchor hold of an account-state backup; owner, 2026-12-02, M4 §6.6) | `RECOVERY_LOOKBACK_WEEKS` | 14 (weeks of recovery tags a restoring device looks up) |
+| `RECOVERY_BACKUP_HOLD` | 90 d (anchor hold of an account-state backup; owner, 2026-12-02, M4 §6.6) | `RECOVERY_LOOKBACK_WEEKS` | 14 (weeks of recovery tags a restoring device looks up; owner, 2026-12-02, M4 §6.6) |
 | `SPK_GRACE` | 7 d | `REQUEST_KNOWN_MAX` | 1000 per link, never evicted |
 | `REQUEST_INBOX_BYTES` | 25 MiB per link (*Others*) | `ACCESS_WORD_MAX` | 32 B |
 | `AKS_OLD_LISTEN` | 4 tag epochs | `PREKEY_FUTURE_SKEW` | 10 min |
