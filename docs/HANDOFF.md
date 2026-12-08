@@ -2,7 +2,7 @@
 
 Composer update of 2026-12-02, integrated with `bdb138a`. Includes the correction for words inserted into numbers. Earlier milestones follow.
 
-Last updated: 2026-12-08, stand-in session on the friend's PC (orch's review fixes 1–3 and conditions 1–2 pushed, spec §15.19: a crash gate and a runtime switch for GPU minting; a hung GPU no longer slows a mint; an anchor's holds for its clients now sit apart from the relay store, within `ANCHOR_HOLD_QUOTA` per client and `INVITE_TAG_QUOTA` per reserved tag, forwarded by case D only, with the anchor's part of acceptance 5 as a router test. Also fixed: a held bundle whose tag becomes the device's own now reaches its session (a reusable-invite race), and orch's third-joiner bug (acceptance item 4, by fix 3). Next: the rest of §15.19's list; see "Orch's conditions and review fixes" in the stand-in note below). Previous entry: 2026-12-08, stand-in (M4 latency pass part 10, spec §15.18, pushed: orch confirmed §15.5–§15.17 with four conditions, which come next; the owner keeps `KNOCK_POLL_FAST` at 3 s and accepts §15.17's miss; the engine no longer waits for its tick to send a new link's opening messages, and QUIC starts with a 40-packet window. First contact now meets every target in every condition except the old profile with the cautious estimates (5.42 s p50 against 5 s). See part 10 in the stand-in note below). Previous entry: 2026-12-08, stand-in (M4 latency pass part 9, spec §15.17, pushed: the owner accepted part 8's results for now; a bundle built after its bound link went down is no longer stamped at once; first contact measured with 30 runs per condition: p95 met everywhere, p50 at the joiner missed with a slow phone on both sides, 5.06 s budget and 5.42 s old against 5 s. See part 9 in the stand-in note below). Previous entry: 2026-12-08, stand-in (M4 latency pass part 8, spec §15.16, pushed: a vectorized CPU minter and, by the owner's decision of 2026-12-04, GPU minting beside the CPU (`hp-mint-gpu`); a closer phone model; three first-contact stalls fixed. Every p50 target is now met in every condition of the suite except first contact on the old profile with the cautious estimates (6.4 s against 5 s); the budget and old profiles' GPU speeds are estimates. See part 8 in the stand-in note below). Previous entry: 2026-12-04, stand-in (M4 latency pass part 7, spec §15.15, pushed: the owner's direction of 2026-12-03, worked on without weakening security or changing HLD §17. Tier 5, re-link and the knock now meet their targets on every profile at p50, except the knock with a slow joiner, which is a test-timing effect. First contact meets its target at PC speed and on the flagship, but misses on the budget and old profiles (6.4–10.7 s p50 against 5 s). Numbers, options and open items in §15.15; see part 7 in the stand-in note below). Previous entry: 2026-12-03, stand-in (part 6, §15.14). Earlier: 2026-12-03, stand-in (part 5, §15.13: all four targets met in the sim with fixed 20 ms paths at PC speed). Earlier: 2026-12-03 (UI session: round 12 (what is typed appears where the caret is drawn: caret from exact bidi levels, structure chosen so continuing text lands at the caret; 41 264 keystrokes at every caret position, 0 elsewhere) merged into main with the owner's approval; test build 11 handed to the owner. Round 11 (numbers follow the typing language) is in main. Round 9 (every line's bidi levels pinned, Windows-verified, run 46727505419) is in main. Round 8 (sentences no longer turn while typed, on-device direction learning, word keys, upright style chip) is in main; the remote UI branch still exists (the session proxy refuses ref deletion). Implementor: Implementor: C3 §6.1 and §6.2 done, including the tap test with the off-anchor check and the router cloak (spec §15.4, uncommitted). Next: §6.3 flooding, §6.4, §6.6, then the latency pass (the tap request latency is one input); the C2 tables go into the C3 report.)
+Last updated: 2026-12-08 late (implementor, owner session, took over the code from the friend's AI). See "Implementor takeover, 2026-12-08" below.
 
 **Privacy cleanup (owner request, 2026-12-08, stand-in side session).** The repository and issue #1 are public. Two home network addresses, a home IPv6 prefix and two machine user names had been committed; they are now `x.x.x.x`, `x:x:x:x::`, `<user>` or `$env:LOCALAPPDATA` in the docs, the transcripts and `scripts/env.ps1`, and documentation or well-known addresses in the `hp-net` tests (`nat.rs`, `portmap.rs`; their tests pass). The git history still holds the old values; the owner decided not to rewrite it. Added: `tools/privacy-check.py` (public IP addresses, paths naming a user, private key blocks; prints places, never values), the hooks `.githooks/pre-commit` and `.githooks/commit-msg` (active in a clone after `git config core.hooksPath .githooks`; enabled on the friend's PC), and the CI workflow `.github/workflows/privacy.yml` (tree and pushed commits). The owner approved the privacy rule in `CLAUDE.md`'s hard rules; every clone should enable the hooks. The friend's PC now commits with the GitHub noreply email address.
 
@@ -110,6 +110,35 @@ Last updated: 2026-12-08, stand-in session on the friend's PC (orch's review fix
 - **Friend test Phase 2:** run 1 did not count (orch's side had died); run 2 waits for orch to restart `run-owner.ps1` and send the owner a fresh link privately (issue #1).
 
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
+
+
+## Implementor takeover, 2026-12-08 (owner's session; read this first)
+
+Orch's list for the implementor, in order:
+1. the gate on 490764a and the item-4 test 5×;
+2. first messages, plus acceptance item 3's message part;
+3. the Decision 14 bottleneck (IW 40 vs IW 10 at 3 % loss);
+4. fixes 4 and 5;
+5. acceptance 5 end to end (`Event::InviteFlood`, a sim junk sender);
+6. condition 4 (ltoprobe);
+7. the spec notes;
+8. `docs/reports/M4.md`.
+
+**Step 1, IN PROGRESS: the gate on 490764a is RED.**
+- Pass: clippy on all hp-*; `hp-bench` check; `hp-route` 34; `hp-net`; `hp-node` lib, two_nodes 7/7, crash 1; `hp-netsim` anchors, matrix, tier3, tier5, paths.
+- **Fail: 5 tests.** `acceptance`: the three `offline_first_contact_*`. `app`: `a_reusable_invite_works_while_the_inviter_is_offline` and the tap test. All passed before fix 3 (d046d1b tree).
+- **Cause found (one of two):** a returning client (new internet node key after a restart) had its re-registration refused at its anchor (`Registered { ok: 0, refused: 10 }`), because of the §6.1 rule "a tag served for another client is not taken over". Since fix 3, holds are anchor-store (case D to the client only), so the client never gets them.
+  - **Fix written, UNCOMMITTED,** in `crates/hp-net/src/node.rs` (`NetMsg::Register`): a tag whose current client has no link may be taken over, and the `cached` invite bundle on it moves to the new client.
+  - Clippy-clean edit; **not re-tested after the last edit.**
+- **Second failure, NOT yet explained:** in most runs B never gets A's invite bundle from the anchor after A goes offline. `[b-*] timeout waiting for A's bundle`: no `InviteBundle`, `TagPeers { found: 0 }`.
+  - In one traced run it did arrive (848 ms; it was 63 ms before fix 3).
+  - The anchor's `cached` map is only dropped by `DropBundle` or expiry, and FetchInvites in the engine is unchanged. Next: trace R1's handling of `FetchBundle` (does B's link to R1 exist, and is `FetchBundle` sent on it?) in `HP_NODE_TRACE=1 cargo test -p hp-netsim --release --test acceptance offline_first_contact_reusable -- --nocapture`.
+  - Candidates: the router's anchor-store changes of fix 3 (53a22eb), or bc69770 (held bundle → session when the tag becomes own: B's LAN-tag bundle fragments).
+- Item-4 test 5×: not run yet.
+- Steps 2–8: not started.
+  - Design for step 2 (first messages) is ready: a `join_queue` table (migration 4); `SendText` on a joining inviter's conv (`conv_of(inviter)`) sends at once if the request is out, else queues; flush after `send_request`; an event at `OpenInvite` gives the UI the conv.
+  - The inviter side needs no change: `hp-session` holds unopened ratchet envelopes (`held_envelope`).
+- Also built: `hp-bench` for Android (WSL, tree f01de31), in the implementor's scratchpad as `hp-bench-android`; the phone run waits for the owner.
 
 ## What this project is
 
