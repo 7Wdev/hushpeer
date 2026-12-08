@@ -354,7 +354,6 @@ fn a_second_request_on_a_single_use_link_is_rejected() {
 /// (no contact before `AnswerRequest`). A then revokes the link, and a fourth account E opening
 /// it gets nowhere: A sees no request and E gets no contact.
 #[test]
-#[ignore = "fails: the third joiner never receives the inviter's acceptance (issue #1; trace in docs/reviews/traces/item4-third-joiner.txt)"]
 fn three_accounts_join_through_one_reusable_link_and_a_fourth_fails_after_revocation() {
     let world = World::new();
     let store = SimDhtStore::new(&world);
