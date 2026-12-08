@@ -432,6 +432,54 @@ mod tests {
         check(&[0x22; 16], (1 << 32) - 1);
     }
 
+    /// M4 §15.19 (orch's condition on Decisions 1 and 10): the lane search's first hit is what a
+    /// plain scan with the `blake3` crate finds, on random bundle ids and random ranges. The
+    /// ranges start anywhere, on a batch's first and last nonce, and inside one; they are empty,
+    /// one nonce, one batch and a nonce either side of it, or up to 20 batches long; some cross a
+    /// multiple of 2^32 (where the nonce's high word changes) and some end at the top of the
+    /// nonce space. The bit counts go from 0 to 32, so that some ranges hold a hit and some none.
+    #[test]
+    fn the_lane_search_finds_what_a_scan_with_the_crate_finds() {
+        let scan = |id: &[u8; 16], start: u64, end: u64, bits: u32| (start..end).find(|n| postage_bits(id, &n.to_be_bytes()) >= bits);
+        let batch = lanes::BATCH as u64;
+        let mut x = 0xD1B5_4A32_D192_ED03u64;
+        let runs = if cfg!(debug_assertions) { 1 << 11 } else { 1 << 16 };
+        let (mut hits, mut none) = (0u32, 0u32);
+        for k in 0..runs {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&xorshift(&mut x).to_le_bytes());
+            id[8..].copy_from_slice(&xorshift(&mut x).to_le_bytes());
+            let r = xorshift(&mut x);
+            let aligned = r - r % batch;
+            let start = match k % 6 {
+                0 => r,
+                1 => aligned,
+                2 => aligned + batch - 1,
+                3 => aligned + 1 + (r >> 58) % (batch - 2),
+                // a few nonces below a multiple of 2^32
+                4 => ((r % 64) << 32) | (0xFFFF_FFFF - (r >> 57) % 48),
+                // near the top of the nonce space
+                _ => u64::MAX - (r >> 56),
+            };
+            let q = xorshift(&mut x);
+            let len = match q % 5 {
+                0 => (q >> 8) & 1,
+                1 => batch - 1 + (q >> 8) % 3,
+                2 => (q >> 8) % (4 * batch),
+                3 => (q >> 8) % (20 * batch),
+                _ => batch * (1 + (q >> 8) % 4),
+            };
+            let end = start.saturating_add(len);
+            // mostly bit counts that a range of this length may or may not hold, sometimes any
+            let bits = if (q >> 40) & 7 == 0 { ((q >> 44) % 33) as u32 } else { ((q >> 44) % 11) as u32 };
+            let want = scan(&id, start, end, bits);
+            assert_eq!(lanes::first_hit(&lanes::prepare(&id), start, end, bits), want, "id {id:02x?} range {start}..{end} bits {bits}");
+            if want.is_some() { hits += 1 } else { none += 1 }
+        }
+        // both outcomes were tested, many times
+        assert!(hits > runs / 8 && none > runs / 8, "{hits} ranges with a hit, {none} without");
+    }
+
     /// The minted nonce is the crate's sequential search's, at every bit count up to 18, for many
     /// bundle ids, sequentially and on several threads.
     #[test]
