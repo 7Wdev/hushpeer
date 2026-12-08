@@ -174,6 +174,8 @@ struct Inner {
     dropped: u64,
     /// The tap (§9.2 item 4): a host whose received datagrams' source addresses are recorded.
     tap: Option<(HostId, Vec<SocketAddrV4>)>,
+    /// Host pairs whose datagrams are dropped, both ways (`World::block`; acceptance tests).
+    blocked: std::collections::HashSet<(usize, usize)>,
     /// Path conditions (`None`: every packet takes `LATENCY`), the generator's state, and per
     /// directed host pair the arrival time of its last packet (to keep a path in order).
     paths: Option<PathModel>,
@@ -262,6 +264,21 @@ impl World {
         self.lock().tap = Some((h, Vec::new()));
     }
 
+    /// Drops every datagram between hosts `a` and `b`, both ways, until `unblock` (tests: a device
+    /// that cannot reach a given relay). The NATs on the way still see the packets.
+    pub fn block(&self, a: HostId, b: HostId) {
+        let mut w = self.lock();
+        w.blocked.insert((a.0, b.0));
+        w.blocked.insert((b.0, a.0));
+    }
+
+    /// Undoes `block`.
+    pub fn unblock(&self, a: HostId, b: HostId) {
+        let mut w = self.lock();
+        w.blocked.remove(&(a.0, b.0));
+        w.blocked.remove(&(b.0, a.0));
+    }
+
     /// The source addresses recorded by the tap so far.
     pub fn tapped(&self) -> Vec<SocketAddrV4> {
         self.lock().tap.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
@@ -305,6 +322,10 @@ impl World {
                 let (tx, at, queue) = {
                     let mut w = self.lock();
                     let host = w.hosts.iter().position(|x| x.realm == realm && x.ip == *dst.ip());
+                    if host.is_some_and(|hh| w.blocked.contains(&(h.0, hh))) {
+                        w.lost += 1;
+                        return Some(seen);
+                    }
                     let Some(at) = w.arrival(h.0, host) else {
                         // lost on the way: the NATs saw it (their state is updated), the receiver not
                         w.lost += 1;
