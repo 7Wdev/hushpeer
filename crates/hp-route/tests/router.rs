@@ -1038,6 +1038,66 @@ fn an_unstamped_bundle_waits_for_its_links_binding_and_a_failure_drops_it() {
     assert!(!b.holds(&iy));
 }
 
+/// M4 §15.19 (orch's condition on Decision 2 of §15.15): a peer sends more bundles without
+/// postage than may wait on a link this node has not bound. At most `PARK_MAX` (64) wait; none
+/// reaches the session or the store before the binding; and none is kept after `PARK_MS` (3 s),
+/// whether a tick comes first or the binding comes late with no tick in between.
+#[test]
+fn unstamped_bundles_on_an_unbound_link_wait_bounded_and_are_freed_after_3_s() {
+    fn send(a: &mut Router, seeds: std::ops::Range<u8>, now: u64, rng: &mut TestRng) -> Vec<[u8; 16]> {
+        seeds
+            .map(|s| {
+                let x = unstamp(bundle([dev_tag(2, T0), rand_tag(rng), rand_tag(rng), rand_tag(rng), rand_tag(rng)], s, 8, 2, T0));
+                let id = *x.bundle_id();
+                a.step(Input::OwnDirect { bundle: x, ack_secret: None, link: 1 }, now, rng);
+                id
+            })
+            .collect()
+    }
+    // how the wait ends: 0 bound within it, 1 a tick at its end, 2 bound at its end with no tick
+    for end in 0..3u64 {
+        let mut rng = TestRng::seeded(45 + end);
+        let (mut a, mut b) = (node(1, vec![]), node(2, vec![]));
+        // A has bound link 1 and sends without postage; B has not bound it
+        a.step(Input::SetBoundLinks(vec![1]), T0, &mut rng);
+        let mut ids = send(&mut a, 100..180, T0, &mut rng);
+        let got = swap_frames(&mut [&mut a, &mut b], 1, T0, &mut rng, true);
+        assert_eq!(b.parked(1), 64, "end {end}: the first 64 wait");
+        // more within the wait: the link's token bucket has refilled a little, and those that
+        // pass it find the wait full
+        ids.extend(send(&mut a, 180..220, T0 + 2_900, &mut rng));
+        let got2 = swap_frames(&mut [&mut a, &mut b], 1, T0 + 2_900, &mut rng, false);
+        let offered = got2.iter().filter(|(w, o)| *w == 0 && matches!(o, Output::Event(RouteEvent::Transfer { case: Case::D, .. }))).count();
+        let bucket = got2.iter().filter(|(w, o)| *w == 1 && matches!(o, Output::Event(RouteEvent::Refused { reason: "token bucket", .. }))).count();
+        assert!(offered > bucket, "end {end}: some passed the token bucket ({offered} offered, {bucket} refused by it)");
+        assert_eq!(b.parked(1), 64, "end {end}: still 64");
+        assert!(sessions_of(&got, 1).is_empty() && sessions_of(&got2, 1).is_empty(), "end {end}: nothing to the session");
+        assert!(ids.iter().all(|i| !b.holds(i)), "end {end}: nothing stored");
+        let out = match end {
+            0 => b.step(Input::SetBoundLinks(vec![1]), T0 + 2_999, &mut rng),
+            1 => {
+                b.step(Input::Tick, T0 + 3_000, &mut rng);
+                assert_eq!(b.parked(1), 0, "the tick at the end of the wait frees them all");
+                b.step(Input::SetBoundLinks(vec![1]), T0 + 3_000, &mut rng)
+            }
+            _ => b.step(Input::SetBoundLinks(vec![1]), T0 + 3_000, &mut rng),
+        };
+        let delivered: Vec<[u8; 16]> = out.iter().filter_map(|o| match o {
+            Output::ToSession { bundle_id, .. } => Some(*bundle_id),
+            _ => None,
+        }).collect();
+        assert_eq!(b.parked(1), 0, "end {end}: none left waiting");
+        if end == 0 {
+            assert_eq!(delivered.len(), 64, "bound within the wait: the 64 that waited, no more");
+            assert!(delivered.iter().all(|d| ids[..80].contains(d)), "only from the first sending");
+        } else {
+            assert!(delivered.is_empty(), "end {end}: after the wait, none");
+        }
+        // those handed to the session wait for its answer (as any bundle without postage); no other
+        assert!(ids.iter().all(|i| delivered.contains(i) || !b.holds(i)), "end {end}: nothing else stored");
+    }
+}
+
 #[test]
 fn a_stamp_makes_a_direct_bundle_an_ordinary_one() {
     let mut rng = TestRng::seeded(43);

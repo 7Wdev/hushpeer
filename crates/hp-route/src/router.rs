@@ -379,6 +379,11 @@ impl Router {
         self.unstamped.contains(id)
     }
 
+    /// M4 §15.19: bundles without postage waiting for `link`'s binding (`parked`).
+    pub fn parked(&self, link: LinkId) -> usize {
+        self.parked.iter().filter(|(l, _, _)| *l == link).count()
+    }
+
     pub fn params(&self) -> &RouteParams {
         &self.p
     }
@@ -816,8 +821,10 @@ impl Router {
                 self.bound = links.into_iter().collect();
                 let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked).into_iter().partition(|(l, _, _)| self.bound.contains(l));
                 self.parked = keep;
-                for (l, _, b) in go {
-                    if self.links.contains_key(&l) {
+                for (l, at, b) in go {
+                    // M4 §15.19: one that has waited `PARK_MS` is dropped here as at a tick, so
+                    // that the wait does not depend on when the next tick comes
+                    if now_ms < at + PARK_MS && self.links.contains_key(&l) {
                         self.receive_bundle(b, Some(l), now_ms, rng, &mut out);
                     }
                 }
