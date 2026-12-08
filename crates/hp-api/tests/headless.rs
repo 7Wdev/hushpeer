@@ -23,6 +23,8 @@ fn opts(dir: &Path, port: u16, peer: Option<u16>) -> NodeOptions {
         port,
         label: format!("api{port}"),
         internet: None,
+        // the tests do not depend on the machine's GPU
+        gpu_mint: false,
     }
 }
 

@@ -10,6 +10,12 @@ publish = false
 name = "hp-cli"
 path = "src/main.rs"
 
+[features]
+default = ["gpu-mint"]
+# Postage minting with the GPU beside the CPU (M4 spec §15.16). `--no-default-features` builds
+# without it and without `wgpu`, for headless machines (M4 spec §15.19).
+gpu-mint = ["hp-api/gpu-mint"]
+
 [dependencies]
 hp-api = { workspace = true }
 hp-link = { workspace = true }

@@ -93,7 +93,9 @@ serde_json = "1"
 hp-link = { path = "crates/hp-link" }
 hp-node = { path = "crates/hp-node" }
 hp-mint-gpu = { path = "crates/hp-mint-gpu" }
-hp-api = { path = "crates/hp-api" }
+# Without its default feature `gpu-mint`: each user turns it on, so that a headless build can
+# leave out `wgpu` (M4 spec §15.19).
+hp-api = { path = "crates/hp-api", default-features = false }
 hp-net = { path = "crates/hp-net" }
 hp-netsim = { path = "crates/hp-netsim" }
 # M1 (brief decision 5, step-0 answer 9; versions: docs/spec/M1a-store-and-identity.md §1).

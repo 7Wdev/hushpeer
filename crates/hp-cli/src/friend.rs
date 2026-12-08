@@ -45,6 +45,7 @@ fn start(dir: &Path, pass: &str, portmap: bool) -> Result<Node, String> {
         port: 0,
         label: String::new(),
         internet: Some(InternetConfig { portmap, ..Default::default() }),
+        gpu_mint: true,
     };
     let (tx, rx) = hp_api::start(opts).map_err(|e| format!("start: {e:?}"))?;
     // hp-cli counts as an app in the foreground (owner decision: fast knock polls)

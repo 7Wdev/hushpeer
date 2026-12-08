@@ -59,6 +59,9 @@ enum Sub {
         /// M4: fixed port of the internet (DHT) socket.
         #[arg(long, default_value_t = 0)]
         net_port: u16,
+        /// Mint postage on the CPU only, without the GPU (M4 spec §15.19).
+        #[arg(long)]
+        no_gpu_mint: bool,
     },
     /// M4 real-internet test with a friend's PC (docs/testing/friend-internet-test.md; tools/friend/).
     FriendTest {
@@ -218,8 +221,8 @@ fn out(v: &Value) {
 
 fn main() {
     let cli = Cli::parse();
-    let (dir, passphrase_file, passphrase_stdin, mobile, sim_power, peer, no_discovery, port, internet, no_portmap, net_port) = match cli.cmd {
-        Sub::Run { dir, passphrase_file, passphrase_stdin, mobile, sim_power, peer, no_discovery, port, internet, no_portmap, net_port } => (dir, passphrase_file, passphrase_stdin, mobile, sim_power, peer, no_discovery, port, internet, no_portmap, net_port),
+    let (dir, passphrase_file, passphrase_stdin, mobile, sim_power, peer, no_discovery, port, internet, no_portmap, net_port, no_gpu_mint) = match cli.cmd {
+        Sub::Run { dir, passphrase_file, passphrase_stdin, mobile, sim_power, peer, no_discovery, port, internet, no_portmap, net_port, no_gpu_mint } => (dir, passphrase_file, passphrase_stdin, mobile, sim_power, peer, no_discovery, port, internet, no_portmap, net_port, no_gpu_mint),
         Sub::FriendTest { role, dir, link_file, out, n, max_minutes } => {
             match role.as_str() {
                 "owner" => friend::owner(dir, link_file, out, n, max_minutes),
@@ -260,7 +263,7 @@ fn main() {
         }
     };
     let internet = internet.then(|| hp_api::InternetConfig { portmap: !no_portmap, port: net_port, ..Default::default() });
-    let opts = NodeOptions { dir, passphrase, mobile, power, peers: peer, discovery: !no_discovery, port, label: String::new(), internet };
+    let opts = NodeOptions { dir, passphrase, mobile, power, peers: peer, discovery: !no_discovery, port, label: String::new(), internet, gpu_mint: !no_gpu_mint };
     let (tx, mut rx) = match hp_api::start(opts) {
         Ok(x) => x,
         Err(e) => {

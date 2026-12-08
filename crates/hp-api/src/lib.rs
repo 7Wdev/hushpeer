@@ -29,13 +29,18 @@ pub struct NodeOptions {
     pub label: String,
     /// M4: the internet overlay; `None` = LAN only.
     pub internet: Option<InternetConfig>,
+    /// M4 §15.19: postage minting with the GPU beside the CPU, where the build has it (feature
+    /// `gpu-mint`, a default) and the device's GPU passes its check. Set it unless the user turned
+    /// GPU minting off. A GPU probe that did not finish (a driver that took the process down)
+    /// turns it off by itself for this install until the version changes.
+    pub gpu_mint: bool,
 }
 
 /// Starts a node with the platform defaults (passphrase vault, system clock, OS randomness, LAN
 /// interfaces per K2, the OS network for link previews).
 pub fn start(o: NodeOptions) -> Result<(CommandSender, EventReceiver), StartError> {
     let cfg = hp_node::Config::new(o.dir);
-    let cfg = hp_node::Config { mobile: o.mobile, peers: o.peers, discovery: o.discovery, port: o.port, label: o.label, internet: o.internet, gpu_mint: true, ..cfg };
+    let cfg = hp_node::Config { mobile: o.mobile, peers: o.peers, discovery: o.discovery, port: o.port, label: o.label, internet: o.internet, gpu_mint: o.gpu_mint, ..cfg };
     let plat = hp_node::Platform {
         vault: Box::new(hp_platform::PassphraseVault),
         auth: Box::new(hp_platform::FixedAuth::new(&o.passphrase)),
