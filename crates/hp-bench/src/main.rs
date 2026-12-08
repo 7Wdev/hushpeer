@@ -3,13 +3,16 @@
 //! 3× its reference (HLD §4; M0 approval Q5). `--no-gate` prints the T1 table without pass/fail
 //! (for runs on cores the references were not measured on, such as the phone's cores 0–1).
 //! `--quick` skips T3 and T4. `--m1a-only` runs only the M1a rows (identity and storage,
-//! `src/m1a.rs`), `--m1b-only` only the M1b rows (sessions, `src/m1b.rs`); `--dir <path>` sets their scratch directory (default: the OS temp directory).
+//! `src/m1a.rs`), `--m1b-only` only the M1b rows (sessions, `src/m1b.rs`), `--m2-only` the M2 rows,
+//! `--m4-only` the M4 rows (internet, on the simulated internet: `src/m4.rs`); `--dir <path>` sets
+//! the M1 rows' scratch directory (default: the OS temp directory).
 
 #![forbid(unsafe_code)]
 
 mod m1a;
 mod m1b;
 mod m2;
+mod m4;
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -310,6 +313,10 @@ fn main() {
         m2::run();
         return;
     }
+    if args.iter().any(|a| a == "--m4-only") {
+        m4::run(quick);
+        return;
+    }
     println!();
     println!("T1  primitive costs, µs per call (single thread; median of 15 batches unless stated)");
     let rows = t1();
@@ -345,6 +352,7 @@ fn main() {
     m1a::run(&dir);
     m1b::run(&dir);
     m2::run();
+    m4::run(quick);
     if !quick {
         t3();
         t4();

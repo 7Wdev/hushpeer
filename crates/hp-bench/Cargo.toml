@@ -15,6 +15,11 @@ hp-identity = { workspace = true }
 hp-session = { workspace = true, features = ["store"] }
 hp-wire = { workspace = true }
 hp-route = { workspace = true }
+# M4 rows (src/m4.rs): the internet node on the simulated internet, under tokio's paused clock
+hp-net = { workspace = true }
+hp-netsim = { workspace = true }
+hp-link = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [dependencies.rand_core]
 workspace = true

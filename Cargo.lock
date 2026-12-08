@@ -3743,6 +3743,9 @@ version = "0.1.0"
 dependencies = [
  "hp-crypto",
  "hp-identity",
+ "hp-link",
+ "hp-net",
+ "hp-netsim",
  "hp-platform",
  "hp-route",
  "hp-session",
@@ -3750,6 +3753,7 @@ dependencies = [
  "hp-wire",
  "rand_core 0.10.1",
  "raptorq",
+ "tokio",
 ]
 
 [[package]]
