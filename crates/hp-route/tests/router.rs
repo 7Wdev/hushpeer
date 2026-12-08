@@ -1031,6 +1031,17 @@ fn private_tags_are_shown_only_on_their_links() {
 }
 
 #[test]
+fn a_held_bundle_goes_to_the_session_when_its_tag_becomes_this_devices() {
+    let mut rng = TestRng::seeded(31);
+    let mut b = node(2, vec![]);
+    let t = rand_tag(&mut rng);
+    let id = arrive(&mut b, t, 9, T0, &mut rng);
+    assert!(b.holds(&id), "held as any relay's copy");
+    let out = b.step(Input::SetExtraTags(vec![t]), T0 + 1_000, &mut rng);
+    assert!(out.iter().any(|o| matches!(o, Output::ToSession { bundle_id, .. } if *bundle_id == id)), "to the session once its tag is this device's: {out:?}");
+}
+
+#[test]
 fn an_own_bundle_on_a_private_tag_from_another_link_is_carried_to_the_anchor_first() {
     let mut rng = TestRng::seeded(24);
     let mut b = node(2, vec![]); // the requester

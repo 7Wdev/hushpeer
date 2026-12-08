@@ -465,11 +465,15 @@ impl Router {
 
     // ------------------------------------------------------------------------ tags
 
-    fn refresh_tags(&mut self, now_ms: u64) {
+    /// Rebuilds the tags of this device and its duties; returns this device's own tags that are
+    /// new (for `take_newly_mine`).
+    fn refresh_tags(&mut self, now_ms: u64) -> BTreeSet<[u8; 8]> {
         let e = epoch_of(now_ms);
         if e == self.tags_epoch {
-            return;
+            return BTreeSet::new();
         }
+        let own = |m: &Mine| matches!(m, Mine::OwnDevice | Mine::OwnAccount);
+        let before: BTreeSet<[u8; 8]> = self.mine.iter().filter(|(_, m)| own(m)).map(|(t, _)| *t).collect();
         self.tags_epoch = e;
         self.mine.clear();
         self.duty_dev.clear();
@@ -500,6 +504,49 @@ impl Router {
             self.mine.entry(*t).or_insert(Mine::OwnDevice);
         }
         self.period = u64::MAX;
+        self.mine.iter().filter(|(t, m)| own(m) && !before.contains(*t)).map(|(t, _)| *t).collect()
+    }
+
+    /// A foreign bundle held before its tag became this device's goes to the session, as it would
+    /// have on arrival. Before, it stayed a relay copy that this device's summary listed, so no
+    /// peer offered it again: an invite's bundles that reached a joiner before it opened the
+    /// invite were never opened, and its request never went (the reusable-invite test failed about
+    /// one run in three). Also a bundle for the next epoch's tags that came early. As on arrival,
+    /// one on a private tag from a link that is not private is cloaked instead (M4 §6.2).
+    fn take_newly_mine(&mut self, new: &BTreeSet<[u8; 8]>, out: &mut Vec<Output>) {
+        if new.is_empty() {
+            return;
+        }
+        let ids: Vec<[u8; 16]> = self
+            .stores
+            .held
+            .iter()
+            .filter(|(id, h)| {
+                h.from != From::Own
+                    && matches!(h.store, StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_))
+                    && !self.cloaked.contains(*id)
+                    && h.bundle.tags()[..4].iter().any(|t| new.contains(t))
+                    && matches!(self.mine_of(&h.bundle), Some(Mine::OwnDevice | Mine::OwnAccount))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let Some(h) = self.stores.held.get(&id) else { continue };
+            if matches!(h.from, From::Link(l) if !self.private_links.contains(&l)) && self.private.contains(&h.bundle.tags()[0]) {
+                self.cloaked.insert(id);
+                continue;
+            }
+            let Some(mut h) = self.stores.held.get(&id).cloned() else { continue };
+            self.stores.remove(&id);
+            h.store = StoreKind::Relay;
+            let mut env = Box::new([0u8; 408]);
+            if let hp_wire::Payload::Sealed(p) = h.bundle.payload() {
+                env.copy_from_slice(&p[..]);
+            }
+            let hops_left = h.bundle.hops_left();
+            self.pending_session.insert(id, h);
+            out.push(Output::ToSession { envelope: env, bundle_id: id, hops_left });
+        }
     }
 
     /// The exact current tags this device listens for (spec §3.1), for the oracle registry.
@@ -968,7 +1015,8 @@ impl Router {
     }
 
     fn tick(&mut self, now_ms: u64, out: &mut Vec<Output>) {
-        self.refresh_tags(now_ms);
+        let new = self.refresh_tags(now_ms);
+        self.take_newly_mine(&new, out);
         self.parked.retain(|(_, at, _)| now_ms < at + PARK_MS);
         if !self.direct.is_empty() {
             let held = &self.stores.held;
