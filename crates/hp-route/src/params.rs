@@ -26,6 +26,9 @@ pub struct RouteParams {
     pub(crate) mailbox_total_quota: u64,
     /// M4 §6.3: bytes held per reserved invite tag at an anchor (`INVITE_TAG_QUOTA`, N7).
     pub(crate) invite_tag_quota: u64,
+    /// M4 §6.1: bytes held per client at an anchor, outside its reserved tags
+    /// (`ANCHOR_HOLD_QUOTA`).
+    pub(crate) anchor_hold_quota: u64,
     pub(crate) token_burst: u32,
     pub(crate) token_rate_m: u32,
     pub(crate) token_rate_s: u32,
@@ -124,6 +127,7 @@ impl RouteParams {
             mailbox_owner_quota: MAILBOX_QUOTA_PER_OWNER,
             mailbox_total_quota: MAILBOX_TOTAL_CAP_PHONE,
             invite_tag_quota: INVITE_TAG_QUOTA,
+            anchor_hold_quota: ANCHOR_HOLD_QUOTA,
             token_burst: TOKEN_BURST,
             token_rate_m: TOKEN_RATE_M,
             token_rate_s: TOKEN_RATE_S,
@@ -306,6 +310,12 @@ impl RouteParams {
     #[cfg(feature = "sim")]
     pub fn with_invite_tag_quota(mut self, bytes: u64) -> Self {
         self.invite_tag_quota = bytes;
+        self
+    }
+    /// Simulator and tests only: the per-client anchor hold quota (M4 §6.1).
+    #[cfg(feature = "sim")]
+    pub fn with_anchor_hold_quota(mut self, bytes: u64) -> Self {
+        self.anchor_hold_quota = bytes;
         self
     }
 }

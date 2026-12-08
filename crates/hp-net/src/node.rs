@@ -33,7 +33,7 @@ use crate::race::{self, Candidates, Race};
 use crate::dht::DhtApi;
 use crate::punch::{self, PunchPlain};
 use crate::stream_dgram::{StreamDatagrams, CIRCUIT_PEER};
-use crate::tagdir::{self, Sealed, Tags};
+use crate::tagdir::{self, Sealed, Served, Tags};
 use crate::relay::{self as relay_id, RelayIdentity};
 use crate::{knock, portmap, presence, HookSocket};
 
@@ -254,8 +254,8 @@ pub enum NetEvent {
     CircuitEnded { bytes: u64 },
     /// A step of a circuit (diagnostics).
     CircuitStage(&'static str),
-    /// Anchor: the tags it now serves for its clients (to the router: `SetServedTags`).
-    ServedTags(Tags),
+    /// Anchor: the tags it now serves, each with its client (to the router: `SetServedTags`).
+    ServedTags(Served),
     /// Client: tags registered with an anchor (count of `Registered` ok answers).
     Registered { ok: usize, refused: usize },
     /// Sender or collector: holders/anchors found for a lookup, and dialed.
@@ -1191,14 +1191,14 @@ impl<D: DhtApi> Actor<D> {
                 }
                 self.send_net(link, NetMsg::Registered(reply));
                 self.served_announced_ms = 0;
-                let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
+                let _ = self.events.send(NetEvent::ServedTags(self.served_tags()));
                 return;
             }
             NetMsg::Unregister(tags) => {
                 let before = self.served.len();
                 self.served.retain(|t, (k, _)| !(tags.contains(t) && *k == peer));
                 if self.served.len() != before {
-                    let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
+                    let _ = self.events.send(NetEvent::ServedTags(self.served_tags()));
                 }
                 return;
             }
@@ -1219,7 +1219,7 @@ impl<D: DhtApi> Actor<D> {
                 let fresh = self.served.insert(invite_tag, (peer, until)).is_none();
                 self.served_announced_ms = 0;
                 if fresh {
-                    let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
+                    let _ = self.events.send(NetEvent::ServedTags(self.served_tags()));
                 }
                 if reserved_new {
                     self.reserved_changed();
@@ -1695,7 +1695,7 @@ impl<D: DhtApi> Actor<D> {
             self.served.retain(|_, (_, until)| *until > now);
             self.cached.retain(|_, (_, until, _)| *until > now);
             if self.served.len() != before {
-                let _ = self.events.send(NetEvent::ServedTags(Tags(self.served.keys().copied().collect())));
+                let _ = self.events.send(NetEvent::ServedTags(self.served_tags()));
             }
             if self.cached.len() != cached_before {
                 self.reserved_changed();
@@ -1761,6 +1761,20 @@ impl<D: DhtApi> Actor<D> {
     /// Anchor: the cached invites changed; their tags are the router's reserved tags (§6.3).
     fn reserved_changed(&self) {
         let _ = self.events.send(NetEvent::ReservedTags(Tags(self.cached.keys().copied().collect())));
+    }
+
+    /// Anchor: the served tags with their clients' keys (M4 §6.1).
+    fn served_tags(&self) -> Served {
+        Served(
+            self.served
+                .iter()
+                .map(|(t, (k, _))| {
+                    let mut c = [0u8; 8];
+                    c.copy_from_slice(&k[..8]);
+                    (*t, u64::from_be_bytes(c))
+                })
+                .collect(),
+        )
     }
 
     fn tell_anchors(&mut self, m: impl Fn() -> NetMsg) {

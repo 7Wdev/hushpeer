@@ -976,7 +976,8 @@ impl Engine {
                 if let hp_net::node::NetEvent::ServedTags(t) = &e
                     && let Some(live) = self.live.as_mut()
                 {
-                    let outs = live.router.step(RIn::SetServedTags(t.0.clone()), now, &mut *self.plat.rng);
+                    let served = t.0.iter().map(|(tag, client)| hp_route::Served { tag: *tag, client: *client }).collect();
+                    let outs = live.router.step(RIn::SetServedTags(served), now, &mut *self.plat.rng);
                     live.handle_router(outs, now, &mut *self.plat.rng);
                 }
                 // M4 §6.2: the anchor links changed; private tags follow them

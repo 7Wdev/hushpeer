@@ -11,7 +11,7 @@ use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
 use crate::params::RouteParams;
-use crate::store::{Admit, AckTable, From, GossipTable, Held, Quotas, StoreKind, Stores};
+use crate::store::{Admit, AckTable, AnchorQuotas, From, GossipTable, Held, Quotas, StoreKind, Stores};
 
 pub type LinkId = u64;
 
@@ -98,13 +98,15 @@ pub enum Input {
     /// tag): a consumed one stays in the relay store for the other recipients instead of being
     /// released.
     SetSharedTags(Vec<[u8; 8]>),
-    /// M4 §6.1 (anchor): tags this device serves for its anchor clients. They enter the interest
-    /// filter, so senders hand such bundles over by case D; they are not this device's own
-    /// (bundles on them are held as relay copies and go on to the client by case D).
-    SetServedTags(Vec<[u8; 8]>),
-    /// M4 §6.3 (anchor): the served tags that carry a reserved hold (cached invites). Relay
-    /// copies on each are kept within `INVITE_TAG_QUOTA`, evicting by postage bits, then age
-    /// (N7). Replaces the set.
+    /// M4 §6.1 (anchor): tags this device serves for its anchor clients, each with its client.
+    /// They enter the interest filter, so senders hand such bundles over by case D; they are not
+    /// this device's own. Bundles on them are held for the client (`StoreKind::Anchor`, within
+    /// `ANCHOR_HOLD_QUOTA` per client, outside the relay quota) and go on to it by case D only.
+    /// Replaces the set; held bundles move between the relay store and the client's holds.
+    SetServedTags(Vec<Served>),
+    /// M4 §6.3 (anchor): the served tags that carry a reserved hold (cached invites). Bundles on
+    /// each are held apart from the client's quota (`StoreKind::Reserved`), within
+    /// `INVITE_TAG_QUOTA` per tag, evicting by postage bits, then age (N7). Replaces the set.
     SetReservedTags(Vec<[u8; 8]>),
     /// M4 §6.2, address privacy: tags that enter the interest filter only on `links` (a
     /// publicly reachable inviter's reusable invite tags, shown only to its own anchors). They
@@ -164,6 +166,14 @@ enum Mine {
     Mailbox(usize),
 }
 
+/// M4 §6.1: a tag an anchor serves, and the client it serves it for (an opaque key the caller
+/// chooses; equal for all the tags of one client).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Served {
+    pub tag: [u8; 8],
+    pub client: u64,
+}
+
 /// The contribution level (ALGORITHMS §8; M3 spec §5.8), as far as the router acts on it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Contribution {
@@ -203,6 +213,14 @@ struct Link {
     requests: usize,
     tokens_milli: u64,
     tokens_at: u64,
+    /// M4 §6.1: the peer's token bucket for bundles from this router, as far as this router can
+    /// tell (the same burst and rate, full when the link came up, less each bundle sent).
+    peer_tokens_milli: u64,
+    peer_tokens_at: u64,
+    /// M4 §6.1: an anchor's holds handed to the client on this link and given back by a summary
+    /// that did not list them. That summary may have been built before they arrived; a later one
+    /// that lists them frees them.
+    anchor_back: BTreeSet<[u8; 16]>,
     last_reeval: u64,
     last_reach: u64,
     reach_sent: Option<BitFilter>,
@@ -246,8 +264,8 @@ pub struct Router {
     links: BTreeMap<LinkId, Link>,
     own: Option<TagSource>,
     extra: Vec<[u8; 8]>,
-    /// M4 §6.1: tags served for anchor clients (interest only).
-    served: Vec<[u8; 8]>,
+    /// M4 §6.1: tags served for anchor clients, with the client of each.
+    served: BTreeMap<[u8; 8], u64>,
     /// M4 §6.3: see `Input::SetReservedTags`.
     reserved: BTreeSet<[u8; 8]>,
     /// M4 §6.2: see `Input::SetPrivateTags`; `interest_private` is the filter with them.
@@ -324,9 +342,11 @@ fn min_of(ms: u64) -> u32 {
 impl Router {
     pub fn new(p: RouteParams, now_ms: u64) -> Self {
         let sketch = HeardSketch::new(now_ms / 1000, p.buckets, p.heard_bits_log2, p.bucket_s);
+        let mut stores = Stores::default();
+        stores.anchor_quotas = AnchorQuotas { client: p.anchor_hold_quota, tag: p.invite_tag_quota };
         Self {
             p,
-            stores: Stores::default(),
+            stores,
             acks: AckTable::default(),
             own_secrets: BTreeMap::new(),
             pending_session: BTreeMap::new(),
@@ -336,7 +356,7 @@ impl Router {
             mine: HashMap::new(),
             duty_dev: HashMap::new(),
             extra: Vec::new(),
-            served: Vec::new(),
+            served: BTreeMap::new(),
             reserved: BTreeSet::new(),
             private: Vec::new(),
             private_links: Vec::new(),
@@ -592,7 +612,7 @@ impl Router {
             .iter()
             .filter_map(|(id, h)| match h.store {
                 StoreKind::Own => None,
-                StoreKind::Relay => Some((*id, (h.copies, None))),
+                StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_) => Some((*id, (h.copies, None))),
                 StoreKind::Mailbox(o) => Some((*id, (h.copies, Some(o)))),
             })
             .collect();
@@ -624,7 +644,7 @@ impl Router {
         for (id, h) in &self.stores.held {
             let m = match h.store {
                 StoreKind::Own => continue,
-                StoreKind::Relay => None,
+                StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_) => None,
                 StoreKind::Mailbox(o) => Some(o),
             };
             n += 1;
@@ -667,7 +687,7 @@ impl Router {
 
     fn rebuild_interest(&mut self, period: u64) {
         let mut tags = self.listen_tags();
-        tags.extend_from_slice(&self.served);
+        tags.extend(self.served.keys().copied());
         if self.p.diag_no_account_in_filter
             && let Some(own) = &self.own
         {
@@ -703,6 +723,56 @@ impl Router {
         b.tags()[..4].iter().find_map(|t| self.mine.get(t).copied())
     }
 
+    /// M4 §6.1, §6.3 (anchor): where a foreign bundle on a served tag is held: on a reserved tag
+    /// apart (`Reserved`), else in its client's holds (`Anchor`). `None`: not on a served tag.
+    fn anchor_kind(&self, b: &Bundle) -> Option<StoreKind> {
+        b.tags()[..4].iter().find_map(|t| {
+            if self.reserved.contains(t) {
+                Some(StoreKind::Reserved(*t))
+            } else {
+                self.served.get(t).map(|c| StoreKind::Anchor(*c))
+            }
+        })
+    }
+
+    /// M4 §6.1, §6.3: after the served or reserved tags changed, each held foreign bundle moves
+    /// to where it now belongs: a relay copy on a newly served tag into its client's holds, a
+    /// hold whose tag is no longer served back into the relay store (as any relay's copy). One
+    /// that does not fit where it belongs stays where it was.
+    fn rehome(&mut self, out: &mut Vec<Output>) {
+        let moves: Vec<([u8; 16], StoreKind)> = self
+            .stores
+            .held
+            .iter()
+            .filter(|(_, h)| matches!(h.store, StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_)))
+            .filter_map(|(id, h)| {
+                let want = if self.cloaked.contains(id) { None } else { self.anchor_kind(&h.bundle) }.unwrap_or(StoreKind::Relay);
+                (want != h.store).then_some((*id, want))
+            })
+            .collect();
+        let q = self.quotas();
+        for (id, want) in moves {
+            let Some(h) = self.stores.remove(&id) else { continue };
+            let mut back = h.clone();
+            let mut h = h;
+            h.store = want;
+            let mut ev = Vec::new();
+            if let Admit::Refused(_) = self.stores.admit(id, h, &q, &mut ev) {
+                // its old place was just freed
+                back.store = match back.store {
+                    StoreKind::Reserved(t) if !self.reserved.contains(&t) => StoreKind::Relay,
+                    s => s,
+                };
+                if let Admit::Refused(_) = self.stores.admit(id, back, &q, &mut ev) {
+                    ev.push(id);
+                }
+            }
+            for e in ev {
+                out.push(Output::Event(RouteEvent::Evicted { bundle_id: e }));
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------ step
 
     pub fn step(&mut self, input: Input, now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Output> {
@@ -731,11 +801,15 @@ impl Router {
             }
             Input::SetSharedTags(tags) => self.shared = tags.into_iter().collect(),
             Input::SetServedTags(tags) => {
-                self.served = tags;
+                self.served = tags.into_iter().map(|s| (s.tag, s.client)).collect();
+                self.rehome(&mut out);
                 self.period = u64::MAX;
                 self.tick(now_ms, &mut out);
             }
-            Input::SetReservedTags(tags) => self.reserved = tags.into_iter().collect(),
+            Input::SetReservedTags(tags) => {
+                self.reserved = tags.into_iter().collect();
+                self.rehome(&mut out);
+            }
             Input::SetPrivateTags { tags, links } => {
                 if tags != self.private || links != self.private_links {
                     self.private = tags;
@@ -1031,6 +1105,9 @@ impl Router {
             requests: 0,
             tokens_milli: u64::from(self.p.token_burst) * 1000,
             tokens_at: now_ms,
+            peer_tokens_milli: u64::from(self.p.token_burst) * 1000,
+            peer_tokens_at: now_ms,
+            anchor_back: BTreeSet::new(),
             last_reeval: now_ms,
             last_reach: 0,
             reach_sent: None,
@@ -1134,6 +1211,11 @@ impl Router {
         if !self.links.contains_key(&link) {
             return;
         }
+        // M4 §6.1: the refusals not yet named go first, so that the sender has them before the
+        // summary (which does not list those bundles, and whose Bloom filter may seem to)
+        while self.links.get(&link).is_some_and(|k| !k.refused_out.is_empty()) {
+            self.flush_refused(link, now_ms);
+        }
         // M4 §6.2: cloaked bundles are left out of the summary for a private link, so the anchor,
         // which has them from the sender too, hands them over (and they are released then)
         let hide = self.private_links.contains(&link);
@@ -1197,6 +1279,12 @@ impl Router {
     fn on_msg(&mut self, link: LinkId, m: RouteMsg, now_ms: u64, out: &mut Vec<Output>) {
         match m {
             RouteMsg::Refused(ids) => {
+                // M4 deferred delete: a copy the peer refused is not there, so it comes back now,
+                // not at the peer's next summary (whose Bloom filter may seem to list it; for an
+                // anchor's hold, handed over whole, that would lose it)
+                let (back, keep): (Vec<Handed>, Vec<Handed>) = std::mem::take(&mut self.handed).into_iter().partition(|h| h.link == link && ids.contains(&h.id));
+                self.handed = keep;
+                self.restore_handed(back, out);
                 // M4 §7.1: re-offer exactly these once the pacer has tokens
                 if let Some(k) = self.links.get_mut(&link) {
                     for id in &ids {
@@ -1220,11 +1308,12 @@ impl Router {
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.interest = Some((period, f));
                 }
-                // contact step 4: case-D bundles, priority then oldest
+                // contact step 4: case-D bundles, priority then oldest (an anchor's held requests
+                // after the rest, `order`)
                 let mut d: Vec<(u8, u64, [u8; 16])> = Vec::new();
                 for (id, h) in &self.stores.held {
                     if self.decide(id, h, link, true).is_some() {
-                        d.push((h.bundle.priority(), h.arrival_seq, *id));
+                        d.push((order(h), h.arrival_seq, *id));
                     }
                 }
                 d.sort();
@@ -1241,6 +1330,24 @@ impl Router {
                     let k = self.links.get(&link);
                     mine.into_iter().filter(|h| k.is_none_or(|k| !bloom_test(&k.salt, &b, &h.id))).collect()
                 };
+                // M4 §6.1: an anchor's holds given back earlier that this summary lists are done
+                let anchored = |s: &StoreKind| matches!(s, StoreKind::Anchor(_) | StoreKind::Reserved(_));
+                let done: Vec<[u8; 16]> = self.links.get(&link).map(|k| k.anchor_back.iter().filter(|id| bloom_test(&k.salt, &b, *id)).copied().collect()).unwrap_or_default();
+                for id in &done {
+                    if self.stores.held.get(id).is_some_and(|h| anchored(&h.store)) {
+                        self.stores.remove(id);
+                        if self.p.summary_released {
+                            self.released.insert(*id, now_ms);
+                        }
+                    }
+                }
+                let again: Vec<[u8; 16]> = back.iter().filter(|h| h.whole.as_ref().is_some_and(|w| anchored(&w.store))).map(|h| h.id).collect();
+                if let Some(k) = self.links.get_mut(&link) {
+                    for id in &done {
+                        k.anchor_back.remove(id);
+                    }
+                    k.anchor_back.extend(again);
+                }
                 let restored = self.restore_handed(back, out);
                 let mut was_sent = Vec::new();
                 if let Some(k) = self.links.get_mut(&link) {
@@ -1426,6 +1533,18 @@ impl Router {
         }
     }
 
+    /// M4 §6.1: the peer's tokens for `link` now (milli-tokens), refilled as its bucket is.
+    fn peer_tokens(&mut self, link: LinkId, now_ms: u64) -> u64 {
+        let burst = u64::from(self.p.token_burst) * 1000;
+        let (rs, rm) = (self.p.token_rate_s, self.p.token_rate_m);
+        let Some(k) = self.links.get_mut(&link) else { return 0 };
+        let rate = u64::from(if k.frame == FrameSize::S { rs } else { rm });
+        let dt = now_ms.saturating_sub(k.peer_tokens_at);
+        k.peer_tokens_milli = (k.peer_tokens_milli + dt * rate).min(burst);
+        k.peer_tokens_at = now_ms;
+        k.peer_tokens_milli
+    }
+
     // ------------------------------------------------------------------------ bundles in
 
     fn own_bundle(&mut self, b: Bundle, secret: Option<[u8; 16]>, now_ms: u64) {
@@ -1460,6 +1579,10 @@ impl Router {
                     continue;
                 }
                 w.copies = h.give;
+                // M4 §6.1: where it belongs now (its tag may have become served, or no longer be)
+                if matches!(w.store, StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_)) && !self.cloaked.contains(&h.id) {
+                    w.store = self.anchor_kind(&w.bundle).unwrap_or(StoreKind::Relay);
+                }
                 self.released.remove(&h.id);
                 let q = self.quotas();
                 let mut ev = Vec::new();
@@ -1626,18 +1749,15 @@ impl Router {
                 if h.bundle.expiry() <= now_min {
                     return refuse(out, "expired");
                 }
+                // M4 §6.1, §6.3 (anchor): held for its client, apart from the relay store
+                if !cloak && let Some(k) = self.anchor_kind(&h.bundle) {
+                    h.store = k;
+                }
             }
         }
         let q = self.quotas();
         let mut ev = Vec::new();
         let eligible = h.eligible_at_ms;
-        // M4 §6.3 (anchor): requests held for a reserved invite tag stay within its quota (N7)
-        if h.store == StoreKind::Relay
-            && self.reserved.contains(&h.bundle.tags()[0])
-            && let Err(r) = self.stores.make_room_on_tag(&h.bundle.tags()[0], h.tag_key(), self.p.invite_tag_quota, &mut ev)
-        {
-            return refuse(out, r);
-        }
         let admitted = self.stores.admit(id, h, &q, &mut ev);
         if cloak && matches!(admitted, Admit::Stored) {
             self.cloaked.insert(id);
@@ -1740,6 +1860,10 @@ impl Router {
         }
         // M4 §15.15: and by D only
         if direct.is_some() {
+            return Err(false);
+        }
+        // M4 §6.1, §6.3 (orch's review, finding 3): an anchor's holds for its clients too
+        if matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_)) {
             return Err(false);
         }
         // D' (C2)
@@ -1899,7 +2023,7 @@ impl Router {
                 Err(false) => continue,
             };
             let o = h.from == From::Own;
-            let key = (c.class(), h.bundle.priority(), u8::from(!o), -i16::from(h.postage_bits), h.bundle.expiry(), rng.next_u64());
+            let key = (c.class(), order(h), u8::from(!o), -i16::from(h.postage_bits), h.bundle.expiry(), rng.next_u64());
             if o {
                 own.push((key, *id, c));
             } else {
@@ -1931,6 +2055,9 @@ impl Router {
             self.build_plan(link, rng);
         }
         let mut sent = 0;
+        // M4 §6.1: anchor holds that wait for the peer's tokens, with the queue each came from
+        // (0: contact step 4, 1: own, 2: others), put back in order when this pull ends
+        let mut wait: Vec<(u8, [u8; 16], Case)> = Vec::new();
         while sent < max {
             // route messages first
             if let Some(pt) = self.links.get_mut(&link).and_then(|k| k.out.pop_front()) {
@@ -1942,17 +2069,25 @@ impl Router {
             let next = {
                 let Some(k) = self.links.get_mut(&link) else { return };
                 if let Some(id) = k.d_queue.pop_front() {
-                    Some((id, true))
+                    Some((id, true, 0, Case::D))
                 } else {
                     let pick_own = k.next_own && !k.own_q.is_empty() || k.oth_q.is_empty();
                     let item = if pick_own { k.own_q.pop_front() } else { k.oth_q.pop_front() };
                     if item.is_some() {
                         k.next_own = !pick_own;
                     }
-                    item.map(|(id, _)| (id, false))
+                    item.map(|(id, c)| (id, false, if pick_own { 1 } else { 2 }, c))
                 }
             };
-            let Some((id, d_only)) = next else { break };
+            let Some((id, d_only, q, c)) = next else { break };
+            // M4 §6.1: an anchor hands its holds to a client no faster than the client's token
+            // bucket takes them. A refused one would wait for the client's next summary, and a
+            // Bloom false positive there would lose it.
+            let anchored = self.stores.held.get(&id).is_some_and(|h| matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_)));
+            if anchored && self.peer_tokens(link, now_ms) < 1000 {
+                wait.push((q, id, c));
+                continue;
+            }
             let need_announce = self.stores.held.get(&id).is_some_and(|h| self.decide(&id, h, link, d_only) == Some(Case::G)) && !self.links.get(&link).is_some_and(|k| k.announced.contains(&id));
             if need_announce {
                 if let Some(k) = self.links.get_mut(&link) {
@@ -1967,6 +2102,20 @@ impl Router {
             if let Some(pt) = self.send_bundle(link, &id, d_only, now_ms, out) {
                 out.push(Output::Frame { link, plaintext: pt });
                 sent += 1;
+                // every bundle takes one of the peer's tokens
+                self.peer_tokens(link, now_ms);
+                if let Some(k) = self.links.get_mut(&link) {
+                    k.peer_tokens_milli = k.peer_tokens_milli.saturating_sub(1000);
+                }
+            }
+        }
+        if let Some(k) = self.links.get_mut(&link) {
+            for (q, id, c) in wait.into_iter().rev() {
+                match q {
+                    0 => k.d_queue.push_front(id),
+                    1 => k.own_q.push_front((id, c)),
+                    _ => k.oth_q.push_front((id, c)),
+                }
             }
         }
     }
@@ -1997,17 +2146,27 @@ impl Router {
         let pt = Frame::Bundles(Box::new(b), None).encode(frame).ok()?;
         // effects
         let mut delete = false;
-        // M4 deferred delete: L, F and R's given copies wait for the peer's next summary
-        let defer = self.p.m4_deferred_delete && h.bundle.kind() != BundleKind::Symbol && matches!(case, Case::L | Case::F | Case::R);
+        // M4 §6.1, §6.3: an anchor's hold is done once its client has it. Bundles that are never
+        // acknowledged (request fragments) would otherwise fill a reserved tag until they expired,
+        // and new requests would be refused while the client is online.
+        let anchored = matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_)) && case == Case::D;
+        // M4 deferred delete: L, F and R's given copies, and an anchor's holds handed to its client,
+        // wait for the peer's next summary
+        let defer = self.p.m4_deferred_delete && h.bundle.kind() != BundleKind::Symbol && (matches!(case, Case::L | Case::F | Case::R) || anchored);
         if defer {
-            let whole = matches!(case, Case::L | Case::F).then(|| h.clone());
+            let whole = (matches!(case, Case::L | Case::F) || anchored).then(|| h.clone());
             self.handed.push(Handed { link, id: *id, give: give.max(1), whole });
+        }
+        if anchored && let Some(k) = self.links.get_mut(&link) {
+            k.anchor_back.remove(id);
         }
         if let Some(h) = self.stores.held.get_mut(id) {
             h.unsent = false;
             match case {
                 Case::D => {
-                    if h.copies > 1 {
+                    if anchored && defer {
+                        delete = true;
+                    } else if h.copies > 1 {
                         h.copies -= 1;
                     } else if !self.p.diag_keep_last {
                         delete = true;
@@ -2135,6 +2294,10 @@ impl Router {
                         }
                         continue;
                     }
+                    // M4 §6.1: an anchor's holds go to their recipient only
+                    if matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_)) {
+                        continue;
+                    }
                     let mut copies = h.copies;
                     for t in &tags[1..4] {
                         for target in lookup(t, &id) {
@@ -2182,6 +2345,15 @@ impl Router {
         self.own_secrets.remove(&c);
         ids
     }
+}
+
+/// The priority a held bundle is sent in, lowest first: its own, with an anchor's held requests
+/// (`StoreKind::Reserved`) after every other bundle. A request's sender chooses its priority, so a
+/// flood on a reserved tag could otherwise go to a returning client before its held messages
+/// (M4 §6.3: "held ordinary messages are unaffected").
+fn order(h: &Held) -> u8 {
+    let reserved = matches!(h.store, StoreKind::Reserved(_));
+    h.bundle.priority() + if reserved { hp_wire::consts::BUNDLE_PRIORITY_MAX + 1 } else { 0 }
 }
 
 pub fn commit_of(secret: &[u8; 16]) -> [u8; 8] {

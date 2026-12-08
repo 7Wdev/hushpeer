@@ -3,7 +3,8 @@
 
 use hp_crypto::test_rng::TestRng;
 use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
-use hp_route::{commit_of, Case, Input, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
+use hp_route::{commit_of, Case, Input, MailboxDuty, Output, RouteEvent, RouteParams, Router, Served, TagSource};
+use hp_route::store::ITEM_SIZE;
 use hp_route::filter::{bloom_build, bloom_test, link_salt};
 use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload, SymbolPayload};
 
@@ -22,6 +23,11 @@ fn node(i: u8, duties: Vec<MailboxDuty>) -> Router {
     let mut rng = TestRng::seeded(u64::from(i));
     r.step(Input::SetSources { own: TagSource { tag_key: key(i), device_id: [i; 16] }, duties }, T0, &mut rng);
     r
+}
+
+/// M4 §6.1: `tags` served for one client (key 1).
+fn served(tags: &[[u8; 8]]) -> Vec<Served> {
+    tags.iter().map(|t| Served { tag: *t, client: 1 }).collect()
 }
 
 fn dev_tag(i: u8, now: u64) -> [u8; 8] {
@@ -642,7 +648,7 @@ fn a_bundle_that_arrived_after_the_peers_summary_is_offered_despite_a_summary_hi
     let mut rng = TestRng::seeded(46);
     let (mut a, mut r, mut b) = (node(1, vec![]), node(2, vec![]), node(3, vec![]));
     let t1 = dev_tag(1, T0);
-    r.step(Input::SetServedTags(vec![t1]), T0, &mut rng);
+    r.step(Input::SetServedTags(served(&[t1])), T0, &mut rng);
     let x = bundle([t1, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 46, 8, 2, T0);
     let id = *x.bundle_id();
     b.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
@@ -669,7 +675,7 @@ fn a_bundle_still_in_its_mix_delay_when_the_peers_summary_arrives_is_offered_des
     let mut rng = TestRng::seeded(48);
     let (mut a, mut r, mut b) = (node(1, vec![]), node(2, vec![]), node(3, vec![]));
     let t1 = dev_tag(1, T0);
-    r.step(Input::SetServedTags(vec![t1]), T0, &mut rng);
+    r.step(Input::SetServedTags(served(&[t1])), T0, &mut rng);
     let x = bundle([t1, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 48, 8, 2, T0);
     let id = *x.bundle_id();
     b.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
@@ -695,7 +701,7 @@ fn a_bundle_held_back_by_the_peers_summary_is_decided_again_at_its_next_summary(
     let mut rng = TestRng::seeded(47);
     let (mut a, mut r, mut b, mut c) = (node(1, vec![]), node(2, vec![]), node(3, vec![]), node(4, vec![]));
     let t1 = dev_tag(1, T0);
-    r.step(Input::SetServedTags(vec![t1]), T0, &mut rng);
+    r.step(Input::SetServedTags(served(&[t1])), T0, &mut rng);
     let for_a = |seed: u8, rng: &mut TestRng| bundle([t1, rand_tag(rng), rand_tag(rng), rand_tag(rng), rand_tag(rng)], seed, 8, 2, T0);
     // C hands A seven bundles; A's session does not answer them, so A's summaries list them
     let ys: Vec<Bundle> = (60..67).map(|s| for_a(s, &mut rng)).collect();
@@ -721,7 +727,7 @@ fn a_bundle_held_back_by_the_peers_summary_is_decided_again_at_its_next_summary(
     let _ = swap_frames(&mut [&mut r, &mut a], 1, T0 + 1_000, &mut rng, true);
     let _ = swap_frames(&mut [&mut b, &mut r], 3, T0 + 1_000, &mut rng, true);
     assert!(r.holds(&id));
-    r.step(Input::SetServedTags(vec![t1, dev_tag(9, T0)]), T0 + 1_001, &mut rng);
+    r.step(Input::SetServedTags(served(&[t1, dev_tag(9, T0)])), T0 + 1_001, &mut rng);
     // A answers the new interest with a summary (of the seven), after X's mix delay ended
     let _ = swap_frames(&mut [&mut r, &mut a], 1, T0 + 3_050, &mut rng, false);
     r.step(Input::Tick, T0 + 3_100, &mut rng);
@@ -739,8 +745,8 @@ fn a_bundle_held_back_by_the_peers_summary_is_decided_again_at_its_next_summary(
 }
 
 /// M4 §6.1: an anchor R serves its client C's device tag. A sender A hands a bundle for C to R
-/// by case D (R's interest holds the served tag); R holds it as a relay copy (not delivered to
-/// R's own session) and hands it to C by case D, where it reaches C's session.
+/// by case D (R's interest holds the served tag); R holds it for C (not delivered to R's own
+/// session) and hands it to C by case D, where it reaches C's session.
 #[test]
 fn an_anchor_holds_bundles_for_its_clients_tags_and_delivers_them() {
     let mut rng = TestRng::seeded(21);
@@ -748,7 +754,7 @@ fn an_anchor_holds_bundles_for_its_clients_tags_and_delivers_them() {
     let mut r = node(2, vec![]);
     let mut c = node(3, vec![]);
     let t3 = dev_tag(3, T0);
-    r.step(Input::SetServedTags(vec![t3]), T0, &mut rng);
+    r.step(Input::SetServedTags(served(&[t3])), T0, &mut rng);
     let x = bundle([t3, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 5, 8, 2, T0);
     let id = *x.bundle_id();
     a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
@@ -767,7 +773,7 @@ fn a_revoked_invite_tag_purges_the_requests_held_for_it() {
     let mut a = node(1, vec![]);
     let mut r = node(2, vec![]);
     let t = dev_tag(3, T0);
-    r.step(Input::SetServedTags(vec![t]), T0, &mut rng);
+    r.step(Input::SetServedTags(served(&[t])), T0, &mut rng);
     let x = bundle([t, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 5, 8, 2, T0);
     let id = *x.bundle_id();
     a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
@@ -789,7 +795,7 @@ fn an_anchor_keeps_each_reserved_invite_tag_within_its_quota_by_postage_then_age
     r.step(Input::SetSources { own: TagSource { tag_key: key(2), device_id: [2; 16] }, duties: vec![] }, T0, &mut rng);
     let t = rand_tag(&mut rng);
     let u = rand_tag(&mut rng);
-    r.step(Input::SetServedTags(vec![t, u]), T0, &mut rng);
+    r.step(Input::SetServedTags(served(&[t, u])), T0, &mut rng);
     r.step(Input::SetReservedTags(vec![t]), T0, &mut rng);
     // (postage bits, arrival) of each bundle on t; some carry much more postage than others
     let mut keys = Vec::new();
@@ -815,14 +821,191 @@ fn an_anchor_keeps_each_reserved_invite_tag_within_its_quota_by_postage_then_age
     for id in &gone {
         assert!(!r.holds(id), "a lower bundle is not held: {keys:?}");
     }
-    assert_eq!(r.stores().relay_bytes_on_tag(&t), 5 * item);
+    assert_eq!(r.stores().reserved_bytes_on_tag(&t), 5 * item);
     assert_eq!(refused + evicted, 7, "each of the 7 extra bundles was either refused or displaced one");
-    // a served tag without a reserved hold is not limited by the invite quota
+    // a served tag without a reserved hold is not limited by the invite quota, but by the
+    // client's (M4 §6.1)
     for i in 0..8u8 {
         let b = bundle([u, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 80 + i, 8, 2, T0);
         r.step(Input::OracleBundle { bundle: b }, T0 + 20_000, &mut rng);
     }
-    assert_eq!(r.stores().relay_bytes_on_tag(&u), 8 * item);
+    assert_eq!(r.stores().reserved_bytes_on_tag(&u), 0);
+    assert_eq!(r.stores().anchor_bytes(1), 8 * item);
+}
+
+// ------------------------------------------------------------------------------------------------
+// M4 §6.1, §6.3 (orch's review of 2026-12-08, finding 3): an anchor's holds for its clients, apart
+// from the relay store, within `ANCHOR_HOLD_QUOTA` per client and `INVITE_TAG_QUOTA` per reserved
+// tag, forwarded by case D only.
+
+/// A bundle on `t` from the internet (no link, so no token bucket); returns its id.
+fn arrive(r: &mut Router, t: [u8; 8], seed: u8, at: u64, rng: &mut TestRng) -> [u8; 16] {
+    let b = bundle([t, rand_tag(rng), rand_tag(rng), rand_tag(rng), rand_tag(rng)], seed, 8, 2, T0);
+    let id = *b.bundle_id();
+    r.step(Input::OracleBundle { bundle: b }, at, rng);
+    id
+}
+
+/// As `swap_frames`, with each session answering what it is handed (consumed, no ack: as request
+/// fragments are), so that its summaries list it.
+fn swap_answering(rs: &mut [&mut Router; 2], l: u64, now: u64, rng: &mut TestRng, up: bool) -> Vec<(usize, Output)> {
+    let got = swap_frames(rs, l, now, rng, up);
+    for (w, o) in &got {
+        if let Output::ToSession { bundle_id, .. } = o {
+            rs[*w].step(Input::AckProduced { bundle_id: *bundle_id, ack_secret: None }, now, rng);
+        }
+    }
+    got
+}
+
+/// An anchor's holds survive a flood that overflows its relay store, each client's are kept
+/// within its own quota (lowest first, by the relay store's key) whatever another client's do,
+/// a carrier that takes relay copies gets none of them, and the client gets them by case D.
+#[test]
+fn an_anchors_holds_are_apart_from_the_relay_store_and_go_by_case_d_only() {
+    let mut rng = TestRng::seeded(50);
+    // the relay store has room for 10 bundles; each client's holds for 6
+    let mut r = Router::new(params().with_quotas(1 << 20, 10 * ITEM_SIZE, 1 << 20, 1 << 20).with_anchor_hold_quota(6 * ITEM_SIZE), T0);
+    r.step(Input::SetSources { own: TagSource { tag_key: key(2), device_id: [2; 16] }, duties: vec![] }, T0, &mut rng);
+    let (c3, c4) = (dev_tag(3, T0), dev_tag(4, T0));
+    r.step(Input::SetServedTags(vec![Served { tag: c3, client: 3 }, Served { tag: c4, client: 4 }]), T0, &mut rng);
+    let for4: Vec<[u8; 16]> = (0..4).map(|i| arrive(&mut r, c4, 100 + i, T0, &mut rng)).collect();
+    // client 3's 6 highest by (postage bits, arrival) are kept
+    let mut keys: Vec<(u32, usize, [u8; 16])> = Vec::new();
+    for i in 0..9u8 {
+        let b = bundle([c3, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 110 + i, 8, 2, T0);
+        keys.push((hp_crypto::postage_bits(b.bundle_id(), b.postage_nonce()), usize::from(i), *b.bundle_id()));
+        r.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+    }
+    keys.sort();
+    let kept3: Vec<[u8; 16]> = keys.iter().rev().take(6).map(|k| k.2).collect();
+    assert!(kept3.iter().all(|id| r.holds(id)) && keys.iter().take(3).all(|k| !r.holds(&k.2)), "client 3 within its quota: {keys:?}");
+    assert!(for4.iter().all(|id| r.holds(id)), "client 4's holds are its own");
+    assert_eq!((r.stores().anchor_bytes(3), r.stores().anchor_bytes(4), r.stores().used_relay), (6 * ITEM_SIZE, 4 * ITEM_SIZE, 0));
+    // a flood of foreign bundles fills the relay store and evicts none of the holds
+    for i in 0..30u8 {
+        let t = rand_tag(&mut rng);
+        arrive(&mut r, t, 150 + i, T0, &mut rng);
+    }
+    assert_eq!(r.stores().used_relay, 10 * ITEM_SIZE);
+    assert!(kept3.iter().chain(for4.iter()).all(|id| r.holds(id)), "the relay store's pressure evicts no hold");
+    assert!(r.stores().within(&r.quotas()));
+    // a carrier gets relay copies (case R: they have 8 copies) and no hold
+    let mut p = node(5, vec![]);
+    let s = contact(&mut [&mut r, &mut p], 1, T0 + 5_000, &mut rng, &|_, _| None);
+    assert!(s.transfers.iter().any(|t| t.0 == 0 && t.2 == Case::R), "relay copies are carried: {:?}", s.transfers);
+    assert!(!s.transfers.iter().any(|t| t.0 == 0 && (kept3.contains(&t.1) || for4.contains(&t.1))), "no hold is: {:?}", s.transfers);
+    // client 3 gets its own by case D, and nothing of client 4's
+    let mut c = node(3, vec![]);
+    let s = contact(&mut [&mut r, &mut c], 2, T0 + 6_000, &mut rng, &|_, _| None);
+    for id in &kept3 {
+        assert!(s.transfers.iter().any(|t| t.0 == 0 && t.1 == *id && t.2 == Case::D), "to client 3 by D");
+        assert!(s.to_session.iter().any(|t| t.0 == 1 && t.1 == *id), "client 3's session has it");
+    }
+    assert!(!s.transfers.iter().any(|t| t.0 == 0 && for4.contains(&t.1)));
+}
+
+/// Held bundles follow the served and reserved tags: a relay copy on a tag that becomes served
+/// moves into the client's holds, onto the tag's own quota when the tag is reserved, back when it
+/// is not, and into the relay store when the tag is no longer served. A move is not rewritten to
+/// the persisted relay store (it is persisted as a relay copy, and restored as one until the
+/// tags are served again).
+#[test]
+fn held_bundles_move_with_the_served_and_reserved_tags() {
+    let mut rng = TestRng::seeded(51);
+    let mut r = node(2, vec![]);
+    let t = rand_tag(&mut rng);
+    let id = arrive(&mut r, t, 9, T0, &mut rng);
+    assert_eq!(r.persist_changes().len(), 1, "persisted once");
+    let at = |r: &Router| (r.stores().used_relay, r.stores().anchor_bytes(1), r.stores().reserved_bytes_on_tag(&t));
+    assert_eq!(at(&r), (ITEM_SIZE, 0, 0));
+    r.step(Input::SetServedTags(served(&[t])), T0 + 1, &mut rng);
+    assert_eq!(at(&r), (0, ITEM_SIZE, 0), "into the client's holds");
+    r.step(Input::SetReservedTags(vec![t]), T0 + 2, &mut rng);
+    assert_eq!(at(&r), (0, 0, ITEM_SIZE), "onto the reserved tag's quota");
+    r.step(Input::SetReservedTags(vec![]), T0 + 3, &mut rng);
+    assert_eq!(at(&r), (0, ITEM_SIZE, 0), "back to the client's holds");
+    r.step(Input::SetServedTags(vec![]), T0 + 4, &mut rng);
+    assert_eq!(at(&r), (ITEM_SIZE, 0, 0), "a relay copy again");
+    assert!(r.holds(&id));
+    assert!(r.persist_changes().is_empty(), "no move was written again");
+}
+
+/// Acceptance 5 (M4 §9 item 5; HLD §16), the anchor's part, with the real quotas: 10 000 junk
+/// requests of 13 bundles each (a request's fragments) reach an offline inviter's anchor on the
+/// inviter's reserved invite tag, from the internet. The tag holds at most `INVITE_TAG_QUOTA`; the
+/// inviter's 100 held ordinary messages are all kept (a separate quota) and nothing enters the
+/// relay store. When the inviter returns, everything held reaches it by case D, at the pace of its
+/// token bucket, and each hold is freed once the inviter's summary lists it. A requester's re-send
+/// that comes while the inviter is online is held whole and handed over at once.
+#[test]
+fn ten_thousand_junk_requests_leave_an_offline_inviters_held_messages_alone() {
+    const REQUESTS: usize = 10_000;
+    const FRAGMENTS: usize = 13;
+    let mut rng = TestRng::seeded(52);
+    let mut r = node(2, vec![]);
+    let mut c = node(3, vec![]);
+    let (dev, inv) = (dev_tag(3, T0), rand_tag(&mut rng));
+    c.step(Input::SetExtraTags(vec![inv]), T0, &mut rng);
+    r.step(Input::SetServedTags(vec![Served { tag: dev, client: 3 }, Served { tag: inv, client: 3 }]), T0, &mut rng);
+    r.step(Input::SetReservedTags(vec![inv]), T0, &mut rng);
+    // the inviter's contacts' messages, held for it while it is offline; then the flood
+    let msgs: Vec<[u8; 16]> = (0..100u8).map(|i| arrive(&mut r, dev, i, T0 + 1, &mut rng)).collect();
+    // the junk claims the highest priority (0; the messages have 2)
+    for k in 0..REQUESTS * FRAGMENTS {
+        let b = bundle([inv, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], (k % 251) as u8, 8, 0, T0);
+        r.step(Input::OracleBundle { bundle: b }, T0 + 2 + (k / 1_000) as u64, &mut rng);
+    }
+    let fit = hp_wire::consts::INVITE_TAG_QUOTA / ITEM_SIZE;
+    assert_eq!(r.stores().reserved_bytes_on_tag(&inv), fit * ITEM_SIZE, "the invite tag holds its quota");
+    assert!(msgs.iter().all(|id| r.holds(id)), "every held message is kept");
+    assert_eq!((r.stores().anchor_bytes(3), r.stores().used_relay), (100 * ITEM_SIZE, 0), "nothing in the relay store");
+    assert!(r.stores().within(&r.quotas()));
+    // the inviter returns: all of it by case D, 64 at once, then 2 a second (its token bucket, S
+    // frames; the anchor sends no faster)
+    let back = T0 + 600_000;
+    let mut to_c: std::collections::BTreeSet<[u8; 16]> = Default::default();
+    let mut refused = 0;
+    let mut secs = 0;
+    // seconds until every held message was delivered
+    let mut msgs_by = 0;
+    for k in 0..400u64 {
+        let now = back + k * 1_000;
+        r.step(Input::Tick, now, &mut rng);
+        c.step(Input::Tick, now, &mut rng);
+        let got = swap_answering(&mut [&mut r, &mut c], 1, now, &mut rng, k == 0);
+        to_c.extend(sessions_of(&got, 1));
+        if msgs_by == 0 && msgs.iter().all(|id| to_c.contains(id)) {
+            msgs_by = k + 1;
+        }
+        refused += got.iter().filter(|(w, o)| *w == 1 && matches!(o, Output::Event(RouteEvent::Refused { reason: "token bucket", .. }))).count();
+        // delivered, and the anchor's copies freed by the inviter's summaries
+        if to_c.len() as u64 == 100 + fit && r.stores().reserved_bytes_on_tag(&inv) + r.stores().anchor_bytes(3) == 0 && r.occupancy().1 == 0 {
+            secs = k;
+            break;
+        }
+    }
+    assert!(msgs.iter().all(|id| to_c.contains(id)), "every held message reached the inviter");
+    assert_eq!(to_c.len() as u64, 100 + fit, "and every held request bundle");
+    assert!(secs > 0, "the anchor freed its holds once the inviter's summaries listed them");
+    assert_eq!(refused, 0, "the inviter's bucket refused none of them");
+    // the 100 messages first: 64 at once, the other 36 at 2 a second
+    assert!(msgs_by <= 20, "the held messages went before the held requests: all within {msgs_by} s");
+    eprintln!("held: {} bundles; messages delivered within {msgs_by} s; all delivered and freed after {secs} s", 100 + fit);
+    // a requester's re-send while the inviter is online: held whole, and handed over at the pace
+    // of the inviter's bucket (13 bundles: within 9 s, after the mix delay)
+    let now = back + (secs + 1) * 1_000;
+    let req: Vec<[u8; 16]> = (0..FRAGMENTS as u8).map(|i| arrive(&mut r, inv, 200 + i, now, &mut rng)).collect();
+    assert!(req.iter().all(|id| r.holds(id)), "held whole");
+    let mut got = Vec::new();
+    for k in 0..10u64 {
+        let t = now + 2_100 + k * 1_000;
+        r.step(Input::Tick, t, &mut rng);
+        got.extend(swap_answering(&mut [&mut r, &mut c], 1, t, &mut rng, false));
+    }
+    let to_c = sessions_of(&got, 1);
+    assert!(req.iter().all(|id| to_c.contains(id)), "the re-sent request reached the inviter: {} of {FRAGMENTS}", req.iter().filter(|id| to_c.contains(id)).count());
+    assert!(!got.iter().any(|(w, o)| *w == 1 && matches!(o, Output::Event(RouteEvent::Refused { reason: "token bucket", .. }))), "and refused none of it");
 }
 
 #[test]
@@ -856,7 +1039,7 @@ fn an_own_bundle_on_a_private_tag_from_another_link_is_carried_to_the_anchor_fir
     let t = rand_tag(&mut rng);
     a.step(Input::SetExtraTags(vec![t]), T0, &mut rng);
     a.step(Input::SetPrivateTags { tags: vec![t], links: vec![7] }, T0, &mut rng);
-    r.step(Input::SetServedTags(vec![t]), T0, &mut rng);
+    r.step(Input::SetServedTags(served(&[t])), T0, &mut rng);
     // B carries it to A by a carry case (B sees no interest for t on its link to A)
     let x = bundle([t, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 5, 8, 2, T0);
     let id = *x.bundle_id();
@@ -967,7 +1150,7 @@ fn an_unstamped_bundle_goes_only_by_case_d_on_its_bound_link() {
     let (mut a, mut b) = (node(1, vec![]), node(2, vec![]));
     // C serves B's tag (an anchor of B's) and is an uplink: D, G and spray would all apply to it
     let mut c = node(3, vec![]);
-    c.step(Input::SetServedTags(vec![dev_tag(2, T0)]), T0, &mut rng);
+    c.step(Input::SetServedTags(served(&[dev_tag(2, T0)])), T0, &mut rng);
     let secret = [5u8; 16];
     let x = unstamp(bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&secret)], 40, 8, 2, T0));
     let id = *x.bundle_id();
@@ -996,7 +1179,7 @@ fn a_relay_refuses_an_unstamped_bundle_even_from_a_bound_link() {
     let mut rng = TestRng::seeded(41);
     let mut a = node(1, vec![]);
     let mut c = node(3, vec![]);
-    c.step(Input::SetServedTags(vec![dev_tag(2, T0)]), T0, &mut rng);
+    c.step(Input::SetServedTags(served(&[dev_tag(2, T0)])), T0, &mut rng);
     // a sender breaking the rule: the bundle without postage given as an ordinary own bundle
     let x = unstamp(bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 41, 8, 2, T0));
     let id = *x.bundle_id();
@@ -1103,7 +1286,7 @@ fn a_stamp_makes_a_direct_bundle_an_ordinary_one() {
     let mut rng = TestRng::seeded(43);
     let mut a = node(1, vec![]);
     let mut c = node(3, vec![]);
-    c.step(Input::SetServedTags(vec![dev_tag(2, T0)]), T0, &mut rng);
+    c.step(Input::SetServedTags(served(&[dev_tag(2, T0)])), T0, &mut rng);
     let x = unstamp(bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 44, 8, 2, T0));
     let id = *x.bundle_id();
     a.step(Input::SetBoundLinks(vec![1]), T0, &mut rng);

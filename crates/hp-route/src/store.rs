@@ -1,8 +1,9 @@
-//! The three bundle stores (spec §10) and the ack table (spec §4.3).
+//! The three bundle stores (spec §10), an anchor's holds for its clients (M4 §6.1, §6.3), and
+//! the ack table (spec §4.3).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hp_wire::consts::{BUNDLE_LEN, STORE_ITEM_OVERHEAD};
+use hp_wire::consts::{ANCHOR_HOLD_QUOTA, BUNDLE_LEN, INVITE_TAG_QUOTA, STORE_ITEM_OVERHEAD};
 use hp_wire::{Bundle, BundleKind};
 
 /// Where a bundle is charged (spec §10.1).
@@ -12,6 +13,29 @@ pub enum StoreKind {
     /// Mailbox duty for owner index `o` (index into the router's duties).
     Mailbox(usize),
     Relay,
+    /// M4 §6.1, §6.3 (orch's review, finding 3): held by an anchor for its client `c` on one of
+    /// the client's served tags, within `ANCHOR_HOLD_QUOTA` per client, outside the relay quota.
+    /// Forwarded by case D only, so relay pressure cannot evict it and no carry case gives it away.
+    Anchor(u64),
+    /// M4 §6.3: held by an anchor on the reserved invite tag `t` (a request for a cached invite),
+    /// within `INVITE_TAG_QUOTA` per tag with N7's eviction, separate from the client's quota (HLD
+    /// §7.4: "contact requests can never displace held messages"). Case D only, as `Anchor`.
+    Reserved([u8; 8]),
+}
+
+/// An anchor's quotas for its clients (M4 §6.1, §6.3), in bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct AnchorQuotas {
+    /// Per client, over its served tags without a reserved hold (`ANCHOR_HOLD_QUOTA`).
+    pub client: u64,
+    /// Per reserved invite tag (`INVITE_TAG_QUOTA`).
+    pub tag: u64,
+}
+
+impl Default for AnchorQuotas {
+    fn default() -> Self {
+        Self { client: ANCHOR_HOLD_QUOTA, tag: INVITE_TAG_QUOTA }
+    }
 }
 
 /// Where a held bundle came from.
@@ -110,14 +134,20 @@ pub struct Stores {
     pub held: BTreeMap<[u8; 16], Held>,
     by_commit: BTreeMap<[u8; 8], BTreeSet<[u8; 16]>>,
     relay_keys: BTreeSet<(EvictKey, [u8; 16])>,
-    /// M4 §6.3: relay copies by their first tag, ordered for N7's eviction (postage bits, then
-    /// arrival), so an anchor can keep each reserved invite tag within `INVITE_TAG_QUOTA`.
-    relay_by_tag: BTreeMap<[u8; 8], BTreeSet<(TagKey, [u8; 16])>>,
+    /// M4 §6.3: `Reserved` holds by their tag, ordered for N7's eviction (postage bits, then
+    /// arrival), so an anchor keeps each reserved invite tag within `INVITE_TAG_QUOTA`.
+    reserved_by_tag: BTreeMap<[u8; 8], BTreeSet<(TagKey, [u8; 16])>>,
+    /// M4 §6.1: `Anchor` holds by client, in eviction order (spec §10.2, as the relay store).
+    anchor_keys: BTreeMap<u64, BTreeSet<(EvictKey, [u8; 16])>>,
     mailbox_keys: BTreeMap<usize, BTreeSet<(EvictKey, [u8; 16])>>,
     pub used_own: u64,
     pub used_relay: u64,
     pub used_mailbox: BTreeMap<usize, u64>,
     pub used_mailbox_total: u64,
+    /// M4 §6.1: bytes of `Anchor` holds per client.
+    pub used_anchor: BTreeMap<u64, u64>,
+    /// M4 §6.1, §6.3: the anchor's quotas (the router sets them from its parameters).
+    pub anchor_quotas: AnchorQuotas,
     next_seq: u64,
 }
 
@@ -140,12 +170,18 @@ impl Stores {
             StoreKind::Relay => {
                 self.used_relay += ITEM_SIZE;
                 self.relay_keys.insert((h.key(), id));
-                self.relay_by_tag.entry(h.bundle.tags()[0]).or_default().insert((h.tag_key(), id));
             }
             StoreKind::Mailbox(o) => {
                 *self.used_mailbox.entry(o).or_default() += ITEM_SIZE;
                 self.used_mailbox_total += ITEM_SIZE;
                 self.mailbox_keys.entry(o).or_default().insert((h.key(), id));
+            }
+            StoreKind::Anchor(c) => {
+                *self.used_anchor.entry(c).or_default() += ITEM_SIZE;
+                self.anchor_keys.entry(c).or_default().insert((h.key(), id));
+            }
+            StoreKind::Reserved(t) => {
+                self.reserved_by_tag.entry(t).or_default().insert((h.tag_key(), id));
             }
         }
     }
@@ -163,13 +199,6 @@ impl Stores {
             StoreKind::Relay => {
                 self.used_relay -= ITEM_SIZE;
                 self.relay_keys.remove(&(h.key(), *id));
-                let t = h.bundle.tags()[0];
-                if let Some(s) = self.relay_by_tag.get_mut(&t) {
-                    s.remove(&(h.tag_key(), *id));
-                    if s.is_empty() {
-                        self.relay_by_tag.remove(&t);
-                    }
-                }
             }
             StoreKind::Mailbox(o) => {
                 if let Some(u) = self.used_mailbox.get_mut(&o) {
@@ -178,6 +207,28 @@ impl Stores {
                 self.used_mailbox_total -= ITEM_SIZE;
                 if let Some(k) = self.mailbox_keys.get_mut(&o) {
                     k.remove(&(h.key(), *id));
+                }
+            }
+            StoreKind::Anchor(c) => {
+                if let Some(u) = self.used_anchor.get_mut(&c) {
+                    *u -= ITEM_SIZE;
+                    if *u == 0 {
+                        self.used_anchor.remove(&c);
+                    }
+                }
+                if let Some(k) = self.anchor_keys.get_mut(&c) {
+                    k.remove(&(h.key(), *id));
+                    if k.is_empty() {
+                        self.anchor_keys.remove(&c);
+                    }
+                }
+            }
+            StoreKind::Reserved(t) => {
+                if let Some(s) = self.reserved_by_tag.get_mut(&t) {
+                    s.remove(&(h.tag_key(), *id));
+                    if s.is_empty() {
+                        self.reserved_by_tag.remove(&t);
+                    }
                 }
             }
         }
@@ -223,22 +274,42 @@ impl Stores {
                     evicted.push(lid);
                 }
             }
+            StoreKind::Anchor(c) => {
+                while self.used_anchor.get(&c).copied().unwrap_or(0) + ITEM_SIZE > self.anchor_quotas.client {
+                    let Some(&(lk, lid)) = self.anchor_keys.get(&c).and_then(|k| k.iter().next()) else { return Admit::Refused("anchor hold quota") };
+                    if key < lk {
+                        return Admit::Refused("lower than every stored bundle");
+                    }
+                    self.remove(&lid);
+                    evicted.push(lid);
+                }
+            }
+            StoreKind::Reserved(t) => {
+                if let Err(r) = self.make_room_on_tag(&t, h.tag_key(), self.anchor_quotas.tag, evicted) {
+                    return Admit::Refused(r);
+                }
+            }
         }
         self.index(id, &h);
         self.held.insert(id, h);
         Admit::Stored
     }
 
-    /// Bytes of relay copies held on `tag` (their first tag).
-    pub fn relay_bytes_on_tag(&self, tag: &[u8; 8]) -> u64 {
-        self.relay_by_tag.get(tag).map_or(0, |s| s.len() as u64 * ITEM_SIZE)
+    /// Bytes held on the reserved invite tag `tag` (M4 §6.3).
+    pub fn reserved_bytes_on_tag(&self, tag: &[u8; 8]) -> u64 {
+        self.reserved_by_tag.get(tag).map_or(0, |s| s.len() as u64 * ITEM_SIZE)
     }
 
-    /// M4 §6.3, N7: makes room for one more relay copy on the reserved tag `tag` within `quota`
-    /// bytes, evicting the lowest `TagKey`s first. A bundle that ranks below every copy it would
+    /// Bytes held for the anchor client `client` outside its reserved tags (M4 §6.1).
+    pub fn anchor_bytes(&self, client: u64) -> u64 {
+        self.used_anchor.get(&client).copied().unwrap_or(0)
+    }
+
+    /// M4 §6.3, N7: makes room for one more bundle on the reserved tag `tag` within `quota`
+    /// bytes, evicting the lowest `TagKey`s first. A bundle that ranks below every one it would
     /// have to displace is refused, and then nothing is evicted.
-    pub fn make_room_on_tag(&mut self, tag: &[u8; 8], new: TagKey, quota: u64, evicted: &mut Vec<[u8; 16]>) -> Result<(), &'static str> {
-        let held = self.relay_by_tag.get(tag).map_or(0, |s| s.len() as u64);
+    fn make_room_on_tag(&mut self, tag: &[u8; 8], new: TagKey, quota: u64, evicted: &mut Vec<[u8; 16]>) -> Result<(), &'static str> {
+        let held = self.reserved_by_tag.get(tag).map_or(0, |s| s.len() as u64);
         let fit = quota / ITEM_SIZE;
         if held < fit {
             return Ok(());
@@ -247,7 +318,7 @@ impl Stores {
             return Err("invite tag quota");
         }
         let need = (held + 1 - fit) as usize;
-        let victims: Vec<(TagKey, [u8; 16])> = self.relay_by_tag.get(tag).map(|s| s.iter().take(need).copied().collect()).unwrap_or_default();
+        let victims: Vec<(TagKey, [u8; 16])> = self.reserved_by_tag.get(tag).map(|s| s.iter().take(need).copied().collect()).unwrap_or_default();
         if victims.last().is_some_and(|(k, _)| new < *k) {
             return Err("invite tag quota");
         }
@@ -258,9 +329,14 @@ impl Stores {
         Ok(())
     }
 
-    /// `used ≤ quota` for every store (check 7).
+    /// `used ≤ quota` for every store (check 7), and for an anchor's holds (M4 §6.1, §6.3).
     pub fn within(&self, q: &Quotas) -> bool {
-        self.used_own <= q.own && self.used_relay <= q.relay && self.used_mailbox_total <= q.mailbox_total && self.used_mailbox.values().all(|&u| u <= q.mailbox_owner)
+        self.used_own <= q.own
+            && self.used_relay <= q.relay
+            && self.used_mailbox_total <= q.mailbox_total
+            && self.used_mailbox.values().all(|&u| u <= q.mailbox_owner)
+            && self.used_anchor.values().all(|&u| u <= self.anchor_quotas.client)
+            && self.reserved_by_tag.values().all(|s| s.len() as u64 * ITEM_SIZE <= self.anchor_quotas.tag)
     }
 }
 

@@ -35,6 +35,18 @@ impl std::fmt::Debug for Tags {
     }
 }
 
+/// Anchor: the tags it serves, each with its client (an opaque key, the same for all the tags of
+/// one client: the first 8 bytes of the client's node key), for the router's per-client holds
+/// (M4 §6.1). `Debug` prints only their number.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Served(pub Vec<([u8; 8], u64)>);
+
+impl std::fmt::Debug for Served {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Served({})", self.0.len())
+    }
+}
+
 /// A sealed invite bundle passed between the engine and the internet node; `Debug` prints only
 /// its length.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -57,5 +69,6 @@ mod tests {
         assert_ne!(tag_infohash(&a), held_infohash(&a));
         assert_eq!(format!("{:?}", Tags(vec![a, b])), "Tags(2)");
         assert_eq!(format!("{:?}", Sealed(vec![7; 5])), "Sealed(5 B)");
+        assert_eq!(format!("{:?}", Served(vec![(a, 1), (b, 2)])), "Served(2)");
     }
 }
