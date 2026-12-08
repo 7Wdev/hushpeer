@@ -32,8 +32,11 @@ struct Store {
     peers: HashMap<[u8; 20], Vec<SocketAddrV4>>,
     /// The tap: a host whose `get_peers` answers are recorded, with their infohashes.
     tap: Option<(HostId, Vec<TapEntry>)>,
-    /// Items by (public key, salt); "no salt" is the empty salt.
-    mutable: HashMap<([u8; 32], Vec<u8>), MutableItem>,
+    /// Items by (public key, salt); "no salt" is the empty salt. With each, the number of the put
+    /// that stored it (for `lapse_items_put_before`).
+    mutable: HashMap<([u8; 32], Vec<u8>), (MutableItem, u64)>,
+    /// Puts so far.
+    puts: u64,
 }
 
 impl SimDhtStore {
@@ -57,6 +60,21 @@ impl SimDhtStore {
     /// theirs again on their own schedule; announced peers (BEP-5) are kept.
     pub fn lapse_items(&self) {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).mutable.clear();
+    }
+
+    /// A point in the order of puts, for `lapse_items_put_before`.
+    pub fn mark(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).puts
+    }
+
+    /// BEP-44 expiry, selectively (M4 acceptance item 6): drops the items last put before `mark`,
+    /// as if more than an item's lifetime (about 2 h) had passed since then without a republish,
+    /// and keeps the items put since. Returns how many lapsed.
+    pub fn lapse_items_put_before(&self, mark: u64) -> usize {
+        let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let before = s.mutable.len();
+        s.mutable.retain(|_, (_, at)| *at >= mark);
+        before - s.mutable.len()
     }
 }
 
@@ -132,22 +150,24 @@ impl DhtApi for SimDht {
         }
         let mut s = self.lock();
         let key = (*item.key(), item.salt().unwrap_or_default().to_vec());
-        let newer = s.mutable.get(&key).is_none_or(|old| item.seq() >= old.seq());
+        let newer = s.mutable.get(&key).is_none_or(|(old, _)| item.seq() >= old.seq());
         if newer {
-            s.mutable.insert(key, item);
+            let at = s.puts;
+            s.puts += 1;
+            s.mutable.insert(key, (item, at));
         }
         Ok(())
     }
 
     async fn get_mutable_first<F: FnMut(&MutableItem) -> bool + Send + 'static>(&self, key: [u8; 32], mut accept: F) -> Option<MutableItem> {
         self.observed()?;
-        let item = self.lock().mutable.get(&(key, Vec::new())).cloned()?;
+        let item = self.lock().mutable.get(&(key, Vec::new())).map(|(i, _)| i.clone())?;
         accept(&item).then_some(item)
     }
 
     async fn get_mutable_salted(&self, key: [u8; 32], salt: Vec<u8>) -> Option<MutableItem> {
         self.observed()?;
-        self.lock().mutable.get(&(key, salt)).cloned()
+        self.lock().mutable.get(&(key, salt)).map(|(i, _)| i.clone())
     }
 
     async fn send_datagram(&self, d: Vec<u8>, to: SocketAddrV4) {
