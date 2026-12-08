@@ -12,6 +12,8 @@ default = []
 tap = ["hp-link/tap"]
 # Test-only: stop the engine dead at a persist point (M3 spec §10.7; tests/crash.rs).
 crash-points = []
+# Postage minting with the GPU beside the CPU (M4 spec §15.16; `Config::gpu_mint` turns it on).
+gpu-mint = ["dep:hp-mint-gpu"]
 
 [dependencies]
 hp-wire = { workspace = true }
@@ -23,6 +25,7 @@ hp-session = { workspace = true, features = ["store", "opener"] }
 hp-route = { workspace = true }
 hp-link = { workspace = true }
 hp-net = { workspace = true }
+hp-mint-gpu = { workspace = true, optional = true }
 tokio = { workspace = true }
 rand_core = { workspace = true }
 subtle = { workspace = true }

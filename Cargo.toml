@@ -20,6 +20,7 @@ members = [
     "crates/hp-cli",
     "crates/hp-net",
     "crates/hp-netsim",
+    "crates/hp-mint-gpu",
 ]
 
 [workspace.package]
@@ -91,6 +92,7 @@ crab_nat = "0.8.1"
 serde_json = "1"
 hp-link = { path = "crates/hp-link" }
 hp-node = { path = "crates/hp-node" }
+hp-mint-gpu = { path = "crates/hp-mint-gpu" }
 hp-api = { path = "crates/hp-api" }
 hp-net = { path = "crates/hp-net" }
 hp-netsim = { path = "crates/hp-netsim" }
@@ -143,6 +145,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.hp-node]
+opt-level = 3
+
+[profile.release.package.hp-mint-gpu]
 opt-level = 3
 
 [profile.release.package.hp-api]

@@ -59,6 +59,37 @@ fn mint_reference(bundle_id: &[u8; 16], bits: u8) -> [u8; 8] {
 /// Nonces per block handed to one thread by `postage_mint_parallel` (about 0.25 ms of hashing).
 const MINT_BLOCK: u64 = 1 << 12;
 
+/// A mint helper could not answer (see `MintHelper::search`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MintHelperFailed;
+
+/// A second searcher that `postage_mint_parallel` runs beside its threads (M4 §15.16, owner
+/// decision of 2026-12-04; provisional for orch): a GPU, in `hp-mint-gpu`. It computes the same
+/// function over a range of nonces. It only filters: a nonce it reports is checked with the
+/// `blake3` crate at once, and a helper that reports a wrong one, or fails, is not asked again in
+/// that search (its range is searched on the CPU).
+pub trait MintHelper: Send + Sync {
+    /// Nonces per `search` call: a power of two, at least 2^12.
+    fn span(&self) -> u64;
+    /// The smallest `n` in `start..start + span()` whose nonce `u64_be(n)` gives at least `bits`
+    /// leading zero bits (`start` is a multiple of 2^12); `Err` if the helper cannot say.
+    fn search(&self, bundle_id: &[u8; 16], start: u64, bits: u32) -> Result<Option<u64>, MintHelperFailed>;
+}
+
+static HELPER: std::sync::RwLock<Option<std::sync::Arc<dyn MintHelper>>> = std::sync::RwLock::new(None);
+
+/// Installs (or, with `None`, removes) the process's mint helper. `postage_mint_parallel` uses it
+/// from its next call on.
+pub fn set_mint_helper(h: Option<std::sync::Arc<dyn MintHelper>>) {
+    if let Ok(mut g) = HELPER.write() {
+        *g = h;
+    }
+}
+
+fn mint_helper() -> Option<std::sync::Arc<dyn MintHelper>> {
+    HELPER.read().ok().and_then(|g| g.clone())
+}
+
 /// `postage_mint` on up to `threads` threads, with the same result: the first qualifying nonce of
 /// the same sequence (M4 latency pass, stand-in 2026-12-03; provisional for orch).
 ///
@@ -69,12 +100,23 @@ const MINT_BLOCK: u64 = 1 << 12;
 /// block above it is started. Every block below the smallest hit is searched to its end or to
 /// an earlier hit, so the smallest hit is the sequential result. Below 16 bits the threads cost
 /// more than they save and the search is sequential.
+///
+/// With a mint helper installed (`set_mint_helper`), one more thread hands it ranges of the same
+/// sequence, `MintHelper::span` nonces at a time, taken from the same counter as the blocks. So
+/// the CPU threads and the helper share one search, each doing as much of it as it is fast, and
+/// the result is still the smallest hit.
 pub fn postage_mint_parallel(bundle_id: &[u8; 16], bits: u8, threads: usize) -> Result<[u8; 8], CryptoError> {
+    postage_mint_with(bundle_id, bits, threads, mint_helper().as_deref())
+}
+
+/// `postage_mint_parallel` with this helper (or none) instead of the installed one.
+pub fn postage_mint_with(bundle_id: &[u8; 16], bits: u8, threads: usize, helper: Option<&dyn MintHelper>) -> Result<[u8; 8], CryptoError> {
     use core::sync::atomic::{AtomicU64, Ordering};
     if bits > POSTAGE_MAX_BITS {
         return Err(CryptoError::PostageBitsOutOfRange);
     }
-    if threads <= 1 || bits < 16 {
+    let helper = helper.filter(|h| bits >= 16 && h.span().is_power_of_two() && h.span() >= MINT_BLOCK);
+    if (threads <= 1 && helper.is_none()) || bits < 16 {
         return postage_mint(bundle_id, bits);
     }
     let next = AtomicU64::new(0);
@@ -92,8 +134,36 @@ pub fn postage_mint_parallel(bundle_id: &[u8; 16], bits: u8, threads: usize) -> 
             }
         }
     };
+    let helped = |h: &dyn MintHelper| {
+        let span = h.span();
+        loop {
+            let start = next.fetch_add(span / MINT_BLOCK, Ordering::Relaxed).saturating_mul(MINT_BLOCK);
+            if start >= best.load(Ordering::Relaxed) {
+                return;
+            }
+            let end = start.saturating_add(span);
+            match h.search(bundle_id, start, u32::from(bits)) {
+                Ok(None) => {}
+                Ok(Some(n)) if n >= start && n < end && postage_bits(bundle_id, &n.to_be_bytes()) >= u32::from(bits) => {
+                    best.fetch_min(n, Ordering::Relaxed);
+                    return;
+                }
+                _ => {
+                    // the helper is wrong or broken: this range on the CPU, and no more of it
+                    if let Some(n) = lanes::first_hit(&id, start, end, u32::from(bits)) {
+                        best.fetch_min(n, Ordering::Relaxed);
+                        return;
+                    }
+                    return search();
+                }
+            }
+        }
+    };
     std::thread::scope(|s| {
-        for _ in 1..threads {
+        if let Some(h) = helper {
+            s.spawn(move || helped(h));
+        }
+        for _ in 1..threads.max(1) {
             s.spawn(search);
         }
         search();
@@ -104,34 +174,34 @@ pub fn postage_mint_parallel(bundle_id: &[u8; 16], bits: u8, threads: usize) -> 
 }
 
 /// For the tests and the fuzz target: output word 0 of `BLAKE3(bundle_id ‖ u64_be(n))` from the lane
-/// search, for `n = first, first + 1, …` (`lanes::LANES` of them).
+/// search, for `n = first, first + 1, …` (`lanes::BATCH` of them, wrapping at 2^64).
 #[doc(hidden)]
-pub fn postage_search_words(bundle_id: &[u8; 16], first: u64) -> [u32; lanes::LANES] {
-    let id = lanes::prepare(bundle_id);
-    let mut m4 = [0u32; lanes::LANES];
-    let mut m5 = [0u32; lanes::LANES];
-    for (i, (a, b)) in m4.iter_mut().zip(m5.iter_mut()).enumerate() {
-        let k = first.wrapping_add(i as u64).to_be_bytes();
-        *a = u32::from_le_bytes([k[0], k[1], k[2], k[3]]);
-        *b = u32::from_le_bytes([k[4], k[5], k[6], k[7]]);
-    }
-    lanes::word0(&id, &m4, &m5)
+pub fn postage_search_words(bundle_id: &[u8; 16], first: u64) -> [u32; lanes::BATCH] {
+    lanes::words(&lanes::prepare(bundle_id), first)
 }
 
 /// A search-only BLAKE3 for postage (M4 latency pass, owner direction of 2026-12-03, spec §15.15;
-/// provisional for orch): the first output word of `BLAKE3(bundle_id ‖ nonce)` for `LANES` nonces at
-/// once, written so the compiler vectorizes it (SSE2 on x86-64, NEON on aarch64). The `blake3`
-/// crate uses SIMD across several inputs only in its multi-chunk path; a 24-byte input gets one
-/// compression at a time, which is what the search spends its time on.
+/// provisional for orch): the first output word of `BLAKE3(bundle_id ‖ nonce)` for `BATCH`
+/// nonces per call. The `blake3` crate uses SIMD across several inputs only in its multi-chunk
+/// path; a 24-byte input gets one compression at a time, which is what the search spends its
+/// time on.
+///
+/// The compression is written once, as straight-line scalar code for one nonce, inside a loop
+/// over the nonces of a batch. The compiler vectorizes that loop (NEON on aarch64, SSE2 on
+/// x86-64: four nonces per instruction, two independent groups per pass), and hoists out of it
+/// everything that does not depend on the nonce: with the bundle id and the nonce's high word
+/// fixed for the batch, most of round 1. The dead parts of the last round (the output reads only
+/// words 0 and 8) are dropped. `unsafe` is forbidden in this crate, so the vector code comes from
+/// the compiler, not from intrinsics; the spike `docs/spikes/mint-calib.md` checks the generated
+/// code on aarch64 and measures it on a phone.
 ///
 /// It only filters: every nonce it finds is checked again with the `blake3` crate before use
 /// (`postage_bits`), so a fault here could cost time, never a wrong stamp. Tests compare it with
 /// the crate on millions of inputs (and a fuzz target does the same), and the minted nonces must
 /// equal the sequential search's (the golden vectors of M0 §2.13).
 mod lanes {
-    /// Nonces per pass.
-    pub const LANES: usize = 4;
-    type V = [u32; LANES];
+    /// Nonces per call of `batch`.
+    pub const BATCH: usize = 32;
 
     const IV: [u32; 8] = [0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19];
     /// The message word each G input uses, per round (the BLAKE3 permutation applied r times).
@@ -158,65 +228,8 @@ mod lanes {
     const FLAGS: u32 = 1 | 2 | 8;
     const BLOCK_LEN: u32 = 24;
 
-    /// One state word in every lane. Its operations are loops over the lanes, which the compiler
-    /// turns into single vector instructions.
-    #[derive(Clone, Copy)]
-    struct W(V);
-
-    impl W {
-        #[inline(always)]
-        fn splat(x: u32) -> Self {
-            W([x; LANES])
-        }
-        #[inline(always)]
-        fn add(self, o: W) -> Self {
-            let mut r = self.0;
-            for (a, b) in r.iter_mut().zip(o.0) {
-                *a = a.wrapping_add(b);
-            }
-            W(r)
-        }
-        #[inline(always)]
-        fn xor_rotr(self, o: W, n: u32) -> Self {
-            let mut r = self.0;
-            for (a, b) in r.iter_mut().zip(o.0) {
-                *a = (*a ^ b).rotate_right(n);
-            }
-            W(r)
-        }
-    }
-
     #[inline(always)]
-    fn g(a: &mut W, b: &mut W, c: &mut W, d: &mut W, x: W, y: W) {
-        *a = a.add(*b).add(x);
-        *d = d.xor_rotr(*a, 16);
-        *c = c.add(*d);
-        *b = b.xor_rotr(*c, 12);
-        *a = a.add(*b).add(y);
-        *d = d.xor_rotr(*a, 8);
-        *c = c.add(*d);
-        *b = b.xor_rotr(*c, 7);
-    }
-
-    #[inline(always)]
-    fn columns(s: &mut [W; 16], m: &[W; 16], w: &[usize; 16]) {
-        let [v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15] = s;
-        g(v0, v4, v8, v12, m[w[0]], m[w[1]]);
-        g(v1, v5, v9, v13, m[w[2]], m[w[3]]);
-        g(v2, v6, v10, v14, m[w[4]], m[w[5]]);
-        g(v3, v7, v11, v15, m[w[6]], m[w[7]]);
-    }
-
-    #[inline(always)]
-    fn diagonals(s: &mut [W; 16], m: &[W; 16], w: &[usize; 16]) {
-        let [v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15] = s;
-        g(v0, v5, v10, v15, m[w[8]], m[w[9]]);
-        g(v1, v6, v11, v12, m[w[10]], m[w[11]]);
-        g(v2, v7, v8, v13, m[w[12]], m[w[13]]);
-        g(v3, v4, v9, v14, m[w[14]], m[w[15]]);
-    }
-
-    fn g1(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    fn g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
         s[a] = s[a].wrapping_add(s[b]).wrapping_add(x);
         s[d] = (s[d] ^ s[a]).rotate_right(16);
         s[c] = s[c].wrapping_add(s[d]);
@@ -227,79 +240,100 @@ mod lanes {
         s[b] = (s[b] ^ s[c]).rotate_right(7);
     }
 
-    /// The part of a bundle's search that does not depend on the nonce: the bundle id as the
-    /// block's first four words, and the state after round 1's three column steps that read only
-    /// them and zero words (columns 0, 1 and 3; column 2 reads the nonce).
+    #[inline(always)]
+    fn round(s: &mut [u32; 16], m: &[u32; 16], w: &[usize; 16]) {
+        g(s, 0, 4, 8, 12, m[w[0]], m[w[1]]);
+        g(s, 1, 5, 9, 13, m[w[2]], m[w[3]]);
+        g(s, 2, 6, 10, 14, m[w[4]], m[w[5]]);
+        g(s, 3, 7, 11, 15, m[w[6]], m[w[7]]);
+        g(s, 0, 5, 10, 15, m[w[8]], m[w[9]]);
+        g(s, 1, 6, 11, 12, m[w[10]], m[w[11]]);
+        g(s, 2, 7, 8, 13, m[w[12]], m[w[13]]);
+        g(s, 3, 4, 9, 14, m[w[14]], m[w[15]]);
+    }
+
+    /// Output word 0 of the compression of the one block `id ‖ m4 ‖ m5` (the 8 nonce bytes as
+    /// the block's two little-endian words): word 0 xor word 8 of the final state.
+    #[inline(always)]
+    fn word0(id: &[u32; 4], m4: u32, m5: u32) -> u32 {
+        let m = [id[0], id[1], id[2], id[3], m4, m5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut s = [IV[0], IV[1], IV[2], IV[3], IV[4], IV[5], IV[6], IV[7], IV[0], IV[1], IV[2], IV[3], 0, 0, BLOCK_LEN, FLAGS];
+        // written out, so that every message index is a constant (a loop here is not unrolled,
+        // and the batch loop around it is then not vectorized)
+        round(&mut s, &m, &SCHEDULE[0]);
+        round(&mut s, &m, &SCHEDULE[1]);
+        round(&mut s, &m, &SCHEDULE[2]);
+        round(&mut s, &m, &SCHEDULE[3]);
+        round(&mut s, &m, &SCHEDULE[4]);
+        round(&mut s, &m, &SCHEDULE[5]);
+        round(&mut s, &m, &SCHEDULE[6]);
+        s[0] ^ s[8]
+    }
+
+    /// The bundle id as the block's first four words.
     pub struct Prepared {
         id: [u32; 4],
-        s: [u32; 16],
     }
 
     pub fn prepare(bundle_id: &[u8; 16]) -> Prepared {
-        let id: [u32; 4] = core::array::from_fn(|i| u32::from_le_bytes([bundle_id[4 * i], bundle_id[4 * i + 1], bundle_id[4 * i + 2], bundle_id[4 * i + 3]]));
-        let mut s = [IV[0], IV[1], IV[2], IV[3], IV[4], IV[5], IV[6], IV[7], IV[0], IV[1], IV[2], IV[3], 0, 0, BLOCK_LEN, FLAGS];
-        g1(&mut s, 0, 4, 8, 12, id[0], id[1]);
-        g1(&mut s, 1, 5, 9, 13, id[2], id[3]);
-        g1(&mut s, 3, 7, 11, 15, 0, 0);
-        Prepared { id, s }
+        Prepared { id: core::array::from_fn(|i| u32::from_le_bytes([bundle_id[4 * i], bundle_id[4 * i + 1], bundle_id[4 * i + 2], bundle_id[4 * i + 3]])) }
     }
 
-    /// Output word 0 of `BLAKE3(id ‖ nonce)` for each lane's nonce (`m4`, `m5`: the 8 nonce bytes
-    /// as the block's two little-endian words). The 7 rounds of the compression, starting from
-    /// `prepare`'s state; the last round's diagonal step only computes the two G steps that write
-    /// words 0 and 8, the only ones word 0 of the output (word 0 xor word 8) reads.
+    /// Two nonces per pass, `lo + i` and `lo + i + BATCH / 2`: two independent vector groups
+    /// keep more of the core busy than one (measured on the phone's three core types; four
+    /// groups run out of vector registers).
     #[inline(always)]
-    pub fn word0(p: &Prepared, m4: &V, m5: &V) -> V {
-        let z = W::splat(0);
-        let id = &p.id;
-        let m = [W::splat(id[0]), W::splat(id[1]), W::splat(id[2]), W::splat(id[3]), W(*m4), W(*m5), z, z, z, z, z, z, z, z, z, z];
-        let mut s: [W; 16] = core::array::from_fn(|k| W::splat(p.s[k]));
-        {
-            let [_, _, v2, _, _, _, v6, _, _, _, v10, _, _, _, v14, _] = &mut s;
-            g(v2, v6, v10, v14, m[4], m[5]);
+    fn batch_with(id: &[u32; 4], m4: u32, lo: u32, out: &mut [u32; BATCH]) {
+        let (a, b) = out.split_at_mut(BATCH / 2);
+        for (i, (x, y)) in a.iter_mut().zip(b.iter_mut()).enumerate() {
+            *x = word0(id, m4, lo.wrapping_add(i as u32).swap_bytes());
+            *y = word0(id, m4, lo.wrapping_add((i + BATCH / 2) as u32).swap_bytes());
         }
-        diagonals(&mut s, &m, &SCHEDULE[0]);
-        columns(&mut s, &m, &SCHEDULE[1]);
-        diagonals(&mut s, &m, &SCHEDULE[1]);
-        columns(&mut s, &m, &SCHEDULE[2]);
-        diagonals(&mut s, &m, &SCHEDULE[2]);
-        columns(&mut s, &m, &SCHEDULE[3]);
-        diagonals(&mut s, &m, &SCHEDULE[3]);
-        columns(&mut s, &m, &SCHEDULE[4]);
-        diagonals(&mut s, &m, &SCHEDULE[4]);
-        columns(&mut s, &m, &SCHEDULE[5]);
-        diagonals(&mut s, &m, &SCHEDULE[5]);
-        let w = &SCHEDULE[6];
-        columns(&mut s, &m, w);
-        let [v0, _, v2, _, _, v5, _, v7, v8, _, v10, _, _, v13, _, v15] = &mut s;
-        g(v0, v5, v10, v15, m[w[8]], m[w[9]]);
-        g(v2, v7, v8, v13, m[w[12]], m[w[13]]);
-        v0.xor_rotr(*v8, 0).0
+    }
+
+    /// Word 0 for the nonces `u64_be(hi << 32 | lo.wrapping_add(i))`, `i < BATCH`. A search
+    /// below 2^32 tries (every search at `POSTAGE_MAX_BITS` or fewer bits, in practice) has the
+    /// high word 0, which gets its own copy of the loop with that word known.
+    #[inline(never)]
+    fn batch(p: &Prepared, hi: u32, lo: u32, out: &mut [u32; BATCH]) {
+        if hi == 0 { batch_with(&p.id, 0, lo, out) } else { batch_with(&p.id, hi.swap_bytes(), lo, out) }
+    }
+
+    /// Word 0 for the nonces `first.wrapping_add(i)`, `i < BATCH`: one batch, or two where the
+    /// nonces cross a multiple of 2^32 (the high word changes there).
+    pub fn words(p: &Prepared, first: u64) -> [u32; BATCH] {
+        let (hi, lo) = ((first >> 32) as u32, first as u32);
+        let mut out = [0u32; BATCH];
+        batch(p, hi, lo, &mut out);
+        // the first index whose low word has wrapped
+        let wrap = u64::from(u32::MAX - lo) + 1;
+        if wrap < BATCH as u64 {
+            let wrap = wrap as usize;
+            let mut next = [0u32; BATCH];
+            batch(p, hi.wrapping_add(1), lo, &mut next);
+            out[wrap..].copy_from_slice(&next[wrap..]);
+        }
+        out
     }
 
     /// The smallest `n` in `start..end` whose nonce `u64_be(n)` gives at least `bits` (≤ 32)
     /// leading zero bits, as `postage_bits` counts them (most significant bit of byte 0 first).
-    pub fn first_hit(id: &Prepared, start: u64, end: u64, bits: u32) -> Option<u64> {
-        // bytes 0..4 of the digest are word 0 in little-endian order; read big-endian, they are
-        // the word with its bytes swapped
-        let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits.min(32)) };
+    pub fn first_hit(p: &Prepared, start: u64, end: u64, bits: u32) -> Option<u64> {
+        // bytes 0..4 of the digest are word 0 in little-endian order: the leading bits of byte 0
+        // first is word 0 with its bytes swapped, so the mask is applied to the word as it is
+        let mask = if bits == 0 { 0 } else { (u32::MAX << (32 - bits.min(32))).swap_bytes() };
         let mut n = start;
         while n < end {
-            let mut m4 = [0u32; LANES];
-            let mut m5 = [0u32; LANES];
-            for (i, (a, b)) in m4.iter_mut().zip(m5.iter_mut()).enumerate() {
-                let k = n.wrapping_add(i as u64).to_be_bytes();
-                *a = u32::from_le_bytes([k[0], k[1], k[2], k[3]]);
-                *b = u32::from_le_bytes([k[4], k[5], k[6], k[7]]);
-            }
-            let w = word0(id, &m4, &m5);
-            for (i, x) in w.iter().enumerate() {
-                let k = n.wrapping_add(i as u64);
-                if k < end && x.swap_bytes() & mask == 0 {
-                    return Some(k);
+            let w = words(p, n);
+            let left = end - n;
+            if w.iter().fold(false, |any, x| any | (x & mask == 0)) {
+                for (i, x) in w.iter().enumerate() {
+                    if (i as u64) < left && x & mask == 0 {
+                        return Some(n + i as u64);
+                    }
                 }
             }
-            n = n.saturating_add(LANES as u64);
+            n = n.saturating_add(BATCH as u64);
         }
         None
     }
@@ -308,6 +342,52 @@ mod lanes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A helper that searches on the CPU; `lie`: 0 honest, 1 fails, 2 reports a wrong nonce.
+    struct Fake {
+        span: u64,
+        lie: u8,
+        calls: core::sync::atomic::AtomicU64,
+    }
+
+    impl MintHelper for Fake {
+        fn span(&self) -> u64 {
+            self.span
+        }
+        fn search(&self, bundle_id: &[u8; 16], start: u64, bits: u32) -> Result<Option<u64>, MintHelperFailed> {
+            self.calls.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            match self.lie {
+                0 => Ok(lanes::first_hit(&lanes::prepare(bundle_id), start, start + self.span, bits)),
+                1 => Err(MintHelperFailed),
+                _ => Ok(Some(start + 1)),
+            }
+        }
+    }
+
+    /// With a helper, honest or not, the minted nonce is the sequential search's.
+    #[test]
+    fn a_mint_helper_shares_the_search_and_cannot_change_its_result() {
+        for k in 0u8..6 {
+            let id: [u8; 16] = core::array::from_fn(|i| k.wrapping_mul(29) ^ (i as u8).wrapping_mul(53));
+            let want = postage_mint(&id, 17).unwrap();
+            for lie in 0..3 {
+                for (threads, span) in [(1, 1u64 << 12), (1, 1 << 15), (3, 1 << 14), (4, 1 << 18)] {
+                    let h = Fake { span, lie, calls: Default::default() };
+                    assert_eq!(postage_mint_with(&id, 17, threads, Some(&h)).unwrap(), want, "id {k} lie {lie} threads {threads} span {span}");
+                    assert!(h.calls.load(core::sync::atomic::Ordering::Relaxed) >= 1);
+                    if lie != 0 {
+                        assert_eq!(h.calls.load(core::sync::atomic::Ordering::Relaxed), 1, "a failed helper is not asked again");
+                    }
+                }
+            }
+            // below 16 bits, and with a span that is not a power of two, the helper is not used
+            let h = Fake { span: 1 << 12, lie: 2, calls: Default::default() };
+            assert_eq!(postage_mint_with(&id, 12, 4, Some(&h)).unwrap(), postage_mint(&id, 12).unwrap());
+            let h = Fake { span: 5000, lie: 2, calls: Default::default() };
+            assert_eq!(postage_mint_with(&id, 17, 2, Some(&h)).unwrap(), want);
+            assert_eq!(h.calls.load(core::sync::atomic::Ordering::Relaxed), 0);
+        }
+    }
 
     fn xorshift(x: &mut u64) -> u64 {
         *x ^= *x << 13;
@@ -342,6 +422,8 @@ mod tests {
         }
         check(&[0; 16], 0);
         check(&[0xFF; 16], u64::MAX - 3);
+        check(&[0x11; 16], u64::MAX - 40);
+        check(&[0x22; 16], (1 << 32) - 1);
     }
 
     /// The minted nonce is the crate's sequential search's, at every bit count up to 18, for many
@@ -371,5 +453,7 @@ mod tests {
         assert_eq!(lanes::first_hit(&idw, want, want + 1, 10), Some(want));
         assert_eq!(lanes::first_hit(&idw, 0, want, 10), None);
         assert_eq!(lanes::first_hit(&idw, 5, 5 + 3, 0), Some(5));
+        assert_eq!(lanes::first_hit(&idw, u64::MAX - 1, u64::MAX, 0), Some(u64::MAX - 1));
+        assert_eq!(lanes::first_hit(&idw, u64::MAX, u64::MAX, 0), None);
     }
 }

@@ -35,7 +35,7 @@ pub struct NodeOptions {
 /// interfaces per K2, the OS network for link previews).
 pub fn start(o: NodeOptions) -> Result<(CommandSender, EventReceiver), StartError> {
     let cfg = hp_node::Config::new(o.dir);
-    let cfg = hp_node::Config { mobile: o.mobile, peers: o.peers, discovery: o.discovery, port: o.port, label: o.label, internet: o.internet, ..cfg };
+    let cfg = hp_node::Config { mobile: o.mobile, peers: o.peers, discovery: o.discovery, port: o.port, label: o.label, internet: o.internet, gpu_mint: true, ..cfg };
     let plat = hp_node::Platform {
         vault: Box::new(hp_platform::PassphraseVault),
         auth: Box::new(hp_platform::FixedAuth::new(&o.passphrase)),

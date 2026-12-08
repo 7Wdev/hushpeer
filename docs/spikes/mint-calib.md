@@ -76,3 +76,55 @@ Limits of the model:
 - **The model holds and is not changed.** With the new minter, the flagship profile (4 threads, `slowdown` 1.16) mints the burst in 1.67 × 1.16 = 1.94 s, against 1.90 s measured.
 - Re-deriving the profiles by the method above would give `slowdown` 1.03 with 4 threads for the flagship (1.73 s, 9 % too fast), 5.7 for the budget profile and 9.9 for the old one. As they stand, the budget and old profiles mint the burst in 10.7 s and 16.2 s, against 9.7 s and 15.4 s for the S24 Ultra's new burst × the Geekbench ratios: 5–10 % slow. They are kept as the more cautious choice.
 - Not measured: how much the new minter gains on A73 and A53 cores. Their NEON units are narrower than the S24 Ultra's, so the Geekbench scaling may flatter them.
+
+## The vectorized minter, and a separate minting factor (2026-12-04, spec §15.16)
+
+Spec §15.16 replaced the lane-search minter with one the compiler vectorizes fully (same nonces, same golden vectors). It was measured with the same tool and a per-core probe (`hp-bench-probe`, a throw-away build of the search loop) on the same phone, on USB power, pinned to one core of each kind with `taskset`. Both binaries were removed from the phone afterwards (checked on 2026-12-04: nothing named `hp-*` is left in `/data/local/tmp`).
+
+**One core, nanoseconds per try:**
+
+| Core | Lane search | Vectorized | Gain |
+|---|---|---|---|
+| S24 Ultra Cortex-X4 (cpu7) | 57.3 | 24.2 | 2.37× |
+| S24 Ultra Cortex-A720 (cpu2–6) | 70.0 | 35.8 | 1.96× |
+| S24 Ultra Cortex-A520, in-order (cpu0–1) | 166 | 72.4 | 2.29× |
+| This PC (Core Ultra 9 275HX) | 38.35 | 16.32 | 2.35× |
+
+**Burst (41 bundles at 22 bits):**
+
+| Threads | S24 Ultra | PC |
+|---|---|---|
+| 1 | 7.55 → 3.26 s | 7.20 → 2.90 s |
+| 2 | 4.83 → 2.31 s | 3.49 → 1.51 s |
+| 3 | | 0.79 s |
+| 4 | 2.76 → 1.38 s | 1.67 → 0.59 s |
+| 5 | | 0.48 s |
+| 8 | 1.90 → 1.07 s | 0.86 → 0.36 s |
+
+The PC's speed varies with its power state and thread placement: its 4-thread burst measured 0.77 s in one run and 0.59 s in repeated later runs. The faster value is used below, because it makes the model's phones slower.
+
+**Older cores, not measured.** No A53 or A73 phone was available. `llvm-mca` (LLVM's static pipeline model, through the Compiler Explorer API; only the loops' instructions were sent) predicts these gains for the vectorized loop over the lane-search loop:
+
+| Core | Predicted | Measured |
+|---|---|---|
+| A520 | 2.67× | 2.29× |
+| A720 | 1.54× | 1.96× |
+| X4 | 1.85× | 2.37× |
+| A53 | 2.09× | |
+| A55 | 2.20× | |
+| A76 | 1.96× | |
+| A73 | 3.30× | |
+
+The A73 figure is not believed. For the in-order A520, the measured gain is 0.86 of the prediction. Applied to the A53 that gives **1.8×**, used as the central estimate; **1.5×** is used as the cautious one.
+
+**The model now has a minting factor of its own.** The new minter gains more on this PC (2.35× on one core, 2.8× on the 4-thread burst) than on the phone (1.78× on the 8-thread burst). With one `slowdown` for both, the flagship profile would mint 17 % faster than the phone. `SimCpu` now has `mint_slowdown`, which stretches minting (the burst on the mint threads, and the request's own postage on the engine thread), while `slowdown` still stretches the rest of the engine thread's work. `HP_SIM_OLD_PHONE=T,S,M` sets it.
+
+| Profile | `mint_threads` | `slowdown` | `mint_slowdown` | How |
+|---|---|---|---|---|
+| Flagship (S24 Ultra) | 4 | 1.16 | 1.81 | the phone's 8-thread burst over the PC's 4-thread burst: 1.07 / 0.59 |
+| Budget 2022 | 4 | 6.4 | 10.1 (cautious 12.1) | the profile's lane-search burst (10.7 s), divided by the phone's gain (1.8, cautious 1.5), over the PC's 4-thread burst |
+| Old low-end | 5 | 11.1 | 18.8 (cautious 22.5) | the same with 16.2 s and the PC's 5-thread burst (0.48 s) |
+
+The lane-search bursts of the budget and old profiles were already 5–10 % slower than the Geekbench scaling of the S24 Ultra's measurement (section above), so the cautious side is kept there too.
+
+**A build setting for orch.** The workspace's release profile builds the UI crates at `opt-level = "z"` with thin LTO. Under LTO, the vectorizer runs with the settings of the crate being linked, not those of `hp-crypto`. In a probe on this PC, the same search loop ran at 47.43 ns per try when the final crate was built at `"z"` (not vectorized) and at 21.31 ns at `opt-level = 3`. The `hp-*` binaries and every test are built at 3, so the numbers above hold for them. The mobile app crate, built at `"z"` as it stands, would lose most of the gain. Changing the UI crates' profile is outside this work, so it is listed for orch.

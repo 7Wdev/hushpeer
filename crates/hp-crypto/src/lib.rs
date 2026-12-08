@@ -41,7 +41,7 @@ pub use bip39::{mnemonic_from_seed, public_word, seed_from_mnemonic, Mnemonic};
 pub use error::CryptoError;
 pub use kdf::{derive_key, hash, invite_tag, kdf, kdf_salted, keyed_hash, keyed_xof, reply_tag, tag, TagKind};
 pub use labels::Label;
-pub use postage::{postage_bits, postage_mint, postage_mint_parallel, postage_verify};
+pub use postage::{postage_bits, postage_mint, postage_mint_parallel, postage_mint_with, postage_verify, set_mint_helper, MintHelper, MintHelperFailed};
 pub use ratchet::{aead_open, aead_seal, hkdf_sha256, hmac_sha256, sha256, sha3_256, X25519Secret};
 pub use secret::{SecretBytes, SecretVec};
 pub use shamir::Share;

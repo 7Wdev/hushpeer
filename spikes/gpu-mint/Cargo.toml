@@ -1,0 +1,17 @@
+[package]
+name = "gpu-mint"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Measurement for M4 spec §15.16: postage minting with the GPU helper (`hp-mint-gpu`) against the
+# CPU alone, on this machine and on a phone. Outside the workspace.
+
+[workspace]
+
+[dependencies]
+hp-crypto = { path = "../../crates/hp-crypto" }
+hp-mint-gpu = { path = "../../crates/hp-mint-gpu" }
+
+[profile.release]
+opt-level = 3

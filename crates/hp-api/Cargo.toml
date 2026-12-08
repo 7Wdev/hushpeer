@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = ["gpu-mint"]
+# Postage minting with the GPU beside the CPU (M4 spec §15.16).
+gpu-mint = ["hp-node/gpu-mint"]
+
 [dependencies]
 hp-node = { workspace = true }
 hp-platform = { workspace = true }

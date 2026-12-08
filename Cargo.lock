@@ -3818,6 +3818,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hp-mint-gpu"
+version = "0.1.0"
+dependencies = [
+ "hp-crypto",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "hp-net"
 version = "0.1.0"
 dependencies = [
@@ -3858,6 +3867,7 @@ dependencies = [
  "hp-crypto",
  "hp-identity",
  "hp-link",
+ "hp-mint-gpu",
  "hp-net",
  "hp-platform",
  "hp-route",

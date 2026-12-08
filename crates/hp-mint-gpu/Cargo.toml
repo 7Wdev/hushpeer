@@ -1,0 +1,13 @@
+[package]
+name = "hp-mint-gpu"
+description = "Hushpeer postage minting on the GPU: a helper to hp-crypto's search (M4 spec §15.16)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hp-crypto = { workspace = true }
+# The version the mobile UI already links (vendor/gpui-mobile).
+wgpu = { version = "30.0.1", default-features = false, features = ["wgsl", "vulkan", "metal", "dx12", "std"] }
+pollster = "0.4"

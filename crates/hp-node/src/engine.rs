@@ -54,20 +54,47 @@ pub struct Config {
     pub internet: Option<InternetConfig>,
     /// Tests only: run like a slower device (see `SimCpu`).
     pub sim_cpu: Option<SimCpu>,
+    /// M4 §15.16: mint postage with the GPU beside the CPU, where the build has `hp-mint-gpu`
+    /// (feature `gpu-mint`) and the device has a GPU that passes its check. `hp-api` sets it;
+    /// tests leave it off, so that they do not depend on the machine's GPU.
+    pub gpu_mint: bool,
     /// Tests only (M3 spec §10.7): stop dead at this persist point, as if the process were killed.
     #[cfg(feature = "crash-points")]
     pub crash: Option<CrashAt>,
 }
 
 /// A slower device for the latency tests (M4 latency pass, stand-in 2026-12-03; spec §15.14):
-/// postage is minted on at most `mint_threads` threads, and the engine thread and the minting
-/// take `slowdown` times as long as on the machine running the test. The difference is slept, so
-/// the wall time of that work scales without taking more of the machine. Work on the runtime's
-/// tasks (QUIC, the DHT) is not slowed.
+/// postage is minted on at most `mint_threads` threads and takes `mint_slowdown` times as long as
+/// on the machine running the test, and the rest of the engine thread's work takes `slowdown`
+/// times as long. The difference is slept, so the wall time of that work scales without taking
+/// more of the machine. Work on the runtime's tasks (QUIC, the DHT) is not slowed.
+///
+/// Minting has its own factor because the vectorized minter (spec §15.16) gains more on this
+/// machine than on a phone: one factor for both would make a phone's minting too fast.
+///
+/// `gpu_mint_rate` models the GPU helper (§15.16) of that device: tries per second it adds to
+/// the CPU's search, 0 for none. The test machine still mints on its CPU alone; a stamp that
+/// took `t` here after `n` tries takes `n / (n / (t × mint_slowdown) + gpu_mint_rate)` there,
+/// the two rates added, and never less than `t`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SimCpu {
     pub mint_threads: usize,
     pub slowdown: f64,
+    pub mint_slowdown: f64,
+    pub gpu_mint_rate: f64,
+}
+
+impl SimCpu {
+    /// How much longer than `t` a minting of `tries` tries that took `t` here takes on the
+    /// modelled device.
+    fn mint_extra(&self, t: std::time::Duration, tries: u64) -> std::time::Duration {
+        let cpu = t.mul_f64(self.mint_slowdown.max(1.0));
+        if self.gpu_mint_rate <= 0.0 || tries == 0 || cpu.is_zero() {
+            return cpu.saturating_sub(t);
+        }
+        let n = tries as f64;
+        std::time::Duration::from_secs_f64(n / (n / cpu.as_secs_f64() + self.gpu_mint_rate)).saturating_sub(t)
+    }
 }
 
 /// Where a crash-point test stops the engine (feature `crash-points`; M3 spec §10.7).
@@ -84,7 +111,7 @@ pub enum CrashAt {
 
 impl Config {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, mobile: false, discovery: true, bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), peers: Vec::new(), rotation: hp_wire::consts::NODE_KEY_ROTATION_LAN, lan: None, port: 0, label: String::new(), internet: None, sim_cpu: None, #[cfg(feature = "crash-points")] crash: None }
+        Self { dir, mobile: false, discovery: true, bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), peers: Vec::new(), rotation: hp_wire::consts::NODE_KEY_ROTATION_LAN, lan: None, port: 0, label: String::new(), internet: None, sim_cpu: None, gpu_mint: false, #[cfg(feature = "crash-points")] crash: None }
     }
 }
 
@@ -198,6 +225,8 @@ struct Live {
     last_diag_ms: u64,
     /// M4 §6.1: when the tags were last given to the internet node, and which.
     last_net_tags_ms: u64,
+    /// M4 §15.16: give them at the next tick, not at the next 2-s round (an invite was opened).
+    net_tags_now: bool,
     net_tags: Vec<[u8; 8]>,
     /// M4 §6.2: links to this device's anchors (private tags are shown on them only).
     anchor_links: Vec<u64>,
@@ -258,6 +287,10 @@ struct Live {
     /// Postage threads (all cores; the old-phone model's in tests), for the request built on the
     /// engine thread.
     mint_threads: usize,
+    /// Tests only: time spent minting on the engine thread in this turn (the old-phone model
+    /// stretches it by its minting factor, not by the engine's), and its tries.
+    minted_here: std::time::Duration,
+    minted_tries: u64,
 }
 
 /// M4 §15.15: an own bundle sent without postage on a bound link is stamped (and then routed as
@@ -316,6 +349,11 @@ pub(crate) struct Engine {
     crashed: bool,
     /// Engine time spent in iterations, µs (benchmarks).
     busy_us: u64,
+    /// Tests only (`SimCpu`): the current iteration's start, the part of its work already
+    /// stretched, and the time slept for it (`sim_catch_up`).
+    sim_t0: Option<std::time::Instant>,
+    sim_done: std::time::Duration,
+    sim_slept: std::time::Duration,
 }
 
 /// Stage trace for debugging (`HP_NODE_TRACE=1`): stages and counts only, never keys, tags,
@@ -374,7 +412,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, foreground: false, live: None, crash_n: [0; 3], crashed: false, busy_us: 0 }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, foreground: false, live: None, crash_n: [0; 3], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt) and
@@ -416,6 +454,15 @@ impl Engine {
         if self.live.is_some() {
             self.after_account();
         }
+        // M4 §15.16: the GPU beside the CPU for postage, if there is one that passes its check
+        // (off the engine thread: the shader is compiled there)
+        #[cfg(feature = "gpu-mint")]
+        if self.cfg.gpu_mint {
+            std::thread::spawn(|| match hp_mint_gpu::install() {
+                Some((name, rate)) => trace(format_args!("postage: GPU {name} beside the CPU, {:.0} M tries/s", rate / 1e6)),
+                None => trace(format_args!("postage: no usable GPU, CPU only")),
+            });
+        }
         while let Some(first) = rx.blocking_recv() {
             let mut batch = vec![first];
             while batch.len() < 256 {
@@ -426,6 +473,9 @@ impl Engine {
             }
             let mut stop = false;
             let t0 = std::time::Instant::now();
+            self.sim_t0 = Some(t0);
+            self.sim_done = std::time::Duration::ZERO;
+            self.sim_slept = std::time::Duration::ZERO;
             for i in batch {
                 if matches!(i, EngineInput::Command(_, Command::Shutdown)) {
                     stop = true;
@@ -439,14 +489,8 @@ impl Engine {
             if !self.crashed {
                 self.commit_and_release();
             }
-            let spent = t0.elapsed();
-            self.busy_us += spent.as_micros() as u64;
-            // tests only: a slower device's engine thread
-            if let Some(c) = self.cfg.sim_cpu
-                && c.slowdown > 1.0
-            {
-                std::thread::sleep(spent.mul_f64(c.slowdown - 1.0));
-            }
+            self.sim_catch_up();
+            self.busy_us += t0.elapsed().saturating_sub(self.sim_slept).as_micros() as u64;
             if self.crashed {
                 // a kill: no further writes, no clean shutdown (the runtime drops the sockets)
                 return;
@@ -523,6 +567,7 @@ impl Engine {
             contacts: BTreeMap::new(),
             last_diag_ms: 0,
             last_net_tags_ms: 0,
+            net_tags_now: false,
             net_tags: Vec::new(),
             anchor_links: Vec::new(),
             recv_link: BTreeMap::new(),
@@ -553,6 +598,8 @@ impl Engine {
                 Some(c) => c.mint_threads.max(1),
                 None => std::thread::available_parallelism().map_or(1, |n| n.get()),
             },
+            minted_here: std::time::Duration::ZERO,
+            minted_tries: 0,
             out: Vec::new(),
             arrivals: Vec::new(),
             extra_fx: Vec::new(),
@@ -1051,6 +1098,13 @@ impl Engine {
                     return;
                 }
                 let outs = live.router.step(RIn::Frame { link: id, plaintext: plain.to_vec() }, now, &mut *self.plat.rng);
+                // M2 §6.1: a broken route channel closes the link (its `Down` cleans up)
+                if outs.iter().any(|o| matches!(o, ROut::Event(RouteEvent::LinkFailed { .. }))) {
+                    trace(format_args!("link {id}: route channel broken, closing the link"));
+                    if let Some(m) = &self.links {
+                        m.close(id);
+                    }
+                }
                 live.handle_router(outs, now, &mut *self.plat.rng);
             }
             _ => {}
@@ -1092,9 +1146,10 @@ impl Engine {
         // M4 §6.1: every 2 s, the internet node learns this device's tags (to register with its
         // anchors and collect from holders) and the tags of own bundles no link takes (to seek)
         if let Some(n) = &self.net
-            && (now / 2000) != (live.last_net_tags_ms / 2000)
+            && (live.net_tags_now || (now / 2000) != (live.last_net_tags_ms / 2000))
         {
             live.last_net_tags_ms = now;
+            live.net_tags_now = false;
             let mine = live.router.listen_tags();
             if mine != live.net_tags {
                 live.net_tags = mine.clone();
@@ -1153,6 +1208,9 @@ impl Engine {
             let outs = live.router.step(RIn::Pull { link: l, max_frames: 64 }, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
         }
+        // tests only: the work so far at the simulated device's speed, before frames go
+        self.sim_catch_up();
+        let Some(live) = self.live.as_mut() else { return };
         live.flush_frames(self.links.as_ref(), now);
         // delivered receipts, batched (RECEIPT_BATCH)
         let due: Vec<[u8; 32]> = live.receipts.iter().filter(|(_, (t, _))| now >= t + RECEIPT_BATCH.as_millis() as u64).map(|(k, _)| *k).collect();
@@ -1333,6 +1391,10 @@ impl Engine {
                 if r.is_err() {
                     return err(&self.ev, Some(id), ErrorKind::Storage, "joining");
                 }
+                // M4 §15.16: the invite's bundle is sought now (anchors, the inviter's knock link
+                // and, for a single-use invite, the DHT), not at the next 2-s round of the tick
+                live.net_tags_now = true;
+                let _ = self.me.send(EngineInput::Tick);
                 self.refresh_extra_tags();
             }
             Command::AnswerRequest { id: rid, accept } => {
@@ -1526,13 +1588,37 @@ impl Engine {
 
     /// One transaction for everything of this iteration (§5.2), then the release: frames to links,
     /// own bundles to the router, acks, API events; then identity work and bundle building.
+    /// Tests only (`SimCpu`): the engine thread's work since the iteration started (or since the
+    /// last call), stretched as on a slower device: it sleeps the difference. It is called before
+    /// anything leaves the engine (frames, effects), so that they leave when they would on that
+    /// device; before M4 §15.16 the whole iteration was stretched after its frames and events had
+    /// gone. The request's postage, minted on this thread, is stretched by the minting factor.
+    fn sim_catch_up(&mut self) {
+        let (Some(c), Some(t0)) = (self.cfg.sim_cpu, self.sim_t0) else { return };
+        let work = t0.elapsed().saturating_sub(self.sim_slept);
+        let new = work.saturating_sub(self.sim_done);
+        self.sim_done = work;
+        let (minted, tries) = self.live.as_mut().map(|l| (std::mem::take(&mut l.minted_here), std::mem::take(&mut l.minted_tries))).unwrap_or_default();
+        let minted = minted.min(new);
+        let extra = (new - minted).mul_f64((c.slowdown - 1.0).max(0.0)) + c.mint_extra(minted, tries);
+        if !extra.is_zero() {
+            let t = std::time::Instant::now();
+            std::thread::sleep(extra);
+            self.sim_slept += t.elapsed();
+        }
+    }
+
     fn commit_and_release(&mut self) {
         let now = self.now();
-        let Some(live) = self.live.as_mut() else { return };
-        if !live.dirty && live.out.is_empty() && live.arrivals.is_empty() && live.built_rows.is_empty() && live.purged.is_empty() && live.carried.is_empty() {
-            live.flush_frames(self.links.as_ref(), now);
+        let idle = self.live.as_ref().is_some_and(|live| !live.dirty && live.out.is_empty() && live.arrivals.is_empty() && live.built_rows.is_empty() && live.purged.is_empty() && live.carried.is_empty());
+        if idle {
+            self.sim_catch_up();
+            if let Some(live) = self.live.as_mut() {
+                live.flush_frames(self.links.as_ref(), now);
+            }
             return;
         }
+        let Some(live) = self.live.as_mut() else { return };
         let out = std::mem::take(&mut live.out);
         let arrivals = std::mem::take(&mut live.arrivals);
         let built = std::mem::take(&mut live.built_rows);
@@ -1643,6 +1729,9 @@ impl Engine {
             let outs = live.router.step(input, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
         }
+        // tests only: the work so far at the simulated device's speed, before effects and frames go
+        self.sim_catch_up();
+        let Some(live) = self.live.as_mut() else { return };
         for f in fx {
             live.emit_effect(&f, &self.ev);
         }
@@ -1696,17 +1785,15 @@ impl Engine {
             return;
         }
         trace(format_args!("stamping {} bundles sent without postage", jobs.len()));
-        let (threads, slowdown) = match self.cfg.sim_cpu {
-            Some(c) => (c.mint_threads.max(1), c.slowdown),
-            None => (std::thread::available_parallelism().map_or(1, |n| n.get()), 1.0),
-        };
+        let sim = self.cfg.sim_cpu;
+        let threads = sim.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |c| c.mint_threads.max(1));
         let me = self.me.clone();
         self.rt.spawn_blocking(move || {
             for (row, id) in jobs {
                 let t = std::time::Instant::now();
                 let Ok(nonce) = hp_crypto::postage_mint_parallel(&id, POSTAGE_BITS_MSG, threads) else { continue };
-                if slowdown > 1.0 {
-                    std::thread::sleep(t.elapsed().mul_f64(slowdown - 1.0));
+                if let Some(c) = sim {
+                    std::thread::sleep(c.mint_extra(t.elapsed(), u64::from_be_bytes(nonce).saturating_add(1)));
                 }
                 if me.send(EngineInput::Stamped(row, id, nonce)).is_err() {
                     return;
@@ -1747,16 +1834,18 @@ impl Engine {
             return;
         }
         trace(format_args!("building {} bundles", jobs.len()));
+        // M4 §15.16: bundles without postage first (they take no minting), each class in outbox
+        // order. A joiner's identity (41 bundles on its bound link) had waited behind the minting
+        // of its link-binding answer, which was built in the same burst.
+        jobs.sort_by_key(|j| j.5.is_none());
         // postage is CPU-bound (about 0.3 s per bundle on one core at 22 bits, and random: a
         // geometric number of tries). M4 latency pass (stand-in 2026-12-03; provisional for orch):
         // the burst is minted in outbox order with every core on one bundle at a time, each bundle
         // going to the router as soon as it is done. One task per bundle (before) waited for the
         // unluckiest bundle of the burst: 13 request fragments took 1.1 s on 24 cores, the work of
         // 0.16 s. A later burst gets its own task, so an ack is not queued behind a long burst.
-        let (threads, slowdown) = match self.cfg.sim_cpu {
-            Some(c) => (c.mint_threads.max(1), c.slowdown),
-            None => (std::thread::available_parallelism().map_or(1, |n| n.get()), 1.0),
-        };
+        let sim = self.cfg.sim_cpu;
+        let threads = sim.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |c| c.mint_threads.max(1));
         let me = self.me.clone();
         self.rt.spawn_blocking(move || {
             let mut rng = hp_link::rng::OsRng;
@@ -1764,8 +1853,15 @@ impl Engine {
                 let t = std::time::Instant::now();
                 let bits = if direct.is_some() { 0 } else { POSTAGE_BITS_MSG };
                 let out: Vec<(i64, Bundle, Option<u64>)> = outbound::build(&env, tag0, ack.as_ref(), expiry, bits, threads, &mut rng).map(|b| (row, b, direct)).into_iter().collect();
-                if slowdown > 1.0 {
-                    std::thread::sleep(t.elapsed().mul_f64(slowdown - 1.0));
+                // tests only: minting as on the modelled device, a bundle without postage at its
+                // CPU's speed
+                if let Some(c) = sim {
+                    let spent = t.elapsed();
+                    let extra = match (direct, out.first()) {
+                        (None, Some((_, b, _))) => c.mint_extra(spent, u64::from_be_bytes(*b.postage_nonce()).saturating_add(1)),
+                        _ => spent.mul_f64((c.slowdown - 1.0).max(0.0)),
+                    };
+                    std::thread::sleep(extra);
                 }
                 if me.send(EngineInput::Built(out)).is_err() {
                     return;
@@ -2010,10 +2106,12 @@ impl Live {
 
     /// M4 §15.15: the link bindings received this iteration. A contact that names a binding value
     /// of one of this device's links holds that link's secret, so it is that link's other end (the
-    /// session authenticated the contact). In a first contact, an offer that matches is answered
-    /// with the same link's answer value (which the offer did not reveal); one that matches no
-    /// link (it came through a relay, or that link closed) is met with an offer of the link the
-    /// contact's message came on.
+    /// session authenticated the contact). An offer that matches is answered with the same link's
+    /// answer value (which the offer did not reveal): in a first contact always, otherwise once,
+    /// when the offer newly binds the link (M4 §15.16: the contact offered it because bundles it
+    /// sent without postage wait on it). An offer that matches no link (it came through a relay,
+    /// or that link closed) is met with an offer of the link the contact's message came on, when
+    /// this device wants a binding to the contact itself.
     fn apply_bindings(&mut self, now: u64, rng: &mut dyn CryptoRng) {
         let ins = std::mem::take(&mut self.bindings_in);
         if ins.is_empty() {
@@ -2022,6 +2120,7 @@ impl Live {
         let mut changed = Vec::new();
         for (peer, answer, value, arrived) in ins {
             let hit = self.link_bind.iter().find(|(_, (o, a))| bool::from(if answer { a.ct_eq(&value) } else { o.ct_eq(&value) })).map(|(l, _)| *l);
+            let mut fresh = false;
             if let Some(l) = hit
                 && self.bound.insert(l, peer) != Some(peer)
             {
@@ -2029,15 +2128,16 @@ impl Live {
                     self.node_of.insert(peer, n);
                 }
                 changed.push(peer);
+                fresh = true;
                 trace(format_args!("link bound to a contact ({})", if answer { "answer" } else { "offer" }));
             }
-            if answer || !self.in_first_contact(&peer) {
+            if answer {
                 continue;
             }
             match (hit, arrived) {
-                (Some(l), _) => self.send_link_binding(&peer, None, l, true, now, rng),
-                (None, Some(a)) => self.send_link_binding(&peer, None, a, false, now, rng),
-                (None, None) => {}
+                (Some(l), _) if fresh || self.in_first_contact(&peer) => self.send_link_binding(&peer, None, l, true, now, rng),
+                (None, Some(a)) if self.wants_rebind(&peer) => self.send_link_binding(&peer, None, a, false, now, rng),
+                _ => {}
             }
         }
         if !changed.is_empty() {
@@ -2045,14 +2145,24 @@ impl Live {
             self.handle_router(outs, now, rng);
             for acc in changed {
                 self.repoint(&acc, now, rng);
+                // M4 §15.16: a joiner whose inviter's binding bound a link has its answer to the
+                // request: the inviter sends bindings only after accepting it, in that session.
+                // The identity goes now, without postage on that link, rather than after the
+                // separately minted acknowledgement (M1a §6.7 has a single-use requester send
+                // its manifest right after the request; the binding is what lets it go unstamped).
+                let joining: Option<i64> = self.store.conn().query_row("SELECT state FROM joining WHERE inviter_account = ?1", [&acc[..]], |r| r.get(0)).ok();
+                if joining == Some(2) {
+                    self.identity.push(IdOp::PeerAck(acc));
+                }
             }
         }
     }
 
     /// M4 §15.15: a bound link of contact `acc` went down. Its direct rows go to another bound
-    /// link of `acc` if there is one. Otherwise, in a first contact, each other link to the same
-    /// device (crossing dials leave a newer one) is offered for binding, and the rows wait up to
-    /// `REBIND_MS`; with no such link they are stamped at once.
+    /// link of `acc` if there is one. Otherwise, in a first contact or while bundles sent without
+    /// postage wait on the lost link (M4 §15.16), each other link to the same device (crossing
+    /// dials leave a newer one) is offered for binding, and the rows wait up to `REBIND_MS`; with
+    /// no such link they are stamped at once.
     fn rebind(&mut self, acc: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
         if self.bound.values().any(|a| a == acc) {
             self.repoint(acc, now, rng);
@@ -2060,7 +2170,7 @@ impl Live {
         }
         let node = self.node_of.get(acc).copied();
         let cands: Vec<u64> = self.link_node.iter().filter(|(_, k)| Some(**k) == node).map(|(l, _)| *l).collect();
-        if cands.is_empty() || !self.in_first_contact(acc) {
+        if cands.is_empty() || !self.wants_rebind(acc) {
             self.lost_bound.retain(|_, (a, _)| a != acc);
             return;
         }
@@ -2069,16 +2179,24 @@ impl Live {
         }
     }
 
-    /// M4 §15.15: a new internet link `l`: if it goes to the device of a contact in a first
-    /// contact whose bound link was lost, its binding is offered.
+    /// M4 §15.15: a new internet link `l`: if it goes to the device of a contact whose bound link
+    /// was lost and that still wants one (`wants_rebind`), its binding is offered.
     fn rebind_to(&mut self, l: u64, now: u64, rng: &mut dyn CryptoRng) {
         let Some(n) = self.link_node.get(&l).copied() else { return };
         let accs: BTreeSet<[u8; 32]> = self.lost_bound.values().map(|(a, _)| *a).filter(|a| self.node_of.get(a) == Some(&n) && !self.bound.values().any(|b| b == a)).collect();
         for a in accs {
-            if self.in_first_contact(&a) {
+            if self.wants_rebind(&a) {
                 self.send_link_binding(&a, None, l, false, now, rng);
             }
         }
+    }
+
+    /// M4 §15.16: whether a lost bound link of `acc` is worth replacing: in a first contact, or
+    /// while own bundles sent without postage wait on it. Crossing dials can retire the bound link
+    /// just after the manifest confirmed the contact, when the identity bundles are still on it;
+    /// with the first-contact test alone they were all stamped at once (seconds on a slow phone).
+    fn wants_rebind(&self, acc: &[u8; 32]) -> bool {
+        self.direct_rows.values().any(|(l, _)| self.lost_bound.get(l).is_some_and(|(a, _)| a == acc)) || self.in_first_contact(acc)
     }
 
     /// M4 §15.15: the tier-5 hint. A relayed link to a contact device sets it for
@@ -2682,9 +2800,15 @@ impl Live {
         let Ok(keys) = Account::load(&self.store) else { return };
         let Ok((sess, setup_bytes, setup_secret)) = setup::initiate_full(&self.account.account_id, &self.account.device.device_id, &keys.device.dik, &to, None, now, rng, &mut NoTrace) else { return };
         let w = if reusable { b.min_work } else { 0 };
-        // M4 §15.15: its postage on every mint thread (the same nonce; on the engine thread, whose
-        // time the old-phone model stretches like any engine work)
-        let Ok((req, _)) = build_request_on(link.kind, sec.invite_tag, w, setup_bytes.clone(), self.mint_threads) else { return };
+        // M4 §15.15: its postage on every mint thread (the same nonce; on the engine thread; the
+        // old-phone model stretches this time by its minting factor)
+        let t = std::time::Instant::now();
+        let built = build_request_on(link.kind, sec.invite_tag, w, setup_bytes.clone(), self.mint_threads);
+        self.minted_here += t.elapsed();
+        let Ok((req, _)) = built else { return };
+        if let Ok(r) = hp_wire::ContactRequest::decode(&req) {
+            self.minted_tries += r.postage_nonce.saturating_add(1);
+        }
         // M4 §6.3: kept for the re-send schedule (`due_resends`)
         let sealed = self.store.sealer().seal(rng, "joining", "setup_secret_sealed", &link.account_id, setup_secret.expose_secret());
         if let Ok(sealed) = sealed {

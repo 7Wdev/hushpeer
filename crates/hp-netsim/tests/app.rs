@@ -617,15 +617,28 @@ fn linked(e: &Event) -> Option<String> {
     }
 }
 
-/// The old-phone model for app `name` (M4 latency pass; spec §15.14). `HP_SIM_OLD_PHONE` =
-/// `THREADS,SLOWDOWN` (postage threads, per-core slowdown against this machine);
+/// The old-phone model for app `name` (M4 latency pass; spec §15.14, §15.16). `HP_SIM_OLD_PHONE` =
+/// `THREADS,SLOWDOWN[,MINT_SLOWDOWN[,GPU]]` (postage threads, per-core slowdown against this
+/// machine, the minting's own slowdown, `SLOWDOWN` if absent, and the tries its GPU adds to the
+/// search, in millions per second, none if absent);
 /// `HP_SIM_OLD_SIDE` = `a`, `b` or `both` (default `both`): the latency tests' apps named
 /// `…-a…` / `…-b…`. Relays are never old phones. Such an app also takes the mobile runtime
 /// (2 workers).
 fn old_phone(name: &str) -> Option<SimCpu> {
     let v = std::env::var("HP_SIM_OLD_PHONE").ok()?;
-    let (t, s) = v.split_once(',')?;
-    let c = SimCpu { mint_threads: t.trim().parse().ok()?, slowdown: s.trim().parse().ok()? };
+    let mut it = v.split(',').map(str::trim);
+    let (t, s) = (it.next()?, it.next()?);
+    let slowdown: f64 = s.parse().ok()?;
+    let mint_slowdown = match it.next() {
+        Some(m) => m.parse().ok()?,
+        None => slowdown,
+    };
+    // the device's GPU helper, in million tries per second (absent: none)
+    let gpu_mint_rate = match it.next() {
+        Some(g) => g.parse::<f64>().ok()? * 1e6,
+        None => 0.0,
+    };
+    let c = SimCpu { mint_threads: t.parse().ok()?, slowdown, mint_slowdown, gpu_mint_rate };
     let side = std::env::var("HP_SIM_OLD_SIDE").unwrap_or_else(|_| "both".into());
     let is = |x: &str| name.contains(&format!("-{x}"));
     let hit = match side.as_str() {
@@ -662,8 +675,22 @@ fn accounts(apps: &mut [&mut App], names: &[&str]) {
     }
 }
 
+/// When the first-contact latency tests open an invite, after its creation (M4 §15.16;
+/// provisional, for orch). A link is passed on by hand, so it is opened at no particular moment
+/// of the inviter's knock polls, which come every `KNOCK_POLL_FAST` while the invite is open. Run
+/// `i` opens it one poll period plus a fraction of a period after creation; the fractions step by
+/// the golden ratio, so a few runs cover the whole period evenly. Opening it at the instant of
+/// creation (before §15.16) put a slow joiner's knock just after the inviter's creation-time polls
+/// in every run, and a fast joiner's before them.
+fn invite_open_delay(i: usize) -> Duration {
+    let period = hp_wire::consts::KNOCK_POLL_FAST.as_secs_f64();
+    let phase = (0.5 + i as f64 * 0.618_034).fract();
+    Duration::from_secs_f64(period * (1.0 + phase))
+}
+
 /// Target: first contact through an invite p50 ≤ 5 s, p95 ≤ 8 s; the knock p50 ≤ 3 s. A fresh
 /// pair per run, both behind port-restricted cone NATs, no relay: the single-use invite's knock.
+/// Times run from opening the link, which happens `invite_open_delay` after its creation.
 #[test]
 #[ignore]
 fn latency_first_contact_through_a_single_use_invite() {
@@ -682,6 +709,11 @@ fn latency_first_contact_through_a_single_use_invite() {
         accounts(&mut [&mut a, &mut b], &["A", "B"]);
         a.tx.send(Command::CreateInvite { reusable: false });
         let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+        let opened = Instant::now() + invite_open_delay(i);
+        while Instant::now() < opened {
+            while a.rx.recv_timeout(Duration::from_millis(5)).is_some() {}
+            while b.rx.recv_timeout(Duration::from_millis(5)).is_some() {}
+        }
         b.log.clear();
         let t = Instant::now();
         b.tx.send(Command::OpenInvite { link });
@@ -730,8 +762,9 @@ fn latency_first_contact_through_a_single_use_invite() {
     report("first contact, single-use invite: contact reachable at the inviter", &reach_a, "none; information");
 }
 
-/// Diagnostic for the latency pass: first contacts through a single-use invite, with the timeline
-/// of both sides' events printed for each run slower than 4.5 s at the joiner.
+/// Diagnostic for the latency pass: first contacts through a single-use invite, opened as in
+/// `latency_first_contact_through_a_single_use_invite`, with the timeline of both sides' events
+/// printed for each run slower than 4.5 s at the joiner.
 #[test]
 #[ignore]
 fn latency_first_contact_timeline() {
@@ -747,8 +780,11 @@ fn latency_first_contact_timeline() {
         accounts(&mut [&mut a, &mut b], &["A", "B"]);
         a.tx.send(Command::CreateInvite { reusable: false });
         let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
-        while a.rx.recv_timeout(Duration::from_millis(10)).is_some() {}
-        while b.rx.recv_timeout(Duration::from_millis(10)).is_some() {}
+        let opened = Instant::now() + invite_open_delay(i);
+        while Instant::now() < opened {
+            while a.rx.recv_timeout(Duration::from_millis(5)).is_some() {}
+            while b.rx.recv_timeout(Duration::from_millis(5)).is_some() {}
+        }
         let t = Instant::now();
         b.tx.send(Command::OpenInvite { link });
         let mut tl: Vec<(f64, char, String)> = Vec::new();

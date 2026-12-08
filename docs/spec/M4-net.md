@@ -1243,3 +1243,98 @@ Compared with §15.14 (same conditions, same seed):
 - A second stall, in the relayed pair's first contact on the flagship profile (Loops, above): one untraced run in about 70 relayed first contacts since the router fixes. Its last events show the invite dial failing after 36 s, as expected behind symmetric NATs, and no contact. It may be the same fault.
 
 **Seen, not investigated.** After a restart, the anchor answered most of the device's tag registrations with `refused` (for example 0 accepted, 8 refused) in these traces, as it did in traces taken before this pass. Delivery in the tests was not affected. For orch.
+
+### 15.16 Latency pass, part 8: a faster minter, a truer phone model, and the stalls (2026-12-04; stand-in)
+
+The owner's direction for this part: meet the first-contact target on budget phones without fewer proofs of work and without weakening security, by finding faster algorithms; and simulate an old phone, since none is available. Every decision below is the stand-in's and is **provisional, for orch to confirm**. No HLD §17 constant and no test threshold was changed.
+
+**Decision 10: a vectorized minter (`hp-crypto` `postage`).** It computes the same function and finds the same nonces, so the golden vectors are unchanged. Every nonce it finds is still checked with the `blake3` crate before use.
+- The search spends its time on one BLAKE3 compression per try. The `blake3` crate uses SIMD only across chunks of one long input, and a 24-byte input gets one compression at a time.
+- The compression is now written as scalar code for one nonce, inside a loop over a batch of nonces. The compiler vectorizes the loop: NEON on aarch64 and SSE2 on x86-64, four nonces per instruction, with two independent groups per pass.
+- What does not depend on the nonce is computed once per batch: with the bundle id and the nonce's high word fixed, that is most of round 1. The parts of the last round that word 0 of the output does not read are dropped.
+- `unsafe` stays forbidden in `hp-crypto`, so the vector code comes from the compiler, not from intrinsics.
+- Measured (`docs/spikes/mint-calib.md`), in nanoseconds per try, lane search → vectorized:
+
+  | Core | Lane search | Vectorized |
+  |---|---|---|
+  | This PC | 38.35 | 16.32 |
+  | S24 Ultra X4 | 57.3 | 24.2 |
+  | S24 Ultra A720 | 70.0 | 35.8 |
+  | S24 Ultra A520 (in-order) | 166 | 72.4 |
+
+  The 41-bundle burst on the S24 Ultra's 8 threads went from 1.90 s to 1.07 s.
+- No A53 or A73 phone was available. A static pipeline model (`llvm-mca`), corrected by the A520's measured-to-predicted ratio, gives about 1.8× for an A53. That is the central estimate; 1.5× is the cautious one.
+- **For orch, a build setting.** Under thin LTO the vectorizer runs with the final crate's settings. The UI crates build at `opt-level = "z"`, where the same loop ran at 47.43 ns per try against 21.31 ns at 3. The `hp-*` binaries and all tests build at 3. The mobile app as it is configured would lose most of the gain.
+
+**The phone model, made closer to a phone (tests only, `SimCpu`).**
+- *A minting factor of its own.* The new minter gains more on this PC (2.8× on the 4-thread burst) than on the phone (1.78× on 8 threads). With one factor for both, the model's phones would mint too fast. `SimCpu` now has `mint_slowdown`, set by `HP_SIM_OLD_PHONE=T,S,M`.
+
+  | Profile | Threads | `slowdown` | `mint_slowdown` |
+  |---|---|---|---|
+  | Flagship | 4 | 1.16 | 1.81 |
+  | Budget 2022 | 4 | 6.4 | 10.1 (cautious 12.1) |
+  | Old low-end | 5 | 11.1 | 18.8 (cautious 22.5) |
+
+  The derivations are in `mint-calib.md`. Bundles sent without postage are stretched by `slowdown`, since they take no minting. Decision 12 adds the device's GPU.
+- *The engine's frames now leave when they would on the phone.* Before, the engine thread slept its stretch after each iteration, when the iteration's frames and events had already gone, so the model was optimistic by up to one iteration's work per step. Now the stretch is slept before anything leaves the engine (`sim_catch_up`: before frames are flushed and before effects are emitted).
+- *The knock test opens the invite at no particular moment.* This is the honest fix to the test timing of §15.14 and §15.15. The first-contact tests now open the invite one `KNOCK_POLL_FAST` period plus a fraction of a period after its creation; run `i`'s fraction is `frac(0.5 + 0.618034·i)`, so a few runs cover the whole period evenly. Before, the invite was opened at the instant of creation, which put a slow joiner's knock just after the inviter's creation-time polls in every run.
+
+**Decision 11: changes in the engine (`hp-node`).**
+- *The invite's bundle is sought as soon as the invite is opened,* rather than at the next 2-s round of the tick (`net_tags_now`).
+- *Bundles without postage are built first* in a build job, each class in outbox order. The joiner's identity (41 bundles for its bound link) had waited behind the minting of its link-binding answer, which was in the same job.
+- *The inviter's binding counts as the answer to the joiner's request.* The inviter sends bindings only after accepting the request, in the session that acceptance created. So when the joiner, still joining, binds a link from a binding in that session, it sends its identity at once, without postage on the bound link. Before, it waited for the inviter's separately minted acknowledgement. M1a §6.7 already has a single-use requester send its manifest right after the request; the binding is what lets it go without postage. What the joiner learns is unchanged: the session authenticates the inviter, and the acceptance is implied by that session.
+- *A lost bound link is replaced whenever bundles sent without postage wait on it* (`wants_rebind`), not only during a first contact. An offer that newly binds a link is answered once, also after the first contact.
+
+**Three stalls, found and fixed.** The last two are the most likely causes of the stalls left open in §15.15; those runs had no trace, so this cannot be proved.
+1. *A bound link retired just after the contact was confirmed.* Crossing dials retire the older link `ROTATE_OVERLAP` (5 s) after the newer one comes up. When that happened just after the joiner's manifest confirmed the contact, the contact was no longer in a first contact, so §15.15 Decision 4 did not re-bind. The 41 identity bundles on the link were stamped instead: 18 s on the budget profile. Fixed by `wants_rebind` above; the same run took 5.2 s.
+2. *Two connections from one knock dial, and each end kept a different one.* A knock dial starts a QUIC connection every 500 ms. Several could complete at almost the same time. The dialer kept the first and dropped the others, although the other end had completed them too. The link manager's duplicate rule ("keep the link whose client is the lower instance") cannot choose between two links dialed by the same side, so each end kept the one it saw first. When those differed, each end closed the other's choice, and both were left with no link.
+   - Now the dialer decides. It keeps its first connection and closes the others explicitly (`hp-net`; in the link manager, a second link this side dialed to the same peer is closed as before).
+   - The accepting side cannot tell which one the dialer kept. It reports the first it sees and holds later ones, unreported, for `DUP_HOLD` = 3 s (`hp-link`; not an HLD §17 constant; at most 8 held). If the reported link goes down within the hold, a held one takes its place. A held link that the dialer closes, or whose hold runs out, is dropped.
+   - A first attempt at this (both ends keep the link with the lower value of a hash of the link secret, and the dialer attaches every connection) converged, but changed the link up to four times in 3 s, and each change moved the binding. It was replaced.
+   - Test: `two_dials_from_one_side_leave_the_same_link_on_both_ends_whatever_the_order` (`hp-link`), six rounds, the two ends attaching the connections in opposite orders and in the same order.
+3. *A link's first frames could reach the engine before the link's `Up`.* The link manager started the link's reader before it sent `Up`, on the same channel. A frame the peer had already sent could arrive first. The router dropped it (no such link), took the next part of the route message for a gap (M2 §6.1), and dropped the link silently. The engine kept the link, so the contact stalled with a link up and nothing sent on it.
+   - `Up` is now sent before the reader starts (`hp-link`).
+   - A gap or repeat still closes the link, as M2 §6.1 says, but now really does. The router reports it (`RouteEvent::LinkFailed`), and the engine closes the link. Its `Down` then cleans up and lets the link be dialed again. Router test: `a_gap_in_a_route_message_drops_the_link_and_says_so`.
+
+**Decision 12 (owner, 2026-12-04): the GPU mints beside the CPU, whichever is faster doing more.** The owner's words: "always do the calculations on whatever is faster".
+- New crate `hp-mint-gpu`: a WGSL compute shader that evaluates the postage function for a range of nonces per call and returns the smallest that qualifies. It uses `wgpu` 30.0.1, which the mobile UI already links (Vulkan, Metal, DX12). **This is a dependency the HLD did not name for the `hp-*` crates; the owner approved it, and HLD §8.4 now says so.**
+- `hp-crypto` has a `MintHelper` trait and `set_mint_helper`. `postage_mint_parallel` hands the helper ranges from the same counter its CPU threads take blocks from. So the GPU and the CPU share one search, each does as much as it is fast, and the nonce is the one the CPU alone finds.
+- The GPU is not trusted. Every nonce it reports is checked with the `blake3` crate at once. A helper that fails, or reports a wrong nonce, is dropped for that search and its range is searched on the CPU. At start the GPU's answers are compared with the CPU's on eight ranges; a GPU that differs, a software renderer, or a GPU too slow to help is not used.
+- Security is unchanged: the same function, the same difficulty, the same stamps, verified by receivers as before. An attacker could always mint on a GPU; now the honest phone can too. Only bundle ids and nonces reach the GPU, and both are on the wire.
+- `hp-node` has the feature `gpu-mint` and `Config::gpu_mint`. `hp-api` turns both on, so the apps use it. Tests leave it off, so they do not depend on the test machine's GPU.
+- Measured on the S24 Ultra (`docs/spikes/gpu-mint.md`): the 41-bundle burst takes 0.25 s with the GPU against 1.1–1.3 s on 8 CPU threads, with equal nonces. The request's 14 stamps take 0.07–0.09 s against 0.41–0.56 s.
+- **The model's budget and old phones are estimates.** No such phone was available. Their GPUs (Adreno 610 and 506) are scaled from the S24 Ultra's by published graphics benchmarks: 32 M tries/s for the budget profile (cautious 22) and 10 M tries/s for the old one (cautious 6), added to CPU rates of about 30 and 20 M tries/s. It is not known whether the Adreno 506's Vulkan 1.0 driver runs the shader; if it does not, that phone mints on its CPU as before.
+- In the tests the PC mints on its CPU and `SimCpu::gpu_mint_rate` adds the modelled GPU's rate to the modelled CPU's (`HP_SIM_OLD_PHONE=T,S,M,G`). The flagship's minting with its GPU would be faster than this PC's CPU, so the flagship profile is limited to the PC's speed, which is slower than the phone measured.
+- Tests: `a_mint_helper_shares_the_search_and_cannot_change_its_result` (`hp-crypto`, with honest, failing and lying helpers); `hp-mint-gpu` `tests/gpu.rs` against a real GPU (they pass without testing anything on a machine with none, and say so; on this PC they ran on its GPU).
+
+**Results** (final tree, `HP_NETSIM_SEED=1`; 6 runs for the knock, first contact and tier 5, 8 for each re-link; p50 / worst run, in seconds; ✓ met, ✗ missed; with 6 runs the p95 is the worst run). The first-contact tests now open the invite at a spread of moments (above), so the knock and first-contact columns are not comparable with §15.15's: they include the wait for the inviter's next knock poll, up to 3 s.
+
+| Condition | Knock (p50 ≤ 3) | First contact, joiner (p50 ≤ 5, p95 ≤ 8) | First contact, inviter | Re-link (p50 ≤ 1, p95 ≤ 3) | Re-link, anchored | Tier 5 (≤ 2) |
+|---|---|---|---|---|---|---|
+| Fixed 20 ms, PC speed | 2.29 / 3.44 ✓ | 3.58 / 4.59 ✓ | 3.21 / 4.47 ✓ | 0.12 / 0.30 ✓ | 0.11 / 0.30 ✓ | 0.55 / 0.79 ✓ |
+| Internet paths (30–150 ms, 1 % loss) | 2.18 / 3.78 ✓ | 3.59 ✓ / 8.32 ✗ | 3.31 / 7.08 ✓ | 0.59 / 0.59 ✓ | 0.48 / 0.50 ✓ | 1.03 / 1.79 ✓ |
+| 30–150 ms, 3 % loss | 2.01 / 3.41 ✓ | 3.20 / 4.33 ✓ | 3.03 / 4.10 ✓ | 0.38 / 0.38 ✓ | 0.12 / 0.29 ✓ | 0.55 / 1.25 ✓ |
+| Internet, flagship on both sides | 2.17 / 3.25 ✓ | 3.86 / 6.53 ✓ | 3.34 / 5.31 ✓ | 0.59 / 0.60 ✓ | 0.24 / 0.25 ✓ | 0.79 / 1.03 ✓ |
+| Internet, budget 2022 as the joiner | 2.54 / 3.80 ✓ | 4.15 ✓ / 8.10 ✗ | 3.55 / 6.85 ✓ | 0.34 / 0.60 ✓ | 0.25 / 0.50 ✓ | 1.06 ✓ / 3.81 |
+| Internet, budget 2022 on both sides | 2.44 / 3.23 ✓ | 3.85 / 6.37 ✓ | 3.44 / 5.34 ✓ | 0.34 / 0.59 ✓ | 0.24 / 0.52 ✓ | 0.96 / 1.30 ✓ |
+| Internet, old low-end as the joiner | 2.41 / 2.72 ✓ | 4.45 / 5.70 ✓ | 3.91 / 4.94 ✓ | 0.60 / 0.61 ✓ | 0.51 / 0.75 ✓ | 1.21 / 1.31 ✓ |
+| Internet, old low-end on both sides | 2.18 / 3.30 ✓ | 5.00 ✓ / 9.47 ✗ | 4.55 ✓ / 8.15 ✗ | 0.60 / 0.63 ✓ | 0.48 / 0.56 ✓ | 1.14 / 1.49 ✓ |
+| Budget on both sides, cautious (12.1, GPU 22) | 2.51 / 3.26 ✓ | 4.13 ✓ / 8.11 ✗ | 3.82 / 6.77 ✓ | 0.34 / 0.36 ✓ | 0.51 / 0.73 ✓ | 0.97 / 1.10 ✓ |
+| Old on both sides, cautious (22.5, GPU 6) | 2.46 / 2.71 ✓ | 6.37 ✗ / 7.47 | 5.56 ✗ / 6.54 | 0.60 / 0.62 ✓ | 0.26 / 0.56 ✓ | 1.07 / 1.38 ✓ |
+
+- **Every p50 target is met in every condition except one:** first contact on the old profile with the cautious estimates (6.4 s at the joiner, 5.6 s at the inviter). The old profile with the central estimates is exactly at 5.00 s at the joiner, with no margin.
+- **The knock** is met everywhere now that the test opens the invite at a spread of moments: 2.0–2.5 s p50.
+- **First contact's p95 ≤ 8 s** is missed by the worst of six runs in four conditions (8.1–9.5 s). Those runs wait longest for the inviter's knock poll (up to 3.8 s to the first link) and then have an unlucky minting. Six runs do not measure a p95; this needs more runs.
+- **Re-link** is met everywhere (worst 0.75 s). **Tier 5** is met at p50 everywhere; one run of six with a budget joiner took 3.81 s (QUIC loss recovery on a new link, §15.15).
+- No run stalled, and no run fell back to stamping its identity bundles, in this suite or in the two 6-run loops before it.
+- Gate: clippy `-D warnings` on the changed crates, and the tests of `hp-crypto`, `hp-mint-gpu`, `hp-route`, `hp-link`, `hp-net`, `hp-node` (lib, `two_nodes`, `crash`), `hp-netsim` (anchors, matrix, tier3, tier5, paths, app): 15 steps, all passed.
+
+**Open, for orch and the owner.**
+- Everything above is provisional. The points most in need of review: the GPU dependency and its place in the build (Decision 12); the dialer-decides duplicate rule and `DUP_HOLD`; `RouteEvent::LinkFailed`; the joiner taking the inviter's binding as the answer to its request.
+- The budget and old profiles' GPU rates are estimates from graphics benchmarks. A measurement on a real budget phone (`spikes/gpu-mint`) would replace them.
+- The UI crates' `opt-level = "z"` with thin LTO loses most of the vectorized CPU minter's gain (Decision 10).
+- The first-contact p95 needs more runs than six per condition.
+- `hp-mint-gpu` on iOS and macOS (Metal) has never been built or run. Mali and PowerVR phones were not looked at.
+- The GPU is probed once at start. A device lost later (driver reset) turns the helper off until the next start.
+- Fuzz target `postage_search` still not run (no nightly on this PC).
+- Seen once in a trace and not fixed: when a bound link goes down while the bundles for it are still being built, they are stamped at once instead of waiting `REBIND_MS` for a replacement. With the new duplicate rule it did not occur in about 70 first contacts.
