@@ -1628,6 +1628,27 @@ impl Engine {
         let now = self.now();
         let idle = self.live.as_ref().is_some_and(|live| !live.dirty && live.out.is_empty() && live.arrivals.is_empty() && live.built_rows.is_empty() && live.purged.is_empty() && live.carried.is_empty());
         if idle {
+            // M4 §15.18 (stand-in 2026-12-08; provisional for orch): what a router step queued in
+            // this iteration goes out now, not at the engine's next 250 ms tick. The router emits
+            // frames only when pulled, and an iteration that only fed it link events and frames
+            // (a new link's `Hello` and `Interest`, a `Summary` answering the peer's, the bundles
+            // they unblock) changed nothing to commit, so it was not pulled: each step of a new
+            // link's opening exchange waited up to 250 ms. The router's store changes are
+            // committed first, as on the full path below.
+            let pending = self.live.as_ref().is_some_and(|l| l.router_has_changes());
+            if pending && self.crash_here(1) {
+                return;
+            }
+            if let Some(live) = self.live.as_mut() {
+                if pending && let Err(e) = live.persist_relay(now) {
+                    err(&self.ev, None, ErrorKind::Storage, &format!("relay commit: {e:?}"));
+                    return;
+                }
+                for l in self.lan_links.iter().copied().collect::<Vec<_>>() {
+                    let outs = live.router.step(RIn::Pull { link: l, max_frames: 64 }, now, &mut *self.plat.rng);
+                    live.handle_router(outs, now, &mut *self.plat.rng);
+                }
+            }
             self.sim_catch_up();
             if let Some(live) = self.live.as_mut() {
                 live.flush_frames(self.links.as_ref(), now);
@@ -1735,7 +1756,8 @@ impl Engine {
             let outs = live.router.step(input, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
         }
-        if nb > 0 {
+        // diagnostics only: each of these scans every held bundle, so not without tracing
+        if nb > 0 && tracing() {
             for l in &self.lan_links {
                 trace(format_args!("after own: link queues {:?}, sendable/own {:?}, not sendable: {:?}", live.router.queued(*l), live.router.sendable(*l), live.router.why_not(*l)));
             }
