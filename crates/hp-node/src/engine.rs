@@ -55,8 +55,9 @@ pub struct Config {
     /// Tests only: run like a slower device (see `SimCpu`).
     pub sim_cpu: Option<SimCpu>,
     /// M4 §15.16: mint postage with the GPU beside the CPU, where the build has `hp-mint-gpu`
-    /// (feature `gpu-mint`) and the device has a GPU that passes its check. `hp-api` sets it;
-    /// tests leave it off, so that they do not depend on the machine's GPU.
+    /// (feature `gpu-mint`) and the device has a GPU that passes its check. `hp-api` sets it from
+    /// `NodeOptions::gpu_mint`; tests leave it off, so that they do not depend on the machine's
+    /// GPU. §15.19: a probe that did not finish turns it off for the install (`gpu_gate`).
     pub gpu_mint: bool,
     /// Tests only (M3 spec §10.7): stop dead at this persist point, as if the process were killed.
     #[cfg(feature = "crash-points")]
@@ -470,12 +471,20 @@ impl Engine {
             self.after_account();
         }
         // M4 §15.16: the GPU beside the CPU for postage, if there is one that passes its check
-        // (off the engine thread: the shader is compiled there)
+        // (off the engine thread: the shader is compiled there). §15.19: behind the crash gate.
         #[cfg(feature = "gpu-mint")]
         if self.cfg.gpu_mint {
-            std::thread::spawn(|| match hp_mint_gpu::install() {
-                Some((name, rate)) => trace(format_args!("postage: GPU {name} beside the CPU, {:.0} M tries/s", rate / 1e6)),
-                None => trace(format_args!("postage: no usable GPU, CPU only")),
+            let dir = self.cfg.dir.clone();
+            std::thread::spawn(move || match crate::gpu_gate::before_probe(&dir, env!("CARGO_PKG_VERSION")) {
+                crate::gpu_gate::Gate::Probe => {
+                    let r = hp_mint_gpu::install();
+                    crate::gpu_gate::probe_done(&dir);
+                    match r {
+                        Some((name, rate)) => trace(format_args!("postage: GPU {name} beside the CPU, {:.0} M tries/s", rate / 1e6)),
+                        None => trace(format_args!("postage: no usable GPU, CPU only")),
+                    }
+                }
+                g => trace(format_args!("postage: GPU minting off by the crash gate ({g:?}), CPU only")),
             });
         }
         while let Some(first) = rx.blocking_recv() {
