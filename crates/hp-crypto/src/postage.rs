@@ -105,12 +105,79 @@ fn mint_helper() -> Option<std::sync::Arc<dyn MintHelper>> {
 /// sequence, `MintHelper::span` nonces at a time, taken from the same counter as the blocks. So
 /// the CPU threads and the helper share one search, each doing as much of it as it is fast, and
 /// the result is still the smallest hit.
+///
+/// M4 §15.19 (orch's review, finding 2): the search does not wait for the helper. The helper's
+/// thread is not joined. When the CPU threads are done, a range the helper still holds below the
+/// best hit is searched on the CPU, block by block, until the helper answers for it or the CPU
+/// has covered it; then the search ends, and a later answer of the helper's is discarded. A
+/// helper that hangs (a GPU driver) costs a search the CPU time of its one range at most.
 pub fn postage_mint_parallel(bundle_id: &[u8; 16], bits: u8, threads: usize) -> Result<[u8; 8], CryptoError> {
-    postage_mint_with(bundle_id, bits, threads, mint_helper().as_deref())
+    postage_mint_with(bundle_id, bits, threads, mint_helper())
+}
+
+/// One search's state shared with the helper's thread, which may outlive the search.
+struct Shared {
+    /// The next block of `MINT_BLOCK` nonces to hand out.
+    next: core::sync::atomic::AtomicU64,
+    /// The smallest hit known.
+    best: core::sync::atomic::AtomicU64,
+    lent: std::sync::Mutex<Lent>,
+}
+
+struct Lent {
+    /// The range the helper is searching now.
+    range: Option<(u64, u64)>,
+    /// The search has ended: the helper takes no more ranges, and an answer of its is discarded.
+    over: bool,
+}
+
+impl Shared {
+    fn lent(&self) -> std::sync::MutexGuard<'_, Lent> {
+        // nothing panics while holding it; a poisoned lock still holds the right state
+        self.lent.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The helper's thread: ranges from the shared counter until a hit, a failure, or the search's
+/// end. A range it fails on, or answers wrongly for, stays lent: the search covers it on the CPU.
+fn helped(h: &dyn MintHelper, s: &Shared, bundle_id: &[u8; 16], bits: u32) {
+    use core::sync::atomic::Ordering;
+    let span = h.span();
+    loop {
+        let (start, end) = {
+            let mut l = s.lent();
+            if l.over {
+                return;
+            }
+            let start = s.next.fetch_add(span / MINT_BLOCK, Ordering::Relaxed).saturating_mul(MINT_BLOCK);
+            if start >= s.best.load(Ordering::Relaxed) {
+                return;
+            }
+            let end = start.saturating_add(span);
+            l.range = Some((start, end));
+            (start, end)
+        };
+        let r = h.search(bundle_id, start, bits);
+        let mut l = s.lent();
+        if l.over || l.range != Some((start, end)) {
+            // the search went on without this answer
+            return;
+        }
+        match r {
+            Ok(None) => l.range = None,
+            Ok(Some(n)) if n >= start && n < end && postage_bits(bundle_id, &n.to_be_bytes()) >= bits => {
+                s.best.fetch_min(n, Ordering::Relaxed);
+                l.range = None;
+                return;
+            }
+            // wrong or broken: not asked again in this search
+            _ => return,
+        }
+    }
 }
 
 /// `postage_mint_parallel` with this helper (or none) instead of the installed one.
-pub fn postage_mint_with(bundle_id: &[u8; 16], bits: u8, threads: usize, helper: Option<&dyn MintHelper>) -> Result<[u8; 8], CryptoError> {
+pub fn postage_mint_with(bundle_id: &[u8; 16], bits: u8, threads: usize, helper: Option<std::sync::Arc<dyn MintHelper>>) -> Result<[u8; 8], CryptoError> {
     use core::sync::atomic::{AtomicU64, Ordering};
     if bits > POSTAGE_MAX_BITS {
         return Err(CryptoError::PostageBitsOutOfRange);
@@ -119,8 +186,13 @@ pub fn postage_mint_with(bundle_id: &[u8; 16], bits: u8, threads: usize, helper:
     if (threads <= 1 && helper.is_none()) || bits < 16 {
         return postage_mint(bundle_id, bits);
     }
-    let next = AtomicU64::new(0);
-    let best = AtomicU64::new(u64::MAX);
+    let shared = std::sync::Arc::new(Shared { next: AtomicU64::new(0), best: AtomicU64::new(u64::MAX), lent: std::sync::Mutex::new(Lent { range: None, over: false }) });
+    if let Some(h) = helper {
+        let (s, bid) = (shared.clone(), *bundle_id);
+        // not joined (see above); if it cannot be started, the CPU searches alone
+        let _ = std::thread::Builder::new().name("hp-mint-helper".into()).spawn(move || helped(&*h, &s, &bid, u32::from(bits)));
+    }
+    let (next, best) = (&shared.next, &shared.best);
     let id = lanes::prepare(bundle_id);
     let search = || {
         loop {
@@ -134,40 +206,50 @@ pub fn postage_mint_with(bundle_id: &[u8; 16], bits: u8, threads: usize, helper:
             }
         }
     };
-    let helped = |h: &dyn MintHelper| {
-        let span = h.span();
-        loop {
-            let start = next.fetch_add(span / MINT_BLOCK, Ordering::Relaxed).saturating_mul(MINT_BLOCK);
-            if start >= best.load(Ordering::Relaxed) {
-                return;
-            }
-            let end = start.saturating_add(span);
-            match h.search(bundle_id, start, u32::from(bits)) {
-                Ok(None) => {}
-                Ok(Some(n)) if n >= start && n < end && postage_bits(bundle_id, &n.to_be_bytes()) >= u32::from(bits) => {
-                    best.fetch_min(n, Ordering::Relaxed);
-                    return;
-                }
-                _ => {
-                    // the helper is wrong or broken: this range on the CPU, and no more of it
-                    if let Some(n) = lanes::first_hit(&id, start, end, u32::from(bits)) {
-                        best.fetch_min(n, Ordering::Relaxed);
-                        return;
-                    }
-                    return search();
-                }
-            }
-        }
-    };
     std::thread::scope(|s| {
-        if let Some(h) = helper {
-            s.spawn(move || helped(h));
-        }
         for _ in 1..threads.max(1) {
             s.spawn(search);
         }
         search();
     });
+    // the helper's range in flight, if it lies below the best hit: on the CPU, unless the helper
+    // answers for it first
+    loop {
+        let (start, end) = {
+            let mut l = shared.lent();
+            match l.range {
+                Some((a, b)) if a < best.load(Ordering::Relaxed) => (a, b),
+                _ => {
+                    l.over = true;
+                    break;
+                }
+            }
+        };
+        let steal = AtomicU64::new(start / MINT_BLOCK);
+        let take = || {
+            loop {
+                let b = steal.fetch_add(1, Ordering::Relaxed).saturating_mul(MINT_BLOCK);
+                if b >= end || b >= best.load(Ordering::Relaxed) || shared.lent().range != Some((start, end)) {
+                    return;
+                }
+                if let Some(n) = lanes::first_hit(&id, b, b.saturating_add(MINT_BLOCK).min(end), u32::from(bits)) {
+                    best.fetch_min(n, Ordering::Relaxed);
+                    return;
+                }
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..threads.max(1) {
+                s.spawn(take);
+            }
+            take();
+        });
+        // covered here, or answered by the helper: either way no longer the helper's
+        let mut l = shared.lent();
+        if l.range == Some((start, end)) {
+            l.range = None;
+        }
+    }
     // checked with the crate, as in `postage_mint`
     let nonce = best.load(Ordering::Relaxed).to_be_bytes();
     if postage_bits(bundle_id, &nonce) >= u32::from(bits) { Ok(nonce) } else { Ok(mint_reference(bundle_id, bits)) }
@@ -375,8 +457,8 @@ mod tests {
             let want = postage_mint(&id, 17).unwrap();
             for lie in 0..3 {
                 for (threads, span) in [(1, 1u64 << 12), (1, 1 << 15), (3, 1 << 14), (4, 1 << 18)] {
-                    let h = Fake { span, lie, calls: Default::default() };
-                    assert_eq!(postage_mint_with(&id, 17, threads, Some(&h)).unwrap(), want, "id {k} lie {lie} threads {threads} span {span}");
+                    let h = std::sync::Arc::new(Fake { span, lie, calls: Default::default() });
+                    assert_eq!(postage_mint_with(&id, 17, threads, Some(h.clone())).unwrap(), want, "id {k} lie {lie} threads {threads} span {span}");
                     let calls = h.calls.load(core::sync::atomic::Ordering::Relaxed);
                     if lie == 0 {
                         used += calls;
@@ -386,13 +468,43 @@ mod tests {
                 }
             }
             // below 16 bits, and with a span that is not a power of two, the helper is not used
-            let h = Fake { span: 1 << 12, lie: 2, calls: Default::default() };
-            assert_eq!(postage_mint_with(&id, 12, 4, Some(&h)).unwrap(), postage_mint(&id, 12).unwrap());
-            let h = Fake { span: 5000, lie: 2, calls: Default::default() };
-            assert_eq!(postage_mint_with(&id, 17, 2, Some(&h)).unwrap(), want);
+            let h = std::sync::Arc::new(Fake { span: 1 << 12, lie: 2, calls: Default::default() });
+            assert_eq!(postage_mint_with(&id, 12, 4, Some(h.clone())).unwrap(), postage_mint(&id, 12).unwrap());
+            let h = std::sync::Arc::new(Fake { span: 5000, lie: 2, calls: Default::default() });
+            assert_eq!(postage_mint_with(&id, 17, 2, Some(h.clone())).unwrap(), want);
             assert_eq!(h.calls.load(core::sync::atomic::Ordering::Relaxed), 0);
         }
         assert!(used > 0, "the helper took part in the search");
+    }
+
+    /// M4 §15.19 (orch's review, finding 2): a helper that does not answer (a hung GPU driver) does
+    /// not hold up the search, and the result is still the sequential search's: the range it holds
+    /// is searched on the CPU.
+    #[test]
+    fn a_helper_that_hangs_does_not_hold_up_the_search() {
+        struct Hung {
+            asked: core::sync::atomic::AtomicU64,
+        }
+        impl MintHelper for Hung {
+            fn span(&self) -> u64 {
+                1 << 14
+            }
+            fn search(&self, _: &[u8; 16], _: u64, _: u32) -> Result<Option<u64>, MintHelperFailed> {
+                self.asked.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                Ok(None)
+            }
+        }
+        for k in 0u8..4 {
+            let id: [u8; 16] = core::array::from_fn(|i| k.wrapping_mul(71) ^ (i as u8).wrapping_mul(13) ^ 0x3c);
+            let want = postage_mint(&id, 17).unwrap();
+            let h = std::sync::Arc::new(Hung { asked: Default::default() });
+            let t = std::time::Instant::now();
+            assert_eq!(postage_mint_with(&id, 17, 2, Some(h.clone())).unwrap(), want, "id {k}");
+            let took = t.elapsed();
+            assert!(took < std::time::Duration::from_secs(15), "id {k}: the search did not wait for the helper ({took:?})");
+            assert!(h.asked.load(core::sync::atomic::Ordering::Relaxed) <= 1, "one range, then no more");
+        }
     }
 
     fn xorshift(x: &mut u64) -> u64 {
