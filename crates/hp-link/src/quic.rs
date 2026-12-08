@@ -66,6 +66,15 @@ impl std::fmt::Display for LinkError {
 const SEND_WINDOW_MARGIN: u64 = 8 * 1024;
 const SEND_WINDOW_MIN: u64 = 16 * 1024;
 
+/// M4 §15.18 (stand-in 2026-12-08; provisional for orch): QUIC's congestion window on a new
+/// connection, 40 packets instead of quinn's 10 (an implementation constant, not HLD §17). A
+/// first contact sends each side's identity as one burst of about 41 bundle frames (about 44 KB),
+/// and the other side can use none of it before the end has arrived. From 12 KB, slow start took
+/// two to three round trips for it; now it is one flight. quinn still paces the window over the
+/// round trip and shrinks it on loss as before. RFC 9002 §7.2 recommends ten packets; this is a
+/// deliberate departure from that recommendation, for orch to confirm.
+const INITIAL_WINDOW: u64 = 40 * QUIC_MTU as u64;
+
 /// Bidirectional streams a peer may open on an internet link: the frame stream and up to 16
 /// relayed circuits (M4 §4.6). LAN links allow only the frame stream (M3).
 const INTERNET_BIDI_STREAMS: u32 = 17;
@@ -87,6 +96,9 @@ fn transport_with(bidi: u32) -> Arc<quinn::TransportConfig> {
     t.max_concurrent_bidi_streams(bidi.into());
     t.max_concurrent_uni_streams(0u32.into());
     t.datagram_receive_buffer_size(None);
+    let mut cubic = quinn::congestion::CubicConfig::default();
+    cubic.initial_window(INITIAL_WINDOW);
+    t.congestion_controller_factory(Arc::new(cubic));
     Arc::new(t)
 }
 
