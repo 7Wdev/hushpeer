@@ -1440,3 +1440,57 @@ Orch's conditions on §15.15–§15.16 (listed in §15.18), the review of the st
 - **The search no longer joins the helper (`hp-crypto` `postage_mint_with`).** Before, a mint whose CPU threads had found the nonce still waited for the helper's call in flight, up to its 3 s timeout. Now the helper's thread is not joined. When the CPU threads are done, a range that the helper still holds below the best hit is searched on the CPU, block by block with all threads, until the helper answers for it or the CPU has covered it. Then the search ends, and any later answer from the helper is discarded. Every block below the smallest hit is still searched to its end (by the CPU, or by the helper when it answers in time), so the result is still the sequential search's. A helper that fails, or answers wrongly, leaves its range to the CPU and is not asked again in that search. Before, its thread then became one more CPU thread beside `threads`; now it ends. `postage_mint_with` now takes the helper as an `Arc` (its thread may outlive the search). New test `a_helper_that_hangs_does_not_hold_up_the_search`: a helper that sleeps for 30 s; the mint returns at once with the sequential nonce.
 - **Every GPU call has a deadline (`hp-mint-gpu`).** GPU calls are made on the GPU's own thread, one at a time; a caller waits for the answer at most `CALL_TIMEOUT` (3 s), its time in the queue included. A call that misses its deadline, or fails, gives the GPU up for the process: every later call fails at once, without reaching the GPU, and an installed helper uninstalls itself (`set_mint_helper(None)`). A call dequeued after the GPU was given up fails without running: this is the re-check of `broken` after the lock that orch asked for (the lock is now the GPU thread's queue). The probe's own calls go through the same thread and deadline. What runs on the probe's thread before that (adapter, device, shader compilation) has no deadline, but nothing waits for it: no helper is installed until it returns. Unit test `a_hung_gpu_costs_a_search_its_deadline_and_is_given_up`.
 - **Measured on this PC (RTX 5090 Laptop, `spikes/gpu-mint`, 41 stamps at 22 bits):** the GPU with one CPU thread 0.029–0.033 s, with four 0.032–0.034 s (before this change: 0.030–0.034 s and 0.035–0.036 s); the same nonces as the CPU alone.
+
+**Review fix 3: an anchor's holds for its clients, apart from the relay store (§6.1, §6.3; `hp-route`, `hp-net`, `hp-node`).** Required before M4 acceptance (orch's decision on finding 3).
+- **Two store kinds for an anchor's holds (`hp-route` `store.rs`).**
+  - `StoreKind::Anchor(client)`: a bundle on one of a client's served tags. Within `ANCHOR_HOLD_QUOTA` (256 KB) per client, evicted lowest first by the relay store's key (spec §10.2).
+  - `StoreKind::Reserved(tag)`: a bundle on a reserved invite tag (a request for a cached invite). Within `INVITE_TAG_QUOTA` (128 KB) per tag, with N7's eviction (postage bits, then age), separate from the client's quota, as HLD §7.4 says ("contact requests can never displace held messages").
+  - Neither counts against the relay quota, so relay pressure evicts neither. `Stores::within` checks both quotas.
+- **Case D only.** `decide` gives an anchor's hold no case but D: never L, G, R or F. The oracle (`hp-sim`) hands it only to its recipient, never sprays it.
+- **Which client.** `Input::SetServedTags` now takes `Vec<Served { tag, client }>`. `hp-net`'s `NetEvent::ServedTags` gives each served tag's client as an opaque key: the first 8 bytes of the client's node key. Its `Debug` prints only the count.
+- **Bundles move with the tags.** When the served or reserved tags change, each held foreign bundle moves to where it now belongs:
+  - a relay copy on a newly served tag goes into the client's holds;
+  - a hold on a newly reserved tag goes onto the tag's own quota, and back when the tag is no longer reserved;
+  - a hold whose tag is no longer served (the hold ran out, or the client unregistered) becomes an ordinary relay copy.
+  - One that does not fit where it belongs stays where it was.
+- **Persistence unchanged.** Holds are persisted as relay copies, so the store format does not change. A restart restores them as relay copies until the clients register again (the anchor's served tags are in memory, as its invite cache is).
+- **A hold is freed once the client has it.** Before, case D gave the client one of the bundle's copies and the anchor kept the rest. Request fragments are never acknowledged, so a reserved tag stayed full of delivered requests for up to 72 h, and new requests were refused while the inviter was online.
+  - Now a hold handed to its client by case D is removed and kept aside until the client's next summary lists it, through M4's deferred delete, as L, F and R already are.
+  - If that summary does not list it, the hold comes back and is offered again.
+  - That first summary may have been built before the bundle arrived. So if a later summary on the link lists a hold that came back this way, the hold is freed.
+- **The anchor sends its holds no faster than the client's token bucket takes them.** On return, a burst of holds was mostly refused by the client's bucket (64 at once, then 2 a second on S frames, 8 on M). A refused copy waited for the client's next summary, whose Bloom filter can seem to list it (about 1 %); the router test below lost 6 of 340 that way. Three changes:
+  - The router keeps the peer's bucket as far as it can tell it: the same burst and rate, full when the link comes up, one token per bundle sent. It sends an anchor's hold only when the peer has a token. The hold waits in its queue, and other bundles are not held back. `hp-sim` serves no tags, so A1 is unchanged.
+  - A copy that the peer names in `Refused` comes back at once, in every deferred case, not at the peer's next summary.
+  - A router sends the refusals it has not yet named before a summary, so the sender has them first.
+- **On return, the client's held messages go before held requests.** Case D's order (contact step 4 and the plan) puts reserved-tag holds after the others; within each, the order is unchanged (priority, then arrival). A request's sender sets its priority, so 240 junk bundles could otherwise go first, taking up to 2 minutes of the client's bucket on S frames.
+- **Router tests** (`hp-route/tests/router.rs`):
+  - `an_anchors_holds_are_apart_from_the_relay_store_and_go_by_case_d_only`: two clients; one's holds stay within its quota while the other's are untouched; a flood fills the relay store and evicts no hold; a carrier takes relay copies by R and no hold; the client gets its holds by D.
+  - `held_bundles_move_with_the_served_and_reserved_tags`: relay → client → reserved tag → client → relay, with no rewrite of the persisted store.
+  - `ten_thousand_junk_requests_leave_an_offline_inviters_held_messages_alone` (acceptance 5, the anchor's part, at the real quotas): below.
+  - Updated: the tests that serve tags (now with a client), and the reserved-tag quota test, whose unreserved tag now counts against the client's quota.
+- **Acceptance 5, the anchor's part.** 10 000 junk requests of 13 bundles each (130 000 bundles at the minimum postage) reach the anchor of an offline inviter, on its reserved invite tag. They arrive from the internet, so the bound is the quota, not the anchor's token buckets.
+  - The tag holds 240 bundles (128 KB).
+  - The inviter's 100 held ordinary messages are all kept, and the relay store stays empty.
+  - When the inviter returns, all 340 holds reach it by case D in 139 s, which is its bucket's pace (64, then 2 a second). Its bucket refuses none, and the anchor frees each hold once a summary lists it.
+  - A requester's re-send that arrives while the inviter is online is held whole and handed over within 9 s, with no refusal.
+- **Not covered yet: acceptance 5 end to end** (the inviter's side in a sim with full engines). The inviter's side, a mutual-contact request in the Known lane, escalation and protected mode, is covered by `hp-identity` unit tests. A full-engine test needs two things the engine does not have:
+  - a way to inject junk requests: a full engine mints 22-bit postage per bundle and Argon2id work per request, so 10 000 are out of reach;
+  - an event for protected mode: the engine does not report `InviteFlood`.
+  - Proposal, for orch to decide: a sim-only junk input for `hp-netsim` (feature `sim`), and `InviteFlood` reported to the app.
+- **Known limits.**
+  - An interest-filter false positive on another peer's link makes the anchor hand that peer a hold by case D; the peer keeps it as a relay copy, and its summary frees the anchor's. The bundle survives, carried on by that peer.
+  - The anchor's capacity over all clients is not bounded here: `ANCHOR_HOLD_QUOTA` per client, and `INVITE_TAG_QUOTA` per reserved tag, whose number per client is bounded by `CacheBundle`'s quota.
+
+**A held bundle goes to the session when its tag becomes this device's (`hp-route`; found by the fix-3 gate).** `hp-node`'s `a_reusable_invite_serves_a_second_opener` (two nodes on the LAN, then a third) failed in 1 of 2 runs on the commit before fix 3 and in 2 of 5 untraced runs with fix 3. The timeout came either at the first opener's request or at the second's. It is a race, not fix 3:
+- The inviter publishes its invite's bundles when it creates the invite. A neighbour that has not yet opened the invite has no interest in their tag, so it takes them as an ordinary relay copy (spray).
+- When the neighbour then opens the invite, the tag becomes its own (`SetExtraTags`). Nothing handed the copies it already held to its session. Its summary listed them, so no peer offered them again, and its request was never sent.
+- **Now:** when this device's own tags gain a tag (extra tags, sources, a new epoch), each foreign bundle it holds on a new tag goes to the session, as on arrival (`take_newly_mine`, called from `tick`). An invite bundle on a shared tag (g) then stays held to be carried on, as on arrival. One on a private tag from a link that is not private is cloaked instead, as on arrival (§6.2).
+- Only tags that are new are scanned, so a bundle the session could not open is not offered to it again at every tag change.
+- Router test `a_held_bundle_goes_to_the_session_when_its_tag_becomes_this_devices`. The two-node test then passed 12 of 12 times.
+
+**Orch's acceptance item 4 (third joiner through one reusable link): fixed by review fix 3.** In orch's trace (`docs/reviews/traces/item4-third-joiner.txt`):
+- A's acceptance for D reached R, D's anchor.
+- R handed its one copy to another peer by a carry case. That peer had no link to D.
+- When the copy came back, R refused it as a duplicate, since it had released it within `SUMMARY_RELEASED_S`. So D never got it.
+
+Fix 3 holds a client's bundles at its anchor and sends them by case D only. With fix 3 the test passed in full (B, C and D joined in 14.9, 13.5 and 15.7 s; after revocation, E fetched nothing and A saw no request). Its `#[ignore]` is removed.
