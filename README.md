@@ -30,7 +30,7 @@ Most messengers still depend on company-owned servers to store your account, loo
 
 ---
 
-*Current Progress:* M4 / M12
+*Current Progress:* M4c / M12
 
 ## How Hushpeer Connects (One Unified Peer Mesh)
 
