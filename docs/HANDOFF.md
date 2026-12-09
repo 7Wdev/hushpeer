@@ -13,7 +13,10 @@ Last updated: 2026-12-09 (implementor, owner session: orch's list, steps 1–8, 
   - Q3: drop the `unsafe` x86 multiply if it doesn't cost much speed;
   - Q4: HLink stays X-Wing only.
 - **Q3 measured on 2026-12-09:** the software multiply is 2–3.6× slower on the desktop, at most 1.2 ms per HQC operation, under 0.03 % of a first contact. By the owner's rule the intrinsic is dropped (spec §7).
-- **Next for M4c:** the owner approves the spec as a whole, or orch's brief changes it. Then step 1, `hp-hqc`.
+- **Next for M4c:**
+  - orch reviews the draft and adds his recommendations to the owner's answers. His brief will reference the draft, not replace it;
+  - then the owner approves the spec as a whole;
+  - then step 1, `hp-hqc`. The stand-in posts on issue #1 before starting anything new (orch, 2026-12-09).
 - Orch has not briefed M4c; his brief overrides the draft. Nothing of M4c is built.
 - **The §15.18 first-contact table at IW 20** (seven conditions × 30, code of `434434e`) is posted on issue #1 (2026-12-09).
   - Two old-phone conditions now miss the joiner's target: old low-end on both sides, p50 5.10 s; old cautious, p50 5.78 s and p95 9.28 s. The inviter side also misses in the cautious condition.
@@ -23,7 +26,10 @@ Last updated: 2026-12-09 (implementor, owner session: orch's list, steps 1–8, 
     - the 23 commits since §15.18 did not slow first contact;
     - "old low-end on both sides" passes at IW 40 (4.64 s) and fails at IW 20 (5.10 s);
     - one unexplained stall of about 31 s: the cautious old condition at IW 40, 1 run in 420, no trace.
-  - The trade-off is orch's and the owner's. Not yet in the spec or the report.
+  - **Orch, 2026-12-09:**
+    - IW stays at 20, and the 5.10 s is an accepted miss. The table is in spec §15.22.
+    - Orch's implementor reproduces the stall with a trace after the phone benchmark.
+    - `docs/reports/M4.md` item 4 ("not re-run since IW 20") is now measured; the report is orch's to update.
 
 **Privacy cleanup (owner request, 2026-12-08, stand-in side session).** The repository and issue #1 are public. Two home network addresses, a home IPv6 prefix and two machine user names had been committed; they are now `x.x.x.x`, `x:x:x:x::`, `<user>` or `$env:LOCALAPPDATA` in the docs, the transcripts and `scripts/env.ps1`, and documentation or well-known addresses in the `hp-net` tests (`nat.rs`, `portmap.rs`; their tests pass). The git history still holds the old values; the owner decided not to rewrite it. Added: `tools/privacy-check.py` (public IP addresses, paths naming a user, private key blocks; prints places, never values), the hooks `.githooks/pre-commit` and `.githooks/commit-msg` (active in a clone after `git config core.hooksPath .githooks`; enabled on the friend's PC), and the CI workflow `.github/workflows/privacy.yml` (tree and pushed commits). The owner approved the privacy rule in `CLAUDE.md`'s hard rules; every clone should enable the hooks. The friend's PC now commits with the GitHub noreply email address.
 

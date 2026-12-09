@@ -1599,6 +1599,30 @@ The gate on 490764a had 5 failures: the three `acceptance` tests `offline_first_
 - `hp-link` tests 6 + 13 pass; clippy clean.
 - quinn still paces, and halves the window at the first loss.
 
+**The §15.18 first-contact table at IW 20, and IW 40 on the same code (stand-in, 2026-12-09; orch asked for it here).**
+- Harness: `latency_first_contact_through_a_single_use_invite` at the code of `434434e`, with §15.18's settings (internet paths, seed 1, 30 runs per condition, the same phone profiles).
+- IW 40 is a temporary local edit of `INITIAL_WINDOW` in a separate worktree, not committed.
+- Seconds, p50 / p95 / worst run; ✗ marks a missed target (joiner and inviter: p50 ≤ 5, p95 ≤ 8; knock: p50 ≤ 3):
+
+| Condition | Knock p50/p95, IW 40 → IW 20 | At the joiner, IW 40 | At the joiner, IW 20 | At the inviter, IW 40 | At the inviter, IW 20 |
+|---|---|---|---|---|---|
+| Flagship on both sides | 2.55/3.25 → 2.30/3.55 | 3.66 / 4.94 / 5.10 | 3.70 / 5.61 / 5.97 | 3.44 / 4.46 / 4.65 | 3.34 / 4.95 / 5.29 |
+| Budget 2022 as the joiner | 1.80/3.41 → 2.39/3.47 | 3.25 / 4.85 / 5.08 | 3.77 / 5.12 / 5.23 | 3.01 / 4.29 / 4.80 | 3.14 / 4.52 / 4.79 |
+| Budget 2022 on both sides | 1.99/3.38 → 2.30/3.57 | 3.69 / 5.45 / 5.52 | 4.08 / 5.37 / 5.41 | 3.15 / 4.75 / 5.01 | 3.48 / 4.61 / 4.99 |
+| Budget 2022, cautious, both sides | 2.29/3.32 → 2.29/3.59 | 3.80 / 5.32 / 5.75 | 4.10 / 5.08 / 5.48 | 3.42 / 4.77 / 5.17 | 3.51 / 4.62 / 4.63 |
+| Old low-end as the joiner | 1.82/3.64 → 2.17/3.29 | 4.07 / 5.18 / 6.08 | 4.53 / 5.71 / 5.93 | 3.72 / 4.81 / 5.71 | 3.97 / 5.16 / 5.51 |
+| Old low-end on both sides | 1.97/3.50 → 2.02/3.64 | 4.64 / 5.93 / 6.10 | 5.10 / 6.47 / 7.30 ✗ | 4.15 / 5.16 / 5.51 | 4.41 / 5.66 / 6.35 |
+| Old low-end, cautious, both sides | 2.32/3.62 → 2.30/3.41 | 5.30 / 8.91 / 32.48 ✗ | 5.78 / 9.28 / 10.73 ✗ | 4.79 / 8.33 / 32.10 ✗ | 5.19 / 8.19 / 9.85 ✗ |
+
+- **IW 20 alone costs 0.3–0.5 s at the joiner's p50** in six of seven conditions (flagship +0.04 s), and −0.1 to +0.4 s at the inviter. p95 moves both ways (−0.24 to +0.67 s); at n = 30 it is essentially the second-slowest run.
+- **The 23 commits between §15.18 (`671a612`) and `434434e` did not slow first contact.** At IW 40 the joiner's p50 is 3.25–4.64 s in the six passing conditions (§15.18: 3.43–4.69 s), and 5.30 s in the slowest (§15.18: 5.42 s).
+- **"Old low-end on both sides" passes at IW 40 (4.64 s) and misses at IW 20 (5.10 s).** **Orch, 2026-12-09:** IW stays at 20, and the 5.10 s is an accepted miss. The owner has accepted small p50 misses on slow phones, and IW 40's p95 behind a 16 KiB buffer is the larger risk for a messenger.
+  - The cautious old condition misses at both: joiner p50 5.30 → 5.78 s, p95 8.91 → 9.28 s.
+- **One stall, open.** Cautious old condition, IW 40, run 9: the link came up at 1.14 s, but the contact arrived at 32.48 s at the joiner and 32.10 s at the inviter.
+  - It is 1 run in 420 (210 at each IW); no other run exceeded 10.73 s.
+  - No trace was on, and the cause is unknown.
+  - Orch's implementor reproduces it with a trace after the phone benchmark (orch, 2026-12-09).
+
 ### 15.23 Review fixes 4 and 5 (2026-12-09; implementor)
 
 **Fix 4, the secret-type rule (`hp-node` `api.rs`, `hp-identity` `backup.rs`):**
