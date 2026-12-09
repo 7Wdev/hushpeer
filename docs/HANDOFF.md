@@ -2,7 +2,7 @@
 
 Composer update of 2026-12-02, integrated with `bdb138a`. Includes the correction for words inserted into numbers. Earlier milestones follow.
 
-Last updated: 2026-12-09 (implementor, owner session: orch's list, steps 1–8, done; steps 1–6 committed (last f6d09a5); steps 7 and 8 (spec §15.25, `docs/reports/M4.md`) uncommitted, handed to orch for review and commit; M4 waits for orch's acceptance). See "Implementor takeover, 2026-12-08" below.
+Last updated: 2026-12-09 (implementor, owner session: orch's list, steps 1–8, done and committed (last 434434e); orch's three gaps before acceptance all closed and passing (A1 on HEAD, WSL `hp-*` suite, three fuzz targets); report and HANDOFF edits uncommitted, for orch; M4 waits for orch's acceptance; what remains needs the owner: friend test Phase 2 and the phone benchmark). See "Implementor takeover, 2026-12-08" below.
 
 **M4c spec DRAFT, waiting for the owner's approval (stand-in, 2026-12-09, owner's request while orch was away).** `docs/spec/M4c-crypto.md`:
 - It adopts spike S7's design note §9 (option B: XWH = X-Wing + HQC v5.1.0 on the signed and invite prekeys, an HQC rekey every 30 epochs, SLH-DSA on the AIK), and decides each ⚑ item.
@@ -168,14 +168,21 @@ Orch's list for the implementor, in order:
 **Step 6 (2026-12-09): DONE, measured; committed by orch in f6d09a5.**
 - Under the UI profile (`"z"`, thin LTO) the minter is 30.6 ns/try against 21.3 at opt 3 (1.44× slower); without LTO the final crate's level doesn't matter (21.0).
 - `#[inline(never)]` on `first_hit` and `words` doesn't help under `"z"`, and doubles the cost at opt 3 with thin LTO (47 ns); not applied (it was a temporary edit, reverted).
-- **Open, for orch and the owner:** a profile change in the app crates (final crates at opt 3, or `lto = false`). Not the implementor's to make (UI crates).
+- **Owner decision (via orch, 2026-12-09):** the app build profile (z + thin LTO) is decided at the UI milestone, with binary sizes measured then. Not an M4 item.
 
-**Step 7 (2026-12-09): DONE; uncommitted.** Spec §15.25: `LINK_BINDING` without a version bump (bumps from the first public release); a GPU may return a valid later nonce; §9.2 item 8 amended (removal evidence = each remove call's `Ok` in the trace, the 2 h lease as backstop). Pointers added at §9.2 item 8, §15.13 and Decision 12. No code.
+**Step 7 (2026-12-09): DONE; committed by orch in 434434e.** Spec §15.25: `LINK_BINDING` without a version bump (bumps from the first public release); a GPU may return a valid later nonce; §9.2 item 8 amended (removal evidence = each remove call's `Ok` in the trace, the 2 h lease as backstop). Pointers added at §9.2 item 8, §15.13 and Decision 12. No code.
 
-**Step 8 (2026-12-09): DONE; uncommitted.** `docs/reports/M4.md`, failures and NOT MEASURED first:
+**Step 8 (2026-12-09): DONE; committed by orch in 434434e.** `docs/reports/M4.md`, failures and NOT MEASURED first:
 - not measured: any real cross-network run with the M4 build (friend test Phase 2); mobile data and CGNAT; the phone benchmark (the `hp-bench` Android build is ready); the §15.18 phone-profile latency table at IW 20; the app's z + thin-LTO profile (1.44× slower minting); WSL full suite since b6bf82d; the presence fuzz targets since C1;
 - includes the `hp-bench --m4-only` PC numbers, run 2026-12-09 for the report (relay PoW 41.8 s; tier 5 relay 48.6 MB/s wall; sim connect 0.29–1.16 s).
-- **Next:** orch reviews and commits steps 7–8, then decides M4's acceptance. Open for orch and the owner: the app profile change (ltoprobe); friend test Phase 2; the phone run of `hp-bench`; a cap on re-sends to a revoked reusable link (§15.7); the owner's firewall-rule cleanup (`docs/handoff/cleanup.md`).
+
+**Gaps before acceptance (orch, 2026-12-09), one at a time, watching memory:**
+1. **A1 re-run on 434434e: DONE, gates pass, identical to 2026-12-08** (`hp-sim a1 --seeds 1,2,3 --online 0,0.1,0.3 --mode all --acks both`, release): 98.2 % at 27.6–28.3 tx/msg (0 % online), 99.2 % at 28.5–29.4 (10 %), 99.5–99.6 % at 23.0–23.5 (30 %); 0 token refusals. Recorded in the report (uncommitted).
+2. **WSL full `hp-*` suite on 434434e: DONE, green.** A first attempt was stopped for low host memory; after the owner freed memory and a `wsl --shutdown` (orch's OK) it ran crate by crate (release, `-j 4`, hp-netsim `--test-threads 1`): 15 crates (all but `hp-bench`), 71 groups, 311 passed, 0 failed; the 15 `#[ignore]` tests not run. Script: the implementor's scratchpad `wsl-m4final.sh`.
+3. **Fuzz × 10 min in WSL on 434434e: DONE, no crash:** `presence_sealed` 388.7 M runs, `presence_plain` 247.7 M, `net_msg` 218.3 M; no new artifacts (scratchpad `wsl-fuzz-m4final.sh`).
+- Report updated: A1 section, regression, status line; the NOT MEASURED list loses the WSL and fuzz items and is renumbered (1–6 not measured, 20 items in all); the build-profile decision is recorded under item 5.
+
+- **Next:** orch reviews and commits the report and HANDOFF edits, then decides M4's acceptance. Open for the owner: friend test Phase 2; the phone run of `hp-bench`; a cap on re-sends to a revoked reusable link (§15.7); the owner's firewall-rule cleanup (`docs/handoff/cleanup.md`).
   - Design for step 2 (first messages) is ready: a `join_queue` table (migration 4); `SendText` on a joining inviter's conv (`conv_of(inviter)`) sends at once if the request is out, else queues; flush after `send_request`; an event at `OpenInvite` gives the UI the conv.
   - The inviter side needs no change: `hp-session` holds unopened ratchet envelopes (`held_envelope`).
 - Also built: `hp-bench` for Android (WSL, tree f01de31), in the implementor's scratchpad as `hp-bench-android`; the phone run waits for the owner.
