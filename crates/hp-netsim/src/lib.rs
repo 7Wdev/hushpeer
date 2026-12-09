@@ -28,5 +28,5 @@ pub mod net6;
 pub use dht::{SimDht, SimDhtStore};
 pub use factory::SimNetFactory;
 pub use harness::{SimNode, NODE_PORT};
-pub use net::{Filtering, HostId, Mapping, NatCfg, NatId, PathModel, SimSocket, World};
+pub use net::{Access, Filtering, HostId, Mapping, NatCfg, NatId, PathModel, Radio, SimSocket, World};
 pub use net6::{SimSocket6, World6};

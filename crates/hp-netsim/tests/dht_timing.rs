@@ -118,3 +118,46 @@ async fn untimed_operations_are_instant() {
     assert_eq!(b.get_peers([9; 20]).await.len(), 1);
     assert_eq!(t0.elapsed(), Duration::ZERO);
 }
+
+/// A host with an access link (M4 spec §15.29) adds its round trip per round of an operation,
+/// and an idle radio its promotion first; a host without one keeps the measured timing.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_access_link_adds_its_round_trips_and_its_radio_to_the_dht() {
+    use hp_netsim::{Access, PathModel, Radio};
+    let fixed = |ms: f64| OpTime { median_ms: ms, p95_ms: ms, tail_pct: 0.0, tail_ms: 0.0 };
+    let t = DhtTiming { bootstrap: fixed(1.0), put: fixed(1000.0), announce: fixed(1000.0), first: fixed(200.0), end_found: fixed(2000.0), end_empty: fixed(2000.0), miss_pct: 0.0 };
+    let world = World::new();
+    world.set_paths(Some(PathModel { seed: 5, delay_ms: (50, 50), jitter_ms: 0, loss_pct: 0.0, rate_kbps: None, queue_kb: 64 }));
+    let store = SimDhtStore::new(&world);
+    let (hp, hq) = (world.add_host(Ipv4Addr::new(203, 0, 113, 7), None), world.add_host(Ipv4Addr::new(203, 0, 113, 8), None));
+    // a 50 ms access delay: 100 ms more per round; the radio idles after 1 s and promotes in 300 ms
+    let radio = Radio { idle_after_ms: 1000, promote_ms: (300, 300), paging_ms: 0 };
+    world.set_access(hp, Some(Access { delay_ms: (50, 50), jitter_ms: 0, loss_pct: 0.0, up_kbps: 0, down_kbps: 0, queue_kb: 64, radio: Some(radio) }));
+    // the bootstrap promotes the radio (300 ms) and takes 6 rounds (600 ms) on top of its 1 ms
+    let phone = SimDht::new(&world, hp, 6881, &store).with_timing(t, 1);
+    let pc = SimDht::new(&world, hq, 6881, &store).with_timing(t, 2);
+    let t0 = Instant::now();
+    assert!(phone.bootstrapped().await);
+    let boot = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!((boot - 901.0).abs() < 2.0, "bootstrap {boot} ms");
+    // right after: the radio is up, so an announce is 1000 ms plus 7 rounds
+    let t1 = Instant::now();
+    phone.announce([1; 20], Some(1)).await.unwrap();
+    let ann = t1.elapsed().as_secs_f64() * 1000.0;
+    assert!((ann - 1700.0).abs() < 2.0, "announce {ann} ms");
+    // after 2 s idle: a lookup's first answer waits for the promotion and 2 rounds
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let t2 = Instant::now();
+    let first = Arc::new(Mutex::new(None));
+    let f = first.clone();
+    phone.get_peers_each([1; 20], move |_| {
+        f.lock().unwrap().get_or_insert(t2.elapsed().as_secs_f64() * 1000.0);
+    }).await;
+    let got = first.lock().unwrap().expect("found");
+    assert!((got - 700.0).abs() < 2.0, "first answer {got} ms");
+    // the host without an access link keeps the measured timing
+    let t3 = Instant::now();
+    pc.announce([2; 20], Some(1)).await.unwrap();
+    let ann = t3.elapsed().as_secs_f64() * 1000.0;
+    assert!((ann - 1000.0).abs() < 2.0, "announce without access {ann} ms");
+}

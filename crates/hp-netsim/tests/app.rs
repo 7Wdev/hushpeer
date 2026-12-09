@@ -11,7 +11,7 @@ use hp_crypto::test_rng::TestRng;
 use hp_node::api::{Command, ConvId, Event};
 use hp_node::power::{Clock, SimulatedPower, SystemClock};
 use hp_node::{start, CommandSender, Config, EventReceiver, InternetConfig, Platform, SimCpu};
-use hp_netsim::{Filtering, HostId, Mapping, NatCfg, SimDhtStore, SimNetFactory, World};
+use hp_netsim::{Access, Filtering, HostId, Mapping, NatCfg, SimDhtStore, SimNetFactory, World};
 use hp_platform::{DefaultLanInterfaces, InMemoryVault, NoAuth};
 
 pub struct App {
@@ -175,6 +175,42 @@ fn request_built(b: &mut App, secs: u64, what: &str) {
 pub fn behind(world: &World, m: Mapping, f: Filtering, public: Ipv4Addr) -> HostId {
     let nat = world.add_nat(NatCfg::new(m, f), public, None);
     world.add_host(Ipv4Addr::new(10, 0, 0, 2), Some(nat))
+}
+
+/// The NAT of a latency test's side (M4 spec §15.26, §15.29): side `a` is the inviter, or the
+/// contact that stays; side `b` the joiner, or the one that restarts. `HP_SIM_INVITER_NAT` (side
+/// `a`) and `HP_SIM_JOINER_NAT` (side `b`): `open` (a full cone, as through a port mapping),
+/// `symmetric` (address-and-port-dependent mapping and filtering, as many carriers' NATs), or
+/// unset: a port-restricted cone.
+fn nat_of(side: &str) -> (Mapping, Filtering) {
+    let var = if side == "a" { "HP_SIM_INVITER_NAT" } else { "HP_SIM_JOINER_NAT" };
+    match std::env::var(var).as_deref() {
+        Ok("open") => (Mapping::EndpointIndependent, Filtering::EndpointIndependent),
+        Ok("symmetric") => (Mapping::AddressPortDependent, Filtering::AddressPortDependent),
+        _ => (Mapping::EndpointIndependent, Filtering::AddressPortDependent),
+    }
+}
+
+/// `HP_SIM_ACCESS` (M4 spec §15.29): the access links of a latency test's sides, `PROFILE` for
+/// both or `a=PROFILE,b=PROFILE` (`wifi`, `lte`, `lte-weak`); a side not named has none. Relays
+/// never have one (a server in a data centre).
+fn access_of(side: &str) -> Option<Access> {
+    let v = std::env::var("HP_SIM_ACCESS").ok()?;
+    if !v.contains('=') {
+        return Access::named(v.trim());
+    }
+    v.split(',').find_map(|kv| {
+        let (k, p) = kv.split_once('=')?;
+        if k.trim() == side { Access::named(p.trim()) } else { None }
+    })
+}
+
+/// A latency test's side `side` behind its NAT (`nat_of`) with its access link (`access_of`).
+fn side_host(world: &World, side: &str, public: Ipv4Addr) -> HostId {
+    let (m, f) = nat_of(side);
+    let h = behind(world, m, f, public);
+    world.set_access(h, access_of(side));
+    h
 }
 
 /// The harness itself: two engines behind port-restricted NATs become contacts through a
@@ -624,13 +660,16 @@ fn report(what: &str, v: &[f64], target: &str) {
     // the conditions of the run (spec §15.14): path model, old phone and its side
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "-".into());
     let cond = format!(
-        "paths {} seed {}; old phone {} side {}; dht {}; inviter nat {}; open after {}",
+        "paths {} seed {}; old phone {} side {}; dht {}; inviter nat {}; joiner nat {}; access {}; relay {}; open after {}",
         env("HP_NETSIM_PATHS"),
         env("HP_NETSIM_SEED"),
         env("HP_SIM_OLD_PHONE"),
         env("HP_SIM_OLD_SIDE"),
         env("HP_NETSIM_DHT"),
         env("HP_SIM_INVITER_NAT"),
+        env("HP_SIM_JOINER_NAT"),
+        env("HP_SIM_ACCESS"),
+        env("HP_SIM_RELAY"),
         env("HP_SIM_OPEN_AFTER_S")
     );
     eprintln!("[latency] {what}: n={} p50 {:.2} s p95 {:.2} s min {:.2} max {:.2} (target {target}) [{cond}]; all: {:?}", v.len(), percentile(v, 0.5), percentile(v, 0.95), percentile(v, 0.0), percentile(v, 1.0), v.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>());
@@ -723,7 +762,8 @@ fn invite_open_delay(i: usize) -> Duration {
 /// pair per run, both behind port-restricted cone NATs, no relay: the single-use invite's knock.
 /// Times run from opening the link, which happens `invite_open_delay` after its creation.
 /// `HP_SIM_INVITER_NAT=open` puts the inviter behind a full-cone NAT instead, reachable from
-/// anywhere as through a router's port mapping (friend run 2, §15.26). `HP_SIM_RELAY=1` adds a
+/// anywhere as through a router's port mapping (friend run 2, §15.26); see `nat_of` and
+/// `access_of` for the other sides' NATs and access links (§15.29). `HP_SIM_RELAY=1` adds a
 /// public relay, at which both anchor before the invite is created (lever 1 of §15.26: what the
 /// anchors' paths do for a first contact today).
 #[test]
@@ -736,9 +776,8 @@ fn latency_first_contact_through_a_single_use_invite() {
     for i in 0..runs {
         let world = World::new();
         let store = SimDhtStore::new(&world);
-        let fa = if std::env::var("HP_SIM_INVITER_NAT").is_ok_and(|v| v == "open") { Filtering::EndpointIndependent } else { Filtering::AddressPortDependent };
-        let ha = behind(&world, Mapping::EndpointIndependent, fa, Ipv4Addr::new(192, 0, 2, 51));
-        let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 52));
+        let ha = side_host(&world, "a", Ipv4Addr::new(192, 0, 2, 51));
+        let hb = side_host(&world, "b", Ipv4Addr::new(192, 0, 2, 52));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _g = rt.enter();
         let relay = std::env::var("HP_SIM_RELAY").is_ok_and(|v| v == "1");
@@ -825,9 +864,8 @@ fn latency_first_contact_timeline() {
     for i in 0..8 {
         let world = World::new();
         let store = SimDhtStore::new(&world);
-        let fa = if std::env::var("HP_SIM_INVITER_NAT").is_ok_and(|v| v == "open") { Filtering::EndpointIndependent } else { Filtering::AddressPortDependent };
-        let ha = behind(&world, Mapping::EndpointIndependent, fa, Ipv4Addr::new(192, 0, 2, 63));
-        let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 64));
+        let ha = side_host(&world, "a", Ipv4Addr::new(192, 0, 2, 63));
+        let hb = side_host(&world, "b", Ipv4Addr::new(192, 0, 2, 64));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _g = rt.enter();
         let mut a = App::start(&format!("lft-a{i}"), &world, &store, ha, false, 1);
@@ -893,8 +931,8 @@ fn relink_runs(a: &mut App, mut b: App, runs: usize, what: &str, target: &str) {
 fn latency_relink_to_a_known_contact() {
     let world = World::new();
     let store = SimDhtStore::new(&world);
-    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 53));
-    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 54));
+    let ha = side_host(&world, "a", Ipv4Addr::new(192, 0, 2, 53));
+    let hb = side_host(&world, "b", Ipv4Addr::new(192, 0, 2, 54));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
     let mut a = App::start("lrl-a", &world, &store, ha, false, 1);
@@ -921,6 +959,8 @@ fn latency_relink_through_a_relay_behind_symmetric_nats() {
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 210), None);
     let ha = behind(&world, Mapping::AddressPortDependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 55));
     let hb = behind(&world, Mapping::AddressPortDependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 56));
+    world.set_access(ha, access_of("a"));
+    world.set_access(hb, access_of("b"));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
     let mut r = App::start("lt5-relay", &world, &store, hr, true, 9);
@@ -963,8 +1003,8 @@ fn latency_relink_through_a_relay_behind_symmetric_nats() {
 fn latency_relink_timeline() {
     let world = World::new();
     let store = SimDhtStore::new(&world);
-    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 57));
-    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 58));
+    let ha = side_host(&world, "a", Ipv4Addr::new(192, 0, 2, 57));
+    let hb = side_host(&world, "b", Ipv4Addr::new(192, 0, 2, 58));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
     let mut a = App::start("ltl-a", &world, &store, ha, false, 1);
@@ -977,7 +1017,9 @@ fn latency_relink_timeline() {
     a.wait(60, "contact at A", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     reachable(&mut a, &mut b);
     std::thread::sleep(Duration::from_secs(5));
-    timeline(&mut a, b, None, 4);
+    // `HP_LATENCY_RUNS`: more restarts than four, to catch a slow tail
+    let restarts = std::env::var("HP_LATENCY_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    timeline(&mut a, b, None, restarts);
 }
 
 /// Prints the timeline of B's and A's events (and the relay R's, if given) after each of
@@ -1029,8 +1071,8 @@ fn latency_relink_timeline_with_anchors() {
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 212), None);
-    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 61));
-    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 62));
+    let ha = side_host(&world, "a", Ipv4Addr::new(192, 0, 2, 61));
+    let hb = side_host(&world, "b", Ipv4Addr::new(192, 0, 2, 62));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
     let mut r = App::start("lta-relay", &world, &store, hr, true, 9);
@@ -1060,6 +1102,8 @@ fn latency_relink_timeline_tier5() {
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 213), None);
     let ha = behind(&world, Mapping::AddressPortDependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 63));
     let hb = behind(&world, Mapping::AddressPortDependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 64));
+    world.set_access(ha, access_of("a"));
+    world.set_access(hb, access_of("b"));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
     let mut r = App::start("ltt-relay", &world, &store, hr, true, 9);
@@ -1087,8 +1131,8 @@ fn latency_relink_with_anchors() {
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 211), None);
-    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 59));
-    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 60));
+    let ha = side_host(&world, "a", Ipv4Addr::new(192, 0, 2, 59));
+    let hb = side_host(&world, "b", Ipv4Addr::new(192, 0, 2, 60));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
     let mut r = App::start("lra-relay", &world, &store, hr, true, 9);

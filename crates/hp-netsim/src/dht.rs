@@ -111,6 +111,14 @@ impl OpTime {
     }
 }
 
+/// Round trips a timed DHT operation makes, for a host with an access link (M4 spec §15.29,
+/// assumed from the iterative lookup, not measured): the first answer after about 2 (a cached
+/// close node, then a closer one), a lookup's end after about 6, a store after its lookup and one
+/// more. Each round costs the host's own extra round trip.
+const ROUNDS_FIRST: u32 = 2;
+const ROUNDS_END: u32 = 6;
+const ROUNDS_STORE: u32 = 7;
+
 /// The DHT's timing (M4 spec §15.26).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DhtTiming {
@@ -195,13 +203,25 @@ impl SimDht {
         }
     }
 
-    /// This node's operations take `timing`, drawn from `seed`; its bootstrap starts now.
+    /// This node's operations take `timing`, drawn from `seed`; its bootstrap starts now. A host
+    /// with an access link adds its own round trips and radio (`World::dht_access`, §15.29).
     pub fn with_timing(mut self, timing: DhtTiming, seed: u64) -> Self {
         let mut x = seed ^ 0x5DEE_CE66_D1CE_4E5B;
         splitmix(&mut x);
         let boot = timing.bootstrap.draw(&mut x);
+        let (promo, rtt) = self.world.dht_access(self.host, boot);
+        let boot = boot + promo + rtt * ROUNDS_END;
         self.clock = Some(Arc::new(Clocked { timing, started: Instant::now(), boot, rng: Mutex::new(x) }));
         self
+    }
+
+    /// What this host's access link adds (§15.29): (promotion, round trip per round); zero
+    /// without timing or without an access link.
+    fn phone(&self, busy_for: Duration) -> (Duration, Duration) {
+        if self.clock.is_none() {
+            return (Duration::ZERO, Duration::ZERO);
+        }
+        self.world.dht_access(self.host, busy_for)
     }
 
     /// A duration of kind `op`, or zero without timing.
@@ -260,9 +280,11 @@ impl SimDht {
         let start = Instant::now();
         let miss = self.misses();
         let first = self.draw(|t| t.first);
+        let (promo, rtt) = self.phone(first);
+        let first = first + promo + rtt * ROUNDS_FIRST;
         self.wait(first).await;
         let v = if miss { Vec::new() } else { self.peers_now(ih) };
-        let end = if v.is_empty() { self.draw(|t| t.end_empty) } else { self.draw(|t| t.end_found) }.max(first);
+        let end = (if v.is_empty() { self.draw(|t| t.end_empty) } else { self.draw(|t| t.end_found) } + promo + rtt * ROUNDS_END).max(first);
         self.record(ih, &v);
         let given = v.clone();
         if !v.is_empty() {
@@ -290,11 +312,13 @@ impl SimDht {
         let start = Instant::now();
         let miss = self.misses();
         let first = self.draw(|t| t.first);
+        let (promo, rtt) = self.phone(first);
+        let first = first + promo + rtt * ROUNDS_FIRST;
         self.wait(first).await;
         if !miss && let Some(i) = get(self).filter(|i| accept(i)) {
             return Some(i);
         }
-        let end = self.draw(|t| t.end_empty).max(first);
+        let end = (self.draw(|t| t.end_empty) + promo + rtt * ROUNDS_END).max(first);
         tokio::time::sleep_until(start + end).await;
         if miss {
             return None;
@@ -334,7 +358,9 @@ impl DhtApi for SimDht {
             Some(p) => SocketAddrV4::new(*seen.ip(), p),
             None => seen,
         };
-        self.wait(self.draw(|t| t.announce)).await;
+        let d = self.draw(|t| t.announce);
+        let (promo, rtt) = self.phone(d);
+        self.wait(d + promo + rtt * ROUNDS_STORE).await;
         let mut s = self.lock();
         let v = s.peers.entry(ih).or_default();
         if !v.contains(&a) {
@@ -357,7 +383,9 @@ impl DhtApi for SimDht {
         if self.observed().is_none() {
             return Err(NetError::Dht("unreachable".into()));
         }
-        self.wait(self.draw(|t| t.put)).await;
+        let d = self.draw(|t| t.put);
+        let (promo, rtt) = self.phone(d);
+        self.wait(d + promo + rtt * ROUNDS_STORE).await;
         let mut s = self.lock();
         let key = (*item.key(), item.salt().unwrap_or_default().to_vec());
         let newer = s.mutable.get(&key).is_none_or(|(old, _)| item.seq() >= old.seq());

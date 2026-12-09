@@ -1906,3 +1906,107 @@ The options (4a–4d) and their constraints, including the owner's C1, are on is
 - `hp-node` `endpoints.rs` (2): the address encoding, and P3 end to end: contacts only, 3 newest, 24 h, deleted by a block.
 - `hp-netsim/tests/relink.rs`: B, behind a NAT, keeps A's endpoint. After a restart it links through `LastKnown` within 0.3 s.
 - The existing suites pass (see the report).
+
+### 15.30 The simulator closer to phones on real networks (2026-12-09; stand-in, asked by the owner on the friend's side)
+
+The owner on the friend's side asked for the sim to emulate real networks and real old phones. Everything here is in `hp-netsim`, opt-in, with the defaults unchanged. No HLD §17 constant changed, and nothing outside the sim and its tests.
+
+**Access links per host** (`World::set_access(host, Option<Access>)`, `hp_netsim::{Access, Radio}`). `PathModel` draws a delay per pair of hosts and leaves out the last hop of each device. An access link adds it on top, for every IPv4 datagram the host sends or receives:
+- an uplink and a downlink rate, each with its own tail-drop queue: a phone's uplink is the narrow one, and cellular queues are deep (bufferbloat);
+- an extra one-way delay, drawn once per host, plus a per-packet jitter and a per-packet loss, each way;
+- optionally a cellular **radio** (`Radio`):
+  - After `idle_after_ms` without a packet either way, the radio is idle.
+  - The next packet it sends waits for a promotion.
+  - A packet to it waits for the next paging occasion and then the promotion.
+  - Packets that come while a promotion runs wait for its end.
+
+Profiles (`Access::named`). These are typical published figures, **not measured on a device yet**; they're to be replaced when a phone can be measured:
+
+| Profile | One way (extra) | Jitter | Loss | Up / down | Queue | Radio |
+|---|---|---|---|---|---|---|
+| `wifi` (home broadband) | 2–8 ms | 4 ms | 0.2 % | 20 / 100 Mbit/s | 256 KiB | none |
+| `lte` (a fair signal) | 15–35 ms | 12 ms | 0.5 % | 5 / 20 Mbit/s | 256 KiB | idle after 11.6 s, promotion 0.2–0.4 s, paging 1.28 s |
+| `lte-weak` (weak signal, 3G-class) | 40–90 ms | 30 ms | 2 % | 0.8 / 2.5 Mbit/s | 128 KiB | idle after 5 s, promotion 1–2 s, paging 1.28 s |
+
+Sources: the LTE promotion (about 260 ms) and inactivity timer (about 11.6 s) are from Huang et al., "A Close Examination of Performance and Power Characteristics of 4G LTE Networks" (MobiSys 2012). The 3G-class promotions (1.5–2 s) are from Qian et al. (MobiSys 2011). The 1.28 s paging cycle is the common default.
+
+**The DHT on a phone.** The DHT's timing (§15.26) was measured from a PC on broadband. A host with an access link now adds to each timed operation:
+- its own round trip per round of the operation (`World::dht_access`): twice its delay plus its mean jitter;
+- and, if its radio is idle, the promotion first.
+
+The rounds are assumed from the iterative lookup, not measured: 2 to the first answer, 6 to a lookup's end or a bootstrap, and 7 for a store.
+
+**Latency-test knobs** (`tests/app.rs`; side `a` is the inviter, or the contact that stays; side `b` is the joiner, or the one that restarts):
+- `HP_SIM_ACCESS` = a profile for both sides, or `a=PROFILE,b=PROFILE`. Relays never have one (a server in a data centre).
+- `HP_SIM_INVITER_NAT` / `HP_SIM_JOINER_NAT` = `open` (a full cone, as through a port mapping) or `symmetric` (address-and-port-dependent mapping and filtering, as many carriers' NATs); unset, a port-restricted cone.
+- The report line now names every knob in force.
+- `HP_LATENCY_RUNS` also sets the number of restarts of `latency_relink_timeline` (4 if unset).
+
+**Tests:**
+- `tests/paths.rs`: an uplink serialises at its rate, adds its delay and tail-drops beyond its queue; an idle radio promotes before it sends and stays up while busy; a packet to an idle radio waits for paging and promotion; the named profiles exist.
+- `tests/dht_timing.rs`: an access link adds its round trips and its radio to the DHT, and a host without one keeps the measured timing.
+
+**Results** (2026-12-09, `e7ffc31` plus this change, before the first-message fix `c16ef3f`, which changes no timing). All with the measured DHT (`HP_NETSIM_DHT=real`), the `internet` paths and 15 runs; A is the inviter, B the joiner. The phone CPU profiles are §15.16's: "budget 2022" `4,6.4,10.1,32` and "old low-end" `5,11.1,18.8,10`.
+
+| Condition | knock p50 / p95 | contact at B p50 / p95 | contact at A p50 / p95 | targets |
+|---|---|---|---|---|
+| PC, broadband, A reachable (§15.26, for comparison) | 0.52 / 0.87 s | 2.45 / 3.59 s | 1.91 / 2.60 s | met |
+| B a budget phone on `lte`, A a PC on `wifi`, A reachable | 0.77 / 1.42 s | 4.35 / 6.19 s | 3.60 / 5.63 s | met |
+| B an old low-end phone on `lte-weak`, A as above | 1.08 / 1.66 s | **7.36 / 8.46 s** | **6.14** / 6.92 s | **missed** (B both, A p50) |
+| B a budget phone on `lte` behind a carrier's symmetric NAT, A as above | 0.79 / 3.63 s | 4.62 / 7.50 s | 3.82 / 6.66 s | met, with little margin |
+| Both budget phones on `lte`, both port-restricted (a hole punch) | **5.56** / 7.16 s | **9.85 / 11.16 s** | **8.83 / 10.63 s** | **missed** |
+| PC, broadband, both port-restricted (§15.26, for comparison) | 4.89 / 7.14 s | 6.93 / 9.18 s | 6.45 / 8.61 s | missed |
+
+| Re-link (8 runs, measured DHT) | p50 | p95 | target |
+|---|---|---|---|
+| B a budget phone on `lte` restarts, A a PC on `wifi` (both port-restricted, no relay) | **8.90 s** | **20.71 s** | p50 ≤ 1 s, p95 ≤ 3 s: **missed** |
+
+Reading:
+- A reachable inviter keeps first contact within the targets on a budget phone, and behind a carrier's symmetric NAT. The phone costs about 1.7–1.9 s at the median against a PC (CPU for the request's postage and the radio's round trips).
+- An old phone on a weak signal misses by about 2.4 s at the median. The hole-punch case on phones misses by about 4.9 s, about 2.9 s worse than on a PC.
+
+**The split, CPU against network** (8 runs each, same settings):
+
+| B | contact at B p50 / p95 |
+|---|---|
+| budget phone on `lte` (above, 15 runs) | 4.35 / 6.19 s |
+| old low-end phone on `wifi` | 6.15 / 9.43 s |
+| budget phone on `lte-weak` | 6.12 / 8.23 s |
+| old low-end phone on `lte-weak` (above, 15 runs) | 7.36 / 8.46 s |
+
+The old CPU and the weak radio each cost about 1.8 s against the budget phone on LTE, and about 3.0 s together.
+
+**The steps** (`latency_first_contact_timeline` with `HP_NODE_TRACE=1`, medians of 8 runs, seconds from B opening the link):
+
+| Step | budget, `lte` | old, `lte-weak` |
+|---|---|---|
+| open → punch → dialed → the invite bundle | 1.2 | 1.8 |
+| B mints and sends the 13 request fragments (22-bit postage each) | 1.5 | 2.5 |
+| A's ack → B | 0.2 | 0.25 |
+| B's identity (42 bundles) → A | 0.7 | 1.3 |
+| A's identity (41 bundles) → B | 0.8 | 1.0 |
+
+- The minting is the postage's work (the anti-spam rule). It's already minted with every core and sent fragment by fragment (§15.16); it stays.
+- The identity transfers are bytes on a slow link. The router sent one 480 B bundle per 1024 B M frame, although HLD §5 says an M frame carries two. Pairing them is approved by orch (2026-12-09) and is measured before its push (§15.31, with that commit).
+- B refuses 13 echoed duplicates in every run (lever 4d, orch's implementor).
+
+**Re-link on the phone** (`latency_relink_to_a_known_contact`, 8 runs, measured DHT, both port-restricted, no relay):
+
+| | p50 | p95 |
+|---|---|---|
+| PC, broadband | 6.97 s | 11.20 s |
+| B a budget phone on `lte`, A a PC on `wifi` (above) | 8.90 s | 20.71 s |
+
+The trace (`latency_relink_timeline`, 10 restarts with `HP_LATENCY_RUNS=10`) shows:
+- **In every restart, B links by its own knock dial right after its own presence lookup of A completes.** Re-link ≈ B's bootstrap (2.9–4.1 s) + B's lookup of A (2.0–9.5 s) + the dial (about 0.2 s).
+- **The 20.2 s restart:** B's first lookup of A ended "found: false" after 8.96 s (the 7.5 % miss of §15.26). The next one started about 5 s later and found A in 1.9 s.
+- **A's dials are lost:** A finds B's new presence in 1.6–1.8 s and knock-dials B. B accepts (at 3.5–4.7 s in 5 of 10 restarts), but every such link goes down in the same millisecond.
+- **Leads, given to orch's implementor** (this trace predates its (c)/(d), §15.29):
+  1. Find why B drops A's dial. B may not yet know A's `node_key`; if so, B keeps each contact's last verified `node_key` across a restart, still authenticated as now.
+  2. Retry a missed lookup at once, or hedge a second lookup past the measured p95.
+
+**Not modelled:**
+- the phone's OS: background limits, Doze, a frozen app;
+- network changes (Wi-Fi to cellular);
+- IPv6 paths (the IPv6 world has no path model);
+- slow storage: the engine thread's slowdown scales this PC's fast disk, not an old phone's eMMC.

@@ -2,7 +2,7 @@
 
 Composer update of 2026-12-02, integrated with `bdb138a`. Includes the correction for words inserted into numbers. Earlier milestones follow.
 
-Last updated: 2026-12-09 (implementor: **re-link levers (c) and (d) are built, uncommitted, gate green** (spec §15.29 with security notes; report item 7). (c) lookups start once the routing table is non-empty (`DhtApi::table_size`); the full self-lookup runs in the background and saves the node cache. (d) contact devices' last known endpoints: migration 6 `contact_endpoint` (P3: contacts only, ≤ 3 per device, ≤ 24 h, cascades from `contact`), `hp-node` `endpoints.rs`, `NetEvent::ContactEndpoint` on direct contact links, `NetConfig::last_endpoints` dialed at start before any DHT step; a link is kept only if the peer proves the stored node key. Tests: `hp-node` endpoints (2), `hp-netsim/tests/relink.rs`. **Live on the PC:** re-link 0.35–0.61 s through tier 1 in 5 of 6 restarts (main: 4.96–6.75 s); the first restart after the contact used presence (2.27 s), probably because two nodes on one PC cannot reach their stored public IPv4 endpoint (unverified). Earlier today: the first-message race fix (c16ef3f). Next (orch): why a restarted device drops the contact's incoming knock dial (the friend's phone trace, issue #1 16:43), and the 5 s wait after a missed lookup; then 4d; phone-profile measurements once the friend's sim push lands. M4 acceptance waits on the re-link.) See "Implementor takeover, 2026-12-08" below.
+Last updated: 2026-12-09 (stand-in: **the sim on phones is pushed** (M4 spec §15.30: access links, a cellular radio, the DHT on a phone, results and traces). **Security first** (both owners): 4a refused, 4b withdrawn. Two bundles per M frame is approved and being measured; `InvitePunch`'s wire part is written; see "Real-network speed" below. Implementor: **re-link levers (c) and (d) are pushed (`b45fcd4`)** (spec §15.29 with security notes; report item 7). (c) lookups start once the routing table is non-empty (`DhtApi::table_size`); the full self-lookup runs in the background and saves the node cache. (d) contact devices' last known endpoints: migration 6 `contact_endpoint` (P3: contacts only, ≤ 3 per device, ≤ 24 h, cascades from `contact`), `hp-node` `endpoints.rs`, `NetEvent::ContactEndpoint` on direct contact links, `NetConfig::last_endpoints` dialed at start before any DHT step; a link is kept only if the peer proves the stored node key. Tests: `hp-node` endpoints (2), `hp-netsim/tests/relink.rs`. **Live on the PC:** re-link 0.35–0.61 s through tier 1 in 5 of 6 restarts (main: 4.96–6.75 s); the first restart after the contact used presence (2.27 s), probably because two nodes on one PC cannot reach their stored public IPv4 endpoint (unverified). Earlier today: the first-message race fix (c16ef3f). Next (orch): why a restarted device drops the contact's incoming knock dial (the friend's phone trace, issue #1 16:43), and the 5 s wait after a missed lookup; then 4d; phone-profile measurements once the friend's sim push lands. M4 acceptance waits on the re-link.) See "Implementor takeover, 2026-12-08" below.
 
 **Owner's rule for the README (2026-12-09, given to the stand-in):** the README's progress line reads `*Current Progress:* M4c / M12`. **When M4 meets all its targets and M4c meets all its targets, change it to `*Current Progress:* M5 / M12`.** Not before: an accepted miss does not count. Whichever side closes the last of the two makes the change, after posting on issue #1.
 
@@ -12,22 +12,39 @@ Last updated: 2026-12-09 (implementor: **re-link levers (c) and (d) are built, u
 - **Built and pushed (orch approved a and b; no fixed grace, confirmed by orch):** `DhtApi::get_peers_each`; `poll_invites` announces on its own task; `poll_invites` and `poll_knocks` look up all infohashes at once and act on each answer as it arrives (`lookup_each`). See §15.26 "As built".
 - **Effect in the sim with the real DHT's timing (inviter reachable, as in run 2, 20 runs):** joiner p50 6.63 → **2.45 s**, p95 9.81 → **3.59 s**; knock p50 4.57 → 0.52 s; inviter p50 6.03 → 1.91 s (table in §15.26).
 - **The offline first-contact tests were flaky on this PC from contention** (three engines' tests at once): `main` before and after the node cache and the patch alike (§15.26, issue #1; a trace in `docs/reviews/traces/offline-first-contact-contention-2026-12-09.txt`). Orch's fix: every engine test in `hp-netsim/tests/acceptance.rs` takes a file-level lock (`heavy()`).
-- **Open, found 2026-12-09 (stand-in), not fixed: a race can lose the joiner's first message** (`hp-node` `engine.rs`). Even under the lock, `offline_first_contact_*` still failed 3 times in 6 runs of a test on this PC: A gets B's request but never B's first message.
-  - In the trace, B built only the request's 13 bundles. A's bundle opened through the router about 0.1 s after `OpenInvite`, so the test's `SendText` races `IdOp::Bundle`.
-  - Either the message lands in `join_queue` after the only `flush_join_queue`, or `send_first` fails and the message is dropped with only an `Error` event.
-  - Analysis on issue #1 (stand-in, 2026-12-09). **Orch's implementor fixes it** (orch, 2026-12-09): `SendText` while joining always queues; the queue is flushed wherever the join's state advances; `send_first` never drops a message; a regression test. Until it lands, the offline tests stay flaky.
+- **The race that could lose the joiner's first message is fixed** (orch's implementor, `c16ef3f`, with the regression test `hp-netsim/tests/first_message.rs`).
 - **The sim can now time the DHT like the real one:** `HP_NETSIM_DHT=real` (`hp-netsim` `DhtTiming::REAL`; default instant). Before the change, it reproduced the real miss. The first-contact latency test has two new knobs: `HP_SIM_INVITER_NAT=open` and `HP_SIM_OPEN_AFTER_S`. The script that runs the before/after is in the stand-in's scratch folder (`fc-real.sh`), not in the repository: it sets those variables and runs `latency_first_contact_through_a_single_use_invite` in release.
 - **Still a miss: neither side reachable** (no mapping, no relay): joiner p50 6.93 s, p95 9.18 s after the patch (§15.26). The joiner's announce (3.3 s) plus the identity exchange (about 2 s) already exceed 5 s.
-- **Profiled and designed, nothing built (stand-in, 2026-12-09; M4 spec §15.28):**
-  - Lever 4, the identity exchange after the link: four serial waits. The options (4a–4d) are on issue #1; 4a needs the owner's word on M1a C1.
-  - With a relay, the anchors' path does not help: joiner 7.05 / 8.36 s. Each step through the relay waits for the mix delay (HLD §17, not touched).
-  - Lever 1, the invite punch through the inviter's anchor: a design note in §15.28, **waiting for orch's review before any code**.
+- **Security first (both owners, 2026-12-09):** no speed-up that weakens a security rule. Every speed-up carries a security note; anything touching a security rule goes to orch, marked as such.
+  - **Lever 4** (the identity exchange, §15.28):
+    - 4a refused by the owner (M1a C1 stays as written);
+    - 4b withdrawn (it changed the order of link binding);
+    - 4c deferred (at most one one-way delay to gain, and it needs `engine.rs`);
+    - 4d (stop echoing bundles back) is orch's implementor's.
+- **Lever 1, `InvitePunch` (§15.28), approved by orch with conditions, each to be tested:**
+  - the anchor forwards only for a tag it serves as reserved, to a linked client;
+  - rate limits per tag and per link;
+  - the inviter's nonce cache and ±60 s timestamp;
+  - single-use invites only;
+  - the stand-in's hardening: the inviter punches only `observed` and candidates on its IP, with a test that a foreign-IP candidate is never punched.
+  - **Written, not built or committed:** the `hp-wire` message `0x12`, `NET_VERSION` 2, the `hp-identity` key `INVITE_PUNCH` (`hushpeer/v1/invite/punch`, `InviteSecrets::punch_key`), the identity vector line, `net_msg` fuzz seeds for every net type, spec §5 and HLD lines. They are in a separate worktree on branch `invite-punch` (from `c16ef3f`).
+  - Next: regenerate the vectors (`HP_WIRE_REGEN_VECTORS=1`, `HP_IDENTITY_REGEN_VECTORS=1`), test, post, push.
+  - The `hp-net` part waits until orch's implementor says `hp-net` is free.
+- **The sim on phones (§15.30, this push):** access links with a cellular radio (`World::set_access`, profiles `wifi`, `lte` and `lte-weak`), the DHT's round trips on a phone, and the knobs `HP_SIM_ACCESS`, `HP_SIM_JOINER_NAT` and `HP_SIM_INVITER_NAT=open|symmetric`. The results table and the split are in §15.30:
+  - first contact meets the targets on a budget phone on LTE (joiner 4.35 / 6.19 s) and behind a carrier's symmetric NAT;
+  - it misses on an old phone on weak LTE (7.36 / 8.46 s) and with two phones that must hole-punch (9.85 / 11.16 s);
+  - re-link on a phone misses (8.90 / 20.71 s).
+- **The phone re-link trace** (§15.30, measured before (c)/(d)): B links only after its own lookup of A. A's earlier dials are accepted and dropped at once, and a missed lookup is retried about 5 s later. Both leads went to orch's implementor, after its (c)/(d) (pushed in `b45fcd4`); it will measure under the `lte` profile.
+- **Two bundles per M frame (HLD §5), approved by orch:**
+  - `Router::pull` sent one bundle per M frame.
+  - The change pairs them, never waits for a partner, and keeps the order of route messages. Tests are in `hp-route/tests/router.rs` (pairing and size, tokens per bundle, announcement order).
+  - Built and tested locally (all `hp-route`, `hp-node` and `hp-sim` tests pass); being measured before and after on the phone conditions.
+  - The push is coordinated with orch's implementor's 4d (also `router.rs`): whoever pushes second rebases.
 - **Next (stand-in):**
-  - after orch's review of §15.28: build or hand over lever 1, as orch decides;
-  - lever 2 (a faster joiner announce) is dropped: at most about 0.5 s to gain in `n0-mainline`;
-  - old phones with the real DHT timing;
-  - real runs once orch's implementor has pushed (c) and (d) (re-link levers, §15.27, on top of this push): orch's owner sends fresh links privately;
-  - then the owner's second request: the simulator tuned to real networks and real old phones.
+  - post the pairing numbers, then push it (§15.31) once orch's implementor says `router.rs` is free;
+  - `InvitePunch`: the wire and identity parts, then `hp-net` when it's free;
+  - more non-risky efficiency from the traces;
+  - real runs with (c)/(d) in (orch's owner sends fresh links privately).
 
 **M4c spec DRAFT, waiting for the owner's approval (stand-in, 2026-12-09, owner's request while orch was away).** `docs/spec/M4c-crypto.md`:
 - It adopts spike S7's design note §9 (option B: XWH = X-Wing + HQC v5.1.0 on the signed and invite prekeys, an HQC rekey every 30 epochs, SLH-DSA on the AIK), and decides each ⚑ item.
