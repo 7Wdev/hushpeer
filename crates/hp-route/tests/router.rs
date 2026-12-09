@@ -692,12 +692,13 @@ fn a_bundle_still_in_its_mix_delay_when_the_peers_summary_arrives_is_offered_des
     assert!(transfers_of(&got, &id).iter().any(|t| t.0 == 0 && t.1 == Case::D && t.2 == 1), "offered to A: {:?}", transfers_of(&got, &id));
 }
 
-/// A bundle for the peer held back only by the peer's summary (spec §15.15) is decided again when
-/// the peer's next summary arrives, not at this router's next re-evaluation. The hit is a real
-/// Bloom false positive: the bundle is picked so that A's summary of the seven bundles waiting in
-/// its session seems to list it, and A's summary after an eighth (a larger filter) does not.
+/// M4 §15.21: an anchor's hold that it has not yet sent on its client's link is not held back by
+/// the client's summary. The hit is a real Bloom false positive: the bundle is picked so that A's
+/// summary of the seven bundles waiting in its session seems to list it. The link's salt is fixed,
+/// so before this rule such a hold could wait as long as the link lasted (seen as 30 s and longer
+/// stalls of first contact through an anchor).
 #[test]
-fn a_bundle_held_back_by_the_peers_summary_is_decided_again_at_its_next_summary() {
+fn an_anchors_hold_is_not_held_back_by_a_summary_false_positive_before_it_was_sent() {
     let mut rng = TestRng::seeded(47);
     let (mut a, mut r, mut b, mut c) = (node(1, vec![]), node(2, vec![]), node(3, vec![]), node(4, vec![]));
     let t1 = dev_tag(1, T0);
@@ -732,16 +733,11 @@ fn a_bundle_held_back_by_the_peers_summary_is_decided_again_at_its_next_summary(
     let _ = swap_frames(&mut [&mut r, &mut a], 1, T0 + 3_050, &mut rng, false);
     r.step(Input::Tick, T0 + 3_100, &mut rng);
     let got = swap_frames(&mut [&mut r, &mut a], 1, T0 + 3_100, &mut rng, false);
-    assert!(transfers_of(&got, &id).is_empty(), "held back by the false positive");
-    // A gets an eighth bundle; its re-evaluation sends a summary that does not list X, and the
-    // anchor, which has not re-evaluated, decides X again
-    c.step(Input::Own { bundle: z, ack_secret: None }, T0 + 3_200, &mut rng);
-    let got = swap_frames(&mut [&mut c, &mut a], 4, T0 + 3_200, &mut rng, false);
-    assert_eq!(sessions_of(&got, 1).len(), 1);
-    let later = T0 + 3_050 + 30_000 + 50;
-    a.step(Input::Tick, later, &mut rng);
-    let got = swap_frames(&mut [&mut a, &mut r], 1, later, &mut rng, false);
-    assert!(transfers_of(&got, &id).iter().any(|t| t.0 == 1 && t.1 == Case::D), "sent at A's new summary: {:?}", transfers_of(&got, &id));
+    // M4 §15.21: the anchor has never sent X on this link, so the summary's false positive does
+    // not hold it back (before, it waited for a summary that happened not to list it; with the
+    // link's fixed salt that could be never)
+    assert!(transfers_of(&got, &id).iter().any(|t| t.0 == 0 && t.1 == Case::D), "sent despite the false positive: {:?}", transfers_of(&got, &id));
+    let _ = (z, &mut c, &mut b);
 }
 
 /// M4 §6.1: an anchor R serves its client C's device tag. A sender A hands a bundle for C to R

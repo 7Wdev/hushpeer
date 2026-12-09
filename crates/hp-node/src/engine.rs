@@ -1438,6 +1438,7 @@ impl Engine {
                 if r.is_err() {
                     return err(&self.ev, Some(id), ErrorKind::Storage, "joining");
                 }
+                let _ = self.ev.send(Event::JoinStarted { conv: ConvId(conv_of(&inv.account_id)) });
                 // M4 §15.16: the invite's bundle is sought now (anchors, the inviter's knock link
                 // and, for a single-use invite, the DHT), not at the next 2-s round of the tick
                 live.net_tags_now = true;
@@ -1493,7 +1494,27 @@ impl Engine {
                 let _ = self.ev.send(Event::Blocked { conv, blocked: false });
             }
             Command::SendText { conv, text, reply_to, preview } => {
-                let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                let Some(peer) = live.peer_of(&conv.0) else {
+                    // M4 §15.21: a first message to an inviter whose join is under way
+                    if text.is_empty() {
+                        return err(&self.ev, Some(id), ErrorKind::Invalid, "empty text");
+                    }
+                    match live.joining_inviter(&conv.0) {
+                        Some((inviter, state)) if state >= 2 => {
+                            if !live.send_first(&inviter, ctype::TEXT, text.into_bytes(), now, rng) {
+                                err(&self.ev, Some(id), ErrorKind::Storage, "first message");
+                            }
+                        }
+                        Some((inviter, _)) => {
+                            let r = live.store.transaction(|tx, _| Ok(tx.execute("INSERT INTO join_queue (inviter_account, content_type, payload, created_ms) VALUES (?1, ?2, ?3, ?4)", params![&inviter[..], i64::from(ctype::TEXT), text.as_bytes(), now as i64])?));
+                            if r.is_err() {
+                                err(&self.ev, Some(id), ErrorKind::Storage, "join queue");
+                            }
+                        }
+                        None => err(&self.ev, Some(id), ErrorKind::NotFound, "conversation"),
+                    }
+                    return;
+                };
                 if text.is_empty() {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "empty text");
                 }
@@ -2625,6 +2646,9 @@ impl Live {
         let Ok(mut s) = hp_session::state::decode(state) else { return };
         s.peer_account = *requester;
         self.dev.insert_session(s);
+        // M4 §15.21: the joiner's first messages that arrived before this session open now
+        let held = self.dev.retry_held_now(now, rng);
+        self.pending_session(held, now);
         let _ = self.store.transaction(|tx, _| {
             tx.execute("INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, ?3)", params![&requester[..], &reply[..], (now + 7 * 86_400_000) as i64])?;
             Ok(())
@@ -2762,6 +2786,9 @@ impl Live {
                             if let Ok(mut s) = hp_session::state::decode(&state) {
                                 s.peer_account = requester_id;
                                 self.dev.insert_session(s);
+                                // M4 §15.21: first messages that came before the request open now
+                                let held = self.dev.retry_held_now(now, rng);
+                                self.pending_session(held, now);
                             }
                             let _ = self.store.transaction(|tx, _| {
                                 tx.execute("INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, ?3)", params![&requester_id[..], &reply[..], (now + 7 * 86_400_000) as i64])?;
@@ -2816,6 +2843,10 @@ impl Live {
                         tx.execute("INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, ?3)", params![&acc, &sec.invite_tag[..], (now + 7 * 86_400_000) as i64])?;
                         Ok(())
                     });
+                    // M4 §15.21: the first messages go right after the request, in its session
+                    if let Ok(inviter) = <[u8; 32]>::try_from(acc.as_slice()) {
+                        self.flush_join_queue(&inviter, now, rng);
+                    }
                     return true;
                 }
                 false
@@ -2865,6 +2896,44 @@ impl Live {
 
     /// The joiner's request (M1a §6.4–§6.6): a real setup in invite mode, sent as fragments to the
     /// invite tag.
+    /// M4 §15.21: the inviter of a join under way whose conversation is `conv`, with the join's
+    /// state (1 waiting for the bundle, 2 request sent, 3 acknowledged).
+    fn joining_inviter(&self, conv: &[u8; 16]) -> Option<([u8; 32], i64)> {
+        let rows: Vec<(Vec<u8>, i64)> = self.store.conn().prepare("SELECT inviter_account, state FROM joining WHERE state < 4").and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect())).unwrap_or_default();
+        rows.into_iter().find_map(|(a, s)| <[u8; 32]>::try_from(a.as_slice()).ok().filter(|a| conv_of(a) == *conv).map(|a| (a, s)))
+    }
+
+    /// M4 §15.21: sends the first messages queued for `inviter` in the session the request just
+    /// made, in order, and empties the queue.
+    fn flush_join_queue(&mut self, inviter: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
+        let rows: Vec<(i64, i64, Vec<u8>)> = self.store.conn().prepare("SELECT seq, content_type, payload FROM join_queue WHERE inviter_account = ?1 ORDER BY seq").and_then(|mut st| st.query_map([&inviter[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect())).unwrap_or_default();
+        for (seq, ct, payload) in rows {
+            let Ok(ct) = u8::try_from(ct) else { continue };
+            if self.send_first(inviter, ct, payload, now, rng) {
+                let _ = self.store.transaction(|tx, _| Ok(tx.execute("DELETE FROM join_queue WHERE seq = ?1", [seq])?));
+            }
+        }
+    }
+
+    /// M4 §15.21: a first message in the session the request made. Its rows are addressed to the
+    /// inviter's `contact_route` tag (the invite tag, set when the request went), as the request's
+    /// are: the inviter is not yet a contact here, so `address` knows no tag for it, and the rows
+    /// would wait unbuilt until the identity exchange. Returns whether it was sent.
+    fn send_first(&mut self, inviter: &[u8; 32], ct: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> bool {
+        let tag: Option<[u8; 8]> = self.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&inviter[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
+        let Some(tag) = tag else { return false };
+        let first = self.out.len();
+        if self.send_obj(inviter, ct, payload, now, rng).is_none() {
+            return false;
+        }
+        for r in &mut self.out[first..] {
+            if r.tag0.is_none() {
+                r.tag0 = Some(tag);
+            }
+        }
+        true
+    }
+
     fn send_request(&mut self, link: &Invite, b: &hp_wire::InviteBundle, reply: [u8; 8], now: u64, rng: &mut dyn CryptoRng) {
         let sec = InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret()));
         let reusable = link.kind == InviteKind::Reusable;

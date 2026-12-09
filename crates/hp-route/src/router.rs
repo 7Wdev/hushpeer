@@ -224,6 +224,11 @@ struct Link {
     /// that did not list them. That summary may have been built before they arrived; a later one
     /// that lists them frees them.
     anchor_back: BTreeSet<[u8; 16]>,
+    /// M4 §15.21: an anchor's holds sent on this link at least once. Until then the peer's
+    /// summary does not hold a hold back: its Bloom salt is fixed for the link, so a false positive
+    /// for a hold that came before the link would last as long as the link, and the client would
+    /// never get it.
+    anchor_sent: BTreeSet<[u8; 16]>,
     last_reeval: u64,
     last_reach: u64,
     reach_sent: Option<BitFilter>,
@@ -1175,6 +1180,7 @@ impl Router {
             peer_tokens_milli: u64::from(self.p.token_burst) * 1000,
             peer_tokens_at: now_ms,
             anchor_back: BTreeSet::new(),
+            anchor_sent: BTreeSet::new(),
             last_reeval: now_ms,
             last_reach: 0,
             reach_sent: None,
@@ -1916,6 +1922,9 @@ impl Router {
         // At most one duplicate, as (d'). Carried and sprayed bundles keep the bound (no extra
         // duplicates among carriers).
         let in_summary = in_summary && !(self.p.m3_dprime && h.from != From::Own && for_peer && h.eligible_at_ms > k.peer.summary_ms);
+        // M4 §15.21: an anchor's hold not yet sent on this link is not held back by the summary
+        // (see `anchor_sent`); at most one duplicate, which the client refuses
+        let in_summary = in_summary && !(matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_)) && for_peer && !k.anchor_sent.contains(id));
         // contact step 4 (`d_only`) sends before the summary vector; once a summary has arrived it
         // is read there too (M4 latency pass, `m4_step4_reads_summary`)
         if in_summary && (!d_only || self.p.m4_step4_reads_summary) {
@@ -2217,8 +2226,12 @@ impl Router {
         let case = self.decide(id, h, link, d_only)?;
         let cloaked_copy = (self.cloaked.contains(id) && self.private_links.contains(&link)).then(|| h.clone());
         let focus = if case == Case::F { self.focus_info(h, link) } else { None };
+        let anchored_hold = matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_));
         if let Some(k) = self.links.get_mut(&link) {
             k.sent_since.insert(*id, self.now_ms);
+            if anchored_hold {
+                k.anchor_sent.insert(*id);
+            }
         }
         let frame = self.links.get(&link)?.frame;
         let mut b = h.bundle.clone();

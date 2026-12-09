@@ -7,7 +7,7 @@ use crate::error::StoreError;
 use crate::Result;
 
 /// Migrations of the main database, in order; migration `i + 1` is `MAIN[i]`.
-const MAIN: &[&str] = &[include_str!("sql/main_v1.sql"), include_str!("sql/main_v2.sql"), include_str!("sql/main_v3.sql")];
+const MAIN: &[&str] = &[include_str!("sql/main_v1.sql"), include_str!("sql/main_v2.sql"), include_str!("sql/main_v3.sql"), include_str!("sql/main_v4.sql")];
 /// Migrations of the relay store.
 const RELAY: &[&str] = &[include_str!("sql/relay_v1.sql")];
 

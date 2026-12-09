@@ -1524,3 +1524,25 @@ The gate on 490764a had 5 failures: the three `acceptance` tests `offline_first_
 - `hp-route` 36/36.
 - clippy `-D warnings` clean on `hp-route`, `hp-node`, `hp-net`, `hp-netsim`.
 - The full gate and the item-4 test 5×: see HANDOFF.
+
+### 15.21 First messages, and a summary false positive that stalled an anchor's holds (2026-12-09; implementor)
+
+**First messages (HLD §5.3 "optionally its first messages, already encrypted in the new session"; M1a §6.7: "ordinary ratchet messages after the setup").**
+- `Event::JoinStarted { conv }` (additive, `hp-api` unchanged otherwise): sent when an invite is opened; `conv` is the inviter's conversation.
+- **Joiner:** `SendText` to that conversation before the contact exists is a first message.
+  - Before the request is sent (the join waits for the bundle), it is queued in `join_queue` (store migration 4: `main_v4.sql`; bodies under SQLCipher like `message.body`).
+  - After the request, it is sent at once.
+  - The queue is flushed right after `send_request`, in the request's session.
+  - **Addressing:** first-message rows carry the inviter's `contact_route` tag (the invite tag), as the request's rows do. The inviter is not yet a contact, so `address` knows no tag for it, and the rows would otherwise wait unbuilt until the identity exchange: a joiner that went offline meanwhile would take its first message with it.
+- **Inviter:** the messages arrive before any session opens them and are held by `hp-session` (§6.5).
+  - New `Device::retry_held_now`, called when the engine inserts a session from outside `deliver`: at acceptance of a reusable request (`adopt_session`), and for a single-use request's provisional acceptance.
+  - So a reusable request's first messages appear only once it is accepted (HLD §5.3 "first messages stay hidden until accepted").
+- **Acceptance item 3, complete:** `offline_first_contact_*` (reusable, single use, a different relay).
+  - Right after opening the link, B writes a first message, which is queued while the bundle is fetched; B goes offline.
+  - A, back, must show it **while B is still away**. Then B returns and gets A's reply.
+
+**A stall in fix 3's holds (`hp-route`):**
+- With the first message added, A's held request took about 30 s in some runs (once more than 120 s) instead of about 1 s.
+- **Cause:** a Bloom false positive in the client's summary holds a hold back. The link's salt is fixed, so for a hold that came before the link (every hold a returning client collects), the false positive does not clear with time. The earlier rules ((d), (d′)) exempt only bundles that arrived after the summary.
+- **Fix:** per link, `anchor_sent` records the anchor's holds sent on it at least once. Until a hold has been sent once on a link, the peer's summary does not hold it back (at most one duplicate, which the client refuses). After that, the summary confirms it as before.
+- The router test that pinned the old behaviour, a hold held back by a false positive until a later summary, now asserts the new rule: `an_anchors_hold_is_not_held_back_by_a_summary_false_positive_before_it_was_sent`.

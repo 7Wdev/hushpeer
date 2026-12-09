@@ -318,6 +318,15 @@ impl Device {
         self.add_session(s);
     }
 
+    /// Tries the held envelopes (§6.5) again, after a session was inserted from outside a
+    /// `deliver` (M4 §15.21: an inviter's session made at acceptance opens the joiner's first
+    /// messages that arrived before it). Returns the events, as `deliver` does.
+    pub fn retry_held_now(&mut self, now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
+        let mut ev = Vec::new();
+        self.retry_held(now_ms, rng, &mut ev, 0);
+        ev
+    }
+
     /// An acknowledgement (`DmBody::Ack`, M1a §6.7–§6.8) in session `sid`: the inviter's answer to
     /// an accepted request. Returns the envelope.
     pub fn send_ack(&mut self, sid: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Option<[u8; ENVELOPE_LEN]>, SessionError> {

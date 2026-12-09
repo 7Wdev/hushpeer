@@ -187,6 +187,10 @@ pub enum Event {
     InviteCreated { id: i64, link: String },
     ContactRequest { id: RequestId, display_name: String },
     ContactAdded { conv: ConvId, display_name: String },
+    /// M4 §15.21: an invite was opened; `conv` is the inviter's conversation. Messages sent to it
+    /// before the contact exists are first messages: queued until the request goes, then sent in
+    /// the new session right after it (HLD §5.3). The inviter sees them once it accepts.
+    JoinStarted { conv: ConvId },
     /// M4 §6.4: the account of `conv` was blocked (its sessions are gone and this device's
     /// address keys rotate) or unblocked (talking again needs a new invite).
     Blocked { conv: ConvId, blocked: bool },

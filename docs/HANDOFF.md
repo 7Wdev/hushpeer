@@ -2,7 +2,7 @@
 
 Composer update of 2026-12-02, integrated with `bdb138a`. Includes the correction for words inserted into numbers. Earlier milestones follow.
 
-Last updated: 2026-12-09 (implementor, owner session: step 1 done, gate green with four fixes, spec §15.20; next, step 2, first messages). See "Implementor takeover, 2026-12-08" below.
+Last updated: 2026-12-09 (implementor, owner session: steps 1 and 2 done, gates green, specs §15.20 and §15.21; next, step 3, the Decision 14 bottleneck). See "Implementor takeover, 2026-12-08" below.
 
 **Privacy cleanup (owner request, 2026-12-08, stand-in side session).** The repository and issue #1 are public. Two home network addresses, a home IPv6 prefix and two machine user names had been committed; they are now `x.x.x.x`, `x:x:x:x::`, `<user>` or `$env:LOCALAPPDATA` in the docs, the transcripts and `scripts/env.ps1`, and documentation or well-known addresses in the `hp-net` tests (`nat.rs`, `portmap.rs`; their tests pass). The git history still holds the old values; the owner decided not to rewrite it. Added: `tools/privacy-check.py` (public IP addresses, paths naming a user, private key blocks; prints places, never values), the hooks `.githooks/pre-commit` and `.githooks/commit-msg` (active in a clone after `git config core.hooksPath .githooks`; enabled on the friend's PC), and the CI workflow `.github/workflows/privacy.yml` (tree and pushed commits). The owner approved the privacy rule in `CLAUDE.md`'s hard rules; every clone should enable the hooks. The friend's PC now commits with the GitHub noreply email address.
 
@@ -140,7 +140,14 @@ Orch's list for the implementor, in order:
   - Fix: an own bundle on a private tag goes on private (anchor) links only. The engine also marks each reusable invite's LAN-bundle tag private, in relay mode.
   - New router test `own_bundles_on_a_private_tag_go_to_the_anchors_only`.
 - **Runs:** item-3 3/3; app reusable-offline and tap pass; `hp-route` 36/36; clippy clean on `hp-route`, `hp-node`, `hp-net`, `hp-netsim`.
-- Steps 2–8: not started.
+**Step 2 (2026-12-09): DONE, gate GREEN (spec §15.21), handed to orch for commit.**
+- First messages: `Event::JoinStarted { conv }`; `join_queue` (migration 4); first-message rows addressed to the invite tag; the inviter's `Device::retry_held_now` after accepting.
+- Acceptance item 3 is complete: A shows B's first message while B is away. 3 × 3 runs pass, held request at A in 0.32–1.75 s.
+- Also a fix-3 stall: an anchor's hold was held back by a summary Bloom false positive, which lasts as long as the link (its salt is fixed). Holds now go out once per link before the summary can hold them back.
+- Gate: clippy clean; hp-route 36, hp-net, hp-session, hp-store, hp-identity, hp-api, hp-node (lib, two_nodes, crash), hp-netsim (acceptance 8/8, anchors, matrix, paths, tier3, tier5, app 10/10) all pass.
+
+**Next: step 3**, Decision 14's bottleneck: `PathModel` gets a rate and a 64 KB tail-drop queue (`HP_NETSIM_PATHS` `MIN-MAX,JITTER,LOSS,RATE_KBPS,QUEUE_KB`), then the first-contact latency harness at 3 % loss with IW 40 against IW 10 (a temporary local edit of `INITIAL_WINDOW`).
+- Steps 3–8: not started.
   - Design for step 2 (first messages) is ready: a `join_queue` table (migration 4); `SendText` on a joining inviter's conv (`conv_of(inviter)`) sends at once if the request is out, else queues; flush after `send_request`; an event at `OpenInvite` gives the UI the conv.
   - The inviter side needs no change: `hp-session` holds unopened ratchet envelopes (`held_envelope`).
 - Also built: `hp-bench` for Android (WSL, tree f01de31), in the implementor's scratchpad as `hp-bench-android`; the phone run waits for the owner.

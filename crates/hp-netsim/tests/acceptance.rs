@@ -213,9 +213,10 @@ fn registered(e: &Event) -> Option<()> {
 /// `different_relay`: A comes back unable to reach R1, so it anchors at R2 only; then R1 becomes
 /// reachable and A collects the request from it as a holder (`IH_held`), as HLD §7.4 describes.
 ///
-/// **Pending:** "B sends a request and a message" waits for first messages carried with a request
-/// (orch, 2026-12-08: the friend's AI adds them); then B queues a message before going offline,
-/// and A must show it on return.
+/// "B sends a request and a message": right after opening the link, before the bundle is in hand,
+/// B writes a first message into the inviter's conversation (`JoinStarted`). It is queued, then sent
+/// in the new session right after the request (M4 §15.21), held with the request, and shown at A
+/// once A has accepted.
 fn offline_first_contact(tag: &str, reusable: bool, different_relay: bool) {
     let world = World::new();
     let store = SimDhtStore::new(&world);
@@ -240,6 +241,8 @@ fn offline_first_contact(tag: &str, reusable: bool, different_relay: bool) {
     // B opens the link while A is away, sends its request, and leaves
     let t = Instant::now();
     b.tx.send(Command::OpenInvite { link });
+    let conv_a: ConvId = b.wait(30, "JoinStarted", |e| if let Event::JoinStarted { conv } = e { Some(*conv) } else { None });
+    b.tx.send(Command::SendText { conv: conv_a, text: "a first message from B".into(), reply_to: None, preview: None });
     request_built(&mut b, 90, "B's request (A's bundle in hand)");
     eprintln!("[item3 {tag}] B fetched A's bundle {:?} after opening the link", t.elapsed());
     std::thread::sleep(Duration::from_secs(10));
@@ -264,6 +267,9 @@ fn offline_first_contact(tag: &str, reusable: bool, different_relay: bool) {
         eprintln!("[item3 {tag}] A had B's held request {:?} after coming back", t.elapsed());
         a.tx.send(Command::AnswerRequest { id: req, accept: true });
     }
+    // HLD §16 M4: "A returns ... and receives both": B's first message, while B is still away
+    a.wait(120, "B's first message at A, B still away", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "a first message from B").then_some(()));
+    eprintln!("[item3 {tag}] A shows B's first message while B is away");
     std::thread::sleep(Duration::from_secs(if different_relay { 80 } else { 20 }));
     // B returns and receives the reply: the contact forms on both sides, then a message each way
     let mut b = App::reopen(b_saved);
