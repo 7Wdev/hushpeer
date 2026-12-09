@@ -66,14 +66,16 @@ impl std::fmt::Display for LinkError {
 const SEND_WINDOW_MARGIN: u64 = 8 * 1024;
 const SEND_WINDOW_MIN: u64 = 16 * 1024;
 
-/// M4 §15.18 (stand-in 2026-12-08; provisional for orch): QUIC's congestion window on a new
-/// connection, 40 packets instead of quinn's 10 (an implementation constant, not HLD §17). A
+/// M4 §15.18, §15.22 (Decision 14, amended by orch 2026-12-09): QUIC's congestion window on a
+/// new connection, 20 packets instead of quinn's 10 (an implementation constant, not HLD §17). A
 /// first contact sends each side's identity as one burst of about 41 bundle frames (about 44 KB),
-/// and the other side can use none of it before the end has arrived. From 12 KB, slow start took
-/// two to three round trips for it; now it is one flight. quinn still paces the window over the
-/// round trip and shrinks it on loss as before. RFC 9002 §7.2 recommends ten packets; this is a
-/// deliberate departure from that recommendation, for orch to confirm.
-const INITIAL_WINDOW: u64 = 40 * QUIC_MTU as u64;
+/// and the other side can use none of it before the end has arrived; from 12 KB, slow start took
+/// two to three round trips for it. 40 packets (one flight) was fastest behind a 64 KiB bottleneck
+/// queue but missed the p95 target behind a 16 KiB one (its burst overfilled the queue); 20 met
+/// the p95 behind both and kept most of the gain (§15.22). quinn still paces the window over the
+/// round trip and shrinks it on loss. RFC 9002 §7.2 recommends ten packets; this is a deliberate
+/// departure from that recommendation.
+const INITIAL_WINDOW: u64 = 20 * QUIC_MTU as u64;
 
 /// Bidirectional streams a peer may open on an internet link: the frame stream and up to 16
 /// relayed circuits (M4 §4.6). LAN links allow only the frame stream (M3).

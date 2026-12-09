@@ -1580,7 +1580,23 @@ The gate on 490764a had 5 failures: the three `acceptance` tests `offline_first_
 
   - IW 40 keeps the lower median (1.2 s less at the joiner).
   - **Its tail is worse:** p95 9.30 s against 7.93 s at the joiner, so the 8 s target is missed, and 7.41 s against 6.38 s at the inviter. A 40-packet burst (about 48 KB) overfills a 16 KiB queue, and the tail-dropped part costs loss-recovery round trips in some runs.
-  - Decision 14 stays (orch); this is the known downside.
+  - Decision 14 first stayed at IW 40 (orch); then IW 20 was measured.
+
+**IW 20 (orch, 2026-12-09), and Decision 14 amended: 40 → 20.** 1 Mbit/s, 3 % loss, 20 runs each. Contact at the joiner, p50 / p95 (max):
+
+| Queue | IW 10 | IW 20 | IW 40 |
+|---|---|---|---|
+| 64 KiB | 5.86 / 8.65 (10.45) | 5.22 / 6.05 (6.76) | 4.99 / 6.18 (7.04) |
+| 16 KiB | 5.63 / 7.93 (10.73) | 5.04 / 7.73 (7.84) | 4.40 / 9.30 (9.77) |
+
+- IW 20 meets the 8 s p95 behind both queues.
+- It keeps most of IW 40's median gain over IW 10 at 64 KiB (0.64 of 0.87 s) and about half at 16 KiB (0.59 of 1.23 s).
+- At 1 Mbit/s with 3 % loss its joiner p50 is 0.04–0.22 s over the 5 s target, a small miss the owner has accepted for slow conditions.
+- **Orch's decision:** robustness behind shallow buffers is worth more; `INITIAL_WINDOW` = 20 packets (`hp-link` `quic.rs`).
+- **Confirmation on the committed constant,** same conditions, joiner p50 / p95 / max (inviter p50 / p95):
+  - 64 KiB: 5.23 / 6.59 / 7.38 s (4.55 / 5.63 s);
+  - 16 KiB: 5.29 / 7.07 / 7.61 s (4.04 / 6.15 s).
+- `hp-link` tests 6 + 13 pass; clippy clean.
 - quinn still paces, and halves the window at the first loss.
 
 ### 15.23 Review fixes 4 and 5 (2026-12-09; implementor)
