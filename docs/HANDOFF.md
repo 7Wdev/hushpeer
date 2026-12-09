@@ -2,7 +2,7 @@
 
 Composer update of 2026-12-02, integrated with `bdb138a`. Includes the correction for words inserted into numbers. Earlier milestones follow.
 
-Last updated: 2026-12-09 (implementor, owner session: orch's list, steps 1–8, done and committed (last 434434e); orch's three gaps before acceptance all closed and passing (A1 on HEAD, WSL `hp-*` suite, three fuzz targets), committed by orch in 2bf38f4; the code side of M4 is complete (orch); the implementor stands by: what remains needs the owner, friend test Phase 2 and the phone benchmark; a cap on re-sends to a revoked link is decided by orch for the next milestone, open item 19). See "Implementor takeover, 2026-12-08" below.
+Last updated: 2026-12-09 (implementor, owner session: orch's list, steps 1–8, done and committed (last 434434e); orch's three gaps before acceptance all closed and passing (A1 on HEAD, WSL `hp-*` suite, three fuzz targets), committed by orch in 2bf38f4; the code side of M4 is complete (orch); M4 phone benchmark run 2026-12-09 (report uncommitted, for orch); the implementor stands by: what remains needs the owner, friend test Phase 2; a cap on re-sends to a revoked link is decided by orch for the next milestone, open item 19). See "Implementor takeover, 2026-12-08" below.
 
 **M4c spec DRAFT, waiting for the owner's approval (stand-in, 2026-12-09, owner's request while orch was away).** `docs/spec/M4c-crypto.md`:
 - It adopts spike S7's design note §9 (option B: XWH = X-Wing + HQC v5.1.0 on the signed and invite prekeys, an HQC rekey every 30 epochs, SLH-DSA on the AIK), and decides each ⚑ item.
@@ -204,10 +204,11 @@ Orch's list for the implementor, in order:
 - Report updated: A1 section, regression, status line; the NOT MEASURED list loses the WSL and fuzz items and is renumbered (1–6 not measured, 20 items in all); the build-profile decision is recorded under item 5.
 
 - Committed by orch in 2bf38f4. **The code side of M4 is complete (orch, 2026-12-09).**
-- **Next:** the implementor stands by. Open for the owner: friend test Phase 2; the phone run of `hp-bench`; the owner's firewall-rule cleanup (`docs/handoff/cleanup.md`).
+- **M4 phone benchmark: DONE (2026-12-09, orch's request, phone on USB).** `hp-bench --m4-only --no-gate`, built for Android at 48a0c70, on the S24 Ultra pinned to core 7 (`taskset 80`). Presence CPU costs 1.0–44.7 µs (0.67–1.13× the PC); relay identity PoW expected 63.9 s (31.2 ms per Argon2id try); tier-5 relay throughput 38.5 MB/s wall (PC 48.6). Sim connect times equal the PC's within one 250 ms engine tick. The binary was removed, and `/data/local/tmp` holds only files that predate the run. No network toggles. Numbers in the report, "Benchmarks" (uncommitted, for orch). Output in the implementor's scratchpad `bench-m4-phone.txt`.
+- **Next:** the implementor stands by. Open for the owner: friend test Phase 2; the owner's firewall-rule cleanup (`docs/handoff/cleanup.md`); the deferred M1 phone rows (open item 10) could be run while the phone is on USB, if orch asks.
   - Design for step 2 (first messages) is ready: a `join_queue` table (migration 4); `SendText` on a joining inviter's conv (`conv_of(inviter)`) sends at once if the request is out, else queues; flush after `send_request`; an event at `OpenInvite` gives the UI the conv.
   - The inviter side needs no change: `hp-session` holds unopened ratchet envelopes (`held_envelope`).
-- Also built: `hp-bench` for Android (WSL, tree f01de31), in the implementor's scratchpad as `hp-bench-android`; the phone run waits for the owner.
+- Also built: `hp-bench` for Android (WSL, rebuilt at 48a0c70), in the implementor's scratchpad as `hp-bench-android`; run on the phone 2026-12-09 (above).
 
 ## What this project is
 
