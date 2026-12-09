@@ -448,8 +448,12 @@ pub async fn start(cfg: NetConfig, links: ManagerHandle, events: mpsc::Unbounded
 
 /// Starts the node on any DHT and QUIC socket (production: `n0-mainline` and `HookSocket`;
 /// the simulator: its in-memory DHT and virtual sockets). `port`: the DHT socket's local port.
+/// `t0`: when the start began (Unix ms), the origin of `Ready::bootstrap_ms` and
+/// `Reflexive::ms`; 0 means now (the simulator's callers pass 0; before, those two stages then
+/// showed absolute times).
 #[allow(clippy::too_many_arguments)]
 pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSocket>, v6: Option<Ipv6Socket>, cfg: NetConfig, links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, t0: u64) -> Result<NetHandle, crate::NetError> {
+    let t0 = if t0 == 0 { now_ms() } else { t0 };
     let mut rng = hp_link::rng::OsRng;
     let id = NodeIdentity::generate(0, now_ms(), &hp_link::tls::provider(), &mut rng).map_err(|_| crate::NetError::Io("identity".into()))?;
     let node_key = *id.node_id();

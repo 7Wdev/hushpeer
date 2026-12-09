@@ -124,10 +124,13 @@ fn wait<T>(rx: &mut EventReceiver, secs: u64, what: &str, mut f: impl FnMut(&Eve
     panic!("timeout waiting for {what}");
 }
 
-/// The `cached` count of the node's `Ready` stage.
+/// The `cached` count of the node's `Ready` stage. Its `bootstrap_ms` must be a duration since the
+/// start, not a Unix time (the simulator's start passed `t0` = 0, and it showed about 1.8e12).
 fn ready_cached(e: &Event) -> Option<usize> {
     let Event::NetStage { stage } = e else { return None };
     let rest = stage.strip_prefix("Ready {")?;
+    let ms: u64 = rest.split("bootstrap_ms: ").nth(1)?.split(',').next()?.trim().parse().ok()?;
+    assert!(ms < 60_000, "bootstrap_ms is a duration, got {ms}");
     rest.split("cached: ").nth(1)?.trim_end_matches('}').trim().parse().ok()
 }
 
