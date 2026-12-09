@@ -3,7 +3,7 @@
 Date: 2026-11-30. Code: `spikes/quic-lan/` (one binary: `server`, `client`, `announce`, `browse`). Brief: `docs/briefs/M3-link-node-api.md`, step 0.
 
 Machines:
-- PC: Windows 11, wired, 10.0.0.38.
+- PC: Windows 11, wired, x.x.x.x.
 - Phone: Galaxy S25 Ultra on Wi-Fi, x.x.x.x, running the binary from `/data/local/tmp` through `adb shell` (adb over Wi-Fi).
 
 The phone was cleaned afterwards: no files left, no process running.
@@ -46,7 +46,7 @@ To show the negotiated group, the group is wrapped so that each use is recorded.
 
 ```
 CLIENT mode Env connected to x.x.x.x:4433 kx ["X25519MLKEM768 (client share)"] …
-SERVER connection from 10.0.0.38:58173 kx ["X25519MLKEM768 (server, peer share 1216 B)"] peer key 302a300506032b6570032100…
+SERVER connection from x.x.x.x:58173 kx ["X25519MLKEM768 (server, peer share 1216 B)"] peer key 302a300506032b6570032100…
 CLIENT handshake failed: aborted by peer: the cryptographic handshake failed: error 40: peer is incompatible: NoKxGroupsInCommon  kx tried ["X25519 (client share)"]
 ```
 
@@ -129,14 +129,14 @@ Setup: mdns-sd 0.13.11 announcing `n<random 16 hex>._hushpeer-s6._udp.local.` wi
 | Test | Result |
 |---|---|
 | Phone announces, PC browses | Found and resolved in 0.10 s, at x.x.x.x:4433 |
-| PC announces, phone browses | Found and resolved in 0.02 s, at 10.0.0.38:4433 (reported twice; the PC answers on more than one interface) |
+| PC announces, phone browses | Found and resolved in 0.02 s, at x.x.x.x:4433 (reported twice; the PC answers on more than one interface) |
 | Screen off (`mWakefulness=Dozing`), phone browses | Resolved in 0.06 s |
 | Screen off, phone announces | Resolved by the PC in 0.06 s |
 
 **Caveats for the spec:**
 - An `adb shell` process is not an app. A real app must hold `WifiManager.MulticastLock` to receive multicast. The app shell (M3 runs `hp-cli`; the app comes later) needs a platform hook in `hp-platform`.
 - adb over Wi-Fi keeps the Wi-Fi radio partly awake, so the dozing result may be better than a real untethered phone in deep doze.
-- `enable_addr_auto()` announces on every interface. On the PC that includes ZeroTier (192.168.191.44) and the WSL switch (172.28.144.1), so the service is visible on those networks too. The spec should restrict announcements to the LAN interfaces the node routes on.
+- `enable_addr_auto()` announces on every interface. On the PC that includes ZeroTier (x.x.x.x) and the WSL switch (x.x.x.x), so the service is visible on those networks too. The spec should restrict announcements to the LAN interfaces the node routes on.
 
 **Proposed fallback** (not needed in this test, but cheap): if the phone's browse sees nothing, it keeps announcing. The PC's browse finds it and the PC connects. The phone learns the PC's address from the incoming connection.
 

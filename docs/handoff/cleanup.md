@@ -33,8 +33,8 @@ Get-NetFirewallRule -PolicyStore PersistentStore -Direction Inbound | Where-Obje
 
 The M4 spike and tests create UDP port mappings (UPnP IGD, PCP or NAT-PMP) described `hushpeer-spike-s1` or `hushpeer-*`. Each run removes its own mapping and checks; anything left is listed here until it is gone.
 
-- 2026-12-01, spike S1 `portmap`: one UPnP UDP mapping (port 55743 → 10.0.0.38:55743, lease 3600 s), removed by the same run. Listing afterwards: 0 `hushpeer` entries. Nothing outstanding. (NAT-PMP and PCP: no answer; nothing created.)
-- 2026-12-01, after the ISP removed the CGNAT: spike `portmap` re-run: one UPnP UDP mapping (52287 → 10.0.0.38:52287, lease 3600 s), removed by the same run; 0 `hushpeer` entries left. Router external address x.x.x.x = the DHT reflexive address (no CGNAT). Nothing outstanding.
+- 2026-12-01, spike S1 `portmap`: one UPnP UDP mapping (port 55743 → x.x.x.x:55743, lease 3600 s), removed by the same run. Listing afterwards: 0 `hushpeer` entries. Nothing outstanding. (NAT-PMP and PCP: no answer; nothing created.)
+- 2026-12-01, after the ISP removed the CGNAT: spike `portmap` re-run: one UPnP UDP mapping (52287 → x.x.x.x:52287, lease 3600 s), removed by the same run; 0 `hushpeer` entries left. Router external address x.x.x.x = the DHT reflexive address (no CGNAT). Nothing outstanding.
 
 - **Correction (2026-12-01, implementor): the router does not answer UPnP `GetGenericPortMappingEntry`.** Even the spike's own fresh mapping is not listed, so every earlier "0 `hushpeer` entries left" check (S1 included) proves nothing. The evidence for removal is only that the remove call returned Ok. Mappings also expire with their lease (spike: 1 h; `hp-cli`: 2 h). The router's web UI may show them.
 - From 2026-12-01 (M4 C2): `hp-cli --internet` creates one UPnP UDP mapping per node (description `hushpeer`, lease 2 h) and removes it at a graceful shutdown (the trace says `net: unmapped ok`). A killed node leaves its mapping until the lease ends.
