@@ -3857,10 +3857,12 @@ dependencies = [
  "hp-net",
  "hp-node",
  "hp-platform",
+ "hp-route",
  "hp-store",
  "hp-wire",
  "n0-mainline",
  "quinn",
+ "rand_core 0.10.1",
  "tokio",
 ]
 

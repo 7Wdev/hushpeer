@@ -80,7 +80,21 @@ impl App {
     }
 
     fn open(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, seed: u64, dir: PathBuf) -> Self {
+        Self::open_with(name, world, store, host, relay, seed, dir, None)
+    }
+
+    /// As `start`, for a relay whose router takes bundles with `floor` postage bits (feature
+    /// `sim`; the acceptance-5 junk is minted cheaply at that floor).
+    fn start_with_floor(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64, floor: u8) -> Self {
+        let dir = std::env::temp_dir().join(format!("hp-acc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self::open_with(name, world, store, host, true, seed, dir, Some(floor))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, seed: u64, dir: PathBuf, floor: Option<u8>) -> Self {
         let mut cfg = Config::new(dir.clone());
+        cfg.sim_min_postage = floor;
         cfg.discovery = false;
         cfg.bind = std::net::IpAddr::V4(Ipv4Addr::LOCALHOST);
         cfg.label = name.to_string();
@@ -520,4 +534,204 @@ fn after_a_block_the_blocked_accounts_presence_lookups_fail() {
     b.keep = false;
     c.keep = false;
     drop(r);
+}
+
+// ------------------------------------------------------------------------------------- item 5
+
+/// A junk sender (acceptance 5): an `hp-net` node with a bare `hp-route` router and no account. It
+/// anchors at the relay like any client, and its router hands the relay `n` junk bundles on the
+/// invite tag `tag` by case D (the relay's interest holds the tag, served for the inviter). Each
+/// junk bundle is a malformed request (random sealed payload), stamped at `floor` postage bits.
+/// Returns how many hand-overs it made: the relay refuses some at its token bucket and they are
+/// offered again, so this counts more than the relay took (§15.24 counts the relay's side).
+async fn junk_sender(world: World, store: SimDhtStore, host: HostId, seed: u64, tag: [u8; 8], n: usize, floor: u8) -> usize {
+    use hp_route::{Input as RIn, Output as ROut, RouteParams, Router};
+    use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload};
+    let mut cfg = hp_net::node::NetConfig::new(false);
+    cfg.pow_bits = 4;
+    let mut node = hp_netsim::SimNode::start(&world, &store, host, cfg, seed);
+    let own = hp_net::node::Own { dsk_seed: hp_crypto::SecretBytes::from_array([seed as u8; 64]), addr_key: hp_crypto::SecretBytes::from_array([seed as u8 ^ 0x55; 32]), device_id: [seed as u8; 16] };
+    node.net.send(hp_net::node::NetCmd::SetOwn(own));
+    let unix_ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let mut router = Router::new(RouteParams::production(), unix_ms());
+    let mut rng = TestRng::seeded(seed);
+    let mut links: Vec<u64> = Vec::new();
+    let (mut made, mut sent) = (0usize, 0usize);
+    let start = tokio::time::Instant::now();
+    let end = start + Duration::from_secs(900);
+    // paced to the relay's token bucket for one link (`TOKEN_BURST`, then `TOKEN_RATE_M` per second),
+    // so the relay takes the junk instead of refusing most of it at the bucket
+    let paced = |at: tokio::time::Instant| hp_wire::consts::TOKEN_BURST as usize + (at.duration_since(start).as_millis() as usize) * hp_wire::consts::TOKEN_RATE_M as usize / 1000;
+    // the relay takes at most TOKEN_RATE_M bundles a second from this link, so `n` take at least
+    // n / TOKEN_RATE_M seconds; the sender keeps going (re-offering what the bucket refused) until
+    // then, plus a margin
+    let least = Duration::from_millis(n as u64 * 1000 / u64::from(hp_wire::consts::TOKEN_RATE_M) + 20_000);
+    while tokio::time::Instant::now() < end && !(made >= n && start.elapsed() >= least) {
+        let now = unix_ms();
+        // new junk bundles up to the pace; the router queues them for the relay
+        while made < n && made < paced(tokio::time::Instant::now()) {
+            let mut tags = [[0u8; 8]; 5];
+            tags[0] = tag;
+            for t in tags.iter_mut().skip(1) {
+                rand_core::Rng::fill_bytes(&mut rng, t);
+            }
+            let mut body = [0u8; 408];
+            rand_core::Rng::fill_bytes(&mut rng, &mut body);
+            let fields = BundleFields { priority: 2, hops_left: 32, copies: 1, expiry: (now / 60_000) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(body)) };
+            let Ok(mut b) = Bundle::new(BundleKind::Msg, fields) else { break };
+            let Ok(nonce) = hp_crypto::postage_mint(b.bundle_id(), floor) else { break };
+            b.set_postage_nonce(nonce);
+            router.step(RIn::Own { bundle: b, ack_secret: None }, now, &mut rng);
+            made += 1;
+        }
+        // link events in
+        while let Ok(e) = node.link_events.try_recv() {
+            match e {
+                hp_link::LinkEvent::Up { id, link_secret, .. } => {
+                    links.push(id);
+                    router.step(RIn::LinkUp { link: id, frame: FrameSize::M, link_secret, uplink: false, metered: false }, now, &mut rng);
+                }
+                hp_link::LinkEvent::Frame { id, plain } => {
+                    router.step(RIn::Frame { link: id, plaintext: plain.to_vec() }, now, &mut rng);
+                }
+                hp_link::LinkEvent::Down { id, .. } => {
+                    links.retain(|l| *l != id);
+                    router.step(RIn::LinkDown { link: id }, now, &mut rng);
+                }
+                _ => {}
+            }
+        }
+        // frames out
+        router.step(RIn::Tick, now, &mut rng);
+        for l in links.clone() {
+            for o in router.step(RIn::Pull { link: l, max_frames: 64 }, now, &mut rng) {
+                match o {
+                    ROut::Frame { link, plaintext } => {
+                        if let Ok(f) = <Box<[u8; hp_wire::consts::FRAME_M_PLAIN]>>::try_from(plaintext.into_boxed_slice()) {
+                            node.links.send(link, f);
+                        }
+                    }
+                    ROut::Event(hp_route::RouteEvent::Transfer { .. }) => sent += 1,
+                    _ => {}
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    node.shutdown();
+    sent
+}
+
+/// Acceptance item 5 (HLD §16 M4; spec §15.24). While the inviter A is offline, 10 000 junk
+/// requests (malformed single bundles at a low postage floor, from 10 junk senders) are injected on
+/// A's reusable invite tag at its anchor R, together with 22 requests with valid work from real
+/// requesters, a request with a mutual-contact proof (C shares contact M with A), a stranger's
+/// request (S) and an ordinary message from A's contact B. A returns:
+/// - B's held message is delivered (an anchor's holds for A apart from the reserved tag's quota);
+/// - the mutual-contact request is delivered;
+/// - the stranger's request is delivered: within 24 h of entering protected mode the work floor
+///   is still the old one, so its first send, at base work, is within its escalation schedule;
+/// - protected mode triggers (`Event::InviteFlood`).
+///
+/// The requesters stay online: the anchor holds at most `INVITE_TAG_QUOTA` on the tag (about 18
+/// requests), so the others reach A after its return, as a requester's device keeps its request.
+#[test]
+#[ignore = "acceptance 5: about 35 engines and nodes, several minutes; run with --ignored"]
+fn ten_thousand_junk_requests_while_the_inviter_is_offline() {
+    const JUNK: usize = 10_000;
+    const SENDERS: usize = 10;
+    const VALID: usize = 22;
+    const FLOOR: u8 = 8;
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 240), None);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut r = App::start_with_floor("r-flood", &world, &store, hr, 90, FLOOR);
+    r.account("R");
+    let mut next_ip = 100u8;
+    let mut host = || {
+        next_ip += 1;
+        behind(&world, Ipv4Addr::new(192, 0, 2, next_ip))
+    };
+    let mut a = App::start("a-flood", &world, &store, host(), false, 91);
+    let mut b = App::start("b-flood", &world, &store, host(), false, 92);
+    let mut m = App::start("m-flood", &world, &store, host(), false, 93);
+    let mut c = App::start("c-flood", &world, &store, host(), false, 94);
+    let mut s = App::start("s-flood", &world, &store, host(), false, 95);
+    for (n, name) in [(&mut a, "A"), (&mut b, "B"), (&mut m, "M"), (&mut c, "C"), (&mut s, "S")] {
+        n.account(name);
+    }
+    a.wait(120, "A registered at R", registered);
+    // contacts: A–B, A–M and M–C (C's mutual-contact proof is M)
+    let befriend = |x: &mut App, y: &mut App, yname: &str| -> ConvId {
+        let (_, link) = invite(x, false);
+        y.tx.send(Command::OpenInvite { link });
+        let at_y: ConvId = y.wait(120, &format!("contact at {yname}"), |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
+        x.wait(120, "contact at the inviter", |e| matches!(e, Event::ContactAdded { display_name, .. } if display_name == yname).then_some(()));
+        at_y
+    };
+    let a_at_b = befriend(&mut a, &mut b, "B");
+    befriend(&mut a, &mut m, "M");
+    befriend(&mut m, &mut c, "C");
+    std::thread::sleep(Duration::from_secs(10));
+    // A's reusable link, cached at R; A goes offline
+    let (_, link) = invite(&mut a, true);
+    a.wait(60, "the bundle cached at R", |e| matches!(e, Event::NetStage { stage } if stage == "InviteCached").then_some(()));
+    std::thread::sleep(Duration::from_secs(3));
+    let a_saved = a.stop();
+    // B's ordinary message, held at R
+    b.tx.send(Command::SendText { conv: a_at_b, text: "held while A is away".into(), reply_to: None, preview: None });
+    std::thread::sleep(Duration::from_secs(5));
+    // the junk: 10 000 malformed requests on A's invite tag
+    let inv = hp_wire::Invite::from_link(&link).expect("link");
+    let tag = hp_crypto::invite_tag(&hp_crypto::SecretBytes::from_array(*inv.seed.expose_secret()));
+    let t = Instant::now();
+    let jobs: Vec<_> = (0..SENDERS)
+        .map(|k| {
+            let (w, st, h) = (world.clone(), store.clone(), host());
+            rt.spawn(junk_sender(w, st, h, 200 + k as u64, tag, JUNK / SENDERS, FLOOR))
+        })
+        .collect();
+    let mut injected = 0;
+    for j in jobs {
+        injected += rt.block_on(j).unwrap_or(0);
+    }
+    eprintln!("[item5] {injected} junk requests handed to R in {:?}", t.elapsed());
+    assert!(injected >= JUNK, "the junk was injected: {injected}");
+    // the real requesters open the link: valid work, then C (mutual contact) and S (stranger)
+    let mut valid = Vec::new();
+    for k in 0..VALID {
+        let mut v = App::start(&format!("v{k}-flood"), &world, &store, host(), false, 300 + k as u64);
+        v.account(&format!("V{k}"));
+        v.tx.send(Command::OpenInvite { link: link.clone() });
+        valid.push(v);
+    }
+    for (n, who) in [(&mut c, "C"), (&mut s, "S")] {
+        n.tx.send(Command::OpenInvite { link: link.clone() });
+        request_built(n, 180, &format!("{who}'s request"));
+    }
+    for v in valid.iter_mut() {
+        request_built(v, 180, "a valid request");
+    }
+    std::thread::sleep(Duration::from_secs(10));
+    // A returns
+    let mut a = App::reopen(a_saved);
+    let t = Instant::now();
+    a.wait(180, "B's held message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "held while A is away").then_some(()));
+    eprintln!("[item5] B's held message at A {:?} after its return", t.elapsed());
+    a.wait(300, "the mutual-contact request (C)", |e| matches!(e, Event::ContactRequest { display_name, .. } if display_name == "C").then_some(()));
+    eprintln!("[item5] C's request at A {:?} after its return", t.elapsed());
+    a.wait(300, "the stranger's request (S)", |e| matches!(e, Event::ContactRequest { display_name, .. } if display_name == "S").then_some(()));
+    eprintln!("[item5] S's request at A {:?} after its return", t.elapsed());
+    a.wait(300, "protected mode", |e| matches!(e, Event::InviteFlood { .. }).then_some(()));
+    // what triggered it: requests stored at A in the Others lane (valid work), counted before the
+    // InviteFlood event. Junk never reaches the count: a malformed bundle never opens into a request.
+    let flood_at = a.log.iter().position(|e| matches!(e, Event::InviteFlood { .. })).unwrap_or(a.log.len());
+    let before = a.log[..flood_at].iter().filter(|e| matches!(e, Event::ContactRequest { .. })).count();
+    let requests = a.count(|e| matches!(e, Event::ContactRequest { .. }));
+    eprintln!("[item5] protected mode {:?} after A's return, triggered at A by {before} stored requests (valid work; trigger max(20, 5 x mean) = 20 on a new invite); {requests} requests stored in all", t.elapsed());
+    assert!(before > 20, "the trigger needs more than 20 stored requests in 24 h: {before}");
+    a.keep = false;
+    drop((r, b, m, c, s, valid));
 }

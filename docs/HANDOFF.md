@@ -2,7 +2,7 @@
 
 Composer update of 2026-12-02, integrated with `bdb138a`. Includes the correction for words inserted into numbers. Earlier milestones follow.
 
-Last updated: 2026-12-09 (implementor, owner session: steps 1–4 done; the IW 20 row running for orch; next, step 5, acceptance 5). See "Implementor takeover, 2026-12-08" below.
+Last updated: 2026-12-09 (implementor, owner session: steps 1–5 done, step 5 gate green and handed to orch for commit; next, step 6, the ltoprobe measurement). See "Implementor takeover, 2026-12-08" below.
 
 **Privacy cleanup (owner request, 2026-12-08, stand-in side session).** The repository and issue #1 are public. Two home network addresses, a home IPv6 prefix and two machine user names had been committed; they are now `x.x.x.x`, `x:x:x:x::`, `<user>` or `$env:LOCALAPPDATA` in the docs, the transcripts and `scripts/env.ps1`, and documentation or well-known addresses in the `hp-net` tests (`nat.rs`, `portmap.rs`; their tests pass). The git history still holds the old values; the owner decided not to rewrite it. Added: `tools/privacy-check.py` (public IP addresses, paths naming a user, private key blocks; prints places, never values), the hooks `.githooks/pre-commit` and `.githooks/commit-msg` (active in a clone after `git config core.hooksPath .githooks`; enabled on the friend's PC), and the CI workflow `.github/workflows/privacy.yml` (tree and pushed commits). The owner approved the privacy rule in `CLAUDE.md`'s hard rules; every clone should enable the hooks. The friend's PC now commits with the GitHub noreply email address.
 
@@ -149,10 +149,16 @@ Orch's list for the implementor, in order:
 **Next: step 3**, Decision 14's bottleneck: `PathModel` gets a rate and a 64 KB tail-drop queue (`HP_NETSIM_PATHS` `MIN-MAX,JITTER,LOSS,RATE_KBPS,QUEUE_KB`), then the first-contact latency harness at 3 % loss with IW 40 against IW 10 (a temporary local edit of `INITIAL_WINDOW`).
 **Step 3 (2026-12-09): DONE (spec §15.22).** A rate and tail-drop bottleneck in `PathModel`. IW 40 beats IW 10 at 64 KiB (both rates). At 16 KiB, IW 40 has the better p50 but misses the p95 (9.30 s).
 - Decision 14 confirmed (IW 40) by orch.
-- Orch then asked for an IW 20 row (16 and 64 KiB, 1 Mbit/s); it may switch to IW 20. `quic.rs` stays at 40 until orch decides.
+- Orch then asked for an IW 20 row (16 and 64 KiB, 1 Mbit/s). **Orch chose IW 20 (Decision 14 amended), committed in b27f09a** (`quic.rs` `INITIAL_WINDOW = 20 * QUIC_MTU`; on the committed constant, contact at joiner p50/p95 5.23/6.59 s at 64 KiB, 5.29/7.07 s at 16 KiB).
 
 **Step 4 (2026-12-09): DONE (spec §15.23).** Fix 4 (`Phrase` handle; `Backup` `PartialEq` test-only) and fix 5 (`NetCmd::FetchRecovery`, anchors and relays only). Tests green.
-- Steps 5–8 (acceptance 5 end to end, condition 4 ltoprobe, spec notes, `docs/reports/M4.md`): not started.
+
+**Step 5 (2026-12-09): DONE, gate GREEN (spec §15.24); handed to orch for commit (uncommitted until then).**
+- Files: `hp-node` (`Cargo.toml` feature `sim`; `api.rs` `Event::InviteFlood`; `engine.rs` flood event, `flood_tick`, `Config::sim_min_postage`), `hp-cli/tests/cli.rs` (guard `sim_feature_never_reaches_a_production_build`, orch's condition), `hp-netsim` (`Cargo.toml` dev-deps `hp-route`, `rand_core`; `tests/acceptance.rs` junk sender and the test), `Cargo.lock`, spec §15.24.
+- Junk = one malformed bundle per junk request (orch accepted), 10 senders × 1 000, paced to R's bucket.
+- Test `ten_thousand_junk_requests_while_the_inviter_is_offline` is `#[ignore]` (about 35 engines, about 4.5 min): run with `--ignored`, alone. Last run: about 153 k hand-overs to R (most refused at its bucket and re-offered); B's held message 0.65 s, C's request 0.73 s, S's 15.8 s, InviteFlood 40.0 s after A's return, triggered by 21 stored valid requests at A (junk can never trigger it).
+- Gate, crate by crate because the machine has about 5 GB free (an earlier all-at-once gate was stopped by Claude Code for low memory): clippy clean on all hp-*; hp-cli 3, hp-node lib 19 + two_nodes 7, hp-api 3; hp-netsim anchors 2, paths 3, acceptance 8 (+1 ignored), app 10/10, acceptance 5 alone 1/1 (all with `--test-threads 1`); privacy-check clean.
+- **Next: step 6**, condition 4: the ltoprobe measurement (opt 3 vs z, thin LTO vs none, `inline(never)` on `first_hit` and `words`), into its spike doc. Then 7 (spec notes) and 8 (`docs/reports/M4.md`).
   - Design for step 2 (first messages) is ready: a `join_queue` table (migration 4); `SendText` on a joining inviter's conv (`conv_of(inviter)`) sends at once if the request is out, else queues; flush after `send_request`; an event at `OpenInvite` gives the UI the conv.
   - The inviter side needs no change: `hp-session` holds unopened ratchet envelopes (`held_envelope`).
 - Also built: `hp-bench` for Android (WSL, tree f01de31), in the implementor's scratchpad as `hp-bench-android`; the phone run waits for the owner.

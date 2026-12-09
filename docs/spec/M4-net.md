@@ -1617,3 +1617,45 @@ The gate on 490764a had 5 failures: the three `acceptance` tests `offline_first_
 - `hp-identity`, `hp-api`, `hp-net`, `hp-node` (lib, two_nodes): all pass.
 - `app` 10/10, including `a_block_survives_phrase_recovery_through_the_backup_at_the_anchor` (backup restored 0.57 s after the restore); `acceptance` 8/8.
 - clippy `-D warnings` clean on `hp-node`, `hp-net`, `hp-identity`, `hp-netsim`, `hp-api`, `hp-cli`.
+
+### 15.24 Acceptance 5 end to end: 10 000 junk requests while the inviter is offline (2026-12-09; implementor)
+
+**Engine and API:**
+- `Event::InviteFlood { invite }` (additive; HLD §15 lists it).
+- A request that tips an invite into protected mode now emits it, and the engine caches the resealed bundle again (`min_work` + 3). Before, the identity layer's flood event was dropped.
+- `flood_tick` runs once a minute; a changed `min_work`, including leaving protected mode after 72 quiet hours, also re-caches.
+
+**Test-only postage floor (orch's condition: never in a production build):**
+- `hp-node` feature `sim` = `hp-route/sim`, and `Config::sim_min_postage` (cfg `sim`) into `RouteParams::with_min_postage`. Enabled only as `hp-netsim`'s dev-dependency.
+- Guard test `hp-cli` `sim_feature_never_reaches_a_production_build`: it fails if a normal dependency of a non-sim crate enables `sim` on `hp-route` or `hp-node`, if a production crate's feature forwards to them, or if `sim` is in any default feature set. Checked to fail on a planted `features = ["sim"]` in `hp-api`.
+
+**The junk (orch, accepted):**
+- A junk request is one malformed bundle on the invite tag (random sealed payload), which is what an anchor sees of a junk request. 13-bundle junk would need 130 000 bundles, hours through the anchor's per-link token bucket.
+- The junk sender (test helper in `acceptance.rs`) is an `hp-net` node with a bare `hp-route` router. It anchors at the relay like any client and hands it the junk by case D, stamped at the test floor (8 bits).
+- Ten senders send 1 000 each, keeping on until the anchor's bucket (8 per second per link) could have taken them all.
+- Every bucket and quota is unchanged.
+
+**Test** `acceptance::ten_thousand_junk_requests_while_the_inviter_is_offline` (ignored by default: about 35 engines and nodes, about 4.5 min):
+- **Setup:** relay R (floor 8 bits); inviter A anchored at R with a reusable link cached there; A's contacts B and M; C a contact of M (C's request carries a mutual-contact proof); stranger S.
+- **While A is offline:**
+  - B sends A a message, held at R;
+  - the junk is injected;
+  - 22 requesters with valid work, C and S open the link. They stay online: R's `INVITE_TAG_QUOTA` holds about 18 requests, and a requester's device keeps its request.
+
+**Results** (Windows, release, the traced run of 263 s):
+- **R's side** (its refusals by reason, from the trace):
+  - 160 621 junk hand-overs from the senders, of which 128 047 were refused at R's token bucket (offered again) and 408 as duplicates;
+  - 10 525 refused at the invite-tag quota (N7: fewer postage bits than every held request);
+  - the remaining **about 32 000 junk arrivals** went into R's reserved store, where they evicted each other. These are the 10 000 junk bundles taken repeatedly: an evicted one is offered again by its sender.
+- **At A, back:**
+  - B's held message after 0.31 s;
+  - C's mutual-contact request after 0.44 s;
+  - S's stranger request after 16.4 s;
+  - protected mode (`InviteFlood`) after 32.1 s.
+- Earlier, unpaced runs passed the same assertions (0.59–0.79 s, 5.8–18.5 s, 39 s), with less pressure at R.
+
+**What this shows, and what it does not (orch):**
+- **Protected mode is triggered at A** by the requests stored in the *Others* lane: 21 before `InviteFlood`. The rule is `last24 > max(20, 5 × mean of the previous 6 days)` = 20 on a new invite; the test asserts more than 20 stored before the event.
+- **The junk cannot trigger it:** a malformed bundle never opens into a request, so it never reaches that count. The junk's effect is pressure on the anchor's reserved store, which the requests and the held message survived.
+- **C's request reached A,** but the API does not show the lane (Known or Others), so that C was put in the *Known* lane is shown only by `hp-identity`'s unit tests, not here.
+- **S's request is delivered at its first send:** within 24 h of entering protected mode the work floor is still the earlier `min_work` (`work_floor`), so S needs no escalation. The escalation itself is the re-send test of §15.7.

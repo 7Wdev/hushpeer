@@ -16,7 +16,11 @@ n0-mainline = { workspace = true }
 
 [dev-dependencies]
 hp-crypto = { workspace = true, features = ["test-rng"] }
-hp-node = { workspace = true }
+# `sim`: a lower postage floor for the acceptance-5 test (M4 §15.24), tests only
+hp-node = { workspace = true, features = ["sim"] }
+# the junk sender of the acceptance-5 test (a bare router on a simulated node)
+hp-route = { workspace = true }
+rand_core = { workspace = true }
 hp-platform = { workspace = true }
 hp-store = { workspace = true, features = ["insecure-plain-for-tests"] }
 tokio = { workspace = true, features = ["test-util"] }
