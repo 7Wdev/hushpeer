@@ -2157,11 +2157,23 @@ impl Router {
         // M4 §6.1: anchor holds that wait for the peer's tokens, with the queue each came from
         // (0: contact step 4, 1: own, 2: others), put back in order when this pull ends
         let mut wait: Vec<(u8, [u8; 16], Case)> = Vec::new();
+        // HLD §5: an M frame carries two bundles. A bundle waits here for a second one in the same
+        // frame; it never waits beyond this pull, and it goes out alone before any route message
+        // or announcement, so the order of everything sent is unchanged (route messages are never
+        // put behind a bundle that came after them). S frames carry one.
+        let Some(frame) = self.links.get(&link).map(|k| k.frame) else { return };
+        let mut half: Option<Bundle> = None;
         while sent < max {
             // route messages first
-            if let Some(pt) = self.links.get_mut(&link).and_then(|k| k.out.pop_front()) {
-                out.push(Output::Frame { link, plaintext: pt });
-                sent += 1;
+            if self.links.get(&link).is_some_and(|k| !k.out.is_empty()) {
+                if let Some(a) = half.take() {
+                    sent += push_bundles(out, link, frame, a, None);
+                    continue;
+                }
+                if let Some(pt) = self.links.get_mut(&link).and_then(|k| k.out.pop_front()) {
+                    out.push(Output::Frame { link, plaintext: pt });
+                    sent += 1;
+                }
                 continue;
             }
             // contact step 4, then the plan with own/others alternation
@@ -2189,6 +2201,9 @@ impl Router {
             }
             let need_announce = self.stores.held.get(&id).is_some_and(|h| self.decide(&id, h, link, d_only) == Some(Case::G)) && !self.links.get(&link).is_some_and(|k| k.announced.contains(&id));
             if need_announce {
+                if let Some(a) = half.take() {
+                    sent += push_bundles(out, link, frame, a, None);
+                }
                 if let Some(k) = self.links.get_mut(&link) {
                     k.announced.insert(id);
                 }
@@ -2198,15 +2213,21 @@ impl Router {
                     sent += 1;
                 }
             }
-            if let Some(pt) = self.send_bundle(link, &id, d_only, now_ms, out) {
-                out.push(Output::Frame { link, plaintext: pt });
-                sent += 1;
+            if let Some(b) = self.send_bundle(link, &id, d_only, now_ms, out) {
+                match half.take() {
+                    Some(a) => sent += push_bundles(out, link, frame, a, Some(b)),
+                    None if frame == FrameSize::M => half = Some(b),
+                    None => sent += push_bundles(out, link, frame, b, None),
+                }
                 // every bundle takes one of the peer's tokens
                 self.peer_tokens(link, now_ms);
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer_tokens_milli = k.peer_tokens_milli.saturating_sub(1000);
                 }
             }
+        }
+        if let Some(a) = half {
+            push_bundles(out, link, frame, a, None);
         }
         if let Some(k) = self.links.get_mut(&link) {
             for (q, id, c) in wait.into_iter().rev() {
@@ -2219,8 +2240,9 @@ impl Router {
         }
     }
 
-    /// Re-decides `id` now and, if a sending case applies, performs it and returns the frame.
-    fn send_bundle(&mut self, link: LinkId, id: &[u8; 16], d_only: bool, now_ms: u64, out: &mut Vec<Output>) -> Option<Vec<u8>> {
+    /// Re-decides `id` now and, if a sending case applies, performs it and returns the bundle to
+    /// frame (`pull` puts two in an M frame).
+    fn send_bundle(&mut self, link: LinkId, id: &[u8; 16], d_only: bool, now_ms: u64, out: &mut Vec<Output>) -> Option<Bundle> {
         let _ = now_ms;
         let h = self.stores.held.get(id)?;
         let case = self.decide(id, h, link, d_only)?;
@@ -2233,7 +2255,7 @@ impl Router {
                 k.anchor_sent.insert(*id);
             }
         }
-        let frame = self.links.get(&link)?.frame;
+        self.links.get(&link)?;
         let mut b = h.bundle.clone();
         let copies = h.copies;
         let give = match case {
@@ -2246,7 +2268,6 @@ impl Router {
         }
         let hops = if case == Case::Dp { b.hops_left() } else { b.hops_left().saturating_sub(1) };
         b.set_hops_left(hops);
-        let pt = Frame::Bundles(Box::new(b), None).encode(frame).ok()?;
         // effects
         let mut delete = false;
         // M4 §6.1, §6.3: an anchor's hold is done once its client has it. Bundles that are never
@@ -2314,7 +2335,7 @@ impl Router {
         if self.private_links.contains(&link) {
             self.release_cloaked(id, cloaked_copy, out);
         }
-        Some(pt)
+        Some(b)
     }
 
     /// M4 §6.2: a cloaked bundle goes to the session (it passed, or came back through, an anchor):
@@ -2469,4 +2490,24 @@ pub fn commit_of(secret: &[u8; 16]) -> [u8; 8] {
 /// The current interest positions of `tag` (for tests).
 pub fn tag_positions(t: &[u8; 8], now_ms: u64) -> [u16; 4] {
     positions(t, period_of(now_ms))
+}
+
+/// Puts `a` (and `b`, on an M link) in one bundle frame on `link` (HLD §5); returns the frames
+/// pushed. Bundles have a fixed size and two fit an M frame, so the encoding does not fail; if it
+/// did, each bundle would go in a frame of its own.
+fn push_bundles(out: &mut Vec<Output>, link: LinkId, frame: FrameSize, a: Bundle, b: Option<Bundle>) -> usize {
+    let f = Frame::Bundles(Box::new(a), b.map(Box::new));
+    if let Ok(pt) = f.encode(frame) {
+        out.push(Output::Frame { link, plaintext: pt });
+        return 1;
+    }
+    let Frame::Bundles(a, b) = f else { return 0 };
+    let mut n = 0;
+    for x in std::iter::once(a).chain(b) {
+        if let Ok(pt) = Frame::Bundles(x, None).encode(frame) {
+            out.push(Output::Frame { link, plaintext: pt });
+            n += 1;
+        }
+    }
+    n
 }

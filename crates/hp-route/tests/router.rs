@@ -1393,3 +1393,126 @@ fn own_bundles_on_a_private_tag_go_to_the_anchors_only() {
     let s2 = contact(&mut [&mut a, &mut r], 2, T0 + 1_000, &mut rng, &|_, _| None);
     assert!(s2.transfers.iter().any(|t| ids.contains(&t.1)), "the anchor's link takes them: {:?}", s2.transfers);
 }
+
+/// One frame of `a` in `frames_of`: its plaintext length, and the ids of its bundles or the route
+/// message it completes.
+type Sent = (usize, Result<Vec<[u8; 16]>, Option<hp_wire::route::RouteMsg>>);
+
+/// What `a` sends on `l` to `b` over rounds of pulls until neither sends, and the bundles `b`
+/// hands to its session.
+fn frames_of(a: &mut Router, b: &mut Router, l: u64, size: FrameSize, now: u64, rng: &mut TestRng) -> (Vec<Sent>, Vec<[u8; 16]>) {
+    let mut seen = Vec::new();
+    let mut to_b = Vec::new();
+    let mut reasm = hp_wire::route::Reassembly::default();
+    for _ in 0..50 {
+        let mut any = false;
+        for side in 0..2 {
+            let (x, y) = if side == 0 { (&mut *a, &mut *b) } else { (&mut *b, &mut *a) };
+            for o in x.step(Input::Pull { link: l, max_frames: 100 }, now, rng) {
+                if let Output::Frame { plaintext, .. } = o {
+                    any = true;
+                    if side == 0 {
+                        let what = match hp_wire::Frame::decode(size, &plaintext).unwrap() {
+                            hp_wire::Frame::Bundles(p, q) => Ok(std::iter::once(p).chain(q).map(|z| *z.bundle_id()).collect()),
+                            hp_wire::Frame::Control(body) => Err(reasm.push(hp_wire::route::RoutePart::decode(&body).unwrap()).unwrap()),
+                            _ => Err(None),
+                        };
+                        seen.push((plaintext.len(), what));
+                    }
+                    for back in y.step(Input::Frame { link: l, plaintext }, now, rng) {
+                        if let (0, Output::ToSession { bundle_id, .. }) = (side, back) {
+                            to_b.push(bundle_id);
+                        }
+                    }
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    (seen, to_b)
+}
+
+/// HLD §5: an M frame carries two bundles. Three bundles for B go in two M frames (a pair and
+/// one alone: a bundle never waits for a partner beyond its pull) or in three S frames; B's
+/// session gets all three; a frame with one bundle and a frame with two are the same size.
+#[test]
+fn an_m_frame_carries_two_bundles_and_a_lone_one_goes_alone() {
+    for (size, want) in [(FrameSize::M, vec![1usize, 2]), (FrameSize::S, vec![1, 1, 1])] {
+        let mut rng = TestRng::seeded(31);
+        let mut a = node(1, vec![]);
+        let mut b = node(2, vec![]);
+        let mut ids = Vec::new();
+        for i in 0..3u8 {
+            let secret = [i + 1; 16];
+            let x = bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&secret)], 40 + i, 1, 2, T0);
+            ids.push(*x.bundle_id());
+            a.step(Input::Own { bundle: x, ack_secret: Some(secret) }, T0, &mut rng);
+        }
+        for r in [&mut a, &mut b] {
+            r.step(Input::LinkUp { link: 1, frame: size, link_secret: [7; 32], uplink: false, metered: false }, T0, &mut rng);
+        }
+        let (seen, mut to_b) = frames_of(&mut a, &mut b, 1, size, T0, &mut rng);
+        let mut counts: Vec<usize> = seen.iter().filter_map(|(_, w)| w.as_ref().ok().map(Vec::len)).collect();
+        counts.sort();
+        assert_eq!(counts, want, "{size:?}");
+        let mut sent: Vec<[u8; 16]> = seen.iter().filter_map(|(_, w)| w.as_ref().ok()).flatten().copied().collect();
+        sent.sort();
+        ids.sort();
+        assert_eq!(sent, ids, "{size:?}: each bundle once");
+        assert!(seen.iter().all(|(n, _)| *n == size.plain_len()), "{size:?}: every frame is padded to the same size");
+        to_b.sort();
+        assert_eq!(to_b, ids, "{size:?}: B's session gets all three");
+    }
+}
+
+/// HLD §5 and M4 §7.1: a paired frame takes one of the receiver's tokens per bundle. 40 frames of
+/// two bundles at once against a bucket of `TOKEN_BURST` (64): 16 refused.
+#[test]
+fn a_paired_frame_takes_a_token_per_bundle_at_the_receiver() {
+    let mut rng = TestRng::seeded(32);
+    let mut b = node(2, vec![]);
+    b.step(Input::LinkUp { link: 1, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, T0, &mut rng);
+    let mut refused = 0;
+    for i in 0..40u8 {
+        let p = bundle([rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], i, 1, 2, T0);
+        let q = bundle([rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 100 + i, 1, 2, T0);
+        let pt = hp_wire::Frame::Bundles(Box::new(p), Some(Box::new(q))).encode(FrameSize::M).unwrap();
+        for o in b.step(Input::Frame { link: 1, plaintext: pt }, T0, &mut rng) {
+            if matches!(o, Output::Event(RouteEvent::Refused { reason: "token bucket", .. })) {
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!(refused, 80 - hp_wire::consts::TOKEN_BURST as usize);
+}
+
+/// HLD §5: pairing never puts a route message behind a bundle. A gateway's announcement
+/// (`GatewayIds`) goes before the frame of the bundle it names, and that bundle is never in an
+/// earlier frame.
+#[test]
+fn pairing_keeps_each_announcement_before_its_bundle() {
+    let mut rng = TestRng::seeded(33);
+    let (mut a, mut b) = (node(1, vec![]), node(2, vec![]));
+    for i in 0..5u8 {
+        let x = bundle([dev_tag(9, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 60 + i, 8, 2, T0);
+        a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    }
+    // B is online (uplink): A hands it copies, announcing those that go by G
+    for (r, up) in [(&mut a, false), (&mut b, true)] {
+        r.step(Input::LinkUp { link: 1, frame: FrameSize::M, link_secret: [7; 32], uplink: up, metered: false }, T0, &mut rng);
+    }
+    let (seen, _) = frames_of(&mut a, &mut b, 1, FrameSize::M, T0, &mut rng);
+    let mut announced = 0;
+    for (i, (_, w)) in seen.iter().enumerate() {
+        if let Err(Some(hp_wire::route::RouteMsg::GatewayIds(ids))) = w {
+            for id in ids {
+                announced += 1;
+                let at = seen.iter().position(|(_, x)| x.as_ref().is_ok_and(|v| v.contains(id)));
+                assert!(at.is_some_and(|p| p > i), "an announced bundle goes after its announcement");
+            }
+        }
+    }
+    assert!(announced > 0, "the scenario announces");
+}

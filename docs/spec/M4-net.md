@@ -1987,7 +1987,7 @@ The old CPU and the weak radio each cost about 1.8 s against the budget phone on
 | A's identity (41 bundles) → B | 0.8 | 1.0 |
 
 - The minting is the postage's work (the anti-spam rule). It's already minted with every core and sent fragment by fragment (§15.16); it stays.
-- The identity transfers are bytes on a slow link. The router sent one 480 B bundle per 1024 B M frame, although HLD §5 says an M frame carries two. Pairing them is approved by orch (2026-12-09) and is measured before its push (§15.31, with that commit).
+- The identity transfers are bytes on a slow link. The router sent one 480 B bundle per 1024 B M frame, although HLD §5 says an M frame carries two. Pairing them is approved by orch (2026-12-09) and is measured before its push (§15.32, with that commit).
 - B refuses 13 echoed duplicates in every run (lever 4d, orch's implementor).
 
 **Re-link on the phone** (`latency_relink_to_a_known_contact`, 8 runs, measured DHT, both port-restricted, no relay):
@@ -2038,3 +2038,37 @@ The trace (`latency_relink_timeline`, 10 restarts with `HP_LATENCY_RUNS=10`) sho
 - `main` before (d): 4.8–20.3 s over 12 restarts.
 - With (c), (d) and (e): 0.43–0.90 s over 4 restarts.
 - Most of the gain is (d). (e) matters when the restarting side has no endpoint from the last 24 h.
+
+### 15.32 Two bundles per M frame (2026-12-09; stand-in, approved by orch)
+
+HLD §5 (link framing): "An M frame carries two bundles". The wire has `Frame::Bundles(a, Some(b))`, with the golden vector `frame_m_two_bundles`. The receiver reads both (`Router::on_frame`), and the engine's pacer counts tokens per bundle. But `Router::pull` always sent `Frame::Bundles(b, None)`: one 480 B bundle per 1024 B M frame, so a burst of bundles took twice the frames it needed. On a phone's weak uplink, the identity exchange (42 and 41 bundles, §15.29) spent about 1 s each way.
+
+**Change (`hp-route` `router.rs`):**
+- On an M link, `pull` puts a bundle that is ready alongside the next one in the same frame. S links (Bluetooth) keep one bundle per frame.
+- **A bundle never waits for a partner beyond its pull.** If no second bundle comes in that pull, it goes alone at the end.
+- **The order of everything sent is unchanged.** A bundle waiting for a partner goes out alone before any route message, and before a gateway's announcement of the next bundle. Pairing only merges two bundles that would have been adjacent frames, so a route message is never put behind a bundle that came after it.
+- Each bundle still takes one of the peer's tokens. Every per-bundle decision (the case, the deferred delete, holds, the `Transfer` event) runs per bundle as before.
+- `send_bundle` returns the bundle to frame instead of the frame. `push_bundles` encodes one or two bundles: bundles have a fixed size and two fit an M frame, so the encoding does not fail; if it did, each bundle would go alone.
+
+**Security note:**
+- No wire change and no version bump.
+- Frames stay 1024 B, padded and sealed: an observer sees the same frames, only fewer of them for the same data.
+- What each bundle carries, and every rule applied to it, are unchanged.
+- This brings the code in line with the HLD; the HLD does not change.
+
+**Tests (`hp-route/tests/router.rs`):**
+- `an_m_frame_carries_two_bundles_and_a_lone_one_goes_alone`: three bundles for B go in two M frames (a pair, and one alone), or in three S frames. Each is sent once, and B's session gets all three. Every frame, with one bundle or two, has the same padded length.
+- `a_paired_frame_takes_a_token_per_bundle_at_the_receiver`: 40 frames of two bundles at once against the 64-token bucket: 16 refused.
+- `pairing_keeps_each_announcement_before_its_bundle`: with an online neighbour, every `GatewayIds` announcement goes before the frame of the bundle it names.
+
+**Results** (the sim, 15 runs per condition, measured DHT, `internet` paths, A a PC on `wifi` and reachable, B the joiner; before and after on the same code, `c16ef3f` plus §15.30; seconds, p50 / p95):
+
+| Condition | contact at B, before → after | contact at A, before → after | knock (not affected) |
+|---|---|---|---|
+| B a budget phone on `lte` | 4.33 / 6.74 → **3.87 / 6.41** | 3.66 / 4.83 → 3.47 / 6.06 | 0.75 / 1.25 and 0.78 / 2.99 |
+| B an old low-end phone on `lte-weak` | 7.57 / 9.18 → **6.42 / 7.61** | 6.63 / 7.98 → **5.91 / 6.87** | 1.11 / 1.68 and 1.10 / 1.71 |
+
+- On the weak link the joiner gains 1.15 s at the median and 1.57 s at the p95; its p95 now meets the 8 s target. Its median (6.42 s) and the inviter's (5.91 s) still miss 5 s.
+- On LTE the joiner gains 0.46 s at the median.
+- The inviter's p95 on LTE rose (4.83 → 6.06 s), together with two slow knocks in the after run (up to 3.12 s). The knock comes before any bundle is sent, so it isn't pairing's doing; it is the run-to-run spread at n = 15.
+- The full `hp-netsim` suite passes with the change (acceptance 8/8), as do `hp-route` (39), `hp-node` and `hp-sim`; `hp-route` clippy is clean.
