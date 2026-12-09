@@ -283,6 +283,10 @@ struct Live {
     /// Bound links that went down: link → (contact, when). Their direct rows wait up to
     /// `REBIND_MS` for another link to the same device to be bound, then are stamped.
     lost_bound: HashMap<u64, ([u8; 32], u64)>,
+    /// `bound` by contact (contact → one bound link), shared with the build jobs: a bundle whose
+    /// contact gets a bound link while its job is minting the bundles before it goes without
+    /// postage (`share_bound`).
+    bound_share: BoundShare,
     /// M4 §15.15 (provisional for orch): the tier-5 hint, contact devices whose last link was
     /// relayed → until when the hint holds. Kept in the settings table (`relay_hint`).
     relay_hint: RelayHints,
@@ -317,6 +321,23 @@ fn direct_link_now(bound: &BTreeMap<u64, [u8; 32]>, acc: &[u8; 32], link: u64) -
         return link;
     }
     bound.iter().find(|(_, a)| *a == acc).map_or(link, |(l, _)| *l)
+}
+
+/// Contact → one of its bound links, as the build jobs see it.
+type BoundShare = Arc<std::sync::Mutex<BTreeMap<[u8; 32], u64>>>;
+
+/// M4 §15.16: the link a bundle to contact `acc` is built for without postage, if any: a bound
+/// link of `acc`; else, while a bound link of `acc` that went down waits for its replacement
+/// (`REBIND_MS` from the loss), that lost link: the built bundle then goes to the replacement
+/// (`direct_link_now`) or is stamped when the wait ends (`stamp_later`). Before, rows built in that
+/// wait were minted at once: crossing dials retired the inviter's bound link just before its 41
+/// identity bundles were built, and they took 10 s to mint on a slow phone while the replacement
+/// was bound within a second.
+fn direct_link_for(bound: &BTreeMap<u64, [u8; 32]>, lost_bound: &HashMap<u64, ([u8; 32], u64)>, acc: &[u8; 32], now: u64) -> Option<u64> {
+    if let Some((l, _)) = bound.iter().find(|(_, a)| *a == acc) {
+        return Some(*l);
+    }
+    lost_bound.iter().filter(|(_, (a, t))| a == acc && now < t.saturating_add(REBIND_MS)).max_by_key(|(l, (_, t))| (*t, **l)).map(|(l, _)| *l)
 }
 
 /// M4 §15.15: how long the direct rows of a bound link that went down wait for a replacement link
@@ -625,6 +646,7 @@ impl Engine {
             link_node: HashMap::new(),
             node_of: HashMap::new(),
             lost_bound: HashMap::new(),
+            bound_share: Arc::default(),
             relay_hint,
             stamping: BTreeSet::new(),
             bindings_in: Vec::new(),
@@ -1116,6 +1138,9 @@ impl Engine {
                 live.link_bind.remove(&id);
                 live.link_node.remove(&id);
                 let lost = live.bound.remove(&id);
+                if lost.is_some() {
+                    live.share_bound();
+                }
                 if self.lan_links.remove(&id) {
                     let outs = live.router.step(RIn::LinkDown { link: id }, now, &mut *self.plat.rng);
                     live.handle_router(outs, now, &mut *self.plat.rng);
@@ -1945,13 +1970,15 @@ impl Engine {
             // M4 §15.15: to a contact with a bound link, without postage, on that link only (the
             // link bindings themselves are always stamped)
             let stamp = live.must_stamp.remove(&h16(&env));
-            let direct = if stamp { None } else { to_acc.as_deref().and_then(|a| live.bound.iter().find(|(_, p)| p.as_slice() == a).map(|(l, p)| (*l, *p))) };
+            // the contact, for a row that may go without postage (link bindings never do)
+            let acc = if stamp { None } else { to_acc.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok()) };
+            let direct = acc.and_then(|a| direct_link_for(&live.bound, &live.lost_bound, &a, now).map(|l| (l, a)));
             if let Some(d) = direct {
                 live.building_direct.insert(row, d);
             }
             let direct = direct.map(|(l, _)| l);
             live.building.insert(row);
-            jobs.push((row, env, tag0, ack, expiry, direct));
+            jobs.push((row, env, tag0, ack, expiry, direct, acc));
         }
         if jobs.is_empty() {
             return;
@@ -1970,9 +1997,19 @@ impl Engine {
         let sim = self.cfg.sim_cpu;
         let threads = sim.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |c| c.mint_threads.max(1));
         let me = self.me.clone();
+        let share = live.bound_share.clone();
         self.rt.spawn_blocking(move || {
             let mut rng = hp_link::rng::OsRng;
-            for (row, env, tag0, ack, expiry, direct) in jobs {
+            for (row, env, tag0, ack, expiry, direct, acc) in jobs {
+                // M4 §15.16 (the stall fix): a contact that got a bound link while this job minted
+                // the bundles before this one gets this one without postage, on that link
+                let direct = direct.or_else(|| {
+                    let l = acc.and_then(|a| share.lock().ok().and_then(|m| m.get(&a).copied()));
+                    if l.is_some() {
+                        trace(format_args!("a bundle to be minted goes without postage: its contact has a bound link now"));
+                    }
+                    l
+                });
                 let t = std::time::Instant::now();
                 let bits = if direct.is_some() { 0 } else { POSTAGE_BITS_MSG };
                 let out: Vec<(i64, Bundle, Option<u64>)> = outbound::build(&env, tag0, ack.as_ref(), expiry, bits, threads, &mut rng).map(|b| (row, b, direct)).into_iter().collect();
@@ -2264,6 +2301,7 @@ impl Live {
             }
         }
         if !changed.is_empty() {
+            self.share_bound();
             let outs = self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng);
             self.handle_router(outs, now, rng);
             for acc in changed {
@@ -2322,9 +2360,29 @@ impl Live {
     /// Bundles still being built for the lost link count too. Before, a link that went down
     /// between the start of a build job and its bundles was not replaced outside a first contact,
     /// and those bundles were stamped as soon as they were built.
+    ///
+    /// Rows to `acc` not built yet count as well (M4 §15.16, the stall fix): they are built for the
+    /// lost link while the replacement is awaited (`direct_link_for`). Before, a bound link lost
+    /// after the contact was confirmed but before its identity bundles were built was not
+    /// replaced from this side, and those bundles were all minted.
     fn wants_rebind(&self, acc: &[u8; 32]) -> bool {
         let lost = |l: &u64| self.lost_bound.get(l).is_some_and(|(a, _)| a == acc);
-        self.direct_rows.values().any(|(l, _)| lost(l)) || self.building_direct.values().any(|(l, _)| lost(l)) || self.in_first_contact(acc)
+        self.direct_rows.values().any(|(l, _)| lost(l)) || self.building_direct.values().any(|(l, _)| lost(l)) || self.in_first_contact(acc) || self.unbuilt_to(acc)
+    }
+
+    /// Whether the outbox has rows to `acc` without a bundle yet, other than link bindings (which
+    /// are always stamped).
+    fn unbuilt_to(&self, acc: &[u8; 32]) -> bool {
+        let Ok(mut st) = self.store.conn().prepare("SELECT envelope FROM outbox WHERE bundle IS NULL AND to_account = ?1") else { return false };
+        st.query_map([&acc[..]], |r| r.get::<_, Vec<u8>>(0)).map(|it| it.flatten().any(|e| !self.must_stamp.contains(&h16(&e)))).unwrap_or(false)
+    }
+
+    /// Publishes `bound` to the build jobs (`bound_share`), by contact.
+    fn share_bound(&self) {
+        let by_acc: BTreeMap<[u8; 32], u64> = self.bound.iter().map(|(l, a)| (*a, *l)).collect();
+        if let Ok(mut m) = self.bound_share.lock() {
+            *m = by_acc;
+        }
     }
 
     /// M4 §15.15: the tier-5 hint. A relayed link to a contact device sets it for
@@ -3133,8 +3191,37 @@ mod order_tests {
 
 #[cfg(test)]
 mod direct_link_tests {
-    use super::direct_link_now;
-    use std::collections::BTreeMap;
+    use super::{direct_link_for, direct_link_now, REBIND_MS};
+    use std::collections::{BTreeMap, HashMap};
+
+    /// The stall of the stand-in's IW comparison (2026-12-09): the inviter's bound link was lost
+    /// just before its identity bundles were built. They are built for the lost link while the
+    /// replacement is awaited, not minted; after the wait, or with no lost link, they are minted.
+    #[test]
+    fn rows_built_while_a_lost_bound_link_awaits_its_replacement_go_without_postage() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let mut bound: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
+        let mut lost: HashMap<u64, ([u8; 32], u64)> = HashMap::new();
+        // nothing bound, nothing lost: minted
+        assert_eq!(direct_link_for(&bound, &lost, &a, 1_000), None);
+        // bound: on that link
+        bound.insert(7, a);
+        bound.insert(8, b);
+        assert_eq!(direct_link_for(&bound, &lost, &a, 1_000), Some(7));
+        // link 7 went down at 1 000: within the wait, built for it (the latest loss if several)
+        bound.remove(&7);
+        lost.insert(7, (a, 1_000));
+        lost.insert(5, (a, 900));
+        lost.insert(9, (b, 1_000));
+        assert_eq!(direct_link_for(&bound, &lost, &a, 1_000 + REBIND_MS - 1), Some(7));
+        // the wait is over: minted
+        assert_eq!(direct_link_for(&bound, &lost, &a, 1_000 + REBIND_MS), None);
+        // a replacement is bound: on it, whatever was lost
+        bound.insert(11, a);
+        assert_eq!(direct_link_for(&bound, &lost, &a, 1_000), Some(11));
+        // another contact's links never count
+        assert_eq!(direct_link_for(&bound, &lost, &[3u8; 32], 1_000), None);
+    }
 
     #[test]
     fn a_bundle_built_for_a_lost_bound_link_goes_to_the_contacts_other_bound_link() {
