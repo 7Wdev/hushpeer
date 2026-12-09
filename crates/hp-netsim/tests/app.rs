@@ -155,6 +155,23 @@ impl App {
     }
 }
 
+/// B's contact request is built (its 13 fragments in the outbox), whichever way the invite bundle
+/// came: fetched from the anchor (`InviteBundle`) or delivered by the router from fragments this
+/// device already carried (M4 §15.19, the held-bundle fix). Panics after `secs`.
+fn request_built(b: &mut App, secs: u64, what: &str) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        b.log.retain(|e| !matches!(e, Event::Stats { .. }));
+        b.tx.send(Command::Stats);
+        let n = b.wait(10, "stats", |e| if let Event::Stats { outbox, .. } = e { Some(*outbox) } else { None });
+        if n >= 13 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    panic!("timeout waiting for {what}");
+}
+
 pub fn behind(world: &World, m: Mapping, f: Filtering, public: Ipv4Addr) -> HostId {
     let nat = world.add_nat(NatCfg::new(m, f), public, None);
     world.add_host(Ipv4Addr::new(10, 0, 0, 2), Some(nat))
@@ -291,7 +308,7 @@ fn a_reusable_invite_works_while_the_inviter_is_offline() {
     let saved = a.stop();
     let t = Instant::now();
     b.tx.send(Command::OpenInvite { link });
-    b.wait(90, "the bundle from the anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("InviteBundle(")).then_some(()));
+    request_built(&mut b, 90, "B's request (the bundle from the anchor, or carried)");
     eprintln!("[reuse] B fetched the bundle from A's anchor after {:?}", t.elapsed());
     std::thread::sleep(Duration::from_secs(10));
     let mut a = App::reopen(saved);
@@ -399,7 +416,7 @@ fn a_reusable_link_requester_never_sees_the_inviters_address_before_acceptance()
     let (n_dg, n_dht) = (world.tapped().len(), store.tapped().len());
     let t = Instant::now();
     b.tx.send(Command::OpenInvite { link });
-    b.wait(90, "the bundle", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("InviteBundle(")).then_some(()));
+    request_built(&mut b, 90, "B's request (the bundle in hand)");
     let req = a.wait(120, "B's request", |e| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
     eprintln!("[tap] B's request reached A after {:?}", t.elapsed());
     let dg: Vec<_> = world.tapped().into_iter().skip(n_dg).collect();

@@ -165,6 +165,23 @@ fn behind(world: &World, public: Ipv4Addr) -> HostId {
     world.add_host(Ipv4Addr::new(10, 0, 0, 2), Some(nat))
 }
 
+/// B's contact request is built (its 13 fragments in the outbox), whichever way the invite bundle
+/// came: fetched from the anchor (`InviteBundle`) or delivered by the router from fragments this
+/// device already carried (M4 §15.19, the held-bundle fix). Panics after `secs`.
+fn request_built(b: &mut App, secs: u64, what: &str) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        b.log.retain(|e| !matches!(e, Event::Stats { .. }));
+        b.tx.send(Command::Stats);
+        let n = b.wait(10, "stats", |e| if let Event::Stats { outbox, .. } = e { Some(*outbox) } else { None });
+        if n >= 13 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    panic!("timeout waiting for {what}");
+}
+
 fn is_contact(e: &Event) -> bool {
     matches!(e, Event::ContactAdded { .. })
 }
@@ -223,7 +240,7 @@ fn offline_first_contact(tag: &str, reusable: bool, different_relay: bool) {
     // B opens the link while A is away, sends its request, and leaves
     let t = Instant::now();
     b.tx.send(Command::OpenInvite { link });
-    b.wait(90, "A's bundle", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("InviteBundle(")).then_some(()));
+    request_built(&mut b, 90, "B's request (A's bundle in hand)");
     eprintln!("[item3 {tag}] B fetched A's bundle {:?} after opening the link", t.elapsed());
     std::thread::sleep(Duration::from_secs(10));
     let b_saved = b.stop();

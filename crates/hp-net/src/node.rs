@@ -1174,9 +1174,18 @@ impl<D: DhtApi> Actor<D> {
                 let now = now_ms();
                 let default_until = now + hp_wire::consts::ANCHOR_HOLD_MAX.as_millis() as u64;
                 let mut reply = Vec::new();
+                let linked: std::collections::HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
                 for i in &items {
-                    // a tag served for another client is not taken over
-                    let free = self.served.get(&i.tag).is_none_or(|(k, _)| *k == peer);
+                    // a tag served for another client that is linked now is not taken over; one
+                    // whose client left is: a device restarts with a new internet node key, and
+                    // its holds (anchor store, case D only) must follow it to the new key
+                    let free = self.served.get(&i.tag).is_none_or(|(k, _)| *k == peer || !linked.contains(k));
+                    if free
+                        && self.served.get(&i.tag).is_some_and(|(k, _)| *k != peer)
+                        && let Some((k, _, _)) = self.cached.get_mut(&i.tag)
+                    {
+                        *k = peer;
+                    }
                     // §6.6: a client may ask a longer hold for a tag whose bundle follows (its
                     // account-state backup), up to RECOVERY_BACKUP_HOLD
                     let until = if i.flags & REG_INVITE_BUNDLE_FOLLOWS != 0 && i.hold_until_min != 0 {
