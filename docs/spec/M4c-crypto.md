@@ -1,6 +1,6 @@
 # M4c spec: a second post-quantum family (HQC-1 and SLH-DSA)
 
-**Status: DRAFT, waiting for the owner's approval (CLAUDE.md, "How work proceeds", step 1).** Drafted on 2026-12-09 by the stand-in on the friend's PC, at the owner's request while orch was away. Orch has not briefed M4c yet; **orch's brief overrides this draft wherever they differ.** Nothing is built before approval.
+**Status: DRAFT. The owner answered Q1–Q4 on 2026-12-09 (§7). Q3's measurement is done: the intrinsic is dropped. The spec as a whole still waits for the owner's approval (CLAUDE.md, "How work proceeds", step 1).** Drafted on 2026-12-09 by the stand-in on the friend's PC, at the owner's request while orch was away. Orch has not briefed M4c yet; **orch's brief overrides this draft wherever they differ.** Nothing is built before approval.
 
 **Basis.**
 - The owner's decision of 2026-12-01: option (B) of spike S7.
@@ -18,10 +18,10 @@ Where this spec says "as S7 §9.x", that section's tables and rules are normativ
 | D1 | §4 table, KEM | Signed prekeys and invite prekeys use **XWH** = X-Wing + HQC-1 (HQC v5.1.0, level 1): public key 3 457 B, ciphertext 5 553 B, 32 B seed. DIKs, HLink and the Braid's per-epoch KEM stay X-Wing / ML-KEM. | Owner option (B): a non-lattice component on long-lived and first-contact secrets. |
 | D2 | §4 table, Signature | The **AIK** signs with Ed25519 + ML-DSA-65 + SLH-DSA-SHA2-128s; **all three must verify**, 11 229 B. DSK signatures (prekey records, group operations) keep the two-part hybrid, 3 373 B. | Owner option (B). |
 | D3 | §4 rules, crates | Two new cryptographic dependencies: HQC v5.1.0 as the new crate **`hp-hqc`** (the S7 port, §5.1), and RustCrypto **`slh-dsa`**, pinned exactly (`=0.2.0-rc.5`). Neither is formally verified. Both join the audit list, as the Braid's incremental ML-KEM did. | S7 §1, §8.5. These are the crates S7 recommended and the owner chose. |
-| D4 | §4 rules, versioning | **`suite_id = 0x02`** for every object that carries keys or signatures. Suite `0x01` is retired: a `0x02` build neither produces nor accepts `0x01` objects (§3, item 6). Container `ver` bytes are unchanged. | Nothing is deployed. Mixed suites would need a downgrade defence. |
+| D4 | §4 rules, versioning | **`suite_id = 0x02`** for every object that carries keys or signatures. Suite `0x01` is retired (owner, Q1, 2026-12-09): a `0x02` build neither produces nor accepts `0x01` objects. Container `ver` bytes are unchanged. | Nothing is deployed. Mixed suites would need a downgrade defence. |
 | D5 | §5, `account_id` | `account_id = BLAKE3(0x02 ‖ aik_pub)`, with `aik_pub = ed (32) ‖ mldsa (1952) ‖ slh (32)` = 2 016 B. **Every account id changes.** | The SLH-DSA key must be bound into the identity (S7 §9.5). |
 | D6 | §6.2, Braid | An **HQC rekey every 30 epochs** (`HQC_REKEY_EPOCHS = 30`, new §17 constant), as S7 §9.4. | Owner option (B). |
-| D7 | §5.3, §7.5, §17 | The contact request grows from 13 to **24** fragments. The invite bundle grows from 6 to **8** DHT items. The prekey record grows from 13 to **19** chunks, and the manifest from 24 to **45** (one device). A reserved invite tag holds **10** requests at the current `INVITE_TAG_QUOTA` (18 before). See question Q2. | Sizes of S7 §9.6. |
+| D7 | §5.3, §7.5, §17 | The contact request grows from 13 to **24** fragments. The invite bundle grows from 6 to **8** DHT items. The prekey record grows from 13 to **19** chunks, and the manifest from 24 to **45** (one device). `INVITE_TAG_QUOTA` rises from 128 to **232 KiB** (owner, Q2, 2026-12-09), so a reserved invite tag still holds 18 requests. | Sizes of S7 §9.6; the quota keeps the flood protection of M4. |
 
 HLink (§7.1) is unchanged. So are group per-message signatures (§10.3) and everything over radio except the larger objects above.
 
@@ -70,7 +70,7 @@ HLink (§7.1) is unchanged. So are group per-message signatures (§10.3) and eve
    - the changed transitions (1), (3), (5), (6) and (7);
    - `KDF_OK_HQC`;
    - the `SessionState` additions, version `0x02`.
-7. **Sizes** for `consts.rs` and `params.rs`: S7 §9.6's lists.
+7. **Sizes** for `consts.rs` and `params.rs`: S7 §9.6's lists, plus `INVITE_TAG_QUOTA = 232 * KIB` (Q2). The HLD §17 row changes from 128 KB to 232 KB in the same commit.
 
 ---
 
@@ -81,7 +81,7 @@ HLink (§7.1) is unchanged. So are group per-message signatures (§10.3) and eve
 3. **Where the rekey travels:** `pk_hqc` goes in the Braid header and `ct_hqc` in `ct1`. **Adopted.** It keeps Signal's key timing at transition 7 (S7 §9.4).
 4. **`KDF_OK_HQC`:** HKDF with `ikm = ss_m ‖ ss_h ‖ SHA3-256(pk_h ‖ ct_h)` and info suffix `":SCKA Key HQC"`. **Adopted.** Non-rekey epochs keep `KDF_OK` exactly.
 5. **Hedged SLH-DSA** (16 B `addrnd`, drawn after ML-DSA's 32 B `rnd`). **Adopted.** Hedging costs nothing measurable, and it resists fault and side-channel attacks on the deterministic variant. Verification does not depend on it.
-6. **Retiring suite `0x01`.** **Adopted, owner to confirm (Q1).** The accounts on the test machines (friend test, phone) are lost and must be created again.
+6. **Retiring suite `0x01`.** **Adopted; confirmed by the owner (Q1, 2026-12-09).** The accounts on the test machines (friend test, phone) are lost and must be created again.
 7. **The expanded HQC decapsulation key.** v5.1.0 re-derives it in every decapsulation (+28–40 %, S7 §8.5). **Decided: no cache.**
    - Stored keys remain the 32 B seed.
    - A signed prekey or invite prekey is decapsulated once per first contact; a rekey, once every 30 epochs.
@@ -100,14 +100,14 @@ M4 measured first contact with suite `0x01` sizes. M4c makes every first-contact
 | Contact request | 13 bundles (4 877 B) | 24 bundles (9 310 B) | +11 bundles, each with 22-bit postage |
 | Each side's identity burst over the link (manifest + prekey record + the rest) | about 44 KB (§15.18) | about 54 KB | +10.1 KB per side |
 | Invite bundle on the DHT | 6 items | 8 items | +2 puts and gets |
-| Requests per reserved invite tag (128 KiB) | 18 | 10 | see Q2 |
+| Requests per reserved invite tag | 18 (at 128 KiB) | 18 (at 232 KiB) | quota raised (Q2) |
 
 Consequences, to be measured rather than assumed:
 1. **Minting.**
    - The joiner stamps 11 more bundles before its request is complete. On the slow phone profiles minting was a small but real share (§15.18), so the first-contact p50 will grow.
    - Identity bundles over a bound link are sent first and stamped later (§15.15, Decision 2), so they do not add to minting on the critical path.
 2. **QUIC.** 54 KB is more than two initial windows at IW 20 (2 × 25 000 B). Each identity burst may need one more round trip.
-3. **Flood.** At the same quota, an offline inviter's reserved tag keeps 10 legitimate requests under flood instead of 18 (Q2).
+3. **Flood.** With the quota raised to 232 KiB (Q2), an offline inviter's reserved tag still keeps 18 legitimate requests under flood. Each anchor holds up to 104 KiB more per reserved tag.
 
 The M4 targets (first contact p50 ≤ 5 s and p95 ≤ 8 s at the joiner; knock p50 ≤ 3 s) are not changed by M4c. They are re-measured (§6, A6). A miss is reported with its numbers, not tuned away (CLAUDE.md).
 
@@ -121,11 +121,11 @@ The M4 targets (first contact p50 ≤ 5 s and p95 ≤ 8 s at the joiner; knock p
 - The constant-time patch of S7 §8.2 is redone on the v5.1.0 sampler. The finding and its fix: never index by a secret position.
 - **Licence:** MIT, from the dual licence, with the original notices and `PROVENANCE.md` kept. `edition = "2024"`.
 - **Level 1 only.** HQC-192 and HQC-256 are left out, so there is less code to audit.
-- **`#![forbid(unsafe_code)]`** (hard rule). The port's x86-64 path calls the PCLMULQDQ intrinsic through `unsafe`. **Decided: drop that path in `hp-hqc` and keep only the safe software multiply.**
+- **`#![forbid(unsafe_code)]`** (hard rule). The port's x86-64 path calls the PCLMULQDQ intrinsic through `unsafe`. **Owner (Q3, 2026-12-09): drop that path and keep only the safe software multiply, if that does not cost much speed.** Measured on 2026-12-09 (§7, Q3): 2–3.6× slower on the desktop, at most 1.2 ms per operation. **Dropped.**
   - ARM (the phones) never used PCLMULQDQ, so phone speed does not change.
-  - Desktop HQC becomes slower by a factor `hp-bench` will report. It is well under a millisecond per operation in absolute terms (S7 §3), and runs once per first contact or rekey.
-  - The alternative, a crate outside the `hp-*` rule as libcrux is, is Q3.
-- **Constant time:** S7 §1 and §8.1 found the ARM multiply not secret-indexed at any call site, "but only by argument order". `hp-hqc` documents that order at each call site, and a unit test pins it (the secret operand is always the one the kernel scans, never the one it tabulates).
+  - Desktop HQC becomes slower. HQC runs once per first contact and once per rekey.
+  - The alternative is to keep the intrinsic in a crate outside the `hp-*` rule, as libcrux is.
+- **Constant time:** S7 §8.1, row 3, found the software multiply (`acc_bgtz`) not secret-indexed. At all four call sites (`y·h`, `r2·h`, `r2·s`, `y·u`) the secret is the first argument of `vect_mul`, which becomes the table's *contents*. The windows that index the table come from the public operand. This holds only because of argument order, so `hp-hqc` documents the order at each call site, and a test pins it.
 - **Upstreaming** to RustCrypto/KEMs as "HQC v5.1.0" is offered after M4c. It is not a dependency of this milestone.
 
 ### 5.2 `slh-dsa`
@@ -172,10 +172,25 @@ M4c includes a constant-time review of its signing path (S7 §1), recorded in `d
 
 ## 7. Questions for the owner (step 0)
 
-- **Q1. Retire suite `0x01`?** Recommended: yes (§3, item 6). The test accounts on the PC and the phone are then created again.
-- **Q2. The reserved invite tag at the larger request.** At `INVITE_TAG_QUOTA` = 128 KiB it holds 10 requests, not 18. Recommended: raise it to **232 KiB**, which keeps 18 (18 × 24 × 544 B = 235 008 B ≤ 237 568 B). It is an HLD §17 constant, so this is the owner's call. The anchor's memory cost per reserved tag grows by 104 KiB.
-- **Q3. `hp-hqc` without `unsafe`, or the x86 intrinsic in a crate outside the `hp-*` rule?** Recommended: without `unsafe` (§5.1). The phones are unaffected, and the audit is simpler.
-- **Q4. HLink stays X-Wing only** (option B as chosen). Confirm.
+- **Q1. Retire suite `0x01`?** Recommended: yes (§3, item 6). The test accounts on the PC and the phone are then created again. **Owner, 2026-12-09: yes.**
+- **Q2. The reserved invite tag at the larger request.** At `INVITE_TAG_QUOTA` = 128 KiB it holds 10 requests, not 18. Recommended: raise it to **232 KiB**, which keeps 18 (18 × 24 × 544 B = 235 008 B ≤ 237 568 B). It is an HLD §17 constant, so this is the owner's call. The anchor's memory cost per reserved tag grows by 104 KiB. **Owner, 2026-12-09: raise it to 232 KiB.**
+- **Q3. `hp-hqc` without `unsafe`, or the x86 intrinsic in a crate outside the `hp-*` rule?** Recommended: without `unsafe` (§5.1). The phones are unaffected, and the audit is simpler. **Owner, 2026-12-09: drop it if it does not affect speed much.** **Measured on 2026-12-09:**
+  - Setup: the friend's desktop (x86-64), `hqc51` Criterion benches, three rounds each, alternating.
+  - The software copy differs only in the two `is_x86_feature_detected!("pclmulqdq")` checks, forced to `false`.
+  - Medians, in µs:
+
+    | HQC-1 | With PCLMULQDQ | Software multiply | Ratio |
+    |---|---|---|---|
+    | keygen | 94–101 | 283–369 | about 3× |
+    | encaps | 184–197 | 439–690 | 2.4–3.6× |
+    | decaps | 389–408 | 769–1 141 | 2–2.9× |
+
+  - The software rounds are noisy. Absolute cost is at most 1.2 ms per operation.
+  - Per first contact, that adds under 1 ms on each side, against a first contact of 3–6 s (under 0.03 %).
+  - A rekey, every 30 epochs, adds under 2 ms.
+  - Phones (ARM) already use the software multiply.
+  - **Applying the owner's rule: dropped.** `hp-hqc` is `forbid(unsafe_code)` with the software multiply only.
+- **Q4. HLink stays X-Wing only** (option B as chosen). Confirm. **Owner, 2026-12-09: confirmed.**
 
 ---
 

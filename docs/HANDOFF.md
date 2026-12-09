@@ -7,8 +7,23 @@ Last updated: 2026-12-09 (implementor, owner session: orch's list, steps 1–8, 
 **M4c spec DRAFT, waiting for the owner's approval (stand-in, 2026-12-09, owner's request while orch was away).** `docs/spec/M4c-crypto.md`:
 - It adopts spike S7's design note §9 (option B: XWH = X-Wing + HQC v5.1.0 on the signed and invite prekeys, an HQC rekey every 30 epochs, SLH-DSA on the AIK), and decides each ⚑ item.
 - New in it: §4, M4c's effect on M4's first contact and flood figures; §6, steps and acceptance A1–A8; §7, the owner's questions Q1–Q4 (retire suite 0x01; reserved-tag quota 128 → 232 KiB to keep 18 requests; `hp-hqc` without `unsafe`; HLink unchanged).
+- **The owner answered Q1–Q4 on 2026-12-09, recorded in the spec's §7:**
+  - Q1: retire suite 0x01, yes;
+  - Q2: raise `INVITE_TAG_QUOTA` to 232 KiB;
+  - Q3: drop the `unsafe` x86 multiply if it doesn't cost much speed;
+  - Q4: HLink stays X-Wing only.
+- **Q3 measured on 2026-12-09:** the software multiply is 2–3.6× slower on the desktop, at most 1.2 ms per HQC operation, under 0.03 % of a first contact. By the owner's rule the intrinsic is dropped (spec §7).
+- **Next for M4c:** the owner approves the spec as a whole, or orch's brief changes it. Then step 1, `hp-hqc`.
 - Orch has not briefed M4c; his brief overrides the draft. Nothing of M4c is built.
-- Also running on the friend's PC: the §15.18 first-contact table at IW 20 (seven conditions × 30, `434434e`). Results go to issue #1 first.
+- **The §15.18 first-contact table at IW 20** (seven conditions × 30, code of `434434e`) is posted on issue #1 (2026-12-09).
+  - Two old-phone conditions now miss the joiner's target: old low-end on both sides, p50 5.10 s; old cautious, p50 5.78 s and p95 9.28 s. The inviter side also misses in the cautious condition.
+  - Not yet in the spec or the report.
+  - **IW 40 on the same commit (local worktree, not committed), posted on issue #1:**
+    - IW 20 alone costs 0.3–0.5 s at the joiner's p50 in six of seven conditions;
+    - the 23 commits since §15.18 did not slow first contact;
+    - "old low-end on both sides" passes at IW 40 (4.64 s) and fails at IW 20 (5.10 s);
+    - one unexplained stall of about 31 s: the cautious old condition at IW 40, 1 run in 420, no trace.
+  - The trade-off is orch's and the owner's. Not yet in the spec or the report.
 
 **Privacy cleanup (owner request, 2026-12-08, stand-in side session).** The repository and issue #1 are public. Two home network addresses, a home IPv6 prefix and two machine user names had been committed; they are now `x.x.x.x`, `x:x:x:x::`, `<user>` or `$env:LOCALAPPDATA` in the docs, the transcripts and `scripts/env.ps1`, and documentation or well-known addresses in the `hp-net` tests (`nat.rs`, `portmap.rs`; their tests pass). The git history still holds the old values; the owner decided not to rewrite it. Added: `tools/privacy-check.py` (public IP addresses, paths naming a user, private key blocks; prints places, never values), the hooks `.githooks/pre-commit` and `.githooks/commit-msg` (active in a clone after `git config core.hooksPath .githooks`; enabled on the friend's PC), and the CI workflow `.github/workflows/privacy.yml` (tree and pushed commits). The owner approved the privacy rule in `CLAUDE.md`'s hard rules; every clone should enable the hooks. The friend's PC now commits with the GitHub noreply email address.
 
