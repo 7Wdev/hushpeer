@@ -1571,5 +1571,14 @@ The gate on 490764a had 5 failures: the three `acceptance` tests `offline_first_
 - IW 40 is faster in every condition: at the joiner, p50 0.9 s lower and p95 0.7–2.5 s lower.
 - At 1 Mbit/s with IW 10 the joiner's p95 (8.65 s) misses the 8 s target; with IW 40 it meets it (6.18 s).
 - The knock is unaffected (no burst before the link).
-- **Limit:** a 40-packet burst is about 48 KB, which fits a 64 KiB bottleneck queue. Behind a much shallower buffer (below about 48 KB), IW 40's first burst would be partly tail-dropped and recovered by loss recovery; that case was not measured.
-- quinn still paces and halves the window at the first loss.
+- **A shallow buffer (orch, 2026-12-09: measured, recorded, no change).** Paths `30-150,10,3,1000,16` (a 16 KiB queue), 20 runs each:
+
+| Rate, queue | IW | Knock p50 / p95 | Contact at joiner p50 / p95 / max | Contact at inviter p50 / p95 |
+|---|---|---|---|---|
+| 1 Mbit/s, 16 KiB | 40 | 2.20 / 3.34 | **4.40** / 9.30 / 9.77 | **3.48** / 7.41 |
+| 1 Mbit/s, 16 KiB | 10 | 2.35 / 3.32 | 5.63 / **7.93** / 10.73 | 4.75 / **6.38** |
+
+  - IW 40 keeps the lower median (1.2 s less at the joiner).
+  - **Its tail is worse:** p95 9.30 s against 7.93 s at the joiner, so the 8 s target is missed, and 7.41 s against 6.38 s at the inviter. A 40-packet burst (about 48 KB) overfills a 16 KiB queue, and the tail-dropped part costs loss-recovery round trips in some runs.
+  - Decision 14 stays (orch); this is the known downside.
+- quinn still paces, and halves the window at the first loss.
