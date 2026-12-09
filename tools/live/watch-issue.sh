@@ -3,11 +3,17 @@
 # Never misses one: the id of the last handled comment is kept in .live/issue1-last-id,
 # and every pass handles all comments with a higher id (pauses and restarts included).
 # Each new comment is printed (for the orchestrator's Monitor) and posted to the live feed.
+# Single instance: a new watcher stops any older one (recorded in .live/issue-watch.pid),
+# so a loop left behind by an expired Monitor can never swallow comments.
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 f="$root/.live/issue1-last-id"
+pidf="$root/.live/issue-watch.pid"
 api="repos/7Wdev/hushpeer/issues/1/comments?per_page=100"
 mkdir -p "$root/.live"
+if [ -f "$pidf" ]; then old=$(cat "$pidf"); [ -n "$old" ] && kill "$old" 2>/dev/null; fi
+echo $$ > "$pidf"
 while true; do
+  [ "$(cat "$pidf" 2>/dev/null)" = "$$" ] || exit 0
   last=$(cat "$f" 2>/dev/null || echo 0)
   max=$(gh api "$api" --paginate --jq '.[].id' 2>/dev/null | sort -n | tail -1) || { sleep 60; continue; }
   if [ -n "$max" ] && [ "$max" -gt "$last" ]; then
