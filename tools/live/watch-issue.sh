@@ -12,7 +12,10 @@ api="repos/7Wdev/hushpeer/issues/1/comments?per_page=100"
 mkdir -p "$root/.live"
 if [ -f "$pidf" ]; then old=$(cat "$pidf"); [ -n "$old" ] && kill "$old" 2>/dev/null; fi
 echo $$ > "$pidf"
-while true; do
+# Exit before the Monitor that started us times out (30 min), so no orphan can outlive it
+# and swallow comments; the next watcher catches up from the saved id.
+end=$(( $(date +%s) + ${WATCH_SECONDS:-1680} ))
+while [ "$(date +%s)" -lt "$end" ]; do
   [ "$(cat "$pidf" 2>/dev/null)" = "$$" ] || exit 0
   last=$(cat "$f" 2>/dev/null || echo 0)
   max=$(gh api "$api" --paginate --jq '.[].id' 2>/dev/null | sort -n | tail -1) || { sleep 60; continue; }
