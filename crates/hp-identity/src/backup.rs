@@ -81,8 +81,9 @@ impl RecoveryKeys {
     }
 }
 
-/// The backup's contents.
-#[derive(PartialEq, Eq)]
+/// The backup's contents. `own_aks` is secret: equality (not constant-time) exists for tests only
+/// (M4 review fix 4).
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Backup {
     /// Blocked accounts, most recently blocked first.
     pub blocked: Vec<[u8; 32]>,

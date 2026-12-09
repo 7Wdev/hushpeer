@@ -185,6 +185,10 @@ pub enum NetCmd {
     /// §6.2, joiner: invite tags whose bundle is still missing; their anchors are looked up
     /// (`IH_tag`/`IH_held`) and asked (`FetchBundle`), as are this device's own anchors.
     FetchInvites(Tags),
+    /// §6.6, a restored device: the recent weeks' recovery tags whose backup is sought. Asked
+    /// (`FetchBundle`) on anchor links and links to relays only (review fix 5: a recovery tag is
+    /// not shown to contacts or strangers), and looked up (`IH_tag`/`IH_held`).
+    FetchRecovery(Tags),
     /// §6.2, inviter: the signed DHT items of its open single-use invites' bundles, published
     /// now and every `PRESENCE_REPUBLISH` while online (they lapse about 2 h after it goes away).
     SetInviteDht(Vec<n0_mainline::MutableItem>),
@@ -465,7 +469,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -546,6 +550,11 @@ struct Actor<D: DhtApi> {
     backup: Option<([u8; 8], Vec<u8>)>,
     /// Joiner: invite tags whose bundles are wanted, and their lookup backoff.
     fetching: Vec<[u8; 8]>,
+    /// §6.6: recovery tags sought, their lookup backoff, and links whose peer showed a valid relay
+    /// hello (where they are asked, with the anchors).
+    recovery: Vec<[u8; 8]>,
+    recovery_sought: HashMap<[u8; 8], (u64, u64)>,
+    relay_peers: std::collections::HashSet<LinkId>,
     fetch_sought: HashMap<[u8; 8], (u64, u64)>,
     /// Inviter: the DHT items of open single-use invites, and when they were last published.
     invite_dht: Vec<n0_mainline::MutableItem>,
@@ -665,6 +674,7 @@ impl<D: DhtApi> Actor<D> {
                         }
                     }
                     Some(NetCmd::FetchInvites(Tags(v))) => self.fetch(v),
+                    Some(NetCmd::FetchRecovery(Tags(v))) => self.fetch_recovery(v),
                     Some(NetCmd::SetInviteDht(v)) => {
                         let changed = v.len() != self.invite_dht.len() || v.iter().zip(&self.invite_dht).any(|(a, b)| a.target() != b.target() || a.value() != b.value());
                         if changed {
@@ -735,6 +745,7 @@ impl<D: DhtApi> Actor<D> {
                             self.served_announced_ms = 0;
                         }
                         self.netlinks.remove(&id);
+                        self.relay_peers.remove(&id);
                         if let Some(i) = self.anchors.iter().position(|a| a.link == id) {
                             self.anchors.remove(i);
                             self.anchor_search_ms = 0;
@@ -1253,7 +1264,7 @@ impl<D: DhtApi> Actor<D> {
             }
             NetMsg::BundleReply { invite_tag, bundle } => {
                 match bundle {
-                    Some(b) if self.fetching.contains(&invite_tag) => {
+                    Some(b) if self.fetching.contains(&invite_tag) || self.recovery.contains(&invite_tag) => {
                         let _ = self.events.send(NetEvent::InviteBundle(Sealed(b)));
                     }
                     None if self.invite_cache.iter().any(|(t, _, _)| *t == invite_tag) => {
@@ -1364,14 +1375,24 @@ impl<D: DhtApi> Actor<D> {
             return;
         }
         if let NetMsg::RelayHello(h) = m {
+            let week = relay_id::week_of(now_ms() / 1000);
+            // §6.6: while a restored device seeks its backup, a link whose peer is a relay (its
+            // hello checks out) is asked for the recovery tags (review fix 5); the check costs an
+            // Argon2id evaluation, so it is made only then, or for an anchor candidate below
+            let pending = self.anchor_pending.contains_key(&peer);
+            let valid = (pending || !self.recovery.is_empty()) && relay_id::verify_hello(&h, &peer, week, self.cfg.pow_bits);
+            if valid && self.relay_peers.insert(link) {
+                for t in self.recovery.clone() {
+                    self.send_net(link, NetMsg::FetchBundle { invite_tag: t });
+                }
+            }
             // a client takes as anchors only relays it dialed for that purpose, after checking
             // the hello: the proof of work, and the signature binding the relay key to this link
             if !self.wants_anchors() || self.anchors.iter().any(|a| a.link == link) {
                 return;
             }
             let Some((addr, _)) = self.anchor_pending.remove(&peer) else { return };
-            let week = relay_id::week_of(now_ms() / 1000);
-            if !relay_id::verify_hello(&h, &peer, week, self.cfg.pow_bits) {
+            if !valid {
                 self.links.close(link);
                 return;
             }
@@ -1747,6 +1768,28 @@ impl<D: DhtApi> Actor<D> {
             return;
         }
         let links: Vec<LinkId> = self.netlinks.keys().copied().collect();
+        for l in links {
+            for t in &due {
+                self.send_net(l, NetMsg::FetchBundle { invite_tag: *t });
+            }
+        }
+        let ihs: Vec<[u8; 20]> = due.iter().flat_map(|t| [tagdir::tag_infohash(t), tagdir::held_infohash(t)]).collect();
+        self.lookup_dial(ihs);
+    }
+
+    /// §6.6, a restored device (review fix 5): asks its anchors and the relays it is linked to for
+    /// the recovery tags due, and looks up their holders (`IH_tag`/`IH_held`; a holder found is a
+    /// relay, asked once its hello checks out). Never on other links.
+    fn fetch_recovery(&mut self, tags: Vec<[u8; 8]>) {
+        self.recovery = tags.clone();
+        let due = due_tags(&mut self.recovery_sought, &tags, now_ms());
+        if due.is_empty() {
+            return;
+        }
+        let mut links: Vec<LinkId> = self.anchors.iter().map(|a| a.link).collect();
+        links.extend(self.relay_peers.iter().copied());
+        links.sort_unstable();
+        links.dedup();
         for l in links {
             for t in &due {
                 self.send_net(l, NetMsg::FetchBundle { invite_tag: *t });

@@ -76,19 +76,43 @@ pub enum Setting {
     DisplayName(String),
 }
 
-/// The 24 recovery words (M1a §4). Wiped when dropped; `Debug` never shows them.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Phrase(pub String);
+/// The 24 recovery words (M1a §4), as a handle (M4 review fix 4): the words live once, in a cell
+/// wiped when the last handle is dropped. Cloning the handle shares that cell and never copies the
+/// words (so `Command` and `Event` can stay `Clone`); equality is identity (the same cell), never a
+/// comparison of the words; `Debug` never shows them. Read them with `with_words`.
+#[derive(Clone)]
+pub struct Phrase(std::sync::Arc<PhraseCell>);
 
-impl Drop for Phrase {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.0);
+/// The secret itself: neither `Clone` nor `Debug`; wiped on drop.
+struct PhraseCell(zeroize::Zeroizing<String>);
+
+impl Phrase {
+    pub fn new(words: String) -> Self {
+        Self(std::sync::Arc::new(PhraseCell(zeroize::Zeroizing::new(words))))
+    }
+
+    /// Runs `f` with the words; nothing is copied unless `f` copies it.
+    pub fn with_words<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        f(self.0.0.as_str())
+    }
+
+    pub fn word_count(&self) -> usize {
+        self.0.0.split_whitespace().count()
     }
 }
 
+impl PartialEq for Phrase {
+    /// The same phrase handle (identity), not equal words: no comparison of secret content.
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Phrase {}
+
 impl fmt::Debug for Phrase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Phrase({} words)", self.0.split_whitespace().count())
+        write!(f, "Phrase({} words)", self.word_count())
     }
 }
 

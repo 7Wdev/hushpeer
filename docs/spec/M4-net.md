@@ -1582,3 +1582,22 @@ The gate on 490764a had 5 failures: the three `acceptance` tests `offline_first_
   - **Its tail is worse:** p95 9.30 s against 7.93 s at the joiner, so the 8 s target is missed, and 7.41 s against 6.38 s at the inviter. A 40-packet burst (about 48 KB) overfills a 16 KiB queue, and the tail-dropped part costs loss-recovery round trips in some runs.
   - Decision 14 stays (orch); this is the known downside.
 - quinn still paces, and halves the window at the first loss.
+
+### 15.23 Review fixes 4 and 5 (2026-12-09; implementor)
+
+**Fix 4, the secret-type rule (`hp-node` `api.rs`, `hp-identity` `backup.rs`):**
+- `Phrase` is now a handle: an `Arc` around a cell that holds the words in `Zeroizing<String>` and is wiped when the last handle is dropped. The cell is neither `Clone` nor `Debug`.
+- Cloning the handle shares the cell and never copies the words, so `Command` and `Event` stay `Clone`.
+- `PartialEq` is identity (`Arc::ptr_eq`), never a comparison of the words.
+- The words are read with `with_words(|w| …)`, and `word_count()` gives their number. `Debug` shows only the number.
+- `Backup`'s `PartialEq` (over the secret `own_aks`) exists only under `cfg(test)`.
+
+**Fix 5, recovery tags not shown to every link (`hp-net`, `hp-node`):**
+- New `NetCmd::FetchRecovery(Tags)`: the engine sends a restored device's recent recovery tags there, no longer inside `FetchInvites`.
+- The node asks for them (`FetchBundle`) only on its anchor links and on links whose peer showed a valid relay hello, and looks up `IH_tag`/`IH_held`. A holder found is a relay, asked once its hello checks out.
+- The hello check costs one Argon2id evaluation, so a hello from a peer that is not an anchor candidate is checked only while recovery tags are sought.
+
+**Runs:**
+- `hp-identity`, `hp-api`, `hp-net`, `hp-node` (lib, two_nodes): all pass.
+- `app` 10/10, including `a_block_survives_phrase_recovery_through_the_backup_at_the_anchor` (backup restored 0.57 s after the restore); `acceptance` 8/8.
+- clippy `-D warnings` clean on `hp-node`, `hp-net`, `hp-identity`, `hp-netsim`, `hp-api`, `hp-cli`.

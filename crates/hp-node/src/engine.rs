@@ -1210,13 +1210,14 @@ impl Engine {
             let joins: Vec<Vec<u8>> = live.store.conn().prepare("SELECT link_sealed FROM joining WHERE state = 1").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
             let links: Vec<_> = joins.iter().filter_map(|ls| open_link(&live.store, ls)).collect();
             let secs: Vec<_> = links.iter().map(|l| (l.kind, hp_identity::invite::InviteSecrets::derive(&SecretBytes::from_array(*l.seed.expose_secret())))).collect();
-            let mut want: Vec<[u8; 8]> = secs.iter().map(|(_, s)| s.invite_tag).collect();
+            let want: Vec<[u8; 8]> = secs.iter().map(|(_, s)| s.invite_tag).collect();
             // M4 §6.6: a restored account looks up its backup on the recent weeks' tags
             if now >= live.restore_until_ms {
                 live.restoring.clear();
             }
-            want.extend_from_slice(&live.restoring);
             n.send(hp_net::node::NetCmd::FetchInvites(hp_net::tagdir::Tags(want)));
+            // review fix 5: the recovery tags only to anchors and relays, not to every link
+            n.send(hp_net::node::NetCmd::FetchRecovery(hp_net::tagdir::Tags(live.restoring.clone())));
             // M4 §6.6: this week's backup, again when the week or its contents change (not while
             // a restored account is still looking for the previous one)
             let week = hp_identity::backup::week_of(now);
@@ -1344,7 +1345,9 @@ impl Engine {
             if self.live.is_some() {
                 return err(&self.ev, Some(id), ErrorKind::AlreadyExists, "an account exists");
             }
-            match Account::restore(&self.cfg.dir, &words.0, &mut *self.plat.vault, &mut *self.plat.auth, &mut *self.plat.rng, now, display_name) {
+            let (vault, auth, rng) = (&mut *self.plat.vault, &mut *self.plat.auth, &mut *self.plat.rng);
+            let restored = words.with_words(|w| Account::restore(&self.cfg.dir, w, vault, auth, rng, now, display_name));
+            match restored {
                 Ok((store, _)) => match self.load(store) {
                     Ok(()) => {
                         if let Some(live) = self.live.as_mut() {
@@ -1479,7 +1482,7 @@ impl Engine {
             }
             Command::ShowPhrase => match live.account.phrase(&live.store, &mut *self.plat.vault, &mut *self.plat.auth) {
                 Ok(m) => {
-                    let _ = self.ev.send(Event::Phrase(crate::api::Phrase(m.expose_secret().to_string())));
+                    let _ = self.ev.send(Event::Phrase(crate::api::Phrase::new(m.expose_secret().to_string())));
                 }
                 Err(e) => err(&self.ev, Some(id), ErrorKind::NotAllowed, &format!("{e:?}")),
             },
