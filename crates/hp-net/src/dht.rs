@@ -77,6 +77,11 @@ pub trait DhtApi: Clone + Send + Sync + 'static {
     fn announce(&self, ih: [u8; 20], port: Option<u16>) -> impl Future<Output = Result<(), NetError>> + Send;
     /// BEP-5 `get_peers` on `ih`: every address returned.
     fn get_peers(&self, ih: [u8; 20]) -> impl Future<Output = Vec<SocketAddrV4>> + Send;
+    /// BEP-5 `get_peers` on `ih`, as the lookup runs (M4 spec §15.26): `each` gets every
+    /// non-empty batch of addresses as it arrives, and the call returns when the lookup ends.
+    /// On the real DHT the first batch comes after about 0.23 s and the end after about 2.5 s
+    /// (p95 10.7 s), so a knock acts on the first answer instead of waiting for the end.
+    fn get_peers_each<F: FnMut(Vec<SocketAddrV4>) + Send + 'static>(&self, ih: [u8; 20], each: F) -> impl Future<Output = ()> + Send;
     /// BEP-44 put of a signed mutable item.
     fn put_mutable(&self, item: MutableItem) -> impl Future<Output = Result<(), NetError>> + Send;
     /// BEP-44 get (no salt): the first valid item that `accept` takes, as items arrive (a
@@ -122,6 +127,19 @@ impl DhtApi for Dht {
         out.sort();
         out.dedup();
         out
+    }
+
+    async fn get_peers_each<F: FnMut(Vec<SocketAddrV4>) + Send + 'static>(&self, ih: [u8; 20], mut each: F) {
+        use futures_lite::StreamExt;
+        let Ok(id) = Id::from_bytes(ih) else { return };
+        if let Ok(mut st) = Dht::get_peers(self, id).await {
+            while let Some(v) = st.next().await {
+                let v: Vec<SocketAddrV4> = v.into_iter().collect();
+                if !v.is_empty() {
+                    each(v);
+                }
+            }
+        }
     }
 
     async fn put_mutable(&self, item: MutableItem) -> Result<(), NetError> {

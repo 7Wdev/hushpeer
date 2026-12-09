@@ -623,7 +623,16 @@ fn percentile(v: &[f64], q: f64) -> f64 {
 fn report(what: &str, v: &[f64], target: &str) {
     // the conditions of the run (spec §15.14): path model, old phone and its side
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "-".into());
-    let cond = format!("paths {} seed {}; old phone {} side {}", env("HP_NETSIM_PATHS"), env("HP_NETSIM_SEED"), env("HP_SIM_OLD_PHONE"), env("HP_SIM_OLD_SIDE"));
+    let cond = format!(
+        "paths {} seed {}; old phone {} side {}; dht {}; inviter nat {}; open after {}",
+        env("HP_NETSIM_PATHS"),
+        env("HP_NETSIM_SEED"),
+        env("HP_SIM_OLD_PHONE"),
+        env("HP_SIM_OLD_SIDE"),
+        env("HP_NETSIM_DHT"),
+        env("HP_SIM_INVITER_NAT"),
+        env("HP_SIM_OPEN_AFTER_S")
+    );
     eprintln!("[latency] {what}: n={} p50 {:.2} s p95 {:.2} s min {:.2} max {:.2} (target {target}) [{cond}]; all: {:?}", v.len(), percentile(v, 0.5), percentile(v, 0.95), percentile(v, 0.0), percentile(v, 1.0), v.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>());
 }
 
@@ -700,15 +709,21 @@ fn accounts(apps: &mut [&mut App], names: &[&str]) {
 /// the golden ratio, so a few runs cover the whole period evenly. Opening it at the instant of
 /// creation (before §15.16) put a slow joiner's knock just after the inviter's creation-time polls
 /// in every run, and a fast joiner's before them.
+/// `HP_SIM_OPEN_AFTER_S` (M4 spec §15.26) sets the base instead of one period: with the real
+/// DHT's timing (`HP_NETSIM_DHT=real`), the inviter's announce and its bundle's put take 3–6 s,
+/// and a link passed by hand is opened later than that.
 fn invite_open_delay(i: usize) -> Duration {
     let period = hp_wire::consts::KNOCK_POLL_FAST.as_secs_f64();
     let phase = (0.5 + i as f64 * 0.618_034).fract();
-    Duration::from_secs_f64(period * (1.0 + phase))
+    let base = std::env::var("HP_SIM_OPEN_AFTER_S").ok().and_then(|v| v.parse().ok()).unwrap_or(period);
+    Duration::from_secs_f64(base + period * phase)
 }
 
 /// Target: first contact through an invite p50 ≤ 5 s, p95 ≤ 8 s; the knock p50 ≤ 3 s. A fresh
 /// pair per run, both behind port-restricted cone NATs, no relay: the single-use invite's knock.
 /// Times run from opening the link, which happens `invite_open_delay` after its creation.
+/// `HP_SIM_INVITER_NAT=open` puts the inviter behind a full-cone NAT instead, reachable from
+/// anywhere as through a router's port mapping (friend run 2, §15.26).
 #[test]
 #[ignore]
 fn latency_first_contact_through_a_single_use_invite() {
@@ -719,7 +734,8 @@ fn latency_first_contact_through_a_single_use_invite() {
     for i in 0..runs {
         let world = World::new();
         let store = SimDhtStore::new(&world);
-        let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 51));
+        let fa = if std::env::var("HP_SIM_INVITER_NAT").is_ok_and(|v| v == "open") { Filtering::EndpointIndependent } else { Filtering::AddressPortDependent };
+        let ha = behind(&world, Mapping::EndpointIndependent, fa, Ipv4Addr::new(192, 0, 2, 51));
         let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 52));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _g = rt.enter();

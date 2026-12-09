@@ -1,0 +1,120 @@
+//! The simulated DHT's timing (M4 spec §15.26): instant by default; `DhtTiming::REAL` draws
+//! each operation's duration from the real DHT's measurements.
+
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use hp_net::dht::DhtApi;
+use hp_netsim::dht::{DhtTiming, OpTime, SimDht, SimDhtStore};
+use hp_netsim::net::World;
+use tokio::time::Instant;
+
+fn quantile(v: &mut [f64], q: f64) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[((v.len() as f64 * q) as usize).min(v.len() - 1)]
+}
+
+fn draws(op: OpTime, n: usize) -> Vec<f64> {
+    let mut x = 42u64;
+    (0..n).map(|_| op.draw(&mut x).as_secs_f64() * 1000.0).collect()
+}
+
+/// The draws have the median and p95 they were fitted to, and the tail its share.
+#[test]
+fn draws_match_the_measured_median_and_p95() {
+    for (name, op) in [("first", DhtTiming::REAL.first), ("end_found", DhtTiming::REAL.end_found), ("put", DhtTiming::REAL.put)] {
+        let mut v = draws(op, 20_000);
+        let (m, p) = (quantile(&mut v, 0.5), quantile(&mut v, 0.95));
+        eprintln!("{name}: median {m:.0} ms (fitted {}), p95 {p:.0} ms (fitted {})", op.median_ms, op.p95_ms);
+        assert!((m / op.median_ms - 1.0).abs() < 0.05, "{name} median {m}");
+        assert!((p / op.p95_ms - 1.0).abs() < 0.08, "{name} p95 {p}");
+    }
+    let a = DhtTiming::REAL.announce;
+    let tail = draws(a, 20_000).iter().filter(|d| (**d - a.tail_ms).abs() < 0.5).count() as f64 / 200.0;
+    eprintln!("announce: {tail:.2} % at {} ms (fitted {} %)", a.tail_ms, a.tail_pct);
+    assert!((tail - a.tail_pct).abs() < 0.5, "announce tail {tail} %");
+}
+
+fn timing_without_misses() -> DhtTiming {
+    DhtTiming { miss_pct: 0.0, ..DhtTiming::REAL }
+}
+
+/// With timing, an announce is visible only once it completes, a lookup gives its first answer
+/// after `first` and ends later, and `get_peers` returns only at the end.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn timed_operations_take_time_and_answers_come_as_they_are_found() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let ha = world.add_host(Ipv4Addr::new(203, 0, 113, 10), None);
+    let hb = world.add_host(Ipv4Addr::new(203, 0, 113, 20), None);
+    let t = timing_without_misses();
+    let a = SimDht::new(&world, ha, 6000, &store).with_timing(t, 1);
+    let b = SimDht::new(&world, hb, 6000, &store).with_timing(t, 2);
+    let ih = [7u8; 20];
+
+    let t0 = Instant::now();
+    assert!(a.bootstrapped().await);
+    let boot = t0.elapsed();
+    assert!(boot > Duration::from_secs(1), "bootstrap {boot:?}");
+
+    // a lookup started during the announce finds nothing at its first answer
+    let early = {
+        let b = b.clone();
+        tokio::spawn(async move {
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let g = got.clone();
+            let t = Instant::now();
+            b.get_peers_each(ih, move |v| g.lock().unwrap().push((t.elapsed(), v))).await;
+            (t.elapsed(), got.lock().unwrap().clone())
+        })
+    };
+    let t1 = Instant::now();
+    a.announce(ih, None).await.unwrap();
+    let announce = t1.elapsed();
+    assert!(announce > Duration::from_millis(500), "announce {announce:?}");
+    let (early_end, early_got) = early.await.unwrap();
+    eprintln!("bootstrap {boot:?}, announce {announce:?}; a lookup during it: end {early_end:?}, answers {early_got:?}");
+    if early_end < announce {
+        assert!(early_got.is_empty(), "nothing before the announce completes");
+    }
+
+    // now the address is there: the first answer comes after `first`, the end later
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let g = got.clone();
+    let t2 = Instant::now();
+    b.get_peers_each(ih, move |v| g.lock().unwrap().push((t2.elapsed(), v))).await;
+    let end = t2.elapsed();
+    let got = got.lock().unwrap().clone();
+    eprintln!("lookup after the announce: answers {got:?}, end {end:?}");
+    assert_eq!(got.len(), 1, "one batch: {got:?}");
+    assert_eq!(got[0].1.len(), 1);
+    assert!(got[0].0 < Duration::from_secs(2), "first answer at {:?}", got[0].0);
+    assert!(end >= got[0].0);
+
+    // get_peers waits for the end of its lookup
+    let t3 = Instant::now();
+    let all = b.get_peers(ih).await;
+    assert_eq!(all.len(), 1);
+    assert!(t3.elapsed() >= Duration::from_millis(100), "get_peers {:?}", t3.elapsed());
+}
+
+/// Without timing (the default), every operation is instant, as before.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn untimed_operations_are_instant() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let ha = world.add_host(Ipv4Addr::new(203, 0, 113, 10), None);
+    let hb = world.add_host(Ipv4Addr::new(203, 0, 113, 20), None);
+    let a = SimDht::new(&world, ha, 6000, &store);
+    let b = SimDht::new(&world, hb, 6000, &store);
+    let t0 = Instant::now();
+    assert!(a.bootstrapped().await);
+    a.announce([9; 20], None).await.unwrap();
+    let n = Arc::new(Mutex::new(0));
+    let m = n.clone();
+    b.get_peers_each([9; 20], move |v| *m.lock().unwrap() += v.len()).await;
+    assert_eq!(*n.lock().unwrap(), 1);
+    assert_eq!(b.get_peers([9; 20]).await.len(), 1);
+    assert_eq!(t0.elapsed(), Duration::ZERO);
+}

@@ -76,7 +76,7 @@ impl PathModel {
 }
 
 /// SplitMix64: the path model's generator (no dependency, reproducible).
-fn splitmix(x: &mut u64) -> u64 {
+pub(crate) fn splitmix(x: &mut u64) -> u64 {
     *x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *x;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -85,7 +85,7 @@ fn splitmix(x: &mut u64) -> u64 {
 }
 
 /// A uniform draw in `[0, 1)`.
-fn unit(x: &mut u64) -> f64 {
+pub(crate) fn unit(x: &mut u64) -> f64 {
     (splitmix(x) >> 11) as f64 / (1u64 << 53) as f64
 }
 
