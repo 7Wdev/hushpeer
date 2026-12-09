@@ -2010,3 +2010,31 @@ The trace (`latency_relink_timeline`, 10 restarts with `HP_LATENCY_RUNS=10`) sho
 - network changes (Wi-Fi to cellular);
 - IPv6 paths (the IPv6 world has no path model);
 - slow storage: the engine thread's slowdown scales this PC's fast disk, not an old phone's eMMC.
+
+### 15.31 The dropped incoming link after a restart; lever (e) and an immediate retry (2026-12-09; implementor; decisions by orch and the owner)
+
+**The cause** of the friend's phone trace (a restarted B accepts the contact's links, and each goes down in the same millisecond):
+- B restarts, so A's link to B goes down. `NetCmd::LinkDown` starts a new race round at once with the node key A already has, B's *old* key.
+- A's knock reaches the new B through the same NAT mapping, and B accepts.
+- A's `knock_connect` expects the old key, sees another, and closes the connection (`NameMismatch`). It does this every 500 ms for 35 s, until a lookup gives A B's new record.
+- Reproduced in the sim on `main` before (d): real DHT timing, slow paths, the old-phone CPU model on B. B's accepts came before it had even published its new presence.
+- A's close is correct and stays: a link to an unexpected key is never kept.
+
+**Lever (e), approved by orch** (`hp-net` `node.rs`):
+- When a knock or direct dial reaches the address but the peer proves another key, the contact device has restarted (`Internal::KeyMismatch`).
+- The knock loop stops at once.
+- The device's presence is looked up again at once (`next_lookup_ms = now`, the miss count reset), at most once per device per `REKEY_LOOKUP_EVERY_MS` (10 s). So whoever holds the old address cannot trigger lookups on demand.
+- **Security:** the mismatched link stays closed. The only effect is one more DHT lookup, rate-limited.
+
+**An immediate retry after a missed lookup (owner decision, 2026-12-09):**
+- A presence lookup that found nothing is retried once at once.
+- Then `PRESENCE_LOOKUP_RETRY` (5, 10, 20 s) applies unchanged. HLD §17's note is updated.
+- A lookup misses about 7.5 % of the time on the real DHT (§15.26). In the friend's trace, the next lookup started about 5 s after a miss.
+- **Security:** one more lookup, nothing else.
+
+**Tests:** `hp-net` `relink_tests`: the retry happens once, only after a miss and only while unlinked; the mismatch lookup is limited to once per 10 s.
+
+**Sim, slow-B condition** (`latency_relink_timeline`, `HP_NETSIM_DHT=real`, paths 150–300 ms with 2 % loss, old-phone CPU on B), B's first link after each restart:
+- `main` before (d): 4.8–20.3 s over 12 restarts.
+- With (c), (d) and (e): 0.43–0.90 s over 4 restarts.
+- Most of the gain is (d). (e) matters when the restarting side has no endpoint from the last 24 h.

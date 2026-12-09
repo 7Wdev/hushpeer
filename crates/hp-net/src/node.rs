@@ -98,6 +98,21 @@ const PUNCH_EVERY: Duration = Duration::from_millis(200);
 
 /// `invite_knock` announcements are renewed this often (DHT peers keep them about 30 min).
 const INVITE_REANNOUNCE: Duration = Duration::from_secs(5 * 60);
+/// §15.31 (e): a contact device that answered a dial with another node key (it restarted) is
+/// looked up again at once, at most this often, so whoever holds its old address cannot trigger
+/// lookups on demand.
+const REKEY_LOOKUP_EVERY_MS: u64 = 10_000;
+/// §15.31: whether a lookup that ended (`found`) is retried at once: a miss, while unlinked, once.
+fn retry_now(found: bool, linked: bool, retried: bool) -> bool {
+    !found && !linked && !retried
+}
+
+/// §15.31 (e): whether a key mismatch may bring a lookup forward now (once per
+/// `REKEY_LOOKUP_EVERY_MS` per contact device; `last` 0 = never).
+fn rekey_due(last: u64, now: u64) -> bool {
+    last == 0 || now >= last.saturating_add(REKEY_LOOKUP_EVERY_MS)
+}
+
 /// An address found on an `invite_knock` is dialed again at most this often.
 const INVITE_REDIAL: Duration = Duration::from_secs(2 * 60);
 
@@ -377,12 +392,19 @@ struct Peer {
     misses: usize,
     /// The device's anchors, from its latest presence (tier 3).
     anchors: Vec<Anchor>,
+    /// §15.31 (e): when a key mismatch last brought a lookup forward.
+    rekey_ms: u64,
+    /// §15.31: a missed lookup was already retried at once (cleared by a find or a link).
+    retried: bool,
 }
 
 enum Internal {
     /// The full DHT bootstrap (`bootstrapped`) ended (§15.27 lever (c)): the node cache is saved.
     Bootstrapped,
     Looked { key: ([u8; 32], [u8; 16]), found: Option<PresencePlain> },
+    /// §15.31 (e): a dial to the contact device reached its address, but the peer proved another
+    /// node key: the device restarted, and its new presence is looked up.
+    KeyMismatch(([u8; 32], [u8; 16])),
     DialDone { key: ([u8; 32], [u8; 16]), addr: SocketAddr, ok: bool },
     /// Announcers found on this device's knock infohash.
     Knocked(Vec<SocketAddrV4>),
@@ -885,6 +907,15 @@ impl<D: DhtApi> Actor<D> {
                             p.next_lookup_ms = now + d.as_millis() as u64;
                             p.misses += 1;
                         }
+                        // §15.31 (orch, 2026-12-09): a lookup that found nothing is retried once at
+                        // once (a DHT lookup misses about 7.5 % of the time, §15.26), then follows
+                        // PRESENCE_LOOKUP_RETRY; a find clears it
+                        if found.is_some() {
+                            p.retried = false;
+                        } else if retry_now(false, p.race.linked(), p.retried) {
+                            p.retried = true;
+                            p.next_lookup_ms = now;
+                        }
                         if let Some(pl) = found {
                             // a new node_key (the contact restarted): earlier rounds dialed a dead
                             // key; the race starts over even if the addresses are the same
@@ -920,6 +951,19 @@ impl<D: DhtApi> Actor<D> {
                             }
                             let out = p.race.step(race::Input::Candidates(c), now_ms());
                             self.dial_all(key, out);
+                        }
+                    }
+                    Internal::KeyMismatch(key) => {
+                        let now = now_ms();
+                        if let Some(p) = self.peers.get_mut(&key)
+                            && !p.race.linked()
+                            && rekey_due(p.rekey_ms, now)
+                        {
+                            p.rekey_ms = now;
+                            p.misses = 0;
+                            p.retried = false;
+                            p.next_lookup_ms = now;
+                            self.tick_peers(now);
                         }
                     }
                     Internal::DialDone { key, addr, ok } => {
@@ -2010,7 +2054,7 @@ impl<D: DhtApi> Actor<D> {
         for d in v {
             let k = (d.account, d.device_id);
             if let std::collections::btree_map::Entry::Vacant(e) = self.peers.entry(k) {
-                e.insert(Peer { dev: d, race: Race::new(), node_key: None, next_lookup_ms: 0, misses: 0, anchors: Vec::new() });
+                e.insert(Peer { dev: d, race: Race::new(), node_key: None, next_lookup_ms: 0, misses: 0, anchors: Vec::new(), rekey_ms: 0, retried: false });
                 added = true;
             }
         }
@@ -2239,6 +2283,12 @@ impl<D: DhtApi> Actor<D> {
                             break;
                         }
                         l.close(CloseReason::NameMismatch);
+                        // §15.31 (e): the address answers with another key, so the contact
+                        // restarted: stop dialing the old key and look up its new presence
+                        if let Some(key) = report {
+                            let _ = itx.send(Internal::KeyMismatch(key));
+                            break;
+                        }
                     }
                     _ = tokio::time::sleep_until(end + Duration::from_secs(1)) => break,
                 }
@@ -2360,6 +2410,8 @@ impl<D: DhtApi> Actor<D> {
                 }
                 Ok(Ok(l)) => {
                     l.close(CloseReason::NameMismatch);
+                    // §15.31 (e): the contact restarted; its new presence is looked up
+                    let _ = itx.send(Internal::KeyMismatch(key));
                     false
                 }
                 _ => false,
@@ -2369,4 +2421,27 @@ impl<D: DhtApi> Actor<D> {
         });
     }
 
+}
+
+#[cfg(test)]
+mod relink_tests {
+    use super::{rekey_due, retry_now, REKEY_LOOKUP_EVERY_MS};
+
+    /// §15.31: a missed lookup is retried at once, once, and only while unlinked.
+    #[test]
+    fn a_missed_lookup_is_retried_at_once_only_once_and_only_while_unlinked() {
+        assert!(retry_now(false, false, false), "a miss: at once");
+        assert!(!retry_now(false, false, true), "only once in a row");
+        assert!(!retry_now(true, false, false), "a find is not retried");
+        assert!(!retry_now(false, true, false), "linked: nothing to look up");
+    }
+
+    /// §15.31 (e): a key mismatch brings a lookup forward at most once per 10 s per contact device,
+    /// so whoever holds the old address cannot trigger lookups on demand.
+    #[test]
+    fn a_key_mismatch_brings_a_lookup_forward_at_most_every_ten_seconds() {
+        assert!(rekey_due(0, 1_000), "never before");
+        assert!(!rekey_due(1_000, 1_000 + REKEY_LOOKUP_EVERY_MS - 1));
+        assert!(rekey_due(1_000, 1_000 + REKEY_LOOKUP_EVERY_MS));
+    }
 }

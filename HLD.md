@@ -873,7 +873,7 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `BUNDLE_HOPS_INITIAL` | 32 (provisional; M2 measures the hop counts actually used and proposes a final value) | | |
 | `MANIFEST_MAX_DEVICES` | 8 | `MANIFEST_MAX_REVOKED` | 32 |
 | `PRESENCE_REPUBLISH` | 45 min | `KNOCK_SLOT` / poll | 10 min / 30 s; 3 s (`KNOCK_POLL_FAST`) while an own invite is open or in the foreground, unless metered, Paused or in battery saver (owner, M4 C2) |
-| `PRESENCE_LOOKUP_RETRY` | 5 s, 10 s, 20 s after a lookup that found no fresh presence, then `LEG_REPROBE` (M4 C2, orchestrator) | | |
+| `PRESENCE_LOOKUP_RETRY` | 5 s, 10 s, 20 s after a lookup that found no fresh presence, then `LEG_REPROBE` (M4 C2, orchestrator). A lookup that found nothing at all is first retried once at once (owner, 2026-12-09; M4 spec §15.31) | | |
 | `ANCHORS` | 2–3 | `PUNCH_WINDOW` | 5 s |
 | `CIRCUIT_HOPS` / lifetime | 3 / 10 min | `MIX_DELAY_MEAN_PER_HOP` | 0.5 s |
 | `COVER_RATE` | 0.5 cells/s | `GUARD_LIFETIME` | 30 d |
