@@ -1803,3 +1803,70 @@ Three points of the stand-in review (`docs/reviews/M4-stand-in-review.md`, findi
 - **Levers not built (for orch):**
   - Start lookups and dials when the routing table is non-empty, as §3.1 defines the bootstrap, instead of waiting for the full self-lookup.
   - At start-up, dial each contact's last known endpoint and `node_key` from the previous session, before any DHT step. The contact that did not restart still has the same key and address.
+
+### 15.28 The identity exchange profiled, and lever 1: an invite punch through the inviter's anchor (2026-12-09; stand-in, design note for orch's review, nothing built)
+
+**Why.** After §15.26, first contact still misses when neither side is reachable: joiner p50 6.93 s, p95 9.18 s (20 runs, no relay). Two measurements say where the time goes.
+
+**1. The identity exchange after the link (lever 4), profiled.** 8 traced runs of `latency_first_contact_timeline`, inviter reachable, instant DHT (the floor). Contact at A 0.99–2.03 s, at B 1.19–2.82 s. Building and processing are small: 41 identity bundles are built in about 30 ms, and a request is accepted in about 20 ms. The time is in four serial waits:
+- **The identity bursts are sequential** (M1a C1 as built): B sends its identity only after A's ack, and A sends its own only after B's manifest verifies. Each burst takes 0.3–0.8 s.
+- **The first own bundle on a new link waits** 0.16–0.45 s, about one round trip of hello, interest and summary.
+- **The ack round trip:** 0.10–0.42 s.
+- **Echoed duplicates:** in 6 of 8 runs, 12–14 bundles were sent straight back to the side they came from, and that side refused them as duplicates.
+
+The options (4a–4d) and their constraints, including the owner's C1, are on issue #1 (stand-in, 2026-12-09). Together they would save perhaps 0.7–1.2 s at the joiner, which is not enough for the no-mapping case on its own.
+
+**2. The anchors' path today, with a relay.** A new knob, `HP_SIM_RELAY=1`, in `latency_first_contact_through_a_single_use_invite` adds a public relay R, at which both sides anchor before the invite is created. 10 runs, no mapping on either side, real DHT timing:
+
+| | knock / first link p50 / p95 | joiner p50 / p95 | inviter p50 / p95 |
+|---|---|---|---|
+| no relay (§15.26, 20 runs) | 4.89 / 7.14 s | 6.93 / 9.18 s | 6.45 / 8.61 s |
+| relay R, both anchored | 5.79 / 11.55 s | 7.05 / 8.36 s | 5.79 / 6.61 s |
+
+- The relay hardly helps. In a traced run where the contact came entirely through R (link only at 12.3 s), the four steps took:
+  - the request: 2.7 s;
+  - the ack: 2.3 s;
+  - B's identity: 2.5 s;
+  - A's identity: 1.5 s.
+- **Each step through R waits for the relay's mix delay.** Every foreign bundle gets a random 0.2–2 s (`MIX_DELAY_MIN`, `MIX_DELAY_MAX`, HLD §17; the trace shows "not yet eligible"), and a step needs all of its 2–41 fragments, so it waits close to the maximum.
+- The mix delay is the owner's privacy constant and is not touched here.
+- **So the anchor should carry only the signal that opens a direct link,** not the exchange itself. The net channel is not mixed, as punch signalling (§4.5) already shows.
+
+**Design (lever 1, single-use invites only).**
+- **Wire** (`hp-wire`, a new net-channel message, so `NET_VERSION` 1 → 2, and golden vectors in the same commit):
+  - `InvitePunch { invite_tag: [u8; 8], sealed: [u8; PUNCH_SEALED_LEN] }`, type `0x12`.
+  - `sealed` has the plaintext of `PunchRequest` (`hp-net::punch`: up to 3 IPv4 candidates, the joiner's `node_key`, a 16 B nonce, a timestamp), sealed with XChaCha20-Poly1305 under `k = derive_key(LABEL_INVITE_PUNCH, seed)`.
+  - The new label is `hushpeer/v1/net/invite-punch`; `seed` is the invite link's seed, which also gives `invite_tag` and `invite_knock`.
+  - Only holders of the link can make one. The anchor sees `invite_tag`, which it already serves, and learns nothing else.
+- **Joiner:**
+  - Sends `InvitePunch` on every internet link where it sends `FetchBundle` (§15.4), in the same flight, and again with each `FetchInvites` round (every 2 s) until it has a link to the inviter, at most 5 times per link.
+  - It needs only the seed, not the bundle, so the punch starts before the bundle has arrived.
+  - Its candidates are those of a knock: its mapped port if any, and its reflexive address.
+- **Anchor (relay role):**
+  - If `invite_tag` is a reserved tag it serves (`CacheBundle`) and that client is connected, it sends the existing `PunchForward { observed, sealed }` down the client's registered link, with `observed` = the joiner's address as the anchor sees it.
+  - Otherwise it drops the message without an answer: a prober learns no more than `FetchBundle` already tells it.
+  - Rate limits (implementation constants, not HLD §17): per invite tag, a burst of 4, then 1 per second; per link, 1 per 2 s.
+- **Inviter:**
+  - A `PunchForward` that does not open under its address key is tried under the punch keys of its open single-use invites (a handful of AEAD opens), with the same ± `PUNCH_CLOCK_SKEW_S` timestamp check, and a nonce cache for that window.
+  - If one opens, it punches `observed` and the candidates for `PUNCH_WINDOW` and accepts the joiner's Initial, exactly as for a knock announcer (the same code as `Internal::Knocked`).
+- **Reusable invites: never.** The inviter never punches or dials a requester before acceptance (§6.2, address privacy).
+- **Privacy:**
+  - The inviter learns the joiner's address, as it does from the knock's announce today.
+  - The anchor learns nothing new: it already sees `FetchBundle` and the request bundles for that tag.
+  - Sending on every internet link tells unrelated relays no more than `FetchBundle` on every link already does.
+  - Without the seed, a forged `InvitePunch` costs the inviter one AEAD open per open invite, bounded by the anchor's rate limit.
+
+**Expected:** the joiner reaches A's anchor about as fast as it fetches the bundle from it (an existing link, or one `IH_tag` lookup plus a dial). A punches about one anchor round trip later, so the link comes about 1–1.5 s after opening instead of 4.9 s. Contact follows about 2 s after the link (the identity exchange above), about 3–3.5 s at the joiner.
+**Not covered:**
+- no relay anywhere, as in an early network: the DHT path stays, and lever 4 helps there;
+- reusable invites.
+
+**Tests, with the build:**
+- `latency_first_contact_through_a_single_use_invite` with `HP_SIM_RELAY=1`, no mapping, real DHT timing: targets p50 ≤ 5 s, p95 ≤ 8 s at both sides;
+- an engine test: no mapping, one relay, the link made through the invite punch (`NetEvent::PunchedOnRequest` at A before any knock announcer);
+- unit tests: a forged or replayed `InvitePunch` is dropped; a reusable invite's tag is never forwarded; the rate limits; the wire round trip and fuzz target.
+
+**Questions for orch:**
+1. A new message, or `PunchRequest` with a flag? I'd prefer a new message: the anchor's lookup is by tag, not by node key.
+2. Should the joiner also send it on links it opens only to fetch the bundle (`IH_tag` / `IH_held` answers)? The design says yes.
+3. Who builds it? It touches `hp-wire`, `hp-net` (anchor and client) and `hp-crypto` (label), not `hp-node`'s `engine.rs`.

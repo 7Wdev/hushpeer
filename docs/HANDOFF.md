@@ -18,9 +18,12 @@ Last updated: 2026-12-09 (implementor: friend test Phase 2 PASSED on the M4 buil
   - Analysis on issue #1 (stand-in, 2026-12-09). **Orch's implementor fixes it** (orch, 2026-12-09): `SendText` while joining always queues; the queue is flushed wherever the join's state advances; `send_first` never drops a message; a regression test. Until it lands, the offline tests stay flaky.
 - **The sim can now time the DHT like the real one:** `HP_NETSIM_DHT=real` (`hp-netsim` `DhtTiming::REAL`; default instant). Before the change, it reproduced the real miss. The first-contact latency test has two new knobs: `HP_SIM_INVITER_NAT=open` and `HP_SIM_OPEN_AFTER_S`. The script that runs the before/after is in the stand-in's scratch folder (`fc-real.sh`), not in the repository: it sets those variables and runs `latency_first_contact_through_a_single_use_invite` in release.
 - **Still a miss: neither side reachable** (no mapping, no relay): joiner p50 6.93 s, p95 9.18 s after the patch (§15.26). The joiner's announce (3.3 s) plus the identity exchange (about 2 s) already exceed 5 s.
-- **Next (stand-in), as orch decided on 2026-12-09:**
-  - profile the identity exchange's 2 s (lever 4), measurement only;
-  - write the anchor punch request (lever 1, a wire change) as a short design note in the spec, for orch's review before any code;
+- **Profiled and designed, nothing built (stand-in, 2026-12-09; M4 spec §15.28):**
+  - Lever 4, the identity exchange after the link: four serial waits. The options (4a–4d) are on issue #1; 4a needs the owner's word on M1a C1.
+  - With a relay, the anchors' path does not help: joiner 7.05 / 8.36 s. Each step through the relay waits for the mix delay (HLD §17, not touched).
+  - Lever 1, the invite punch through the inviter's anchor: a design note in §15.28, **waiting for orch's review before any code**.
+- **Next (stand-in):**
+  - after orch's review of §15.28: build or hand over lever 1, as orch decides;
   - lever 2 (a faster joiner announce) is dropped: at most about 0.5 s to gain in `n0-mainline`;
   - old phones with the real DHT timing;
   - real runs once orch's implementor has pushed (c) and (d) (re-link levers, §15.27, on top of this push): orch's owner sends fresh links privately;
