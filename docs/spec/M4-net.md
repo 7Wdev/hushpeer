@@ -436,7 +436,7 @@ A deterministic in-process network with an injected clock:
    - all earlier tests on Windows and in WSL;
    - clippy on all `hp-*` crates;
    - fuzz targets 10 min each in WSL;
-   - port mappings removed (the test lists the router's `hushpeer` entries at the end);
+   - port mappings removed. The owner's router does not list its mappings, so the evidence is each remove call's `Ok` in the trace, with the lease (`PORTMAP_LEASE`, 2 h) as the backstop (orch, 2026-12-08; §15.25). This replaces "the test lists the router's `hushpeer` entries at the end";
    - `cleanup.md` current.
 9. **Benchmarks (PC; the phone when it is back):**
    - start-up to "reachable" or "anchored";
@@ -1074,7 +1074,7 @@ A temporary local experiment with minting removed altogether (0-bit stamps accep
 
 *How a link is bound.*
 - Each end of an internet link derives two values from the link's secret: `derive_key(ROUTE_LINK_BINDING, link_secret ‖ kind)[..16]`, with kind 0 for the offer and kind 1 for the answer. Only the link's two ends can compute them. LAN links are not bound.
-- A device sends one of these values to a contact inside the end-to-end session, as a new control content type `0x14` `LINK_BINDING` (payload `kind (1) ‖ value (16)`; never shown). This is a wire addition inside `ContentObject` version `0x01`. As with M3 Q7, nothing has shipped, so there is no version bump. It has the golden vectors `content_link_offer` and `content_link_answer`, and the content fuzz target covers it.
+- A device sends one of these values to a contact inside the end-to-end session, as a new control content type `0x14` `LINK_BINDING` (payload `kind (1) ‖ value (16)`; never shown). This is a wire addition inside `ContentObject` version `0x01`. As with M3 Q7, nothing has shipped, so there is no version bump (accepted by orch at review, §15.25). It has the golden vectors `content_link_offer` and `content_link_answer`, and the content fuzz target covers it.
 - The receiver compares the value with its own links' values in constant time. A matching offer binds that link and is answered with the same link's answer value. The offer did not reveal that value, so the answer proves the same link and not just any link. A matching answer binds the link.
 - An offer that matches no link (it came through a relay, or that link closed) is met with an offer of the link the contact's message came on.
 - Bindings are sent only while the contact is in a first contact: a join not yet done, or a provisional contact. Each (contact, link, kind) is sent once, and binding messages are always stamped.
@@ -1299,7 +1299,7 @@ The owner's direction for this part: meet the first-contact target on budget pho
 **Decision 12 (owner, 2026-12-04): the GPU mints beside the CPU, whichever is faster doing more.** The owner's words: "always do the calculations on whatever is faster".
 - New crate `hp-mint-gpu`: a WGSL compute shader that evaluates the postage function for a range of nonces per call and returns the smallest that qualifies. It uses `wgpu` 30.0.1, which the mobile UI already links (Vulkan, Metal, DX12). **This is a dependency the HLD did not name for the `hp-*` crates; the owner approved it, and HLD §8.4 now says so.**
 - `hp-crypto` has a `MintHelper` trait and `set_mint_helper`. `postage_mint_parallel` hands the helper ranges from the same counter its CPU threads take blocks from. So the GPU and the CPU share one search, each does as much as it is fast, and the nonce is the one the CPU alone finds.
-- The GPU is not trusted. Every nonce it reports is checked with the `blake3` crate at once. A helper that fails, or reports a wrong nonce, is dropped for that search and its range is searched on the CPU. At start the GPU's answers are compared with the CPU's on eight ranges; a GPU that differs, a software renderer, or a GPU too slow to help is not used.
+- The GPU is not trusted. Every nonce it reports is checked with the `blake3` crate at once. (A faulty GPU may still return a valid but later nonce than the smallest: §15.25.) A helper that fails, or reports a wrong nonce, is dropped for that search and its range is searched on the CPU. At start the GPU's answers are compared with the CPU's on eight ranges; a GPU that differs, a software renderer, or a GPU too slow to help is not used.
 - Security is unchanged: the same function, the same difficulty, the same stamps, verified by receivers as before. An attacker could always mint on a GPU; now the honest phone can too. Only bundle ids and nonces reach the GPU, and both are on the wire.
 - `hp-node` has the feature `gpu-mint` and `Config::gpu_mint`. `hp-api` turns both on, so the apps use it. Tests leave it off, so they do not depend on the test machine's GPU.
 - Measured on the S24 Ultra (`docs/spikes/gpu-mint.md`): the 41-bundle burst takes 0.25 s with the GPU against 1.1–1.3 s on 8 CPU threads, with equal nonces. The request's 14 stamps take 0.07–0.09 s against 0.41–0.56 s.
@@ -1659,3 +1659,14 @@ The gate on 490764a had 5 failures: the three `acceptance` tests `offline_first_
 - **The junk cannot trigger it:** a malformed bundle never opens into a request, so it never reaches that count. The junk's effect is pressure on the anchor's reserved store, which the requests and the held message survived.
 - **C's request reached A,** but the API does not show the lane (Known or Others), so that C was put in the *Known* lane is shown only by `hp-identity`'s unit tests, not here.
 - **S's request is delivered at its first send:** within 24 h of entering protected mode the work floor is still the earlier `min_work` (`work_floor`), so S needs no escalation. The escalation itself is the re-send test of §15.7.
+
+### 15.25 Notes from the review (2026-12-09; implementor, decisions by orch)
+
+Three points of the stand-in review (`docs/reviews/M4-stand-in-review.md`, findings 5 and 6) and of orch's item-8 decision, recorded here as decided. None changes code.
+
+1. **`LINK_BINDING` (content type `0x14`) was added without a version bump** (§15.13). Accepted, as M3 Q7: nothing has shipped, and its golden vectors and fuzz coverage were added with it. **From the first public release, every wire change gets a version bump** in `hp-wire`, as CLAUDE.md requires.
+2. **A GPU may return a valid nonce that is not the smallest** (Decision 12, §15.16).
+   - Every nonce the GPU reports is checked with the `blake3` crate before use, so every stamp is valid at its difficulty: correctness and security are unaffected.
+   - But a faulty GPU that skips a hit in its range, and reports a later one, makes the stamp differ from the one the CPU alone would find. "The same nonce as the CPU" therefore holds for a correct GPU, not for every GPU.
+   - Nothing depends on the smallest nonce: receivers check only the bits, and the golden vectors are produced on the CPU. Accepted (orch); not detected at run time.
+3. **Port mappings at the end of a session (§9.2 item 8, amended).** The owner's router does not list its mappings, so the test cannot list them. The evidence that they were removed is each remove call's `Ok` in the trace. The lease (`PORTMAP_LEASE`, 2 h) is the backstop for a remove that failed or was never made (a crash). Orch's decision, 2026-12-08.
