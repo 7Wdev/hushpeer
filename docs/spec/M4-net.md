@@ -1718,6 +1718,27 @@ Three points of the stand-in review (`docs/reviews/M4-stand-in-review.md`, findi
 - With neither side reachable (a hole punch needed), the inviter learns the joiner's address only once the joiner's announce has landed (3.0 s median), plus its poll wait (0–3 s, `KNOCK_POLL_FAST`). That case stays at about 5 s. **Orch:** the better route is a punch request through the inviter's anchor, which the joiner reaches anyway to fetch the bundle, so no DHT is on the path. It is measured after (a) and (b). `KNOCK_POLL_FAST` stays with the owners.
 
 
+**As built (2026-12-09, stand-in), on top of the node cache (`cd09dc9`):**
+- `DhtApi::get_peers_each(ih, each)` gives each non-empty batch of a `get_peers` lookup as it arrives and returns at the lookup's end. `get_peers` is unchanged (the whole stream, for the relay swarm). The trait's default gives everything at once at the end of `get_peers`, so other implementations, such as the wrapper in `tests/node_cache.rs`, keep the old behaviour.
+- `poll_invites`: (a) the announce runs on its own task. (b) All infohashes are looked up at once (`lookup_each`), and each new address goes to `InviteFound` as it arrives; it is dialed and punched once per `INVITE_REDIAL`, as before.
+- `poll_knocks`: the two slots are looked up at once, and each new batch goes to `Knocked` (punched) as it arrives.
+- **One difference from the approval, for orch to confirm:** there is no fixed 300 ms grace. Every answer is acted on as it arrives, which covers what a grace would have collected. An answer later in the same lookup is acted on too: this is the fallback for a stale first answer, with no new lookup.
+- **The sim's DHT timing** (`hp-netsim` `dht.rs`, `DhtTiming::REAL`; on with `HP_NETSIM_DHT=real`, instant by default, so every other test is unchanged). Each operation is a lognormal through a median and a p95 fitted to spike S1 (both sets pooled), drawn from a seeded generator, in real time:
+
+| Operation | median | p95 | Notes |
+|---|---|---|---|
+| bootstrap, from the node's start | 3.0 s | 3.9 s | |
+| put (visible when done) | 3.6 s | 5.6 s | |
+| announce (visible when done) | 3.3 s | 6.0 s | and 2.5 % at 15.7 s |
+| lookup, first answer, when the value is there | 0.235 s | 0.40 s | |
+| lookup, end, when it found something | 2.55 s | 8.5 s | |
+| lookup, end, when nothing was there | 3.0 s | 10.0 s | |
+| lookup that finds nothing although the value is there | 7.5 % | | |
+
+  - A lookup gives what is stored at its first answer, then what was stored since, at its end. The test is `tests/dht_timing.rs`.
+- **Two knobs in `latency_first_contact_through_a_single_use_invite`:** `HP_SIM_INVITER_NAT=open` puts the inviter behind a full-cone NAT, reachable as through a router's port mapping (run 2); `HP_SIM_OPEN_AFTER_S` opens the link that long after the invite's creation (plus the usual phase), as when it is passed by hand.
+- **The sim with the real DHT's timing, before this change** (the code of `88219f7`; internet paths, seed 1, 20 runs, a PC on both sides, the link opened 15–18 s after creation, inviter reachable): knock p50 4.57 s, p95 7.83 s; contact at the joiner p50 6.63 s, p95 9.81 s; at the inviter p50 6.03 s, p95 8.90 s. Friend run 2 took 5.78 s, in one run, so **the sim with this timing reproduces the real miss.** The same condition with the instant DHT, and the numbers after this change, follow below.
+
 ### 15.27 The DHT node cache of §3.1, built late (2026-12-09; implementor, asked by orch)
 
 §3.1's node cache had not been built: every start bootstrapped the DHT from the public hosts. It was found while explaining the 6.2 s re-link of friend test Phase 2.
