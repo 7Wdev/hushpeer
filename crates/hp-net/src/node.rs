@@ -308,6 +308,30 @@ fn now_ms() -> u64 {
     wall0 + tokio::time::Instant::now().into_std().saturating_duration_since(base).as_millis() as u64
 }
 
+/// M4 spec §15.26: `get_peers` on every infohash at once; `each` gets the addresses not given
+/// before, as the lookups find them. Returns how many distinct addresses were found in all.
+async fn lookup_each<D: DhtApi>(dht: &D, ihs: Vec<[u8; 20]>, each: impl FnMut(Vec<SocketAddrV4>) + Send + 'static) -> usize {
+    let seen = Arc::new(std::sync::Mutex::new((std::collections::BTreeSet::new(), each)));
+    let mut set = tokio::task::JoinSet::new();
+    for ih in ihs {
+        let dht = dht.clone();
+        let seen = seen.clone();
+        set.spawn(async move {
+            dht.get_peers_each(ih, move |v| {
+                let mut g = seen.lock().unwrap_or_else(|p| p.into_inner());
+                let (known, each) = &mut *g;
+                let new: Vec<SocketAddrV4> = v.into_iter().filter(|a| known.insert(*a)).collect();
+                if !new.is_empty() {
+                    each(new);
+                }
+            })
+            .await;
+        });
+    }
+    while set.join_next().await.is_some() {}
+    seen.lock().unwrap_or_else(|p| p.into_inner()).0.len()
+}
+
 struct Peer {
     dev: ContactDevice,
     race: Race,
@@ -1008,13 +1032,13 @@ impl<D: DhtApi> Actor<D> {
         let dht = self.dht.clone();
         let ev = self.events.clone();
         let itx = self.itx.clone();
+        // §15.26: both slots at once, and announcers are punched as the lookups find them
         tokio::spawn(async move {
-            let mut found = std::collections::BTreeSet::new();
-            for ih in ihs {
-                found.extend(dht.get_peers(ih).await);
-            }
-            let _ = ev.send(NetEvent::KnockPolled { announcers: found.len() });
-            let _ = itx.send(Internal::Knocked(found.into_iter().collect()));
+            let found = lookup_each(&dht, ihs, move |v| {
+                let _ = itx.send(Internal::Knocked(v));
+            })
+            .await;
+            let _ = ev.send(NetEvent::KnockPolled { announcers: found });
         });
     }
 
@@ -1036,16 +1060,26 @@ impl<D: DhtApi> Actor<D> {
         // with a port mapping, announce the mapped port (reachable from outside, and hairpinned
         // by the home router); otherwise the implied port (the DHT socket's reflexive one)
         let port = self.mapped;
-        tokio::spawn(async move {
-            let mut found = std::collections::BTreeSet::new();
-            for ih in ihs {
-                if announce {
+        // §15.26 (a): the announce runs on its own, and the lookup does not wait for it. On the
+        // real DHT an announce takes about 3.0 s (p95 6.5 s), and the other side's address is
+        // usually there already: the inviter announced when it made the invite.
+        if announce {
+            for ih in ihs.clone() {
+                let dht = dht.clone();
+                tokio::spawn(async move {
                     let _ = dht.announce(ih, port).await;
-                }
-                found.extend(dht.get_peers(ih).await);
+                });
             }
-            let _ = ev.send(NetEvent::InvitePolled { found: found.len() });
-            let _ = itx.send(Internal::InviteFound(found.into_iter().collect()));
+        }
+        // §15.26 (b): addresses are dialed as the lookups find them (the first after about
+        // 0.23 s), not at the end of the lookup (about 2.5 s, p95 10.7 s); one that comes later in
+        // the same lookup is dialed too, so a stale first answer costs no new lookup
+        tokio::spawn(async move {
+            let found = lookup_each(&dht, ihs, move |v| {
+                let _ = itx.send(Internal::InviteFound(v));
+            })
+            .await;
+            let _ = ev.send(NetEvent::InvitePolled { found });
         });
     }
 
