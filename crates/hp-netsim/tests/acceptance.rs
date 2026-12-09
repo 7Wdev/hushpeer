@@ -174,6 +174,17 @@ impl App {
     }
 }
 
+/// Every test here that starts engines runs one at a time, even under the default test threads:
+/// each starts several engines in real time, and run together on a loaded machine the offline
+/// first contacts missed their waits (M4 spec §15.26, 2026-12-09; locking only those, and
+/// acceptance 5, still failed one run in two while the others ran beside them). A failed test
+/// poisons the lock; the next one takes it anyway.
+static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn heavy() -> std::sync::MutexGuard<'static, ()> {
+    HEAVY.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 fn behind(world: &World, public: Ipv4Addr) -> HostId {
     let nat = world.add_nat(NatCfg::new(Mapping::EndpointIndependent, Filtering::AddressPortDependent), public, None);
     world.add_host(Ipv4Addr::new(10, 0, 0, 2), Some(nat))
@@ -232,6 +243,7 @@ fn registered(e: &Event) -> Option<()> {
 /// in the new session right after the request (M4 §15.21), held with the request, and shown at A
 /// once A has accepted.
 fn offline_first_contact(tag: &str, reusable: bool, different_relay: bool) {
+    let _heavy = heavy();
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let h1 = world.add_host(Ipv4Addr::new(203, 0, 113, 201), None);
@@ -320,6 +332,7 @@ fn offline_first_contact_inviter_returns_through_a_different_relay() {
 /// links them; contact both ways and a message each way.
 #[test]
 fn first_contact_with_no_relays_and_both_online_goes_through_the_knock() {
+    let _heavy = heavy();
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let ha = behind(&world, Ipv4Addr::new(192, 0, 2, 31));
@@ -353,6 +366,7 @@ fn first_contact_with_no_relays_and_both_online_goes_through_the_knock() {
 /// ends with exactly one contact, exactly one of B and C gets a contact, and the other gets none.
 #[test]
 fn a_second_request_on_a_single_use_link_is_rejected() {
+    let _heavy = heavy();
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 211), None);
@@ -392,6 +406,7 @@ fn a_second_request_on_a_single_use_link_is_rejected() {
 /// it gets nowhere: A sees no request and E gets no contact.
 #[test]
 fn three_accounts_join_through_one_reusable_link_and_a_fourth_fails_after_revocation() {
+    let _heavy = heavy();
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 221), None);
@@ -472,6 +487,7 @@ async fn world_block_drops_datagrams_between_two_hosts_only() {
 /// record. B and C restart, so both look A up afresh: B (old key) finds nothing; C (new key) does.
 #[test]
 fn after_a_block_the_blocked_accounts_presence_lookups_fail() {
+    let _heavy = heavy();
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 231), None);
@@ -638,6 +654,7 @@ async fn junk_sender(world: World, store: SimDhtStore, host: HostId, seed: u64, 
 #[test]
 #[ignore = "acceptance 5: about 35 engines and nodes, several minutes; run with --ignored"]
 fn ten_thousand_junk_requests_while_the_inviter_is_offline() {
+    let _heavy = heavy();
     const JUNK: usize = 10_000;
     const SENDERS: usize = 10;
     const VALID: usize = 22;

@@ -1,0 +1,1544 @@
+# offline_first_contact_* on main (263634c), default test threads (the three tests at once), HP_NODE_TRACE=1, friend's PC, 2026-12-09.
+# Failed: reusable and inviter_returns_through_a_different_relay; single_use passed. Cause: contention (M4 spec §15.26, issue #1).
+# libtest's output as captured: the engines' trace lines of all three tests, interleaved, then the failures.
+
+
+running 3 tests
+test offline_first_contact_inviter_returns_through_a_different_relay has been running for over 60 seconds
+test offline_first_contact_reusable has been running for over 60 seconds
+test offline_first_contact_single_use has been running for over 60 seconds
+test offline_first_contact_single_use ... ok
+test offline_first_contact_inviter_returns_through_a_different_relay ... FAILED
+test offline_first_contact_reusable ... FAILED
+
+failures:
+
+---- offline_first_contact_inviter_returns_through_a_different_relay stdout ----
+[hp-node    0.005 hp-engine-r1-ofd] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node    0.006 hp-engine-r1-ofd] net: Ready { bootstrap_ms: 1, cached: 0 }
+[hp-node    0.006 hp-engine-r1-ofd] net: Reflexive { ms: 1 }
+[hp-node    0.023 hp-engine-r1-ofd] net: RelaysFound { n: 0 }
+[hp-node    0.024 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node    0.024 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node    0.024 hp-engine-r1-ofd] net: Published { ok: true, ms: 0 }
+[hp-node    0.121 hp-engine-r1-ofd] net: RelayReady { ms: 115 }
+[hp-node    0.473 hp-engine-a-ofd] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node    0.473 hp-engine-a-ofd] net: Ready { bootstrap_ms: 1, cached: 0 }
+[hp-node    0.473 hp-engine-a-ofd] net: Reflexive { ms: 1 }
+[hp-node    0.499 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node    0.499 hp-engine-a-ofd] net: RelaysFound { n: 0 }
+[hp-node    0.499 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node    0.499 hp-engine-a-ofd] net: Published { ok: true, ms: 0 }
+[hp-node    0.514 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node    0.515 hp-engine-r1-ofd] net: TagPeers { found: 0 }
+[hp-node    0.888 hp-engine-b-ofd] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node    0.888 hp-engine-b-ofd] net: Ready { bootstrap_ms: 1, cached: 0 }
+[hp-node    0.888 hp-engine-b-ofd] net: Reflexive { ms: 1 }
+[hp-node    0.906 hp-engine-b-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node    0.906 hp-engine-b-ofd] net: RelaysFound { n: 1 }
+[hp-node    0.985 hp-engine-a-ofd] net: TagPeers { found: 0 }
+[hp-node    1.000 hp-engine-r1-ofd] net: Accepted
+[hp-node    1.234 hp-engine-b-ofd] 3 frames to links
+[hp-node    1.267 hp-engine-r1-ofd] 4 frames to links
+[hp-node    1.298 hp-engine-b-ofd] 1 frames to links
+[hp-node    1.329 hp-engine-b-ofd] net: Anchored { anchors: 1 }
+[hp-node    1.329 hp-engine-b-ofd] net: AnchorLinks([1])
+[hp-node    1.329 hp-engine-b-ofd] 1 frames to links
+[hp-node    1.361 hp-engine-r1-ofd] 1 frames to links
+[hp-node    1.361 hp-engine-r1-ofd] net: ServedTags(Served(8))
+[hp-node    1.361 hp-engine-r1-ofd] net: ServedTags(Served(9))
+[hp-node    1.362 hp-engine-r1-ofd] net: ReservedTags(Tags(1))
+[hp-node    1.362 hp-engine-r1-ofd] 2 frames to links
+[hp-node    1.391 hp-engine-b-ofd] net: TagPeers { found: 0 }
+[hp-node    1.392 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node    1.392 hp-engine-b-ofd] net: Published { ok: true, ms: 0 }
+[hp-node    1.394 hp-engine-b-ofd] 2 frames to links
+[hp-node    1.394 hp-engine-b-ofd] net: Registered { ok: 8, refused: 0 }
+[hp-node    1.394 hp-engine-b-ofd] net: Registered { ok: 1, refused: 0 }
+[hp-node    1.394 hp-engine-b-ofd] net: BackupCached
+[hp-node    3.517 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node    3.766 hp-engine-r1-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node    3.891 hp-engine-b-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node    3.985 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node    4.891 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node    6.516 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node    7.480 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node    8.402 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node    8.762 hp-engine-r1-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node    8.902 hp-engine-b-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   10.009 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   10.009 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   10.482 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   10.482 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   10.893 hp-engine-b-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   11.892 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   13.507 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   13.756 hp-engine-r1-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   13.896 hp-engine-b-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   13.973 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   14.899 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   16.507 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   16.976 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   18.397 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   18.755 hp-engine-r1-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   18.894 hp-engine-b-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   19.508 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   19.978 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   20.007 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   20.479 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   20.900 hp-engine-b-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   21.400 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   22.516 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   22.987 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   23.768 hp-engine-r1-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   23.894 hp-engine-b-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   24.897 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   26.011 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   26.480 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   27.902 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   28.756 hp-engine-r1-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   28.896 hp-engine-b-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   29.020 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   29.973 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   30.019 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   30.474 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   30.895 hp-engine-b-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   30.988 hp-engine-a-ofd] net: RelaysFound { n: 1 }
+[hp-node   31.082 hp-engine-r1-ofd] net: Accepted
+[hp-node   31.318 hp-engine-a-ofd] 3 frames to links
+[hp-node   31.349 hp-engine-r1-ofd] 4 frames to links
+[hp-node   31.350 hp-engine-r1-ofd] 1 frames to links
+[hp-node   31.381 hp-engine-a-ofd] 1 frames to links
+[hp-node   31.395 hp-engine-b-ofd] 1 frames to links
+[hp-node   31.398 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   31.398 hp-engine-b-ofd] net: RelaysFound { n: 1 }
+[hp-node   31.413 hp-engine-a-ofd] net: Anchored { anchors: 1 }
+[hp-node   31.413 hp-engine-a-ofd] net: AnchorLinks([1])
+[hp-node   31.413 hp-engine-a-ofd] 1 frames to links
+[hp-node   31.452 hp-engine-r1-ofd] 1 frames to links
+[hp-node   31.452 hp-engine-r1-ofd] net: ServedTags(Served(17))
+[hp-node   31.453 hp-engine-r1-ofd] net: ServedTags(Served(18))
+[hp-node   31.454 hp-engine-r1-ofd] net: ReservedTags(Tags(2))
+[hp-node   31.454 hp-engine-r1-ofd] 6 frames to links
+[hp-node   31.496 hp-engine-b-ofd] 2 frames to links
+[hp-node   31.555 hp-engine-a-ofd] net: Published { ok: true, ms: 0 }
+[hp-node   31.556 hp-engine-a-ofd] 2 frames to links
+[hp-node   31.556 hp-engine-a-ofd] net: Registered { ok: 8, refused: 0 }
+[hp-node   31.556 hp-engine-a-ofd] net: Registered { ok: 1, refused: 0 }
+[hp-node   31.556 hp-engine-a-ofd] net: BackupCached
+[hp-node   31.638 hp-engine-a-ofd] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   31.653 hp-engine-a-ofd] 1 frames to links
+[hp-node   31.653 hp-engine-a-ofd] building 13 bundles
+[hp-node   31.684 hp-engine-r1-ofd] 1 frames to links
+[hp-node   31.684 hp-engine-r1-ofd] net: ServedTags(Served(19))
+[hp-node   31.684 hp-engine-r1-ofd] net: ReservedTags(Tags(3))
+[hp-node   31.685 hp-engine-r1-ofd] 2 frames to links
+[hp-node   31.711 hp-engine-a-ofd] net: InviteCached
+[hp-node   31.712 hp-engine-b-ofd] 1 frames to links
+[hp-node   31.712 hp-engine-a-ofd] 1 frames to links
+[hp-node   31.755 hp-engine-r1-ofd] net: ServedTags(Served(19))
+[hp-node   31.756 hp-engine-r1-ofd] 2 frames to links
+[hp-node   31.807 hp-engine-b-ofd] 1 frames to links
+[hp-node   31.942 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   31.943 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 1), not sendable: []
+[hp-node   31.943 hp-engine-a-ofd] 2 frames to links
+[hp-node   31.943 hp-engine-a-ofd] net: Registered { ok: 9, refused: 0 }
+[hp-node   32.033 hp-engine-a-ofd] net: TagPeers { found: 0 }
+[hp-node   32.167 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   32.168 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 2), not sendable: ["sent since summary"]
+[hp-node   32.168 hp-engine-a-ofd] 1 frames to links
+[hp-node   32.208 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   32.208 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 3), not sendable: ["sent since summary", "sent since summary"]
+[hp-node   32.208 hp-engine-a-ofd] 1 frames to links
+[hp-node   32.568 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   32.568 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 4), not sendable: ["sent since summary", "sent since summary", "sent since summary"]
+[hp-node   32.569 hp-engine-a-ofd] 1 frames to links
+[hp-node   32.571 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   32.602 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   32.602 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 5), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   32.602 hp-engine-a-ofd] 1 frames to links
+[hp-node   32.718 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   32.718 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 6), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   32.718 hp-engine-a-ofd] 1 frames to links
+[hp-node   32.762 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   32.762 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 7), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   32.762 hp-engine-a-ofd] 1 frames to links
+[hp-node   32.913 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   32.913 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 8), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   32.913 hp-engine-a-ofd] 1 frames to links
+[hp-node   32.934 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   32.934 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 9), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   32.934 hp-engine-a-ofd] 1 frames to links
+[hp-node   32.985 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   33.055 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   33.055 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 10), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.055 hp-engine-a-ofd] 1 frames to links
+[hp-node   33.262 hp-engine-r1-ofd] 3 frames to links
+[hp-node   33.448 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   33.448 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 11), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.448 hp-engine-a-ofd] 1 frames to links
+[hp-node   33.514 hp-engine-r1-ofd] 1 frames to links
+[hp-node   33.705 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   33.705 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 12), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.705 hp-engine-a-ofd] 1 frames to links
+[hp-node   33.770 hp-engine-r1-ofd] link 1: queues (0, 0, 1), sendable (1, 0), not sendable {"not yet eligible": 7, "sent since summary": 4}
+[hp-node   33.770 hp-engine-r1-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"not yet eligible": 7, "tag not in peer interest": 5}
+[hp-node   33.770 hp-engine-r1-ofd] 1 frames to links
+[hp-node   33.810 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   33.810 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 13), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.810 hp-engine-a-ofd] 1 frames to links
+[hp-node   33.810 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 13), not sendable {"sent since summary": 13}
+[hp-node   33.870 hp-engine-a-ofd] net: TagPeers { found: 0 }
+[hp-node   33.891 hp-engine-b-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"not yet eligible": 4, "tag not in peer interest": 1}
+[hp-node   34.009 hp-engine-r1-ofd] 3 frames to links
+[hp-node   34.260 hp-engine-r1-ofd] 2 frames to links
+[hp-node   34.513 hp-engine-r1-ofd] 1 frames to links
+[hp-node   34.763 hp-engine-r1-ofd] 1 frames to links
+[hp-node   34.891 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   34.974 hp-engine-b-ofd] bundle to the session layer
+[hp-node   34.974 hp-engine-b-ofd] bundle to the session layer
+[hp-node   34.974 hp-engine-b-ofd] bundle to the session layer
+[hp-node   34.974 hp-engine-b-ofd] bundle to the session layer
+[hp-node   34.974 hp-engine-b-ofd] bundle to the session layer
+[hp-node   34.974 hp-engine-b-ofd] bundle to the session layer
+[hp-node   34.974 hp-engine-b-ofd] bundle to the session layer
+[hp-node   34.974 hp-engine-b-ofd] bundle to the session layer
+[hp-node   34.974 hp-engine-b-ofd] bundle to the session layer
+[hp-node   34.974 hp-engine-b-ofd] bundle to the session layer
+[hp-node   34.974 hp-engine-b-ofd] bundle to the session layer
+[hp-node   34.974 hp-engine-b-ofd] bundle to the session layer
+[hp-node   34.974 hp-engine-b-ofd] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   35.013 hp-engine-b-ofd] 1 frames to links
+[hp-node   35.023 hp-engine-b-ofd] net: TagPeers { found: 1 }
+[hp-node   35.047 hp-engine-r1-ofd] 1 frames to links
+[hp-node   35.064 hp-engine-r1-ofd] net: ServedTags(Served(21))
+[hp-node   35.065 hp-engine-r1-ofd] 1 frames to links
+[hp-node   35.095 hp-engine-b-ofd] 1 frames to links
+[hp-node   35.101 hp-engine-b-ofd] net: Registered { ok: 10, refused: 0 }
+[hp-node   35.101 hp-engine-b-ofd] net: InviteBundle(Sealed(4912 B))
+[hp-node   35.107 hp-engine-b-ofd] identity op invite bundle
+[hp-node   35.125 hp-engine-r1-ofd] 12 frames to links
+[hp-node   35.272 hp-engine-b-ofd] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   35.272 hp-engine-b-ofd] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   35.273 hp-engine-b-ofd] router refused a bundle: duplicate
+[hp-node   35.273 hp-engine-b-ofd] router refused a bundle: duplicate
+[hp-node   35.273 hp-engine-b-ofd] router refused a bundle: duplicate
+[hp-node   35.273 hp-engine-b-ofd] router refused a bundle: duplicate
+[hp-node   35.273 hp-engine-b-ofd] router refused a bundle: duplicate
+[hp-node   35.273 hp-engine-b-ofd] router refused a bundle: duplicate
+[hp-node   35.273 hp-engine-b-ofd] router refused a bundle: duplicate
+[hp-node   35.273 hp-engine-b-ofd] router refused a bundle: duplicate
+[hp-node   35.273 hp-engine-b-ofd] router refused a bundle: duplicate
+[hp-node   35.273 hp-engine-b-ofd] router refused a bundle: duplicate
+[hp-node   35.273 hp-engine-b-ofd] router refused a bundle: duplicate
+[hp-node   35.273 hp-engine-b-ofd] router refused a bundle: duplicate
+[hp-node   35.279 hp-engine-b-ofd] building 13 bundles
+[item3 ofd] B fetched A's bundle 333.6671ms after opening the link
+[hp-node   35.405 hp-engine-b-ofd] 1 own bundles to the router
+[hp-node   35.405 hp-engine-b-ofd] after own: link queues (0, 1, 0), sendable/own (1, 1), not sendable: []
+[hp-node   35.405 hp-engine-b-ofd] 1 frames to links
+[hp-node   35.405 hp-engine-b-ofd] net: TagPeers { found: 0 }
+[hp-node   35.454 hp-engine-b-ofd] 1 own bundles to the router
+[hp-node   35.454 hp-engine-b-ofd] after own: link queues (0, 1, 0), sendable/own (1, 2), not sendable: ["sent since summary"]
+[hp-node   35.454 hp-engine-b-ofd] 1 frames to links
+[hp-node   35.555 hp-engine-b-ofd] 1 own bundles to the router
+[hp-node   35.555 hp-engine-b-ofd] after own: link queues (0, 1, 0), sendable/own (1, 3), not sendable: ["sent since summary", "sent since summary"]
+[hp-node   35.555 hp-engine-b-ofd] 1 frames to links
+[hp-node   35.557 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   35.778 hp-engine-r1-ofd] 1 frames to links
+[hp-node   35.879 hp-engine-b-ofd] bundle to the session layer
+[hp-node   35.914 hp-engine-b-ofd] 2 own bundles to the router
+[hp-node   35.914 hp-engine-b-ofd] after own: link queues (0, 2, 0), sendable/own (2, 5), not sendable: ["sent since summary", "sent since summary", "sent since summary"]
+[hp-node   35.915 hp-engine-b-ofd] 2 frames to links
+[hp-node   35.915 hp-engine-b-ofd] identity op invite bundle
+[hp-node   35.945 hp-engine-b-ofd] 1 own bundles to the router
+[hp-node   35.945 hp-engine-b-ofd] after own: link queues (0, 1, 0), sendable/own (1, 6), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   35.945 hp-engine-b-ofd] 1 frames to links
+[hp-node   36.054 hp-engine-b-ofd] 1 own bundles to the router
+[hp-node   36.055 hp-engine-b-ofd] after own: link queues (0, 1, 0), sendable/own (1, 7), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   36.055 hp-engine-b-ofd] 1 frames to links
+[hp-node   36.056 hp-engine-b-ofd] 1 own bundles to the router
+[hp-node   36.056 hp-engine-b-ofd] after own: link queues (0, 1, 0), sendable/own (1, 8), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   36.057 hp-engine-b-ofd] 1 frames to links
+[hp-node   36.129 hp-engine-b-ofd] 1 own bundles to the router
+[hp-node   36.129 hp-engine-b-ofd] after own: link queues (0, 1, 0), sendable/own (1, 9), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   36.129 hp-engine-b-ofd] 1 frames to links
+[hp-node   36.195 hp-engine-b-ofd] 1 own bundles to the router
+[hp-node   36.195 hp-engine-b-ofd] after own: link queues (0, 1, 0), sendable/own (1, 10), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   36.196 hp-engine-b-ofd] 1 frames to links
+[hp-node   36.409 hp-engine-b-ofd] 1 own bundles to the router
+[hp-node   36.409 hp-engine-b-ofd] after own: link queues (0, 1, 0), sendable/own (1, 11), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   36.409 hp-engine-b-ofd] 1 frames to links
+[hp-node   36.412 hp-engine-b-ofd] 1 own bundles to the router
+[hp-node   36.412 hp-engine-b-ofd] after own: link queues (0, 1, 0), sendable/own (1, 12), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   36.412 hp-engine-b-ofd] 1 frames to links
+[hp-node   36.413 hp-engine-b-ofd] 1 own bundles to the router
+[hp-node   36.413 hp-engine-b-ofd] after own: link queues (0, 1, 0), sendable/own (1, 13), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   36.414 hp-engine-b-ofd] 1 frames to links
+[hp-node   37.898 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   38.759 hp-engine-r1-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 13}
+[hp-node   38.898 hp-engine-b-ofd] link 1: queues (0, 0, 0), sendable (0, 13), not sendable {"in peer summary": 13, "sent since summary": 13}
+[hp-node   39.010 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   40.020 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   40.898 hp-engine-b-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   40.899 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   42.018 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   43.767 hp-engine-r1-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 13}
+[hp-node   43.892 hp-engine-b-ofd] link 1: queues (0, 0, 0), sendable (0, 13), not sendable {"in peer summary": 13, "tag not in peer interest": 13}
+[hp-node   44.391 hp-engine-b-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   45.510 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   45.657 hp-engine-r2-ofd] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   45.657 hp-engine-r2-ofd] net: Ready { bootstrap_ms: 1, cached: 0 }
+[hp-node   45.657 hp-engine-r2-ofd] net: Reflexive { ms: 1 }
+[hp-node   45.682 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   45.682 hp-engine-r2-ofd] net: RelaysFound { n: 1 }
+[hp-node   45.682 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   45.682 hp-engine-r2-ofd] net: Published { ok: true, ms: 0 }
+[hp-node   45.714 hp-engine-r2-ofd] net: RelayReady { ms: 58 }
+[hp-node   45.777 hp-engine-r1-ofd] net: Accepted
+[hp-node   46.010 hp-engine-r2-ofd] 3 frames to links
+[hp-node   46.041 hp-engine-r1-ofd] 3 frames to links
+[hp-node   46.042 hp-engine-r1-ofd] 2 frames to links
+[hp-node   46.074 hp-engine-r2-ofd] 2 frames to links
+[hp-node   46.164 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   46.164 hp-engine-r2-ofd] net: TagPeers { found: 0 }
+[hp-node   48.511 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   48.757 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 13}
+[hp-node   48.912 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   49.660 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   50.018 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   50.675 hp-engine-a-ofd] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   50.675 hp-engine-a-ofd] net: Ready { bootstrap_ms: 1, cached: 0 }
+[hp-node   50.675 hp-engine-a-ofd] net: Reflexive { ms: 1 }
+[hp-node   50.705 hp-engine-a-ofd] net: RelaysFound { n: 2 }
+[hp-node   50.705 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   50.705 hp-engine-a-ofd] net: Published { ok: true, ms: 0 }
+[hp-node   50.705 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   50.925 hp-engine-a-ofd] net: TagPeers { found: 1 }
+[hp-node   50.956 hp-engine-a-ofd] 3 frames to links
+[hp-node   50.987 hp-engine-r2-ofd] 4 frames to links
+[hp-node   50.987 hp-engine-r2-ofd] net: Accepted
+[hp-node   50.988 hp-engine-r2-ofd] 1 frames to links
+[hp-node   51.019 hp-engine-a-ofd] 14 frames to links
+[hp-node   51.049 hp-engine-a-ofd] net: Anchored { anchors: 1 }
+[hp-node   51.049 hp-engine-a-ofd] net: AnchorLinks([1])
+[item3 ofd] A anchored at R2 394.2196ms after coming back; R1 reachable again
+[hp-node   51.050 hp-engine-a-ofd] 1 frames to links
+[hp-node   51.084 hp-engine-r2-ofd] 1 frames to links
+[hp-node   51.084 hp-engine-r2-ofd] net: ServedTags(Served(9))
+[hp-node   51.085 hp-engine-r2-ofd] net: ReservedTags(Tags(1))
+[hp-node   51.085 hp-engine-r2-ofd] net: ServedTags(Served(10))
+[hp-node   51.086 hp-engine-r2-ofd] net: ReservedTags(Tags(2))
+[hp-node   51.086 hp-engine-r2-ofd] 5 frames to links
+[hp-node   51.115 hp-engine-r1-ofd] 4 frames to links
+[hp-node   51.115 hp-engine-a-ofd] 2 frames to links
+[hp-node   51.115 hp-engine-a-ofd] net: Registered { ok: 9, refused: 0 }
+[hp-node   51.115 hp-engine-a-ofd] net: InviteCached
+[hp-node   51.115 hp-engine-a-ofd] net: Registered { ok: 1, refused: 0 }
+[hp-node   51.115 hp-engine-a-ofd] net: BackupCached
+[hp-node   51.151 hp-engine-r2-ofd] 2 frames to links
+[hp-node   51.177 hp-engine-a-ofd] net: TagPeers { found: 1 }
+[hp-node   51.177 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   51.177 hp-engine-a-ofd] net: Published { ok: true, ms: 0 }
+[hp-node   51.409 hp-engine-r2-ofd] 2 frames to links
+[hp-node   51.440 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   51.440 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   51.517 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   51.658 hp-engine-r2-ofd] 2 frames to links
+[hp-node   51.689 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   51.689 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   51.783 hp-engine-a-ofd] 4 frames to links
+[hp-node   51.813 hp-engine-r1-ofd] net: Accepted
+[hp-node   51.813 hp-engine-r1-ofd] 4 frames to links
+[hp-node   51.814 hp-engine-r1-ofd] 2 frames to links
+[hp-node   51.846 hp-engine-a-ofd] 2 frames to links
+[hp-node   51.874 hp-engine-a-ofd] net: Anchored { anchors: 2 }
+[hp-node   51.874 hp-engine-a-ofd] net: AnchorLinks([1, 2])
+[hp-node   51.875 hp-engine-a-ofd] 3 frames to links
+[hp-node   51.906 hp-engine-r2-ofd] 1 frames to links
+[hp-node   51.907 hp-engine-r1-ofd] net: ServedTags(Served(21))
+[hp-node   51.908 hp-engine-r1-ofd] net: ServedTags(Served(21))
+[hp-node   51.908 hp-engine-r1-ofd] 5 frames to links
+[hp-node   51.921 hp-engine-r2-ofd] 1 frames to links
+[hp-node   51.937 hp-engine-r1-ofd] 15 frames to links
+[hp-node   51.937 hp-engine-r2-ofd] 2 frames to links
+[hp-node   51.938 hp-engine-a-ofd] 2 frames to links
+[hp-node   51.938 hp-engine-a-ofd] net: Registered { ok: 9, refused: 0 }
+[hp-node   51.938 hp-engine-a-ofd] net: InviteCached
+[hp-node   51.938 hp-engine-a-ofd] net: Registered { ok: 1, refused: 0 }
+[hp-node   51.938 hp-engine-a-ofd] net: BackupCached
+[hp-node   51.952 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   51.972 hp-engine-a-ofd] bundle to the session layer
+[hp-node   51.972 hp-engine-a-ofd] bundle to the session layer
+[hp-node   51.972 hp-engine-a-ofd] bundle to the session layer
+[hp-node   51.972 hp-engine-a-ofd] bundle to the session layer
+[hp-node   51.972 hp-engine-a-ofd] bundle to the session layer
+[hp-node   51.972 hp-engine-a-ofd] bundle to the session layer
+[hp-node   51.972 hp-engine-a-ofd] bundle to the session layer
+[hp-node   51.977 hp-engine-r1-ofd] 13 frames to links
+[hp-node   52.056 hp-engine-a-ofd] 1 frames to links
+[hp-node   52.056 hp-engine-a-ofd] bundle to the session layer
+[hp-node   52.056 hp-engine-a-ofd] bundle to the session layer
+[hp-node   52.056 hp-engine-a-ofd] bundle to the session layer
+[hp-node   52.056 hp-engine-a-ofd] bundle to the session layer
+[hp-node   52.056 hp-engine-a-ofd] bundle to the session layer
+[hp-node   52.056 hp-engine-a-ofd] bundle to the session layer
+[hp-node   52.056 hp-engine-a-ofd] router refused a bundle: duplicate
+[hp-node   52.056 hp-engine-a-ofd] router refused a bundle: duplicate
+[hp-node   52.056 hp-engine-a-ofd] router refused a bundle: duplicate
+[hp-node   52.056 hp-engine-a-ofd] router refused a bundle: duplicate
+[hp-node   52.056 hp-engine-a-ofd] router refused a bundle: duplicate
+[hp-node   52.056 hp-engine-a-ofd] router refused a bundle: duplicate
+[hp-node   52.056 hp-engine-a-ofd] router refused a bundle: duplicate
+[hp-node   52.056 hp-engine-a-ofd] router refused a bundle: duplicate
+[hp-node   52.056 hp-engine-a-ofd] router refused a bundle: duplicate
+[hp-node   52.056 hp-engine-a-ofd] router refused a bundle: duplicate
+[hp-node   52.056 hp-engine-a-ofd] router refused a bundle: duplicate
+[hp-node   52.056 hp-engine-a-ofd] router refused a bundle: duplicate
+[hp-node   52.088 hp-engine-a-ofd] identity op request
+[hp-node   52.123 hp-engine-a-ofd] request outcome Ok("Stored { lane: Others, request_id: [207,")
+[hp-node   52.123 hp-engine-a-ofd] router refused a bundle: duplicate
+[item3 ofd] A had B's held request 1.4704135s after coming back
+[hp-node   52.130 hp-engine-a-ofd] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   52.132 hp-engine-a-ofd] building 1 bundles
+[hp-node   52.162 hp-engine-r2-ofd] 2 frames to links
+[hp-node   52.164 hp-engine-a-ofd] 1 own bundles to the router
+[hp-node   52.164 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 1), not sendable: []
+[hp-node   52.164 hp-engine-a-ofd] after own: link queues (0, 1, 0), sendable/own (1, 1), not sendable: []
+[hp-node   52.164 hp-engine-a-ofd] 1 frames to links
+[hp-node   52.186 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   52.186 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   52.186 hp-engine-a-ofd] net: Published { ok: true, ms: 0 }
+[hp-node   52.420 hp-engine-r2-ofd] 3 frames to links
+[hp-node   52.451 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   52.451 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   52.451 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   52.658 hp-engine-r2-ofd] 2 frames to links
+[hp-node   52.689 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   52.689 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   52.906 hp-engine-r2-ofd] 1 frames to links
+[hp-node   52.937 hp-engine-r1-ofd] router refused a bundle: duplicate
+[hp-node   53.157 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   53.659 hp-engine-r2-ofd] 1 frames to links
+[hp-node   53.768 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"not yet eligible": 1}
+[hp-node   53.768 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"not yet eligible": 1}
+[hp-node   53.907 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"sent since summary": 14}
+[hp-node   53.907 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   53.939 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   53.939 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   54.520 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   54.678 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   55.660 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   56.163 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   57.680 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   58.011 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   58.755 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   58.755 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   58.910 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   58.910 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   58.925 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   58.925 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   59.162 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   60.007 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   60.519 hp-engine-r1-ofd] net: TagPeers { found: 0 }
+[hp-node   60.678 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   61.178 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   61.520 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   62.163 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   63.758 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   63.758 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   63.915 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   63.915 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   63.930 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   63.930 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   64.181 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   65.009 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   65.165 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   65.661 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   67.674 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   68.009 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   68.166 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   68.763 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   68.763 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   68.918 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   68.918 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   68.933 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   68.933 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   70.019 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   70.675 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   70.676 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   71.021 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   71.220 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   71.929 hp-engine-a-ofd] 1 frames to links
+[hp-node   73.687 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   73.768 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   73.768 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   73.908 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   73.908 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   73.925 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   73.925 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   74.522 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   74.662 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   75.668 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   77.185 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   77.671 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   78.014 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   78.759 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   78.759 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   78.916 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   78.916 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   78.932 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   78.932 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   80.013 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   80.687 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   80.687 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   81.015 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   81.157 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   81.189 hp-engine-a-ofd] 1 frames to links
+[hp-node   81.267 hp-engine-r1-ofd] 2 frames to links
+[hp-node   81.300 hp-engine-r2-ofd] 1 frames to links
+[hp-node   81.912 hp-engine-r2-ofd] 1 frames to links
+[hp-node   82.006 hp-engine-r1-ofd] 2 frames to links
+[hp-node   82.039 hp-engine-a-ofd] 1 frames to links
+[hp-node   82.163 hp-engine-r2-ofd] 1 frames to links
+[hp-node   82.179 hp-engine-a-ofd] 1 frames to links
+[hp-node   83.757 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   83.757 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   83.915 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   83.915 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   83.930 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   83.930 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   84.166 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   84.182 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   84.509 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   85.664 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   87.166 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   87.182 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   88.009 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   88.757 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   88.757 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   88.914 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   88.914 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   88.929 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   88.929 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   90.008 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   90.168 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   90.677 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   90.677 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   91.019 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   93.665 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   93.680 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   93.757 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   93.757 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   93.915 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   93.915 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   93.930 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   93.930 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   94.510 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   95.669 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   96.673 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   96.687 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   97.518 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node   98.757 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   98.757 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   98.916 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   98.916 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   98.932 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   98.932 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  100.016 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  100.172 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  100.186 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  100.688 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  101.014 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  103.189 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  103.657 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  103.765 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  103.765 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  103.908 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  103.908 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  103.938 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  103.938 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  104.017 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  105.668 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  106.659 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  106.660 hp-engine-r2-ofd] net: TagPeers { found: 0 }
+[hp-node  106.689 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  107.019 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  108.769 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  108.769 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  108.912 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  108.912 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  108.926 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  108.926 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  109.659 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  109.689 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  110.020 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  110.020 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  110.688 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  111.267 hp-engine-r1-ofd] 2 frames to links
+[hp-node  111.300 hp-engine-r2-ofd] 1 frames to links
+[hp-node  111.424 hp-engine-a-ofd] 1 frames to links
+[hp-node  111.688 hp-engine-a-ofd] net: TagPeers { found: 1 }
+[hp-node  111.921 hp-engine-r2-ofd] 1 frames to links
+[hp-node  112.013 hp-engine-r1-ofd] 2 frames to links
+[hp-node  112.046 hp-engine-a-ofd] 1 frames to links
+[hp-node  112.169 hp-engine-r2-ofd] 1 frames to links
+[hp-node  112.185 hp-engine-a-ofd] 1 frames to links
+[hp-node  112.669 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  113.186 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  113.516 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  113.768 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  113.768 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  113.910 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  113.910 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  113.925 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  113.925 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  115.671 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  115.671 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  116.677 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  117.019 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  118.769 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  118.769 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  118.909 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  118.909 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  118.924 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  118.924 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  119.159 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  119.678 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  120.007 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  120.521 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  120.521 hp-engine-r1-ofd] net: TagPeers { found: 0 }
+[hp-node  120.678 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  122.169 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  122.685 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  123.765 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  123.765 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  123.920 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  123.920 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  123.935 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  123.935 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  124.013 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  125.664 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  125.664 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  126.179 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  127.506 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  128.668 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  128.760 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  128.760 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  128.917 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  128.917 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  128.932 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  128.932 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  129.181 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  130.009 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  130.507 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  130.681 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  132.161 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  132.189 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  133.521 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  133.755 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  133.756 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  133.756 hp-engine-r1-ofd] 2 frames to links
+[hp-node  133.786 hp-engine-a-ofd] 1 frames to links
+[hp-node  133.787 hp-engine-r2-ofd] 1 frames to links
+[hp-node  133.911 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  133.911 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  133.911 hp-engine-r2-ofd] 4 frames to links
+[hp-node  133.927 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  133.927 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  133.927 hp-engine-a-ofd] 4 frames to links
+[hp-node  133.943 hp-engine-r1-ofd] 2 frames to links
+[hp-node  133.943 hp-engine-a-ofd] 1 frames to links
+[hp-node  133.959 hp-engine-r2-ofd] 1 frames to links
+[hp-node  133.959 hp-engine-r1-ofd] 2 frames to links
+[hp-node  133.975 hp-engine-r2-ofd] 1 frames to links
+[hp-node  133.992 hp-engine-a-ofd] 1 frames to links
+[hp-node  134.006 hp-engine-r1-ofd] 2 frames to links
+[hp-node  135.164 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  135.670 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  135.683 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  137.016 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  138.661 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  138.767 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  138.767 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  138.923 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  138.923 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  138.937 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  138.937 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  139.188 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  140.012 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  140.513 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  140.683 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  141.673 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  142.690 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  143.512 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  143.761 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  143.761 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  143.918 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  143.918 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  143.933 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  143.933 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  145.164 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  145.667 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  146.181 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  147.021 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  148.667 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  148.758 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  148.758 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  148.915 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  148.915 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  148.930 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  148.930 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  149.185 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  150.013 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  150.517 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  150.689 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  151.671 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  152.680 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  153.767 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  153.767 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  153.908 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  153.908 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  153.925 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  153.925 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  154.016 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  154.157 hp-engine-r2-ofd] 2 frames to links
+[hp-node  154.188 hp-engine-a-ofd] 2 frames to links
+[hp-node  155.165 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  155.666 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  155.680 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  157.508 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  158.164 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  158.755 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  158.755 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  158.910 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  158.910 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  158.925 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  158.925 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  159.175 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  160.006 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  160.681 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  161.011 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  161.166 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  162.189 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  163.770 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  163.770 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  163.911 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  163.912 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  163.912 hp-engine-r2-ofd] 1 frames to links
+[hp-node  163.927 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  163.927 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  163.927 hp-engine-a-ofd] 1 frames to links
+[hp-node  164.005 hp-engine-r1-ofd] 4 frames to links
+[hp-node  164.038 hp-engine-r2-ofd] 1 frames to links
+[hp-node  164.038 hp-engine-a-ofd] 1 frames to links
+[hp-node  164.160 hp-engine-r2-ofd] 1 frames to links
+[hp-node  164.175 hp-engine-a-ofd] 1 frames to links
+[hp-node  164.518 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  164.659 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  165.664 hp-engine-r2-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  165.678 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  166.666 hp-engine-r2-ofd] net: TagPeers { found: 0 }
+[hp-node  167.667 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  168.009 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  168.681 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  168.758 hp-engine-r1-ofd] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  168.758 hp-engine-r1-ofd] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  168.913 hp-engine-r2-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  168.913 hp-engine-r2-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  168.929 hp-engine-a-ofd] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  168.929 hp-engine-a-ofd] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  170.007 hp-engine-r1-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  170.680 hp-engine-a-ofd] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  171.164 hp-engine-r2-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  171.506 hp-engine-r1-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  172.179 hp-engine-a-ofd] net: KnockPolled { announcers: 0 }
+[hp-node  172.180 hp-engine-a-ofd] net: TagPeers { found: 1 }
+  [a-ofd] Ready { bootstrap_ms: 1, cached: 0 }
+  [a-ofd] Reflexive { ms: 1 }
+  [a-ofd] RelaysFound { n: 2 }
+  [a-ofd] Published { ok: true, ms: 0 }
+  [a-ofd] TagPeers { found: 1 }
+  [a-ofd] links 1
+  [a-ofd] Anchored { anchors: 1 }
+  [a-ofd] AnchorLinks([1])
+  [a-ofd] Registered { ok: 9, refused: 0 }
+  [a-ofd] InviteCached
+  [a-ofd] Registered { ok: 1, refused: 0 }
+  [a-ofd] BackupCached
+  [a-ofd] TagPeers { found: 1 }
+  [a-ofd] Published { ok: true, ms: 0 }
+  [a-ofd] links 2
+  [a-ofd] Anchored { anchors: 2 }
+  [a-ofd] AnchorLinks([1, 2])
+  [a-ofd] Registered { ok: 9, refused: 0 }
+  [a-ofd] InviteCached
+  [a-ofd] Registered { ok: 1, refused: 0 }
+  [a-ofd] BackupCached
+  [a-ofd] Published { ok: true, ms: 0 }
+  [a-ofd] TagPeers { found: 1 }
+
+thread 'offline_first_contact_inviter_returns_through_a_different_relay' (8756) panicked at crates\hp-netsim\tests\acceptance.rs:133:17:
+[a-ofd] timeout waiting for B's first message at A, B still away
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- offline_first_contact_reusable stdout ----
+[hp-node    0.000 hp-engine-r1-ofr] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node    0.000 hp-engine-r1-ofr] net: Ready { bootstrap_ms: 1, cached: 0 }
+[hp-node    0.000 hp-engine-r1-ofr] net: Reflexive { ms: 1 }
+[hp-node    0.023 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: false, reflexive: true }
+[hp-node    0.023 hp-engine-r1-ofr] net: RelaysFound { n: 0 }
+[hp-node    0.024 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node    0.024 hp-engine-r1-ofr] net: Published { ok: true, ms: 0 }
+[hp-node    0.434 hp-engine-a-ofr] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node    0.434 hp-engine-a-ofr] net: Ready { bootstrap_ms: 1, cached: 0 }
+[hp-node    0.434 hp-engine-a-ofr] net: Reflexive { ms: 1 }
+[hp-node    0.452 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: false, reflexive: true }
+[hp-node    0.452 hp-engine-a-ofr] net: RelaysFound { n: 0 }
+[hp-node    0.514 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node    0.515 hp-engine-r1-ofr] net: TagPeers { found: 0 }
+[hp-node    0.747 hp-engine-r1-ofr] net: RelayReady { ms: 747 }
+[hp-node    0.809 hp-engine-b-ofr] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node    0.809 hp-engine-b-ofr] net: Ready { bootstrap_ms: 2, cached: 0 }
+[hp-node    0.809 hp-engine-b-ofr] net: Reflexive { ms: 2 }
+[hp-node    0.826 hp-engine-b-ofr] net: RelaysFound { n: 0 }
+[hp-node    0.827 hp-engine-b-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node    0.827 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node    0.827 hp-engine-b-ofr] net: Published { ok: true, ms: 0 }
+[hp-node    0.938 hp-engine-a-ofr] net: TagPeers { found: 0 }
+[hp-node    0.938 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node    0.938 hp-engine-a-ofr] net: Published { ok: true, ms: 0 }
+[hp-node    1.312 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node    1.312 hp-engine-b-ofr] net: TagPeers { found: 0 }
+[hp-node    3.936 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node    4.015 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node    4.812 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node    6.936 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node    7.512 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node    8.309 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node    9.948 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   10.010 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   10.449 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   10.512 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   10.812 hp-engine-b-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   11.314 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   12.949 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   14.004 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   14.319 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   16.443 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   17.009 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   17.321 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   19.444 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   20.008 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   20.008 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   20.448 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   20.820 hp-engine-b-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   20.820 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   22.939 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   23.514 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   24.316 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   25.949 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   27.013 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   27.807 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   29.444 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   30.003 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   30.443 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   30.506 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   30.817 hp-engine-b-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   30.817 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   30.941 hp-engine-a-ofr] net: RelaysFound { n: 1 }
+[hp-node   31.240 hp-engine-r1-ofr] net: Accepted
+[hp-node   31.319 hp-engine-b-ofr] net: RelaysFound { n: 1 }
+[hp-node   31.494 hp-engine-a-ofr] 3 frames to links
+[hp-node   31.555 hp-engine-r1-ofr] 4 frames to links
+[hp-node   31.598 hp-engine-r1-ofr] net: Accepted
+[hp-node   31.600 hp-engine-a-ofr] 1 frames to links
+[hp-node   31.650 hp-engine-a-ofr] net: Anchored { anchors: 1 }
+[hp-node   31.650 hp-engine-a-ofr] net: AnchorLinks([1])
+[hp-node   31.650 hp-engine-a-ofr] 1 frames to links
+[hp-node   31.707 hp-engine-r1-ofr] 1 frames to links
+[hp-node   31.711 hp-engine-r1-ofr] net: ServedTags(Served(8))
+[hp-node   31.712 hp-engine-r1-ofr] net: ServedTags(Served(9))
+[hp-node   31.712 hp-engine-r1-ofr] net: ReservedTags(Tags(1))
+[hp-node   31.712 hp-engine-r1-ofr] 2 frames to links
+[hp-node   31.865 hp-engine-r1-ofr] 4 frames to links
+[hp-node   31.886 hp-engine-b-ofr] 3 frames to links
+[hp-node   31.902 hp-engine-a-ofr] 2 frames to links
+[hp-node   31.902 hp-engine-a-ofr] net: Registered { ok: 8, refused: 0 }
+[hp-node   31.902 hp-engine-a-ofr] net: Registered { ok: 1, refused: 0 }
+[hp-node   31.902 hp-engine-a-ofr] net: BackupCached
+[hp-node   31.920 hp-engine-r1-ofr] 1 frames to links
+[hp-node   31.921 hp-engine-b-ofr] 1 frames to links
+[hp-node   31.962 hp-engine-a-ofr] net: Published { ok: true, ms: 0 }
+[hp-node   31.983 hp-engine-b-ofr] net: Anchored { anchors: 1 }
+[hp-node   31.983 hp-engine-b-ofr] net: AnchorLinks([1])
+[hp-node   31.984 hp-engine-b-ofr] 1 frames to links
+[hp-node   32.003 hp-engine-r1-ofr] 1 frames to links
+[hp-node   32.034 hp-engine-r1-ofr] 1 frames to links
+[hp-node   32.035 hp-engine-r1-ofr] net: ServedTags(Served(17))
+[hp-node   32.036 hp-engine-r1-ofr] net: ServedTags(Served(18))
+[hp-node   32.037 hp-engine-r1-ofr] net: ReservedTags(Tags(2))
+[hp-node   32.037 hp-engine-r1-ofr] 4 frames to links
+[hp-node   32.067 hp-engine-a-ofr] 2 frames to links
+[hp-node   32.068 hp-engine-b-ofr] 2 frames to links
+[hp-node   32.068 hp-engine-b-ofr] net: Registered { ok: 8, refused: 0 }
+[hp-node   32.068 hp-engine-b-ofr] net: Registered { ok: 1, refused: 0 }
+[hp-node   32.068 hp-engine-b-ofr] net: BackupCached
+[hp-node   32.207 hp-engine-a-ofr] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   32.209 hp-engine-a-ofr] 1 frames to links
+[hp-node   32.209 hp-engine-a-ofr] building 13 bundles
+[hp-node   32.241 hp-engine-r1-ofr] 1 frames to links
+[hp-node   32.241 hp-engine-r1-ofr] net: ServedTags(Served(19))
+[hp-node   32.242 hp-engine-r1-ofr] net: ReservedTags(Tags(3))
+[hp-node   32.242 hp-engine-r1-ofr] 2 frames to links
+[hp-node   32.295 hp-engine-b-ofr] 1 frames to links
+[hp-node   32.342 hp-engine-a-ofr] 1 frames to links
+[hp-node   32.342 hp-engine-a-ofr] net: InviteCached
+[hp-node   32.570 hp-engine-b-ofr] net: Published { ok: true, ms: 0 }
+[hp-node   32.719 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   32.719 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 1), not sendable: []
+[hp-node   32.719 hp-engine-a-ofr] 1 frames to links
+[hp-node   32.753 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   32.754 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 2), not sendable: ["sent since summary"]
+[hp-node   32.754 hp-engine-a-ofr] 1 frames to links
+[hp-node   32.933 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   32.933 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 3), not sendable: ["sent since summary", "sent since summary"]
+[hp-node   32.933 hp-engine-a-ofr] 1 frames to links
+[hp-node   32.951 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   32.957 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   32.957 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 4), not sendable: ["sent since summary", "sent since summary", "sent since summary"]
+[hp-node   32.958 hp-engine-a-ofr] 1 frames to links
+[hp-node   33.251 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   33.251 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 5), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.251 hp-engine-a-ofr] 1 frames to links
+[hp-node   33.339 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   33.339 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 6), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.339 hp-engine-a-ofr] 1 frames to links
+[hp-node   33.398 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   33.398 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 7), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.398 hp-engine-a-ofr] 1 frames to links
+[hp-node   33.499 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   33.500 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 8), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.500 hp-engine-a-ofr] 1 frames to links
+[hp-node   33.514 hp-engine-r1-ofr] 1 frames to links
+[hp-node   33.522 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   33.573 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   33.573 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 9), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.573 hp-engine-a-ofr] 1 frames to links
+[hp-node   33.770 hp-engine-r1-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"not yet eligible": 7, "tag not in peer interest": 2}
+[hp-node   33.770 hp-engine-r1-ofr] link 2: queues (0, 0, 1), sendable (1, 0), not sendable {"not yet eligible": 7, "sent since summary": 1}
+[hp-node   33.770 hp-engine-r1-ofr] 1 frames to links
+[hp-node   33.807 hp-engine-b-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"not yet eligible": 1}
+[hp-node   33.892 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   33.892 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 10), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.892 hp-engine-a-ofr] 1 frames to links
+[hp-node   33.894 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   33.894 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 11), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.894 hp-engine-a-ofr] 1 frames to links
+[hp-node   33.906 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   33.906 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 12), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.906 hp-engine-a-ofr] 1 frames to links
+[hp-node   33.939 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 12), not sendable {"sent since summary": 12}
+[hp-node   33.960 hp-engine-a-ofr] net: TagPeers { found: 0 }
+[hp-node   33.961 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   33.961 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 13), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   33.961 hp-engine-a-ofr] 1 frames to links
+[hp-node   33.962 hp-engine-r1-ofr] net: ServedTags(Served(19))
+[hp-node   33.964 hp-engine-r1-ofr] 4 frames to links
+[hp-node   33.995 hp-engine-a-ofr] 1 frames to links
+[hp-node   33.995 hp-engine-a-ofr] net: Registered { ok: 9, refused: 0 }
+[hp-node   33.995 hp-engine-b-ofr] 1 frames to links
+[hp-node   34.026 hp-engine-r1-ofr] 2 frames to links
+[hp-node   34.057 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   34.057 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   34.260 hp-engine-r1-ofr] 1 frames to links
+[hp-node   34.309 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   34.436 hp-engine-a-ofr] net: TagPeers { found: 0 }
+[hp-node   34.513 hp-engine-r1-ofr] 1 frames to links
+[hp-node   34.764 hp-engine-r1-ofr] 1 frames to links
+[hp-node   35.008 hp-engine-r1-ofr] 1 frames to links
+[hp-node   35.517 hp-engine-r1-ofr] 2 frames to links
+[hp-node   35.778 hp-engine-r1-ofr] 3 frames to links
+[hp-node   35.781 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.781 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.781 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.781 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.781 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.781 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.781 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.781 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.781 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.781 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.781 hp-engine-b-ofr] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   35.810 hp-engine-b-ofr] 1 frames to links
+[hp-node   35.846 hp-engine-r1-ofr] 1 frames to links
+[hp-node   35.846 hp-engine-r1-ofr] net: ServedTags(Served(21))
+[hp-node   35.846 hp-engine-r1-ofr] 1 frames to links
+[hp-node   35.847 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.847 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.847 hp-engine-b-ofr] bundle to the session layer
+[hp-node   35.879 hp-engine-b-ofr] identity op invite bundle
+[hp-node   36.836 hp-engine-b-ofr] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   36.837 hp-engine-b-ofr] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   36.837 hp-engine-b-ofr] net: TagPeers { found: 1 }
+[hp-node   36.837 hp-engine-b-ofr] 1 frames to links
+[hp-node   36.838 hp-engine-b-ofr] net: TagPeers { found: 0 }
+[hp-node   36.844 hp-engine-b-ofr] building 13 bundles
+[hp-node   36.844 hp-engine-b-ofr] net: Registered { ok: 10, refused: 0 }
+[hp-node   36.844 hp-engine-b-ofr] net: InviteBundle(Sealed(4912 B))
+[hp-node   36.849 hp-engine-b-ofr] identity op invite bundle
+[hp-node   36.872 hp-engine-r1-ofr] 13 frames to links
+[hp-node   36.893 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   36.893 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 1), not sendable: []
+[hp-node   36.893 hp-engine-b-ofr] 1 frames to links
+[hp-node   36.895 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   36.895 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 2), not sendable: ["sent since summary"]
+[hp-node   36.895 hp-engine-b-ofr] 1 frames to links
+[hp-node   36.906 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   36.906 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   36.906 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   36.906 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   36.906 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   36.906 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   36.906 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   36.906 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   36.906 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   36.906 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   36.933 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   36.933 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 3), not sendable: ["sent since summary", "sent since summary"]
+[hp-node   36.933 hp-engine-b-ofr] 1 frames to links
+[hp-node   36.968 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   36.968 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   36.968 hp-engine-b-ofr] router refused a bundle: duplicate
+[hp-node   37.003 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   37.003 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 4), not sendable: ["sent since summary", "sent since summary", "sent since summary"]
+[hp-node   37.003 hp-engine-b-ofr] 1 frames to links
+[hp-node   37.014 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   37.065 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   37.065 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 5), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   37.065 hp-engine-b-ofr] 1 frames to links
+[item3 ofr] B fetched A's bundle 1.40883s after opening the link
+[hp-node   37.136 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   37.137 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 6), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   37.137 hp-engine-b-ofr] 1 frames to links
+[hp-node   37.138 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   37.138 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 7), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   37.138 hp-engine-b-ofr] 1 frames to links
+[hp-node   37.157 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   37.157 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 8), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   37.157 hp-engine-b-ofr] 1 frames to links
+[hp-node   37.186 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   37.187 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 9), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   37.187 hp-engine-b-ofr] 1 frames to links
+[hp-node   37.191 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   37.191 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 10), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   37.191 hp-engine-b-ofr] 1 frames to links
+[hp-node   37.276 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   37.277 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 11), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   37.277 hp-engine-b-ofr] 1 frames to links
+[hp-node   37.377 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   37.426 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   37.426 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 12), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   37.426 hp-engine-b-ofr] 1 frames to links
+[hp-node   37.445 hp-engine-b-ofr] 1 own bundles to the router
+[hp-node   37.445 hp-engine-b-ofr] after own: link queues (0, 1, 0), sendable/own (1, 13), not sendable: ["sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary", "sent since summary"]
+[hp-node   37.445 hp-engine-b-ofr] 1 frames to links
+[hp-node   38.759 hp-engine-r1-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"not yet eligible": 2, "tag not in peer interest": 11}
+[hp-node   38.806 hp-engine-b-ofr] link 1: queues (0, 0, 0), sendable (0, 13), not sendable {"in peer summary": 13, "sent since summary": 13}
+[hp-node   40.005 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   40.318 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   40.507 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   40.819 hp-engine-b-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   43.751 hp-engine-r1-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 13}
+[hp-node   43.813 hp-engine-b-ofr] link 1: queues (0, 0, 0), sendable (0, 13), not sendable {"in peer summary": 13, "tag not in peer interest": 13}
+[hp-node   43.813 hp-engine-b-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   44.003 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   47.008 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   47.445 hp-engine-r2-ofr] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   47.445 hp-engine-r2-ofr] net: Ready { bootstrap_ms: 1, cached: 0 }
+[hp-node   47.445 hp-engine-r2-ofr] net: Reflexive { ms: 1 }
+[hp-node   47.473 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: false, reflexive: true }
+[hp-node   47.473 hp-engine-r2-ofr] net: RelaysFound { n: 1 }
+[hp-node   47.567 hp-engine-r1-ofr] net: Accepted
+[hp-node   47.802 hp-engine-r2-ofr] 3 frames to links
+[hp-node   47.834 hp-engine-r1-ofr] 3 frames to links
+[hp-node   47.834 hp-engine-r1-ofr] 2 frames to links
+[hp-node   47.868 hp-engine-r2-ofr] 2 frames to links
+[hp-node   47.900 hp-engine-r2-ofr] net: Anchored { anchors: 1 }
+[hp-node   47.900 hp-engine-r2-ofr] net: AnchorLinks([1])
+[hp-node   47.901 hp-engine-r2-ofr] 1 frames to links
+[hp-node   47.930 hp-engine-r1-ofr] 2 frames to links
+[hp-node   47.930 hp-engine-r1-ofr] net: ServedTags(Served(29))
+[hp-node   47.930 hp-engine-r1-ofr] net: ServedTags(Served(30))
+[hp-node   47.931 hp-engine-r1-ofr] net: ReservedTags(Tags(4))
+[hp-node   47.931 hp-engine-r1-ofr] 2 frames to links
+[hp-node   47.960 hp-engine-r2-ofr] net: TagPeers { found: 0 }
+[hp-node   47.960 hp-engine-r2-ofr] net: Published { ok: true, ms: 0 }
+[hp-node   47.960 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   47.963 hp-engine-r2-ofr] 3 frames to links
+[hp-node   47.963 hp-engine-r2-ofr] net: Registered { ok: 8, refused: 0 }
+[hp-node   47.963 hp-engine-r2-ofr] net: Registered { ok: 1, refused: 0 }
+[hp-node   47.963 hp-engine-r2-ofr] net: BackupCached
+[hp-node   48.452 hp-engine-r2-ofr] net: RelayReady { ms: 1007 }
+[hp-node   48.710 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   48.757 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 13}
+[hp-node   50.004 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   50.502 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   51.455 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   52.467 hp-engine-a-ofr] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   52.467 hp-engine-a-ofr] net: Ready { bootstrap_ms: 1, cached: 0 }
+[hp-node   52.467 hp-engine-a-ofr] net: Reflexive { ms: 1 }
+[hp-node   52.482 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: false, reflexive: true }
+[hp-node   52.482 hp-engine-a-ofr] net: RelaysFound { n: 2 }
+[hp-node   52.483 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   52.483 hp-engine-a-ofr] net: Published { ok: true, ms: 0 }
+[hp-node   52.483 hp-engine-a-ofr] net: TagPeers { found: 1 }
+[hp-node   52.737 hp-engine-a-ofr] 3 frames to links
+[hp-node   52.767 hp-engine-r2-ofr] net: Accepted
+[hp-node   52.767 hp-engine-r1-ofr] net: Accepted
+[hp-node   52.767 hp-engine-r2-ofr] 4 frames to links
+[hp-node   52.768 hp-engine-r2-ofr] 1 frames to links
+[hp-node   52.799 hp-engine-a-ofr] 14 frames to links
+[hp-node   52.827 hp-engine-a-ofr] net: Anchored { anchors: 1 }
+[hp-node   52.827 hp-engine-a-ofr] net: AnchorLinks([1])
+[hp-node   52.829 hp-engine-a-ofr] 1 frames to links
+[hp-node   52.862 hp-engine-r2-ofr] 1 frames to links
+[hp-node   52.862 hp-engine-r2-ofr] net: ServedTags(Served(9))
+[hp-node   52.862 hp-engine-r2-ofr] net: ReservedTags(Tags(1))
+[hp-node   52.862 hp-engine-r2-ofr] net: ServedTags(Served(10))
+[hp-node   52.863 hp-engine-r2-ofr] net: ReservedTags(Tags(2))
+[hp-node   52.863 hp-engine-r2-ofr] 5 frames to links
+[hp-node   52.892 hp-engine-r1-ofr] 4 frames to links
+[hp-node   52.893 hp-engine-a-ofr] 2 frames to links
+[hp-node   52.893 hp-engine-a-ofr] net: Registered { ok: 9, refused: 0 }
+[hp-node   52.893 hp-engine-a-ofr] net: InviteCached
+[hp-node   52.893 hp-engine-a-ofr] net: Registered { ok: 1, refused: 0 }
+[hp-node   52.893 hp-engine-a-ofr] net: BackupCached
+[hp-node   52.925 hp-engine-r2-ofr] 2 frames to links
+[hp-node   52.969 hp-engine-a-ofr] net: TagPeers { found: 1 }
+[hp-node   52.969 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   52.969 hp-engine-a-ofr] net: Published { ok: true, ms: 0 }
+[hp-node   52.999 hp-engine-a-ofr] 4 frames to links
+[hp-node   53.031 hp-engine-r1-ofr] 4 frames to links
+[hp-node   53.031 hp-engine-r1-ofr] 2 frames to links
+[hp-node   53.064 hp-engine-a-ofr] 2 frames to links
+[hp-node   53.090 hp-engine-a-ofr] net: Anchored { anchors: 2 }
+[hp-node   53.090 hp-engine-a-ofr] net: AnchorLinks([1, 2])
+[hp-node   53.091 hp-engine-a-ofr] 3 frames to links
+[hp-node   53.125 hp-engine-r2-ofr] 1 frames to links
+[hp-node   53.126 hp-engine-r1-ofr] 2 frames to links
+[hp-node   53.126 hp-engine-r1-ofr] net: ServedTags(Served(30))
+[hp-node   53.127 hp-engine-r1-ofr] net: ServedTags(Served(30))
+[hp-node   53.128 hp-engine-r1-ofr] 5 frames to links
+[hp-node   53.158 hp-engine-r2-ofr] 2 frames to links
+[hp-node   53.160 hp-engine-a-ofr] 3 frames to links
+[hp-node   53.160 hp-engine-a-ofr] net: Registered { ok: 9, refused: 0 }
+[hp-node   53.160 hp-engine-a-ofr] net: InviteCached
+[hp-node   53.160 hp-engine-a-ofr] net: Registered { ok: 1, refused: 0 }
+[hp-node   53.160 hp-engine-a-ofr] net: BackupCached
+[hp-node   53.189 hp-engine-r1-ofr] 13 frames to links
+[hp-node   53.221 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.221 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.221 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.285 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.285 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.285 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.285 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.285 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.285 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.285 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.346 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.346 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.346 hp-engine-a-ofr] bundle to the session layer
+[hp-node   53.347 hp-engine-a-ofr] identity op request
+[hp-node   53.382 hp-engine-a-ofr] request outcome Ok("Stored { lane: Others, request_id: [182,")
+[item3 ofr] A had B's held request 936.2954ms after coming back
+[hp-node   53.388 hp-engine-a-ofr] net: contacts announced 0, with address keys 0, with manifest 0; devices 0
+[hp-node   53.390 hp-engine-a-ofr] building 1 bundles
+[hp-node   53.457 hp-engine-r2-ofr] 4 frames to links
+[hp-node   53.457 hp-engine-a-ofr] 1 own bundles to the router
+[hp-node   53.457 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 1), not sendable: []
+[hp-node   53.457 hp-engine-a-ofr] after own: link queues (0, 1, 0), sendable/own (1, 1), not sendable: []
+[hp-node   53.457 hp-engine-a-ofr] 1 frames to links
+[hp-node   53.473 hp-engine-a-ofr] net: Published { ok: true, ms: 0 }
+[hp-node   53.487 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   53.487 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   53.487 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   53.487 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   53.705 hp-engine-r2-ofr] 2 frames to links
+[hp-node   53.721 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   53.721 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   53.737 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   53.737 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   53.752 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   53.752 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   53.954 hp-engine-r2-ofr] link 1: queues (0, 0, 3), sendable (3, 0), not sendable {"not yet eligible": 5, "sent since summary": 6}
+[hp-node   53.954 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 9, "not yet eligible": 5}
+[hp-node   53.954 hp-engine-r2-ofr] 3 frames to links
+[hp-node   53.988 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   53.988 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   53.988 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   54.005 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   54.207 hp-engine-r2-ofr] 2 frames to links
+[hp-node   54.239 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   54.239 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   54.458 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   54.707 hp-engine-r2-ofr] 1 frames to links
+[hp-node   54.738 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   54.958 hp-engine-r2-ofr] 2 frames to links
+[hp-node   54.990 hp-engine-r1-ofr] router refused a bundle: duplicate
+[hp-node   55.973 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   57.007 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   57.444 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   57.949 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   58.709 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 6, "sent since summary": 8}
+[hp-node   58.709 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   58.724 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   58.724 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   58.755 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   58.755 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   59.473 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   60.008 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   60.008 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   60.959 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   61.008 hp-engine-r1-ofr] net: TagPeers { found: 0 }
+[hp-node   62.479 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   62.479 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   63.010 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   63.728 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   63.728 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   63.758 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   63.758 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   63.945 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   63.945 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   64.444 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   65.972 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   66.504 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   67.455 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   67.455 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   68.716 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   68.716 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   68.763 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   68.763 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   68.949 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   68.949 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   68.981 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   70.004 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   70.004 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   70.457 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   72.476 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   72.476 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   73.032 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   73.226 hp-engine-a-ofr] 1 frames to links
+[hp-node   73.719 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   73.719 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   73.752 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   73.752 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   73.958 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   73.958 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   73.959 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   75.481 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   76.015 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   77.452 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   77.452 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   78.480 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   78.728 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   78.728 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   78.759 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   78.759 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"tag not in peer interest": 1}
+[hp-node   78.947 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   78.947 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 13, "tag not in peer interest": 1}
+[hp-node   79.514 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   80.015 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   80.953 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   81.976 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   82.475 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   82.975 hp-engine-a-ofr] 1 frames to links
+[hp-node   83.006 hp-engine-r1-ofr] 2 frames to links
+[hp-node   83.006 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   83.038 hp-engine-r2-ofr] 1 frames to links
+[hp-node   83.207 hp-engine-r2-ofr] 2 frames to links
+[hp-node   83.222 hp-engine-a-ofr] 1 frames to links
+[hp-node   83.254 hp-engine-r1-ofr] 2 frames to links
+[hp-node   83.287 hp-engine-a-ofr] 1 frames to links
+[hp-node   83.725 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   83.725 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   83.757 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   83.757 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   83.945 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   83.945 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   84.447 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   84.980 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   86.006 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   87.446 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   87.947 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   88.476 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   88.725 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   88.725 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   88.757 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   88.757 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   88.945 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   88.945 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   89.008 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   90.010 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   90.956 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   91.971 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   92.472 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   92.504 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   93.726 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   93.726 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   93.757 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   93.757 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   93.946 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   93.946 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   94.448 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   94.976 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   95.512 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   97.457 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node   97.457 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   98.474 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node   98.727 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   98.727 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node   98.758 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   98.758 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node   98.947 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   98.947 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node   99.010 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  100.002 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  100.953 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  101.972 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  102.470 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  102.503 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  103.719 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  103.719 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  103.750 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  103.750 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  103.954 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  103.954 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  103.954 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  104.977 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  105.513 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  106.957 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  107.457 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  108.456 hp-engine-r2-ofr] net: TagPeers { found: 0 }
+[hp-node  108.472 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  108.722 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  108.722 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  108.754 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  108.754 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  108.958 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  108.958 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  109.004 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  109.958 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  110.004 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  111.472 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  112.014 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  112.482 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  112.981 hp-engine-a-ofr] 1 frames to links
+[hp-node  112.982 hp-engine-a-ofr] net: TagPeers { found: 1 }
+[hp-node  113.011 hp-engine-r1-ofr] 2 frames to links
+[hp-node  113.044 hp-engine-r2-ofr] 1 frames to links
+[hp-node  113.263 hp-engine-r1-ofr] 2 frames to links
+[hp-node  113.295 hp-engine-a-ofr] 1 frames to links
+[hp-node  113.453 hp-engine-r2-ofr] 2 frames to links
+[hp-node  113.453 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  113.468 hp-engine-a-ofr] 1 frames to links
+[hp-node  113.721 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  113.721 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  113.753 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  113.753 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  113.957 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  113.957 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  114.473 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  115.514 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  116.458 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  117.458 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  117.471 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  118.722 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  118.722 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  118.754 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  118.754 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  118.956 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  118.956 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  119.004 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  119.458 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  120.009 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  120.476 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  121.011 hp-engine-r1-ofr] net: TagPeers { found: 0 }
+[hp-node  122.014 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  122.467 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  122.948 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  123.718 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  123.718 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  123.750 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  123.750 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  123.951 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  123.951 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  123.967 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  125.508 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  126.459 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  126.976 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  127.445 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  128.509 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  128.729 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  128.729 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  128.760 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  128.760 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  128.947 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  128.947 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  129.946 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  129.979 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  130.009 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  132.002 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  132.474 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  133.459 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  133.473 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  133.724 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  133.724 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  133.724 hp-engine-a-ofr] 2 frames to links
+[hp-node  133.755 hp-engine-r2-ofr] 1 frames to links
+[hp-node  133.755 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  133.755 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  133.755 hp-engine-r1-ofr] 2 frames to links
+[hp-node  133.757 hp-engine-r1-ofr] 2 frames to links
+[hp-node  133.786 hp-engine-r2-ofr] 1 frames to links
+[hp-node  133.788 hp-engine-a-ofr] 2 frames to links
+[hp-node  133.959 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  133.959 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  133.959 hp-engine-r2-ofr] 4 frames to links
+[hp-node  133.974 hp-engine-a-ofr] 2 frames to links
+[hp-node  133.990 hp-engine-r1-ofr] 2 frames to links
+[hp-node  133.991 hp-engine-a-ofr] 1 frames to links
+[hp-node  134.006 hp-engine-r1-ofr] 2 frames to links
+[hp-node  134.023 hp-engine-r2-ofr] 1 frames to links
+[hp-node  135.008 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  136.955 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  136.969 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  137.456 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  138.503 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  138.720 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  138.720 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  138.751 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  138.751 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  138.953 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  138.953 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  139.982 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  140.012 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  140.453 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  141.515 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  142.466 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  143.481 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  143.729 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  143.729 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  143.761 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  143.761 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  143.949 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  143.950 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  143.950 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  145.006 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  146.959 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  146.975 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  147.459 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  148.505 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  148.726 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  148.726 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  148.759 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  148.759 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  148.945 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  148.945 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  149.982 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  150.013 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  150.455 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  152.002 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  152.475 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  153.480 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  153.720 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  153.720 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  153.751 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  153.751 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  153.954 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  153.954 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  153.955 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  154.220 hp-engine-a-ofr] 2 frames to links
+[hp-node  155.007 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  156.959 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  156.974 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  157.446 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  158.007 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  158.708 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  158.708 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  158.724 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  158.724 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  158.755 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  158.755 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  159.977 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  160.006 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  160.460 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  161.011 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  162.472 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  163.472 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  163.722 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  163.722 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  163.755 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  163.755 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  163.958 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  163.958 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  163.958 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  163.958 hp-engine-r2-ofr] 2 frames to links
+[hp-node  163.974 hp-engine-a-ofr] 1 frames to links
+[hp-node  164.005 hp-engine-r1-ofr] 4 frames to links
+[hp-node  164.038 hp-engine-r2-ofr] 1 frames to links
+[hp-node  164.039 hp-engine-a-ofr] 1 frames to links
+[hp-node  164.222 hp-engine-a-ofr] 1 frames to links
+[hp-node  164.502 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  166.481 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  167.448 hp-engine-r2-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  167.448 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  167.512 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  168.727 hp-engine-a-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  168.727 hp-engine-a-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {}
+[hp-node  168.758 hp-engine-r1-ofr] link 3: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  168.758 hp-engine-r1-ofr] link 4: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 1}
+[hp-node  168.945 hp-engine-r2-ofr] link 1: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  168.945 hp-engine-r2-ofr] link 2: queues (0, 0, 0), sendable (0, 0), not sendable {"in peer summary": 14}
+[hp-node  168.945 hp-engine-r2-ofr] net: TagPeers { found: 0 }
+[hp-node  169.978 hp-engine-a-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  170.007 hp-engine-r1-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+[hp-node  170.450 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  170.511 hp-engine-r1-ofr] net: KnockPolled { announcers: 0 }
+[hp-node  172.474 hp-engine-a-ofr] net: Alive { peers: 0, linked: 0, own: true, reflexive: true }
+  [a-ofr] Ready { bootstrap_ms: 1, cached: 0 }
+  [a-ofr] Reflexive { ms: 1 }
+  [a-ofr] RelaysFound { n: 2 }
+  [a-ofr] Published { ok: true, ms: 0 }
+  [a-ofr] TagPeers { found: 1 }
+  [a-ofr] links 1
+  [a-ofr] Anchored { anchors: 1 }
+  [a-ofr] AnchorLinks([1])
+  [a-ofr] Registered { ok: 9, refused: 0 }
+  [a-ofr] InviteCached
+  [a-ofr] Registered { ok: 1, refused: 0 }
+  [a-ofr] BackupCached
+  [a-ofr] TagPeers { found: 1 }
+  [a-ofr] Published { ok: true, ms: 0 }
+  [a-ofr] links 2
+  [a-ofr] Anchored { anchors: 2 }
+  [a-ofr] AnchorLinks([1, 2])
+  [a-ofr] Registered { ok: 9, refused: 0 }
+  [a-ofr] InviteCached
+  [a-ofr] Registered { ok: 1, refused: 0 }
+  [a-ofr] BackupCached
+  [a-ofr] Published { ok: true, ms: 0 }
+  [a-ofr] TagPeers { found: 1 }
+
+thread 'offline_first_contact_reusable' (5824) panicked at crates\hp-netsim\tests\acceptance.rs:133:17:
+[a-ofr] timeout waiting for B's first message at A, B still away
+[hp-node  173.459 hp-engine-r2-ofr] net: KnockPolled { announcers: 0 }
+
+
+failures:
+    offline_first_contact_inviter_returns_through_a_different_relay
+    offline_first_contact_reusable
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 6 filtered out; finished in 174.42s
+
