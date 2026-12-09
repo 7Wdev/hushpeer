@@ -1694,3 +1694,26 @@ Three points of the stand-in review (`docs/reviews/M4-stand-in-review.md`, findi
    - But a faulty GPU that skips a hit in its range, and reports a later one, makes the stamp differ from the one the CPU alone would find. "The same nonce as the CPU" therefore holds for a correct GPU, not for every GPU.
    - Nothing depends on the smallest nonce: receivers check only the bits, and the golden vectors are produced on the CPU. Accepted (orch); not detected at run time.
 3. **Port mappings at the end of a session (§9.2 item 8, amended).** The owner's router does not list its mappings, so the test cannot list them. The evidence that they were removed is each remove call's `Ok` in the trace. The lease (`PORTMAP_LEASE`, 2 h) is the backstop for a remove that failed or was never made (a crash). Orch's decision, 2026-12-08.
+
+### 15.26 Real first contact: the DHT's lookups on the critical path (2026-12-09; stand-in, decisions by orch)
+
+**Why.** Friend run 2 (M4 report, "Real internet") made first contact in 5.78 s against a p50 target of 5 s. The sim says about 3.7 s for a fast PC, because `hp-netsim`'s DHT answers every operation at once. The owner on the friend's side asked both sides to bring the real numbers under every target. Orch agreed to the split on issue #1: the DHT node cache and the friend harness go to orch's implementor, first contact to the stand-in.
+
+**Measured** on the friend's PC, on the real DHT (`docs/spikes/dht-punch.md`, "Lookups to their end"; 20 rounds):
+- `announce_peer`: 3.00 s median, 6.55 s p95.
+- `get_peers`, first result: 0.23 s median, 0.33 s p95.
+- `get_peers` to the end of the lookup, which is what `DhtApi::get_peers` waits for: 2.53 s median, 10.66 s p95.
+- The same lookup by the node that has just announced: 2.00 s median, 4.71 s p95.
+
+**The joiner's critical path.**
+- `OpenInvite` sends `SetInviteKnocks`, and `poll_invites` runs at once.
+- `poll_invites` announces on the invite knock, then looks it up, one after the other: about 3.0 + 2.0 s at the median before the joiner learns the inviter's address.
+- In run 2 the inviter was reachable on its mapped port (the dial took 31 ms), so that sequence was most of the 5.78 s.
+- The inviter's address was already on the DHT: it announced when the invite was created and renews every 5 min.
+
+**Approved by orch (2026-12-09, issue #1); the stand-in builds it after orch's implementor pushes the node cache, so `node.rs` has one writer at a time:**
+- (a) In `poll_invites`, the announce runs on its own task, and the lookup does not wait for it.
+- (b) The knock lookups of `poll_invites` and `poll_knocks` act on the first non-empty result plus 300 ms, or on the end of the lookup if that comes first. If the addresses found fail to dial (a stale announcer), the rest of the same stream is used, not a new lookup (orch). `get_peers` keeps its whole-stream meaning for the relay swarm.
+- Expected: with the inviter reachable, the joiner learns its address after about 0.25–0.55 s instead of about 5 s, and first contact comes in about 1.0–1.5 s.
+- With neither side reachable (a hole punch needed), the inviter learns the joiner's address only once the joiner's announce has landed (3.0 s median), plus its poll wait (0–3 s, `KNOCK_POLL_FAST`). That case stays at about 5 s. **Orch:** the better route is a punch request through the inviter's anchor, which the joiner reaches anyway to fetch the bundle, so no DHT is on the path. It is measured after (a) and (b). `KNOCK_POLL_FAST` stays with the owners.
+

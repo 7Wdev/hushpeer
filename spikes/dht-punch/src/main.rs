@@ -3,6 +3,7 @@
 //!
 //! dht-punch dht [--runs N]        bootstrap, BEP-44 publish/lookup with a blinded key, BEP-5
 //! dht-punch nat                   reflexive ports from many DHT nodes, one socket
+//! dht-punch lookups [--runs N]    time to the end of each lookup hp-net awaits (M4 spec §15.26)
 //! dht-punch portmap               UPnP IGD, NAT-PMP, PCP on the default gateway; removes all
 
 use std::collections::BTreeMap;
@@ -15,6 +16,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use sha2::{Digest, Sha512};
 
 mod knock;
+mod lookups;
 mod portmap;
 
 pub const BOOTSTRAP: [&str; 4] = ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "router.utorrent.com:6881", "dht.libtorrent.org:25401"];
@@ -278,6 +280,7 @@ async fn main() {
         Some("portmap") => portmap::run().await,
         Some("ping") => ping(arg(&args, "--hosts").unwrap_or("")),
         Some("knock") => knock::run(&args).await,
-        _ => eprintln!("usage: dht-punch dht|nat|portmap|knock …"),
+        Some("lookups") => lookups::run(arg(&args, "--runs").and_then(|s| s.parse().ok()).unwrap_or(20)).await,
+        _ => eprintln!("usage: dht-punch dht|nat|portmap|knock|lookups …"),
     }
 }

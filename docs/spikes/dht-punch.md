@@ -107,3 +107,30 @@ Run through the friend-test channel (GitHub issue #1; `docs/testing/friend-inter
 - **The two sides disagree.** Side b got the peer's ack in all 20 windows; side a in 17. In side a's 3 failures (attempts 4, 6 and 8), a learned b's address and received b's probes, but never registered an ack. So the path was open in 20 of 20 windows from b's side, and the gap is a lost or late ack on a's side in the spike's simple ack exchange. M4's real race (QUIC with retransmission) should close it; Phase 2 measures that.
 - The HLD §16 M4 gate (tier 4 ≤ 40 s) is met with a wide margin.
 - The mobile cases (home ↔ mobile, mobile ↔ mobile) are still not measured.
+
+## Lookups to their end: what `hp-net` actually waits for (friend's PC, 2026-12-09)
+
+Section 1 timed each lookup to its **first** valid result. `hp-net` often waits longer:
+- `DhtApi::get_peers` collects the whole stream, so it ends when the lookup ends;
+- `get_mutable_first` ends at the first accepted item, or at the end of the stream;
+- `poll_invites` announces and then looks up the same infohash on the same node, one after the other.
+
+Mode `dht-punch lookups --runs 20` (`src/lookups.rs`) times each of these. It uses two client nodes on the friend's PC, home broadband with no port mapping, `n0-mainline 0.8.0` as pinned by the workspace, and fresh random keys and infohashes each round. Build it with `CARGO_TARGET_DIR` set to a short path on Windows (the long scratch path broke the MSVC linker). 20 rounds:
+
+| Operation | median | p95 | min / max |
+|---|---|---|---|
+| bootstrap (two nodes) | 3.2 s / 1.9 s | | |
+| `put_mutable`, 512 B | 3.68 s | 5.85 s | 2.37 / 5.85 s |
+| `get_mutable` from the other node, first valid item | 0.24 s | 1.32 s | 0.13 / 1.32 s |
+| `get_mutable` from the other node, end of lookup | 2.60 s | 7.51 s | 1.22 / 7.51 s |
+| `get_mutable` of an empty key, end of lookup | 3.00 s | 11.99 s | 1.57 / 11.99 s |
+| `announce_peer` | 3.00 s | 6.55 s | 2.04 / 6.55 s |
+| `get_peers` from the other node, first result | 0.23 s | 0.33 s | 0.17 / 0.33 s |
+| `get_peers` from the other node, end of lookup | 2.53 s | 10.66 s | 1.16 / 10.66 s |
+| `get_peers` by the announcing node right after its announce, end of lookup | 2.00 s | 4.71 s | 0.75 / 4.71 s |
+| `get_peers` of an empty infohash, end of lookup | 3.00 s | 9.01 s | 1.25 / 9.01 s |
+
+- Not found by the other node: 1 of 20 BEP-44 lookups and 2 of 20 BEP-5 lookups. Every put and announce reported success.
+- The medians of the publish and the first results agree with section 1. The ends of lookups are new: about 2–3 s at the median, with a long tail (p95 5–12 s).
+- **For the joiner of a single-use invite,** `poll_invites` costs an announce (3.0 s) and then a lookup to its end (2.0 s) before the joiner learns the inviter's address. That is about 5 s at the median, which is most of the 5.78 s first contact of friend run 2 (M4 report, "Real internet"). A lookup that returns at its first result takes about 0.23 s. The change, approved by orch, is in M4 spec §15.26.
+
