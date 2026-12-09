@@ -108,6 +108,9 @@ pub enum Input {
     /// each are held apart from the client's quota (`StoreKind::Reserved`), within
     /// `INVITE_TAG_QUOTA` per tag, evicting by postage bits, then age (N7). Replaces the set.
     SetReservedTags(Vec<[u8; 8]>),
+    /// M4 §6.1: the client key (as in `Served`) of the device at the other end of `link`, or
+    /// `None`. An anchor's holds go by case D only on a link to their client.
+    SetLinkClient { link: LinkId, client: Option<u64> },
     /// M4 §6.2, address privacy: tags that enter the interest filter only on `links` (a
     /// publicly reachable inviter's reusable invite tags, shown only to its own anchors). They
     /// must also be listen tags (extra tags) for bundles on them to be taken.
@@ -268,6 +271,9 @@ pub struct Router {
     served: BTreeMap<[u8; 8], u64>,
     /// M4 §6.3: see `Input::SetReservedTags`.
     reserved: BTreeSet<[u8; 8]>,
+    /// M4 §6.1: the client key (as in `Served`) of the device at the other end of each link that
+    /// has one (`Input::SetLinkClient`): an anchor's holds go by case D on their client's link only.
+    link_client: BTreeMap<LinkId, u64>,
     /// M4 §6.2: see `Input::SetPrivateTags`; `interest_private` is the filter with them.
     private: Vec<[u8; 8]>,
     private_links: Vec<LinkId>,
@@ -358,6 +364,7 @@ impl Router {
             extra: Vec::new(),
             served: BTreeMap::new(),
             reserved: BTreeSet::new(),
+            link_client: BTreeMap::new(),
             private: Vec::new(),
             private_links: Vec::new(),
             interest_private: BitFilter::new(15),
@@ -887,7 +894,19 @@ impl Router {
                 }
             }
             Input::LinkUp { link, frame, link_secret, uplink, metered } => self.link_up(link, frame, &link_secret, uplink, metered, now_ms),
+            Input::SetLinkClient { link, client } => {
+                match client {
+                    Some(c) => self.link_client.insert(link, c),
+                    None => self.link_client.remove(&link),
+                };
+                // the holds for this client can go now
+                let ids: Vec<[u8; 16]> = self.stores.held.iter().filter(|(_, h)| matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_))).map(|(id, _)| *id).collect();
+                if !ids.is_empty() && self.links.contains_key(&link) {
+                    self.requeue(link, ids);
+                }
+            }
             Input::LinkDown { link } => {
+                self.link_client.remove(&link);
                 self.links.remove(&link);
                 self.plan_needed.remove(&link);
                 self.bound.remove(&link);
@@ -1903,6 +1922,29 @@ impl Router {
             return Err(for_peer);
         }
         // D
+        // M4 §6.1, §6.3: an anchor's hold goes by D to its client, never to another device whose
+        // interest covers the tag, such as another anchor of the same client: with one copy, two
+        // anchors handed it to each other and both dropped it (acceptance item 3, 2026-12-09). A
+        // link whose device is known (`SetLinkClient`: every internet link) takes the hold only if
+        // that device is the hold's client; a link with no known device (radio, LAN, tests) is
+        // decided by interest as before.
+        // M4 §6.2, address privacy: an own bundle on a private tag (a publicly reachable
+        // inviter's reusable invite: its tag, and the LAN tag its bundle fragments travel on) goes
+        // on private links (its anchors) only, by any case, so a requester linked to the inviter
+        // never gets the invite's bundle from it (acceptance item 4)
+        if h.from == From::Own && self.private.contains(&h.bundle.tags()[0]) && !self.private_links.contains(&link) {
+            return Err(false);
+        }
+        let client_of = match h.store {
+            StoreKind::Anchor(c) => Some(Some(c)),
+            StoreKind::Reserved(t) => Some(self.served.get(&t).copied()),
+            _ => None,
+        };
+        if let (Some(c), Some(on_link)) = (client_of, self.link_client.get(&link).copied())
+            && c != Some(on_link)
+        {
+            return Err(false);
+        }
         if for_peer {
             return Ok(Case::D);
         }

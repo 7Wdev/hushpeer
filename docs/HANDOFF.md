@@ -2,7 +2,7 @@
 
 Composer update of 2026-12-02, integrated with `bdb138a`. Includes the correction for words inserted into numbers. Earlier milestones follow.
 
-Last updated: 2026-12-08 late (implementor, owner session, took over the code from the friend's AI). See "Implementor takeover, 2026-12-08" below.
+Last updated: 2026-12-09 (implementor, owner session: step 1 done, gate green with four fixes, spec §15.20; next, step 2, first messages). See "Implementor takeover, 2026-12-08" below.
 
 **Privacy cleanup (owner request, 2026-12-08, stand-in side session).** The repository and issue #1 are public. Two home network addresses, a home IPv6 prefix and two machine user names had been committed; they are now `x.x.x.x`, `x:x:x:x::`, `<user>` or `$env:LOCALAPPDATA` in the docs, the transcripts and `scripts/env.ps1`, and documentation or well-known addresses in the `hp-net` tests (`nat.rs`, `portmap.rs`; their tests pass). The git history still holds the old values; the owner decided not to rewrite it. Added: `tools/privacy-check.py` (public IP addresses, paths naming a user, private key blocks; prints places, never values), the hooks `.githooks/pre-commit` and `.githooks/commit-msg` (active in a clone after `git config core.hooksPath .githooks`; enabled on the friend's PC), and the CI workflow `.github/workflows/privacy.yml` (tree and pushed commits). The owner approved the privacy rule in `CLAUDE.md`'s hard rules; every clone should enable the hooks. The friend's PC now commits with the GitHub noreply email address.
 
@@ -124,17 +124,22 @@ Orch's list for the implementor, in order:
 7. the spec notes;
 8. `docs/reports/M4.md`.
 
-**Step 1, IN PROGRESS: the gate on 490764a is RED.**
-- Pass: clippy on all hp-*; `hp-bench` check; `hp-route` 34; `hp-net`; `hp-node` lib, two_nodes 7/7, crash 1; `hp-netsim` anchors, matrix, tier3, tier5, paths.
-- **Fail: 5 tests.** `acceptance`: the three `offline_first_contact_*`. `app`: `a_reusable_invite_works_while_the_inviter_is_offline` and the tap test. All passed before fix 3 (d046d1b tree).
-- **Cause found (one of two):** a returning client (new internet node key after a restart) had its re-registration refused at its anchor (`Registered { ok: 0, refused: 10 }`), because of the §6.1 rule "a tag served for another client is not taken over". Since fix 3, holds are anchor-store (case D to the client only), so the client never gets them.
-  - **Fix written, UNCOMMITTED,** in `crates/hp-net/src/node.rs` (`NetMsg::Register`): a tag whose current client has no link may be taken over, and the `cached` invite bundle on it moves to the new client.
-  - Clippy-clean edit; **not re-tested after the last edit.**
-- **Second failure, NOT yet explained:** in most runs B never gets A's invite bundle from the anchor after A goes offline. `[b-*] timeout waiting for A's bundle`: no `InviteBundle`, `TagPeers { found: 0 }`.
-  - In one traced run it did arrive (848 ms; it was 63 ms before fix 3).
-  - The anchor's `cached` map is only dropped by `DropBundle` or expiry, and FetchInvites in the engine is unchanged. Next: trace R1's handling of `FetchBundle` (does B's link to R1 exist, and is `FetchBundle` sent on it?) in `HP_NODE_TRACE=1 cargo test -p hp-netsim --release --test acceptance offline_first_contact_reusable -- --nocapture`.
-  - Candidates: the router's anchor-store changes of fix 3 (53a22eb), or bc69770 (held bundle → session when the tag becomes own: B's LAN-tag bundle fragments).
-- Item-4 test 5×: not run yet.
+**Step 1 (2026-12-09): DONE, gate GREEN. Four fixes, spec §15.20; handed to orch for two commits (tests and `hp-net`; router and engine with the spec).**
+- Full gate on 490764a plus the fixes:
+  - clippy 0 findings on all hp-*; `hp-bench` check OK;
+  - `hp-route` 36/36; `hp-net` all; `hp-node` lib 19, two_nodes 7, crash 1;
+  - `hp-netsim` acceptance 8/8, anchors 2, matrix 4, paths 2, tier3 1, tier5 1, app 10/10 (`--test-threads 1`);
+  - the item-4 test (`three_accounts…`) 5/5.
+- The gate on 490764a had 5 failures: `acceptance` `offline_first_contact_*` (3); `app` `a_reusable_invite_works_while_the_inviter_is_offline` and the tap test.
+- **Cause 1 (`hp-net` `node.rs`, `NetMsg::Register`):** a client back after a restart (new internet node key) was refused its own tags. Now a tag whose current client has no link may be taken over, and its cached invite bundle moves with it.
+- **Cause 2 (tests only):** since bc69770, B can get the invite bundle through the router from fragments it already carried, so the net node's `InviteBundle` event never comes. The waits in `acceptance.rs` and `app.rs` now wait for B's request (13 outbox rows) instead.
+- **Cause 3 (`hp-route` + `hp-node`), a fix-3 bug:** two anchors of one client handed its holds to each other by case D (each serves the client's tags, so each one's interest covers them). With one copy, both dropped it, and B's identity never reached A.
+  - Fix: `Input::SetLinkClient { link, client }`, set by the engine for every internet link (the same 8-byte key as `ServedTags`). An anchor or reserved hold goes by D only on its client's link.
+  - New router test `two_anchors_of_one_client_do_not_pass_its_holds_to_each_other`.
+- **Privacy (orch's rule, acceptance 4):** a relay inviter's own invite-bundle fragments were carried (cases R and L) to any link, so a requester linked to it could get the bundle from the inviter itself.
+  - Fix: an own bundle on a private tag goes on private (anchor) links only. The engine also marks each reusable invite's LAN-bundle tag private, in relay mode.
+  - New router test `own_bundles_on_a_private_tag_go_to_the_anchors_only`.
+- **Runs:** item-3 3/3; app reusable-offline and tap pass; `hp-route` 36/36; clippy clean on `hp-route`, `hp-node`, `hp-net`, `hp-netsim`.
 - Steps 2–8: not started.
   - Design for step 2 (first messages) is ready: a `join_queue` table (migration 4); `SendText` on a joining inviter's conv (`conv_of(inviter)`) sends at once if the request is out, else queues; flush after `send_request`; an event at `OpenInvite` gives the UI the conv.
   - The inviter side needs no change: `hp-session` holds unopened ratchet envelopes (`held_envelope`).

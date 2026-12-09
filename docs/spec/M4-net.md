@@ -1494,3 +1494,33 @@ Orch's conditions on §15.15–§15.16 (listed in §15.18), the review of the st
 - When the copy came back, R refused it as a duplicate, since it had released it within `SUMMARY_RELEASED_S`. So D never got it.
 
 Fix 3 holds a client's bundles at its anchor and sends them by case D only. With fix 3 the test passed in full (B, C and D joined in 14.9, 13.5 and 15.7 s; after revocation, E fetched nothing and A saw no request). Its `#[ignore]` is removed.
+
+### 15.20 The gate on 490764a: four fixes (2026-12-09; implementor, accepted by orch)
+
+The gate on 490764a had 5 failures: the three `acceptance` tests `offline_first_contact_*`, and in `app`, `a_reusable_invite_works_while_the_inviter_is_offline` and the tap test. All passed on the tree before review fix 3. Four causes:
+
+1. **A restarted client lost its tags at its anchor** (`hp-net`, `NetMsg::Register`).
+   - A device gets a new internet node key at each start. Its anchor refused the re-registration (`Registered { ok: 0, refused: 10 }`) under §6.1's rule that "a tag served for another client is not taken over".
+   - Since fix 3, holds go to the client only, so the returned device never got them.
+   - Now a tag whose current client **has no link** may be taken over, and the cached invite bundle on it moves to the new client. A client that is online keeps its tags. Held bundles are end-to-end encrypted, so a misuse could only divert them.
+2. **The tests waited for the wrong event** (tests only).
+   - Since bc69770, a joiner that already carried the inviter's invite-bundle fragments gets the bundle through the router when it opens the link, and the net node's `InviteBundle` event never comes.
+   - The tests now wait for the end condition: the joiner's request is built (13 outbox rows), whichever way the bundle came (`request_built` in `acceptance.rs` and `app.rs`).
+3. **Two anchors of one client passed its holds to each other** (`hp-route`, `hp-node`). Traced hop by hop:
+   - B's identity bundles for A reached both of A's anchors.
+   - Each anchor's interest also covers A's tags, since each serves A, so each handed its only copy to the other by case D. Both then refused the other's copy as a duplicate, and A never got them.
+   - New router input `SetLinkClient { link, client }`: the engine sets it for every internet link, with the same 8-byte key the net node uses in `ServedTags`.
+   - An anchor or reserved hold goes by case D only on a link whose device is its client. A link with no known device (LAN, radio, the router's own tests) is decided by interest as before.
+   - Router test `two_anchors_of_one_client_do_not_pass_its_holds_to_each_other`.
+4. **Privacy, a relay inviter's own bundle fragments** (`hp-route`, `hp-node`; orch's rule for acceptance 4).
+   - The trace showed an inviter handing its own invite-bundle fragments (the M3 V8 LAN-tag fragments) to other links by the carry cases R and L. A requester linked to a relay inviter could get the reusable bundle from the inviter itself.
+   - Now an own bundle on a private tag goes on private (anchor) links only, by any case. In relay mode the engine marks each reusable invite's LAN-bundle tag private, next to its invite tag.
+   - A non-relay inviter has no private tags, so its LAN delivery is unchanged. A relay inviter's LAN neighbours fetch the bundle through its anchor.
+   - Router test `own_bundles_on_a_private_tag_go_to_the_anchors_only`.
+
+**Runs (Windows, release):**
+- `acceptance` `offline_first_contact_*` 3/3: contact 1.3–3.1 s after B's return.
+- `app`: reusable-offline and the tap test pass. Tap: 0 bundles for A outside its anchor link, A's 9 datagrams all on B's anchor link to it, 0 A-addresses in DHT answers.
+- `hp-route` 36/36.
+- clippy `-D warnings` clean on `hp-route`, `hp-node`, `hp-net`, `hp-netsim`.
+- The full gate and the item-4 test 5×: see HANDOFF.

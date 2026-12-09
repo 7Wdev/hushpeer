@@ -941,7 +941,19 @@ impl Engine {
         let Some(live) = self.live.as_mut() else { return };
         let tags: Vec<[u8; 8]> = if relay {
             let ids: Vec<(i64, Vec<u8>)> = live.store.conn().prepare("SELECT invite_id, invite_tag FROM invite WHERE state IN (1, 2) AND kind = 2").and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect())).unwrap_or_default();
-            ids.into_iter().filter_map(|(_, t)| <[u8; 8]>::try_from(t.as_slice()).ok()).collect()
+            // the invite tag, and the LAN tag its own bundle fragments travel on (M3 V8): a
+            // reusable invite's bundle never leaves the inviter except to its anchors (acceptance
+            // item 4; orch, 2026-12-09)
+            let mut v: Vec<[u8; 8]> = Vec::new();
+            for (id, t) in ids {
+                if let Ok(t) = <[u8; 8]>::try_from(t.as_slice()) {
+                    v.push(t);
+                }
+                if let Ok((_, _, lan)) = account::invite_tags(&live.store, id) {
+                    v.push(lan);
+                }
+            }
+            v
         } else {
             Vec::new()
         };
@@ -1074,6 +1086,15 @@ impl Engine {
                 }
                 let outs = live.router.step(RIn::LinkUp { link: id, frame: FrameSize::M, link_secret, uplink: false, metered }, now, &mut *self.plat.rng);
                 live.handle_router(outs, now, &mut *self.plat.rng);
+                // M4 §6.1: an anchor gives its holds for a client on that client's link only; the
+                // client key is the one the internet node uses in `ServedTags` (its node key's
+                // first 8 bytes)
+                if kind != hp_link::LinkKind::Lan {
+                    let mut c = [0u8; 8];
+                    c.copy_from_slice(&peer[..8]);
+                    let outs = live.router.step(RIn::SetLinkClient { link: id, client: Some(u64::from_be_bytes(c)) }, now, &mut *self.plat.rng);
+                    live.handle_router(outs, now, &mut *self.plat.rng);
+                }
                 live.rebind_to(id, now, &mut *self.plat.rng);
                 let _ = self.ev.send(Event::LinkStateChanged { lan_links: self.lan_links.len() as u32 });
             }

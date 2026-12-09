@@ -1339,3 +1339,61 @@ fn a_direct_bundle_moves_to_the_replacement_of_its_bound_link() {
     assert_eq!(transfers_of(&got, &id).iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), vec![(0, Case::D)]);
     assert_eq!(sessions_of(&got, 1), vec![id]);
 }
+
+/// M4 §6.1 (acceptance item 3, 2026-12-09): two anchors of the same client never hand that
+/// client's hold to each other, though each one's interest covers the client's tags. Before,
+/// with one copy, each gave its only copy to the other, which refused it as a duplicate, and the
+/// client never got it. A link to the client itself does take it.
+#[test]
+fn two_anchors_of_one_client_do_not_pass_its_holds_to_each_other() {
+    let mut rng = TestRng::seeded(31);
+    let mut s = node(1, vec![]); // the sender
+    let mut r1 = node(2, vec![]); // anchor 1 of client C (client key 3)
+    let mut r2 = node(4, vec![]); // anchor 2 of client C
+    let mut c = node(3, vec![]); // the client
+    let t = dev_tag(3, T0);
+    for r in [&mut r1, &mut r2] {
+        r.step(Input::SetServedTags(served(&[t])), T0, &mut rng);
+    }
+    let x = bundle([t, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 5, 1, 2, T0);
+    let id = *x.bundle_id();
+    s.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    contact(&mut [&mut s, &mut r1], 1, T0, &mut rng, &|_, _| None);
+    assert!(r1.holds(&id), "anchor 1 holds it for the client");
+    // the anchors meet: each knows the other's device (not the client)
+    r1.step(Input::SetLinkClient { link: 2, client: Some(4) }, T0 + 1_000, &mut rng);
+    r2.step(Input::SetLinkClient { link: 2, client: Some(2) }, T0 + 1_000, &mut rng);
+    let s2 = contact(&mut [&mut r1, &mut r2], 2, T0 + 1_000, &mut rng, &|_, _| None);
+    assert!(!s2.transfers.iter().any(|tr| tr.1 == id), "an anchor did not pass the client's hold to the other anchor: {:?}", s2.transfers);
+    assert!(r1.holds(&id), "anchor 1 still holds it");
+    // the client comes: its link takes it
+    r1.step(Input::SetLinkClient { link: 3, client: Some(1) }, T0 + 6_000, &mut rng);
+    let s3 = contact(&mut [&mut r1, &mut c], 3, T0 + 6_000, &mut rng, &|_, _| None);
+    assert!(s3.transfers.iter().any(|tr| tr.0 == 0 && tr.1 == id && tr.2 == Case::D), "the client got it by D: {:?}", s3.transfers);
+    assert!(s3.to_session.iter().any(|ts| ts.0 == 1 && ts.1 == id), "the client's session has it");
+}
+
+/// M4 §6.2 (acceptance item 4; orch, 2026-12-09): a relay inviter's own bundles on a private tag
+/// (its reusable invite's bundle fragments) go to its anchors only, by no case to another link,
+/// where a requester could see that the inviter itself served the bundle.
+#[test]
+fn own_bundles_on_a_private_tag_go_to_the_anchors_only() {
+    let mut rng = TestRng::seeded(32);
+    let mut a = node(1, vec![]); // the inviter
+    let mut b = node(2, vec![]); // a requester linked to it (link 1)
+    let mut r = node(3, vec![]); // its anchor (link 2)
+    let lan = rand_tag(&mut rng);
+    a.step(Input::SetPrivateTags { tags: vec![lan], links: vec![2] }, T0, &mut rng);
+    let ids: Vec<[u8; 16]> = (0..6u8)
+        .map(|i| {
+            let x = bundle([lan, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 10 + i, 8, 2, T0);
+            let id = *x.bundle_id();
+            a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+            id
+        })
+        .collect();
+    let s1 = contact(&mut [&mut a, &mut b], 1, T0, &mut rng, &|_, _| None);
+    assert!(!s1.transfers.iter().any(|t| ids.contains(&t.1)), "no fragment to the requester's link, by any case: {:?}", s1.transfers);
+    let s2 = contact(&mut [&mut a, &mut r], 2, T0 + 1_000, &mut rng, &|_, _| None);
+    assert!(s2.transfers.iter().any(|t| ids.contains(&t.1)), "the anchor's link takes them: {:?}", s2.transfers);
+}
