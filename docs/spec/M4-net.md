@@ -1737,7 +1737,36 @@ Three points of the stand-in review (`docs/reviews/M4-stand-in-review.md`, findi
 
   - A lookup gives what is stored at its first answer, then what was stored since, at its end. The test is `tests/dht_timing.rs`.
 - **Two knobs in `latency_first_contact_through_a_single_use_invite`:** `HP_SIM_INVITER_NAT=open` puts the inviter behind a full-cone NAT, reachable as through a router's port mapping (run 2); `HP_SIM_OPEN_AFTER_S` opens the link that long after the invite's creation (plus the usual phase), as when it is passed by hand.
-- **The sim with the real DHT's timing, before this change** (the code of `88219f7`; internet paths, seed 1, 20 runs, a PC on both sides, the link opened 15–18 s after creation, inviter reachable): knock p50 4.57 s, p95 7.83 s; contact at the joiner p50 6.63 s, p95 9.81 s; at the inviter p50 6.03 s, p95 8.90 s. Friend run 2 took 5.78 s, in one run, so **the sim with this timing reproduces the real miss.** The same condition with the instant DHT, and the numbers after this change, follow below.
+- **The sim with the real DHT's timing, before this change** (the code of `88219f7`; internet paths, seed 1, 20 runs, a PC on both sides, the link opened 15–18 s after creation, inviter reachable): knock p50 4.57 s, p95 7.83 s; contact at the joiner p50 6.63 s, p95 9.81 s; at the inviter p50 6.03 s, p95 8.90 s. Friend run 2 took 5.78 s, in one run, so **the sim with this timing reproduces the real miss.**
+- **After this change** (the same condition, seed and runs; code of this change on `263634c`):
+
+| 20 runs, the inviter reachable | before p50 | before p95 | after p50 | after p95 | target |
+|---|---|---|---|---|---|
+| knock (first link) | 4.57 s | 7.83 s | **0.52 s** | **0.87 s** | p50 ≤ 3 s |
+| contact at the joiner | 6.63 s | 9.81 s | **2.45 s** | **3.59 s** | p50 ≤ 5 s, p95 ≤ 8 s |
+| contact at the inviter | 6.03 s | 8.90 s | **1.91 s** | **2.60 s** | p50 ≤ 5 s, p95 ≤ 8 s |
+| contact reachable at the joiner (information) | 11.48 s | 14.15 s | 5.88 s | 16.28 s | none |
+| contact reachable at the inviter (information) | 10.90 s | 19.80 s | 4.61 s | 14.98 s | none |
+
+  - The joiner learns the inviter's address at the lookup's first answer (about 0.25 s) instead of after an announce and a lookup run to its end (about 5 s).
+  - "Reachable" (each side has the other as a network contact; information, no target) improved at p50 but still has a long tail (p95 15–16 s). Not traced yet; it is the step after first contact, which this change does not touch.
+- **The no-mapping case and the floor** (same seed, runs and opening; a PC on both sides):
+
+| 20 runs | knock p50 / p95 | joiner p50 / p95 | inviter p50 / p95 |
+|---|---|---|---|
+| both port-restricted (a hole punch), real DHT, before | 6.70 / 9.98 s | 9.04 / 11.24 s | 8.45 / 10.94 s |
+| both port-restricted, real DHT, **after** | 4.89 / 7.14 s | **6.93 / 9.18 s** | 6.45 / 8.61 s |
+| inviter reachable, **instant DHT**, after (the floor) | 0.29 / 0.64 s | 2.11 / 2.46 s | 1.60 / 2.12 s |
+
+  - With the inviter reachable, the real DHT now costs about 0.3 s at the joiner's p50 against the instant DHT (2.45 against 2.11 s).
+  - **With neither side reachable, first contact still misses** (joiner p50 6.93 s against 5 s, p95 9.18 s against 8 s; knock p50 4.89 s against 3 s).
+    - The joiner punches at once, but the inviter learns the joiner's address only from the DHT: the joiner's announce (3.3 s median) and then the inviter's next knock poll (0–3 s, `KNOCK_POLL_FAST`) and its first answer.
+    - Orch's route for this case: a punch request through the inviter's anchor, which the joiner reaches anyway to fetch the bundle, so no DHT is on that path. The latency test's world has no relays, so it cannot act there.
+    - **Orch's decisions (2026-12-09):**
+      - the anchor route is a wire change, written first as a design note for review;
+      - next, profile the identity exchange (about 2 s after the knock on every path), measurement only;
+      - drop a faster joiner announce. In `n0-mainline` the announce shares the joiner's own lookup and stores at its end, so at most about 0.5 s is to gain.
+  - Old phones are not measured with the real DHT timing yet.
 
 ### 15.27 The DHT node cache of §3.1, built late (2026-12-09; implementor, asked by orch)
 
