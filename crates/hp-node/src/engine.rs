@@ -750,6 +750,10 @@ impl Engine {
                     if let Some(ic) = self.cfg.internet.clone() {
                         // M4 §3.1: the DHT nodes cached by the last session
                         let cached = self.live.as_ref().map(|l| load_node_cache(&l.store)).unwrap_or_default();
+                        // M4 §4.1 tier 1, §15.27 lever (d): the contact devices' last known
+                        // endpoints (P3), dialed before any DHT step
+                        let now = self.now();
+                        let last: Vec<hp_net::node::KnownEndpoint> = self.live.as_ref().map(|l| crate::endpoints::load(&l.store, now)).unwrap_or_default().into_iter().map(|e| hp_net::node::KnownEndpoint { node_key: e.node_key, addr: e.addr }).collect();
                         // M4: the internet node attaches its links to the same manager
                         let links = h.clone();
                         let me = self.me.clone();
@@ -760,6 +764,7 @@ impl Engine {
                             cfg.relay = ic.relay;
                             cfg.anchors = !ic.no_anchors;
                             cfg.cached_nodes = cached;
+                            cfg.last_endpoints = last;
                             if let Some(b) = ic.pow_bits {
                                 cfg.pow_bits = b;
                             }
@@ -1069,6 +1074,16 @@ impl Engine {
                 {
                     let outs = live.router.step(RIn::DropTags(t.0.clone()), now, &mut *self.plat.rng);
                     live.handle_router(outs, now, &mut *self.plat.rng);
+                }
+                // M4 §15.27 lever (d): a direct link to a contact device; its endpoint is kept
+                // (P3: contacts only, 3 per device, 24 h; never traced)
+                if let hp_net::node::NetEvent::ContactEndpoint(c) = &e
+                    && let Some(live) = self.live.as_mut()
+                {
+                    let ep = crate::endpoints::LastEndpoint { account: c.account, device_id: c.device_id, node_key: c.node_key, addr: c.addr };
+                    if let Err(e) = crate::endpoints::record(&mut live.store, &ep, now) {
+                        trace(format_args!("last endpoint not kept: {e:?}"));
+                    }
                 }
                 // M4 §3.1: the node cache is replaced by the routing table's current nodes
                 if let hp_net::node::NetEvent::NodesCached(n) = &e

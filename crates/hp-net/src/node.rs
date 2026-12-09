@@ -120,6 +120,38 @@ pub struct Own {
     pub device_id: [u8; 16],
 }
 
+/// §4.1 tier 1 (§15.27 lever (d)): where a contact device's internet node was reached in the
+/// previous session, with its node key. Dialed at start, before any DHT step; a link is kept only
+/// if the peer proves that key (the address alone is never trusted). `Debug` names nothing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KnownEndpoint {
+    pub node_key: NodeId,
+    pub addr: SocketAddr,
+}
+
+impl std::fmt::Debug for KnownEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KnownEndpoint")
+    }
+}
+
+/// §15.27 lever (d): a direct link to a contact device came up, from or to `addr`, with the
+/// device's `node_key` (authenticated by the link's handshake). The engine keeps it for the next
+/// start (P3). `Debug` names nothing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ContactEndpoint {
+    pub account: [u8; 32],
+    pub device_id: [u8; 16],
+    pub node_key: NodeId,
+    pub addr: SocketAddr,
+}
+
+impl std::fmt::Debug for ContactEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ContactEndpoint")
+    }
+}
+
 pub struct NetConfig {
     /// Try a UPnP port mapping (N9).
     pub portmap: bool,
@@ -141,12 +173,14 @@ pub struct NetConfig {
     /// Spec §3.1: DHT nodes cached from the last session (`net_nodes`), tried at bootstrap
     /// besides the public hosts.
     pub cached_nodes: crate::dht::NodeCache,
+    /// §15.27 lever (d): contact devices' last known endpoints, dialed at start (tier 1).
+    pub last_endpoints: Vec<KnownEndpoint>,
 }
 
 impl NetConfig {
     /// Production defaults: no fixed port, the public DHT, no test overrides.
     pub fn new(portmap: bool) -> Self {
-        Self { portmap, bootstrap: None, port: 0, advertise: None, relay: false, pow_bits: hp_wire::consts::RELAY_POW_BITS, anchors: true, cached_nodes: crate::dht::NodeCache::default() }
+        Self { portmap, bootstrap: None, port: 0, advertise: None, relay: false, pow_bits: hp_wire::consts::RELAY_POW_BITS, anchors: true, cached_nodes: crate::dht::NodeCache::default(), last_endpoints: Vec::new() }
     }
 }
 
@@ -214,6 +248,8 @@ pub enum NetEvent {
     /// Spec §3.1: the routing table's nodes for the node cache (at start-up once bootstrapped,
     /// then every `NODE_CACHE_REFRESH`). Its `Debug` shows only the count.
     NodesCached(crate::dht::NodeCache),
+    /// §15.27 lever (d): a direct link to a contact device, for its last known endpoints.
+    ContactEndpoint(ContactEndpoint),
     Mapped { ok: bool, reason: &'static str },
     Published { ok: bool, ms: u64 },
     Dialed { tier: race::Tier, ok: bool, ms: u64 },
@@ -344,6 +380,8 @@ struct Peer {
 }
 
 enum Internal {
+    /// The full DHT bootstrap (`bootstrapped`) ended (§15.27 lever (c)): the node cache is saved.
+    Bootstrapped,
     Looked { key: ([u8; 32], [u8; 16]), found: Option<PresencePlain> },
     DialDone { key: ([u8; 32], [u8; 16]), addr: SocketAddr, ok: bool },
     /// Announcers found on this device's knock infohash.
@@ -626,10 +664,23 @@ impl<D: DhtApi> Actor<D> {
     }
 
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<NetCmd>, mut irx: mpsc::UnboundedReceiver<Internal>) {
-        let _ = DhtApi::bootstrapped(&self.dht).await;
+        // §15.27 lever (d): the contact devices' last known endpoints, before any DHT step
+        self.dial_last_known();
+        // §15.27 lever (c), §3.1: the bootstrap is done when the routing table is non-empty. The
+        // full self-lookup of `n0-mainline`'s `bootstrapped` (about 2 s more) goes on in the
+        // background; the node cache is saved when it ends (`Internal::Bootstrapped`).
+        let full = {
+            let dht = self.dht.clone();
+            let itx = self.itx.clone();
+            tokio::spawn(async move {
+                let _ = DhtApi::bootstrapped(&dht).await;
+                let _ = itx.send(Internal::Bootstrapped);
+            })
+        };
+        while DhtApi::table_size(&self.dht).await == 0 && !full.is_finished() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         let _ = self.events.send(NetEvent::Ready { bootstrap_ms: now_ms().saturating_sub(self.t0), cached: self.cfg.cached_nodes.0.len() });
-        // spec §3.1: the node cache, at once (a short session also leaves it warm), then hourly
-        self.save_nodes().await;
         if let Some(a) = self.cfg.advertise {
             self.reflexive = Some(a);
             self.mapped = Some(a.port());
@@ -781,6 +832,7 @@ impl<D: DhtApi> Actor<D> {
                             }
                             let _ = self.events.send(NetEvent::ContactPath { account: k.0, device_id: k.1, relayed: self.relayed_links.contains(&id) });
                             let _ = self.events.send(NetEvent::ContactLinked);
+                            self.report_endpoint(k, id, peer);
                         }
                     }
                     Some(NetCmd::NetFrame { link, body }) => self.on_net_frame(link, body),
@@ -820,6 +872,9 @@ impl<D: DhtApi> Actor<D> {
                     }
                 },
                 Some(m) = irx.recv() => match m {
+                    // spec §3.1: the node cache, once the full bootstrap has filled the table
+                    // (a short session also leaves it warm), then hourly
+                    Internal::Bootstrapped => self.save_nodes().await,
                     Internal::Looked { key, found } => {
                         let Some(p) = self.peers.get_mut(&key) else { continue };
                         // while unlinked, lookups follow PRESENCE_LOOKUP_RETRY whatever they found: a
@@ -850,6 +905,7 @@ impl<D: DhtApi> Actor<D> {
                                 // first contact through a relay comes up this way)
                                 let _ = self.events.send(NetEvent::ContactPath { account: key.0, device_id: key.1, relayed: self.relayed_links.contains(&id) });
                                 let _ = self.events.send(NetEvent::ContactLinked);
+                                self.report_endpoint(key, id, pl.node_key);
                                 continue;
                             }
                             let mut c = Candidates::default();
@@ -927,6 +983,10 @@ impl<D: DhtApi> Actor<D> {
                     Internal::CircuitStream(cid, link, send, recv) => self.on_circuit_stream(cid, link, send, recv),
                     Internal::Remote(peer, addr) => {
                         self.remote_of.insert(peer, addr);
+                        // the link may have come up before its address was known here
+                        if let Some((id, k)) = self.netlinks.iter().find(|(_, n)| n.peer == peer).and_then(|(id, _)| self.by_link.get(id).map(|k| (*id, *k))) {
+                            self.report_endpoint(k, id, peer);
+                        }
                     }
                     Internal::RelayDialDone(addr, ok) => {
                         self.relay_dialing.remove(&addr);
@@ -2202,6 +2262,73 @@ impl<D: DhtApi> Actor<D> {
                 l.close(CloseReason::Duplicate);
             }
         });
+    }
+
+    /// §15.27 lever (d): reports a direct link to contact device `k` (not a relayed leg) with the
+    /// address it was reached at, for the engine's last known endpoints (P3).
+    fn report_endpoint(&self, k: ([u8; 32], [u8; 16]), id: LinkId, peer: NodeId) {
+        if self.relayed_links.contains(&id) {
+            return;
+        }
+        if let Some(addr) = self.remote_of.get(&peer).copied() {
+            let _ = self.events.send(NetEvent::ContactEndpoint(ContactEndpoint { account: k.0, device_id: k.1, node_key: peer, addr }));
+        }
+    }
+
+    /// §4.1 tier 1 (§15.27 lever (d)): at start, before any DHT step, each contact device's last
+    /// known endpoints are dialed at once (one task per node key, its addresses in parallel,
+    /// `LINK_CONNECT_TIMEOUT` each). A link is attached only if the peer proves the stored node key
+    /// in the handshake, and only the first per key; every other connection is closed. The
+    /// address alone is never trusted: whoever holds it now learns only that this device tried.
+    fn dial_last_known(&self) {
+        let mut by_key: BTreeMap<NodeId, Vec<SocketAddr>> = BTreeMap::new();
+        for e in &self.cfg.last_endpoints {
+            let v = by_key.entry(e.node_key).or_default();
+            if !v.contains(&e.addr) {
+                v.push(e.addr);
+            }
+        }
+        for (expect, addrs) in by_key {
+            let own = self.node_key;
+            let (quic, quic6) = (self.quic.clone(), self.quic6.clone());
+            let links = self.links.clone();
+            let itx = self.itx.clone();
+            let ev = self.events.clone();
+            tokio::spawn(async move {
+                let t = now_ms();
+                let (rtx, mut rrx) = mpsc::unbounded_channel();
+                for addr in addrs {
+                    let q = match addr {
+                        SocketAddr::V6(_) => quic6.clone(),
+                        SocketAddr::V4(_) => Some(quic.clone()),
+                    };
+                    let Some(q) = q else { continue };
+                    let rtx = rtx.clone();
+                    tokio::spawn(async move {
+                        if let Ok(Ok(l)) = tokio::time::timeout(hp_wire::consts::LINK_CONNECT_TIMEOUT, q.connect(addr)).await {
+                            let _ = rtx.send(l);
+                        }
+                    });
+                }
+                drop(rtx);
+                let mut won = false;
+                while let Some(l) = rrx.recv().await {
+                    if *l.peer() != expect {
+                        l.close(CloseReason::NameMismatch);
+                    } else if won {
+                        l.close(CloseReason::Duplicate);
+                    } else {
+                        won = true;
+                        let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
+                        links.attach(l, LinkKind::Internet, own);
+                        let _ = ev.send(NetEvent::Dialed { tier: race::Tier::LastKnown, ok: true, ms: now_ms().saturating_sub(t) });
+                    }
+                }
+                if !won {
+                    let _ = ev.send(NetEvent::Dialed { tier: race::Tier::LastKnown, ok: false, ms: now_ms().saturating_sub(t) });
+                }
+            });
+        }
     }
 
     fn dial_now(&mut self, key: ([u8; 32], [u8; 16]), addr: SocketAddr, tier: race::Tier) {

@@ -1870,3 +1870,39 @@ The options (4a–4d) and their constraints, including the owner's C1, are on is
 1. A new message, or `PunchRequest` with a flag? I'd prefer a new message: the anchor's lookup is by tag, not by node key.
 2. Should the joiner also send it on links it opens only to fetch the bundle (`IH_tag` / `IH_held` answers)? The design says yes.
 3. Who builds it? It touches `hp-wire`, `hp-net` (anchor and client) and `hp-crypto` (label), not `hp-node`'s `engine.rs`.
+
+### 15.29 Re-link levers (c) and (d), with security notes (2026-12-09; implementor, approved by orch under the owners' rule "security first")
+
+**(c) Lookups start when the routing table is non-empty (§3.1's own definition).**
+- The node no longer waits for `n0-mainline`'s `bootstrapped()`, a complete lookup of its own new id.
+  - That lookup runs in the background (`Internal::Bootstrapped`).
+  - The actor polls the routing table's size, through the new `DhtApi::table_size`, and goes on as soon as it is non-empty.
+  - The simulator's DHT has no table, so its default waits for `bootstrapped`.
+- `Ready { bootstrap_ms }` now measures the time to a non-empty table.
+- The node cache (§15.27) is saved when the full lookup ends, so it holds a fuller table.
+- **Security:**
+  - Nothing is trusted on the strength of the routing table. Presence records are signed and sealed (§3.2), and every dial authenticates the peer's `node_key` in the QUIC handshake.
+  - So the first nodes cannot impersonate a contact, read a record, or redirect a link to themselves.
+  - What a hostile set of early nodes can do: withhold or delay answers for the first lookups. That is a denial of service, already possible against the public bootstrap hosts. The lookup retries on `PRESENCE_LOOKUP_RETRY`, and the full self-lookup keeps filling the table meanwhile.
+  - They learn the blinded lookup key that any queried node learns anyway.
+  - No security property is weakened.
+
+**(d) Last known endpoints, dialed at start before any DHT step (§4.1 tier 1, P3).**
+- **Recording:** when a direct link to a contact device comes up, the node reports its address and its authenticated `node_key` (`NetEvent::ContactEndpoint`). Relayed legs are never reported.
+- **Storage:** the engine keeps the endpoint in migration 6's `contact_endpoint`, encrypted main DB only.
+  - It keeps only endpoints of contacts.
+  - At most 3 per device (the newest), at most 24 h old.
+  - The table cascades from `contact`, so deleting or blocking a contact deletes its endpoints.
+- **At start**, the node gets the endpoints (`NetConfig::last_endpoints`) and, before the DHT, dials each node key's addresses at once (`LINK_CONNECT_TIMEOUT` each).
+  - A link is attached only if the peer proves exactly the stored `node_key`, and only the first per key. Every other connection is closed (`NameMismatch`, `Duplicate`).
+  - `KnownEndpoint` and `ContactEndpoint` print nothing identifying in `Debug`, so endpoints never reach a trace or a stage event.
+- **Security:**
+  - The address is never trusted, only the key. Whoever holds a stale address cannot become the contact: it cannot prove the contact's node key.
+  - What such a party gains: the handshake shows it this device's current address and its node key, which is new at every start, within 24 h of the last link. The contact already sees that address on every direct link.
+  - A local attacker with the unlocked database learns the contacts' recent addresses. P3 bounds that: 3 per device, 24 h, encrypted at rest, deleted with the contact.
+  - No other property changes.
+
+**Tests:**
+- `hp-node` `endpoints.rs` (2): the address encoding, and P3 end to end: contacts only, 3 newest, 24 h, deleted by a block.
+- `hp-netsim/tests/relink.rs`: B, behind a NAT, keeps A's endpoint. After a restart it links through `LastKnown` within 0.3 s.
+- The existing suites pass (see the report).

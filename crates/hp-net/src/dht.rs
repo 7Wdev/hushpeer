@@ -66,8 +66,15 @@ pub trait DhtApi: Clone + Send + Sync + 'static {
     fn nodes(&self) -> impl Future<Output = NodeCache> + Send {
         async { NodeCache::default() }
     }
-    /// Waits until the routing table is usable; false if bootstrapping failed.
+    /// Waits until the full bootstrap query is done (`n0-mainline`: a complete lookup of the
+    /// node's own id); false if bootstrapping failed.
     fn bootstrapped(&self) -> impl Future<Output = bool> + Send;
+    /// Spec §3.1 (§15.27 lever (c)): the routing table's size now; the bootstrap is done when it is
+    /// non-empty. The default, for a DHT without a routing table (the simulator's), waits for
+    /// `bootstrapped`.
+    fn table_size(&self) -> impl Future<Output = usize> + Send {
+        async { usize::from(self.bootstrapped().await) }
+    }
     /// The reflexive IPv4 address of the DHT socket, once peers have reported it.
     fn public_v4(&self) -> impl Future<Output = Option<SocketAddrV4>> + Send;
     /// The local port of the DHT socket.
@@ -108,6 +115,10 @@ impl DhtApi for Dht {
 
     async fn bootstrapped(&self) -> bool {
         Dht::bootstrapped(self).await.unwrap_or(false)
+    }
+
+    async fn table_size(&self) -> usize {
+        self.info().await.map(|i| i.routing_table_size()).unwrap_or(0)
     }
 
     async fn public_v4(&self) -> Option<SocketAddrV4> {
