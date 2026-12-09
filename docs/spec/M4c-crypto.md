@@ -1,0 +1,188 @@
+# M4c spec: a second post-quantum family (HQC-1 and SLH-DSA)
+
+**Status: DRAFT, waiting for the owner's approval (CLAUDE.md, "How work proceeds", step 1).** Drafted on 2026-12-09 by the stand-in on the friend's PC, at the owner's request while orch was away. Orch has not briefed M4c yet; **orch's brief overrides this draft wherever they differ.** Nothing is built before approval.
+
+**Basis.**
+- The owner's decision of 2026-12-01: option (B) of spike S7.
+- The S7 report, `docs/spikes/pq-diversity.md`, with its design note §9, written for this spec "to adopt or change". This spec adopts §9 and decides each of its ⚑ items (§3 below).
+- The HQC v5.1.0 port and its constant-time review (S7 §8.4–§8.5, `spikes/pq-diversity/hqc51/`).
+
+Where this spec says "as S7 §9.x", that section's tables and rules are normative as written. Anything this spec changes is said here.
+
+---
+
+## 0. Deviations from `HLD.md` (to be recorded in the HLD in the same change as the code)
+
+| # | HLD | Change | Why |
+|---|---|---|---|
+| D1 | §4 table, KEM | Signed prekeys and invite prekeys use **XWH** = X-Wing + HQC-1 (HQC v5.1.0, level 1): public key 3 457 B, ciphertext 5 553 B, 32 B seed. DIKs, HLink and the Braid's per-epoch KEM stay X-Wing / ML-KEM. | Owner option (B): a non-lattice component on long-lived and first-contact secrets. |
+| D2 | §4 table, Signature | The **AIK** signs with Ed25519 + ML-DSA-65 + SLH-DSA-SHA2-128s; **all three must verify**, 11 229 B. DSK signatures (prekey records, group operations) keep the two-part hybrid, 3 373 B. | Owner option (B). |
+| D3 | §4 rules, crates | Two new cryptographic dependencies: HQC v5.1.0 as the new crate **`hp-hqc`** (the S7 port, §5.1), and RustCrypto **`slh-dsa`**, pinned exactly (`=0.2.0-rc.5`). Neither is formally verified. Both join the audit list, as the Braid's incremental ML-KEM did. | S7 §1, §8.5. These are the crates S7 recommended and the owner chose. |
+| D4 | §4 rules, versioning | **`suite_id = 0x02`** for every object that carries keys or signatures. Suite `0x01` is retired: a `0x02` build neither produces nor accepts `0x01` objects (§3, item 6). Container `ver` bytes are unchanged. | Nothing is deployed. Mixed suites would need a downgrade defence. |
+| D5 | §5, `account_id` | `account_id = BLAKE3(0x02 ‖ aik_pub)`, with `aik_pub = ed (32) ‖ mldsa (1952) ‖ slh (32)` = 2 016 B. **Every account id changes.** | The SLH-DSA key must be bound into the identity (S7 §9.5). |
+| D6 | §6.2, Braid | An **HQC rekey every 30 epochs** (`HQC_REKEY_EPOCHS = 30`, new §17 constant), as S7 §9.4. | Owner option (B). |
+| D7 | §5.3, §7.5, §17 | The contact request grows from 13 to **24** fragments. The invite bundle grows from 6 to **8** DHT items. The prekey record grows from 13 to **19** chunks, and the manifest from 24 to **45** (one device). A reserved invite tag holds **10** requests at the current `INVITE_TAG_QUOTA` (18 before). See question Q2. | Sizes of S7 §9.6. |
+
+HLink (§7.1) is unchanged. So are group per-message signatures (§10.3) and everything over radio except the larger objects above.
+
+---
+
+## 1. Scope
+
+**In scope:**
+- **`hp-hqc`** (new crate): HQC v5.1.0, level 1 only.
+- **`hp-crypto`:**
+  - XWH;
+  - SLH-DSA through `slh-dsa`;
+  - the AIK triple signature;
+  - new labels (`labels.rs`) and sizes (`params.rs`);
+  - `KDF_OK_HQC`.
+- **`hp-wire`:** the suite `0x02` layouts and the new §17 constants in `consts.rs`. A version bump and regenerated golden vectors, in the same commit as the layout change (hard rule).
+- **`hp-identity`:** the AIK, `account_id`, the manifest, the prekey record, the invite prekey, the invite bundle and the contact request.
+- **`hp-session`:** setup steps 2–3, the Braid rekey, and `SessionState` version `0x02`.
+- **`hp-node` and `hp-net`:** only where a size or a count is hard-coded (fragments, DHT items, chunk counts, quotas).
+- **The Python reference (M1-R):** HQC v5.1.0, XWH and SLH-DSA (for the M1a-level vectors). The scripts and transcripts are regenerated (S7 §9.7).
+- **`hp-bench`:** new rows (S7 §9.7, "Benchmarks").
+- **Fuzz targets:** every changed wire type.
+
+**Out of scope:** HLink, the DSK, DIKs, groups (M5), radio (M6), and FIPS 207. If FIPS 207 differs from v5.1.0, the suite id is bumped again (S7 §8.4, item 5).
+
+---
+
+## 2. Primitives and layouts
+
+1. **HQC-1, v5.1.0** (`hp-hqc`):
+   - public key 2 241 B, ciphertext 4 433 B, secret key a 32 B seed, shared secret 32 B;
+   - `KeyGen(seed_kem)`, `Encaps(pk, m 16, salt 16)`, `Decaps(seed_kem, ct)` with implicit rejection;
+   - the public key is checked as S7 §9.2, last row. The port confirms it against v5.1.0's `parsing.c` and records the result in this spec.
+2. **XWH** (`hp-crypto`), as S7 §9.2: the seed split, the 3 457 B public key (X-Wing first), the 5 553 B ciphertext, the encapsulation draw order, decapsulation that always runs both components, and the combiner.
+3. **The AIK triple signature** (`hp-crypto`), as S7 §9.5: the keys from `root_seed`, the 2 016 B `aik_pub`, the signed message `M'`, the 11 229 B signature, and "all three must verify" with exact length.
+4. **Layouts** (`hp-wire`, `hp-identity`), as S7 §9.3 and §9.5:
+   - the signed prekey record, 6 860 B;
+   - the invite prekey: plaintext 7 143 B, sealed 7 185 B;
+   - the setup message: contact 7 184 B, invite 9 280 B;
+   - the contact request, 9 310 B = 24 fragments;
+   - the manifest with the 2 016 B `aik_pub` and 11 229 B `sig_aik`: 16 513 B for one device, up to 39 593 B.
+5. **Setup** (`hp-session`), as S7 §9.3: steps 2 and 3 change, and steps 4–13 do not. The HQC secret enters `K1` and `S` only through `ss_s`. M1b §2.4's draw table gets S7's new rows.
+6. **The Braid rekey** (`hp-session`), as S7 §9.4:
+   - the rekey rule;
+   - `pk_hqc` appended to the header, `ct_hqc` appended to `ct1`;
+   - the changed transitions (1), (3), (5), (6) and (7);
+   - `KDF_OK_HQC`;
+   - the `SessionState` additions, version `0x02`.
+7. **Sizes** for `consts.rs` and `params.rs`: S7 §9.6's lists.
+
+---
+
+## 3. S7's ⚑ items: decided (provisional until the owner approves this spec)
+
+1. **Labels:** `XWH_SEED = "hushpeer/v1/crypto/xwh-seed"`, `XWH_LABEL = "hushpeer/v1/crypto/xwh"` and `ACCOUNT_AIK_SLH = "hushpeer/v1/identity/aik-slh"`, all in `hp_crypto::labels`. **Adopted.** They follow the HLD §4 rule, and none is reused.
+2. **The XWH combiner:** input order `ss_xw ‖ ss_hqc ‖ ct_xw ‖ ct_hqc ‖ SHA3-256(pk_xw ‖ pk_hqc) ‖ label`. **Adopted.** It binds both ciphertexts and both keys whatever the binding properties of HQC. It costs about 10 µs.
+3. **Where the rekey travels:** `pk_hqc` goes in the Braid header and `ct_hqc` in `ct1`. **Adopted.** It keeps Signal's key timing at transition 7 (S7 §9.4).
+4. **`KDF_OK_HQC`:** HKDF with `ikm = ss_m ‖ ss_h ‖ SHA3-256(pk_h ‖ ct_h)` and info suffix `":SCKA Key HQC"`. **Adopted.** Non-rekey epochs keep `KDF_OK` exactly.
+5. **Hedged SLH-DSA** (16 B `addrnd`, drawn after ML-DSA's 32 B `rnd`). **Adopted.** Hedging costs nothing measurable, and it resists fault and side-channel attacks on the deterministic variant. Verification does not depend on it.
+6. **Retiring suite `0x01`.** **Adopted, owner to confirm (Q1).** The accounts on the test machines (friend test, phone) are lost and must be created again.
+7. **The expanded HQC decapsulation key.** v5.1.0 re-derives it in every decapsulation (+28–40 %, S7 §8.5). **Decided: no cache.**
+   - Stored keys remain the 32 B seed.
+   - A signed prekey or invite prekey is decapsulated once per first contact; a rekey, once every 30 epochs.
+   - About 0.3 ms on the desktop and 0.5–0.6 ms estimated on the phone (S7 §8.5) is not worth keeping the expanded `y` in RAM.
+8. **`HQC_REKEY_EPOCHS = 30`.** **Adopted** (S7 §4.4: +10 % Braid pieces on average). It becomes an HLD §17 constant, in `consts.rs`.
+9. **The new transcripts** of S7 §9.7: two rekey epochs crossed; loss and reordering inside a rekey epoch; epoch 29 arriving after epoch 31. **Adopted.** Rust and the Python reference must match on all 23 scripts.
+
+---
+
+## 4. What M4c changes in M4's behaviour (new; not in S7)
+
+M4 measured first contact with suite `0x01` sizes. M4c makes every first-contact object larger:
+
+| Per first contact | Suite 0x01 | Suite 0x02 | Change |
+|---|---|---|---|
+| Contact request | 13 bundles (4 877 B) | 24 bundles (9 310 B) | +11 bundles, each with 22-bit postage |
+| Each side's identity burst over the link (manifest + prekey record + the rest) | about 44 KB (§15.18) | about 54 KB | +10.1 KB per side |
+| Invite bundle on the DHT | 6 items | 8 items | +2 puts and gets |
+| Requests per reserved invite tag (128 KiB) | 18 | 10 | see Q2 |
+
+Consequences, to be measured rather than assumed:
+1. **Minting.**
+   - The joiner stamps 11 more bundles before its request is complete. On the slow phone profiles minting was a small but real share (§15.18), so the first-contact p50 will grow.
+   - Identity bundles over a bound link are sent first and stamped later (§15.15, Decision 2), so they do not add to minting on the critical path.
+2. **QUIC.** 54 KB is more than two initial windows at IW 20 (2 × 25 000 B). Each identity burst may need one more round trip.
+3. **Flood.** At the same quota, an offline inviter's reserved tag keeps 10 legitimate requests under flood instead of 18 (Q2).
+
+The M4 targets (first contact p50 ≤ 5 s and p95 ≤ 8 s at the joiner; knock p50 ≤ 3 s) are not changed by M4c. They are re-measured (§6, A6). A miss is reported with its numbers, not tuned away (CLAUDE.md).
+
+---
+
+## 5. Crates
+
+### 5.1 `hp-hqc`: the HQC v5.1.0 port
+
+- **Source:** `spikes/pq-diversity/hqc51/`. It is a port of RustCrypto `hqc-kem` 0.1.0-rc.0 (MIT OR Apache-2.0) to the official v5.1.0 reference (public domain), and passes all official v5.1.0 KATs (S7 §8.5).
+- The constant-time patch of S7 §8.2 is redone on the v5.1.0 sampler. The finding and its fix: never index by a secret position.
+- **Licence:** MIT, from the dual licence, with the original notices and `PROVENANCE.md` kept. `edition = "2024"`.
+- **Level 1 only.** HQC-192 and HQC-256 are left out, so there is less code to audit.
+- **`#![forbid(unsafe_code)]`** (hard rule). The port's x86-64 path calls the PCLMULQDQ intrinsic through `unsafe`. **Decided: drop that path in `hp-hqc` and keep only the safe software multiply.**
+  - ARM (the phones) never used PCLMULQDQ, so phone speed does not change.
+  - Desktop HQC becomes slower by a factor `hp-bench` will report. It is well under a millisecond per operation in absolute terms (S7 §3), and runs once per first contact or rekey.
+  - The alternative, a crate outside the `hp-*` rule as libcrux is, is Q3.
+- **Constant time:** S7 §1 and §8.1 found the ARM multiply not secret-indexed at any call site, "but only by argument order". `hp-hqc` documents that order at each call site, and a unit test pins it (the secret operand is always the one the kernel scans, never the one it tabulates).
+- **Upstreaming** to RustCrypto/KEMs as "HQC v5.1.0" is offered after M4c. It is not a dependency of this milestone.
+
+### 5.2 `slh-dsa`
+
+RustCrypto `slh-dsa`, pinned `=0.2.0-rc.5`, parameter set SHA2-128s only:
+- `try_sign_with_context(M', label, Some(addrnd))`;
+- `try_verify_with_context`.
+
+M4c includes a constant-time review of its signing path (S7 §1), recorded in `docs/reviews/M4c-ct-review.md`. `hp-bench --check` prints its timings but does not gate them (as for the hybrids, HLD §4).
+
+---
+
+## 6. Steps and acceptance
+
+**Step 0.** The owner approves this spec and answers Q1–Q4. Orch's brief, if it differs, wins.
+
+| Step | Work | Done when |
+|---|---|---|
+| 1 | `hp-hqc`: the port, level 1, safe multiply, the constant-time patch on the v5.1.0 sampler | all 100 official v5.1.0 KATs pass; `parsing.c` public-key check confirmed; the constant-time review note written |
+| 2 | `hp-crypto`: XWH, SLH-DSA, the triple signature, `KDF_OK_HQC`, labels, params | XWH vectors from fixed inputs; a tampered `ct_xw`, `ct_hqc` or `pk_hqc` each changes `ss`; SLH-DSA ACVP vectors (SHA2-128s); the triple-signature tests of S7 §9.5 |
+| 3 | `hp-wire`: suite `0x02` layouts, the version bump, consts, golden vectors | a round-trip test for every changed type; its fuzz target added |
+| 4 | `hp-identity`: AIK, `account_id`, manifest, prekey record, invite prekey and bundle, contact request | M1a §13 vectors regenerated (the "yes" rows of S7 §9.7); phrase restore gives the same new `account_id` |
+| 5 | `hp-session`: setup, the Braid rekey, `SessionState` `0x02` | M1b §15 vectors regenerated; new rekey-epoch Braid vectors |
+| 6 | Python reference, scripts and transcripts | `gen.py` emits 19 and 24 fragments; 20 old scripts and 3 new ones; Rust equals Python on all 23; `transcripts.sha256` regenerated |
+| 7 | `hp-node`, `hp-net`: sizes and counts | every M2–M4 test passes |
+| 8 | `hp-bench` rows; the phone run | desktop and phone rows recorded |
+| 9 | Report `docs/reports/M4c.md`, failures and NOT MEASURED first | — |
+
+**Acceptance (all must hold, numbers reported as measured):**
+- **A1.** HQC v5.1.0 official KATs (level 1, 100 records), XWH vectors, SLH-DSA ACVP vectors and the triple-signature tests pass.
+- **A2.** M1's acceptance holds again with suite `0x02`:
+  - 10 000 messages between two accounts of two devices each, with random loss, reordering and duplication, **crossing at least two rekey epochs**;
+  - the forward-secrecy and post-compromise property tests, including a snapshot taken inside a rekey epoch;
+  - Rust ≡ Python on 23 scripts;
+  - phrase restore yields the same `account_id`.
+- **A3.** Every earlier milestone's tests pass (M0–M4: the full gate as used on 2026-12-09, including `hp-netsim` `acceptance` and `app`).
+- **A4.** Round trip plus a 10-minute fuzz run (in WSL or Linux) for every changed wire type and for `hp-hqc`'s decoders, with no crash.
+- **A5.** A constant-time review of `hp-hqc`'s sampler and multiply call sites, and of `slh-dsa`'s signing, is recorded. Every item found is fixed or listed on the audit list.
+- **A6.** First contact is re-measured with the §15.18 harness: seven phone-profile conditions × 30 runs, IW 20, at suite `0x02` sizes. It is compared with the same table at suite `0x01` (measured 2026-12-09 on `434434e`). Targets: knock p50 ≤ 3 s; joiner p50 ≤ 5 s, p95 ≤ 8 s. A miss is reported, not tuned.
+- **A7.** Acceptance 5 of M4 (the flood) re-run at the new request size, with the reserved-tag quota of Q2.
+- **A8.** `hp-bench` desktop and phone rows: XWH encaps and decaps, HQC v5.1.0, AIK triple sign and verify, setup on both sides.
+
+---
+
+## 7. Questions for the owner (step 0)
+
+- **Q1. Retire suite `0x01`?** Recommended: yes (§3, item 6). The test accounts on the PC and the phone are then created again.
+- **Q2. The reserved invite tag at the larger request.** At `INVITE_TAG_QUOTA` = 128 KiB it holds 10 requests, not 18. Recommended: raise it to **232 KiB**, which keeps 18 (18 × 24 × 544 B = 235 008 B ≤ 237 568 B). It is an HLD §17 constant, so this is the owner's call. The anchor's memory cost per reserved tag grows by 104 KiB.
+- **Q3. `hp-hqc` without `unsafe`, or the x86 intrinsic in a crate outside the `hp-*` rule?** Recommended: without `unsafe` (§5.1). The phones are unaffected, and the audit is simpler.
+- **Q4. HLink stays X-Wing only** (option B as chosen). Confirm.
+
+---
+
+## 8. Audit list additions
+
+- the XWH combiner;
+- `KDF_OK_HQC`;
+- `hp-hqc` (the port, the constant-time patch, the call-site argument order);
+- `slh-dsa`;
+- the triple-signature verify rule.
