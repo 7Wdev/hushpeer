@@ -2,7 +2,7 @@
 
 Composer update of 2026-12-02, integrated with `bdb138a`. Includes the correction for words inserted into numbers. Earlier milestones follow.
 
-Last updated: 2026-12-09 (implementor, owner session: steps 1–5 done, step 5 gate green and handed to orch for commit; next, step 6, the ltoprobe measurement). See "Implementor takeover, 2026-12-08" below.
+Last updated: 2026-12-09 (implementor, owner session: steps 1–6 done (step 5 committed in 3d619a4 and 978c35a; step 6 measured, awaiting orch); next, step 7, the spec notes). See "Implementor takeover, 2026-12-08" below.
 
 **Privacy cleanup (owner request, 2026-12-08, stand-in side session).** The repository and issue #1 are public. Two home network addresses, a home IPv6 prefix and two machine user names had been committed; they are now `x.x.x.x`, `x:x:x:x::`, `<user>` or `$env:LOCALAPPDATA` in the docs, the transcripts and `scripts/env.ps1`, and documentation or well-known addresses in the `hp-net` tests (`nat.rs`, `portmap.rs`; their tests pass). The git history still holds the old values; the owner decided not to rewrite it. Added: `tools/privacy-check.py` (public IP addresses, paths naming a user, private key blocks; prints places, never values), the hooks `.githooks/pre-commit` and `.githooks/commit-msg` (active in a clone after `git config core.hooksPath .githooks`; enabled on the friend's PC), and the CI workflow `.github/workflows/privacy.yml` (tree and pushed commits). The owner approved the privacy rule in `CLAUDE.md`'s hard rules; every clone should enable the hooks. The friend's PC now commits with the GitHub noreply email address.
 
@@ -153,12 +153,17 @@ Orch's list for the implementor, in order:
 
 **Step 4 (2026-12-09): DONE (spec §15.23).** Fix 4 (`Phrase` handle; `Backup` `PartialEq` test-only) and fix 5 (`NetCmd::FetchRecovery`, anchors and relays only). Tests green.
 
-**Step 5 (2026-12-09): DONE, gate GREEN (spec §15.24); handed to orch for commit (uncommitted until then).**
+**Step 5 (2026-12-09): DONE, gate GREEN (spec §15.24); committed by orch in 3d619a4 and 978c35a.**
 - Files: `hp-node` (`Cargo.toml` feature `sim`; `api.rs` `Event::InviteFlood`; `engine.rs` flood event, `flood_tick`, `Config::sim_min_postage`), `hp-cli/tests/cli.rs` (guard `sim_feature_never_reaches_a_production_build`, orch's condition), `hp-netsim` (`Cargo.toml` dev-deps `hp-route`, `rand_core`; `tests/acceptance.rs` junk sender and the test), `Cargo.lock`, spec §15.24.
 - Junk = one malformed bundle per junk request (orch accepted), 10 senders × 1 000, paced to R's bucket.
 - Test `ten_thousand_junk_requests_while_the_inviter_is_offline` is `#[ignore]` (about 35 engines, about 4.5 min): run with `--ignored`, alone. Last run: about 153 k hand-overs to R (most refused at its bucket and re-offered); B's held message 0.65 s, C's request 0.73 s, S's 15.8 s, InviteFlood 40.0 s after A's return, triggered by 21 stored valid requests at A (junk can never trigger it).
 - Gate, crate by crate because the machine has about 5 GB free (an earlier all-at-once gate was stopped by Claude Code for low memory): clippy clean on all hp-*; hp-cli 3, hp-node lib 19 + two_nodes 7, hp-api 3; hp-netsim anchors 2, paths 3, acceptance 8 (+1 ignored), app 10/10, acceptance 5 alone 1/1 (all with `--test-threads 1`); privacy-check clean.
-- **Next: step 6**, condition 4: the ltoprobe measurement (opt 3 vs z, thin LTO vs none, `inline(never)` on `first_hit` and `words`), into its spike doc. Then 7 (spec notes) and 8 (`docs/reports/M4.md`).
+
+**Step 6 (2026-12-09): DONE, measured; uncommitted (`spikes/ltoprobe/`, `docs/spikes/ltoprobe.md`, a pointer in `docs/spikes/mint-calib.md` and `spikes/README.md`).**
+- Under the UI profile (`"z"`, thin LTO) the minter is 30.6 ns/try against 21.3 at opt 3 (1.44× slower); without LTO the final crate's level doesn't matter (21.0).
+- `#[inline(never)]` on `first_hit` and `words` doesn't help under `"z"`, and doubles the cost at opt 3 with thin LTO (47 ns); not applied (it was a temporary edit, reverted).
+- **Open, for orch and the owner:** a profile change in the app crates (final crates at opt 3, or `lto = false`). Not the implementor's to make (UI crates).
+- **Next: step 7**, spec notes (`LINK_BINDING` without a version bump; the GPU may return a later nonce; §9.2's port-mapping wording); then step 8, `docs/reports/M4.md` (failures first; NOT MEASURED: real cross-network with the M4 build, the phone benchmark, mobile/carrier NAT).
   - Design for step 2 (first messages) is ready: a `join_queue` table (migration 4); `SendText` on a joining inviter's conv (`conv_of(inviter)`) sends at once if the request is out, else queues; flush after `send_request`; an event at `OpenInvite` gives the UI the conv.
   - The inviter side needs no change: `hp-session` holds unopened ratchet envelopes (`held_envelope`).
 - Also built: `hp-bench` for Android (WSL, tree f01de31), in the implementor's scratchpad as `hp-bench-android`; the phone run waits for the owner.

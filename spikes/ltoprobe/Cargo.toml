@@ -1,0 +1,23 @@
+[package]
+name = "ltoprobe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Condition 4 (M4, spec §15.16): does the vectorized postage minter keep its speed when the final
+# crate is built as the UI crates are (`opt-level = "z"`, thin LTO)? Outside the workspace. The
+# profile below mirrors the workspace's: the final crate at the level under test, hp-crypto at 3.
+# The variants are chosen on the command line with `--config` (see docs/spikes/ltoprobe.md).
+
+[workspace]
+
+[dependencies]
+hp-crypto = { path = "../../crates/hp-crypto" }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+
+[profile.release.package.hp-crypto]
+opt-level = 3
