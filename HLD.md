@@ -239,6 +239,7 @@ invite_psk        = KDF(seed, "psk")        mixed into the session setup; single
 invite_tag        = KDF(seed, "tag")[..8]   where requests for the inviter are sent; constant for the invite's life
 reply_tag         = KDF(seed, "reply")[..8] where the inviter's answer is sent
 invite_knock      = KDF(seed, "knock")      DHT infohash both sides announce on (§7.3 tier 4)
+invite_punch_key  = KDF(seed, "punch")     seals a single-use invite's punch request through the inviter's anchor (M4 §15.28)
 invite_dht_key    = Ed25519 key from KDF(seed, "dht")   signs the cached bundle's DHT items
 invite_onion_key  = Ed25519 key from KDF(seed, "onion") onion service the inviter hosts if nothing else works
 bundle_key        = KDF(seed, "bundle")     seals the invite bundle
@@ -476,7 +477,7 @@ Alice and Bob have just installed the app, are on different networks behind NAT,
 1. **Start-up, each device (about 4 s, T5).** Generate keys; join the DHT (from cached nodes, the nodes in an invite link, or public bootstrap hosts); learn own public address and NAT class; try IPv6 and port mapping; find relays in the relay swarm and connect to 2–3 as anchors if any exist.
 2. **Alice creates the invite.** Her device builds the invite bundle and caches it on her anchors (with a 7-day hold for `invite_tag`), on her mailboxes if any, and on the DHT; it announces on `invite_knock`. She sends the link over any channel.
 3. **Bob opens the link, possibly days later, Alice possibly offline.** His device fetches the invite bundle: `get_peers` on the `tag`/`held` infohash of `invite_tag` → an anchor or holder → bundle (about 1 s); or the DHT items directly (about 0.3 s each); or from Alice herself if step 4 connects first.
-4. **In parallel, Bob tries to reach Alice live** with the race of §7.3, using `invite_knock` for tier 4 and `invite_onion_key` for tier 6. If Alice is online this succeeds in 1–35 s depending on the tier and the rest happens over the direct flow.
+4. **In parallel, Bob tries to reach Alice live** with the race of §7.3, using `invite_knock` for tier 4 and `invite_onion_key` for tier 6. For a single-use invite he also sends an `InvitePunch` sealed with `invite_punch_key` to any anchor that serves `invite_tag`; the anchor forwards it down Alice's link, and Alice punches towards him (tier 3 signalling over the anchor, which mixes no net-channel message; M4 §15.28). If Alice is online this succeeds in 1–35 s depending on the tier and the rest happens over the direct flow.
 5. **Bob sends the contact request** (and any first messages) to `invite_tag`. If Alice is offline it is held by her anchors, by any relay that accepted it, and by mesh carriers; Bob's device also keeps it and re-sends until acknowledged. Bob registers `reply_tag` with a hold at his own anchors.
 6. **Alice's device becomes reachable** (Android: any time in the background; iOS: when the app is opened or a Bluetooth neighbour wakes it). It re-registers its tags, queries the `held` infohashes, collects Bob's request, validates `invite_psk`, creates the session and replies to `reply_tag`.
 7. **Bob's device collects the reply** the same way. Both now hold each other's `tag_key`, `addr_key` and mailbox lists; all later traffic uses presence records, mailboxes and the normal routing of §8.

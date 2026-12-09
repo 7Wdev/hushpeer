@@ -1,7 +1,7 @@
 //! Invites (D11; M1a spec §6): the seven derivations, the invite bundle, the contact request's
 //! work puzzle and postage. Pure functions; persistence is in `account.rs`.
 
-use hp_crypto::labels::{INVITE_BUNDLE, INVITE_DHT, INVITE_KNOCK, INVITE_ONION, INVITE_PSK, INVITE_REPLY, INVITE_TAG, REQUEST_PUZZLE};
+use hp_crypto::labels::{INVITE_BUNDLE, INVITE_DHT, INVITE_KNOCK, INVITE_ONION, INVITE_PSK, INVITE_PUNCH, INVITE_REPLY, INVITE_TAG, REQUEST_PUZZLE};
 use hp_crypto::{argon2id, derive_key, postage_mint_parallel, postage_verify, Argon2Profile, Ed25519PublicKey, HybridVerifyingKey, RandomNonceAead, SecretBytes, XWingPublicKey};
 use hp_wire::consts::{AEAD_TAG_LEN, INVITE_BUNDLE_LEN, POSTAGE_BITS_MSG, REQUEST_WORK_POSTAGE_BITS, XNONCE_LEN};
 use hp_wire::{ContactRequest, InviteBundle, InviteBundleSealed, InviteKind};
@@ -16,7 +16,8 @@ fn first8(k: &SecretBytes<32>) -> [u8; 8] {
     t
 }
 
-/// The seven values of HLD §5.3, derived from `invite_seed` (M1a §6.1).
+/// The seven values of HLD §5.3, derived from `invite_seed` (M1a §6.1), and the punch key of
+/// M4 §15.28.
 pub struct InviteSecrets {
     pub psk: SecretBytes<32>,
     pub invite_tag: [u8; 8],
@@ -25,6 +26,8 @@ pub struct InviteSecrets {
     pub dht_public: Ed25519PublicKey,
     pub onion_public: Ed25519PublicKey,
     pub bundle_key: SecretBytes<32>,
+    /// Seals a single-use invite's `InvitePunch` (M4 §15.28).
+    pub punch_key: SecretBytes<32>,
 }
 
 impl InviteSecrets {
@@ -39,6 +42,7 @@ impl InviteSecrets {
             dht_public: Ed25519PublicKey::from_seed(&derive_key(&INVITE_DHT, s)),
             onion_public: Ed25519PublicKey::from_seed(&derive_key(&INVITE_ONION, s)),
             bundle_key: derive_key(&INVITE_BUNDLE, s),
+            punch_key: derive_key(&INVITE_PUNCH, s),
         }
     }
 }

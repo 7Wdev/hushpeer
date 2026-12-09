@@ -39,6 +39,7 @@ pub mod msg_type {
     pub const PROBE_REQUEST: u8 = 0x0F;
     pub const PROBE_ASK: u8 = 0x10;
     pub const PROBE_DONE: u8 = 0x11;
+    pub const INVITE_PUNCH: u8 = 0x12;
 }
 
 /// `RelayHello` caps (bit 0 metered, bit 1 data relay, bit 2 holding).
@@ -109,6 +110,10 @@ pub enum NetMsg {
     ProbeRequest { nonce: [u8; 16], target: Endpoint },
     ProbeAsk { nonce: [u8; 16], target: Endpoint },
     ProbeDone { nonce: [u8; 16], sent: u8 },
+    /// M4 §15.28: a joiner's punch request for the inviter of the single-use invite whose tag is
+    /// `invite_tag`, sent to an anchor that serves the tag; `sealed` as in `PunchRequest`, under
+    /// the invite's punch key. The anchor forwards it as `PunchForward`.
+    InvitePunch { invite_tag: [u8; 8], sealed: Box<[u8; PUNCH_SEALED_LEN]> },
 }
 
 fn put_endpoint(v: &mut Vec<u8>, e: &Endpoint) {
@@ -135,6 +140,7 @@ impl NetMsg {
             Self::BundleReply { .. } => BUNDLE_REPLY,
             Self::DropBundle { .. } => DROP_BUNDLE,
             Self::PunchRequest { .. } => PUNCH_REQUEST,
+            Self::InvitePunch { .. } => INVITE_PUNCH,
             Self::PunchForward { .. } => PUNCH_FORWARD,
             Self::RelayOpen { .. } => RELAY_OPEN,
             Self::RelayIncoming { .. } => RELAY_INCOMING,
@@ -220,6 +226,11 @@ impl NetMsg {
                 v.extend_from_slice(&(PUNCH_SEALED_LEN as u16).to_be_bytes());
                 v.extend_from_slice(&sealed[..]);
             }
+            Self::InvitePunch { invite_tag, sealed } => {
+                v.extend_from_slice(invite_tag);
+                v.extend_from_slice(&(PUNCH_SEALED_LEN as u16).to_be_bytes());
+                v.extend_from_slice(&sealed[..]);
+            }
             Self::RelayOpen { circuit_id, target } => {
                 v.extend_from_slice(&circuit_id.to_be_bytes());
                 v.extend_from_slice(target);
@@ -248,7 +259,7 @@ impl NetMsg {
     /// ignored (§5). Errors: unknown `NET_VERSION`, out-of-range fields, trailing bytes.
     pub fn decode(msg_type: u8, data: &[u8]) -> Result<Option<Self>> {
         use msg_type::*;
-        if !(RELAY_HELLO..=PROBE_DONE).contains(&msg_type) {
+        if !(RELAY_HELLO..=INVITE_PUNCH).contains(&msg_type) {
             return Ok(None);
         }
         let mut r = Reader::new(data);
@@ -352,6 +363,14 @@ impl NetMsg {
                     return Err(oor(Field::NetLen, at));
                 }
                 Self::PunchRequest { target, sealed: Box::new(*r.array::<PUNCH_SEALED_LEN>()?) }
+            }
+            INVITE_PUNCH => {
+                let invite_tag = *r.array::<8>()?;
+                let at = r.offset();
+                if usize::from(r.u16()?) != PUNCH_SEALED_LEN {
+                    return Err(oor(Field::NetLen, at));
+                }
+                Self::InvitePunch { invite_tag, sealed: Box::new(*r.array::<PUNCH_SEALED_LEN>()?) }
             }
             PUNCH_FORWARD => {
                 let observed = get_endpoint(&mut r)?;

@@ -503,7 +503,7 @@ pub const RELAY_POW_BITS: u32 = 11;
 /// M4 §4.2: a relay announces on `IH_relay(day)` this often.
 pub const RELAY_ANNOUNCE: Duration = secs(20 * MIN);
 /// M4 §5: the net channel's message format version (first byte of every net message).
-pub const NET_VERSION: u8 = 1;
+pub const NET_VERSION: u8 = 2;
 /// M4 §8: tags per `Register` / `Registered` / `Unregister` message.
 pub const REGISTER_MAX: u32 = 20;
 /// M4 §8: largest sealed invite bundle carried by `CacheBundle` / `BundleReply`.

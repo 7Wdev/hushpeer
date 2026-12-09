@@ -42,6 +42,9 @@ SEEDS = {
 # route_msg: the target reads the msg_type first.
 ROUTE_MSG_SEEDS = [("route_hello.hex", 1), ("route_ack_offer.hex", 2), ("route_ack_request.hex", 3), ("route_ack_reply.hex", 4), ("route_interest.hex", 5), ("route_summary.hex", 6), ("route_sketch_reply.hex", 8), ("route_reach.hex", 9), ("route_ack_push.hex", 10), ("route_gateway_ids.hex", 11)]
 
+# net_msg: the target reads the msg_type first (M4 §5; InvitePunch 0x12, §15.28).
+NET_MSG_SEEDS = [("net_relay_hello.hex", 0x01), ("net_register.hex", 0x02), ("net_registered.hex", 0x03), ("net_unregister.hex", 0x04), ("net_cache_bundle.hex", 0x05), ("net_fetch_bundle.hex", 0x06), ("net_bundle_reply_found.hex", 0x07), ("net_bundle_reply_none.hex", 0x07), ("net_drop_bundle.hex", 0x08), ("net_punch_request.hex", 0x09), ("net_punch_forward.hex", 0x0A), ("net_relay_open.hex", 0x0B), ("net_relay_incoming.hex", 0x0C), ("net_relay_accept.hex", 0x0D), ("net_relay_close.hex", 0x0E), ("net_probe_request.hex", 0x0F), ("net_probe_ask.hex", 0x10), ("net_probe_done.hex", 0x11), ("net_invite_punch.hex", 0x12)]
+
 # ratchet_body: the target reads the piece count first.
 BODY_N_SEEDS = [("ratchet_body.hex", 3)]
 
@@ -92,6 +95,14 @@ def main():
         with open(os.path.join(out, "seed-" + name), "wb") as f:
             f.write(data)
     print(f"route_msg: {len(ROUTE_MSG_SEEDS)} seeds")
+    out = os.path.join(HERE, "corpus", "net_msg")
+    os.makedirs(out, exist_ok=True)
+    for name, k in NET_MSG_SEEDS:
+        with open(os.path.join(VEC, name), encoding="utf-8") as f:
+            data = bytes([k]) + bytes.fromhex("".join(f.read().split()))
+        with open(os.path.join(out, "seed-" + name), "wb") as f:
+            f.write(data)
+    print(f"net_msg: {len(NET_MSG_SEEDS)} seeds")
 
 
 if __name__ == "__main__":

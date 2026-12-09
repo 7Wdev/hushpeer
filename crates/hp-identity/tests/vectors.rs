@@ -66,6 +66,7 @@ fn render() -> String {
         let _ = writeln!(s, "invite_dht_public = {}", hex(x.dht_public.as_bytes()));
         let _ = writeln!(s, "invite_onion_public = {}", hex(x.onion_public.as_bytes()));
         let _ = writeln!(s, "bundle_key = {}", hex(x.bundle_key.expose_secret()));
+        let _ = writeln!(s, "invite_punch_key = {}", hex(x.punch_key.expose_secret()));
         let ak = access_key(&seed, "sesame").unwrap();
         let _ = writeln!(s, "access_word = sesame");
         let _ = writeln!(s, "access_key = {}", hex(ak.expose_secret()));

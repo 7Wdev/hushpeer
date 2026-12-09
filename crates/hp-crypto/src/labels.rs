@@ -51,6 +51,9 @@ pub const INVITE_DHT: Label = Label("hushpeer/v1/invite/dht");
 pub const INVITE_ONION: Label = Label("hushpeer/v1/invite/onion");
 pub const INVITE_BUNDLE: Label = Label("hushpeer/v1/invite/bundle");
 pub const INVITE_ACCESS: Label = Label("hushpeer/v1/invite/access");
+/// M4 §15.28: `invite_punch_key`, which seals a single-use invite's `InvitePunch`: only holders of
+/// the link can make one its inviter accepts.
+pub const INVITE_PUNCH: Label = Label("hushpeer/v1/invite/punch");
 pub const ACCOUNT_AIK: Label = Label("hushpeer/v1/identity/aik");
 pub const ACCOUNT_BACKUP: Label = Label("hushpeer/v1/identity/backup-key");
 pub const RECOVERY_TAG: Label = Label("hushpeer/v1/identity/recovery-tag");
@@ -126,6 +129,7 @@ pub const ALL: &[Label] = &[
     INVITE_ONION,
     INVITE_BUNDLE,
     INVITE_ACCESS,
+    INVITE_PUNCH,
     ACCOUNT_AIK,
     ACCOUNT_BACKUP,
     RECOVERY_TAG,
