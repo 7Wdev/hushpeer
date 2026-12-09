@@ -2039,6 +2039,26 @@ The trace (`latency_relink_timeline`, 10 restarts with `HP_LATENCY_RUNS=10`) sho
 - With (c), (d) and (e): 0.43–0.90 s over 4 restarts.
 - Most of the gain is (d). (e) matters when the restarting side has no endpoint from the last 24 h.
 
+**Addendum: tier 1 was not counted after a restart; two fixes (2026-12-09; implementor, for orch's gate):**
+- **What happened.** Under the phone profile of §15.30, tier 1 linked about 0.2 s after every restart (`Dialed { tier: LastKnown, ok: true }`). But the contact was reported linked (`ContactLinked`) only after the restarted device's own presence lookup, 5–10 s later: until then the actor did not know the contact's node key, so it could not match the link to the contact.
+- **Fix 1:**
+  - A contact device starts with the node key of its newest last known endpoint (`KnownEndpoint` now names the account and device).
+  - If a link with that key is already up, the device is linked at once.
+  - A stale key is replaced by the next lookup, as before.
+- **Fix 2:** the actor's start-up wait (a non-empty routing table, then the reflexive address and the relay identity) is a branch of its main loop.
+  - Commands, such as the contact list and links already up, are handled from the first moment.
+  - The timers and the DHT lookups wait for start-up (`started`); the contacts that arrived meanwhile are looked up then.
+- **Security:** the stored key is a hint used to match a link to a contact. Every link is still authenticated by the QUIC handshake against that key, and nothing is accepted that was not before. The key comes from a link the contact authenticated in the last 24 h (P3).
+- **Phone profile `lte`** (B a budget phone on `lte` restarts, A a PC on `wifi`, measured DHT, 8 runs, this PC):
+
+  | | Re-link p50 / p95 |
+  |---|---|
+  | before (`c16ef3f` with the phone sim) | 7.95 / 15.04 s |
+  | `d58fb47` | 7.71 / 20.48 s |
+  | with both fixes | 0.48 / 1.14 s (targets ≤ 1 / 3 s: met) |
+
+  The absolute numbers depend on the machine, since the phone CPU model is a slowdown relative to it.
+
 ### 15.32 Two bundles per M frame (2026-12-09; stand-in, approved by orch)
 
 HLD §5 (link framing): "An M frame carries two bundles". The wire has `Frame::Bundles(a, Some(b))`, with the golden vector `frame_m_two_bundles`. The receiver reads both (`Router::on_frame`), and the engine's pacer counts tokens per bundle. But `Router::pull` always sent `Frame::Bundles(b, None)`: one 480 B bundle per 1024 B M frame, so a burst of bundles took twice the frames it needed. On a phone's weak uplink, the identity exchange (42 and 41 bundles, §15.29) spent about 1 s each way.

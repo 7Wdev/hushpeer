@@ -140,6 +140,8 @@ pub struct Own {
 /// if the peer proves that key (the address alone is never trusted). `Debug` names nothing.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KnownEndpoint {
+    pub account: [u8; 32],
+    pub device_id: [u8; 16],
     pub node_key: NodeId,
     pub addr: SocketAddr,
 }
@@ -571,7 +573,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0 };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, itx, t0, started: false };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -674,6 +676,8 @@ struct Actor<D: DhtApi> {
     served_announced_ms: u64,
     itx: mpsc::UnboundedSender<Internal>,
     t0: u64,
+    /// §15.31: the DHT is usable (its routing table is non-empty) and start-up is done.
+    started: bool,
 }
 
 impl<D: DhtApi> Actor<D> {
@@ -699,29 +703,17 @@ impl<D: DhtApi> Actor<D> {
                 let _ = itx.send(Internal::Bootstrapped);
             })
         };
-        while DhtApi::table_size(&self.dht).await == 0 && !full.is_finished() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let _ = self.events.send(NetEvent::Ready { bootstrap_ms: now_ms().saturating_sub(self.t0), cached: self.cfg.cached_nodes.0.len() });
-        if let Some(a) = self.cfg.advertise {
-            self.reflexive = Some(a);
-            self.mapped = Some(a.port());
-        } else {
-            self.learn_reflexive().await;
-        }
-        if self.cfg.relay {
-            // the weekly relay identity and its proof of work (about 43 s at 11 bits)
-            let bits = self.cfg.pow_bits;
-            let itx = self.itx.clone();
-            let mut seed = [0u8; 32];
-            rand_core::Rng::fill_bytes(&mut hp_link::rng::OsRng, &mut seed);
-            let week = relay_id::week_of(now_ms() / 1000);
-            tokio::task::spawn_blocking(move || {
-                let t = std::time::Instant::now();
-                let id = RelayIdentity::new(seed, week, bits);
-                let _ = itx.send(Internal::RelayReady(Box::new(id), t.elapsed().as_millis() as u64));
-            });
-        }
+        // §15.31: the loop runs from the start, so commands (the contacts, links that tier 1
+        // brought up) are taken at once; what needs the DHT waits for `started`
+        let startup = {
+            let dht = self.dht.clone();
+            async move {
+                while DhtApi::table_size(&dht).await == 0 && !full.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        };
+        tokio::pin!(startup);
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut alive = tokio::time::interval(Duration::from_secs(10));
         let mut renew = tokio::time::interval(Duration::from_secs(u64::from(portmap::LEASE_S) / 2));
@@ -731,6 +723,31 @@ impl<D: DhtApi> Actor<D> {
         let mut done = None;
         loop {
             tokio::select! {
+                _ = &mut startup, if !self.started => {
+                    self.started = true;
+                    let _ = self.events.send(NetEvent::Ready { bootstrap_ms: now_ms().saturating_sub(self.t0), cached: self.cfg.cached_nodes.0.len() });
+                    if let Some(a) = self.cfg.advertise {
+                        self.reflexive = Some(a);
+                        self.mapped = Some(a.port());
+                    } else {
+                        self.learn_reflexive().await;
+                    }
+                    if self.cfg.relay {
+                        // the weekly relay identity and its proof of work (about 43 s at 11 bits)
+                        let bits = self.cfg.pow_bits;
+                        let itx = self.itx.clone();
+                        let mut seed = [0u8; 32];
+                        rand_core::Rng::fill_bytes(&mut hp_link::rng::OsRng, &mut seed);
+                        let week = relay_id::week_of(now_ms() / 1000);
+                        tokio::task::spawn_blocking(move || {
+                            let t = std::time::Instant::now();
+                            let id = RelayIdentity::new(seed, week, bits);
+                            let _ = itx.send(Internal::RelayReady(Box::new(id), t.elapsed().as_millis() as u64));
+                        });
+                    }
+                    // the contacts that arrived meanwhile are looked up now
+                    self.tick_peers(now_ms());
+                }
                 c = rx.recv() => match c {
                     None => break,
                     Some(NetCmd::Shutdown(d)) => {
@@ -1060,14 +1077,14 @@ impl<D: DhtApi> Actor<D> {
                         }
                     }
                 },
-                _ = alive.tick() => {
+                _ = alive.tick(), if self.started => {
                     // a network change shows as a new reflexive address: re-map and republish
                     if self.reflexive.is_some() && self.cfg.advertise.is_none() && self.refresh_reflexive().await {
                         self.poll_knocks();
                     }
                     let _ = self.events.send(NetEvent::Alive { peers: self.peers.len(), linked: self.peers.values().filter(|p| p.race.linked()).count(), own: self.own.is_some(), reflexive: self.reflexive.is_some() });
                 }
-                _ = tick.tick() => {
+                _ = tick.tick(), if self.started => {
                     // the DHT learns the reflexive address from its peers' answers, sometimes
                     // only after start-up (seen on the phone): keep asking until it is known
                     if self.reflexive.is_none() && self.cfg.advertise.is_none() {
@@ -1075,8 +1092,8 @@ impl<D: DhtApi> Actor<D> {
                     }
                     self.tick();
                 }
-                _ = nodes.tick() => self.save_nodes().await,
-                _ = renew.tick() => {
+                _ = nodes.tick(), if self.started => self.save_nodes().await,
+                _ = renew.tick(), if self.started => {
                     if let Some(m) = &self.mapping && !tokio::time::timeout(Duration::from_secs(15), m.renew()).await.unwrap_or(false) {
                         let _ = self.events.send(NetEvent::Mapped { ok: false, reason: "renewal refused" });
                     }
@@ -2051,11 +2068,31 @@ impl<D: DhtApi> Actor<D> {
         let keys: Vec<([u8; 32], [u8; 16])> = v.iter().map(|d| (d.account, d.device_id)).collect();
         self.peers.retain(|k, _| keys.contains(k));
         let mut added = false;
+        let mut new = Vec::new();
         for d in v {
             let k = (d.account, d.device_id);
             if let std::collections::btree_map::Entry::Vacant(e) = self.peers.entry(k) {
-                e.insert(Peer { dev: d, race: Race::new(), node_key: None, next_lookup_ms: 0, misses: 0, anchors: Vec::new(), rekey_ms: 0, retried: false });
+                // §15.31: the node key of the device's last known endpoint (tier 1, newest first),
+                // authenticated on the link it was recorded from; a lookup replaces a stale one
+                let node_key = self.cfg.last_endpoints.iter().find(|x| x.account == k.0 && x.device_id == k.1).map(|x| x.node_key);
+                e.insert(Peer { dev: d, race: Race::new(), node_key, next_lookup_ms: 0, misses: 0, anchors: Vec::new(), rekey_ms: 0, retried: false });
                 added = true;
+                new.push(k);
+            }
+        }
+        // §15.31: tier 1 may have linked to the device before its contact entry arrived; that
+        // link (it proved the stored key) makes the device linked now, not after a lookup
+        for k in new {
+            let Some(nk) = self.peers.get(&k).and_then(|p| p.node_key) else { continue };
+            if let Some(id) = self.netlinks.iter().find(|(_, n)| n.peer == nk).map(|(l, _)| *l) {
+                self.by_link.insert(id, k);
+                if let Some(p) = self.peers.get_mut(&k) {
+                    p.race.mark_linked();
+                    p.misses = 0;
+                }
+                let _ = self.events.send(NetEvent::ContactPath { account: k.0, device_id: k.1, relayed: self.relayed_links.contains(&id) });
+                let _ = self.events.send(NetEvent::ContactLinked);
+                self.report_endpoint(k, id, nk);
             }
         }
         // a new contact device is looked up at once, not at the next tick: after a start the
@@ -2117,7 +2154,7 @@ impl<D: DhtApi> Actor<D> {
         for k in keys {
             let Some(p) = self.peers.get_mut(&k) else { continue };
             let out = p.race.step(race::Input::Tick, now);
-            if !p.race.linked() && now >= p.next_lookup_ms {
+            if self.started && !p.race.linked() && now >= p.next_lookup_ms {
                 p.next_lookup_ms = now + LEG_REPROBE.as_millis() as u64;
                 let dht = self.dht.clone();
                 let a = p.dev.a;

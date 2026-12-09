@@ -753,7 +753,7 @@ impl Engine {
                         // M4 §4.1 tier 1, §15.27 lever (d): the contact devices' last known
                         // endpoints (P3), dialed before any DHT step
                         let now = self.now();
-                        let last: Vec<hp_net::node::KnownEndpoint> = self.live.as_ref().map(|l| crate::endpoints::load(&l.store, now)).unwrap_or_default().into_iter().map(|e| hp_net::node::KnownEndpoint { node_key: e.node_key, addr: e.addr }).collect();
+                        let last: Vec<hp_net::node::KnownEndpoint> = self.live.as_ref().map(|l| crate::endpoints::load(&l.store, now)).unwrap_or_default().into_iter().map(|e| hp_net::node::KnownEndpoint { account: e.account, device_id: e.device_id, node_key: e.node_key, addr: e.addr }).collect();
                         // M4: the internet node attaches its links to the same manager
                         let links = h.clone();
                         let me = self.me.clone();
