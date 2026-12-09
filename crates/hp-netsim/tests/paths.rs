@@ -40,7 +40,7 @@ async fn run(m: PathModel, n: u32) -> Vec<(f64, u32)> {
 
 #[tokio::test(start_paused = true)]
 async fn delay_jitter_loss_and_order_follow_the_model() {
-    let m = PathModel { seed: 7, delay_ms: (30, 150), jitter_ms: 10, loss_pct: 3.0 };
+    let m = PathModel { seed: 7, delay_ms: (30, 150), jitter_ms: 10, loss_pct: 3.0, rate_kbps: None, queue_kb: 64 };
     let got = run(m, 4000).await;
     let lost = 4000 - got.len();
     // 3 % of 4000 = 120; binomial sd ≈ 11
@@ -59,10 +59,33 @@ async fn delay_jitter_loss_and_order_follow_the_model() {
 
 #[tokio::test(start_paused = true)]
 async fn a_lossless_model_delivers_everything_and_none_clears_it() {
-    let got = run(PathModel { seed: 1, delay_ms: (0, 0), jitter_ms: 0, loss_pct: 0.0 }, 10).await;
+    let got = run(PathModel { seed: 1, delay_ms: (0, 0), jitter_ms: 0, loss_pct: 0.0, rate_kbps: None, queue_kb: 64 }, 10).await;
     assert_eq!(got.len(), 10);
     let w = World::new();
     w.set_paths(None);
     assert_eq!(w.paths(), None);
     assert_eq!(w.lost(), 0);
+}
+
+/// M4 §15.22: a bottleneck of 80 kbit/s (10 KB/s) with a 4 KiB tail-drop queue and no random loss.
+/// 100 packets of 1000 B sent at once: the first four fit the queue (0, 1000, 2000 and 3000 B
+/// ahead of them), every later one would overfill it and is dropped.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_bottleneck_queues_at_its_rate_and_tail_drops() {
+    let w = World::new();
+    w.set_paths(Some(PathModel { seed: 3, delay_ms: (10, 10), jitter_ms: 0, loss_pct: 0.0, rate_kbps: Some(80), queue_kb: 4 }));
+    let a = w.add_host(Ipv4Addr::new(203, 0, 113, 1), None);
+    let b = w.add_host(Ipv4Addr::new(203, 0, 113, 2), None);
+    let _sb = w.bind(b, 9000);
+    let to = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 2), 9000);
+    let lost0 = w.lost();
+    for _ in 0..100 {
+        w.send(a, 9000, to, vec![0u8; 1000]);
+    }
+    assert_eq!(w.lost() - lost0, 96, "four fit the queue, the rest are tail-dropped");
+    // once the queue has drained (4 × 0.1 s), it takes packets again
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let lost1 = w.lost();
+    w.send(a, 9000, to, vec![0u8; 1000]);
+    assert_eq!(w.lost(), lost1, "a drained queue takes the next packet");
 }

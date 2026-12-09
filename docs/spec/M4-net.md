@@ -1546,3 +1546,30 @@ The gate on 490764a had 5 failures: the three `acceptance` tests `offline_first_
 - **Cause:** a Bloom false positive in the client's summary holds a hold back. The link's salt is fixed, so for a hold that came before the link (every hold a returning client collects), the false positive does not clear with time. The earlier rules ((d), (d′)) exempt only bundles that arrived after the summary.
 - **Fix:** per link, `anchor_sent` records the anchor's holds sent on it at least once. Until a hold has been sent once on a link, the peer's summary does not hold it back (at most one duplicate, which the client refuses). After that, the summary confirms it as before.
 - The router test that pinned the old behaviour, a hold held back by a false positive until a later summary, now asserts the new rule: `an_anchors_hold_is_not_held_back_by_a_summary_false_positive_before_it_was_sent`.
+
+### 15.22 Decision 14's condition: IW 40 against IW 10 behind a tail-drop bottleneck (2026-12-09; implementor)
+
+**The bottleneck (`hp-netsim`, tests only):**
+- `PathModel` gains `rate_kbps: Option<u32>` and `queue_kb` (64 by default). Each directed path then has a bottleneck at that rate with a tail-drop queue: a packet leaves once those ahead of it are serialised, and one that would overfill the queue is dropped. It comes before the path's delay, jitter and random loss.
+- `HP_NETSIM_PATHS` takes `MIN-MAX,JITTER,LOSS[,RATE_KBPS[,QUEUE_KB]]`.
+- Test `paths::a_bottleneck_queues_at_its_rate_and_tail_drops`: 80 kbit/s, 4 KiB queue, 100 × 1000 B at once. Exactly 4 fit and 96 are dropped; a drained queue takes packets again.
+
+**The comparison:**
+- Harness: `latency_first_contact_through_a_single_use_invite`, 20 runs per condition, seed 1.
+- Paths: `30-150,10,3,RATE,64` (30–150 ms one way, 10 ms jitter, **3 % loss**, a 64 KiB queue).
+- IW 10 by a temporary edit of `hp-link` `INITIAL_WINDOW`, restored afterwards.
+- Seconds from opening the link:
+
+| Rate | IW | Knock p50 / p95 | Contact at joiner p50 / p95 / max | Contact at inviter p50 / p95 |
+|---|---|---|---|---|
+| 1 Mbit/s | **40** | 2.32 / 3.78 | **4.99 / 6.18** / 7.04 | 4.35 / 5.32 |
+| 1 Mbit/s | 10 | 2.34 / 3.81 | 5.86 / 8.65 / 10.45 | 4.96 / 7.97 |
+| 4 Mbit/s | **40** | 2.28 / 3.58 | **3.85 / 5.55** / 6.60 | 3.33 / 5.27 |
+| 4 Mbit/s | 10 | 2.32 / 3.50 | 4.79 / 6.23 / 6.44 | 4.03 / 5.65 |
+
+**Result:**
+- IW 40 is faster in every condition: at the joiner, p50 0.9 s lower and p95 0.7–2.5 s lower.
+- At 1 Mbit/s with IW 10 the joiner's p95 (8.65 s) misses the 8 s target; with IW 40 it meets it (6.18 s).
+- The knock is unaffected (no burst before the link).
+- **Limit:** a 40-packet burst is about 48 KB, which fits a 64 KiB bottleneck queue. Behind a much shallower buffer (below about 48 KB), IW 40's first burst would be partly tail-dropped and recovered by loss recovery; that case was not measured.
+- quinn still paces and halves the window at the first loss.

@@ -23,21 +23,29 @@ pub const LATENCY: Duration = Duration::from_millis(20);
 /// keeps its packets in order (a packet never arrives before one sent earlier on that path).
 /// Every draw comes from `seed`, so runs with the same seed see the same paths and the same
 /// sequence of draws (packet timing between tasks still varies with the machine).
+///
+/// `rate_kbps` (M4 §15.22, orch's condition on Decision 14): each directed path also has a
+/// bottleneck of that rate with a tail-drop queue of `queue_kb`. A packet waits for the packets
+/// ahead of it to be serialised, and one that would overfill the queue is lost. `None`: no
+/// bottleneck (only delay, jitter and random loss).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PathModel {
     pub seed: u64,
     pub delay_ms: (u32, u32),
     pub jitter_ms: u32,
     pub loss_pct: f64,
+    pub rate_kbps: Option<u32>,
+    pub queue_kb: u32,
 }
 
 impl PathModel {
     /// Wide-area paths between home networks: 30–150 ms one way, 10 ms jitter, 1 % loss.
     pub fn internet(seed: u64) -> Self {
-        Self { seed, delay_ms: (30, 150), jitter_ms: 10, loss_pct: 1.0 }
+        Self { seed, delay_ms: (30, 150), jitter_ms: 10, loss_pct: 1.0, rate_kbps: None, queue_kb: 64 }
     }
 
-    /// `HP_NETSIM_PATHS`: `internet`, or `MIN-MAX,JITTER,LOSS` (ms, ms, %), e.g. `30-150,10,3`;
+    /// `HP_NETSIM_PATHS`: `internet`, or `MIN-MAX,JITTER,LOSS[,RATE_KBPS[,QUEUE_KB]]` (ms, ms, %,
+    /// kbit/s, KiB; queue 64 KiB if not given), e.g. `30-150,10,3` or `30-150,10,3,2000,64`;
     /// `HP_NETSIM_SEED` (default 1) is the base seed. Unset: no model (the fixed `LATENCY`).
     /// Each world created in the process takes the next seed after the base, so the runs of one
     /// test draw different paths, and the same runs again draw the same ones.
@@ -55,7 +63,15 @@ impl PathModel {
         let delay_ms = (lo.trim().parse().ok()?, hi.trim().parse().ok()?);
         let jitter_ms = it.next()?.trim().parse().ok()?;
         let loss_pct = it.next()?.trim().parse().ok()?;
-        Some(Self { seed, delay_ms, jitter_ms, loss_pct })
+        let rate_kbps = match it.next() {
+            Some(r) => Some(r.trim().parse().ok()?),
+            None => None,
+        };
+        let queue_kb = match it.next() {
+            Some(q) => q.trim().parse().ok()?,
+            None => 64,
+        };
+        Some(Self { seed, delay_ms, jitter_ms, loss_pct, rate_kbps, queue_kb })
     }
 }
 
@@ -181,6 +197,8 @@ struct Inner {
     paths: Option<PathModel>,
     draws: u64,
     path_last: HashMap<(usize, usize), Instant>,
+    /// Per directed host pair under a bottleneck, when its bottleneck is free again.
+    path_busy: HashMap<(usize, usize), Instant>,
     /// Per directed host pair under a path model, its delivery queue.
     queues: HashMap<(usize, usize), mpsc::UnboundedSender<Job>>,
     /// Packets the path model lost.
@@ -326,7 +344,7 @@ impl World {
                         w.lost += 1;
                         return Some(seen);
                     }
-                    let Some(at) = w.arrival(h.0, host) else {
+                    let Some(at) = w.arrival(h.0, host, data.len()) else {
                         // lost on the way: the NATs saw it (their state is updated), the receiver not
                         w.lost += 1;
                         return Some(seen);
@@ -370,11 +388,24 @@ impl World {
 
 impl Inner {
     /// When a packet from host `from` to host `to` arrives, or `None` if the path model loses it.
-    fn arrival(&mut self, from: usize, to: Option<usize>) -> Option<Instant> {
+    fn arrival(&mut self, from: usize, to: Option<usize>, len: usize) -> Option<Instant> {
         let now = Instant::now();
         let (Some(m), Some(to)) = (self.paths, to) else { return Some(now + LATENCY) };
         if unit(&mut self.draws) * 100.0 < m.loss_pct {
             return None;
+        }
+        // the bottleneck: the packet leaves once those ahead of it are serialised; one that would
+        // overfill the queue is dropped (tail drop)
+        let mut depart = now;
+        if let Some(r) = m.rate_kbps.filter(|r| *r > 0) {
+            let bytes_per_s = f64::from(r) * 1000.0 / 8.0;
+            let busy = self.path_busy.get(&(from, to)).copied().unwrap_or(now).max(now);
+            let backlog = busy.saturating_duration_since(now).as_secs_f64() * bytes_per_s;
+            if backlog + len as f64 > f64::from(m.queue_kb) * 1024.0 {
+                return None;
+            }
+            depart = busy + Duration::from_secs_f64(len as f64 / bytes_per_s);
+            self.path_busy.insert((from, to), depart);
         }
         // the pair's delay: a draw of its own, the same both ways and in every run with this seed
         let (a, b) = (from.min(to) as u64, from.max(to) as u64);
@@ -382,7 +413,7 @@ impl Inner {
         let span = f64::from(m.delay_ms.1.saturating_sub(m.delay_ms.0));
         let base = f64::from(m.delay_ms.0) + unit(&mut k) * span;
         let jitter = unit(&mut self.draws) * f64::from(m.jitter_ms);
-        let at = now + Duration::from_secs_f64((base + jitter) / 1000.0);
+        let at = depart + Duration::from_secs_f64((base + jitter) / 1000.0);
         // in order on the path
         let last = self.path_last.entry((from, to)).or_insert(at);
         let at = at.max(*last);
