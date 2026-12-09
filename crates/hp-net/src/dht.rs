@@ -81,7 +81,15 @@ pub trait DhtApi: Clone + Send + Sync + 'static {
     /// non-empty batch of addresses as it arrives, and the call returns when the lookup ends.
     /// On the real DHT the first batch comes after about 0.23 s and the end after about 2.5 s
     /// (p95 10.7 s), so a knock acts on the first answer instead of waiting for the end.
-    fn get_peers_each<F: FnMut(Vec<SocketAddrV4>) + Send + 'static>(&self, ih: [u8; 20], each: F) -> impl Future<Output = ()> + Send;
+    /// The default gives everything at once, at the end of `get_peers`.
+    fn get_peers_each<F: FnMut(Vec<SocketAddrV4>) + Send + 'static>(&self, ih: [u8; 20], mut each: F) -> impl Future<Output = ()> + Send {
+        async move {
+            let v = self.get_peers(ih).await;
+            if !v.is_empty() {
+                each(v);
+            }
+        }
+    }
     /// BEP-44 put of a signed mutable item.
     fn put_mutable(&self, item: MutableItem) -> impl Future<Output = Result<(), NetError>> + Send;
     /// BEP-44 get (no salt): the first valid item that `accept` takes, as items arrive (a
