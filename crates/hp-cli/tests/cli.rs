@@ -126,3 +126,47 @@ fn no_switch_disables_contribution() {
         }
     }
 }
+
+/// M4 §15.24 (orch, 2026-12-09): the test-only `sim` features of `hp-route` and `hp-node` (a lower
+/// postage floor, changed quotas) never reach a production build. A crate outside the simulator
+/// and test crates must not enable them in a normal dependency or in its default features.
+#[test]
+fn sim_feature_never_reaches_a_production_build() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    // crates that only test or simulate (never linked into the app) may enable it in a dependency
+    let test_crates = ["hp-netsim", "hp-sim"];
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&root).expect("crates") {
+        let dir = entry.expect("entry").path();
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let Ok(toml) = std::fs::read_to_string(dir.join("Cargo.toml")) else { continue };
+        checked += 1;
+        let mut section = String::new();
+        for line in toml.lines() {
+            let l = line.trim();
+            if l.starts_with('[') {
+                section = l.to_string();
+                continue;
+            }
+            if l.starts_with('#') {
+                continue;
+            }
+            let enables_sim = (l.contains("hp-route") || l.contains("hp-node")) && (l.contains("\"sim\"") || l.contains("/sim"));
+            // a normal dependency of a production crate
+            if section == "[dependencies]" && enables_sim {
+                assert!(test_crates.contains(&name.as_str()), "{name}: a normal dependency enables `sim`: {l}");
+            }
+            // a production crate's default features, or any of its features
+            // (hp-node may define its own opt-in feature `sim`, which forwards to hp-route's)
+            let own_sim = name == "hp-node" && l.starts_with("sim =");
+            if section == "[features]" && !test_crates.contains(&name.as_str()) && !own_sim {
+                assert!(!l.contains("hp-route/sim") && !l.contains("hp-node/sim"), "{name}: a feature enables `sim`: {l}");
+            }
+            // nobody turns `sim` on by default
+            if section == "[features]" && l.starts_with("default") {
+                assert!(!l.contains("sim"), "{name}: `sim` in the default features: {l}");
+            }
+        }
+    }
+    assert!(checked > 10, "the workspace crates were read ({checked})");
+}

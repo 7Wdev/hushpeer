@@ -14,6 +14,10 @@ tap = ["hp-link/tap"]
 crash-points = []
 # Postage minting with the GPU beside the CPU (M4 spec §15.16; `Config::gpu_mint` turns it on).
 gpu-mint = ["dep:hp-mint-gpu"]
+# Simulator and tests only (M4 §15.24): `Config::sim_min_postage` lowers the router's postage floor
+# so a test can inject thousands of junk bundles. Never enabled by a production crate (checked by
+# hp-cli's `sim_feature_never_reaches_a_production_build`).
+sim = ["hp-route/sim"]
 
 [dependencies]
 hp-wire = { workspace = true }

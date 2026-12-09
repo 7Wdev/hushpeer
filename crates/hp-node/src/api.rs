@@ -215,6 +215,9 @@ pub enum Event {
     /// before the contact exists are first messages: queued until the request goes, then sent in
     /// the new session right after it (HLD §5.3). The inviter sees them once it accepts.
     JoinStarted { conv: ConvId },
+    /// HLD §5.3 item 4–6, M4 §6.3: a reusable invite is being flooded and entered protected mode
+    /// (its bundle now asks `min_work` + 3 and is cached again at the anchors). Informational.
+    InviteFlood { invite: i64 },
     /// M4 §6.4: the account of `conv` was blocked (its sessions are gone and this device's
     /// address keys rotate) or unblocked (talking again needs a new invite).
     Blocked { conv: ConvId, blocked: bool },

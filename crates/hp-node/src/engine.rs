@@ -54,6 +54,10 @@ pub struct Config {
     pub internet: Option<InternetConfig>,
     /// Tests only: run like a slower device (see `SimCpu`).
     pub sim_cpu: Option<SimCpu>,
+    /// Simulator and tests only (feature `sim`, M4 §15.24): the router's minimum postage bits for
+    /// message bundles, below `POSTAGE_BITS_MSG`, so a test world can take cheap junk bundles.
+    #[cfg(feature = "sim")]
+    pub sim_min_postage: Option<u8>,
     /// M4 §15.16: mint postage with the GPU beside the CPU, where the build has `hp-mint-gpu`
     /// (feature `gpu-mint`) and the device has a GPU that passes its check. `hp-api` sets it from
     /// `NodeOptions::gpu_mint`; tests leave it off, so that they do not depend on the machine's
@@ -112,7 +116,7 @@ pub enum CrashAt {
 
 impl Config {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, mobile: false, discovery: true, bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), peers: Vec::new(), rotation: hp_wire::consts::NODE_KEY_ROTATION_LAN, lan: None, port: 0, label: String::new(), internet: None, sim_cpu: None, gpu_mint: false, #[cfg(feature = "crash-points")] crash: None }
+        Self { dir, mobile: false, discovery: true, bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), peers: Vec::new(), rotation: hp_wire::consts::NODE_KEY_ROTATION_LAN, lan: None, port: 0, label: String::new(), internet: None, sim_cpu: None, gpu_mint: false, #[cfg(feature = "sim")] sim_min_postage: None, #[cfg(feature = "crash-points")] crash: None }
     }
 }
 
@@ -563,7 +567,13 @@ impl Engine {
             }
         };
         let aks = account::own_aks(&store, &account).map_err(|e| format!("aks: {e:?}"))?;
-        let mut router = Router::new(RouteParams::production(), self.plat.clock.now_ms());
+        let params = RouteParams::production();
+        #[cfg(feature = "sim")]
+        let params = match self.cfg.sim_min_postage {
+            Some(b) => params.with_min_postage(b, b.min(hp_wire::consts::POSTAGE_BITS_SYMBOL)),
+            None => params,
+        };
+        let mut router = Router::new(params, self.plat.clock.now_ms());
         router.step(RIn::SetSources { own: TagSource { tag_key: SecretBytes::from_array(*aks.tag_key.expose_secret()), device_id: account.device.device_id }, duties: Vec::new() }, self.plat.clock.now_ms(), &mut *self.plat.rng);
         // the persisted relay store back into the router (M3 spec §5.2)
         let now = self.plat.clock.now_ms();
@@ -1161,11 +1171,23 @@ impl Engine {
     fn tick(&mut self, now: u64) {
         self.policy(false);
         // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
-        let (mut rotated, mut new_epoch) = (false, false);
+        let (mut rotated, mut new_epoch, mut flood_changed) = (false, false, false);
         if let Some(live) = self.live.as_mut() {
             if now >= live.rotation_checked_ms.saturating_add(ROTATION_CHECK_MS) {
                 live.rotation_checked_ms = now;
                 rotated = live.rotate_keys(now, &mut *self.plat.rng);
+                // M4 §6.3: the flood detectors' time (protected mode is entered on a burst and left
+                // after 72 quiet hours); a changed min_work resealed a bundle, cached again below
+                let works = |s: &hp_store::Store| -> Vec<(i64, i64)> { s.conn().prepare("SELECT invite_id, min_work FROM invite WHERE state IN (1, 2) ORDER BY invite_id").and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect())).unwrap_or_default() };
+                let before = works(&live.store);
+                if let Ok(evs) = account::flood_tick(&mut live.store, &live.account, now, &mut *self.plat.rng) {
+                    for e in evs {
+                        if let account::IdentityEvent::InviteFlood { invite_id } = e {
+                            let _ = self.ev.send(Event::InviteFlood { invite: invite_id });
+                        }
+                    }
+                }
+                flood_changed = works(&live.store) != before;
                 // M4 §6.3: requests to re-send are rebuilt off the engine thread (the work)
                 let threads = live.mint_threads;
                 for r in live.due_resends(now) {
@@ -1182,7 +1204,7 @@ impl Engine {
         }
         if rotated {
             self.after_key_rotation();
-        } else if new_epoch {
+        } else if new_epoch || flood_changed {
             self.refresh_extra_tags();
         }
         let Some(live) = self.live.as_mut() else { return };
@@ -2816,10 +2838,19 @@ impl Live {
                         let _ = ack;
                         false
                     }
-                    Ok((RequestOutcome::Stored { request_id, .. }, _)) => {
+                    Ok((RequestOutcome::Stored { request_id, .. }, flood)) => {
                         let name: String = self.store.conn().query_row("SELECT display_name FROM request WHERE request_id = ?1", [&request_id[..]], |r| r.get(0)).unwrap_or_default();
                         let _ = ev.send(Event::ContactRequest { id: api::RequestId(request_id), display_name: name });
-                        false
+                        // M4 §6.3: this request tipped the invite into protected mode, which resealed
+                        // its bundle (min_work + 3): tell the app, and cache the new bundle (refresh)
+                        match flood {
+                            Some(account::IdentityEvent::InviteFlood { invite_id }) => {
+                                trace(format_args!("invite flood: protected mode"));
+                                let _ = ev.send(Event::InviteFlood { invite: invite_id });
+                                true
+                            }
+                            _ => false,
+                        }
                     }
                     _ => false,
                 }
