@@ -4,7 +4,7 @@
 Finds what must never be committed: public IP addresses, paths from someone's machine that
 name a user, and private key blocks. In documentation (Markdown, and anything under docs/) it
 also finds concrete private host addresses: RFC 1918, the carrier-grade NAT range 100.64.0.0/10,
-and link-local (orch, 2026-12-09). Range forms (`10.0.0.0/8`, a network address ending in `.0`)
+and link-local (orch, 2026-12-09); commit messages are checked for these too. Range forms (`10.0.0.0/8`, a network address ending in `.0`)
 and code, where such addresses are test fixtures, are not flagged. It cannot know every secret (a knock secret, an invite
 link, a key in another format); the rule in CLAUDE.md covers those.
 
@@ -94,10 +94,11 @@ def private_findings(line):
     return out
 
 
-def line_findings(line, path=None):
+def line_findings(line, path=None, private=False):
     if ALLOW_MARK in line:
         return []
-    out = private_findings(line) if path is not None and is_doc(path) else []
+    # private host addresses: in documentation, and in commit messages (`private`)
+    out = private_findings(line) if private or (path is not None and is_doc(path)) else []
     for m in IPV4.finditer(line):
         s = m.group(1)
         try:
@@ -178,7 +179,7 @@ def check_message(text, where, show):
     count = 0
     for i, line in enumerate(text.splitlines(), 1):
         if not line.startswith("#"):
-            count += report(f"{where}:{i}", line_findings(line), show)
+            count += report(f"{where}:{i}", line_findings(line, private=True), show)
     return count
 
 
@@ -213,7 +214,7 @@ def main(argv):
         print(__doc__)
         return 2
     if count:
-        print(f"\nprivacy-check: {count} finding(s). Replace addresses (public, and in documentation also private, "
+        print(f"\nprivacy-check: {count} finding(s). Replace addresses (public, and in documentation and commit messages also private, "
               "carrier-grade NAT and link-local hosts) with x.x.x.x or a documentation range "
               "(192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32), user names with <user>. "
               f"A line that must keep a public address takes the marker '{ALLOW_MARK}'.")
