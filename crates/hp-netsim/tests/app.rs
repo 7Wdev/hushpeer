@@ -723,7 +723,9 @@ fn invite_open_delay(i: usize) -> Duration {
 /// pair per run, both behind port-restricted cone NATs, no relay: the single-use invite's knock.
 /// Times run from opening the link, which happens `invite_open_delay` after its creation.
 /// `HP_SIM_INVITER_NAT=open` puts the inviter behind a full-cone NAT instead, reachable from
-/// anywhere as through a router's port mapping (friend run 2, §15.26).
+/// anywhere as through a router's port mapping (friend run 2, §15.26). `HP_SIM_RELAY=1` adds a
+/// public relay, at which both anchor before the invite is created (lever 1 of §15.26: what the
+/// anchors' paths do for a first contact today).
 #[test]
 #[ignore]
 fn latency_first_contact_through_a_single_use_invite() {
@@ -739,15 +741,28 @@ fn latency_first_contact_through_a_single_use_invite() {
         let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 52));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _g = rt.enter();
+        let relay = std::env::var("HP_SIM_RELAY").is_ok_and(|v| v == "1");
+        let mut r = relay.then(|| App::start(&format!("lfc-relay{i}"), &world, &store, world.add_host(Ipv4Addr::new(203, 0, 113, 211), None), true, 9));
         let mut a = App::start(&format!("lfc-a{i}"), &world, &store, ha, false, 1);
         let mut b = App::start(&format!("lfc-b{i}"), &world, &store, hb, false, 2);
-        accounts(&mut [&mut a, &mut b], &["A", "B"]);
+        match r.as_mut() {
+            Some(r) => accounts(&mut [r, &mut a, &mut b], &["R", "A", "B"]),
+            None => accounts(&mut [&mut a, &mut b], &["A", "B"]),
+        }
+        if relay {
+            for n in [&mut a, &mut b] {
+                n.wait(120, "anchored", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok: ") && !stage.starts_with("Registered { ok: 0")).then_some(()));
+            }
+        }
         a.tx.send(Command::CreateInvite { reusable: false });
         let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
         let opened = Instant::now() + invite_open_delay(i);
         while Instant::now() < opened {
             while a.rx.recv_timeout(Duration::from_millis(5)).is_some() {}
             while b.rx.recv_timeout(Duration::from_millis(5)).is_some() {}
+            if let Some(r) = r.as_mut() {
+                while r.rx.recv_timeout(Duration::from_millis(1)).is_some() {}
+            }
         }
         b.log.clear();
         let t = Instant::now();
@@ -771,6 +786,9 @@ fn latency_first_contact_through_a_single_use_invite() {
                     rb = Some(now);
                 }
                 b.log.push(e);
+            }
+            if let Some(r) = r.as_mut() {
+                while r.rx.recv_timeout(Duration::from_millis(1)).is_some() {}
             }
             while let Some(e) = a.rx.recv_timeout(Duration::from_millis(5)) {
                 if ca.is_none() && matches!(e, Event::ContactAdded { .. }) {
@@ -799,14 +817,16 @@ fn latency_first_contact_through_a_single_use_invite() {
 
 /// Diagnostic for the latency pass: first contacts through a single-use invite, opened as in
 /// `latency_first_contact_through_a_single_use_invite`, with the timeline of both sides' events
-/// printed for each run slower than 4.5 s at the joiner.
+/// printed for each run slower than 4.5 s at the joiner, or for every run with
+/// `HP_SIM_TIMELINE_ALL`. `HP_SIM_INVITER_NAT=open` as in that test.
 #[test]
 #[ignore]
 fn latency_first_contact_timeline() {
     for i in 0..8 {
         let world = World::new();
         let store = SimDhtStore::new(&world);
-        let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 63));
+        let fa = if std::env::var("HP_SIM_INVITER_NAT").is_ok_and(|v| v == "open") { Filtering::EndpointIndependent } else { Filtering::AddressPortDependent };
+        let ha = behind(&world, Mapping::EndpointIndependent, fa, Ipv4Addr::new(192, 0, 2, 63));
         let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 64));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _g = rt.enter();
@@ -841,7 +861,7 @@ fn latency_first_contact_timeline() {
             }
         }
         eprintln!("[fct] run {i}: contact at B {at_b:?} s, at A {at_a:?} s");
-        if at_b.is_none_or(|x| x > 4.5) {
+        if std::env::var("HP_SIM_TIMELINE_ALL").is_ok() || at_b.is_none_or(|x| x > 4.5) {
             for (at, who, s) in tl.iter().filter(|(_, _, s)| !s.starts_with("TagPeers") && !s.starts_with("Stats") && !s.starts_with("Alive") && !s.starts_with("KnockPolled") && !s.starts_with("InvitePolled")) {
                 eprintln!("[fct]   {at:6.2} s {who} {s}");
             }
