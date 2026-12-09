@@ -1229,6 +1229,8 @@ impl Engine {
         // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
         let (mut rotated, mut new_epoch, mut flood_changed) = (false, false, false);
         if let Some(live) = self.live.as_mut() {
+            // M4 §15.21: first messages still queued go as soon as they can
+            live.flush_join_queues(now, &mut *self.plat.rng);
             if now >= live.rotation_checked_ms.saturating_add(ROTATION_CHECK_MS) {
                 live.rotation_checked_ms = now;
                 rotated = live.rotate_keys(now, &mut *self.plat.rng);
@@ -1580,16 +1582,19 @@ impl Engine {
                     if text.is_empty() {
                         return err(&self.ev, Some(id), ErrorKind::Invalid, "empty text");
                     }
+                    // always queued, then flushed if the join is far enough (the race found by
+                    // the friend's AI, 2026-12-09: the bundle can open through the router about
+                    // 0.1 s after `OpenInvite`, so this may come just before or just after the
+                    // join's state advances; a message sent directly was lost when it could not go)
                     match live.joining_inviter(&conv.0) {
-                        Some((inviter, state)) if state >= 2 => {
-                            if !live.send_first(&inviter, ctype::TEXT, text.into_bytes(), now, rng) {
-                                err(&self.ev, Some(id), ErrorKind::Storage, "first message");
-                            }
-                        }
-                        Some((inviter, _)) => {
+                        Some((inviter, state)) => {
                             let r = live.store.transaction(|tx, _| Ok(tx.execute("INSERT INTO join_queue (inviter_account, content_type, payload, created_ms) VALUES (?1, ?2, ?3, ?4)", params![&inviter[..], i64::from(ctype::TEXT), text.as_bytes(), now as i64])?));
                             if r.is_err() {
-                                err(&self.ev, Some(id), ErrorKind::Storage, "join queue");
+                                return err(&self.ev, Some(id), ErrorKind::Storage, "join queue");
+                            }
+                            trace(format_args!("first message queued (join state {state})"));
+                            if state >= 2 {
+                                live.flush_join_queue(&inviter, now, rng);
                             }
                         }
                         None => err(&self.ev, Some(id), ErrorKind::NotFound, "conversation"),
@@ -2979,6 +2984,8 @@ impl Live {
                 if st == Some(2) {
                     let _ = self.store.transaction(|tx, _| Ok(tx.execute("UPDATE joining SET state = 3 WHERE inviter_account = ?1", [&acc[..]])?));
                     self.send_identity(&acc, now, rng);
+                    // the first messages still queued go at every advance of the join
+                    self.flush_join_queue(&acc, now, rng);
                     return true;
                 }
                 false
@@ -3008,6 +3015,8 @@ impl Live {
                                 tx.execute("UPDATE joining SET state = 4 WHERE inviter_account = ?1", [&peer[..]])?;
                                 Ok(())
                             });
+                            // the join is done: anything still queued goes now
+                            self.flush_join_queue(&peer, now, rng);
                         }
                     }
                     _ => {}
@@ -3026,14 +3035,37 @@ impl Live {
         rows.into_iter().find_map(|(a, s)| <[u8; 32]>::try_from(a.as_slice()).ok().filter(|a| conv_of(a) == *conv).map(|a| (a, s)))
     }
 
-    /// M4 §15.21: sends the first messages queued for `inviter` in the session the request just
-    /// made, in order, and empties the queue.
+    /// M4 §15.21: sends the first messages queued for `inviter` in the session the request made,
+    /// in order. A message leaves the queue only once it is sent; the first that cannot go yet
+    /// stops the flush (the order is kept), and the next advance of the join, or the tick, tries
+    /// again. Called at every advance of the join, after a `SendText` once the request is out, and
+    /// on the tick.
     fn flush_join_queue(&mut self, inviter: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
         let rows: Vec<(i64, i64, Vec<u8>)> = self.store.conn().prepare("SELECT seq, content_type, payload FROM join_queue WHERE inviter_account = ?1 ORDER BY seq").and_then(|mut st| st.query_map([&inviter[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect())).unwrap_or_default();
         for (seq, ct, payload) in rows {
             let Ok(ct) = u8::try_from(ct) else { continue };
-            if self.send_first(inviter, ct, payload, now, rng) {
-                let _ = self.store.transaction(|tx, _| Ok(tx.execute("DELETE FROM join_queue WHERE seq = ?1", [seq])?));
+            if !self.send_first(inviter, ct, payload, now, rng) {
+                trace(format_args!("first message kept queued: it cannot go yet"));
+                return;
+            }
+            let _ = self.store.transaction(|tx, _| Ok(tx.execute("DELETE FROM join_queue WHERE seq = ?1", [seq])?));
+            trace(format_args!("first message sent from the queue"));
+        }
+    }
+
+    /// M4 §15.21: flushes the queue of every join whose request is out (state 2 or later, or a
+    /// contact already), on the tick: a queued message never waits for an advance that already
+    /// happened (or happened before a restart).
+    fn flush_join_queues(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let accs: Vec<Vec<u8>> = self
+            .store
+            .conn()
+            .prepare("SELECT DISTINCT q.inviter_account FROM join_queue q LEFT JOIN joining j ON j.inviter_account = q.inviter_account WHERE j.state IS NULL OR j.state >= 2")
+            .and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        for a in accs {
+            if let Ok(a) = <[u8; 32]>::try_from(a.as_slice()) {
+                self.flush_join_queue(&a, now, rng);
             }
         }
     }
@@ -3042,9 +3074,17 @@ impl Live {
     /// inviter's `contact_route` tag (the invite tag, set when the request went), as the request's
     /// are: the inviter is not yet a contact here, so `address` knows no tag for it, and the rows
     /// would wait unbuilt until the identity exchange. Returns whether it was sent.
+    ///
+    /// It goes only when it can really leave: a route tag, and a session with the inviter's
+    /// device known. Otherwise `send_content` would store the message as sent with no envelope
+    /// (`NoSession`), and it would be lost.
     fn send_first(&mut self, inviter: &[u8; 32], ct: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> bool {
         let tag: Option<[u8; 8]> = self.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&inviter[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
         let Some(tag) = tag else { return false };
+        let known = self.dev.known.iter().any(|k| &k.account == inviter && self.dev.sessions.iter().any(|s| &s.peer_account == inviter && s.peer_device == k.device_id));
+        if !known {
+            return false;
+        }
         let first = self.out.len();
         if self.send_obj(inviter, ct, payload, now, rng).is_none() {
             return false;
