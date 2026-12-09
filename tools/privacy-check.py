@@ -2,7 +2,10 @@
 """Privacy check for this public repository (owner request, 2026-12-08).
 
 Finds what must never be committed: public IP addresses, paths from someone's machine that
-name a user, and private key blocks. It cannot know every secret (a knock secret, an invite
+name a user, and private key blocks. In documentation (Markdown, and anything under docs/) it
+also finds concrete private host addresses: RFC 1918, the carrier-grade NAT range 100.64.0.0/10,
+and link-local (orch, 2026-12-09). Range forms (`10.0.0.0/8`, a network address ending in `.0`)
+and code, where such addresses are test fixtures, are not flagged. It cannot know every secret (a knock secret, an invite
 link, a key in another format); the rule in CLAUDE.md covers those.
 
 Findings never print the value, only where it is, so CI logs of this public repository do
@@ -14,7 +17,7 @@ not repeat it. Run with --show on your own machine to see the values.
     python tools/privacy-check.py --log A..B         commit messages and added lines in a range
 
 A line that must keep a public address (a well-known resolver, a boundary case in a test)
-carries the marker `privacy-check: allow`. Exit status 1 when anything is found.
+carries the marker `privacy-check: allow` (in Markdown, an HTML comment). Exit status 1 when anything is found.
 """
 
 import ipaddress
@@ -46,12 +49,55 @@ PLACEHOLDER_USERS = {
     "$user", "%username%", "$env:username", "${user}", "{user}", "...", "\u2026", "x", "xxx",
 }
 PRIVATE_KEY = re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----")
+# Private host addresses that identify a home network, flagged in documentation only.
+PRIVATE4 = [ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16")]
+LINK_LOCAL6 = ipaddress.IPv6Network("fe80::/10")
+# A link-local IPv6 host: fe80:: and an interface part, with an optional zone (%eth0).
+IPV6_LL = re.compile(r"(?<![\w:.])([fF][eE][89aAbB][0-9A-Fa-f]::?[0-9A-Fa-f:]*[0-9A-Fa-f])(?:%[\w.-]+)?(?![\w:])")
+DOC_SUFFIXES = (".md", ".markdown")
+DOC_PREFIXES = ("docs/",)
 
 
-def line_findings(line):
+def is_doc(path):
+    path = path.replace("\\", "/")
+    return path.lower().endswith(DOC_SUFFIXES) or path.startswith(DOC_PREFIXES)
+
+
+def range_form(line, end):
+    """Whether the address ending at `end` is written as a range (`/8`, `/24`, ...)."""
+    return re.match(r"/\d", line[end:end + 2]) is not None
+
+
+def private_findings(line):
+    """Concrete private, carrier-grade NAT and link-local host addresses (documentation only)."""
     if ALLOW_MARK in line:
         return []
     out = []
+    for m in IPV4.finditer(line):
+        s = m.group(1)
+        try:
+            ip = ipaddress.IPv4Address(s)
+        except ValueError:
+            continue
+        if line[: m.start(1)].lower().endswith(VERSION_WORDS) or range_form(line, m.end(1)) or s.endswith(".0"):
+            continue
+        if any(ip in n for n in PRIVATE4):
+            out.append(("private host address", m.start(1), s))
+    for m in IPV6_LL.finditer(line):
+        s = m.group(1)
+        try:
+            ip = ipaddress.IPv6Address(s)
+        except ValueError:
+            continue
+        if ip in LINK_LOCAL6 and not range_form(line, m.end(0)):
+            out.append(("link-local host address", m.start(1), s))
+    return out
+
+
+def line_findings(line, path=None):
+    if ALLOW_MARK in line:
+        return []
+    out = private_findings(line) if path is not None and is_doc(path) else []
     for m in IPV4.finditer(line):
         s = m.group(1)
         try:
@@ -124,7 +170,7 @@ def check_diff(diff_bytes, show, label=""):
     diff = text_of(diff_bytes) or ""
     for path, n, text in scan_added_lines(diff):
         if not skipped(path):
-            count += report(f"{label}{path}:{n}", line_findings(text), show)
+            count += report(f"{label}{path}:{n}", line_findings(text, path), show)
     return count
 
 
@@ -157,7 +203,7 @@ def main(argv):
             if text is None:
                 continue
             for i, line in enumerate(text.splitlines(), 1):
-                count += report(f"{path}:{i}", line_findings(line), show)
+                count += report(f"{path}:{i}", line_findings(line, path), show)
     elif args[:1] == ["--log"] and len(args) == 2:
         for sha in git("rev-list", args[1]).decode().split():
             msg = git("log", "-1", "--format=%B", sha).decode("utf-8", errors="replace")
@@ -167,7 +213,8 @@ def main(argv):
         print(__doc__)
         return 2
     if count:
-        print(f"\nprivacy-check: {count} finding(s). Replace addresses with x.x.x.x or a documentation range "
+        print(f"\nprivacy-check: {count} finding(s). Replace addresses (public, and in documentation also private, "
+              "carrier-grade NAT and link-local hosts) with x.x.x.x or a documentation range "
               "(192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32), user names with <user>. "
               f"A line that must keep a public address takes the marker '{ALLOW_MARK}'.")
         return 1

@@ -718,7 +718,7 @@ No GPUI type enters `hp-*`, and no `hp-*` type other than `hp-api`'s enters the 
 
 - **Fetcher refusals** (with a fake `Net` that resolves names to chosen addresses and connects "public" addresses to a local test TLS server whose certificate the test trusts):
   - `http://` refused;
-  - direct targets refused: `https://127.0.0.1/`, `https://[::1]/`, `https://169.254.1.1/`, `https://10.0.0.5/`, `https://[fd00::1]/`, `https://[::ffff:127.0.0.1]/`;
+  - direct targets refused: `https://127.0.0.1/`, `https://[::1]/`, `https://169.254.1.1/`, `https://10.0.0.5/`, `https://[fd00::1]/`, `https://[::ffff:127.0.0.1]/`; <!-- privacy-check: allow (test cases of the preview's address filter, not hosts) -->
   - a name resolving to a private address refused, and so is a name resolving to a mix of public and private;
   - a public name that redirects (302) to a private one: refused at the redirect;
   - a redirect chain of 6: refused;
