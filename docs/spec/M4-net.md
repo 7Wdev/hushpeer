@@ -1717,3 +1717,39 @@ Three points of the stand-in review (`docs/reviews/M4-stand-in-review.md`, findi
 - Expected: with the inviter reachable, the joiner learns its address after about 0.25–0.55 s instead of about 5 s, and first contact comes in about 1.0–1.5 s.
 - With neither side reachable (a hole punch needed), the inviter learns the joiner's address only once the joiner's announce has landed (3.0 s median), plus its poll wait (0–3 s, `KNOCK_POLL_FAST`). That case stays at about 5 s. **Orch:** the better route is a punch request through the inviter's anchor, which the joiner reaches anyway to fetch the bundle, so no DHT is on the path. It is measured after (a) and (b). `KNOCK_POLL_FAST` stays with the owners.
 
+
+### 15.27 The DHT node cache of §3.1, built late (2026-12-09; implementor, asked by orch)
+
+§3.1's node cache had not been built: every start bootstrapped the DHT from the public hosts. It was found while explaining the 6.2 s re-link of friend test Phase 2.
+
+**Built as §3.1 says, with one addition:**
+- Migration 5 adds `net_nodes`: `addr` is 6 bytes (IPv4 and port), and `seen_ms`. It holds at most 64 rows (`hp_net::dht::NODE_CACHE_MAX`).
+- At start-up the engine reads the cache and passes it to the internet node (`NetConfig::cached_nodes`), which adds it to the bootstrap list with `extra_bootstrap`.
+  - The public hosts stay in the list.
+  - A node configured with no bootstrap at all (`bootstrap: Some([])`) gets no cached nodes either.
+  - The invite link's nodes (§3.1 item 2) are still not built: invite links carry no DHT nodes.
+- The node sends the routing table's nodes (`NetEvent::NodesCached`), and the engine replaces the table with them in one transaction.
+  - It sends them every hour, as §3.1 says, **and also once at start-up, as soon as the bootstrap is done.** Without that, a session shorter than an hour (the friend test's, one minute) would never leave a warm cache.
+- `NetEvent::Ready` now also reports `cached`, the number of cache entries the start was given.
+- The addresses are public DHT nodes, never contacts. They are kept under SQLCipher like the rest of the main database. `NodeCache`'s `Debug` prints only the count, so no trace or `NetStage` event carries an address.
+- Tests:
+  - `hp-net` unit tests: the row encoding, and that only IPv4, unique, ≤ 64 nodes are cached;
+  - `hp-netsim` `tests/node_cache.rs`: a full engine saves the routing table's nodes, and its next start is given them (`Ready { cached: 2 }`).
+  - The simulator's DHT has no routing table; the `DhtApi::nodes` default is empty.
+
+**Live, on the owner's PC** (two `hp-cli run --internet --no-discovery` pairs on this PC, the build before and after; the joiner of each restarted 6 times, alternating):
+
+| | DHT bootstrap, median (range) | Link after the restart, median (range) |
+|---|---|---|
+| No cache (before) | 3.18 s (2.29–4.99) | 6.02 s (4.25–6.97) |
+| With the cache (64 nodes) | 2.22 s (2.19–3.59) | 4.46 s (3.91–5.61) |
+
+- The cache saves about 1 s of bootstrap and about 1.5 s of re-link. It does not reach the re-link target (p50 ≤ 1 s).
+- **Where the remaining 4.5 s goes** (stage times of the same runs):
+  1. About 0.15 s of engine start-up.
+  2. About 2.2 s of bootstrap even with the cache. `n0-mainline`'s `bootstrapped()` waits for a complete `find_node` on the node's own (new) id, not for the first answer; §3.1 defines the bootstrap as done when the routing table is non-empty.
+  3. 1.5–2.2 s for the presence lookup, which starts right after: the routing table is still thin then (the warm-table median of §13 is 268 ms).
+  4. 1–2 ms for the dial (IPv6, both nodes on one PC).
+- **Levers not built (for orch):**
+  - Start lookups and dials when the routing table is non-empty, as §3.1 defines the bootstrap, instead of waiting for the full self-lookup.
+  - At start-up, dial each contact's last known endpoint and `node_key` from the previous session, before any DHT step. The contact that did not restart still has the same key and address.

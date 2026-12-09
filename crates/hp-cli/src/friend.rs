@@ -20,12 +20,16 @@ use std::time::{Duration, Instant};
 use hp_api::{Command, ConvId, Event, InternetConfig, NodeOptions};
 use serde_json::{json, Value};
 
-const VERSION: u32 = 1;
+// 2: stage times (`stage_ms`, `bootstrap_ms`, `lookup_ms`, `dial_ms`), the node cache's `cached_nodes`,
+// and case 3's round trips measured while sending (M4 report, "Real internet")
+const VERSION: u32 = 2;
 
 struct Node {
     tx: hp_api::CommandSender,
     rx: hp_api::EventReceiver,
-    stages: Vec<String>,
+    /// `NetStage` events, each with when it arrived (ms since this node was started).
+    stages: Vec<(u64, String)>,
+    t0: Instant,
 }
 
 fn passphrase() -> String {
@@ -50,7 +54,7 @@ fn start(dir: &Path, pass: &str, portmap: bool) -> Result<Node, String> {
     let (tx, rx) = hp_api::start(opts).map_err(|e| format!("start: {e:?}"))?;
     // hp-cli counts as an app in the foreground (owner decision: fast knock polls)
     tx.send(Command::Foreground(true));
-    Ok(Node { tx, rx, stages: Vec::new() })
+    Ok(Node { tx, rx, stages: Vec::new(), t0: Instant::now() })
 }
 
 impl Node {
@@ -58,7 +62,7 @@ impl Node {
     fn next(&mut self, d: Duration) -> Option<Event> {
         let e = self.rx.recv_timeout(d)?;
         if let Event::NetStage { stage } = &e {
-            self.stages.push(stage.clone());
+            self.stages.push((self.t0.elapsed().as_millis() as u64, stage.clone()));
         }
         Some(e)
     }
@@ -85,12 +89,34 @@ impl Node {
     }
 }
 
-/// Tier counts and stage outcomes from the node's `NetStage` events (no addresses in them).
-fn summary(stages: &[String]) -> Value {
+/// The number after `key` in a stage's `Debug` text (`"Ready { bootstrap_ms: 312, cached: 64 }"`).
+fn field(s: &str, key: &str) -> Option<u64> {
+    let rest = s.split(key).nth(1)?;
+    rest.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// Tier counts, stage outcomes and stage times from the node's `NetStage` events (no addresses
+/// in them).
+///
+/// Stage times: `bootstrap_ms` is the DHT bootstrap as the node measured it; `lookup_ms` and
+/// `dial_ms` the first presence lookup that found the contact and the first dial that linked;
+/// `stage_ms` when each of those first arrived, in ms since this node was started (engine
+/// start-up, store opening and account loading included).
+fn summary(stages: &[(u64, String)]) -> Value {
     let mut dialed: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     let mut fast_ms: BTreeMap<String, u64> = BTreeMap::new();
-    let count = |k: &str| stages.iter().filter(|s| s.starts_with(k)).count();
-    for s in stages {
+    let count = |k: &str| stages.iter().filter(|(_, s)| s.starts_with(k)).count();
+    let first = |k: &str| stages.iter().find(|(_, s)| s.starts_with(k));
+    let ready = first("Ready {");
+    let looked = first("Looked { found: true");
+    let dial_ok = stages.iter().find(|(_, s)| s.starts_with("Dialed {") && s.contains("ok: true"));
+    let mut at = serde_json::Map::new();
+    for (name, e) in [("ready", ready), ("reflexive", first("Reflexive")), ("published", first("Published { ok: true")), ("lookup_found", looked), ("dial_ok", dial_ok), ("accepted", first("Accepted")), ("contact_linked", first("ContactLinked"))] {
+        if let Some((t, _)) = e {
+            at.insert(name.into(), json!(t));
+        }
+    }
+    for (_, s) in stages {
         if let Some(rest) = s.strip_prefix("Dialed { tier: ") {
             let tier = rest.split(',').next().unwrap_or("?").to_string();
             let ok = rest.contains("ok: true");
@@ -121,6 +147,11 @@ fn summary(stages: &[String]) -> Value {
         "punching": count("Punching"),
         "network_changes": count("NetworkChanged"),
         "timeouts": count("TimedOut"),
+        "bootstrap_ms": ready.and_then(|(_, s)| field(s, "bootstrap_ms:")),
+        "cached_nodes": ready.and_then(|(_, s)| field(s, "cached:")),
+        "lookup_ms": looked.and_then(|(_, s)| field(s, "ms:")),
+        "dial_ms": dial_ok.and_then(|(_, s)| field(s, "ms:")),
+        "stage_ms": at,
     })
 }
 
@@ -347,20 +378,29 @@ pub fn friend(dir: PathBuf, link_file: PathBuf, out: PathBuf, n: u32) {
     let mut rtt2 = Vec::new();
     if linked.is_some() {
         let mut at = BTreeMap::new();
-        for k in 0..10u32 {
-            at.insert(k, Instant::now());
-            node.send_text(conv, format!("r {k}"));
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        let end = Instant::now() + Duration::from_secs(120);
-        while Instant::now() < end && rtt2.len() < 10 {
-            if let Some(Event::MessageReceived { conv: c, item }) = node.next(Duration::from_millis(100))
+        // echoes are read while sending (before, the loop slept 500 ms per message and read
+        // nothing, so each echo was timed up to 5 s late: the 3 s "round trips" of the
+        // 2026-12-09 run)
+        let take = |node: &mut Node, d: Duration, at: &mut BTreeMap<u32, Instant>, rtt2: &mut Vec<f64>| {
+            if let Some(Event::MessageReceived { conv: c, item }) = node.next(d)
                 && c == conv
                 && let ["echo", "r", x] = item.text.split(' ').collect::<Vec<_>>().as_slice()
                 && let Some(s) = x.parse::<u32>().ok().and_then(|k| at.remove(&k))
             {
                 rtt2.push(s.elapsed().as_secs_f64() * 1000.0);
             }
+        };
+        for k in 0..10u32 {
+            at.insert(k, Instant::now());
+            node.send_text(conv, format!("r {k}"));
+            let next = Instant::now() + Duration::from_millis(500);
+            while let Some(left) = next.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+                take(&mut node, left.min(Duration::from_millis(50)), &mut at, &mut rtt2);
+            }
+        }
+        let end = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < end && rtt2.len() < 10 {
+            take(&mut node, Duration::from_millis(100), &mut at, &mut rtt2);
         }
     }
     res.insert("relink".into(), json!({
@@ -368,6 +408,7 @@ pub fn friend(dir: PathBuf, link_file: PathBuf, out: PathBuf, n: u32) {
         "ms_after_restart": relink_ms,
         "round_trips": rtt2.len(),
         "round_trip_ms_p50": pct(&mut rtt2, 0.5),
+        "round_trip_ms_max": pct(&mut rtt2, 1.0),
     }));
     res.insert("net_phase2".into(), summary(&node.stages));
     node.stop();

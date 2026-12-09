@@ -323,6 +323,28 @@ fn direct_link_now(bound: &BTreeMap<u64, [u8; 32]>, acc: &[u8; 32], link: u64) -
     bound.iter().find(|(_, a)| *a == acc).map_or(link, |(l, _)| *l)
 }
 
+/// M4 §3.1: the DHT node cache (`net_nodes`), as the last session left it; a damaged row is
+/// skipped.
+fn load_node_cache(store: &Store) -> hp_net::dht::NodeCache {
+    let Ok(mut st) = store.conn().prepare("SELECT addr FROM net_nodes ORDER BY seen_ms DESC, addr LIMIT ?1") else { return hp_net::dht::NodeCache::default() };
+    let rows: Vec<Vec<u8>> = st.query_map([hp_net::dht::NODE_CACHE_MAX as i64], |r| r.get(0)).map(|it| it.flatten().collect()).unwrap_or_default();
+    hp_net::dht::NodeCache(rows.iter().filter_map(|b| hp_net::dht::NodeCache::decode(b)).collect())
+}
+
+/// M4 §3.1: replaces the node cache with `n` (at most `NODE_CACHE_MAX` rows), in one transaction.
+fn save_node_cache(store: &mut Store, n: &hp_net::dht::NodeCache, now: u64) {
+    let r = store.transaction(|tx, _| {
+        tx.execute("DELETE FROM net_nodes", [])?;
+        for a in n.0.iter().take(hp_net::dht::NODE_CACHE_MAX) {
+            tx.execute("INSERT OR IGNORE INTO net_nodes (addr, seen_ms) VALUES (?1, ?2)", params![&hp_net::dht::NodeCache::encode(a)[..], now as i64])?;
+        }
+        Ok(())
+    });
+    if let Err(e) = r {
+        trace(format_args!("node cache: not saved: {e:?}"));
+    }
+}
+
 /// Contact → one of its bound links, as the build jobs see it.
 type BoundShare = Arc<std::sync::Mutex<BTreeMap<[u8; 32], u64>>>;
 
@@ -726,6 +748,8 @@ impl Engine {
                         }
                     });
                     if let Some(ic) = self.cfg.internet.clone() {
+                        // M4 §3.1: the DHT nodes cached by the last session
+                        let cached = self.live.as_ref().map(|l| load_node_cache(&l.store)).unwrap_or_default();
                         // M4: the internet node attaches its links to the same manager
                         let links = h.clone();
                         let me = self.me.clone();
@@ -735,6 +759,7 @@ impl Engine {
                             let mut cfg = hp_net::node::NetConfig { portmap: ic.portmap, bootstrap: ic.bootstrap, port: ic.port, advertise: ic.advertise, ..hp_net::node::NetConfig::new(ic.portmap) };
                             cfg.relay = ic.relay;
                             cfg.anchors = !ic.no_anchors;
+                            cfg.cached_nodes = cached;
                             if let Some(b) = ic.pow_bits {
                                 cfg.pow_bits = b;
                             }
@@ -1044,6 +1069,12 @@ impl Engine {
                 {
                     let outs = live.router.step(RIn::DropTags(t.0.clone()), now, &mut *self.plat.rng);
                     live.handle_router(outs, now, &mut *self.plat.rng);
+                }
+                // M4 §3.1: the node cache is replaced by the routing table's current nodes
+                if let hp_net::node::NetEvent::NodesCached(n) = &e
+                    && let Some(live) = self.live.as_mut()
+                {
+                    save_node_cache(&mut live.store, n, now);
                 }
                 // M4 §6.2 (joiner): a bundle fetched from an anchor opens like one from the router
                 if let hp_net::node::NetEvent::InviteBundle(s) = &e

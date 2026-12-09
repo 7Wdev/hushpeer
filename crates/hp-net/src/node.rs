@@ -138,12 +138,15 @@ pub struct NetConfig {
     /// Look for anchors (production: always). Tests switch it off to make a node that is linked
     /// to no relay (a sender that must use the tag directory).
     pub anchors: bool,
+    /// Spec §3.1: DHT nodes cached from the last session (`net_nodes`), tried at bootstrap
+    /// besides the public hosts.
+    pub cached_nodes: crate::dht::NodeCache,
 }
 
 impl NetConfig {
     /// Production defaults: no fixed port, the public DHT, no test overrides.
     pub fn new(portmap: bool) -> Self {
-        Self { portmap, bootstrap: None, port: 0, advertise: None, relay: false, pow_bits: hp_wire::consts::RELAY_POW_BITS, anchors: true }
+        Self { portmap, bootstrap: None, port: 0, advertise: None, relay: false, pow_bits: hp_wire::consts::RELAY_POW_BITS, anchors: true, cached_nodes: crate::dht::NodeCache::default() }
     }
 }
 
@@ -205,7 +208,12 @@ pub enum NetCmd {
 /// What the node reports (counts and stages only; never keys or addresses).
 #[derive(Debug)]
 pub enum NetEvent {
-    Ready { bootstrap_ms: u64 },
+    /// The DHT bootstrap is done, `bootstrap_ms` after start; `cached`: the node-cache entries it
+    /// was given (spec §3.1).
+    Ready { bootstrap_ms: u64, cached: usize },
+    /// Spec §3.1: the routing table's nodes for the node cache (at start-up once bootstrapped,
+    /// then every `NODE_CACHE_REFRESH`). Its `Debug` shows only the count.
+    NodesCached(crate::dht::NodeCache),
     Mapped { ok: bool, reason: &'static str },
     Published { ok: bool, ms: u64 },
     Dialed { tier: race::Tier, ok: bool, ms: u64 },
@@ -416,6 +424,12 @@ pub async fn start(cfg: NetConfig, links: ManagerHandle, events: mpsc::Unbounded
             b.bootstrap(bs);
         }
     }
+    // spec §3.1: the cached nodes, besides the public hosts (or the test's nodes); none for a
+    // node that must not bootstrap at all
+    if cfg.bootstrap.as_ref().is_none_or(|bs| !bs.is_empty()) && !cfg.cached_nodes.0.is_empty() {
+        let cached: Vec<String> = cfg.cached_nodes.0.iter().map(|a| a.to_string()).collect();
+        b.extra_bootstrap(&cached);
+    }
     b.port(cfg.port);
     let dht = b.build().map_err(|e| crate::NetError::Io(e.to_string()))?;
     let port = dht.info().await.map_err(|e| crate::NetError::Dht(format!("{e:?}")))?.local_addr().port();
@@ -575,9 +589,19 @@ struct Actor<D: DhtApi> {
 }
 
 impl<D: DhtApi> Actor<D> {
+    /// Spec §3.1: sends the routing table's nodes for the node cache (nothing if it is empty).
+    async fn save_nodes(&self) {
+        let n = DhtApi::nodes(&self.dht).await;
+        if !n.0.is_empty() {
+            let _ = self.events.send(NetEvent::NodesCached(n));
+        }
+    }
+
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<NetCmd>, mut irx: mpsc::UnboundedReceiver<Internal>) {
         let _ = DhtApi::bootstrapped(&self.dht).await;
-        let _ = self.events.send(NetEvent::Ready { bootstrap_ms: now_ms().saturating_sub(self.t0) });
+        let _ = self.events.send(NetEvent::Ready { bootstrap_ms: now_ms().saturating_sub(self.t0), cached: self.cfg.cached_nodes.0.len() });
+        // spec §3.1: the node cache, at once (a short session also leaves it warm), then hourly
+        self.save_nodes().await;
         if let Some(a) = self.cfg.advertise {
             self.reflexive = Some(a);
             self.mapped = Some(a.port());
@@ -601,6 +625,8 @@ impl<D: DhtApi> Actor<D> {
         let mut alive = tokio::time::interval(Duration::from_secs(10));
         let mut renew = tokio::time::interval(Duration::from_secs(u64::from(portmap::LEASE_S) / 2));
         renew.tick().await;
+        let mut nodes = tokio::time::interval(crate::dht::NODE_CACHE_REFRESH);
+        nodes.tick().await;
         let mut done = None;
         loop {
             tokio::select! {
@@ -917,6 +943,7 @@ impl<D: DhtApi> Actor<D> {
                     }
                     self.tick();
                 }
+                _ = nodes.tick() => self.save_nodes().await,
                 _ = renew.tick() => {
                     if let Some(m) = &self.mapping && !tokio::time::timeout(Duration::from_secs(15), m.renew()).await.unwrap_or(false) {
                         let _ = self.events.send(NetEvent::Mapped { ok: false, reason: "renewal refused" });

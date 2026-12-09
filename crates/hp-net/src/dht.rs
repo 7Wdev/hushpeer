@@ -8,7 +8,64 @@ use n0_mainline::{Dht, Id, MutableItem};
 
 use crate::NetError;
 
+/// Spec §3.1: the node cache keeps at most this many nodes of the routing table.
+pub const NODE_CACHE_MAX: usize = 64;
+/// Spec §3.1: the cache is refreshed this often while online (and once at start-up, as soon as
+/// the bootstrap is done, so that a short session also leaves a warm cache).
+pub const NODE_CACHE_REFRESH: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// DHT nodes for the node cache (spec §3.1): public DHT nodes, never contacts. Their `Debug`
+/// shows only the count, so traces and stage events never carry an address.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct NodeCache(pub Vec<SocketAddrV4>);
+
+impl std::fmt::Debug for NodeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NodeCache({})", self.0.len())
+    }
+}
+
+impl NodeCache {
+    /// A row of the `net_nodes` table: the IPv4 address and the port, big-endian (6 bytes).
+    pub fn encode(a: &SocketAddrV4) -> [u8; 6] {
+        let mut b = [0u8; 6];
+        b[..4].copy_from_slice(&a.ip().octets());
+        b[4..].copy_from_slice(&a.port().to_be_bytes());
+        b
+    }
+
+    /// The inverse of [`Self::encode`]; `None` for any other length or port 0.
+    pub fn decode(b: &[u8]) -> Option<SocketAddrV4> {
+        let b: [u8; 6] = b.try_into().ok()?;
+        let port = u16::from_be_bytes([b[4], b[5]]);
+        (port != 0).then(|| SocketAddrV4::new(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]), port))
+    }
+
+    /// The nodes of a routing table as `n0-mainline` lists them (`"a.b.c.d:port"`): IPv4 only,
+    /// without duplicates, at most [`NODE_CACHE_MAX`].
+    pub fn from_strings<S: AsRef<str>>(v: &[S]) -> Self {
+        let mut out: Vec<SocketAddrV4> = Vec::new();
+        for s in v {
+            if let Ok(a) = s.as_ref().parse::<SocketAddrV4>()
+                && a.port() != 0
+                && !out.contains(&a)
+            {
+                out.push(a);
+                if out.len() == NODE_CACHE_MAX {
+                    break;
+                }
+            }
+        }
+        Self(out)
+    }
+}
+
 pub trait DhtApi: Clone + Send + Sync + 'static {
+    /// Spec §3.1: the routing table's nodes, for the node cache. The default is none: a DHT
+    /// without a routing table (the simulator's) leaves the cache as it is.
+    fn nodes(&self) -> impl Future<Output = NodeCache> + Send {
+        async { NodeCache::default() }
+    }
     /// Waits until the routing table is usable; false if bootstrapping failed.
     fn bootstrapped(&self) -> impl Future<Output = bool> + Send;
     /// The reflexive IPv4 address of the DHT socket, once peers have reported it.
@@ -32,6 +89,10 @@ pub trait DhtApi: Clone + Send + Sync + 'static {
 }
 
 impl DhtApi for Dht {
+    async fn nodes(&self) -> NodeCache {
+        NodeCache::from_strings(&self.to_bootstrap().await.unwrap_or_default())
+    }
+
     async fn bootstrapped(&self) -> bool {
         Dht::bootstrapped(self).await.unwrap_or(false)
     }
@@ -86,5 +147,34 @@ impl DhtApi for Dht {
 
     async fn send_datagram(&self, d: Vec<u8>, to: SocketAddrV4) {
         let _ = Dht::send_datagram(self, d, to).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeCache, NODE_CACHE_MAX};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn node_cache_rows_round_trip_and_reject_bad_lengths() {
+        let a = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 6881);
+        assert_eq!(NodeCache::decode(&NodeCache::encode(&a)), Some(a));
+        assert_eq!(NodeCache::decode(&[1, 2, 3, 4, 5]), None);
+        assert_eq!(NodeCache::decode(&[1, 2, 3, 4, 5, 6, 7]), None);
+        assert_eq!(NodeCache::decode(&[203, 0, 113, 9, 0, 0]), None, "port 0");
+        // the count only, never an address
+        assert_eq!(format!("{:?}", NodeCache(vec![a])), "NodeCache(1)");
+    }
+
+    #[test]
+    fn node_cache_takes_ipv4_nodes_without_duplicates_up_to_the_limit() {
+        let mut v: Vec<String> = (0..100u16).map(|i| format!("198.51.100.{}:{}", i % 250, 1000 + i)).collect();
+        v.insert(0, "[2001:db8::1]:6881".into());
+        v.insert(1, "198.51.100.0:1000".into());
+        v.insert(2, "not an address".into());
+        let c = NodeCache::from_strings(&v);
+        assert_eq!(c.0.len(), NODE_CACHE_MAX);
+        assert_eq!(c.0[0], SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 0), 1000));
+        assert_eq!(c.0.iter().filter(|a| a.port() == 1000).count(), 1, "no duplicates");
     }
 }
