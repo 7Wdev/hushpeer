@@ -1,0 +1,51 @@
+{
+  "contact_ms_after_invite": 1916669,
+  "contact_ok": true,
+  "duplicates": 0,
+  "friend_messages_expected": 100,
+  "friend_messages_received": 100,
+  "max_links": 1,
+  "minutes": 34,
+  "net": {
+    "accepted_inbound": 2,
+    "bootstrap_ms": 1222,
+    "cached_nodes": 0,
+    "dial_ms": null,
+    "dialed_ok_fail_by_tier": {
+      "Ipv6": [
+        0,
+        2
+      ],
+      "Knock": [
+        0,
+        2
+      ]
+    },
+    "fastest_ok_dial_ms_by_tier": {},
+    "invite_polls": 608,
+    "lookup_ms": 1428,
+    "lookups_empty": 1,
+    "lookups_found": 5,
+    "network_changes": 0,
+    "port_map_failed": 0,
+    "port_mapped": 1,
+    "presence_published_failed": 0,
+    "presence_published_ok": 1,
+    "punching": 0,
+    "reflexive_learned": 1,
+    "stage_ms": {
+      "accepted": 1916799,
+      "contact_linked": 1920890,
+      "lookup_found": 1920890,
+      "published": 5511,
+      "ready": 1542,
+      "reflexive": 3465
+    },
+    "timeouts": 0
+  },
+  "own_messages_sent": 100,
+  "relink_messages_received": 10,
+  "role": "owner",
+  "stored_in_send_order": true,
+  "version": 2
+}
