@@ -43,7 +43,9 @@ Also 2026-12-10 (implementor: **friend test Phase 3 runs 1–4 all PASSED** (`do
   - One dial loop per address at the inviter (`needs_dial`): the joiner's resends no longer start extra dial loops.
 - **The sim's DNS at start (§15.30 "DNS at start", 2026-12-10):**
   - `HP_SIM_DNS_MS` models production's blocking DNS of the DHT's bootstrap hosts, which holds back tier 1. Measured on a PC: 0.46–0.84 s.
-  - Sim re-link with 600 ms: PCs 0.70 / 0.88 s; budget phones on `lte` **1.24 / 1.44 s**, over the 1 s p50 target until orch's implementor's start-path rework (tier 1 before the DHT, contacts in `NetConfig`).
+  - Sim re-link with 600 ms, before §15.35: PCs 0.70 / 0.88 s; budget phones on `lte` 1.24 / 1.44 s.
+  - Since §15.35 the factory skips the wait for a `cached_only` start, and the sim DHT reports a node list, so a restart has a fresh cache as on a real device. Re-link: PCs **0.27 / 0.35 s**, budget phones on `lte` **0.34 / 0.55 s**.
+  - Flaky, pre-existing: `node_cache.rs` fails about 1 run in 10 (reported to the implementor).
 - **The sim on phones (§15.30, this push):** access links with a cellular radio (`World::set_access`, profiles `wifi`, `lte` and `lte-weak`), the DHT's round trips on a phone, and the knobs `HP_SIM_ACCESS`, `HP_SIM_JOINER_NAT` and `HP_SIM_INVITER_NAT=open|symmetric`. The results table and the split are in §15.30:
   - first contact meets the targets on a budget phone on LTE (joiner 4.35 / 6.19 s) and behind a carrier's symmetric NAT;
   - it misses on an old phone on weak LTE (7.36 / 8.46 s) and with two phones that must hole-punch (9.85 / 11.16 s);

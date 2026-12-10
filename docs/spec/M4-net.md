@@ -2019,7 +2019,18 @@ The rounds are assumed from the iterative lookup, not measured: 2 to the first a
 
 - The real PC runs (0.80 / 0.87 / 1.93 / 1.15 s) sit at the second row's level or above.
 - On phones, the DNS wait alone puts re-link over the 1 s p50 target.
-- **The fix is orch's implementor's start-path rework:** start the link layer and tier 1 before the DHT, build the DHT in the background, and give the contacts in `NetConfig` at start. Where it moves the DHT's build, the factory's wait moves with it.
+- **The fix came with §15.35** (orch's implementor): a fresh node cache alone at bootstrap, so no DNS on the start path, and the contacts in `NetConfig` at start.
+- **The sim follows it (2026-12-10, stand-in, asked by the implementor):**
+  - The factory skips the wait for a `cached_only` start; only a start with the public hosts pays it.
+  - The sim DHT has no routing table, so its `nodes()` gave nothing, and every simulated restart took the first-start path with the hosts. It now reports `NODE_CACHE_MAX` addresses from the benchmarking range 198.18.0.0/15 once bootstrapped, never dialed.
+  - A restart then has a fresh cache, as a real device does: the friend's PC restarted with 64 cached nodes in Phase 3.
+  - Tests that need another cache wrap the DHT (`node_cache.rs`, `cache_fallback.rs`).
+- **Re-link after §15.35** (same test, `HP_SIM_DNS_MS=600`):
+
+| | before (DNS at every start) | after (restart from the cache) |
+|---|---|---|
+| PCs | 0.70 / 0.88 s | **0.27 / 0.35 s** |
+| budget phones on `lte` | 1.24 / 1.44 s | **0.34 / 0.55 s** |
 
 **Tests:**
 - `tests/paths.rs`: an uplink serialises at its rate, adds its delay and tail-drops beyond its queue; an idle radio promotes before it sends and stays up while busy; a packet to an idle radio waits for paging and promotion; the named profiles exist.

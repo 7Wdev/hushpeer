@@ -33,6 +33,10 @@ const DNS_HOSTS: u32 = 4;
 /// node does not run (tier 1 included) until that ends. Friend test Phase 3 run 3 (2026-12-10)
 /// re-linked in 1.93 s, against 0.80–0.87 s in runs 1–2, for that reason.
 ///
+/// Since §15.35, a start from a fresh node cache alone (`NetConfig::cached_only`) resolves no
+/// hostname, so it waits nothing. Only a start with the public hosts pays: a first start, a stale
+/// or small cache, or the fallback after `CacheStale`.
+///
 /// `HP_SIM_DNS_MS` is that time in ms, as measured from a PC on broadband (default 0: none).
 /// A host with an access link adds its radio promotion and one round trip per host
 /// (`World::dht_access`, as for the DHT's own timing, §15.29).
@@ -41,9 +45,9 @@ const DNS_HOSTS: u32 = 4;
 /// - 0.46–0.84 s through the resolver, without the local cache;
 /// - 0.6 s through `getaddrinfo` with a warm cache. The two hosts with only an A record cost
 ///   about 270 ms each while their negative AAAA answer is not cached.
-fn dns_delay(world: &World, host: HostId) -> Duration {
+fn dns_delay(world: &World, host: HostId, cached_only: bool) -> Duration {
     let ms: u64 = std::env::var("HP_SIM_DNS_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-    if ms == 0 {
+    if ms == 0 || cached_only {
         return Duration::ZERO;
     }
     let base = Duration::from_millis(ms);
@@ -65,7 +69,7 @@ impl NetFactory for SimNetFactory {
         });
         cfg.port = NODE_PORT;
         cfg.portmap = false;
-        let dns = dns_delay(&self.world, self.host);
+        let dns = dns_delay(&self.world, self.host, cfg.cached_only);
         if dns.is_zero() {
             let r = node::start_with(dht, NODE_PORT, sock, v6, cfg, links, events, 0);
             return Box::pin(async move { r });

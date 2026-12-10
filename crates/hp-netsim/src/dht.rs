@@ -336,7 +336,22 @@ impl SimDht {
     }
 }
 
+/// Spec §3.1, §15.35: the routing table's nodes as `nodes()` reports them once bootstrapped,
+/// `NODE_CACHE_MAX` addresses from the benchmarking range 198.18.0.0/15. The simulator has no
+/// routing table and never dials them. A real device restarts with a fresh cache (the friend's PC
+/// with 64 nodes, Phase 3), so the engine starts the restarted node from the cache alone
+/// (`cached_only`), with no DNS on the start path. Without this, every simulated restart took
+/// the first-start path with the public hosts.
+fn sim_table() -> hp_net::dht::NodeCache {
+    hp_net::dht::NodeCache((0..hp_net::dht::NODE_CACHE_MAX).map(|i| SocketAddrV4::new(std::net::Ipv4Addr::new(198, 18, (i / 250) as u8, (i % 250 + 1) as u8), 6881)).collect())
+}
+
 impl DhtApi for SimDht {
+    async fn nodes(&self) -> hp_net::dht::NodeCache {
+        let booted = self.clock.as_ref().is_none_or(|c| Instant::now() >= c.started + c.boot);
+        if booted && self.observed().is_some() { sim_table() } else { hp_net::dht::NodeCache::default() }
+    }
+
     async fn bootstrapped(&self) -> bool {
         if let Some(c) = &self.clock {
             tokio::time::sleep_until(c.started + c.boot).await;
