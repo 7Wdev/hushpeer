@@ -42,3 +42,6 @@ target-diag*/
 owner-link.txt
 owner-result.json
 owner-*.log
+
+# Test vectors are inputs, not build output
+!crates/*/tests/vectors/*.bin
