@@ -754,6 +754,7 @@ impl Engine {
                         // endpoints (P3), dialed before any DHT step
                         let now = self.now();
                         let last: Vec<hp_net::node::KnownEndpoint> = self.live.as_ref().map(|l| crate::endpoints::load(&l.store, now)).unwrap_or_default().into_iter().map(|e| hp_net::node::KnownEndpoint { account: e.account, device_id: e.device_id, node_key: e.node_key, addr: e.addr }).collect();
+                        trace(format_args!("last known endpoints given to the internet node: {}", last.len()));
                         // M4: the internet node attaches its links to the same manager
                         let links = h.clone();
                         let me = self.me.clone();
@@ -1089,8 +1090,9 @@ impl Engine {
                     && let Some(live) = self.live.as_mut()
                 {
                     let ep = crate::endpoints::LastEndpoint { account: c.account, device_id: c.device_id, node_key: c.node_key, addr: c.addr };
-                    if let Err(e) = crate::endpoints::record(&mut live.store, &ep, now) {
-                        trace(format_args!("last endpoint not kept: {e:?}"));
+                    match crate::endpoints::record(&mut live.store, &ep, now) {
+                        Ok(n) => trace(format_args!("last endpoint kept: {n} row(s)")),
+                        Err(e) => trace(format_args!("last endpoint not kept: {e:?}")),
                     }
                 }
                 // M4 §3.1: the node cache is replaced by the routing table's current nodes

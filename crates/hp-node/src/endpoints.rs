@@ -54,10 +54,11 @@ pub fn decode_addr(b: &[u8]) -> Option<SocketAddr> {
 
 /// Records that `e` was reached at `now`. Only for a contact (a row of `contact`); the newest
 /// `PER_DEVICE` of that device are kept, and every endpoint older than `MAX_AGE_MS` is deleted.
-pub fn record(store: &mut Store, e: &LastEndpoint, now: u64) -> Result<(), StoreError> {
+/// Returns the rows written (0: not a contact).
+pub fn record(store: &mut Store, e: &LastEndpoint, now: u64) -> Result<usize, StoreError> {
     let addr = encode_addr(&e.addr);
     store.transaction(|tx, _| {
-        tx.execute(
+        let n = tx.execute(
             "INSERT INTO contact_endpoint (account_id, device_id, node_key, addr, seen_ms) \
              SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM contact WHERE account_id = ?1) \
              ON CONFLICT (account_id, device_id, addr) DO UPDATE SET node_key = excluded.node_key, seen_ms = excluded.seen_ms",
@@ -69,7 +70,7 @@ pub fn record(store: &mut Store, e: &LastEndpoint, now: u64) -> Result<(), Store
             params![&e.account[..], &e.device_id[..], PER_DEVICE as i64],
         )?;
         tx.execute("DELETE FROM contact_endpoint WHERE seen_ms < ?1", [now.saturating_sub(MAX_AGE_MS) as i64])?;
-        Ok(())
+        Ok(n)
     })
 }
 
