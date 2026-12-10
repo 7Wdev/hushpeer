@@ -112,3 +112,28 @@ Changes for `docs/spec/M4c-crypto.md` (normative: S7 §9 in `docs/spikes/pq-dive
 
 - `epoch_probe.py` and `loss_probe.py` are the diagnostics used to check those three properties.
 - `docs/spec/m1-scripts/transcripts.sha256` holds the hashes of the 23 suite-0x02 transcripts. Two runs give identical bytes.
+
+### Signatures for suite 0x02 (M4c)
+
+- **`mldsa.py`: ML-DSA-65**, FIPS 204, written with `hashlib` only (SHAKE128/256).
+- **`slhdsa.py`: SLH-DSA-SHA2-128s**, FIPS 205, written with `hashlib` and `hmac` only. Each tweakable hash starts from a copy of the SHA-256 state after `PK.seed ‖ 0^48`, which gives the same output faster. One signature takes about 2.5 s.
+- **`aik.py`: the AIK triple signature** (S7 §9.5).
+  - Keys come from `root_seed` through `hushpeer/v1/identity/aik` (Ed25519 and ML-DSA) and `hushpeer/v1/identity/aik-slh` (SLH-DSA).
+  - `aik_pub` is 2 016 B, and `account_id = BLAKE3(0x02 ‖ aik_pub)`.
+  - The 11 229 B signature draws `rnd` 32, then `addrnd` 16. All three parts must verify, and the length must be exact.
+  - Ed25519 comes from `cryptography`. Its verify is OpenSSL's, not `ed25519-dalek`'s `verify_strict`. The vectors are honest signatures, so the difference does not show.
+- **`kat_sig.py`**, about 80 s, all pass:
+
+  | Check | Result |
+  |---|---|
+  | NIST ACVP ML-DSA-65 (`vectors/acvp-mldsa65.json`) | keyGen 25/25, sigGen 60/60, sigVer 30/30 |
+  | NIST ACVP SLH-DSA-SHA2-128s (`vectors/acvp-slhdsa-sha2-128s.json`) | keyGen 10/10, sigGen 28/28, sigVer 28/28 |
+  | Triple signature: bit flips in each part, in each third of `aik_pub`, in the message and in the label; wrong lengths; an SLH-DSA part made by another key over the same `M'` | 13/13 |
+
+  The ACVP groups cover the pure and internal interfaces, deterministic and hedged. The pre-hash and external-mu groups are not used by Hushpeer and are not run. The vector files are compact subsets of the ACVP-Server files (master, fetched 2026-12-10), each with the SHA-256 of its source.
+- **`m4c_vectors.py`** writes `../vectors/m4c.kat`, 10 records with fixed inputs, so Rust's golden vectors of M4c step 2 can be compared byte for byte:
+  - XWH, with the tampered-`ct_xw`, tampered-`ct_hqc` and tampered-`pk_hqc` cases;
+  - a padded HQC public key that must be rejected;
+  - `KDF_OK_HQC`, with `KDF_OK` for contrast;
+  - the AIK keys and `account_id` for two root seeds;
+  - one triple signature.

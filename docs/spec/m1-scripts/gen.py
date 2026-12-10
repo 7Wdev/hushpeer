@@ -62,7 +62,7 @@ class S:
         t = self.at()
         if invite:
             psk = bytes([0x5A]) * 32
-            body = bytes([1, 1]) + ACC[DEVICES[a][0]] + bytes(912 - 34)
+            body = bytes([2, 1]) + ACC[DEVICES[a][0]] + bytes(912 - 34)  # RequestBody suite 0x02 (M4c D4)
             self.lines.append(f"{t} invite_setup {a} {b} psk {h(psk)} body {h(body)}")
             refs = self._emit(INVITE_SETUP_FRAGMENTS)
         else:

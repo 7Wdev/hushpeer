@@ -25,6 +25,8 @@ Where this spec says "as S7 §9.x", that section's tables and rules are normativ
 
 HLink (§7.1) is unchanged. So are group per-message signatures (§10.3) and everything over radio except the larger objects above.
 
+**D4, clarified (orch, 2026-12-10, reference question Q-M4c-1).** "Every object" includes the contact request's `RequestBody` (M1a §6.6): its `suite_id` is `0x02` as well. No `0x01` object of any type exists in a suite-`0x02` build. `docs/spec/m1-scripts/gen.py` writes invite bodies with `0x02`.
+
 ---
 
 ## 1. Scope
@@ -55,8 +57,20 @@ HLink (§7.1) is unchanged. So are group per-message signatures (§10.3) and eve
    - public key 2 241 B, ciphertext 4 433 B, secret key a 32 B seed, shared secret 32 B;
    - `KeyGen(seed_kem)`, `Encaps(pk, m 16, salt 16)`, `Decaps(seed_kem, ct)` with implicit rejection;
    - the public key is checked as S7 §9.2, last row. The port confirms it against v5.1.0's `parsing.c` and records the result in this spec.
+   - **Hushpeer's own rule, not v5.1.0's** (orch, 2026-12-10, reference question Q-M4c-2): v5.1.0's `parsing.c` copies the public key without any check. Hushpeer rejects a public key whose bits at or above `n` in its last byte are not zero (for HQC-1, the top 3 bits of byte 2 240 of the key). This makes the encoding canonical; every honestly generated key passes. It applies wherever an HQC public key is received: in the XWH prekey and in the Braid header of a rekey epoch (transition 6, where a failure is a Braid error).
 2. **XWH** (`hp-crypto`), as S7 §9.2: the seed split, the 3 457 B public key (X-Wing first), the 5 553 B ciphertext, the encapsulation draw order, decapsulation that always runs both components, and the combiner.
 3. **The AIK triple signature** (`hp-crypto`), as S7 §9.5: the keys from `root_seed`, the 2 016 B `aik_pub`, the signed message `M'`, the 11 229 B signature, and "all three must verify" with exact length.
+   - **EUF-CMA, not strongly unforgeable** (implementor, accepted by orch, 2026-12-10). Signing is hedged: ML-DSA-65 with 32 B `rnd`, SLH-DSA with 16 B `addrnd`. So signing the same `M'` again gives other valid ML-DSA and SLH-DSA parts, and parts of two valid signatures by one key over one `M'` can be recombined into a third that verifies. No one without the key can make a signature over a new message.
+     - S7 §9.5's test "a signature whose SLH-DSA part comes from another valid signature over the same `M'` fails" therefore cannot hold. The test built instead takes the SLH-DSA part from another AIK's signature, which fails (`hp-crypto` `aik_tests::a_substituted_slh_part_fails`).
+     - **Rule: nothing may derive an id, hash or dedup key from bytes that include a signature; it must use the signed content.** Checked across `hp-identity`, `hp-session`, `hp-node`, `hp-net`, `hp-store` and `hp-route` (2026-12-10):
+       - **One place did, and is fixed:** `hp-identity` `manifest::decide` judged a same-version manifest by BLAKE3 of the whole encoding. A re-signed manifest with the same content was recorded as a `Conflict` (Q8 evidence, `ManifestConflict` event) instead of a `Duplicate`. This predates M4c, since ML-DSA was already hedged. It now compares the signed part (`bytes[..signed_len]`). Regression test in `hp-identity` `tests/identity.rs` (`manifest_rules`); it failed before the fix.
+       - **Two places store a hash of the whole bytes but use it for nothing else:** the `manifest.hash` column, and the `manifest_conflict` primary key (`account_id, version, bytes`). The latter at most keeps two copies of the same conflicting content signed twice. Both are left as they are.
+       - **Not affected:**
+         - prekey records are keyed by `(account_id, device_id)` and ordered by `created_s`;
+         - `message_id` is derived from the content bytes, but a C6 re-send carries the same bytes, and a re-signed object is a new message anyway;
+         - `object_id` and bundle ids hash ciphertext;
+         - a pointer's `content_hash` checks the integrity of the same bytes;
+         - presence records are signed with deterministic Ed25519.
 4. **Layouts** (`hp-wire`, `hp-identity`), as S7 §9.3 and §9.5:
    - the signed prekey record, 6 860 B;
    - the invite prekey: plaintext 7 143 B, sealed 7 185 B;
