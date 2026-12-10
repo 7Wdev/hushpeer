@@ -1133,6 +1133,14 @@ pub fn invite_knock(store: &Store, invite_id: i64) -> Result<[u8; 20]> {
     Ok(crate::invite::InviteSecrets::derive(&seed).knock)
 }
 
+/// M4 §15.28: the invite tag and punch key of an own invite (its invite punches open under the
+/// key; only single-use invites are passed on, §6.2).
+pub fn invite_punch(store: &Store, invite_id: i64) -> Result<([u8; 8], SecretBytes<32>)> {
+    let seed = load_seed(store, invite_id)?;
+    let s = crate::invite::InviteSecrets::derive(&seed);
+    Ok((s.invite_tag, SecretBytes::from_array(*s.punch_key.expose_secret())))
+}
+
 /// The LAN invite-bundle tag of an invite seed (M3 V8).
 pub fn lan_bundle_tag(seed: &SecretBytes<32>) -> [u8; 8] {
     let k = hp_crypto::derive_key::<32>(&hp_crypto::labels::INVITE_LAN_BUNDLE, seed.expose_secret());

@@ -238,7 +238,7 @@ The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
 ## 5. Wire: the net channel (`hp-wire`, new; version bump)
 
 Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`**, with the same part header (channel, `msg_type`, `msg_seq`, `part`, `parts`), so long messages span frames.
-- `NET_VERSION = 1` is the first byte of every net message body.
+- `NET_VERSION` is the first byte of every net message body: 1, and **2 since `InvitePunch` (§15.28, 2026-12-09)**. A peer on version 1 refuses version-2 bodies, so both sides of a friend test take the same build.
 - Unknown types are ignored; a malformed known type closes the link with `FrameError` (M3 rule).
 - Endpoints use M0's `Endpoint`: address 16 B (IPv4 as IPv4-mapped IPv6) ‖ port u16 = **18 B**. (Corrected at C2; this line said "family u8 ‖ 16 B ‖ port = 19 B".)
 
@@ -261,11 +261,12 @@ Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`
 | 0x0F | `ProbeRequest` | device → peer | `nonce` 16, `target` Endpoint 18 |
 | 0x10 | `ProbeAsk` | peer → other peer | `nonce` 16, `target` Endpoint 18 |
 | 0x11 | `ProbeDone` | peer → device | `nonce` 16, `sent` u8 |
+| 0x12 | `InvitePunch` | joiner → anchor | `invite_tag` 8, `len` u16 (= `PUNCH_SEALED_LEN`, 151), `sealed` under `derive_key(LABEL_INVITE_PUNCH, seed)` (§15.28; single-use invites only) |
 
 - **Flow frames** (§4.7) use the M3 `Frame::Flow` body with a 1-byte `flow_type` (0x01 open, 0x02 data, 0x03 resume, 0x04 end).
 - **Route channel:** `Refused` (§7.1) is `msg_type 0x0C`; `ROUTE_VERSION` goes from 1 to 2.
 - **Golden vectors** for every type are regenerated in the same commit.
-- **Fuzz targets:** `net_msg` (all types), `flow_frame`, `route_refused`.
+- **Fuzz targets:** `net_msg` (all types; since §15.28 seeded with every type's golden vector by `make_seeds.py`), `flow_frame`, `route_refused`.
 
 ---
 
@@ -1804,7 +1805,7 @@ Three points of the stand-in review (`docs/reviews/M4-stand-in-review.md`, findi
   - Start lookups and dials when the routing table is non-empty, as §3.1 defines the bootstrap, instead of waiting for the full self-lookup.
   - At start-up, dial each contact's last known endpoint and `node_key` from the previous session, before any DHT step. The contact that did not restart still has the same key and address.
 
-### 15.28 The identity exchange profiled, and lever 1: an invite punch through the inviter's anchor (2026-12-09; stand-in, design note for orch's review, nothing built)
+### 15.28 The identity exchange profiled, and lever 1: an invite punch through the inviter's anchor (2026-12-09; stand-in; design approved by orch, built: see "Built" at the end)
 
 **Why.** After §15.26, first contact still misses when neither side is reachable: joiner p50 6.93 s, p95 9.18 s (20 runs, no relay). Two measurements say where the time goes.
 
@@ -1815,6 +1816,12 @@ Three points of the stand-in review (`docs/reviews/M4-stand-in-review.md`, findi
 - **Echoed duplicates:** in 6 of 8 runs, 12–14 bundles were sent straight back to the side they came from, and that side refused them as duplicates.
 
 The options (4a–4d) and their constraints, including the owner's C1, are on issue #1 (stand-in, 2026-12-09). Together they would save perhaps 0.7–1.2 s at the joiner, which is not enough for the no-mapping case on its own.
+
+**Decisions (2026-12-09):**
+- **4a** (the inviter's manifest and prekey record with the ack): proposed, **refused by the owner**. M1a C1 stays as written.
+- **4b** (the joiner binds the link and sends its identity before the ack): approved by orch, then **withdrawn by the stand-in** under the friend-side owner's rule that security comes first. It changes the order of link binding (authentication) for 0.1–0.4 s.
+- **4c** (the request bundles with the hello): approved. Its gain is at most one one-way delay, and it needs `engine.rs` to mark the invite's link for the router, so it is deferred until `engine.rs` is free.
+- **4d** (stop echoing bundles back): approved; orch's implementor identifies the router case.
 
 **2. The anchors' path today, with a relay.** A new knob, `HP_SIM_RELAY=1`, in `latency_first_contact_through_a_single_use_invite` adds a public relay R, at which both sides anchor before the invite is created. 10 runs, no mapping on either side, real DHT timing:
 
@@ -1835,8 +1842,8 @@ The options (4a–4d) and their constraints, including the owner's C1, are on is
 **Design (lever 1, single-use invites only).**
 - **Wire** (`hp-wire`, a new net-channel message, so `NET_VERSION` 1 → 2, and golden vectors in the same commit):
   - `InvitePunch { invite_tag: [u8; 8], sealed: [u8; PUNCH_SEALED_LEN] }`, type `0x12`.
-  - `sealed` has the plaintext of `PunchRequest` (`hp-net::punch`: up to 3 IPv4 candidates, the joiner's `node_key`, a 16 B nonce, a timestamp), sealed with XChaCha20-Poly1305 under `k = derive_key(LABEL_INVITE_PUNCH, seed)`.
-  - The new label is `hushpeer/v1/net/invite-punch`; `seed` is the invite link's seed, which also gives `invite_tag` and `invite_knock`.
+  - `sealed` has the plaintext of `PunchRequest` (`hp-net::punch`: up to 3 IPv4 candidates, the joiner's `node_key`, a 16 B nonce, a timestamp), sealed with XChaCha20-Poly1305 under `invite_punch_key = derive_key(INVITE_PUNCH, seed)`.
+  - The new label is `hushpeer/v1/invite/punch`, derived with the other invite keys in `hp-identity`'s `InviteSecrets` (`punch_key`); `seed` is the invite link's seed. (The first draft said `hushpeer/v1/net/invite-punch`; changed for consistency with the other invite keys, same security.)
   - Only holders of the link can make one. The anchor sees `invite_tag`, which it already serves, and learns nothing else.
 - **Joiner:**
   - Sends `InvitePunch` on every internet link where it sends `FetchBundle` (§15.4), in the same flight, and again with each `FetchInvites` round (every 2 s) until it has a link to the inviter, at most 5 times per link.
@@ -1849,6 +1856,9 @@ The options (4a–4d) and their constraints, including the owner's C1, are on is
 - **Inviter:**
   - A `PunchForward` that does not open under its address key is tried under the punch keys of its open single-use invites (a handful of AEAD opens), with the same ± `PUNCH_CLOCK_SKEW_S` timestamp check, and a nonce cache for that window.
   - If one opens, it punches `observed` and the candidates for `PUNCH_WINDOW` and accepts the joiner's Initial, exactly as for a knock announcer (the same code as `Internal::Knocked`).
+  - **Hardening (stand-in, 2026-12-09, security first):** the inviter punches only `observed` and the candidates on the same IP as `observed`.
+    - Otherwise a holder of the link could name a victim's address as a candidate and make the inviter send punch datagrams there for `PUNCH_WINDOW`, a small reflection.
+    - The joiner's real candidates (its mapped port, its reflexive address) share its public IP, so nothing is lost. A carrier NAT that uses a different public address per destination is the rare exception, and the knock still covers it.
 - **Reusable invites: never.** The inviter never punches or dials a requester before acceptance (§6.2, address privacy).
 - **Privacy:**
   - The inviter learns the joiner's address, as it does from the knock's announce today.
@@ -1870,6 +1880,44 @@ The options (4a–4d) and their constraints, including the owner's C1, are on is
 1. A new message, or `PunchRequest` with a flag? I'd prefer a new message: the anchor's lookup is by tag, not by node key.
 2. Should the joiner also send it on links it opens only to fetch the bundle (`IH_tag` / `IH_held` answers)? The design says yes.
 3. Who builds it? It touches `hp-wire`, `hp-net` (anchor and client) and `hp-crypto` (label), not `hp-node`'s `engine.rs`.
+
+**Built (2026-12-09, stand-in; orch: "Q3: you build it").** As designed, with these details:
+- **Wire:** `NET_VERSION` 2, type `0x12`. Every net vector changed only in its version byte; `net_invite_punch.hex` is new, and the identity KAT has an `invite_punch_key` line per vector. The decoder's known-type range now ends at `0x12`.
+- **Keys from the engine:** `NetCmd::SetInvitePunch { own, joins }` carries (invite tag, punch key) for open invites with `kind = 1` (single-use) and single-use joins not yet done. It is sent with `SetInviteKnocks` in `net_sync`, from the same sets. A reusable invite never has a punch key on either side, so the joiner never sends one and the inviter never acts on one.
+- **Joiner (`send_invite_punches`):** sends on every internet link when it comes up (with `FetchBundle`), when a new join appears, and with each `FetchInvites` round. At most `INVITE_PUNCH_PER_LINK` (5) per link and invite, at least `INVITE_PUNCH_GAP_MS` (2 s) apart.
+- **Anchor (`forward_invite_punch`):** forwards only if the tag is in its bundle cache with an unexpired hold, and that client is linked here and is not the sender. The forward is a `PunchForward` with the sender's address as seen here.
+  - Rate limits: per link, a burst of 2, then 1 per 2 s, checked first so a prober's refused messages cost the tag nothing; then per tag, a burst of 4, then 1 per s.
+  - The per-link limit allows a burst of 2, not the design's flat 1 per 2 s, so jitter on the joiner's 2 s rounds is not refused. The long-run rate is the same.
+  - Otherwise the message is dropped without an answer (`InvitePunchForwarded { ok: false }`, a count only).
+- **Inviter (`on_invite_punch`, `invite_punch_targets`):** only a `PunchForward` that arrives on one of its anchor links and does not open under its address key is tried under the open invites' punch keys. It is acted on only if it is in time (± `PUNCH_CLOCK_SKEW_S`) and not a replay.
+  - The nonce cache keeps each nonce for 121 s and holds at most 1,024. When full, it fails closed.
+  - Targets: `observed` and the candidates on its IP only.
+  - The inviter punches for `PUNCH_WINDOW` and dials each target expecting the joiner's `node_key` from the sealed request, so a dial to a wrong address cannot link to another key. The knock path's dials still accept any key, as before.
+- **Unchanged:** tier 3's `PunchForward` handling (punches all candidates, no nonce cache). The same two hardenings would fit there; they are proposed to orch separately, as security changes.
+- **Tests:**
+  - `hp-wire`: golden vector and round trip for `0x12`; unknown types now start at `0x13`.
+  - `hp-identity`: the KAT, with `invite_punch_key`.
+  - `hp-net` `punch.rs`: seal and open, with stale, early, tampered, wrong-key and cross-kind cases.
+  - `hp-net` `node.rs` (`invite_punch_tests`): the inviter punches only the observed IP; forged, stale, early, replayed, IPv6-observed and no-open-invite punches are not acted on; a full nonce cache fails closed; the anchor's rate limits.
+  - `hp-netsim/tests/invite_punch.rs`, both sides behind port-restricted NATs and anchored at R:
+    - the punch links them through A's anchor;
+    - the control, without it, does not link within 5 s, because A waits for its next poll;
+    - an unknown tag is dropped at R;
+    - a key A no longer holds is forwarded but not acted on.
+- **Results** (`latency_first_contact_through_a_single_use_invite`, 10 runs, `HP_SIM_RELAY=1`, real DHT timing, both sides PCs behind port-restricted NATs).
+  - The control is main (`e705ae5`), measured in the same session. Main has improved since the table above: most runs already link in about 0.5 s.
+
+| 10 runs | first link p50 / p95 | contact at B p50 / p95 | contact at A p50 / p95 |
+|---|---|---|---|
+| main `e705ae5` | 0.53 / 10.75 s | 1.12 / **8.08** s | 1.01 / 5.84 s |
+| with the invite punch | 0.44 / 0.57 s | 0.83 / 1.27 s | 0.72 / 1.16 s |
+| two budget phones on `lte` (`HP_SIM_ACCESS=lte`, `HP_SIM_OLD_PHONE=4,6.4,10.1,32`), with the invite punch | 0.81 / 13.61 s | 3.28 / **14.18** s | 3.20 / **9.82** s |
+
+  - The punch removes the tail. On main, 2 of 10 runs waited for the inviter's next poll (first link 2.63 s and 10.75 s). With the punch, every run linked in 0.32–0.57 s.
+  - **On phones, the joiner's own lookup is the remaining tail.** In the 4 slow phone runs, B's dial took 71–277 ms once it started. The wait came before that: B's DHT lookup of A's address took 3.5–13.6 s.
+    - The one-way punch opens A's NAT, but B still needs A's address.
+    - A reply leg (the inviter's candidates back through the anchor, sealed) would remove that wait. It brings a small new reflection risk at the joiner, so it is proposed to orch as a security decision (issue #1, 2026-12-10) and is not built.
+    - The phone control on main is pending: the first try overlapped a build and failed.
 
 ### 15.29 Re-link levers (c) and (d), with security notes (2026-12-09; implementor, approved by orch under the owners' rule "security first")
 

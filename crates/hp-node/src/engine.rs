@@ -914,12 +914,17 @@ impl Engine {
         // M4 §15.15: the tier-5 hint
         let now = self.plat.clock.now_ms();
         n.send(hp_net::node::NetCmd::SetRelayFirst(live.relay_hint.iter().filter(|(_, u)| **u > now).map(|(k, _)| *k).collect()));
-        // M4 §6.2: invite knocks of open single-use invites and of single-use joins
+        // M4 §6.2: invite knocks of open single-use invites and of single-use joins; M4 §15.28:
+        // their invite punch keys too (never a reusable invite's)
         let mut knocks = Vec::new();
+        let (mut punch_own, mut punch_joins) = (Vec::new(), Vec::new());
         let ids: Vec<i64> = live.store.conn().prepare("SELECT invite_id FROM invite WHERE state = 1 AND kind = 1").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
         for id in ids {
             if let Ok(k) = account::invite_knock(&live.store, id) {
                 knocks.push(k);
+            }
+            if let Ok(p) = account::invite_punch(&live.store, id) {
+                punch_own.push(p);
             }
         }
         let joins: Vec<Vec<u8>> = live.store.conn().prepare("SELECT link_sealed FROM joining WHERE state < 4").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
@@ -927,10 +932,13 @@ impl Engine {
             if let Some(link) = open_link(&live.store, &ls)
                 && link.kind == hp_wire::InviteKind::SingleUse
             {
-                knocks.push(hp_identity::invite::InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret())).knock);
+                let s = hp_identity::invite::InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret()));
+                knocks.push(s.knock);
+                punch_joins.push((s.invite_tag, SecretBytes::from_array(*s.punch_key.expose_secret())));
             }
         }
         n.send(hp_net::node::NetCmd::SetInviteKnocks(knocks));
+        n.send(hp_net::node::NetCmd::SetInvitePunch { own: punch_own, joins: punch_joins });
         // M4 §6.2 (inviter): the sealed bundles of open invites, cached on the anchors
         let mut cache = Vec::new();
         if let Ok(inv) = account::open_invites(&live.store) {
