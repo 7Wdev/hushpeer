@@ -1,0 +1,95 @@
+{
+  "chat": {
+    "duplicates": 0,
+    "echoes_received": 100,
+    "owner_messages_expected": 100,
+    "owner_messages_received": 100,
+    "round_trip_ms_max": 49.5351,
+    "round_trip_ms_p50": 27.1078,
+    "round_trip_ms_p95": 33.1163,
+    "sent": 100,
+    "stored_in_send_order": true
+  },
+  "contact_ms_after_open": 1224,
+  "contact_ok": true,
+  "minutes": 1,
+  "net_phase1": {
+    "accepted_inbound": 0,
+    "bootstrap_ms": 813,
+    "cached_nodes": 0,
+    "dial_ms": 14,
+    "dialed_ok_fail_by_tier": {
+      "Invite": [
+        1,
+        0
+      ]
+    },
+    "fastest_ok_dial_ms_by_tier": {
+      "Invite": 14
+    },
+    "invite_polls": 2,
+    "lookup_ms": 1461,
+    "lookups_empty": 0,
+    "lookups_found": 1,
+    "network_changes": 0,
+    "port_map_failed": 1,
+    "port_mapped": 0,
+    "presence_published_failed": 0,
+    "presence_published_ok": 1,
+    "punching": 1,
+    "reflexive_learned": 1,
+    "stage_ms": {
+      "contact_linked": 3135,
+      "dial_ok": 1292,
+      "lookup_found": 3135,
+      "published": 5299,
+      "ready": 1271,
+      "reflexive": 3188
+    },
+    "timeouts": 0
+  },
+  "net_phase2": {
+    "accepted_inbound": 0,
+    "bootstrap_ms": 649,
+    "cached_nodes": 64,
+    "dial_ms": 15,
+    "dialed_ok_fail_by_tier": {
+      "LastKnown": [
+        1,
+        0
+      ]
+    },
+    "fastest_ok_dial_ms_by_tier": {
+      "LastKnown": 15
+    },
+    "invite_polls": 0,
+    "lookup_ms": null,
+    "lookups_empty": 0,
+    "lookups_found": 0,
+    "network_changes": 0,
+    "port_map_failed": 1,
+    "port_mapped": 0,
+    "presence_published_failed": 0,
+    "presence_published_ok": 1,
+    "punching": 0,
+    "reflexive_learned": 1,
+    "stage_ms": {
+      "contact_linked": 870,
+      "dial_ok": 870,
+      "published": 4554,
+      "ready": 908,
+      "reflexive": 2369
+    },
+    "timeouts": 0
+  },
+  "pass": true,
+  "relink": {
+    "ms_after_restart": 870,
+    "ok": true,
+    "round_trip_ms_max": 150.5362,
+    "round_trip_ms_p50": 41.8345,
+    "round_trips": 10
+  },
+  "role": "friend",
+  "version": 2
+}
