@@ -1,6 +1,6 @@
 # M4c spec: a second post-quantum family (HQC-1 and SLH-DSA)
 
-**Status: DRAFT. The owner answered Q1–Q4 on 2026-12-09 (§7). Q3's measurement is done: the intrinsic is dropped. The spec as a whole still waits for the owner's approval (CLAUDE.md, "How work proceeds", step 1).** Drafted on 2026-12-09 by the stand-in on the friend's PC, at the owner's request while orch was away. Orch has not briefed M4c yet; **orch's brief overrides this draft wherever they differ.** Nothing is built before approval.
+**Status: APPROVED by the owner on 2026-12-10 (relayed by orch), together with the owner's confirmation that the answers to Q1–Q4 in §7 are his. The work split is in `docs/briefs/M4c-crypto.md`.** Earlier status: the owner answered Q1–Q4 on 2026-12-09 (§7); Q3's measurement is done and the intrinsic is dropped. Drafted on 2026-12-09 by the stand-in on the friend's PC, at the owner's request while orch was away. Orch has not briefed M4c yet; **orch's brief overrides this draft wherever they differ.** Nothing is built before approval.
 
 **Basis.**
 - The owner's decision of 2026-12-01: option (B) of spike S7.
