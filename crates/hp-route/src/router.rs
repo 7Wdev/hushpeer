@@ -1423,10 +1423,18 @@ impl Router {
                 }
                 let restored = self.restore_handed(back, out);
                 let mut was_sent = Vec::new();
+                let race_ms = self.p.m4_summary_race_ms;
                 if let Some(k) = self.links.get_mut(&link) {
+                    // M4 §15.33 (4d): a bundle sent within one round trip of this summary that it
+                    // does not list was still on its way when the peer built it: its mark stays,
+                    // so it is not sent twice (12-13 duplicates per first contact before)
+                    let sent = std::mem::take(&mut k.sent_since);
+                    let (keep, done): (BTreeMap<[u8; 16], u64>, BTreeMap<[u8; 16], u64>) =
+                        sent.into_iter().partition(|(id, t)| now_ms < t.saturating_add(race_ms) && !bloom_test(&k.salt, &b, id));
+                    k.sent_since = keep;
                     k.peer.summary = Some(b);
                     k.peer.summary_ms = now_ms;
-                    was_sent = std::mem::take(&mut k.sent_since).into_keys().collect();
+                    was_sent = done.into_keys().collect();
                     // M4 §15.15: and what the previous summary alone held back
                     was_sent.extend(std::mem::take(&mut k.summary_held));
                 }

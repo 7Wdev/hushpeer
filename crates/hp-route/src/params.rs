@@ -83,6 +83,11 @@ pub struct RouteParams {
     /// peer's last summary lists, as the plan does. Step 4 runs on every new interest; once a
     /// summary has arrived (and cleared "sent since"), it offered every case-D bundle again.
     pub(crate) m4_step4_reads_summary: bool,
+    /// M4 §15.33 (4d, orch 2026-12-10): when a summary arrives, a bundle sent on that link less
+    /// than this long ago that the summary does not list keeps its "sent since summary" mark: the
+    /// peer built that summary before the bundle reached it (one round trip). It is offered again
+    /// only if a later summary lacks it too, or when the mark expires (h). 0 = the old behaviour.
+    pub(crate) m4_summary_race_ms: u64,
     /// M4 (C2): copies handed over by L, F and R are deleted only once the peer's next summary
     /// lists them; otherwise (or when the link ends first) they are restored.
     pub(crate) m4_deferred_delete: bool,
@@ -157,6 +162,7 @@ impl RouteParams {
             m3_dprime: true,
             m4_unsent_skips_summary: true,
             m4_step4_reads_summary: true,
+            m4_summary_race_ms: 2_000,
             m4_deferred_delete: true,
             // orch (C2): a link drop counts as delivered; "restore on drop" gave 99.7% at 1.9x tx
             m4_dd_restore_on_down: false,
@@ -351,6 +357,7 @@ mod tests {
         assert!(p.m4_refusal_signal, "M4 §7.1 refusal signal on");
         assert!(p.m4_unsent_skips_summary, "M4: unsent own bundles skip the summary Bloom test");
         assert!(p.m4_step4_reads_summary, "M4: contact step 4 skips what the peer's summary lists");
+        assert_eq!(p.m4_summary_race_ms, 2_000, "M4 §15.33: a bundle sent within 2 s of a summary that misses it keeps its mark");
         assert!(p.m4_deferred_delete, "M4: deferred delete of handed-over copies");
         assert!(!p.m4_dd_restore_on_down, "M4: a link drop counts a handover as delivered");
         assert!(p.m4_announce_full, "M4: a paused node announces no free store");

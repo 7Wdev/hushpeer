@@ -2147,3 +2147,29 @@ HLD §5 (link framing): "An M frame carries two bundles". The wire has `Frame::B
 - On LTE the joiner gains 0.46 s at the median.
 - The inviter's p95 on LTE rose (4.83 → 6.06 s), together with two slow knocks in the after run (up to 3.12 s). The knock comes before any bundle is sent, so it isn't pairing's doing; it is the run-to-run spread at n = 15.
 - The full `hp-netsim` suite passes with the change (acceptance 8/8), as do `hp-route` (39), `hp-node` and `hp-sim`; `hp-route` clippy is clean.
+
+### 15.33 4d: own bundles sent twice in a first contact, a summary race (2026-12-10; implementor, approved by orch)
+
+**What the friend's traces showed** (§15.28): in 6 of 8 first contacts, 12–14 bundles went to one side twice, and it refused the second copies as duplicates.
+
+**The cause**, from temporary diagnostics in the router (removed; 8 traced first contacts, inviter reachable, 101 refusals):
+- The duplicates are not an echo across two links: each copy came back on the link it first arrived on.
+- The inviter A sends its own bundles to the joiner B by case D and marks them "sent since summary".
+- B's next summary, built in answer to A's new interest before those bundles reached B, arrives at A. The summary handler cleared every mark, the summary did not list the bundles, and A offered them again.
+- The first guess (an echo over the second of two crossing links, because `from_here` compares links rather than peers) was wrong; that check never fired.
+
+**The fix** (`hp-route`):
+- When a summary arrives, a bundle sent on that link less than `m4_summary_race_ms` (2 s, a `RouteParams` value pinned in `production_values`) ago keeps its mark if the summary does not list it: the peer built that summary before the bundle reached it.
+- Such a bundle is offered again only if a later summary also lacks it, or when its mark expires (h).
+- A bundle the summary lists, or one sent earlier, is decided again at once, as before.
+- 2 s is a fixed bound for one round trip, since the router has no measure of a link's round trip.
+
+**Security:** none weakened. It only removes duplicate sends. A bundle the peer really lost (a link that drops) still goes again: a link that goes down requeues its bundles, and otherwise the mark expires after 5 s (h).
+
+**Tests:**
+- `hp-route` `tests/echo.rs`: a bundle in flight when the peer's summary was built is not sent twice. It failed before the fix and passes after.
+- `production_values` pins the 2 s.
+
+**Measured:**
+- `latency_first_contact_timeline`, 8 runs, inviter reachable: duplicate refusals went from 101 to 0.
+- A1 is re-run in the gate (see the report).
