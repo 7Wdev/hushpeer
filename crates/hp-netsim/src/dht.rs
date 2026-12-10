@@ -174,7 +174,24 @@ struct Clocked {
     timing: DhtTiming,
     started: Instant,
     boot: Duration,
+    /// `HP_SIM_FILL_MS`: from the end of the start's DNS wait until the routing table has its
+    /// first nodes; `None`: the table is reported only when the bootstrap (`boot`) ends.
+    fill: Option<Duration>,
+    /// The start's DNS wait (`HP_SIM_DNS_MS`), which comes before the table can fill.
+    dns: Duration,
     rng: Mutex<u64>,
+}
+
+/// `HP_SIM_FILL_MS=MEDIAN,P95` (ms): the routing table has its first nodes this long after the
+/// start's DNS wait, one round to the bootstrap (or cached) nodes, and `table_size` reports them
+/// from then on, so `hp-net` is `Ready` as on the live DHT (M4 §15.27 lever (c)); the full
+/// bootstrap (`DhtTiming::bootstrap`) still ends later. Calibrated on Phase 3's real starts
+/// (2026-12-10): 79 ms from 64 cached nodes, no DNS; 725-819 ms cold, DNS (about 0.46-0.84 s on
+/// that PC) included. Unset: the table is reported only when the full bootstrap ends.
+fn fill_from_env() -> Option<OpTime> {
+    let v = std::env::var("HP_SIM_FILL_MS").ok()?;
+    let (m, p) = v.split_once(',')?;
+    Some(OpTime::of(m.trim().parse().ok()?, p.trim().parse().ok()?))
 }
 
 /// One node's view of the DHT: its host and socket port, and the shared store.
@@ -211,7 +228,23 @@ impl SimDht {
         let boot = timing.bootstrap.draw(&mut x);
         let (promo, rtt) = self.world.dht_access(self.host, boot);
         let boot = boot + promo + rtt * ROUNDS_END;
-        self.clock = Some(Arc::new(Clocked { timing, started: Instant::now(), boot, rng: Mutex::new(x) }));
+        // drawn from a stream of its own, so turning the knob on leaves every other draw as it was
+        let fill = fill_from_env().map(|f| {
+            let mut y = x ^ 0xF111_F111_F111_F111;
+            splitmix(&mut y);
+            f.draw(&mut y) + promo + rtt
+        });
+        self.clock = Some(Arc::new(Clocked { timing, started: Instant::now(), boot, fill, dns: Duration::ZERO, rng: Mutex::new(x) }));
+        self
+    }
+
+    /// The start waits `dns` for DNS before the DHT can fill its table (`HP_SIM_DNS_MS`). The
+    /// bootstrap's own timing already includes DNS (it was measured from before
+    /// `Dht::client()`), so only the table fill (`HP_SIM_FILL_MS`) moves.
+    pub fn after_dns(mut self, dns: Duration) -> Self {
+        if let Some(c) = self.clock.as_mut().and_then(Arc::get_mut) {
+            c.dns = dns;
+        }
         self
     }
 
@@ -350,6 +383,17 @@ impl DhtApi for SimDht {
     async fn nodes(&self) -> hp_net::dht::NodeCache {
         let booted = self.clock.as_ref().is_none_or(|c| Instant::now() >= c.started + c.boot);
         if booted && self.observed().is_some() { sim_table() } else { hp_net::dht::NodeCache::default() }
+    }
+
+    async fn table_size(&self) -> usize {
+        // `HP_SIM_FILL_MS`: non-empty once the first nodes answered, before the full bootstrap
+        if let Some(c) = &self.clock
+            && let Some(f) = c.fill
+        {
+            let at = (c.started + c.dns + f).min(c.started + c.boot);
+            return usize::from(Instant::now() >= at && self.observed().is_some());
+        }
+        usize::from(self.bootstrapped().await)
     }
 
     async fn bootstrapped(&self) -> bool {

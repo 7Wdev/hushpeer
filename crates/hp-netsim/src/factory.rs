@@ -70,6 +70,7 @@ impl NetFactory for SimNetFactory {
         cfg.port = NODE_PORT;
         cfg.portmap = false;
         let dns = dns_delay(&self.world, self.host, cfg.cached_only);
+        let dht = dht.after_dns(dns);
         if dns.is_zero() {
             let r = node::start_with(dht, NODE_PORT, sock, v6, cfg, links, events, 0);
             return Box::pin(async move { r });

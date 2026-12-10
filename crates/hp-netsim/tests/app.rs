@@ -660,7 +660,7 @@ fn report(what: &str, v: &[f64], target: &str) {
     // the conditions of the run (spec §15.14): path model, old phone and its side
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "-".into());
     let cond = format!(
-        "paths {} seed {}; old phone {} side {}; dht {}; inviter nat {}; joiner nat {}; access {}; relay {}; open after {}; dns {}",
+        "paths {} seed {}; old phone {} side {}; dht {}; inviter nat {}; joiner nat {}; access {}; relay {}; open after {}; dns {}; fill {}; joiner cold {}",
         env("HP_NETSIM_PATHS"),
         env("HP_NETSIM_SEED"),
         env("HP_SIM_OLD_PHONE"),
@@ -671,7 +671,9 @@ fn report(what: &str, v: &[f64], target: &str) {
         env("HP_SIM_ACCESS"),
         env("HP_SIM_RELAY"),
         env("HP_SIM_OPEN_AFTER_S"),
-        env("HP_SIM_DNS_MS")
+        env("HP_SIM_DNS_MS"),
+        env("HP_SIM_FILL_MS"),
+        env("HP_SIM_JOINER_COLD")
     );
     eprintln!("[latency] {what}: n={} p50 {:.2} s p95 {:.2} s min {:.2} max {:.2} (target {target}) [{cond}]; all: {:?}", v.len(), percentile(v, 0.5), percentile(v, 0.95), percentile(v, 0.0), percentile(v, 1.0), v.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>());
 }
@@ -783,14 +785,20 @@ fn latency_first_contact_through_a_single_use_invite() {
         let _g = rt.enter();
         let relay = std::env::var("HP_SIM_RELAY").is_ok_and(|v| v == "1");
         let mut r = relay.then(|| App::start(&format!("lfc-relay{i}"), &world, &store, world.add_host(Ipv4Addr::new(203, 0, 113, 211), None), true, 9));
+        // `HP_SIM_JOINER_COLD=1`: the joiner starts only when the link is opened, makes its
+        // account and opens the link at once, as the real friend test does (`hp-cli friend`), so
+        // its DHT start-up is part of the first contact; otherwise it started with the inviter
+        let cold = std::env::var("HP_SIM_JOINER_COLD").is_ok_and(|v| v == "1");
         let mut a = App::start(&format!("lfc-a{i}"), &world, &store, ha, false, 1);
-        let mut b = App::start(&format!("lfc-b{i}"), &world, &store, hb, false, 2);
-        match r.as_mut() {
-            Some(r) => accounts(&mut [r, &mut a, &mut b], &["R", "A", "B"]),
-            None => accounts(&mut [&mut a, &mut b], &["A", "B"]),
+        let mut b = (!cold).then(|| App::start(&format!("lfc-b{i}"), &world, &store, hb, false, 2));
+        match (r.as_mut(), b.as_mut()) {
+            (Some(r), Some(b)) => accounts(&mut [r, &mut a, b], &["R", "A", "B"]),
+            (Some(r), None) => accounts(&mut [r, &mut a], &["R", "A"]),
+            (None, Some(b)) => accounts(&mut [&mut a, b], &["A", "B"]),
+            (None, None) => accounts(&mut [&mut a], &["A"]),
         }
         if relay {
-            for n in [&mut a, &mut b] {
+            for n in std::iter::once(&mut a).chain(b.as_mut()) {
                 n.wait(120, "anchored", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok: ") && !stage.starts_with("Registered { ok: 0")).then_some(()));
             }
         }
@@ -799,11 +807,18 @@ fn latency_first_contact_through_a_single_use_invite() {
         let opened = Instant::now() + invite_open_delay(i);
         while Instant::now() < opened {
             while a.rx.recv_timeout(Duration::from_millis(5)).is_some() {}
-            while b.rx.recv_timeout(Duration::from_millis(5)).is_some() {}
+            if let Some(b) = b.as_mut() {
+                while b.rx.recv_timeout(Duration::from_millis(5)).is_some() {}
+            }
             if let Some(r) = r.as_mut() {
                 while r.rx.recv_timeout(Duration::from_millis(1)).is_some() {}
             }
         }
+        let mut b = b.unwrap_or_else(|| {
+            let mut b = App::start(&format!("lfc-b{i}"), &world, &store, hb, false, 2);
+            accounts(&mut [&mut b], &["B"]);
+            b
+        });
         b.log.clear();
         let t = Instant::now();
         b.tx.send(Command::OpenInvite { link });
