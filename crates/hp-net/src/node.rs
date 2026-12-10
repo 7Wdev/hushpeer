@@ -102,6 +102,13 @@ const INVITE_REANNOUNCE: Duration = Duration::from_secs(5 * 60);
 /// looked up again at once, at most this often, so whoever holds its old address cannot trigger
 /// lookups on demand.
 const REKEY_LOOKUP_EVERY_MS: u64 = 10_000;
+/// §15.34: the node key of link `link_peer` if it may be matched to contact device `k`: the
+/// device must be one this node keeps (`contacts`), and the link must be up. A binding for any
+/// other device (not a contact, or unknown) matches nothing.
+fn bound_target(contacts: &[([u8; 32], [u8; 16])], link_peer: Option<NodeId>, k: ([u8; 32], [u8; 16])) -> Option<NodeId> {
+    if contacts.contains(&k) { link_peer } else { None }
+}
+
 /// §15.31: whether a lookup that ended (`found`) is retried at once: a miss, while unlinked, once.
 fn retry_now(found: bool, linked: bool, retried: bool) -> bool {
     !found && !linked && !retried
@@ -296,6 +303,12 @@ pub enum NetCmd {
     /// The link `id`, reported up next, is a relayed leg (tier 5). M4 §15.15: the node then tells
     /// the app which contact device it reaches (`NetEvent::ContactPath`).
     RelayedLink(LinkId),
+    /// §15.34: the engine verified a link binding (§15.15) for link `link` inside the session with
+    /// this contact device: the link's other end holds the link secret and the session's keys, so
+    /// it is that device. The device is linked at once, with the link's node key (authenticated by
+    /// the handshake), instead of after a presence lookup. Ignored unless the device is one of the
+    /// contact devices this node keeps (`SetContacts`) and the link is up.
+    ContactBound { link: LinkId, account: [u8; 32], device_id: [u8; 16] },
     /// M4 §15.15 (provisional for orch): the contact devices whose last link was relayed. Their
     /// tier 5 starts together with the knock dial instead of `RELAY_GRACE` after it.
     SetRelayFirst(Vec<([u8; 32], [u8; 16])>),
@@ -673,7 +686,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -782,6 +795,8 @@ struct Actor<D: DhtApi> {
     t0: u64,
     /// §15.31: the DHT is usable (its routing table is non-empty) and start-up is done.
     started: bool,
+    /// §15.34: links whose binding the engine verified, with their contact device, while up.
+    bound_links: HashMap<LinkId, ([u8; 32], [u8; 16])>,
 }
 
 impl<D: DhtApi> Actor<D> {
@@ -1002,6 +1017,14 @@ impl<D: DhtApi> Actor<D> {
                     }
                     Some(NetCmd::NetFrame { link, body }) => self.on_net_frame(link, body),
                     Some(NetCmd::Stream { link, send, recv }) => self.on_stream(link, send, recv),
+                    Some(NetCmd::ContactBound { link, account, device_id }) => {
+                        // kept while the link is up: in a first contact the binding verifies
+                        // before the device becomes a contact device here (`set_contacts`)
+                        if self.netlinks.contains_key(&link) {
+                            self.bound_links.insert(link, (account, device_id));
+                        }
+                        self.link_bound((account, device_id), link);
+                    }
                     Some(NetCmd::RelayedLink(id)) => {
                         self.relayed_links.insert(id);
                     }
@@ -1018,6 +1041,7 @@ impl<D: DhtApi> Actor<D> {
                             self.served_announced_ms = 0;
                         }
                         self.netlinks.remove(&id);
+                        self.bound_links.remove(&id);
                         self.relay_peers.remove(&id);
                         if let Some(i) = self.anchors.iter().position(|a| a.link == id) {
                             self.anchors.remove(i);
@@ -2214,6 +2238,14 @@ impl<D: DhtApi> Actor<D> {
                 new.push(k);
             }
         }
+        // §15.34: a link whose binding the engine verified in this device's session (before it
+        // became a contact device here) makes it linked now
+        for k in new.clone() {
+            let links: Vec<LinkId> = self.bound_links.iter().filter(|(_, v)| **v == k).map(|(l, _)| *l).collect();
+            for l in links {
+                self.link_bound(k, l);
+            }
+        }
         // §15.31: tier 1 may have linked to the device before its contact entry arrived; that
         // link (it proved the stored key) makes the device linked now, not after a lookup
         for k in new {
@@ -2566,6 +2598,26 @@ impl<D: DhtApi> Actor<D> {
         });
     }
 
+    /// §15.34: link `link`, whose binding the engine verified inside the session with contact device
+    /// `k`, is that device's link: linked at once, with the link's node key (authenticated by the
+    /// handshake). Nothing happens for a device that is not a contact device here, a link that is
+    /// down, or a device already linked.
+    fn link_bound(&mut self, k: ([u8; 32], [u8; 16]), link: LinkId) {
+        let contacts: Vec<([u8; 32], [u8; 16])> = self.peers.keys().copied().collect();
+        let Some(peer) = bound_target(&contacts, self.netlinks.get(&link).map(|n| n.peer), k) else { return };
+        let Some(p) = self.peers.get_mut(&k) else { return };
+        if p.race.linked() {
+            return;
+        }
+        p.node_key = Some(peer);
+        p.race.mark_linked();
+        p.misses = 0;
+        self.by_link.insert(link, k);
+        let _ = self.events.send(NetEvent::ContactPath { account: k.0, device_id: k.1, relayed: self.relayed_links.contains(&link) });
+        let _ = self.events.send(NetEvent::ContactLinked);
+        self.report_endpoint(k, link, peer);
+    }
+
     /// §15.27 lever (d): reports a direct link to contact device `k` (not a relayed leg) with the
     /// address it was reached at, for the engine's last known endpoints (P3).
     fn report_endpoint(&self, k: ([u8; 32], [u8; 16]), id: LinkId, peer: NodeId) {
@@ -2677,7 +2729,18 @@ impl<D: DhtApi> Actor<D> {
 
 #[cfg(test)]
 mod relink_tests {
-    use super::{rekey_due, retry_now, REKEY_LOOKUP_EVERY_MS};
+    use super::{bound_target, rekey_due, retry_now, REKEY_LOOKUP_EVERY_MS};
+
+    /// §15.34: a binding is matched only to a contact device this node keeps, on a link that is up.
+    #[test]
+    fn a_binding_for_an_unknown_device_or_a_link_that_is_down_matches_nothing() {
+        let k = ([1u8; 32], [2u8; 16]);
+        let peer = [9u8; 32];
+        assert_eq!(bound_target(&[k], Some(peer), k), Some(peer));
+        assert_eq!(bound_target(&[k], None, k), None, "the link is down");
+        assert_eq!(bound_target(&[k], Some(peer), ([1; 32], [3; 16])), None, "another device of the contact");
+        assert_eq!(bound_target(&[], Some(peer), k), None, "not a contact device");
+    }
 
     /// §15.31: a missed lookup is retried at once, once, and only while unlinked.
     #[test]

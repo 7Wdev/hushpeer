@@ -2173,3 +2173,33 @@ HLD §5 (link framing): "An M frame carries two bundles". The wire has `Frame::B
 **Measured:**
 - `latency_first_contact_timeline`, 8 runs, inviter reachable: duplicate refusals went from 101 to 0.
 - A1 is re-run in the gate (see the report).
+
+### 15.34 An inbound link matched to its contact by the session-authenticated link binding (2026-12-10; implementor, approved by orch)
+
+**Why.** In friend test Phase 3 (both runs), the owner counted the friend as linked about 15 s after accepting the friend's link (15.9 s and 15.2 s). It waited for its own presence lookup of the friend, which took several tries. The link carried messages from the start, but until then:
+- the owner's race kept dialing the friend (4 failed dials in run 1);
+- it had no last known endpoint for the friend.
+
+**What changed:**
+- `hp-node`: when a link binding (§15.15) newly binds a link inside the session with a contact, the engine tells the internet node: `NetCmd::ContactBound { link, account, device_id }`.
+  - The device is the sender's device from the session's own message graph.
+  - The binding check is unchanged and now a pure function, `binding_link`.
+- `hp-net`:
+  - the internet node keeps such a binding while its link is up (`bound_links`);
+  - the device is linked at once, with the link's node key, either when it is a contact device here or as soon as it becomes one (`set_contacts`, for a first contact, where the binding verifies before the manifest makes the device a contact device);
+  - nothing changes for a device that is already linked.
+
+**Security** (orch's condition: matched only when the binding verifies under an existing session with that contact; nothing unauthenticated, no new trust):
+- A binding counts only if both hold:
+  - its value is one this device derived from that link's secret (offer or answer, compared in constant time), which only the link's two ends hold;
+  - it arrived in a message the session with that contact decrypted, whose sender and device come from the session's own graph.
+- These are the checks §15.15 already used to send bundles without postage; this adds no new trust.
+- A forged or unknown value matches no link, an offer value presented as an answer matches nothing, and a binding for a device that is not a contact device here, or on a link that is down, is ignored.
+- The node key used is the link's own, authenticated by its handshake.
+- Nothing here is taken from the network unauthenticated.
+
+**Tests:**
+- `hp-node` `binding_tests`: a forged or unknown value, or an offer value presented as an answer, matches no link.
+- `hp-net` `relink_tests`: a binding for an unknown device, another device of the contact, or a link that is down matches nothing.
+
+**Measured** (the Phase 3 harness, both roles on one PC, 10 messages): the owner's contact linked **0.11 s** after accepting the link, before its first presence lookup had found the friend (26.3 s). Without the change it waited for that lookup: 1.7–2.9 s on one PC, and about 15 s in both real runs.

@@ -294,6 +294,8 @@ struct Live {
     stamping: BTreeSet<i64>,
     /// Link bindings received this iteration.
     bindings_in: Vec<BindingIn>,
+    /// §15.34: links newly bound to a contact device this iteration, for the internet node.
+    contact_bound: Vec<(u64, [u8; 32], [u8; 16])>,
     /// The link of the bundle the session is opening now.
     deliver_link: Option<u64>,
     /// Postage threads (all cores; the old-phone model's in tests), for the request built on the
@@ -672,6 +674,7 @@ impl Engine {
             relay_hint,
             stamping: BTreeSet::new(),
             bindings_in: Vec::new(),
+            contact_bound: Vec::new(),
             deliver_link: None,
             mint_threads: match self.cfg.sim_cpu {
                 Some(c) => c.mint_threads.max(1),
@@ -1947,6 +1950,13 @@ impl Engine {
         live.flush_frames(self.links.as_ref(), now);
         // identity work (its own transactions), then bundles to build
         live.apply_bindings(now, &mut *self.plat.rng);
+        // §15.34: a link that a session-authenticated binding bound to a contact device is that
+        // device's link for the internet node too (it no longer waits for a presence lookup)
+        for (link, account, device_id) in std::mem::take(&mut live.contact_bound) {
+            if let Some(n) = &self.net {
+                n.send(hp_net::node::NetCmd::ContactBound { link, account, device_id });
+            }
+        }
         let ops = std::mem::take(&mut live.identity);
         let mut refresh = false;
         for op in ops {
@@ -2092,9 +2102,16 @@ impl Engine {
     }
 }
 
-/// A link binding received in a session (M4 §15.15): the contact, whether it is an answer, the
-/// value, and the link the bundle came on.
-type BindingIn = ([u8; 32], bool, [u8; 16], Option<u64>);
+/// A link binding received in a session (M4 §15.15): the contact, its device (both from the
+/// session that opened it), whether it is an answer, the value, and the link the bundle came on.
+type BindingIn = ([u8; 32], [u8; 16], bool, [u8; 16], Option<u64>);
+
+/// M4 §15.15, §15.34: the link whose binding value `value` is (`answer`: its answer value, else its
+/// offer value), compared in constant time. Only this device and the link's other end can compute
+/// those values (they come from the link secret), so a forged or unknown value matches none.
+fn binding_link(link_bind: &HashMap<u64, ([u8; 16], [u8; 16])>, answer: bool, value: &[u8; 16]) -> Option<u64> {
+    link_bind.iter().find(|(_, (o, a))| bool::from(if answer { a.ct_eq(value) } else { o.ct_eq(value) })).map(|(l, _)| *l)
+}
 
 /// M4 §15.15: the tier-5 hint from the settings table: `account (32) ‖ device (16) ‖ until_ms
 /// (8, big-endian)` per contact device.
@@ -2339,8 +2356,8 @@ impl Live {
             return;
         }
         let mut changed = Vec::new();
-        for (peer, answer, value, arrived) in ins {
-            let hit = self.link_bind.iter().find(|(_, (o, a))| bool::from(if answer { a.ct_eq(&value) } else { o.ct_eq(&value) })).map(|(l, _)| *l);
+        for (peer, dev, answer, value, arrived) in ins {
+            let hit = binding_link(&self.link_bind, answer, &value);
             let mut fresh = false;
             if let Some(l) = hit
                 && self.bound.insert(l, peer) != Some(peer)
@@ -2350,6 +2367,8 @@ impl Live {
                 }
                 changed.push(peer);
                 fresh = true;
+                // §15.34: the internet node matches the link to this contact device at once
+                self.contact_bound.push((l, peer, dev));
                 trace(format_args!("link bound to a contact ({})", if answer { "answer" } else { "offer" }));
             }
             if answer {
@@ -2673,6 +2692,7 @@ impl Live {
                 SEv::Msg { conv, id, content } => {
                     let Ok(obj) = ContentObject::decode(&content) else { continue };
                     let sender = self.dev.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|n| n.sender_account).unwrap_or(conv);
+                    let sender_dev = self.dev.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|n| n.sender_device);
                     if sender == own {
                         continue;
                     }
@@ -2681,8 +2701,10 @@ impl Live {
                     self.reorder.entry(conv).or_default().push(id);
                     // M4 §15.15: a contact's link binding (applied after the commit)
                     if obj.ctype == ctype::LINK_BINDING {
-                        if let Ok(hp_wire::session::Content::LinkBinding { answer, value }) = hp_wire::session::Content::parse(&obj) {
-                            self.bindings_in.push((sender, answer, value, self.deliver_link));
+                        if let Ok(hp_wire::session::Content::LinkBinding { answer, value }) = hp_wire::session::Content::parse(&obj)
+                            && let Some(dev) = sender_dev
+                        {
+                            self.bindings_in.push((sender, dev, answer, value, self.deliver_link));
                         }
                         continue;
                     }
@@ -3282,6 +3304,26 @@ mod order_tests {
         assert_eq!(first_changed(Some(&prev), &[id(1), id(2), id(3), id(8), id(9)]), 2);
         // nothing known: everything
         assert_eq!(first_changed(None, &[id(1)]), 0);
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::binding_link;
+    use std::collections::HashMap;
+
+    /// §15.34: only a binding value derived from a link's secret matches that link; a forged or
+    /// unknown value matches none, nor does an offer value presented as an answer.
+    #[test]
+    fn a_forged_or_unknown_binding_matches_no_link() {
+        let mut lb: HashMap<u64, ([u8; 16], [u8; 16])> = HashMap::new();
+        lb.insert(7, ([1; 16], [2; 16]));
+        lb.insert(8, ([3; 16], [4; 16]));
+        assert_eq!(binding_link(&lb, false, &[1; 16]), Some(7), "the offer of link 7");
+        assert_eq!(binding_link(&lb, true, &[4; 16]), Some(8), "the answer of link 8");
+        assert_eq!(binding_link(&lb, false, &[9; 16]), None, "a forged value");
+        assert_eq!(binding_link(&lb, true, &[1; 16]), None, "an offer value presented as an answer");
+        assert_eq!(binding_link(&HashMap::new(), false, &[1; 16]), None, "no link at all");
     }
 }
 
