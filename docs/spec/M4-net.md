@@ -1996,6 +1996,30 @@ The rounds are assumed from the iterative lookup, not measured: 2 to the first a
 - `HP_SIM_INVITER_NAT` / `HP_SIM_JOINER_NAT` = `open` (a full cone, as through a port mapping) or `symmetric` (address-and-port-dependent mapping and filtering, as many carriers' NATs); unset, a port-restricted cone.
 - The report line now names every knob in force.
 - `HP_LATENCY_RUNS` also sets the number of restarts of `latency_relink_timeline` (4 if unset).
+- `HP_SIM_DNS_MS` (added 2026-12-10, asked by orch) = the blocking DNS at node start, in ms as measured from a PC on broadband; default 0, none. See **DNS at start** below.
+
+**DNS at start (2026-12-10).**
+- **What production does:** `hp_net::node::start` builds the DHT first. `n0-mainline` 0.8.0's `Actor::new` resolves the four default bootstrap hosts with blocking `getaddrinfo`, one after another, so the node does not run (tier 1 included) until that ends.
+- **What the sim did:** it called `start_with` at once, so it missed this.
+- **The evidence:** friend test Phase 3 run 3 re-linked in 1.93 s, against 0.80–0.87 s in runs 1–2. The tier-1 dial took 15 ms in every run, but it started 0.9 s later in run 3, after slower DNS.
+- **The model:** `SimNetFactory` binds the socket and starts the DHT's clock, then waits `HP_SIM_DNS_MS` before `start_with`.
+  - `t0` is taken before the wait, so `bootstrap_ms` includes it, as in production.
+  - The DHT's timing (`DhtTiming::REAL`) was measured from before `Dht::client()`, so it already includes DNS and is not delayed again.
+  - A host with an access link adds its radio promotion and one round trip per host (`World::dht_access`).
+- **Measured on a PC** (2026-12-10), for the four hosts:
+  - 0.46–0.84 s through the resolver, without the local cache;
+  - 0.6 s through `getaddrinfo` with a warm cache. The two hosts with only an A record cost about 270 ms each while their negative AAAA answer is not cached.
+- **Re-link with it** (`latency_relink_to_a_known_contact`, 8 runs, measured DHT, cone NATs, no relay):
+
+| | p50 | p95 |
+|---|---|---|
+| PCs, no DNS delay (as before) | 0.34 s | 0.53 s |
+| PCs, `HP_SIM_DNS_MS=600` | 0.70 s | 0.88 s |
+| budget phones on `lte` (`HP_SIM_OLD_PHONE=4,6.4,10.1,32`), `HP_SIM_DNS_MS=600` | **1.24 s** | 1.44 s |
+
+- The real PC runs (0.80 / 0.87 / 1.93 / 1.15 s) sit at the second row's level or above.
+- On phones, the DNS wait alone puts re-link over the 1 s p50 target.
+- **The fix is orch's implementor's start-path rework:** start the link layer and tier 1 before the DHT, build the DHT in the background, and give the contacts in `NetConfig` at start. Where it moves the DHT's build, the factory's wait moves with it.
 
 **Tests:**
 - `tests/paths.rs`: an uplink serialises at its rate, adds its delay and tail-drops beyond its queue; an idle radio promotes before it sends and stays up while busy; a packet to an idle radio waits for paging and promotion; the named profiles exist.

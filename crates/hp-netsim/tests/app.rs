@@ -660,7 +660,7 @@ fn report(what: &str, v: &[f64], target: &str) {
     // the conditions of the run (spec §15.14): path model, old phone and its side
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "-".into());
     let cond = format!(
-        "paths {} seed {}; old phone {} side {}; dht {}; inviter nat {}; joiner nat {}; access {}; relay {}; open after {}",
+        "paths {} seed {}; old phone {} side {}; dht {}; inviter nat {}; joiner nat {}; access {}; relay {}; open after {}; dns {}",
         env("HP_NETSIM_PATHS"),
         env("HP_NETSIM_SEED"),
         env("HP_SIM_OLD_PHONE"),
@@ -670,7 +670,8 @@ fn report(what: &str, v: &[f64], target: &str) {
         env("HP_SIM_JOINER_NAT"),
         env("HP_SIM_ACCESS"),
         env("HP_SIM_RELAY"),
-        env("HP_SIM_OPEN_AFTER_S")
+        env("HP_SIM_OPEN_AFTER_S"),
+        env("HP_SIM_DNS_MS")
     );
     eprintln!("[latency] {what}: n={} p50 {:.2} s p95 {:.2} s min {:.2} max {:.2} (target {target}) [{cond}]; all: {:?}", v.len(), percentile(v, 0.5), percentile(v, 0.95), percentile(v, 0.0), percentile(v, 1.0), v.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>());
 }

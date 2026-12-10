@@ -41,6 +41,9 @@ Also 2026-12-10 (implementor: **friend test Phase 3 runs 1 and 2 PASSED** (`docs
   - The reply leg (the inviter's candidates back through the anchor) was refused by both owners (2026-12-10): not needed for the targets, and it would add a reflection risk at the joiner.
   - **Tier 3 hardened (2026-12-10, approved by orch):** `PunchForward` punches only `observed` and the candidates on its IP, and refuses replays (its own nonce cache, failing closed). It shares `punch_targets` with the invite punch. Tests: `node.rs` `tier_3_punches_only_the_observed_ip_and_refuses_replays`, and the `tier3.rs` sim matrix.
   - One dial loop per address at the inviter (`needs_dial`): the joiner's resends no longer start extra dial loops.
+- **The sim's DNS at start (§15.30 "DNS at start", 2026-12-10):**
+  - `HP_SIM_DNS_MS` models production's blocking DNS of the DHT's bootstrap hosts, which holds back tier 1. Measured on a PC: 0.46–0.84 s.
+  - Sim re-link with 600 ms: PCs 0.70 / 0.88 s; budget phones on `lte` **1.24 / 1.44 s**, over the 1 s p50 target until orch's implementor's start-path rework (tier 1 before the DHT, contacts in `NetConfig`).
 - **The sim on phones (§15.30, this push):** access links with a cellular radio (`World::set_access`, profiles `wifi`, `lte` and `lte-weak`), the DHT's round trips on a phone, and the knobs `HP_SIM_ACCESS`, `HP_SIM_JOINER_NAT` and `HP_SIM_INVITER_NAT=open|symmetric`. The results table and the split are in §15.30:
   - first contact meets the targets on a budget phone on LTE (joiner 4.35 / 6.19 s) and behind a carrier's symmetric NAT;
   - it misses on an old phone on weak LTE (7.36 / 8.46 s) and with two phones that must hole-punch (9.85 / 11.16 s);
