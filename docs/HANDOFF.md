@@ -2,9 +2,9 @@
 
 Composer update of 2026-12-02, integrated with `bdb138a`. Includes the correction for words inserted into numbers. Earlier milestones follow.
 
-Last updated: 2026-12-10 (implementor: **M4 is ready for the owner's acceptance**; see the next paragraph. What follows in this paragraph is older and partly superseded: 4d, §15.34 and §15.35 are all committed.) Earlier (stand-in: **`InvitePunch` (lever 1) is pushed** (M4 spec §15.28 "Built"): `NET_VERSION` 2, type `0x12`, the joiner's sends, the anchor's rate-limited forward, the inviter's checks (anchor link, open single-use key, ±60 s, nonce cache, same IP only). PCs with a relay: contact at B 1.12/8.08 → 0.83/1.27 s. Two budget phones on `lte` (20 runs, `8cd9e88`): contact at B 2.25/3.17 s, at A 1.96/2.86 s, targets met; the reply leg was proposed, then refused by both owners (not needed, and it would add exposure). Then: one dial loop per address at the inviter (`needs_dial`), and **tier 3's `PunchForward` hardened** (spec §4.5, approved by orch): same-IP targets only, and a nonce cache that fails closed, via the shared `punch_targets`. Earlier, 2026-12-09, implementor: **the re-link meets its target on the sim's phone profile; uncommitted, full gate green.** Two fixes (spec §15.31 addendum): a contact device starts with the node key of its last known endpoint, so a tier-1 link already up links it at once; the `hp-net` actor's start-up wait is a branch of its main loop (commands at once, timers and lookups after `started`). `hp-node` `KnownEndpoint` names account and device. Phone profile `lte` (this PC): re-link p50/p95 7.95/15.04 s before, 7.71/20.48 s at d58fb47, **0.48/1.14 s** now; first contact at B 7.81/11.15 → 8.23/11.54 → **4.65/6.08 s** (this last row also has the friend's two bundles per frame, e705ae5). Report: "Phones in the simulator". Windows Defender blocked the `hp-netsim` `app` test binary for a while (a false positive, OS error 225); it runs again, nothing was worked around. Next: orch commits; then 4d (hp-route echo-back across crossing links: `from_here` compares link ids, not peers; to be proven by a router test on e705ae5). M4 acceptance waits on orch's call.) See "Implementor takeover, 2026-12-08" below.
+Last updated: 2026-12-10 (implementor: **M4 accepted by the owner; next is M4c**; see the next paragraph. What follows in this paragraph is older and partly superseded: 4d, §15.34 and §15.35 are all committed.) Earlier (stand-in: **`InvitePunch` (lever 1) is pushed** (M4 spec §15.28 "Built"): `NET_VERSION` 2, type `0x12`, the joiner's sends, the anchor's rate-limited forward, the inviter's checks (anchor link, open single-use key, ±60 s, nonce cache, same IP only). PCs with a relay: contact at B 1.12/8.08 → 0.83/1.27 s. Two budget phones on `lte` (20 runs, `8cd9e88`): contact at B 2.25/3.17 s, at A 1.96/2.86 s, targets met; the reply leg was proposed, then refused by both owners (not needed, and it would add exposure). Then: one dial loop per address at the inviter (`needs_dial`), and **tier 3's `PunchForward` hardened** (spec §4.5, approved by orch): same-IP targets only, and a nonce cache that fails closed, via the shared `punch_targets`. Earlier, 2026-12-09, implementor: **the re-link meets its target on the sim's phone profile; uncommitted, full gate green.** Two fixes (spec §15.31 addendum): a contact device starts with the node key of its last known endpoint, so a tier-1 link already up links it at once; the `hp-net` actor's start-up wait is a branch of its main loop (commands at once, timers and lookups after `started`). `hp-node` `KnownEndpoint` names account and device. Phone profile `lte` (this PC): re-link p50/p95 7.95/15.04 s before, 7.71/20.48 s at d58fb47, **0.48/1.14 s** now; first contact at B 7.81/11.15 → 8.23/11.54 → **4.65/6.08 s** (this last row also has the friend's two bundles per frame, e705ae5). Report: "Phones in the simulator". Windows Defender blocked the `hp-netsim` `app` test binary for a while (a false positive, OS error 225); it runs again, nothing was worked around. Next: orch commits; then 4d (hp-route echo-back across crossing links: `from_here` compares link ids, not peers; to be proven by a router test on e705ae5). M4 acceptance waits on orch's call.) See "Implementor takeover, 2026-12-08" below.
 
-Also 2026-12-10 (implementor: **M4 is ready for the owner's acceptance.** `docs/reports/M4.md` is in final form, gaps first.
+Also 2026-12-10 (implementor: **M4 is DONE: the owner accepted it on 2026-12-10** (relayed by orch on issue #1), with the gaps below noted as known; they are open item 21, for a later field test. **Next is M4c** (the crypto change; orch is reviewing the draft `docs/spec/M4c-crypto.md`). The summary as it stood at acceptance; `docs/reports/M4.md` is final, gaps first:
 - **Friend test Phase 3, five runs, all PASS** (`docs/reports/*-p3*.json`):
   - first contact p50 1.22 s, max 1.45 s;
   - re-link 0.87 / 0.80 / 1.93 s before §15.34, 1.15 s on `1154b01`, **0.52 s on the final build `6b1621f`** (bootstrap 79 ms from the node cache alone);
@@ -21,7 +21,7 @@ Also 2026-12-10 (implementor: **M4 is ready for the owner's acceptance.** `docs/
 - **Still open:**
   - `hp-sim`'s clippy fails on clean main (dead code in `hp-session/src/persist.rs` under its features);
   - `hp-api` `headless` failed once in a full gate, then passed 16 times alone. If it fails again, keep the full output.
-- **Next:** the owner's M4 acceptance decision.)
+- **Next:** M4c. The implementor stands by for orch's brief.)
 
 **Owner's rule for the README (2026-12-09, given to the stand-in):** the README's progress line reads `*Current Progress:* M4c / M12`. **When M4 meets all its targets and M4c meets all its targets, change it to `*Current Progress:* M5 / M12`.** Not before: an accepted miss does not count. Whichever side closes the last of the two makes the change, after posting on issue #1.
 
@@ -319,7 +319,7 @@ The human owner relays between the two and makes product decisions. When the imp
 
 ## Current state
 
-**M4, 2026-12-10: ready for the owner's acceptance.** Report `docs/reports/M4.md`, gaps first. Last code: `6b1621f` (spec §15.35). The friend test passed 5 times on real networks. The M4 paragraphs below are its history.
+**M4, 2026-12-10: DONE, accepted by the owner** (the gaps are known; open item 21). Report `docs/reports/M4.md`. Last code: `6b1621f` (spec §15.35). The friend test passed 5 times on real networks. The M4 paragraphs below are its history. **Next: M4c**; orch is reviewing the draft spec `docs/spec/M4c-crypto.md`.
 
 Inside a mixed-direction draft, inserting letters between digits now checks every surviving character against its original visual order. The Windows tests cover twelve inserted words across nine decimal numeral systems, including N’Ko and Adlam. They check incremental typing, whole words and the message display after serialization. Windows composer input-handler checks also measured glyph-range positions after English, Arabic and Japanese input, including selection replacement and IME preview/commit.
 
@@ -458,7 +458,7 @@ The mobile renderer passes the surface configuration required by the locked vers
 
 ## Next action
 
-**M4: the owner's acceptance decision** on `docs/reports/M4.md` (the gaps at its top first). Nothing is half-done in the M4 code. M4c (the crypto change) follows; the orchestrator will brief it.
+**M4c** (the crypto change). Orch is reviewing the draft spec `docs/spec/M4c-crypto.md`, then briefs the implementor. M4 is accepted; nothing is half-done in its code.
 
 To reproduce the numeric regression, run `cargo test --locked --release -p hushpeer-core --lib words_inserted_into_numbers_keep_both_halves_at_the_caret -- --nocapture`. In the Windows composer, type an Arabic phrase followed by 123456, click between 3 and 4, and enter an English word. Repeat with an Arabic word. Both halves should stay on their original sides.
 
@@ -673,6 +673,14 @@ The 16 quotation cases and 56 symbol insertions are constructed regression cases
 19. **Next milestone: cap re-sends to a revoked reusable link (orch's decision, 2026-12-09; not built).** Today a requester on a revoked reusable link keeps re-sending every 6 h until `PeerAck`, a full delivery ack or the link's expiry (M4 spec §15.7 "Not done", report item 16). Orch's rule: the requester stops once the escalation schedule's last level has been sent without an ack, or when the invite expires, whichever comes first. Build it, with a test, in the next milestone that touches `hp-node`'s request escalation.
 
 20. ~~**The DHT node cache of M4 spec §3.1 was never built**~~ **Built 2026-12-09 (spec §15.27).** It was (found 2026-12-09 while explaining the friend run's 6.2 s re-link): no `net_nodes` table or code, so every start bootstraps the DHT cold (3.0–3.2 s on the owner's PC in spike S1) before presence lookups and dials (`hp-net` `node.rs`, `Actor::run` waits for the bootstrap first). Not listed as a deviation anywhere. For orch: build it, or record the deviation.
+
+21. **M4's untested real cases, for a later field test** (accepted as known gaps with M4 on 2026-12-10; `docs/reports/M4.md`, top). Every real link so far was one side dialing the other's UPnP-mapped port. Still to run on real networks:
+    - a hole punch between two NATs, where neither router maps a port (the invite punch, tier 3's anchor-signalled punch);
+    - a phone on mobile data, and carrier-grade NAT;
+    - a restart of the side that cannot be dialed (the owner, in Phase 3);
+    - test plan cases 2–4: the anchor punch with a relay, a forced peer relay (tier 5), offline first contact (`hp-cli friend-test` does not script them);
+    - the old low-end phone on weak LTE (its first-contact p50 is 6.42 s in the sim, against 5 s).
+    - Enough runs for a p95. The friend's owner keeps their PC set up for further runs (issue #1, 2026-12-10).
 
 ## Setting up on another machine
 
