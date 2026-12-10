@@ -83,7 +83,12 @@ pub fn decide(stored: Option<(&Manifest, &[u8])>, new: &Manifest, new_bytes: &[u
         return Err(IdentityError::StaleVersion { stored: old.version });
     }
     if new.version == old.version {
-        return Ok(if hash(new_bytes) == hash(old_bytes) { ManifestDecision::Duplicate } else { ManifestDecision::Conflict });
+        // The signed content decides, not the whole encoding: hedged signing (ML-DSA, and SLH-DSA
+        // in M4c) gives a re-signed manifest other signature bytes for the same content. The AIK
+        // signature is EUF-CMA, not strongly unforgeable (M4c spec, note on signature bytes).
+        let signed = |m: &Manifest, b: &[u8]| b.get(..m.signed_len()).map(hash);
+        let (n, o) = (signed(new, new_bytes), signed(old, old_bytes));
+        return Ok(if n.is_some() && n == o { ManifestDecision::Duplicate } else { ManifestDecision::Conflict });
     }
     if old.revoked.iter().any(|r| new.devices.iter().any(|d| &d.device_id == r)) {
         return Err(IdentityError::RevivedDevice);

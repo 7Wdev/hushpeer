@@ -91,6 +91,10 @@ fn manifest_rules() {
     let (d, ev) = account::accept_manifest(&mut b.store, &same_v, None, T0).unwrap();
     assert_eq!(d, ManifestDecision::Conflict);
     assert_eq!(ev, Some(IdentityEvent::ManifestConflict { account_id: a.account.account_id }));
+    // the same content signed again (hedged: other signature bytes) is a duplicate, not a conflict
+    let resigned = build_manifest(&keys.aik, vec![me.clone(), entry(1)], vec![], 5_000, 1, &mut rng).unwrap();
+    assert_ne!(resigned, v_hi, "hedged signing gives other signature bytes");
+    assert_eq!(account::accept_manifest(&mut b.store, &resigned, None, T0).unwrap(), (ManifestDecision::Duplicate, None));
     // revoke device 2: it disappears; it can never return
     let cur = Manifest::decode(&v_hi).unwrap();
     let dev2 = cur.devices.iter().find(|d| d.device_id != me.device_id).unwrap().device_id;
