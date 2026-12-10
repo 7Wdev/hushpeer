@@ -55,6 +55,8 @@ pub const INVITE_ACCESS: Label = Label("hushpeer/v1/invite/access");
 /// the link can make one its inviter accepts.
 pub const INVITE_PUNCH: Label = Label("hushpeer/v1/invite/punch");
 pub const ACCOUNT_AIK: Label = Label("hushpeer/v1/identity/aik");
+/// M4c spec §3.1: the AIK's SLH-DSA-SHA2-128s seed, `derive_key::<48>(label, root_seed)`.
+pub const ACCOUNT_AIK_SLH: Label = Label("hushpeer/v1/identity/aik-slh");
 pub const ACCOUNT_BACKUP: Label = Label("hushpeer/v1/identity/backup-key");
 pub const RECOVERY_TAG: Label = Label("hushpeer/v1/identity/recovery-tag");
 pub const RECOVERY_DHT: Label = Label("hushpeer/v1/identity/recovery-dht");
@@ -102,6 +104,12 @@ pub const LINK_MASK_PUBLIC: Label = Label("hushpeer/v1/link/len-mask-public");
 /// The tag of an invite bundle carried on the LAN, from the invite seed (M3 V8).
 pub const INVITE_LAN_BUNDLE: Label = Label("hushpeer/v1/invite/lan-bundle");
 
+/// M4c spec §3.1: XWH's seed split, `xw_seed ‖ hqc_seed = derive_key::<64>(label, s)`.
+pub const XWH_SEED: Label = Label("hushpeer/v1/crypto/xwh-seed");
+/// M4c spec §3.1: XWH's combiner label, the last input of its SHA3-256 (22 bytes, no length
+/// prefix), as X-Wing's own label ends its combiner.
+pub const XWH_LABEL: Label = Label("hushpeer/v1/crypto/xwh");
+
 // HKDF labels, inside handshakes and ratchets (spec §5.3).
 pub const SESSION_SETUP: Label = Label("hushpeer/v1/session/setup");
 
@@ -131,6 +139,7 @@ pub const ALL: &[Label] = &[
     INVITE_ACCESS,
     INVITE_PUNCH,
     ACCOUNT_AIK,
+    ACCOUNT_AIK_SLH,
     ACCOUNT_BACKUP,
     RECOVERY_TAG,
     RECOVERY_DHT,
@@ -158,6 +167,8 @@ pub const ALL: &[Label] = &[
     LINK_NODE_X,
     LINK_MASK_PUBLIC,
     INVITE_LAN_BUNDLE,
+    XWH_SEED,
+    XWH_LABEL,
 ];
 
 /// Triple Ratchet constants (M1b §2.3; step-0 answer A2): raw HKDF/HMAC info, no length prefix.
@@ -170,6 +181,8 @@ pub mod ratchet {
     pub const CHAIN_START: &[u8] = b"Chain Start";
     pub const CHAIN_ADD_EPOCH: &[u8] = b"Chain Add Epoch";
     pub const SCKA_KEY: &[u8] = b":SCKA Key";
+    /// Hushpeer's suffix of `KDF_OK_HQC`, the epoch key of an HQC rekey epoch (M4c spec §3.4).
+    pub const SCKA_KEY_HQC: &[u8] = b":SCKA Key HQC";
     /// Hushpeer's suffix for KDF_SCKA_CK (A2).
     pub const CHAIN_NEXT: &[u8] = b"Chain Next";
     /// Hash-input domain prefixes of the setup transcript (M1b §3.2, §3.6); not KDF labels.

@@ -71,6 +71,8 @@ sha2 = "0.11.2"
 blake3 = "1.8.8"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 rand_core = "0.10.1"
+# M4c (spec D3, brief): SLH-DSA-SHA2-128s for the AIK's third signature, pinned exactly.
+slh-dsa = { version = "=0.2.0-rc.5", default-features = false, features = ["zeroize"] }
 subtle = "2.6.1"
 zeroize = { version = "1.9.2", features = ["derive"] }
 raptorq = "2.0.2"
@@ -192,6 +194,13 @@ opt-level = 3
 [profile.release.package.blake2]
 opt-level = 3
 [profile.release.package.raptorq]
+opt-level = 3
+# M4c: SLH-DSA and the SHA-3/Keccak it hashes with (crypto is inlined into its caller; M0 report).
+[profile.release.package.slh-dsa]
+opt-level = 3
+[profile.release.package.sha3]
+opt-level = 3
+[profile.release.package.keccak]
 opt-level = 3
 
 [profile.dev]

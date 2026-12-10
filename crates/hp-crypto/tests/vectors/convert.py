@@ -3,6 +3,7 @@
 read (spec §9.2; M0 approval Q9). Run once, by hand, when a source changes:
 
     python3 -I convert.py <directory with the downloaded sources>
+    python3 -I convert.py --slh-dsa <directory with the three SLH-DSA files>   (M4c)
 
 The tests never run Python; they read the *.kat files this script writes next to it.
 
@@ -12,6 +13,7 @@ lowercase hex, or `int:<decimal>`, or `text:<utf-8>`; lines starting with `#` ar
 Expected source files (URLs and revisions in PROVENANCE.md):
   ML-KEM-keyGen-FIPS203.json  ML-KEM-encapDecap-FIPS203.json
   ML-DSA-keyGen-FIPS204.json  ML-DSA-sigGen-FIPS204.json  ML-DSA-sigVer-FIPS204.json
+  SLH-DSA-keyGen-FIPS205.json SLH-DSA-sigGen-FIPS205.json SLH-DSA-sigVer-FIPS205.json (M4c)
   blake3.json  trezor-bip39.json
   rfc5869.txt rfc7748.txt rfc8032.txt rfc8439.txt rfc9106.txt xchacha-03.txt xwing-11.txt
 """
@@ -335,7 +337,58 @@ def xwing(src):
     write("xwing/draft11-appendix-c.kat", ["draft-connolly-cfrg-xwing-kem-11 Appendix C"], recs)
 
 
+def slhdsa(src):
+    """M4c: SLH-DSA-SHA2-128s only. Signing and verification keep the external "pure" interface
+    and the internal one, deterministic and hedged; pre-hash groups are dropped (Hushpeer uses
+    none). `addrnd` is absent in the deterministic cases."""
+    def load(n):
+        with open(os.path.join(src, n + ".json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    ps = "SLH-DSA-SHA2-128s"
+    hdr = ["NIST ACVP-Server gen-val internalProjection.json; see PROVENANCE.md", ps]
+    j = load("SLH-DSA-keyGen-FIPS205")
+    recs = [{"tcId": f"int:{t['tcId']}", "skSeed": hx(t["skSeed"]), "skPrf": hx(t["skPrf"]), "pkSeed": hx(t["pkSeed"]),
+             "sk": hx(t["sk"]), "pk": hx(t["pk"])}
+            for g in j["testGroups"] if g.get("parameterSet") == ps for t in g["tests"]]
+    write("acvp/slhdsa128s-keygen.kat", hdr, recs)
+
+    j = load("SLH-DSA-sigGen-FIPS205")
+    recs = []
+    for g in j["testGroups"]:
+        if g.get("parameterSet") != ps or g.get("preHash") == "preHash":
+            continue
+        for t in g["tests"]:
+            r = {"tcId": f"int:{t['tcId']}", "interface": "text:" + g["signatureInterface"], "sk": hx(t["sk"]),
+                 "message": hx(t["message"])}
+            if g["signatureInterface"] == "external":
+                r["context"] = hx(t["context"])
+            if not g["deterministic"]:
+                r["addrnd"] = hx(t["additionalRandomness"])
+            r["signature"] = hx(t["signature"])
+            recs.append(r)
+    write("acvp/slhdsa128s-siggen.kat", hdr, recs)
+
+    j = load("SLH-DSA-sigVer-FIPS205")
+    recs = []
+    for g in j["testGroups"]:
+        if g.get("parameterSet") != ps or g.get("preHash") == "preHash":
+            continue
+        for t in g["tests"]:
+            r = {"tcId": f"int:{t['tcId']}", "interface": "text:" + g["signatureInterface"], "pk": hx(t["pk"]),
+                 "message": hx(t["message"])}
+            if g["signatureInterface"] == "external":
+                r["context"] = hx(t["context"])
+            r["signature"] = hx(t["signature"])
+            r["passed"] = f"int:{int(t['testPassed'])}"
+            recs.append(r)
+    write("acvp/slhdsa128s-sigver.kat", hdr, recs)
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--slh-dsa":
+        slhdsa(sys.argv[2])
+        return
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
     src = sys.argv[1]

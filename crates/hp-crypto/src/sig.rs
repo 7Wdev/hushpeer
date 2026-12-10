@@ -13,8 +13,9 @@ use crate::backend::{mldsa, MLDSA65Signature, MLDSA65SigningKey, MLDSA65Verifica
 use crate::error::CryptoError;
 use crate::labels::{self, external::TOR_BLIND_PREFIX, Label};
 use crate::params::{
-    ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, HYBRID_PUBLIC_KEY_LEN, HYBRID_SIGNATURE_LEN,
-    MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SECRET_KEY_LEN, MLDSA65_SIGNATURE_LEN,
+    AIK_PUBLIC_KEY_LEN, AIK_SIGNATURE_LEN, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, HYBRID_PUBLIC_KEY_LEN,
+    HYBRID_SIGNATURE_LEN, MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SECRET_KEY_LEN, MLDSA65_SIGNATURE_LEN, SLHDSA_ADDRND_LEN,
+    SLHDSA_SEED_LEN,
 };
 use crate::secret::SecretBytes;
 
@@ -254,8 +255,8 @@ impl core::fmt::Debug for HybridSignature {
     }
 }
 
-/// `M' = u8(len(label)) ‖ label ‖ vk ‖ msg` (spec §4.1).
-fn bound_message(label: &Label, vk: &[u8; HYBRID_PUBLIC_KEY_LEN], msg: &[u8]) -> Vec<u8> {
+/// `M' = u8(len(label)) ‖ label ‖ vk ‖ msg` (spec §4.1; the AIK's `vk` is its 2 016 B key, M4c).
+fn bound_message(label: &Label, vk: &[u8], msg: &[u8]) -> Vec<u8> {
     let l = label.as_bytes();
     let mut m = Vec::with_capacity(1 + l.len() + vk.len() + msg.len());
     m.push(l.len() as u8);
@@ -295,7 +296,7 @@ impl HybridSigningKey {
     /// Both component signatures over `M'`; ML-DSA-65 hedged with 32 bytes from `rng` and
     /// `ctx = label`. Errors only if libcrux's rejection sampling gives up (FIPS 204 allows it).
     pub fn sign<R: CryptoRng + ?Sized>(&self, label: &Label, msg: &[u8], rng: &mut R) -> Result<HybridSignature, CryptoError> {
-        let m = bound_message(label, &self.vk.0, msg);
+        let m = bound_message(label, &self.vk.0[..], msg);
         let ed_sig = self.ed.sign(&m).to_bytes();
         let mut rnd = [0u8; 32];
         rng.fill_bytes(&mut rnd);
@@ -342,7 +343,7 @@ impl HybridVerifyingKey {
 
     /// Both must verify; there is no mode that accepts one component.
     pub fn verify(&self, label: &Label, msg: &[u8], sig: &HybridSignature) -> Result<(), CryptoError> {
-        let m = bound_message(label, &self.0, msg);
+        let m = bound_message(label, &self.0[..], msg);
         let mut ed_sig = [0u8; ED25519_SIGNATURE_LEN];
         ed_sig.copy_from_slice(&sig.0[..ED25519_SIGNATURE_LEN]);
         let ed_ok = self.ed25519().verify_strict(&m, &Ed25519Signature(ed_sig)).is_ok();
@@ -367,5 +368,229 @@ impl HybridSignature {
     }
     pub fn as_bytes(&self) -> &[u8; HYBRID_SIGNATURE_LEN] {
         &self.0
+    }
+}
+
+// ------------------------------------------------------------------- AIK triple signature (M4c)
+
+type Slh = slh_dsa::Sha2_128s;
+
+/// The AIK's key, `ed (32) ‖ mldsa (1952) ‖ slh (32)` (M4c spec D5).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct AikPublicKey(Box<[u8; AIK_PUBLIC_KEY_LEN]>);
+
+/// The AIK triple signature, `ed (64) ‖ mldsa (3309) ‖ slh (7856)` (M4c spec D2).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AikSignature(Box<[u8; AIK_SIGNATURE_LEN]>);
+
+/// The AIK signing key: Ed25519, ML-DSA-65 and SLH-DSA-SHA2-128s. Secret. The `slh-dsa` key is
+/// `Clone` and `Debug` in its crate; this wrapper is neither, never serializes it, and the
+/// crate's `zeroize` feature wipes its seeds on drop.
+pub struct AikSigningKey {
+    ed: SigningKey,
+    mldsa_sk: Box<[u8; MLDSA65_SECRET_KEY_LEN]>,
+    slh: slh_dsa::SigningKey<Slh>,
+    pk: AikPublicKey,
+}
+
+impl Drop for AikSigningKey {
+    fn drop(&mut self) {
+        // `SigningKey` (ed25519-dalek) and `slh_dsa::SigningKey` zeroize themselves.
+        self.mldsa_sk.zeroize();
+    }
+}
+impl ZeroizeOnDrop for AikSigningKey {}
+
+impl core::fmt::Debug for AikSigningKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("AikSigningKey(<redacted>)")
+    }
+}
+impl core::fmt::Debug for AikPublicKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "AikPublicKey({:02x?}..)", &self.0[..4])
+    }
+}
+impl core::fmt::Debug for AikSignature {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "AikSignature({:02x?}..)", &self.0[..4])
+    }
+}
+
+impl AikSigningKey {
+    /// `hybrid = ed_seed (32) ‖ ξ (32)` = `derive_key::<64>(ACCOUNT_AIK, root_seed)` as before, and
+    /// `slh = SK.seed (16) ‖ SK.prf (16) ‖ PK.seed (16)` = `derive_key::<48>(ACCOUNT_AIK_SLH,
+    /// root_seed)` into FIPS 205 `slh_keygen_internal` (M4c spec §2.3; S7 §9.5).
+    pub fn from_seeds(hybrid: SecretBytes<64>, slh: SecretBytes<SLHDSA_SEED_LEN>) -> Self {
+        let s = hybrid.expose_secret();
+        let mut ed_seed = [0u8; 32];
+        ed_seed.copy_from_slice(&s[..32]);
+        let mut mldsa_seed = [0u8; 32];
+        mldsa_seed.copy_from_slice(&s[32..]);
+        let ed = SigningKey::from_bytes(&ed_seed);
+        ed_seed.zeroize();
+        let kp = mldsa::generate_key_pair(mldsa_seed);
+        mldsa_seed.zeroize();
+        let mut mldsa_sk = Box::new([0u8; MLDSA65_SECRET_KEY_LEN]);
+        mldsa_sk.copy_from_slice(kp.signing_key.as_slice());
+        let mut ml_sk = kp.signing_key;
+        ml_sk.as_mut_slice().zeroize();
+        let t = slh.expose_secret();
+        let slh = slh_dsa::SigningKey::<Slh>::slh_keygen_internal(&t[..16], &t[16..32], &t[32..48]);
+        let mut pk = Box::new([0u8; AIK_PUBLIC_KEY_LEN]);
+        pk[..32].copy_from_slice(ed.verifying_key().as_bytes());
+        pk[32..HYBRID_PUBLIC_KEY_LEN].copy_from_slice(kp.verification_key.as_slice());
+        let slh_vk: &slh_dsa::VerifyingKey<Slh> = slh.as_ref();
+        pk[HYBRID_PUBLIC_KEY_LEN..].copy_from_slice(&slh_vk.to_bytes());
+        Self { ed, mldsa_sk, slh, pk: AikPublicKey(pk) }
+    }
+
+    pub fn public_key(&self) -> AikPublicKey {
+        self.pk.clone()
+    }
+
+    /// All three signatures over `M'`. Draws 32 B `rnd` for ML-DSA-65, then 16 B `addrnd` for
+    /// SLH-DSA (hedged, FIPS 205 Algorithm 22 with `ctx = label`). Errors only if ML-DSA's
+    /// rejection sampling gives up, or for a label over 255 bytes (none is).
+    pub fn sign<R: CryptoRng + ?Sized>(&self, label: &Label, msg: &[u8], rng: &mut R) -> Result<AikSignature, CryptoError> {
+        let m = bound_message(label, &self.pk.0[..], msg);
+        let ed_sig = self.ed.sign(&m).to_bytes();
+        let mut rnd = [0u8; 32];
+        rng.fill_bytes(&mut rnd);
+        let mut addrnd = [0u8; SLHDSA_ADDRND_LEN];
+        rng.fill_bytes(&mut addrnd);
+        let mut sk = MLDSA65SigningKey::new(*self.mldsa_sk);
+        let ml = mldsa::sign(&sk, &m, label.as_bytes(), rnd);
+        // libcrux's key type has no `Drop` and no zeroize (M1a spec §0.2): wipe the temporary.
+        sk.as_mut_slice().zeroize();
+        rnd.zeroize();
+        let slh = self.slh.try_sign_with_context(&m, label.as_bytes(), Some(&addrnd));
+        addrnd.zeroize();
+        let ml = ml.map_err(|_| CryptoError::SigningFailed)?;
+        let slh = slh.map_err(|_| CryptoError::SigningFailed)?;
+        let mut out = Box::new([0u8; AIK_SIGNATURE_LEN]);
+        out[..ED25519_SIGNATURE_LEN].copy_from_slice(&ed_sig);
+        out[ED25519_SIGNATURE_LEN..HYBRID_SIGNATURE_LEN].copy_from_slice(ml.as_slice());
+        out[HYBRID_SIGNATURE_LEN..].copy_from_slice(&slh.to_bytes());
+        Ok(AikSignature(out))
+    }
+}
+
+impl AikPublicKey {
+    /// The Ed25519 part must decompress and not be of small order (as the hybrid key); the
+    /// ML-DSA and SLH-DSA parts are any bytes of their length.
+    pub fn from_bytes(b: &[u8; AIK_PUBLIC_KEY_LEN]) -> Result<Self, CryptoError> {
+        let mut ed = [0u8; 32];
+        ed.copy_from_slice(&b[..32]);
+        let vk = VerifyingKey::from_bytes(&ed).map_err(|_| CryptoError::InvalidPublicKey)?;
+        if vk.is_weak() {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        Ok(Self(Box::new(*b)))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; AIK_PUBLIC_KEY_LEN] {
+        &self.0
+    }
+
+    pub fn ed25519(&self) -> Ed25519PublicKey {
+        let mut e = [0u8; 32];
+        e.copy_from_slice(&self.0[..32]);
+        Ed25519PublicKey(e)
+    }
+
+    /// **All three must verify** (M4c spec D2): Ed25519 `verify_strict`, ML-DSA-65 and SLH-DSA
+    /// with `ctx = label`. All three are always computed, so the time says nothing about which
+    /// failed; there is no mode that accepts a subset. The length is exact by type.
+    pub fn verify(&self, label: &Label, msg: &[u8], sig: &AikSignature) -> Result<(), CryptoError> {
+        let m = bound_message(label, &self.0[..], msg);
+        let mut ed_sig = [0u8; ED25519_SIGNATURE_LEN];
+        ed_sig.copy_from_slice(&sig.0[..ED25519_SIGNATURE_LEN]);
+        let ed_ok = self.ed25519().verify_strict(&m, &Ed25519Signature(ed_sig)).is_ok();
+        let mut ml_vk = [0u8; MLDSA65_PUBLIC_KEY_LEN];
+        ml_vk.copy_from_slice(&self.0[32..HYBRID_PUBLIC_KEY_LEN]);
+        let mut ml_sig = [0u8; MLDSA65_SIGNATURE_LEN];
+        ml_sig.copy_from_slice(&sig.0[ED25519_SIGNATURE_LEN..HYBRID_SIGNATURE_LEN]);
+        let ml_ok = mldsa::verify(&MLDSA65VerificationKey::new(ml_vk), &m, label.as_bytes(), &MLDSA65Signature::new(ml_sig)).is_ok();
+        let slh_ok = match (
+            slh_dsa::VerifyingKey::<Slh>::try_from(&self.0[HYBRID_PUBLIC_KEY_LEN..]),
+            slh_dsa::Signature::<Slh>::try_from(&sig.0[HYBRID_SIGNATURE_LEN..]),
+        ) {
+            (Ok(vk), Ok(s)) => vk.try_verify_with_context(&m, label.as_bytes(), &s).is_ok(),
+            _ => false,
+        };
+        if ed_ok & ml_ok & slh_ok { Ok(()) } else { Err(CryptoError::InvalidSignature) }
+    }
+}
+
+impl AikSignature {
+    pub fn from_bytes(b: &[u8; AIK_SIGNATURE_LEN]) -> Self {
+        Self(Box::new(*b))
+    }
+    pub fn as_bytes(&self) -> &[u8; AIK_SIGNATURE_LEN] {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+mod aik_tests {
+    use super::*;
+    use crate::labels::SIG_MANIFEST;
+    use crate::params::SLHDSA_SIGNATURE_LEN;
+    use crate::test_rng::TestRng;
+
+    fn key(h: u8, s: u8) -> AikSigningKey {
+        AikSigningKey::from_seeds(SecretBytes::from_array([h; 64]), SecretBytes::from_array([s; 48]))
+    }
+
+    /// M4c spec §6 step 2 (S7 §9.5): a valid signature verifies; a bit flip in any of the three
+    /// signature parts, or in any third of `aik_pub`, fails; so does another label or message.
+    #[test]
+    fn all_three_must_verify() {
+        let k = key(1, 2);
+        let pk = k.public_key();
+        let mut rng = TestRng::seeded(3);
+        let sig = k.sign(&SIG_MANIFEST, b"manifest", &mut rng).expect("sign");
+        pk.verify(&SIG_MANIFEST, b"manifest", &sig).expect("valid");
+        assert!(pk.verify(&SIG_MANIFEST, b"manifesT", &sig).is_err());
+        assert!(pk.verify(&crate::labels::SIG_PREKEY, b"manifest", &sig).is_err());
+        for at in [10, ED25519_SIGNATURE_LEN + 10, HYBRID_SIGNATURE_LEN + 10, AIK_SIGNATURE_LEN - 1] {
+            let mut b = *sig.as_bytes();
+            b[at] ^= 1;
+            assert!(pk.verify(&SIG_MANIFEST, b"manifest", &AikSignature::from_bytes(&b)).is_err(), "signature byte {at}");
+        }
+        for at in [5, 32 + 10, HYBRID_PUBLIC_KEY_LEN + 3] {
+            let mut b = *pk.as_bytes();
+            b[at] ^= 1;
+            if let Ok(p) = AikPublicKey::from_bytes(&b) {
+                assert!(p.verify(&SIG_MANIFEST, b"manifest", &sig).is_err(), "key byte {at}");
+            }
+        }
+    }
+
+    /// The SLH-DSA part of a valid signature by another AIK (same Ed25519 and ML-DSA keys, its own
+    /// SLH-DSA key) cannot replace this one's: `aik_pub`, and so `M'`, differ. (S7 §9.5 asks this
+    /// for "another valid signature over the same `M'`": with the same key and hedging, that part
+    /// is itself valid; reported to orch, 2026-12-10.)
+    #[test]
+    fn a_substituted_slh_part_fails() {
+        let (a, b) = (key(1, 2), key(1, 9));
+        let mut rng = TestRng::seeded(4);
+        let sa = a.sign(&SIG_MANIFEST, b"m", &mut rng).expect("sign");
+        let sb = b.sign(&SIG_MANIFEST, b"m", &mut rng).expect("sign");
+        b.public_key().verify(&SIG_MANIFEST, b"m", &sb).expect("valid");
+        let mut mixed = *sa.as_bytes();
+        mixed[HYBRID_SIGNATURE_LEN..].copy_from_slice(&sb.as_bytes()[HYBRID_SIGNATURE_LEN..]);
+        assert!(a.public_key().verify(&SIG_MANIFEST, b"m", &AikSignature::from_bytes(&mixed)).is_err());
+        assert_eq!(SLHDSA_SIGNATURE_LEN, AIK_SIGNATURE_LEN - HYBRID_SIGNATURE_LEN);
+    }
+
+    /// Key generation is deterministic from the two seeds, and the SLH-DSA key is inside `aik_pub`.
+    #[test]
+    fn keys_are_deterministic_and_bind_the_slh_key() {
+        assert_eq!(key(1, 2).public_key(), key(1, 2).public_key());
+        let (x, y) = (key(1, 2).public_key(), key(1, 3).public_key());
+        assert_eq!(x.as_bytes()[..HYBRID_PUBLIC_KEY_LEN], y.as_bytes()[..HYBRID_PUBLIC_KEY_LEN]);
+        assert_ne!(x, y);
     }
 }

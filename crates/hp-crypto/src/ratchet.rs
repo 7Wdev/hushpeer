@@ -145,6 +145,34 @@ impl crate::xwing::XWingSecretKey {
     }
 }
 
+/// Braid `KDF_OK_HQC(ss_m, ss_h, pk_h, ct_h, epoch)`, the epoch key of an HQC rekey epoch (M4c
+/// spec §3.4; S7 §9.4): `HKDF(salt = 32 zero bytes, ikm = ss_m ‖ ss_h ‖ SHA3-256(pk_h ‖ ct_h),
+/// info = BRAID_PROTOCOL_INFO ‖ ":SCKA Key HQC" ‖ u64_be(epoch))`. Every other epoch keeps
+/// `KDF_OK` (`hp-session`). Audit list.
+pub fn kdf_ok_hqc(
+    ss_m: &SecretBytes<32>,
+    ss_h: &SecretBytes<32>,
+    pk_h: &[u8; crate::params::HQC_PUBLIC_KEY_LEN],
+    ct_h: &[u8; crate::params::HQC_CIPHERTEXT_LEN],
+    epoch: u64,
+) -> SecretBytes<32> {
+    use crate::labels::ratchet::{BRAID_PROTOCOL_INFO, SCKA_KEY_HQC};
+    let mut bound = Vec::with_capacity(pk_h.len() + ct_h.len());
+    bound.extend_from_slice(pk_h);
+    bound.extend_from_slice(ct_h);
+    let mut ikm = [0u8; 96];
+    ikm[..32].copy_from_slice(ss_m.expose_secret());
+    ikm[32..64].copy_from_slice(ss_h.expose_secret());
+    ikm[64..].copy_from_slice(&sha3_256(&bound));
+    let mut info = Vec::with_capacity(BRAID_PROTOCOL_INFO.len() + SCKA_KEY_HQC.len() + 8);
+    info.extend_from_slice(BRAID_PROTOCOL_INFO);
+    info.extend_from_slice(SCKA_KEY_HQC);
+    info.extend_from_slice(&epoch.to_be_bytes());
+    let out = hkdf_sha256(&[0u8; 32], &ikm, &info);
+    zeroize::Zeroize::zeroize(&mut ikm);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

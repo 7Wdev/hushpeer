@@ -449,3 +449,30 @@ fn golden_blinding_signature_postage() {
         ("postage_22".into(), n22.to_vec()),
     ]);
 }
+
+/// M4c spec §6 step 2: the AIK triple signature from fixed seeds (its key and one hedged signature
+/// with a fixed `TestRng`), `KDF_OK_HQC` on fixed inputs, and the two new seed derivations. The
+/// XWH vector waits for `hp-hqc` (brief, step 1).
+#[test]
+fn golden_m4c() {
+    let aik = AikSigningKey::from_seeds(SecretBytes::from_array([0x41; 64]), SecretBytes::from_array([0x42; 48]));
+    let pk = aik.public_key();
+    let mut rng = TestRng::seeded(11);
+    let sig = aik.sign(&labels::SIG_MANIFEST, b"manifest bytes", &mut rng).unwrap();
+    pk.verify(&labels::SIG_MANIFEST, b"manifest bytes", &sig).unwrap();
+    let ok = ratchet::kdf_ok_hqc(
+        &SecretBytes::from_array([0x51; 32]),
+        &SecretBytes::from_array([0x52; 32]),
+        &[0x53; 2241],
+        &[0x54; 4433],
+        30,
+    );
+    let root = [0x61u8; 32];
+    golden("m4c", &[
+        ("aik_pub".into(), pk.as_bytes().to_vec()),
+        ("aik_sig".into(), sig.as_bytes().to_vec()),
+        ("kdf_ok_hqc_e30".into(), ok.expose_secret().to_vec()),
+        ("derive_aik_slh".into(), derive_key::<48>(&labels::ACCOUNT_AIK_SLH, &root).expose_secret().to_vec()),
+        ("derive_xwh_seed".into(), derive_key::<64>(&labels::XWH_SEED, &root).expose_secret().to_vec()),
+    ]);
+}

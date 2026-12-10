@@ -30,6 +30,7 @@ argon2 = { workspace = true }
 rand_core = { workspace = true }
 subtle = { workspace = true }
 zeroize = { workspace = true }
+slh-dsa = { workspace = true }
 
 [dev-dependencies]
 libcrux-ml-dsa = { workspace = true, features = ["acvp"] }

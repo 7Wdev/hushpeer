@@ -194,6 +194,59 @@ fn acvp_mldsa65_sigver() {
     assert!(rejects > 0);
 }
 
+// ------------------------------------------------------------------- SLH-DSA-SHA2-128s (M4c)
+
+type Slh = slh_dsa::Sha2_128s;
+
+#[test]
+fn acvp_slhdsa128s_keygen() {
+    for r in &load("acvp/slhdsa128s-keygen.kat") {
+        let sk = slh_dsa::SigningKey::<Slh>::slh_keygen_internal(&h(r, "skSeed"), &h(r, "skPrf"), &h(r, "pkSeed"));
+        let vk: &slh_dsa::VerifyingKey<Slh> = sk.as_ref();
+        assert_eq!(&vk.to_bytes()[..], &h(r, "pk")[..], "tc {}", int(r, "tcId"));
+        assert_eq!(&sk.to_bytes()[..], &h(r, "sk")[..], "tc {}", int(r, "tcId"));
+    }
+}
+
+#[test]
+fn acvp_slhdsa128s_siggen() {
+    let v = load("acvp/slhdsa128s-siggen.kat");
+    let (mut ext, mut int_, mut hedged) = (0, 0, 0);
+    for r in &v {
+        let sk = slh_dsa::SigningKey::<Slh>::try_from(&h(r, "sk")[..]).expect("sk");
+        let msg = h(r, "message");
+        let addrnd = r.contains_key("addrnd").then(|| h(r, "addrnd"));
+        hedged += usize::from(addrnd.is_some());
+        let sig = if text(r, "interface") == "external" {
+            ext += 1;
+            sk.try_sign_with_context(&msg, &h(r, "context"), addrnd.as_deref()).expect("sign")
+        } else {
+            int_ += 1;
+            sk.slh_sign_internal(&[&msg], addrnd.as_deref())
+        };
+        assert_eq!(&sig.to_bytes()[..], &h(r, "signature")[..], "tc {}", int(r, "tcId"));
+    }
+    assert_eq!((ext, int_, hedged), (14, 14, 14));
+}
+
+#[test]
+fn acvp_slhdsa128s_sigver() {
+    let v = load("acvp/slhdsa128s-sigver.kat");
+    let mut rejects = 0;
+    for r in &v {
+        let vk = slh_dsa::VerifyingKey::<Slh>::try_from(&h(r, "pk")[..]).expect("pk");
+        let ok = match slh_dsa::Signature::<Slh>::try_from(&h(r, "signature")[..]) {
+            Err(_) => false,
+            Ok(s) if text(r, "interface") == "external" => vk.try_verify_with_context(&h(r, "message"), &h(r, "context"), &s).is_ok(),
+            Ok(s) => vk.slh_verify_internal(&[&h(r, "message")], &s).is_ok(),
+        };
+        let want = int(r, "passed") == 1;
+        rejects += usize::from(!want);
+        assert_eq!(ok, want, "tc {}", int(r, "tcId"));
+    }
+    assert!(rejects > 0);
+}
+
 // -------------------------------------------------------------------------------------- X-Wing
 
 #[test]

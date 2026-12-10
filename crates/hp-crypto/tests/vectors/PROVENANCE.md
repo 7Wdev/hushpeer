@@ -9,6 +9,9 @@ Retrieved 2026-11-28 and converted with `convert.py` (run once, by hand: `python
 | `acvp/mldsa65-keygen.kat` | …/ML-DSA-keyGen-FIPS204/internalProjection.json | same | `e67ee6540d40e11506c3c4e3b1f79fc1cefcd49820db99fc61f87cc8ba463baf` | same |
 | `acvp/mldsa65-siggen.kat` | …/ML-DSA-sigGen-FIPS204/internalProjection.json | same | `72dcaf5f69853ca267ccd16af9cb40949786aca0fcfbf05d1ebeba132b93af22` | same |
 | `acvp/mldsa65-sigver.kat` | …/ML-DSA-sigVer-FIPS204/internalProjection.json | same | `47cdd6314c7f746d02421ffcba89d4dbc7bb875ac49e07a029fdfc26fba55437` | same |
+| `acvp/slhdsa128s-keygen.kat` (M4c, retrieved 2026-12-10; `convert.py --slh-dsa`) | …/SLH-DSA-keyGen-FIPS205/internalProjection.json | commit `975de31eb83d87039ec88934fdc47d8c312b892d` | `d7c53a1b6450087047b57aae83a5a51a0ac89ecdb23ebe071e83fbb69ae9d920` | US Government work (NIST), public domain |
+| `acvp/slhdsa128s-siggen.kat` (M4c) | …/SLH-DSA-sigGen-FIPS205/internalProjection.json | same | `62b42e7c27fda5de8a94aba2943ae413b59b6ea08141f3bc035b1eceae235dba` | same |
+| `acvp/slhdsa128s-sigver.kat` (M4c) | …/SLH-DSA-sigVer-FIPS205/internalProjection.json | same | `a013fc2104f4ed4799d96d51141f65b965969b2cf10646626a021b6d456ce792` | same |
 | `blake3/blake3.kat` | https://raw.githubusercontent.com/BLAKE3-team/BLAKE3/master/test_vectors/test_vectors.json | commit `282d06646f0f47d90091e3413d0be2ba5bee3b1e` | `dcb91ea8accc77e6d6e632af7cdc1a99a9f3ae78cf648da595c7d064db32f624` | CC0-1.0 / Apache-2.0 |
 | `bip39/trezor-24word.kat` | https://raw.githubusercontent.com/trezor/python-mnemonic/master/vectors.json | commit `b57a5ad77a981e743f4167ab2f7927a55c1e82a8` | `fa3b937b7cff9c9b8ecd3aa011faeb8d6dd67993174b72326e83f4de8fdb30f8` | MIT |
 | `rfc/rfc5869-hkdf-sha256.kat` | https://www.rfc-editor.org/rfc/rfc5869.txt, Appendix A.1–A.3 | RFC 5869 | `7a40eb3835b35fc947eb12a2ed614db079d43b26e50dbc537c31fba16397089c` | IETF Trust (code components: Simplified BSD) |
@@ -19,7 +22,7 @@ Retrieved 2026-11-28 and converted with `convert.py` (run once, by hand: `python
 | `rfc/xchacha20poly1305.kat` | https://www.ietf.org/archive/id/draft-irtf-cfrg-xchacha-03.txt, Appendix A.3.1 | draft -03 | `fa796b50265eeee383d40e82fed880267c7835e1b3d64c50c4f06162adaa1cfd` | IETF Trust |
 | `xwing/draft11-appendix-c.kat` | https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.txt, Appendix C | draft -11 (23 September 2026) | `1353f61f0d706199d86b6802eab83cabbb5195b2d99fb35bca20f5e4f83db786` | IETF Trust |
 
-Subsets: ML-KEM and ML-DSA vectors are filtered to ML-KEM-768 and ML-DSA-65. ML-DSA signing and verification keep the external "pure" interface and the internal interface without external μ; pre-hash and external-μ groups are dropped (Hushpeer uses neither). BIP-39 keeps the English entries with 32-byte entropy.
+Subsets: ML-KEM and ML-DSA vectors are filtered to ML-KEM-768 and ML-DSA-65. SLH-DSA vectors are filtered to SLH-DSA-SHA2-128s, with the external "pure" and internal interfaces, deterministic and hedged; pre-hash groups are dropped. ML-DSA signing and verification keep the external "pure" interface and the internal interface without external μ; pre-hash and external-μ groups are dropped (Hushpeer uses neither). BIP-39 keeps the English entries with 32-byte entropy.
 
 Not covered by published vectors: Ed25519 key blinding. Tor's vectors (`src/test/ed25519_vectors.inc`) could not be retrieved, and none were supplied (M0 approval Q3); blinding is tested by self-consistency and algebraic identities instead. Checking it against Tor's vectors is an open item for the external audit.
 

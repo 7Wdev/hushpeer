@@ -158,8 +158,10 @@ The scheduler in `hp-node` picks, per item, the cheapest class and path that mee
 
 | Purpose | Construction | Notes |
 |---|---|---|
-| KEM | **X-Wing** (X25519 + ML-KEM-768) | 1216 B public key, 1120 B ciphertext, 32 B secret. Secure if either component holds. |
-| Signature | **Ed25519 + ML-DSA-65**, both must verify | 3373 B. Only for device manifests, group membership ops, recovery objects. |
+| KEM | **X-Wing** (X25519 + ML-KEM-768) | 1216 B public key, 1120 B ciphertext, 32 B secret. Secure if either component holds. DIKs, HLink (§7.1) and the Braid's per-epoch KEM (§6.2). |
+| KEM for prekeys (M4c) | **XWH** = X-Wing + HQC-1 (HQC v5.1.0, level 1) | Signed prekeys and invite prekeys. 3 457 B public key (X-Wing first), 5 553 B ciphertext, 32 B seed. Combiner `SHA3-256(ss_xw ‖ ss_hqc ‖ ct_xw ‖ ct_hqc ‖ SHA3-256(pk_xw ‖ pk_hqc) ‖ "hushpeer/v1/crypto/xwh")`. A non-lattice component on long-lived and first-contact secrets (owner option B; `docs/spec/M4c-crypto.md` D1). |
+| Signature | **Ed25519 + ML-DSA-65**, both must verify | 3373 B. DSK signatures: prekey records, group membership ops. |
+| AIK signature (M4c) | **Ed25519 + ML-DSA-65 + SLH-DSA-SHA2-128s**, all three must verify | 11 229 B; key 2 016 B. Device manifests and recovery objects. SLH-DSA hedged, with `ctx = label` (M4c spec D2). |
 | Per-message group signature | Ed25519 | 64 B. See §10.3 for the PQ caveat. |
 | AEAD | ChaCha20-Poly1305 (wire), XChaCha20-Poly1305 (at rest, random nonces) | |
 | KDF inside handshakes and ratchets | HKDF-SHA-256 | Matches the analysed Signal/Noise specifications. |
@@ -170,6 +172,7 @@ The scheduler in `hp-node` picks, per item, the cheapest class and path that mee
 
 Rules:
 
+- **M4c (spec D3):** HQC v5.1.0 comes from the workspace crate **`hp-hqc`** (a port of RustCrypto `hqc-kem` to v5.1.0; level 1 only; software multiply only, no `unsafe`), and SLH-DSA from RustCrypto **`slh-dsa`**, pinned `=0.2.0-rc.5`, parameter set SHA2-128s only. Neither is formally verified. Both are on the external audit's list, with the XWH combiner, `KDF_OK_HQC` (§6.2), the constant-time patch and call-site argument order of `hp-hqc`, and the triple-signature verify rule (`docs/reviews/M4c-ct-review.md`).
 - Use **`libcrux-ml-kem` and `libcrux-ml-dsa`** for the lattice primitives (pinned exactly; spike S4, `docs/spikes/libcrux-check.md`); `x25519-dalek`, `ed25519-dalek` (with `hazmat`) and `curve25519-dalek` (scalar arithmetic for key blinding, §7.2), `chacha20poly1305`, `hkdf`, `sha2`, `libcrux-sha3` (SHA3-256 and SHAKE256, needed by X-Wing), `blake3`, `argon2` for the rest.
 - **Verified code paths only.** libcrux's formal verification covers its portable and AVX2 implementations, not NEON. `hp-crypto` MUST call the portable implementation on ARM targets and may use AVX2 on x86-64. For ML-DSA the verification covers arithmetic and encoding, not the signing and verification procedures as a whole. For ML-KEM, libcrux's own status table for the pinned version shows some generic modules only partly proven (`docs/spikes/libcrux-check.md`, addendum); "verified" in this document means "the best-verified implementation available", not a complete proof. NEON is switched off for the whole build (`LIBCRUX_DISABLE_SIMD128 = "1"`), with a build-script guard in `hp-crypto`.
 - **X-Wing** is built in `hp-crypto` from the current IETF draft (cite the revision in the spec; pass its appendix test vectors) on top of `libcrux-ml-kem`, `x25519-dalek` and `libcrux-sha3`. The `libcrux-kem` X-Wing is not used (older draft, different X25519).

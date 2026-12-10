@@ -12,6 +12,7 @@ pub mod argon;
 mod backend;
 pub mod bip39;
 pub mod error;
+pub mod hqc;
 pub mod kdf;
 pub mod labels;
 pub mod mlkem_incremental;
@@ -22,6 +23,7 @@ pub mod secret;
 pub mod shamir;
 pub mod sig;
 pub mod xwing;
+pub mod xwh;
 
 #[cfg(any(test, feature = "test-rng"))]
 pub mod test_rng;
@@ -45,8 +47,9 @@ pub use postage::{postage_bits, postage_mint, postage_mint_parallel, postage_min
 pub use ratchet::{aead_open, aead_seal, hkdf_sha256, hmac_sha256, sha256, sha3_256, X25519Secret};
 pub use secret::{SecretBytes, SecretVec};
 pub use shamir::Share;
-pub use sig::{BlindedSigningKey, BlindingFactor, Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, HybridSignature, HybridSigningKey, HybridVerifyingKey};
+pub use sig::{AikPublicKey, AikSignature, AikSigningKey, BlindedSigningKey, BlindingFactor, Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, HybridSignature, HybridSigningKey, HybridVerifyingKey};
 pub use xwing::{SharedSecret, XWingCiphertext, XWingKeyPair, XWingPublicKey, XWingSecretKey};
+pub use xwh::{XwhCiphertext, XwhPublicKey, XwhSecretKey};
 
 /// Crate-internal hooks used by known-answer tests and `hp-bench`. Not part of the API.
 #[cfg(any(test, feature = "test-vectors"))]

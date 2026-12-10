@@ -4,6 +4,22 @@ Composer update of 2026-12-02, integrated with `bdb138a`. Includes the correctio
 
 Last updated: 2026-12-10 (implementor: **M4 accepted by the owner; next is M4c**; see the next paragraph. What follows in this paragraph is older and partly superseded: 4d, §15.34 and §15.35 are all committed.) Earlier (stand-in: **`InvitePunch` (lever 1) is pushed** (M4 spec §15.28 "Built"): `NET_VERSION` 2, type `0x12`, the joiner's sends, the anchor's rate-limited forward, the inviter's checks (anchor link, open single-use key, ±60 s, nonce cache, same IP only). PCs with a relay: contact at B 1.12/8.08 → 0.83/1.27 s. Two budget phones on `lte` (20 runs, `8cd9e88`): contact at B 2.25/3.17 s, at A 1.96/2.86 s, targets met; the reply leg was proposed, then refused by both owners (not needed, and it would add exposure). Then: one dial loop per address at the inviter (`needs_dial`), and **tier 3's `PunchForward` hardened** (spec §4.5, approved by orch): same-IP targets only, and a nonce cache that fails closed, via the shared `punch_targets`. Earlier, 2026-12-09, implementor: **the re-link meets its target on the sim's phone profile; uncommitted, full gate green.** Two fixes (spec §15.31 addendum): a contact device starts with the node key of its last known endpoint, so a tier-1 link already up links it at once; the `hp-net` actor's start-up wait is a branch of its main loop (commands at once, timers and lookups after `started`). `hp-node` `KnownEndpoint` names account and device. Phone profile `lte` (this PC): re-link p50/p95 7.95/15.04 s before, 7.71/20.48 s at d58fb47, **0.48/1.14 s** now; first contact at B 7.81/11.15 → 8.23/11.54 → **4.65/6.08 s** (this last row also has the friend's two bundles per frame, e705ae5). Report: "Phones in the simulator". Windows Defender blocked the `hp-netsim` `app` test binary for a while (a false positive, OS error 225); it runs again, nothing was worked around. Next: orch commits; then 4d (hp-route echo-back across crossing links: `from_here` compares link ids, not peers; to be proven by a router test on e705ae5). M4 acceptance waits on orch's call.) See "Implementor takeover, 2026-12-08" below.
 
+Also 2026-12-10 (implementor, **M4c step 2 (`hp-crypto`) is built, uncommitted, for orch's commit**; brief `docs/briefs/M4c-crypto.md`, spec `docs/spec/M4c-crypto.md`):
+- **Built:**
+  - SLH-DSA-SHA2-128s via `slh-dsa =0.2.0-rc.5` (workspace dependency with `zeroize`; opt-level 3 for it, `sha3` and `keccak`);
+  - the AIK triple signature (`sig.rs`: `AikSigningKey`, `AikPublicKey`, `AikSignature`; all three must verify);
+  - XWH (`xwh.rs`) over a private HQC seam, `hqc.rs`. The seam is a stub that panics until the stand-in's `hp-hqc` lands; its API is posted on issue #1. Hushpeer's own `pk_hqc` padding-bit check (orch's ruling) is real, in `hqc::check_public_key`;
+  - `ratchet::kdf_ok_hqc`;
+  - the labels `XWH_SEED`, `XWH_LABEL`, `ACCOUNT_AIK_SLH`, `SCKA_KEY_HQC`, and the sizes in `params.rs`.
+- **Tests:**
+  - the SLH-DSA ACVP vectors (10 keygen, 28 siggen, 28 sigver; `tests/vectors/acvp/slhdsa128s-*.kat`, provenance recorded);
+  - the triple-signature tests;
+  - the golden vector `tests/vectors/hushpeer/m4c.kat` (`KDF_OK_HQC` also recomputed independently in Python: equal).
+- **A5, SLH-DSA half:** `docs/reviews/M4c-ct-review.md`. No secret-dependent timing; five hygiene items on the audit list.
+- **HLD §4** records D1–D3.
+- **Waiting for `hp-hqc`:** the XWH round-trip test (ignored) and the XWH vector.
+- **Next:** step 3, `hp-wire` (suite `0x02`, consts, golden vectors), after orch's commit of step 2.
+
 Also 2026-12-10 (implementor: **M4 is DONE: the owner accepted it on 2026-12-10** (relayed by orch on issue #1), with the gaps below noted as known; they are open item 21, for a later field test. **Next is M4c** (the crypto change; orch is reviewing the draft `docs/spec/M4c-crypto.md`). The summary as it stood at acceptance; `docs/reports/M4.md` is final, gaps first:
 - **Friend test Phase 3, five runs, all PASS** (`docs/reports/*-p3*.json`):
   - first contact p50 1.22 s, max 1.45 s;
