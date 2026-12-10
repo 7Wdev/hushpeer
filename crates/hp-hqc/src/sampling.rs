@@ -5,11 +5,18 @@
 /// - `sample_fixed_wt_mod` = `vect_sample_fixed_weight2` (modular mapping; encrypt: r2, e, r1)
 /// - `sample_vect`         = `vect_set_random`
 ///
-/// Constant-time (S7 review, §8 of docs/spikes/pq-diversity.md): no memory address and no
-/// branch depends on a secret position. Vectors are written by `write_support`, which scans
-/// every word for every position, as v5.1.0's `vect_write_support_to_vector` does. The
-/// rejection sampler's support list is also written by a masked scan (v5.1.0 writes
-/// `support[i]` at the secret count `i` directly); outputs are identical.
+/// Constant-time (S7 review, §8 of docs/spikes/pq-diversity.md; A5 note in `CONSTANT-TIME.md`):
+/// no memory address and no branch depends on a secret position. Vectors are written by
+/// `write_support`, which scans every word for every position, as v5.1.0's
+/// `vect_write_support_to_vector` does. v5.1.0 writes the rejection sampler's support list at the
+/// secret count, `support[i]`; here an accepted candidate is shifted in at slot 0 under a mask
+/// hidden from the optimiser, so no address or branch depends on `i` or on the accept bit. The
+/// set of positions, and so every output, is the reference's.
+///
+/// The functions that touch secret positions are kept out of line under `--cfg hp_hqc_ct_asm`,
+/// so `ct_asm_check.py` can list their conditional branches in the compiled code.
+use core::hint::black_box;
+
 use crate::params::{HqcParameters, MAX_W};
 use crate::shake::SeedExpander;
 use zeroize::Zeroize;
@@ -44,6 +51,7 @@ pub(crate) fn sample_vect(
 
 /// v5.1.0 `vect_write_support_to_vector`: OR the bits of `support` into `v` by scanning
 /// every word of `v` for every position; no secret-dependent address.
+#[cfg_attr(hp_hqc_ct_asm, inline(never))]
 fn write_support(v: &mut [u64], support: &[u32], p: &HqcParameters) {
     let len = p.vec_n_size_64.min(v.len());
     for (i, word) in v.iter_mut().take(len).enumerate() {
@@ -72,6 +80,11 @@ fn barrett_reduce(x: u32, n: u32, mu: u32) -> u32 {
 ///
 /// Each candidate is 3 XOF bytes, little-endian; it is accepted if below the rejection
 /// threshold `floor(2^24 / n) * n` and not already in the support.
+///
+/// Residual (as the reference): the number of iterations is `weight` plus the number of
+/// rejected candidates. Rejections (a draw at or above the threshold, about 0.03%, or a draw
+/// equal to an accepted position) say nothing about the positions' values.
+#[cfg_attr(hp_hqc_ct_asm, inline(never))]
 pub(crate) fn sample_fixed_wt_rej(
     xof: &mut SeedExpander,
     v: &mut [u64],
@@ -106,11 +119,17 @@ pub(crate) fn sample_fixed_wt_rej(
             found |= ct_eq_u32(s, candidate);
         }
         accept &= found ^ 1;
-        // support[i] = candidate, written by a masked scan (i is secret).
-        let mask_acc = 0u32.wrapping_sub(accept);
-        for (k, slot) in support.iter_mut().enumerate() {
-            let at_i = 0u32.wrapping_sub(ct_eq_u32(k as u32, i as u32)) & mask_acc;
-            *slot = (*slot & !at_i) | (candidate & at_i);
+        // Shift the candidate in at slot 0 if accepted. The count `i` is never used as an
+        // address, and `black_box` hides that the mask is 0 or all ones, so the compiler can
+        // neither branch on the accept bit nor skip the shift (it did both with a masked write
+        // at slot `i`: CONSTANT-TIME.md). At most `weight` candidates are accepted, so none is
+        // shifted out; unused slots keep the sentinel `u32::MAX`, which is never a position.
+        let keep = black_box(!0u32.wrapping_sub(accept));
+        let mut carry = candidate;
+        for slot in support.iter_mut() {
+            let old = *slot;
+            *slot = (old & keep) | (carry & !keep);
+            carry = old;
         }
         i += accept as usize;
     }
@@ -124,6 +143,7 @@ pub(crate) fn sample_fixed_wt_rej(
 ///
 /// Reads 4 * weight XOF bytes; position i = i + ((u_i * (n - i)) >> 32); duplicates are
 /// replaced by i (keep-last), scanning from the end, as `vect_generate_random_support2`.
+#[cfg_attr(hp_hqc_ct_asm, inline(never))]
 pub(crate) fn sample_fixed_wt_mod(
     xof: &mut SeedExpander,
     v: &mut [u64],
@@ -151,7 +171,8 @@ pub(crate) fn sample_fixed_wt_mod(
         for j in (i + 1)..weight {
             found |= ct_eq_u32(support[j], support[i]);
         }
-        let mask = 0u32.wrapping_sub(found);
+        // `black_box`: the replacement must stay a mask, never a branch on `found`.
+        let mask = black_box(0u32.wrapping_sub(found));
         support[i] = (mask & i as u32) ^ (!mask & support[i]);
     }
 

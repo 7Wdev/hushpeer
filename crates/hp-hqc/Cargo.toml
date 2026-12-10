@@ -30,3 +30,5 @@ unused_import_braces = "deny"
 unused_lifetimes = "deny"
 unused_qualifications = "deny"
 unused_results = "deny"
+# `--cfg hp_hqc_ct_asm` keeps the secret-touching functions out of line for ct_asm_check.py.
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(hp_hqc_ct_asm)"] }

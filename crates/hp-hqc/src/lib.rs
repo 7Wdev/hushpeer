@@ -12,6 +12,8 @@
 //! Hushpeer's own public-key rule (the padding bits of `s` above `n` are zero) is checked in
 //! `hp-crypto` (`hqc::check_public_key`), not here: v5.1.0 does not have it. [`keygen`] never
 //! sets those bits (tested).
+//!
+//! Constant time: `CONSTANT-TIME.md` (the A5 review) and `ct_asm_check.py`.
 
 #![no_std]
 #![forbid(unsafe_code)]

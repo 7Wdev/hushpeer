@@ -224,7 +224,8 @@ mod acc_bgtz {
         ((val >> off) & 7) as usize
     }
 
-    #[inline]
+    #[cfg_attr(not(hp_hqc_ct_asm), inline)]
+    #[cfg_attr(hp_hqc_ct_asm, inline(never))]
     pub(super) fn base_mul_acc(c: &mut [u64], a: u64, b: u64) {
         // Step 1: tabulate small multiples of a
         let mut u = [0u64; 8];
