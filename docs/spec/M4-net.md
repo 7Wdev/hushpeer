@@ -2275,4 +2275,6 @@ HLD §5 (link framing): "An M frame carries two bundles". The wire has `Frame::B
 - the contact list was in place, and the net handle was set, before the link came up;
 - the link manager reported the dialed link 250 ms after `attach`.
 
-The cause: an internet link dialed by the higher instance of the pair is held for `CROSS_HOLD` (250 ms, M3's crossing-dial rule) before it is reported. Which side is higher follows from the node keys, which change at every start, so about half the re-links pay it (both pairs here did, and most likely run 4's 0.25 s gap too). Item 3 above is kept (same data, earlier) but does not remove that gap. Changing the hold is an `hp-link` decision, left to orch.
+The cause: an internet link dialed by the higher instance of the pair is held for `CROSS_HOLD` (250 ms, M3's crossing-dial rule) before it is reported. Which side is higher follows from the node keys, which change at every start, so about half the re-links pay it (both pairs here did, and most likely run 4's 0.25 s gap too). Item 3 above is kept (same data, earlier) but does not remove that gap.
+
+**Known and kept deliberately (orch, 2026-12-10):** about half of all re-links include 0.25 s of `CROSS_HOLD`. The hold protects M3's single-link invariant (one link per pair, no replacement after crossing dials), and the re-link (0.38 s live) is well under its 1 s target, so the hold stays as it is.
