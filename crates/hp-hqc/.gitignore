@@ -1,0 +1,6 @@
+# The official HQC v5.1.0 vectors (public domain, 2.1 MB): ./fetch_vectors.sh downloads them and
+# checks kat/SHA256SUMS. tests/kat.rs needs none of them; the two #[ignore]d tests in
+# src/v51_vectors.rs and tests/kat.rs's record-by-record comparison read them.
+kat/*.rsp
+kat/*.txt
+kat/*.tv

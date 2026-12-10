@@ -7,6 +7,7 @@ members = [
     "crates/hushpeer-mobile",
     "crates/hp-wire",
     "crates/hp-crypto",
+    "crates/hp-hqc",
     "crates/hp-bench",
     "crates/hp-platform",
     "crates/hp-store",
@@ -127,6 +128,8 @@ opt-level = 3
 [profile.release.package.hp-wire]
 opt-level = 3
 [profile.release.package.hp-crypto]
+opt-level = 3
+[profile.release.package.hp-hqc]
 opt-level = 3
 [profile.release.package.hp-bench]
 opt-level = 3

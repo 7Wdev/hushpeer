@@ -1,0 +1,33 @@
+hp-hqc is a modified copy of the Rust crate hqc-kem 0.1.0-rc.0 (https://github.com/RustCrypto/KEMs,
+path hqc-kem, commit 1a50023ab1dcebaaf500646589c76a3f0efade1f), used under the MIT licence, one of
+the two it offers ("MIT OR Apache-2.0", its Cargo.toml and README). hqc-kem ships no licence file
+of its own; the first copyright line below is the one the other KEM crates of that repository
+carry. The word multiply in src/poly.rs (mod acc_bgtz) is adapted from
+https://github.com/NicsTr/hqc-kem, MIT, second copyright line. Code ported from the official HQC
+reference implementation v5.1.0 (https://gitlab.com/pqc-hqc/hqc) is public domain. The changes
+are listed in PROVENANCE.md.
+
+---
+
+MIT License
+
+Copyright (c) 2024-2026 RustCrypto Developers
+Copyright (c) 2026 Nics
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
