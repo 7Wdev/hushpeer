@@ -2227,3 +2227,52 @@ HLD §5 (link framing): "An M frame carries two bundles". The wire has `Frame::B
 - `hp-net` `relink_tests`: a binding for an unknown device, another device of the contact, or a link that is down matches nothing.
 
 **Measured** (the Phase 3 harness, both roles on one PC, 10 messages): the owner's contact linked **0.11 s** after accepting the link, before its first presence lookup had found the friend (26.3 s). Without the change it waited for that lookup: 1.7–2.9 s on one PC, and about 15 s in both real runs.
+
+### 15.35 Tier 1 at the very start: no DNS on the start path, contacts at start, re-sent bindings refused (2026-12-10; implementor, approved by orch)
+
+**Why** (friend test Phase 3 runs 3 and 4):
+- **Run 3:** re-link took 1.93 s, although the tier-1 dial itself took 15 ms. It started only at 1.68 s, because `n0-mainline`'s `Dht::builder().build()` resolves the public bootstrap hosts with blocking `getaddrinfo`, one after another (0.6–1.5 s), and the internet node is built on the DHT's socket: QUIC shares it, so that the knock's punch datagrams open the QUIC port.
+- **Run 4:** re-link took 1.15 s, with the dial done at 0.90 s. The contact counted only once `SetContacts` arrived through the engine's `NetReady`, about 0.25 s later.
+
+**What changed:**
+1. **No DNS on the start path when the node cache is fresh** (orch's option A; no vendored patch).
+   - The engine sets `NetConfig::cached_only` when the cache holds at least `NODE_CACHE_ONLY_MIN` (16) nodes saved less than `NODE_CACHE_FRESH_MS` (24 h) ago.
+   - The DHT then bootstraps from those IP literals alone (`bootstrap`, not `extra_bootstrap`), so `build` resolves no hostname and tier 1 dials at once.
+   - Otherwise the public hosts are used as before.
+2. **Fallback within the session.** If the routing table is still empty `NODE_CACHE_FALLBACK` (20 s) after a start from the cache alone, the node reports `NetEvent::CacheStale`. The engine then:
+   - ages the cache (`seen_ms` = 0), so the next start uses the hosts;
+   - restarts the internet node once with the public hosts (`start_net(links, true)`).
+   Tier 1 dials the contacts again, so their links come back. A dead cache costs at most 20 s of DHT, not the session.
+3. **The contact devices at start** (`NetConfig::contacts`, the same list as `SetContacts`): a tier-1 link is matched to its contact as soon as it is up.
+4. **A link binding counts only from the session's own peer device** (the friend's review of §15.34).
+   - A C6 re-send names its device in `orig_device`, a claim any device of the same account can set. So a sibling device could have bound its own link to another device of the account: that device would be marked linked with the wrong key, and the wrong endpoint stored for it.
+   - `hp-session`'s `Event::Msg` now says whether the content came inline from the session's own peer device (`direct`): not a re-send, and not reassembled from a pointer (a binding is small and always inline).
+   - The engine ignores a binding that is not direct.
+
+**The trade-off:**
+- With a fresh but entirely dead cache (for example after a long time on another network), the DHT is unusable for up to 20 s of that session; tier 1 and links already up are not affected.
+- In exchange, a normal restart no longer waits 0.6–1.5 s for DNS.
+- The 24 h and 16-node guards keep the case rare. The fallback bounds it, and the aged cache keeps it from recurring at the next start.
+
+**Security:**
+- 1–3 change no trust. The same nodes and hosts are used, only at another moment, and tier 1 still keeps a link only if the peer proves the stored node key in the handshake.
+- The contact devices passed at start are the same data `SetContacts` passes, only earlier.
+- 4 removes trust: a device ID that only the account vouches for no longer binds a link.
+
+**Tests:**
+- `hp-session` `behaviour`: a re-sent message is not direct, so its link binding binds nothing.
+- `hp-netsim` `tests/cache_fallback.rs`: a fresh cache of 16 nodes is used alone, the routing table stays empty (dead nodes), and after 20 s the cache is reported stale and the node restarts exactly once with the hosts.
+
+**Measured** (two local owner/friend pairs, `hp-cli friend-test`, real DHT, this PC; the friend's restart used the cache alone, 64 nodes):
+
+| | re-link | tier-1 dial done | DHT ready |
+|---|---|---|---|
+| Five earlier local pairs, before §15.35 | 1.84–2.79 s | at the re-link | 0.42–0.55 s |
+| Pair 1 | **0.38 s** | 0.13 s | 0.21 s |
+| Pair 2 | **0.39 s** | 0.14 s | 0.22 s |
+
+**The remaining 0.25 s is not the contact list but `hp-link`'s `CROSS_HOLD`.** A trace (temporary, since removed) showed:
+- the contact list was in place, and the net handle was set, before the link came up;
+- the link manager reported the dialed link 250 ms after `attach`.
+
+The cause: an internet link dialed by the higher instance of the pair is held for `CROSS_HOLD` (250 ms, M3's crossing-dial rule) before it is reported. Which side is higher follows from the node keys, which change at every start, so about half the re-links pay it (both pairs here did, and most likely run 4's 0.25 s gap too). Item 3 above is kept (same data, earlier) but does not remove that gap. Changing the hold is an `hp-link` decision, left to orch.

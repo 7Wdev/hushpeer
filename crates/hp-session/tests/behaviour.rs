@@ -182,3 +182,27 @@ fn skipped_keys_are_capped_per_session_oldest_first() {
     assert!(open(&sb, &sent[2], &mut rb).is_some(), "message 3 still decrypts");
     assert!(open(&sb, &sent[2001], &mut rb).is_some(), "message 2002 still decrypts");
 }
+
+/// M4 §15.34 (the friend's review, 2026-12-10): a message re-sent with `orig_device` names its
+/// device by claim only (any device of the account can set it), so it is not `direct`, and the
+/// engine ignores a link binding in it. Only content inline from the session's own peer device is.
+#[test]
+fn a_re_sent_message_is_not_direct_so_its_link_binding_binds_nothing() {
+    let mut a = dev(11, 0xA);
+    let mut b = dev(12, 0xB);
+    a.known = vec![known(&b)];
+    b.known = vec![known(&a)];
+    let (mut ra, mut rb) = (Drbg::new(21, "A"), Drbg::new(21, "B"));
+    for (i, f) in emits(&a.setup(&known(&b), None, 0, &mut ra).unwrap()).iter().enumerate() {
+        b.deliver(i as u64, f, 1, &mut rb);
+    }
+    let mut sa: Session = a.sessions.remove(0);
+    let binding = |v: u8| ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 5, parents: vec![], payload: [&[0u8][..], &[v; 16][..]].concat() }.encode().unwrap();
+    let mut direct_of = |orig: Option<[u8; 16]>, v: u8, tag: u64| -> Vec<bool> {
+        let dm = DeviceMessage { conv_peer: None, orig_device: orig, body: DmBody::Inline(binding(v)) }.encode().unwrap();
+        let e = sa.encrypt(&dm, 10 + tag, &mut ra, &mut hp_session::NoTrace).unwrap();
+        b.deliver(100 + tag, &e, 10 + tag, &mut rb).into_iter().filter_map(|x| if let Event::Msg { direct, .. } = x { Some(direct) } else { None }).collect()
+    };
+    assert_eq!(direct_of(None, 1, 1), vec![true], "from the session's own peer device");
+    assert_eq!(direct_of(Some([0x77; 16]), 2, 2), vec![false], "a re-send claiming another device of the account");
+}

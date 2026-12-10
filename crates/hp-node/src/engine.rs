@@ -325,12 +325,42 @@ fn direct_link_now(bound: &BTreeMap<u64, [u8; 32]>, acc: &[u8; 32], link: u64) -
     bound.iter().find(|(_, a)| *a == acc).map_or(link, |(l, _)| *l)
 }
 
+/// M4: the contact devices the internet node keeps reachable: announced (non-provisional)
+/// contacts with an address key set and a manifest, one entry per manifest device. Sent with
+/// `SetContacts`, and in `NetConfig::contacts` at start (§15.35).
+fn contact_devices(live: &Live) -> Vec<hp_net::node::ContactDevice> {
+    let latest_aks = |acc: &[u8; 32]| {
+        let ver: Option<i64> = live.store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = ?1", [&acc[..]], |r| r.get(0)).ok().flatten();
+        ver.and_then(|v| account::load_aks(&live.store, acc, v as u64).ok().flatten())
+    };
+    let mut devs = Vec::new();
+    let (mut n_ann, mut n_aks, mut n_man) = (0, 0, 0);
+    for (acc, c) in &live.contacts {
+        if !c.announced {
+            continue;
+        }
+        n_ann += 1;
+        let aks = latest_aks(acc);
+        let man = account::load_manifest(&live.store, acc);
+        n_aks += usize::from(aks.is_some());
+        n_man += usize::from(matches!(man, Ok(Some(_))));
+        let (Some(aks), Ok(Some((m, _)))) = (aks, man) else { continue };
+        for d in &m.devices {
+            let Ok(vk) = hp_crypto::HybridVerifyingKey::from_bytes(&d.dsk_pub) else { continue };
+            devs.push(hp_net::node::ContactDevice { account: *acc, device_id: d.device_id, a: vk.ed25519(), addr_key: SecretBytes::from_array(*aks.addr_key.expose_secret()) });
+        }
+    }
+    trace(format_args!("net: contacts announced {n_ann}, with address keys {n_aks}, with manifest {n_man}; devices {}", devs.len()));
+    devs
+}
+
 /// M4 §3.1: the DHT node cache (`net_nodes`), as the last session left it; a damaged row is
 /// skipped.
-fn load_node_cache(store: &Store) -> hp_net::dht::NodeCache {
-    let Ok(mut st) = store.conn().prepare("SELECT addr FROM net_nodes ORDER BY seen_ms DESC, addr LIMIT ?1") else { return hp_net::dht::NodeCache::default() };
-    let rows: Vec<Vec<u8>> = st.query_map([hp_net::dht::NODE_CACHE_MAX as i64], |r| r.get(0)).map(|it| it.flatten().collect()).unwrap_or_default();
-    hp_net::dht::NodeCache(rows.iter().filter_map(|b| hp_net::dht::NodeCache::decode(b)).collect())
+fn load_node_cache(store: &Store) -> (hp_net::dht::NodeCache, u64) {
+    let Ok(mut st) = store.conn().prepare("SELECT addr, seen_ms FROM net_nodes ORDER BY seen_ms DESC, addr LIMIT ?1") else { return Default::default() };
+    let rows: Vec<(Vec<u8>, i64)> = st.query_map([hp_net::dht::NODE_CACHE_MAX as i64], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default();
+    let newest = rows.iter().map(|(_, t)| *t).max().unwrap_or(0).max(0) as u64;
+    (hp_net::dht::NodeCache(rows.iter().filter_map(|(b, _)| hp_net::dht::NodeCache::decode(b)).collect()), newest)
 }
 
 /// M4 §3.1: replaces the node cache with `n` (at most `NODE_CACHE_MAX` rows), in one transaction.
@@ -406,6 +436,8 @@ pub(crate) struct Engine {
     lan_links: BTreeSet<u64>,
     /// M4: the internet node, once started.
     net: Option<hp_net::node::NetHandle>,
+    /// §15.35: the internet node was restarted once with the public hosts (a stale node cache).
+    net_restarted: bool,
     /// M4: the app is in the foreground (`Command::Foreground`).
     foreground: bool,
     live: Option<Live>,
@@ -477,7 +509,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, foreground: false, live: None, crash_n: [0; 3], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 3], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt) and
@@ -714,6 +746,52 @@ impl Engine {
         Ok(())
     }
 
+    /// Starts the internet node on link manager `links` (M4). `hosts`: bootstrap from the public
+    /// hosts even with a fresh node cache (§15.35: the one restart after a stale cache).
+    fn start_net(&mut self, links: ManagerHandle, hosts: bool) {
+        let Some(ic) = self.cfg.internet.clone() else { return };
+        let now = self.now();
+        // M4 §3.1: the DHT nodes cached by the last session; §15.35: alone (no DNS on the start
+        // path) if fresh and large enough, unless this is the restart with the hosts
+        let (cached, newest) = self.live.as_ref().map(|l| load_node_cache(&l.store)).unwrap_or_default();
+        let cached_only = !hosts && cached.0.len() >= hp_net::dht::NODE_CACHE_ONLY_MIN && now < newest.saturating_add(hp_net::dht::NODE_CACHE_FRESH_MS);
+        trace(format_args!("node cache: {} nodes, {}", cached.0.len(), if cached_only { "used alone" } else { "with the public hosts" }));
+        // M4 §4.1 tier 1, §15.27 lever (d): the contact devices' last known endpoints (P3),
+        // dialed before any DHT step
+        let last: Vec<hp_net::node::KnownEndpoint> = self.live.as_ref().map(|l| crate::endpoints::load(&l.store, now)).unwrap_or_default().into_iter().map(|e| hp_net::node::KnownEndpoint { account: e.account, device_id: e.device_id, node_key: e.node_key, addr: e.addr }).collect();
+        trace(format_args!("last known endpoints given to the internet node: {}", last.len()));
+        // §15.35: the contact devices too, so a tier-1 link counts at once (they otherwise arrive
+        // with `SetContacts` after `NetReady`)
+        let contacts = self.live.as_ref().map(contact_devices).unwrap_or_default();
+        // M4: the internet node attaches its links to the same manager
+        let me = self.me.clone();
+        let factory = self.plat.internet.clone();
+        self.rt.spawn(async move {
+            let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel();
+            let mut cfg = hp_net::node::NetConfig { portmap: ic.portmap, bootstrap: ic.bootstrap, port: ic.port, advertise: ic.advertise, ..hp_net::node::NetConfig::new(ic.portmap) };
+            cfg.relay = ic.relay;
+            cfg.anchors = !ic.no_anchors;
+            cfg.cached_nodes = cached;
+            cfg.cached_only = cached_only;
+            cfg.last_endpoints = last;
+            cfg.contacts = contacts;
+            if let Some(b) = ic.pow_bits {
+                cfg.pow_bits = b;
+            }
+            match factory.start(cfg, links, etx).await {
+                Ok(n) => {
+                    let _ = me.send(EngineInput::NetReady(n));
+                    while let Some(e) = erx.recv().await {
+                        if me.send(EngineInput::Net(e)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => trace(format_args!("net: start failed: {e}")),
+            }
+        });
+    }
+
     /// After an account exists: links, timers, restore own bundles, policy.
     fn after_account(&mut self) {
         // M4 §6.6: the backup's keys, derived once from the root seed (needs authentication on a
@@ -750,40 +828,8 @@ impl Engine {
                             }
                         }
                     });
-                    if let Some(ic) = self.cfg.internet.clone() {
-                        // M4 §3.1: the DHT nodes cached by the last session
-                        let cached = self.live.as_ref().map(|l| load_node_cache(&l.store)).unwrap_or_default();
-                        // M4 §4.1 tier 1, §15.27 lever (d): the contact devices' last known
-                        // endpoints (P3), dialed before any DHT step
-                        let now = self.now();
-                        let last: Vec<hp_net::node::KnownEndpoint> = self.live.as_ref().map(|l| crate::endpoints::load(&l.store, now)).unwrap_or_default().into_iter().map(|e| hp_net::node::KnownEndpoint { account: e.account, device_id: e.device_id, node_key: e.node_key, addr: e.addr }).collect();
-                        trace(format_args!("last known endpoints given to the internet node: {}", last.len()));
-                        // M4: the internet node attaches its links to the same manager
-                        let links = h.clone();
-                        let me = self.me.clone();
-                        let factory = self.plat.internet.clone();
-                        self.rt.spawn(async move {
-                            let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel();
-                            let mut cfg = hp_net::node::NetConfig { portmap: ic.portmap, bootstrap: ic.bootstrap, port: ic.port, advertise: ic.advertise, ..hp_net::node::NetConfig::new(ic.portmap) };
-                            cfg.relay = ic.relay;
-                            cfg.anchors = !ic.no_anchors;
-                            cfg.cached_nodes = cached;
-                            cfg.last_endpoints = last;
-                            if let Some(b) = ic.pow_bits {
-                                cfg.pow_bits = b;
-                            }
-                            match factory.start(cfg, links, etx).await {
-                                Ok(n) => {
-                                    let _ = me.send(EngineInput::NetReady(n));
-                                    while let Some(e) = erx.recv().await {
-                                        if me.send(EngineInput::Net(e)).is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(e) => trace(format_args!("net: start failed: {e}")),
-                            }
-                        });
+                    if self.cfg.internet.is_some() {
+                        self.start_net(h.clone(), false);
                     }
                     self.links = Some(h);
                 }
@@ -896,24 +942,7 @@ impl Engine {
                 device_id: live.account.device.device_id,
             }));
         }
-        let mut devs = Vec::new();
-        let (mut n_ann, mut n_aks, mut n_man) = (0, 0, 0);
-        for (acc, c) in &live.contacts {
-            if !c.announced {
-                continue;
-            }
-            n_ann += 1;
-            let aks = latest_aks(acc);
-            let man = account::load_manifest(&live.store, acc);
-            n_aks += usize::from(aks.is_some());
-            n_man += usize::from(matches!(man, Ok(Some(_))));
-            let (Some(aks), Ok(Some((m, _)))) = (aks, man) else { continue };
-            for d in &m.devices {
-                let Ok(vk) = hp_crypto::HybridVerifyingKey::from_bytes(&d.dsk_pub) else { continue };
-                devs.push(hp_net::node::ContactDevice { account: *acc, device_id: d.device_id, a: vk.ed25519(), addr_key: SecretBytes::from_array(*aks.addr_key.expose_secret()) });
-            }
-        }
-        trace(format_args!("net: contacts announced {n_ann}, with address keys {n_aks}, with manifest {n_man}; devices {}", devs.len()));
+        let devs = contact_devices(live);
         n.send(hp_net::node::NetCmd::SetContacts(devs));
         // M4 §15.15: the tier-5 hint
         let now = self.plat.clock.now_ms();
@@ -1096,6 +1125,23 @@ impl Engine {
                     match crate::endpoints::record(&mut live.store, &ep, now) {
                         Ok(n) => trace(format_args!("last endpoint kept: {n} row(s)")),
                         Err(e) => trace(format_args!("last endpoint not kept: {e:?}")),
+                    }
+                }
+                // §15.35: the cache alone did not bootstrap: it is aged (the next start uses the
+                // hosts), and this node restarts once with the hosts; tier 1 dials again
+                if matches!(e, hp_net::node::NetEvent::CacheStale) {
+                    if let Some(live) = self.live.as_mut() {
+                        let _ = live.store.transaction(|tx, _| Ok(tx.execute("UPDATE net_nodes SET seen_ms = 0", [])?));
+                    }
+                    if !self.net_restarted
+                        && let Some(links) = self.links.clone()
+                    {
+                        self.net_restarted = true;
+                        trace(format_args!("node cache stale: restarting the internet node with the public hosts"));
+                        if let Some(n) = self.net.take() {
+                            n.send(hp_net::node::NetCmd::Shutdown(None));
+                        }
+                        self.start_net(links, true);
                     }
                 }
                 // M4 §3.1: the node cache is replaced by the routing table's current nodes
@@ -2689,7 +2735,7 @@ impl Live {
         let own = self.account.account_id;
         for e in evs {
             match e {
-                SEv::Msg { conv, id, content } => {
+                SEv::Msg { conv, id, content, direct } => {
                     let Ok(obj) = ContentObject::decode(&content) else { continue };
                     let sender = self.dev.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|n| n.sender_account).unwrap_or(conv);
                     let sender_dev = self.dev.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|n| n.sender_device);
@@ -2701,7 +2747,10 @@ impl Live {
                     self.reorder.entry(conv).or_default().push(id);
                     // M4 §15.15: a contact's link binding (applied after the commit)
                     if obj.ctype == ctype::LINK_BINDING {
+                        // §15.34: only from the session's own peer device (`direct`); a re-sent
+                        // binding names a device by claim only, and is dropped
                         if let Ok(hp_wire::session::Content::LinkBinding { answer, value }) = hp_wire::session::Content::parse(&obj)
+                            && direct
                             && let Some(dev) = sender_dev
                         {
                             self.bindings_in.push((sender, dev, answer, value, self.deliver_link));

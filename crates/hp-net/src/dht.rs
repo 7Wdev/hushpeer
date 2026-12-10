@@ -14,6 +14,15 @@ pub const NODE_CACHE_MAX: usize = 64;
 /// the bootstrap is done, so that a short session also leaves a warm cache).
 pub const NODE_CACHE_REFRESH: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// §15.35: the node cache replaces the public hosts at bootstrap (no DNS on the start path) only
+/// if it holds at least this many nodes ...
+pub const NODE_CACHE_ONLY_MIN: usize = 16;
+/// ... and was saved less than this long ago (ms).
+pub const NODE_CACHE_FRESH_MS: u64 = 24 * 3600 * 1000;
+/// §15.35: if the routing table is still empty this long after a start from the cache alone, the
+/// cache is reported stale (`NetEvent::CacheStale`) and the node restarts once with the hosts.
+pub const NODE_CACHE_FALLBACK: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// DHT nodes for the node cache (spec §3.1): public DHT nodes, never contacts. Their `Debug`
 /// shows only the count, so traces and stage events never carry an address.
 #[derive(Clone, Default, PartialEq, Eq)]

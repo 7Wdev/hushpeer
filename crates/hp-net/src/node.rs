@@ -286,12 +286,19 @@ pub struct NetConfig {
     pub cached_nodes: crate::dht::NodeCache,
     /// §15.27 lever (d): contact devices' last known endpoints, dialed at start (tier 1).
     pub last_endpoints: Vec<KnownEndpoint>,
+    /// §15.35: the contact devices to keep reachable, as `SetContacts` would give them, at start:
+    /// a tier-1 link counts as the contact's at once.
+    pub contacts: Vec<ContactDevice>,
+    /// §15.35: bootstrap from `cached_nodes` alone (IP literals: no DNS on the start path) instead
+    /// of adding them to the public hosts. The engine sets it only for a fresh, large enough cache;
+    /// an empty routing table after `NODE_CACHE_FALLBACK` then reports `NetEvent::CacheStale`.
+    pub cached_only: bool,
 }
 
 impl NetConfig {
     /// Production defaults: no fixed port, the public DHT, no test overrides.
     pub fn new(portmap: bool) -> Self {
-        Self { portmap, bootstrap: None, port: 0, advertise: None, relay: false, pow_bits: hp_wire::consts::RELAY_POW_BITS, anchors: true, cached_nodes: crate::dht::NodeCache::default(), last_endpoints: Vec::new() }
+        Self { portmap, bootstrap: None, port: 0, advertise: None, relay: false, pow_bits: hp_wire::consts::RELAY_POW_BITS, anchors: true, cached_nodes: crate::dht::NodeCache::default(), last_endpoints: Vec::new(), contacts: Vec::new(), cached_only: false }
     }
 }
 
@@ -370,6 +377,9 @@ pub enum NetEvent {
     /// Spec §3.1: the routing table's nodes for the node cache (at start-up once bootstrapped,
     /// then every `NODE_CACHE_REFRESH`). Its `Debug` shows only the count.
     NodesCached(crate::dht::NodeCache),
+    /// §15.35: the node started from the cache alone and its routing table is still empty after
+    /// `NODE_CACHE_FALLBACK`: the cache is stale (the engine restarts the node with the hosts).
+    CacheStale,
     /// §15.27 lever (d): a direct link to a contact device, for its last known endpoints.
     ContactEndpoint(ContactEndpoint),
     Mapped { ok: bool, reason: &'static str },
@@ -624,10 +634,15 @@ pub async fn start(cfg: NetConfig, links: ManagerHandle, events: mpsc::Unbounded
         }
     }
     // spec §3.1: the cached nodes, besides the public hosts (or the test's nodes); none for a
-    // node that must not bootstrap at all
+    // node that must not bootstrap at all. §15.35: a fresh cache alone replaces the public hosts,
+    // so `build` resolves no hostname (n0-mainline resolves them one by one, blocking, 0.6-1.5 s)
     if cfg.bootstrap.as_ref().is_none_or(|bs| !bs.is_empty()) && !cfg.cached_nodes.0.is_empty() {
         let cached: Vec<String> = cfg.cached_nodes.0.iter().map(|a| a.to_string()).collect();
-        b.extra_bootstrap(&cached);
+        if cfg.cached_only && cfg.bootstrap.is_none() {
+            b.bootstrap(&cached);
+        } else {
+            b.extra_bootstrap(&cached);
+        }
     }
     b.port(cfg.port);
     let dht = b.build().map_err(|e| crate::NetError::Io(e.to_string()))?;
@@ -809,6 +824,11 @@ impl<D: DhtApi> Actor<D> {
     }
 
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<NetCmd>, mut irx: mpsc::UnboundedReceiver<Internal>) {
+        // §15.35: the contact devices first, so a tier-1 link is matched as soon as it is up
+        let contacts = std::mem::take(&mut self.cfg.contacts);
+        if !contacts.is_empty() {
+            self.set_contacts(contacts);
+        }
         // §15.27 lever (d): the contact devices' last known endpoints, before any DHT step
         self.dial_last_known();
         // §15.27 lever (c), §3.1: the bootstrap is done when the routing table is non-empty. The
@@ -833,6 +853,10 @@ impl<D: DhtApi> Actor<D> {
             }
         };
         tokio::pin!(startup);
+        // §15.35: a start from the cache alone falls back to the hosts if the table stays empty
+        let fallback = tokio::time::sleep(crate::dht::NODE_CACHE_FALLBACK);
+        tokio::pin!(fallback);
+        let mut fallback_checked = !self.cfg.cached_only;
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut alive = tokio::time::interval(Duration::from_secs(10));
         let mut renew = tokio::time::interval(Duration::from_secs(u64::from(portmap::LEASE_S) / 2));
@@ -842,6 +866,12 @@ impl<D: DhtApi> Actor<D> {
         let mut done = None;
         loop {
             tokio::select! {
+                _ = &mut fallback, if !fallback_checked => {
+                    fallback_checked = true;
+                    if DhtApi::table_size(&self.dht).await == 0 {
+                        let _ = self.events.send(NetEvent::CacheStale);
+                    }
+                }
                 _ = &mut startup, if !self.started => {
                     self.started = true;
                     let _ = self.events.send(NetEvent::Ready { bootstrap_ms: now_ms().saturating_sub(self.t0), cached: self.cfg.cached_nodes.0.len() });

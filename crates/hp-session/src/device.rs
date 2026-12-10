@@ -39,7 +39,10 @@ pub enum Event {
     /// An envelope to release (`to = None`: for every recipient of the fan-out).
     Emit { envelope: [u8; ENVELOPE_LEN], to: Option<[u8; 16]> },
     Recv { tag: u64, result: &'static str },
-    Msg { conv: [u8; 32], id: [u8; 8], content: Vec<u8> },
+    /// `direct`: the content came inline from the session's own peer device. False for a C6
+    /// re-send (whose `orig_device` is only a claim of the same account) and for content
+    /// reassembled from a pointer. M4 §15.34: a link binding counts only when direct.
+    Msg { conv: [u8; 32], id: [u8; 8], content: Vec<u8>, direct: bool },
     NoSession { to: [u8; 16] },
     /// Routing ack secret of a ratchet envelope (M2 spec §4.2). `tag = None`: the envelope of the
     /// preceding `Emit` (sender); `Some(t)`: the envelope delivered with tag `t` (recipient). Not a
@@ -467,7 +470,7 @@ impl Device {
             self.changed.insert(*to_account);
             self.rows.push(RowChange::Message { conv: *to_account, id, node });
         }
-        ev.push(Event::Msg { conv: *to_account, id, content: bytes.clone() });
+        ev.push(Event::Msg { conv: *to_account, id, content: bytes.clone(), direct: true });
         // recipients: the peer account's devices, then own other devices, by (account, device)
         let mut recips: Vec<([u8; 32], [u8; 16])> = self
             .known
@@ -559,7 +562,7 @@ impl Device {
             self.changed.insert(to_account);
             self.rows.push(RowChange::Message { conv: to_account, id, node });
         }
-        ev.push(Event::Msg { conv: to_account, id, content: bytes });
+        ev.push(Event::Msg { conv: to_account, id, content: bytes, direct: true });
         let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
         ev.push(Event::Emit { envelope: env, to: Some(dev) });
         ev.push(Event::Ack { tag: None, ack });
@@ -827,9 +830,11 @@ impl Device {
             Some(d) => (d, *acc), // C6: re-sent messages keep the original sender of the same account
             None => (*dev, *acc),
         };
+        // M4 §15.34: from the session's own peer device, not a re-send claiming another device
+        let direct = m.orig_device.is_none();
         match m.body {
-            DmBody::Inline(c) => self.deliver_content(conv, sender_account, sender_device, c, ev),
-            DmBody::Setup(Some(c)) => self.deliver_content(conv, sender_account, sender_device, c, ev),
+            DmBody::Inline(c) => self.deliver_content(conv, sender_account, sender_device, c, direct, ev),
+            DmBody::Setup(Some(c)) => self.deliver_content(conv, sender_account, sender_device, c, direct, ev),
             DmBody::Pointer { ck, content_hash, content_len, count } => {
                 let k = SecretBytes::from_array(*ck.expose_secret());
                 let cid = *derive_key::<16>(&SESSION_CONTENT_ID, k.expose_secret()).expose_secret();
@@ -865,10 +870,12 @@ impl Device {
         if hash(&obj) != p.content_hash {
             return;
         }
-        self.deliver_content(p.conv, p.sender_account, p.sender_device, obj, ev);
+        // pointer content is never `direct` (a link binding is small and always inline)
+        self.deliver_content(p.conv, p.sender_account, p.sender_device, obj, false, ev);
     }
 
-    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: Vec<u8>, ev: &mut Vec<Event>) {
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: Vec<u8>, direct: bool, ev: &mut Vec<Event>) {
         let Ok(obj) = ContentObject::decode(&c) else { return };
         // ephemeral types never enter the graph (M3 §6.2)
         if obj.ctype == hp_wire::session::ctype::TYPING {
@@ -880,7 +887,7 @@ impl Device {
         if g.add(id, node.clone()) {
             self.rows.push(RowChange::Message { conv, id, node });
             self.changed.insert(conv);
-            ev.push(Event::Msg { conv, id, content: c });
+            ev.push(Event::Msg { conv, id, content: c, direct });
         }
     }
 }
