@@ -106,7 +106,7 @@ fn regenerate() -> String {
         rng.randombytes(&mut m);
         let mut salt = [0u8; hp_hqc::SALT_LEN];
         rng.randombytes(&mut salt);
-        let (ct, ss) = hp_hqc::encaps(&pk, &m, &salt).unwrap_or_else(|e| match e {});
+        let (ct, ss) = hp_hqc::encaps(&pk, &m, &salt);
 
         assert_eq!(hp_hqc::decaps(&seed_kem, &ct), ss, "decaps, record {count}");
         let mut bad = ct.clone();

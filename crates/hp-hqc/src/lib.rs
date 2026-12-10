@@ -60,34 +60,19 @@ const _: () = {
     assert!(params::SALT_BYTES == SALT_LEN);
 };
 
-/// An encapsulation error. It has no values: v5.1.0's `parsing.c` copies the public key without
-/// any check, so [`encaps`] cannot fail. The `Result` keeps the signature posted on issue #1
-/// (2026-12-10); `match e {}` handles it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error {}
-
-impl core::fmt::Display for Error {
-    fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {}
-    }
-}
-
-impl core::error::Error for Error {}
-
 /// `KeyGen(seed_kem)`: the public key. The secret key is `seed` itself.
 #[must_use]
 pub fn keygen(seed: &[u8; SEED_LEN]) -> Box<[u8; PK_LEN]> {
     Box::new(kem::keygen_deterministic::<Hqc128Params>(seed))
 }
 
-/// `Encaps(pk, m, salt)`: the ciphertext and the shared secret.
-///
-/// # Errors
-///
-/// None: [`Error`] has no values (see there).
-pub fn encaps(pk: &[u8; PK_LEN], m: &[u8; M_LEN], salt: &[u8; SALT_LEN]) -> Result<(Box<[u8; CT_LEN]>, [u8; SS_LEN]), Error> {
+/// `Encaps(pk, m, salt)`: the ciphertext and the shared secret. Never fails: v5.1.0's
+/// `parsing.c` copies the public key without any check, and so does this. Hushpeer's own check of
+/// the key's padding bits is the caller's (`hp_crypto::hqc::check_public_key`).
+#[must_use]
+pub fn encaps(pk: &[u8; PK_LEN], m: &[u8; M_LEN], salt: &[u8; SALT_LEN]) -> (Box<[u8; CT_LEN]>, [u8; SS_LEN]) {
     let (ss, ct) = kem::encaps_deterministic::<Hqc128Params>(pk, m, salt);
-    Ok((Box::new(ct), ss))
+    (Box::new(ct), ss)
 }
 
 /// `Decaps(seed_kem, ct)` with implicit rejection: a ciphertext that does not re-encrypt to
@@ -129,7 +114,7 @@ mod tests {
             let pk = keygen(&seed);
             let m = [i as u8; M_LEN];
             let salt = [0xA5 ^ i as u8; SALT_LEN];
-            let (ct, ss) = encaps(&pk, &m, &salt).unwrap_or_else(|e| match e {});
+            let (ct, ss) = encaps(&pk, &m, &salt);
             assert_eq!(decaps(&seed, &ct), ss);
             // Another seed's key: implicit rejection, not the encapsulated key.
             let other = [!seed[0]; SEED_LEN];
