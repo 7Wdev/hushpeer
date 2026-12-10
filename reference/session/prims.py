@@ -174,3 +174,58 @@ class Drbg:
     def draw(self, n):
         self.drawn += n
         return self._enc.update(bytes(n))
+
+
+# --- XWH = X-Wing + HQC-1 (M4c spec §2 item 2, normative S7 §9.2) ------------------------------
+
+import hqc as _hqc
+
+XWH_SEED = "hushpeer/v1/crypto/xwh-seed"
+XWH_LABEL = b"hushpeer/v1/crypto/xwh"
+HQC_LEVEL = 1
+
+
+def hqc_pk_check(pk_hqc):
+    """S7 §9.2 last row: the bits of `s` at and above n in the last byte must be zero."""
+    p = _hqc.PARAMS[HQC_LEVEL]
+    if len(pk_hqc) != p["pk_bytes"]:
+        return False
+    extra = 8 * p["n_bytes"] - p["n"]
+    return extra == 0 or (pk_hqc[-1] >> (8 - extra)) == 0
+
+
+class XWHKey:
+    """An XWH secret key: a 32 B seed s; xw_seed || hqc_seed = DERIVE(XWH_SEED, s, 64)."""
+
+    def __init__(self, seed):
+        assert len(seed) == 32
+        self.seed = seed
+        both = derive(XWH_SEED, seed, 64)
+        self.xw = XWingKey(both[:32])
+        self.hqc_seed = both[32:]
+        self.pk_hqc, _ = _hqc.keygen(HQC_LEVEL, self.hqc_seed)
+        self.pk = self.xw.pk + self.pk_hqc            # 1216 + 2241 = 3457
+        # X-Wing first, so M1b's offsets into a prekey stay valid
+        self.sk_x = self.xw.sk_x
+        self.pk_x = self.xw.pk_x
+
+
+def xwh_combine(ss_xw, ss_hqc, ct_xw, ct_hqc, pk_xw, pk_hqc):
+    return sha3_256(ss_xw + ss_hqc + ct_xw + ct_hqc + sha3_256(pk_xw + pk_hqc) + XWH_LABEL)
+
+
+def xwh_encaps(pk, eseed, m, salt):
+    """Draws (caller): eseed 64, m 16, salt 16. Returns (ct 5553, ss)."""
+    pk_xw, pk_hqc = pk[:1216], pk[1216:]
+    assert len(pk_hqc) == 2241
+    ct_xw, ss_xw = xw_encaps(pk_xw, eseed)
+    ss_hqc, ct_hqc = _hqc.encaps(HQC_LEVEL, pk_hqc, m, salt)
+    return ct_xw + ct_hqc, xwh_combine(ss_xw, ss_hqc, ct_xw, ct_hqc, pk_xw, pk_hqc)
+
+
+def xwh_decaps(key, ct):
+    assert len(ct) == 5553
+    ct_xw, ct_hqc = ct[:1120], ct[1120:]
+    ss_xw = xw_decaps(key.xw, ct_xw)
+    ss_hqc = _hqc.decaps(HQC_LEVEL, key.hqc_seed, ct_hqc)
+    return xwh_combine(ss_xw, ss_hqc, ct_xw, ct_hqc, key.xw.pk, key.pk_hqc)

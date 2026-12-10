@@ -25,6 +25,32 @@ class BraidError(Exception):
     pass
 
 
+# --- HQC rekey every 30 epochs (M4c spec §2 item 6, normative S7 §9.4) ---------------------------
+
+import hqc
+
+HQC_REKEY_EPOCHS = 30
+HQC_PK_LEN = 2241
+HQC_CT_LEN = 4433
+
+
+def is_rekey(e):
+    return e % HQC_REKEY_EPOCHS == 0
+
+
+def header_len(e):
+    return HEADER_LEN + (HQC_PK_LEN if is_rekey(e) else 0)      # 64 or 2305
+
+
+def ct1_len(e):
+    return CT1_LEN + (HQC_CT_LEN if is_rekey(e) else 0)         # 960 or 5393
+
+
+def kdf_ok_hqc(ss_m, ss_h, pk_h, ct_h, e):
+    return prims.hkdf(bytes(32), ss_m + ss_h + prims.sha3_256(pk_h + ct_h),
+                      BRAID_PROTOCOL_INFO + b":SCKA Key HQC" + u64(e), 32)
+
+
 def kdf_ok(ss, e):
     return prims.hkdf(bytes(32), ss, BRAID_PROTOCOL_INFO + b":SCKA Key" + u64(e), 32)
 
@@ -34,7 +60,7 @@ def init_alice():
 
 
 def init_bob():
-    return {"tag": "NoHeaderReceived", "epoch": 1, "header_dec": rs.Decoder(HEADER_LEN)}
+    return {"tag": "NoHeaderReceived", "epoch": 1, "header_dec": rs.Decoder(header_len(1))}
 
 
 SEND_TYPE = {
@@ -67,9 +93,16 @@ def send(state, n, rng):
         ek, dk = mlkem.keygen_internal(seed[:32], seed[32:])
         ek_vector, ek_seed = ek[:EK_LEN], ek[EK_LEN:]
         hek = prims.sha3_256(ek_vector + ek_seed)
-        enc = rs.Encoder(ek_seed + hek)
+        header = ek_seed + hek
+        hqc_seed = None
+        if is_rekey(e):                                  # (1): then 32 B seed_kem
+            hqc_seed = rng.draw(32)
+            pk_hqc, _ = hqc.keygen(1, hqc_seed)
+            header += pk_hqc
+        enc = rs.Encoder(header)
         start, pieces = enc.next_pieces(n)
-        s = {"tag": "KeysSampled", "epoch": e, "dk": dk, "ek_vector": ek_vector, "hek": hek, "header_enc": enc}
+        s = {"tag": "KeysSampled", "epoch": e, "dk": dk, "ek_vector": ek_vector, "hek": hek, "header_enc": enc,
+             "hqc_seed": hqc_seed}
         msg = (e, HDR, start, pieces)
     elif tag == "KeysSampled":
         start, pieces = s["header_enc"].next_pieces(n)
@@ -85,8 +118,15 @@ def send(state, n, rng):
     elif tag == "HeaderReceived":
         m = rng.draw(32)
         encaps_state, ct1, ss = mlkem.encaps1(s["ek_seed"], s["hek"], m)
-        ss = kdf_ok(ss, e)
-        enc = rs.Encoder(ct1)
+        if is_rekey(e):                                  # (7): then 16 B m_hqc, 16 B salt
+            m_hqc = rng.draw(16)
+            salt = rng.draw(16)
+            ss_h, ct_hqc = hqc.encaps(1, s["pk_hqc"], m_hqc, salt)
+            ss = kdf_ok_hqc(ss, ss_h, s["pk_hqc"], ct_hqc, e)
+            enc = rs.Encoder(ct1 + ct_hqc)
+        else:
+            ss = kdf_ok(ss, e)
+            enc = rs.Encoder(ct1)
         start, pieces = enc.next_pieces(n)
         out = (e, ss)
         s = {"tag": "Ct1Sampled", "epoch": e, "ek_seed": s["ek_seed"], "hek": s["hek"],
@@ -124,19 +164,21 @@ def receive(state, msg):
     me, mt, start, pieces = msg
     out = None
     if tag == "KeysSampled" and me == e and mt == CT1:
-        dec = rs.Decoder(CT1_LEN)
+        dec = rs.Decoder(ct1_len(e))                     # (2)
         _add(dec, start, pieces)
-        s = {"tag": "HeaderSent", "epoch": e, "dk": s["dk"], "ct1_dec": dec, "ek_enc": rs.Encoder(s["ek_vector"])}
+        s = {"tag": "HeaderSent", "epoch": e, "dk": s["dk"], "ct1_dec": dec, "ek_enc": rs.Encoder(s["ek_vector"]),
+             "hqc_seed": s["hqc_seed"]}
         if dec.complete():
-            s = {"tag": "Ct1Received", "epoch": e, "dk": s["dk"], "ct1": dec.message(), "ek_enc": s["ek_enc"]}
+            s = _transition3(s)
     elif tag == "HeaderSent" and me == e and mt == CT1:
         _add(s["ct1_dec"], start, pieces)
         if s["ct1_dec"].complete():
-            s = {"tag": "Ct1Received", "epoch": e, "dk": s["dk"], "ct1": s["ct1_dec"].message(), "ek_enc": s["ek_enc"]}
+            s = _transition3(s)
     elif tag == "Ct1Received" and me == e and mt == CT2:
         dec = rs.Decoder(CT2_LEN)
         _add(dec, start, pieces)
-        s = {"tag": "EkSentCt1Received", "epoch": e, "dk": s["dk"], "ct1": s["ct1"], "ct2_dec": dec}
+        s = {"tag": "EkSentCt1Received", "epoch": e, "dk": s["dk"], "ct1": s["ct1"], "ct2_dec": dec,
+             "ct_hqc": s["ct_hqc"], "hqc_seed": s["hqc_seed"]}
         if dec.complete():
             s, out = _transition5(s)
     elif tag == "EkSentCt1Received" and me == e and mt == CT2:
@@ -147,7 +189,13 @@ def receive(state, msg):
         _add(s["header_dec"], start, pieces)
         if s["header_dec"].complete():
             h = s["header_dec"].message()
-            s = {"tag": "HeaderReceived", "epoch": e, "ek_seed": h[:32], "hek": h[32:64], "ek_dec": rs.Decoder(EK_LEN)}
+            pk_hqc = None
+            if is_rekey(e):                              # (6)
+                pk_hqc = h[64:64 + HQC_PK_LEN]
+                if not prims.hqc_pk_check(pk_hqc):
+                    raise BraidError("hqc public key")
+            s = {"tag": "HeaderReceived", "epoch": e, "ek_seed": h[:32], "hek": h[32:64], "ek_dec": rs.Decoder(EK_LEN),
+                 "pk_hqc": pk_hqc}
     elif tag == "Ct1Sampled" and me == e and mt == EK:
         _add(s["ek_dec"], start, pieces)
         if s["ek_dec"].complete():
@@ -180,7 +228,20 @@ def receive(state, msg):
     return s, out
 
 
+def _transition3(s):
+    """(3): ct1 complete; in a rekey epoch the decoded message is ct1 || ct_hqc."""
+    m = s["ct1_dec"].message()
+    return {"tag": "Ct1Received", "epoch": s["epoch"], "dk": s["dk"], "ct1": m[:CT1_LEN],
+            "ct_hqc": m[CT1_LEN:] if is_rekey(s["epoch"]) else None, "ek_enc": s["ek_enc"], "hqc_seed": s["hqc_seed"]}
+
+
 def _transition5(s):
     e = s["epoch"]
-    ss = kdf_ok(mlkem.decaps(s["dk"], s["ct1"], s["ct2_dec"].message()), e)
-    return {"tag": "NoHeaderReceived", "epoch": e + 1, "header_dec": rs.Decoder(HEADER_LEN)}, (e, ss)
+    ss_m = mlkem.decaps(s["dk"], s["ct1"], s["ct2_dec"].message())
+    if is_rekey(e):                                      # (5)
+        ss_h = hqc.decaps(1, s["hqc_seed"], s["ct_hqc"])
+        pk_hqc, _ = hqc.keygen(1, s["hqc_seed"])
+        ss = kdf_ok_hqc(ss_m, ss_h, pk_hqc, s["ct_hqc"], e)
+    else:
+        ss = kdf_ok(ss_m, e)
+    return {"tag": "NoHeaderReceived", "epoch": e + 1, "header_dec": rs.Decoder(header_len(e + 1))}, (e, ss)

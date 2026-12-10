@@ -26,8 +26,10 @@ FRAGMENT_DATA_LEN = 393
 CONTENT_CHUNK_DATA_LEN = 370
 SESSIONS_PER_PEER_DEVICE = 2
 
-CONTACT_SETUP_LEN = 2751
-INVITE_SETUP_LEN = 4847
+SUITE = 0x02                 # M4c spec D4: suite 0x02 (XWH prekeys, AIK triple signature)
+CONTACT_SETUP_LEN = 7184     # M4c: S7 §9.3
+INVITE_SETUP_LEN = 9280
+CT_S_LEN = 5553              # XWH ciphertext
 
 
 class Session:
@@ -51,7 +53,7 @@ class Device:
         self.device_id = device_id
         self.dik = prims.XWingKey(dik_seed)
         self.spk_id = spk_id
-        self.spk = prims.XWingKey(spk_seed)
+        self.spk = prims.XWHKey(spk_seed)       # M4c: the signed prekey is an XWH key
         self.rng = prims.Drbg(seed, name)
         self.sessions = []
         self.seq = 0
@@ -277,7 +279,10 @@ class Harness:
         recs = []
         ek = rng.draw(32)
         EK_A = prims.x25519_base(ek)
-        ct_s, ss_s = prims.xw_encaps(SPK_B, rng.draw(64))
+        eseed = rng.draw(64)
+        m_hqc = rng.draw(16)
+        salt = rng.draw(16)
+        ct_s, ss_s = prims.xwh_encaps(SPK_B, eseed, m_hqc, salt)     # M4c step 2
         ct_d, ss_d = prims.xw_encaps(DIK_B, rng.draw(64))
         TH1 = prims.blake3(b"hushpeer/v1/session/th1" + u8(mode) + u32(spk_id) + EK_A + ct_s + ct_d + SPK_B + DIK_B)
         lb = SESSION_SETUP_ID.encode()
@@ -301,13 +306,13 @@ class Harness:
         dm = b"\x04\x00"
         n = ratchet.pieces_for(sess_state, len(dm))
         F = ratchet.encrypt(sess_state, dm, n, rng, self.now, recs)
-        setup = (u8(1) + u8(1) + u8(mode) + u32(spk_id) + EK_A + ct_s + ct_d + E + F)
+        setup = (u8(SUITE) + u8(1) + u8(mode) + u32(spk_id) + EK_A + ct_s + ct_d + E + F)
         assert len(setup) == (INVITE_SETUP_LEN if invite else CONTACT_SETUP_LEN)
         setup_id = prims.blake3(setup)[:16]
         session_id = prims.blake3(b"hushpeer/v1/session/sid" + setup_id)[:16]
         self.keys(A, recs)
         if invite:
-            req = (u8(1) + u8(1) + u8(1) + bytes(8) + u8(0) + u64(0) + u64(0) + u16(len(setup)) + setup)
+            req = (u8(SUITE) + u8(1) + u8(1) + bytes(8) + u8(0) + u64(0) + u64(0) + u16(len(setup)) + setup)
             frags = fragment(0x02, req)
         else:
             frags = fragment(0x01, setup)
@@ -329,7 +334,7 @@ class Harness:
 
     def open_setup(self, B, setup):
         """M1b §3.4. Returns (result, records, session or None, dm)."""
-        if len(setup) < 7 or setup[0] != 1 or setup[1] != 1 or setup[2] not in (1, 2):
+        if len(setup) < 7 or setup[0] != SUITE or setup[1] != 1 or setup[2] not in (1, 2):
             return "Malformed", [], None, None
         mode = setup[2]
         if len(setup) != (CONTACT_SETUP_LEN if mode == 1 else INVITE_SETUP_LEN):
@@ -343,13 +348,13 @@ class Harness:
         if spk_id != B.spk_id:
             return "NoPrekey", [], None, None
         EK_A = setup[7:39]
-        ct_s = setup[39:1159]
-        ct_d = setup[1159:2279]
+        ct_s = setup[39:39 + CT_S_LEN]                       # 39..5592
+        ct_d = setup[5592:6712]
         elen = 64 if mode == 1 else 2160
-        E = setup[2279:2279 + elen]
-        F = setup[2279 + elen:]
+        E = setup[6712:6712 + elen]
+        F = setup[6712 + elen:]
         assert len(F) == 408
-        ss_s = prims.xw_decaps(B.spk, ct_s)
+        ss_s = prims.xwh_decaps(B.spk, ct_s)                  # M4c step 2
         ss_d = prims.xw_decaps(B.dik, ct_d)
         TH1 = prims.blake3(b"hushpeer/v1/session/th1" + u8(mode) + u32(spk_id) + EK_A + ct_s + ct_d + B.spk.pk + B.dik.pk)
         lb = SESSION_SETUP_ID.encode()
@@ -520,7 +525,7 @@ class Harness:
             setup = whole
         else:
             # ContactRequest (M1a §6.4): 30 B header, then the setup
-            if len(whole) < 30 or whole[0] != 1 or whole[1] != 1:
+            if len(whole) < 30 or whole[0] != SUITE or whole[1] != 1:
                 self.rec(D, "RECV", ref, "Malformed")
                 return
             slen = int.from_bytes(whole[28:30], "big")

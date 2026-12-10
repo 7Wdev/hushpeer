@@ -7,6 +7,11 @@ it needs to number envelopes (§13.2 `<ref>`): it assumes short texts (inline, o
 recipient session), contact setups of 7 fragments and invite setups of 13, two content chunks for
 the 600-byte texts of the `pointer_*` scripts, and no setup re-sends except where a script waits
 `SETUP_RESEND` on purpose.
+
+M4c (suite 0x02, docs/spec/M4c-crypto.md; S7 §9.3, §9.7): a contact setup is 7 184 B = 19 fragments
+and an invite setup's contact request 9 310 B = 24 fragments (were 7 and 13). A re-send repeats the
+fragments of the setup that was actually sent. Three scripts are new: `rekey_two_epochs`,
+`rekey_loss_reorder` and `late_epoch29_after_31` (M4c spec §3 item 9).
 """
 
 import os
@@ -15,6 +20,8 @@ import random
 HERE = os.path.dirname(os.path.abspath(__file__))
 MIN = 60_000
 SETUP_RESEND = 10 * MIN
+CONTACT_SETUP_FRAGMENTS = 19   # M4c: 7 184 B / 393 B
+INVITE_SETUP_FRAGMENTS = 24    # M4c: 9 310 B / 393 B
 
 
 def h(b):
@@ -40,6 +47,7 @@ class S:
         self.n = 0  # envelopes emitted so far
         self.sendable = set()  # (from, to) pairs with a session that can send
         self.initiated = {}  # (from, to) -> time of the last setup emission, until a reply is received
+        self.setup_frags = {}  # (from, to) -> number of fragments of that setup
 
     def at(self, dt=1):
         self.t += dt
@@ -56,10 +64,11 @@ class S:
             psk = bytes([0x5A]) * 32
             body = bytes([1, 1]) + ACC[DEVICES[a][0]] + bytes(912 - 34)
             self.lines.append(f"{t} invite_setup {a} {b} psk {h(psk)} body {h(body)}")
-            refs = self._emit(13)
+            refs = self._emit(INVITE_SETUP_FRAGMENTS)
         else:
             self.lines.append(f"{t} setup {a} {b}")
-            refs = self._emit(7)
+            refs = self._emit(CONTACT_SETUP_FRAGMENTS)
+        self.setup_frags[(a, b)] = len(refs)
         self.sendable.add((a, b))
         self.initiated[(a, b)] = t
         return refs
@@ -83,7 +92,7 @@ class S:
             if (frm, r) in self.sendable:
                 refs = []
                 if (frm, r) in self.initiated and t >= self.initiated[(frm, r)] + SETUP_RESEND:
-                    refs += self._emit(7)
+                    refs += self._emit(self.setup_frags[(frm, r)])
                     self.initiated[(frm, r)] = t
                 refs += self._emit(1)
                 out[r] = refs
@@ -233,6 +242,26 @@ def main():
     chat(s, 200, burst=(1, 3))
     s.deliver(late, "B1")
     chat(s, 3); out.append(s)
+    # M4c (spec §3 item 9): the HQC rekey of the Braid in epochs 30, 60, ...
+    # two rekey epochs crossed (the Braid reaches epoch 61 or more)
+    s = S("rekey_two_epochs", 24, ["A1", "B1"]); pair(s); chat(s, 480, burst=(1, 3)); out.append(s)
+    # loss, reordering and duplicates through the first rekey epoch: plain rounds up to about
+    # epoch 29, then a lossy, reordering phase that covers the whole of epoch 30, then plain again
+    s = S("rekey_loss_reorder", 25, ["A1", "B1"]); pair(s)
+    chat(s, 200, burst=(1, 3), rng=random.Random(2500))
+    chat(s, 160, burst=(1, 3), shuffle=8, loss=0.2, dup=0.05, rng=random.Random(2501))
+    chat(s, 40, burst=(1, 3), rng=random.Random(2502)); out.append(s)
+    # A1's messages of the rounds around epoch 29 are held back and delivered after epoch 31 or later
+    s = S("late_epoch29_after_31", 26, ["A1", "B1"]); pair(s)
+    chat(s, 170, burst=(1, 3))
+    held = []
+    for i in range(40):
+        held.append(s.send("A1", "B", f"held {i}")[0]["B1"][0])
+        chat(s, 1, burst=(1, 2), rng=random.Random(2600 + i))
+    chat(s, 60, burst=(1, 3), rng=random.Random(2699))
+    for r in held:
+        s.deliver(r, "B1")
+    chat(s, 3, rng=random.Random(2700)); out.append(s)
     for s in out:
         s.write()
     print(len(out), "scripts")

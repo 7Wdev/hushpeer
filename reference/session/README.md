@@ -90,3 +90,25 @@ Signal's three specifications were fetched on 2026-11-29. The PDFs match the SHA
 | Reed-Solomon vectors `kats/rs/hqc-N/rs.tv`, 800 per level. Per sample: encoding, syndromes, σ, error positions, decoded message, including the more-than-t and full-corruption scenarios. | 2 400/2 400 |
 
 **Independence.** `hqc.py` was written from the C reference and does not use the Rust port in `spikes/pq-diversity/hqc51/`. The same session wrote both, though, so they are not independent in the M1 sense (O1). They agree because both match the official vectors. For M4c's transcripts, the cross-check is against the spec and these vectors, not between two authors.
+
+## M4c: suite 0x02 (added 2026-12-10)
+
+Changes for `docs/spec/M4c-crypto.md` (normative: S7 §9 in `docs/spikes/pq-diversity.md`):
+
+- **XWH** (`prims.py`, `XWHKey`, `xwh_encaps`, `xwh_decaps`, S7 §9.2): X-Wing + HQC-1. The 32 B seed is split by `DERIVE("hushpeer/v1/crypto/xwh-seed", s, 64)`; the public key is X-Wing first; the combiner is SHA3-256 over `ss_xw ‖ ss_hqc ‖ ct_xw ‖ ct_hqc ‖ SHA3-256(pk_xw ‖ pk_hqc) ‖ "hushpeer/v1/crypto/xwh"`.
+- **Setup** (`harness.py`, S7 §9.3):
+  - the signed prekey (and the invite prekey, which is the receiving device's SPK in scripts) is an XWH key from `spk_seed`;
+  - step 2 is `XWH.Encaps(SPK_B)`, drawing 64 + 16 + 16;
+  - `TH1` hashes the 5 553 B `ct_s` and the 3 457 B `SPK_B`;
+  - the setup message (7 184 / 9 280 B) and the contact request (9 310 B) carry suite `0x02`.
+- **Braid HQC rekey** (`braid.py`, S7 §9.4): in epochs `e mod 30 = 0`, `pk_hqc` is appended to the header (2 305 B) and `ct_hqc` to `ct1` (5 393 B). Transitions (1), (2), (3), (5), (6) and (7) change, and the epoch key is `KDF_OK_HQC`.
+- **Scripts** (`docs/spec/m1-scripts/gen.py`): contact setups are 19 fragments and invite setups 24. Re-sends repeat the actual setup. Three new scripts:
+
+  | Script | What it covers |
+  |---|---|
+  | `rekey_two_epochs` | reaches epoch 65; rekey keys 30 and 60 on both sides |
+  | `rekey_loss_reorder` | loss of header and `ct1` messages inside the rekey epoch 30, with reordering and duplicates; reaches epoch 45 |
+  | `late_epoch29_after_31` | messages keyed by epochs 28 and 29 arrive when the receiver is at epoch 36 |
+
+- `epoch_probe.py` and `loss_probe.py` are the diagnostics used to check those three properties.
+- `docs/spec/m1-scripts/transcripts.sha256` holds the hashes of the 23 suite-0x02 transcripts. Two runs give identical bytes.
