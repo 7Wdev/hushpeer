@@ -1,0 +1,27 @@
+# The reviewed conditional branches of hp-hqc's four secret-touching functions in the compiled
+# code (ct_asm_check.py; CONSTANT-TIME.md, finding 1 and R2). One line per branch:
+# TARGET FUNCTION BRANCH <- SETTER # why it is on a public value. Registers are R, memory M.
+# `--check` (CI: .github/workflows/hp-hqc-ct.yml) fails on any difference. After a toolchain
+# change, run `--update`, review every "# REVIEW" line against the listing, then commit.
+aarch64-linux-android write_support b.ne <- subs R, R, #4 # the support loop (the weight, public; 4 bytes a step)
+aarch64-linux-android write_support cbnz R # the word loop (277 words)
+aarch64-linux-android sample_fixed_wt_rej b.ne <- cmp R, #268 # a slot loop (67 slots, 268 bytes)
+aarch64-linux-android sample_fixed_wt_rej b.ne <- cmp R, #268 # a slot loop (67 slots, 268 bytes)
+aarch64-linux-android sample_fixed_wt_rej b.hi <- cmp R, #66 # the exit when the count reaches the weight (R1: shows the number of rejections)
+aarch64-linux-android sample_fixed_wt_rej b.lo <- cmp R, #1135 # the iteration cap (1135)
+aarch64-linux-android sample_fixed_wt_mod b.ne <- cmp R, #76 # the sampling loop (76)
+aarch64-linux-android sample_fixed_wt_mod b.ne <- cmp R, #304 # the inner duplicate loop (76 slots, 304 bytes)
+aarch64-linux-android sample_fixed_wt_mod cbnz R # the outer duplicate loop (75 down to 0)
+aarch64-linux-android base_mul_acc cbz R # the bounds check: the output slice's length is 0 (public)
+aarch64-linux-android base_mul_acc b.eq <- cmp R, #1 # the bounds check: the output slice's length is 1 (public)
+x86_64-pc-windows-msvc write_support jne <- cmpq R, R # the support loop (the weight, public)
+x86_64-pc-windows-msvc write_support jne <- testq R, R # the word loop (277 words)
+x86_64-pc-windows-msvc sample_fixed_wt_rej jne <- cmpq $268, R # a slot loop (67 slots, 268 bytes)
+x86_64-pc-windows-msvc sample_fixed_wt_rej jne <- cmpq $268, R # a slot loop (67 slots, 268 bytes)
+x86_64-pc-windows-msvc sample_fixed_wt_rej ja <- cmpq $66, R # the exit when the count reaches the weight (R1: shows the number of rejections)
+x86_64-pc-windows-msvc sample_fixed_wt_rej jb <- cmpq $1135, R # the iteration cap (1135)
+x86_64-pc-windows-msvc sample_fixed_wt_mod jne <- cmpq $76, R # the sampling loop or the inner duplicate loop (76)
+x86_64-pc-windows-msvc sample_fixed_wt_mod jne <- cmpq $76, R # the sampling loop or the inner duplicate loop (76)
+x86_64-pc-windows-msvc sample_fixed_wt_mod jne <- testq R, R # the outer duplicate loop (75 down to 0)
+x86_64-pc-windows-msvc base_mul_acc je <- testq R, R # the bounds check: the output slice's length is 0 (public)
+x86_64-pc-windows-msvc base_mul_acc je <- cmpq $1, M # the bounds check: the output slice's length is 1 (public)

@@ -43,7 +43,7 @@ The branches left in the four functions (rustc 1.100.0, both targets):
 ## Residuals (for the audit list)
 
 - **R1.** The rejection sampler's iteration count is the weight plus the number of rejections, as in the reference. It is a per-key constant: decapsulation repeats it. It shows the number of rejections, not the positions.
-- **R2.** `black_box` and the masks are best effort: a compiler may turn a mask into a branch, as rustc did in finding 1. Re-run `ct_asm_check.py` after every toolchain update and compare with the list above.
+- **R2.** `black_box` and the masks are best effort: a compiler may turn a mask into a branch, as rustc did in finding 1. CI guards it (`.github/workflows/hp-hqc-ct.yml`): `ct_asm_check.py --check` compares the compiled branches with the reviewed list `ct_asm_allow.txt`, on every change to the crate, `Cargo.lock` or `Cargo.toml`, and every week on the newest stable rustc. Any difference fails it until someone reviews it. Tested: with finding 1's `black_box` removed, it fails on both targets (a new branch on the accept bit).
 - **R3.** The decoders (finding 5) were reviewed in the source, not in the compiled code.
 - **R4.** No microarchitectural measurement. The dudect tests time whole operations and cannot see address leaks (S7 §8.1, finding 8).
 - **R5.** Wiping is best effort: stack copies made by the compiler are not wiped.
@@ -53,8 +53,13 @@ The branches left in the four functions (rustc 1.100.0, both targets):
 ## Re-running
 
 ```
-python -I crates/hp-hqc/ct_asm_check.py [TARGET ...]
+python -I crates/hp-hqc/ct_asm_check.py [TARGET ...]            # the listing, for a review
+python -I crates/hp-hqc/ct_asm_check.py --check [TARGET ...]    # CI: compare with the list
+python -I crates/hp-hqc/ct_asm_check.py --update [TARGET ...]   # rewrite the list's lines
 ```
 
-It prints, for each conditional branch in the four functions, the instruction that set its
-condition. The default targets are the two above.
+The listing prints, for each conditional branch in the four functions, the instruction that set
+its condition. The default targets are the two above. When `--check` fails (a new toolchain, or a
+change to the code): run the listing, trace every new branch to what sets its condition, run
+`--update`, and replace each `# REVIEW` mark in `ct_asm_allow.txt` with the reason the branch is
+on a public value. A branch on a secret value is a finding: fix the code, not the list.

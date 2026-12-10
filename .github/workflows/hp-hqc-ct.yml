@@ -1,0 +1,47 @@
+# hp-hqc constant time (M4c acceptance A5): the compiled code of the four secret-touching
+# functions has no conditional branch beyond the reviewed list, crates/hp-hqc/ct_asm_allow.txt.
+# A compiler may turn a mask into a branch (it did: crates/hp-hqc/CONSTANT-TIME.md, finding 1),
+# so this also runs every week on the newest stable rustc, even when nothing here changed.
+# A failure means: review the new branches (CONSTANT-TIME.md, "Re-running"), then update the list.
+name: hp-hqc constant time
+
+on:
+  push:
+    paths:
+      - "crates/hp-hqc/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - ".github/workflows/hp-hqc-ct.yml"
+  pull_request:
+    paths:
+      - "crates/hp-hqc/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - ".github/workflows/hp-hqc-ct.yml"
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  x86_64:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Newest stable rustc
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Compiled branches, x86_64-pc-windows-msvc
+        run: python -I crates/hp-hqc/ct_asm_check.py --check x86_64-pc-windows-msvc
+
+  aarch64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Newest stable rustc and the phone target
+        run: rustup update stable --no-self-update && rustup default stable && rustup target add aarch64-linux-android
+      - name: Compiled branches, aarch64-linux-android
+        run: python3 -I crates/hp-hqc/ct_asm_check.py --check aarch64-linux-android
