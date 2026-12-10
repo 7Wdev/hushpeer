@@ -476,3 +476,20 @@ fn golden_m4c() {
         ("derive_xwh_seed".into(), derive_key::<64>(&labels::XWH_SEED, &root).expose_secret().to_vec()),
     ]);
 }
+
+/// M4c A2 (Rust ≡ Python): the Python reference's outputs for `golden_m4c`'s inputs, relayed by
+/// orch on 2026-12-10 (inputs and outputs only; the reference's files are not read here).
+#[test]
+fn m4c_values_equal_the_python_reference() {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let ok = ratchet::kdf_ok_hqc(&SecretBytes::from_array([0x51; 32]), &SecretBytes::from_array([0x52; 32]), &[0x53; 2241], &[0x54; 4433], 30);
+    assert_eq!(hex(ok.expose_secret()), "f2468788160cf3bc82b99935c6dabddcdb76b5f7c2459a6ed0b556e9db67cbe1");
+    let root = [0x61u8; 32];
+    assert_eq!(hex(derive_key::<48>(&labels::ACCOUNT_AIK_SLH, &root).expose_secret()), "631841ea9433ffcc28bf8a175d078ee0787b3c200eab44101d0aa3ad65691876e7b9f5308c492d8a4280ecb34b155431");
+    assert_eq!(hex(derive_key::<64>(&labels::XWH_SEED, &root).expose_secret()), "821ed92d7644eb5a496df87de064b837d5915ef8dfcfa9da92a9596998e694557ece619326b2bf3168b756a7accaa9cea59b84071ecb6f0d92d014e64d1387c8");
+    let pk = AikSigningKey::from_seeds(SecretBytes::from_array([0x41; 64]), SecretBytes::from_array([0x42; 48])).public_key();
+    let p = pk.as_bytes();
+    assert_eq!(hex(&p[..16]), "db995fe25169d141cab9bbba92baa01f");
+    assert_eq!(hex(&p[2000..]), "e69b1328128524330dee5ea7e432f1ff");
+    assert_eq!(hex(&hash(&[&[0x02u8][..], &p[..]].concat())), "f7b61ed0cfbcf493ef2671cf5c0722af197b44187e8a4b2f4d699b947dc4e736");
+}
