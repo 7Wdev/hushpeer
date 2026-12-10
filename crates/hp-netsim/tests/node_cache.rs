@@ -150,9 +150,19 @@ fn a_warm_start_bootstraps_from_the_node_cache_the_last_session_saved() {
     let (tx, mut rx) = engine(&dir, f.clone());
     wait(&mut rx, 30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
     tx.send(Command::CreateAccount { display_name: "C".into() });
-    let cached = wait(&mut rx, 60, "ready", ready_cached);
-    assert_eq!(cached, 0, "a first start has no cache");
-    wait(&mut rx, 30, "the node cache saved", |e| matches!(e, Event::NetStage { stage } if stage == "NodesCached(NodeCache(2))").then_some(()));
+    // `Ready` and the first save may come in either order. The save follows the full bootstrap,
+    // which on the live DHT ends about 2 s after `Ready`, but in the simulator ends at once; then
+    // `hp-net`'s loop may take the save first. Waiting for one and then the other dropped the
+    // save when it came first (the test failed about 1 run in 10).
+    let (mut cached, mut saved) = (None, false);
+    wait(&mut rx, 60, "ready and the node cache saved", |e| {
+        if let Some(c) = ready_cached(e) {
+            cached = Some(c);
+        }
+        saved |= matches!(e, Event::NetStage { stage } if stage == "NodesCached(NodeCache(2))");
+        (cached.is_some() && saved).then_some(())
+    });
+    assert_eq!(cached, Some(0), "a first start has no cache");
     tx.send(Command::Shutdown);
     wait(&mut rx, 30, "stopped", |e| matches!(e, Event::Stopped).then_some(()));
     drop((tx, rx));
