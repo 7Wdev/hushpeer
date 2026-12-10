@@ -179,6 +179,14 @@ fn invite_punch_targets(own: &[([u8; 8], SecretBytes<32>)], nonces: &mut HashMap
     Some((to, p.node_key))
 }
 
+/// M4 §15.28, inviter: whether an acted-on invite punch starts a dial loop toward `a`: only if
+/// none was started for it (by a punch or the invite knock) within `KNOCK_DIAL`, the length of a
+/// dial loop. Without this, each of the joiner's resends started another loop, and the extra
+/// connections cost handshakes on a phone.
+fn needs_dial(dialed: &HashMap<SocketAddrV4, u64>, a: &SocketAddrV4, now: u64) -> bool {
+    dialed.get(a).is_none_or(|t| now >= t + KNOCK_DIAL.as_millis() as u64)
+}
+
 /// An IPv4-mapped `Endpoint` as an IPv4 address (none for IPv6).
 fn endpoint_v4(e: &Endpoint) -> Option<SocketAddrV4> {
     (e.addr[..10] == [0; 10] && e.addr[10..12] == [0xff, 0xff]).then(|| SocketAddrV4::new(Ipv4Addr::new(e.addr[12], e.addr[13], e.addr[14], e.addr[15]), e.port))
@@ -2430,10 +2438,14 @@ impl<D: DhtApi> Actor<D> {
         let Some((mut to, joiner)) = invite_punch_targets(&self.ip.own, &mut self.ip.nonces, observed, sealed, now_s, now) else { return };
         to.retain(|a| !self.is_self(*a));
         let _ = self.events.send(NetEvent::InvitePunched { targets: to.len() });
+        // every valid resend punches again (cheap, and it extends the window), but the joiner's
+        // resends share one dial loop per address
         self.punch_now(to.clone());
         for a in to {
-            self.invite_dialed.insert(a, now);
-            self.knock_connect(SocketAddr::V4(a), Some(joiner), None);
+            if needs_dial(&self.invite_dialed, &a, now) {
+                self.invite_dialed.insert(a, now);
+                self.knock_connect(SocketAddr::V4(a), Some(joiner), None);
+            }
         }
     }
 
@@ -2685,7 +2697,7 @@ mod invite_punch_tests {
     use hp_wire::consts::PUNCH_SEALED_LEN;
     use hp_wire::Endpoint;
 
-    use super::{endpoint_v4, invite_punch_targets, take_token, INVITE_PUNCH_LINK_BURST, INVITE_PUNCH_LINK_EVERY_MS, INVITE_PUNCH_NONCES_MAX, INVITE_PUNCH_TAG_BURST, INVITE_PUNCH_TAG_EVERY_MS};
+    use super::{endpoint_v4, invite_punch_targets, needs_dial, take_token, KNOCK_DIAL, INVITE_PUNCH_LINK_BURST, INVITE_PUNCH_LINK_EVERY_MS, INVITE_PUNCH_NONCES_MAX, INVITE_PUNCH_TAG_BURST, INVITE_PUNCH_TAG_EVERY_MS};
     use crate::punch::{seal_invite, PunchPlain};
 
     const NOW_S: u64 = 1_765_000_000;
@@ -2768,6 +2780,20 @@ mod invite_punch_tests {
         assert!(!link(&mut l, 1000));
         assert!(link(&mut l, 2000));
         assert_eq!((0..5).filter(|_| link(&mut l, 1_000_000)).count(), 2);
+    }
+
+    /// §15.28: the joiner's resends punch again but share one dial loop per address.
+    #[test]
+    fn resends_share_one_dial_loop() {
+        let a: SocketAddrV4 = "192.0.2.12:40000".parse().unwrap();
+        let loop_ms = KNOCK_DIAL.as_millis() as u64;
+        let mut d = HashMap::new();
+        assert!(needs_dial(&d, &a, 1_000));
+        d.insert(a, 1_000);
+        assert!(!needs_dial(&d, &a, 3_000), "a resend 2 s later");
+        assert!(!needs_dial(&d, &a, 1_000 + loop_ms - 1));
+        assert!(needs_dial(&d, &a, 1_000 + loop_ms), "the loop has ended");
+        assert!(needs_dial(&d, &"192.0.2.12:40001".parse().unwrap(), 3_000), "another address");
     }
 
     #[test]

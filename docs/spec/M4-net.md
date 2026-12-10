@@ -1911,13 +1911,15 @@ The options (4a–4d) and their constraints, including the owner's C1, are on is
 |---|---|---|---|
 | main `e705ae5` | 0.53 / 10.75 s | 1.12 / **8.08** s | 1.01 / 5.84 s |
 | with the invite punch | 0.44 / 0.57 s | 0.83 / 1.27 s | 0.72 / 1.16 s |
-| two budget phones on `lte` (`HP_SIM_ACCESS=lte`, `HP_SIM_OLD_PHONE=4,6.4,10.1,32`), with the invite punch | 0.81 / 13.61 s | 3.28 / **14.18** s | 3.20 / **9.82** s |
+| two budget phones on `lte` (`HP_SIM_ACCESS=lte`, `HP_SIM_OLD_PHONE=4,6.4,10.1,32`), main `e705ae5` | 0.45 / 1.73 s | 1.58 / 2.80 s | 1.42 / 2.62 s |
+| the same phones, `8cd9e88` (the punch, and orch's `6d51191`), 20 runs | 0.52 / 2.19 s | 2.25 / 3.17 s | 1.96 / 2.86 s |
 
   - The punch removes the tail. On main, 2 of 10 runs waited for the inviter's next poll (first link 2.63 s and 10.75 s). With the punch, every run linked in 0.32–0.57 s.
-  - **On phones, the joiner's own lookup is the remaining tail.** In the 4 slow phone runs, B's dial took 71–277 ms once it started. The wait came before that: B's DHT lookup of A's address took 3.5–13.6 s.
-    - The one-way punch opens A's NAT, but B still needs A's address.
-    - A reply leg (the inviter's candidates back through the anchor, sealed) would remove that wait. It brings a small new reflection risk at the joiner, so it is proposed to orch as a security decision (issue #1, 2026-12-10) and is not built.
-    - The phone control on main is pending: the first try overlapped a build and failed.
+  - **Phones meet the targets.** The two phone rows are on different bases, so their median difference does not isolate the punch.
+    - A first 10-run phone measurement, before the rebase onto `6d51191`, gave 3.28 / 14.18 s at B. Its 4 slow runs did not recur in 20 runs.
+    - When the tail happens, it is B's own lookup. In the slowest traced run (link 4.41 s), A had punched at 0.06 s, but B's first invite lookup found nothing; its next poll found A, and B's dial took 68 ms.
+    - A reply leg (the inviter's candidates sent back through the anchor, sealed) would remove that wait. It was proposed and then withdrawn: the targets are met without it, and it would add a small reflection risk at the joiner.
+  - **One dial loop per address (`needs_dial`, 2026-12-10):** the joiner resends its punch every 2 s, and each valid resend made the inviter start another dial loop to the same address. A traced run ended with three connections between A and B. The inviter now punches on every valid resend, but starts a dial loop toward an address only if none was started within `KNOCK_DIAL`.
 
 ### 15.29 Re-link levers (c) and (d), with security notes (2026-12-09; implementor, approved by orch under the owners' rule "security first")
 
