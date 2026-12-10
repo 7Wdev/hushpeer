@@ -210,6 +210,11 @@ The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
 2. A sends `PunchRequest{target_node_key, sealed}`. `sealed` is XChaCha20-Poly1305 under `derive(LABEL_PUNCH, addr_key_B ‖ e)` and contains A's candidates, A's `node_key`, a 16 B nonce and a timestamp.
 3. The anchor sends `PunchForward{sealed, observed_A}` down B's registered link. `observed_A` is the reflexive address of A's link as the anchor sees it.
 4. B validates the timestamp (± 60 s) and sends punch datagrams to `observed_A` and the candidates for `PUNCH_WINDOW`. A sends QUIC Initials to B's presence candidates at the same time.
+   - **Hardening (2026-12-10, approved by orch; security first):**
+     - B punches only `observed_A` and the candidates on its IP. A holder of B's address key, which means a contact, cannot point B's punches at a third party.
+     - B refuses a replay: a nonce cache keeps each nonce for twice the ± 60 s window, holds at most 1,024, and fails closed when full.
+     - This is the same rule as the invite punch (§15.28), from the shared helper `punch_targets` in `hp-net` `node.rs`. Tier 3 keeps its own cache.
+     - A's real candidates (its reflexive address, its mapped port) share the IP the anchor sees, so nothing is lost. The rare exception is a carrier NAT that uses another public IP per destination, and the knock still covers it.
 
 ### 4.6 Data relay (tier 5; N6)
 
@@ -1918,7 +1923,7 @@ The options (4a–4d) and their constraints, including the owner's C1, are on is
   - **Phones meet the targets.** The two phone rows are on different bases, so their median difference does not isolate the punch.
     - A first 10-run phone measurement, before the rebase onto `6d51191`, gave 3.28 / 14.18 s at B. Its 4 slow runs did not recur in 20 runs.
     - When the tail happens, it is B's own lookup. In the slowest traced run (link 4.41 s), A had punched at 0.06 s, but B's first invite lookup found nothing; its next poll found A, and B's dial took 68 ms.
-    - A reply leg (the inviter's candidates sent back through the anchor, sealed) would remove that wait. It was proposed and then withdrawn: the targets are met without it, and it would add a small reflection risk at the joiner.
+    - A reply leg (the inviter's candidates sent back through the anchor, sealed) would remove that wait. It was **proposed, then refused by both owners (2026-12-10)**: the targets are met without it, and it would add a small reflection risk at the joiner.
   - **One dial loop per address (`needs_dial`, 2026-12-10):** the joiner resends its punch every 2 s, and each valid resend made the inviter start another dial loop to the same address. A traced run ended with three connections between A and B. The inviter now punches on every valid resend, but starts a dial loop toward an address only if none was started within `KNOCK_DIAL`.
 
 ### 15.29 Re-link levers (c) and (d), with security notes (2026-12-09; implementor, approved by orch under the owners' rule "security first")

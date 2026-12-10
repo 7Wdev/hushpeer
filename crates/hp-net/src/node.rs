@@ -126,9 +126,10 @@ const INVITE_PUNCH_LINK_EVERY_MS: u64 = 2000;
 /// Joiner: invite punches per link and invite, at least this far apart.
 const INVITE_PUNCH_PER_LINK: u8 = 5;
 const INVITE_PUNCH_GAP_MS: u64 = 2000;
-/// Inviter: the nonce cache's cap; when full (only link holders can fill it), further invite
-/// punches are not acted on until entries expire.
-const INVITE_PUNCH_NONCES_MAX: usize = 1024;
+/// The cap of each punch nonce cache (the inviter's for invite punches, and tier 3's): when
+/// full (only holders of the key can fill it), further punches are not acted on until entries
+/// expire.
+const PUNCH_NONCES_MAX: usize = 1024;
 
 /// M4 §15.28 (lever 1): the invite punch's state, in every role.
 #[derive(Default)]
@@ -158,17 +159,16 @@ fn take_token(b: &mut (f64, u64), burst: f64, every_ms: u64, now: u64) -> bool {
     }
 }
 
-/// M4 §15.28 (lever 1), inviter: whether to act on a forwarded invite punch, and toward what.
-/// It must open under the punch key of one of `own` (this device's open single-use invites: a
-/// handful of AEAD opens), be in time (± `PUNCH_CLOCK_SKEW_S`), and not be a replay (`nonces`,
-/// kept for twice that window, capped at `INVITE_PUNCH_NONCES_MAX`). The targets are `observed`
-/// and the candidates on its IP. Hardening: never another IP, so a holder of the link cannot point
-/// the inviter's punches at a third party. Returns the targets and the joiner's `node_key`.
-fn invite_punch_targets(own: &[([u8; 8], SecretBytes<32>)], nonces: &mut HashMap<[u8; 16], u64>, observed: &Endpoint, sealed: &[u8; hp_wire::consts::PUNCH_SEALED_LEN], now_s: u64, now_ms: u64) -> Option<(Vec<SocketAddrV4>, NodeId)> {
+/// M4 §4.5 and §15.28: the targets of a punch request that opened (tier 3's or an invite
+/// punch). It must not be a replay: `nonces` keeps each nonce for twice the
+/// ± `PUNCH_CLOCK_SKEW_S` window, at most `PUNCH_NONCES_MAX` of them, and fails closed when full.
+/// The targets are `observed` and the candidates on its IP. Hardening (§15.28, and tier 3 since
+/// 2026-12-10): never another IP, so a holder of the key cannot point the punches at a third
+/// party.
+fn punch_targets(p: PunchPlain, observed: &Endpoint, nonces: &mut HashMap<[u8; 16], u64>, now_ms: u64) -> Option<Vec<SocketAddrV4>> {
     let obs = endpoint_v4(observed)?;
-    let p = own.iter().find_map(|(_, k)| punch::open_invite(sealed, k, now_s))?;
     nonces.retain(|_, until| *until > now_ms);
-    if nonces.contains_key(&p.nonce) || nonces.len() >= INVITE_PUNCH_NONCES_MAX {
+    if nonces.contains_key(&p.nonce) || nonces.len() >= PUNCH_NONCES_MAX {
         return None;
     }
     nonces.insert(p.nonce, now_ms + (2 * punch::PUNCH_CLOCK_SKEW_S + 1) * 1000);
@@ -176,7 +176,18 @@ fn invite_punch_targets(own: &[([u8; 8], SecretBytes<32>)], nonces: &mut HashMap
     to.push(obs);
     to.sort();
     to.dedup();
-    Some((to, p.node_key))
+    Some(to)
+}
+
+/// M4 §15.28 (lever 1), inviter: whether to act on a forwarded invite punch, and toward what.
+/// It must open under the punch key of one of `own` (this device's open single-use invites: a
+/// handful of AEAD opens) and be in time (± `PUNCH_CLOCK_SKEW_S`); then `punch_targets` decides.
+/// Returns the targets and the joiner's `node_key`.
+fn invite_punch_targets(own: &[([u8; 8], SecretBytes<32>)], nonces: &mut HashMap<[u8; 16], u64>, observed: &Endpoint, sealed: &[u8; hp_wire::consts::PUNCH_SEALED_LEN], now_s: u64, now_ms: u64) -> Option<(Vec<SocketAddrV4>, NodeId)> {
+    endpoint_v4(observed)?;
+    let p = own.iter().find_map(|(_, k)| punch::open_invite(sealed, k, now_s))?;
+    let joiner = p.node_key;
+    Some((punch_targets(p, observed, nonces, now_ms)?, joiner))
 }
 
 /// M4 §15.28, inviter: whether an acted-on invite punch starts a dial loop toward `a`: only if
@@ -662,7 +673,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, ip: InvitePunchState::default(), itx, t0, started: false };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -765,6 +776,8 @@ struct Actor<D: DhtApi> {
     served_announced_ms: u64,
     /// M4 §15.28: the invite punch.
     ip: InvitePunchState,
+    /// Tier 3 (§4.5): nonces of forwarded punch requests acted on → forget after (Unix ms).
+    punch_nonces: HashMap<[u8; 16], u64>,
     itx: mpsc::UnboundedSender<Internal>,
     t0: u64,
     /// §15.31: the DHT is usable (its routing table is non-empty) and start-up is done.
@@ -1665,20 +1678,18 @@ impl<D: DhtApi> Actor<D> {
         }
         if let NetMsg::PunchForward { observed, sealed } = m {
             // target: only a request sealed to this device's address key is acted on
-            let now_s = now_ms() / 1000;
+            let now = now_ms();
+            let now_s = now / 1000;
             let tier3 = self.own.as_ref().and_then(|own| punch::open(&sealed, &own.addr_key, presence::epoch_of(now_s), now_s));
             let Some(p) = tier3 else {
                 // M4 §15.28: or an invite punch for one of this device's open single-use invites
                 self.on_invite_punch(link, &observed, &sealed, now_s);
                 return;
             };
-            let mut to = p.candidates;
-            if let Some(o) = endpoint_v4(&observed) {
-                to.push(o);
-            }
+            // hardening (2026-12-10, approved by orch): `observed` and the candidates on its IP
+            // only, and never a replay (tier 3's own nonce cache, failing closed when full)
+            let Some(mut to) = punch_targets(p, &observed, &mut self.punch_nonces, now) else { return };
             to.retain(|a| !self.is_self(*a));
-            to.sort();
-            to.dedup();
             let _ = self.events.send(NetEvent::PunchedOnRequest);
             self.punch_now(to);
             return;
@@ -2697,8 +2708,8 @@ mod invite_punch_tests {
     use hp_wire::consts::PUNCH_SEALED_LEN;
     use hp_wire::Endpoint;
 
-    use super::{endpoint_v4, invite_punch_targets, needs_dial, take_token, KNOCK_DIAL, INVITE_PUNCH_LINK_BURST, INVITE_PUNCH_LINK_EVERY_MS, INVITE_PUNCH_NONCES_MAX, INVITE_PUNCH_TAG_BURST, INVITE_PUNCH_TAG_EVERY_MS};
-    use crate::punch::{seal_invite, PunchPlain};
+    use super::{endpoint_v4, invite_punch_targets, needs_dial, punch_targets, take_token, KNOCK_DIAL, INVITE_PUNCH_LINK_BURST, INVITE_PUNCH_LINK_EVERY_MS, INVITE_PUNCH_TAG_BURST, INVITE_PUNCH_TAG_EVERY_MS, PUNCH_NONCES_MAX};
+    use crate::punch::{open, seal, seal_invite, PunchPlain};
 
     const NOW_S: u64 = 1_765_000_000;
 
@@ -2751,7 +2762,7 @@ mod invite_punch_tests {
     #[test]
     fn a_full_nonce_cache_fails_closed() {
         let t = NOW_S * 1000;
-        let mut nonces: HashMap<[u8; 16], u64> = (0..INVITE_PUNCH_NONCES_MAX as u32)
+        let mut nonces: HashMap<[u8; 16], u64> = (0..PUNCH_NONCES_MAX as u32)
             .map(|i| {
                 let mut n = [0xee; 16];
                 n[..4].copy_from_slice(&i.to_be_bytes());
@@ -2762,6 +2773,38 @@ mod invite_punch_tests {
         assert!(invite_punch_targets(&own(), &mut nonces, &observed(), &s, NOW_S, t).is_none(), "full");
         assert!(invite_punch_targets(&own(), &mut nonces, &observed(), &s, NOW_S, t + 2).is_some(), "expired entries pruned");
         assert_eq!(nonces.len(), 1);
+    }
+
+    /// Tier 3 (§4.5), hardened 2026-12-10: a request that opens under the address key is acted on
+    /// toward `observed` and the candidates on its IP only (a foreign-IP candidate is never
+    /// punched); a replay is refused; a full nonce cache fails closed.
+    #[test]
+    fn tier_3_punches_only_the_observed_ip_and_refuses_replays() {
+        let addr_key = SecretBytes::from_array([5; 32]);
+        let p = PunchPlain {
+            candidates: vec!["192.0.2.12:40000".parse().unwrap(), "198.51.100.9:40000".parse().unwrap(), "203.0.113.5:40000".parse().unwrap()],
+            node_key: [7; 32],
+            nonce: [0x31; 16],
+            timestamp: NOW_S,
+        };
+        let s = seal(&p, &addr_key, 100, &mut TestRng::seeded(7)).unwrap();
+        let t = NOW_S * 1000;
+        let mut nonces = HashMap::new();
+        let opened = |now_s| open(&s, &addr_key, 100, now_s).unwrap();
+        let want: Vec<SocketAddrV4> = vec!["192.0.2.12:40000".parse().unwrap(), "192.0.2.12:40001".parse().unwrap()];
+        assert_eq!(punch_targets(opened(NOW_S), &observed(), &mut nonces, t), Some(want), "foreign IPs never punched");
+        assert_eq!(punch_targets(opened(NOW_S + 1), &observed(), &mut nonces, t + 1_000), None, "a replay");
+        assert_eq!(punch_targets(opened(NOW_S + 60), &observed(), &mut nonces, t + 60_000), None, "a replay at the end of the window");
+        // full: fails closed, until entries expire
+        let mut full: HashMap<[u8; 16], u64> = (0..PUNCH_NONCES_MAX as u32)
+            .map(|i| {
+                let mut n = [0xdd; 16];
+                n[..4].copy_from_slice(&i.to_be_bytes());
+                (n, t + 1)
+            })
+            .collect();
+        assert_eq!(punch_targets(opened(NOW_S), &observed(), &mut full, t), None, "full");
+        assert!(punch_targets(opened(NOW_S), &observed(), &mut full, t + 2).is_some(), "expired entries pruned");
     }
 
     /// §15.28, anchor: per invite tag a burst of 4, then one per second; per link a burst of 2,
