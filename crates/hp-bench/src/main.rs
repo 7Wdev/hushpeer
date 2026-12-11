@@ -20,7 +20,7 @@ use std::time::Instant;
 use hp_crypto::bench_api::{self, Ed, MlDsa, MlKem, X25519};
 use hp_crypto::labels;
 use hp_crypto::test_rng::TestRng;
-use hp_crypto::{kdf, HybridSigningKey, SecretBytes, XWingKeyPair};
+use hp_crypto::{hqc, kdf, AikSigningKey, HybridSigningKey, SecretBytes, XWingKeyPair, XwhSecretKey};
 
 use rand_core::Rng;
 
@@ -147,6 +147,46 @@ fn t1() -> Vec<Row> {
     let hs = hk.sign(&labels::SIG_MANIFEST, &msg, &mut rng).unwrap_or_else(|_| std::process::exit(2));
     push("Hybrid verify", median_us(200, 15, || {
         black_box(hvk.verify(&labels::SIG_MANIFEST, &msg, &hs).is_ok());
+    }));
+
+    // M4c (A8; printed, not gated, spec §5.2): XWH, HQC-1 alone (the Braid rekey's KEM, via
+    // hp-crypto's seam), and the AIK triple signature (Ed25519 + ML-DSA-65 + SLH-DSA-SHA2-128s).
+    let mut r5 = TestRng::seeded(4);
+    let xs: [u8; 32] = arr(&mut rng);
+    push("XWH keygen", median_us(100, 15, || {
+        black_box(XwhSecretKey::from_seed(SecretBytes::from_array(xs)).public_key());
+    }));
+    let xwh = XwhSecretKey::from_seed(SecretBytes::from_array(xs));
+    let xwh_pk = xwh.public_key();
+    let (xwh_ct, _) = xwh_pk.encapsulate(&mut rng).unwrap_or_else(|_| std::process::exit(2));
+    push("XWH encaps", median_us(100, 15, || {
+        black_box(xwh_pk.encapsulate(&mut r5).ok());
+    }));
+    push("XWH decaps", median_us(100, 15, || {
+        black_box(xwh.decapsulate(&xwh_ct));
+    }));
+    let hs_seed = SecretBytes::<{ hp_crypto::params::HQC_SEED_LEN }>::from_array(arr(&mut rng));
+    push("HQC-1 keygen", median_us(100, 15, || {
+        black_box(hqc::rekey_public_key(&hs_seed));
+    }));
+    let hpk = hqc::rekey_public_key(&hs_seed);
+    let (hct, _) = hqc::rekey_encapsulate(&hpk, &mut rng).unwrap_or_else(|_| std::process::exit(2));
+    push("HQC-1 encaps", median_us(100, 15, || {
+        black_box(hqc::rekey_encapsulate(&hpk, &mut r5).ok());
+    }));
+    push("HQC-1 decaps", median_us(100, 15, || {
+        black_box(hqc::rekey_decapsulate(&hs_seed, &hct));
+    }));
+    let aik = AikSigningKey::from_seeds(SecretBytes::from_array(arr(&mut rng)), SecretBytes::from_array(arr(&mut rng)));
+    let aik_pk = aik.public_key();
+    // SLH-DSA-128s signs in hundreds of ms: one call per batch
+    push("AIK triple sign", median_us(1, 7, || {
+        black_box(aik.sign(&labels::SIG_MANIFEST, &msg, &mut r5).ok());
+    }));
+    let aik_sig = aik.sign(&labels::SIG_MANIFEST, &msg, &mut rng).unwrap_or_else(|_| std::process::exit(2));
+    assert!(aik_pk.verify(&labels::SIG_MANIFEST, &msg, &aik_sig).is_ok(), "AIK verify of a fresh signature failed");
+    push("AIK triple verify", median_us(20, 15, || {
+        black_box(aik_pk.verify(&labels::SIG_MANIFEST, &msg, &aik_sig).is_ok());
     }));
 
     let key: [u8; 32] = arr(&mut rng);
