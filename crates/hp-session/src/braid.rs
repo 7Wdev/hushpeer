@@ -455,9 +455,12 @@ mod tests {
         }
     }
 
+    /// Epoch keys by epoch.
+    type Keys = BTreeMap<u64, [u8; 32]>;
+
     /// Two Braids, lossless and in order, `pieces` per message, until both have left `last`:
     /// both sides' epoch keys, and the most pieces any header and `ct1` of each epoch took.
-    fn drive(last: u64, pieces: usize) -> (BTreeMap<u64, [u8; 32]>, BTreeMap<u64, [u8; 32]>, BTreeMap<(u64, u8), usize>) {
+    fn drive(last: u64, pieces: usize) -> (Keys, Keys, BTreeMap<(u64, u8), usize>) {
         let mut rng = TestRng::seeded(9);
         let (mut a, mut b) = (Braid::init_alice(), Braid::init_bob());
         let (mut ka, mut kb) = (BTreeMap::new(), BTreeMap::new());
