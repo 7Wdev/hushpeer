@@ -3,13 +3,13 @@
 
 use std::path::Path;
 
-use hp_crypto::{hash, mnemonic_from_seed, seed_from_mnemonic, HybridVerifyingKey, Mnemonic, SecretBytes, XWingSecretKey};
+use hp_crypto::{hash, mnemonic_from_seed, seed_from_mnemonic, AikPublicKey, Mnemonic, SecretBytes, XwhSecretKey};
 use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::{params, OptionalExtension, Transaction};
 use hp_store::{open_value, seal_value, ColumnSealer, Store};
 use hp_wire::consts::{
     DEVICE_ID_LEN, INVITE_LIFETIME, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
-    REUSABLE_PREKEY_ROTATION, SPK_GRACE, SPK_ROTATION, XWING_PUBLIC_KEY_LEN,
+    REUSABLE_PREKEY_ROTATION, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use hp_wire::{AddressKeySet, ContactRequest, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
 use rand_core::CryptoRng;
@@ -51,7 +51,7 @@ fn arr<const N: usize>(v: &[u8], what: &'static str) -> Result<[u8; N]> {
 /// The loaded account of one device.
 pub struct Account {
     pub account_id: [u8; 32],
-    pub aik_pub: HybridVerifyingKey,
+    pub aik_pub: AikPublicKey,
     pub device: DeviceKeys,
     pub display_name: String,
 }
@@ -150,7 +150,7 @@ impl Account {
         let s = store.sealer();
         let dsk_seed = s.open_array::<64>("device_self", "dsk_seed_sealed", &device_id, &dsk_s)?;
         let dik_seed = s.open_array::<32>("device_self", "dik_seed_sealed", &device_id, &dik_s)?;
-        let aik_pub = HybridVerifyingKey::from_bytes(&arr(&aik_pub, "aik_pub")?).map_err(|_| IdentityError::Corrupt("aik_pub"))?;
+        let aik_pub = AikPublicKey::from_bytes(&arr(&aik_pub, "aik_pub")?).map_err(|_| IdentityError::Corrupt("aik_pub"))?;
         Ok(Account { account_id: arr(&account_id, "account_id")?, aik_pub, device: DeviceKeys::from_parts(device_id, dsk_seed, dik_seed), display_name })
     }
 
@@ -273,10 +273,10 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
 }
 
 /// The secret of own SPK `spk_id`, if it is still held (current or in grace).
-pub fn own_spk_secret(store: &Store, spk_id: u32) -> Result<Option<XWingSecretKey>> {
+pub fn own_spk_secret(store: &Store, spk_id: u32) -> Result<Option<XwhSecretKey>> {
     let s: Option<Vec<u8>> = store.conn().query_row("SELECT seed_sealed FROM own_spk WHERE spk_id = ?1", [spk_id], |r| r.get(0)).optional()?;
     let Some(s) = s else { return Ok(None) };
-    Ok(Some(XWingSecretKey::from_seed(store.sealer().open_array::<32>("own_spk", "seed_sealed", &spk_id.to_be_bytes(), &s)?)))
+    Ok(Some(XwhSecretKey::from_seed(store.sealer().open_array::<32>("own_spk", "seed_sealed", &spk_id.to_be_bytes(), &s)?)))
 }
 
 /// The newest own prekey record.
@@ -323,7 +323,7 @@ fn load_seed(store: &Store, invite_id: i64) -> Result<SecretBytes<32>> {
     Ok(store.sealer().open_array::<32>("invite", "seed_sealed", &(invite_id as u64).to_be_bytes(), &s)?)
 }
 
-fn build_bundle(account: &Account, kind: InviteKind, prekey_id: u32, prekey_created_s: u64, prekey_pub: &[u8; XWING_PUBLIC_KEY_LEN], min_work: u8) -> InviteBundle {
+fn build_bundle(account: &Account, kind: InviteKind, prekey_id: u32, prekey_created_s: u64, prekey_pub: &[u8; XWH_PUBLIC_KEY_LEN], min_work: u8) -> InviteBundle {
     InviteBundle {
         kind,
         account_id: account.account_id,
@@ -351,7 +351,7 @@ pub fn create_invite(store: &mut Store, account: &Account, kind: InviteKind, opt
     };
     let min_work = if kind == InviteKind::Reusable { REQUEST_WORK_BASE } else { 0 };
     let pk_seed = SecretBytes::<32>::random(rng);
-    let pk_pub = *XWingSecretKey::from_seed(copy32(&pk_seed)).public_key().as_bytes();
+    let pk_pub = *XwhSecretKey::from_seed(copy32(&pk_seed)).public_key().as_bytes();
     let bundle = build_bundle(account, kind, 1, secs(now_ms), &pk_pub, min_work);
     let sealed_bundle = seal_bundle(&bundle, &sec.bundle_key, rng)?;
     let access_key = match (kind, opts.access_word) {
@@ -448,7 +448,7 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
         if rotation_due(created as u64, secs(now_ms), REUSABLE_PREKEY_ROTATION.as_secs()).rotate {
             let new_id = pid + 1;
             let seed = SecretBytes::<32>::random(rng);
-            let pubk = *XWingSecretKey::from_seed(copy32(&seed)).public_key().as_bytes();
+            let pubk = *XwhSecretKey::from_seed(copy32(&seed)).public_key().as_bytes();
             let mut rk = (invite_id as u64).to_be_bytes().to_vec();
             rk.extend_from_slice(&new_id.to_be_bytes());
             let sealed = store.sealer().seal(rng, "invite_prekey", "seed_sealed", &rk, seed.expose_secret())?;
@@ -490,10 +490,10 @@ pub fn revoke_invite(store: &mut Store, invite_id: i64, now_ms: u64) -> Result<(
 
 /// Keys the session layer needs to open a request's setup message (M1b defines the opening).
 pub struct SetupKeys<'a> {
-    /// Invite prekeys still held, by `prekey_id` (current and in grace).
-    pub prekeys: &'a [(u32, XWingSecretKey)],
+    /// Invite prekeys still held, by `prekey_id` (current and in grace). XWH (M4c D1).
+    pub prekeys: &'a [(u32, XwhSecretKey)],
     /// The inviting device's DIK.
-    pub dik: &'a XWingSecretKey,
+    pub dik: &'a hp_crypto::XWingSecretKey,
     /// `invite_psk`.
     pub psk: &'a SecretBytes<32>,
 }
@@ -543,7 +543,7 @@ fn invite_by_tag(store: &Store, tag: &[u8; 8]) -> Result<Option<(i64, i64, i64)>
         .optional()?)
 }
 
-fn held_prekeys(store: &Store, invite_id: i64) -> Result<Vec<(u32, XWingSecretKey)>> {
+fn held_prekeys(store: &Store, invite_id: i64) -> Result<Vec<(u32, XwhSecretKey)>> {
     let rows: Vec<(u32, Vec<u8>)> = {
         let mut st = store.conn().prepare("SELECT prekey_id, seed_sealed FROM invite_prekey WHERE invite_id = ?1")?;
         let it = st.query_map([invite_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -553,7 +553,7 @@ fn held_prekeys(store: &Store, invite_id: i64) -> Result<Vec<(u32, XWingSecretKe
     for (id, s) in rows {
         let mut rk = (invite_id as u64).to_be_bytes().to_vec();
         rk.extend_from_slice(&id.to_be_bytes());
-        out.push((id, XWingSecretKey::from_seed(store.sealer().open_array::<32>("invite_prekey", "seed_sealed", &rk, &s)?)));
+        out.push((id, XwhSecretKey::from_seed(store.sealer().open_array::<32>("invite_prekey", "seed_sealed", &rk, &s)?)));
     }
     Ok(out)
 }

@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use hp_crypto::test_rng::TestRng;
-use hp_crypto::{seed_from_mnemonic, SecretBytes, XWingSecretKey};
+use hp_crypto::{seed_from_mnemonic, SecretBytes, XwhSecretKey};
 use hp_identity::account::{self, IdentityEvent, InviteOptions, RequestOutcome};
 use hp_identity::lanes::Lane;
 use hp_identity::manifest::{build_manifest, verify_manifest, ManifestDecision};
@@ -228,7 +228,7 @@ fn reusable_requests_need_confirmation_and_revocation_ends_them() {
     assert!(matches!(account::process_request(&mut inv.store, &inv.account, &q4, &mut op, T0 + 3000, &mut inv.rng).unwrap().0, RequestOutcome::Dropped(_)));
     // even bypassing the invite state, the setup cannot be opened: the prekeys are gone
     let req = hp_wire::ContactRequest::decode(&q4).unwrap();
-    let prekeys: Vec<(u32, XWingSecretKey)> = vec![];
+    let prekeys: Vec<(u32, XwhSecretKey)> = vec![];
     let psk = SecretBytes::from_array([0u8; 32]);
     let keys = hp_identity::SetupKeys { prekeys: &prekeys, dik: &inv.account.device.dik, psk: &psk };
     assert!(hp_identity::SetupOpener::open(&mut op, &req.setup, &keys).is_none());

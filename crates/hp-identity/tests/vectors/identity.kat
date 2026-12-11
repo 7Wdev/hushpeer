@@ -4,61 +4,61 @@
 mnemonic = abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art
 root_seed = 0000000000000000000000000000000000000000000000000000000000000000
 aik_pub_ed25519 = 7e5488ce1b1ecad8a9d259d1d612f85620a591e83040d390370df2ba784f6f3e
-aik_pub_blake3 = 29a51ed807481a3dfc328e388e32e59150e0f9ea98e5d9260bf6e0bbdeb2bf42
-account_id = c785576840025b89ed045efc730094dc6c69aaab371ea6b48a04244c99eba11f
+aik_pub_blake3 = 1e188d2ad9a471812dfbfdb523b377cecbba9c404931fd69d998327edaa826d3
+account_id = 692e5610b1429669ecdee879a42cdda1fdd3637bae501f0d8c0fbc4c90c35748
 backup_key = a62569ff043a73708891adc5e4b8761d574f3dc4ea70b7e3ae1b95add7288aab
 recovery_tag = fe36051b357c19b0
 recovery_dht_public = e36a27f38d0aaad6af6dd75fbba81a565c6b44f20d2bbc97ebd8c7cf0f023aff
-fingerprint = 75687f44dcd9f6743d303566e9d80cd0
-fingerprint_words = install dumb spell rifle panda deliver
-fingerprint_digits = 45169866217656683728
-unknown_label = Unknown · RY2N
+fingerprint = a316cc95b564b9a05f24b95598fd8a3a
+fingerprint_words = perfect reopen century hello entire south
+fingerprint_digits = 13060119766853585466
+unknown_label = Unknown · D4Q5
 
 # root_seed derivations (§4)
 mnemonic = legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title
 root_seed = 7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f
 aik_pub_ed25519 = 36f0ac09508547da08e2e427b00c80085a1967a9fe548472b98865b989197c2c
-aik_pub_blake3 = 864757d3e7162c203bd33c4100c4fa51652f9999d00968dd899eee6687b172cf
-account_id = 1d924a96b5cc2a55e58d79744f1342cf4a86e792d04e1387907660b226e1b72f
+aik_pub_blake3 = 7a7fc2cde3e87f77b55604f9fbe03406ced86258f522f08a822597c71bd6121a
+account_id = 5e41eef18570b50dd68736137cf33379d8c4e0bf5d2c64cfc3f50cedd9c87faa
 backup_key = cad7674503e66ecf52fffe73daae6d6320d967501041874916cdc56eb49d72a1
 recovery_tag = 42fc427546270116
 recovery_dht_public = a0f8ba8c122194dc339f58aa58a9568201fc97ba625501a03a7e7cf9c4d56d68
-fingerprint = 9257828aa0de8f494ec932b6014746ad
-fingerprint_words = myself rose pencil double trophy pigeon
-fingerprint_digits = 87337836008681457325
-unknown_label = Unknown · 3P94
+fingerprint = 8f2b21ea5fb146ec502a2e90fd834024
+fingerprint_words = monkey flip kind satoshi behave involve
+fingerprint_digits = 84211661946538377252
+unknown_label = Unknown · BS0Y
 
 # root_seed derivations (§4)
 mnemonic = letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic bless
 root_seed = 8080808080808080808080808080808080808080808080808080808080808080
 aik_pub_ed25519 = 931f0a0257d8e556a76b401f6b06fdca0b3e7a202e3e01d4af73e94310fb143a
-aik_pub_blake3 = 9472142ae1f7049fcc201e95cf05fd3abe892ce17b4776e3affdda15ba07a3c3
-account_id = 35c105dfbe421a6c2804659dedd892d3acf407f2d67680d10b3791196ac2233a
+aik_pub_blake3 = 8dc27c5750d701521c8f2c9d0a8162f62db0dd1f0569ba72b7e66eec854d9f99
+account_id = f5794a7aad4cc47aa77fcbe2d99ddc5c01c47d08b9f3b00e1701ef3e0924df6c
 backup_key = 7e9a7c248dcf32461fcf5d1ef7acb70f8b4007c19d0e15ff52a395273fb01679
 recovery_tag = 9b5e9e7c4887c652
 recovery_dht_public = a379e5e01bb1dbbf292d444578a3d1548e1df76d916c837c95f43ca09066a280
-fingerprint = e5a437704dfb19718173bff1a5de616a
-fingerprint_words = toss canvas swing orbit ranch rhythm
-fingerprint_digits = 55468950360708505962
-unknown_label = Unknown · 6Q0G
+fingerprint = e8ce7242180e33b4999c636c848852ec
+fingerprint_words = trip inform mountain copy tobacco surge
+fingerprint_digits = 06395408768773411564
+unknown_label = Unknown · YNWM
 
 # safety code of a pair (§10), lower account_id first
-id_a = c785576840025b89ed045efc730094dc6c69aaab371ea6b48a04244c99eba11f
-id_b = 1d924a96b5cc2a55e58d79744f1342cf4a86e792d04e1387907660b226e1b72f
-words = myself rose pencil double trophy pigeon install dumb spell rifle panda deliver
-digits = 8733 7836 0086 8145 7325 4516 9866 2176 5668 3728
+id_a = 692e5610b1429669ecdee879a42cdda1fdd3637bae501f0d8c0fbc4c90c35748
+id_b = 5e41eef18570b50dd68736137cf33379d8c4e0bf5d2c64cfc3f50cedd9c87faa
+words = monkey flip kind satoshi behave involve perfect reopen century hello entire south
+digits = 8421 1661 9465 3837 7252 1306 0119 7668 5358 5466
 
 # safety code of a pair (§10), lower account_id first
-id_a = 1d924a96b5cc2a55e58d79744f1342cf4a86e792d04e1387907660b226e1b72f
-id_b = 35c105dfbe421a6c2804659dedd892d3acf407f2d67680d10b3791196ac2233a
-words = myself rose pencil double trophy pigeon toss canvas swing orbit ranch rhythm
-digits = 8733 7836 0086 8145 7325 5546 8950 3607 0850 5962
+id_a = 5e41eef18570b50dd68736137cf33379d8c4e0bf5d2c64cfc3f50cedd9c87faa
+id_b = f5794a7aad4cc47aa77fcbe2d99ddc5c01c47d08b9f3b00e1701ef3e0924df6c
+words = monkey flip kind satoshi behave involve trip inform mountain copy tobacco surge
+digits = 8421 1661 9465 3837 7252 0639 5408 7687 7341 1564
 
 # safety code of a pair (§10), lower account_id first
-id_a = 35c105dfbe421a6c2804659dedd892d3acf407f2d67680d10b3791196ac2233a
-id_b = c785576840025b89ed045efc730094dc6c69aaab371ea6b48a04244c99eba11f
-words = toss canvas swing orbit ranch rhythm install dumb spell rifle panda deliver
-digits = 5546 8950 3607 0850 5962 4516 9866 2176 5668 3728
+id_a = f5794a7aad4cc47aa77fcbe2d99ddc5c01c47d08b9f3b00e1701ef3e0924df6c
+id_b = 692e5610b1429669ecdee879a42cdda1fdd3637bae501f0d8c0fbc4c90c35748
+words = perfect reopen century hello entire south trip inform mountain copy tobacco surge
+digits = 1306 0119 7668 5358 5466 0639 5408 7687 7341 1564
 
 # invite derivations (§6.1)
 invite_seed = 0000000000000000000000000000000000000000000000000000000000000000

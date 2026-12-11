@@ -1,8 +1,8 @@
 //! Device manifests: build, verify, accept (HLD §5.1; M1a spec §5.1–§5.3).
 
 use hp_crypto::labels::SIG_MANIFEST;
-use hp_crypto::{hash, HybridSignature, HybridSigningKey, HybridVerifyingKey, XWingPublicKey};
-use hp_wire::consts::{DEVICE_ID_LEN, HYBRID_SIGNATURE_LEN, MANIFEST_MAX_DEVICES, MANIFEST_MAX_REVOKED};
+use hp_crypto::{hash, AikPublicKey, AikSignature, AikSigningKey, HybridVerifyingKey, XWingPublicKey};
+use hp_wire::consts::{AIK_SIGNATURE_LEN, DEVICE_ID_LEN, MANIFEST_MAX_DEVICES, MANIFEST_MAX_REVOKED};
 use hp_wire::{DeviceEntry, Manifest};
 use rand_core::CryptoRng;
 
@@ -13,7 +13,7 @@ use crate::keys::account_id_of;
 /// ids are sorted here; 9 devices or 33 revocations are refused.
 #[allow(clippy::too_many_arguments)]
 pub fn build_manifest(
-    aik: &HybridSigningKey,
+    aik: &AikSigningKey,
     mut devices: Vec<DeviceEntry>,
     mut revoked: Vec<[u8; DEVICE_ID_LEN]>,
     floor: u64,
@@ -28,14 +28,14 @@ pub fn build_manifest(
     }
     devices.sort_by_key(|d| d.device_id);
     revoked.sort();
-    let aik_pub = aik.verifying_key();
+    let aik_pub = aik.public_key();
     let mut m = Manifest {
         account_id: account_id_of(aik_pub.as_bytes()),
         aik_pub: Box::new(*aik_pub.as_bytes()),
         version: floor.saturating_add(1).max(now_s),
         devices,
         revoked,
-        sig_aik: Box::new([0u8; HYBRID_SIGNATURE_LEN]),
+        sig_aik: Box::new([0u8; AIK_SIGNATURE_LEN]),
     };
     let unsigned = m.encode()?;
     let signed_len = m.signed_len();
@@ -53,9 +53,10 @@ pub fn verify_manifest(bytes: &[u8], expected_account_id: Option<&[u8; 32]>) -> 
     if expected_account_id.is_some_and(|e| e != &m.account_id) {
         return Err(IdentityError::WrongAccountId);
     }
-    let vk = HybridVerifyingKey::from_bytes(&m.aik_pub).map_err(|_| IdentityError::BadSignature)?;
+    // the triple signature: all three parts must verify (M4c D2)
+    let vk = AikPublicKey::from_bytes(&m.aik_pub).map_err(|_| IdentityError::BadSignature)?;
     let signed = bytes.get(..m.signed_len()).ok_or(IdentityError::Corrupt("manifest length"))?;
-    vk.verify(&SIG_MANIFEST, signed, &HybridSignature::from_bytes(&m.sig_aik)).map_err(|_| IdentityError::BadSignature)?;
+    vk.verify(&SIG_MANIFEST, signed, &AikSignature::from_bytes(&m.sig_aik)).map_err(|_| IdentityError::BadSignature)?;
     for d in &m.devices {
         HybridVerifyingKey::from_bytes(&d.dsk_pub).map_err(|_| IdentityError::BadKey)?;
         XWingPublicKey::from_bytes(&d.dik_pub).map_err(|_| IdentityError::BadKey)?;
@@ -98,7 +99,7 @@ pub fn decide(stored: Option<(&Manifest, &[u8])>, new: &Manifest, new_bytes: &[u
 }
 
 /// Revokes `device_id`: removed from `devices`, added to `revoked`, version bumped (M1a §5.1).
-pub fn revoke_device(aik: &HybridSigningKey, current: &Manifest, device_id: &[u8; DEVICE_ID_LEN], now_s: u64, rng: &mut dyn CryptoRng) -> Result<Vec<u8>> {
+pub fn revoke_device(aik: &AikSigningKey, current: &Manifest, device_id: &[u8; DEVICE_ID_LEN], now_s: u64, rng: &mut dyn CryptoRng) -> Result<Vec<u8>> {
     let devices: Vec<DeviceEntry> = current.devices.iter().filter(|d| &d.device_id != device_id).cloned().collect();
     let mut revoked = current.revoked.clone();
     if !revoked.contains(device_id) {

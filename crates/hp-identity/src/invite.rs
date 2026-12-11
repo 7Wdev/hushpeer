@@ -2,7 +2,7 @@
 //! work puzzle and postage. Pure functions; persistence is in `account.rs`.
 
 use hp_crypto::labels::{INVITE_BUNDLE, INVITE_DHT, INVITE_KNOCK, INVITE_ONION, INVITE_PSK, INVITE_PUNCH, INVITE_REPLY, INVITE_TAG, REQUEST_PUZZLE};
-use hp_crypto::{argon2id, derive_key, postage_mint_parallel, postage_verify, Argon2Profile, Ed25519PublicKey, HybridVerifyingKey, RandomNonceAead, SecretBytes, XWingPublicKey};
+use hp_crypto::{argon2id, derive_key, postage_mint_parallel, postage_verify, AikPublicKey, Argon2Profile, Ed25519PublicKey, RandomNonceAead, SecretBytes, XWingPublicKey, XwhPublicKey};
 use hp_wire::consts::{AEAD_TAG_LEN, INVITE_BUNDLE_LEN, POSTAGE_BITS_MSG, REQUEST_WORK_POSTAGE_BITS, XNONCE_LEN};
 use hp_wire::{ContactRequest, InviteBundle, InviteBundleSealed, InviteKind};
 use rand_core::CryptoRng;
@@ -90,9 +90,10 @@ pub fn open_bundle(sealed: &[u8], link_kind: InviteKind, link_account_id: &[u8; 
     if bundle.kind != link_kind || &bundle.account_id != link_account_id || account_id_of(&bundle.aik_pub) != bundle.account_id {
         return Err(IdentityError::WrongAccountId);
     }
-    HybridVerifyingKey::from_bytes(&bundle.aik_pub).map_err(|_| IdentityError::BadKey)?;
+    AikPublicKey::from_bytes(&bundle.aik_pub).map_err(|_| IdentityError::BadKey)?;
     XWingPublicKey::from_bytes(&bundle.dik_pub).map_err(|_| IdentityError::BadKey)?;
-    XWingPublicKey::from_bytes(&bundle.prekey_pub).map_err(|_| IdentityError::BadKey)?;
+    // XWH: the ML-KEM modulus check and Hushpeer's HQC padding rule (M4c §2 item 1)
+    XwhPublicKey::from_bytes(&bundle.prekey_pub).map_err(|_| IdentityError::BadKey)?;
     if link_kind == InviteKind::SingleUse && now_ms / 60_000 >= u64::from(link_expiry_min) {
         return Err(IdentityError::InviteNotOpen);
     }

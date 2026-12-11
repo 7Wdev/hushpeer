@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use hp_crypto::test_rng::TestRng;
-use hp_crypto::{hash, SecretBytes, XWingSecretKey};
+use hp_crypto::{hash, SecretBytes, XwhSecretKey};
 use hp_identity::account::{self, InviteOptions};
 use hp_identity::invite::{build_request, InviteSecrets};
 use hp_identity::lanes::{self, make_tokens};
@@ -70,7 +70,7 @@ impl SetupOpener for StubOpener {
             return None;
         }
         let pid = u32::from_be_bytes(setup[..4].try_into().ok()?);
-        let held: Option<&XWingSecretKey> = keys.prekeys.iter().find(|(id, _)| *id == pid).map(|(_, k)| k);
+        let held: Option<&XwhSecretKey> = keys.prekeys.iter().find(|(id, _)| *id == pid).map(|(_, k)| k);
         held?;
         if setup[1236..1244] != hash(keys.psk.expose_secret())[..8] {
             return None;

@@ -1,30 +1,35 @@
 //! Derivations from `root_seed` (HLD §5.1, §5.5; M1a spec §4) and random device keys.
 
-use hp_crypto::labels::{ACCOUNT_AIK, ACCOUNT_BACKUP, RECOVERY_DHT, RECOVERY_TAG};
-use hp_crypto::{derive_key, hash, Ed25519PublicKey, HybridSigningKey, HybridVerifyingKey, SecretBytes, XWingSecretKey};
-use hp_wire::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, HYBRID_PUBLIC_KEY_LEN, SUITE_V1};
+use hp_crypto::labels::{ACCOUNT_AIK, ACCOUNT_AIK_SLH, ACCOUNT_BACKUP, RECOVERY_DHT, RECOVERY_TAG};
+use hp_crypto::{derive_key, hash, AikPublicKey, AikSigningKey, Ed25519PublicKey, HybridSigningKey, SecretBytes, XWingSecretKey};
+use hp_wire::consts::{ACCOUNT_ID_LEN, AIK_PUBLIC_KEY_LEN, DEVICE_ID_LEN, SUITE_V2};
 use rand_core::CryptoRng;
 
-/// `account_id = BLAKE3(suite_id ‖ AIK_ed_pub ‖ AIK_mldsa_pub)` (HLD §5.1).
-pub fn account_id_of(aik_pub: &[u8; HYBRID_PUBLIC_KEY_LEN]) -> [u8; ACCOUNT_ID_LEN] {
-    let mut m = Vec::with_capacity(1 + HYBRID_PUBLIC_KEY_LEN);
-    m.push(SUITE_V1);
+/// `account_id = BLAKE3(0x02 ‖ AIK_ed_pub ‖ AIK_mldsa_pub ‖ AIK_slh_pub)` (HLD §5.1; M4c D5: the
+/// SLH-DSA key is bound into the identity).
+pub fn account_id_of(aik_pub: &[u8; AIK_PUBLIC_KEY_LEN]) -> [u8; ACCOUNT_ID_LEN] {
+    let mut m = Vec::with_capacity(1 + AIK_PUBLIC_KEY_LEN);
+    m.push(SUITE_V2);
     m.extend_from_slice(aik_pub);
     hash(&m)
 }
 
 /// The account identity key and its identifiers, derived from `root_seed`.
 pub struct AccountKeys {
-    pub aik: HybridSigningKey,
-    pub aik_pub: HybridVerifyingKey,
+    pub aik: AikSigningKey,
+    pub aik_pub: AikPublicKey,
     pub account_id: [u8; ACCOUNT_ID_LEN],
 }
 
 impl AccountKeys {
-    /// AIK = `HybridSigningKey::from_seed(derive_key::<64>(ACCOUNT_AIK, root_seed))`.
+    /// AIK = `AikSigningKey::from_seeds(derive_key::<64>(ACCOUNT_AIK, root_seed),
+    /// derive_key::<48>(ACCOUNT_AIK_SLH, root_seed))` (M1a §4; M4c S7 §9.5).
     pub fn derive(root_seed: &SecretBytes<32>) -> Self {
-        let aik = HybridSigningKey::from_seed(derive_key::<64>(&ACCOUNT_AIK, root_seed.expose_secret()));
-        let aik_pub = aik.verifying_key();
+        let aik = AikSigningKey::from_seeds(
+            derive_key::<64>(&ACCOUNT_AIK, root_seed.expose_secret()),
+            derive_key::<48>(&ACCOUNT_AIK_SLH, root_seed.expose_secret()),
+        );
+        let aik_pub = aik.public_key();
         let account_id = account_id_of(aik_pub.as_bytes());
         Self { aik, aik_pub, account_id }
     }

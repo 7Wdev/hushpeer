@@ -7,7 +7,7 @@ use crate::error::StoreError;
 use crate::Result;
 
 /// Migrations of the main database, in order; migration `i + 1` is `MAIN[i]`.
-const MAIN: &[&str] = &[include_str!("sql/main_v1.sql"), include_str!("sql/main_v2.sql"), include_str!("sql/main_v3.sql"), include_str!("sql/main_v4.sql"), include_str!("sql/main_v5.sql"), include_str!("sql/main_v6.sql")];
+const MAIN: &[&str] = &[include_str!("sql/main_v1.sql"), include_str!("sql/main_v2.sql"), include_str!("sql/main_v3.sql"), include_str!("sql/main_v4.sql"), include_str!("sql/main_v5.sql"), include_str!("sql/main_v6.sql"), include_str!("sql/main_v7.sql")];
 /// Migrations of the relay store.
 const RELAY: &[&str] = &[include_str!("sql/relay_v1.sql")];
 
@@ -83,5 +83,40 @@ mod tests {
         assert_eq!(run(&mut c, &steps[..1]).unwrap(), 1);
         assert_eq!(run(&mut c, &steps).unwrap(), 2);
         assert_eq!(version(&c).unwrap(), 2);
+    }
+
+    /// Migration 7 (M4c): a suite-0x02 account and invite prekey are kept; a store holding a
+    /// suite-0x01 account (1 984 B `aik_pub`) is refused and left at version 6.
+    #[test]
+    fn migration_7_keeps_suite_2_and_refuses_suite_1() {
+        let account = |len: usize| {
+            let mut c = Connection::open_in_memory().unwrap();
+            run(&mut c, &MAIN[..6]).unwrap();
+            c.execute(
+                "INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms) VALUES (1, ?1, ?2, x'00', 'a', 5)",
+                rusqlite::params![&[7u8; 32][..], &vec![9u8; len]],
+            )
+            .unwrap_or_else(|e| panic!("{len}: {e}"));
+            c
+        };
+        // v6 still has the old CHECK, so only a 1 984 B key can be stored there
+        let mut old = account(1984);
+        assert!(run(&mut old, MAIN).is_err());
+        assert_eq!(version(&old).unwrap(), 6);
+        // a fresh store at v7: 2 016 B and 3 457 B fit, the old sizes do not
+        let mut c = Connection::open_in_memory().unwrap();
+        assert_eq!(migrate(&mut c, Db::Main).unwrap(), 7);
+        let ins = |len: usize| {
+            c.execute(
+                "INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms) VALUES (1, ?1, ?2, x'00', 'a', 5)",
+                rusqlite::params![&[7u8; 32][..], &vec![9u8; len]],
+            )
+        };
+        assert!(ins(1984).is_err());
+        ins(2016).unwrap();
+        let n: i64 = c.query_row("SELECT length(aik_pub) FROM account", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2016);
+        let sql: String = c.query_row("SELECT sql FROM sqlite_master WHERE name = 'invite_prekey'", [], |r| r.get(0)).unwrap();
+        assert!(sql.contains("length(pub) = 3457") && sql.contains("REFERENCES invite(invite_id) ON DELETE CASCADE"), "{sql}");
     }
 }

@@ -104,3 +104,31 @@ fn golden_identity_vectors() {
     let stored = std::fs::read_to_string(&p).expect("missing tests/vectors/identity.kat; run with HP_IDENTITY_REGEN_VECTORS=1").replace("\r\n", "\n");
     assert_eq!(stored, got, "hp-identity golden vectors differ");
 }
+
+/// M4c A2 (Rust ≡ Python): the Python reference's AIK public keys and account ids for two root
+/// seeds (`reference/vectors/m4c.kat`, "AIK from root_seed"), copied here. The `account_id` is
+/// BLAKE3(0x02 ‖ aik_pub), so its equality covers all 2 016 bytes of the key.
+#[test]
+fn aik_and_account_id_equal_the_python_reference() {
+    for (seed, head, tail, id) in [
+        (
+            [0u8; 32],
+            "7e5488ce1b1ecad8a9d259d1d612f85620a591e83040d390370df2ba784f6f3e",
+            "0922936a3d048961b6680fd7b62ff39353c0769125df475b405b1cb66a937828",
+            "692e5610b1429669ecdee879a42cdda1fdd3637bae501f0d8c0fbc4c90c35748",
+        ),
+        (
+            core::array::from_fn(|i| i as u8),
+            "08db32f1471f05eb0b6dce66ca3e2a7caaea759656c32e74e4b0b6f7dc4c5920",
+            "0abf4295782950fdb13d25efb58b16e0f0b1dee73d06eab4d9513e481297de49",
+            "9f20ffee24f03d2261f0959d5195ba0c70acca9a7c562f21da4bd6773fcc4ece",
+        ),
+    ] {
+        let k = AccountKeys::derive(&SecretBytes::from_array(seed));
+        let p = k.aik_pub.as_bytes();
+        assert_eq!(p.len(), 2016);
+        assert_eq!(hex(&p[..32]), head);
+        assert_eq!(hex(&p[2016 - 32..]), tail);
+        assert_eq!(hex(&k.account_id), id);
+    }
+}
