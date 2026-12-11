@@ -3,7 +3,15 @@ conditions, each `latency_first_contact_through_a_single_use_invite` with N runs
 internet paths with seed 1, in release.
 
 Usage (from anywhere in the workspace): python -I crates/hp-netsim/latency_table.py [--runs N]
-    [--only NAME,NAME] [--out FILE]
+    [--only NAME,NAME] [--out FILE] [--phones FILE]
+
+`--phones FILE` (the old-phone farm): instead of the seven conditions, one row per phone and end of
+its range, from a tab-separated file (`#` starts a comment line), one phone per line:
+    NAME  LABEL  SIDE  LOW  HIGH  SOURCES
+SIDE is `a`, `b` or `both` (`HP_SIM_OLD_SIDE`); LOW and HIGH are `HP_SIM_OLD_PHONE` values
+(`THREADS,SLOWDOWN,MINT_SLOWDOWN[,GPU]`) for the slow and the fast end of the phone's measured
+range; SOURCES says where each number comes from and may not be empty. Each phone gives two rows,
+`NAME-low` and `NAME-high`; `--only` takes those names. The seven conditions are not changed.
 
 It prints a Markdown table: knock p50/p95, and p50 / p95 / worst run at the joiner and at the
 inviter, in seconds, with ✗ on a missed target (knock p50 ≤ 3 s; joiner and inviter p50 ≤ 5 s,
@@ -44,6 +52,33 @@ def test_binary():
     sys.exit('the app test binary was not found')
 
 
+def phones(path):
+    """The farm's conditions from `path` (see the module text): (name, label, old, side) rows."""
+    rows = []
+    for n, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        f = [x.strip() for x in line.split('\t')]
+        if len(f) != 6 or not all(f):
+            sys.exit(f'{path}:{n}: want NAME, LABEL, SIDE, LOW, HIGH and SOURCES, tab-separated, none empty')
+        name, label, side, low, high, _sources = f
+        if side not in ('a', 'b', 'both'):
+            sys.exit(f'{path}:{n}: SIDE is a, b or both')
+        for v in (low, high):
+            p = v.split(',')
+            try:
+                ok = len(p) in (3, 4) and int(p[0]) >= 1 and all(float(x) > 0 for x in p[1:3]) and (len(p) == 3 or float(p[3]) >= 0)
+            except ValueError:
+                ok = False
+            if not ok:
+                sys.exit(f'{path}:{n}: {v!r} is not THREADS,SLOWDOWN,MINT_SLOWDOWN[,GPU]')
+        rows.append((f'{name}-low', f'{label}, slow end', low, side))
+        rows.append((f'{name}-high', f'{label}, fast end', high, side))
+    if not rows:
+        sys.exit(f'{path}: no phones')
+    return rows
+
+
 def run(exe, old, side, runs):
     env = {k: v for k, v in os.environ.items() if not k.startswith(('HP_SIM_', 'HP_NETSIM_', 'HP_NODE_TRACE', 'HP_LATENCY_'))}
     env.update(HP_NETSIM_SEED='1', HP_NETSIM_PATHS='internet', HP_LATENCY_RUNS=str(runs), HP_SIM_OLD_PHONE=old,
@@ -68,7 +103,7 @@ def cell(v, p50_max, p95_max, worst=True):
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
     args = sys.argv[1:]
-    runs, only, out = 30, None, None
+    runs, only, out, conditions = 30, None, None, CONDITIONS
     while args:
         a = args.pop(0)
         if a == '--runs':
@@ -77,6 +112,8 @@ def main():
             only = set(args.pop(0).split(','))
         elif a == '--out':
             out = pathlib.Path(args.pop(0))
+        elif a == '--phones':
+            conditions = phones(pathlib.Path(args.pop(0)))
         else:
             sys.exit(__doc__)
     head = subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], cwd=crate, capture_output=True, text=True).stdout.strip()
@@ -85,7 +122,7 @@ def main():
             'then p50 / p95 / worst run.', '',
             '| Condition | Knock (p50 ≤ 3) | At the joiner (p50 ≤ 5, p95 ≤ 8) | At the inviter (p50 ≤ 5, p95 ≤ 8) |',
             '|---|---|---|---|']
-    for name, label, old, side in CONDITIONS:
+    for name, label, old, side in conditions:
         if only and name not in only:
             continue
         code, got = run(exe, old, side, runs)
