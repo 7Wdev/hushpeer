@@ -5,7 +5,7 @@
 
 use std::sync::OnceLock;
 
-use hp_crypto::{SecretBytes, XWingSecretKey};
+use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known};
 
@@ -13,7 +13,7 @@ fn dev(i: u8) -> Device {
     dev_of(i, i)
 }
 fn dev_of(account: u8, i: u8) -> Device {
-    Device::new([account; 32], [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i; 32])), 1, XWingSecretKey::from_seed(SecretBytes::from_array([!i; 32])))
+    Device::new([account; 32], [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!i; 32])))
 }
 fn known(d: &Device) -> Known {
     let (spk_id, spk_pub) = d.spk_public();
@@ -57,7 +57,7 @@ fn fixture() -> &'static Fixture {
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let f = fixture();
     let _ = &f.a_state;
-    let mut b = Device::load(&f.b_state, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XWingSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).unwrap();
+    let mut b = Device::load(&f.b_state, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).unwrap();
     b.known = vec![known(&dev(1)), known(&dev_of(1, 3))];
     let mut rng = Drbg::new(2, "fuzz");
     for (i, chunk) in data.chunks(408).enumerate() {

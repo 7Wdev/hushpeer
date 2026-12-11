@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use hp_crypto::{SecretBytes, XWingSecretKey};
+use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::session::Session;
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known, Trace};
@@ -15,7 +15,7 @@ fn dev(i: u8, account: u8) -> Device {
         [i; 16],
         XWingSecretKey::from_seed(SecretBytes::from_array([i ^ 0x55; 32])),
         1,
-        XWingSecretKey::from_seed(SecretBytes::from_array([i ^ 0xAA; 32])),
+        XwhSecretKey::from_seed(SecretBytes::from_array([i ^ 0xAA; 32])),
     )
 }
 fn known(d: &Device) -> Known {

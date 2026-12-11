@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use hp_crypto::{SecretBytes, XWingSecretKey};
+use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_wire::consts::{CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN};
 use hp_wire::Reader;
 
@@ -106,7 +106,7 @@ impl Device {
     }
 
     /// Restores a device saved with [`Device::save`]; keys come from the caller.
-    pub fn load(bytes: &[u8], dik: XWingSecretKey, spk_id: u32, spk: XWingSecretKey) -> Result<Device, SessionError> {
+    pub fn load(bytes: &[u8], dik: XWingSecretKey, spk_id: u32, spk: XwhSecretKey) -> Result<Device, SessionError> {
         let mut r = Reader::new(bytes);
         if r.u8()? != VER {
             return Err(SessionError::Malformed);
@@ -290,7 +290,7 @@ impl Device {
     }
 
     /// Restores the rest saved by [`Device::save_rest`]; the rows are added by the store loader.
-    pub fn load_rest(bytes: &[u8], dik: XWingSecretKey, spk_id: u32, spk: XWingSecretKey) -> Result<Device, SessionError> {
+    pub fn load_rest(bytes: &[u8], dik: XWingSecretKey, spk_id: u32, spk: XwhSecretKey) -> Result<Device, SessionError> {
         let mut r = Reader::new(bytes);
         if r.u8()? != REST_VER {
             return Err(SessionError::Malformed);

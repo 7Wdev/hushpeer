@@ -20,7 +20,7 @@
 use std::path::Path;
 
 use hp_crypto::test_rng::TestRng;
-use hp_crypto::{SecretBytes, XWingSecretKey};
+use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{store, Device, Event, Known};
 use hp_store::Store;
@@ -29,7 +29,7 @@ use hp_wire::session::{ctype, ContentObject};
 const T0: u64 = 1_764_000_000_000;
 
 fn dev(i: u8) -> Device {
-    Device::new([i; 32], [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i; 32])), 1, XWingSecretKey::from_seed(SecretBytes::from_array([!i; 32])))
+    Device::new([i; 32], [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!i; 32])))
 }
 fn known(d: &Device) -> Known {
     let (spk_id, spk_pub) = d.spk_public();

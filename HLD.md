@@ -200,7 +200,7 @@ root_seed (32 B, random; optionally shown as 24 BIP-39 words)
 per device (random, never leaves the device):
  ├─ DSK   device signing key         Ed25519 + ML-DSA-65   signs prekeys, group ops
  ├─ DIK   device identity KEM key    X-Wing                authenticates sessions
- └─ SPK   signed prekey              X-Wing, rotated every 7 days, previous one kept 7 more days
+ └─ SPK   signed prekey              XWH (M4c), rotated every 7 days, previous one kept 7 more days
         (no one-time prekeys: with no server there is nowhere to publish and consume them)
 
 per account, random, shared with contacts over sessions:
@@ -335,18 +335,20 @@ Limit: a block binds an account, not a person. Someone blocked can create a new 
 A PQXDH-shaped handshake between two devices, using keys from manifests:
 
 ```
-A → B :  EK_A (X25519 eph), ct = XWing.Encaps(SPK_B), ct2 = XWing.Encaps(DIK_B), spk_id, AEAD(first message)
+A → B :  EK_A (X25519 eph), ct = XWH.Encaps(SPK_B) (M4c), ct2 = XWing.Encaps(DIK_B), spk_id, AEAD(first message)
 SK = HKDF( DH(EK_A, SPK_B.x25519) ‖ ss(ct) ‖ ss(ct2) ‖ DH(DIK_A.x25519, SPK_B.x25519) ‖ psk_invite? )
      transcript-bound to both manifests' hashes
 ```
 
-The two DH terms use the X25519 component of the X-Wing keys `SPK_B` and `DIK_A` (orchestrator decision, M1 brief). This is permitted because the raw DH output enters only this one HKDF call under its own label, while X-Wing feeds its X25519 output only into SHA3-256 under the X-Wing label; `hp-crypto` exposes the operation as a single narrow function and rejects all-zero outputs. The X25519 half of `SPK_B` (or of the invite prekey) is also Bob's first Double Ratchet key, as the signed prekey is in Signal's design; its output there enters only the root-key KDF under that KDF's own label. These three uses are the complete list. Listed for the external audit.
+The two DH terms use the X25519 component of the X-Wing keys `SPK_B` (since M4c, of its X-Wing half) and `DIK_A` (orchestrator decision, M1 brief). This is permitted because the raw DH output enters only this one HKDF call under its own label, while X-Wing feeds its X25519 output only into SHA3-256 under the X-Wing label; `hp-crypto` exposes the operation as a single narrow function and rejects all-zero outputs. The X25519 half of `SPK_B` (or of the invite prekey) is also Bob's first Double Ratchet key, as the signed prekey is in Signal's design; its output there enters only the root-key KDF under that KDF's own label. These three uses are the complete list. Listed for the external audit.
 
 B authenticates A through the DIK term and through A's manifest signature chain; A authenticates B through `ct2`. Authentication is KEM/DH-based (deniable), not signature-based. Because every relationship starts from an invite or a group, prekeys travel inside manifests; **there is no prekey server and none is needed**. There are no one-time prekeys, so the first message's forward secrecy is bounded by the prekey's lifetime until the first reply advances the ratchet. For first contact through an invite (§5.3) the invite prekey takes the place of `SPK_B`, the keys come from the invite bundle instead of a manifest, and `invite_psk` is mixed in. The setup message is 2 751 B (seven bundles, once per device pair). It carries the initiator's identity encrypted under a key from the two X-Wing secrets (so no setup message shows a long-term key) and the first ratchet message, which confirms the keys.
 
 ### 6.2 Ratchet
 
 Implement Signal's **Triple Ratchet** from the public specifications (Double Ratchet with header encryption, plus the ML-KEM Braid sparse post-quantum ratchet whose key material is erasure-coded into small chunks spread over consecutive messages). Each message carries a whole number (at least one) of 32 B Reed-Solomon pieces over GF(2¹⁶), as many as fit after the content, so a text message stays one bundle. The ratchet header is encrypted under the header key; the post-quantum pieces travel inside the encrypted body under the message key, which mixes both ratchets. Every ratchet envelope has the same layout, so neither the content length nor a key exchange in progress is visible. Message keys are derived from both ratchets; out-of-order tolerance is 2000 skipped keys per chain, kept for 30 days, for both ratchets (the specification's `PN`-based handling of old epochs, not its two-epoch default).
+
+**HQC rekey (M4c).** Every Braid epoch `e` with `e mod HQC_REKEY_EPOCHS = 0` (§17) also carries an HQC-1 public key in its header and an HQC-1 ciphertext in its `ct1`, and that epoch's key mixes both secrets (`KDF_OK_HQC`). It keeps a non-lattice component in the long-running session, at +10 % Braid pieces on average (`docs/spikes/pq-diversity.md` §9.4).
 
 **Checking.** Signal publishes no test vectors. The ratchet is therefore checked by a second, independent implementation written in Python from the specifications (`docs/briefs/M1-reference.md`); both must produce identical bytes on recorded conversations (owner decision). Details of labels, nonces and the Braid options chosen: `docs/spec/M1-step0-answers.md`.
 

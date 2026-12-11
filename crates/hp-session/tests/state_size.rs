@@ -2,7 +2,7 @@
 //! (the bounded rest, format 0x04), with 1 and 50 sessions. Sessions are rows after the split, so
 //! the rest does not grow with them. Run with `--nocapture` to see the numbers.
 
-use hp_crypto::{SecretBytes, XWingSecretKey};
+use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Known};
 
@@ -13,7 +13,7 @@ fn device(i: u8) -> Device {
     let mut id = [0u8; 16];
     id[0] = i;
     let dik = XWingSecretKey::from_seed(SecretBytes::from_array([i; 32]));
-    let spk = XWingSecretKey::from_seed(SecretBytes::from_array([i ^ 0x55; 32]));
+    let spk = XwhSecretKey::from_seed(SecretBytes::from_array([i ^ 0x55; 32]));
     Device::new(account, id, dik, 1, spk)
 }
 

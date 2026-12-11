@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID, SESSION_OBJECT_ID};
-use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey};
+use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_wire::consts::{
     BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX, HINT_WINDOW, REQUEST_BODY_LEN, SETUP_RESEND,
 };
@@ -27,7 +27,8 @@ pub struct Known {
     pub device_id: [u8; 16],
     pub dik_pub: XWingPublicKey,
     pub spk_id: u32,
-    pub spk_pub: XWingPublicKey,
+    /// The device's signed prekey: an XWH key (M4c D1).
+    pub spk_pub: XwhPublicKey,
 }
 
 /// Outputs and transcript records, in order. `Emit` carries the 408 B envelope inline: events
@@ -99,7 +100,7 @@ pub struct Device {
     pub device_id: [u8; 16],
     pub(crate) dik: XWingSecretKey,
     pub(crate) spk_id: u32,
-    pub(crate) spk: XWingSecretKey,
+    pub(crate) spk: XwhSecretKey,
     /// Invite pre-shared keys by prekey id (harness: invite mode uses the SPK as invite prekey).
     pub psk: HashMap<u32, SecretBytes<32>>,
     pub known: Vec<Known>,
@@ -192,9 +193,9 @@ struct BKeys<'a> {
     d: &'a Device,
 }
 impl SetupKeysB for BKeys<'_> {
-    fn prekey(&self, id: u32) -> Option<(XWingSecretKey, XWingPublicKey)> {
+    fn prekey(&self, id: u32) -> Option<(XwhSecretKey, XwhPublicKey)> {
         (id == self.d.spk_id).then(|| {
-            let s = XWingSecretKey::from_seed(SecretBytes::from_array(*self.d.spk.expose_seed()));
+            let s = XwhSecretKey::from_seed(SecretBytes::from_array(*self.d.spk.expose_seed()));
             let p = s.public_key();
             (s, p)
         })
@@ -214,7 +215,7 @@ impl SetupKeysB for BKeys<'_> {
 }
 
 impl Device {
-    pub fn new(account: [u8; 32], device_id: [u8; 16], dik: XWingSecretKey, spk_id: u32, spk: XWingSecretKey) -> Self {
+    pub fn new(account: [u8; 32], device_id: [u8; 16], dik: XWingSecretKey, spk_id: u32, spk: XwhSecretKey) -> Self {
         Self {
             account,
             device_id,
@@ -245,7 +246,7 @@ impl Device {
     pub fn dik_public(&self) -> XWingPublicKey {
         self.dik.public_key()
     }
-    pub fn spk_public(&self) -> (u32, XWingPublicKey) {
+    pub fn spk_public(&self) -> (u32, XwhPublicKey) {
         (self.spk_id, self.spk.public_key())
     }
 

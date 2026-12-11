@@ -2,13 +2,13 @@
 //! every fragment of a setup; a third device never produces them; the M1 transcripts are
 //! unchanged (checked by `tests/transcripts.rs` against `transcripts.sha256`).
 
-use hp_crypto::{hash, SecretBytes, XWingSecretKey};
+use hp_crypto::{hash, SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known};
 use hp_wire::session::{ctype, ContentObject, Envelope};
 
 fn dev(i: u8) -> Device {
-    Device::new([i; 32], [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i; 32])), 1, XWingSecretKey::from_seed(SecretBytes::from_array([!i; 32])))
+    Device::new([i; 32], [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!i; 32])))
 }
 fn known(d: &Device) -> Known {
     let (spk_id, spk_pub) = d.spk_public();

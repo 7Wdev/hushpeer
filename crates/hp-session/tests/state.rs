@@ -1,7 +1,7 @@
 //! M1b §5.10: a session serialised and restored at every step behaves exactly like one that was
 //! never stored (same keys, same envelopes), across several post-quantum epochs.
 
-use hp_crypto::{SecretBytes, XWingPublicKey, XWingSecretKey};
+use hp_crypto::{SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_session::session::Session;
 use hp_session::setup::{self, SetupKeysB, SetupTo};
 use hp_session::state;
@@ -9,10 +9,10 @@ use hp_session::testkit::Drbg;
 use hp_session::Trace;
 use hp_wire::session::{DeviceMessage, DmBody, Envelope, SetupMode};
 
-struct Bob(XWingSecretKey, XWingSecretKey, XWingPublicKey);
+struct Bob(XWingSecretKey, XwhSecretKey, XWingPublicKey);
 impl SetupKeysB for Bob {
-    fn prekey(&self, id: u32) -> Option<(XWingSecretKey, XWingPublicKey)> {
-        (id == 1).then(|| (XWingSecretKey::from_seed(SecretBytes::from_array(*self.1.expose_seed())), self.1.public_key()))
+    fn prekey(&self, id: u32) -> Option<(XwhSecretKey, XwhPublicKey)> {
+        (id == 1).then(|| (XwhSecretKey::from_seed(SecretBytes::from_array(*self.1.expose_seed())), self.1.public_key()))
     }
     fn dik(&self) -> &XWingSecretKey {
         &self.0
@@ -38,10 +38,14 @@ impl Trace for Log {
 type Keys = Vec<(String, Vec<u8>)>;
 
 fn run(restore: bool) -> (Keys, Vec<[u8; 408]>) {
+    run_n(restore, 400)
+}
+
+fn run_n(restore: bool, count: u64) -> (Keys, Vec<[u8; 408]>) {
     let mut ra = Drbg::new(3, "A");
     let mut rb = Drbg::new(3, "B");
     let a_dik = XWingSecretKey::from_seed(SecretBytes::from_array([1; 32]));
-    let bob = Bob(XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), XWingSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik.public_key());
+    let bob = Bob(XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik.public_key());
     let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &bob.1.public_key(), dik_b: &bob.0.public_key(), psk: None, body: None };
     let mut log = Log(vec![]);
     let (mut a, bytes) = setup::initiate(&[1; 32], &[1; 16], &a_dik, &to, None, 0, &mut ra, &mut log).unwrap();
@@ -49,7 +53,7 @@ fn run(restore: bool) -> (Keys, Vec<[u8; 408]>) {
     let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode().unwrap();
     let mut envs = vec![];
     let rt = |s: Session| -> Session { if restore { state::decode(&state::encode(&s)).unwrap() } else { s } };
-    for i in 0..400u64 {
+    for i in 0..count {
         let (from, to, rf, rt_) = if i % 3 == 2 { (&mut b, &mut a, &mut rb, &mut ra) } else { (&mut a, &mut b, &mut ra, &mut rb) };
         let e = from.encrypt(&dm, i, rf, &mut log).unwrap();
         envs.push(e);
@@ -75,6 +79,21 @@ fn restore_at_every_step_changes_nothing() {
     assert_eq!(e1, e2);
 }
 
+/// M4c (S7 §9.4, spec §7 A2): the same across two HQC rekey epochs (30 and 60), with a restore
+/// inside each of their states (`hqc_seed`, `pk_hqc`, `ct_hqc` in `SessionState` 0x02).
+#[test]
+fn restore_at_every_step_across_rekey_epochs() {
+    let (k1, e1) = run_n(false, 3_000);
+    for e in ["pq_epoch_30", "pq_epoch_60"] {
+        let both: Vec<&Vec<u8>> = k1.iter().filter(|(n, _)| n == e).map(|(_, k)| k).collect();
+        assert_eq!(both.len(), 2, "{e}: both sides derive the rekey epoch's key");
+        assert_eq!(both[0], both[1], "{e}: and agree on it");
+    }
+    let (k2, e2) = run_n(true, 3_000);
+    assert_eq!(k1, k2);
+    assert_eq!(e1, e2);
+}
+
 /// Golden vector of `SessionState` (M1b §5.10, §15): Bob's state after the setup and three
 /// messages each way. Regenerate with `HP_SESSION_REGEN_VECTORS=1`.
 #[test]
@@ -82,7 +101,7 @@ fn session_state_golden_vector() {
     let mut ra = Drbg::new(4, "A");
     let mut rb = Drbg::new(4, "B");
     let a_dik = XWingSecretKey::from_seed(SecretBytes::from_array([1; 32]));
-    let bob = Bob(XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), XWingSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik.public_key());
+    let bob = Bob(XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik.public_key());
     let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &bob.1.public_key(), dik_b: &bob.0.public_key(), psk: None, body: None };
     let (mut a, bytes) = setup::initiate(&[1; 32], &[1; 16], &a_dik, &to, None, 0, &mut ra, &mut hp_session::NoTrace).unwrap();
     let mut b = setup::respond(&bytes, &bob, None, 0, &mut rb, &mut hp_session::NoTrace).unwrap().session;
@@ -106,9 +125,11 @@ fn session_state_golden_vector() {
     let mut t = bytes.clone();
     t.push(0);
     assert!(state::decode(&t).is_err(), "trailing byte");
-    let mut v = bytes.clone();
-    v[0] = 2;
-    assert!(state::decode(&v).is_err(), "unknown version");
+    for ver in [0x01, 0x03] {
+        let mut v = bytes.clone();
+        v[0] = ver;
+        assert!(state::decode(&v).is_err(), "version {ver} (0x01 is retired, M4c D4)");
+    }
 }
 
 /// Golden vector of the device blob (`Device::save`, M1 persistence): device B after a setup
@@ -117,7 +138,7 @@ fn session_state_golden_vector() {
 fn device_blob_golden_vector() {
     use hp_session::{Device, Event, Known};
     use hp_wire::session::{ctype, ContentObject};
-    let mk = |i: u8| Device::new([i; 32], [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i; 32])), 1, XWingSecretKey::from_seed(SecretBytes::from_array([!i; 32])));
+    let mk = |i: u8| Device::new([i; 32], [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!i; 32])));
     let known = |d: &Device| {
         let (spk_id, spk_pub) = d.spk_public();
         Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
@@ -149,9 +170,9 @@ fn device_blob_golden_vector() {
     }
     let stored = std::fs::read_to_string(&p).expect("missing vector; run with HP_SESSION_REGEN_VECTORS=1");
     assert_eq!(stored.trim(), text);
-    let back = Device::load(&blob, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XWingSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).unwrap();
+    let back = Device::load(&blob, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).unwrap();
     assert_eq!(back.save(), blob);
     let mut t = blob.clone();
     t.push(0);
-    assert!(Device::load(&t, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XWingSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).is_err(), "trailing byte");
+    assert!(Device::load(&t, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).is_err(), "trailing byte");
 }

@@ -1,6 +1,6 @@
 //! Two devices: setup, an exchange across several post-quantum epochs, reordering, duplicates.
 
-use hp_crypto::{SecretBytes, XWingSecretKey};
+use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known};
 use hp_wire::session::{ctype, ContentObject};
@@ -11,7 +11,7 @@ fn dev(i: u8, account: u8) -> Device {
         [i; 16],
         XWingSecretKey::from_seed(SecretBytes::from_array([i.wrapping_mul(3).wrapping_add(1); 32])),
         1,
-        XWingSecretKey::from_seed(SecretBytes::from_array([i.wrapping_mul(5).wrapping_add(2); 32])),
+        XwhSecretKey::from_seed(SecretBytes::from_array([i.wrapping_mul(5).wrapping_add(2); 32])),
     )
 }
 
@@ -41,7 +41,9 @@ fn setup_and_long_exchange_crosses_epochs() {
     let mut ra = Drbg::new(1, "A1");
     let mut rb = Drbg::new(1, "B1");
     let frags = emits(&a.setup(&known(&b), None, 0, &mut ra).unwrap());
-    assert_eq!(frags.len(), 7, "contact setup is 7 fragments");
+    let want = hp_wire::consts::SETUP_CONTACT_LEN.div_ceil(hp_wire::consts::FRAGMENT_DATA_LEN);
+    assert_eq!(want, 19, "M4c D7");
+    assert_eq!(frags.len(), want, "contact setup is 19 fragments");
     let mut res = vec![];
     for (i, f) in frags.iter().enumerate() {
         res.extend(results(&b.deliver(i as u64, f, 1, &mut rb)));

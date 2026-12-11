@@ -13,7 +13,7 @@
 //!   second). A deletion held back by that limit is checkpointed by the next [`tick`] at least
 //!   1 s later; [`background`] and `Store::close` checkpoint at once.
 
-use hp_crypto::{hash, XWingSecretKey};
+use hp_crypto::{hash, XWingSecretKey, XwhSecretKey};
 use hp_store::sql::params;
 use hp_store::{Store, StoreError};
 use hp_wire::consts::ENVELOPE_LEN;
@@ -147,7 +147,7 @@ pub fn commit_rows(
         tx.execute("INSERT OR REPLACE INTO engine_state (id, blob_sealed, saved_ms) VALUES (1, ?1, ?2)", params![sealed_rest, now_ms as i64])?;
         for (id, setup, pa, pd, st, sealed, lr) in &sess_put {
             tx.execute(
-                "INSERT OR REPLACE INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, last_recv_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)",
+                "INSERT OR REPLACE INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, last_recv_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, 2, ?6, ?7, ?8)",
                 params![&id[..], &setup[..], &pa[..], &pd[..], st, sealed, *lr as i64, now_ms as i64],
             )?;
         }
@@ -388,7 +388,7 @@ fn arr<const N: usize>(v: &[u8], what: &'static str) -> Result<[u8; N], StoreErr
 }
 
 /// Loads the committed state with its rows, or `None` if nothing was committed yet.
-pub fn load(store: &Store, dik: XWingSecretKey, spk_id: u32, spk: XWingSecretKey) -> Result<Option<Device>, StoreError> {
+pub fn load(store: &Store, dik: XWingSecretKey, spk_id: u32, spk: XwhSecretKey) -> Result<Option<Device>, StoreError> {
     let sealed: Vec<u8> = match store.conn().query_row("SELECT blob_sealed FROM engine_state WHERE id = 1", [], |r| r.get(0)) {
         Ok(v) => v,
         Err(hp_store::sql::Error::QueryReturnedNoRows) => return Ok(None),

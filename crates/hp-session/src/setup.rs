@@ -1,8 +1,12 @@
-//! Session setup (M1b §3; HLD §6.1; decision 1; step-0 answers A2, A4; Q4; C2).
+//! Session setup (M1b §3; HLD §6.1; decision 1; step-0 answers A2, A4; Q4; C2). Suite `0x02`
+//! (M4c, S7 §9.3): the prekey is an XWH key, so steps 2 and 3 change (`ct_s` is an XWH
+//! ciphertext, `TH1` hashes it and the XWH prekey); steps 4–13 do not. `dh1` and Bob's first
+//! ratchet key use the prekey's X-Wing half, so the HQC secret enters `K1` and `S` only through
+//! `ss_s`.
 
 use hp_crypto::labels::ratchet::{SID_PREFIX, TH1_PREFIX, TH_PREFIX};
 use hp_crypto::labels::{SESSION_ACK_FRAGMENT, SESSION_SETUP, SESSION_SETUP_ID};
-use hp_crypto::{aead_open, aead_seal, derive_key, hash, kdf, SecretBytes, X25519Secret, XWingCiphertext, XWingPublicKey, XWingSecretKey};
+use hp_crypto::{aead_open, aead_seal, derive_key, hash, kdf, SecretBytes, X25519Secret, XWingCiphertext, XWingPublicKey, XWingSecretKey, XwhCiphertext, XwhPublicKey, XwhSecretKey};
 use hp_wire::consts::{ENVELOPE_LEN, REQUEST_BODY_LEN, XWING_PUBLIC_KEY_LEN};
 use hp_wire::session::{DeviceMessage, DmBody, Envelope, SetupMessage, SetupMode};
 use rand_core::CryptoRng;
@@ -29,7 +33,8 @@ pub fn setup_id(setup: &[u8]) -> [u8; 16] {
     first16(&hash(setup))
 }
 
-fn th1(mode: SetupMode, spk_id: u32, ek_a: &[u8; 32], ct_s: &[u8], ct_d: &[u8], spk: &XWingPublicKey, dik_b: &XWingPublicKey) -> [u8; 32] {
+/// `TH1 = BLAKE3(TH1_PREFIX ‖ u8(mode) ‖ u32(spk_id) ‖ EK_A ‖ ct_s (5 553) ‖ ct_d ‖ SPK_B (3 457) ‖ DIK_B)`.
+fn th1(mode: SetupMode, spk_id: u32, ek_a: &[u8; 32], ct_s: &[u8], ct_d: &[u8], spk: &XwhPublicKey, dik_b: &XWingPublicKey) -> [u8; 32] {
     hash(&[TH1_PREFIX, &[mode as u8], &spk_id.to_be_bytes(), ek_a, ct_s, ct_d, spk.as_bytes(), dik_b.as_bytes()].concat())
 }
 
@@ -71,7 +76,8 @@ pub struct SetupTo<'a> {
     pub peer_account: [u8; 32],
     pub peer_device: [u8; 16],
     pub spk_id: u32,
-    pub spk: &'a XWingPublicKey,
+    /// Bob's signed prekey (contact) or invite prekey (invite): an XWH key.
+    pub spk: &'a XwhPublicKey,
     pub dik_b: &'a XWingPublicKey,
     /// `invite_psk` (invite mode only).
     pub psk: Option<&'a SecretBytes<32>>,
@@ -120,10 +126,10 @@ pub fn initiate_full(
         (SetupMode::Contact, None) => &[],
         _ => return Err(SessionError::Malformed),
     };
-    // 1–2: draws 32, 64, 64
+    // 1–2: draws 32; 64 + 16 + 16 (XWH: eseed, m, salt); 64
     let ek = X25519Secret::generate(rng);
     let ek_a = ek.public();
-    let (ct_s, ss_s) = to.spk.encapsulate(rng);
+    let (ct_s, ss_s) = to.spk.encapsulate(rng)?;
     let (ct_d, ss_d) = to.dik_b.encapsulate(rng);
     // 3–6
     let t1 = th1(to.mode, to.spk_id, &ek_a, ct_s.as_bytes(), ct_d.as_bytes(), to.spk, to.dik_b);
@@ -138,7 +144,7 @@ pub fn initiate_full(
         }
     };
     let e = aead_seal(&k1, &[0u8; 12], &t1, &i);
-    // 7–9
+    // 7–9: the X25519 half of the prekey's X-Wing part
     let spk_x = to.spk.x25519_public();
     let dh1 = ek.dh(&spk_x)?;
     let dh2 = dik_a.x25519_dh(&spk_x)?;
@@ -201,8 +207,8 @@ pub struct Opened {
 
 /// Bob's view of his own keys and of known initiators.
 pub trait SetupKeysB {
-    /// The prekey named by `id` (current or in grace).
-    fn prekey(&self, id: u32) -> Option<(XWingSecretKey, XWingPublicKey)>;
+    /// The prekey named by `id` (current or in grace): an XWH key.
+    fn prekey(&self, id: u32) -> Option<(XwhSecretKey, XwhPublicKey)>;
     fn dik(&self) -> &XWingSecretKey;
     /// Contact mode: the DIK public key of a known initiator device.
     fn initiator_dik(&self, account: &[u8; 32], device: &[u8; 16]) -> Option<XWingPublicKey>;
@@ -220,7 +226,7 @@ pub fn respond(setup: &[u8], keys: &dyn SetupKeysB, psk: Option<&SecretBytes<32>
     };
     let (spk_sk, spk_pk) = keys.prekey(m.prekey_id).ok_or(SessionError::NoPrekey)?;
     let dik_b = keys.dik();
-    let ss_s = spk_sk.decapsulate(&XWingCiphertext::from_bytes(&m.ct_s));
+    let ss_s = spk_sk.decapsulate(&XwhCiphertext::from_bytes(&m.ct_s));
     let ss_d = dik_b.decapsulate(&XWingCiphertext::from_bytes(&m.ct_d));
     let t1 = th1(m.mode, m.prekey_id, &m.ek_a, &m.ct_s[..], &m.ct_d[..], &spk_pk, &dik_b.public_key());
     let ikm1 = [ss_s.expose_secret().as_slice(), ss_d.expose_secret(), psk_b].concat();
@@ -245,15 +251,18 @@ pub fn respond(setup: &[u8], keys: &dyn SetupKeysB, psk: Option<&SecretBytes<32>
             (None, d, dik, Some(body))
         }
     };
-    let dh1 = spk_sk.x25519_dh(&m.ek_a)?;
-    let dh2 = spk_sk.x25519_dh(&dik_a.x25519_public())?;
+    // the prekey's X-Wing part: `XW.x25519_sk(xw_seed)` (S7 §9.3)
+    let spk_xw = XWingSecretKey::from_seed(SecretBytes::from_array(*spk_sk.xwing().expose_seed()));
+    drop(spk_sk);
+    let dh1 = spk_xw.x25519_dh(&m.ek_a)?;
+    let dh2 = spk_xw.x25519_dh(&dik_a.x25519_public())?;
     let t = th(&t1, &m.e, &dik_a);
     let ikm = [dh1.expose_secret().as_slice(), ss_s.expose_secret(), ss_d.expose_secret(), dh2.expose_secret(), psk_b].concat();
     let s: SecretBytes<128> = kdf(&SESSION_SETUP, &ikm, &t);
     let k = split(&s);
     trace_keys(tr, &t1, &k1, &t, &k);
     let sid = setup_id(setup);
-    let ec = Ec::init_bob(&k.sk_ec, spk_sk, dup(&k.hk_a), dup(&k.nhk_b));
+    let ec = Ec::init_bob(&k.sk_ec, spk_xw, dup(&k.hk_a), dup(&k.nhk_b));
     let spqr = Spqr::init(&k.sk_scka, false, now_ms);
     let sess = Session {
         id: session_id(&sid),

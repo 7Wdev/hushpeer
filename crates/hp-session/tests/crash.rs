@@ -10,7 +10,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use hp_crypto::test_rng::TestRng;
-use hp_crypto::{SecretBytes, XWingSecretKey};
+use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_platform::{InMemoryVault, NoAuth};
 use hp_session::testkit::Drbg;
 use hp_session::{store, Device, Event, Known};
@@ -35,8 +35,8 @@ struct Node {
     restarts: u32,
 }
 
-fn keys(i: u8) -> (XWingSecretKey, XWingSecretKey) {
-    (XWingSecretKey::from_seed(SecretBytes::from_array([i; 32])), XWingSecretKey::from_seed(SecretBytes::from_array([i ^ 0xFF; 32])))
+fn keys(i: u8) -> (XWingSecretKey, XwhSecretKey) {
+    (XWingSecretKey::from_seed(SecretBytes::from_array([i; 32])), XwhSecretKey::from_seed(SecretBytes::from_array([i ^ 0xFF; 32])))
 }
 
 impl Node {

@@ -1,7 +1,7 @@
 //! The session layer's half of contact-request processing (M1a §6.5 step 4; M1b §3.4): opens an
 //! invite-mode setup message and produces the acknowledgement. Replaces the M1a test stub.
 
-use hp_crypto::{SecretBytes, XWingPublicKey, XWingSecretKey};
+use hp_crypto::{SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_identity::account::{OpenedSetup, SetupKeys, SetupOpener};
 use hp_wire::session::{DeviceMessage, DmBody};
 use rand_core::CryptoRng;
@@ -15,9 +15,9 @@ struct Keys<'a> {
 }
 
 impl SetupKeysB for Keys<'_> {
-    fn prekey(&self, id: u32) -> Option<(XWingSecretKey, XWingPublicKey)> {
+    fn prekey(&self, id: u32) -> Option<(XwhSecretKey, XwhPublicKey)> {
         let (_, s) = self.k.prekeys.iter().find(|(i, _)| *i == id)?;
-        let s = XWingSecretKey::from_seed(SecretBytes::from_array(*s.expose_seed()));
+        let s = XwhSecretKey::from_seed(SecretBytes::from_array(*s.expose_seed()));
         let p = s.public_key();
         Some((s, p))
     }

@@ -2,8 +2,12 @@
 //! (all four devices sending, mixed sizes) through a channel with 20 % loss and resend, reordering
 //! within a window of 50 and 5 % duplication. Every message must be delivered exactly once on
 //! every intended device, duplicates rejected, and the final graphs identical. 5 seeds.
+//! M4c (spec §7 A2): the same channel with more channel steps per send (so the queue stays short
+//! and round trips are quick) crosses at least two HQC rekey epochs (30 and 60) on every pair of
+//! devices within 10 000 messages. With 3 steps per send (the M1 test) the queue grows all run
+//! long and the Braid reaches only epoch 3–4.
 
-use hp_crypto::{SecretBytes, XWingSecretKey};
+use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known};
 use hp_wire::session::{ctype, ContentObject};
@@ -18,7 +22,7 @@ pub fn device(name: &str, account: [u8; 32]) -> Device {
         s[..n.len()].copy_from_slice(n);
         SecretBytes::from_array(s)
     };
-    Device::new(account, id, XWingSecretKey::from_seed(seed(1)), 1, XWingSecretKey::from_seed(seed(2)))
+    Device::new(account, id, XWingSecretKey::from_seed(seed(1)), 1, XwhSecretKey::from_seed(seed(2)))
 }
 
 pub fn known(d: &Device) -> Known {
@@ -132,7 +136,8 @@ impl Net {
     }
 }
 
-fn run(seed: u64, messages: usize) {
+/// Returns the Braid epoch each device reached with each peer device (its furthest session).
+fn run(seed: u64, messages: usize, steps_per_send: usize) -> Vec<u64> {
     let mut n = Net::new(seed);
     n.setup_all();
     for _ in 0..200 {
@@ -147,7 +152,7 @@ fn run(seed: u64, messages: usize) {
         };
         n.send(from, len);
         sent += 1;
-        for _ in 0..3 {
+        for _ in 0..steps_per_send {
             n.step();
         }
     }
@@ -168,6 +173,17 @@ fn run(seed: u64, messages: usize) {
     assert!(n.other.is_empty(), "unexpected results: {:?}", &n.other[..n.other.len().min(10)]);
     let dups: u64 = n.dup.iter().sum();
     assert!(dups > 0, "duplicates were injected");
+    // M4c A2: the Braid epoch each device reached with each peer device (its furthest session)
+    let mut reached: Vec<u64> = Vec::new();
+    for d in &n.devs {
+        let mut peers: Vec<[u8; 16]> = d.sessions.iter().map(|s| s.peer_device).collect();
+        peers.sort();
+        peers.dedup();
+        for p in peers {
+            reached.push(d.sessions.iter().filter(|s| s.peer_device == p).map(|s| s.spqr.braid.epoch()).max().unwrap_or(0));
+        }
+    }
+    println!("seed {seed}, {steps_per_send} steps per send: Braid epoch reached per device pair {reached:?}");
     println!("seed {seed}: {messages} messages; ok per device {:?}; duplicates rejected {:?}", n.ok, n.dup);
     // M1-review D8/D9: the engine_state blob (unsealed bytes per device) must not grow with the
     // number of messages; the graph and seen_envelope are rows, counted separately
@@ -175,12 +191,23 @@ fn run(seed: u64, messages: usize) {
     let msgs: Vec<usize> = n.devs.iter().map(|d| d.graphs.values().map(|g| g.nodes.len()).sum()).collect();
     let seen: Vec<usize> = n.devs.iter().map(|d| d.seen_envelopes()).collect();
     println!("seed {seed}: engine_state per device {sizes:?} B; rows: messages {msgs:?}, seen_envelope {seen:?}");
+    reached
 }
 
 #[test]
 fn exchange_10000_messages_5_seeds() {
     let messages: usize = std::env::var("HP_EXCHANGE_MESSAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
     for seed in 1..=5 {
-        run(seed, messages);
+        run(seed, messages, 3);
+    }
+}
+
+/// M4c A2: 10 000 messages, same channel (20 % loss and resend, reordering within 50, 5 %
+/// duplication), 8 channel steps per send; every device pair crosses rekey epochs 30 and 60.
+#[test]
+fn exchange_10000_messages_across_two_rekey_epochs() {
+    for seed in [11, 12] {
+        let reached = run(seed, 10_000, 8);
+        assert!(reached.iter().all(|&e| e > 60), "seed {seed}: every device pair crosses rekey epochs 30 and 60: {reached:?}");
     }
 }

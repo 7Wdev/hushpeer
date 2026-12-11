@@ -68,6 +68,33 @@ fn kdf_and_rs_vectors() {
         d.add(m, &enc.piece(m));
     }
     assert_eq!(d.message().as_deref(), Some(&msg[..]));
+    // M4c (spec §8 step 5; S7 §9.4): rekey-epoch Braid vectors. Two Braids, lossless, one piece per
+    // message each way, the test DRBG; the epoch keys around the rekey epochs 30 and 60 (both
+    // sides must agree)
+    {
+        use hp_session::braid::{Braid, EpochKey};
+        let mut rng = hp_session::testkit::Drbg::new(30, "braid");
+        let (mut a, mut b) = (Braid::init_alice(), Braid::init_bob());
+        let mut keys: std::collections::BTreeMap<u64, Vec<[u8; 32]>> = Default::default();
+        let mut put = |k: Option<EpochKey>| {
+            if let Some((e, k)) = k {
+                keys.entry(e).or_default().push(*k.expose_secret());
+            }
+        };
+        while a.epoch() <= 61 || b.epoch() <= 61 {
+            let (m, _, k) = a.send(1, &mut rng).unwrap();
+            put(k);
+            put(b.receive(&m).unwrap());
+            let (m, _, k) = b.send(1, &mut rng).unwrap();
+            put(k);
+            put(a.receive(&m).unwrap());
+        }
+        for e in [1u64, 29, 30, 31, 59, 60, 61] {
+            let both = &keys[&e];
+            assert_eq!((both.len(), both[0]), (2, both[1]), "epoch {e}");
+            line(&mut out, &format!("braid_rekey.epoch_key.{e}"), &both[0]);
+        }
+    }
 
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/session_kdf.txt");
     if std::env::var_os("HP_SESSION_REGEN_VECTORS").is_some() {

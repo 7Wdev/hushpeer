@@ -2,6 +2,8 @@
 
 Status: **approved with corrections C1–C8** (`docs/spec/M1b-approval.md`, 2026-11-29). The corrections and the answers are applied below; every ⚑ item not changed by the approval is accepted as written. Additions made while applying C8 (the harness behaviour and record order of §13.4–§13.5) are marked *(C8 detail)*; they and the four build corrections are confirmed (M1-review D7). **Amended by `docs/spec/M1-review.md` (D1–D8 and the answers Q-R1–Q-R10, 2026-11-29)**; each change is marked *(D<n>)* or *(Q-R<n>)*. Brief: `docs/briefs/M1-identity-store-session.md` step 1b.
 
+**Suite `0x02` (M4c, `docs/spec/M4c-crypto.md`) supersedes parts of this spec.** The signed and invite prekeys are XWH keys, which changes setup steps 2–3, `TH1` and the setup sizes (7 184 B contact, 9 280 B invite; `docs/spikes/pq-diversity.md` §9.3). Every 30th Braid epoch is an HQC rekey epoch, and `SessionState` is version `0x02` (§9.4). Where the text below gives `0x01` sizes or X-Wing prekeys, `pq-diversity.md` §9.3–§9.4 win.
+
 Binding inputs:
 
 - `docs/spec/M1-step0-answers.md`; the answers are cited as "A2", "A3", …

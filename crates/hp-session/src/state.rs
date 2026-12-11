@@ -1,10 +1,13 @@
-//! Session state serialisation (M1b §5.10), version `0x01`. Local to this implementation; the
+//! Session state serialisation (M1b §5.10), version `0x02` (M4c, S7 §9.4: the Braid states of a
+//! rekey epoch add `hqc_seed opt32`, `pk_hqc opt2241`, `ct_hqc opt4433` after their M1b fields).
+//! A `0x01` blob is refused (suite `0x01` is retired, M4c D4). Local to this implementation; the
 //! blob is sealed before storage (`session.state_sealed`). Deviation recorded in the M1 report:
 //! skipped keys are inside the blob in M1 instead of rows of `skipped_key`.
 
 use std::collections::BTreeMap;
 
 use hp_crypto::mlkem_incremental::{DecapsKey, EncapsState, CT1_LEN, ENCAPS_STATE_LEN, EK_VECTOR_LEN};
+use hp_crypto::params::{HQC_CIPHERTEXT_LEN, HQC_PUBLIC_KEY_LEN};
 use hp_crypto::{SecretBytes, X25519Secret, XWingSecretKey};
 use hp_wire::Reader;
 
@@ -15,7 +18,7 @@ use crate::rs::{Decoder, Encoder};
 use crate::session::{Session, Status};
 use crate::spqr::{Chain, Chains, Spqr};
 
-const VER: u8 = 0x01;
+const VER: u8 = 0x02;
 
 struct W(Vec<u8>);
 impl W {
@@ -39,6 +42,15 @@ impl W {
             Some(k) => {
                 self.u8(1);
                 self.b(k.expose_secret());
+            }
+            None => self.u8(0),
+        }
+    }
+    fn optb<const N: usize>(&mut self, v: &Option<Box<[u8; N]>>) {
+        match v {
+            Some(v) => {
+                self.u8(1);
+                self.b(&v[..]);
             }
             None => self.u8(0),
         }
@@ -76,6 +88,13 @@ fn opt(r: &mut Reader<'_>) -> Result<Option<SecretBytes<32>>, SessionError> {
     match r.u8()? {
         0 => Ok(None),
         1 => Ok(Some(k32(r)?)),
+        _ => Err(SessionError::Malformed),
+    }
+}
+fn optb<const N: usize>(r: &mut Reader<'_>) -> Result<Option<Box<[u8; N]>>, SessionError> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(Box::new(*r.array::<N>()?))),
         _ => Err(SessionError::Malformed),
     }
 }
@@ -190,32 +209,39 @@ pub fn encode(s: &Session) -> Vec<u8> {
     w.u64(b.epoch());
     match b {
         Braid::KeysUnsampled { .. } => {}
-        Braid::KeysSampled { dk, ek_vector, hek, header_enc, .. } => {
+        Braid::KeysSampled { dk, ek_vector, hek, header_enc, hqc_seed, .. } => {
             w.b(dk.expose_seed());
             w.b(&ek_vector[..]);
             w.b(hek);
             w.enc(header_enc);
+            w.opt(hqc_seed);
         }
-        Braid::HeaderSent { dk, ct1_dec, ek_enc, .. } => {
+        Braid::HeaderSent { dk, ct1_dec, ek_enc, hqc_seed, .. } => {
             w.b(dk.expose_seed());
             w.dec(ct1_dec);
             w.enc(ek_enc);
+            w.opt(hqc_seed);
         }
-        Braid::Ct1Received { dk, ct1, ek_enc, .. } => {
+        Braid::Ct1Received { dk, ct1, ek_enc, hqc_seed, ct_hqc, .. } => {
             w.b(dk.expose_seed());
             w.b(&ct1[..]);
             w.enc(ek_enc);
+            w.opt(hqc_seed);
+            w.optb(ct_hqc);
         }
-        Braid::EkSentCt1Received { dk, ct1, ct2_dec, .. } => {
+        Braid::EkSentCt1Received { dk, ct1, ct2_dec, hqc_seed, ct_hqc, .. } => {
             w.b(dk.expose_seed());
             w.b(&ct1[..]);
             w.dec(ct2_dec);
+            w.opt(hqc_seed);
+            w.optb(ct_hqc);
         }
         Braid::NoHeaderReceived { header_dec, .. } => w.dec(header_dec),
-        Braid::HeaderReceived { ek_seed, hek, ek_dec, .. } => {
+        Braid::HeaderReceived { ek_seed, hek, ek_dec, pk_hqc, .. } => {
             w.b(ek_seed);
             w.b(hek);
             w.dec(ek_dec);
+            w.optb(pk_hqc);
         }
         Braid::Ct1Sampled { ek_seed, hek, encaps, ct1, ct1_enc, ek_dec, .. } => {
             w.b(ek_seed);
@@ -311,12 +337,33 @@ pub fn decode(bytes: &[u8]) -> Result<Session, SessionError> {
     let be = r.u64()?;
     let braid = match tag {
         0 => Braid::KeysUnsampled { epoch: be },
-        1 => Braid::KeysSampled { epoch: be, dk: dk(&mut r)?, ek_vector: boxed::<EK_VECTOR_LEN>(&mut r)?, hek: *r.array::<32>()?, header_enc: enc(&mut r)? },
-        2 => Braid::HeaderSent { epoch: be, dk: dk(&mut r)?, ct1_dec: dec(&mut r)?, ek_enc: enc(&mut r)? },
-        3 => Braid::Ct1Received { epoch: be, dk: dk(&mut r)?, ct1: boxed::<CT1_LEN>(&mut r)?, ek_enc: enc(&mut r)? },
-        4 => Braid::EkSentCt1Received { epoch: be, dk: dk(&mut r)?, ct1: boxed::<CT1_LEN>(&mut r)?, ct2_dec: dec(&mut r)? },
+        1 => Braid::KeysSampled {
+            epoch: be,
+            dk: dk(&mut r)?,
+            ek_vector: boxed::<EK_VECTOR_LEN>(&mut r)?,
+            hek: *r.array::<32>()?,
+            header_enc: enc(&mut r)?,
+            hqc_seed: opt(&mut r)?,
+        },
+        2 => Braid::HeaderSent { epoch: be, dk: dk(&mut r)?, ct1_dec: dec(&mut r)?, ek_enc: enc(&mut r)?, hqc_seed: opt(&mut r)? },
+        3 => Braid::Ct1Received {
+            epoch: be,
+            dk: dk(&mut r)?,
+            ct1: boxed::<CT1_LEN>(&mut r)?,
+            ek_enc: enc(&mut r)?,
+            hqc_seed: opt(&mut r)?,
+            ct_hqc: optb::<HQC_CIPHERTEXT_LEN>(&mut r)?,
+        },
+        4 => Braid::EkSentCt1Received {
+            epoch: be,
+            dk: dk(&mut r)?,
+            ct1: boxed::<CT1_LEN>(&mut r)?,
+            ct2_dec: dec(&mut r)?,
+            hqc_seed: opt(&mut r)?,
+            ct_hqc: optb::<HQC_CIPHERTEXT_LEN>(&mut r)?,
+        },
         5 => Braid::NoHeaderReceived { epoch: be, header_dec: dec(&mut r)? },
-        6 => Braid::HeaderReceived { epoch: be, ek_seed: *r.array::<32>()?, hek: *r.array::<32>()?, ek_dec: dec(&mut r)? },
+        6 => Braid::HeaderReceived { epoch: be, ek_seed: *r.array::<32>()?, hek: *r.array::<32>()?, ek_dec: dec(&mut r)?, pk_hqc: optb::<HQC_PUBLIC_KEY_LEN>(&mut r)? },
         7 => Braid::Ct1Sampled {
             epoch: be,
             ek_seed: *r.array::<32>()?,

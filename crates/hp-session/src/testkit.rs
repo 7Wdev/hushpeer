@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use core::convert::Infallible;
 
 use hp_crypto::labels::TEST_DRBG;
-use hp_crypto::{derive_key, SecretBytes, XWingSecretKey};
+use hp_crypto::{derive_key, SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_wire::consts::{ENVELOPE_LEN, REQUEST_BODY_LEN};
 use hp_wire::session::{ctype, ContentObject};
 use rand_core::{TryCryptoRng, TryRng};
@@ -232,7 +232,8 @@ pub fn run(script: &Script) -> Result<String, String> {
     let mut devs: Vec<(String, Device, Drbg)> = Vec::new();
     for d in &script.devices {
         let dik = XWingSecretKey::from_seed(SecretBytes::from_array(d.dik_seed));
-        let spk = XWingSecretKey::from_seed(SecretBytes::from_array(d.spk_seed));
+        // the signed prekey is an XWH key from `spk_seed` (M4c), as in the Python reference
+        let spk = XwhSecretKey::from_seed(SecretBytes::from_array(d.spk_seed));
         devs.push((d.name.clone(), Device::new(d.account, d.device_id, dik, d.spk_id, spk), Drbg::new(script.seed, &d.name)));
     }
     let known: Vec<(String, Known)> = devs
