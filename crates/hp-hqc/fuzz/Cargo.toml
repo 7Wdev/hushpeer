@@ -29,7 +29,7 @@ doc = false
 bench = false
 
 # KeyGen, Encaps, Decaps on any seed, m and salt: the shared secrets agree, the key's padding
-# bits are clear, and a ciphertext changed at a chosen byte decapsulates without a panic.
+# bits are clear, and the ciphertext damaged by any list of byte patches gives another secret.
 [[bin]]
 name = "kem_roundtrip"
 path = "fuzz_targets/kem_roundtrip.rs"
