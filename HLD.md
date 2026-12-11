@@ -181,7 +181,7 @@ Rules:
 - `hmac` (HMAC-SHA-256) is used where Signal's ratchet specifications call for it.
 - **Exception to "verified code paths only": the ML-KEM Braid (§6.2)** needs libcrux's incremental ML-KEM interface, which libcrux marks experimental and whose verification status libcrux does not state. The owner accepted this (2026-11-29). Because NEON is off for the whole build, it runs portable code on ARM. The calls live in one module of `hp-crypto`, are cross-checked against the one-shot functions, and are on the external audit's list.
 - BLAKE3 derive-key is used for every derivation outside a handshake or ratchet (invite-seed derivations, `group_tag_key`, salts, tags); HKDF-SHA-256 inside them.
-- **Versioning.** Containers (link frame, bundle, symbol payload, cell) start with a 1-byte `ver`, which fixes both layout and suite. Objects that carry keys or signatures (manifest, prekey record, invite, invite bundle, presence record, group operation) start with `suite_id` (`0x01` = the table above) followed by a 1-byte format version.
+- **Versioning.** Containers (link frame, bundle, symbol payload, cell) start with a 1-byte `ver`, which fixes both layout and suite. Objects that carry keys or signatures (manifest, prekey record, invite, invite bundle, presence record, group operation) start with `suite_id` (`0x02` = the table above, since M4c; `0x01` is retired and accepted nowhere, `docs/spec/M4c-crypto.md` D4) followed by a 1-byte format version.
 - All secret types implement `Zeroize` + `ZeroizeOnDrop`, are not `Clone`/`Debug`, and comparisons use `subtle`.
 - No custom primitives. No `unsafe` in `hp-crypto`, `hp-session`, `hp-wire`.
 
@@ -248,7 +248,7 @@ invite_onion_key  = Ed25519 key from KDF(seed, "onion") onion service the invite
 bundle_key        = KDF(seed, "bundle")     seals the invite bundle
 ```
 
-When the invite is created the inviter builds an **invite bundle**, about 4.5 KB, sealed with `bundle_key`: AIK public keys (so the invitee can check them against `account_id`), the inviting device's DIK public key, a fresh X-Wing **invite prekey** used only for this invite, display name, and the inviter's current mailbox tags if it has mailboxes. No signature is included: the seal under `bundle_key` authenticates it to exactly the degree the link itself is trusted, and the safety code covers a tampered link. The inviter then caches the bundle in every place available:
+When the invite is created the inviter builds an **invite bundle**, about 7.2 KB (M4c), sealed with `bundle_key`: AIK public keys (so the invitee can check them against `account_id`), the inviting device's DIK public key, a fresh XWH **invite prekey** used only for this invite, display name, and the inviter's current mailbox tags if it has mailboxes. No signature is included: the seal under `bundle_key` authenticates it to exactly the degree the link itself is trusted, and the safety code covers a tampered link. The inviter then caches the bundle in every place available:
 
 1. on each of its anchors, together with a **hold reservation** for `invite_tag` (§7.4);
 2. on its mailboxes, if it has contacts already;
@@ -281,7 +281,7 @@ Reasons for the reusable column: a reusable link may be public, so anyone holdin
 2. **Mutual-contact proof.** Each account has an `intro_key` shared with its contacts. A requester attaches 48 tokens of 16 B: `BLAKE3-keyed(intro_key_C, "intro" ‖ requester_id ‖ inviter_id)[..16]` for each of its contacts C that permits this (random subset if more than 48, random padding if fewer, shuffled). The inviter computes the same value for each of its own contacts and matches. A match proves the requester is a contact of that mutual contact; tokens for non-mutual contacts are indistinguishable from padding. A stranger cannot produce a match, so the *Known* lane cannot be flooded from outside the inviter's extended circle. This is on by default (owner decision); each user can turn off "let my contacts show me as a mutual contact".
 3. **Optional access word.** A short word set per link and shared separately. The request carries `BLAKE3-keyed(KDF(seed, word), requester_id)`; a match puts the request in *Known*.
 4. **Escalating memory-hard work.** A request carries a cheap 12-bit BLAKE3 postage (so verifiers can discard garbage for almost nothing) and an Argon2id puzzle (64 MiB per evaluation, which narrows the advantage of desktops and GPUs over phones) of level `w`: on average 2^w evaluations, about 1 s on a phone's fast core at the base level `w = 5` (measured 0.93 s; 1.7 s on its slow cores). Storage that is full evicts the lowest `w` first, then the oldest. A requester whose request has not been acknowledged within 6 hours re-sends it with `w + 1`, up to `w = 12` (about 2 minutes on a fast core). A flood therefore has to outspend every patient genuine requester, in every slot, for as long as it lasts.
-5. **Large inbox on the device, small one at relays.** The inviter's device keeps up to 5000 requests per link (about 25 MB) in *Others*; relays hold a separate 128 KB per reserved invite tag (§7.4). Whenever the inviter's device is reachable it drains the relays, so a relay queue can only be saturated while the inviter is offline, and evicted requests are re-sent by their senders (item 4).
+5. **Large inbox on the device, small one at relays.** The inviter's device keeps up to 5000 requests per link (about 25 MB) in *Others*; relays hold a separate 232 KB per reserved invite tag (§7.4; 18 contact requests of 24 bundles, M4c D7). Whenever the inviter's device is reachable it drains the relays, so a relay queue can only be saturated while the inviter is offline, and evicted requests are re-sent by their senders (item 4).
 6. **Flood detection, per link.** When the *Others* requests of the last 24 hours exceed `max(20, 5 × the mean daily count of the previous 6 days)`, the link goes into protected mode: the cached bundle is republished with `min_work` raised by 3 (8× the cost), and the UI offers "Revoke this link". Protected mode ends after 72 consecutive hours below half the trigger (`docs/ALGORITHMS.md` §14). Because users can keep one link per place they shared it, the affected link also shows where the abuse comes from.
 7. **Names from unknown requesters.** In *Others*, the display name is hidden by default and shown as "Unknown · AB12" (4 characters from `account_id`) with a generated pattern avatar; one tap reveals it. All display names, everywhere, are NFKC-normalised, single-line, stripped of control, bidirectional-override and zero-width characters. If a requester's name has the same Unicode confusable skeleton (UTS #39) as the inviter's own name or an existing contact's name, the request is labelled "Same name as your contact … — this is a different account". Avatars and first messages of any requester are not fetched or shown before acceptance. Notifications never contain a name from the *Others* lane.
 
@@ -882,6 +882,7 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `CIRCUIT_HOPS` / lifetime | 3 / 10 min | `MIX_DELAY_MEAN_PER_HOP` | 0.5 s |
 | `COVER_RATE` | 0.5 cells/s | `GUARD_LIFETIME` | 30 d |
 | `SPK_ROTATION` | 7 d | `SENDER_KEY_ROTATION` | 7 d or 1000 msgs |
+| `HQC_REKEY_EPOCHS` | 30: every 30th Braid epoch also carries an HQC rekey (M4c D6) | | |
 | `MAX_SKIPPED_KEYS` | 2000 | `GROUP_MAX_MEMBERS` | 250 |
 | `PRM_SYMBOL_SMALL` / `_LARGE` | 320 B / 960 B | `PRM_REDUNDANCY_L1` / `_L2` | 1.0 / 0.3 |
 | `PRM_STRANGER_CAP` | 256 KB per message | `PRM_PROMOTE_HORIZON` | 10 min |
@@ -889,7 +890,7 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `INVITE_LIFETIME` | 7 d | `ANCHOR_HOLD_QUOTA` | 256 KB per client |
 | `REUSABLE_PREKEY_ROTATION` | 7 d (+7 d grace) | `REQUEST_INBOX_MAX` | 5000 per link on device |
 | `REQUEST_WORK_BASE` / `_MAX` | w = 5 / 12, Argon2id 64 MiB, plus 12-bit postage | `REQUEST_RETRY_ESCALATE` | 6 h, w + 1 |
-| `INVITE_TAG_QUOTA` | 128 KB per reserved tag | `INTRO_TOKENS` | 48 × 16 B |
+| `INVITE_TAG_QUOTA` | 232 KiB per reserved tag (M4c D7; was 128 KB) | `INTRO_TOKENS` | 48 × 16 B |
 | `FLOOD_THRESHOLD` | 20 / 24 h or 5× weekly mean | `PROTECTED_MODE` | `min_work` + 3, ends after 72 quiet h |
 | `KEY_ROTATION_BATCH` | 1 h | `GROUP_LINK_JOINS_PER_HOUR` | 10 |
 | `GROUP_NAME_MAX` / `GROUP_DESC_MAX` | 64 B / 512 B | `GROUP_LINK_APPROVAL` default | required |

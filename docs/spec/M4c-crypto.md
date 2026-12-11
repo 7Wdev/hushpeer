@@ -85,6 +85,8 @@ HLink (§7.1) is unchanged. So are group per-message signatures (§10.3) and eve
    - `KDF_OK_HQC`;
    - the `SessionState` additions, version `0x02`.
 7. **Sizes** for `consts.rs` and `params.rs`: S7 §9.6's lists, plus `INVITE_TAG_QUOTA = 232 * KIB` (Q2). The HLD §17 row changes from 128 KB to 232 KB in the same commit.
+   - **`INVITE_BUNDLE_MAX` (M4 §8) becomes 7 200 B, was 6 144** (stand-in, 2026-12-11, step 3; provisional, for the owner and orch to confirm). The 7 185 B sealed bundle no longer fits 6 144. 7 200 = 8 × 900 B, so the joiner's `⌈INVITE_BUNDLE_MAX / 900⌉` DHT pieces are exactly D7's 8, with no extra lookups. The recovery backup (M4 §15, "Blob") shares the cap. It is not padded, so a backup now holds about 210 account ids instead of about 180, and small backups stay as small as before.
+   - Every `suite_id` byte is `0x02`, including on objects whose layout did not change: invite link and QR payload, presence record, request body, address key set, vault blob and vault file (D4 as clarified: no `0x01` object of any type). Their golden vectors differ from M1's in byte 0 only. Containers (`ver`) and every net and route message are unchanged.
 
 ---
 
@@ -158,7 +160,7 @@ M4c includes a constant-time review of its signing path (S7 §1), recorded in `d
 
 | Step | Work | Done when |
 |---|---|---|
-| 1 | `hp-hqc`: the port, level 1, safe multiply, the constant-time patch on the v5.1.0 sampler | all 100 official v5.1.0 KATs pass; `parsing.c` public-key check confirmed; the constant-time review note written |
+| 1 | `hp-hqc`: the port, level 1, safe multiply, the constant-time patch on the v5.1.0 sampler | all 100 official v5.1.0 KATs pass; v5.1.0's `parsing.c` has no public-key check (confirmed); Hushpeer's padding rule is in `hp-crypto`; the constant-time review note written |
 | 2 | `hp-crypto`: XWH, SLH-DSA, the triple signature, `KDF_OK_HQC`, labels, params | XWH vectors from fixed inputs; a tampered `ct_xw`, `ct_hqc` or `pk_hqc` each changes `ss`; SLH-DSA ACVP vectors (SHA2-128s); the triple-signature tests of S7 §9.5 |
 | 3 | `hp-wire`: suite `0x02` layouts, the version bump, consts, golden vectors | a round-trip test for every changed type; its fuzz target added |
 | 4 | `hp-identity`: AIK, `account_id`, manifest, prekey record, invite prekey and bundle, contact request | M1a §13 vectors regenerated (the "yes" rows of S7 §9.7); phrase restore gives the same new `account_id` |

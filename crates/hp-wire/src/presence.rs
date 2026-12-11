@@ -4,7 +4,7 @@
 use crate::codec::{Reader, Writer};
 use crate::consts::{
     AEAD_TAG_LEN, ENDPOINT_LEN, OBJECT_FMT_V1, PRESENCE_ANCHOR_LEN, PRESENCE_MAX_IPV6,
-    PRESENCE_PLAIN_LEN, PRESENCE_SEALED_LEN, SUITE_V1, XNONCE_LEN, ANCHORS_MAX,
+    PRESENCE_PLAIN_LEN, PRESENCE_SEALED_LEN, SUITE_V2, XNONCE_LEN, ANCHORS_MAX,
 };
 use crate::endpoint::Endpoint;
 use crate::error::{ErrorKind, Field, Result, WireError};
@@ -228,7 +228,7 @@ pub struct PresenceSealed {
 
 impl PresenceSealed {
     /// The AEAD's associated data: `suite_id ‖ fmt`.
-    pub const AAD: [u8; 2] = [SUITE_V1, OBJECT_FMT_V1];
+    pub const AAD: [u8; 2] = [SUITE_V2, OBJECT_FMT_V1];
 
     pub fn encode(&self) -> [u8; PRESENCE_SEALED_LEN] {
         let mut out = [0u8; PRESENCE_SEALED_LEN];
@@ -241,7 +241,7 @@ impl PresenceSealed {
 
     pub fn decode(input: &[u8]) -> Result<Self> {
         let mut r = Reader::new(input);
-        if r.u8()? != SUITE_V1 {
+        if r.u8()? != SUITE_V2 {
             return Err(WireError::new(ErrorKind::UnknownSuite, 0));
         }
         if r.u8()? != OBJECT_FMT_V1 {

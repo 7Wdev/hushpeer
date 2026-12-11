@@ -1,16 +1,17 @@
-//! Device manifest (HLD §5.1; spec §6.5) and prekey record (spec §6.6). Structure only: the
+//! Device manifest (HLD §5.1; spec §6.5) and prekey record (spec §6.6), suite `0x02` (M4c: the
+//! AIK's triple key and signature, an XWH signed prekey; S7 §9.3, §9.5). Structure only: the
 //! `account_id` hash and the signatures are checked by `hp-identity` (M1).
 
 use crate::codec::{Reader, Writer};
 use crate::consts::{
-    ACCOUNT_ID_LEN, DEVICE_ID_LEN, HYBRID_PUBLIC_KEY_LEN, HYBRID_SIGNATURE_LEN,
-    MANIFEST_DEVICE_ENTRY_LEN, MANIFEST_MAX_DEVICES, MANIFEST_MAX_REVOKED, OBJECT_FMT_V1,
-    PREKEY_RECORD_LEN, SUITE_V1, XWING_PUBLIC_KEY_LEN,
+    ACCOUNT_ID_LEN, AIK_PUBLIC_KEY_LEN, AIK_SIGNATURE_LEN, DEVICE_ID_LEN, HYBRID_PUBLIC_KEY_LEN,
+    HYBRID_SIGNATURE_LEN, MANIFEST_DEVICE_ENTRY_LEN, MANIFEST_MAX_DEVICES, MANIFEST_MAX_REVOKED,
+    OBJECT_FMT_V1, PREKEY_RECORD_LEN, SUITE_V2, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use crate::error::{ErrorKind, Field, Result, WireError};
 
 fn header(r: &mut Reader<'_>) -> Result<()> {
-    if r.u8()? != SUITE_V1 {
+    if r.u8()? != SUITE_V2 {
         return Err(WireError::new(ErrorKind::UnknownSuite, 0));
     }
     if r.u8()? != OBJECT_FMT_V1 {
@@ -42,17 +43,18 @@ pub struct DeviceEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub account_id: [u8; ACCOUNT_ID_LEN],
-    pub aik_pub: Box<[u8; HYBRID_PUBLIC_KEY_LEN]>,
+    /// The AIK's three keys: Ed25519 ‖ ML-DSA-65 ‖ SLH-DSA-SHA2-128s.
+    pub aik_pub: Box<[u8; AIK_PUBLIC_KEY_LEN]>,
     pub version: u64,
     /// 1..=8 entries, strictly ascending by `device_id`.
     pub devices: Vec<DeviceEntry>,
     /// 0..=32 entries, strictly ascending, disjoint from `devices`.
     pub revoked: Vec<[u8; DEVICE_ID_LEN]>,
-    /// AIK hybrid signature over all preceding bytes.
-    pub sig_aik: Box<[u8; HYBRID_SIGNATURE_LEN]>,
+    /// AIK triple signature over all preceding bytes.
+    pub sig_aik: Box<[u8; AIK_SIGNATURE_LEN]>,
 }
 
-const DEVICES_OFFSET: usize = 2 + ACCOUNT_ID_LEN + HYBRID_PUBLIC_KEY_LEN + 8;
+const DEVICES_OFFSET: usize = 2 + ACCOUNT_ID_LEN + AIK_PUBLIC_KEY_LEN + 8;
 
 impl Manifest {
     /// Length of the encoding.
@@ -62,12 +64,12 @@ impl Manifest {
             + self.devices.len() * MANIFEST_DEVICE_ENTRY_LEN
             + 1
             + self.revoked.len() * DEVICE_ID_LEN
-            + HYBRID_SIGNATURE_LEN
+            + AIK_SIGNATURE_LEN
     }
 
     /// Length of the prefix covered by `sig_aik`.
     pub fn signed_len(&self) -> usize {
-        self.encoded_len() - HYBRID_SIGNATURE_LEN
+        self.encoded_len() - AIK_SIGNATURE_LEN
     }
 
     fn validate(&self) -> Result<()> {
@@ -95,7 +97,7 @@ impl Manifest {
         self.validate()?;
         let mut out = vec![0u8; self.encoded_len()];
         let mut w = Writer::new(&mut out);
-        w.u8(SUITE_V1)?;
+        w.u8(SUITE_V2)?;
         w.u8(OBJECT_FMT_V1)?;
         w.bytes(&self.account_id)?;
         w.bytes(&self.aik_pub[..])?;
@@ -120,7 +122,7 @@ impl Manifest {
         let mut r = Reader::new(input);
         header(&mut r)?;
         let account_id = *r.array::<ACCOUNT_ID_LEN>()?;
-        let aik_pub = boxed::<HYBRID_PUBLIC_KEY_LEN>(&mut r)?;
+        let aik_pub = boxed::<AIK_PUBLIC_KEY_LEN>(&mut r)?;
         let v_at = r.offset();
         let version = r.u64()?;
         if version == 0 {
@@ -177,7 +179,7 @@ impl Manifest {
             }
             revoked.push(id);
         }
-        let sig_aik = boxed::<HYBRID_SIGNATURE_LEN>(&mut r)?;
+        let sig_aik = boxed::<AIK_SIGNATURE_LEN>(&mut r)?;
         r.finish()?;
         Ok(Self { account_id, aik_pub, version, devices, revoked, sig_aik })
     }
@@ -199,14 +201,15 @@ fn check_ids<'a>(ids: impl Iterator<Item = &'a [u8; DEVICE_ID_LEN]>, field: Fiel
     Ok(())
 }
 
-/// Prekey record (spec §6.6), 4619 bytes.
+/// Prekey record (spec §6.6; M4c S7 §9.3), 6 860 bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrekeyRecord {
     pub device_id: [u8; DEVICE_ID_LEN],
     pub spk_id: u32,
     /// Unix seconds.
     pub created_at: u64,
-    pub spk_pub: Box<[u8; XWING_PUBLIC_KEY_LEN]>,
+    /// XWH public key (X-Wing ‖ HQC-1).
+    pub spk_pub: Box<[u8; XWH_PUBLIC_KEY_LEN]>,
     /// DSK hybrid signature over bytes `0..PrekeyRecord::SIGNED_LEN`.
     pub sig_dsk: Box<[u8; HYBRID_SIGNATURE_LEN]>,
 }
@@ -223,7 +226,7 @@ impl PrekeyRecord {
 
     fn encode_into(&self, out: &mut [u8]) -> Result<()> {
         let mut w = Writer::new(out);
-        w.u8(SUITE_V1)?;
+        w.u8(SUITE_V2)?;
         w.u8(OBJECT_FMT_V1)?;
         w.bytes(&self.device_id)?;
         w.u32(self.spk_id)?;
@@ -239,7 +242,7 @@ impl PrekeyRecord {
         let device_id = *r.array::<DEVICE_ID_LEN>()?;
         let spk_id = r.u32()?;
         let created_at = r.u64()?;
-        let spk_pub = boxed::<XWING_PUBLIC_KEY_LEN>(&mut r)?;
+        let spk_pub = boxed::<XWH_PUBLIC_KEY_LEN>(&mut r)?;
         let sig_dsk = boxed::<HYBRID_SIGNATURE_LEN>(&mut r)?;
         r.finish()?;
         Ok(Self { device_id, spk_id, created_at, spk_pub, sig_dsk })

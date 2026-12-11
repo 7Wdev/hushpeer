@@ -6,7 +6,7 @@ use crate::base64url;
 use crate::codec::{Reader, Writer};
 use crate::consts::{
     ACCOUNT_ID_LEN, BLE_SERVICE_DATA_LEN, ENDPOINT_LEN, INVITE_LINK_PREFIX, INVITE_MAX_HINTS,
-    INVITE_MAX_NODES, INVITE_SEED_LEN, OBJECT_FMT_V1, SUITE_V1,
+    INVITE_MAX_NODES, INVITE_SEED_LEN, OBJECT_FMT_V1, SUITE_V2,
 };
 use crate::endpoint::Endpoint;
 use crate::error::{ErrorKind, Field, Result, WireError};
@@ -111,7 +111,7 @@ impl Invite {
         self.validate(allow_hints)?;
         let mut out = vec![0u8; self.encoded_len()];
         let mut w = Writer::new(&mut out);
-        w.u8(SUITE_V1)?;
+        w.u8(SUITE_V2)?;
         w.u8(OBJECT_FMT_V1)?;
         w.u8(self.kind as u8)?;
         w.bytes(&self.account_id)?;
@@ -143,7 +143,7 @@ impl Invite {
 
     fn decode_payload_inner(input: &[u8], allow_hints: bool) -> Result<Self> {
         let mut r = Reader::new(input);
-        if r.u8()? != SUITE_V1 {
+        if r.u8()? != SUITE_V2 {
             return Err(WireError::new(ErrorKind::UnknownSuite, 0));
         }
         if r.u8()? != OBJECT_FMT_V1 {

@@ -179,6 +179,9 @@ pub const COVER_RATE: (u32, u32) = (1, 2);
 pub const GUARD_LIFETIME: Duration = secs(30 * DAY);
 /// Signed prekey rotation (HLD §5.1).
 pub const SPK_ROTATION: Duration = secs(7 * DAY);
+/// Every this many epochs the ML-KEM Braid also carries an HQC rekey: epoch `e` is a rekey
+/// epoch iff `e % HQC_REKEY_EPOCHS == 0` (HLD §6.2; M4c spec D6, S7 §9.4).
+pub const HQC_REKEY_EPOCHS: u64 = 30;
 /// Group sender key rotation by time (HLD §10.2).
 pub const SENDER_KEY_ROTATION: Duration = secs(7 * DAY);
 /// Group sender key rotation by message count (HLD §10.2).
@@ -225,8 +228,9 @@ pub const REQUEST_WORK_POSTAGE_BITS: u8 = 12;
 pub const REQUEST_RETRY_ESCALATE: Duration = secs(6 * HOUR);
 /// Work level increase per re-send (HLD §5.3).
 pub const REQUEST_RETRY_ESCALATE_STEP: u8 = 1;
-/// Request quota per reserved invite tag (HLD §7.4).
-pub const INVITE_TAG_QUOTA: u64 = 128 * KIB;
+/// Request quota per reserved invite tag (HLD §7.4). 232 KiB since M4c (spec D7, owner Q2): a
+/// tag still holds 18 contact requests of 24 bundles each.
+pub const INVITE_TAG_QUOTA: u64 = 232 * KIB;
 /// Mutual-contact tokens per request (HLD §5.3).
 pub const INTRO_TOKENS: u32 = 48;
 /// Length of one mutual-contact token (HLD §5.3).
@@ -416,8 +420,10 @@ pub const DISPLAY_NAME_MAX: usize = 64;
 // Layout (spec §6). Versions and sizes of the M0 wire types.
 // ---------------------------------------------------------------------------------------------
 
-/// `suite_id` of the cryptographic suite of HLD §4.
-pub const SUITE_V1: u8 = 0x01;
+/// `suite_id` of the cryptographic suite of HLD §4: `0x02` since M4c (spec D4): XWH prekeys, the
+/// AIK triple signature, the Braid's HQC rekey. Every object carries it; suite `0x01` is retired,
+/// and no object of any type is made or accepted with it.
+pub const SUITE_V2: u8 = 0x02;
 /// Format version of every key-carrying object in M0.
 pub const OBJECT_FMT_V1: u8 = 0x01;
 /// `ver` of the link frame (spec §6.1).
@@ -462,18 +468,36 @@ pub const SYMBOL_USED_LEN: usize = 1 + OBJECT_ID_LEN + 4 + PRM_SYMBOL_SMALL + SY
 pub const ACCOUNT_ID_LEN: usize = 32;
 /// Device id length (HLD §5.1).
 pub const DEVICE_ID_LEN: usize = 16;
-/// Hybrid verifying key length: Ed25519 (32) ‖ ML-DSA-65 (1952).
+/// Hybrid verifying key length: Ed25519 (32) ‖ ML-DSA-65 (1952). The DSK's.
 pub const HYBRID_PUBLIC_KEY_LEN: usize = 1984;
-/// Hybrid signature length: Ed25519 (64) ‖ ML-DSA-65 (3309).
+/// Hybrid signature length: Ed25519 (64) ‖ ML-DSA-65 (3309). The DSK's.
 pub const HYBRID_SIGNATURE_LEN: usize = 3373;
+/// AIK public key length (M4c D5): Ed25519 (32) ‖ ML-DSA-65 (1952) ‖ SLH-DSA-SHA2-128s (32).
+pub const AIK_PUBLIC_KEY_LEN: usize = 2016;
+/// AIK triple signature length (M4c D2): Ed25519 (64) ‖ ML-DSA-65 (3309) ‖ SLH-DSA (7856).
+pub const AIK_SIGNATURE_LEN: usize = 11_229;
 /// X-Wing public key length.
 pub const XWING_PUBLIC_KEY_LEN: usize = 1216;
+/// X-Wing ciphertext length.
+pub const XWING_CIPHERTEXT_LEN: usize = 1120;
+/// XWH public key length (M4c D1): X-Wing (1216) ‖ HQC-1 (2241).
+pub const XWH_PUBLIC_KEY_LEN: usize = 3457;
+/// XWH ciphertext length (M4c D1): X-Wing (1120) ‖ HQC-1 (4433).
+pub const XWH_CIPHERTEXT_LEN: usize = 5553;
 /// One device entry of the manifest: `device_id ‖ dsk_pub ‖ dik_pub ‖ added_at`.
 pub const MANIFEST_DEVICE_ENTRY_LEN: usize =
     DEVICE_ID_LEN + HYBRID_PUBLIC_KEY_LEN + XWING_PUBLIC_KEY_LEN + 8;
-/// Prekey record length.
+/// Prekey record length: an XWH `spk_pub`, a DSK signature (M4c, S7 §9.3).
 pub const PREKEY_RECORD_LEN: usize =
-    2 + DEVICE_ID_LEN + 4 + 8 + XWING_PUBLIC_KEY_LEN + HYBRID_SIGNATURE_LEN;
+    2 + DEVICE_ID_LEN + 4 + 8 + XWH_PUBLIC_KEY_LEN + HYBRID_SIGNATURE_LEN;
+/// Fixed part of a manifest: everything but the device entries and the revoked ids.
+pub const MANIFEST_FIXED_LEN: usize = 2 + ACCOUNT_ID_LEN + AIK_PUBLIC_KEY_LEN + 8 + 1 + 1 + AIK_SIGNATURE_LEN;
+/// Manifest with one device and nothing revoked (M4c, S7 §9.5).
+pub const MANIFEST_MIN_LEN: usize = MANIFEST_FIXED_LEN + MANIFEST_DEVICE_ENTRY_LEN;
+/// Manifest with 8 devices and 32 revoked.
+pub const MANIFEST_MAX_LEN: usize = MANIFEST_FIXED_LEN
+    + MANIFEST_MAX_DEVICES as usize * MANIFEST_DEVICE_ENTRY_LEN
+    + MANIFEST_MAX_REVOKED as usize * DEVICE_ID_LEN;
 
 /// Invite seed length (HLD §5.3).
 pub const INVITE_SEED_LEN: usize = 32;
@@ -506,8 +530,9 @@ pub const RELAY_ANNOUNCE: Duration = secs(20 * MIN);
 pub const NET_VERSION: u8 = 2;
 /// M4 §8: tags per `Register` / `Registered` / `Unregister` message.
 pub const REGISTER_MAX: u32 = 20;
-/// M4 §8: largest sealed invite bundle carried by `CacheBundle` / `BundleReply`.
-pub const INVITE_BUNDLE_MAX: usize = 6_144;
+/// M4 §8: largest sealed invite bundle carried by `CacheBundle` / `BundleReply`. 7 200 since M4c
+/// (was 6 144): eight 900 B DHT pieces (spec D7), room for the 7 185 B sealed bundle.
+pub const INVITE_BUNDLE_MAX: usize = 7_200;
 /// M4 §4.5: the punch request's plaintext, fixed size: `n` u8 ‖ 3 × candidate `Endpoint`
 /// (unused ones zero) ‖ the initiator's `node_key` 32 ‖ nonce 16 ‖ timestamp u64.
 pub const PUNCH_PLAIN_LEN: usize = 1 + 3 * ENDPOINT_LEN + 32 + 16 + 8;
@@ -516,9 +541,9 @@ pub const PUNCH_SEALED_LEN: usize = XNONCE_LEN + PUNCH_PLAIN_LEN + AEAD_TAG_LEN;
 
 /// Mailbox slots per epoch row of an invite bundle (`MAILBOXES_MAX`).
 pub const INVITE_MBOX_SLOTS: usize = MAILBOXES_MAX as usize;
-/// Invite bundle plaintext (M1a spec §6.3).
-pub const INVITE_BUNDLE_LEN: usize = 2 + 1 + ACCOUNT_ID_LEN + HYBRID_PUBLIC_KEY_LEN + DEVICE_ID_LEN
-    + XWING_PUBLIC_KEY_LEN + 4 + 8 + XWING_PUBLIC_KEY_LEN + 1 + 1 + DISPLAY_NAME_MAX + 1 + 4
+/// Invite bundle plaintext (M1a spec §6.3; M4c: the AIK key, an XWH prekey).
+pub const INVITE_BUNDLE_LEN: usize = 2 + 1 + ACCOUNT_ID_LEN + AIK_PUBLIC_KEY_LEN + DEVICE_ID_LEN
+    + XWING_PUBLIC_KEY_LEN + 4 + 8 + XWH_PUBLIC_KEY_LEN + 1 + 1 + DISPLAY_NAME_MAX + 1 + 4
     + INVITE_MBOX_EPOCHS * INVITE_MBOX_SLOTS * TAG_LEN;
 /// Sealed invite bundle: header ‖ nonce ‖ ciphertext ‖ tag.
 pub const INVITE_BUNDLE_SEALED_LEN: usize = 2 + XNONCE_LEN + INVITE_BUNDLE_LEN + AEAD_TAG_LEN;
@@ -543,10 +568,12 @@ pub const ENVELOPE_LEN: usize = BUNDLE_PAYLOAD_LEN;
 pub const RATCHET_HEADER_LEN: usize = 60;
 /// Ratchet body plaintext `P` (M1b §5.7, C1).
 pub const RATCHET_BODY_LEN: usize = 306;
-/// Contact-mode setup message (M1b §3.3).
-pub const SETUP_CONTACT_LEN: usize = 2751;
-/// Invite-mode setup message (M1b §3.3, C2).
-pub const SETUP_INVITE_LEN: usize = 4847;
+/// Contact-mode setup message (M1b §3.3; M4c: XWH `ct_s`, S7 §9.3).
+pub const SETUP_CONTACT_LEN: usize = 7184;
+/// Invite-mode setup message (M1b §3.3, C2; M4c).
+pub const SETUP_INVITE_LEN: usize = 9280;
+/// A contact request: its header and an invite-mode setup message (M4c: 24 fragments).
+pub const CONTACT_REQUEST_LEN: usize = CONTACT_REQUEST_HEADER_LEN + SETUP_INVITE_LEN;
 
 #[cfg(test)]
 mod tests {
@@ -561,11 +588,29 @@ mod tests {
         assert_eq!(BUNDLE_PAYLOAD_OFFSET, 8 + BUNDLE_ID_LEN + POSTAGE_NONCE_LEN + TAG_SLOTS * TAG_LEN);
         assert_eq!(SYMBOL_USED_LEN, 353);
         assert_eq!(MANIFEST_DEVICE_ENTRY_LEN, 3224);
-        assert_eq!(PREKEY_RECORD_LEN, 4619);
+        // M4c sizes, S7 §9.6
+        assert_eq!(PREKEY_RECORD_LEN, 6860);
         assert_eq!(PRESENCE_SEALED_LEN, 554);
-        assert_eq!(INVITE_BUNDLE_LEN, 4870);
-        assert_eq!(INVITE_BUNDLE_SEALED_LEN, 4912);
+        assert_eq!(INVITE_BUNDLE_LEN, 7143);
+        assert_eq!(INVITE_BUNDLE_SEALED_LEN, 7185);
+        assert_eq!(MANIFEST_MIN_LEN, 16_513);
+        assert_eq!(MANIFEST_MAX_LEN, 39_593);
         assert_eq!(CONTACT_REQUEST_HEADER_LEN, 30);
+        assert_eq!(CONTACT_REQUEST_LEN, 9310);
+        assert_eq!(CONTACT_REQUEST_LEN.div_ceil(FRAGMENT_DATA_LEN), 24);
+        assert_eq!(SETUP_CONTACT_LEN.div_ceil(FRAGMENT_DATA_LEN), 19);
+        assert_eq!(PREKEY_RECORD_LEN.div_ceil(CONTENT_CHUNK_DATA_LEN), 19);
+        assert_eq!(MANIFEST_MIN_LEN.div_ceil(CONTENT_CHUNK_DATA_LEN), 45);
+        assert_eq!(INVITE_BUNDLE_SEALED_LEN.div_ceil(900), 8);
+        const { assert!(INVITE_BUNDLE_SEALED_LEN <= INVITE_BUNDLE_MAX) };
+        const { assert!(CONTACT_REQUEST_LEN - CONTACT_REQUEST_HEADER_LEN <= SETUP_MAX_LEN) };
+        assert_eq!(AIK_PUBLIC_KEY_LEN, HYBRID_PUBLIC_KEY_LEN + 32);
+        assert_eq!(AIK_SIGNATURE_LEN, HYBRID_SIGNATURE_LEN + 7856);
+        assert_eq!(XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN + 2241);
+        assert_eq!(XWH_CIPHERTEXT_LEN, XWING_CIPHERTEXT_LEN + 4433);
+        // 18 contact requests (24 bundles each, charged with the store's item overhead) per
+        // reserved invite tag (M4c D7, Q2)
+        assert_eq!(INVITE_TAG_QUOTA / (24 * (BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD)), 18);
         assert_eq!(REQUEST_BODY_LEN, 2 + ACCOUNT_ID_LEN + 1 + DISPLAY_NAME_MAX + 8 + 1 + 32 + 1 + INTRO_TOKENS as usize * INTRO_TOKEN_LEN + 3);
         assert_eq!(ADDRESS_KEY_SET_LEN, 2 + 8 + 8 + 32 + 32 + 1 + 32 + 1 + INVITE_MBOX_SLOTS * 32 + 2);
         assert_eq!(10 + RATCHET_HEADER_LEN + 16 + RATCHET_BODY_LEN + 16, ENVELOPE_LEN);

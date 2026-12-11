@@ -385,7 +385,7 @@ So that "the block survives phrase recovery" can be tested:
 | `RELAY_POW_BITS` | 11 (measured, then set) | new; Argon2id REQUEST profile |
 | `RELAY_ANNOUNCE` | 20 min | new |
 | `REGISTER_MAX` | 20 tags per message | new |
-| `INVITE_BUNDLE_MAX` | 6 144 B | new; the invite bundle is about 4.5 KB |
+| `INVITE_BUNDLE_MAX` | 6 144 B; **7 200 B since M4c** (8 DHT pieces; M4c spec §2 item 7) | new; the invite bundle is about 4.5 KB (7.2 KB since M4c) |
 | `NODE_CACHE` | 64 nodes | new |
 | `REFUSED_BATCH` / `REFUSED_MAX` | 200 ms / 60 ids | new |
 | `ANCHOR_HOLD_QUOTA`, `INVITE_TAG_QUOTA`, `ANCHOR_HOLD_MAX`, `RELAY_RATE_CAP*`, `RELAY_DAILY_CAP*` | as HLD §17 | existing |
@@ -766,7 +766,7 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
   - `a_revoked_invite_is_dropped_at_the_anchor`: after revocation, B gets no bundle within 40 s.
 - **Single-use bundles on the DHT** (`hp-net::invitedht`):
   - The sealed bundle is cut into pieces of at most `INVITE_DHT_PIECE` = 900 B (HLD §5.3). Each piece is a BEP-44 mutable item under `invite_dht_key` (new `hp_crypto::Ed25519SigningKey`, from `derive_key(INVITE_DHT, seed)`), salt `"0"`, `"1"`, …, `seq` 1, with no header.
-  - The joiner gets all `⌈INVITE_BUNDLE_MAX / 900⌉` = 7 salts at once and joins the pieces up to the first missing one; the bundle's AEAD decides whether they belong together.
+  - The joiner gets all `⌈INVITE_BUNDLE_MAX / 900⌉` = 7 salts (8 since M4c) at once and joins the pieces up to the first missing one; the bundle's AEAD decides whether they belong together.
   - **Republishing:** the inviter republishes every `PRESENCE_REPUBLISH` (45 min) while online, a reuse of an existing constant (HLD §5.3 says only "re-published while online"; items lapse about 2 h after the inviter goes away).
   - **Tests:** the unit test checks the items against `n0_mainline`'s own signer (identical signatures and targets). The `DhtApi` gains `get_mutable_salted`, and the sim DHT keys items by (key, salt).
   - **Engine test:** with no relay anywhere and A offline, B fetched the bundle from the DHT in 1.8 s; contact through the knock 5.3 s after A came back.
@@ -845,7 +845,7 @@ Until now the engine answered `Command::Block` with "blocking end to end is M4".
 
 **Built:**
 - **Keys and tag (`hp_identity::backup`):** `RecoveryKeys::derive(root_seed)` gives `backup_key` (M1a `ACCOUNT_BACKUP`) and `tag_key = derive_key(net/recovery-tag, root_seed)`; `recovery_tag(w) = keyed_hash(tag_key, w_be4)[..8]`, a two-step form of P2's `KDF(root_seed, LABEL ‖ w_be4)` so the root seed does not stay in memory. `week_of` counts weeks since the epoch starting on Mondays (*provisional:* P2 says "ISO week"; a running count does not wrap at the year). New labels `net/recovery-tag` and `net/recovery-backup`.
-- **Blob:** `version ‖ blocked ids ‖ own AKS ‖ contact ids` (u16 counts), sealed as `nonce ‖ ChaCha20-Poly1305(backup_key, nonce, label ‖ tag, ·)` and kept within `INVITE_BUNDLE_MAX` (6 144 B): blocked accounts first, then contacts while room is left (about 180 ids in all). Strict decoding (version, lengths, no trailing bytes). M4 restores the **blocklist** only; the AKS and contacts are carried for M5.
+- **Blob:** `version ‖ blocked ids ‖ own AKS ‖ contact ids` (u16 counts), sealed as `nonce ‖ ChaCha20-Poly1305(backup_key, nonce, label ‖ tag, ·)` and kept within `INVITE_BUNDLE_MAX` (6 144 B; 7 200 B since M4c): blocked accounts first, then contacts while room is left (about 180 ids in all; about 210 since M4c). Strict decoding (version, lengths, no trailing bytes). M4 restores the **blocklist** only; the AKS and contacts are carried for M5.
 - **Posting (device):** the engine derives the keys from the root seed once per start (needs user authentication on a real device: *for orch*, a production client may want the derived keys cached sealed instead), and posts the backup on this week's tag when the week changes and after every block, unblock or restore (`NetCmd::SetBackup`). The net node parks it at every anchor (and each new one): a `Register` of the tag with `hold_until_min` = now + 90 d and `REG_INVITE_BUNDLE_FOLLOWS`, then `CacheBundle`. A new week's tag drops the previous one (`DropBundle`, `Unregister`), so each anchor holds one copy per device. **No wire change:** both fields existed.
 - **Holding (anchor):** `Register` honours a requested hold only with `REG_INVITE_BUNDLE_FOLLOWS`, clamped to `[ANCHOR_HOLD_MAX, RECOVERY_BACKUP_HOLD]`; `CacheBundle` keeps that longer registered hold (others still get `ANCHOR_HOLD_MAX_RESERVED`). After the device leaves, the anchor announces `IH_held` for the tag, as for any served tag. `NetEvent::BackupCached` acknowledges a post (diagnostics).
 - **Restoring (new device):** after `RestoreAccount`, the engine adds the last 14 weeks' tags to its invite fetch (`FetchBundle` on every link, `IH_tag`/`IH_held` lookups) for up to 10 min (`RESTORE_SEARCH_MS`). A fetched bundle that opens under one of those tags is the backup: its blocklist is restored (`INSERT OR IGNORE`, and `Device::block` for each), `Event::BackupRestored { blocked }`, and the device posts its own backup afterwards. Anything else goes on as an invite bundle. It posts nothing while still looking.

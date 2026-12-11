@@ -84,16 +84,19 @@ fn invite_sizes() {
 
 #[test]
 fn golden_manifests() {
-    for (name, m, len) in [("manifest_min", manifest_min(), 8625), ("manifest_max", manifest_max(), 31705)] {
+    // suite 0x02 (M4c): 16 513 and 39 593 B
+    for (name, m, len) in [("manifest_min", manifest_min(), MANIFEST_MIN_LEN), ("manifest_max", manifest_max(), MANIFEST_MAX_LEN)] {
         let enc = m.encode().unwrap();
         assert_eq!(enc.len(), len);
-        assert_eq!(m.signed_len(), len - HYBRID_SIGNATURE_LEN);
+        assert_eq!(enc[..2], [0x02, 0x01]);
+        assert_eq!(m.signed_len(), len - AIK_SIGNATURE_LEN);
         let v = golden(name, &enc);
         assert_eq!(Manifest::decode(&v).unwrap(), m);
     }
     let p = prekey();
     let v = golden("prekey_record", &p.encode());
-    assert_eq!(v.len(), 4619);
+    assert_eq!(v.len(), 6860);
+    assert_eq!(v[..2], [0x02, 0x01]);
     assert_eq!(PrekeyRecord::decode(&v).unwrap(), p);
 }
 
@@ -121,7 +124,11 @@ fn generic_rejections(name: &str, good: &[u8], version_offsets: &[(usize, ErrorK
     long.push(0);
     assert!(decode(&long).is_err(), "{name}: trailing byte accepted");
     for &(off, k) in version_offsets {
-        for bad in [0x00u8, 0x02, 0xFF] {
+        // every value but the good one, including the retired suite 0x01 (M4c D4)
+        for bad in [0x00u8, 0x01, 0x02, 0xFF] {
+            if bad == good[off] {
+                continue;
+            }
             let mut b = good.to_vec();
             b[off] = bad;
             assert_eq!(kind(decode(&b)), k, "{name}: byte {off} = {bad:#04x}");
@@ -353,7 +360,7 @@ fn rejects_invites() {
 #[test]
 fn rejects_manifests() {
     let good = manifest_max().encode().unwrap();
-    let dc = 2 + 32 + 1984 + 8;
+    let dc = 2 + 32 + AIK_PUBLIC_KEY_LEN + 8;
     let edit = |f: &dyn Fn(&mut Vec<u8>)| {
         let mut b = good.clone();
         f(&mut b);
@@ -411,7 +418,7 @@ fn rejects_manifests() {
 #[test]
 fn rejects_prekey_truncation() {
     let good = prekey().encode();
-    for cut in [1usize, 2, 18, 22, 30, 1246, 4618] {
+    for cut in [1usize, 2, 18, 22, 30, 30 + XWH_PUBLIC_KEY_LEN, PREKEY_RECORD_LEN - 1] {
         assert_eq!(kind(PrekeyRecord::decode(&good[..cut])), ErrorKind::Truncated, "cut {cut}");
     }
 }

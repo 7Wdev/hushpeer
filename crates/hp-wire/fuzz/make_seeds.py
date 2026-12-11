@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Seeds each hp-wire fuzz target's corpus from the checked-in golden vectors, so libFuzzer
-starts from valid inputs of the right size (a 1008-byte M frame or an 8.6 KB manifest is
+starts from valid inputs of the right size (a 1008-byte M frame or a 16.5 KB manifest is
 not reached from an empty corpus in 10 minutes). Run from this directory:
 
     python3 -I make_seeds.py

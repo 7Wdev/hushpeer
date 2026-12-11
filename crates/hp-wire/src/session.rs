@@ -4,7 +4,8 @@
 
 use crate::codec::{Reader, Writer};
 use crate::consts::{
-    CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, OBJECT_FMT_V1, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, RATCHET_HEADER_LEN, SUITE_V1,
+    CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, OBJECT_FMT_V1, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, RATCHET_HEADER_LEN, SUITE_V2,
+    XWH_CIPHERTEXT_LEN, XWING_CIPHERTEXT_LEN,
 };
 use crate::error::{ErrorKind, Field, Result, WireError};
 use crate::identity::SecretKey32;
@@ -32,19 +33,24 @@ impl SetupMode {
     }
     /// Length of the whole setup message.
     pub const fn total_len(self) -> usize {
-        7 + 32 + 1120 + 1120 + self.e_len() + ENVELOPE_LEN
+        E_OFFSET + self.e_len() + ENVELOPE_LEN
     }
 }
 
-/// Setup message (M1b §3.3): 2 751 B (contact) or 4 847 B (invite).
+/// Offset of `E` in a setup message.
+const E_OFFSET: usize = 7 + 32 + XWH_CIPHERTEXT_LEN + XWING_CIPHERTEXT_LEN;
+
+/// Setup message (M1b §3.3; M4c S7 §9.3): 7 184 B (contact) or 9 280 B (invite).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetupMessage {
     pub mode: SetupMode,
     /// `spk_id` (contact) or `prekey_id` (invite), ≥ 1.
     pub prekey_id: u32,
     pub ek_a: [u8; 32],
-    pub ct_s: Box<[u8; 1120]>,
-    pub ct_d: Box<[u8; 1120]>,
+    /// XWH ciphertext to the signed prekey or invite prekey.
+    pub ct_s: Box<[u8; XWH_CIPHERTEXT_LEN]>,
+    /// X-Wing ciphertext to the DIK.
+    pub ct_d: Box<[u8; XWING_CIPHERTEXT_LEN]>,
     /// Encrypted identity block, `mode.e_len()` bytes.
     pub e: Vec<u8>,
     /// Alice's first ratchet envelope.
@@ -57,11 +63,11 @@ impl SetupMessage {
             return Err(oor(Field::PrekeyId, 3));
         }
         if self.e.len() != self.mode.e_len() {
-            return Err(oor(Field::SetupLen, 2279));
+            return Err(oor(Field::SetupLen, E_OFFSET));
         }
         let mut out = vec![0u8; self.mode.total_len()];
         let mut w = Writer::new(&mut out);
-        w.u8(SUITE_V1)?;
+        w.u8(SUITE_V2)?;
         w.u8(OBJECT_FMT_V1)?;
         w.u8(self.mode as u8)?;
         w.u32(self.prekey_id)?;
@@ -76,7 +82,7 @@ impl SetupMessage {
 
     pub fn decode(input: &[u8]) -> Result<Self> {
         let mut r = Reader::new(input);
-        if r.u8()? != SUITE_V1 {
+        if r.u8()? != SUITE_V2 {
             return Err(WireError::new(ErrorKind::UnknownSuite, 0));
         }
         if r.u8()? != OBJECT_FMT_V1 {
@@ -95,8 +101,8 @@ impl SetupMessage {
             return Err(oor(Field::PrekeyId, 3));
         }
         let ek_a = *r.array::<32>()?;
-        let ct_s = Box::new(*r.array::<1120>()?);
-        let ct_d = Box::new(*r.array::<1120>()?);
+        let ct_s = Box::new(*r.array::<XWH_CIPHERTEXT_LEN>()?);
+        let ct_d = Box::new(*r.array::<XWING_CIPHERTEXT_LEN>()?);
         let e = r.bytes(mode.e_len())?.to_vec();
         let f = Box::new(*r.array::<ENVELOPE_LEN>()?);
         r.finish()?;

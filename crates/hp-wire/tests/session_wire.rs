@@ -29,11 +29,17 @@ fn content() -> ContentObject {
 
 #[test]
 fn setup_message_vectors_and_round_trip() {
-    for (mode, name, len) in [(SetupMode::Contact, "setup_contact", 2751), (SetupMode::Invite, "setup_invite", 4847)] {
+    // suite 0x02 (M4c, S7 §9.3): XWH ct_s
+    for (mode, name, len) in [(SetupMode::Contact, "setup_contact", SETUP_CONTACT_LEN), (SetupMode::Invite, "setup_invite", SETUP_INVITE_LEN)] {
         let s = setup(mode);
         let b = s.encode().unwrap();
         assert_eq!(b.len(), len);
         assert_eq!(b.len(), mode.total_len());
+        assert_eq!(b[..2], [0x02, 0x01]);
+        // the retired suite 0x01 is rejected (M4c D4)
+        let mut old = b.clone();
+        old[0] = 0x01;
+        assert_eq!(SetupMessage::decode(&old).unwrap_err().kind, ErrorKind::UnknownSuite);
         golden(name, &b);
         assert_eq!(SetupMessage::decode(&b).unwrap(), s);
         // trailing byte, truncation, unknown version, unknown mode

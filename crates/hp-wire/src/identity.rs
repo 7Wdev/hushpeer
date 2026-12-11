@@ -6,17 +6,17 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::codec::{Reader, Writer};
 use crate::consts::{
-    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, AEAD_TAG_LEN, CONTACT_REQUEST_HEADER_LEN, CONTACT_REQUEST_POSTAGE_OFFSET,
-    CONTACT_REQUEST_WORK_NONCE_OFFSET, DEVICE_ID_LEN, DISPLAY_NAME_MAX, HYBRID_PUBLIC_KEY_LEN, INTRO_TOKENS,
+    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, AEAD_TAG_LEN, AIK_PUBLIC_KEY_LEN, CONTACT_REQUEST_HEADER_LEN, CONTACT_REQUEST_POSTAGE_OFFSET,
+    CONTACT_REQUEST_WORK_NONCE_OFFSET, DEVICE_ID_LEN, DISPLAY_NAME_MAX, INTRO_TOKENS,
     INTRO_TOKEN_LEN, INVITE_BUNDLE_LEN, INVITE_BUNDLE_SEALED_LEN, INVITE_MBOX_EPOCHS, INVITE_MBOX_SLOTS,
-    OBJECT_FMT_V1, REQUEST_BODY_LEN, REQUEST_WORK_BASE, REQUEST_WORK_MAX, SETUP_MAX_LEN, SUITE_V1, TAG_LEN,
-    VAULT_BLOB_LEN, VAULT_BLOB_MAX, VAULT_SALT_LEN, XNONCE_LEN, XWING_PUBLIC_KEY_LEN,
+    OBJECT_FMT_V1, REQUEST_BODY_LEN, REQUEST_WORK_BASE, REQUEST_WORK_MAX, SETUP_MAX_LEN, SUITE_V2, TAG_LEN,
+    VAULT_BLOB_LEN, VAULT_BLOB_MAX, VAULT_SALT_LEN, XNONCE_LEN, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use crate::error::{ErrorKind, Field, Result, WireError};
 use crate::invite::InviteKind;
 
 fn header(r: &mut Reader<'_>) -> Result<()> {
-    if r.u8()? != SUITE_V1 {
+    if r.u8()? != SUITE_V2 {
         return Err(WireError::new(ErrorKind::UnknownSuite, 0));
     }
     if r.u8()? != OBJECT_FMT_V1 {
@@ -26,7 +26,7 @@ fn header(r: &mut Reader<'_>) -> Result<()> {
 }
 
 fn write_header(w: &mut Writer<'_>) -> Result<()> {
-    w.u8(SUITE_V1)?;
+    w.u8(SUITE_V2)?;
     w.u8(OBJECT_FMT_V1)
 }
 
@@ -94,19 +94,21 @@ impl core::fmt::Debug for SecretKey32 {
 /// Mailbox tags of an invite bundle: 8 epochs × 5 slots.
 pub type MailboxRows = [[[u8; TAG_LEN]; INVITE_MBOX_SLOTS]; INVITE_MBOX_EPOCHS];
 
-/// Invite bundle plaintext (M1a spec §6.3), 4 870 B.
+/// Invite bundle plaintext (M1a spec §6.3; M4c S7 §9.3), 7 143 B.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InviteBundle {
     pub kind: InviteKind,
     pub account_id: [u8; ACCOUNT_ID_LEN],
-    pub aik_pub: Box<[u8; HYBRID_PUBLIC_KEY_LEN]>,
+    /// The AIK's three keys.
+    pub aik_pub: Box<[u8; AIK_PUBLIC_KEY_LEN]>,
     pub device_id: [u8; DEVICE_ID_LEN],
     pub dik_pub: Box<[u8; XWING_PUBLIC_KEY_LEN]>,
     /// ≥ 1.
     pub prekey_id: u32,
     /// Unix seconds.
     pub prekey_created_at: u64,
-    pub prekey_pub: Box<[u8; XWING_PUBLIC_KEY_LEN]>,
+    /// XWH public key of the invite prekey.
+    pub prekey_pub: Box<[u8; XWH_PUBLIC_KEY_LEN]>,
     /// Single-use: 0; reusable: `REQUEST_WORK_BASE..=REQUEST_WORK_MAX`.
     pub min_work: u8,
     /// At most 64 bytes.
@@ -119,15 +121,24 @@ pub struct InviteBundle {
 }
 
 impl InviteBundle {
+    /// Offset of `prekey_id`.
+    pub const PREKEY_ID_OFFSET: usize = 3 + ACCOUNT_ID_LEN + AIK_PUBLIC_KEY_LEN + DEVICE_ID_LEN + XWING_PUBLIC_KEY_LEN;
+    /// Offset of `min_work`.
+    pub const MIN_WORK_OFFSET: usize = Self::PREKEY_ID_OFFSET + 4 + 8 + XWH_PUBLIC_KEY_LEN;
+    /// Offset of the display name's length byte.
+    pub const NAME_OFFSET: usize = Self::MIN_WORK_OFFSET + 1;
+    /// Offset of `mbox_count`.
+    pub const MBOX_OFFSET: usize = Self::NAME_OFFSET + 1 + DISPLAY_NAME_MAX;
+
     fn validate(&self) -> Result<()> {
         if self.prekey_id == 0 {
-            return Err(WireError::new(ErrorKind::OutOfRange(Field::PrekeyId), 3251));
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::PrekeyId), Self::PREKEY_ID_OFFSET));
         }
-        check_min_work(self.kind, self.min_work, 4479)?;
+        check_min_work(self.kind, self.min_work, Self::MIN_WORK_OFFSET)?;
         if self.name.len() > DISPLAY_NAME_MAX {
-            return Err(WireError::new(ErrorKind::OutOfRange(Field::Name), 4480));
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::Name), Self::NAME_OFFSET));
         }
-        check_mailboxes(self.mbox_count, self.mbox_first_epoch, &self.mbox_tags, 4545)
+        check_mailboxes(self.mbox_count, self.mbox_first_epoch, &self.mbox_tags, Self::MBOX_OFFSET)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -161,12 +172,12 @@ impl InviteBundle {
         header(&mut r)?;
         let kind = kind_from(r.u8()?, 2)?;
         let account_id = *r.array::<ACCOUNT_ID_LEN>()?;
-        let aik_pub = boxed::<HYBRID_PUBLIC_KEY_LEN>(&mut r)?;
+        let aik_pub = boxed::<AIK_PUBLIC_KEY_LEN>(&mut r)?;
         let device_id = *r.array::<DEVICE_ID_LEN>()?;
         let dik_pub = boxed::<XWING_PUBLIC_KEY_LEN>(&mut r)?;
         let prekey_id = r.u32()?;
         let prekey_created_at = r.u64()?;
-        let prekey_pub = boxed::<XWING_PUBLIC_KEY_LEN>(&mut r)?;
+        let prekey_pub = boxed::<XWH_PUBLIC_KEY_LEN>(&mut r)?;
         let min_work = r.u8()?;
         let name = read_name(&mut r)?;
         let mbox_count = r.u8()?;
@@ -224,7 +235,7 @@ fn check_mailboxes(count: u8, first_epoch: u32, rows: &MailboxRows, at: usize) -
     Ok(())
 }
 
-/// Sealed invite bundle (M1a spec §6.3), 4 912 B: `suite ‖ fmt ‖ nonce (24) ‖ ciphertext ‖ tag`.
+/// Sealed invite bundle (M1a spec §6.3; M4c), 7 185 B: `suite ‖ fmt ‖ nonce (24) ‖ ciphertext ‖ tag`.
 /// XChaCha20-Poly1305 under `bundle_key`, AAD = bytes `0..2`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InviteBundleSealed {
@@ -235,7 +246,7 @@ pub struct InviteBundleSealed {
 
 impl InviteBundleSealed {
     /// AAD of the seal.
-    pub const AAD: [u8; 2] = [SUITE_V1, OBJECT_FMT_V1];
+    pub const AAD: [u8; 2] = [SUITE_V2, OBJECT_FMT_V1];
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(INVITE_BUNDLE_SEALED_LEN);
@@ -572,7 +583,7 @@ pub struct VaultBlob {
 impl VaultBlob {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(VAULT_BLOB_LEN);
-        out.extend_from_slice(&[SUITE_V1, OBJECT_FMT_V1, self.kind as u8, self.slot as u8]);
+        out.extend_from_slice(&[SUITE_V2, OBJECT_FMT_V1, self.kind as u8, self.slot as u8]);
         out.extend_from_slice(&self.salt);
         out.extend_from_slice(&self.nonce);
         out.extend_from_slice(&self.sealed);
@@ -625,7 +636,7 @@ impl VaultFile {
             }
         }
         let mut out = Vec::with_capacity(6 + self.device_blob.len() + self.account_blob.len());
-        out.extend_from_slice(&[SUITE_V1, OBJECT_FMT_V1]);
+        out.extend_from_slice(&[SUITE_V2, OBJECT_FMT_V1]);
         out.extend_from_slice(&(self.device_blob.len() as u16).to_be_bytes());
         out.extend_from_slice(&self.device_blob);
         out.extend_from_slice(&(self.account_blob.len() as u16).to_be_bytes());

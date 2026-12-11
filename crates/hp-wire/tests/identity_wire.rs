@@ -78,12 +78,14 @@ fn golden_invite_bundles() {
     for (name, k, mb) in [("invite_bundle_single", InviteKind::SingleUse, false), ("invite_bundle_reusable", InviteKind::Reusable, true)] {
         let b = bundle(k, mb);
         let v = golden(name, &b.encode().unwrap());
-        assert_eq!(v.len(), 4870);
+        assert_eq!(v.len(), 7143);
+        assert_eq!(v[..2], [0x02, 0x01]);
         assert_eq!(InviteBundle::decode(&v).unwrap(), b);
     }
     let s = InviteBundleSealed { nonce: pat(40), ciphertext: boxed(41) };
     let v = golden("invite_bundle_sealed", &s.encode());
-    assert_eq!(v.len(), 4912);
+    assert_eq!(v.len(), 7185);
+    assert_eq!(InviteBundleSealed::AAD, [0x02, 0x01]);
     assert_eq!(InviteBundleSealed::decode(&v).unwrap(), s);
 }
 
@@ -142,9 +144,12 @@ fn common_rejections(good: &[u8], decode: &dyn Fn(&[u8]) -> Result<()>) {
     let mut long = good.to_vec();
     long.push(0);
     assert_eq!(kind(decode(&long)), ErrorKind::TrailingBytes);
-    let mut bad = good.to_vec();
-    bad[0] = 2;
-    assert_eq!(kind(decode(&bad)), ErrorKind::UnknownSuite);
+    // the retired suite 0x01 (M4c D4) and two others
+    for s in [0x00u8, 0x01, 0xFF] {
+        let mut bad = good.to_vec();
+        bad[0] = s;
+        assert_eq!(kind(decode(&bad)), ErrorKind::UnknownSuite, "suite {s:#04x}");
+    }
     let mut bad = good.to_vec();
     bad[1] = 2;
     assert_eq!(kind(decode(&bad)), ErrorKind::UnknownFormat);
@@ -160,22 +165,25 @@ fn rejects_invite_bundles() {
         InviteBundle::decode(&b)
     };
     assert_eq!(kind(mutate(2, 3)), ErrorKind::OutOfRange(Field::Kind));
+    // suite 0x02 offsets (S7 §9.3): prekey_id 3283, min_work 6752, name 6753, mbox_count 6818
+    let (pid, mw, nm, mbox) = (InviteBundle::PREKEY_ID_OFFSET, InviteBundle::MIN_WORK_OFFSET, InviteBundle::NAME_OFFSET, InviteBundle::MBOX_OFFSET);
+    assert_eq!((pid, mw, nm, mbox), (3283, 6752, 6753, 6818));
     let mut b = good.clone();
-    b[3251..3255].fill(0);
+    b[pid..pid + 4].fill(0);
     assert_eq!(kind(InviteBundle::decode(&b)), ErrorKind::OutOfRange(Field::PrekeyId));
-    assert_eq!(kind(mutate(4479, 4)), ErrorKind::OutOfRange(Field::MinWork));
-    assert_eq!(kind(mutate(4479, 13)), ErrorKind::OutOfRange(Field::MinWork));
-    assert_eq!(kind(mutate(4480, 65)), ErrorKind::OutOfRange(Field::Name));
-    assert_eq!(kind(mutate(4481 + 63, 1)), ErrorKind::PaddingNonZero); // name padding
-    assert_eq!(kind(mutate(4545, 6)), ErrorKind::OutOfRange(Field::MailboxCount));
-    assert_eq!(kind(mutate(4550 + 3 * 8, 1)), ErrorKind::PaddingNonZero); // slot 3 of row 0 unused
+    assert_eq!(kind(mutate(mw, 4)), ErrorKind::OutOfRange(Field::MinWork));
+    assert_eq!(kind(mutate(mw, 13)), ErrorKind::OutOfRange(Field::MinWork));
+    assert_eq!(kind(mutate(nm, 65)), ErrorKind::OutOfRange(Field::Name));
+    assert_eq!(kind(mutate(nm + 1 + 63, 1)), ErrorKind::PaddingNonZero); // name padding
+    assert_eq!(kind(mutate(mbox, 6)), ErrorKind::OutOfRange(Field::MailboxCount));
+    assert_eq!(kind(mutate(mbox + 5 + 3 * 8, 1)), ErrorKind::PaddingNonZero); // slot 3 of row 0 unused
     // mbox_count 0 with a non-zero first epoch
     let single = bundle(InviteKind::SingleUse, false).encode().unwrap();
     let mut b = single.clone();
-    b[4549] = 1;
+    b[mbox + 4] = 1;
     assert_eq!(kind(InviteBundle::decode(&b)), ErrorKind::OutOfRange(Field::MailboxEpoch));
     let mut b = single;
-    b[4479] = 5;
+    b[mw] = 5;
     assert_eq!(kind(InviteBundle::decode(&b)), ErrorKind::OutOfRange(Field::MinWork));
     let sealed = InviteBundleSealed { nonce: pat(40), ciphertext: boxed(41) }.encode();
     common_rejections(&sealed, &|b| InviteBundleSealed::decode(b).map(|_| ()));
@@ -275,7 +283,7 @@ fn rejects_aks_and_vault() {
 #[test]
 fn new_decoders_never_panic_on_noise() {
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
-    for len in [0usize, 1, 2, 30, 92, 278, 330, 912, 4870, 4912] {
+    for len in [0usize, 1, 2, 30, 92, 278, 330, 912, 7143, 7185] {
         for _ in 0..200 {
             let v: Vec<u8> = (0..len)
                 .map(|_| {
