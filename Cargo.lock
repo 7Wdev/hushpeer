@@ -3788,6 +3788,7 @@ dependencies = [
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "hp-crypto",
+ "hp-hqc",
  "hp-wire",
  "libcrux-ml-dsa",
  "libcrux-ml-kem",

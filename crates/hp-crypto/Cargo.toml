@@ -31,6 +31,7 @@ rand_core = { workspace = true }
 subtle = { workspace = true }
 zeroize = { workspace = true }
 slh-dsa = { workspace = true }
+hp-hqc = { workspace = true }
 
 [dev-dependencies]
 libcrux-ml-dsa = { workspace = true, features = ["acvp"] }

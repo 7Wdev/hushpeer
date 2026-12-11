@@ -59,6 +59,7 @@ hushpeer-ui = { path = "crates/hushpeer-ui" }
 log = "0.4"
 hp-wire = { path = "crates/hp-wire" }
 hp-crypto = { path = "crates/hp-crypto" }
+hp-hqc = { path = "crates/hp-hqc" }
 # Cryptographic and coding crates named in HLD §4 and T4 (versions: docs/spec/M0-wire-and-crypto.md §10).
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
