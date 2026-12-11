@@ -1,0 +1,38 @@
+[package]
+name = "hp-hqc-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Outside the main workspace, like the other crates' fuzz directories.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hp-hqc = { path = ".." }
+
+[profile.release]
+debug = 1
+
+# Decaps on any seed and ciphertext: drives the Reed-Muller and Reed-Solomon decoders, the
+# re-encryption and the implicit-rejection select with attacker-chosen input (M4c A4).
+[[bin]]
+name = "decaps"
+path = "fuzz_targets/decaps.rs"
+test = false
+doc = false
+bench = false
+
+# KeyGen, Encaps, Decaps on any seed, m and salt: the shared secrets agree, the key's padding
+# bits are clear, and a ciphertext changed at a chosen byte decapsulates without a panic.
+[[bin]]
+name = "kem_roundtrip"
+path = "fuzz_targets/kem_roundtrip.rs"
+test = false
+doc = false
+bench = false

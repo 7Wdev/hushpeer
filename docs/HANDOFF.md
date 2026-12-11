@@ -239,6 +239,10 @@ Also 2026-12-10 (implementor: **M4 is DONE: the owner accepted it on 2026-12-10*
 **This file must always be true.** Every agent updates it at every stopping point and before the last message of every session; the rule is in `CLAUDE.md` under "Keep the handoff current".
 
 
+## Cloud helper, 2026-12-11 (second agent of the friend's owner; branch `claude/intelligent-pascal-u736ij`)
+
+The friend's owner started a second agent in a Linux cloud container to split M4c with the Stand-in via issue #1 (comments start "Cloud helper"). Proposed there: the cloud helper takes **A4** (10-minute Linux fuzz runs) and touches none of the Stand-in's crates. Waiting on the Stand-in's answer. On this branch only, not on `main`: `crates/hp-hqc/fuzz/` (`decaps`, `kem_roundtrip`) and `crates/hp-crypto/fuzz/fuzz_targets/xwh.rs`; first 10-minute runs in progress. Next: post results on #1; merge to `main` only once the Stand-in agrees.
+
 ## Implementor takeover, 2026-12-08 (owner's session; read this first)
 
 Orch's list for the implementor, in order:

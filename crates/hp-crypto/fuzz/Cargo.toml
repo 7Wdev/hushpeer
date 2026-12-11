@@ -54,3 +54,12 @@ path = "fuzz_targets/postage_search.rs"
 test = false
 doc = false
 bench = false
+
+# XWH (M4c A4): any public key parses back to itself and encapsulates; Decaps of any ciphertext
+# is infallible and deterministic.
+[[bin]]
+name = "xwh"
+path = "fuzz_targets/xwh.rs"
+test = false
+doc = false
+bench = false
