@@ -98,7 +98,10 @@ fn behind(world: &World, public: Ipv4Addr) -> HostId {
     world.add_host(Ipv4Addr::new(10, 0, 0, 2), Some(nat))
 }
 
-/// B's request is built: its 13 fragments are in the outbox, so the bundle has opened and the
+/// A contact request's fragments (M4c D7: 24; 13 before M4c).
+const REQUEST_FRAGMENTS: u32 = hp_wire::consts::CONTACT_REQUEST_LEN.div_ceil(hp_wire::consts::FRAGMENT_DATA_LEN) as u32;
+
+/// B's request is built: its 24 fragments are in the outbox, so the bundle has opened and the
 /// join's state has advanced past "waiting for the bundle".
 fn request_built(b: &mut App, secs: u64) {
     let end = Instant::now() + Duration::from_secs(secs);
@@ -106,7 +109,7 @@ fn request_built(b: &mut App, secs: u64) {
         b.log.retain(|e| !matches!(e, Event::Stats { .. }));
         b.tx.send(Command::Stats);
         let n = b.wait(10, "stats", |e| if let Event::Stats { outbox, .. } = e { Some(*outbox) } else { None });
-        if n >= 13 {
+        if n >= REQUEST_FRAGMENTS {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));

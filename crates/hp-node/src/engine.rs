@@ -490,7 +490,7 @@ pub(crate) fn first_changed(prev: Option<&[[u8; 8]]>, new: &[[u8; 8]]) -> usize 
 const BLOCK_SOURCE_CONTACT: u8 = 1;
 
 /// M4 §6.3: fragment indexes whose ack commitments are looked up for a sent request (a request
-/// is 13 fragments, 24 with HQC; an index beyond the last finds nothing).
+/// is 24 fragments since M4c, 13 before; an index beyond the last finds nothing).
 const REQUEST_FRAGMENTS_CHECKED: u8 = 32;
 
 /// M4 §6.6: how long a restored account looks for its backup before giving up.
@@ -901,7 +901,7 @@ impl Engine {
                 continue;
             }
             if let Ok(ib) = hp_wire::InviteBundle::decode(&b)
-                && let (Ok(dik), Ok(pk)) = (XWingPublicKey::from_bytes(&ib.dik_pub), XWingPublicKey::from_bytes(&ib.prekey_pub))
+                && let (Ok(dik), Ok(pk)) = (XWingPublicKey::from_bytes(&ib.dik_pub), hp_crypto::XwhPublicKey::from_bytes(&ib.prekey_pub))
             {
                 known.push(Known { account: acc, device_id: ib.device_id, dik_pub: dik, spk_id: ib.prekey_id, spk_pub: pk });
             }
@@ -2261,9 +2261,16 @@ fn known_from_manifest(store: &Store, acc: &[u8; 32]) -> Vec<Known> {
             .conn()
             .query_row("SELECT spk_id, record FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&acc[..], &d.device_id[..]], |r| Ok((r.get(0)?, r.get(1)?)))
             .ok();
-        let (spk_id, spk_pub) = match pk.and_then(|(id, rec)| hp_wire::PrekeyRecord::decode(&rec).ok().and_then(|r| XWingPublicKey::from_bytes(&r.spk_pub).ok().map(|k| (id, k)))) {
+        let (spk_id, spk_pub) = match pk.and_then(|(id, rec)| hp_wire::PrekeyRecord::decode(&rec).ok().and_then(|r| hp_crypto::XwhPublicKey::from_bytes(&r.spk_pub).ok().map(|k| (id, k)))) {
             Some(x) => x,
-            None => (0, XWingPublicKey::from_bytes(&d.dik_pub).unwrap_or(dik.clone())),
+            None => {
+                // no prekey record yet: a placeholder (the DIK with a zero HQC half) under spk_id 0,
+                // which no setup accepts
+                let mut b = [0u8; hp_wire::consts::XWH_PUBLIC_KEY_LEN];
+                b[..hp_wire::consts::XWING_PUBLIC_KEY_LEN].copy_from_slice(&d.dik_pub[..]);
+                let Ok(k) = hp_crypto::XwhPublicKey::from_bytes(&b) else { continue };
+                (0, k)
+            }
         };
         v.push(Known { account: *acc, device_id: d.device_id, dik_pub: dik, spk_id, spk_pub });
     }
@@ -3205,7 +3212,7 @@ impl Live {
         };
         let Ok(body) = body.encode(link.kind) else { return };
         let Ok(body_arr) = <[u8; hp_wire::consts::REQUEST_BODY_LEN]>::try_from(body.as_slice()) else { return };
-        let (Ok(spk), Ok(dik_b)) = (XWingPublicKey::from_bytes(&b.prekey_pub), XWingPublicKey::from_bytes(&b.dik_pub)) else { return };
+        let (Ok(spk), Ok(dik_b)) = (hp_crypto::XwhPublicKey::from_bytes(&b.prekey_pub), XWingPublicKey::from_bytes(&b.dik_pub)) else { return };
         let to = SetupTo { mode: SetupMode::Invite, peer_account: link.account_id, peer_device: b.device_id, spk_id: b.prekey_id, spk: &spk, dik_b: &dik_b, psk: Some(&sec.psk), body: Some(&body_arr) };
         let Ok(keys) = Account::load(&self.store) else { return };
         let Ok((sess, setup_bytes, setup_secret)) = setup::initiate_full(&self.account.account_id, &self.account.device.device_id, &keys.device.dik, &to, None, now, rng, &mut NoTrace) else { return };

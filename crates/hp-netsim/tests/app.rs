@@ -155,7 +155,10 @@ impl App {
     }
 }
 
-/// B's contact request is built (its 13 fragments in the outbox), whichever way the invite bundle
+/// A contact request's fragments (M4c D7: 24; 13 before M4c).
+const REQUEST_FRAGMENTS: u32 = hp_wire::consts::CONTACT_REQUEST_LEN.div_ceil(hp_wire::consts::FRAGMENT_DATA_LEN) as u32;
+
+/// B's contact request is built (its 24 fragments in the outbox), whichever way the invite bundle
 /// came: fetched from the anchor (`InviteBundle`) or delivered by the router from fragments this
 /// device already carried (M4 §15.19, the held-bundle fix). Panics after `secs`.
 fn request_built(b: &mut App, secs: u64, what: &str) {
@@ -164,7 +167,7 @@ fn request_built(b: &mut App, secs: u64, what: &str) {
         b.log.retain(|e| !matches!(e, Event::Stats { .. }));
         b.tx.send(Command::Stats);
         let n = b.wait(10, "stats", |e| if let Event::Stats { outbox, .. } = e { Some(*outbox) } else { None });
-        if n >= 13 {
+        if n >= REQUEST_FRAGMENTS {
             return;
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -568,11 +571,12 @@ fn an_unacknowledged_request_is_sent_again_with_more_work_after_6_hours() {
     // the first send: its fragments are built
     let t = Instant::now();
     let mut first = before;
-    while t.elapsed() < Duration::from_secs(60) && first < before + 13 {
+    let rf = u64::from(REQUEST_FRAGMENTS);
+    while t.elapsed() < Duration::from_secs(60) && first < before + rf {
         std::thread::sleep(Duration::from_secs(1));
         first = built(&mut b);
     }
-    assert!(first >= before + 13, "the request was built: {before} -> {first}");
+    assert!(first >= before + rf, "the request was built: {before} -> {first}");
     // within 6 h nothing is re-sent (the check runs every minute)
     std::thread::sleep(Duration::from_secs(70));
     let still = built(&mut b);
@@ -581,12 +585,12 @@ fn an_unacknowledged_request_is_sent_again_with_more_work_after_6_hours() {
     clock.0.store(hp_wire::consts::REQUEST_RETRY_ESCALATE.as_millis() as u64 + 120_000, std::sync::atomic::Ordering::Relaxed);
     let t = Instant::now();
     let mut again = still;
-    while t.elapsed() < Duration::from_secs(120) && again < still + 13 {
+    while t.elapsed() < Duration::from_secs(120) && again < still + rf {
         std::thread::sleep(Duration::from_secs(1));
         again = built(&mut b);
     }
     eprintln!("[resend] re-sent after the clock jump in {:?}: built {still} -> {again}", t.elapsed());
-    assert!(again >= still + 13, "the request was sent again: {still} -> {again}");
+    assert!(again >= still + rf, "the request was sent again: {still} -> {again}");
     // A comes back and gets the request (once)
     let mut a = App::reopen(saved);
     a.wait(120, "the request at A", |e| matches!(e, Event::ContactRequest { .. }).then_some(()));

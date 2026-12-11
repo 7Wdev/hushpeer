@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hp_crypto::labels::{SIM_KEY, SIM_LINK, SIM_RNG};
-use hp_crypto::{derive_key, postage_mint, tag, CounterAead, SecretBytes, TagKind, XWingSecretKey};
+use hp_crypto::{derive_key, postage_mint, tag, CounterAead, SecretBytes, TagKind, XWingSecretKey, XwhSecretKey};
 use hp_route::{commit_of, Case, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known};
@@ -331,7 +331,7 @@ impl Sim {
         let mut nodes: Vec<Node> = (0..n)
             .map(|i| {
                 let id = &ident[i];
-                let dev = Device::new(id.account, id.device, XWingSecretKey::from_seed(SecretBytes::from_array(id.dik_seed)), 1, XWingSecretKey::from_seed(SecretBytes::from_array(id.spk_seed)));
+                let dev = Device::new(id.account, id.device, XWingSecretKey::from_seed(SecretBytes::from_array(id.dik_seed)), 1, XwhSecretKey::from_seed(SecretBytes::from_array(id.spk_seed)));
                 let offset_ms = if cfg.clock_skew_ms > 0 { (clock.next_u64() % (2 * cfg.clock_skew_ms + 1)) as i64 - cfg.clock_skew_ms as i64 } else { 0 };
                 Node { router: None, dev, rng: rng_for(cfg.seed, &format!("node/{i}")), offset_ms, online: setup.online[i], tag_seq: 0 }
             })

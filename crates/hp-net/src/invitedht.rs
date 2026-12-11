@@ -105,4 +105,14 @@ mod tests {
         assert_eq!(joined, sealed);
         assert!(items(&key, &vec![0u8; hp_wire::consts::INVITE_BUNDLE_MAX + 1]).is_empty());
     }
+
+    /// M4c D7: a sealed suite-0x02 bundle (7 185 B) is 8 DHT items, and the joiner asks for 8.
+    #[test]
+    fn suite_2_bundle_is_8_items() {
+        let key = Ed25519SigningKey::from_seed(&SecretBytes::from_array([7u8; 32]));
+        let sealed = vec![0x5Au8; hp_wire::consts::INVITE_BUNDLE_SEALED_LEN];
+        assert_eq!(sealed.len(), 7_185);
+        assert_eq!(items(&key, &sealed).len(), 8);
+        assert_eq!(INVITE_DHT_PIECES_MAX, 8);
+    }
 }

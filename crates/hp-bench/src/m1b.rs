@@ -6,7 +6,7 @@ use std::time::Instant;
 use hp_crypto::mlkem_incremental as inc;
 use hp_crypto::ratchet::aead_open;
 use hp_crypto::test_rng::TestRng;
-use hp_crypto::{SecretBytes, XWingPublicKey, XWingSecretKey};
+use hp_crypto::{SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_platform::{InMemoryVault, NoAuth};
 use hp_session::session::Session;
 use hp_session::setup::{self, SetupKeysB, SetupTo};
@@ -41,12 +41,12 @@ fn med_us(iters: u32, rounds: usize, mut f: impl FnMut()) -> f64 {
 
 struct Bob {
     dik: XWingSecretKey,
-    spk: XWingSecretKey,
+    spk: XwhSecretKey,
     a_dik: XWingPublicKey,
 }
 impl SetupKeysB for Bob {
-    fn prekey(&self, id: u32) -> Option<(XWingSecretKey, XWingPublicKey)> {
-        (id == 1).then(|| (XWingSecretKey::from_seed(SecretBytes::from_array(*self.spk.expose_seed())), self.spk.public_key()))
+    fn prekey(&self, id: u32) -> Option<(XwhSecretKey, XwhPublicKey)> {
+        (id == 1).then(|| (XwhSecretKey::from_seed(SecretBytes::from_array(*self.spk.expose_seed())), self.spk.public_key()))
     }
     fn dik(&self) -> &XWingSecretKey {
         &self.dik
@@ -73,7 +73,7 @@ pub fn run(base: &Path) {
     println!("{:<52} {:>14}  note", "operation", "measured");
     let mut rng = TestRng::seeded(7);
     let a_dik = XWingSecretKey::from_seed(SecretBytes::from_array([1; 32]));
-    let bob = Bob { dik: XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), spk: XWingSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik: a_dik.public_key() };
+    let bob = Bob { dik: XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), spk: XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik: a_dik.public_key() };
     let spk_pub = bob.spk.public_key();
     let dik_pub = bob.dik.public_key();
     let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &spk_pub, dik_b: &dik_pub, psk: None, body: None };
@@ -147,7 +147,7 @@ pub fn run(base: &Path) {
     row("header trial decryption, 2000 sessions, no match", format!("{:.2} ms", median(v)), &format!("lower is better; {attempts} attempts; HLD §6.3: 4 ms"));
 
     // ---- hint lookups
-    let mut dev = Device::new([2; 32], [2; 16], XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XWingSecretKey::from_seed(SecretBytes::from_array([3; 32])));
+    let mut dev = Device::new([2; 32], [2; 16], XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])));
     let mut hints: Vec<[u8; 8]> = Vec::new();
     for (a, s) in alices.iter_mut().zip(sessions) {
         let e = a.encrypt(&dm, 1, &mut rng, &mut NoTrace).unwrap();
@@ -217,8 +217,8 @@ fn text_with_db(base: &Path, rng: &mut TestRng) {
     };
     let (da, mut sa) = mk("a", rng);
     let (db, mut sb) = mk("b", rng);
-    let mut a = Device::new([1; 32], [1; 16], XWingSecretKey::from_seed(SecretBytes::from_array([11; 32])), 1, XWingSecretKey::from_seed(SecretBytes::from_array([12; 32])));
-    let mut b = Device::new([2; 32], [2; 16], XWingSecretKey::from_seed(SecretBytes::from_array([21; 32])), 1, XWingSecretKey::from_seed(SecretBytes::from_array([22; 32])));
+    let mut a = Device::new([1; 32], [1; 16], XWingSecretKey::from_seed(SecretBytes::from_array([11; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([12; 32])));
+    let mut b = Device::new([2; 32], [2; 16], XWingSecretKey::from_seed(SecretBytes::from_array([21; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([22; 32])));
     a.known = vec![known(&b)];
     b.known = vec![known(&a)];
     let mut ra = TestRng::seeded(1);

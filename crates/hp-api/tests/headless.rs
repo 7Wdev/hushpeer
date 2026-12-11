@@ -165,7 +165,12 @@ fn a_carried_bundle_survives_the_relays_restart() {
     b.wait(60, "link to A", |e| matches!(e, Event::LinkStateChanged { lan_links: 1 }).then_some(()));
     a.tx.send(Command::SendText { conv: ca, text: "carried across a restart".into(), reply_to: None, preview: None });
     a.wait(120, "carried by B", |e| matches!(e, Event::MessageStateChanged { state: Delivery::Carried, .. }).then_some(()));
-    std::thread::sleep(Duration::from_secs(2));
+    // "Carried" is set when A hands the bundle to the link, not when B has taken it. A's own
+    // bundles for C go to B first (86 with M4c's larger setup objects; B restores 81 bundles, 54
+    // before M4c), and B takes 64 at once and then 8 a second (TOKEN_BURST, TOKEN_RATE_M): the
+    // message reaches B about 3 s after the link opens. 2 s was enough before M4c; 10 s leaves a
+    // margin.
+    std::thread::sleep(Duration::from_secs(10));
     a.stop();
     b.stop();
     // B restarts (no peers of its own), then C comes back linked to B only

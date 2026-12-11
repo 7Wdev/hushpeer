@@ -190,7 +190,10 @@ fn behind(world: &World, public: Ipv4Addr) -> HostId {
     world.add_host(Ipv4Addr::new(10, 0, 0, 2), Some(nat))
 }
 
-/// B's contact request is built (its 13 fragments in the outbox), whichever way the invite bundle
+/// A contact request's fragments (M4c D7: 24; 13 before M4c).
+const REQUEST_FRAGMENTS: u32 = hp_wire::consts::CONTACT_REQUEST_LEN.div_ceil(hp_wire::consts::FRAGMENT_DATA_LEN) as u32;
+
+/// B's contact request is built (its 24 fragments in the outbox), whichever way the invite bundle
 /// came: fetched from the anchor (`InviteBundle`) or delivered by the router from fragments this
 /// device already carried (M4 §15.19, the held-bundle fix). Panics after `secs`.
 fn request_built(b: &mut App, secs: u64, what: &str) {
@@ -199,7 +202,7 @@ fn request_built(b: &mut App, secs: u64, what: &str) {
         b.log.retain(|e| !matches!(e, Event::Stats { .. }));
         b.tx.send(Command::Stats);
         let n = b.wait(10, "stats", |e| if let Event::Stats { outbox, .. } = e { Some(*outbox) } else { None });
-        if n >= 13 {
+        if n >= REQUEST_FRAGMENTS {
             return;
         }
         std::thread::sleep(Duration::from_millis(250));
