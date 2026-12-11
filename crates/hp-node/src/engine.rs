@@ -2072,6 +2072,7 @@ impl Engine {
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).map(|it| it.flatten().collect()).unwrap_or_default()
         };
         let mut jobs = Vec::new();
+        let mut bindings = std::collections::BTreeSet::new();
         for (row, env, to_acc, to_dev, tag0, ack, expiry, created) in rows {
             if live.building.contains(&row) {
                 continue;
@@ -2087,6 +2088,9 @@ impl Engine {
             // M4 §15.15: to a contact with a bound link, without postage, on that link only (the
             // link bindings themselves are always stamped)
             let stamp = live.must_stamp.remove(&h16(&env));
+            if stamp {
+                bindings.insert(row);
+            }
             // the contact, for a row that may go without postage (link bindings never do)
             let acc = if stamp { None } else { to_acc.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok()) };
             let direct = acc.and_then(|a| direct_link_for(&live.bound, &live.lost_bound, &a, now).map(|l| (l, a)));
@@ -2101,10 +2105,18 @@ impl Engine {
             return;
         }
         trace(format_args!("building {} bundles", jobs.len()));
-        // M4 §15.16: bundles without postage first (they take no minting), each class in outbox
-        // order. A joiner's identity (41 bundles on its bound link) had waited behind the minting
-        // of its link-binding answer, which was built in the same burst.
-        jobs.sort_by_key(|j| j.5.is_none());
+        // M4 §15.16: bundles without postage before the other stamped ones (they take no
+        // minting), each class in outbox order. A joiner's identity (41 bundles on its bound link)
+        // had waited behind the minting of its link-binding answer, built in the same burst.
+        // M4c A6 (stand-in, 2026-12-11; the owner's decision while orch is away): the link
+        // bindings go first of all. The peer takes bundles without postage on a link it has not
+        // bound for a short wait only (`PARK_MAX`, `PARK_MS` in `hp-route`), and the binding is
+        // what binds it. At suite 0x02 a joiner's identity is 69 bundles: sent ahead of the answer
+        // they filled the inviter's token bucket and its wait, the answer arrived 3-4 s later, and
+        // the bundles that could not wait came only with their stamp, 20 s on (25-29 s first
+        // contacts). The cost is the binding's one mint before the identity goes. Only the order
+        // changes: every bundle is checked, and stamped or not, as before.
+        jobs.sort_by_key(|j| (!bindings.contains(&j.0), j.5.is_none()));
         // postage is CPU-bound (about 0.3 s per bundle on one core at 22 bits, and random: a
         // geometric number of tries). M4 latency pass (stand-in 2026-12-03; provisional for orch):
         // the burst is minted in outbox order with every core on one bundle at a time, each bundle

@@ -11,7 +11,7 @@ use hp_crypto::test_rng::TestRng;
 use hp_node::api::{Command, ConvId, Event};
 use hp_node::power::{Clock, SimulatedPower, SystemClock};
 use hp_node::{start, CommandSender, Config, EventReceiver, InternetConfig, Platform, SimCpu};
-use hp_netsim::{Access, Filtering, HostId, Mapping, NatCfg, SimDhtStore, SimNetFactory, World};
+use hp_netsim::{Access, Filtering, HostId, Mapping, NatCfg, PathModel, SimDhtStore, SimNetFactory, World};
 use hp_platform::{DefaultLanInterfaces, InMemoryVault, NoAuth};
 
 pub struct App {
@@ -29,6 +29,8 @@ pub struct App {
     keep: bool,
     no_anchors: bool,
     clock: Arc<dyn Clock>,
+    /// The old-phone model, if any (`old_phone`, or `start_on`).
+    cpu: Option<SimCpu>,
 }
 
 /// The system clock plus an offset the test can move forward (the engine's injected clock; the
@@ -52,6 +54,7 @@ pub struct Stopped {
     dir: PathBuf,
     no_anchors: bool,
     clock: Arc<dyn Clock>,
+    cpu: Option<SimCpu>,
 }
 
 impl Drop for App {
@@ -68,21 +71,28 @@ impl App {
     pub fn start(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, seed: u64) -> Self {
         let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Self::open(name, world, store, host, relay, false, seed, dir, Arc::new(SystemClock))
+        Self::open(name, world, store, host, relay, false, seed, dir, Arc::new(SystemClock), old_phone(name))
+    }
+
+    /// As `start`, on a phone modelled by `cpu` (whatever `HP_SIM_OLD_PHONE` says).
+    pub fn start_on(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64, cpu: SimCpu) -> Self {
+        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self::open(name, world, store, host, false, false, seed, dir, Arc::new(SystemClock), Some(cpu))
     }
 
     /// As `start`, with the engine's clock given (M4 §6.3: a clock the test moves forward).
     pub fn start_with_clock(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64, clock: Arc<dyn Clock>) -> Self {
         let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Self::open(name, world, store, host, false, false, seed, dir, clock)
+        Self::open(name, world, store, host, false, false, seed, dir, clock, old_phone(name))
     }
 
     /// As `start`, for a node that looks for no anchors (tests of the tag directory).
     pub fn start_unanchored(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64) -> Self {
         let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Self::open(name, world, store, host, false, true, seed, dir, Arc::new(SystemClock))
+        Self::open(name, world, store, host, false, true, seed, dir, Arc::new(SystemClock), old_phone(name))
     }
 
     /// Stops the engine, keeping its store for `reopen` (the device goes offline).
@@ -90,16 +100,16 @@ impl App {
         self.keep = true;
         self.tx.send(Command::Shutdown);
         self.wait(30, "stopped", |e| matches!(e, Event::Stopped).then_some(()));
-        Stopped { name: self.name.clone(), world: self.world.clone(), store: self.store.clone(), host: self.host, relay: self.relay, seed: self.seed, dir: self.dir.clone(), no_anchors: self.no_anchors, clock: self.clock.clone() }
+        Stopped { name: self.name.clone(), world: self.world.clone(), store: self.store.clone(), host: self.host, relay: self.relay, seed: self.seed, dir: self.dir.clone(), no_anchors: self.no_anchors, clock: self.clock.clone(), cpu: self.cpu }
     }
 
     /// Starts a stopped engine again on its store (the device comes back).
     pub fn reopen(s: Stopped) -> Self {
-        Self::open(&s.name, &s.world, &s.store, s.host, s.relay, s.no_anchors, s.seed, s.dir, s.clock)
+        Self::open(&s.name, &s.world, &s.store, s.host, s.relay, s.no_anchors, s.seed, s.dir, s.clock, s.cpu)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, no_anchors: bool, seed: u64, dir: PathBuf, clock: Arc<dyn Clock>) -> Self {
+    fn open(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, no_anchors: bool, seed: u64, dir: PathBuf, clock: Arc<dyn Clock>, cpu: Option<SimCpu>) -> Self {
         let mut cfg = Config::new(dir.clone());
         cfg.discovery = false;
         cfg.bind = std::net::IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -107,7 +117,7 @@ impl App {
         cfg.lan = Some(Vec::new());
         cfg.rotation = Duration::from_secs(3600);
         cfg.internet = Some(InternetConfig { relay, pow_bits: Some(4), no_anchors, ..Default::default() });
-        if let Some(c) = old_phone(name) {
+        if let Some(c) = cpu {
             cfg.mobile = true;
             cfg.sim_cpu = Some(c);
         }
@@ -124,7 +134,7 @@ impl App {
         };
         let (tx, rx) = start(cfg, plat).expect("engine");
         tx.send(Command::Foreground(true));
-        Self { tx, rx, log: Vec::new(), dir, world: world.clone(), store: store.clone(), host, relay, seed, name: name.to_string(), keep: false, no_anchors, clock }
+        Self { tx, rx, log: Vec::new(), dir, world: world.clone(), store: store.clone(), host, relay, seed, name: name.to_string(), keep: false, no_anchors, clock, cpu }
     }
 
     pub fn wait<T>(&mut self, secs: u64, what: &str, mut f: impl FnMut(&Event) -> Option<T>) -> T {
@@ -872,6 +882,59 @@ fn latency_first_contact_through_a_single_use_invite() {
     report("first contact, single-use invite: contact at the inviter", &at_a, "p50 ≤ 5 s, p95 ≤ 8 s");
     report("first contact, single-use invite: contact reachable at the joiner", &reach_b, "none; information");
     report("first contact, single-use invite: contact reachable at the inviter", &reach_a, "none; information");
+}
+
+/// M4c A6 (stand-in, 2026-12-11; the owner's decision while orch is away): a budget phone joins
+/// through a single-use invite at suite 0x02, and the first contact takes the network's time, not
+/// the 20 s after which a bundle without postage that has no answer is stamped and sent again
+/// (`STAMP_LATER_MS`). Before, the joiner's identity (69 bundles) went ahead of its link-binding
+/// answer, more than the inviter lets wait on a link it has not bound (`PARK_MAX`, `PARK_MS`), and
+/// those that could not wait were dropped without a word: 25-29 s in 6 of 8 such contacts. The
+/// joiner is `latency_table.py`'s budget phone (`bud-b`: `HP_SIM_OLD_PHONE=4,6.4,10.1,32`), on
+/// seeded wide-area paths, both sides behind port-restricted cone NATs. Each run must finish well
+/// under the 20 s (15 s, for slow test machines); the target itself (p50 5 s, p95 8 s) is the
+/// latency test's.
+#[test]
+fn a_budget_joiner_makes_first_contact_without_the_late_stamp() {
+    let budget = SimCpu { mint_threads: 4, slowdown: 6.4, mint_slowdown: 10.1, gpu_mint_rate: 32e6 };
+    for i in 0..4u64 {
+        let world = World::new();
+        world.set_paths(Some(PathModel::internet(1_000_003 + i)));
+        let store = SimDhtStore::new(&world);
+        let pr = (Mapping::EndpointIndependent, Filtering::AddressPortDependent);
+        let ha = behind(&world, pr.0, pr.1, Ipv4Addr::new(192, 0, 2, 51));
+        let hb = behind(&world, pr.0, pr.1, Ipv4Addr::new(192, 0, 2, 52));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _g = rt.enter();
+        let mut a = App::start(&format!("a6a{i}"), &world, &store, ha, false, 1);
+        let mut b = App::start_on(&format!("a6b{i}"), &world, &store, hb, 2, budget);
+        accounts(&mut [&mut a, &mut b], &["A", "B"]);
+        a.tx.send(Command::CreateInvite { reusable: false });
+        let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+        let opened = Instant::now() + invite_open_delay(i as usize);
+        while Instant::now() < opened {
+            while a.rx.recv_timeout(Duration::from_millis(5)).is_some() {}
+            while b.rx.recv_timeout(Duration::from_millis(5)).is_some() {}
+        }
+        let t = Instant::now();
+        b.tx.send(Command::OpenInvite { link });
+        let (mut cb, mut ca) = (None, None);
+        while t.elapsed() < Duration::from_secs(60) && (cb.is_none() || ca.is_none()) {
+            while let Some(e) = b.rx.recv_timeout(Duration::from_millis(5)) {
+                if cb.is_none() && matches!(e, Event::ContactAdded { .. }) {
+                    cb = Some(t.elapsed().as_secs_f64());
+                }
+            }
+            while let Some(e) = a.rx.recv_timeout(Duration::from_millis(5)) {
+                if ca.is_none() && matches!(e, Event::ContactAdded { .. }) {
+                    ca = Some(t.elapsed().as_secs_f64());
+                }
+            }
+        }
+        let (Some(cb), Some(ca)) = (cb, ca) else { panic!("run {i}: first contact not done in 60 s: B {cb:?}, A {ca:?}") };
+        eprintln!("[a6] run {i}: contact at the budget joiner {cb:.2} s, at the inviter {ca:.2} s");
+        assert!(cb < 15.0 && ca < 15.0, "run {i}: contact at B {cb:.2} s, at A {ca:.2} s: waited for the late stamp");
+    }
 }
 
 /// Diagnostic for the latency pass: first contacts through a single-use invite, opened as in

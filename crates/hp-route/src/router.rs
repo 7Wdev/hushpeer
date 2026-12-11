@@ -971,6 +971,10 @@ impl Router {
                     // that the wait does not depend on when the next tick comes
                     if now_ms < at + PARK_MS && self.links.contains_key(&l) {
                         self.receive_bundle(b, Some(l), now_ms, rng, &mut out);
+                    } else {
+                        // M4c A6: named to its sender, which offers it again (now to a bound link)
+                        self.name_refused(l, *b.bundle_id(), now_ms);
+                        out.push(Output::Event(RouteEvent::Refused { bundle_id: *b.bundle_id(), reason: "wait over" }));
                     }
                 }
             }
@@ -1041,7 +1045,13 @@ impl Router {
     fn tick(&mut self, now_ms: u64, out: &mut Vec<Output>) {
         let new = self.refresh_tags(now_ms);
         self.take_newly_mine(&new, out);
-        self.parked.retain(|(_, at, _)| now_ms < at + PARK_MS);
+        // M4c A6: one that waited `PARK_MS` is named to its sender, so it offers it again
+        let (keep, over): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked).into_iter().partition(|(_, at, _)| now_ms < at + PARK_MS);
+        self.parked = keep;
+        for (l, _, b) in over {
+            self.name_refused(l, *b.bundle_id(), now_ms);
+            out.push(Output::Event(RouteEvent::Refused { bundle_id: *b.bundle_id(), reason: "wait over" }));
+        }
         if !self.direct.is_empty() {
             let held = &self.stores.held;
             self.direct.retain(|id, _| held.contains_key(id));
@@ -1220,6 +1230,28 @@ impl Router {
             self.p.relay_quota.saturating_sub(self.stores.used_relay) / 1024
         };
         self.queue_msg(link, RouteMsg::Hello(Hello { period: period_of(now_ms), frame_m: frame == FrameSize::M, uplink: up, metered: met, battery: 3, store_free_kib: free.min(u64::from(u32::MAX)) as u32 }));
+    }
+
+    /// M4 §7.1: names `id` to the sender on `link` in its next `Refused` (sent when `REFUSED_MAX`
+    /// are pending, else at the next `REFUSED_BATCH`), so that it offers exactly that bundle again.
+    /// M4c A6 (stand-in, 2026-12-11; the owner's decision while orch is away): also a bundle
+    /// without postage that cannot wait for its link's binding, because the wait is full or it
+    /// waited `PARK_MS`. Before, those were dropped silently: the sender took them as delivered and
+    /// only its stamp after `STAMP_LATER_MS` (20 s) brought them. A budget joiner's 69 setup
+    /// bundles at suite 0x02 met that in most first contacts (25-29 s). The wait's limits are
+    /// unchanged, and nothing that waited is stored, carried or handed to the session; the sender
+    /// learns only the ids of bundles it sent itself, on the same link.
+    fn name_refused(&mut self, link: LinkId, id: [u8; 16], now_ms: u64) {
+        if self.p.m4_refusal_signal
+            && let Some(k) = self.links.get_mut(&link)
+            && !k.refused_out.contains(&id)
+            && k.refused_out.len() < 4 * REFUSED_MAX as usize
+        {
+            k.refused_out.push(id);
+        }
+        if self.links.get(&link).is_some_and(|k| k.refused_out.len() >= REFUSED_MAX as usize) {
+            self.flush_refused(link, now_ms);
+        }
     }
 
     /// Sends the pending `Refused` ids of `link` (at most `REFUSED_MAX` per message).
@@ -1735,16 +1767,7 @@ impl Router {
             && !self.take_token(l, now_ms)
         {
             // M4 §7.1: name it to the sender, so it re-offers exactly this one
-            if self.p.m4_refusal_signal
-                && let Some(k) = self.links.get_mut(&l)
-                && !k.refused_out.contains(&id)
-                && k.refused_out.len() < 4 * REFUSED_MAX as usize
-            {
-                k.refused_out.push(id);
-            }
-            if self.links.get(&l).is_some_and(|k| k.refused_out.len() >= REFUSED_MAX as usize) {
-                self.flush_refused(l, now_ms);
-            }
+            self.name_refused(l, id, now_ms);
             return refuse(out, "token bucket");
         }
         let pb = postage_bits(b.bundle_id(), b.postage_nonce());
@@ -1762,10 +1785,16 @@ impl Router {
             match link {
                 Some(_) if for_me && bound => {}
                 Some(l) if for_me && self.links.contains_key(&l) => {
-                    if !self.parked.iter().any(|(_, _, x)| x.bundle_id() == &id) && self.parked.iter().filter(|(x, _, _)| *x == l).count() < PARK_MAX {
-                        self.parked.push((l, now_ms, b));
+                    if self.parked.iter().any(|(_, _, x)| x.bundle_id() == &id) {
+                        return;
                     }
-                    return;
+                    if self.parked.iter().filter(|(x, _, _)| *x == l).count() < PARK_MAX {
+                        self.parked.push((l, now_ms, b));
+                        return;
+                    }
+                    // M4c A6: the wait is full; named, so the sender offers it again
+                    self.name_refused(l, id, now_ms);
+                    return refuse(out, "wait full");
                 }
                 _ => return refuse(out, "postage"),
             }

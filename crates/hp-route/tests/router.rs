@@ -1288,6 +1288,86 @@ fn unstamped_bundles_on_an_unbound_link_wait_bounded_and_are_freed_after_3_s() {
     }
 }
 
+/// M4c A6 (stand-in, 2026-12-11; the owner's decision while orch is away): a bundle without
+/// postage that cannot wait for its link's binding is named to its sender in a `Refused`, and the
+/// sender offers it again; once the link is bound, every one reaches the session. Before, it was
+/// dropped silently, the sender took it as delivered, and only its stamp 20 s later brought it (a
+/// budget joiner's first contact at suite 0x02: 25-29 s). The wait's bounds are those of
+/// `unstamped_bundles_on_an_unbound_link_wait_bounded_and_are_freed_after_3_s`, unchanged, and
+/// nothing is stored.
+#[test]
+fn bundles_that_cannot_wait_are_named_to_the_sender_and_offered_again() {
+    fn send(a: &mut Router, seeds: std::ops::Range<u8>, now: u64, rng: &mut TestRng) -> Vec<[u8; 16]> {
+        seeds
+            .map(|s| {
+                let x = unstamp(bundle([dev_tag(2, T0), rand_tag(rng), rand_tag(rng), rand_tag(rng), rand_tag(rng)], s, 8, 2, T0));
+                let id = *x.bundle_id();
+                a.step(Input::OwnDirect { bundle: x, ack_secret: None, link: 1 }, now, rng);
+                id
+            })
+            .collect()
+    }
+    fn refused(got: &[(usize, Output)], reason: &str) -> usize {
+        got.iter().filter(|(w, o)| *w == 1 && matches!(o, Output::Event(RouteEvent::Refused { reason: r, .. }) if *r == reason)).count()
+    }
+    // why they cannot wait: 0 the wait is full; 1 they waited `PARK_MS` (a tick ends it); 2 the
+    // same, ended by a binding that comes after it with no tick in between
+    for how in 0..3u64 {
+        let mut rng = TestRng::seeded(60 + how);
+        let (mut a, mut b) = (node(1, vec![]), node(2, vec![]));
+        // A has bound link 1 and sends without postage; B has not bound it
+        a.step(Input::SetBoundLinks(vec![1]), T0, &mut rng);
+        let n = if how == 0 { 64 } else { 20 };
+        let mut ids = send(&mut a, 100..100 + n, T0, &mut rng);
+        let mut got = swap_frames(&mut [&mut a, &mut b], 1, T0, &mut rng, true);
+        assert_eq!(b.parked(1), usize::from(n), "how {how}: all wait");
+        let t = match how {
+            0 => {
+                // the bucket refills a little: those that pass it find the wait full
+                ids.extend(send(&mut a, 200..210, T0 + 2_000, &mut rng));
+                let g = swap_frames(&mut [&mut a, &mut b], 1, T0 + 2_000, &mut rng, false);
+                assert!(refused(&g, "wait full") > 0, "how 0: some found the wait full");
+                got.extend(g);
+                got.extend(b.step(Input::Tick, T0 + 2_000, &mut rng).into_iter().map(|o| (1, o)));
+                let out = b.step(Input::SetBoundLinks(vec![1]), T0 + 2_100, &mut rng);
+                got.extend(out.into_iter().map(|o| (1, o)));
+                T0 + 2_100
+            }
+            1 => {
+                let out = b.step(Input::Tick, T0 + 3_000, &mut rng);
+                assert_eq!(b.parked(1), 0, "how 1: the wait is over");
+                assert_eq!(out.iter().filter(|o| matches!(o, Output::Event(RouteEvent::Refused { reason: "wait over", .. }))).count(), 20, "how 1: each named");
+                got.extend(out.into_iter().map(|o| (1, o)));
+                // still not bound: the copies offered again wait again
+                got.extend(swap_frames(&mut [&mut a, &mut b], 1, T0 + 3_000, &mut rng, false));
+                assert_eq!(b.parked(1), 20, "how 1: offered again, waiting again");
+                let out = b.step(Input::SetBoundLinks(vec![1]), T0 + 3_500, &mut rng);
+                got.extend(out.into_iter().map(|o| (1, o)));
+                T0 + 3_500
+            }
+            _ => {
+                let out = b.step(Input::SetBoundLinks(vec![1]), T0 + 3_000, &mut rng);
+                assert!(!out.iter().any(|o| matches!(o, Output::ToSession { .. })), "how 2: too late to be delivered");
+                assert_eq!(out.iter().filter(|o| matches!(o, Output::Event(RouteEvent::Refused { reason: "wait over", .. }))).count(), 20, "how 2: each named");
+                got.extend(out.into_iter().map(|o| (1, o)));
+                got.extend(b.step(Input::Tick, T0 + 3_000, &mut rng).into_iter().map(|o| (1, o)));
+                T0 + 3_000
+            }
+        };
+        // the names reach A, which offers those bundles again on the link B has now bound
+        got.extend(swap_frames(&mut [&mut a, &mut b], 1, t, &mut rng, false));
+        got.extend(swap_frames(&mut [&mut a, &mut b], 1, t + 10_000, &mut rng, false));
+        let delivered = sessions_of(&got, 1);
+        assert!(ids.iter().all(|i| delivered.contains(i)), "how {how}: every one reached the session ({} of {})", ids.iter().filter(|i| delivered.contains(i)).count(), ids.len());
+        assert!(ids.iter().all(|i| delivered.iter().filter(|d| *d == i).count() == 1), "how {how}: each once, no copy delivered twice");
+        // as any bundle without postage, each waits for the session's answer and is not kept
+        for i in &ids {
+            b.step(Input::AckProduced { bundle_id: *i, ack_secret: None }, t + 10_000, &mut rng);
+        }
+        assert!(ids.iter().all(|i| !b.holds(i)), "how {how}: none stored or carried");
+    }
+}
+
 #[test]
 fn a_stamp_makes_a_direct_bundle_an_ordinary_one() {
     let mut rng = TestRng::seeded(43);
