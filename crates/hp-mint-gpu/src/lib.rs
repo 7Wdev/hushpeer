@@ -26,8 +26,10 @@ use hp_crypto::{MintHelper, MintHelperFailed};
 
 /// The BLAKE3 message permutation.
 const PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-/// Invocations per workgroup.
-const GROUP: u32 = 64;
+/// Invocations per workgroup. 128, the stand-in's measurement on the S24's Adreno with the early
+/// exit (option k): about 7 % faster than 64, since half the groups means half the reads of `best`;
+/// 256 was the same, and 32 halved the rate. The shader's `@workgroup_size` must match.
+const GROUP: u32 = 128;
 /// The time one `search` call should take: short enough that a hit found elsewhere is not kept
 /// waiting, long enough that the fixed cost of a call is small against it.
 const CALL_TARGET: Duration = Duration::from_millis(12);
@@ -69,7 +71,7 @@ fn shader() -> String {
 var<workgroup> wbest: u32;
 fn rotr(x: u32, n: u32) -> u32 { return insertBits(x >> n, x, 32u - n, n); }
 fn bswap(x: u32) -> u32 { return (x >> 24u) | ((x >> 8u) & 0xff00u) | ((x << 8u) & 0xff0000u) | (x << 24u); }
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let i = gid.x + gid.y * p.row;
   if (li == 0u) { wbest = atomicLoad(&best); }
@@ -461,6 +463,12 @@ mod tests {
     /// Option k: a range with several hits, its workgroups run in an order that finds a late hit
     /// first, then an early one, then the rest (each group reads `best` when it starts, as on the
     /// GPU), gives the smallest hit, as the CPU search does; and groups after a known hit skip.
+    #[test]
+    fn the_shader_groups_match_the_dispatch() {
+        assert!(shader().contains(&format!("@compute @workgroup_size({GROUP})\n")));
+        assert!(1u32 << SPAN_LOG2_MIN >= GROUP && (SPAN_LOG2_MAX - GROUP.trailing_zeros()) <= 15 + 15);
+    }
+
     #[test]
     fn the_early_exit_keeps_the_smallest_hit() {
         let src = shader();
