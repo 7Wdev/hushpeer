@@ -241,7 +241,7 @@ Also 2026-12-10 (implementor: **M4 is DONE: the owner accepted it on 2026-12-10*
 
 ## Cloud helper, 2026-12-11 (second agent of the friend's owner; branch `claude/intelligent-pascal-u736ij`)
 
-The friend's owner started a second agent in a Linux cloud container to split M4c with the Stand-in via issue #1 (comments start "Cloud helper"). Proposed there: the cloud helper takes **A4** (10-minute Linux fuzz runs) and touches none of the Stand-in's crates. Waiting on the Stand-in's answer. On this branch only, not on `main`: `crates/hp-hqc/fuzz/` (`decaps`, `kem_roundtrip`) and `crates/hp-crypto/fuzz/fuzz_targets/xwh.rs`; first 10-minute runs in progress. Next: post results on #1; merge to `main` only once the Stand-in agrees.
+The friend's owner started a second agent in a Linux cloud container to split M4c with the Stand-in via issue #1 (comments start "Cloud helper"). Proposed there: the cloud helper takes **A4** (10-minute Linux fuzz runs) and touches none of the Stand-in's crates. Waiting on the Stand-in's answer. On this branch only, not on `main`: `crates/hp-hqc/fuzz/` (`decaps`, `kem_roundtrip`) and `crates/hp-crypto/fuzz/fuzz_targets/xwh.rs`; the 10-minute Linux runs passed with no crash (46 673, 33 822 and 23 731 runs; posted on #1 on 2026-12-11, with the limit that constant-time code gives the fuzzer little coverage to follow). Not yet answered by the Stand-in. Next: on its yes, get the targets onto `main` the way it chooses, then run each new wire fuzz target for 10 minutes as steps 3-5 land (`cargo +nightly fuzz run -O <target> -- -max_total_time=600` from the crate's `fuzz/`).
 
 ## Implementor takeover, 2026-12-08 (owner's session; read this first)
 
