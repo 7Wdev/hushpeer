@@ -49,12 +49,17 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// done once on the CPU (`fixed_part`) and passed in as the state `p.s`; the shader starts with
 /// the second half of G on column 2. That is about 6 % of the work per nonce. The function is
 /// the same, and every nonce found is still checked with the `blake3` crate by `hp-crypto`.
+///
+/// `rotr` is `insertBits(x >> n, x, 32 - n, n)`: the shift leaves the top `n` bits zero and the
+/// insert puts the low `n` bits of `x` there, a rotate in two operations where `(x >> n) |
+/// (x << (32 - n))` takes three, on a GPU with a bit-field insert that does not already fuse the
+/// shifts (speed-up option h). The same function.
 fn shader() -> String {
     let mut s = String::from(
         "struct P { s: array<vec4<u32>, 4>, id: vec4<u32>, m4: u32, base: u32, mask: u32, row: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read_write> best: atomic<u32>;
-fn rotr(x: u32, n: u32) -> u32 { return (x >> n) | (x << (32u - n)); }
+fn rotr(x: u32, n: u32) -> u32 { return insertBits(x >> n, x, 32u - n, n); }
 fn bswap(x: u32) -> u32 { return (x >> 24u) | ((x >> 8u) & 0xff00u) | ((x << 8u) & 0xff0000u) | (x << 24u); }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -423,6 +428,42 @@ mod tests {
     /// The shader, with round 1's fixed part done on the CPU (`fixed_part`), computes word 0 of
     /// the postage hash: checked against `hp-crypto`'s search (itself checked against the `blake3`
     /// crate) for ids, high words and nonces, without a GPU.
+    /// WGSL's `insertBits` on `u32` (WGSL spec, bit reinterpretation built-ins): bits
+    /// `[o, o + c)` of `e` replaced by the low `c` bits of `newbits`, `o = min(offset, 32)`,
+    /// `c = min(count, 32 - o)`.
+    fn insert_bits(e: u32, newbits: u32, offset: u32, count: u32) -> u32 {
+        let o = offset.min(32);
+        let c = count.min(32 - o);
+        if c == 0 {
+            return e;
+        }
+        let mask = (u32::MAX >> (32 - c)) << o;
+        (e & !mask) | ((newbits << o) & mask)
+    }
+
+    /// The shader reader takes `rotr` as a rotate; this checks that the shader's `rotr` is one,
+    /// for every amount the shader uses.
+    #[test]
+    fn the_shaders_rotr_is_a_rotate() {
+        let src = shader();
+        let line = src.lines().find(|l| l.starts_with("fn rotr(")).unwrap();
+        assert_eq!(line, "fn rotr(x: u32, n: u32) -> u32 { return insertBits(x >> n, x, 32u - n, n); }");
+        let mut x = 0x2545_f491u32;
+        for _ in 0..10_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            for n in [7, 8, 12, 16] {
+                assert_eq!(insert_bits(x >> n, x, 32 - n, n), x.rotate_right(n), "{x:#x} by {n}");
+            }
+        }
+        let main = src.split("fn main").nth(1).unwrap();
+        for call in main.split("rotr(").skip(1) {
+            let n = call.split_once(", ").unwrap().1.split_once("u)").unwrap().0;
+            assert!(["7", "8", "12", "16"].contains(&n), "rotr by {n}");
+        }
+    }
+
     #[test]
     fn the_shader_computes_the_postage_word() {
         let src = shader();
