@@ -54,16 +54,27 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// insert puts the low `n` bits of `x` there, a rotate in two operations where `(x >> n) |
 /// (x << (32 - n))` takes three, on a GPU with a bit-field insert that does not already fuse the
 /// shifts (speed-up option h). The same function.
+///
+/// A workgroup whose invocations all come after a hit already known skips its hashes (speed-up
+/// option k, the stand-in's): one invocation reads `best` once for the group, and an invocation
+/// whose index is above it returns. A skipped index cannot be the smallest hit (a smaller one is
+/// known), and every index below the smallest hit is still computed, so the call's answer is the
+/// same; `atomicMin` keeps the smallest. One read per group, not per invocation: an atomic load in
+/// every invocation cost more than it saved on the S24's Adreno.
 fn shader() -> String {
     let mut s = String::from(
         "struct P { s: array<vec4<u32>, 4>, id: vec4<u32>, m4: u32, base: u32, mask: u32, row: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read_write> best: atomic<u32>;
+var<workgroup> wbest: u32;
 fn rotr(x: u32, n: u32) -> u32 { return insertBits(x >> n, x, 32u - n, n); }
 fn bswap(x: u32) -> u32 { return (x >> 24u) | ((x >> 8u) & 0xff00u) | ((x << 8u) & 0xff0000u) | (x << 24u); }
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let i = gid.x + gid.y * p.row;
+  if (li == 0u) { wbest = atomicLoad(&best); }
+  let wb = workgroupUniformLoad(&wbest);
+  if (wb < i) { return; }
   var m: array<u32, 6>;
   m[0] = p.id.x; m[1] = p.id.y; m[2] = p.id.z; m[3] = p.id.w; m[4] = p.m4; m[5] = bswap(p.base + i);
   var s0 = p.s[0].x; var s1 = p.s[0].y; var s2 = p.s[0].z; var s3 = p.s[0].w;
@@ -373,21 +384,43 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
 
+    use hp_crypto::postage_bits;
+
     /// Runs the shader's text for one invocation on the CPU: the shader is straight-line code of a
     /// few statement forms, so a small reader checks what the GPU would compute, here, without a
     /// GPU. Returns word 0 (`s0 ^ s8`).
     fn run_shader(src: &str, p: &[u8; PARAMS_LEN], i: u32) -> u32 {
+        run_shader_with(src, p, i, u32::MAX).expect("no hit known: not skipped")
+    }
+
+    /// `run_shader` for an invocation whose workgroup read `best` as `wbest`: `None` if it skips.
+    fn run_shader_with(src: &str, p: &[u8; PARAMS_LEN], i: u32, wbest: u32) -> Option<u32> {
         let word = |k: usize| u32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap());
         let body = &src[src.find("fn main").unwrap()..];
         let body = &body[body.find('{').unwrap() + 1..];
         let (mut s, mut m) = ([None::<u32>; 16], [None::<u32>; 6]);
         let reg = |t: &str| -> usize { t.trim().strip_prefix('s').unwrap().parse().unwrap() };
-        for st in body.split(';').map(str::trim).filter(|x| !x.is_empty()) {
-            if st.starts_with("let i =") || st.starts_with("var m:") || st == "}" {
+        let mut wb = None;
+        for st in body.split(';').map(|x| x.trim().trim_start_matches('}').trim()).filter(|x| !x.is_empty()) {
+            if st.starts_with("let i =") || st.starts_with("var m:") {
+                continue;
+            }
+            // the early exit (option k): the group's read of `best`, then the skip
+            if st == "if (li == 0u) { wbest = atomicLoad(&best)" {
+                continue;
+            }
+            if st == "let wb = workgroupUniformLoad(&wbest)" {
+                wb = Some(wbest);
+                continue;
+            }
+            if st == "if (wb < i) { return" {
+                if wb.expect("read before the skip") < i {
+                    return None;
+                }
                 continue;
             }
             if st.starts_with("if (((s0 ^ s8) & p.mask) == 0u)") {
-                return s[0].unwrap() ^ s[8].unwrap();
+                return Some(s[0].unwrap() ^ s[8].unwrap());
             }
             let (lhs, rhs) = st.split_once(" = ").unwrap_or_else(|| panic!("statement {st:?}"));
             if let Some(k) = lhs.strip_prefix("m[") {
@@ -423,6 +456,39 @@ mod tests {
             s[reg(lhs)] = Some(v);
         }
         panic!("no result")
+    }
+
+    /// Option k: a range with several hits, its workgroups run in an order that finds a late hit
+    /// first, then an early one, then the rest (each group reads `best` when it starts, as on the
+    /// GPU), gives the smallest hit, as the CPU search does; and groups after a known hit skip.
+    #[test]
+    fn the_early_exit_keeps_the_smallest_hit() {
+        let src = shader();
+        let main = src.split("fn main").nth(1).unwrap();
+        assert!(main.contains("if (wb < i) { return; }") && main.matches("atomicLoad").count() == 1, "one read of best per group");
+        let (id, hi, lo, bits) = ([0x3cu8; 16], 0u32, 1u32 << 20, 8u32);
+        let p = params(&id, hi, lo, mask(bits), 1 << 12);
+        let group = GROUP as usize;
+        let n = 4096usize;
+        let hits: Vec<u32> = (0..n as u32).filter(|i| postage_bits(&id, &((u64::from(hi) << 32) | u64::from(lo + i)).to_be_bytes()) >= bits).collect();
+        assert!(hits.len() >= 4, "several hits ({})", hits.len());
+        let (early, late) = (hits[0] as usize / group, hits[hits.len() - 1] as usize / group);
+        let mut order: Vec<usize> = vec![late, early];
+        order.extend((0..n / group).rev().filter(|g| *g != late && *g != early));
+        let mut best = u32::MAX;
+        let mut skipped = 0;
+        for g in order {
+            let wbest = best;
+            for i in (g * group) as u32..((g + 1) * group) as u32 {
+                match run_shader_with(&src, &p, i, wbest) {
+                    None => skipped += 1,
+                    Some(w) if w & mask(bits) == 0 => best = best.min(i),
+                    Some(_) => {}
+                }
+            }
+        }
+        assert_eq!(best, hits[0], "the smallest hit");
+        assert!(skipped > n / 2, "groups after a known hit skip ({skipped})");
     }
 
     /// The shader, with round 1's fixed part done on the CPU (`fixed_part`), computes word 0 of
