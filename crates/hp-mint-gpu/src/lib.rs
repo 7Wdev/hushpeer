@@ -43,9 +43,15 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// `id ‖ u64_be(hi ‖ base + i)` (flags CHUNK_START | CHUNK_END | ROOT), and the smallest `i`
 /// whose word passes the mask, kept with an atomic minimum. The seven rounds are written out;
 /// message words 6–15 are zero and are left out.
+///
+/// Round 1's steps that do not read the nonce's low word (message word 5) are the same for every
+/// invocation of a call: G on columns 0, 1 and 3, and the first half of G on column 2. They are
+/// done once on the CPU (`fixed_part`) and passed in as the state `p.s`; the shader starts with
+/// the second half of G on column 2. That is about 6 % of the work per nonce. The function is
+/// the same, and every nonce found is still checked with the `blake3` crate by `hp-crypto`.
 fn shader() -> String {
     let mut s = String::from(
-        "struct P { id: vec4<u32>, m4: u32, base: u32, mask: u32, row: u32 }
+        "struct P { s: array<vec4<u32>, 4>, id: vec4<u32>, m4: u32, base: u32, mask: u32, row: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read_write> best: atomic<u32>;
 fn rotr(x: u32, n: u32) -> u32 { return (x >> n) | (x << (32u - n)); }
@@ -55,26 +61,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x + gid.y * p.row;
   var m: array<u32, 6>;
   m[0] = p.id.x; m[1] = p.id.y; m[2] = p.id.z; m[3] = p.id.w; m[4] = p.m4; m[5] = bswap(p.base + i);
-  var s0 = 0x6A09E667u; var s1 = 0xBB67AE85u; var s2 = 0x3C6EF372u; var s3 = 0xA54FF53Au;
-  var s4 = 0x510E527Fu; var s5 = 0x9B05688Cu; var s6 = 0x1F83D9ABu; var s7 = 0x5BE0CD19u;
-  var s8 = 0x6A09E667u; var s9 = 0xBB67AE85u; var s10 = 0x3C6EF372u; var s11 = 0xA54FF53Au;
-  var s12 = 0u; var s13 = 0u; var s14 = 24u; var s15 = 11u;
+  var s0 = p.s[0].x; var s1 = p.s[0].y; var s2 = p.s[0].z; var s3 = p.s[0].w;
+  var s4 = p.s[1].x; var s5 = p.s[1].y; var s6 = p.s[1].z; var s7 = p.s[1].w;
+  var s8 = p.s[2].x; var s9 = p.s[2].y; var s10 = p.s[2].z; var s11 = p.s[2].w;
+  var s12 = p.s[3].x; var s13 = p.s[3].y; var s14 = p.s[3].z; var s15 = p.s[3].w;
 ",
     );
     let mut w: [usize; 16] = core::array::from_fn(|i| i);
-    let g = |s: &mut String, a: usize, b: usize, c: usize, d: usize, x: usize, y: usize| {
-        let m = |k: usize| if k < 6 { format!(" + m[{k}]") } else { String::new() };
-        s.push_str(&format!(
-            "  s{a} = s{a} + s{b}{}; s{d} = rotr(s{d} ^ s{a}, 16u); s{c} = s{c} + s{d}; s{b} = rotr(s{b} ^ s{c}, 12u);\n  s{a} = s{a} + s{b}{}; s{d} = rotr(s{d} ^ s{a}, 8u); s{c} = s{c} + s{d}; s{b} = rotr(s{b} ^ s{c}, 7u);\n",
-            m(x),
-            m(y)
-        ));
+    let m = |k: usize| if k < 6 { format!(" + m[{k}]") } else { String::new() };
+    let first = |s: &mut String, a: usize, b: usize, c: usize, d: usize, x: usize| {
+        s.push_str(&format!("  s{a} = s{a} + s{b}{}; s{d} = rotr(s{d} ^ s{a}, 16u); s{c} = s{c} + s{d}; s{b} = rotr(s{b} ^ s{c}, 12u);\n", m(x)));
     };
-    for _ in 0..7 {
-        g(&mut s, 0, 4, 8, 12, w[0], w[1]);
-        g(&mut s, 1, 5, 9, 13, w[2], w[3]);
-        g(&mut s, 2, 6, 10, 14, w[4], w[5]);
-        g(&mut s, 3, 7, 11, 15, w[6], w[7]);
+    let second = |s: &mut String, a: usize, b: usize, c: usize, d: usize, y: usize| {
+        s.push_str(&format!("  s{a} = s{a} + s{b}{}; s{d} = rotr(s{d} ^ s{a}, 8u); s{c} = s{c} + s{d}; s{b} = rotr(s{b} ^ s{c}, 7u);\n", m(y)));
+    };
+    let g = |s: &mut String, a: usize, b: usize, c: usize, d: usize, x: usize, y: usize| {
+        first(s, a, b, c, d, x);
+        second(s, a, b, c, d, y);
+    };
+    for r in 0..7 {
+        if r == 0 {
+            // the rest of round 1's columns after `fixed_part`: the second half of G on column 2
+            second(&mut s, 2, 6, 10, 14, w[5]);
+        } else {
+            g(&mut s, 0, 4, 8, 12, w[0], w[1]);
+            g(&mut s, 1, 5, 9, 13, w[2], w[3]);
+            g(&mut s, 2, 6, 10, 14, w[4], w[5]);
+            g(&mut s, 3, 7, 11, 15, w[6], w[7]);
+        }
         g(&mut s, 0, 5, 10, 15, w[8], w[9]);
         g(&mut s, 1, 6, 11, 12, w[10], w[11]);
         g(&mut s, 2, 7, 8, 13, w[12], w[13]);
@@ -82,6 +96,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         w = core::array::from_fn(|i| w[PERM[i]]);
     }
     s.push_str("  if (((s0 ^ s8) & p.mask) == 0u) { atomicMin(&best, i); }\n}\n");
+    s
+}
+
+/// The state after round 1's steps that do not read message word 5 (the nonce's low word), for
+/// the block `id ‖ m4 ‖ word 5` (see `shader`): G on columns 0, 1 and 3 in full, and the first half
+/// of G on column 2. Message words 6 and 7 are zero.
+fn fixed_part(id: &[u8; 16], m4: u32) -> [u32; 16] {
+    let iv: [u32; 8] = [0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19];
+    let m: [u32; 4] = core::array::from_fn(|i| u32::from_le_bytes([id[4 * i], id[4 * i + 1], id[4 * i + 2], id[4 * i + 3]]));
+    let mut s = [iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7], iv[0], iv[1], iv[2], iv[3], 0, 0, 24, 11];
+    let half = |s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, r1: u32, r2: u32| {
+        s[a] = s[a].wrapping_add(s[b]).wrapping_add(x);
+        s[d] = (s[d] ^ s[a]).rotate_right(r1);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] = (s[b] ^ s[c]).rotate_right(r2);
+    };
+    for (a, b, c, d, x, y) in [(0, 4, 8, 12, m[0], m[1]), (1, 5, 9, 13, m[2], m[3]), (3, 7, 11, 15, 0, 0)] {
+        half(&mut s, a, b, c, d, x, 16, 12);
+        half(&mut s, a, b, c, d, y, 8, 7);
+    }
+    half(&mut s, 2, 6, 10, 14, m4, 16, 12);
     s
 }
 
@@ -102,12 +137,7 @@ impl Gpu {
         let groups_log2 = log2.saturating_sub(GROUP.trailing_zeros());
         let row_groups = 1u32 << groups_log2.min(15);
         let rows = 1u32 << (groups_log2 - groups_log2.min(15));
-        let mut p = [0u8; 32];
-        p[..16].copy_from_slice(id);
-        p[16..20].copy_from_slice(&hi.swap_bytes().to_le_bytes());
-        p[20..24].copy_from_slice(&lo.to_le_bytes());
-        p[24..28].copy_from_slice(&mask.to_le_bytes());
-        p[28..32].copy_from_slice(&(row_groups * GROUP).to_le_bytes());
+        let p = params(id, hi, lo, mask, row_groups * GROUP);
         self.queue.write_buffer(&self.params, 0, &p);
         self.queue.write_buffer(&self.best, 0, &u32::MAX.to_le_bytes());
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -135,6 +165,24 @@ impl Gpu {
         Ok((v != u32::MAX).then_some(v))
     }
 }
+
+/// The shader's uniform `P`: the state after `fixed_part`, the bundle id, message word 4 (the
+/// nonce's high word as the block holds it), the first low word, the mask and the row length.
+fn params(id: &[u8; 16], hi: u32, lo: u32, mask: u32, row: u32) -> [u8; PARAMS_LEN] {
+    let mut p = [0u8; PARAMS_LEN];
+    for (k, w) in fixed_part(id, hi.swap_bytes()).iter().enumerate() {
+        p[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    p[64..80].copy_from_slice(id);
+    p[80..84].copy_from_slice(&hi.swap_bytes().to_le_bytes());
+    p[84..88].copy_from_slice(&lo.to_le_bytes());
+    p[88..92].copy_from_slice(&mask.to_le_bytes());
+    p[92..96].copy_from_slice(&row.to_le_bytes());
+    p
+}
+
+/// The size of `P` in the shader.
+const PARAMS_LEN: usize = 96;
 
 /// One call for the GPU's thread: the smallest `i < 2^log2` whose nonce `u64_be(hi ‖ lo + i)`
 /// passes `mask`.
@@ -257,7 +305,7 @@ pub fn probe() -> Option<Arc<GpuMinter>> {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(shader().into()) });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
     let buf = |size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
-    let params = buf(32, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+    let params = buf(PARAMS_LEN as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
     let best = buf(4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
     let read = buf(4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -319,6 +367,87 @@ pub fn install() -> Option<(String, f64)> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    /// Runs the shader's text for one invocation on the CPU: the shader is straight-line code of a
+    /// few statement forms, so a small reader checks what the GPU would compute, here, without a
+    /// GPU. Returns word 0 (`s0 ^ s8`).
+    fn run_shader(src: &str, p: &[u8; PARAMS_LEN], i: u32) -> u32 {
+        let word = |k: usize| u32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap());
+        let body = &src[src.find("fn main").unwrap()..];
+        let body = &body[body.find('{').unwrap() + 1..];
+        let (mut s, mut m) = ([None::<u32>; 16], [None::<u32>; 6]);
+        let reg = |t: &str| -> usize { t.trim().strip_prefix('s').unwrap().parse().unwrap() };
+        for st in body.split(';').map(str::trim).filter(|x| !x.is_empty()) {
+            if st.starts_with("let i =") || st.starts_with("var m:") || st == "}" {
+                continue;
+            }
+            if st.starts_with("if (((s0 ^ s8) & p.mask) == 0u)") {
+                return s[0].unwrap() ^ s[8].unwrap();
+            }
+            let (lhs, rhs) = st.split_once(" = ").unwrap_or_else(|| panic!("statement {st:?}"));
+            if let Some(k) = lhs.strip_prefix("m[") {
+                let k: usize = k.trim_end_matches(']').parse().unwrap();
+                m[k] = Some(match rhs {
+                    "p.id.x" => word(16),
+                    "p.id.y" => word(17),
+                    "p.id.z" => word(18),
+                    "p.id.w" => word(19),
+                    "p.m4" => word(20),
+                    "bswap(p.base + i)" => word(21).wrapping_add(i).swap_bytes(),
+                    _ => panic!("m[{k}] = {rhs}"),
+                });
+                continue;
+            }
+            let lhs = lhs.trim_start_matches("var ");
+            let v = if let Some(r) = rhs.strip_prefix("p.s[") {
+                let (row, c) = r.split_once("].").unwrap();
+                word(4 * row.parse::<usize>().unwrap() + "xyzw".find(c).unwrap())
+            } else if let Some(r) = rhs.strip_prefix("rotr(") {
+                let (x, n) = r.trim_end_matches(')').split_once(", ").unwrap();
+                let (a, b) = x.split_once(" ^ ").unwrap();
+                (s[reg(a)].unwrap() ^ s[reg(b)].unwrap()).rotate_right(n.trim_end_matches('u').parse().unwrap())
+            } else {
+                rhs.split(" + ").fold(0u32, |acc, t| {
+                    let v = match t.strip_prefix("m[") {
+                        Some(k) => m[k.trim_end_matches(']').parse::<usize>().unwrap()].unwrap(),
+                        None => s[reg(t)].unwrap(),
+                    };
+                    acc.wrapping_add(v)
+                })
+            };
+            s[reg(lhs)] = Some(v);
+        }
+        panic!("no result")
+    }
+
+    /// The shader, with round 1's fixed part done on the CPU (`fixed_part`), computes word 0 of
+    /// the postage hash: checked against `hp-crypto`'s search (itself checked against the `blake3`
+    /// crate) for ids, high words and nonces, without a GPU.
+    #[test]
+    fn the_shader_computes_the_postage_word() {
+        let src = shader();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for case in 0..400 {
+            let id: [u8; 16] = core::array::from_fn(|_| next() as u8);
+            let hi = match case % 4 {
+                0 => 0,
+                1 => 1,
+                2 => u32::MAX,
+                _ => next() as u32,
+            };
+            let lo = next() as u32 & !0xfff;
+            let i = (next() % 4096) as u32;
+            let p = params(&id, hi, lo, 0, 64);
+            let n = (u64::from(hi) << 32) | u64::from(lo.wrapping_add(i));
+            assert_eq!(run_shader(&src, &p, i), hp_crypto::postage::postage_search_words(&id, n)[0], "case {case}");
+        }
+    }
 
     /// M4 §15.19 (orch's condition 3(b) on Decision 12, and review finding 2): a GPU call that
     /// does not come back within its deadline fails; the GPU is given up (every later call fails at
