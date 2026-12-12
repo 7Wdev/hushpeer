@@ -1,6 +1,6 @@
 # M5a spec: multi-device (link, sync, revoke) and mailboxes
 
-**Status: DRAFT, for the stand-in's review and the owner's approval. Nothing is built before approval.** Drafted on 2026-12-12 by the Cloud helper from `docs/briefs/M5a-devices-mailboxes.md` (written by the stand-in in orch's place). Orch is away. Choices that are not the owner's are marked *provisional, for orch*. Product choices, privacy choices and HLD §17 constants are the owner's: they are listed in §12 with a recommendation each.
+**Status: approved by the owner, 2026-12-12 (answers in §12). Q5's rules (§5.3) are the stand-in's and Cloud helper's design, provisional for orch.** Drafted on 2026-12-12 by the Cloud helper from `docs/briefs/M5a-devices-mailboxes.md` (written by the stand-in in orch's place). Orch is away. Choices that are not the owner's are marked *provisional, for orch*. Product choices, privacy choices and HLD §17 constants are the owner's: they are listed in §12 with the owner's answers.
 
 **Basis.**
 - `HLD.md` §1.1 (D2, D3, D5, D17, D20), §5.1, §5.4–§5.6, §6.3, §7.1, §7.4, §8.1, §8.4, §13, §16 (row M5, multi-device half), §17.
@@ -32,7 +32,7 @@ The brief also binds D2 (QR device-to-device transfer), D3 (full multi-device in
 | V6 | §8.4: "The account gives each mailbox i a key `mbox_key_i` and gives all its contacts the list" | Unchanged. Changing the mailbox list publishes a new address key set version that keeps `tag_key`, `addr_key` and `intro_key` and changes only the mailbox keys (a *mailbox update*, §4.3). It is batched with rotations under `KEY_ROTATION_BATCH`. | M1a §8.4's payload already carries the mailbox keys; a version is the only way contacts learn a newer list. The notice looks the same as a rotation's, so a contact cannot tell which it is (as M1a §8.4 requires for rotations). |
 | V7 | §5.5: the backup "is replicated to the user's mailboxes" | Mailboxes hold a larger backup, **version 2** (up to `BACKUP_V2_MAX`, §6.2): the contact list with each contact's address key set, own address key set, mailbox assignments, blocklist, reusable invite seeds, settings. Whether the M4 anchor copy (version 1, blocklist first) stays as a fallback is Q3. | The anchor copy is limited to one cached invite bundle (7 200 B); a mailbox stores on disk with a 100 MB quota. |
 | V8 | ALGORITHMS §10, `meet(c)`: "radio encounters" | Until radio links exist (M6), a LAN link to a device of c counts as an encounter. *Provisional, for orch.* | Without it, `meet` is 0 for everyone in M5a and the overlap rule has nothing to spread. |
-| V9 | §5.4: linking "connects directly" (no transport named) | **LAN only in M5a** (no internet path for linking). Whether internet linking comes later is Q2. | Both devices are in the same place to show and read the code. An internet path needs a rendezvous through the DHT or an anchor, which would show third parties a fresh, short-lived identity at the moment of a link. |
+| V9 | §5.4: linking "connects directly" (no transport named) | **LAN only in M5a** (no internet path for linking; the owner, Q2). For M6 the owner allows linking over Bluetooth (BLE, inside HLink) for the account state, **without history**. | Both devices are in the same place to show and read the code. An internet path needs a rendezvous through the DHT or an anchor, which would show third parties a fresh, short-lived identity at the moment of a link. |
 | V10 | §7.4: whoever holds bundles for a tag announces `IH_held` for it | A mailbox **does not** announce `IH_held` for the owner's mailbox tags. The owner reaches its mailboxes by the M4 contact race (they are its contacts). A mailbox announces `IH_held` only for the owner's **recovery tag** (§6.1), which only the owner can compute, from `root_seed`. *For the owner, Q8.* | Every contact of the owner holds all of its mailbox keys (M1a §8.4), so it can compute the mailbox tags, look up `IH_held` in the DHT and get the mailbox device's own address: a device of another contact, possibly a stranger to it, often a phone at home. HLD §7.4's rule for own tags (announce through a relay, never from one's own address) shows the intent. |
 
 Nothing else in the HLD changes. The manifest, the prekey record, the address key set payload, the bundle, the invite bundle and the HLink design stay as they are.
@@ -114,7 +114,7 @@ Sealed messages from here on (`Sealed { ctr, ct }`, §7.2). **No account detail 
 1. **N shows the 6 digits** right after `Confirm`, with "type these on your other device". N knows nothing about the account yet and needs nothing from E to show them.
 2. **E's user types the 6 digits shown on N** into E (`Command::ConfirmLink { digits, copy_history, auth }`, §8), with the user authentication of §3.5. E compares in constant time.
    - Three wrong entries abort the session (`WrongDigits`) and burn the code.
-   - `copy_history` is the user's choice for this link (default: Q1).
+   - `copy_history` is the user's choice for this link. It defaults to on in `hp-api` and `hp-cli` (Q1, the owner); the UI milestone asks each time, with on preselected.
    - The authentication unlocks the account slot of E's vault, which E needs for `root_seed` and the AIK.
 3. **E → N `AccountHello`** (sealed), sent only after step 2 succeeds: the account's display name, the number of devices in the current manifest, and E's device label (§2.8).
 4. **N's user** sees the account name and E's label and accepts or declines (`Command::ConfirmJoin { accept }`). N sends `JoinAnswer { accept, label_N }` (sealed), with the label its user gave the new device.
@@ -304,6 +304,17 @@ Daily, and when a chosen mailbox has had no device reachable for 72 h, one own d
 
 Unchanged from HLD §8.4: a sender puts the recipient device's tag plus up to 3 of the recipient's mailbox tags (chosen per bundle) in the tag slots. Mailbox bundles get an expiry of up to `BUNDLE_MAX_LIFETIME_MAILBOX` (30 d); strangers still clamp to 72 h. The invite bundle's mailbox rows (M1a §6.3, C6) are filled from the current mailbox keys.
 
+**A sender's own bundle handed to a mailbox (Q5, the owner: allowed, with the sender's identity hidden).** The owner allows a sender to hand its own bundle for an owner to a mailbox of that owner, under rules that keep the mailbox from inferring "the peer on this link is the sender". *All rules and constants here are provisional, for orch.* They change only what the sending node does with its own bundles; nothing new is sent and no wire format changes.
+
+1. **The case (`Dm`).** A node's own bundle `x` matches a neighbour's interest filter **only** in a mailbox-tag slot, not in the recipient device's tag slot. The sender built `x`, so its router knows which slot matched. A handover to the owner's own device (its device tag matches) stays case D, as today: that device learns the sender when it decrypts anyway.
+2. **No own-first position.** In case `Dm`, `x` is queued as if carried: it is not placed by `place_own` (M4c decision 5) and gets `own_traffic_first = 1` in ALGORITHMS §4.3. It goes in the carried half of the deficit round-robin, at a random place among the carried bundles of its class (a draw from the node's `Rng`).
+3. **A delay, and never early on a link.** `x` is not handed to that mailbox before a delay drawn uniformly from `MBOX_HANDOVER_DELAY` (2–30 s), counted from the later of the link coming up and `x` being made. It is also never among the first `MBOX_HANDOVER_SKIP` (4) bundles sent on that link; on a link that carries fewer, the delay alone applies.
+4. **An indirect path first.** For `MBOX_INDIRECT_WAIT` (120 s) after `x` is made, `x` is not sent to a device that matches only in a mailbox slot, by any case (not D, not R, not F). In that time the ordinary cases L, R and F give it to other neighbours. If any other carrier took a copy of `x`, the sender never hands `x` to that mailbox directly: the copy reaches it through others. Only if no other carrier took a copy within the wait may the sender hand it over directly, under rules 2 and 3. So two devices alone on a LAN still deliver.
+5. **Expiry jitter.** A bundle that carries mailbox tags gets an expiry of its lifetime minus a jitter drawn uniformly from 0 to `MBOX_EXPIRY_JITTER` (6 h), rounded as today. A fresh bundle's expiry then does not show its making time to the minute; the cost is up to 6 h of a 30-day lifetime. The bundle has no sender field, and its postage and size are unchanged.
+6. **What stays.** Paths and mailboxes vary: a sender meets one of up to 5 mailboxes, through whichever carriers are near, and the owner's anchors (`IH_tag`, then held) and the sender's own resends still deliver. The mixnet (milestone M8) strengthens this further; until then these rules are the protection.
+
+Tests M8 and M9 (§9.2) check the rules and the remaining leak.
+
 ### 5.4 Serving (mailbox side)
 
 On `MailboxAsk` from a contact (not blocked, not provisional):
@@ -332,7 +343,7 @@ A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4
 **Residuals, not removed in M5a:**
 
 - **Who is a mailbox of the owner.** Every contact of the owner holds all of its mailbox keys and can compute the tags. A contact that links to any device can test that device's interest filter for those tags, and so learn that the device is a mailbox of the owner. This holds for the mailbox itself too, about other contacts it meets. HLD §10.3 states the same limit for group tags. V10 removes the DHT path; the link path stays.
-- **A sender's own bundle (Q5).** A sender that hands its own bundle for the owner to a device whose interest filter matches one of the owner's mailbox tags tells that mailbox "this contact writes to the owner", because the bundle arrives first-hand on a link with that contact. Shuffled order and random delay (HLD §9.1) do not hide this for a first-hand bundle.
+- **A sender's own bundle (Q5).** Without care, a sender that hands its own bundle for the owner to a device whose interest filter matches one of the owner's mailbox tags tells that mailbox "this contact writes to the owner", because the bundle arrives first-hand on a link with that contact. The owner allows the handover, with the rules of §5.3 to hide it: no own-first position, a delay, an indirect path first and expiry jitter. Test M9 bounds what a mailbox can still guess. A mailbox that meets the sender alone, again and again, may still learn something over time; the mixnet (milestone M8) is the place to remove that.
 
 ### 5.6 Abuse limits
 
@@ -381,7 +392,7 @@ From a version 2 blob the device restores the blocklist (as M4), its own address
 
 **`reintro_secret`.** A 32-byte secret per pair of accounts, known only to those two accounts:
 
-- Both sides derive it locally, with no wire change, from the setup of the **first** session set up between the two accounts: `reintro_secret = derive_key(REINTRO_SECRET, S ‖ TH)`, where `S` and `TH` are that setup's 128-byte output and its transcript hash (M1b §3.2 step 9 for Alice, the same values on Bob's side).
+- Both sides derive it locally, with no wire change, from the session set up by the **contact request that created the contact** (the request's setup, on the joiner's side and on the inviter's): `reintro_secret = derive_key(REINTRO_SECRET, S ‖ TH)`, where `S` and `TH` are that setup's 128-byte output and its transcript hash (M1b §3.2 step 9 for Alice, the same values on Bob's side). A contact made again later (after a removal or an unblock, by a new request) gets a new `reintro_secret` from its new request.
 - It is stored sealed in the `contact` row on both sides (§7.7), carried to the account's other devices in the `ContactAdded` sync op and in the link transfer, and kept in backup V2.
 - Contacts made before migration 8 (test accounts only so far, M4c decision 2) have none, and get no `Reintroduce`.
 
@@ -459,6 +470,10 @@ None of the HLD §17 constants changes. New ones, all *provisional*; the owner d
 | `SYNC_TOMBSTONE` | 90 d | implementation |
 | `SYNC_COUNTER_MAX` | 2⁶³ | implementation |
 | `SYNC_COUNTER_JUMP` | 2³² | implementation |
+| `MBOX_HANDOVER_DELAY` | 2–30 s, uniform | implementation (Q5 rules) |
+| `MBOX_HANDOVER_SKIP` | 4 bundles | implementation (Q5 rules) |
+| `MBOX_INDIRECT_WAIT` | 120 s | implementation (Q5 rules) |
+| `MBOX_EXPIRY_JITTER` | 6 h | implementation (Q5 rules) |
 | `DEVICE_LABEL_MAX` | 32 B | implementation |
 
 ### 7.6 New labels (`hp_crypto::labels`)
@@ -561,6 +576,8 @@ Numbers marked ⚑ are proposed targets for the owner to approve (Q7); HLD gives
 | M5 | A blocked owner's duty ends and its bucket is deleted | as stated |
 | M6 | Recovery: A has 3 mailboxes and posts its backup; every anchor restarts (losing its cache); A's device is deleted; A restores from its 24 words | the backup is found at a mailbox (p50 ≤ 30 s ⚑ in the sim); blocklist, contacts and own address key set restored; with `Reintroduce`, a conversation with each contact works again |
 | M7 | No setting or command turns duty off (D17): a test lists `Command` and `Setting` variants | none touches mailbox duty |
+| M8 | The Q5 rules (§5.3), router tests: an own bundle that matches a neighbour only in a mailbox slot | it is never first on a link, nor among its first 4 bundles; it waits the drawn delay; it is not placed by `place_own`; within 120 s it goes to another neighbour if one is linked, and then never directly to that mailbox; alone on a LAN it is handed over after the wait; its expiry has the jitter; a match on the owner's device tag is still delivered at once |
+| M9 | The Q5 leak, in `hp-sim`: 200 accounts with mailboxes, mixed LAN meetings, a week of sim time. Each mailbox guesses "the link peer is the sender" with four simple guessers: every bundle from a peer; the first bundles on a fresh link; bundles within 30 s of link-up; bundles whose expiry is within 6 h of the maximum lifetime | for every guesser with at least 100 guesses, its precision is at most the base rate plus 0.10 (*provisional bound, for orch*). The base rate is the share of all bundles a mailbox receives that came first-hand from their sender. The report gives each guesser's precision and the base rate |
 
 ### 9.3 Real devices (decision 4)
 
@@ -607,24 +624,24 @@ Both post on issue #1 before starting anything new and before every push. Each s
 - New secrets in memory (`sk_E`, `sk_N`, `ss_1`, `ss_2`, `prk`, the sealing keys, `root_seed` in transit, mailbox keys) are `Zeroize`/`ZeroizeOnDrop`, never `Clone` or `Debug`.
 - The digits, the code, passphrases, keys and tags are never logged.
 - Revocation cannot keep out a device whose vault the attacker can open (§3.3). This is a property of the HLD's shared root, stated, not fixed.
-- The privacy costs added by M5a: §5.5 (what a mailbox learns, with its two residuals), §2.9 (what the LAN sees during a link). A mailbox never announces the owner's mailbox tags in the DHT (V10), and a `Reintroduce` opens only for the two accounts (§6.3).
+- The privacy costs added by M5a: §5.5 (what a mailbox learns, with its two residuals), §2.9 (what the LAN sees during a link). A mailbox never announces the owner's mailbox tags in the DHT (V10), a `Reintroduce` opens only for the two accounts (§6.3), and a sender's own bundle reaches a mailbox only under the rules that hide the sender (§5.3).
 - The device-link session never reuses a key and nonce pair, also across a resume (§2.7, §7.2), and no account detail reaches N before the digits are typed on E (§2.4).
 
 ---
 
-## 12. Open questions for the owner
+## 12. Questions for the owner, answered 2026-12-12
 
-Each has a recommendation. Product choices, privacy and §17 constants are the owner's.
+The owner's answers, passed on by the stand-in on issue #1. Quoted where quoted.
 
-| # | Question | Recommendation |
+| # | Question | Answer |
 |---|---|---|
-| Q1 | **History copy default.** When linking, is "copy my messages" on or off by default? | **On.** HLD §5.5 promises that "everything moves, including history" when the old device is there, and the common case is a new phone. The copy goes only over the confirmed direct link. A user linking a second device (a work laptop) can turn it off. |
-| Q2 | **Linking over the internet.** LAN only in M5a, or also over the internet? | **LAN only in M5a** (V9). Both devices are in one place for the code. An internet path needs a rendezvous that shows the DHT or an anchor a fresh identity at the moment of a link. If wanted, it can come later with its own review. Until BLE (M6), a phone without Wi-Fi can join a hotspot from the PC. |
-| Q3 | **The anchor backup (M4 stopgap).** Keep it as a fallback beside the mailboxes? And restore contacts with `Reintroduce`? | **Keep the anchor copy** (version 1, blocklist first) for accounts with no mailbox yet (a new account, or one whose contacts are all full); it costs nothing new and is already built. **Yes to `Reintroduce`**: without it a phrase restore brings back a contact list with no working conversation. |
-| Q4 | **Reusable invite links after a revocation.** New prekeys only (HLD), or replace every reusable link (a new link to share)? | **Replace them** (the old link is revoked; the user re-shares new ones). New prekeys alone leave the revoked device able to publish a bundle that names itself, because it knows the seeds and bundles are not signed. If the owner prefers HLD's lighter way, the risk is stated in §3.3. |
-| Q5 | **A sender's own bundle handed to a mailbox** (§5.5, residuals). A sender that hands its own bundle for the owner to a device whose interest filter matches one of the owner's mailbox tags tells that mailbox "this contact writes to the owner". Accept for M5a, or should a sender never hand its own bundles for an owner to a device whose filter matches that owner's mailbox tags, and leave them to other carriers? | **Accept for M5a and record it.** The mailbox is a contact the owner chose, and it learns only that this contact writes to the owner, not what. The stricter rule would slow delivery when sender and mailbox are on one LAN. The owner may prefer the stricter rule. |
-| Q6 | **The 32-revocation limit** (`MANIFEST_MAX_REVOKED`) ends the account. Keep? | **Keep for M5a** (§17, unchanged). It is far beyond normal use; the account-migration work after M10 is the place to lift it. |
-| Q7 | **New constants and targets:** `LINK_CODE_LIFETIME` 10 min, `LINK_SAS_DIGITS` 6, `MAILBOX_OWNER_IDLE` 60 d, `BACKUP_V2_MAX` 256 KiB; and the ⚑ targets of §9 (link p50 ≤ 5 s / p95 ≤ 10 s; history ≥ 5 MB/s; sync p50 ≤ 2 s; revocation reaches online contacts within 60 s; mailbox delivery ≥ 99 % within 60 s of return; backup found p50 ≤ 30 s). | **As proposed.** |
-| Q8 | **Mailboxes in the DHT** (V10). Should a mailbox announce `IH_held` for the owner's mailbox tags, as HLD §7.4 has holders do? | **No.** Every contact of the owner can compute those tags and would get the mailbox device's own address from the DHT: a device of another contact, possibly a stranger to it. The owner reaches its mailboxes by the M4 contact race. Only the recovery tag, which only the owner can compute, is announced. |
+| Q1 | **History copy default** when linking. | **On by default.** "on by default. and the ui will ask the user for more convenience". `copy_history` defaults to on in `hp-api` and `hp-cli`; the UI milestone asks each time, with on preselected. |
+| Q2 | **Linking over the internet**, or LAN only? | **LAN only in M5a** (V9). "I agree. maybe also bluetooth(without message history)". Recorded for M6: linking over BLE, inside HLink, is allowed for the account state, without history. |
+| Q3 | **The anchor backup (M4 stopgap)** as a fallback, and `Reintroduce`. | Left to the stand-in: **keep the anchor copy** as a fallback for accounts with no mailbox yet, and **yes to `Reintroduce`**, as recommended. |
+| Q4 | **Reusable invite links after a revocation.** | **Replace them**, as recommended. |
+| Q5 | **A sender's own bundle handed to a mailbox** (§5.5). | **Allowed, with the sender hidden.** "yea no problem but we gotta make it in a way that keeps the identity of the two devices talking to each other hidden from the mailbox. also since it is a network it isnt always the same path and same mailbox. and later when we add mixnet that will increase security. for now allow it just try to hide identities". The rules are in §5.3 (the stand-in's proposals and the Cloud helper's design, provisional for orch), tested by M8 and M9. |
+| Q6 | **The 32-revocation limit.** | **Keep**, as recommended. |
+| Q7 | **New constants and ⚑ targets.** | **As proposed.** |
+| Q8 | **Mailboxes in the DHT** (V10). | Left to the stand-in: **no**, a mailbox never announces `IH_held` for the owner's mailbox tags, as recommended. |
 
-Choices marked *provisional, for orch* (not the owner's unless the owner wants them): V4, V8, the hint rule (§2.1), typing the digits on E (§2.4), the 64 KiB padding (§2.5), `LINK_BAD_HELLO_MAX` and `LINK_HELLO_RATE`, history resume (§2.7), the backup padding step (§6.2), single-use invites answered by their creating device (§4.2), the device that chooses mailboxes and merges presence (§5.2), not registering owner tags at anchors (§5.4), the mailbox's own release after 60 days (§5.4), the passphrase in commands on `hp-cli` (§3.5).
+Choices marked *provisional, for orch* (not the owner's unless the owner wants them): V4, V8, the hint rule (§2.1), typing the digits on E (§2.4), the 64 KiB padding (§2.5), `LINK_BAD_HELLO_MAX` and `LINK_HELLO_RATE`, history resume (§2.7), the backup padding step (§6.2), the Q5 rules and their constants (§5.3) and M9's bound, single-use invites answered by their creating device (§4.2), the device that chooses mailboxes and merges presence (§5.2), not registering owner tags at anchors (§5.4), the mailbox's own release after 60 days (§5.4), the passphrase in commands on `hp-cli` (§3.5).
