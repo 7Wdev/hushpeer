@@ -2129,19 +2129,46 @@ impl Engine {
         let share = live.bound_share.clone();
         self.rt.spawn_blocking(move || {
             let mut rng = hp_link::rng::OsRng;
-            for (row, env, tag0, ack, expiry, direct, acc) in jobs {
+            // M4c speed-up g+j (the stand-in's plan, 2026-12-12; the owner's acceptance): every
+            // bundle of the burst is built first, without its postage (a bundle id does not cover
+            // the nonce), so each mint knows the next bundle to be stamped and the mint helper
+            // (the GPU) starts on it while the CPU finishes this one. A first contact's 24 request
+            // fragments are one such burst. Each nonce is still `postage_mint`'s, checked with the
+            // `blake3` crate; nothing is minted before the outbox row exists; the burst's helper
+            // stream ends when the burst is dropped at the end of this task.
+            let mut jobs: Vec<_> = jobs.into_iter().map(|(row, env, tag0, ack, expiry, direct, acc)| (row, outbound::unstamped(&env, tag0, ack.as_ref(), expiry, &mut rng), direct, acc)).collect();
+            let bound_now = |acc: &Option<[u8; 32]>| acc.and_then(|a| share.lock().ok().and_then(|m| m.get(&a).copied()));
+            let mut burst = hp_crypto::PostageBurst::new(POSTAGE_BITS_MSG, threads).ok();
+            for k in 0..jobs.len() {
+                let (row, b, direct, acc) = (jobs[k].0, jobs[k].1.take(), jobs[k].2, jobs[k].3);
                 // M4 §15.16 (the stall fix): a contact that got a bound link while this job minted
                 // the bundles before this one gets this one without postage, on that link
                 let direct = direct.or_else(|| {
-                    let l = acc.and_then(|a| share.lock().ok().and_then(|m| m.get(&a).copied()));
+                    let l = bound_now(&acc);
                     if l.is_some() {
                         trace(format_args!("a bundle to be minted goes without postage: its contact has a bound link now"));
                     }
                     l
                 });
                 let t = std::time::Instant::now();
-                let bits = if direct.is_some() { 0 } else { POSTAGE_BITS_MSG };
-                let out: Vec<(i64, Bundle, Option<u64>)> = outbound::build(&env, tag0, ack.as_ref(), expiry, bits, threads, &mut rng).map(|b| (row, b, direct)).into_iter().collect();
+                let out: Vec<(i64, Bundle, Option<u64>)> = b
+                    .and_then(|mut b| {
+                        let n = match (direct, burst.as_mut()) {
+                            (None, Some(burst)) => {
+                                // the next bundle to be stamped, as far as known now (one that
+                                // goes without postage after all only costs the helper's start)
+                                let next = jobs[k + 1..].iter().find(|j| j.1.is_some() && j.2.is_none() && bound_now(&j.3).is_none()).and_then(|j| j.1.as_ref()).map(|b| *b.bundle_id());
+                                burst.mint(b.bundle_id(), next.as_ref())
+                            }
+                            (None, None) => hp_crypto::postage_mint_parallel(b.bundle_id(), POSTAGE_BITS_MSG, threads).ok()?,
+                            (Some(_), _) => hp_crypto::postage_mint_parallel(b.bundle_id(), 0, threads).ok()?,
+                        };
+                        b.set_postage_nonce(n);
+                        Some(b)
+                    })
+                    .map(|b| (row, b, direct))
+                    .into_iter()
+                    .collect();
                 // tests only: minting as on the modelled device, a bundle without postage at its
                 // CPU's speed
                 if let Some(c) = sim {

@@ -23,6 +23,16 @@ pub fn device_tag(tag_key: &SecretBytes<32>, device: &[u8; 16], now_ms: u64) -> 
 /// 4 (random when the envelope is not acknowledged) and random unused slots; postage minted at
 /// `postage_bits` on up to `threads` threads (CPU-bound: call off the engine thread).
 pub fn build(envelope: &[u8; ENVELOPE_LEN], tag0: [u8; 8], ack: Option<&[u8; 16]>, expiry_ms: u64, postage_bits: u8, threads: usize, rng: &mut dyn CryptoRng) -> Option<Bundle> {
+    let mut b = unstamped(envelope, tag0, ack, expiry_ms, rng)?;
+    let n = postage_mint_parallel(b.bundle_id(), postage_bits, threads).ok()?;
+    b.set_postage_nonce(n);
+    Some(b)
+}
+
+/// `build` before its mint: the bundle with a zero postage nonce. Its bundle id is final (the id
+/// does not cover the nonce), so a burst of bundles can be built first and minted after, each
+/// with its successor known (`stamp_burst`).
+pub fn unstamped(envelope: &[u8; ENVELOPE_LEN], tag0: [u8; 8], ack: Option<&[u8; 16]>, expiry_ms: u64, rng: &mut dyn CryptoRng) -> Option<Bundle> {
     let mut tags = [[0u8; 8]; 5];
     tags[0] = tag0;
     for t in tags.iter_mut().skip(1) {
@@ -31,7 +41,7 @@ pub fn build(envelope: &[u8; ENVELOPE_LEN], tag0: [u8; 8], ack: Option<&[u8; 16]
     if let Some(a) = ack {
         tags[4] = commit_of(a);
     }
-    let mut b = Bundle::new(
+    Bundle::new(
         BundleKind::Msg,
         BundleFields {
             priority: 2,
@@ -43,8 +53,57 @@ pub fn build(envelope: &[u8; ENVELOPE_LEN], tag0: [u8; 8], ack: Option<&[u8; 16]
             payload: Payload::Sealed(Box::new(*envelope)),
         },
     )
-    .ok()?;
-    let n = postage_mint_parallel(b.bundle_id(), postage_bits, threads).ok()?;
-    b.set_postage_nonce(n);
-    Some(b)
+    .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hp_crypto::{postage_bits, MintHelper, MintHelperFailed, PostageBurst};
+    use rand_core::Rng;
+    use std::sync::Arc;
+
+    /// A mint helper on the CPU, one range per call (the default stream), so the burst's helper
+    /// path runs without a GPU.
+    struct CpuHelper;
+
+    impl MintHelper for CpuHelper {
+        fn span(&self) -> u64 {
+            1 << 14
+        }
+        fn search(&self, id: &[u8; 16], start: u64, bits: u32) -> Result<Option<u64>, MintHelperFailed> {
+            Ok((start..start + self.span()).find(|n| postage_bits(id, &n.to_be_bytes()) >= bits))
+        }
+    }
+
+    /// M4c speed-up g+j, the stand-in's test: a first contact's stamps are the same with and
+    /// without the burst. 25 bundles are built first, without postage, and minted as the engine
+    /// mints them (each with its successor as `next`, with a helper beside the CPU threads); each
+    /// nonce is `postage_mint`'s, and stamping does not change a bundle's id.
+    #[test]
+    fn a_burst_stamps_as_one_bundle_at_a_time() {
+        let mut rng = hp_link::rng::OsRng;
+        let bits = 16;
+        let bundles: Vec<Bundle> = (0..25u8)
+            .map(|k| {
+                let mut env = [0u8; ENVELOPE_LEN];
+                rng.fill_bytes(&mut env);
+                unstamped(&env, [k; 8], (k % 2 == 0).then_some(&[k; 16]), 3_600_000, &mut rng).unwrap()
+            })
+            .collect();
+        let alone: Vec<[u8; 8]> = bundles.iter().map(|b| hp_crypto::postage_mint(b.bundle_id(), bits).unwrap()).collect();
+        for helper in [None, Some(Arc::new(CpuHelper) as Arc<dyn MintHelper>)] {
+            let mut burst = PostageBurst::with(bits, 2, helper).unwrap();
+            for (k, b) in bundles.iter().enumerate() {
+                let next = bundles.get(k + 1).map(|n| *n.bundle_id());
+                let n = burst.mint(b.bundle_id(), next.as_ref());
+                assert_eq!(n, alone[k], "bundle {k}");
+                let mut stamped = b.clone();
+                stamped.set_postage_nonce(n);
+                let back = Bundle::decode(&stamped.encode()).unwrap();
+                assert_eq!(back.bundle_id(), b.bundle_id(), "the id does not cover the nonce");
+                assert!(postage_bits(back.bundle_id(), back.postage_nonce()) >= u32::from(bits));
+            }
+        }
+    }
 }
