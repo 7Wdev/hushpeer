@@ -1,0 +1,107 @@
+//! M5a Q9 reintroduction handshake on `CHANNEL_REINTRO` (docs/spec/M5a-devices-mailboxes.md
+//! §6.3, §7.4): golden vectors, round trips, rejections.
+
+mod common;
+
+use common::*;
+use hp_wire::beacon::ObjectRef;
+use hp_wire::consts::*;
+use hp_wire::reintro::*;
+use hp_wire::session::{SetupMessage, SetupMode};
+use hp_wire::{ErrorKind, Field, SecretKey32};
+
+fn oref() -> ObjectRef {
+    ObjectRef { object_key: SecretKey32::from_bytes(pat(0x71)), object_hash: pat(0x72), piece_count: 3 }
+}
+
+fn setup(mode: SetupMode) -> SetupMessage {
+    SetupMessage { mode, prekey_id: 7, ek_a: pat(1), ct_s: boxed(2), ct_d: boxed(3), e: (0..mode.e_len()).map(|i| (i * 7 + 4) as u8).collect(), f: boxed(5) }
+}
+
+fn kind<T: core::fmt::Debug>(r: hp_wire::error::Result<T>) -> ErrorKind {
+    r.unwrap_err().kind
+}
+
+fn all() -> Vec<(&'static str, ReintroMsg, usize)> {
+    vec![
+        ("reintro_hello", ReintroMsg::Hello { nonce_r: pat(0x61), probe: pat(0x62) }, 33),
+        ("reintro_proof", ReintroMsg::Proof { nonce_c: pat(0x63), mac_c: pat(0x64) }, 49),
+        ("reintro_offer", ReintroMsg::Offer { mac_r: pat(0x65), object: oref() }, 98),
+        ("reintro_answer_none", ReintroMsg::Answer { mac_a: pat(0x66), setup: None }, 37),
+        ("reintro_answer_setup", ReintroMsg::Answer { mac_a: pat(0x67), setup: Some(Box::new(setup(SetupMode::Contact))) }, 37 + SETUP_CONTACT_LEN),
+    ]
+}
+
+#[test]
+fn constants() {
+    assert_eq!(CHANNEL_REINTRO, 0x04);
+    assert_eq!(REINTRO_LINK_VERSION, 0x01);
+    assert_eq!(REINTRO_MSG_MAX, 7_221);
+}
+
+#[test]
+fn golden_and_round_trips() {
+    for (i, (name, m, len)) in all().into_iter().enumerate() {
+        assert_eq!(usize::from(m.msg_type()), (i + 1).min(4));
+        let v = golden(name, &m.encode().unwrap());
+        assert_eq!(v.len(), len, "{name}");
+        assert_eq!(v[0], REINTRO_LINK_VERSION);
+        let back = ReintroMsg::decode(m.msg_type(), &v).unwrap();
+        assert_eq!(back.encode().unwrap()[..], v[..], "{name}");
+        // every size but the right one is refused, and so is any other version
+        assert!(ReintroMsg::decode(m.msg_type(), &v[..v.len() - 1]).is_err(), "{name}");
+        let mut x = v.clone();
+        x.push(0);
+        assert!(ReintroMsg::decode(m.msg_type(), &x).is_err(), "{name}");
+        let mut x = v.clone();
+        x[0] = 2;
+        assert_eq!(kind(ReintroMsg::decode(m.msg_type(), &x)), ErrorKind::UnknownVersion, "{name}");
+    }
+    // the offer's object key comes back
+    let v = all().remove(2).1.encode().unwrap().to_vec();
+    match ReintroMsg::decode(msg_type::OFFER, &v).unwrap() {
+        ReintroMsg::Offer { mac_r, object } => {
+            assert_eq!(mac_r, pat::<32>(0x65));
+            assert_eq!(object.object_key.expose_secret(), &pat::<32>(0x71));
+            assert_eq!(object.piece_count, 3);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn rejections() {
+    let hello = ReintroMsg::Hello { nonce_r: pat(1), probe: pat(2) }.encode().unwrap().to_vec();
+    assert_eq!(kind(ReintroMsg::decode(0x00, &hello)), ErrorKind::UnknownType);
+    assert_eq!(kind(ReintroMsg::decode(0x05, &hello)), ErrorKind::UnknownType);
+    // a hello's body read as another type has the wrong size
+    assert!(ReintroMsg::decode(msg_type::PROOF, &hello).is_err());
+    assert!(ReintroMsg::decode(msg_type::OFFER, &hello).is_err());
+    // the offer's object ref is checked
+    let offer = ReintroMsg::Offer { mac_r: pat(3), object: oref() }.encode().unwrap().to_vec();
+    let mut x = offer.clone();
+    x[33..65].fill(0);
+    assert_eq!(kind(ReintroMsg::decode(msg_type::OFFER, &x)), ErrorKind::OutOfRange(Field::ObjectKey));
+    let mut x = offer.clone();
+    x[97] = 0;
+    assert_eq!(kind(ReintroMsg::decode(msg_type::OFFER, &x)), ErrorKind::OutOfRange(Field::ObjectPieces));
+    // an answer's setup is empty or one contact-mode setup, nothing else
+    let answer = ReintroMsg::Answer { mac_a: pat(4), setup: Some(Box::new(setup(SetupMode::Contact))) }.encode().unwrap().to_vec();
+    let mut x = answer.clone();
+    x[33..37].copy_from_slice(&1u32.to_be_bytes());
+    assert_eq!(kind(ReintroMsg::decode(msg_type::ANSWER, &x)), ErrorKind::OutOfRange(Field::SetupLen));
+    let mut x = answer[..37].to_vec();
+    x[33..37].copy_from_slice(&(SETUP_INVITE_LEN as u32).to_be_bytes());
+    x.extend_from_slice(&setup(SetupMode::Invite).encode().unwrap());
+    assert!(ReintroMsg::decode(msg_type::ANSWER, &x).is_err()); // over REINTRO_MSG_MAX, and not a contact setup
+    assert!(ReintroMsg::Answer { mac_a: pat(4), setup: Some(Box::new(setup(SetupMode::Invite))) }.encode().is_err());
+    let mut x = answer.clone();
+    x[37] = 1; // the setup's suite
+    assert_eq!(kind(ReintroMsg::decode(msg_type::ANSWER, &x)), ErrorKind::UnknownSuite);
+    let mut x = answer.clone();
+    x[39] = 2; // the setup's mode byte says invite, at the contact size
+    assert!(ReintroMsg::decode(msg_type::ANSWER, &x).is_err());
+    let mut big = answer.clone();
+    big.resize(REINTRO_MSG_MAX + 1, 0);
+    assert!(ReintroMsg::decode(msg_type::ANSWER, &big).is_err());
+}

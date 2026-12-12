@@ -673,6 +673,14 @@ pub const MBOX_HANDOVER_SKIP: u32 = 4;
 /// A bundle with mailbox tags gets its expiry shortened by a uniform draw up to this
 /// (M5a §5.3 rule 5).
 pub const MBOX_EXPIRY_JITTER: Duration = secs(6 * HOUR);
+/// `ver` of every message on `CHANNEL_REINTRO` (M5a §6.3, §7.4).
+pub const REINTRO_LINK_VERSION: u8 = 0x01;
+/// `nonce_R` and `nonce_C` of the reintroduction handshake.
+pub const REINTRO_NONCE_LEN: usize = 16;
+/// `probe` of `ReintroHello`: the first 16 B of a keyed hash.
+pub const REINTRO_PROBE_LEN: usize = 16;
+/// Largest message on `CHANNEL_REINTRO`: `ReintroAnswer` with a contact-mode setup (7 221 B).
+pub const REINTRO_MSG_MAX: usize = 1 + 32 + 4 + SETUP_CONTACT_LEN;
 /// `ReintroNotice`'s plaintext: `manifest_version (8) ‖ ObjectRef (65) ‖ anchor_count (1) ‖
 /// anchors ‖ zeros`, padded to three anchors so every notice has one size (M5a §7.4; provisional).
 pub const REINTRO_NOTICE_PLAIN_LEN: usize = 8 + OBJECT_REF_LEN + 1 + ANCHORS_MAX as usize * PRESENCE_ANCHOR_LEN;

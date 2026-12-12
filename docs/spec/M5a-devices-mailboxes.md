@@ -749,7 +749,9 @@ The parser checks `ver`, the kind, `1 ≤ counter < SYNC_COUNTER_MAX`, a non-zer
 | `0x01` | `ReintroHello` | R → C | `nonce_R (16) ‖ probe (16)` | 33 B |
 | `0x02` | `ReintroProof` | C → R | `nonce_C (16) ‖ mac_C (32)` | 49 B |
 | `0x03` | `ReintroOffer` | R → C | `mac_R (32) ‖ ObjectRef (65)` | 98 B |
-| `0x04` | `ReintroAnswer` | C → R | `mac_A (32) ‖ setup_len (4) ‖ setup`; `setup_len = 0` means "already have a session"; at most an M1b setup's size | 37 B + setup |
+| `0x04` | `ReintroAnswer` | C → R | `mac_A (32) ‖ setup_len (4) ‖ setup`; `setup_len = 0` means "already have a session"; otherwise exactly `SETUP_CONTACT_LEN` (7 184 B), one contact-mode M1b setup, parsed in full | 37 B or 7 221 B |
+
+The type travels only in the part header, as on the device-link channel (`hp-wire::reintro`). `REINTRO_MSG_MAX` = 7 221 B; a body over it is refused before parsing. *Provisional, for orch:* the setup is fixed to the contact mode, the only one made from a prekey record, so its size is one of two values.
 
 
 ### 7.5 New constants (`hp-wire/src/consts.rs`)

@@ -53,6 +53,9 @@ MAILBOX_MSG_SEEDS = [("mbox_ask.hex", 0x16), ("mbox_answer_accept.hex", 0x17), (
 # reintro_notice: the target reads one byte first (even sealed, odd plaintext; M5a §6.3, §7.4).
 REINTRO_NOTICE_SEEDS = [("reintro_notice.hex", 0), ("reintro_notice_plain_min.hex", 1), ("reintro_notice_plain_max.hex", 1)]
 
+# reintro_msg: the target reads the msg_type first (M5a §6.3, §7.4).
+REINTRO_MSG_SEEDS = [("reintro_hello.hex", 0x01), ("reintro_proof.hex", 0x02), ("reintro_offer.hex", 0x03), ("reintro_answer_none.hex", 0x04), ("reintro_answer_setup.hex", 0x04)]
+
 # route_msg: the target reads the msg_type first.
 ROUTE_MSG_SEEDS = [("route_hello.hex", 1), ("route_ack_offer.hex", 2), ("route_ack_request.hex", 3), ("route_ack_reply.hex", 4), ("route_interest.hex", 5), ("route_summary.hex", 6), ("route_sketch_reply.hex", 8), ("route_reach.hex", 9), ("route_ack_push.hex", 10), ("route_gateway_ids.hex", 11)]
 
@@ -130,7 +133,7 @@ def main():
         with open(os.path.join(out, "seed-" + name), "wb") as f:
             f.write(data)
     print(f"devlink_msg: {len(DEVLINK_MSG_SEEDS)} seeds")
-    for target, seeds in (("mailbox_msg", MAILBOX_MSG_SEEDS), ("reintro_notice", REINTRO_NOTICE_SEEDS)):
+    for target, seeds in (("mailbox_msg", MAILBOX_MSG_SEEDS), ("reintro_notice", REINTRO_NOTICE_SEEDS), ("reintro_msg", REINTRO_MSG_SEEDS)):
         out = os.path.join(HERE, "corpus", target)
         os.makedirs(out, exist_ok=True)
         for name, k in seeds:

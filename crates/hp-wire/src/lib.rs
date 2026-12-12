@@ -19,6 +19,7 @@ pub mod devlink;
 pub mod devrecord;
 pub mod backup;
 pub mod beacon;
+pub mod reintro;
 pub mod sync;
 pub mod endpoint;
 pub mod error;
