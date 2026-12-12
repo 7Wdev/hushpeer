@@ -203,7 +203,9 @@ impl Device {
 const REST_VER: u8 = 0x04;
 
 /// Per-item encodings of the row-stored parts (M3 decision 7). Each is the same bytes the full
-/// blob uses for that item.
+/// blob uses for that item. Their only user is the store layer (`store.rs`), so they are built
+/// with it (hp-sim builds this crate without it).
+#[cfg(feature = "store")]
 pub(crate) mod item {
     use super::*;
 
