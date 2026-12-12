@@ -39,7 +39,16 @@ SEEDS = {
     "route_frame_body": ["route_part_first.hex"],
     "link_code": ["devlink_link_code.hex", "devlink_link_code.txt"],
     "devlink_sealed_inner": ["devlink_in_*.hex"],
+    "sync_op": ["sync_*.hex"],
+    "backup_v2": ["backup_v2.hex"],
+    "backup_piece": ["backup_piece.hex"],
 }
+
+# mailbox_msg: the target reads the ctype first (M5a §7.4).
+MAILBOX_MSG_SEEDS = [("mbox_ask.hex", 0x16), ("mbox_answer_accept.hex", 0x17), ("mbox_answer_full.hex", 0x17), ("mbox_release.hex", 0x18), ("mbox_backup.hex", 0x19)]
+
+# reintroduce: the target reads one byte first (even sealed, odd plaintext; M5a §6.3).
+REINTRODUCE_SEEDS = [("reintroduce.hex", 0), ("reintroduce_plain.hex", 1)]
 
 # route_msg: the target reads the msg_type first.
 ROUTE_MSG_SEEDS = [("route_hello.hex", 1), ("route_ack_offer.hex", 2), ("route_ack_request.hex", 3), ("route_ack_reply.hex", 4), ("route_interest.hex", 5), ("route_summary.hex", 6), ("route_sketch_reply.hex", 8), ("route_reach.hex", 9), ("route_ack_push.hex", 10), ("route_gateway_ids.hex", 11)]
@@ -118,6 +127,15 @@ def main():
         with open(os.path.join(out, "seed-" + name), "wb") as f:
             f.write(data)
     print(f"devlink_msg: {len(DEVLINK_MSG_SEEDS)} seeds")
+    for target, seeds in (("mailbox_msg", MAILBOX_MSG_SEEDS), ("reintroduce", REINTRODUCE_SEEDS)):
+        out = os.path.join(HERE, "corpus", target)
+        os.makedirs(out, exist_ok=True)
+        for name, k in seeds:
+            with open(os.path.join(VEC, name), encoding="utf-8") as f:
+                data = bytes([k]) + bytes.fromhex("".join(f.read().split()))
+            with open(os.path.join(out, "seed-" + name), "wb") as f:
+                f.write(data)
+        print(f"{target}: {len(seeds)} seeds")
     # devlink_record: `list (0 state, 1 history) ‖ kind ‖ body` from the framed record vectors
     # (`kind ‖ ver ‖ len (4) ‖ body`).
     out = os.path.join(HERE, "corpus", "devlink_record")

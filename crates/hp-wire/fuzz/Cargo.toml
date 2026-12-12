@@ -244,3 +244,38 @@ path = "fuzz_targets/devlink_record.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sync_op"
+path = "fuzz_targets/sync_op.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mailbox_msg"
+path = "fuzz_targets/mailbox_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "backup_v2"
+path = "fuzz_targets/backup_v2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "backup_piece"
+path = "fuzz_targets/backup_piece.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reintroduce"
+path = "fuzz_targets/reintroduce.rs"
+test = false
+doc = false
+bench = false

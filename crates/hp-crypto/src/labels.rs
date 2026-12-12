@@ -135,6 +135,9 @@ pub const DEVLINK_RESUME_KEY: Label = Label("hushpeer/v1/devlink/resume-key");
 pub const IDENTITY_REINTRODUCE: Label = Label("hushpeer/v1/identity/reintroduce");
 /// M5a §6.3: `reintro_secret = derive_key(label, S ‖ TH)` of the contact request's session.
 pub const IDENTITY_REINTRO_SECRET: Label = Label("hushpeer/v1/identity/reintro-secret");
+/// M5a §6.1 (provisional): the tag of piece `i` of a week's sealed backup v2,
+/// `keyed_hash(derive_key(label, root_seed), week_be4 ‖ u8(i))[..8]`, apart from the version 1 recovery tag.
+pub const IDENTITY_BACKUP_PIECE: Label = Label("hushpeer/v1/identity/backup-piece");
 
 /// Every Hushpeer label, for the uniqueness test.
 pub const ALL: &[Label] = &[
@@ -205,6 +208,7 @@ pub const ALL: &[Label] = &[
     DEVLINK_RESUME_KEY,
     IDENTITY_REINTRODUCE,
     IDENTITY_REINTRO_SECRET,
+    IDENTITY_BACKUP_PIECE,
 ];
 
 /// Triple Ratchet constants (M1b §2.3; step-0 answer A2): raw HKDF/HMAC info, no length prefix.

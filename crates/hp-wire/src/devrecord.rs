@@ -52,27 +52,27 @@ impl UserText {
     }
 }
 
-fn oor(f: Field, at: usize) -> WireError {
+pub(crate) fn oor(f: Field, at: usize) -> WireError {
     WireError::new(ErrorKind::OutOfRange(f), at)
 }
 
-fn bad(at: usize) -> WireError {
+pub(crate) fn bad(at: usize) -> WireError {
     oor(Field::DevlinkValue, at)
 }
 
-fn secret(r: &mut Reader<'_>) -> Result<SecretKey32> {
+pub(crate) fn secret(r: &mut Reader<'_>) -> Result<SecretKey32> {
     Ok(SecretKey32::from_bytes(*r.array::<32>()?))
 }
 
-fn opt(v: u64) -> Option<u64> {
+pub(crate) fn opt(v: u64) -> Option<u64> {
     (v != 0).then_some(v)
 }
 
-fn some_or_zero(v: Option<u64>) -> u64 {
+pub(crate) fn some_or_zero(v: Option<u64>) -> u64 {
     v.unwrap_or(0)
 }
 
-fn write_padded(v: &mut Vec<u8>, s: &[u8], max: usize, field: Field) -> Result<()> {
+pub(crate) fn write_padded(v: &mut Vec<u8>, s: &[u8], max: usize, field: Field) -> Result<()> {
     if s.len() > max {
         return Err(oor(field, v.len()));
     }
@@ -82,7 +82,7 @@ fn write_padded(v: &mut Vec<u8>, s: &[u8], max: usize, field: Field) -> Result<(
     Ok(())
 }
 
-fn read_padded(r: &mut Reader<'_>, max: usize, field: Field) -> Result<UserText> {
+pub(crate) fn read_padded(r: &mut Reader<'_>, max: usize, field: Field) -> Result<UserText> {
     let at = r.offset();
     let len = usize::from(r.u8()?);
     if len > max {
@@ -96,7 +96,7 @@ fn read_padded(r: &mut Reader<'_>, max: usize, field: Field) -> Result<UserText>
     Ok(UserText(s.to_vec()))
 }
 
-fn nonzero_id<const N: usize>(r: &mut Reader<'_>, field: Field) -> Result<[u8; N]> {
+pub(crate) fn nonzero_id<const N: usize>(r: &mut Reader<'_>, field: Field) -> Result<[u8; N]> {
     let at = r.offset();
     let id = *r.array::<N>()?;
     if id == [0u8; N] {
@@ -312,6 +312,190 @@ pub struct SyncLww {
     pub tombstone_until_ms: Option<u64>,
 }
 
+impl InviteRow {
+    pub fn encode_into(&self, v: &mut Vec<u8>) -> Result<()> {
+        if !(1..=2).contains(&self.kind) || !(1..=4).contains(&self.state) || (self.access_key.is_some() && self.kind != 2) {
+            return Err(bad(TAG_LEN));
+        }
+        v.extend_from_slice(&self.invite_tag);
+        v.push(self.kind);
+        v.extend_from_slice(self.seed.expose_secret());
+        v.push(u8::from(self.access_key.is_some()));
+        match &self.access_key {
+            Some(k) => v.extend_from_slice(k.expose_secret()),
+            None => v.extend_from_slice(&[0u8; 32]),
+        }
+        write_padded(v, &self.label.0, INVITE_LABEL_MAX, Field::Name)?;
+        v.extend_from_slice(&self.created_ms.to_be_bytes());
+        v.extend_from_slice(&self.expiry_min.to_be_bytes());
+        v.push(self.state);
+        v.push(self.min_work);
+        v.extend_from_slice(&self.creator_device_id);
+        Ok(())
+    }
+
+    pub fn decode_from(r: &mut Reader<'_>) -> Result<Self> {
+        let invite_tag = *r.array()?;
+        let k_at = r.offset();
+        let kind = r.u8()?;
+        if !(1..=2).contains(&kind) {
+            return Err(bad(k_at));
+        }
+        let seed = secret(r)?;
+        let a_at = r.offset();
+        let has_access = r.u8()?;
+        let ak = secret(r)?;
+        let access_key = match has_access {
+            0 if ak.expose_secret() == &[0u8; 32] => None,
+            0 => return Err(WireError::new(ErrorKind::PaddingNonZero, a_at + 1)),
+            1 if kind == 2 => Some(ak),
+            _ => return Err(bad(a_at)),
+        };
+        let label = read_padded(r, INVITE_LABEL_MAX, Field::Name)?;
+        let created_ms = r.u64()?;
+        let expiry_min = r.u32()?;
+        let s_at = r.offset();
+        let state = r.u8()?;
+        if !(1..=4).contains(&state) {
+            return Err(bad(s_at));
+        }
+        let min_work = r.u8()?;
+        let creator_device_id = nonzero_id::<DEVICE_ID_LEN>(r, Field::Device)?;
+        Ok(Self { invite_tag, kind, seed, access_key, label, created_ms, expiry_min, state, min_work, creator_device_id })
+    }
+}
+
+/// `InvitePrekey`'s body length.
+pub const INVITE_PREKEY_LEN: usize = TAG_LEN + 4 + 8 + 32 + 8 + 8;
+
+/// An invite prekey's fields, as `StateItem::InvitePrekey` and the `InvitePrekey` sync op.
+pub(crate) type InvitePrekeyFields = ([u8; TAG_LEN], u32, u64, SecretKey32, Option<u64>, Option<u64>);
+
+pub(crate) fn put_invite_prekey(v: &mut Vec<u8>, invite_tag: &[u8; TAG_LEN], prekey_id: u32, created_s: u64, seed: &SecretKey32, superseded_ms: Option<u64>, delete_after_ms: Option<u64>) {
+    v.extend_from_slice(invite_tag);
+    v.extend_from_slice(&prekey_id.to_be_bytes());
+    v.extend_from_slice(&created_s.to_be_bytes());
+    v.extend_from_slice(seed.expose_secret());
+    v.extend_from_slice(&some_or_zero(superseded_ms).to_be_bytes());
+    v.extend_from_slice(&some_or_zero(delete_after_ms).to_be_bytes());
+}
+
+pub(crate) fn get_invite_prekey(r: &mut Reader<'_>) -> Result<InvitePrekeyFields> {
+    Ok((*r.array()?, r.u32()?, r.u64()?, secret(r)?, opt(r.u64()?), opt(r.u64()?)))
+}
+
+impl Setting {
+    /// `id (1) ‖ value`.
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::ReadReceipts(_) | Self::LinkPreviews(_) => 2,
+            Self::DisappearDefault(_) => 5,
+            Self::DisplayName(_) => 2 + DISPLAY_NAME_MAX,
+        }
+    }
+
+    pub fn encode_into(&self, v: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::ReadReceipts(b) => v.extend_from_slice(&[1, u8::from(*b)]),
+            Self::LinkPreviews(b) => v.extend_from_slice(&[2, u8::from(*b)]),
+            Self::DisappearDefault(secs) => {
+                v.push(3);
+                v.extend_from_slice(&secs.to_be_bytes());
+            }
+            Self::DisplayName(n) => {
+                v.push(4);
+                write_padded(v, &n.0, DISPLAY_NAME_MAX, Field::Name)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode_from(r: &mut Reader<'_>) -> Result<Self> {
+        let at = r.offset();
+        Ok(match r.u8()? {
+            id @ (1 | 2) => {
+                let b_at = r.offset();
+                let b = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(bad(b_at)),
+                };
+                if id == 1 { Self::ReadReceipts(b) } else { Self::LinkPreviews(b) }
+            }
+            3 => Self::DisappearDefault(r.u32()?),
+            4 => Self::DisplayName(read_padded(r, DISPLAY_NAME_MAX, Field::Name)?),
+            _ => return Err(bad(at)),
+        })
+    }
+}
+
+/// `MailboxOwn`'s and `MailboxDuty`'s body length.
+pub const MAILBOX_ROW_LEN: usize = 1 + ACCOUNT_ID_LEN + 32 + 1 + 8 + 8;
+
+impl MailboxOwn {
+    pub fn encode_into(&self, v: &mut Vec<u8>) -> Result<()> {
+        if u32::from(self.slot) >= MAILBOXES_MAX || !(1..=3).contains(&self.state) {
+            return Err(bad(0));
+        }
+        v.push(self.slot);
+        v.extend_from_slice(&self.account_id);
+        v.extend_from_slice(self.key.expose_secret());
+        v.push(self.state);
+        v.extend_from_slice(&self.asked_ms.to_be_bytes());
+        v.extend_from_slice(&some_or_zero(self.listen_until_epoch).to_be_bytes());
+        Ok(())
+    }
+
+    pub fn decode_from(r: &mut Reader<'_>) -> Result<Self> {
+        let at = r.offset();
+        let slot = r.u8()?;
+        if u32::from(slot) >= MAILBOXES_MAX {
+            return Err(bad(at));
+        }
+        let account_id = *r.array()?;
+        let key = secret(r)?;
+        let s_at = r.offset();
+        let state = r.u8()?;
+        if !(1..=3).contains(&state) {
+            return Err(bad(s_at));
+        }
+        Ok(Self { slot, account_id, key, state, asked_ms: r.u64()?, listen_until_epoch: opt(r.u64()?) })
+    }
+}
+
+impl MailboxDuty {
+    pub fn encode_into(&self, v: &mut Vec<u8>) -> Result<()> {
+        if u32::from(self.slot) >= MAILBOXES_MAX || !(1..=2).contains(&self.state) {
+            return Err(bad(64));
+        }
+        v.extend_from_slice(&self.owner);
+        v.extend_from_slice(self.key.expose_secret());
+        v.push(self.slot);
+        v.extend_from_slice(&self.accepted_ms.to_be_bytes());
+        v.extend_from_slice(&self.last_owner_seen_ms.to_be_bytes());
+        v.push(self.state);
+        Ok(())
+    }
+
+    pub fn decode_from(r: &mut Reader<'_>) -> Result<Self> {
+        let owner = *r.array()?;
+        let key = secret(r)?;
+        let at = r.offset();
+        let slot = r.u8()?;
+        if u32::from(slot) >= MAILBOXES_MAX {
+            return Err(bad(at));
+        }
+        let accepted_ms = r.u64()?;
+        let last_owner_seen_ms = r.u64()?;
+        let s_at = r.offset();
+        let state = r.u8()?;
+        if !(1..=2).contains(&state) {
+            return Err(bad(s_at));
+        }
+        Ok(Self { owner, key, slot, accepted_ms, last_owner_seen_ms, state })
+    }
+}
+
 /// One item of the account-state stream (§2.5 step 3), in stream order.
 #[derive(Debug)]
 pub enum StateItem {
@@ -363,22 +547,22 @@ pub enum StateItem {
     Padding(usize),
 }
 
-fn put_aks(v: &mut Vec<u8>, set: &AddressKeySet) -> Result<()> {
+pub(crate) fn put_aks(v: &mut Vec<u8>, set: &AddressKeySet) -> Result<()> {
     v.extend_from_slice(&Zeroizing::new(set.encode()?));
     Ok(())
 }
 
-fn get_aks(r: &mut Reader<'_>) -> Result<AddressKeySet> {
+pub(crate) fn get_aks(r: &mut Reader<'_>) -> Result<AddressKeySet> {
     let at = r.offset();
     AddressKeySet::decode(r.bytes(ADDRESS_KEY_SET_LEN)?).map_err(|e| WireError::new(e.kind, e.offset + at))
 }
 
-fn get_manifest(r: &mut Reader<'_>) -> Result<Manifest> {
+pub(crate) fn get_manifest(r: &mut Reader<'_>) -> Result<Manifest> {
     let at = r.offset();
     Manifest::decode(r.bytes(r.remaining())?).map_err(|e| WireError::new(e.kind, e.offset + at))
 }
 
-fn get_prekey(r: &mut Reader<'_>) -> Result<PrekeyRecord> {
+pub(crate) fn get_prekey(r: &mut Reader<'_>) -> Result<PrekeyRecord> {
     let at = r.offset();
     PrekeyRecord::decode(r.bytes(PREKEY_RECORD_LEN)?).map_err(|e| WireError::new(e.kind, e.offset + at))
 }
@@ -424,14 +608,12 @@ impl StateItem {
             Self::ContactAks { .. } => ACCOUNT_ID_LEN + ADDRESS_KEY_SET_LEN,
             Self::Block { .. } => ACCOUNT_ID_LEN + 8 + 1,
             Self::Invite(_) => INVITE_ROW_LEN,
-            Self::InvitePrekey { .. } => TAG_LEN + 4 + 8 + 32 + 8 + 8,
-            Self::Setting(Setting::ReadReceipts(_) | Setting::LinkPreviews(_)) => 2,
-            Self::Setting(Setting::DisappearDefault(_)) => 5,
-            Self::Setting(Setting::DisplayName(_)) => 2 + DISPLAY_NAME_MAX,
+            Self::InvitePrekey { .. } => INVITE_PREKEY_LEN,
+            Self::Setting(s) => s.encoded_len(),
             Self::ConversationSetting { .. } => 16 + ACCOUNT_ID_LEN + 4,
-            Self::MailboxOwn(_) => 1 + ACCOUNT_ID_LEN + 32 + 1 + 8 + 8,
+            Self::MailboxOwn(_) => MAILBOX_ROW_LEN,
             Self::MailboxExclude(_) => ACCOUNT_ID_LEN,
-            Self::MailboxDuty(_) => ACCOUNT_ID_LEN + 32 + 1 + 8 + 8 + 1,
+            Self::MailboxDuty(_) => MAILBOX_ROW_LEN,
             Self::SyncClock(_) => 8,
             Self::SyncLww(l) => 2 + l.key.len() + 8 + DEVICE_ID_LEN + 8,
             Self::SyncTombstone { .. } => ACCOUNT_ID_LEN + 8,
@@ -471,73 +653,19 @@ impl StateItem {
                 v.extend_from_slice(&blocked_ms.to_be_bytes());
                 v.push(*source);
             }
-            Self::Invite(i) => {
-                if !(1..=2).contains(&i.kind) || !(1..=4).contains(&i.state) || (i.access_key.is_some() && i.kind != 2) {
-                    return Err(bad(TAG_LEN));
-                }
-                v.extend_from_slice(&i.invite_tag);
-                v.push(i.kind);
-                v.extend_from_slice(i.seed.expose_secret());
-                v.push(u8::from(i.access_key.is_some()));
-                match &i.access_key {
-                    Some(k) => v.extend_from_slice(k.expose_secret()),
-                    None => v.extend_from_slice(&[0u8; 32]),
-                }
-                write_padded(&mut v, &i.label.0, INVITE_LABEL_MAX, Field::Name)?;
-                v.extend_from_slice(&i.created_ms.to_be_bytes());
-                v.extend_from_slice(&i.expiry_min.to_be_bytes());
-                v.push(i.state);
-                v.push(i.min_work);
-                v.extend_from_slice(&i.creator_device_id);
-            }
+            Self::Invite(i) => i.encode_into(&mut v)?,
             Self::InvitePrekey { invite_tag, prekey_id, created_s, seed, superseded_ms, delete_after_ms } => {
-                v.extend_from_slice(invite_tag);
-                v.extend_from_slice(&prekey_id.to_be_bytes());
-                v.extend_from_slice(&created_s.to_be_bytes());
-                v.extend_from_slice(seed.expose_secret());
-                v.extend_from_slice(&some_or_zero(*superseded_ms).to_be_bytes());
-                v.extend_from_slice(&some_or_zero(*delete_after_ms).to_be_bytes());
+                put_invite_prekey(&mut v, invite_tag, *prekey_id, *created_s, seed, *superseded_ms, *delete_after_ms)
             }
-            Self::Setting(s) => match s {
-                Setting::ReadReceipts(b) => v.extend_from_slice(&[1, u8::from(*b)]),
-                Setting::LinkPreviews(b) => v.extend_from_slice(&[2, u8::from(*b)]),
-                Setting::DisappearDefault(secs) => {
-                    v.push(3);
-                    v.extend_from_slice(&secs.to_be_bytes());
-                }
-                Setting::DisplayName(n) => {
-                    v.push(4);
-                    write_padded(&mut v, &n.0, DISPLAY_NAME_MAX, Field::Name)?;
-                }
-            },
+            Self::Setting(s) => s.encode_into(&mut v)?,
             Self::ConversationSetting { conv_id, peer, disappearing_s } => {
                 v.extend_from_slice(conv_id);
                 v.extend_from_slice(peer);
                 v.extend_from_slice(&disappearing_s.to_be_bytes());
             }
-            Self::MailboxOwn(m) => {
-                if u32::from(m.slot) >= MAILBOXES_MAX || !(1..=3).contains(&m.state) {
-                    return Err(bad(0));
-                }
-                v.push(m.slot);
-                v.extend_from_slice(&m.account_id);
-                v.extend_from_slice(m.key.expose_secret());
-                v.push(m.state);
-                v.extend_from_slice(&m.asked_ms.to_be_bytes());
-                v.extend_from_slice(&some_or_zero(m.listen_until_epoch).to_be_bytes());
-            }
+            Self::MailboxOwn(m) => m.encode_into(&mut v)?,
             Self::MailboxExclude(a) => v.extend_from_slice(a),
-            Self::MailboxDuty(d) => {
-                if u32::from(d.slot) >= MAILBOXES_MAX || !(1..=2).contains(&d.state) {
-                    return Err(bad(64));
-                }
-                v.extend_from_slice(&d.owner);
-                v.extend_from_slice(d.key.expose_secret());
-                v.push(d.slot);
-                v.extend_from_slice(&d.accepted_ms.to_be_bytes());
-                v.extend_from_slice(&d.last_owner_seen_ms.to_be_bytes());
-                v.push(d.state);
-            }
+            Self::MailboxDuty(d) => d.encode_into(&mut v)?,
             Self::SyncClock(c) => {
                 if *c >= SYNC_COUNTER_MAX {
                     return Err(bad(0));
@@ -599,95 +727,16 @@ impl StateItem {
                 }
                 Self::Block { account_id, blocked_ms, source }
             }
-            INVITE => {
-                let invite_tag = *r.array()?;
-                let k_at = r.offset();
-                let kind = r.u8()?;
-                if !(1..=2).contains(&kind) {
-                    return Err(bad(k_at));
-                }
-                let seed = secret(r)?;
-                let a_at = r.offset();
-                let has_access = r.u8()?;
-                let ak = secret(r)?;
-                let access_key = match has_access {
-                    0 if ak.expose_secret() == &[0u8; 32] => None,
-                    0 => return Err(WireError::new(ErrorKind::PaddingNonZero, a_at + 1)),
-                    1 if kind == 2 => Some(ak),
-                    _ => return Err(bad(a_at)),
-                };
-                let label = read_padded(r, INVITE_LABEL_MAX, Field::Name)?;
-                let created_ms = r.u64()?;
-                let expiry_min = r.u32()?;
-                let s_at = r.offset();
-                let state = r.u8()?;
-                if !(1..=4).contains(&state) {
-                    return Err(bad(s_at));
-                }
-                let min_work = r.u8()?;
-                let creator_device_id = nonzero_id::<DEVICE_ID_LEN>(r, Field::Device)?;
-                Self::Invite(InviteRow { invite_tag, kind, seed, access_key, label, created_ms, expiry_min, state, min_work, creator_device_id })
+            INVITE => Self::Invite(InviteRow::decode_from(r)?),
+            INVITE_PREKEY => {
+                let (invite_tag, prekey_id, created_s, seed, superseded_ms, delete_after_ms) = get_invite_prekey(r)?;
+                Self::InvitePrekey { invite_tag, prekey_id, created_s, seed, superseded_ms, delete_after_ms }
             }
-            INVITE_PREKEY => Self::InvitePrekey {
-                invite_tag: *r.array()?,
-                prekey_id: r.u32()?,
-                created_s: r.u64()?,
-                seed: secret(r)?,
-                superseded_ms: opt(r.u64()?),
-                delete_after_ms: opt(r.u64()?),
-            },
-            SETTING => {
-                let at = r.offset();
-                Self::Setting(match r.u8()? {
-                    1 | 2 => {
-                        let id = rec.body.first().copied().unwrap_or(0);
-                        let b_at = r.offset();
-                        let b = match r.u8()? {
-                            0 => false,
-                            1 => true,
-                            _ => return Err(bad(b_at)),
-                        };
-                        if id == 1 { Setting::ReadReceipts(b) } else { Setting::LinkPreviews(b) }
-                    }
-                    3 => Setting::DisappearDefault(r.u32()?),
-                    4 => Setting::DisplayName(read_padded(r, DISPLAY_NAME_MAX, Field::Name)?),
-                    _ => return Err(bad(at)),
-                })
-            }
+            SETTING => Self::Setting(Setting::decode_from(r)?),
             CONVERSATION_SETTING => Self::ConversationSetting { conv_id: nonzero_id(r, Field::DevlinkValue)?, peer: *r.array()?, disappearing_s: r.u32()? },
-            MAILBOX_OWN => {
-                let at = r.offset();
-                let slot = r.u8()?;
-                if u32::from(slot) >= MAILBOXES_MAX {
-                    return Err(bad(at));
-                }
-                let account_id = *r.array()?;
-                let key = secret(r)?;
-                let s_at = r.offset();
-                let state = r.u8()?;
-                if !(1..=3).contains(&state) {
-                    return Err(bad(s_at));
-                }
-                Self::MailboxOwn(MailboxOwn { slot, account_id, key, state, asked_ms: r.u64()?, listen_until_epoch: opt(r.u64()?) })
-            }
+            MAILBOX_OWN => Self::MailboxOwn(MailboxOwn::decode_from(r)?),
             MAILBOX_EXCLUDE => Self::MailboxExclude(*r.array()?),
-            MAILBOX_DUTY => {
-                let owner = *r.array()?;
-                let key = secret(r)?;
-                let at = r.offset();
-                let slot = r.u8()?;
-                if u32::from(slot) >= MAILBOXES_MAX {
-                    return Err(bad(at));
-                }
-                let accepted_ms = r.u64()?;
-                let last_owner_seen_ms = r.u64()?;
-                let s_at = r.offset();
-                let state = r.u8()?;
-                if !(1..=2).contains(&state) {
-                    return Err(bad(s_at));
-                }
-                Self::MailboxDuty(MailboxDuty { owner, key, slot, accepted_ms, last_owner_seen_ms, state })
-            }
+            MAILBOX_DUTY => Self::MailboxDuty(MailboxDuty::decode_from(r)?),
             SYNC_CLOCK => {
                 let c = r.u64()?;
                 if c >= SYNC_COUNTER_MAX {

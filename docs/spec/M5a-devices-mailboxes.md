@@ -262,20 +262,24 @@ Sync bundles are addressed to the receiving own device's device tag and up to 3 
 
 | Op (`kind`) | Key | Effect on the receiving device |
 |---|---|---|
-| `ContactAdded` | `account_id` | Store the contact, its manifest, its prekey records and its newest address key sets (carried in the op). Then set up sessions to its devices when it first sends to them (M1b). |
+| `ContactAdded` | `account_id` | Store the contact, its manifest and its newest address key sets (carried in the op). Then set up sessions to its devices when it first sends to them (M1b). |
+| `ContactPrekey` | `account_id`, `device_id` | One prekey record of the contact, checked against its stored manifest as M1b checks a record from the contact itself. One op per record, because a `ContactAdded` with 8 records would not fit one content object (§7.4). *Provisional, for orch.* |
 | `ContactUpdate` | `account_id` | Nickname, verified flag. |
 | `ContactRemoved` | `account_id` | Delete the contact and its sessions; tombstone. |
 | `Block` / `Unblock` | `account_id` | M1a §8.5 locally, without a second rotation: the device that blocked requests the rotation, and the new address key set arrives by `AksUpdate`. |
 | `AksUpdate` | own `account_id` | The new own address key set (rotation or mailbox update); highest `aks_version` wins, the counter is ignored for it. |
-| `InviteCreated` / `InviteChanged` | `invite_tag` | Store or update the invite with its seed, prekey seeds, options, state and label. |
+| `InviteCreated` / `InviteChanged` | `invite_tag` | Store or update the invite with its seed, options, state and label. |
+| `InvitePrekey` | `invite_tag`, `prekey_id` | One prekey seed of the invite, one op each (as `ContactPrekey`). *Provisional, for orch.* |
 | `InviteRevoked` | `invite_tag` | Revoke. |
 | `RequestDone` | `request_id` | A request on a reusable link was answered on another own device: drop it from the lanes here. |
 | `Setting` | setting id | `ReadReceipts`, `LinkPreviews`, `DisappearDefault`, `DisplayName` (the account's name, also sent to contacts as today). |
 | `ConversationSetting` | `conv_id` | Disappearing timer (the peer still gets `DISAPPEARING` as today). |
-| `MailboxChoice` | slot | Own mailbox assignments and the user's exclusion list (§5.2). |
+| `MailboxChoice` | slot | Own mailbox assignments (§5.2). |
+| `MailboxExclude` | `account_id` | The user's exclusion list (§5.1). |
 | `MailboxDuty` | owner `account_id` | An owner this account now serves, with its key, or its release. |
 | `DeviceLabel` | `device_id` | A label of an own device. |
 | `BackupPosted` | week | The week a backup was last posted, so devices do not each post (§6.1). |
+| `ContactPresence` | `account_id` | ALGORITHMS §10 inputs for one contact (§5.2), merged by OR of the bits. *Provisional, for orch.* |
 
 **Single-use invites** are answered only by the device that created them; the other devices store them so they can show and revoke them. Two devices both answering one single-use invite would make two contacts out of one link. *Provisional, for orch.* Reusable invites are answered by any device; `RequestDone` removes the request from the other devices' lanes.
 
@@ -361,14 +365,15 @@ A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4
 
 Once per week (`week_of`, M4 §15.8) and after every change it holds (contact added or removed, block, unblock, rotation, mailbox change, invite created or revoked, setting), with at most one post per `KEY_ROTATION_BATCH`, one own device posts the backup:
 
-- to each mailbox, as `MailboxBackup { week, recovery_tag, blob }` (content `0x19`) over the session; the mailbox keeps the newest blob per owner in its owner bucket (charged to the 100 MB), addressed to that `recovery_tag`, until 90 days after the week ends (`RECOVERY_BACKUP_HOLD`), and announces `IH_held` for the tag;
+- to each mailbox, as pieces: the sealed blob is cut into `BackupPiece`s of at most `BACKUP_PIECE_MAX` (7 200 B, what one `BundleReply` can carry), at most `BACKUP_PIECES_MAX` (37), and each is sent as `MailboxBackup { week, piece_tag, piece }` (content `0x19`, one piece per content object) over the session. `piece_tag(week, i) = keyed_hash(derive_key(IDENTITY_BACKUP_PIECE, root_seed), week_be4 ‖ u8(i))[..8]`, a new label, so piece tags never equal the version 1 recovery tag. The mailbox keeps the newest week's pieces per owner in its owner bucket (charged to the 100 MB), each filed under its `piece_tag`, until 90 days after the week ends (`RECOVERY_BACKUP_HOLD`), and announces `IH_held` only for piece 0's tag (V10 unchanged). *Provisional, for orch.*
+  *Security:* a piece is a cut of the sealed blob and unreadable alone; only the whole blob is authenticated, so a forged or missing piece makes that week fail the AEAD and the restorer skips it. The mailbox sees up to 37 tags a week instead of 1, but it already links them, because they arrive together from the owner;
 - and, if Q3 keeps the fallback, to the anchors as in M4 (the version 1 blob).
 
 The device that posts is the one that made the change; the weekly post is made by the device with the lowest `device_id` that is online that week (the `BackupPosted` sync op stops the others).
 
 ### 6.2 Backup version 2
 
-`AccountBackupV2` (§7.4), sealed as M4 (`nonce ‖ ChaCha20-Poly1305(backup_key, nonce, NET_RECOVERY_BACKUP ‖ tag, ·)`), at most `BACKUP_V2_MAX` = 256 KiB sealed (about 1 600 contacts at HLD §5.5's 150 B each, *provisional, owner Q7 for the size*):
+`AccountBackupV2` (§7.4), sealed as M4 (`nonce ‖ ChaCha20-Poly1305(backup_key, nonce, NET_RECOVERY_BACKUP ‖ tag, ·)`), at most `BACKUP_V2_MAX` = 256 KiB before sealing (the padded plaintext; sealed it is at most 256 KiB + 28 B). A backed-up contact carries its newest address key set (278 B), so a contact is about 400 B and 256 KiB holds about 650 contacts, not the 1 600 that HLD §5.5's 150 B would give (*provisional, owner Q7 for the size*):
 
 - version `0x02`;
 - the own address key set (current);
@@ -381,21 +386,23 @@ The device that posts is the one that made the change; the weekly post is made b
 
 If the contacts do not fit, the newest-active contacts are kept and the blob says how many were left out. No messages, no sessions, no device keys, no `root_seed`.
 
-**Padding.** Before sealing, the blob is padded with zero bytes to the next multiple of `BACKUP_V2_STEP` (16 KiB). A mailbox then sees the contact count only to within about 100 contacts (16 KiB at about 150 B each), not exactly, week after week.
+**Padding.** Before sealing, the blob is padded with zero bytes to the next multiple of `BACKUP_V2_STEP` (16 KiB). A mailbox then sees the contact count only to within about 40 contacts (16 KiB at about 400 B each), not exactly, week after week.
 
 ### 6.3 Restoring
 
-After `RestoreAccount` (M4 §15.8), the new device looks for 14 weeks of recovery tags (`RECOVERY_LOOKBACK_WEEKS`) as in M4: `FetchBundle` on every link, `IH_tag` and `IH_held` lookups, for up to `RESTORE_SEARCH_MS`. Mailboxes answer `IH_held` and serve the blob like an anchor serves a cached bundle. The newest blob by week wins; a version 2 blob wins over a version 1 blob of the same week.
+After `RestoreAccount` (M4 §15.8), the new device looks for 14 weeks of recovery tags (`RECOVERY_LOOKBACK_WEEKS`) as in M4: `FetchBundle` on every link, `IH_tag` and `IH_held` lookups, for up to `RESTORE_SEARCH_MS`. Mailboxes answer `IH_held` for piece 0's tag and serve each piece like an anchor serves a cached bundle; the restorer reads `count` from piece 0 and fetches pieces 1 to `count − 1` by their tags from the same holder, joins them and opens the blob. The newest blob by week wins; a version 2 blob wins over a version 1 blob of the same week.
 
 From a version 2 blob the device restores the blocklist (as M4), its own address key set and mailbox assignments (it keeps listening on the old tags, so contacts' new messages reach it), the contact list, invites and settings, and raises its manifest version above `manifest_floor`.
 
-**Contacts after a restore.** The restored device has its contacts' address key sets and device ids but not their manifests or prekey records, so it cannot yet set up sessions to them, and contacts do not yet know its new device. It sends each contact device a `Reintroduce` (§7.4) addressed to that device's tag: its new manifest and its prekey record, sealed with XChaCha20-Poly1305 under `derive_key(REINTRODUCE, reintro_secret)`, where `reintro_secret` is that contact's per-contact secret below. A contact with no `reintro_secret` gets no `Reintroduce`. The contact opens it, verifies the manifest by M1a §5.2 (the AIK signature and the `account_id` it already knows), accepts it by M1a §5.3 (which drops the lost devices) and sets up a session to the new device. *Provisional, for orch, and part of Q3:* without it, a phrase restore gets the contact list back but no working conversation until each contact writes first, and a contact never writes to a device it does not know.
+**Contacts after a restore.** The restored device has its contacts' address key sets and device ids but not their manifests or prekey records, so it cannot yet set up sessions to them, and contacts do not yet know its new device. It sends each contact device a `Reintroduce` (§7.4) addressed to that device's tag, as Fragments with `obj = 0x04` (it travels without a session; at most 64 fragments, so at most `REINTRODUCE_MAX` = 25 152 B, which a one-device manifest fits: 23 419 B, 60 fragments; a `Reintroduce` is made only while the manifest fits): its new manifest and its prekey record, sealed with XChaCha20-Poly1305 under `derive_key(REINTRODUCE, reintro_secret)`, a random nonce and AD = `0x02 ‖ 0x01 ‖ sender account_id ‖ recipient account_id` (so it cannot be reflected to its sender or replayed to another contact), where `reintro_secret` is that contact's per-contact secret below. A contact with no `reintro_secret` gets no `Reintroduce`. The contact opens it, verifies the manifest by M1a §5.2 (the AIK signature and the `account_id` it already knows), accepts it by M1a §5.3 (which drops the lost devices) and sets up a session to the new device. *Provisional, for orch, and part of Q3:* without it, a phrase restore gets the contact list back but no working conversation until each contact writes first, and a contact never writes to a device it does not know.
 
 **`reintro_secret`.** A 32-byte secret per pair of accounts, known only to those two accounts:
 
 - Both sides derive it locally, with no wire change, from the session set up by the **contact request that created the contact** (the request's setup, on the joiner's side and on the inviter's): `reintro_secret = derive_key(REINTRO_SECRET, S ‖ TH)`, where `S` and `TH` are that setup's 128-byte output and its transcript hash (M1b §3.2 step 9 for Alice, the same values on Bob's side). A contact made again later (after a removal or an unblock, by a new request) gets a new `reintro_secret` from its new request.
 - It is stored sealed in the `contact` row on both sides (§7.7), carried to the account's other devices in the `ContactAdded` sync op and in the link transfer, and kept in backup V2.
 - Contacts made before migration 8 (test accounts only so far, M4c decision 2) have none, and get no `Reintroduce`.
+
+*Cost:* about 60 postage bundles per contact device, so about 9 000 for 100 contacts with 1.5 devices each, well under §5.6's 200 000.
 
 What a `Reintroduce` reveals: nothing to anyone but the two accounts. A carrier, or a contact of that contact, sees a message-kind bundle to the contact's device tag, like any other, and cannot open it, so it learns neither the manifest nor that the two accounts are contacts. Its arrival tells the contact that the account restored from its phrase.
 
@@ -503,15 +510,43 @@ The receiver checks that each message's `MessageMore` pieces follow it, in order
 | Code | Name | Body (ver `0x01`) | Sent to |
 |---|---|---|---|
 | `0x15` | `SYNC` | `SyncOp`: `ver ‖ kind (1) ‖ counter (8) ‖ device_id (16) ‖ len (4) ‖ body`; for `Unblock`, the body starts with the undone op's `(counter, device_id)` | own other devices only |
-| `0x16` | `MAILBOX_ASK` | `slot (1) ‖ key (32) ‖ quota (8)`; a `quota` above `MAILBOX_QUOTA_PER_OWNER` is clamped (§5.4) | every device of the chosen contact |
-| `0x17` | `MAILBOX_ANSWER` | `slot (1) ‖ answer (1: accept, full)` | every device of the owner |
+| `0x16` | `MAILBOX_ASK` | `slot (1) ‖ key (32, non-zero) ‖ quota (8)`; a `quota` above `MAILBOX_QUOTA_PER_OWNER` is clamped (§5.4) | every device of the chosen contact |
+| `0x17` | `MAILBOX_ANSWER` | `slot (1) ‖ answer (1: 1 accept, 2 full)` | every device of the owner |
 | `0x18` | `MAILBOX_RELEASE` | `slot (1)` | every device of the mailbox |
-| `0x19` | `MAILBOX_BACKUP` | `week (4) ‖ recovery_tag (8) ‖ len (4) ‖ blob` | every device of each mailbox |
+| `0x19` | `MAILBOX_BACKUP` | `week (4) ‖ piece_tag (8) ‖ len (2) ‖ BackupPiece` (§6.1) | every device of each mailbox |
 
-Large bodies (a `ContactAdded` with a manifest, a backup) travel as Pointer content in chunks (M1b §7), as any large message.
+A content payload is at most 65 535 B (u16), Pointer content included, so every body above fits one: the largest `SyncOp` is a `ContactAdded` with 8 devices and two address key sets, 40 435 B.
 
-- **`AccountBackupV2`** (§6.2): `ver (1) = 0x02 ‖ body_len (4) ‖ body ‖ pad`, where `body` is counted sections, each `section (1) ‖ count (2) ‖ entries`, and `pad` is zero bytes up to the next multiple of `BACKUP_V2_STEP`. The parser requires every pad byte to be zero and the total to be a multiple of the step. Sealed as M4.
-- **`Reintroduce`**: `suite (1) = 0x02 ‖ ver (1) = 0x01 ‖ nonce (24) ‖ XChaCha20-Poly1305(manifest_len (4) ‖ manifest ‖ prekey record)`, carried as a payload of a message-kind bundle to the contact device's tag, with postage.
+**`SyncOp` bodies** (`hp-wire::sync`; each reuses the matching state record layout of §7.3, so a field means the same in a link transfer and in a sync op; *provisional, for orch*):
+
+| kind | Op | Body |
+|---|---|---|
+| 1 | `ContactAdded` | `ContactRow (251) ‖ manifest_len (4) ‖ manifest ‖ aks_count (1, 1..=2) ‖ AddressKeySet × aks_count`, newest first; at most 40 405 B |
+| 2 | `ContactPrekey` | `account_id (32) ‖ prekey record (6 860)` |
+| 3 | `ContactUpdate` | `account_id (32) ‖ nickname (1 + 64) ‖ verified (1)` |
+| 4 | `ContactRemoved` | `account_id (32)` |
+| 5 | `Block` | `account_id (32) ‖ blocked_ms (8) ‖ source (1: 1 contact, 2 group member, 3 request)` |
+| 6 | `Unblock` | `undone counter (8) ‖ undone device_id (16) ‖ account_id (32)` |
+| 7 | `AksUpdate` | `AddressKeySet (278)` |
+| 8, 9 | `InviteCreated`, `InviteChanged` | invite row (169, §7.3) |
+| 10 | `InvitePrekey` | `invite_tag (8) ‖ prekey_id (4) ‖ created_s (8) ‖ seed (32) ‖ superseded_ms (8) ‖ delete_after_ms (8)` |
+| 11 | `InviteRevoked` | `invite_tag (8)` |
+| 12 | `RequestDone` | `request_id (16)` |
+| 13 | `Setting` | `id (1) ‖ value` (§7.3) |
+| 14 | `ConversationSetting` | `conv_id (16) ‖ peer (32) ‖ disappearing_s (4; 0 off)` |
+| 15 | `MailboxChoice` | own mailbox row (82, §7.3) |
+| 16 | `MailboxExclude` | `account_id (32) ‖ excluded (1)` |
+| 17 | `MailboxDuty` | mailbox duty row (82, §7.3) |
+| 18 | `DeviceLabel` | `device_id (16) ‖ label (1 + 32)` |
+| 19 | `BackupPosted` | `week (4) ‖ posted_ms (8)` |
+| 20 | `ContactPresence` | `account_id (32) ‖ hours (42) ‖ meets (14) ‖ unmetered (42) ‖ ring_hour (8)` |
+
+The parser checks `ver`, the kind, `1 ≤ counter < SYNC_COUNTER_MAX`, a non-zero `device_id`, `len` equal to the rest, and each body's own rules; it rejects trailing bytes. The receiver rules that need state (§4.2) are `hp-identity`'s.
+
+- **`BackupPiece`** (§6.1): `ver (1) = 0x02 ‖ index (1) ‖ count (1, 1..=BACKUP_PIECES_MAX) ‖ data`, at most `BACKUP_PIECE_MAX`. Every piece but the last is full (`BACKUP_PIECE_DATA_MAX` = 7 197 B of data); the last is not empty. Joining refuses a missing, repeated or mismatched piece.
+
+- **`AccountBackupV2`** (§6.2): `ver (1) = 0x02 ‖ body_len (4) ‖ body ‖ pad`, where `body` is counted sections, each `section (1) ‖ count (2) ‖ entries`, and `pad` is zero bytes up to the next multiple of `BACKUP_V2_STEP`. The parser requires every pad byte to be zero and the total to be exactly the next multiple of the step (one backup, one encoding). Sealed as M4. Sections, each once and in this order: 1 own address key set (count 1), 2 contacts, 3 blocks (`account_id ‖ blocked_ms ‖ source`), 4 mailboxes (own mailbox rows, at most 5, distinct slots), 5 reusable invites (invite rows, kind 2 only), 6 invite prekeys (as `InvitePrekey`), 7 settings, 8 `manifest_floor (8)` (count 1), 9 `left_out (4)` (count 1). A contact: `account_id (32) ‖ name_len (1) ‖ name ‖ nick_len (1) ‖ nickname ‖ flags (1: 1 verified, 2 has reintro_secret) ‖ AddressKeySet (278) ‖ device_count (1, 1..=8) ‖ device_id (16) × device_count (distinct, non-zero) ‖ reintro_secret (32, non-zero, if flag 2)`. Names are length-prefixed here, since the whole blob is padded. *Provisional, for orch.*
+- **`Reintroduce`**: `suite (1) = 0x02 ‖ ver (1) = 0x01 ‖ nonce (24) ‖ XChaCha20-Poly1305(manifest_len (4) ‖ manifest ‖ prekey record)`, AD = `0x02 ‖ 0x01 ‖ sender account_id (32) ‖ recipient account_id (32)`, at most `REINTRODUCE_MAX`, carried as Fragments with `obj = 0x04` (§6.3) in message-kind bundles to the contact device's tag, with postage.
 
 ### 7.5 New constants (`hp-wire/src/consts.rs`)
 
@@ -529,6 +564,9 @@ None of the HLD §17 constants changes. New ones, all *provisional*; the owner d
 | `MAILBOX_OWNER_IDLE` | 60 d | §17 (owner) |
 | `BACKUP_V2_MAX` | 256 KiB | §17 (owner) |
 | `BACKUP_V2_STEP` | 16 KiB | implementation |
+| `BACKUP_PIECE_MAX` | 7 200 B (= `INVITE_BUNDLE_MAX`; one `BundleReply`) | implementation |
+| `BACKUP_PIECES_MAX` | 37 (follows from the two above) | implementation |
+| `REINTRODUCE_MAX` | 25 152 B (64 fragments of 393 B) | implementation |
 | `SYNC_TOMBSTONE` | 90 d | implementation |
 | `SYNC_COUNTER_MAX` | 2⁶³ | implementation |
 | `SYNC_COUNTER_JUMP` | 2³² | implementation |
@@ -546,7 +584,7 @@ None of the HLD §17 constants changes. New ones, all *provisional*; the owner d
 
 ### 7.6 New labels (`hp_crypto::labels`)
 
-`hushpeer/v1/devlink/commit`, `…/devlink/hello`, `…/devlink/key`, `…/devlink/mac-n`, `…/devlink/mac-e`, `…/devlink/seal-en`, `…/devlink/seal-ne`, `…/devlink/sas`, `…/devlink/resume`, `…/devlink/resume-id`, `…/devlink/resume-key`, `hushpeer/v1/identity/reintroduce`, `hushpeer/v1/identity/reintro-secret`. Each is added to `labels::ALL` and to the label uniqueness test.
+`hushpeer/v1/devlink/commit`, `…/devlink/hello`, `…/devlink/key`, `…/devlink/mac-n`, `…/devlink/mac-e`, `…/devlink/seal-en`, `…/devlink/seal-ne`, `…/devlink/sas`, `…/devlink/resume`, `…/devlink/resume-id`, `…/devlink/resume-key`, `hushpeer/v1/identity/reintroduce`, `hushpeer/v1/identity/reintro-secret`, `hushpeer/v1/identity/backup-piece` (§6.1). Each is added to `labels::ALL` and to the label uniqueness test.
 
 ### 7.7 Migrations
 

@@ -268,8 +268,9 @@ impl Envelope {
 }
 
 fn check_fragment(f: &Fragment) -> Result<()> {
-    // 0x01 setup message, 0x02 contact request, 0x03 sealed invite bundle (M3 V8)
-    if !(0x01..=0x03).contains(&f.obj) {
+    // 0x01 setup message, 0x02 contact request, 0x03 sealed invite bundle (M3 V8),
+    // 0x04 `Reintroduce` (M5a §6.3; provisional)
+    if !(0x01..=0x04).contains(&f.obj) {
         return Err(oor(Field::Kind, 2));
     }
     if f.count == 0 || f.count > 64 || f.index >= f.count {
@@ -581,6 +582,16 @@ pub mod ctype {
     /// (`value = derive_key(ROUTE_LINK_BINDING, link_secret ‖ 0x00)[..16]`), kind 1 answers an
     /// offer for the same link (`… ‖ 0x01`). A control type, never shown.
     pub const LINK_BINDING: u8 = 0x14;
+    /// M5a §4.1: one `sync::SyncOp`, to own other devices only. A control type, never shown.
+    pub const SYNC: u8 = 0x15;
+    /// M5a §5.2: `sync::MailboxAsk`.
+    pub const MAILBOX_ASK: u8 = 0x16;
+    /// M5a §5.2: `sync::MailboxAnswer`.
+    pub const MAILBOX_ANSWER: u8 = 0x17;
+    /// M5a §5.2: `sync::MailboxRelease`.
+    pub const MAILBOX_RELEASE: u8 = 0x18;
+    /// M5a §6.1: `sync::MailboxBackup`, one backup piece.
+    pub const MAILBOX_BACKUP: u8 = 0x19;
     /// Typing indicator; only inside an Ephemeral device message (M3 spec §6.2).
     pub const TYPING: u8 = 0x0A;
     /// Text with a link preview (M3 spec §6.2).
@@ -673,6 +684,15 @@ pub enum Content {
     LinkBinding { answer: bool, value: [u8; 16] },
     Typing(bool),
     TextPreview { text: String, url: String, title: String, description: String },
+    /// A valid `sync::SyncOp`. It may hold secrets, so no copy is kept here: decode the payload
+    /// with `SyncOp::decode`.
+    Sync,
+    /// A valid `sync::MailboxAsk` (holds `mbox_key`; decode the payload with `MailboxAsk::decode`).
+    MailboxAsk,
+    MailboxAnswer { slot: u8, accept: bool },
+    MailboxRelease { slot: u8 },
+    /// A valid `sync::MailboxBackup` (decode the payload with `MailboxBackup::decode`).
+    MailboxBackup,
 }
 
 fn utf8(b: &[u8], at: usize) -> Result<String> {
@@ -800,6 +820,23 @@ impl Content {
                     return Err(oor(Field::Name, at));
                 }
                 Content::TextPreview { text, url, title, description }
+            }
+            ctype::SYNC => {
+                crate::sync::SyncOp::decode(r.bytes(p.len())?)?;
+                Content::Sync
+            }
+            ctype::MAILBOX_ASK => {
+                crate::sync::MailboxAsk::decode(r.bytes(p.len())?)?;
+                Content::MailboxAsk
+            }
+            ctype::MAILBOX_ANSWER => {
+                let a = crate::sync::MailboxAnswer::decode(r.bytes(p.len())?)?;
+                Content::MailboxAnswer { slot: a.slot, accept: a.accept }
+            }
+            ctype::MAILBOX_RELEASE => Content::MailboxRelease { slot: crate::sync::MailboxRelease::decode(r.bytes(p.len())?)?.slot },
+            ctype::MAILBOX_BACKUP => {
+                crate::sync::MailboxBackup::decode(r.bytes(p.len())?)?;
+                Content::MailboxBackup
             }
             _ => return Err(WireError::new(ErrorKind::UnknownType, 1)),
         };

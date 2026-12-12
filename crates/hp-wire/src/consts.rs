@@ -638,10 +638,42 @@ pub const SYNC_COUNTER_MAX: u64 = 1 << 63;
 pub const SYNC_COUNTER_JUMP: u64 = 1 << 32;
 /// A reaction's emoji in a history record (as the `REACTION` content: a u8 length).
 pub const REACTION_EMOJI_MAX: usize = 255;
+/// A mailbox releases an owner none of whose devices it has seen for this long (M5a §5.4; §17,
+/// the owner; provisional).
+pub const MAILBOX_OWNER_IDLE: Duration = secs(60 * DAY);
+/// Largest padded `AccountBackupV2` plaintext (M5a §6.2; §17, the owner; provisional). Sealing
+/// adds `BACKUP_V2_SEAL_OVERHEAD`.
+pub const BACKUP_V2_MAX: usize = 256 * 1024;
+/// `AccountBackupV2` is zero padded to a multiple of this before sealing (M5a §6.2).
+pub const BACKUP_V2_STEP: usize = 16 * 1024;
+/// Sealing a backup (M4): `nonce (12) ‖ ct ‖ tag (16)`.
+pub const BACKUP_V2_SEAL_OVERHEAD: usize = 12 + AEAD_TAG_LEN;
+/// Largest sealed backup v2.
+pub const BACKUP_V2_SEALED_MAX: usize = BACKUP_V2_MAX + BACKUP_V2_SEAL_OVERHEAD;
+/// Largest backup piece (`ver ‖ index ‖ count ‖ data`): one cached bundle (M5a §6.1; provisional).
+pub const BACKUP_PIECE_MAX: usize = INVITE_BUNDLE_MAX;
+/// Sealed-blob bytes per backup piece.
+pub const BACKUP_PIECE_DATA_MAX: usize = BACKUP_PIECE_MAX - 3;
+/// Pieces of the largest sealed backup v2.
+pub const BACKUP_PIECES_MAX: usize = BACKUP_V2_SEALED_MAX.div_ceil(BACKUP_PIECE_DATA_MAX);
+/// A removed contact's tombstone on own devices (M5a §4.2).
+pub const SYNC_TOMBSTONE: Duration = secs(90 * DAY);
+/// A sender's own bundle for an owner's mailbox is not among the first this many bundles sent on a
+/// busy link (M5a §5.3 rule 3; ordering only, never adds waiting).
+pub const MBOX_HANDOVER_SKIP: u32 = 4;
+/// A bundle with mailbox tags gets its expiry shortened by a uniform draw up to this
+/// (M5a §5.3 rule 5).
+pub const MBOX_EXPIRY_JITTER: Duration = secs(6 * HOUR);
+/// Largest `Reintroduce` (M5a §6.3): what 64 fragments carry (provisional).
+pub const REINTRODUCE_MAX: usize = 64 * FRAGMENT_DATA_LEN;
 /// Smallest framed record: `kind ‖ ver ‖ len` and an empty body.
 pub const DEVLINK_RECORD_HEADER_LEN: usize = 6;
 // One `Sealed` (ver ‖ ctr ‖ len ‖ ct) fits one device-link message.
 const _: () = assert!(1 + 8 + 4 + DEVLINK_SEALED_CT_MAX <= DEVLINK_MSG_MAX);
+// Backup v2 is a whole number of padding steps.
+const _: () = assert!(BACKUP_V2_MAX.is_multiple_of(BACKUP_V2_STEP));
+// Every backup piece's index and count fit one byte.
+const _: () = assert!(BACKUP_PIECES_MAX <= 255);
 
 #[cfg(test)]
 mod tests {
