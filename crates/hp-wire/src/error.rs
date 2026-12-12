@@ -51,6 +51,13 @@ pub enum Field {
     BeaconPub,
     /// M5a §7.4: an all-zero `beacon_seed` in an own address key set.
     BeaconSeed,
+    /// M5a §7.4: an all-zero `object_key` in an `ObjectRef`.
+    ObjectKey,
+    /// M5a §7.4: an `ObjectRef` piece count outside `1..=MANIFEST_OBJECT_PIECES_MAX`, or pieces
+    /// that do not match it.
+    ObjectPieces,
+    /// M5a §7.4: a manifest object's length or `record_len` out of range.
+    ManifestObjectLen,
     VaultKind,
     VaultSlot,
     VaultBlobLen,

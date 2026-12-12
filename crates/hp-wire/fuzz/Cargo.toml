@@ -286,3 +286,17 @@ path = "fuzz_targets/own_address_key_set.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "account_beacon"
+path = "fuzz_targets/account_beacon.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest_object"
+path = "fuzz_targets/manifest_object.rs"
+test = false
+doc = false
+bench = false

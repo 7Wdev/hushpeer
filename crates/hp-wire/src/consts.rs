@@ -675,6 +675,25 @@ pub const MBOX_HANDOVER_SKIP: u32 = 4;
 pub const MBOX_EXPIRY_JITTER: Duration = secs(6 * HOUR);
 /// Largest `Reintroduce` (M5a §6.3): what 64 fragments carry (provisional).
 pub const REINTRODUCE_MAX: usize = 64 * FRAGMENT_DATA_LEN;
+/// The account beacon's padded plaintext (M5a §6.3, §7.4; provisional, for orch).
+pub const BEACON_VALUE_LEN: usize = 512;
+/// The sealed beacon, the BEP-44 value: `nonce ‖ ct ‖ tag`, 552 B.
+pub const BEACON_SEALED_LEN: usize = XNONCE_LEN + BEACON_VALUE_LEN + AEAD_TAG_LEN;
+/// `ObjectRef`: `object_key (32) ‖ object_hash (32) ‖ piece_count (1)` (M5a §7.4).
+pub const OBJECT_REF_LEN: usize = 32 + 32 + 1;
+/// Largest sealed `ManifestObject` (M5a §7.4; 8 devices are about 94 KB; provisional).
+pub const MANIFEST_OBJECT_MAX: usize = 96 * KIB as usize;
+/// Pieces of the largest manifest object, in the `BackupPiece` format.
+pub const MANIFEST_OBJECT_PIECES_MAX: usize = MANIFEST_OBJECT_MAX.div_ceil(BACKUP_PIECE_DATA_MAX);
+/// A restored account's old key set beacon and tags, and a manifest object's hold at an anchor
+/// (M5a §6.3; §17, the owner, Q9, 2026-12-12).
+pub const RESTORE_BEACON_HOLD: Duration = secs(31 * DAY);
+/// Contacts pulled or pushed at once during a restore (M5a §6.3; provisional).
+pub const REINTRO_PARALLEL: usize = 32;
+/// No acknowledgement for this long, so read the beacon (M5a §6.3 case c; provisional).
+pub const BEACON_ACK_WAIT: Duration = secs(2 * MIN);
+/// Own sync's grace before the beacon alert (M5a §3.6; §17, the owner, Q9, 2026-12-12).
+pub const BEACON_ALERT_WAIT: Duration = secs(10 * MIN);
 /// Smallest framed record: `kind ‖ ver ‖ len` and an empty body.
 pub const DEVLINK_RECORD_HEADER_LEN: usize = 6;
 // One `Sealed` (ver ‖ ctr ‖ len ‖ ct) fits one device-link message.
@@ -683,6 +702,14 @@ const _: () = assert!(1 + 8 + 4 + DEVLINK_SEALED_CT_MAX <= DEVLINK_MSG_MAX);
 const _: () = assert!(BACKUP_V2_MAX.is_multiple_of(BACKUP_V2_STEP));
 // Every backup piece's index and count fit one byte.
 const _: () = assert!(BACKUP_PIECES_MAX <= 255);
+// The sealed beacon fits a BEP-44 value (1 000 B).
+const _: () = assert!(BEACON_SEALED_LEN <= 1000);
+// An 8-device manifest object fits: `ver ‖ manifest_len ‖ manifest ‖ count ‖ (len ‖ record) × 8`,
+// sealed.
+const _: () = assert!(
+    XNONCE_LEN + 1 + 4 + MANIFEST_MAX_LEN + 1 + MANIFEST_MAX_DEVICES as usize * (4 + PREKEY_RECORD_LEN) + AEAD_TAG_LEN
+        <= MANIFEST_OBJECT_MAX
+);
 
 #[cfg(test)]
 mod tests {
