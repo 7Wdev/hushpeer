@@ -1,6 +1,6 @@
 # M4c report: the crypto change (suite `0x02`: XWH, HQC-1, the AIK triple signature)
 
-**Final (2026-12-12).** Steps 1–8, the A6 fix and the speed-ups that measured good are on `main`, or on `claude/m4-finish` for the stand-in's Windows gate. A1–A8 are done. The old low-end profiles, and some chips from 2018 on at their slow ends, miss the first-contact targets. The owner accepted the numbers on 2026-12-12 ("The owner's acceptance", below), and answered every decision.
+**Final (2026-12-12).** Steps 1–8, the A6 fix and the speed-ups that measured good are on `main`. The finishing items came from the Cloud helper's branch `claude/m4-finish`, which `main` was fast-forwarded to at `e7c38f3` after both gates (A3). A1–A8 are done. The old low-end profiles, and some chips from 2018 on at their slow ends, miss the first-contact targets. The owner accepted the numbers on 2026-12-12 ("The owner's acceptance", below), and answered every decision.
 
 - Spec: `docs/spec/M4c-crypto.md` (approved by the owner; Q1–Q4 answered). Brief: `docs/briefs/M4c-crypto.md`.
 - Who did what: steps 1, 3, 4, 5 and 7, the `hp-hqc` hookup and A8 by the stand-in. Step 2, step 6 and the SLH-DSA half of A5 by orch's implementor. A3 (second gate), A4, A6, A7, the old-phone farm's Linux half and the finishing items by the owner's Cloud helper agent on Linux (issue #1). The farm's other half, the Galaxy S24 and RTX runs and the Windows gates by the stand-in.
@@ -120,7 +120,7 @@ None is a copy that C has acknowledged. Chunks and fragments carry no ack, so th
 | — | `hp-crypto`: the burst test checks the early start without a race (it failed on Windows) | `aa08527` |
 | Decision 5 | `hp-route`: a new own message goes ahead of older spray copies on a carrier link | `fe571b9` |
 | 4 | This report | `fd1ff28` |
-| 6 | `hp-node`: a first request's work and postage are built off the engine thread, so the engine answers commands meanwhile (A7) | this commit |
+| 6 | `hp-node`: a first request's work and postage are built off the engine thread, so the engine answers commands meanwhile (A7) | `e7c38f3` |
 
 ## Acceptance (spec §6)
 
@@ -141,6 +141,31 @@ Pass, with item 3 above to confirm:
 - Phrase restore gives the same `account_id` (`phrase_restore_gives_the_same_account`); restore was also checked at every step across epochs 30 and 60.
 
 ### A3: every earlier milestone's tests
+
+**Final gate, on the finished tree (2026-12-12).** Both machines ran the Linux command list below, crash test included, in release mode.
+- **At `fd1ff28`, the whole workspace, both machines, the same counts:**
+  - clippy `-D warnings`: clean on all 17 `hp-*` crates;
+  - tests per crate at `HP_CRASH_STRIDE=10`: 349 passed, 0 failed, 8 ignored;
+  - `hp-netsim` single-threaded: 46 passed, 0 failed, 9 ignored. Acceptance 8 passed in 552 s (Windows) / 568 s (Linux); app 11 passed in 483 s / 525 s;
+  - in all, 395 passed, 0 failed, 17 ignored. Privacy `--tree`: clean.
+- **At `e7c38f3` (item 6 changes only `hp-node`):**
+  - **Windows (stand-in):**
+    - clippy clean on `hp-node` and `hp-api`;
+    - at stride 10: `hp-node` 33 passed, 1 ignored; `hp-api` 3 passed, 1 ignored;
+    - `the_engine_answers_while_a_request_is_built`: 3 of 3;
+    - the crash test (`crash-points`, stride 10): passed in 185 s;
+    - `hp-netsim` single-threaded: 46 passed, 9 ignored (acceptance 8 in 556 s, app 11 in 481 s);
+    - privacy: clean.
+  - **Linux (Cloud helper):**
+    - clippy clean on all 17 crates;
+    - `hp-node` 33 passed, 1 ignored; `hp-api` 3 passed, 1 ignored;
+    - `two_nodes` 8 of 8;
+    - the crash test: passed in 200 s;
+    - `hp-netsim`: 46 passed, 9 ignored (acceptance 574 s, app 514 s);
+    - A7: 8 of 8;
+    - privacy: clean.
+  - **The Galaxy S24 (stand-in):** `two_nodes` built for Android at `e7c38f3`, 8 of 8 passed. `the_engine_answers_while_a_request_is_built` passed 4 of 4, with the test's slow-minting model on the phone's own cores. One run with output: the request reached A after 15.3 s; 141 `Stats` were answered meanwhile, the slowest in 22.5 ms (the test's bound is 1 s).
+- The earlier gates follow.
 
 **Windows (stand-in, release, on the pushed tree):**
 - clippy `-D warnings` on all 17 `hp-*` crates, all targets;
@@ -380,7 +405,7 @@ The owner's rule for all of them: "always speed things up, but never at the cost
 - **(b)** round 1's fixed part computed once per call on the CPU (`bfbe73f`): GPU + 1 thread 0.271 → 0.242 s, 9 rounds each (−11 %).
 - **(h)** the rotate as a shift and a bit-field insert, **(k)** a workgroup that starts after a known hit skips its hashes (the smallest nonce is still kept), and workgroups of 128 (`9ea6424`, `c12ee9c`, `cb314a1`): GPU + 1 thread 0.251 → 0.209 s, GPU + 2 threads 0.255 → 0.222 s, 9 rounds each.
 
-**Built, on `claude/m4-finish` for `main`:**
+**Built, on `main` (from `claude/m4-finish`):**
 - **(g)+(j), burst stamping** (`c1f4f3a`, `8045689`): a first contact's stamps are minted as one burst. While the CPU finishes one bundle, the GPU helper already searches the next, with two calls queued and smaller ranges a call. Before it, the call that found a hit ran to its end, so bursts ran at 55–65 % of the GPU's raw rate. The S24 at `aa08527` (stand-in; 41 stamps at 22 bits, 3 alternating rounds per thread count, n = 9 a cell, mean seconds):
 
   | CPU threads | GPU + 1 thread | GPU + threads, one call at a time | Burst + threads |
@@ -490,4 +515,4 @@ The owner's rule for all of them: "always speed things up, but never at the cost
 
 ## Regression
 
-See A3. Privacy check (`tools/privacy-check.py --tree`): clean at `a8566c2`, and at the tip of `claude/m4-finish` (A3).
+See A3. Privacy check (`tools/privacy-check.py --tree`): clean at `a8566c2`, `fd1ff28` and `e7c38f3` (A3).
