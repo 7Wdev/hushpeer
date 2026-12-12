@@ -34,7 +34,7 @@ The brief also binds D2 (QR device-to-device transfer), D3 (full multi-device in
 | V8 | ALGORITHMS §10, `meet(c)`: "radio encounters" | Until radio links exist (M6), a LAN link to a device of c counts as an encounter. *Provisional, for orch.* | Without it, `meet` is 0 for everyone in M5a and the overlap rule has nothing to spread. |
 | V9 | §5.4: linking "connects directly" (no transport named) | **LAN only in M5a** (no internet path for linking; the owner, Q2). For M6 the owner allows linking over Bluetooth (BLE, inside HLink) for the account state, **without history**. | Both devices are in the same place to show and read the code. An internet path needs a rendezvous through the DHT or an anchor, which would show third parties a fresh, short-lived identity at the moment of a link. |
 | V10 | §7.4: whoever holds bundles for a tag announces `IH_held` for it | A mailbox **does not** announce `IH_held` for the owner's mailbox tags. The owner reaches its mailboxes by the M4 contact race (they are its contacts). A mailbox announces `IH_held` only for the owner's **recovery tag** (§6.1), which only the owner can compute, from `root_seed`. *For the owner, Q8.* | Every contact of the owner holds all of its mailbox keys (M1a §8.4), so it can compute the mailbox tags, look up `IH_held` in the DHT and get the mailbox device's own address: a device of another contact, possibly a stranger to it, often a phone at home. HLD §7.4's rule for own tags (announce through a relay, never from one's own address) shows the intent. |
-| V11 | §5.1, §7.2, §8.1: the address key set holds `tag_key`, `addr_key`, `intro_key` and the mailbox keys; presence is per device; the account tag carries content chunks only | **The account beacon (§6.3):** the address key set gains `beacon_pub`. Every account publishes one more BEP-44 item per epoch, signed by a new account-level key `BK`, which is not the AIK and can only publish a pointer. Its manifest object is cached at its anchors. A `ReintroNotice` (one bundle) is addressed like a chunk, to the account tag and the mailbox tags. *Provisional; the owner decides (Q9).* | The owner's 10-minute restore target for a full backup on 2018 chips. A push that needs a stamp per contact device cannot meet it at the slow end; a pull that contacts start on demand can, with no stamp on its path. |
+| V11 | §5.1, §7.2, §8.1: the address key set holds `tag_key`, `addr_key`, `intro_key` and the mailbox keys; presence is per device; the account tag carries content chunks only | **The account beacon (§6.3):** the address key set gains `beacon_pub`. Every account publishes one more BEP-44 item per epoch, signed by a new account-level key `BK`, which is not the AIK and can only publish a pointer. Its manifest object is cached at its anchors. A `ReintroNotice` (one bundle) is addressed like a chunk, to the account tag and the mailbox tags. *Approved by the owner (Q9, 2026-12-12).* | The owner's 10-minute restore target for a full backup on 2018 chips. A push that needs a stamp per contact device cannot meet it at the slow end; a pull that contacts start on demand can, with no stamp on its path. |
 
 Nothing else in the HLD changes. The manifest, the prekey record, the bundle, the invite bundle and the HLink design stay as they are.
 
@@ -389,9 +389,28 @@ A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4
 
 ### 6.1 Posting
 
-Once per week (`week_of`, M4 §15.8) and after every change it holds (contact added or removed, block, unblock, rotation, mailbox change, invite created or revoked, setting), with at most one post per `KEY_ROTATION_BATCH`, one own device posts the backup:
+**When.** The backup is posted in full only when its contents change. A change is a contact added or removed, a block, an unblock, a rotation, a mailbox change, an invite created or revoked, or a setting. There is at most one post per `KEY_ROTATION_BATCH`, so posts are never more frequent than before (the stand-in, 2026-12-12).
 
-- to each mailbox, as pieces: the sealed blob is cut into `BackupPiece`s of at most `BACKUP_PIECE_MAX` (7 200 B, what one `BundleReply` can carry), at most `BACKUP_PIECES_MAX` (37), and each is sent as `MailboxBackup { week, piece_tag, piece }` (content `0x19`, one piece per content object) over the session. `piece_tag(week, i) = keyed_hash(derive_key(IDENTITY_BACKUP_PIECE, root_seed), week_be4 ‖ u8(i))[..8]`, a new label, so piece tags never equal the version 1 recovery tag. The mailbox keeps the newest week's pieces per owner in its owner bucket (charged to the 100 MB), each filed under its `piece_tag`, until 90 days after the week ends (`RECOVERY_BACKUP_HOLD`), and announces `IH_held` only for piece 0's tag (V10 unchanged). *Provisional, for orch.*
+An unchanged backup is not posted again. Each week (`week_of`, M4 §15.8), the device sends each mailbox a `MailboxBackupRetag { from_week, to_week, piece_tags }` (content `0x1A`). It moves the stored pieces to the new week's `piece_tag`s, so the tags still change every week, and it renews the hold.
+- A mailbox that does not hold exactly that many pieces of `from_week` for the owner ignores it.
+- So that such a mailbox (one that lost its store) gets the backup back, the backup is posted in full again once `BACKUP_FULL_REPOST` (28 days) has passed since the last full post. *Provisional, for orch.*
+
+**What a mailbox carries** (the sealed size is the padded plaintext + 28 B):
+
+| Contacts | One full post | Each week, unchanged |
+|---|---|---|
+| 100 | 48 KiB (7 pieces) | 65 B |
+| 650 | 256 KiB (37 pieces) | 305 B |
+| 1 300 | 512 KiB (73 pieces) | 593 B |
+
+- Most at once: one full post an hour (`KEY_ROTATION_BATCH`), so at most 12 MiB a day at 512 KiB, while the account keeps changing.
+- An account whose state changes 3 times a week posts about 13 full copies a month (about 6.5 MiB a month at 512 KiB), against about 17 under the old rule, which posted weekly as well as after each change.
+- An unchanged account posts 1 full copy a month and 3 retags, against 4 full copies before.
+- *Privacy:* a mailbox learns that the backup changed in a given hour, or did not change that week. The old rule already posted after every change, so it showed the same.
+
+One own device posts the backup:
+
+- to each mailbox, as pieces: the sealed blob is cut into `BackupPiece`s of at most `BACKUP_PIECE_MAX` (7 200 B, what one `BundleReply` can carry), at most `BACKUP_PIECES_MAX` (73), and each is sent as `MailboxBackup { week, piece_tag, piece }` (content `0x19`, one piece per content object) over the session. `piece_tag(week, i) = keyed_hash(derive_key(IDENTITY_BACKUP_PIECE, root_seed), week_be4 ‖ u8(i))[..8]`, a new label, so piece tags never equal the version 1 recovery tag. The mailbox keeps the newest week's pieces per owner in its owner bucket (charged to the 100 MB), each filed under its `piece_tag`, until 90 days after the week ends (`RECOVERY_BACKUP_HOLD`), and announces `IH_held` only for piece 0's tag (V10 unchanged). *Provisional, for orch.*
   *Security:* a piece is a cut of the sealed blob and unreadable alone; only the whole blob is authenticated, so a forged or missing piece makes that week fail the AEAD and the restorer skips it. The mailbox sees up to 37 tags a week instead of 1, but it already links them, because they arrive together from the owner;
 - and, if Q3 keeps the fallback, to the anchors as in M4 (the version 1 blob).
 
@@ -399,7 +418,7 @@ The device that posts is the one that made the change; the weekly post is made b
 
 ### 6.2 Backup version 2
 
-`AccountBackupV2` (§7.4), sealed as M4 (`nonce ‖ ChaCha20-Poly1305(backup_key, nonce, NET_RECOVERY_BACKUP ‖ tag, ·)`), at most `BACKUP_V2_MAX` = 256 KiB before sealing (the padded plaintext; sealed it is at most 256 KiB + 28 B). A backed-up contact carries its newest address key set (278 B), so a contact is about 400 B and 256 KiB holds about 650 contacts, not the 1 600 that HLD §5.5's 150 B would give (*provisional, owner Q7 for the size*):
+`AccountBackupV2` (§7.4), sealed as M4 (`nonce ‖ ChaCha20-Poly1305(backup_key, nonce, NET_RECOVERY_BACKUP ‖ tag, ·)`), at most `BACKUP_V2_MAX` = 512 KiB before sealing (the padded plaintext; sealed, it is at most 512 KiB + 28 B). A backed-up contact carries its newest address key set (278 B), so a contact is about 400 B. 512 KiB then holds about 1 300 contacts; HLD §5.5's 150 B per contact would have given 3 500. The size is the owner's, 2026-12-12: "double", from 256 KiB:
 
 - version `0x02`;
 - the own address key set (current);
@@ -426,7 +445,7 @@ From a version 2 blob the device restores the blocklist (as M4), its own address
 - Nothing lowers security or privacy.
 - Paths are chosen by ALGORITHMS §15 and §9.
 
-The design takes the stand-in's **account beacon**, which has contacts pull and needs no stamp for each contact. It adds a **push in the background** for an old device that is still running. *Provisional. The beacon changes the address key set and adds a DHT item per account, so it needs the owner's yes before it is built (Q9, §0 V11).*
+The design takes the stand-in's **account beacon**, which has contacts pull and needs no stamp for each contact. It adds a **push in the background** for an old device that is still running. *The owner approved the beacon on 2026-12-12 (Q9). Its layouts and its constants other than `RESTORE_BEACON_HOLD` and `BEACON_ALERT_WAIT` are provisional, for orch.*
 
 From the backup, R has:
 - its own address key set, with `beacon_seed`;
@@ -548,6 +567,10 @@ A probe made without the secret matches nothing, so C's silence tells the prober
 
 **What the restore reveals:**
 - **To a DHT node:** the publisher's IP next to one more opaque, rotating key per account, as with presence today. Beacon reads come from many addresses; with "hide my IP" they go over Tor (tier 6).
+- **A residual, to a DHT node during R's pull** (the stand-in, 2026-12-12). R reads up to 1 300 beacons in about a minute, so a node that stores several of them sees one IP read many opaque keys at once.
+  - The keys are blinded per epoch, so the node cannot tell whose they are.
+  - Once a mix circuit is up, R sends these reads through the mix exit (`DhtProxyGet`), as presence reads do (M4 §7.2).
+  - Reads in the first minute, before a circuit exists, may go direct. No wait is added for this (the owner's rule: no delays before M8).
 - **To an anchor:** that its client cached a few pieces under random tags.
 - **To a carrier:** a notice is one message-kind bundle to a contact's account and mailbox tags, like any other.
 - **To a holder of the address key set (a contact):** the manifest and the anchors, which contacts receive anyway; that the account restored from its phrase; and, on a direct link (tier 2), the new device's address.
@@ -646,7 +669,7 @@ Names and labels are bytes, as display names in M1a: the receiver normalises the
 | 21 | `End` | `count (4) ‖ hash (32)` | 36 |
 | 0xFF | `Padding` | zero bytes, any length, so the stream reaches a multiple of `DEVLINK_STATE_PAD_STEP` | any |
 
-`Contact` carries `reintro_secret` because migration 8 stores it per contact (§6.3). `INVITE_LABEL_MAX` (64) is new: M1a stores an invite's label as free text, so a longer label is cut to 64 bytes at a character boundary before it is sent (*provisional, for orch*).
+`Contact` carries `reintro_secret` because migration 8 stores it per contact (§6.3). `INVITE_LABEL_MAX` (64) is new. A label longer than 64 bytes is **refused when the invite is made** (`hp-identity` `create_invite` returns `InvalidInput`, and `hp-api` returns the error), never cut later. The record keeps its 64 B field (the stand-in, 2026-12-12).
 
 **History kinds** (§2.7; no padding):
 
@@ -669,6 +692,7 @@ The receiver checks that each message's `MessageMore` pieces follow it, in order
 | `0x17` | `MAILBOX_ANSWER` | `slot (1) ‖ answer (1: 1 accept, 2 full)` | every device of the owner |
 | `0x18` | `MAILBOX_RELEASE` | `slot (1)` | every device of the mailbox |
 | `0x19` | `MAILBOX_BACKUP` | `week (4) ‖ piece_tag (8) ‖ len (2) ‖ BackupPiece` (§6.1) | every device of each mailbox |
+| `0x1A` | `MAILBOX_BACKUP_RETAG` | `from_week (4) ‖ to_week (4) ‖ count (1, 1..=BACKUP_PIECES_MAX) ‖ piece_tag (8) × count`, with `to_week > from_week` and distinct tags (§6.1) | every device of each mailbox |
 
 A content payload is at most 65 535 B (u16), Pointer content included, so every body above fits one: the largest `SyncOp` is a `ContactAdded` with 8 devices and two address key sets, 40 435 B.
 
@@ -730,18 +754,19 @@ None of the HLD §17 constants changes. New ones, all *provisional*; the owner d
 | `LINK_SAS_DIGITS` | 6 | §17 (owner) |
 | `HISTORY_RESUME` | 5 min | implementation |
 | `MAILBOX_OWNER_IDLE` | 60 d | §17 (owner) |
-| `BACKUP_V2_MAX` | 256 KiB | §17 (owner) |
+| `BACKUP_V2_MAX` | 512 KiB (the owner, 2026-12-12: "double") | §17 (owner) |
 | `BACKUP_V2_STEP` | 16 KiB | implementation |
 | `BACKUP_PIECE_MAX` | 7 200 B (= `INVITE_BUNDLE_MAX`; one `BundleReply`) | implementation |
-| `BACKUP_PIECES_MAX` | 37 (follows from the two above) | implementation |
-| `RESTORE_BEACON_HOLD` | 31 days: the old key set's beacon and tags after a restore (§6.3); also the manifest object's hold at an anchor, renewed while in use | the owner's (Q9) |
-| `REINTRO_PARALLEL` | 32 contacts at once (the restore's pull and push) | the owner's (Q9) |
-| `BEACON_VALUE_LEN` | 512 B (the sealed `AccountBeacon` is 552 B) | the owner's (Q9) |
-| `BEACON_ACK_WAIT` | 2 min: no acknowledgement, so read the beacon (§6.3, case c) | the owner's (Q9) |
-| `MANIFEST_OBJECT_MAX` | 96 KiB (8 devices: about 94 KB) | the owner's (Q9) |
-| `MANIFEST_OBJECT_PIECES_MAX` | 14 (`MANIFEST_OBJECT_MAX` in pieces of `BACKUP_PIECE_MAX`) | the owner's (Q9) |
-| `BEACON_ALERT_WAIT` | 10 min: own sync's grace before the beacon alert (§3.6) | the owner's (Q9) |
-| `HISTORY_TAIL` | 50 messages per conversation per round (§2.7) | the owner's |
+| `BACKUP_PIECES_MAX` | 73 (follows from the two above) | implementation |
+| `BACKUP_FULL_REPOST` | 28 days: an unchanged backup is posted in full again (§6.1) | implementation |
+| `RESTORE_BEACON_HOLD` | 31 days: the old key set's beacon and tags after a restore (§6.3); also the manifest object's hold at an anchor, renewed while in use | §17 (the owner's, Q9, 2026-12-12) |
+| `REINTRO_PARALLEL` | 32 contacts at once (the restore's pull and push) | implementation |
+| `BEACON_VALUE_LEN` | 512 B (the sealed `AccountBeacon` is 552 B) | implementation |
+| `BEACON_ACK_WAIT` | 2 min: no acknowledgement, so read the beacon (§6.3, case c) | implementation |
+| `MANIFEST_OBJECT_MAX` | 96 KiB (8 devices: about 94 KB) | implementation |
+| `MANIFEST_OBJECT_PIECES_MAX` | 14 (`MANIFEST_OBJECT_MAX` in pieces of `BACKUP_PIECE_MAX`) | implementation |
+| `BEACON_ALERT_WAIT` | 10 min: own sync's grace before the beacon alert (§3.6) | §17 (the owner's, Q9, 2026-12-12) |
+| `HISTORY_TAIL` | 50 messages per conversation per round (§2.7) | implementation |
 | `SYNC_TOMBSTONE` | 90 d | implementation |
 | `SYNC_COUNTER_MAX` | 2⁶³ | implementation |
 | `SYNC_COUNTER_JUMP` | 2³² | implementation |
@@ -927,6 +952,6 @@ The owner's answers, passed on by the stand-in on issue #1. Quoted where quoted.
 | Q6 | **The 32-revocation limit.** | **Keep**, as recommended. |
 | Q7 | **New constants and ⚑ targets.** | **As proposed.** |
 | Q8 | **Mailboxes in the DHT** (V10). | Left to the stand-in: **no**, a mailbox never announces `IH_held` for the owner's mailbox tags, as recommended. |
-| Q9 | **The account beacon** (§6.3, V11): a restore that contacts find by pulling, meeting the 10-minute target with no stamp on its path. It costs one more DHT item per account per epoch, and the address key set grows by 32 B. | **Open:** the stand-in takes it to the owner before it is built. |
+| Q9 | **The account beacon** (§6.3, V11): a restore that contacts find by pulling, meeting the 10-minute target with no stamp on its path. It costs one more DHT item per account per epoch, and the address key set grows by 32 B. | **Approved** (2026-12-12): "Yes, approve". This covers the design (§6.3, §3.6, V11), `RESTORE_BEACON_HOLD` (31 days) and `BEACON_ALERT_WAIT` (10 min). The rest of its layouts and constants are *provisional, for orch*. |
 
 Choices marked *provisional, for orch* (not the owner's unless the owner wants them): V4, V8, the hint rule (§2.1), typing the digits on E (§2.4), the 64 KiB padding (§2.5), `LINK_BAD_HELLO_MAX` and `LINK_HELLO_RATE`, history resume and its newest-first order (§2.7), the restore steps and their constants (§6.3), the backup padding step (§6.2), the Q5 rules and their constants (§5.3), single-use invites answered by their creating device (§4.2), the device that chooses mailboxes and merges presence (§5.2), not registering owner tags at anchors (§5.4), the mailbox's own release after 60 days (§5.4), the passphrase in commands on `hp-cli` (§3.5).

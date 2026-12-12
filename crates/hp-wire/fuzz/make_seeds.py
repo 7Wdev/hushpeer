@@ -45,7 +45,7 @@ SEEDS = {
 }
 
 # mailbox_msg: the target reads the ctype first (M5a §7.4).
-MAILBOX_MSG_SEEDS = [("mbox_ask.hex", 0x16), ("mbox_answer_accept.hex", 0x17), ("mbox_answer_full.hex", 0x17), ("mbox_release.hex", 0x18), ("mbox_backup.hex", 0x19)]
+MAILBOX_MSG_SEEDS = [("mbox_ask.hex", 0x16), ("mbox_answer_accept.hex", 0x17), ("mbox_answer_full.hex", 0x17), ("mbox_release.hex", 0x18), ("mbox_backup.hex", 0x19), ("mbox_backup_retag.hex", 0x1A)]
 
 # reintroduce: the target reads one byte first (even sealed, odd plaintext; M5a §6.3).
 REINTRODUCE_SEEDS = [("reintroduce.hex", 0), ("reintroduce_plain.hex", 1)]

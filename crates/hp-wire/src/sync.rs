@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::codec::Reader;
 use crate::consts::{
-    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX,
+    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, BACKUP_PIECES_MAX, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX,
     MAILBOX_QUOTA_PER_OWNER, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN, PREKEY_RECORD_LEN, SYNC_COUNTER_MAX, TAG_LEN,
 };
 use crate::devrecord::{
@@ -603,5 +603,62 @@ impl MailboxBackup {
         let piece = BackupPiece::decode(r.bytes(n)?).map_err(|e| WireError::new(e.kind, e.offset + p_at))?;
         r.finish()?;
         Ok(Self { week, piece_tag, piece })
+    }
+}
+
+/// `MAILBOX_BACKUP_RETAG` (0x1A): `from_week (4) ‖ to_week (4) ‖ count (1) ‖ piece_tag (8) ×
+/// count`. Moves an unchanged backup's stored pieces from `from_week` to `to_week`: piece `i` is
+/// filed under the `i`-th tag (M5a §6.1; provisional, for orch). `to_week > from_week`, `count` in
+/// `1..=BACKUP_PIECES_MAX`, and the tags are distinct. A mailbox that does not hold exactly
+/// `count` pieces of `from_week` for the owner ignores it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailboxBackupRetag {
+    pub from_week: u32,
+    pub to_week: u32,
+    pub piece_tags: Vec<[u8; TAG_LEN]>,
+}
+
+impl MailboxBackupRetag {
+    fn check(&self) -> Result<()> {
+        if self.to_week <= self.from_week {
+            return Err(oor(Field::BackupPiece, 4));
+        }
+        if self.piece_tags.is_empty() || self.piece_tags.len() > BACKUP_PIECES_MAX {
+            return Err(oor(Field::BackupPiece, 8));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, t) in self.piece_tags.iter().enumerate() {
+            if !seen.insert(*t) {
+                return Err(oor(Field::BackupPiece, 9 + i * TAG_LEN));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.check()?;
+        let mut v = Vec::with_capacity(9 + self.piece_tags.len() * TAG_LEN);
+        v.extend_from_slice(&self.from_week.to_be_bytes());
+        v.extend_from_slice(&self.to_week.to_be_bytes());
+        v.push(self.piece_tags.len() as u8);
+        for t in &self.piece_tags {
+            v.extend_from_slice(t);
+        }
+        Ok(v)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(input);
+        let from_week = r.u32()?;
+        let to_week = r.u32()?;
+        let n = usize::from(r.u8()?);
+        let mut piece_tags = Vec::with_capacity(n.min(BACKUP_PIECES_MAX));
+        for _ in 0..n {
+            piece_tags.push(*r.array()?);
+        }
+        r.finish()?;
+        let m = Self { from_week, to_week, piece_tags };
+        m.check()?;
+        Ok(m)
     }
 }

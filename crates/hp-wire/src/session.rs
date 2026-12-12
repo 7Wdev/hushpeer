@@ -592,6 +592,8 @@ pub mod ctype {
     pub const MAILBOX_RELEASE: u8 = 0x18;
     /// M5a §6.1: `sync::MailboxBackup`, one backup piece.
     pub const MAILBOX_BACKUP: u8 = 0x19;
+    /// M5a §6.1: `sync::MailboxBackupRetag`, the weekly retag of an unchanged backup.
+    pub const MAILBOX_BACKUP_RETAG: u8 = 0x1A;
     /// Typing indicator; only inside an Ephemeral device message (M3 spec §6.2).
     pub const TYPING: u8 = 0x0A;
     /// Text with a link preview (M3 spec §6.2).
@@ -693,6 +695,8 @@ pub enum Content {
     MailboxRelease { slot: u8 },
     /// A valid `sync::MailboxBackup` (decode the payload with `MailboxBackup::decode`).
     MailboxBackup,
+    /// A valid `sync::MailboxBackupRetag` (decode the payload with `MailboxBackupRetag::decode`).
+    MailboxBackupRetag,
 }
 
 fn utf8(b: &[u8], at: usize) -> Result<String> {
@@ -837,6 +841,10 @@ impl Content {
             ctype::MAILBOX_BACKUP => {
                 crate::sync::MailboxBackup::decode(r.bytes(p.len())?)?;
                 Content::MailboxBackup
+            }
+            ctype::MAILBOX_BACKUP_RETAG => {
+                crate::sync::MailboxBackupRetag::decode(r.bytes(p.len())?)?;
+                Content::MailboxBackupRetag
             }
             _ => return Err(WireError::new(ErrorKind::UnknownType, 1)),
         };

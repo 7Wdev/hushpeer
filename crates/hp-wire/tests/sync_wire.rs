@@ -262,21 +262,48 @@ fn mailbox_content() {
     v.push(0);
     assert_eq!(MailboxBackup::decode(&v).unwrap_err().kind, ErrorKind::OutOfRange(Field::BackupLen));
 
+    // the weekly retag of an unchanged backup (§6.1)
+    let rt = MailboxBackupRetag { from_week: 2_930, to_week: 2_931, piece_tags: vec![pat(0x76), pat(0x77), pat(0x78)] };
+    let t = golden("mbox_backup_retag", &rt.encode().unwrap());
+    assert_eq!(t.len(), 9 + 3 * 8);
+    assert_eq!(MailboxBackupRetag::decode(&t).unwrap(), rt);
+    for bad in [
+        MailboxBackupRetag { to_week: 2_930, ..rt.clone() },
+        MailboxBackupRetag { to_week: 2_929, ..rt.clone() },
+        MailboxBackupRetag { piece_tags: vec![], ..rt.clone() },
+        MailboxBackupRetag { piece_tags: vec![pat(0x76), pat(0x77), pat(0x76)], ..rt.clone() },
+        MailboxBackupRetag { piece_tags: (0..=BACKUP_PIECES_MAX as u8).map(|i| [i; 8]).collect(), ..rt.clone() },
+    ] {
+        assert!(bad.encode().is_err(), "{bad:?}");
+    }
+    let most = MailboxBackupRetag { piece_tags: (0..BACKUP_PIECES_MAX as u8).map(|i| [i; 8]).collect(), ..rt.clone() };
+    assert_eq!(MailboxBackupRetag::decode(&most.encode().unwrap()).unwrap(), most);
+    let mut v = t.clone();
+    v.push(0);
+    assert!(MailboxBackupRetag::decode(&v).is_err(), "trailing byte");
+    assert!(MailboxBackupRetag::decode(&t[..t.len() - 1]).is_err(), "short");
+    let mut v = t.clone();
+    v[8] = 4;
+    assert!(MailboxBackupRetag::decode(&v).is_err(), "count past the tags");
+
     // each rides in a content object, and the parsed content keeps no secret
     for (t, payload, want) in [
         (ctype::MAILBOX_ASK, a.clone(), Content::MailboxAsk),
         (ctype::MAILBOX_ANSWER, vec![1, 1], Content::MailboxAnswer { slot: 1, accept: true }),
         (ctype::MAILBOX_RELEASE, vec![4], Content::MailboxRelease { slot: 4 }),
         (ctype::MAILBOX_BACKUP, b.clone(), Content::MailboxBackup),
+        (ctype::MAILBOX_BACKUP_RETAG, t.clone(), Content::MailboxBackupRetag),
     ] {
         let c = ContentObject { ctype: t, sent_ms: 1, parents: vec![], payload };
         assert_eq!(Content::parse(&ContentObject::decode(&c.encode().unwrap()).unwrap()).unwrap(), want);
     }
     let bad = ContentObject { ctype: ctype::MAILBOX_ASK, sent_ms: 1, parents: vec![], payload: vec![9; 41] };
     assert!(ContentObject::decode(&bad.encode().unwrap()).is_err());
-    let unknown = ContentObject { ctype: 0x1A, sent_ms: 1, parents: vec![], payload: vec![] };
+    let unknown = ContentObject { ctype: 0x1B, sent_ms: 1, parents: vec![], payload: vec![] };
     assert_eq!(ContentObject::decode(&unknown.encode().unwrap()).unwrap_err().kind, ErrorKind::UnknownType);
-    assert_eq!((ctype::SYNC, ctype::MAILBOX_ASK, ctype::MAILBOX_ANSWER, ctype::MAILBOX_RELEASE, ctype::MAILBOX_BACKUP), (0x15, 0x16, 0x17, 0x18, 0x19));
+    assert_eq!((ctype::SYNC, ctype::MAILBOX_ASK, ctype::MAILBOX_ANSWER, ctype::MAILBOX_RELEASE, ctype::MAILBOX_BACKUP, ctype::MAILBOX_BACKUP_RETAG), (0x15, 0x16, 0x17, 0x18, 0x19, 0x1A));
+    // the owner's 512 KiB backup (2026-12-12): 73 pieces
+    assert_eq!((BACKUP_V2_MAX, BACKUP_PIECES_MAX), (512 * 1024, 73));
 }
 
 fn backup_contact(i: u16, name_len: usize) -> BackupContact {
@@ -423,8 +450,8 @@ fn backup_v2_rejections() {
 #[test]
 fn backup_pieces() {
     assert_eq!(BACKUP_PIECE_DATA_MAX, 7_197);
-    assert_eq!(BACKUP_V2_SEALED_MAX, 262_172);
-    assert_eq!(BACKUP_PIECES_MAX, 37);
+    assert_eq!(BACKUP_V2_SEALED_MAX, 524_316);
+    assert_eq!(BACKUP_PIECES_MAX, 73);
     let sealed: Vec<u8> = (0..BACKUP_V2_SEALED_MAX).map(|i| (i * 7 % 251) as u8).collect();
     let pieces = BackupPiece::split(&sealed).unwrap();
     assert_eq!(pieces.len(), BACKUP_PIECES_MAX);
@@ -443,13 +470,13 @@ fn backup_pieces() {
     x[1] = x[0].clone();
     assert_eq!(BackupPiece::join(&x).unwrap_err().kind, ErrorKind::Duplicate(Field::BackupPiece));
     let mut x = pieces.clone();
-    x[2].count = 36;
+    x[2].count = BACKUP_PIECES_MAX as u8 - 1;
     assert!(BackupPiece::join(&x).is_err());
     assert!(BackupPiece::join(&[]).is_err());
     // shapes: index below count, every piece but the last full, nothing past the limits
     assert!(BackupPiece { index: 2, count: 2, data: vec![1] }.encode().is_err());
     assert!(BackupPiece { index: 0, count: 0, data: vec![1] }.encode().is_err());
-    assert!(BackupPiece { index: 0, count: 38, data: vec![1; BACKUP_PIECE_DATA_MAX] }.encode().is_err());
+    assert!(BackupPiece { index: 0, count: BACKUP_PIECES_MAX as u8 + 1, data: vec![1; BACKUP_PIECE_DATA_MAX] }.encode().is_err());
     assert!(BackupPiece { index: 0, count: 2, data: vec![1; 10] }.encode().is_err());
     assert!(BackupPiece { index: 1, count: 2, data: vec![] }.encode().is_err());
     assert!(BackupPiece { index: 0, count: 1, data: vec![1; BACKUP_PIECE_DATA_MAX + 1] }.encode().is_err());
@@ -517,7 +544,8 @@ fn constants() {
     assert_eq!(SYNC_TOMBSTONE, Duration::from_secs(90 * DAY));
     assert_eq!(MBOX_EXPIRY_JITTER, Duration::from_secs(6 * 3_600));
     assert_eq!(MBOX_HANDOVER_SKIP, 4);
-    assert_eq!(BACKUP_V2_MAX, 256 * 1024);
+    assert_eq!(BACKUP_V2_MAX, 512 * 1024);
+    assert_eq!(BACKUP_FULL_REPOST, Duration::from_secs(28 * DAY));
     assert_eq!(BACKUP_V2_STEP, 16 * 1024);
     assert_eq!(BACKUP_V2_SEAL_OVERHEAD, 28);
     assert_eq!(BACKUP_PIECE_MAX, INVITE_BUNDLE_MAX);

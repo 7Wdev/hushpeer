@@ -343,6 +343,10 @@ fn build_bundle(account: &Account, kind: InviteKind, prekey_id: u32, prekey_crea
 
 /// Creates an invite (M1a §6.1). Returns its local id and the link payload.
 pub fn create_invite(store: &mut Store, account: &Account, kind: InviteKind, opts: InviteOptions<'_>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<(i64, Invite)> {
+    // M5a §7.3: a label longer than `INVITE_LABEL_MAX` bytes is refused here, never cut later.
+    if opts.label.is_some_and(|l| l.len() > hp_wire::consts::INVITE_LABEL_MAX) {
+        return Err(IdentityError::InvalidInput("invite label longer than 64 bytes"));
+    }
     let seed = SecretBytes::<32>::random(rng);
     let sec = InviteSecrets::derive(&seed);
     let expiry_min = match kind {

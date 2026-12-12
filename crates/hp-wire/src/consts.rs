@@ -641,9 +641,10 @@ pub const REACTION_EMOJI_MAX: usize = 255;
 /// A mailbox releases an owner none of whose devices it has seen for this long (M5a §5.4; §17,
 /// the owner; provisional).
 pub const MAILBOX_OWNER_IDLE: Duration = secs(60 * DAY);
-/// Largest padded `AccountBackupV2` plaintext (M5a §6.2; §17, the owner; provisional). Sealing
+/// Largest padded `AccountBackupV2` plaintext (M5a §6.2; §17, the owner: 512 KiB, about 1 300
+/// contacts, 2026-12-12). Sealing
 /// adds `BACKUP_V2_SEAL_OVERHEAD`.
-pub const BACKUP_V2_MAX: usize = 256 * 1024;
+pub const BACKUP_V2_MAX: usize = 512 * 1024;
 /// `AccountBackupV2` is zero padded to a multiple of this before sealing (M5a §6.2).
 pub const BACKUP_V2_STEP: usize = 16 * 1024;
 /// Sealing a backup (M4): `nonce (12) ‖ ct ‖ tag (16)`.
@@ -656,6 +657,9 @@ pub const BACKUP_PIECE_MAX: usize = INVITE_BUNDLE_MAX;
 pub const BACKUP_PIECE_DATA_MAX: usize = BACKUP_PIECE_MAX - 3;
 /// Pieces of the largest sealed backup v2.
 pub const BACKUP_PIECES_MAX: usize = BACKUP_V2_SEALED_MAX.div_ceil(BACKUP_PIECE_DATA_MAX);
+/// An unchanged backup is posted in full again after this long; in the weeks between, a
+/// `MailboxBackupRetag` moves the stored pieces to the new week's tags (M5a §6.1; provisional).
+pub const BACKUP_FULL_REPOST: Duration = secs(28 * DAY);
 /// A removed contact's tombstone on own devices (M5a §4.2).
 pub const SYNC_TOMBSTONE: Duration = secs(90 * DAY);
 /// A sender's own bundle for an owner's mailbox is not among the first this many bundles sent on a

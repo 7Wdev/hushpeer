@@ -526,3 +526,23 @@ fn no_identity_plaintext_in_files() {
     assert_eq!(back.device.dik.expose_seed(), &dik);
     let _ = InviteOptions::default();
 }
+
+// M5a §7.3: an invite label over `INVITE_LABEL_MAX` bytes is refused when the invite is made, never cut.
+#[test]
+fn an_invite_label_over_64_bytes_is_refused() {
+    let mut a = Node::new("label", 41);
+    let max = hp_wire::consts::INVITE_LABEL_MAX;
+    let fits = "é".repeat(max / 2);
+    assert_eq!(fits.len(), max);
+    let (id, _) = account::create_invite(&mut a.store, &a.account, InviteKind::Reusable, InviteOptions { label: Some(&fits), ..Default::default() }, T0, &mut a.rng).unwrap();
+    let kept: String = a.store.conn().query_row("SELECT label FROM invite WHERE invite_id = ?1", [id], |r| r.get(0)).unwrap();
+    assert_eq!(kept, fits);
+    let long = format!("{fits}x");
+    let n: i64 = a.store.conn().query_row("SELECT count(*) FROM invite", [], |r| r.get(0)).unwrap();
+    for kind in [InviteKind::Reusable, InviteKind::SingleUse] {
+        let e = account::create_invite(&mut a.store, &a.account, kind, InviteOptions { label: Some(&long), ..Default::default() }, T0, &mut a.rng);
+        assert!(matches!(e, Err(IdentityError::InvalidInput(_))), "{kind:?}");
+    }
+    let after: i64 = a.store.conn().query_row("SELECT count(*) FROM invite", [], |r| r.get(0)).unwrap();
+    assert_eq!(after, n, "nothing was stored");
+}
