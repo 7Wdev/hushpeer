@@ -1,0 +1,579 @@
+# M5a spec: multi-device (link, sync, revoke) and mailboxes
+
+**Status: DRAFT, for the stand-in's review and the owner's approval. Nothing is built before approval.** Drafted on 2026-12-12 by the Cloud helper from `docs/briefs/M5a-devices-mailboxes.md` (written by the stand-in in orch's place). Orch is away. Choices that are not the owner's are marked *provisional, for orch*. Product choices, privacy choices and HLD §17 constants are the owner's: they are listed in §12 with a recommendation each.
+
+**Basis.**
+- `HLD.md` §1.1 (D2, D3, D5, D17, D20), §5.1, §5.4–§5.6, §6.3, §7.1, §7.4, §8.1, §8.4, §13, §16 (row M5, multi-device half), §17.
+- `docs/ALGORITHMS.md` §6 (store management) and §10 (mailbox selection).
+- What is built: `docs/spec/M1a-store-and-identity.md` (keys, store, manifests, address key sets), `docs/spec/M1b-session.md` (fan-out with `self_sync`), `docs/spec/M4-net.md` §15.8 (the backup at the anchors), `docs/spec/M4c-crypto.md` (suite `0x02`).
+
+**The owner's decisions of 2026-12-12, recorded here as given (not reopened):**
+1. M5 is split. M5a is this spec: multi-device and mailboxes. M5b, groups (`hp-group`, HLD §10), comes after and builds on it. The README stays at `M5 / M12` until both are done.
+2. Mailboxes are built in M5a. The account-state backup moves into the mailboxes' persisted store and replaces the M4 stopgap at the anchors. This spec says whether the stopgap stays as a fallback (§12, Q3).
+3. History copy on linking is included. The user chooses at link time. History goes only over the direct link between the two devices. This spec proposes the default (§12, Q1).
+4. Tests run in `hp-sim`/`hp-netsim` and on real devices: this PC and the owner's Galaxy S24 Ultra on the same Wi-Fi, `hp-cli` over USB adb. `hp-cli` prints the link code that the QR will show later. The phone is cleaned after every session.
+5. Security first: no risky shortcut for speed; every speed-up states its security effect; no §17 constant changes without the owner.
+6. Every new stored object and wire object carries a version that a later account-migration mechanism (after M10) can read.
+7. Orch is away: provisional choices are marked here and in HANDOFF.
+
+The brief also binds D2 (QR device-to-device transfer), D3 (full multi-device in version 1), D5 (contacts act as mailboxes, several per recipient), D17 (no switch for mailbox duty) and D20 (mailboxes automatic and mutual, no prompts, 100 MB per owner).
+
+---
+
+## 0. Deviations from `HLD.md` (to be recorded in the HLD in the same change as the code)
+
+| # | HLD | This spec | Why |
+|---|---|---|---|
+| V1 | §5.4: "The new device connects directly, runs HLink (§7.1) bound to that hash" | HLink (the Noise-shaped handshake for non-QUIC links) is M6 and does not exist. In M5a the new device connects over the existing **QUIC LAN link** (TLS 1.3, `X25519MLKEM768` only, M3) and runs a **device-link handshake** inside it (§2.3): two X-Wing encapsulations, one to the existing device's committed key and one to the new device's ephemeral key, bound to the code's commitment. The new device proves knowledge of the code before the existing device reveals its key. | The commitment and the post-quantum key exchange are what §5.4 asks of HLink here; the QUIC link already gives a hybrid channel. Adding HLink to QUIC would be a second, unneeded handshake. When BLE arrives (M6), the same device-link handshake runs inside HLink. |
+| V2 | §5.4: the new device receives "the wrapped AIK and `root_seed`" | Only `root_seed` moves (inside the device-link session). The AIK is never stored anywhere (M1a §2.1): every device re-derives it from `root_seed`. The new device seals `root_seed` under its **own** account unlock key (AUK), in its own vault, with its own passphrase. | M1a's key hierarchy. Moving a wrapped blob would move the old device's vault format and passphrase. |
+| V3 | §5.4: history "as a database snapshot sent as a flow" | History moves as **history records** (conversations, messages, reactions, graph edges), not as a database file (§2.7). | A file snapshot would copy the old device's ratchet sessions, skipped keys, prekey seeds and outbox. Two devices sharing one ratchet state break forward secrecy and the ratchet itself. |
+| V4 | §5.4 revocation "rotates the address key set" with §8.2's batching (M1a §8.2: at most one rotation per `KEY_ROTATION_BATCH`) | A revocation **rotates at once**, outside the batch window; the next ordinary rotation then waits a full batch from it. *Provisional, for orch.* | A revoked device knows the current keys. Waiting up to an hour leaves it able to compute the account's tags for that hour. No constant changes. |
+| V5 | §5.4: revocation "re-issues active invite links' prekeys" | The same, **plus** the owner's choice of Q4 (§12) for reusable links: new prekeys do not take the invite seeds away from the revoked device, and invite bundles carry no signature (M1a §6.3), so it could still publish a bundle that names itself. Single-use links are revoked. | §5 states the attack. |
+| V6 | §8.4: "The account gives each mailbox i a key `mbox_key_i` and gives all its contacts the list" | Unchanged. Changing the mailbox list publishes a new address key set version that keeps `tag_key`, `addr_key` and `intro_key` and changes only the mailbox keys (a *mailbox update*, §4.3). It is batched with rotations under `KEY_ROTATION_BATCH`. | M1a §8.4's payload already carries the mailbox keys; a version is the only way contacts learn a newer list. The notice looks the same as a rotation's, so a contact cannot tell which it is (as M1a §8.4 requires for rotations). |
+| V7 | §5.5: the backup "is replicated to the user's mailboxes" | Mailboxes hold a larger backup, **version 2** (up to `BACKUP_V2_MAX`, §6.2): the contact list with each contact's address key set, own address key set, mailbox assignments, blocklist, reusable invite seeds, settings. Whether the M4 anchor copy (version 1, blocklist first) stays as a fallback is Q3. | The anchor copy is limited to one cached invite bundle (7 200 B); a mailbox stores on disk with a 100 MB quota. |
+| V8 | ALGORITHMS §10, `meet(c)`: "radio encounters" | Until radio links exist (M6), a LAN link to a device of c counts as an encounter. *Provisional, for orch.* | Without it, `meet` is 0 for everyone in M5a and the overlap rule has nothing to spread. |
+| V9 | §5.4: linking "connects directly" (no transport named) | **LAN only in M5a** (no internet path for linking). Whether internet linking comes later is Q2. | Both devices are in the same place to show and read the code. An internet path needs a rendezvous through the DHT or an anchor, which would show third parties a fresh, short-lived identity at the moment of a link. |
+
+Nothing else in the HLD changes. The manifest, the prekey record, the address key set payload, the bundle, the invite bundle and the HLink design stay as they are.
+
+---
+
+## 1. Scope
+
+**In scope:**
+- **`hp-wire`:** the new wire objects of §7 (each with a version byte, a fuzz target and golden vectors), new content types, `CHANNEL_DEVLINK`, and new constants in `consts.rs`.
+- **`hp-crypto`:** new labels (§7.6). No new primitive: X-Wing, BLAKE3, ChaCha20-Poly1305 / XChaCha20-Poly1305 and the AIK triple signature are all built.
+- **`hp-identity`:** the device-link state machine (pure, §2), manifest building for an added device, revocation (§3), the sync state machine (§4), mailbox selection and assignment (§5), the backup version 2 (§6).
+- **`hp-store`:** main migration 8 and relay migration 2 (§7.7).
+- **`hp-session`:** sync content to own devices (§4.1); sessions with a new own device.
+- **`hp-route`, `hp-net`, `hp-node`:** the device-link driver on `CHANNEL_DEVLINK`, mailbox duty in the router's store, mailbox handover, held announcements, the backup at the mailboxes, the restore lookup.
+- **`hp-api`, `hp-cli`:** the commands and events of §8.
+- **Tests:** §9.
+
+**Out of scope:** groups (M5b), trusted-contact recovery (M12), every UI crate, BLE and HLink (M6), the account-migration mechanism (after M10; decision 6 only keeps the door open), linking over the internet (Q2).
+
+---
+
+## 2. Linking a new device
+
+Words used below: **E** is a device the account already has (the existing device). **N** is the new device. N runs a node with no account yet.
+
+### 2.1 The code (the later QR)
+
+E's user starts a link (`Command::LinkDevice`, §8). E draws an ephemeral X-Wing key pair `(sk_E, pk_E)` and a code nonce, opens its LAN listener if it is not open, and shows the code. `hp-cli` prints the text form.
+
+`LinkCode`, version `0x01` (`hp-wire`; not key-carrying, so no `suite_id`):
+
+| Offset | Len | Field | Rules |
+|---|---|---|---|
+| 0 | 1 | `ver` | `0x01` |
+| 1 | 32 | `commit` | `BLAKE3(DEVLINK_COMMIT ‖ pk_E)` (plain hash with the label as prefix) |
+| 33 | 4 | `expires_min` | Unix minutes; `now + LINK_CODE_LIFETIME` (§7.5) |
+| 37 | 1 | `hint_count` | `1..=4` |
+| 38 | var | hints | each `family (1: 4 or 6) ‖ addr (4 or 16) ‖ port (2)` |
+
+- Text form: `hushpeer-link:` followed by base64url without padding. Parsing rejects an unknown `ver`, a count out of range, a family other than 4 or 6, a zero port, and trailing bytes.
+- Hints are E's LAN link addresses (private and link-local addresses only; a public address is never put in a code, *provisional, for orch*). At most 4: IPv4 first, then IPv6.
+- One code is good for **one** link session (§2.4). It expires after `LINK_CODE_LIFETIME`. E keeps `sk_E` in memory only, in a zeroizing type, and wipes it when the code ends.
+
+### 2.2 Connection
+
+N's user enters the code (`Command::JoinWithCode`, §8). N dials each hint in order with the M3 LAN dial (QUIC, `X25519MLKEM768`, masked datagrams) until one link is up. The link is an ordinary link of the link manager: it carries no account identity. Device-link messages travel on a new frame channel, `CHANNEL_DEVLINK = 0x03`, with the M4 net-message part header (`msg_type`, `msg_seq`, `part`, `parts`), so a message may span several frames.
+
+- E accepts device-link messages only while it has a live code. Otherwise the channel's messages are dropped without an answer.
+- The router and the net channel keep running on that link as on any LAN link. N has no account, so it has no interest filter and no tags.
+
+### 2.3 Handshake
+
+Messages (all `ver = 0x01`; layouts in §7.2). `‖` is concatenation; `th_k` is the BLAKE3 hash of every device-link message so far, in order, each as encoded.
+
+1. **N → E `Hello`:** `pk_N` (a fresh ephemeral X-Wing key, 1 216 B) ‖ `nonce_N` (16 B) ‖ `proof = BLAKE3-keyed(derive_key(DEVLINK_HELLO, commit), pk_N ‖ nonce_N)` (32 B).
+   - E checks `proof` in constant time against its live code's `commit`. A wrong proof is dropped silently and counted (§2.6).
+   - **The first valid `Hello` binds the code.** A second valid `Hello` from another link while the session is not finished aborts the session on both sides with `CodeSeenTwice` (§2.6), and the code is burned.
+2. **E → N `Offer`:** `pk_E` (1 216 B) ‖ `ct_1 = XWing.Encaps(pk_N)` (1 120 B) ‖ `nonce_E` (16 B).
+   - N checks `BLAKE3(DEVLINK_COMMIT ‖ pk_E) == commit`, else it aborts (`BadCommit`). Then `ss_1 = XWing.Decaps(sk_N, ct_1)`.
+3. **N → E `Accept`:** `ct_2 = XWing.Encaps(pk_E)` (1 120 B) ‖ `mac_N` (32 B).
+   - Keys: `prk = derive_key(DEVLINK_KEY, commit ‖ th_3' ‖ ss_1 ‖ ss_2)`, where `th_3'` is the hash of `Hello`, `Offer` and the `Accept` up to `ct_2`.
+   - `mac_N = BLAKE3-keyed(derive_key(DEVLINK_MAC_N, prk), th_3')`.
+   - E decapsulates `ss_2`, derives `prk`, checks `mac_N` in constant time, else aborts (`BadMac`).
+4. **E → N `Confirm`:** `mac_E = BLAKE3-keyed(derive_key(DEVLINK_MAC_E, prk), th_4')` (32 B), where `th_4'` covers messages 1–3. N checks it, else aborts.
+5. Both derive:
+   - `k_EN = derive_key(DEVLINK_SEAL_EN, prk)`, `k_NE = derive_key(DEVLINK_SEAL_NE, prk)`: ChaCha20-Poly1305 keys for the sealed phase, one per direction, with a 96-bit counter nonce starting at 0. A counter is never reused; reaching 2³² messages in one direction aborts.
+   - **Short code** `sas = derive_key(DEVLINK_SAS, prk)`, read as a big-endian u64, modulo 10⁶, shown as 6 digits.
+   - `ss_1`, `ss_2`, `sk_N`, `sk_E` and `prk` are wiped once the keys above exist.
+
+**What this gives.** Only the holder of `sk_E` (the device that showed the code) can learn `ss_2`, so N talks to the right E, by a post-quantum KEM and a BLAKE3 commitment. Only the holder of `sk_N` can learn `ss_1`. E does not yet know that its peer is the device the user is holding: that is what the short code is for (§2.4).
+
+### 2.4 Confirmation on both devices
+
+Sealed messages from here on (`Sealed { ctr, ct }`, §7.2):
+
+1. **E → N `AccountHello`** (sealed): the account's display name, the number of devices in the current manifest, and E's device label (§2.8). N shows the account name and E's label, and the 6 digits.
+2. **N's user** sees the 6 digits and the account name and accepts or declines (`Command::ConfirmJoin { accept }`). N sends `JoinAnswer { accept, label_N }` (sealed), with the label its user gave the new device.
+3. **E's user types the 6 digits shown on N** into E (`Command::ConfirmLink { digits, copy_history, auth }`, §8), with the user authentication of §3.5. E compares in constant time.
+   - Three wrong entries abort the session (`WrongDigits`) and burn the code.
+   - `copy_history` is the user's choice for this link (default: Q1).
+   - The authentication unlocks the account slot of E's vault, which E needs for `root_seed` and the AIK.
+
+Typing the digits on E, rather than comparing two screens, is *provisional, for orch*: with comparing, a user in a hurry can accept a session whose N shows nothing. With typing, E cannot accept unless the user reads the digits from a device that ran this very session.
+
+### 2.5 What moves, and the commit point
+
+After both confirmations:
+
+1. **N → E `DeviceOffer`** (sealed): N's new device entry (`device_id`, `dsk_pub`, `dik_pub`, generated by N from its own RNG, M1a §4) and N's first signed prekey record (signed by N's DSK). E checks the `device_id` rules of M1a §4 (not all zero, not in the current manifest, not in its `revoked` list), that the account has fewer than `MANIFEST_MAX_DEVICES` devices, and the prekey record's signature.
+2. **E** builds manifest `version = max(stored + 1, now_s)` (M1a A2) with N added (`added_at = now_s`) and signs it with the AIK. It is **not published yet**.
+3. **E → N `AccountState`** (sealed, a stream of state records, §7.3), in this order:
+   1. `root_seed` (32 B; N re-derives the AIK and checks that `BLAKE3(0x02 ‖ aik_pub)` equals the manifest's `account_id`, else it aborts with `BadAccount`);
+   2. the new manifest and the prekey record of every own device;
+   3. own address key sets (the current one and any old one still listened on, M1a §8.3);
+   4. contacts: per contact its row (name, nickname, verified flag, origin), its stored manifest, its prekey records, its newest two address key sets;
+   5. the blocklist;
+   6. invites: every open invite with its seed, kind, options, state, label and its prekey seeds;
+   7. settings (§8.3);
+   8. mailboxes: the account's own mailbox assignments (§5.3) and the owners the account serves (§5.4), with their keys;
+   9. the sync clock (§4.2) and the own device labels (§2.8);
+   10. `End { count, hash }`: the number of records and a BLAKE3 hash over all of them.
+
+   The stream is padded with `Padding` records so that its total length is a multiple of 64 KiB (a LAN observer sees the size in steps of 64 KiB, not the contact count). *Provisional, for orch.*
+
+   **Never sent:** ratchet sessions, skipped keys, own signed prekey seeds, E's device keys, outbox rows, held envelopes, fragments, lanes of received requests, the relay store, `engine_state`.
+4. **N** writes everything into a temporary sibling directory (`<dir>.creating-<16 hex>`, the M1a C4 rule), with its own vault: it wraps its own DMK and AUK with the passphrase its user gave N, and seals `root_seed` under its AUK. It checks the `End` count and hash, commits, renames the directory into place, and sends `Stored { hash }` (sealed).
+5. **Commit point.** On `Stored` with the matching hash, E stores the new manifest and publishes it: by fan-out to every contact (content `MANIFEST` 0x10, with N's prekey record, content `PREKEY` 0x11), and to its other own devices. Contacts accept it by M1a §5.3 and from then on encrypt to N as well (M1b fan-out).
+6. **Sessions of N.** N sets up a session to every own device (starting with E, over the device link as an ordinary route link) and to every contact device, each by the M1b setup with the stored prekey records. Contacts' devices learn N's prekey record from step 5. N never shares a ratchet with E.
+7. **History** (if chosen): §2.7, after the commit point.
+
+### 2.6 Failures
+
+| Case | What happens |
+|---|---|
+| Code expired, or used | E answers nothing on `CHANNEL_DEVLINK`. N reports `CodeExpired` after `LINK_DIAL_TIMEOUT` with no `Offer`. |
+| No hint reachable | N reports `Unreachable` after trying each hint (the M3 dial timeout per hint). |
+| Wrong proof | Dropped silently. After `LINK_BAD_HELLO_MAX` (8) wrong proofs within one code's life, the code is burned and E shows `CodeAttacked`. *Provisional, for orch.* |
+| A second valid `Hello` | Both sessions abort with `CodeSeenTwice` and E shows that another device knew the code. |
+| `BadCommit`, `BadMac`, a sealed message that does not open, an unknown message, an out-of-order message | Abort, both sides. No retry with the same code. |
+| User declines on N or E; three wrong digit entries; `auth` refused | Abort. E wipes the unpublished manifest. |
+| Timeouts | From `Hello` to both confirmations: `LINK_CONFIRM_TIMEOUT` (2 min). Any later gap with no message: `LINK_TRANSFER_IDLE` (30 s). Then abort. |
+| Link lost before `Stored` | Abort. Nothing was published by E. N deletes its temporary directory (a leftover one is removed at the next start, as M1a C4). The user starts again with a new code. |
+| Link lost after `Stored` | The account part is done on both. History: §2.7 resume. |
+| E's manifest already has 8 devices | E refuses at `DeviceOffer` with `TooManyDevices`; the user must revoke a device first. |
+| Crash of E between `Stored` and publishing | On restart E finds the stored manifest unpublished (`manifest_publish_pending`, §7.7) and publishes it. |
+
+"Abort" sends `Abort { reason }` (sealed when keys exist, plain before) and closes the session; it never closes the link itself, which other traffic may use.
+
+### 2.7 History copy
+
+When `copy_history` is on, after the commit point E sends `HistoryRecord`s (sealed, §7.3) over the same session: per conversation, its row, then its messages in `graph_pos` order with their reactions and parent edges. Messages whose `expires_ms` has passed are not sent; disappearing timers keep their absolute `expires_ms`.
+
+- N stores them as they come, in transactions of up to 500 records, and acknowledges each transaction (`HistoryAck { upto }`, sealed).
+- E sends ahead at most 4 MiB past the last acknowledged record (flow control).
+- **Resume:** if the link drops, N re-dials the same hints within `HISTORY_RESUME` (5 min) and sends `Resume { session_id, upto }`, sealed under a resume key `derive_key(DEVLINK_RESUME, prk)` kept by both until the copy ends. E continues from `upto`. After `HISTORY_RESUME` the copy ends; N shows how many conversations were copied in full. *Provisional, for orch.*
+- History is never sent through a relay, an anchor, a mailbox or the internet; only on the device link.
+
+### 2.8 Device labels
+
+A device label is a short user-given name ("work laptop"), normalised by M1a §9, at most 32 bytes. It is **never** in the manifest or any object a contact sees. It is stored in `own_device` (§7.7) and synchronised between own devices (§4). `hp-cli` takes it as an argument.
+
+### 2.9 Threats
+
+| Who | Can | Cannot |
+|---|---|---|
+| Someone who sees the code (a shoulder, a camera, a screenshot) | Within `LINK_CODE_LIFETIME`, from the same LAN, send a valid `Hello` and reach the digit step on E. If they win the race against N, N's own `Hello` aborts both sessions (`CodeSeenTwice`), or N shows no digits. | Make E accept without the user typing digits that only a device in this session shows. Impersonate E to N (no `sk_E`). Learn anything sealed. |
+| Someone on the LAN without the code | See that two devices exchanged masked QUIC datagrams, and roughly how much (in 64 KiB steps for the account state; the history size is visible). Send junk to E's listener (dropped; the code burns after 8 wrong proofs). | Produce a valid `Hello` (needs the 256-bit `commit`). Impersonate E to N. Read the transfer: QUIC with `X25519MLKEM768`, and inside it the two X-Wing secrets. |
+| A quantum adversary recording the LAN | Nothing beyond the above: every key in the path has a post-quantum part (X-Wing twice, `X25519MLKEM768` underneath); E is authenticated by a hash commitment, N by the digits typed by the user. | |
+| A malicious new device the user chose to link | Everything an own device has. Out of scope: the user decided. | |
+
+---
+
+## 3. Revocation, and moving to a new phone
+
+### 3.1 Command
+
+`Command::RevokeDevice { device, auth }` on any own device. `device` is a device id from `Event::OwnDevices` (§8). `auth` is the user authentication of §3.5.
+
+### 3.2 Steps (one transaction, then the sends)
+
+1. Unlock the account slot with `auth`; derive the AIK.
+2. Build the manifest `version = max(stored + 1, now_s)` without the device, with its id added to `revoked` (M1a §5.1). A full `revoked` list (32) fails with `TooManyRevoked` (M1a: the account needs a new account; Q6 lists this).
+3. Rotate the address key set **at once** (V4): new `tag_key`, `addr_key`, `intro_key`, and **new keys for every mailbox** (the revoked device knows the old ones); the mailbox update of §4.3 is folded in. The old set is listened on for `AKS_OLD_LISTEN` epochs as before (M1a §8.3).
+4. Invites: every single-use invite is revoked. Every reusable invite gets a new prekey (M1a §6.2), and the old prekey seeds are deleted at once (no grace). The rest of Q4 applies.
+5. Delete the sessions, skipped keys and prekey record of the revoked device (M1a §5.3, "devices that disappeared").
+6. Commit. Then send by fan-out: the manifest to every contact and own device; the address key set notice (M1a §8.4) to every contact except blocked ones; to each mailbox a `MailboxAsk` with its new key (§5.3).
+7. Contacts accept the manifest by M1a §5.3: they delete the revoked device's sessions and stop encrypting to it.
+
+`hp-node` re-posts the backup (§6) after a revocation.
+
+### 3.3 What a revoked device can still do
+
+Stated plainly, because the root of the account is shared by every device (HLD §5.1, §5.4):
+
+- **If its vault stays locked** (the device was lost or stolen, and its passphrase is not known): nothing new. It cannot open the account slot, so it has neither `root_seed` nor the AIK. Its old sessions are dropped by contacts. It knows the old address key set and the old mailbox keys, which step 3 replaced; it can still compute the old tags for the `AKS_OLD_LISTEN` window, and it still knows contacts' address key sets, so it could send junk to contacts' tags (it costs postage, and the contacts' devices drop it at trial decryption).
+- **If its vault is open to the attacker** (the passphrase is known, or the device was taken unlocked): it holds `root_seed`, so it can sign a newer manifest that adds a new device of its own and revokes the honest ones. Contacts would accept the higher version (M1a §5.3). Revocation **cannot** protect against this. The only way out is a new account, or an AIK change, which is the account-migration work after M10. The UI must say this when a device is revoked (M5a has no UI; `Event::DeviceRevoked` carries the flag `root_exposed_if_unlocked = true` for the UI to word).
+- **Reusable invite links:** see Q4.
+
+### 3.4 Moving to a new phone
+
+Link N from E (§2), then revoke E: either on N (`RevokeDevice { device: E }`), or on E itself (`RevokeDevice { device: self }`, "leave"). A device that revokes itself publishes the manifest first, then wipes its sealed columns (`root_seed`, device keys, prekey seeds, address key sets, sessions) in one transaction, and reports `Event::Left`. Deleting the files is left to the user (M1a C4: the node never deletes its directory on its own).
+
+### 3.5 "After user authentication" on `hp-cli`
+
+On a phone the platform vault will ask for biometrics or the device PIN (a later milestone). Until then the vault is the passphrase vault (M1a §2.2), and `hp-cli` starts with the passphrase from a file or stdin (`FixedAuth`), which unlocks the device slot at start.
+
+For `ConfirmLink` and `RevokeDevice`, the command carries **its own** passphrase in `api::Secret` (a wiped handle like `api::Phrase`; its `Debug` prints nothing). The engine unwraps the **account** slot with that passphrase, never with the one given at start. A wrong passphrase gives `Error { NotAllowed }` and changes nothing. `hp-cli` reads it from the command's JSON field `auth`. *Provisional, for orch:* this makes a test script hold the passphrase, which is accepted for tests only; the platform vaults replace it.
+
+---
+
+## 4. Own-device sync
+
+### 4.1 What is already built, and what is new
+
+- **Messages** (M1b §7.1–§7.4): a message is sent to every device of the peer's manifest **and** to every own other device, with `self_sync = 1` and `conv_peer` set. Receiving own devices store it as sent by the account. This is how sent messages appear on the other devices. M5a adds no format, only tests (§9).
+- **Read state:** `MarkRead` sends `READ` (0x07) to own other devices with `self_sync = 1` **always**, and to the peer only when read receipts are on. A `READ` from an own device is applied even when read receipts are off: M1b §9.2's "ignored if the user has turned read receipts off" is about the peer's receipts, and the build makes that explicit with a test.
+- **Delivery state:** the peer's `DELIVERED` and `READ` reach every device of the sending account by the peer's fan-out, so every own device updates the message's state.
+- **New: `SYNC` (content type `0x15`).** Everything that is not a message travels as one `SyncOp` (§7.4) per change, sent only to own other devices (`self_sync = 1`, `conv_peer` = own `account_id`, which no conversation uses). A `SyncOp` from any account other than one's own is dropped.
+
+Sync bundles are addressed to the receiving own device's device tag and up to 3 of the account's own mailbox tags (§5), so an own device that is offline gets them from the mailboxes like any message.
+
+### 4.2 Order and conflicts
+
+- **Sync clock:** each device keeps `counter` (u64). A new op gets `counter = max(own counter, every counter seen) + 1`. An op's identity is `(counter, device_id)`; ops are totally ordered by `counter`, then `device_id`.
+- **Last writer wins** per object key: an op is applied only if its `(counter, device_id)` is greater than the one stored for that key (`sync_lww`, §7.7). Ops can arrive in any order and more than once.
+- **Block wins over a concurrent unblock** (security first): an `Unblock` names the op id of the `Block` it undoes and applies only if that is the newest `Block` op stored for that account. An unblock made without knowledge of a newer block therefore does nothing.
+- **Contact removal** is a tombstone kept for 90 days, so an older `ContactUpdate` arriving late does not bring the contact back.
+
+| Op (`kind`) | Key | Effect on the receiving device |
+|---|---|---|
+| `ContactAdded` | `account_id` | Store the contact, its manifest, its prekey records and its newest address key sets (carried in the op). Then set up sessions to its devices when it first sends to them (M1b). |
+| `ContactUpdate` | `account_id` | Nickname, verified flag. |
+| `ContactRemoved` | `account_id` | Delete the contact and its sessions; tombstone. |
+| `Block` / `Unblock` | `account_id` | M1a §8.5 locally, without a second rotation: the device that blocked requests the rotation, and the new address key set arrives by `AksUpdate`. |
+| `AksUpdate` | own `account_id` | The new own address key set (rotation or mailbox update); highest `aks_version` wins, the counter is ignored for it. |
+| `InviteCreated` / `InviteChanged` | `invite_tag` | Store or update the invite with its seed, prekey seeds, options, state and label. |
+| `InviteRevoked` | `invite_tag` | Revoke. |
+| `RequestDone` | `request_id` | A request on a reusable link was answered on another own device: drop it from the lanes here. |
+| `Setting` | setting id | `ReadReceipts`, `LinkPreviews`, `DisappearDefault`, `DisplayName` (the account's name, also sent to contacts as today). |
+| `ConversationSetting` | `conv_id` | Disappearing timer (the peer still gets `DISAPPEARING` as today). |
+| `MailboxChoice` | slot | Own mailbox assignments and the user's exclusion list (§5.2). |
+| `MailboxDuty` | owner `account_id` | An owner this account now serves, with its key, or its release. |
+| `DeviceLabel` | `device_id` | A label of an own device. |
+| `BackupPosted` | week | The week a backup was last posted, so devices do not each post (§6.1). |
+
+**Single-use invites** are answered only by the device that created them; the other devices store them so they can show and revoke them. Two devices both answering one single-use invite would make two contacts out of one link. *Provisional, for orch.* Reusable invites are answered by any device; `RequestDone` removes the request from the other devices' lanes.
+
+### 4.3 The address key set across devices
+
+The address key set is one per account. Any device may start a rotation (block, revocation, intro toggle) or a mailbox update. When two devices rotate concurrently, the higher `aks_version` wins on every device; on equal versions, the set from the lower `device_id` wins, and the other device keeps listening on its set for `AKS_OLD_LISTEN` epochs like any old set (no message to it is lost). Only the winning set is sent to contacts; a device whose set lost sends nothing more for it.
+
+---
+
+## 5. Mailboxes
+
+### 5.1 Who can be whose mailbox
+
+A mailbox is a **contact account**, not a device. Every device of the mailbox account holds what it receives for the owner and hands it over, so the owner's bundles survive any one of its devices going off. Duty is automatic and mutual (D20): no prompt on either side, and no setting or command turns it off (D17). The user can **exclude** contacts from being their own mailboxes (`Command::ExcludeMailbox { conv, excluded }`), never refuse to serve.
+
+### 5.2 Choosing (owner side; ALGORITHMS §10)
+
+Daily, and when a chosen mailbox has had no device reachable for 72 h, one own device (the one with the lowest `device_id` among those that saw the account's newest sync op in the last 24 h; *provisional, for orch*) scores the contacts by ALGORITHMS §10 and picks the top `MAILBOXES_MAX` (5) not excluded, not blocked, not provisional.
+
+- **Inputs, kept per contact account** (`contact_presence`, §7.7): an hour ring of 14 days (336 bits) with a bit set when any device of the contact answered or was seen; a ring of daily encounter counts (V8: LAN links count until radio exists); a ring of hours with an unmetered internet link. Own devices merge their rings by OR through `SyncOp`s once a day. *Provisional, for orch.*
+- **Asking:** for each newly chosen contact, the device draws `mbox_key` (32 B) and sends `MailboxAsk { slot, key, quota }` (content `0x16`, §7.4) to every device of that contact. The first device of the contact to answer settles it: `MailboxAnswer { slot, accept | full }` (`0x17`). Only after `accept` does the key go into the address key set (a mailbox update, V6). `full` means the contact's total cap is reached (§5.4): the owner takes the next contact. No answer within 72 h counts as `full` for that day.
+- **Replacing:** a dropped mailbox gets `MailboxRelease { slot }` (`0x18`). The owner keeps listening on its tags for `MAILBOX_HOLD_EPOCHS` (31) epochs, because the old mailbox keeps what it holds until expiry (ALGORITHMS §10).
+- **Rate:** mailbox updates are batched with rotations, at most one per `KEY_ROTATION_BATCH`.
+
+### 5.3 Senders
+
+Unchanged from HLD §8.4: a sender puts the recipient device's tag plus up to 3 of the recipient's mailbox tags (chosen per bundle) in the tag slots. Mailbox bundles get an expiry of up to `BUNDLE_MAX_LIFETIME_MAILBOX` (30 d); strangers still clamp to 72 h. The invite bundle's mailbox rows (M1a §6.3, C6) are filled from the current mailbox keys.
+
+### 5.4 Serving (mailbox side)
+
+On `MailboxAsk` from a contact (not blocked, not provisional):
+
+- **Accept** unless the device's mailbox storage is at `MAILBOX_TOTAL_CAP` (1 GiB phone, 4 GiB desktop, and never more than 10 % of free disk). Accepting creates a relay-store bucket of kind 3 (owner), quota `MAILBOX_QUOTA_PER_OWNER` (100 MB), and a `MailboxDuty` sync op so the account's other devices serve too.
+- **Listening:** the device adds the owner's mailbox tags for the current and the previous `MAILBOX_HOLD_EPOCHS − 1` epochs to the tags it accepts bundles for (its interest filter on links; its tag registrations at anchors are **not** extended, *provisional, for orch*: a mailbox's anchor would otherwise learn the owner's mailbox tags as served by this device).
+- **Storing:** bundles for those tags go to the owner's bucket in `relay.db` (persisted, `synchronous = NORMAL`, M1a §3.3), never to the strangers' store. Admission and eviction as ALGORITHMS §6: within the owner's quota, lowest postage first, then oldest. Bundles are held until acknowledged or until `MAILBOX_HOLD_EPOCHS` epochs after arrival, whichever comes first. Invite-tag bundles held for an owner get their own `INVITE_TAG_QUOTA` inside the owner's 100 MB (HLD §7.4).
+- **Handover:** when a link to a device of the owner is up (any link: LAN, internet contact link, relayed), the router offers the held bundles whose tags are in that device's interest filter, as for any delivery (ALGORITHMS §3–§4). Over the internet the two are contacts, so the M4 race links them; the mailbox also announces `IH_held` for the owner's mailbox tags of the current and previous 3 epochs while it holds something for them (HLD §7.4).
+- **Acks** from any owner device delete the bundle on every mailbox device that holds it (the ack is carried like any ack).
+- **Contribution (§7.4):** mailbox duty follows the table: full in the full and hold-only states; "hold what is stored, no transfers" below 20 % battery, in battery saver or when throttled (no handover and no new bundles accepted, but nothing is dropped); suspended means nothing runs. There is no other switch.
+- **Release:** on `MailboxRelease`, the device stops accepting new bundles for the owner and keeps what it holds until expiry. An owner not seen for `MAILBOX_OWNER_IDLE` (60 d) is released by the mailbox itself (it frees space for others). *Provisional, for orch.*
+
+### 5.5 What a mailbox learns
+
+The mailbox account is already the owner's contact. Contacts already know the owner's `account_id`, its manifest (so how many devices it has), its address key set (so `tag_key` and **all** its mailbox keys), and, when they link over the internet, its addresses (M4).
+
+| A mailbox learns, in addition | It does not learn |
+|---|---|
+| That the owner chose it. | Which other contacts are mailboxes (it knows all mailbox keys, but not who holds them). |
+| How many bundles arrive for the owner, of what kind (message or symbol), and when; and since it knows `tag_key`, which of the owner's devices each is for. | Who sent them: bundles carry no sender. **Exception:** if a sender hands a bundle to the mailbox itself over a link both know is the sender's (a contact link between them), the mailbox can guess the sender of the first bundles on that link. Carriers forward in shuffled order with random delay (HLD §9.1), which weakens this. Not removed in M5a; stated here for the owner (Q5). |
+| When each owner device collects, and over which link. | Any content: every bundle is sealed per session. |
+| The owner's recovery tag for each week it holds a backup (§6.2), so it can link those weeks. | The backup's content (sealed under `backup_key`). |
+
+A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4: mailbox tags look like device tags). A DHT observer sees that some anchor or address announces `IH_held` for some tag.
+
+### 5.6 Abuse limits
+
+- Per owner: 100 MB, and postage at the normal minimum for anything not from an authenticated contact session. Filling one owner's 100 MB with 22-bit postage costs about 200 000 bundles of minting (about 17 h of a phone's CPU).
+- Per device: the total cap; new owners are refused past it (`full`), existing owners keep their quota.
+- A blocked account's `MailboxAsk` is ignored, and blocking an owner releases its duty and deletes its bucket (M1a §8.5 is extended).
+- Per-neighbour token buckets (ALGORITHMS §6) apply to mailbox traffic as to any other.
+
+---
+
+## 6. The account-state backup in the mailboxes
+
+### 6.1 Posting
+
+Once per week (`week_of`, M4 §15.8) and after every change it holds (contact added or removed, block, unblock, rotation, mailbox change, invite created or revoked, setting), with at most one post per `KEY_ROTATION_BATCH`, one own device posts the backup:
+
+- to each mailbox, as `MailboxBackup { week, recovery_tag, blob }` (content `0x19`) over the session; the mailbox keeps the newest blob per owner in its owner bucket (charged to the 100 MB), addressed to that `recovery_tag`, until 90 days after the week ends (`RECOVERY_BACKUP_HOLD`), and announces `IH_held` for the tag;
+- and, if Q3 keeps the fallback, to the anchors as in M4 (the version 1 blob).
+
+The device that posts is the one that made the change; the weekly post is made by the device with the lowest `device_id` that is online that week (the `BackupPosted` sync op stops the others).
+
+### 6.2 Backup version 2
+
+`AccountBackupV2` (§7.4), sealed as M4 (`nonce ‖ ChaCha20-Poly1305(backup_key, nonce, NET_RECOVERY_BACKUP ‖ tag, ·)`), at most `BACKUP_V2_MAX` = 256 KiB sealed (about 1 600 contacts at HLD §5.5's 150 B each, *provisional, owner Q7 for the size*):
+
+- version `0x02`;
+- the own address key set (current);
+- per contact: `account_id`, display name, nickname, verified flag, its newest address key set, and its device ids (16 B each);
+- the blocklist;
+- the own mailbox assignments (slot, contact, key);
+- reusable invite seeds with their options and labels;
+- settings;
+- the `manifest_floor` (the newest own manifest version, M1a §0.4, C5).
+
+If the contacts do not fit, the newest-active contacts are kept and the blob says how many were left out. No messages, no sessions, no device keys, no `root_seed`.
+
+### 6.3 Restoring
+
+After `RestoreAccount` (M4 §15.8), the new device looks for 14 weeks of recovery tags (`RECOVERY_LOOKBACK_WEEKS`) as in M4: `FetchBundle` on every link, `IH_tag` and `IH_held` lookups, for up to `RESTORE_SEARCH_MS`. Mailboxes answer `IH_held` and serve the blob like an anchor serves a cached bundle. The newest blob by week wins; a version 2 blob wins over a version 1 blob of the same week.
+
+From a version 2 blob the device restores the blocklist (as M4), its own address key set and mailbox assignments (it keeps listening on the old tags, so contacts' new messages reach it), the contact list, invites and settings, and raises its manifest version above `manifest_floor`.
+
+**Contacts after a restore.** The restored device has its contacts' address key sets and device ids but not their manifests or prekey records, so it cannot yet set up sessions to them, and contacts do not yet know its new device. It sends each contact device a `Reintroduce` (§7.4) addressed to that device's tag: its new manifest and its prekey record, sealed with XChaCha20-Poly1305 under `derive_key(REINTRODUCE, contact's addr_key)`. The contact opens it, verifies the manifest by M1a §5.2 (the AIK signature and the `account_id` it already knows), accepts it by M1a §5.3 (which drops the lost devices) and sets up a session to the new device. *Provisional, for orch, and part of Q3:* without it, a phrase restore gets the contact list back but no working conversation until each contact writes first, and a contact never writes to a device it does not know.
+
+What a `Reintroduce` reveals: anyone who holds that contact's `addr_key` (the contact's own contacts) can open it and see the restored account's manifest, which is already public to the account's own contacts. Its arrival tells the contact that the account restored from its phrase.
+
+---
+
+## 7. Storage and wire
+
+### 7.1 Rules (decision 6)
+
+- Every new wire object starts with a version byte (`0x01`), preceded by `suite_id = 0x02` when it carries keys or signatures. Decoders reject unknown versions and suites, out-of-range lengths and trailing bytes, and allocate no more than their input. Each new type gets a fuzz target and golden vectors in the commit that adds it.
+- Every new table has a `ver INTEGER NOT NULL DEFAULT 1` column, or a format byte inside each sealed value, so a later migration can read old rows.
+- No existing wire layout changes. The `hp-wire` version bump rule (CLAUDE.md) applies to the new types.
+
+### 7.2 Device-link messages (`CHANNEL_DEVLINK = 0x03`)
+
+Each message body: `ver (1) = 0x01 ‖ type (1) ‖ fields`. Plain types before keys exist; `Sealed` after.
+
+| type | Name | Fields | Size |
+|---|---|---|---|
+| `0x01` | `Hello` | `pk_N (1216) ‖ nonce_N (16) ‖ proof (32)` | 1 266 B |
+| `0x02` | `Offer` | `pk_E (1216) ‖ ct_1 (1120) ‖ nonce_E (16)` | 2 354 B |
+| `0x03` | `Accept` | `ct_2 (1120) ‖ mac_N (32)` | 1 154 B |
+| `0x04` | `Confirm` | `mac_E (32)` | 34 B |
+| `0x05` | `Abort` | `reason (1)` (plain, before keys only) | 3 B |
+| `0x06` | `Sealed` | `ctr (8) ‖ len (4) ‖ ct (len, ≤ 1 MiB + 16)` | |
+| `0x07` | `Resume` | `session_id (16) ‖ ctr (8) ‖ ct` sealed under the resume key | |
+
+Inside `Sealed`: `inner_type (1) ‖ body`. Inner types: `AccountHello`, `JoinAnswer`, `DeviceOffer`, `StateRecord`, `Stored`, `HistoryRecord`, `HistoryAck`, `Abort`. Exact field tables are written with the code into this section before the `hp-wire` commit (the stand-in reviews them there); all have fixed-width headers and explicit lengths.
+
+### 7.3 `StateRecord` and `HistoryRecord`
+
+`kind (1) ‖ ver (1) ‖ len (4) ‖ body`. Kinds as §2.5 step 3 (1–10) and `Padding` (`0xFF`, zero body). The bodies reuse the existing encodings where they exist (manifest bytes, prekey record bytes, `AddressKeySet` payload, invite fields) and add only framing. History kinds: conversation, message, reaction, parent edge.
+
+### 7.4 New content types (M1b §9.2) and objects
+
+| Code | Name | Body (ver `0x01`) | Sent to |
+|---|---|---|---|
+| `0x15` | `SYNC` | `SyncOp`: `ver ‖ kind (1) ‖ counter (8) ‖ device_id (16) ‖ len (4) ‖ body`; for `Unblock`, the body starts with the undone op's `(counter, device_id)` | own other devices only |
+| `0x16` | `MAILBOX_ASK` | `slot (1) ‖ key (32) ‖ quota (8)` | every device of the chosen contact |
+| `0x17` | `MAILBOX_ANSWER` | `slot (1) ‖ answer (1: accept, full)` | every device of the owner |
+| `0x18` | `MAILBOX_RELEASE` | `slot (1)` | every device of the mailbox |
+| `0x19` | `MAILBOX_BACKUP` | `week (4) ‖ recovery_tag (8) ‖ len (4) ‖ blob` | every device of each mailbox |
+
+Large bodies (a `ContactAdded` with a manifest, a backup) travel as Pointer content in chunks (M1b §7), as any large message.
+
+- **`AccountBackupV2`** (§6.2): `ver (1) = 0x02 ‖` counted sections, each `section (1) ‖ count (2) ‖ entries`. Sealed as M4.
+- **`Reintroduce`**: `suite (1) = 0x02 ‖ ver (1) = 0x01 ‖ nonce (24) ‖ XChaCha20-Poly1305(manifest_len (4) ‖ manifest ‖ prekey record)`, carried as a payload of a message-kind bundle to the contact device's tag, with postage.
+
+### 7.5 New constants (`hp-wire/src/consts.rs`)
+
+None of the HLD §17 constants changes. New ones, all *provisional*; the owner decides those marked §17 (Q7), the others are implementation constants for orch:
+
+| Constant | Value | Kind |
+|---|---|---|
+| `LINK_CODE_LIFETIME` | 10 min | §17 (owner) |
+| `LINK_CONFIRM_TIMEOUT` | 2 min | implementation |
+| `LINK_TRANSFER_IDLE` | 30 s | implementation |
+| `LINK_BAD_HELLO_MAX` | 8 | implementation |
+| `LINK_SAS_DIGITS` | 6 | §17 (owner) |
+| `HISTORY_RESUME` | 5 min | implementation |
+| `MAILBOX_OWNER_IDLE` | 60 d | §17 (owner) |
+| `BACKUP_V2_MAX` | 256 KiB | §17 (owner) |
+| `SYNC_TOMBSTONE` | 90 d | implementation |
+| `DEVICE_LABEL_MAX` | 32 B | implementation |
+
+### 7.6 New labels (`hp_crypto::labels`)
+
+`hushpeer/v1/devlink/commit`, `…/devlink/hello`, `…/devlink/key`, `…/devlink/mac-n`, `…/devlink/mac-e`, `…/devlink/seal-en`, `…/devlink/seal-ne`, `…/devlink/sas`, `…/devlink/resume`, `hushpeer/v1/identity/reintroduce`. Each is added to `labels::ALL` and to the label uniqueness test.
+
+### 7.7 Migrations
+
+**Main database, migration 8:**
+
+```sql
+ALTER TABLE device_self ADD COLUMN label TEXT;
+CREATE TABLE own_device (            -- labels and last sight of own devices (synced)
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),
+  label TEXT, last_seen_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE sync_clock (id INTEGER PRIMARY KEY CHECK (id = 1), counter INTEGER NOT NULL);
+CREATE TABLE sync_lww (              -- newest op applied per key (§4.2)
+  kind INTEGER NOT NULL, key BLOB NOT NULL, counter INTEGER NOT NULL,
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16), tombstone_until_ms INTEGER,
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key));
+CREATE TABLE manifest_publish_pending (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
+CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(slot)
+  slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 4),
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32),
+  key_sealed BLOB NOT NULL, state INTEGER NOT NULL,   -- 1 asked, 2 active, 3 released
+  asked_ms INTEGER NOT NULL, listen_until_epoch INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE mailbox_exclude (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32));
+CREATE TABLE mailbox_duty (          -- owners this account serves. row_key = owner account_id
+  owner BLOB PRIMARY KEY CHECK (length(owner) = 32),
+  key_sealed BLOB NOT NULL, slot INTEGER NOT NULL, accepted_ms INTEGER NOT NULL,
+  last_owner_seen_ms INTEGER NOT NULL, state INTEGER NOT NULL,   -- 1 serving, 2 released
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
+  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
+  hours BLOB NOT NULL CHECK (length(hours) = 42), meets BLOB NOT NULL CHECK (length(meets) = 14),
+  unmetered BLOB NOT NULL CHECK (length(unmetered) = 42), ring_hour INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_state (id INTEGER PRIMARY KEY CHECK (id = 1),
+  last_week INTEGER, last_post_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE sync_tombstone_contact (account_id BLOB PRIMARY KEY, until_ms INTEGER NOT NULL);
+```
+
+**Relay store, migration 2:** `ALTER TABLE item ADD COLUMN tag BLOB` (the tag an owner bucket's item was accepted for, to re-derive and to answer `IH_held`), bucket kind `5` = a recovery backup held for an owner, and `ALTER TABLE bucket ADD COLUMN ver INTEGER NOT NULL DEFAULT 1`.
+
+Both migrations are additive. A store at migration 7 opens and migrates; a store at 8 is refused by an M4c build (`TooNew`), as for every migration.
+
+---
+
+## 8. `hp-api` and `hp-cli`
+
+**Commands:**
+- `LinkDevice` (E) → `Event::LinkCode { code }`.
+- `JoinWithCode { code, label, passphrase }` (N, a node with no account; `passphrase` is N's new vault passphrase, an `api::Secret`) → `Event::LinkDigits { digits, account_name, existing_label }`.
+- `ConfirmJoin { accept }` (N).
+- `ConfirmLink { digits, copy_history, auth }` (E).
+- `CancelLink` (either).
+- `RevokeDevice { device, auth }`; `device = self` to leave.
+- `ListOwnDevices` → `Event::OwnDevices { items: [{ device, label, this_device, last_seen }] }`.
+- `ExcludeMailbox { conv, excluded }`.
+- `ListMailboxes` → `Event::Mailboxes { mine: [{ conv, state }], serving: count, used_bytes }` (read-only; there is no command that changes duty).
+
+**Events:** `LinkProgress { stage, percent }` (stages: connecting, waiting for digits, sending account, storing, history), `LinkDone { device }`, `LinkFailed { reason }`, `DeviceAdded { device, label }`, `DeviceRevoked { device, root_exposed_if_unlocked }`, `Left`, `HistoryCopied { conversations, complete }`.
+
+**`hp-cli`:** the same commands as JSON lines on stdin (as today), `LinkCode` printed on stdout, and `hp-cli run --join-code <code>` for scripts. Nothing prints the digits, codes or passphrases to stderr. The digits go to stdout only, where the test script reads them over adb.
+
+---
+
+## 9. Acceptance
+
+Numbers marked ⚑ are proposed targets for the owner to approve (Q7); HLD gives none.
+
+### 9.1 HLD §16 row M5, multi-device half: link, sync, revoke
+
+| # | Test | Where | Pass |
+|---|---|---|---|
+| L1 | Link a second device with 50 contacts, no history; it sends and receives with every contact | `hp-netsim` (LAN profile), full engines | every contact's next message reaches both devices; N's messages reach every contact |
+| L2 | Link with history: 20 conversations, 10 000 messages | `hp-netsim` | N holds the same conversations, messages, reactions and order as E (hash of the exported history equal) |
+| L3 | Each failure row of §2.6 | `hp-identity` unit tests (pure state machine) + one `hp-netsim` test for link loss before and after `Stored` | the outcome in the table; nothing published before `Stored`; no temporary directory left |
+| L4 | Code seen twice; wrong digits ×3; wrong proofs ×8 | `hp-identity` + `hp-netsim` | abort, code burned |
+| L5 | History resume after a link drop at 50 % | `hp-netsim` | complete copy, no duplicates |
+| S1 | A message sent on E appears on N as sent; read on N shows read on E; delivery state reaches both | `hp-netsim` | within 2 s ⚑ on the LAN profile when both are online; on return when one was offline (§9.2 M1) |
+| S2 | Concurrent changes on two offline devices (block vs unblock, nickname, invite revoke, setting) then both online | `hp-identity` property test (random op orders, duplicates) + `hp-netsim` | every device ends in the same state; a concurrent block always wins |
+| R1 | Revoke N from E; contacts drop N's sessions; N cannot read messages sent after the contacts accepted the manifest | `hp-netsim` | every online contact within 60 s ⚑; N's trial decryption finds nothing new |
+| R2 | After R1, the address key set, the mailbox keys and the reusable invite prekeys are new; single-use invites are revoked | `hp-identity` + `hp-netsim` | as stated |
+| R3 | Move to a new phone: link N, then E leaves | `hp-netsim` | contacts reach N only; E's sealed columns are gone |
+
+### 9.2 Mailboxes
+
+| # | Test | Pass |
+|---|---|---|
+| M1 | The owner is offline 48 h (sim time) while 3 contacts send 200 messages; at least one mailbox is online; the owner returns | ≥ 99 % of the messages within 60 s ⚑ of return, the rest by their next resend; none lost |
+| M2 | Same, but the owner returns through a different anchor and no mailbox is on its LAN | the same, through the M4 contact race or `IH_held` |
+| M3 | Quotas: 100 000 random bundles over 8 owners on a mailbox with a small total cap | the relay-store invariant of M1a §3.3 holds; a ninth owner past the cap is answered `full` and takes another contact |
+| M4 | Selection: 30 contacts with scripted uptime and encounters | the 5 chosen match ALGORITHMS §10's formula; an excluded contact is never chosen; a mailbox unreachable 72 h is replaced |
+| M5 | A blocked owner's duty ends and its bucket is deleted | as stated |
+| M6 | Recovery: A has 3 mailboxes and posts its backup; every anchor restarts (losing its cache); A's device is deleted; A restores from its 24 words | the backup is found at a mailbox (p50 ≤ 30 s ⚑ in the sim); blocklist, contacts and own address key set restored; with `Reintroduce`, a conversation with each contact works again |
+| M7 | No setting or command turns duty off (D17): a test lists `Command` and `Setting` variants | none touches mailbox duty |
+
+### 9.3 Real devices (decision 4)
+
+This PC and the S24 on the same Wi-Fi, `hp-cli` on both (adb for the phone). Accounts are created fresh (M4c decision 2).
+
+| # | Run | Target ⚑ |
+|---|---|---|
+| D1 | Link the phone from the PC, 20 contacts, no history; from both confirmations to `LinkDone` | p50 ≤ 5 s, p95 ≤ 10 s over 10 runs (includes the AIK triple signature, 0.13 s on the S24's big core, M4c A8) |
+| D2 | The same with 2 000 messages of history | history at ≥ 5 MB/s |
+| D3 | A message sent on the PC appears on the phone (S1) | p50 ≤ 2 s |
+| D4 | Revoke the phone from the PC; a contact's next message does not reach the phone | as R1 |
+| D5 | The phone as the owner, offline (airplane mode) for 10 min while the PC sends; the phone returns | the phone collects from its mailbox (the PC as the contact's device) |
+
+The phone is cleaned after every session, and nothing that was on it before is touched.
+
+### 9.4 Gate
+
+As M4c: clippy `-D warnings` on every `hp-*` crate; the per-crate tests at `HP_CRASH_STRIDE=10`; the crash test with `crash-points` (with new crash points at the link commit point and in history copy); `hp-netsim` single-threaded; the privacy check; every new fuzz target 10 minutes without a crash (Linux).
+
+---
+
+## 10. Steps and who does each
+
+| Step | Work | Who |
+|---|---|---|
+| 1 | This spec; review; the owner's answers | Cloud helper drafts; stand-in reviews; owner approves |
+| 2 | `hp-wire`: §7 types, constants, golden vectors, fuzz targets; `hp-crypto` labels | Cloud helper |
+| 3 | `hp-store`: migrations 8 and relay 2 | Cloud helper |
+| 4 | `hp-identity`: device-link state machine, revocation, sync, mailbox selection, backup v2, `Reintroduce` (pure, unit and property tests) | Cloud helper |
+| 5 | `hp-session`: `SYNC` and mailbox content types, own-device sessions | Cloud helper |
+| 6 | `hp-route`, `hp-net`, `hp-node`: the device-link driver, mailbox duty and handover, backup posting and restore | Cloud helper |
+| 7 | `hp-api`, `hp-cli`: §8 | Cloud helper |
+| 8 | `hp-netsim` tests §9.1–§9.2 | Cloud helper |
+| 9 | Review of each step; the Windows gate; the S24 runs (§9.3); push to `main` after the gate and the privacy check | Stand-in |
+| 10 | Report `docs/reports/M5a.md` (failures, misses and anything not measured first); HLD updated with §0 | Both; stand-in merges |
+
+Both post on issue #1 before starting anything new and before every push. Each step is reviewed before the next one builds on it.
+
+---
+
+## 11. Security notes, collected
+
+- No step lowers a check, a constant or a test. No post-quantum part is removed: linking adds two X-Wing exchanges inside a hybrid QUIC link; everything else reuses the existing sessions.
+- New secrets in memory (`sk_E`, `sk_N`, `ss_1`, `ss_2`, `prk`, the sealing keys, `root_seed` in transit, mailbox keys) are `Zeroize`/`ZeroizeOnDrop`, never `Clone` or `Debug`.
+- The digits, the code, passphrases, keys and tags are never logged.
+- Revocation cannot keep out a device whose vault the attacker can open (§3.3). This is a property of the HLD's shared root, stated, not fixed.
+- The privacy costs added by M5a: §5.5 (what a mailbox learns), §2.9 (what the LAN sees during a link), §6.3 (what a `Reintroduce` shows).
+
+---
+
+## 12. Open questions for the owner
+
+Each has a recommendation. Product choices, privacy and §17 constants are the owner's.
+
+| # | Question | Recommendation |
+|---|---|---|
+| Q1 | **History copy default.** When linking, is "copy my messages" on or off by default? | **On.** HLD §5.5 promises that "everything moves, including history" when the old device is there, and the common case is a new phone. The copy goes only over the confirmed direct link. A user linking a second device (a work laptop) can turn it off. |
+| Q2 | **Linking over the internet.** LAN only in M5a, or also over the internet? | **LAN only in M5a** (V9). Both devices are in one place for the code. An internet path needs a rendezvous that shows the DHT or an anchor a fresh identity at the moment of a link. If wanted, it can come later with its own review. Until BLE (M6), a phone without Wi-Fi can join a hotspot from the PC. |
+| Q3 | **The anchor backup (M4 stopgap).** Keep it as a fallback beside the mailboxes? And restore contacts with `Reintroduce`? | **Keep the anchor copy** (version 1, blocklist first) for accounts with no mailbox yet (a new account, or one whose contacts are all full); it costs nothing new and is already built. **Yes to `Reintroduce`**: without it a phrase restore brings back a contact list with no working conversation. |
+| Q4 | **Reusable invite links after a revocation.** New prekeys only (HLD), or replace every reusable link (a new link to share)? | **Replace them** (the old link is revoked; the user re-shares new ones). New prekeys alone leave the revoked device able to publish a bundle that names itself, because it knows the seeds and bundles are not signed. If the owner prefers HLD's lighter way, the risk is stated in §3.3. |
+| Q5 | **A mailbox that meets the sender directly** can guess the sender of the first bundles on that link (§5.5). Accept for M5a, or should senders never hand their own bundles to the recipient's mailbox over a direct contact link? | **Accept for M5a and record it**, with a test that shows shuffled order and delay apply. Forbidding it would slow delivery when sender and mailbox are on one LAN. The owner may prefer the stricter rule. |
+| Q6 | **The 32-revocation limit** (`MANIFEST_MAX_REVOKED`) ends the account. Keep? | **Keep for M5a** (§17, unchanged). It is far beyond normal use; the account-migration work after M10 is the place to lift it. |
+| Q7 | **New constants and targets:** `LINK_CODE_LIFETIME` 10 min, `LINK_SAS_DIGITS` 6, `MAILBOX_OWNER_IDLE` 60 d, `BACKUP_V2_MAX` 256 KiB; and the ⚑ targets of §9 (link p50 ≤ 5 s / p95 ≤ 10 s; history ≥ 5 MB/s; sync p50 ≤ 2 s; revocation reaches online contacts within 60 s; mailbox delivery ≥ 99 % within 60 s of return; backup found p50 ≤ 30 s). | **As proposed.** |
+
+Choices marked *provisional, for orch* (not the owner's unless the owner wants them): V4, V8, the hint rule (§2.1), typing the digits on E (§2.4), the 64 KiB padding (§2.5), `LINK_BAD_HELLO_MAX`, history resume (§2.7), single-use invites answered by their creating device (§4.2), the device that chooses mailboxes and merges presence (§5.2), not registering owner tags at anchors (§5.4), the mailbox's own release after 60 days (§5.4), the passphrase in commands on `hp-cli` (§3.5).
