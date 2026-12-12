@@ -11,3 +11,8 @@ hp-crypto = { workspace = true }
 # The version the mobile UI already links (vendor/gpui-mobile).
 wgpu = { version = "30.0.1", default-features = false, features = ["wgsl", "vulkan", "metal", "dx12", "std"] }
 pollster = "0.4"
+
+[dev-dependencies]
+# wgpu's no-op backend: a device without a GPU, for the tests of a lost device and of an
+# uncaptured error (the shader does nothing on it)
+wgpu = { version = "30.0.1", default-features = false, features = ["wgsl", "noop", "std"] }

@@ -16,6 +16,14 @@
 //! condition on Decision 12): a driver that hangs costs a search `CALL_TIMEOUT` at most. The
 //! call then fails, its range is searched on the CPU, and the GPU is given up for the rest of the
 //! process (an installed helper uninstalls itself).
+//!
+//! A lost GPU must not stop the process (the stand-in's finding on the S24, 2026-12-12): the
+//! release profile has `panic = "abort"`, so a panic in wgpu ends the app. wgpu's default
+//! handler for an uncaptured error panics, and so does `Device::poll` on a device that is
+//! already lost. So an uncaptured error and a lost device each set `broken` (they never panic),
+//! and `batch` checks `broken` before every `submit` and every `poll` and does not touch the
+//! device after. What remains: a loss that wgpu 30 first sees inside a `poll` still panics there
+//! (M4c-crypto §8, the audit list).
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -139,6 +147,8 @@ fn fixed_part(id: &[u8; 16], m4: u32) -> [u32; 16] {
 }
 
 struct Gpu {
+    /// Set by an uncaptured error or a lost device: the device is not used again.
+    broken: Arc<AtomicBool>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
@@ -152,6 +162,9 @@ impl Gpu {
     /// The smallest `i < 2^log2` whose nonce `u64_be(hi ‖ lo + i)` passes `mask`; `lo + 2^log2`
     /// must not pass 2^32. `Err`: the GPU did not answer.
     fn batch(&self, id: &[u8; 16], hi: u32, lo: u32, mask: u32, log2: u32) -> Result<Option<u32>, MintHelperFailed> {
+        // a broken device is not touched: on a lost one, `poll` would panic
+        let ok = || if self.broken.load(Ordering::Acquire) { Err(MintHelperFailed) } else { Ok(()) };
+        ok()?;
         let groups_log2 = log2.saturating_sub(GROUP.trailing_zeros());
         let row_groups = 1u32 << groups_log2.min(15);
         let rows = 1u32 << (groups_log2 - groups_log2.min(15));
@@ -166,11 +179,14 @@ impl Gpu {
             pass.dispatch_workgroups(row_groups, rows, 1);
         }
         enc.copy_buffer_to_buffer(&self.best, 0, &self.read, 0, 4);
+        ok()?;
         let sub = self.queue.submit([enc.finish()]);
         let mapped = Arc::new(AtomicBool::new(false));
         let m = mapped.clone();
         self.read.map_async(wgpu::MapMode::Read, .., move |r| m.store(r.is_ok(), Ordering::Release));
+        ok()?;
         self.device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(CALL_TIMEOUT) }).map_err(|_| MintHelperFailed)?;
+        ok()?;
         if !mapped.load(Ordering::Acquire) {
             return Err(MintHelperFailed);
         }
@@ -315,11 +331,25 @@ pub fn probe() -> Option<Arc<GpuMinter>> {
         return None;
     }
     let name = format!("{} ({:?})", info.name, info.backend);
+    let gpu = open(&adapter)?;
+    let broken = gpu.broken.clone();
+    let mut m = GpuMinter::new(move |j: &Job| gpu.batch(&j.id, j.hi, j.lo, j.mask, j.log2), broken, name, CALL_TIMEOUT)?;
+    check_and_measure(&mut m)?;
+    Some(Arc::new(m))
+}
+
+/// The device, the compiled shader and the buffers on `adapter`, with `broken` wired to wgpu's
+/// error and device-lost callbacks.
+fn open(adapter: &wgpu::Adapter) -> Option<Gpu> {
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: wgpu::Limits::downlevel_defaults(), ..Default::default() })).ok()?;
     let broken = Arc::new(AtomicBool::new(false));
+    // a validation or device error must not panic the process (wgpu's default handler panics):
+    // the GPU is given up instead
     let b = broken.clone();
-    // a validation or device error must not panic the process: the GPU is given up instead
-    device.on_uncaptured_error(Arc::new(move |_| b.store(true, Ordering::Relaxed)));
+    device.on_uncaptured_error(Arc::new(move |_| b.store(true, Ordering::Release)));
+    // nor a lost device: it is given up before any later call can reach it
+    let b = broken.clone();
+    device.set_device_lost_callback(move |_, _| b.store(true, Ordering::Release));
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(shader().into()) });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
     let buf = |size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
@@ -331,8 +361,12 @@ pub fn probe() -> Option<Arc<GpuMinter>> {
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: best.as_entire_binding() }],
     });
-    let gpu = Gpu { device, queue, pipeline, bind, params, best, read };
-    let mut m = GpuMinter::new(move |j: &Job| gpu.batch(&j.id, j.hi, j.lo, j.mask, j.log2), broken, name, CALL_TIMEOUT)?;
+    Some(Gpu { broken, device, queue, pipeline, bind, params, best, read })
+}
+
+/// Checks a new minter against the CPU and measures it, setting its span and rate. `None`: wrong
+/// answers, a failed call, or too slow to help.
+fn check_and_measure(m: &mut GpuMinter) -> Option<()> {
     // 1. the same answers as the CPU: for two bundle ids, the first hit of each of the first
     //    ranges at 10 bits (16 hits expected per range), with a high word on the second id
     for (k, base) in [(1u8, 0u64), (2, 5 << 32)] {
@@ -365,7 +399,7 @@ pub fn probe() -> Option<Arc<GpuMinter>> {
     }
     m.span_log2 = log2;
     m.rate = f64::from(1u32 << log2) / per_call;
-    Some(Arc::new(m))
+    Some(())
 }
 
 /// `probe`, and the GPU installed as the process's mint helper. Returns its name and rate.
@@ -606,5 +640,77 @@ mod tests {
         let took = t.elapsed();
         assert!(asked2.load(Ordering::Relaxed) <= 1);
         assert!(took < Duration::from_secs(10), "the search did not wait for the GPU ({took:?})");
+    }
+
+    /// A `Gpu` on wgpu's no-op backend (no GPU needed). Its shader does nothing.
+    fn noop_gpu() -> Gpu {
+        let mut d = wgpu::InstanceDescriptor::new_without_display_handle();
+        d.backends = wgpu::Backends::NOOP;
+        d.backend_options.noop.enable = true;
+        let instance = wgpu::Instance::new(d);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("the no-op adapter");
+        open(&adapter).expect("a device on the no-op adapter")
+    }
+
+    /// The stand-in's finding on the S24 (2026-12-12): a lost device must not stop the process,
+    /// whose release profile aborts on a panic. The device-lost callback sets `broken`, and after
+    /// it no call reaches the device (wgpu's `poll` panics on a lost device), so the call fails
+    /// without a panic, the GPU is given up, and later calls fail at once.
+    #[test]
+    fn a_lost_device_gives_the_gpu_up_without_a_panic() {
+        let gpu = noop_gpu();
+        let id = [3u8; 16];
+        assert!(gpu.batch(&id, 0, 0, mask(10), SPAN_LOG2_MIN).is_ok(), "a working device answers");
+        assert!(!gpu.broken.load(Ordering::Acquire));
+        // `destroy` marks the device invalid at once and runs the device-lost callback at the next
+        // poll; a lost device (a driver's error) runs it at once
+        gpu.device.destroy();
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        assert!(gpu.broken.load(Ordering::Acquire), "the device-lost callback set broken");
+        assert_eq!(gpu.batch(&id, 0, 0, mask(10), SPAN_LOG2_MIN), Err(MintHelperFailed));
+        // `broken` alone stops a call on a device that still works: nothing reaches the device
+        let gpu = noop_gpu();
+        gpu.broken.store(true, Ordering::Release);
+        assert_eq!(gpu.batch(&id, 0, 0, mask(10), SPAN_LOG2_MIN), Err(MintHelperFailed));
+        // a call on a destroyed device before its callback has run fails, without a panic (the
+        // buffer is not mapped)
+        let gpu = noop_gpu();
+        gpu.device.destroy();
+        assert_eq!(gpu.batch(&id, 0, 0, mask(10), SPAN_LOG2_MIN), Err(MintHelperFailed));
+        // through the minter: the call fails, the GPU is given up, and the next call does not
+        // reach the device
+        let gpu = noop_gpu();
+        let broken = gpu.broken.clone();
+        let device = gpu.device.clone();
+        let asked = Arc::new(AtomicU32::new(0));
+        let a = asked.clone();
+        let m = GpuMinter::new(
+            move |j: &Job| {
+                a.fetch_add(1, Ordering::Relaxed);
+                gpu.batch(&j.id, j.hi, j.lo, j.mask, j.log2)
+            },
+            broken,
+            "noop".into(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(m.call(&id, 0, 10, SPAN_LOG2_MIN).is_ok());
+        device.destroy();
+        let _ = device.poll(wgpu::PollType::Poll);
+        assert_eq!(m.call(&id, 1 << 14, 10, SPAN_LOG2_MIN), Err(MintHelperFailed));
+        assert!(m.broken.load(Ordering::Relaxed), "given up");
+        assert_eq!(m.call(&id, 2 << 14, 10, SPAN_LOG2_MIN), Err(MintHelperFailed));
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "no call after the loss reached the device");
+    }
+
+    /// An uncaptured wgpu error (here a validation error) sets `broken` instead of panicking, and
+    /// the next call fails without touching the device.
+    #[test]
+    fn an_uncaptured_error_gives_the_gpu_up_without_a_panic() {
+        let gpu = noop_gpu();
+        // MAP_READ with STORAGE needs a feature the device was not given
+        let _ = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 4, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        assert!(gpu.broken.load(Ordering::Acquire), "the error handler set broken");
+        assert_eq!(gpu.batch(&[4u8; 16], 0, 0, mask(10), SPAN_LOG2_MIN), Err(MintHelperFailed));
     }
 }
