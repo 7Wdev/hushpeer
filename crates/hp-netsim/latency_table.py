@@ -85,12 +85,12 @@ def run(exe, old, side, runs):
                HP_SIM_OLD_SIDE=side)
     p = subprocess.run([exe, '--ignored', '--exact', TEST, '--nocapture', '--test-threads', '1'], cwd=crate, env=env,
                        capture_output=True, text=True, encoding='utf-8', errors='replace')
-    got = {}
-    for line in (p.stdout + p.stderr).splitlines():
+    got, lines = {}, (p.stdout + p.stderr).splitlines()
+    for line in lines:
         m = SUMMARY.match(line)
         if m:
             got[m.group(1).split()[-1].strip(')')] = tuple(float(x) for x in m.group(3, 4, 5)) + (int(m.group(2)),)
-    return p.returncode, got
+    return p.returncode, got, lines
 
 
 def cell(v, p50_max, p95_max, worst=True):
@@ -125,9 +125,12 @@ def main():
     for name, label, old, side in conditions:
         if only and name not in only:
             continue
-        code, got = run(exe, old, side, runs)
+        code, got, lines = run(exe, old, side, runs)
         if code != 0 or set(got) != {'knock', 'joiner', 'inviter'}:
             row = f'| {label} | test failed (exit {code}) | | |'
+            # The test's own last 40 lines, so a failure can be read without a rerun.
+            print(f'--- {name} ({old}, {side}): exit {code}, last 40 lines of the test ---', file=sys.stderr)
+            print('\n'.join(lines[-40:]), file=sys.stderr, flush=True)
         else:
             row = (f'| {label} | {cell(got["knock"], 3.0, None, worst=False)} | {cell(got["joiner"], 5.0, 8.0)} '
                    f'| {cell(got["inviter"], 5.0, 8.0)} |')
