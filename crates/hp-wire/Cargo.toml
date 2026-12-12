@@ -8,4 +8,5 @@ publish = false
 
 [dependencies]
 blake3 = { workspace = true }
+subtle = { workspace = true }
 zeroize = { workspace = true }

@@ -75,6 +75,7 @@ pub enum Field {
     DevlinkReason,
     DevlinkAccept,
     DeviceLabel,
+    DevlinkValue,
 }
 
 /// What went wrong.

@@ -118,6 +118,19 @@ def main():
         with open(os.path.join(out, "seed-" + name), "wb") as f:
             f.write(data)
     print(f"devlink_msg: {len(DEVLINK_MSG_SEEDS)} seeds")
+    # devlink_record: `list (0 state, 1 history) ‖ kind ‖ body` from the framed record vectors
+    # (`kind ‖ ver ‖ len (4) ‖ body`).
+    out = os.path.join(HERE, "corpus", "devlink_record")
+    os.makedirs(out, exist_ok=True)
+    names = sorted(glob.glob(os.path.join(VEC, "devrec_*.hex")))
+    for path in names:
+        with open(path, encoding="utf-8") as f:
+            data = bytes.fromhex("".join(f.read().split()))
+        name = os.path.basename(path)
+        lst = 1 if name.startswith("devrec_h_") else 0
+        with open(os.path.join(out, "seed-" + name), "wb") as f:
+            f.write(bytes([lst, data[0]]) + data[6:])
+    print(f"devlink_record: {len(names)} seeds")
 
 
 if __name__ == "__main__":

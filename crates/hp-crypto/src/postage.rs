@@ -67,7 +67,9 @@ pub struct MintHelperFailed;
 /// decision of 2026-12-04; provisional for orch): a GPU, in `hp-mint-gpu`. It computes the same
 /// function over a range of nonces. It only filters: a nonce it reports is checked with the
 /// `blake3` crate at once, and a helper that reports a wrong one, or fails, is not asked again in
-/// that search (its range is searched on the CPU).
+/// that search (its range is searched on the CPU). A false hit is caught; a missed hit is not: a
+/// helper that answers "no hit" for a range that has one can move the result to a later nonce.
+/// That nonce is still checked and valid, just not the lowest, so it costs work, not security.
 pub trait MintHelper: Send + Sync {
     /// Nonces per `search` call: a power of two, at least 2^12.
     fn span(&self) -> u64;
@@ -301,7 +303,8 @@ impl MintSource for Stream {
 /// `postage_mint_parallel` describes: ranges come from the same counter as the CPU's blocks, a
 /// range the helper still holds below the best hit when the CPU is done is searched on the CPU
 /// (§15.19: the search does not wait for the helper), every hit is checked with the `blake3`
-/// crate, and the result is the smallest hit, which is the sequential search's.
+/// crate, and the result is the smallest hit, which is the sequential search's when the helper
+/// misses no hit (a helper that misses one can only move it to a later, still valid nonce).
 pub struct PostageBurst {
     bits: u8,
     threads: usize,
@@ -646,7 +649,9 @@ mod tests {
         }
     }
 
-    /// With a helper, honest or not, the minted nonce is the sequential search's.
+    /// With a helper that is honest, fails or reports false hits, the minted nonce is the
+    /// sequential search's. (A helper that misses hits can move it to a later, still valid nonce:
+    /// `a_helper_that_misses_hits_still_gives_a_valid_stamp`.)
     #[test]
     fn a_mint_helper_shares_the_search_and_cannot_change_its_result() {
         // calls to honest helpers in all: a search can end on the CPU before the helper's thread
@@ -675,6 +680,36 @@ mod tests {
             assert_eq!(h.calls.load(core::sync::atomic::Ordering::Relaxed), 0);
         }
         assert!(used > 0, "the helper took part in the search");
+    }
+
+    /// A helper that misses hits (answers "no hit" for a range that has one) cannot make the
+    /// minter return a bad stamp: every nonce is checked, so the stamp still verifies, at a nonce
+    /// no lower than the sequential search's. Only false hits are caught; a missed hit costs work.
+    #[test]
+    fn a_helper_that_misses_hits_still_gives_a_valid_stamp() {
+        struct Blind {
+            span: u64,
+        }
+        impl MintHelper for Blind {
+            fn span(&self) -> u64 {
+                self.span
+            }
+            fn search(&self, _: &[u8; 16], _: u64, _: u32) -> Result<Option<u64>, MintHelperFailed> {
+                Ok(None)
+            }
+        }
+        for k in 0u8..6 {
+            let id: [u8; 16] = core::array::from_fn(|i| k.wrapping_mul(41) ^ (i as u8).wrapping_mul(23));
+            let want = u64::from_be_bytes(postage_mint(&id, 17).unwrap());
+            for (threads, span) in [(1, 1u64 << 12), (2, 1 << 14), (4, 1 << 16)] {
+                let n = postage_mint_with(&id, 17, threads, Some(std::sync::Arc::new(Blind { span }))).unwrap();
+                assert!(postage_verify(&id, &n, 17), "id {k} threads {threads} span {span}");
+                assert!(u64::from_be_bytes(n) >= want, "id {k}: no nonce below the lowest");
+            }
+            let mut b = PostageBurst::with(17, 2, Some(std::sync::Arc::new(Blind { span: 1 << 13 }))).unwrap();
+            let n = b.mint(&id, None);
+            assert!(postage_verify(&id, &n, 17) && u64::from_be_bytes(n) >= want, "id {k}: burst");
+        }
     }
 
     /// M4 §15.19 (orch's review, finding 2): a helper that does not answer (a hung GPU driver) does
@@ -773,8 +808,8 @@ mod tests {
         (0..n).map(|k| core::array::from_fn(|i| seed.wrapping_mul(31) ^ (k as u8).wrapping_mul(97) ^ (i as u8).wrapping_mul(59))).collect()
     }
 
-    /// Speed-up g+j: a burst minted with a streaming helper, honest or not, gives every bundle the
-    /// sequential search's nonce, and a helper that fails, lies or hangs in the middle of the
+    /// Speed-up g+j: a burst minted with a streaming helper that is honest, fails or reports false
+    /// hits gives every bundle the sequential search's nonce, and a helper that fails, lies or hangs in the middle of the
     /// stream does not hold the burst up. An honest helper is handed the next bundle (`next`)
     /// before that bundle's `mint` is called.
     ///
@@ -865,9 +900,12 @@ mod tests {
             fn span(&self) -> u64 {
                 self.span
             }
-            fn search(&self, _: &[u8; 16], _: u64, _: u32) -> Result<Option<u64>, MintHelperFailed> {
+            fn search(&self, id: &[u8; 16], start: u64, bits: u32) -> Result<Option<u64>, MintHelperFailed> {
+                // Honest: an `Ok(None)` here, without searching, would claim "no hit in this span"
+                // falsely and, when the helper claims the low ranges first (a debug build), move
+                // the result past the lowest nonce (the stand-in's finding, 2026-12-12).
                 std::thread::sleep(std::time::Duration::from_millis(2));
-                Ok(None)
+                Ok(lanes::first_hit(&lanes::prepare(id), start, start + self.span, bits))
             }
             fn stream(&self, src: &dyn MintSource) {
                 while let MintNext::Call(c) = src.next(true) {

@@ -15,6 +15,7 @@ members = ["."]
 [dependencies]
 libfuzzer-sys = "0.4"
 hp-wire = { path = ".." }
+zeroize = "1.9.2"
 
 [profile.release]
 debug = 1
@@ -233,6 +234,13 @@ bench = false
 [[bin]]
 name = "devlink_sealed_inner"
 path = "fuzz_targets/devlink_sealed_inner.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "devlink_record"
+path = "fuzz_targets/devlink_record.rs"
 test = false
 doc = false
 bench = false

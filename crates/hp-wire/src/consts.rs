@@ -630,6 +630,14 @@ pub const DEVLINK_SEALED_CT_MAX: usize = DEVLINK_SEALED_PLAIN_MAX + AEAD_TAG_LEN
 pub const DEVLINK_SEALED_MSGS_MAX: u64 = 1 << 32;
 /// The account-state stream is padded with `Padding` records to a multiple of this (§2.5).
 pub const DEVLINK_STATE_PAD_STEP: usize = 64 * 1024;
+/// An invite's label ("where I shared it") in a state record, bytes, zero padded.
+pub const INVITE_LABEL_MAX: usize = 64;
+/// A sync op's counter must stay below this (M5a §4.2).
+pub const SYNC_COUNTER_MAX: u64 = 1 << 63;
+/// The most a received sync op may jump past the highest counter seen (M5a §4.2).
+pub const SYNC_COUNTER_JUMP: u64 = 1 << 32;
+/// A reaction's emoji in a history record (as the `REACTION` content: a u8 length).
+pub const REACTION_EMOJI_MAX: usize = 255;
 /// Smallest framed record: `kind ‖ ver ‖ len` and an empty body.
 pub const DEVLINK_RECORD_HEADER_LEN: usize = 6;
 // One `Sealed` (ver ‖ ctr ‖ len ‖ ct) fits one device-link message.

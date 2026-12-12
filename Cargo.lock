@@ -3974,6 +3974,7 @@ name = "hp-wire"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "subtle",
  "zeroize",
 ]
 

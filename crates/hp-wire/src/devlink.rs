@@ -14,13 +14,14 @@
 
 use core::fmt;
 
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::base64url;
 use crate::codec::Reader;
 use crate::consts::{
     AEAD_TAG_LEN, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DEVLINK_NONCE_LEN, DEVLINK_RECORD_HEADER_LEN,
-    DEVLINK_RESUME_ID_LEN, DEVLINK_SEALED_CT_MAX, DEVLINK_SEALED_MSGS_MAX, DEVLINK_SEALED_PLAIN_MAX,
+    DEVLINK_MSG_MAX, DEVLINK_RESUME_ID_LEN, DEVLINK_SEALED_CT_MAX, DEVLINK_SEALED_MSGS_MAX, DEVLINK_SEALED_PLAIN_MAX,
     DEVLINK_VERSION, DISPLAY_NAME_MAX, HYBRID_PUBLIC_KEY_LEN, LINK_CODE_HINTS_MAX, LINK_CODE_PREFIX,
     LINK_CODE_VER, MANIFEST_DEVICE_ENTRY_LEN, MANIFEST_MAX_DEVICES, PREKEY_RECORD_LEN,
     ROUTE_MSG_PARTS_MAX, XWING_CIPHERTEXT_LEN, XWING_PUBLIC_KEY_LEN,
@@ -66,28 +67,42 @@ pub mod inner_type {
     pub const ABORT: u8 = 0x09;
 }
 
-/// State record kinds (§2.5 step 3, in stream order) and `Padding`.
+/// State record kinds (§2.5 step 3, §7.3), in stream order, and `Padding`. Bodies:
+/// [`crate::devrecord::StateItem`].
 pub mod state_kind {
     pub const ROOT_SEED: u8 = 1;
-    pub const OWN_DEVICES: u8 = 2;
-    pub const OWN_ADDRESS_KEYS: u8 = 3;
-    pub const CONTACT: u8 = 4;
-    pub const BLOCKLIST: u8 = 5;
-    pub const INVITE: u8 = 6;
-    pub const SETTINGS: u8 = 7;
-    pub const MAILBOXES: u8 = 8;
-    pub const SYNC: u8 = 9;
-    pub const END: u8 = 10;
+    pub const OWN_MANIFEST: u8 = 2;
+    pub const OWN_PREKEY: u8 = 3;
+    pub const OWN_AKS: u8 = 4;
+    pub const CONTACT: u8 = 5;
+    pub const CONTACT_MANIFEST: u8 = 6;
+    pub const CONTACT_PREKEY: u8 = 7;
+    pub const CONTACT_AKS: u8 = 8;
+    pub const BLOCK: u8 = 9;
+    pub const INVITE: u8 = 10;
+    pub const INVITE_PREKEY: u8 = 11;
+    pub const SETTING: u8 = 12;
+    pub const CONVERSATION_SETTING: u8 = 13;
+    pub const MAILBOX_OWN: u8 = 14;
+    pub const MAILBOX_EXCLUDE: u8 = 15;
+    pub const MAILBOX_DUTY: u8 = 16;
+    pub const SYNC_CLOCK: u8 = 17;
+    pub const SYNC_LWW: u8 = 18;
+    pub const SYNC_TOMBSTONE: u8 = 19;
+    pub const DEVICE_LABEL: u8 = 20;
+    pub const END: u8 = 21;
     /// A body of zero bytes, any length (the stream's 64 KiB steps).
     pub const PADDING: u8 = 0xFF;
 }
 
-/// History record kinds (§2.7).
+/// History record kinds (§2.7, §7.3). Bodies: [`crate::devrecord::HistoryItem`].
 pub mod history_kind {
     pub const CONVERSATION: u8 = 1;
     pub const MESSAGE: u8 = 2;
-    pub const REACTION: u8 = 3;
-    pub const PARENT_EDGE: u8 = 4;
+    /// The rest of a message body that did not fit its `Message` record.
+    pub const MESSAGE_MORE: u8 = 3;
+    pub const REACTION: u8 = 4;
+    pub const PARENT_EDGE: u8 = 5;
 }
 
 // ------------------------------------------------------------------------------ link code
@@ -99,6 +114,8 @@ pub enum LinkHint {
     V6 { addr: [u8; 16], port: u16 },
 }
 
+const LOOPBACK_V6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
 impl LinkHint {
     fn port(&self) -> u16 {
         match self {
@@ -106,14 +123,17 @@ impl LinkHint {
         }
     }
 
-    /// Private and link-local addresses only (§2.1; *provisional, for orch*): IPv4 10/8,
-    /// 172.16/12, 192.168/16, 169.254/16; IPv6 fc00::/7, fe80::/10.
-    pub fn is_lan(&self) -> bool {
+    /// Private, link-local and loopback addresses only (§2.1; *provisional, for orch*): IPv4
+    /// 10/8, 172.16/12, 192.168/16, 169.254/16, 127/8; IPv6 fc00::/7, ::1. Not fe80::/10: a hint
+    /// has no scope id, and such an address may be built from the interface's MAC address.
+    /// Loopback lets two nodes on one machine (the simulator, tests) link; a loopback dial stays
+    /// on N's own machine.
+    pub fn is_local(&self) -> bool {
         match self {
             Self::V4 { addr: [a, b, ..], .. } => {
-                *a == 10 || (*a == 172 && (16..=31).contains(b)) || (*a == 192 && *b == 168) || (*a == 169 && *b == 254)
+                *a == 10 || (*a == 172 && (16..=31).contains(b)) || (*a == 192 && *b == 168) || (*a == 169 && *b == 254) || *a == 127
             }
-            Self::V6 { addr: [a, b, ..], .. } => (*a & 0xFE) == 0xFC || (*a == 0xFE && (*b & 0xC0) == 0x80),
+            Self::V6 { addr, .. } => (addr[0] & 0xFE) == 0xFC || *addr == LOOPBACK_V6,
         }
     }
 
@@ -126,14 +146,13 @@ impl LinkHint {
 }
 
 /// `LinkCode` v1 (§2.1). The code is a capability for one link session, so `commit` is wiped on
-/// drop and not printed.
-#[derive(PartialEq, Eq)]
+/// drop, not printed and compared in constant time.
 pub struct LinkCode {
     /// `BLAKE3(DEVLINK_COMMIT ‖ pk_E)`.
     pub commit: [u8; 32],
     /// Unix minutes.
     pub expires_min: u32,
-    /// 1..=4 hints, IPv4 before IPv6, no duplicates, LAN addresses only, no zero port.
+    /// 1..=4 hints, IPv4 before IPv6, no duplicates, local addresses only, no zero port.
     pub hints: Vec<LinkHint>,
 }
 
@@ -142,6 +161,14 @@ impl Drop for LinkCode {
         self.commit.zeroize();
     }
 }
+
+impl PartialEq for LinkCode {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.commit.ct_eq(&other.commit)) & (self.expires_min == other.expires_min) & (self.hints == other.hints)
+    }
+}
+
+impl Eq for LinkCode {}
 
 impl fmt::Debug for LinkCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -160,7 +187,7 @@ fn check_hints(hints: &[LinkHint], base: usize) -> Result<()> {
     let mut seen_v6 = false;
     for (i, h) in hints.iter().enumerate() {
         let is_v6 = matches!(h, LinkHint::V6 { .. });
-        if (seen_v6 && !is_v6) || !h.is_lan() || h.port() == 0 {
+        if (seen_v6 && !is_v6) || !h.is_local() || h.port() == 0 {
             return Err(oor(Field::LinkHint, at));
         }
         if hints.get(..i).is_some_and(|prev| prev.contains(h)) {
@@ -473,8 +500,9 @@ impl RecordList {
     }
 }
 
-/// `AccountHello` (§2.4 step 3): what N's user sees before accepting.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `AccountHello` (§2.4 step 3): what N's user sees before accepting. `Debug` prints only the
+/// lengths of what the user typed.
+#[derive(Clone, PartialEq, Eq)]
 pub struct AccountHello {
     /// The account's display name, `len (1) ‖ 64 B` zero padded (bytes as M1a; N normalises).
     pub name: Vec<u8>,
@@ -484,11 +512,24 @@ pub struct AccountHello {
     pub label: Vec<u8>,
 }
 
-/// `JoinAnswer` (§2.4 step 4). A declining answer carries no label.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `JoinAnswer` (§2.4 step 4). A declining answer carries no label. `Debug` prints only the
+/// label's length.
+#[derive(Clone, PartialEq, Eq)]
 pub struct JoinAnswer {
     pub accept: bool,
     pub label: Vec<u8>,
+}
+
+impl fmt::Debug for AccountHello {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountHello").field("name_len", &self.name.len()).field("device_count", &self.device_count).field("label_len", &self.label.len()).finish()
+    }
+}
+
+impl fmt::Debug for JoinAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JoinAnswer").field("accept", &self.accept).field("label_len", &self.label.len()).finish()
+    }
 }
 
 /// `DeviceOffer` (§2.5 step 1): N's device entry and first signed prekey record.
@@ -649,9 +690,29 @@ impl SealedInner {
         }
     }
 
-    /// The plaintext, at most `DEVLINK_SEALED_PLAIN_MAX` bytes.
+    /// The plaintext's length (records unchecked).
+    pub fn encoded_len(&self) -> usize {
+        let records = |r: &[Record]| 2 + r.iter().map(|x| DEVLINK_RECORD_HEADER_LEN + x.body.len()).sum::<usize>();
+        1 + match self {
+            Self::AccountHello(_) => 1 + DISPLAY_NAME_MAX + 1 + 1 + DEVICE_LABEL_MAX,
+            Self::JoinAnswer(_) => 1 + 1 + DEVICE_LABEL_MAX,
+            Self::DeviceOffer(_) => MANIFEST_DEVICE_ENTRY_LEN + PREKEY_RECORD_LEN,
+            Self::StateRecords(r) | Self::HistoryRecords(r) => records(r),
+            Self::Stored(_) => 32,
+            Self::HistoryAck(_) | Self::Resume(_) => 8,
+            Self::Abort(_) => 1,
+        }
+    }
+
+    /// The plaintext, at most `DEVLINK_SEALED_PLAIN_MAX` bytes. The buffer is sized once, so no
+    /// reallocation leaves an unwiped copy of the records behind.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let mut v = Zeroizing::new(vec![self.inner_type()]);
+        let len = self.encoded_len();
+        if len > DEVLINK_SEALED_PLAIN_MAX {
+            return Err(oor(Field::DevlinkLen, 0));
+        }
+        let mut v = Zeroizing::new(Vec::with_capacity(len));
+        v.push(self.inner_type());
         match self {
             Self::AccountHello(h) => {
                 write_padded(&mut v, &h.name, DISPLAY_NAME_MAX, Field::Name)?;
@@ -805,8 +866,8 @@ pub fn split(msg: &DevlinkMsg, msg_seq: u16, cap: usize) -> Result<Vec<DevlinkPa
     Ok(chunks.into_iter().enumerate().map(|(i, c)| DevlinkPart { msg_type: msg.msg_type(), msg_seq, part: i as u16, parts, data: c.to_vec() }).collect())
 }
 
-/// Reassembly of one direction's device-link messages: parts arrive in order. Any error aborts
-/// the session (§2.6).
+/// Reassembly of one direction's device-link messages: parts arrive in order, and a message
+/// gathers at most `DEVLINK_MSG_MAX` bytes. Any error aborts the session (§2.6).
 #[derive(Default, Debug)]
 pub struct DevlinkReassembly {
     next_seq: u16,
@@ -821,11 +882,17 @@ impl DevlinkReassembly {
                 if p.part != 0 || p.msg_seq != self.next_seq {
                     return Err(oor(Field::DevlinkPart, 2));
                 }
+                if p.data.len() > DEVLINK_MSG_MAX {
+                    return Err(oor(Field::DevlinkLen, 0));
+                }
                 self.pending = Some((p.msg_type, p.parts, 1, p.data));
             }
             Some((ty, parts, got, data)) => {
                 if p.msg_seq != self.next_seq || p.msg_type != *ty || p.parts != *parts || p.part != *got {
                     return Err(oor(Field::DevlinkPart, 2));
+                }
+                if data.len() + p.data.len() > DEVLINK_MSG_MAX {
+                    return Err(oor(Field::DevlinkLen, 0));
                 }
                 data.extend_from_slice(&p.data);
                 *got += 1;

@@ -16,7 +16,7 @@ fn code() -> LinkCode {
         hints: vec![
             LinkHint::V4 { addr: [192, 168, 1, 20], port: 47_100 },
             LinkHint::V4 { addr: [10, 0, 0, 7], port: 47_100 },
-            LinkHint::V6 { addr: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0x11, 0x22, 0xff, 0xfe, 0x33, 0x44, 0x55], port: 47_101 },
+            LinkHint::V6 { addr: [0xfd, 0x12, 0x34, 0x56, 0x78, 0x9a, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x20], port: 47_101 },
         ],
     }
 }
@@ -53,7 +53,7 @@ fn inners() -> Vec<(&'static str, SealedInner)> {
         ("devlink_in_device_offer", SealedInner::DeviceOffer(Box::new(offer()))),
         (
             "devlink_in_state_records",
-            SealedInner::StateRecords(vec![rec(state_kind::ROOT_SEED, pat::<32>(13).to_vec()), rec(state_kind::BLOCKLIST, vec![]), rec(state_kind::PADDING, vec![0; 40])]),
+            SealedInner::StateRecords(vec![rec(state_kind::ROOT_SEED, pat::<32>(13).to_vec()), rec(state_kind::MAILBOX_EXCLUDE, pat::<32>(15).to_vec()), rec(state_kind::PADDING, vec![0; 40])]),
         ),
         ("devlink_in_stored", SealedInner::Stored(pat::<32>(14))),
         ("devlink_in_history_records", SealedInner::HistoryRecords(vec![rec(history_kind::CONVERSATION, vec![1, 2, 3]), rec(history_kind::MESSAGE, vec![9; 20])])),
@@ -101,12 +101,14 @@ fn link_code_rejections() {
     v[43] = 0;
     v[44] = 0;
     assert_eq!(LinkCode::decode(&v).unwrap_err().kind, ErrorKind::OutOfRange(Field::LinkHint));
-    // public addresses, on both sides
+    // public, CGNAT and IPv6 link-local addresses, on both sides
     for h in [
         LinkHint::V4 { addr: [8, 8, 8, 8], port: 1 },
         LinkHint::V4 { addr: [172, 32, 0, 1], port: 1 },
         LinkHint::V4 { addr: [100, 64, 0, 1], port: 1 },
-        LinkHint::V4 { addr: [127, 0, 0, 1], port: 1 },
+        LinkHint::V4 { addr: [128, 0, 0, 1], port: 1 },
+        LinkHint::V6 { addr: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0x11, 0x22, 0xff, 0xfe, 0x33, 0x44, 0x55], port: 1 },
+        LinkHint::V6 { addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], port: 1 },
         LinkHint::V6 { addr: [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], port: 1 },
         LinkHint::V6 { addr: [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], port: 1 },
     ] {
@@ -129,9 +131,28 @@ fn link_code_rejections() {
         }
         assert_eq!(LinkCode::decode(&raw).unwrap_err().kind, ErrorKind::OutOfRange(Field::LinkHint), "{h:?}");
     }
-    for h in [LinkHint::V4 { addr: [172, 16, 0, 1], port: 1 }, LinkHint::V4 { addr: [169, 254, 3, 4], port: 1 }, LinkHint::V6 { addr: [0xfd; 16], port: 1 }] {
-        assert!(h.is_lan(), "{h:?}");
+    let mut loopback_v6 = [0u8; 16];
+    loopback_v6[15] = 1;
+    for h in [
+        LinkHint::V4 { addr: [172, 16, 0, 1], port: 1 },
+        LinkHint::V4 { addr: [169, 254, 3, 4], port: 1 },
+        LinkHint::V4 { addr: [127, 0, 0, 1], port: 1 },
+        LinkHint::V4 { addr: [127, 9, 9, 9], port: 1 },
+        LinkHint::V6 { addr: [0xfd; 16], port: 1 },
+        LinkHint::V6 { addr: loopback_v6, port: 1 },
+    ] {
+        assert!(h.is_local(), "{h:?}");
     }
+    // two nodes on one machine (simulator, tests) can link over loopback
+    let c = LinkCode { commit: [1; 32], expires_min: 1, hints: vec![LinkHint::V4 { addr: [127, 0, 0, 1], port: 9 }, LinkHint::V6 { addr: loopback_v6, port: 9 }] };
+    assert_eq!(LinkCode::decode(&c.encode().unwrap()).unwrap(), c);
+    // equality covers every field
+    let mut d = code();
+    d.commit[31] ^= 1;
+    assert_ne!(d, code());
+    let mut d = code();
+    d.expires_min += 1;
+    assert_ne!(d, code());
     // IPv6 before IPv4, duplicates
     let mut c = code();
     c.hints.swap(0, 2);
@@ -234,6 +255,16 @@ fn inner_golden_and_round_trips() {
     assert_eq!(SealedInner::JoinAnswer(JoinAnswer { accept: true, label: vec![] }).encode().unwrap().len(), 35);
     assert_eq!(SealedInner::DeviceOffer(Box::new(offer())).encode().unwrap().len(), DEVICE_OFFER_PLAIN_LEN);
     assert_eq!(DEVICE_OFFER_PLAIN_LEN, 10_085);
+    // the plaintext's length is known before it is built (the buffer is sized once)
+    for (name, m) in inners() {
+        assert_eq!(m.encoded_len(), m.encode().unwrap().len(), "{name}");
+    }
+    // nothing the user typed is printed
+    let dbg = format!("{:?}", SealedInner::AccountHello(AccountHello { name: b"Ada Lovelace".to_vec(), device_count: 2, label: b"work laptop".to_vec() }));
+    assert!(!dbg.contains("Lovelace") && !dbg.contains("laptop") && !dbg.contains("65"), "{dbg}");
+    assert!(dbg.contains("name_len: 12") && dbg.contains("device_count: 2") && dbg.contains("label_len: 11"), "{dbg}");
+    let dbg = format!("{:?}", JoinAnswer { accept: true, label: b"kitchen tablet".to_vec() });
+    assert!(!dbg.contains("kitchen") && !dbg.contains("107") && dbg.contains("label_len: 14"), "{dbg}");
     // secrets are not printed
     let dbg = format!("{:?}", SealedInner::StateRecords(vec![rec(state_kind::ROOT_SEED, vec![0xAB; 32])]));
     assert!(!dbg.contains("171") && !dbg.contains("ab") && !dbg.contains("AB"), "{dbg}");
@@ -282,8 +313,8 @@ fn inner_rejections() {
     // records: empty list, unknown kind, wrong ver, len past the end, non-zero padding
     assert!(SealedInner::StateRecords(vec![]).encode().is_err());
     assert_eq!(kind(&[inner_type::STATE_RECORDS, 0, 0]), ErrorKind::OutOfRange(Field::DevlinkCount));
-    let good = enc(SealedInner::StateRecords(vec![rec(state_kind::SETTINGS, vec![5; 4])]));
-    for k in [0u8, 11, 0xFE] {
+    let good = enc(SealedInner::StateRecords(vec![rec(state_kind::SETTING, vec![5; 4])]));
+    for k in [0u8, 22, 0xFE] {
         let mut v = good.clone();
         v[3] = k;
         assert_eq!(kind(&v), ErrorKind::OutOfRange(Field::DevlinkRecordKind), "{k}");
@@ -298,9 +329,9 @@ fn inner_rejections() {
     v[3] = state_kind::PADDING;
     assert_eq!(kind(&v), ErrorKind::PaddingNonZero);
     assert!(SealedInner::StateRecords(vec![rec(state_kind::PADDING, vec![0, 1])]).encode().is_err());
-    // history kinds are 1..=4; padding is a state kind only
+    // history kinds are 1..=5; padding is a state kind only
     let mut v = enc(SealedInner::HistoryRecords(vec![rec(history_kind::REACTION, vec![])]));
-    v[3] = 5;
+    v[3] = 6;
     assert_eq!(kind(&v), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
     assert!(SealedInner::HistoryRecords(vec![rec(state_kind::PADDING, vec![])]).encode().is_err());
     // the plaintext limit
@@ -349,4 +380,13 @@ fn carriage() {
     let mut ra = DevlinkReassembly::default();
     let p = DevlinkPart { msg_type: 0x09, msg_seq: 0, part: 0, parts: 1, data: vec![DEVLINK_VERSION] };
     assert_eq!(ra.push(p).unwrap_err().kind, ErrorKind::UnknownType);
+    // a message gathers at most DEVLINK_MSG_MAX bytes, whatever the parts carry
+    let mut ra = DevlinkReassembly::default();
+    let big = DevlinkPart { msg_type: msg_type::SEALED, msg_seq: 0, part: 0, parts: 2, data: vec![0; DEVLINK_MSG_MAX] };
+    assert!(ra.push(big).unwrap().is_none());
+    let more = DevlinkPart { msg_type: msg_type::SEALED, msg_seq: 0, part: 1, parts: 2, data: vec![0] };
+    assert_eq!(ra.push(more).unwrap_err().kind, ErrorKind::OutOfRange(Field::DevlinkLen));
+    let mut ra = DevlinkReassembly::default();
+    let over = DevlinkPart { msg_type: msg_type::SEALED, msg_seq: 0, part: 0, parts: 1, data: vec![0; DEVLINK_MSG_MAX + 1] };
+    assert_eq!(ra.push(over).unwrap_err().kind, ErrorKind::OutOfRange(Field::DevlinkLen));
 }

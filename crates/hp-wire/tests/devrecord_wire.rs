@@ -1,0 +1,392 @@
+//! M5a device link record bodies (docs/spec/M5a-devices-mailboxes.md §2.5, §2.7, §7.3):
+//! golden vectors, round trips, rejections.
+
+mod common;
+
+use common::*;
+use hp_wire::consts::*;
+use hp_wire::devlink::{history_kind, state_kind, Record};
+use hp_wire::devrecord::*;
+use hp_wire::identity::{AddressKeySet, SecretKey32};
+use hp_wire::{ErrorKind, Field};
+use zeroize::Zeroizing;
+
+fn sk(seed: u8) -> SecretKey32 {
+    SecretKey32::from_bytes(pat(seed))
+}
+
+fn aks(v: u64) -> AddressKeySet {
+    AddressKeySet {
+        aks_version: v,
+        effective_epoch: 20_420 + v,
+        tag_key: sk(20),
+        addr_key: sk(21),
+        intro_key: Some(sk(22)),
+        mbox_keys: (0..3).map(|i| sk(30 + i)).collect(),
+    }
+}
+
+fn contact(full: bool) -> ContactRow {
+    ContactRow {
+        account_id: pat(0x40),
+        display_name: UserText(b"Bea".to_vec()),
+        nickname: UserText(if full { b"B".to_vec() } else { vec![] }),
+        verified: full,
+        provisional: full.then(|| Provisional { until_ms: 1_770_000_000_500, claimed_device_id: pat(0x41), claimed_dik_hash: pat(0x42) }),
+        origin_invite_tag: full.then(|| pat(0x43)),
+        added_ms: 1_770_000_000_001,
+        reintro_secret: full.then(|| sk(0x44)),
+    }
+}
+
+fn invite(reusable: bool) -> InviteRow {
+    InviteRow {
+        invite_tag: pat(0x50),
+        kind: if reusable { 2 } else { 1 },
+        seed: sk(0x51),
+        access_key: reusable.then(|| sk(0x52)),
+        label: UserText(b"conference badge".to_vec()),
+        created_ms: 1_770_000_000_002,
+        expiry_min: if reusable { 0 } else { 29_500_000 },
+        state: 1,
+        min_work: 3,
+        creator_device_id: pat(0x53),
+    }
+}
+
+fn states() -> Vec<(&'static str, StateItem)> {
+    vec![
+        ("devrec_root_seed", StateItem::RootSeed(sk(0x01))),
+        ("devrec_own_manifest", StateItem::OwnManifest(manifest_max())),
+        ("devrec_own_prekey", StateItem::OwnPrekey(prekey())),
+        ("devrec_own_aks", StateItem::OwnAks(OwnAks { listen_until_epoch: Some(20_500), set: aks(2) })),
+        ("devrec_contact_full", StateItem::Contact(contact(true))),
+        ("devrec_contact_min", StateItem::Contact(contact(false))),
+        ("devrec_contact_manifest", StateItem::ContactManifest(manifest_min())),
+        ("devrec_contact_prekey", StateItem::ContactPrekey { account_id: pat(0x40), record: prekey() }),
+        ("devrec_contact_aks", StateItem::ContactAks { account_id: pat(0x40), set: aks(1) }),
+        ("devrec_block", StateItem::Block { account_id: pat(0x45), blocked_ms: 1_770_000_000_003, source: 3 }),
+        ("devrec_invite_single", StateItem::Invite(invite(false))),
+        ("devrec_invite_reusable", StateItem::Invite(invite(true))),
+        (
+            "devrec_invite_prekey",
+            StateItem::InvitePrekey { invite_tag: pat(0x50), prekey_id: 7, created_s: 1_770_000_004, seed: sk(0x54), superseded_ms: Some(1_770_000_000_005), delete_after_ms: None },
+        ),
+        ("devrec_setting_receipts", StateItem::Setting(Setting::ReadReceipts(true))),
+        ("devrec_setting_previews", StateItem::Setting(Setting::LinkPreviews(false))),
+        ("devrec_setting_disappear", StateItem::Setting(Setting::DisappearDefault(86_400))),
+        ("devrec_setting_name", StateItem::Setting(Setting::DisplayName(UserText(b"Ada".to_vec())))),
+        ("devrec_conversation_setting", StateItem::ConversationSetting { conv_id: pat(0x60), peer: pat(0x40), disappearing_s: 3_600 }),
+        (
+            "devrec_mailbox_own",
+            StateItem::MailboxOwn(MailboxOwn { slot: 4, account_id: pat(0x46), key: sk(0x47), state: 2, asked_ms: 1_770_000_000_006, listen_until_epoch: None }),
+        ),
+        ("devrec_mailbox_exclude", StateItem::MailboxExclude(pat(0x48))),
+        (
+            "devrec_mailbox_duty",
+            StateItem::MailboxDuty(MailboxDuty { owner: pat(0x49), key: sk(0x4A), slot: 0, accepted_ms: 1_770_000_000_007, last_owner_seen_ms: 1_770_000_000_008, state: 1 }),
+        ),
+        ("devrec_sync_clock", StateItem::SyncClock(SYNC_COUNTER_MAX - 1)),
+        (
+            "devrec_sync_lww",
+            StateItem::SyncLww(SyncLww { kind: 4, key: pat::<32>(0x40).to_vec(), counter: 99, device_id: pat(0x4B), tombstone_until_ms: Some(1_770_000_000_009) }),
+        ),
+        ("devrec_sync_tombstone", StateItem::SyncTombstone { account_id: pat(0x4C), until_ms: 1_770_000_000_010 }),
+        ("devrec_device_label", StateItem::DeviceLabel { device_id: pat(0x4D), label: UserText(b"work laptop".to_vec()), last_seen_ms: Some(1_770_000_000_011) }),
+        ("devrec_end", StateItem::End { count: 41, hash: pat(0x4E) }),
+        ("devrec_padding", StateItem::Padding(17)),
+    ]
+}
+
+fn histories() -> Vec<(&'static str, HistoryItem)> {
+    let head = MessageHead {
+        conv_id: pat(0x60),
+        message_id: pat(0x61),
+        sender_account: pat(0x40),
+        sender_device: pat(0x62),
+        sent_ms: 1_770_000_000_012,
+        received_ms: 1_770_000_000_013,
+        content_type: 1,
+        state: 2,
+        delivery: 3,
+        edited: true,
+        deleted: false,
+        read_ms: Some(1_770_000_000_014),
+        expires_ms: None,
+        graph_pos: 12,
+        body_len: 11,
+        body: UserText(b"hello there".to_vec()),
+    };
+    vec![
+        ("devrec_h_conversation", HistoryItem::Conversation { conv_id: pat(0x60), kind: 1, peer: pat(0x40), disappearing_s: 0 }),
+        ("devrec_h_message", HistoryItem::Message(head.clone())),
+        ("devrec_h_message_split", HistoryItem::Message(MessageHead { body_len: 65_535, body: UserText(b"first piece".to_vec()), ..head })),
+        ("devrec_h_message_more", HistoryItem::MessageMore { conv_id: pat(0x60), message_id: pat(0x61), offset: 11, data: UserText(b"rest".to_vec()) }),
+        ("devrec_h_reaction", HistoryItem::Reaction { conv_id: pat(0x60), target: pat(0x61), account: pat(0x40), add: true, graph_pos: 13, emoji: UserText("👍".as_bytes().to_vec()) }),
+        ("devrec_h_parent_edge", HistoryItem::ParentEdge { conv_id: pat(0x60), message_id: pat(0x63), parent_id: pat(0x61) }),
+    ]
+}
+
+/// A record's bytes in the stream framing: `kind ‖ ver ‖ len ‖ body`.
+fn framed(r: &Record) -> Vec<u8> {
+    let mut v = vec![r.kind, 1];
+    v.extend_from_slice(&(r.body.len() as u32).to_be_bytes());
+    v.extend_from_slice(&r.body);
+    v
+}
+
+fn rec(kind: u8, body: Vec<u8>) -> Record {
+    Record { kind, body: Zeroizing::new(body) }
+}
+
+fn state_err(kind: u8, body: &[u8]) -> ErrorKind {
+    StateItem::from_record(&rec(kind, body.to_vec())).unwrap_err().kind
+}
+
+fn hist_err(kind: u8, body: &[u8]) -> ErrorKind {
+    HistoryItem::from_record(&rec(kind, body.to_vec())).unwrap_err().kind
+}
+
+#[test]
+fn state_golden_and_round_trips() {
+    let all = states();
+    let kinds: std::collections::BTreeSet<u8> = all.iter().map(|(_, s)| s.kind()).collect();
+    let mut want: std::collections::BTreeSet<u8> = (state_kind::ROOT_SEED..=state_kind::END).collect();
+    want.insert(state_kind::PADDING);
+    assert_eq!(kinds, want, "every state kind has a vector");
+    for (name, item) in all {
+        let r = item.to_record().unwrap();
+        assert_eq!(r.kind, item.kind());
+        assert_eq!(r.body.len(), item.body_len(), "{name}: the buffer is sized once");
+        golden(name, &framed(&r));
+        let back = StateItem::from_record(&r).unwrap();
+        assert_eq!(back.to_record().unwrap().body.to_vec(), r.body.to_vec(), "{name}");
+        let mut t = r.body.to_vec();
+        t.push(0);
+        if r.kind != state_kind::PADDING {
+            assert!(StateItem::from_record(&rec(r.kind, t)).is_err(), "{name}: trailing byte");
+        }
+        if r.kind != state_kind::PADDING && r.kind != state_kind::OWN_MANIFEST && r.kind != state_kind::CONTACT_MANIFEST {
+            assert!(StateItem::from_record(&rec(r.kind, r.body[..r.body.len() - 1].to_vec())).is_err(), "{name}: truncated");
+        }
+    }
+    // fixed sizes
+    let len = |s: StateItem| s.to_record().unwrap().body.len();
+    assert_eq!(len(StateItem::Contact(contact(true))), CONTACT_ROW_LEN);
+    assert_eq!(CONTACT_ROW_LEN, 251);
+    assert_eq!(len(StateItem::Invite(invite(true))), INVITE_ROW_LEN);
+    assert_eq!(INVITE_ROW_LEN, 169);
+    assert_eq!(len(StateItem::OwnAks(OwnAks { listen_until_epoch: None, set: aks(1) })), 8 + ADDRESS_KEY_SET_LEN);
+    assert_eq!(len(StateItem::Setting(Setting::DisplayName(UserText::default()))), 66);
+    // contacts and invites of different content have one size
+    assert_eq!(len(StateItem::Contact(contact(false))), CONTACT_ROW_LEN);
+    assert_eq!(len(StateItem::Invite(invite(false))), INVITE_ROW_LEN);
+}
+
+#[test]
+fn history_golden_and_round_trips() {
+    let all = histories();
+    let kinds: std::collections::BTreeSet<u8> = all.iter().map(|(_, h)| h.kind()).collect();
+    assert_eq!(kinds, (history_kind::CONVERSATION..=history_kind::PARENT_EDGE).collect());
+    for (name, item) in all {
+        let r = item.to_record().unwrap();
+        assert_eq!(r.body.len(), item.body_len(), "{name}: the buffer is sized once");
+        golden(name, &framed(&r));
+        assert_eq!(HistoryItem::from_record(&r).unwrap(), item, "{name}");
+        let mut t = r.body.to_vec();
+        t.push(0);
+        let trailing = HistoryItem::from_record(&rec(r.kind, t));
+        // a message or a body piece takes any further bytes as body, up to `body_len`
+        match item {
+            HistoryItem::Message(ref m) if m.body.len() < m.body_len as usize => assert!(trailing.is_ok()),
+            HistoryItem::MessageMore { .. } => assert!(trailing.is_ok()),
+            _ => assert!(trailing.is_err(), "{name}: trailing byte"),
+        }
+    }
+    assert_eq!(MESSAGE_HEAD_LEN, 120);
+}
+
+#[test]
+fn state_rejections() {
+    let body = |s: StateItem| s.to_record().unwrap().body.to_vec();
+    // unknown kinds
+    assert_eq!(state_err(0, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
+    assert_eq!(state_err(22, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
+    // contact: unknown flag, padding past the name, zeroed fields that must be zero, a zero secret
+    let c = body(StateItem::Contact(contact(false)));
+    let flag_at = 32 + 65 + 65;
+    let mut v = c.clone();
+    v[flag_at] = 0x10;
+    assert_eq!(state_err(state_kind::CONTACT, &v), ErrorKind::ReservedNonZero);
+    let mut v = c.clone();
+    v[32 + 1 + 3] = 1;
+    assert_eq!(state_err(state_kind::CONTACT, &v), ErrorKind::PaddingNonZero);
+    let mut v = c.clone();
+    v[32] = 65;
+    assert_eq!(state_err(state_kind::CONTACT, &v), ErrorKind::OutOfRange(Field::Name));
+    for off in [flag_at + 1, flag_at + 1 + 8 + 16 + 16, CONTACT_ROW_LEN - 1] {
+        let mut v = c.clone();
+        v[off] = 1;
+        assert_eq!(state_err(state_kind::CONTACT, &v), ErrorKind::PaddingNonZero, "{off}");
+    }
+    let mut v = body(StateItem::Contact(contact(true)));
+    v[CONTACT_ROW_LEN - 32..].fill(0);
+    assert_eq!(state_err(state_kind::CONTACT, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    let mut v = body(StateItem::Contact(contact(true)));
+    v[flag_at + 1..flag_at + 9].fill(0);
+    assert_eq!(state_err(state_kind::CONTACT, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    // invite: kind, an access key on a single-use invite, state, a zero creator
+    let i = body(StateItem::Invite(invite(true)));
+    let mut v = i.clone();
+    v[8] = 3;
+    assert_eq!(state_err(state_kind::INVITE, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    let mut v = i.clone();
+    v[8] = 1;
+    assert_eq!(state_err(state_kind::INVITE, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    let mut v = i.clone();
+    v[8 + 1 + 32] = 2;
+    assert_eq!(state_err(state_kind::INVITE, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    let mut v = body(StateItem::Invite(invite(false)));
+    v[8 + 1 + 32 + 1] = 1;
+    assert_eq!(state_err(state_kind::INVITE, &v), ErrorKind::PaddingNonZero);
+    let state_at = INVITE_ROW_LEN - 16 - 2;
+    for s in [0u8, 5] {
+        let mut v = i.clone();
+        v[state_at] = s;
+        assert_eq!(state_err(state_kind::INVITE, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    }
+    let mut v = i.clone();
+    v[INVITE_ROW_LEN - 16..].fill(0);
+    assert_eq!(state_err(state_kind::INVITE, &v), ErrorKind::OutOfRange(Field::Device));
+    assert!(StateItem::Invite(InviteRow { access_key: Some(sk(1)), ..invite(false) }).to_record().is_err());
+    assert!(StateItem::Invite(InviteRow { label: UserText(vec![b'x'; INVITE_LABEL_MAX + 1]), ..invite(false) }).to_record().is_err());
+    // block source, setting ids and booleans
+    for s in [0u8, 4] {
+        let mut v = body(StateItem::Block { account_id: pat(1), blocked_ms: 1, source: 1 });
+        v[40] = s;
+        assert_eq!(state_err(state_kind::BLOCK, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    }
+    assert_eq!(state_err(state_kind::SETTING, &[0, 1]), ErrorKind::OutOfRange(Field::DevlinkValue));
+    assert_eq!(state_err(state_kind::SETTING, &[5, 1]), ErrorKind::OutOfRange(Field::DevlinkValue));
+    assert_eq!(state_err(state_kind::SETTING, &[1, 2]), ErrorKind::OutOfRange(Field::DevlinkValue));
+    assert_eq!(state_err(state_kind::SETTING, &[3, 0, 0, 0]), ErrorKind::Truncated);
+    // mailbox slots and states
+    let m = body(StateItem::MailboxOwn(MailboxOwn { slot: 0, account_id: pat(1), key: sk(2), state: 1, asked_ms: 3, listen_until_epoch: None }));
+    let mut v = m.clone();
+    v[0] = 5;
+    assert_eq!(state_err(state_kind::MAILBOX_OWN, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    let mut v = m.clone();
+    v[65] = 4;
+    assert_eq!(state_err(state_kind::MAILBOX_OWN, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    let d = body(StateItem::MailboxDuty(MailboxDuty { owner: pat(1), key: sk(2), slot: 0, accepted_ms: 3, last_owner_seen_ms: 4, state: 1 }));
+    let mut v = d.clone();
+    v[64] = 5;
+    assert_eq!(state_err(state_kind::MAILBOX_DUTY, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    let mut v = d.clone();
+    v[d.len() - 1] = 3;
+    assert_eq!(state_err(state_kind::MAILBOX_DUTY, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    // the sync clock and counters stay below 2^63; keys are 1..=32 bytes
+    assert_eq!(state_err(state_kind::SYNC_CLOCK, &SYNC_COUNTER_MAX.to_be_bytes()), ErrorKind::OutOfRange(Field::DevlinkValue));
+    assert!(StateItem::SyncClock(SYNC_COUNTER_MAX).to_record().is_err());
+    let lww = SyncLww { kind: 1, key: vec![7], counter: 1, device_id: pat(1), tombstone_until_ms: None };
+    let l = body(StateItem::SyncLww(lww.clone()));
+    for n in [0u8, 33] {
+        let mut v = l.clone();
+        v[1] = n;
+        assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "{n}");
+    }
+    let mut v = l.clone();
+    v[3..11].copy_from_slice(&SYNC_COUNTER_MAX.to_be_bytes());
+    assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    let mut v = l.clone();
+    v[11..27].fill(0);
+    assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::Device));
+    assert!(StateItem::SyncLww(SyncLww { key: vec![], ..lww.clone() }).to_record().is_err());
+    assert!(StateItem::SyncLww(SyncLww { key: vec![0; 33], ..lww }).to_record().is_err());
+    // labels, padding, the AKS inside and the conversation id
+    assert!(StateItem::DeviceLabel { device_id: pat(1), label: UserText(vec![b'x'; DEVICE_LABEL_MAX + 1]), last_seen_ms: None }.to_record().is_err());
+    assert_eq!(state_err(state_kind::DEVICE_LABEL, &[0; 16 + 33 + 8]), ErrorKind::OutOfRange(Field::Device));
+    assert_eq!(state_err(state_kind::PADDING, &[0, 0, 1]), ErrorKind::PaddingNonZero);
+    let mut v = body(StateItem::OwnAks(OwnAks { listen_until_epoch: None, set: aks(1) }));
+    v[8..16].fill(0);
+    assert!(StateItem::from_record(&rec(state_kind::OWN_AKS, v)).is_err());
+    assert_eq!(state_err(state_kind::CONVERSATION_SETTING, &[0; 52]), ErrorKind::OutOfRange(Field::DevlinkValue));
+}
+
+#[test]
+fn history_rejections() {
+    let body = |h: HistoryItem| h.to_record().unwrap().body.to_vec();
+    assert_eq!(hist_err(0, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
+    assert_eq!(hist_err(6, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
+    // conversation: zero id, unknown kind
+    let c = body(HistoryItem::Conversation { conv_id: pat(1), kind: 1, peer: pat(2), disappearing_s: 0 });
+    let mut v = c.clone();
+    v[..16].fill(0);
+    assert_eq!(hist_err(history_kind::CONVERSATION, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    let mut v = c;
+    v[16] = 2;
+    assert_eq!(hist_err(history_kind::CONVERSATION, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    // message: delivery, flags, a body longer than body_len
+    let all = histories();
+    let HistoryItem::Message(head) = &all[1].1 else { unreachable!() };
+    let m = body(HistoryItem::Message(head.clone()));
+    let mut v = m.clone();
+    v[16 + 8 + 32 + 16 + 16 + 2] = 4;
+    assert_eq!(hist_err(history_kind::MESSAGE, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    let mut v = m.clone();
+    v[16 + 8 + 32 + 16 + 16 + 3] = 4;
+    assert_eq!(hist_err(history_kind::MESSAGE, &v), ErrorKind::ReservedNonZero);
+    let mut v = m.clone();
+    v.push(b'!');
+    assert_eq!(hist_err(history_kind::MESSAGE, &v), ErrorKind::OutOfRange(Field::DevlinkLen));
+    assert!(HistoryItem::Message(MessageHead { body_len: 2, ..head.clone() }).to_record().is_err());
+    assert_eq!(hist_err(history_kind::MESSAGE, &m[..MESSAGE_HEAD_LEN - 1]), ErrorKind::Truncated);
+    // a body piece is not empty
+    assert_eq!(hist_err(history_kind::MESSAGE_MORE, &[1; 28]), ErrorKind::Truncated);
+    assert!(HistoryItem::MessageMore { conv_id: pat(1), message_id: pat(2), offset: 0, data: UserText::default() }.to_record().is_err());
+    // reaction: op, empty emoji
+    let r = body(HistoryItem::Reaction { conv_id: pat(1), target: pat(2), account: pat(3), add: false, graph_pos: 4, emoji: UserText(vec![b'x']) });
+    let mut v = r.clone();
+    v[56] = 3;
+    assert_eq!(hist_err(history_kind::REACTION, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    let mut v = r[..65].to_vec();
+    v.push(0);
+    assert_eq!(hist_err(history_kind::REACTION, &v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    assert!(HistoryItem::Reaction { conv_id: pat(1), target: pat(2), account: pat(3), add: true, graph_pos: 4, emoji: UserText::default() }.to_record().is_err());
+}
+
+#[test]
+fn secrets_are_not_printed() {
+    let items = [
+        StateItem::RootSeed(sk(0xAB)),
+        StateItem::Contact(ContactRow { reintro_secret: Some(sk(0xAB)), ..contact(true) }),
+        StateItem::Invite(InviteRow { seed: sk(0xAB), access_key: Some(sk(0xAB)), ..invite(true) }),
+        StateItem::InvitePrekey { invite_tag: pat(1), prekey_id: 1, created_s: 1, seed: sk(0xAB), superseded_ms: None, delete_after_ms: None },
+        StateItem::MailboxOwn(MailboxOwn { slot: 0, account_id: pat(1), key: sk(0xAB), state: 1, asked_ms: 1, listen_until_epoch: None }),
+        StateItem::MailboxDuty(MailboxDuty { owner: pat(1), key: sk(0xAB), slot: 0, accepted_ms: 1, last_owner_seen_ms: 1, state: 1 }),
+    ];
+    let secret = pat::<32>(0xAB);
+    let shown = format!("{:?}", secret);
+    for it in items {
+        let dbg = format!("{it:?}");
+        assert!(!dbg.contains(&shown[1..40]), "{dbg}");
+    }
+}
+
+#[test]
+fn user_text_is_not_printed() {
+    let c = ContactRow { display_name: UserText(b"Beatrice".to_vec()), nickname: UserText(b"Bee".to_vec()), ..contact(true) };
+    let i = InviteRow { label: UserText(b"conference".to_vec()), ..invite(true) };
+    let items: Vec<String> = vec![
+        format!("{:?}", StateItem::Contact(c)),
+        format!("{:?}", StateItem::Invite(i)),
+        format!("{:?}", StateItem::Setting(Setting::DisplayName(UserText(b"Beatrice".to_vec())))),
+        format!("{:?}", StateItem::DeviceLabel { device_id: pat(1), label: UserText(b"conference".to_vec()), last_seen_ms: None }),
+        format!("{:?}", histories()),
+    ];
+    for dbg in items {
+        for word in ["Beatrice", "Bee", "conference", "hello", "piece", "rest", "66, 101"] {
+            assert!(!dbg.contains(word), "{word} in {dbg}");
+        }
+    }
+}

@@ -74,7 +74,7 @@ E's user starts a link (`Command::LinkDevice`, §8). E draws an ephemeral X-Wing
 | 38 | var | hints | each `family (1: 4 or 6) ‖ addr (4 or 16) ‖ port (2)` |
 
 - Text form: `hushpeer-link:` followed by base64url without padding. Parsing rejects an unknown `ver`, a count out of range, a family other than 4 or 6, a zero port, a hint that is not a LAN address (below), an IPv4 hint after an IPv6 one, a hint given twice, and trailing bytes.
-- Hints are E's LAN link addresses (private and link-local addresses only; a public address is never put in a code, *provisional, for orch*). At most 4: IPv4 first, then IPv6.
+- Hints are E's local link addresses: IPv4 10/8, 172.16/12, 192.168/16, 169.254/16 and loopback 127/8; IPv6 fc00::/7 and loopback ::1. A public or CGNAT address is never put in a code. IPv6 link-local (fe80::/10) is not used: a hint carries no scope id, and such an address may be built from the interface's MAC address. Loopback lets two nodes on one machine (the simulator, tests) link; a loopback dial stays on N's machine. *Provisional, for orch.* At most 4: IPv4 first, then IPv6.
 - One code is good for **one** link session (§2.4). It expires after `LINK_CODE_LIFETIME`. E keeps `sk_E` in memory only, in a zeroizing type, and wipes it when the code ends.
 
 ### 2.2 Connection
@@ -137,7 +137,7 @@ After both confirmations:
    6. invites: every open invite with its seed, kind, options, state, label and its prekey seeds;
    7. settings (§8.3);
    8. mailboxes: the account's own mailbox assignments (§5.3) and the owners the account serves (§5.4), with their keys;
-   9. the sync clock (§4.2) and the own device labels (§2.8);
+   9. the sync state (§4.2: the clock, the newest op per key, contact tombstones) and the own device labels (§2.8);
    10. `End { count, hash }`: the number of records and a BLAKE3 hash over all of them.
 
    The stream is padded with `Padding` records so that its total length is a multiple of 64 KiB (a LAN observer sees the size in steps of 64 KiB, not the contact count). *Provisional, for orch.*
@@ -453,7 +453,50 @@ Names and labels are bytes, as display names in M1a: the receiver normalises the
 
 ### 7.3 `StateRecord` and `HistoryRecord`
 
-`kind (1) ‖ ver (1) = 0x01 ‖ len (4) ‖ body`, several to a `StateRecords` or `HistoryRecords` message. State kinds as §2.5 step 3, in stream order: `1` root seed, `2` own devices (manifest, prekey records), `3` own address key sets, `4` contact, `5` blocklist, `6` invite, `7` settings, `8` mailboxes, `9` sync clock and labels, `10` `End`; and `Padding` (`0xFF`: a body of zero bytes, any length, so the stream reaches a multiple of `DEVLINK_STATE_PAD_STEP`). A kind may repeat: a contact with its manifest and prekey records takes several records (its row first). History kinds: `1` conversation, `2` message, `3` reaction, `4` parent edge; no padding. The `hp-wire` framing checks the kind, `ver`, `len` and zero padding; the kind bodies (step 2b) are checked by the code that stores them, which aborts with `BadRecord`. The bodies reuse the existing encodings where they exist (manifest bytes, prekey record bytes, `AddressKeySet` payload, invite fields) and add only framing. History kinds: conversation, message, reaction, parent edge.
+**Framing.** `kind (1) ‖ ver (1) = 0x01 ‖ len (4) ‖ body`, several to a `StateRecords` or `HistoryRecords` message (`count (2, ≥ 1)`). `hp-wire::devlink` checks the kind, `ver`, `len` and the zeros of `Padding`; `hp-wire::devrecord` (`StateItem`, `HistoryItem`) checks each kind's body. A body that fails either aborts the session with `BadRecord`. Bodies reuse the existing encodings (manifest, prekey record, `AddressKeySet` payload) and add only fields. Integers are big-endian. A time or epoch of `0` means "none". Names and labels are bytes, `len (1) ‖ bytes`, zero padded to a fixed size (the receiver normalises them, M1a §9), so a record's size does not show their lengths. Every padding or unused field must be zero. Every buffer that holds a record is sized once and wiped when dropped. `Debug` prints no secret and nothing the user typed (only lengths).
+
+**Stream order** (§2.5 step 3), checked by the receiver (`hp-identity`), not by `hp-wire`: kinds come in the order of the table, except that a contact's records (`5`–`8`) and an invite's (`10`–`11`) come together, the row first. `Padding` comes just before `End`; `End` is last, and its hash covers the encoding (`kind ‖ ver ‖ len ‖ body`) of every record before it, padding included.
+
+**State kinds:**
+
+| kind | name | body | size |
+|---|---|---|---|
+| 1 | `RootSeed` | `root_seed (32)` | 32 |
+| 2 | `OwnManifest` | the new manifest, as signed | manifest |
+| 3 | `OwnPrekey` | one own device's prekey record | 6 860 |
+| 4 | `OwnAks` | `listen_until_epoch (8; 0 = current set) ‖ AddressKeySet (278)` | 286 |
+| 5 | `Contact` | `account_id (32) ‖ name (1 + 64) ‖ nickname (1 + 64; empty = none) ‖ flags (1: bit 0 verified, 1 provisional, 2 origin invite, 3 reintroduce secret; others zero) ‖ provisional_until_ms (8) ‖ claimed_device_id (16) ‖ claimed_dik_hash (16) ‖ origin_invite_tag (8) ‖ added_ms (8) ‖ reintro_secret (32)`; a field whose flag is off is all zero; `provisional_until_ms` and `reintro_secret` are not zero when their flag is on | 251 |
+| 6 | `ContactManifest` | the contact's stored manifest | manifest |
+| 7 | `ContactPrekey` | `account_id (32) ‖ prekey record (6 860)` | 6 892 |
+| 8 | `ContactAks` | `account_id (32) ‖ AddressKeySet (278)`; the newest two per contact | 310 |
+| 9 | `Block` | `account_id (32) ‖ blocked_ms (8) ‖ source (1: 1 contact, 2 group member, 3 request)` | 41 |
+| 10 | `Invite` | `invite_tag (8) ‖ kind (1: 1 single-use, 2 reusable) ‖ seed (32) ‖ has_access (1) ‖ access_key (32; zero if none; reusable only) ‖ label (1 + 64) ‖ created_ms (8) ‖ expiry_min (4; 0 = none) ‖ state (1: 1 open, 2 used, 3 expired, 4 revoked) ‖ min_work (1) ‖ creator_device_id (16, not zero)`. The sealed bundle is not sent: N builds its own. The creator answers a single-use invite (§4.2). | 169 |
+| 11 | `InvitePrekey` | `invite_tag (8) ‖ prekey_id (4) ‖ created_s (8) ‖ seed (32) ‖ superseded_ms (8) ‖ delete_after_ms (8)`; N derives the public key from the seed | 68 |
+| 12 | `Setting` | `id (1) ‖ value`: `1` read receipts (1: 0 or 1), `2` link previews (1: 0 or 1), `3` default disappearing time (4, seconds; 0 = off), `4` display name (1 + 64) | 2–66 |
+| 13 | `ConversationSetting` | `conv_id (16, not zero) ‖ peer (32) ‖ disappearing_s (4; 0 = off)` | 52 |
+| 14 | `MailboxOwn` | `slot (1, 0..=4) ‖ account_id (32) ‖ key (32) ‖ state (1: 1 asked, 2 active, 3 released) ‖ asked_ms (8) ‖ listen_until_epoch (8)` | 82 |
+| 15 | `MailboxExclude` | `account_id (32)` | 32 |
+| 16 | `MailboxDuty` | `owner (32) ‖ key (32) ‖ slot (1, 0..=4) ‖ accepted_ms (8) ‖ last_owner_seen_ms (8) ‖ state (1: 1 serving, 2 released)` | 82 |
+| 17 | `SyncClock` | `counter (8)`, below `SYNC_COUNTER_MAX` | 8 |
+| 18 | `SyncLww` | `kind (1) ‖ key_len (1, 1..=32) ‖ key ‖ counter (8, below SYNC_COUNTER_MAX) ‖ device_id (16, not zero) ‖ tombstone_until_ms (8)` | 35–66 |
+| 19 | `SyncTombstone` | `account_id (32) ‖ until_ms (8)`: a removed contact | 40 |
+| 20 | `DeviceLabel` | `device_id (16, not zero) ‖ label (1 + 32) ‖ last_seen_ms (8)` | 57 |
+| 21 | `End` | `count (4) ‖ hash (32)` | 36 |
+| 0xFF | `Padding` | zero bytes, any length, so the stream reaches a multiple of `DEVLINK_STATE_PAD_STEP` | any |
+
+`Contact` carries `reintro_secret` because migration 8 stores it per contact (§6.3). `INVITE_LABEL_MAX` (64) is new: M1a stores an invite's label as free text, so a longer label is cut to 64 bytes at a character boundary before it is sent (*provisional, for orch*).
+
+**History kinds** (§2.7; no padding):
+
+| kind | name | body | size |
+|---|---|---|---|
+| 1 | `Conversation` | `conv_id (16, not zero) ‖ kind (1: 1 one-to-one) ‖ peer (32) ‖ disappearing_s (4)` | 53 |
+| 2 | `Message` | `conv_id (16, not zero) ‖ message_id (8) ‖ sender_account (32) ‖ sender_device (16) ‖ sent_ms (8) ‖ received_ms (8) ‖ content_type (1) ‖ state (1) ‖ delivery (1, 0..=3) ‖ flags (1: bit 0 edited, 1 deleted) ‖ read_ms (8) ‖ expires_ms (8) ‖ graph_pos (8) ‖ body_len (4) ‖ body`, the first `≤ body_len` bytes of the body | 120 + body |
+| 3 | `MessageMore` | `conv_id (16) ‖ message_id (8) ‖ offset (4) ‖ data (≥ 1)`: more of a body longer than one `Sealed` holds (a body is up to 64 KiB, a `Sealed` 60 KiB) | 28 + data |
+| 4 | `Reaction` | `conv_id (16, not zero) ‖ target (8) ‖ account (32) ‖ op (1: 1 add, 2 remove) ‖ graph_pos (8) ‖ emoji_len (1, ≥ 1) ‖ emoji` | 66 + emoji |
+| 5 | `ParentEdge` | `conv_id (16, not zero) ‖ message_id (8) ‖ parent_id (8)` | 32 |
+
+The receiver checks that each message's `MessageMore` pieces follow it, in order, with no gap, and end at `body_len`. Messages whose `expires_ms` has passed are not sent.
 
 ### 7.4 New content types (M1b §9.2) and objects
 
@@ -492,6 +535,8 @@ None of the HLD §17 constants changes. New ones, all *provisional*; the owner d
 | `MBOX_HANDOVER_SKIP` | 4 bundles (ordering only; never adds waiting) | implementation (Q5 rules) |
 | `MBOX_EXPIRY_JITTER` | 6 h | implementation (Q5 rules) |
 | `DEVICE_LABEL_MAX` | 32 B | implementation |
+| `INVITE_LABEL_MAX` | 64 B (an invite's label in a state record) | implementation |
+| `REACTION_EMOJI_MAX` | 255 B (a reaction in a history record) | implementation |
 | `LINK_OFFER_TIMEOUT` | 20 s (§2.6; was named `LINK_DIAL_TIMEOUT`) | implementation |
 | `LINK_DIGIT_TRIES` | 3 | implementation |
 | `HISTORY_TXN_RECORDS` | 500 | implementation |
