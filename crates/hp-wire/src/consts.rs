@@ -426,6 +426,9 @@ pub const DISPLAY_NAME_MAX: usize = 64;
 pub const SUITE_V2: u8 = 0x02;
 /// Format version of every key-carrying object in M0.
 pub const OBJECT_FMT_V1: u8 = 0x01;
+/// Format version of `AddressKeySet` since M5a Q9 added `beacon_pub` (278 → 310 B; M5a §7.4,
+/// V11). Format 1 (278 B) is refused; it was never released.
+pub const AKS_FMT_V2: u8 = 0x02;
 /// `ver` of the link frame (spec §6.1).
 pub const FRAME_VER: u8 = 0x01;
 /// `ver` of the bundle (spec §6.2).

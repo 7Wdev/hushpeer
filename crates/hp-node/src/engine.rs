@@ -3012,11 +3012,11 @@ impl Live {
                 return false;
             }
         };
-        if let Ok(mut b) = rot.aks.encode() {
+        // `b` is wiped on drop; each send takes its own copy into the session, as before
+        if let Ok(b) = rot.aks.encode() {
             for acc in &rot.notify {
-                self.send_obj(acc, ctype::ADDRESS_KEY_SET, b.clone(), now, rng);
+                self.send_obj(acc, ctype::ADDRESS_KEY_SET, b.to_vec(), now, rng);
             }
-            zeroize::Zeroize::zeroize(&mut b);
         }
         let own = TagSource { tag_key: SecretBytes::from_array(*rot.aks.tag_key.expose_secret()), device_id: self.account.device.device_id };
         let outs = self.router.step(RIn::SetSources { own, duties: Vec::new() }, now, rng);
@@ -3083,7 +3083,7 @@ impl Live {
         if let Ok(aks) = account::own_aks(&self.store, &self.account)
             && let Ok(b) = aks.encode()
         {
-            self.send_obj(peer, ctype::ADDRESS_KEY_SET, b, now, rng);
+            self.send_obj(peer, ctype::ADDRESS_KEY_SET, b.to_vec(), now, rng);
         }
     }
 

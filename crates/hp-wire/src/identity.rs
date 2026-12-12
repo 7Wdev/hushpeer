@@ -6,7 +6,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::codec::{Reader, Writer};
 use crate::consts::{
-    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, AEAD_TAG_LEN, AIK_PUBLIC_KEY_LEN, CONTACT_REQUEST_HEADER_LEN, CONTACT_REQUEST_POSTAGE_OFFSET,
+    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, AKS_FMT_V2, AEAD_TAG_LEN, AIK_PUBLIC_KEY_LEN, CONTACT_REQUEST_HEADER_LEN, CONTACT_REQUEST_POSTAGE_OFFSET,
     CONTACT_REQUEST_WORK_NONCE_OFFSET, DEVICE_ID_LEN, DISPLAY_NAME_MAX, INTRO_TOKENS,
     INTRO_TOKEN_LEN, INVITE_BUNDLE_LEN, INVITE_BUNDLE_SEALED_LEN, INVITE_MBOX_EPOCHS, INVITE_MBOX_SLOTS,
     OBJECT_FMT_V1, OWN_ADDRESS_KEY_SET_LEN, REQUEST_BODY_LEN, REQUEST_WORK_BASE, REQUEST_WORK_MAX, SETUP_MAX_LEN, SUITE_V2, TAG_LEN,
@@ -485,7 +485,8 @@ impl AddressKeySet {
     /// Offset of `beacon_pub` in the encoding.
     pub const BEACON_PUB_OFFSET: usize = ADDRESS_KEY_SET_LEN - 2 - 32;
 
-    pub fn encode(&self) -> Result<Vec<u8>> {
+    /// The 310-byte encoding. Secret: it holds every key of the set.
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         if self.aks_version == 0 {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::AksVersion), 2));
         }
@@ -495,9 +496,10 @@ impl AddressKeySet {
         if self.beacon_pub == [0u8; 32] {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::BeaconPub), Self::BEACON_PUB_OFFSET));
         }
-        let mut out = vec![0u8; ADDRESS_KEY_SET_LEN];
+        let mut out = Zeroizing::new(vec![0u8; ADDRESS_KEY_SET_LEN]);
         let mut w = Writer::new(&mut out);
-        write_header(&mut w)?;
+        w.u8(SUITE_V2)?;
+        w.u8(AKS_FMT_V2)?;
         w.u64(self.aks_version)?;
         w.u64(self.effective_epoch)?;
         w.bytes(self.tag_key.expose_secret())?;
@@ -520,7 +522,12 @@ impl AddressKeySet {
 
     pub fn decode(input: &[u8]) -> Result<Self> {
         let mut r = Reader::new(input);
-        header(&mut r)?;
+        if r.u8()? != SUITE_V2 {
+            return Err(WireError::new(ErrorKind::UnknownSuite, 0));
+        }
+        if r.u8()? != AKS_FMT_V2 {
+            return Err(WireError::new(ErrorKind::UnknownFormat, 1));
+        }
         let v_at = r.offset();
         let aks_version = r.u64()?;
         if aks_version == 0 {
@@ -579,12 +586,13 @@ pub struct OwnAddressKeySet {
 }
 
 impl OwnAddressKeySet {
-    pub fn encode(&self) -> Result<Vec<u8>> {
+    /// The 342-byte encoding. Secret.
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         if self.beacon_seed.expose_secret() == &[0u8; 32] {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::BeaconSeed), ADDRESS_KEY_SET_LEN));
         }
-        let mut out = Vec::with_capacity(OWN_ADDRESS_KEY_SET_LEN);
-        out.extend_from_slice(&Zeroizing::new(self.set.encode()?));
+        let mut out = Zeroizing::new(Vec::with_capacity(OWN_ADDRESS_KEY_SET_LEN));
+        out.extend_from_slice(&self.set.encode()?);
         out.extend_from_slice(self.beacon_seed.expose_secret());
         Ok(out)
     }

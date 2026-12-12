@@ -245,7 +245,8 @@ pub fn contents(store: &Store, account: &Account) -> Result<Backup> {
     };
     let blocked = ids("SELECT account_id FROM blocklist ORDER BY blocked_ms DESC")?;
     let contacts = ids("SELECT account_id FROM contact WHERE provisional = 0 ORDER BY added_ms")?;
-    let own_aks = crate::account::own_aks_full(store, account)?.encode()?;
+    // moved out whole, so no unwiped copy is left; `Backup` wipes it on drop
+    let own_aks = core::mem::take(&mut *crate::account::own_aks_full(store, account)?.encode()?);
     Ok(Backup { blocked, own_aks, contacts })
 }
 

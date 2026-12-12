@@ -118,14 +118,15 @@ fn golden_aks_and_vault() {
         assert_eq!(v.len(), 310);
         assert_eq!(v.len(), ADDRESS_KEY_SET_LEN);
         assert_eq!(v[AddressKeySet::BEACON_PUB_OFFSET..AddressKeySet::BEACON_PUB_OFFSET + 32], pat::<32>(23));
-        assert_eq!(AddressKeySet::decode(&v).unwrap().encode().unwrap(), v);
+        assert_eq!(AddressKeySet::decode(&v).unwrap().encode().unwrap().to_vec(), v);
+        assert_eq!(v[..2], [SUITE_V2, AKS_FMT_V2]);
     }
     let o = own_aks(2, true);
     let v = golden("own_address_key_set", &o.encode().unwrap());
     assert_eq!(v.len(), 342);
     assert_eq!(v.len(), OWN_ADDRESS_KEY_SET_LEN);
     assert_eq!(v[..ADDRESS_KEY_SET_LEN], o.set.encode().unwrap()[..]);
-    assert_eq!(OwnAddressKeySet::decode(&v).unwrap().encode().unwrap(), v);
+    assert_eq!(OwnAddressKeySet::decode(&v).unwrap().encode().unwrap().to_vec(), v);
     let blob = VaultBlob { kind: VaultKind::Passphrase, slot: VaultSlot::Account, salt: pat(50), nonce: pat(51), sealed: pat(52) };
     let v = golden("vault_blob", &blob.encode());
     assert_eq!(v.len(), 92);
@@ -163,8 +164,9 @@ fn common_rejections(good: &[u8], decode: &dyn Fn(&[u8]) -> Result<()>) {
         bad[0] = s;
         assert_eq!(kind(decode(&bad)), ErrorKind::UnknownSuite, "suite {s:#04x}");
     }
+    // another format (the address key set is format 2 since M5a; the rest are format 1)
     let mut bad = good.to_vec();
-    bad[1] = 2;
+    bad[1] = if good[1] == 2 { 1 } else { 2 };
     assert_eq!(kind(decode(&bad)), ErrorKind::UnknownFormat);
 }
 
@@ -272,6 +274,14 @@ fn rejects_aks_and_vault() {
     assert_eq!(kind(m(82, 0)), ErrorKind::PaddingNonZero); // intro key present without the flag
     assert_eq!(kind(m(115, 6)), ErrorKind::OutOfRange(Field::MailboxCount));
     assert_eq!(kind(m(116 + 2 * 32, 1)), ErrorKind::PaddingNonZero);
+    // format 1, the 278-byte set from before the beacon key, is refused, as is a format-1 byte
+    // on the new layout
+    let mut old = good[..278].to_vec();
+    old[1] = OBJECT_FMT_V1;
+    old[276..].fill(0);
+    assert_eq!(kind(AddressKeySet::decode(&old)), ErrorKind::UnknownFormat);
+    assert_eq!(kind(m(1, OBJECT_FMT_V1)), ErrorKind::UnknownFormat);
+    assert_eq!(kind(m(1, 3)), ErrorKind::UnknownFormat);
     assert_eq!(kind(m(308, 1)), ErrorKind::PaddingNonZero);
     assert_eq!(kind(m(309, 1)), ErrorKind::PaddingNonZero);
     let mut b = good.clone();
