@@ -238,7 +238,7 @@ fn reusable_requests_need_confirmation_and_revocation_ends_them() {
 
 /// Gives `a` and `b` a common contact `c` (same address key set on both sides).
 fn share_contact(a: &mut Node, b: &mut Node, c_id: [u8; 32], rng: &mut TestRng) {
-    let set = aks::generate(1, 1, true, 0, rng);
+    let set = aks::generate(1, 1, true, 0, rng).set;
     let enc = set.encode().unwrap();
     account::add_contact(&mut a.store, &c_id, "Carol", &hp_wire::AddressKeySet::decode(&enc).unwrap(), T0, rng).unwrap();
     account::add_contact(&mut b.store, &c_id, "Carol", &hp_wire::AddressKeySet::decode(&enc).unwrap(), T0, rng).unwrap();
@@ -458,7 +458,7 @@ fn flood_enters_protected_mode_and_raises_min_work() {
 fn same_name_label() {
     let mut inv = Node::new("names", 110);
     let mut rng = TestRng::seeded(111);
-    let set = aks::generate(1, 1, true, 0, &mut rng);
+    let set = aks::generate(1, 1, true, 0, &mut rng).set;
     account::add_contact(&mut inv.store, &[0x11; 32], "PayPal", &set, T0, &mut rng).unwrap();
     assert_eq!(account::same_name_as(&inv.store, "names", "PayPaI").unwrap(), Some(account::SameName::Contact([0x11; 32])));
     assert_eq!(account::same_name_as(&inv.store, "names", "na\u{200B}mes").unwrap(), Some(account::SameName::Own));
@@ -472,7 +472,7 @@ fn blocking_rotates_keys_once_per_hour_and_drops_requests() {
     let mut me = Node::new("block", 120);
     let mut rng = TestRng::seeded(121);
     for i in 1..=4u8 {
-        let set = aks::generate(1, 1, true, 0, &mut rng);
+        let set = aks::generate(1, 1, true, 0, &mut rng).set;
         account::add_contact(&mut me.store, &[i; 32], &format!("C{i}"), &set, T0, &mut rng).unwrap();
     }
     let before = account::own_aks(&me.store, &me.account).unwrap();
@@ -482,6 +482,14 @@ fn blocking_rotates_keys_once_per_hour_and_drops_requests() {
     assert_ne!(rot.aks.tag_key.expose_secret(), before.tag_key.expose_secret());
     assert_ne!(rot.aks.addr_key.expose_secret(), before.addr_key.expose_secret());
     assert_eq!(rot.notify, vec![[2; 32], [3; 32], [4; 32]], "one notice per remaining contact");
+    // the own row keeps its beacon_seed and gets a fresh beacon key (M5a §7.4); contacts see the
+    // public set only
+    let own = account::own_aks_full(&me.store, &me.account).unwrap();
+    assert!(aks::check_own(&own));
+    assert_eq!(own.set.beacon_pub, rot.aks.beacon_pub);
+    assert_ne!(rot.aks.beacon_pub, before.beacon_pub);
+    let pub_only = account::load_aks(&me.store, &me.account.account_id, rot.aks.aks_version).unwrap().unwrap();
+    assert_eq!(pub_only.encode().unwrap(), rot.aks.encode().unwrap());
     // two more blocks 10 and 20 minutes later: one rotation, at +1 h
     account::block(&mut me.store, &[2; 32], 1, T0 + 600_000).unwrap();
     assert!(account::rotation_tick(&mut me.store, &me.account, T0 + 600_000, &mut me.rng).unwrap().is_none());

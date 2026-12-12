@@ -35,7 +35,7 @@ pub use codec::{Reader, Writer};
 pub use endpoint::Endpoint;
 pub use error::{ErrorKind, Field, Result, WireError};
 pub use frame::{Frame, FrameSize};
-pub use identity::{AddressKeySet, ContactRequest, InviteBundle, InviteBundleSealed, MailboxRows, RequestBody, SecretKey32, VaultBlob, VaultFile, VaultKind, VaultSlot};
+pub use identity::{AddressKeySet, OwnAddressKeySet, ContactRequest, InviteBundle, InviteBundleSealed, MailboxRows, RequestBody, SecretKey32, VaultBlob, VaultFile, VaultKind, VaultSlot};
 pub use invite::{Hints, Invite, InviteKind, InviteSeed};
 pub use manifest::{DeviceEntry, Manifest, PrekeyRecord};
 pub use presence::{Anchor, NatClass, PresencePlain, PresenceSealed};

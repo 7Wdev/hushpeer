@@ -138,6 +138,19 @@ pub const IDENTITY_REINTRO_SECRET: Label = Label("hushpeer/v1/identity/reintro-s
 /// M5a §6.1 (provisional): the tag of piece `i` of a week's sealed backup v2,
 /// `keyed_hash(derive_key(label, root_seed), week_be4 ‖ u8(i))[..8]`, apart from the version 1 recovery tag.
 pub const IDENTITY_BACKUP_PIECE: Label = Label("hushpeer/v1/identity/backup-piece");
+/// M5a §6.3: the account beacon key `BK`, an Ed25519 key with seed `derive_key(label,
+/// beacon_seed)`.
+pub const IDENTITY_BEACON: Label = Label("hushpeer/v1/identity/beacon");
+/// M5a §6.3: the beacon's blinding factor, `h = H(label ‖ addr_key ‖ BK_pub ‖ epoch)`.
+pub const IDENTITY_BEACON_BLIND: Label = Label("hushpeer/v1/identity/beacon-blind");
+/// M5a §6.3: the beacon value's key, `derive_key(label, addr_key ‖ epoch_be8)`.
+pub const IDENTITY_BEACON_SEAL: Label = Label("hushpeer/v1/identity/beacon-seal");
+/// M5a §6.3: the manifest object's piece tags, `keyed_hash(derive_key(label, object_key),
+/// u8(i))[..8]`.
+pub const IDENTITY_MANIFEST_OBJECT: Label = Label("hushpeer/v1/identity/manifest-object");
+/// M5a §6.3: the live reintroduction handshake's key, `k_pair = derive_key(label,
+/// reintro_secret)`.
+pub const IDENTITY_REINTRO_LINK: Label = Label("hushpeer/v1/identity/reintro-link");
 
 /// Every Hushpeer label, for the uniqueness test.
 pub const ALL: &[Label] = &[
@@ -209,6 +222,11 @@ pub const ALL: &[Label] = &[
     IDENTITY_REINTRODUCE,
     IDENTITY_REINTRO_SECRET,
     IDENTITY_BACKUP_PIECE,
+    IDENTITY_BEACON,
+    IDENTITY_BEACON_BLIND,
+    IDENTITY_BEACON_SEAL,
+    IDENTITY_MANIFEST_OBJECT,
+    IDENTITY_REINTRO_LINK,
 ];
 
 /// Triple Ratchet constants (M1b §2.3; step-0 answer A2): raw HKDF/HMAC info, no length prefix.

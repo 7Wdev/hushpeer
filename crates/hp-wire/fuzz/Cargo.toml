@@ -279,3 +279,10 @@ path = "fuzz_targets/reintroduce.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "own_address_key_set"
+path = "fuzz_targets/own_address_key_set.rs"
+test = false
+doc = false
+bench = false

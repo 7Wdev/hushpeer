@@ -18,16 +18,16 @@ use zeroize::Zeroizing;
 
 use crate::codec::Reader;
 use crate::consts::{
-    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, BACKUP_PIECES_MAX, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX,
+    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, BACKUP_PIECES_MAX, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX,
     MAILBOX_QUOTA_PER_OWNER, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN, PREKEY_RECORD_LEN, SYNC_COUNTER_MAX, TAG_LEN,
 };
 use crate::devrecord::{
-    get_aks, get_invite_prekey, get_prekey, nonzero_id, put_aks, put_invite_prekey, read_padded, secret, write_padded, ContactRow,
+    get_aks, get_invite_prekey, get_own_aks, get_prekey, nonzero_id, put_aks, put_own_aks, put_invite_prekey, read_padded, secret, write_padded, ContactRow,
     InviteRow, MailboxDuty, MailboxOwn, Setting, UserText, CONTACT_ROW_LEN, INVITE_PREKEY_LEN, INVITE_ROW_LEN, MAILBOX_ROW_LEN,
 };
 use crate::backup::BackupPiece;
 use crate::error::{ErrorKind, Field, Result, WireError};
-use crate::identity::{AddressKeySet, SecretKey32};
+use crate::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use crate::manifest::{Manifest, PrekeyRecord};
 
 /// `ver` of a `SyncOp` and of the mailbox content bodies.
@@ -181,8 +181,8 @@ pub enum SyncBody {
     Block { account_id: [u8; ACCOUNT_ID_LEN], blocked_ms: u64, source: u8 },
     /// `undone counter (8) ‖ undone device_id (16) ‖ account_id (32)`: the `Block` op it undoes.
     Unblock { undoes: OpId, account_id: [u8; ACCOUNT_ID_LEN] },
-    /// The new own `AddressKeySet` (278).
-    AksUpdate(AddressKeySet),
+    /// The new own address key set with its `beacon_seed` (310 + 32).
+    AksUpdate(OwnAddressKeySet),
     /// `InviteRow` (169).
     InviteCreated(InviteRow),
     /// `InviteRow` (169).
@@ -247,7 +247,7 @@ impl SyncBody {
             Self::ContactRemoved { .. } => ACCOUNT_ID_LEN,
             Self::Block { .. } => ACCOUNT_ID_LEN + 8 + 1,
             Self::Unblock { .. } => 8 + DEVICE_ID_LEN + ACCOUNT_ID_LEN,
-            Self::AksUpdate(_) => ADDRESS_KEY_SET_LEN,
+            Self::AksUpdate(_) => OWN_ADDRESS_KEY_SET_LEN,
             Self::InviteCreated(_) | Self::InviteChanged(_) => INVITE_ROW_LEN,
             Self::InvitePrekey { .. } => INVITE_PREKEY_LEN,
             Self::InviteRevoked { .. } => TAG_LEN,
@@ -300,7 +300,7 @@ impl SyncBody {
                 undoes.put(v);
                 v.extend_from_slice(account_id);
             }
-            Self::AksUpdate(a) => put_aks(v, a)?,
+            Self::AksUpdate(a) => put_own_aks(v, a)?,
             Self::InviteCreated(i) | Self::InviteChanged(i) => i.encode_into(v)?,
             Self::InvitePrekey { invite_tag, prekey_id, created_s, seed, superseded_ms, delete_after_ms } => {
                 put_invite_prekey(v, invite_tag, *prekey_id, *created_s, seed, *superseded_ms, *delete_after_ms)
@@ -383,7 +383,7 @@ impl SyncBody {
                 Self::Block { account_id, blocked_ms, source }
             }
             UNBLOCK => Self::Unblock { undoes: OpId::get(r)?, account_id: *r.array()? },
-            AKS_UPDATE => Self::AksUpdate(get_aks(r)?),
+            AKS_UPDATE => Self::AksUpdate(get_own_aks(r)?),
             INVITE_CREATED => Self::InviteCreated(InviteRow::decode_from(r)?),
             INVITE_CHANGED => Self::InviteChanged(InviteRow::decode_from(r)?),
             INVITE_PREKEY => {

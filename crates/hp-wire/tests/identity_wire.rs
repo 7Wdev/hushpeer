@@ -70,7 +70,12 @@ pub fn aks(mbox: usize, intro: bool) -> AddressKeySet {
         addr_key: SecretKey32::from_bytes(pat(21)),
         intro_key: if intro { Some(SecretKey32::from_bytes(pat(22))) } else { None },
         mbox_keys: (0..mbox).map(|i| SecretKey32::from_bytes(pat(30 + i as u8))).collect(),
+        beacon_pub: pat(23),
     }
+}
+
+pub fn own_aks(mbox: usize, intro: bool) -> OwnAddressKeySet {
+    OwnAddressKeySet { set: aks(mbox, intro), beacon_seed: SecretKey32::from_bytes(pat(24)) }
 }
 
 #[test]
@@ -110,9 +115,17 @@ fn golden_aks_and_vault() {
     for (name, n, intro) in [("address_key_set_min", 0, false), ("address_key_set_max", 5, true)] {
         let a = aks(n, intro);
         let v = golden(name, &a.encode().unwrap());
-        assert_eq!(v.len(), 278);
+        assert_eq!(v.len(), 310);
+        assert_eq!(v.len(), ADDRESS_KEY_SET_LEN);
+        assert_eq!(v[AddressKeySet::BEACON_PUB_OFFSET..AddressKeySet::BEACON_PUB_OFFSET + 32], pat::<32>(23));
         assert_eq!(AddressKeySet::decode(&v).unwrap().encode().unwrap(), v);
     }
+    let o = own_aks(2, true);
+    let v = golden("own_address_key_set", &o.encode().unwrap());
+    assert_eq!(v.len(), 342);
+    assert_eq!(v.len(), OWN_ADDRESS_KEY_SET_LEN);
+    assert_eq!(v[..ADDRESS_KEY_SET_LEN], o.set.encode().unwrap()[..]);
+    assert_eq!(OwnAddressKeySet::decode(&v).unwrap().encode().unwrap(), v);
     let blob = VaultBlob { kind: VaultKind::Passphrase, slot: VaultSlot::Account, salt: pat(50), nonce: pat(51), sealed: pat(52) };
     let v = golden("vault_blob", &blob.encode());
     assert_eq!(v.len(), 92);
@@ -259,7 +272,25 @@ fn rejects_aks_and_vault() {
     assert_eq!(kind(m(82, 0)), ErrorKind::PaddingNonZero); // intro key present without the flag
     assert_eq!(kind(m(115, 6)), ErrorKind::OutOfRange(Field::MailboxCount));
     assert_eq!(kind(m(116 + 2 * 32, 1)), ErrorKind::PaddingNonZero);
-    assert_eq!(kind(m(277, 1)), ErrorKind::PaddingNonZero);
+    assert_eq!(kind(m(308, 1)), ErrorKind::PaddingNonZero);
+    assert_eq!(kind(m(309, 1)), ErrorKind::PaddingNonZero);
+    let mut b = good.clone();
+    b[AddressKeySet::BEACON_PUB_OFFSET..AddressKeySet::BEACON_PUB_OFFSET + 32].fill(0);
+    assert_eq!(kind(AddressKeySet::decode(&b)), ErrorKind::OutOfRange(Field::BeaconPub));
+    assert!(AddressKeySet { beacon_pub: [0; 32], ..aks(1, false) }.encode().is_err());
+    // the own set: exact length, a non-zero seed, the public set checked inside
+    let own = own_aks(2, true).encode().unwrap();
+    assert_eq!(kind(OwnAddressKeySet::decode(&own[..341])), ErrorKind::Truncated);
+    let mut b = own.clone();
+    b.push(0);
+    assert_eq!(kind(OwnAddressKeySet::decode(&b)), ErrorKind::TrailingBytes);
+    let mut b = own.clone();
+    b[ADDRESS_KEY_SET_LEN..].fill(0);
+    assert_eq!(kind(OwnAddressKeySet::decode(&b)), ErrorKind::OutOfRange(Field::BeaconSeed));
+    assert!(OwnAddressKeySet { set: aks(1, false), beacon_seed: SecretKey32::from_bytes([0; 32]) }.encode().is_err());
+    let mut b = own.clone();
+    b[AddressKeySet::BEACON_PUB_OFFSET..AddressKeySet::BEACON_PUB_OFFSET + 32].fill(0);
+    assert_eq!(kind(OwnAddressKeySet::decode(&b)), ErrorKind::OutOfRange(Field::BeaconPub));
     let mut b = aks(0, false).encode().unwrap();
     b[82] = 1;
     assert_eq!(kind(AddressKeySet::decode(&b)), ErrorKind::OutOfRange(Field::IntroKey));
@@ -283,7 +314,7 @@ fn rejects_aks_and_vault() {
 #[test]
 fn new_decoders_never_panic_on_noise() {
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
-    for len in [0usize, 1, 2, 30, 92, 278, 330, 912, 7143, 7185] {
+    for len in [0usize, 1, 2, 30, 92, 278, 310, 330, 342, 912, 7143, 7185] {
         for _ in 0..200 {
             let v: Vec<u8> = (0..len)
                 .map(|_| {
@@ -299,6 +330,7 @@ fn new_decoders_never_panic_on_noise() {
             let _ = RequestBody::decode(&v, InviteKind::SingleUse);
             let _ = RequestBody::decode(&v, InviteKind::Reusable);
             let _ = AddressKeySet::decode(&v);
+            let _ = OwnAddressKeySet::decode(&v);
             let _ = VaultBlob::decode(&v);
             let _ = VaultFile::decode(&v);
         }

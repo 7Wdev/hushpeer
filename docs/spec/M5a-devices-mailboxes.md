@@ -429,7 +429,7 @@ The device that posts is the one that made the change; the weekly post is made b
 
 ### 6.2 Backup version 2
 
-`AccountBackupV2` (§7.4), sealed as `nonce ‖ ChaCha20-Poly1305(backup_key, nonce, NET_RECOVERY_BACKUP ‖ 0x02 ‖ account_id, ·)` (§6.1: no week in the associated data), at most `BACKUP_V2_MAX` = 512 KiB before sealing (the padded plaintext; sealed, it is at most 512 KiB + 28 B). A backed-up contact carries its newest address key set (278 B; 310 B with Q9's `beacon_pub`), so a contact is about 400 B. 512 KiB then holds about 1 300 contacts; HLD §5.5's 150 B per contact would have given 3 500. The size is the owner's, 2026-12-12: "double", from 256 KiB:
+`AccountBackupV2` (§7.4), sealed as `nonce ‖ ChaCha20-Poly1305(backup_key, nonce, NET_RECOVERY_BACKUP ‖ 0x02 ‖ account_id, ·)` (§6.1: no week in the associated data), at most `BACKUP_V2_MAX` = 512 KiB before sealing (the padded plaintext; sealed, it is at most 512 KiB + 28 B). A backed-up contact carries its newest address key set (310 B, with Q9's `beacon_pub`), so a contact is about 430 B. 512 KiB then holds about 1 200 contacts; HLD §5.5's 150 B per contact would have given 3 500. The size is the owner's, 2026-12-12: "double", from 256 KiB:
 
 - version `0x02`;
 - the post's order and week: `seq`, `seq_device`, `made_week` (§6.1);
@@ -661,11 +661,11 @@ Names and labels are bytes, as display names in M1a: the receiver normalises the
 | 1 | `RootSeed` | `root_seed (32)` | 32 |
 | 2 | `OwnManifest` | the new manifest, as signed | manifest |
 | 3 | `OwnPrekey` | one own device's prekey record | 6 860 |
-| 4 | `OwnAks` | `listen_until_epoch (8; 0 = current set) ‖ AddressKeySet (278)` | 286 |
+| 4 | `OwnAks` | `listen_until_epoch (8; 0 = current set) ‖ OwnAddressKeySet (342)` (§7.4: the set and its `beacon_seed`) | 350 |
 | 5 | `Contact` | `account_id (32) ‖ name (1 + 64) ‖ nickname (1 + 64; empty = none) ‖ flags (1: bit 0 verified, 1 provisional, 2 origin invite, 3 reintroduce secret; others zero) ‖ provisional_until_ms (8) ‖ claimed_device_id (16) ‖ claimed_dik_hash (16) ‖ origin_invite_tag (8) ‖ added_ms (8) ‖ reintro_secret (32)`; a field whose flag is off is all zero; `provisional_until_ms` and `reintro_secret` are not zero when their flag is on | 251 |
 | 6 | `ContactManifest` | the contact's stored manifest | manifest |
 | 7 | `ContactPrekey` | `account_id (32) ‖ prekey record (6 860)` | 6 892 |
-| 8 | `ContactAks` | `account_id (32) ‖ AddressKeySet (278)`; the newest two per contact | 310 |
+| 8 | `ContactAks` | `account_id (32) ‖ AddressKeySet (310)`; the newest two per contact | 342 |
 | 9 | `Block` | `account_id (32) ‖ blocked_ms (8) ‖ source (1: 1 contact, 2 group member, 3 request)` | 41 |
 | 10 | `Invite` | `invite_tag (8) ‖ kind (1: 1 single-use, 2 reusable) ‖ seed (32) ‖ has_access (1) ‖ access_key (32; zero if none; reusable only) ‖ label (1 + 64) ‖ created_ms (8) ‖ expiry_min (4; 0 = none) ‖ state (1: 1 open, 2 used, 3 expired, 4 revoked) ‖ min_work (1) ‖ creator_device_id (16, not zero)`. The sealed bundle is not sent: N builds its own. The creator answers a single-use invite (§4.2). | 169 |
 | 11 | `InvitePrekey` | `invite_tag (8) ‖ prekey_id (4) ‖ created_s (8) ‖ seed (32) ‖ superseded_ms (8) ‖ delete_after_ms (8)`; N derives the public key from the seed | 68 |
@@ -706,7 +706,7 @@ The receiver checks that each message's `MessageMore` pieces follow it, in order
 | `0x19` | `MAILBOX_BACKUP` | `week (4) ‖ piece_tag (8) ‖ len (2) ‖ BackupPiece` (§6.1) | every device of each mailbox |
 | `0x1A` | `MAILBOX_BACKUP_RETAG` | `from_week (4) ‖ to_week (4) ‖ count (1, 1..=BACKUP_PIECES_MAX) ‖ piece_tag (8) × count`, with `to_week > from_week` and distinct tags (§6.1) | every device of each mailbox |
 
-A content payload is at most 65 535 B (u16), Pointer content included, so every body above fits one: the largest `SyncOp` is a `ContactAdded` with 8 devices and two address key sets, 40 435 B.
+A content payload is at most 65 535 B (u16), Pointer content included, so every body above fits one: the largest `SyncOp` is a `ContactAdded` with 8 devices and two address key sets, 40 499 B.
 
 **`SyncOp` bodies** (`hp-wire::sync`; each reuses the matching state record layout of §7.3, so a field means the same in a link transfer and in a sync op; *provisional, for orch*):
 
@@ -718,7 +718,7 @@ A content payload is at most 65 535 B (u16), Pointer content included, so every 
 | 4 | `ContactRemoved` | `account_id (32)` |
 | 5 | `Block` | `account_id (32) ‖ blocked_ms (8) ‖ source (1: 1 contact, 2 group member, 3 request)` |
 | 6 | `Unblock` | `undone counter (8) ‖ undone device_id (16) ‖ account_id (32)` |
-| 7 | `AksUpdate` | `AddressKeySet (278)` |
+| 7 | `AksUpdate` | `OwnAddressKeySet (342)` (§7.4) |
 | 8, 9 | `InviteCreated`, `InviteChanged` | invite row (169, §7.3) |
 | 10 | `InvitePrekey` | `invite_tag (8) ‖ prekey_id (4) ‖ created_s (8) ‖ seed (32) ‖ superseded_ms (8) ‖ delete_after_ms (8)` |
 | 11 | `InviteRevoked` | `invite_tag (8)` |
@@ -736,8 +736,8 @@ The parser checks `ver`, the kind, `1 ≤ counter < SYNC_COUNTER_MAX`, a non-zer
 
 - **`BackupPiece`** (§6.1): `ver (1) = 0x02 ‖ index (1) ‖ count (1, 1..=BACKUP_PIECES_MAX) ‖ data`, at most `BACKUP_PIECE_MAX`. Every piece but the last is full (`BACKUP_PIECE_DATA_MAX` = 7 197 B of data); the last is not empty. Joining refuses a missing, repeated or mismatched piece.
 
-- **`AccountBackupV2`** (§6.2): `ver (1) = 0x02 ‖ seq (8, 1..SYNC_COUNTER_MAX) ‖ seq_device (16, non-zero) ‖ made_week (4) ‖ body_len (4) ‖ body ‖ pad` (the header is 33 B; §6.1 says what the first three are), where `body` is counted sections, each `section (1) ‖ count (2) ‖ entries`, and `pad` is zero bytes up to the next multiple of `BACKUP_V2_STEP`. The parser requires every pad byte to be zero and the total to be exactly the next multiple of the step (one backup, one encoding). Sealed as §6.2 says, with no week in the associated data. Sections, each once and in this order: 1 own address key set (count 1), 2 contacts, 3 blocks (`account_id ‖ blocked_ms ‖ source`), 4 mailboxes (own mailbox rows, at most 5, distinct slots), 5 reusable invites (invite rows, kind 2 only), 6 invite prekeys (as `InvitePrekey`), 7 settings, 8 `manifest_floor (8)` (count 1), 9 `left_out (4)` (count 1). A contact: `account_id (32) ‖ name_len (1) ‖ name ‖ nick_len (1) ‖ nickname ‖ flags (1: 1 verified, 2 has reintro_secret) ‖ AddressKeySet (278) ‖ device_count (1, 1..=8) ‖ device_id (16) × device_count (distinct, non-zero) ‖ reintro_secret (32, non-zero, if flag 2)`. Names are length-prefixed here, since the whole blob is padded. *Provisional, for orch.*
-- **`AddressKeySet`** (M1a §8.4) gains `beacon_pub (32)` (§6.3), appended before its 2 trailing zero bytes, so it grows from 278 to 310 B. Every record that carries one grows by 32 B: `OwnAks`, `ContactAks`, `AksUpdate` and the backup's contacts. The account's own set also travels with its `beacon_seed (32)`, which never goes to a contact: in `OwnAks`, in `AksUpdate`, in the link transfer and in backup section 1, each as `AddressKeySet (310) ‖ beacon_seed (32)`. `beacon_pub` must equal the public key made from `beacon_seed`; a decoder that has both checks it. *Provisional, with Q9; the sizes in this section change in the step that builds it.*
+- **`AccountBackupV2`** (§6.2): `ver (1) = 0x02 ‖ seq (8, 1..SYNC_COUNTER_MAX) ‖ seq_device (16, non-zero) ‖ made_week (4) ‖ body_len (4) ‖ body ‖ pad` (the header is 33 B; §6.1 says what the first three are), where `body` is counted sections, each `section (1) ‖ count (2) ‖ entries`, and `pad` is zero bytes up to the next multiple of `BACKUP_V2_STEP`. The parser requires every pad byte to be zero and the total to be exactly the next multiple of the step (one backup, one encoding). Sealed as §6.2 says, with no week in the associated data. Sections, each once and in this order: 1 own address key set (count 1, as `OwnAddressKeySet`, 342 B), 2 contacts, 3 blocks (`account_id ‖ blocked_ms ‖ source`), 4 mailboxes (own mailbox rows, at most 5, distinct slots), 5 reusable invites (invite rows, kind 2 only), 6 invite prekeys (as `InvitePrekey`), 7 settings, 8 `manifest_floor (8)` (count 1), 9 `left_out (4)` (count 1). A contact: `account_id (32) ‖ name_len (1) ‖ name ‖ nick_len (1) ‖ nickname ‖ flags (1: 1 verified, 2 has reintro_secret) ‖ AddressKeySet (310) ‖ device_count (1, 1..=8) ‖ device_id (16) × device_count (distinct, non-zero) ‖ reintro_secret (32, non-zero, if flag 2)`. Names are length-prefixed here, since the whole blob is padded. *Provisional, for orch.*
+- **`AddressKeySet`** (M1a §8.4) gains `beacon_pub (32)` (§6.3), appended before its 2 trailing zero bytes, so it grows from 278 to 310 B. Every record that carries one grows by 32 B: `OwnAks`, `ContactAks`, `AksUpdate` and the backup's contacts. The account's own set also travels with its `beacon_seed (32)`, which never goes to a contact: in `OwnAks`, in `AksUpdate`, in the link transfer and in backup section 1, each as `AddressKeySet (310) ‖ beacon_seed (32)`. `beacon_pub` must equal the public key made from `beacon_seed`; a decoder that has both checks it (`hp-identity` does, in constant time, when it loads an own row). A zero `beacon_pub` or `beacon_seed` is rejected. In the store, an own row seals the 342-byte own set and a contact's row the 310-byte set. *Provisional, with Q9.*
 - **`ObjectRef`** (65 B): `object_key (32) ‖ object_hash (32, BLAKE3 of the sealed object) ‖ piece_count (1, 1..=MANIFEST_OBJECT_PIECES_MAX)`.
 - **`AccountBeacon`** (the BEP-44 value, §6.3): `nonce (24) ‖ XChaCha20-Poly1305(plain)`, with AD = `0x02 ‖ 0x10 ‖ epoch_be8`, where `plain` = `ver (1) = 0x01 ‖ manifest_version (8) ‖ ObjectRef (65) ‖ anchor_count (1, 0..=3) ‖ anchors (as the presence record's anchor entries, M0 §6.7) ‖ zeros`, padded to `BEACON_VALUE_LEN` (512 B). The sealed value is 552 B, within BEP-44's 1 000 B.
 - **`ManifestObject`** (§6.3): `nonce (24) ‖ XChaCha20-Poly1305(object_key, plain)`, with AD = `0x02 ‖ 0x11 ‖ account_id (32)`, where `plain` = `ver (1) = 0x01 ‖ manifest_len (4) ‖ manifest ‖ count (1, = the manifest's devices) ‖ (record_len (4) ‖ prekey record) × count`, in the manifest's device order. At most `MANIFEST_OBJECT_MAX`. It is cut into pieces in the `BackupPiece` format (§6.1), piece `i` under `object_tag(i)`.

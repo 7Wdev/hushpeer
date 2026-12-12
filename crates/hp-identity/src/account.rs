@@ -8,10 +8,10 @@ use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::{params, OptionalExtension, Transaction};
 use hp_store::{open_value, seal_value, ColumnSealer, Store};
 use hp_wire::consts::{
-    DEVICE_ID_LEN, INVITE_LIFETIME, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
+    DEVICE_ID_LEN, INVITE_LIFETIME, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
     REUSABLE_PREKEY_ROTATION, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
-use hp_wire::{AddressKeySet, ContactRequest, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
+use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
@@ -107,6 +107,8 @@ impl Account {
             seals.push(s.seal(rng, "device_self", "dsk_seed_sealed", &account.device.device_id, account.device.dsk_seed.expose_secret())?);
             seals.push(s.seal(rng, "device_self", "dik_seed_sealed", &account.device.device_id, account.device.dik.expose_seed())?);
             seals.push(s.seal(rng, "own_spk", "seed_sealed", &1u32.to_be_bytes(), spk_seed.expose_secret())?);
+            // An own row seals the own set with its `beacon_seed` (M5a §7.4); a contact's row holds
+            // the 310-byte set.
             let mut a = aks1.encode()?;
             seals.push(s.seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, 1), &a)?);
             a.zeroize();
@@ -128,7 +130,7 @@ impl Account {
             tx.execute("INSERT INTO own_spk (spk_id, created_s, record, seed_sealed) VALUES (1, ?1, ?2, ?3)", params![secs(now_ms) as i64, &spk_record[..], seals[2]])?;
             tx.execute(
                 "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, 1, ?2, 1, ?3, ?4)",
-                params![&account.account_id[..], aks1.effective_epoch as i64, seals[3], now_ms as i64],
+                params![&account.account_id[..], aks1.set.effective_epoch as i64, seals[3], now_ms as i64],
             )?;
             tx.execute("INSERT INTO rotation_state (id) VALUES (1)", [])?;
             Ok(())
@@ -962,21 +964,48 @@ pub fn add_contact(store: &mut Store, account_id: &[u8; 32], name: &str, set: &A
     Ok(())
 }
 
-/// Address key set `version` of `account_id`.
-pub fn load_aks(store: &Store, account_id: &[u8; 32], version: u64) -> Result<Option<AddressKeySet>> {
-    let s: Option<Vec<u8>> = store
+/// The sealed row of address key set `version` of `account_id`.
+fn aks_sealed(store: &Store, account_id: &[u8; 32], version: u64) -> Result<Option<Vec<u8>>> {
+    Ok(store
         .conn()
         .query_row("SELECT keys_sealed FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2", params![&account_id[..], version as i64], |r| r.get(0))
-        .optional()?;
-    let Some(s) = s else { return Ok(None) };
+        .optional()?)
+}
+
+/// Address key set `version` of `account_id`. An own row (M5a §7.4: the set with its
+/// `beacon_seed`) gives only the public set.
+pub fn load_aks(store: &Store, account_id: &[u8; 32], version: u64) -> Result<Option<AddressKeySet>> {
+    let Some(s) = aks_sealed(store, account_id, version)? else { return Ok(None) };
     let v = store.sealer().open("address_key_set", "keys_sealed", &aks_row_key(account_id, version), &s)?;
+    if v.expose_secret().len() == OWN_ADDRESS_KEY_SET_LEN {
+        return Ok(Some(OwnAddressKeySet::decode(v.expose_secret())?.set));
+    }
     Ok(Some(AddressKeySet::decode(v.expose_secret())?))
 }
 
 /// The newest own address key set.
 pub fn own_aks(store: &Store, account: &Account) -> Result<AddressKeySet> {
+    Ok(own_aks_full(store, account)?.set)
+}
+
+/// The current own address key set with its `beacon_seed` (M5a §7.4).
+pub fn own_aks_full(store: &Store, account: &Account) -> Result<OwnAddressKeySet> {
     let v: i64 = store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = ?1", [&account.account_id[..]], |r| r.get(0))?;
-    load_aks(store, &account.account_id, v as u64)?.ok_or(IdentityError::Corrupt("own address key set"))
+    load_own_aks(store, &account.account_id, v as u64)?.ok_or(IdentityError::Corrupt("own address key set"))
+}
+
+/// An own address key set version with its `beacon_seed`, `None` if that version is gone.
+pub fn load_own_aks(store: &Store, account_id: &[u8; 32], version: u64) -> Result<Option<OwnAddressKeySet>> {
+    let Some(s) = aks_sealed(store, account_id, version)? else { return Ok(None) };
+    let v = store.sealer().open("address_key_set", "keys_sealed", &aks_row_key(account_id, version), &s)?;
+    if v.expose_secret().len() != OWN_ADDRESS_KEY_SET_LEN {
+        return Err(IdentityError::Corrupt("own address key set"));
+    }
+    let own = OwnAddressKeySet::decode(v.expose_secret())?;
+    if !aks::check_own(&own) {
+        return Err(IdentityError::Corrupt("own address key set: beacon key"));
+    }
+    Ok(Some(own))
 }
 
 /// Intro keys of every final contact that permits mutual-contact proofs (newest two versions).
@@ -1030,7 +1059,7 @@ pub fn blocked(store: &Store, account_id: &[u8; 32]) -> Result<bool> {
     is_blocked(store, account_id)
 }
 
-/// A rotation that ran: the new set and who gets the notice (one per remaining contact account).
+/// A rotation that ran: the new public set (the `beacon_seed` stays in the own row) and who gets the notice (one per remaining contact account).
 pub struct Rotation {
     pub aks: AddressKeySet,
     pub notify: Vec<[u8; 32]>,
@@ -1058,7 +1087,7 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
     let cur = own_aks(store, account)?;
     let new = aks::generate(cur.aks_version + 1, epoch, cur.intro_key.is_some(), cur.mbox_keys.len(), rng);
     let mut enc = new.encode()?;
-    let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, new.aks_version), &enc)?;
+    let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, new.set.aks_version), &enc)?;
     enc.zeroize();
     let notify: Vec<[u8; 32]> = {
         let mut s = store.conn().prepare("SELECT account_id FROM contact WHERE provisional = 0 AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY account_id")?;
@@ -1073,7 +1102,7 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
         )?;
         tx.execute(
             "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![&account.account_id[..], new.aks_version as i64, epoch as i64, i64::from(new.intro_key.is_some()), sealed, now_ms as i64],
+            params![&account.account_id[..], new.set.aks_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), sealed, now_ms as i64],
         )?;
         tx.execute(
             "UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1",
@@ -1081,7 +1110,7 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
         )?;
         Ok(())
     })?;
-    Ok(Some(Rotation { aks: new, notify }))
+    Ok(Some(Rotation { aks: new.set, notify }))
 }
 
 /// Same-name check of M1a §9.3: the contact (or own account) whose name or nickname has the same

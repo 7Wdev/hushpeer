@@ -165,7 +165,8 @@ impl V2Restore {
 pub struct Backup {
     /// Blocked accounts, most recently blocked first.
     pub blocked: Vec<[u8; 32]>,
-    /// The own address key set, encoded (`AddressKeySet::encode`). Secret.
+    /// The own address key set with its `beacon_seed`, encoded (`OwnAddressKeySet::encode`,
+    /// M5a §7.4). Secret.
     pub own_aks: Vec<u8>,
     pub contacts: Vec<[u8; 32]>,
 }
@@ -244,7 +245,7 @@ pub fn contents(store: &Store, account: &Account) -> Result<Backup> {
     };
     let blocked = ids("SELECT account_id FROM blocklist ORDER BY blocked_ms DESC")?;
     let contacts = ids("SELECT account_id FROM contact WHERE provisional = 0 ORDER BY added_ms")?;
-    let own_aks = crate::account::own_aks(store, account)?.encode()?;
+    let own_aks = crate::account::own_aks_full(store, account)?.encode()?;
     Ok(Backup { blocked, own_aks, contacts })
 }
 

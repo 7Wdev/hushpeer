@@ -2,14 +2,14 @@
 //! request (§6.4), request body (§6.6), address key set (§8.4), vault blob and vault file (§2.2,
 //! §2.3). Structure only; every cryptographic check belongs to `hp-identity` and `hp-platform`.
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::codec::{Reader, Writer};
 use crate::consts::{
     ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, AEAD_TAG_LEN, AIK_PUBLIC_KEY_LEN, CONTACT_REQUEST_HEADER_LEN, CONTACT_REQUEST_POSTAGE_OFFSET,
     CONTACT_REQUEST_WORK_NONCE_OFFSET, DEVICE_ID_LEN, DISPLAY_NAME_MAX, INTRO_TOKENS,
     INTRO_TOKEN_LEN, INVITE_BUNDLE_LEN, INVITE_BUNDLE_SEALED_LEN, INVITE_MBOX_EPOCHS, INVITE_MBOX_SLOTS,
-    OBJECT_FMT_V1, REQUEST_BODY_LEN, REQUEST_WORK_BASE, REQUEST_WORK_MAX, SETUP_MAX_LEN, SUITE_V2, TAG_LEN,
+    OBJECT_FMT_V1, OWN_ADDRESS_KEY_SET_LEN, REQUEST_BODY_LEN, REQUEST_WORK_BASE, REQUEST_WORK_MAX, SETUP_MAX_LEN, SUITE_V2, TAG_LEN,
     VAULT_BLOB_LEN, VAULT_BLOB_MAX, VAULT_SALT_LEN, XNONCE_LEN, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use crate::error::{ErrorKind, Field, Result, WireError};
@@ -463,7 +463,8 @@ impl RequestBody {
 
 // ---------------------------------------------------------------------------- address key set
 
-/// Address key set (M1a spec §8.4), 278 B. Holds secrets: not `Clone`.
+/// Address key set (M1a spec §8.4; M5a §7.4: `beacon_pub` added), 310 B. Holds secrets: not
+/// `Clone`.
 #[derive(Debug)]
 pub struct AddressKeySet {
     /// ≥ 1.
@@ -475,15 +476,24 @@ pub struct AddressKeySet {
     pub intro_key: Option<SecretKey32>,
     /// 0..=5 mailbox keys.
     pub mbox_keys: Vec<SecretKey32>,
+    /// The account beacon's public key `BK_pub` (M5a §6.3), non-zero. Its seed never goes to a
+    /// contact; own devices hold it in [`OwnAddressKeySet`].
+    pub beacon_pub: [u8; 32],
 }
 
 impl AddressKeySet {
+    /// Offset of `beacon_pub` in the encoding.
+    pub const BEACON_PUB_OFFSET: usize = ADDRESS_KEY_SET_LEN - 2 - 32;
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.aks_version == 0 {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::AksVersion), 2));
         }
         if self.mbox_keys.len() > INVITE_MBOX_SLOTS {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::MailboxCount), 115));
+        }
+        if self.beacon_pub == [0u8; 32] {
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::BeaconPub), Self::BEACON_PUB_OFFSET));
         }
         let mut out = vec![0u8; ADDRESS_KEY_SET_LEN];
         let mut w = Writer::new(&mut out);
@@ -502,6 +512,7 @@ impl AddressKeySet {
             w.bytes(k.expose_secret())?;
         }
         w.zeros((INVITE_MBOX_SLOTS - self.mbox_keys.len()) * 32)?;
+        w.bytes(&self.beacon_pub)?;
         w.zeros(2)?;
         w.finish()?;
         Ok(out)
@@ -545,9 +556,52 @@ impl AddressKeySet {
             mbox_keys.push(SecretKey32(*r.array::<32>()?));
         }
         r.zeros((INVITE_MBOX_SLOTS - mc) * 32, ErrorKind::PaddingNonZero)?;
+        let b_at = r.offset();
+        debug_assert_eq!(b_at, Self::BEACON_PUB_OFFSET);
+        let beacon_pub = *r.array::<32>()?;
+        if beacon_pub == [0u8; 32] {
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::BeaconPub), b_at));
+        }
         r.zeros(2, ErrorKind::PaddingNonZero)?;
         r.finish()?;
-        Ok(Self { aks_version, effective_epoch, tag_key, addr_key, intro_key, mbox_keys })
+        Ok(Self { aks_version, effective_epoch, tag_key, addr_key, intro_key, mbox_keys, beacon_pub })
+    }
+}
+
+/// The account's own address key set as own devices hold it (M5a §7.4): `AddressKeySet (310) ‖
+/// beacon_seed (32)`, 342 B. It travels in `OwnAks`, `AksUpdate`, the link transfer and backup
+/// section 1, never to a contact. `beacon_seed` is non-zero. Whether `beacon_pub` is the key made
+/// from `beacon_seed` is checked by `hp-identity`, which has the curve (`aks::check_own`).
+#[derive(Debug)]
+pub struct OwnAddressKeySet {
+    pub set: AddressKeySet,
+    pub beacon_seed: SecretKey32,
+}
+
+impl OwnAddressKeySet {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.beacon_seed.expose_secret() == &[0u8; 32] {
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::BeaconSeed), ADDRESS_KEY_SET_LEN));
+        }
+        let mut out = Vec::with_capacity(OWN_ADDRESS_KEY_SET_LEN);
+        out.extend_from_slice(&Zeroizing::new(self.set.encode()?));
+        out.extend_from_slice(self.beacon_seed.expose_secret());
+        Ok(out)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        if input.len() != OWN_ADDRESS_KEY_SET_LEN {
+            let at = input.len().min(OWN_ADDRESS_KEY_SET_LEN);
+            return Err(WireError::new(if input.len() < OWN_ADDRESS_KEY_SET_LEN { ErrorKind::Truncated } else { ErrorKind::TrailingBytes }, at));
+        }
+        let (a, b) = input.split_at(ADDRESS_KEY_SET_LEN);
+        let set = AddressKeySet::decode(a)?;
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(b);
+        if seed == [0u8; 32] {
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::BeaconSeed), ADDRESS_KEY_SET_LEN));
+        }
+        Ok(Self { set, beacon_seed: SecretKey32(seed) })
     }
 }
 

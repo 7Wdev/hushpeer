@@ -7,7 +7,7 @@ use common::*;
 use hp_wire::consts::*;
 use hp_wire::devlink::{history_kind, state_kind, Record};
 use hp_wire::devrecord::*;
-use hp_wire::identity::{AddressKeySet, SecretKey32};
+use hp_wire::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use hp_wire::{ErrorKind, Field};
 use zeroize::Zeroizing;
 
@@ -23,7 +23,12 @@ fn aks(v: u64) -> AddressKeySet {
         addr_key: sk(21),
         intro_key: Some(sk(22)),
         mbox_keys: (0..3).map(|i| sk(30 + i)).collect(),
+        beacon_pub: pat(23),
     }
+}
+
+fn own_aks(v: u64) -> OwnAddressKeySet {
+    OwnAddressKeySet { set: aks(v), beacon_seed: sk(24) }
 }
 
 fn contact(full: bool) -> ContactRow {
@@ -59,7 +64,7 @@ fn states() -> Vec<(&'static str, StateItem)> {
         ("devrec_root_seed", StateItem::RootSeed(sk(0x01))),
         ("devrec_own_manifest", StateItem::OwnManifest(manifest_max())),
         ("devrec_own_prekey", StateItem::OwnPrekey(prekey())),
-        ("devrec_own_aks", StateItem::OwnAks(OwnAks { listen_until_epoch: Some(20_500), set: aks(2) })),
+        ("devrec_own_aks", StateItem::OwnAks(OwnAks { listen_until_epoch: Some(20_500), set: own_aks(2) })),
         ("devrec_contact_full", StateItem::Contact(contact(true))),
         ("devrec_contact_min", StateItem::Contact(contact(false))),
         ("devrec_contact_manifest", StateItem::ContactManifest(manifest_min())),
@@ -176,7 +181,7 @@ fn state_golden_and_round_trips() {
     assert_eq!(CONTACT_ROW_LEN, 251);
     assert_eq!(len(StateItem::Invite(invite(true))), INVITE_ROW_LEN);
     assert_eq!(INVITE_ROW_LEN, 169);
-    assert_eq!(len(StateItem::OwnAks(OwnAks { listen_until_epoch: None, set: aks(1) })), 8 + ADDRESS_KEY_SET_LEN);
+    assert_eq!(len(StateItem::OwnAks(OwnAks { listen_until_epoch: None, set: own_aks(1) })), 8 + OWN_ADDRESS_KEY_SET_LEN);
     assert_eq!(len(StateItem::Setting(Setting::DisplayName(UserText::default()))), 66);
     // contacts and invites of different content have one size
     assert_eq!(len(StateItem::Contact(contact(false))), CONTACT_ROW_LEN);
@@ -307,7 +312,7 @@ fn state_rejections() {
     assert!(StateItem::DeviceLabel { device_id: pat(1), label: UserText(vec![b'x'; DEVICE_LABEL_MAX + 1]), last_seen_ms: None }.to_record().is_err());
     assert_eq!(state_err(state_kind::DEVICE_LABEL, &[0; 16 + 33 + 8]), ErrorKind::OutOfRange(Field::Device));
     assert_eq!(state_err(state_kind::PADDING, &[0, 0, 1]), ErrorKind::PaddingNonZero);
-    let mut v = body(StateItem::OwnAks(OwnAks { listen_until_epoch: None, set: aks(1) }));
+    let mut v = body(StateItem::OwnAks(OwnAks { listen_until_epoch: None, set: own_aks(1) }));
     v[8..16].fill(0);
     assert!(StateItem::from_record(&rec(state_kind::OWN_AKS, v)).is_err());
     assert_eq!(state_err(state_kind::CONVERSATION_SETTING, &[0; 52]), ErrorKind::OutOfRange(Field::DevlinkValue));

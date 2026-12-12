@@ -18,12 +18,12 @@ use zeroize::Zeroizing;
 
 use crate::codec::Reader;
 use crate::consts::{
-    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DEVLINK_SEALED_PLAIN_MAX, DISPLAY_NAME_MAX,
+    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DEVLINK_SEALED_PLAIN_MAX, DISPLAY_NAME_MAX,
     INVITE_LABEL_MAX, MAILBOXES_MAX, PREKEY_RECORD_LEN, REACTION_EMOJI_MAX, SYNC_COUNTER_MAX, TAG_LEN,
 };
 use crate::devlink::{history_kind, state_kind, Record};
 use crate::error::{ErrorKind, Field, Result, WireError};
-use crate::identity::{AddressKeySet, SecretKey32};
+use crate::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use crate::manifest::{Manifest, PrekeyRecord};
 
 /// Bytes the user typed or wrote (a name, a label, a message body, an emoji). `Debug` prints
@@ -253,12 +253,13 @@ pub struct InviteRow {
 /// `InviteRow`'s body length.
 pub const INVITE_ROW_LEN: usize = TAG_LEN + 1 + 32 + 1 + 32 + 1 + INVITE_LABEL_MAX + 8 + 4 + 1 + 1 + DEVICE_ID_LEN;
 
-/// An own address key set with how long this account listens on it. 286 B.
+/// An own address key set, with its `beacon_seed`, and how long this account listens on it.
+/// 350 B.
 #[derive(Debug)]
 pub struct OwnAks {
     /// Last epoch still listened on; `None` for the current set.
     pub listen_until_epoch: Option<u64>,
-    pub set: AddressKeySet,
+    pub set: OwnAddressKeySet,
 }
 
 /// A mailbox this account asked or uses (`mailbox_own`, §5.2, §7.7). 82 B.
@@ -505,7 +506,7 @@ pub enum StateItem {
     OwnManifest(Manifest),
     /// The prekey record of one own device (6 860).
     OwnPrekey(PrekeyRecord),
-    /// `listen_until_epoch (8) ‖ AddressKeySet (278)`.
+    /// `listen_until_epoch (8) ‖ AddressKeySet (310) ‖ beacon_seed (32)`.
     OwnAks(OwnAks),
     /// `ContactRow` (251).
     Contact(ContactRow),
@@ -513,7 +514,7 @@ pub enum StateItem {
     ContactManifest(Manifest),
     /// `account_id (32) ‖ prekey record (6 860)`.
     ContactPrekey { account_id: [u8; ACCOUNT_ID_LEN], record: PrekeyRecord },
-    /// `account_id (32) ‖ AddressKeySet (278)`; the newest two per contact.
+    /// `account_id (32) ‖ AddressKeySet (310)`; the newest two per contact.
     ContactAks { account_id: [u8; ACCOUNT_ID_LEN], set: AddressKeySet },
     /// `account_id (32) ‖ blocked_ms (8) ‖ source (1: 1 contact, 2 group member, 3 request)`.
     Block { account_id: [u8; ACCOUNT_ID_LEN], blocked_ms: u64, source: u8 },
@@ -555,6 +556,16 @@ pub(crate) fn put_aks(v: &mut Vec<u8>, set: &AddressKeySet) -> Result<()> {
 pub(crate) fn get_aks(r: &mut Reader<'_>) -> Result<AddressKeySet> {
     let at = r.offset();
     AddressKeySet::decode(r.bytes(ADDRESS_KEY_SET_LEN)?).map_err(|e| WireError::new(e.kind, e.offset + at))
+}
+
+pub(crate) fn put_own_aks(v: &mut Vec<u8>, set: &OwnAddressKeySet) -> Result<()> {
+    v.extend_from_slice(&Zeroizing::new(set.encode()?));
+    Ok(())
+}
+
+pub(crate) fn get_own_aks(r: &mut Reader<'_>) -> Result<OwnAddressKeySet> {
+    let at = r.offset();
+    OwnAddressKeySet::decode(r.bytes(OWN_ADDRESS_KEY_SET_LEN)?).map_err(|e| WireError::new(e.kind, e.offset + at))
 }
 
 pub(crate) fn get_manifest(r: &mut Reader<'_>) -> Result<Manifest> {
@@ -602,7 +613,7 @@ impl StateItem {
             Self::RootSeed(_) => 32,
             Self::OwnManifest(m) | Self::ContactManifest(m) => m.encoded_len(),
             Self::OwnPrekey(_) => PREKEY_RECORD_LEN,
-            Self::OwnAks(_) => 8 + ADDRESS_KEY_SET_LEN,
+            Self::OwnAks(_) => 8 + OWN_ADDRESS_KEY_SET_LEN,
             Self::Contact(_) => CONTACT_ROW_LEN,
             Self::ContactPrekey { .. } => ACCOUNT_ID_LEN + PREKEY_RECORD_LEN,
             Self::ContactAks { .. } => ACCOUNT_ID_LEN + ADDRESS_KEY_SET_LEN,
@@ -634,7 +645,7 @@ impl StateItem {
             Self::OwnPrekey(p) => v.extend_from_slice(&p.encode()),
             Self::OwnAks(a) => {
                 v.extend_from_slice(&some_or_zero(a.listen_until_epoch).to_be_bytes());
-                put_aks(&mut v, &a.set)?;
+                put_own_aks(&mut v, &a.set)?;
             }
             Self::Contact(c) => c.encode_into(&mut v)?,
             Self::ContactPrekey { account_id, record } => {
@@ -711,7 +722,7 @@ impl StateItem {
             OWN_PREKEY => Self::OwnPrekey(get_prekey(r)?),
             OWN_AKS => {
                 let listen_until_epoch = opt(r.u64()?);
-                Self::OwnAks(OwnAks { listen_until_epoch, set: get_aks(r)? })
+                Self::OwnAks(OwnAks { listen_until_epoch, set: get_own_aks(r)? })
             }
             CONTACT => Self::Contact(ContactRow::decode_from(r)?),
             CONTACT_MANIFEST => Self::ContactManifest(get_manifest(r)?),

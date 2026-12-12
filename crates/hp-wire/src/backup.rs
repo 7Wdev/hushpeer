@@ -20,16 +20,16 @@ use zeroize::Zeroizing;
 
 use crate::codec::Reader;
 use crate::consts::{
-    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, AEAD_TAG_LEN, BACKUP_PIECES_MAX, BACKUP_PIECE_DATA_MAX, BACKUP_V2_MAX, BACKUP_V2_SEALED_MAX,
+    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, AEAD_TAG_LEN, BACKUP_PIECES_MAX, BACKUP_PIECE_DATA_MAX, BACKUP_V2_MAX, BACKUP_V2_SEALED_MAX,
     BACKUP_V2_STEP, DEVICE_ID_LEN, SYNC_COUNTER_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX, MANIFEST_MAX_DEVICES, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN,
     PREKEY_RECORD_LEN, REINTRODUCE_MAX, TAG_LEN,
 };
 use crate::devrecord::{
-    get_aks, get_invite_prekey, get_prekey, put_aks, put_invite_prekey, secret, InvitePrekeyFields, InviteRow, MailboxOwn, Setting,
+    get_aks, get_invite_prekey, get_own_aks, get_prekey, put_aks, put_own_aks, put_invite_prekey, secret, InvitePrekeyFields, InviteRow, MailboxOwn, Setting,
     UserText, INVITE_PREKEY_LEN, INVITE_ROW_LEN, MAILBOX_ROW_LEN,
 };
 use crate::error::{ErrorKind, Field, Result, WireError};
-use crate::identity::{AddressKeySet, SecretKey32};
+use crate::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use crate::manifest::{Manifest, PrekeyRecord};
 
 /// `ver` of `AccountBackupV2` and of a `BackupPiece`.
@@ -63,7 +63,7 @@ const CONTACT_FLAG_VERIFIED: u8 = 1;
 const CONTACT_FLAG_REINTRO: u8 = 2;
 
 /// One contact in the backup (§6.2): `account_id (32) ‖ name_len (1) ‖ name ‖ nickname_len (1) ‖
-/// nickname ‖ flags (1: 1 verified, 2 reintro) ‖ AddressKeySet (278) ‖ device_count (1, 1..=8) ‖
+/// nickname ‖ flags (1: 1 verified, 2 reintro) ‖ AddressKeySet (310) ‖ device_count (1, 1..=8) ‖
 /// device_id (16) × device_count ‖ reintro_secret (32, when the flag is set)`. Names are length
 /// prefixed here (the blob is padded as a whole), at most `DISPLAY_NAME_MAX` bytes each.
 #[derive(Debug)]
@@ -221,7 +221,8 @@ pub struct AccountBackupV2 {
     /// The week the blob was made (`week_of`). A blob found under an earlier week's tag than this
     /// is discarded.
     pub made_week: u32,
-    pub own_aks: AddressKeySet,
+    /// The own set with its `beacon_seed` (§7.4).
+    pub own_aks: OwnAddressKeySet,
     /// The newest-active contacts that fit.
     pub contacts: Vec<BackupContact>,
     pub blocks: Vec<BackupBlock>,
@@ -244,7 +245,7 @@ impl AccountBackupV2 {
     /// The body's length (sections only).
     pub fn body_len(&self) -> usize {
         9 * 3
-            + ADDRESS_KEY_SET_LEN
+            + OWN_ADDRESS_KEY_SET_LEN
             + self.contacts.iter().map(BackupContact::encoded_len).sum::<usize>()
             + self.blocks.len() * (ACCOUNT_ID_LEN + 9)
             + self.mailboxes.len() * MAILBOX_ROW_LEN
@@ -296,7 +297,7 @@ impl AccountBackupV2 {
             Ok(())
         };
         head(&mut v, section::OWN_AKS, 1)?;
-        put_aks(&mut v, &self.own_aks)?;
+        put_own_aks(&mut v, &self.own_aks)?;
         head(&mut v, section::CONTACTS, self.contacts.len())?;
         for c in &self.contacts {
             c.encode_into(&mut v)?;
@@ -372,7 +373,7 @@ impl AccountBackupV2 {
 
         let n = sec(b, section::OWN_AKS)?;
         one(n, b)?;
-        let own_aks = get_aks(b).map_err(wrap)?;
+        let own_aks = get_own_aks(b).map_err(wrap)?;
         let n = sec(b, section::CONTACTS)?;
         let mut contacts = Vec::with_capacity(n.min(b.remaining() / ADDRESS_KEY_SET_LEN));
         for _ in 0..n {

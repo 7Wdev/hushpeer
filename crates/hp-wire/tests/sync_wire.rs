@@ -10,7 +10,7 @@ use common::*;
 use hp_wire::backup::*;
 use hp_wire::consts::*;
 use hp_wire::devrecord::*;
-use hp_wire::identity::{AddressKeySet, SecretKey32};
+use hp_wire::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use hp_wire::session::{ctype, Content, ContentObject, Envelope, Fragment};
 use hp_wire::sync::*;
 use hp_wire::{ErrorKind, Field};
@@ -27,7 +27,12 @@ fn aks(v: u64) -> AddressKeySet {
         addr_key: sk(21),
         intro_key: Some(sk(22)),
         mbox_keys: (0..3).map(|i| sk(30 + i)).collect(),
+        beacon_pub: pat(23),
     }
+}
+
+fn own_aks(v: u64) -> OwnAddressKeySet {
+    OwnAddressKeySet { set: aks(v), beacon_seed: sk(24) }
 }
 
 fn contact() -> ContactRow {
@@ -74,7 +79,7 @@ fn bodies() -> Vec<(&'static str, SyncBody)> {
         ("sync_contact_removed", SyncBody::ContactRemoved { account_id: pat(0x40) }),
         ("sync_block", SyncBody::Block { account_id: pat(0x45), blocked_ms: 1_770_000_000_003, source: 1 }),
         ("sync_unblock", SyncBody::Unblock { undoes: OpId { counter: 41, device_id: pat(0x71) }, account_id: pat(0x45) }),
-        ("sync_aks_update", SyncBody::AksUpdate(aks(3))),
+        ("sync_aks_update", SyncBody::AksUpdate(own_aks(3))),
         ("sync_invite_created", SyncBody::InviteCreated(invite())),
         ("sync_invite_changed", SyncBody::InviteChanged(InviteRow { state: 4, ..invite() })),
         (
@@ -136,7 +141,7 @@ fn sync_golden_and_round_trips() {
     // content payload
     let big = SyncOp { id: id(1), body: bodies().remove(0).1 };
     assert_eq!(big.encoded_len(), SYNC_HEADER_LEN + CONTACT_ROW_LEN + 4 + MANIFEST_MAX_LEN + 1 + 2 * ADDRESS_KEY_SET_LEN);
-    assert_eq!(big.encoded_len(), 40_435);
+    assert_eq!(big.encoded_len(), 40_499);
     assert!(big.encoded_len() <= SYNC_OP_MAX);
     assert_eq!(SYNC_HEADER_LEN, 30);
 }
@@ -325,7 +330,7 @@ fn backup() -> AccountBackupV2 {
         seq: 41,
         seq_device: pat(0x0d),
         made_week: 2_920,
-        own_aks: aks(5),
+        own_aks: own_aks(5),
         contacts: vec![backup_contact(1, 3), BackupContact { nickname: UserText(b"B".to_vec()), reintro_secret: None, device_ids: vec![pat(0x24)], ..backup_contact(2, 0) }],
         blocks: vec![BackupBlock { account_id: pat(0x45), blocked_ms: 1_770_000_000_003, source: 2 }],
         mailboxes: vec![mailbox_own(0), mailbox_own(4)],
@@ -433,7 +438,7 @@ fn backup_v2_rejections() {
     x[H + 1..H + 3].copy_from_slice(&2u16.to_be_bytes());
     assert_eq!(err(&x), ErrorKind::OutOfRange(Field::BackupSection));
     // a contact: name too long, an unknown flag, no or duplicate devices, a zero secret
-    let c0 = H + 3 + ADDRESS_KEY_SET_LEN + 3;
+    let c0 = H + 3 + OWN_ADDRESS_KEY_SET_LEN + 3;
     let mut x = v.clone();
     x[c0 + 32] = (DISPLAY_NAME_MAX + 1) as u8;
     assert_eq!(err(&x), ErrorKind::OutOfRange(Field::Name));

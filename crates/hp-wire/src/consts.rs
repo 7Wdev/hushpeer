@@ -555,8 +555,10 @@ pub const CONTACT_REQUEST_WORK_NONCE_OFFSET: usize = 12;
 pub const CONTACT_REQUEST_POSTAGE_OFFSET: usize = 20;
 /// Request body (M1a spec §6.6, C1).
 pub const REQUEST_BODY_LEN: usize = 912;
-/// Address key set payload (M1a spec §8.4).
-pub const ADDRESS_KEY_SET_LEN: usize = 278;
+/// Address key set payload (M1a spec §8.4; M5a §7.4 adds `beacon_pub`, 278 → 310).
+pub const ADDRESS_KEY_SET_LEN: usize = 310;
+/// The own address key set: `AddressKeySet ‖ beacon_seed (32)` (M5a §7.4).
+pub const OWN_ADDRESS_KEY_SET_LEN: usize = ADDRESS_KEY_SET_LEN + 32;
 /// Wrapped-key blob of the software vaults (M1a spec §2.2).
 pub const VAULT_BLOB_LEN: usize = 92;
 /// Argon2id salt in a vault blob.
@@ -717,7 +719,7 @@ mod tests {
         // reserved invite tag (M4c D7, Q2)
         assert_eq!(INVITE_TAG_QUOTA / (24 * (BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD)), 18);
         assert_eq!(REQUEST_BODY_LEN, 2 + ACCOUNT_ID_LEN + 1 + DISPLAY_NAME_MAX + 8 + 1 + 32 + 1 + INTRO_TOKENS as usize * INTRO_TOKEN_LEN + 3);
-        assert_eq!(ADDRESS_KEY_SET_LEN, 2 + 8 + 8 + 32 + 32 + 1 + 32 + 1 + INVITE_MBOX_SLOTS * 32 + 2);
+        assert_eq!(ADDRESS_KEY_SET_LEN, 2 + 8 + 8 + 32 + 32 + 1 + 32 + 1 + INVITE_MBOX_SLOTS * 32 + 32 + 2);
         assert_eq!(10 + RATCHET_HEADER_LEN + 16 + RATCHET_BODY_LEN + 16, ENVELOPE_LEN);
         assert_eq!(15 + FRAGMENT_DATA_LEN, ENVELOPE_LEN);
         assert_eq!(22 + CONTENT_CHUNK_DATA_LEN + 16, ENVELOPE_LEN);
