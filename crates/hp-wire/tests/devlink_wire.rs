@@ -60,6 +60,7 @@ fn inners() -> Vec<(&'static str, SealedInner)> {
         ("devlink_in_history_ack", SealedInner::HistoryAck(500)),
         ("devlink_in_resume", SealedInner::Resume(1_000)),
         ("devlink_in_abort", SealedInner::Abort(AbortReason::WrongDigits)),
+        ("devlink_in_history_seek", SealedInner::HistorySeek(pat(0x5A))),
     ]
 }
 
@@ -239,7 +240,7 @@ fn nonce_and_ad() {
 fn inner_golden_and_round_trips() {
     let all = inners();
     let types: std::collections::BTreeSet<u8> = all.iter().map(|(_, m)| m.inner_type()).collect();
-    assert_eq!(types, (0x01..=0x09).collect());
+    assert_eq!(types, (0x01..=0x0A).collect());
     for (name, m) in all {
         let data = m.encode().unwrap();
         assert_eq!(data[0], m.inner_type());
@@ -275,7 +276,16 @@ fn inner_rejections() {
     let enc = |m: SealedInner| m.encode().unwrap().to_vec();
     let kind = |d: &[u8]| SealedInner::decode(d).unwrap_err().kind;
     assert_eq!(kind(&[0x00]), ErrorKind::UnknownType);
-    assert_eq!(kind(&[0x0A]), ErrorKind::UnknownType);
+    assert_eq!(kind(&[0x0B]), ErrorKind::UnknownType);
+    // HistorySeek: 17 B, a non-zero conversation id
+    let seek = enc(SealedInner::HistorySeek(pat(0x5A)));
+    assert_eq!(seek.len(), 17);
+    assert_eq!(seek[0], inner_type::HISTORY_SEEK);
+    let mut v = seek.clone();
+    v[1..].fill(0);
+    assert_eq!(kind(&v), ErrorKind::OutOfRange(Field::DevlinkValue));
+    assert!(SealedInner::HistorySeek([0; 16]).encode().is_err());
+    assert_eq!(format!("{:?}", SealedInner::HistorySeek(pat(0x5A))), "HistorySeek(..)");
     // AccountHello: device count, name padding, label length
     let good = enc(SealedInner::AccountHello(AccountHello { name: b"Ada".to_vec(), device_count: 2, label: b"x".to_vec() }));
     for c in [0u8, 9] {

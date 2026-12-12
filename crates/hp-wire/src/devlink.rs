@@ -65,6 +65,7 @@ pub mod inner_type {
     pub const HISTORY_ACK: u8 = 0x07;
     pub const RESUME: u8 = 0x08;
     pub const ABORT: u8 = 0x09;
+    pub const HISTORY_SEEK: u8 = 0x0A;
 }
 
 /// State record kinds (§2.5 step 3, §7.3), in stream order, and `Padding`. Bodies:
@@ -559,6 +560,8 @@ pub enum SealedInner {
     Resume(u64),
     /// Either way: `reason (1)`.
     Abort(AbortReason),
+    /// N → E: `conv_id (16, not zero)`, the conversation to send next (§2.7); 17 B with the type.
+    HistorySeek([u8; 16]),
 }
 
 impl fmt::Debug for SealedInner {
@@ -573,6 +576,7 @@ impl fmt::Debug for SealedInner {
             Self::HistoryAck(u) => f.debug_tuple("HistoryAck").field(u).finish(),
             Self::Resume(u) => f.debug_tuple("Resume").field(u).finish(),
             Self::Abort(a) => f.debug_tuple("Abort").field(a).finish(),
+            Self::HistorySeek(_) => f.write_str("HistorySeek(..)"),
         }
     }
 }
@@ -687,6 +691,7 @@ impl SealedInner {
             Self::HistoryAck(_) => HISTORY_ACK,
             Self::Resume(_) => RESUME,
             Self::Abort(_) => ABORT,
+            Self::HistorySeek(_) => HISTORY_SEEK,
         }
     }
 
@@ -701,6 +706,7 @@ impl SealedInner {
             Self::Stored(_) => 32,
             Self::HistoryAck(_) | Self::Resume(_) => 8,
             Self::Abort(_) => 1,
+            Self::HistorySeek(_) => 16,
         }
     }
 
@@ -741,6 +747,12 @@ impl SealedInner {
             Self::HistoryRecords(recs) => write_records(&mut v, recs, RecordList::History)?,
             Self::HistoryAck(u) | Self::Resume(u) => v.extend_from_slice(&u.to_be_bytes()),
             Self::Abort(a) => v.push(*a as u8),
+            Self::HistorySeek(c) => {
+                if c == &[0u8; 16] {
+                    return Err(oor(Field::DevlinkValue, 1));
+                }
+                v.extend_from_slice(c);
+            }
         }
         if v.len() > DEVLINK_SEALED_PLAIN_MAX {
             return Err(oor(Field::DevlinkLen, 0));
@@ -795,6 +807,13 @@ impl SealedInner {
             ABORT => {
                 let at = r.offset();
                 Self::Abort(AbortReason::from_u8(r.u8()?, at)?)
+            }
+            HISTORY_SEEK => {
+                let c = *r.array::<16>()?;
+                if c == [0u8; 16] {
+                    return Err(oor(Field::DevlinkValue, 1));
+                }
+                Self::HistorySeek(c)
             }
             _ => return Err(WireError::new(ErrorKind::UnknownType, 0)),
         };
