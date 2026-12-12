@@ -322,6 +322,9 @@ fn backup_contact(i: u16, name_len: usize) -> BackupContact {
 
 fn backup() -> AccountBackupV2 {
     AccountBackupV2 {
+        seq: 41,
+        seq_device: pat(0x0d),
+        made_week: 2_920,
         own_aks: aks(5),
         contacts: vec![backup_contact(1, 3), BackupContact { nickname: UserText(b"B".to_vec()), reintro_secret: None, device_ids: vec![pat(0x24)], ..backup_contact(2, 0) }],
         blocks: vec![BackupBlock { account_id: pat(0x45), blocked_ms: 1_770_000_000_003, source: 2 }],
@@ -346,9 +349,15 @@ fn backup_v2_golden_and_round_trip() {
     assert_eq!((back.contacts.len(), back.manifest_floor, back.left_out), (2, 9, 3));
     assert!(back.contacts[1].reintro_secret.is_none());
     // the body is exactly as long as its header says
-    let body_len = u32::from_be_bytes(v[1..5].try_into().unwrap()) as usize;
+    const H: usize = BACKUP_V2_HEADER_LEN;
+    assert_eq!(H, 33);
+    assert_eq!(u64::from_be_bytes(v[1..9].try_into().unwrap()), 41);
+    assert_eq!(v[9..25], pat::<16>(0x0d));
+    assert_eq!(u32::from_be_bytes(v[25..29].try_into().unwrap()), 2_920);
+    assert_eq!((back.seq, back.seq_device, back.made_week), (41, pat(0x0d), 2_920));
+    let body_len = u32::from_be_bytes(v[H - 4..H].try_into().unwrap()) as usize;
     assert_eq!(body_len, b.body_len());
-    assert!(v[5 + body_len..].iter().all(|&x| x == 0));
+    assert!(v[H + body_len..].iter().all(|&x| x == 0));
     // an empty account still has a body
     let empty = AccountBackupV2 { contacts: vec![], blocks: vec![], mailboxes: vec![], invites: vec![], invite_prekeys: vec![], settings: vec![], ..backup() };
     let e = empty.encode().unwrap();
@@ -384,6 +393,19 @@ fn backup_v2_rejections() {
     let v = backup().encode().unwrap().to_vec();
     let body_len = backup().body_len();
     let err = |b: &[u8]| AccountBackupV2::decode(b).unwrap_err().kind;
+    const H: usize = BACKUP_V2_HEADER_LEN;
+    // the post's order: seq in 1..SYNC_COUNTER_MAX, a non-zero device
+    let mut x = v.clone();
+    x[1..9].fill(0);
+    assert_eq!(err(&x), ErrorKind::OutOfRange(Field::BackupSeq));
+    let mut x = v.clone();
+    x[1..9].copy_from_slice(&SYNC_COUNTER_MAX.to_be_bytes());
+    assert_eq!(err(&x), ErrorKind::OutOfRange(Field::BackupSeq));
+    let mut x = v.clone();
+    x[9..25].fill(0);
+    assert_eq!(err(&x), ErrorKind::OutOfRange(Field::Device));
+    assert!(AccountBackupV2 { seq: 0, ..backup() }.encode().is_err());
+    assert!(AccountBackupV2 { seq_device: [0; 16], ..backup() }.encode().is_err());
     // version, total length, body length, padding
     let mut x = v.clone();
     x[0] = 1;
@@ -395,23 +417,23 @@ fn backup_v2_rejections() {
     assert_eq!(err(&x), ErrorKind::OutOfRange(Field::BackupLen), "pad only to the next step");
     assert_eq!(err(&vec![0; BACKUP_V2_MAX + BACKUP_V2_STEP]), ErrorKind::OutOfRange(Field::BackupLen));
     let mut x = v.clone();
-    x[1..5].copy_from_slice(&(BACKUP_V2_STEP as u32).to_be_bytes());
+    x[H - 4..H].copy_from_slice(&(BACKUP_V2_STEP as u32).to_be_bytes());
     assert_eq!(err(&x), ErrorKind::OutOfRange(Field::BackupLen));
     let mut x = v.clone();
-    x[1..5].copy_from_slice(&(body_len as u32 + 1).to_be_bytes());
+    x[H - 4..H].copy_from_slice(&(body_len as u32 + 1).to_be_bytes());
     assert_eq!(err(&x), ErrorKind::TrailingBytes);
     let mut x = v.clone();
     *x.last_mut().unwrap() = 1;
     assert_eq!(err(&x), ErrorKind::PaddingNonZero);
     // sections: order, and the single-entry ones hold one
     let mut x = v.clone();
-    x[5] = section::CONTACTS;
+    x[H] = section::CONTACTS;
     assert_eq!(err(&x), ErrorKind::OutOfRange(Field::BackupSection));
     let mut x = v.clone();
-    x[6..8].copy_from_slice(&2u16.to_be_bytes());
+    x[H + 1..H + 3].copy_from_slice(&2u16.to_be_bytes());
     assert_eq!(err(&x), ErrorKind::OutOfRange(Field::BackupSection));
     // a contact: name too long, an unknown flag, no or duplicate devices, a zero secret
-    let c0 = 5 + 3 + ADDRESS_KEY_SET_LEN + 3;
+    let c0 = H + 3 + ADDRESS_KEY_SET_LEN + 3;
     let mut x = v.clone();
     x[c0 + 32] = (DISPLAY_NAME_MAX + 1) as u8;
     assert_eq!(err(&x), ErrorKind::OutOfRange(Field::Name));

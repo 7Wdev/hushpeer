@@ -1,9 +1,12 @@
 //! The account-state backup version 2, its pieces, and `Reintroduce` (M5a spec §6.2, §6.3, §7.4).
 //!
-//! - [`AccountBackupV2`]: `ver (1) = 0x02 ‖ body_len (4) ‖ body ‖ pad`. The body is nine counted
-//!   sections in order, each `section (1) ‖ count (2) ‖ entries`; `pad` is zero bytes up to the
-//!   next multiple of `BACKUP_V2_STEP`, and the whole is at most `BACKUP_V2_MAX`. It is sealed as
-//!   M4's backup (`hp-identity`), so a mailbox sees only its size, to within 16 KiB.
+//! - [`AccountBackupV2`]: `ver (1) = 0x02 ‖ seq (8) ‖ seq_device (16) ‖ made_week (4) ‖ body_len (4)
+//!   ‖ body ‖ pad`. The body is nine counted sections in order, each `section (1) ‖ count (2) ‖
+//!   entries`; `pad` is zero bytes up to the next multiple of `BACKUP_V2_STEP`, and the whole is at
+//!   most `BACKUP_V2_MAX`. It is sealed in `hp-identity` with the associated data
+//!   `NET_RECOVERY_BACKUP ‖ 0x02 ‖ account_id`, with no week in it, so a weekly retag (§6.1) keeps
+//!   it readable; `seq` inside the seal orders the posts. A mailbox sees only its size, to within
+//!   16 KiB.
 //! - [`BackupPiece`]: `ver (1) = 0x02 ‖ index (1) ‖ count (1) ‖ data`, a cut of the sealed blob
 //!   small enough to be held and served as one cached bundle (`INVITE_BUNDLE_MAX`; provisional).
 //! - [`Reintroduce`]: `suite (1) = 0x02 ‖ ver (1) = 0x01 ‖ nonce (24) ‖ ct`, where `ct` is
@@ -18,7 +21,7 @@ use zeroize::Zeroizing;
 use crate::codec::Reader;
 use crate::consts::{
     ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, AEAD_TAG_LEN, BACKUP_PIECES_MAX, BACKUP_PIECE_DATA_MAX, BACKUP_V2_MAX, BACKUP_V2_SEALED_MAX,
-    BACKUP_V2_STEP, DEVICE_ID_LEN, DISPLAY_NAME_MAX, MAILBOXES_MAX, MANIFEST_MAX_DEVICES, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN,
+    BACKUP_V2_STEP, DEVICE_ID_LEN, SYNC_COUNTER_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX, MANIFEST_MAX_DEVICES, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN,
     PREKEY_RECORD_LEN, REINTRODUCE_MAX, TAG_LEN,
 };
 use crate::devrecord::{
@@ -32,7 +35,7 @@ use crate::manifest::{Manifest, PrekeyRecord};
 /// `ver` of `AccountBackupV2` and of a `BackupPiece`.
 pub const BACKUP_V2_VERSION: u8 = 0x02;
 /// `ver ‖ body_len`.
-pub const BACKUP_V2_HEADER_LEN: usize = 1 + 4;
+pub const BACKUP_V2_HEADER_LEN: usize = 1 + 8 + DEVICE_ID_LEN + 4 + 4;
 
 /// Section ids, in the order they appear (§7.4).
 pub mod section {
@@ -210,6 +213,14 @@ impl From<InvitePrekeyFields> for BackupInvitePrekey {
 /// The account-state backup, version 2 (§6.2).
 #[derive(Debug)]
 pub struct AccountBackupV2 {
+    /// The post's order (§6.1): the `(counter, device_id)` of its own `BackupPosted` sync op. A
+    /// restorer keeps the blob with the greatest pair, never the one under the newest week's tag.
+    /// `counter` is in `1..SYNC_COUNTER_MAX`; `device_id` is non-zero.
+    pub seq: u64,
+    pub seq_device: [u8; DEVICE_ID_LEN],
+    /// The week the blob was made (`week_of`). A blob found under an earlier week's tag than this
+    /// is discarded.
+    pub made_week: u32,
     pub own_aks: AddressKeySet,
     /// The newest-active contacts that fit.
     pub contacts: Vec<BackupContact>,
@@ -266,8 +277,17 @@ impl AccountBackupV2 {
         if self.invites.iter().any(|i| i.kind != 2) {
             return Err(oor(Field::Kind, 0));
         }
+        if self.seq == 0 || self.seq >= SYNC_COUNTER_MAX {
+            return Err(oor(Field::BackupSeq, 1));
+        }
+        if self.seq_device == [0u8; DEVICE_ID_LEN] {
+            return Err(oor(Field::Device, 9));
+        }
         let mut v = Zeroizing::new(Vec::with_capacity(total));
         v.push(BACKUP_V2_VERSION);
+        v.extend_from_slice(&self.seq.to_be_bytes());
+        v.extend_from_slice(&self.seq_device);
+        v.extend_from_slice(&self.made_week.to_be_bytes());
         v.extend_from_slice(&(self.body_len() as u32).to_be_bytes());
         let head = |v: &mut Vec<u8>, id: u8, n: usize| -> Result<()> {
             let c = count(n, v.len())?;
@@ -323,10 +343,19 @@ impl AccountBackupV2 {
         if r.u8()? != BACKUP_V2_VERSION {
             return Err(WireError::new(ErrorKind::UnknownVersion, 0));
         }
+        let seq = r.u64()?;
+        if seq == 0 || seq >= SYNC_COUNTER_MAX {
+            return Err(oor(Field::BackupSeq, 1));
+        }
+        let seq_device = *r.array::<DEVICE_ID_LEN>()?;
+        if seq_device == [0u8; DEVICE_ID_LEN] {
+            return Err(oor(Field::Device, 9));
+        }
+        let made_week = r.u32()?;
         let body_len = r.u32()? as usize;
         // the padding is the shortest that reaches a step, so one backup has one encoding
         if body_len > r.remaining() || (BACKUP_V2_HEADER_LEN + body_len).div_ceil(BACKUP_V2_STEP) * BACKUP_V2_STEP != input.len() {
-            return Err(oor(Field::BackupLen, 1));
+            return Err(oor(Field::BackupLen, BACKUP_V2_HEADER_LEN - 4));
         }
         let mut b = Reader::new(r.bytes(body_len)?);
         let b = &mut b;
@@ -407,7 +436,7 @@ impl AccountBackupV2 {
         let pad = r.remaining();
         r.zeros(pad, ErrorKind::PaddingNonZero)?;
         r.finish()?;
-        Ok(Self { own_aks, contacts, blocks, mailboxes, invites, invite_prekeys, settings, manifest_floor, left_out })
+        Ok(Self { seq, seq_device, made_week, own_aks, contacts, blocks, mailboxes, invites, invite_prekeys, settings, manifest_floor, left_out })
     }
 }
 

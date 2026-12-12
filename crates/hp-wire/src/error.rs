@@ -45,6 +45,8 @@ pub enum Field {
     TokenCount,
     AksVersion,
     IntroKey,
+    /// M5a §6.1: an `AccountBackupV2.seq` of zero or at least `SYNC_COUNTER_MAX`.
+    BackupSeq,
     VaultKind,
     VaultSlot,
     VaultBlobLen,

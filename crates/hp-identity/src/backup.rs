@@ -9,9 +9,10 @@ use hp_crypto::ratchet::{aead_open, aead_seal};
 use hp_crypto::{derive_key, keyed_hash, SecretBytes};
 use hp_store::sql::params;
 use hp_store::Store;
+use hp_wire::backup::{AccountBackupV2, BACKUP_V2_VERSION};
 use hp_wire::consts::{INVITE_BUNDLE_MAX, RECOVERY_LOOKBACK_WEEKS};
 use rand_core::CryptoRng;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::account::Account;
 use crate::error::IdentityError;
@@ -78,6 +79,83 @@ impl RecoveryKeys {
     pub fn open(&self, tag: &[u8; 8], sealed: &[u8]) -> Option<Vec<u8>> {
         let nonce: [u8; NONCE_LEN] = sealed.get(..NONCE_LEN)?.try_into().ok()?;
         aead_open(&self.backup_key, &nonce, &Self::ad(tag), sealed.get(NONCE_LEN..)?).ok()
+    }
+
+    /// The associated data of a version 2 backup (M5a §6.1): `NET_RECOVERY_BACKUP ‖ 0x02 ‖
+    /// account_id`. No week is in it, so a weekly retag keeps the blob readable; the version and
+    /// the account are bound (no swap with a v1 blob or another account's).
+    fn ad_v2(account_id: &[u8; 32]) -> Vec<u8> {
+        let mut ad = NET_RECOVERY_BACKUP.as_str().as_bytes().to_vec();
+        ad.push(BACKUP_V2_VERSION);
+        ad.extend_from_slice(account_id);
+        ad
+    }
+
+    /// Seals an encoded `AccountBackupV2`: `nonce ‖ ChaCha20-Poly1305(backup_key, nonce, ad_v2,
+    /// plaintext)`, a random nonce per full post.
+    pub fn seal_v2(&self, account_id: &[u8; 32], plaintext: &[u8], rng: &mut dyn CryptoRng) -> Vec<u8> {
+        let mut nonce = [0u8; NONCE_LEN];
+        rng.fill_bytes(&mut nonce);
+        let mut out = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&aead_seal(&self.backup_key, &nonce, &Self::ad_v2(account_id), plaintext));
+        out
+    }
+
+    /// Opens a version 2 blob, whatever week's tags it was found under; `None` if it is not one.
+    pub fn open_v2(&self, account_id: &[u8; 32], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        let nonce: [u8; NONCE_LEN] = sealed.get(..NONCE_LEN)?.try_into().ok()?;
+        aead_open(&self.backup_key, &nonce, &Self::ad_v2(account_id), sealed.get(NONCE_LEN..)?).ok().map(Zeroizing::new)
+    }
+}
+
+/// What a restore did with one version 2 blob (M5a §6.1, §6.3 step 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V2Offer {
+    /// The first blob that opened: kept, and the restore starts from it at once.
+    Kept,
+    /// A higher `(seq, seq_device)`: it replaces the kept blob whole, so removals and unblocks in
+    /// it win too.
+    Replaced,
+    /// Not newer than the kept blob (an older post, or the same one again): ignored.
+    NotNewer,
+    /// Not a valid blob, or made in a later week than the week whose tags it was found under: a
+    /// mailbox moved it, so it is discarded.
+    Discarded,
+}
+
+/// The restore's choice among version 2 blobs: by the post's order, never by the week of the tag
+/// it was found under (M5a §6.1). A mailbox that kept an older blob and serves it under newer tags
+/// loses to any higher `seq` from another mailbox. Actions the user takes after the restore are
+/// the caller's, kept on top of whichever blob wins.
+#[derive(Default)]
+pub struct V2Restore {
+    best: Option<AccountBackupV2>,
+}
+
+impl V2Restore {
+    /// Offers one opened blob found under week `found_week`'s tags.
+    pub fn offer(&mut self, found_week: u32, plaintext: &[u8]) -> V2Offer {
+        let Ok(b) = AccountBackupV2::decode(plaintext) else { return V2Offer::Discarded };
+        if b.made_week > found_week {
+            return V2Offer::Discarded;
+        }
+        match &self.best {
+            None => {
+                self.best = Some(b);
+                V2Offer::Kept
+            }
+            Some(cur) if (b.seq, b.seq_device) > (cur.seq, cur.seq_device) => {
+                self.best = Some(b);
+                V2Offer::Replaced
+            }
+            Some(_) => V2Offer::NotNewer,
+        }
+    }
+
+    /// The blob the restore uses now.
+    pub fn best(&self) -> Option<&AccountBackupV2> {
+        self.best.as_ref()
     }
 }
 
@@ -224,6 +302,70 @@ mod tests {
         y[0] = 2;
         assert!(Backup::decode(&y).is_err());
         assert!(Backup::decode(&plain[..plain.len() - 1]).is_err());
+    }
+
+    fn v2(seq: u64, device: u8, made_week: u32, rng: &mut TestRng) -> Zeroizing<Vec<u8>> {
+        AccountBackupV2 {
+            seq,
+            seq_device: [device; 16],
+            made_week,
+            own_aks: crate::aks::generate(1, 1, true, 0, rng),
+            contacts: vec![],
+            blocks: vec![],
+            mailboxes: vec![],
+            invites: vec![],
+            invite_prekeys: vec![],
+            settings: vec![],
+            manifest_floor: seq,
+            left_out: 0,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_v2_backup_opens_after_a_retag_to_a_later_week() {
+        let mut rng = TestRng::seeded(6);
+        let k = RecoveryKeys::derive(&SecretBytes::from_array([7; 32]));
+        let me = [0x11; 32];
+        let plain = v2(5, 1, 3000, &mut rng);
+        let sealed = k.seal_v2(&me, &plain, &mut rng);
+        // the same sealed bytes, found under week 3000's tags or, after retags, 3001's and 3013's
+        let mut r = V2Restore::default();
+        for week in [3000, 3001, 3013] {
+            let opened = k.open_v2(&me, &sealed).expect("no week in the associated data");
+            assert_eq!(opened.as_slice(), plain.as_slice());
+            assert_eq!(r.offer(week, &opened), if week == 3000 { V2Offer::Kept } else { V2Offer::NotNewer });
+        }
+        assert!(k.open_v2(&[0x12; 32], &sealed).is_none(), "bound to the account");
+        assert!(RecoveryKeys::derive(&SecretBytes::from_array([8; 32])).open_v2(&me, &sealed).is_none(), "another account's keys");
+        assert!(k.open(&k.tag(3000), &sealed).is_none(), "not a v1 blob");
+        let v1 = k.seal(&k.tag(3000), &plain, &mut rng);
+        assert!(k.open_v2(&me, &v1).is_none(), "a v1 blob is not a v2 blob");
+    }
+
+    #[test]
+    fn the_restore_picks_the_highest_seq_never_the_newest_week() {
+        let mut rng = TestRng::seeded(7);
+        let old = v2(5, 1, 3000, &mut rng); // made before a block
+        let new = v2(9, 1, 3002, &mut rng); // the block is in this one
+        // a mailbox serves the old blob under week 3010's tags and answers first
+        let mut r = V2Restore::default();
+        assert_eq!(r.offer(3010, &old), V2Offer::Kept, "start at once with the first that opens");
+        assert_eq!(r.offer(3002, &new), V2Offer::Replaced, "a higher seq from another mailbox wins");
+        assert_eq!(r.best().unwrap().seq, 9);
+        // a lower seq found later, under any week, never replaces a higher one
+        assert_eq!(r.offer(3013, &old), V2Offer::NotNewer);
+        assert_eq!(r.best().unwrap().manifest_floor, 9);
+        // the same counter from two devices: the higher device id wins, as sync's order has it
+        let twin = v2(9, 2, 3002, &mut rng);
+        assert_eq!(r.offer(3002, &twin), V2Offer::Replaced);
+        assert_eq!(r.offer(3002, &new), V2Offer::NotNewer);
+        // a blob found under an earlier week than it was made was moved back by a mailbox
+        let mut r = V2Restore::default();
+        assert_eq!(r.offer(3001, &new), V2Offer::Discarded);
+        assert_eq!(r.offer(3001, &[0u8; 16]), V2Offer::Discarded, "not a v2 blob");
+        assert!(r.best().is_none());
     }
 
     #[test]

@@ -395,6 +395,17 @@ An unchanged backup is not posted again. Each week (`week_of`, M4 §15.8), the d
 - A mailbox that does not hold exactly that many pieces of `from_week` for the owner ignores it.
 - So that such a mailbox (one that lost its store) gets the backup back, the backup is posted in full again once `BACKUP_FULL_REPOST` (28 days) has passed since the last full post. *Provisional, for orch.*
 
+**Sealing and order, so the retag is safe** (the stand-in's review of `c8a6a22`, 2026-12-12; *provisional, for orch*). M4 put the week's tag in the associated data, which breaks two ways once pieces move to later weeks: a retagged blob would no longer open, and a mailbox given the new tags could serve an older blob (one from before a block) under every later week's tags. So for version 2:
+- **No week in the seal.** The associated data is `NET_RECOVERY_BACKUP ‖ 0x02 ‖ account_id`. The version and the account are bound, so a v2 blob can't pass as v1 or as another account's. The v1 anchor copy keeps M4's tag associated data and is never retagged.
+- **The order is inside the seal.** `AccountBackupV2` starts with `seq (8) ‖ seq_device (16) ‖ made_week (4)` (§7.4).
+  - `(seq, seq_device)` is the `(counter, device_id)` of the post's own `BackupPosted` sync op. That op takes the next Lamport tick (§4.2), so every own device agrees on the order with no extra counter. Two posts at the same counter are ordered by `device_id`, as sync orders all ops.
+  - `made_week` is `week_of` when the blob was made.
+- **The restorer chooses by order, never by the tag's week** (§6.3 step 1).
+  - It starts from the first blob that opens.
+  - A later blob with a greater `(seq, seq_device)` replaces it whole, not entry by entry, so removals and unblocks in the newer blob win too. Actions the user takes after the restore stay on top.
+  - A blob found under a week earlier than its `made_week` is discarded, because only a mailbox could have moved it there.
+- *Residual (recorded):* a mailbox that kept an older blob can serve it, and if it is the only one that answers, the restorer cannot know of a newer one. M4 has the same limit. Five mailboxes and 14 weeks of lookback make it unlikely. A v1 anchor copy from a later week than the chosen blob's `made_week` still adds its blocks (blocks are only added, never removed, by this), so an anchor can undo a rollback of the blocklist.
+
 **What a mailbox carries** (the sealed size is the padded plaintext + 28 B):
 
 | Contacts | One full post | Each week, unchanged |
@@ -418,9 +429,10 @@ The device that posts is the one that made the change; the weekly post is made b
 
 ### 6.2 Backup version 2
 
-`AccountBackupV2` (§7.4), sealed as M4 (`nonce ‖ ChaCha20-Poly1305(backup_key, nonce, NET_RECOVERY_BACKUP ‖ tag, ·)`), at most `BACKUP_V2_MAX` = 512 KiB before sealing (the padded plaintext; sealed, it is at most 512 KiB + 28 B). A backed-up contact carries its newest address key set (278 B), so a contact is about 400 B. 512 KiB then holds about 1 300 contacts; HLD §5.5's 150 B per contact would have given 3 500. The size is the owner's, 2026-12-12: "double", from 256 KiB:
+`AccountBackupV2` (§7.4), sealed as `nonce ‖ ChaCha20-Poly1305(backup_key, nonce, NET_RECOVERY_BACKUP ‖ 0x02 ‖ account_id, ·)` (§6.1: no week in the associated data), at most `BACKUP_V2_MAX` = 512 KiB before sealing (the padded plaintext; sealed, it is at most 512 KiB + 28 B). A backed-up contact carries its newest address key set (278 B; 310 B with Q9's `beacon_pub`), so a contact is about 400 B. 512 KiB then holds about 1 300 contacts; HLD §5.5's 150 B per contact would have given 3 500. The size is the owner's, 2026-12-12: "double", from 256 KiB:
 
 - version `0x02`;
+- the post's order and week: `seq`, `seq_device`, `made_week` (§6.1);
 - the own address key set (current);
 - per contact: `account_id`, display name, nickname, verified flag, its newest address key set, its device ids (16 B each) and its `reintro_secret` (32 B, §6.3);
 - the blocklist;
@@ -435,7 +447,7 @@ If the contacts do not fit, the newest-active contacts are kept and the blob say
 
 ### 6.3 Restoring
 
-After `RestoreAccount` (M4 §15.8), the new device looks for 14 weeks of recovery tags (`RECOVERY_LOOKBACK_WEEKS`) as in M4: `FetchBundle` on every link, `IH_tag` and `IH_held` lookups, for up to `RESTORE_SEARCH_MS`. Mailboxes answer `IH_held` for piece 0's tag and serve each piece like an anchor serves a cached bundle; the restorer reads `count` from piece 0 and fetches pieces 1 to `count − 1` by their tags from the same holder, joins them and opens the blob. The newest blob by week wins; a version 2 blob wins over a version 1 blob of the same week.
+After `RestoreAccount` (M4 §15.8), the new device looks for 14 weeks of recovery tags (`RECOVERY_LOOKBACK_WEEKS`) as in M4: `FetchBundle` on every link, `IH_tag` and `IH_held` lookups, for up to `RESTORE_SEARCH_MS`. Mailboxes answer `IH_held` for piece 0's tag and serve each piece like an anchor serves a cached bundle; the restorer reads `count` from piece 0 and fetches pieces 1 to `count − 1` by their tags from the same holder, joins them and opens the blob. Among version 2 blobs the greatest `(seq, seq_device)` wins, whatever week's tags it was found under (§6.1). A version 2 blob wins over any version 1 blob; a version 1 blob from a later week than the chosen blob's `made_week` only adds its blocks.
 
 From a version 2 blob the device restores the blocklist (as M4), its own address key set and mailbox assignments (it keeps listening on the old tags, so contacts' new messages reach it), the contact list, invites and settings, and raises its manifest version above `manifest_floor`.
 
@@ -476,7 +488,7 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
 
 **The restore, step by step** (R; ALGORITHMS §15 plans each step's path):
 
-1. **Start at once.** R uses the first backup blob that opens and does not wait out `RESTORE_SEARCH_MS`. A newer week's blob found later is merged; the newer one wins for each entry.
+1. **Start at once.** R uses the first backup blob that opens and does not wait out `RESTORE_SEARCH_MS`. A blob found later with a greater `(seq, seq_device)` replaces it whole (§6.1); R's own changes since the restore stay on top.
 2. **New device.** R makes its device keys, its manifest and its prekey record. The manifest's version is above `manifest_floor`, and it carries one AIK triple signature: 0.15 s on the S24, about 0.8 s on a 2018 A53.
 3. **New address key set.** R rotates at once to version v + 1 (V4, §3.2), with a new `beacon_seed`, and sends v + 1 in each session as it forms. For `RESTORE_BEACON_HOLD` it also:
    - keeps listening on version v's tags, registered at its anchors;
@@ -724,7 +736,7 @@ The parser checks `ver`, the kind, `1 ≤ counter < SYNC_COUNTER_MAX`, a non-zer
 
 - **`BackupPiece`** (§6.1): `ver (1) = 0x02 ‖ index (1) ‖ count (1, 1..=BACKUP_PIECES_MAX) ‖ data`, at most `BACKUP_PIECE_MAX`. Every piece but the last is full (`BACKUP_PIECE_DATA_MAX` = 7 197 B of data); the last is not empty. Joining refuses a missing, repeated or mismatched piece.
 
-- **`AccountBackupV2`** (§6.2): `ver (1) = 0x02 ‖ body_len (4) ‖ body ‖ pad`, where `body` is counted sections, each `section (1) ‖ count (2) ‖ entries`, and `pad` is zero bytes up to the next multiple of `BACKUP_V2_STEP`. The parser requires every pad byte to be zero and the total to be exactly the next multiple of the step (one backup, one encoding). Sealed as M4. Sections, each once and in this order: 1 own address key set (count 1), 2 contacts, 3 blocks (`account_id ‖ blocked_ms ‖ source`), 4 mailboxes (own mailbox rows, at most 5, distinct slots), 5 reusable invites (invite rows, kind 2 only), 6 invite prekeys (as `InvitePrekey`), 7 settings, 8 `manifest_floor (8)` (count 1), 9 `left_out (4)` (count 1). A contact: `account_id (32) ‖ name_len (1) ‖ name ‖ nick_len (1) ‖ nickname ‖ flags (1: 1 verified, 2 has reintro_secret) ‖ AddressKeySet (278) ‖ device_count (1, 1..=8) ‖ device_id (16) × device_count (distinct, non-zero) ‖ reintro_secret (32, non-zero, if flag 2)`. Names are length-prefixed here, since the whole blob is padded. *Provisional, for orch.*
+- **`AccountBackupV2`** (§6.2): `ver (1) = 0x02 ‖ seq (8, 1..SYNC_COUNTER_MAX) ‖ seq_device (16, non-zero) ‖ made_week (4) ‖ body_len (4) ‖ body ‖ pad` (the header is 33 B; §6.1 says what the first three are), where `body` is counted sections, each `section (1) ‖ count (2) ‖ entries`, and `pad` is zero bytes up to the next multiple of `BACKUP_V2_STEP`. The parser requires every pad byte to be zero and the total to be exactly the next multiple of the step (one backup, one encoding). Sealed as §6.2 says, with no week in the associated data. Sections, each once and in this order: 1 own address key set (count 1), 2 contacts, 3 blocks (`account_id ‖ blocked_ms ‖ source`), 4 mailboxes (own mailbox rows, at most 5, distinct slots), 5 reusable invites (invite rows, kind 2 only), 6 invite prekeys (as `InvitePrekey`), 7 settings, 8 `manifest_floor (8)` (count 1), 9 `left_out (4)` (count 1). A contact: `account_id (32) ‖ name_len (1) ‖ name ‖ nick_len (1) ‖ nickname ‖ flags (1: 1 verified, 2 has reintro_secret) ‖ AddressKeySet (278) ‖ device_count (1, 1..=8) ‖ device_id (16) × device_count (distinct, non-zero) ‖ reintro_secret (32, non-zero, if flag 2)`. Names are length-prefixed here, since the whole blob is padded. *Provisional, for orch.*
 - **`AddressKeySet`** (M1a §8.4) gains `beacon_pub (32)` (§6.3), appended before its 2 trailing zero bytes, so it grows from 278 to 310 B. Every record that carries one grows by 32 B: `OwnAks`, `ContactAks`, `AksUpdate` and the backup's contacts. The account's own set also travels with its `beacon_seed (32)`, which never goes to a contact: in `OwnAks`, in `AksUpdate`, in the link transfer and in backup section 1, each as `AddressKeySet (310) ‖ beacon_seed (32)`. `beacon_pub` must equal the public key made from `beacon_seed`; a decoder that has both checks it. *Provisional, with Q9; the sizes in this section change in the step that builds it.*
 - **`ObjectRef`** (65 B): `object_key (32) ‖ object_hash (32, BLAKE3 of the sealed object) ‖ piece_count (1, 1..=MANIFEST_OBJECT_PIECES_MAX)`.
 - **`AccountBeacon`** (the BEP-44 value, §6.3): `nonce (24) ‖ XChaCha20-Poly1305(plain)`, with AD = `0x02 ‖ 0x10 ‖ epoch_be8`, where `plain` = `ver (1) = 0x01 ‖ manifest_version (8) ‖ ObjectRef (65) ‖ anchor_count (1, 0..=3) ‖ anchors (as the presence record's anchor entries, M0 §6.7) ‖ zeros`, padded to `BEACON_VALUE_LEN` (512 B). The sealed value is 552 B, within BEP-44's 1 000 B.
