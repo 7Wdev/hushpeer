@@ -775,32 +775,45 @@ mod tests {
 
     /// Speed-up g+j: a burst minted with a streaming helper, honest or not, gives every bundle the
     /// sequential search's nonce, and a helper that fails, lies or hangs in the middle of the
-    /// stream does not hold the burst up.
+    /// stream does not hold the burst up. An honest helper is handed the next bundle (`next`)
+    /// before that bundle's `mint` is called.
+    ///
+    /// That last check used to count the next bundle's calls already taken when its `mint` began.
+    /// That races the fake helper's call in flight (a 300 µs sleep, about 1 ms or more on Windows)
+    /// against the CPU's last blocks of the current bundle: the stand-in's Windows PC lost it every
+    /// time, and a loaded Linux machine about two runs in three (Cloud helper, 2026-12-12). It now
+    /// waits, between two `mint` calls, for the helper to take a call on the next bundle: only
+    /// `next` can have given the helper that bundle's id, since its `mint` has not been called. How
+    /// much the early start saves is a matter of timing, measured on real GPUs (the spike).
     #[test]
     fn a_burst_with_a_streaming_helper_mints_each_bundle_as_postage_mint() {
         let ids = burst_ids(7, 8);
         let want: Vec<[u8; 8]> = ids.iter().map(|id| postage_mint(id, 17).unwrap()).collect();
-        let mut started_early = 0;
         for mode in 0..4u8 {
             for (threads, span, bad_at) in [(1, 1u64 << 12, 3u64), (3, 1 << 14, 5), (2, 1 << 16, 2)] {
                 let h = std::sync::Arc::new(Streamer { span, mode, bad_at, calls: Default::default() });
                 let t = std::time::Instant::now();
                 let mut b = PostageBurst::with(17, threads, Some(h.clone())).unwrap();
+                let mut waited = std::time::Duration::ZERO;
                 for (k, id) in ids.iter().enumerate() {
-                    if h.calls.lock().unwrap().iter().any(|(c, _)| c == id) {
-                        started_early += 1;
-                    }
                     assert_eq!(b.mint(id, ids.get(k + 1)), want[k], "mode {mode} threads {threads} span {span} bundle {k}");
+                    if let Some(n) = ids.get(k + 1).filter(|_| mode == 0) {
+                        let w = std::time::Instant::now();
+                        while !h.calls.lock().unwrap().iter().any(|(c, _)| c == n) {
+                            assert!(w.elapsed() < std::time::Duration::from_secs(5), "threads {threads} span {span}: the helper was not handed bundle {} before its mint", k + 1);
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        waited += w.elapsed();
+                    }
                 }
+                let t = t.elapsed().saturating_sub(waited);
                 drop(b);
-                let took = t.elapsed();
-                assert!(took < std::time::Duration::from_secs(15), "mode {mode}: the burst did not wait for the helper ({took:?})");
+                assert!(t < std::time::Duration::from_secs(15), "mode {mode}: the burst did not wait for the helper ({t:?})");
                 if mode != 0 {
                     assert!(h.calls.lock().unwrap().len() as u64 <= bad_at + 1, "mode {mode}: a helper that went wrong is not asked again");
                 }
             }
         }
-        assert!(started_early > 0, "the helper started on a next bundle before its mint");
     }
 
     /// Bundles whose hit lies in the helper's first range, in a later range, and far out: the
