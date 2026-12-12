@@ -166,6 +166,9 @@ pub(crate) enum EngineInput {
     NetReady(hp_net::node::NetHandle),
     /// M4 §6.3: a request rebuilt off the engine thread for its re-send (inviter, request, work).
     RequestBuilt([u8; 32], Vec<u8>, u8),
+    /// M4 §6.3: a first request built off the engine thread (inviter, build number, request;
+    /// `None` when the build failed).
+    FirstRequestBuilt([u8; 32], u64, Option<Vec<u8>>),
     Net(hp_net::node::NetEvent),
 }
 
@@ -177,6 +180,40 @@ struct Resend {
     work: u8,
     setup: Vec<u8>,
 }
+
+/// M4 §6.3: a first request whose work and postage are minted off the engine thread. What it
+/// keeps of the join (session, setup secret) stays here on the engine thread, in memory only,
+/// until the request is built; dropping it wipes them (both zeroize on drop).
+struct PendingRequest {
+    /// The build's number (`REQUEST_BUILD`): a result is used only by the build that asked for it.
+    build: u64,
+    /// The join as it was when the build started: a join opened again since (a new sealed link,
+    /// a new reply tag) does not take this request.
+    link_sealed: Vec<u8>,
+    reply: [u8; 8],
+    /// The inviter's opened bundle, encoded (stored with the join once the request goes).
+    bundle: Vec<u8>,
+    sess: hp_session::session::Session,
+    setup_bytes: Vec<u8>,
+    setup_secret: SecretBytes<128>,
+    invite_tag: [u8; 8],
+    work: u8,
+}
+
+/// What the build thread gets: the inputs of `build_request_on` only. The setup message is the
+/// request's own public part; no secret leaves the engine thread.
+struct RequestJob {
+    inviter: [u8; 32],
+    build: u64,
+    kind: InviteKind,
+    invite_tag: [u8; 8],
+    work: u8,
+    setup: Vec<u8>,
+}
+
+/// The number of the next first-request build (unique within the process, across restarts of
+/// the account's state).
+static REQUEST_BUILD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A `joining` row of a sent request: inviter, sealed link, last send, work level, setup message.
 type JoiningSent = (Vec<u8>, Vec<u8>, i64, i64, Vec<u8>);
@@ -246,6 +283,10 @@ struct Live {
     rotation_checked_ms: u64,
     /// M4 §6.3: inviters whose request is being rebuilt for a re-send.
     resending: BTreeSet<[u8; 32]>,
+    /// M4 §6.3: first requests being built off the engine thread, by inviter (one at a time per
+    /// inviter), and the builds to start after the identity work.
+    pending_requests: BTreeMap<[u8; 32], PendingRequest>,
+    request_jobs: Vec<RequestJob>,
     /// M4 §6.6: the backup's keys (from the root seed, once per start), the week last posted,
     /// whether the contents changed since, and the recovery tags a restored account looks up
     /// until `restore_until_ms`.
@@ -298,13 +339,8 @@ struct Live {
     contact_bound: Vec<(u64, [u8; 32], [u8; 16])>,
     /// The link of the bundle the session is opening now.
     deliver_link: Option<u64>,
-    /// Postage threads (all cores; the old-phone model's in tests), for the request built on the
-    /// engine thread.
+    /// Postage threads (all cores; the old-phone model's in tests), for requests.
     mint_threads: usize,
-    /// Tests only: time spent minting on the engine thread in this turn (the old-phone model
-    /// stretches it by its minting factor, not by the engine's), and its tries.
-    minted_here: std::time::Duration,
-    minted_tries: u64,
 }
 
 /// M4 §15.15: an own bundle sent without postage on a bound link is stamped (and then routed as
@@ -424,6 +460,8 @@ enum IdOp {
     Bundle(Vec<u8>),
     PeerAck([u8; 32]),
     Control([u8; 32], u8, Vec<u8>),
+    /// M4 §6.3: a first request built off the engine thread (`EngineInput::FirstRequestBuilt`).
+    RequestBuilt([u8; 32], u64, Option<Vec<u8>>),
 }
 
 pub(crate) struct Engine {
@@ -686,6 +724,8 @@ impl Engine {
             extra_epoch: u64::MAX,
             rotation_checked_ms: 0,
             resending: BTreeSet::new(),
+            pending_requests: BTreeMap::new(),
+            request_jobs: Vec::new(),
             recovery: None,
             backup_week: u32::MAX,
             backup_dirty: true,
@@ -712,8 +752,6 @@ impl Engine {
                 Some(c) => c.mint_threads.max(1),
                 None => std::thread::available_parallelism().map_or(1, |n| n.get()),
             },
-            minted_here: std::time::Duration::ZERO,
-            minted_tries: 0,
             out: Vec::new(),
             arrivals: Vec::new(),
             extra_fx: Vec::new(),
@@ -1170,6 +1208,13 @@ impl Engine {
                     live.resend_request(inviter, &req, w, now);
                 }
             }
+            // finished with the identity work, where the request was started
+            EngineInput::FirstRequestBuilt(inviter, build, req) => {
+                if let Some(live) = self.live.as_mut() {
+                    live.identity.push(IdOp::RequestBuilt(inviter, build, req));
+                    live.dirty = true;
+                }
+            }
             EngineInput::Built(v) => {
                 if let Some(live) = self.live.as_mut() {
                     for (row, b, direct) in v {
@@ -1362,6 +1407,8 @@ impl Engine {
             }
             // M4 §6.2 (joiner): invite tags of joins whose bundle is still missing
             let joins: Vec<Vec<u8>> = live.store.conn().prepare("SELECT link_sealed FROM joining WHERE state = 1").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
+            // a join whose request is being built has its bundle already
+            let joins: Vec<Vec<u8>> = joins.into_iter().filter(|ls| !live.pending_requests.values().any(|p| p.link_sealed == *ls)).collect();
             let links: Vec<_> = joins.iter().filter_map(|ls| open_link(&live.store, ls)).collect();
             let secs: Vec<_> = links.iter().map(|l| (l.kind, hp_identity::invite::InviteSecrets::derive(&SecretBytes::from_array(*l.seed.expose_secret())))).collect();
             let want: Vec<[u8; 8]> = secs.iter().map(|(_, s)| s.invite_tag).collect();
@@ -1820,15 +1867,14 @@ impl Engine {
     /// last call), stretched as on a slower device: it sleeps the difference. It is called before
     /// anything leaves the engine (frames, effects), so that they leave when they would on that
     /// device; before M4 §15.16 the whole iteration was stretched after its frames and events had
-    /// gone. The request's postage, minted on this thread, is stretched by the minting factor.
+    /// gone. No minting runs on this thread any more (M4 §6.3: the first request is built off it
+    /// too); the threads that mint stretch their own time by the minting factor.
     fn sim_catch_up(&mut self) {
         let (Some(c), Some(t0)) = (self.cfg.sim_cpu, self.sim_t0) else { return };
         let work = t0.elapsed().saturating_sub(self.sim_slept);
         let new = work.saturating_sub(self.sim_done);
         self.sim_done = work;
-        let (minted, tries) = self.live.as_mut().map(|l| (std::mem::take(&mut l.minted_here), std::mem::take(&mut l.minted_tries))).unwrap_or_default();
-        let minted = minted.min(new);
-        let extra = (new - minted).mul_f64((c.slowdown - 1.0).max(0.0)) + c.mint_extra(minted, tries);
+        let extra = new.mul_f64((c.slowdown - 1.0).max(0.0));
         if !extra.is_zero() {
             let t = std::time::Instant::now();
             std::thread::sleep(extra);
@@ -2012,11 +2058,40 @@ impl Engine {
             self.refresh_contacts();
             self.refresh_extra_tags();
         }
+        self.start_request_builds();
         self.build_pending(now);
         if let Some(live) = self.live.as_ref()
             && (!live.out.is_empty() || live.dirty)
         {
             let _ = self.me.send(EngineInput::Tick);
+        }
+    }
+
+    /// M4 §6.3: a first request's work and postage are minted off the engine thread, as a
+    /// re-sent one's are, so the engine answers commands while they run (up to 16 s on a slow
+    /// phone). The result comes back as `EngineInput::FirstRequestBuilt` and is sent from the
+    /// identity work (`IdOp::RequestBuilt`). Under the old-phone model the thread itself takes
+    /// the modelled minting time, as `stamp_later` does.
+    fn start_request_builds(&mut self) {
+        let Some(live) = self.live.as_mut() else { return };
+        if live.request_jobs.is_empty() {
+            return;
+        }
+        let jobs = std::mem::take(&mut live.request_jobs);
+        let threads = live.mint_threads;
+        let sim = self.cfg.sim_cpu;
+        for j in jobs {
+            let me = self.me.clone();
+            self.rt.spawn_blocking(move || {
+                let t = std::time::Instant::now();
+                let built = build_request_on(j.kind, j.invite_tag, j.work, j.setup, threads).ok().map(|(req, _)| req);
+                if let (Some(c), Some(req)) = (sim, built.as_ref())
+                    && let Ok(r) = hp_wire::ContactRequest::decode(req)
+                {
+                    std::thread::sleep(c.mint_extra(t.elapsed(), r.postage_nonce.saturating_add(1)));
+                }
+                let _ = me.send(EngineInput::FirstRequestBuilt(j.inviter, j.build, built));
+            });
         }
     }
 
@@ -3021,6 +3096,7 @@ impl Live {
                 IdOp::Request(..) => "request".to_string(),
                 IdOp::Bundle(_) => "invite bundle".to_string(),
                 IdOp::PeerAck(_) => "peer ack".to_string(),
+                IdOp::RequestBuilt(..) => "request built".to_string(),
                 IdOp::Control(_, c, _) => format!("control {c:#04x}"),
             }
         ));
@@ -3097,6 +3173,12 @@ impl Live {
                     st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
                 };
                 for (acc, ls, reply) in rows {
+                    let Ok(inviter) = <[u8; 32]>::try_from(acc.as_slice()) else { continue };
+                    // one first request built at a time, as on the engine thread (a puzzle try holds
+                    // 64 MiB a thread); another join's bundle comes again at the next 2-s round
+                    if !self.pending_requests.is_empty() {
+                        continue;
+                    }
                     let Some(link) = open_link(&self.store, &ls) else { continue };
                     let ob = match account::open_link_bundle(&link, &sealed, now) {
                         Ok(o) => o,
@@ -3106,21 +3188,14 @@ impl Live {
                         }
                     };
                     let Ok(reply) = <[u8; 8]>::try_from(reply.as_slice()) else { continue };
-                    self.send_request(&link, &ob.bundle, reply, now, rng);
-                    let _ = self.store.transaction(|tx, _| {
-                        tx.execute("UPDATE joining SET state = 2, bundle = ?1 WHERE inviter_account = ?2", params![ob.bundle.encode().unwrap_or_default(), &acc])?;
-                        let sec = InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret()));
-                        tx.execute("INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, ?3)", params![&acc, &sec.invite_tag[..], (now + 7 * 86_400_000) as i64])?;
-                        Ok(())
-                    });
-                    // M4 §15.21: the first messages go right after the request, in its session
-                    if let Ok(inviter) = <[u8; 32]>::try_from(acc.as_slice()) {
-                        self.flush_join_queue(&inviter, now, rng);
-                    }
-                    return true;
+                    // the request goes once it is built (`IdOp::RequestBuilt`); the join stays at
+                    // state 1 until then, so a restart meanwhile seeks the bundle again, as before
+                    self.start_request(inviter, ls, &link, &ob.bundle, reply, now, rng);
+                    return false;
                 }
                 false
             }
+            IdOp::RequestBuilt(inviter, build, req) => self.finish_request(inviter, build, req, now, rng),
             IdOp::PeerAck(acc) => {
                 let st: Option<i64> = self.store.conn().query_row("SELECT state FROM joining WHERE inviter_account = ?1", [&acc[..]], |r| r.get(0)).ok();
                 if st == Some(2) {
@@ -3239,7 +3314,10 @@ impl Live {
         true
     }
 
-    fn send_request(&mut self, link: &Invite, b: &hp_wire::InviteBundle, reply: [u8; 8], now: u64, rng: &mut dyn CryptoRng) {
+    /// M4 §6.3: a first request's body and session setup, here on the engine thread; its work
+    /// and postage are queued for `Engine::start_request_builds`.
+    #[allow(clippy::too_many_arguments)]
+    fn start_request(&mut self, inviter: [u8; 32], link_sealed: Vec<u8>, link: &Invite, b: &hp_wire::InviteBundle, reply: [u8; 8], now: u64, rng: &mut dyn CryptoRng) {
         let sec = InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret()));
         let reusable = link.kind == InviteKind::Reusable;
         let body = RequestBody {
@@ -3256,15 +3334,37 @@ impl Live {
         let Ok(keys) = Account::load(&self.store) else { return };
         let Ok((sess, setup_bytes, setup_secret)) = setup::initiate_full(&self.account.account_id, &self.account.device.device_id, &keys.device.dik, &to, None, now, rng, &mut NoTrace) else { return };
         let w = if reusable { b.min_work } else { 0 };
-        // M4 §15.15: its postage on every mint thread (the same nonce; on the engine thread; the
-        // old-phone model stretches this time by its minting factor)
-        let t = std::time::Instant::now();
-        let built = build_request_on(link.kind, sec.invite_tag, w, setup_bytes.clone(), self.mint_threads);
-        self.minted_here += t.elapsed();
-        let Ok((req, _)) = built else { return };
-        if let Ok(r) = hp_wire::ContactRequest::decode(&req) {
-            self.minted_tries += r.postage_nonce.saturating_add(1);
+        let Ok(bundle) = b.encode() else { return };
+        // M4 §15.15: its work and postage on every mint thread (the same nonce), off the engine
+        // thread; the old-phone model stretches that thread's time by its minting factor
+        let build = REQUEST_BUILD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.request_jobs.push(RequestJob { inviter, build, kind: link.kind, invite_tag: sec.invite_tag, work: w, setup: setup_bytes.clone() });
+        self.pending_requests.insert(inviter, PendingRequest { build, link_sealed, reply, bundle, sess, setup_bytes, setup_secret, invite_tag: sec.invite_tag, work: w });
+    }
+
+    /// M4 §6.3: a first request built off the engine thread goes out, with everything that went
+    /// with it when it was built here: the join's state and bundle, the invite tag's route, the
+    /// sealed setup secret for the re-send schedule, the fragments, the session, then the first
+    /// messages. A failed build, or a join opened again or finished meanwhile, drops the request
+    /// (its session and setup secret are wiped on drop); a join still at state 1 has its bundle
+    /// sought again and a new request built. Returns whether contacts or tags changed.
+    fn finish_request(&mut self, inviter: [u8; 32], build: u64, req: Option<Vec<u8>>, now: u64, rng: &mut dyn CryptoRng) -> bool {
+        let Some(p) = self.pending_requests.remove(&inviter) else { return false };
+        if p.build != build {
+            self.pending_requests.insert(inviter, p);
+            return false;
         }
+        let Some(req) = req else {
+            trace(format_args!("request build failed"));
+            return false;
+        };
+        let row: Option<(i64, Vec<u8>, Vec<u8>)> = self.store.conn().query_row("SELECT state, link_sealed, reply_tag FROM joining WHERE inviter_account = ?1", [&inviter[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok();
+        if row.as_ref().is_none_or(|(st, ls, rt)| *st != 1 || *ls != p.link_sealed || rt.as_slice() != p.reply) {
+            trace(format_args!("request dropped: the join changed while it was built"));
+            return false;
+        }
+        let PendingRequest { link_sealed, bundle, mut sess, setup_bytes, setup_secret, invite_tag, work: w, .. } = p;
+        let Some(link) = open_link(&self.store, &link_sealed) else { return false };
         // M4 §6.3: kept for the re-send schedule (`due_resends`)
         let sealed = self.store.sealer().seal(rng, "joining", "setup_secret_sealed", &link.account_id, setup_secret.expose_secret());
         if let Ok(sealed) = sealed {
@@ -3276,9 +3376,19 @@ impl Live {
                 Ok(())
             });
         }
-        self.push_request(sec.invite_tag, &req, &setup_secret, now);
+        self.push_request(invite_tag, &req, &setup_secret, now);
+        // the setup goes now, with the request
+        sess.setup_sent_ms = now;
         self.dev.insert_session(sess);
         self.dirty = true;
+        let _ = self.store.transaction(|tx, _| {
+            tx.execute("UPDATE joining SET state = 2, bundle = ?1 WHERE inviter_account = ?2", params![bundle, &inviter[..]])?;
+            tx.execute("INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, ?3)", params![&inviter[..], &invite_tag[..], (now + 7 * 86_400_000) as i64])?;
+            Ok(())
+        });
+        // M4 §15.21: the first messages go right after the request, in its session
+        self.flush_join_queue(&inviter, now, rng);
+        true
     }
 
     /// The request's fragments to the invite tag, each with its ack secret from the setup secret

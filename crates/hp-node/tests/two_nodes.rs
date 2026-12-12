@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use hp_crypto::test_rng::TestRng;
 use hp_node::api::{Command, ConvId, Event};
 use hp_node::power::{SimulatedPower, SystemClock};
-use hp_node::{start, CommandSender, Config, EventReceiver, Platform};
+use hp_node::{start, CommandSender, Config, EventReceiver, Platform, SimCpu};
 use hp_platform::{DefaultLanInterfaces, InMemoryVault, NoAuth};
 
 pub struct Node {
@@ -396,4 +396,66 @@ fn a_relay_that_opened_an_invite_carries_it_on() {
     a.tx.send(Command::AnswerRequest { id: rq, accept: true });
     c.wait(120, "contact C through B", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     eprintln!("through B: C's request after {t_req:?}, contact after {:?}", t.elapsed());
+}
+
+/// M4 §6.3: a reusable invite's request (its Argon2id work and postage) is built off the engine
+/// thread, so the joining engine answers commands while it is built. B models a slow phone's
+/// minting (one thread, 4 times slower), so that the build takes seconds even on a fast machine;
+/// every `Stats` asked of B from the tap until A has the request is answered within 1 s. On the
+/// engine thread (before), B's slowest answer took 1.3 to 7.2 s; off it, 5 ms.
+#[test]
+fn the_engine_answers_while_a_request_is_built() {
+    let mut a = node("sa", 47191, None, 71);
+    let mut b = {
+        let dir = std::env::temp_dir().join(format!("hp-node-sb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::new(dir.clone());
+        cfg.discovery = false;
+        cfg.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        cfg.port = 47192;
+        cfg.label = "sb".into();
+        cfg.lan = Some(Vec::new());
+        cfg.rotation = Duration::from_secs(3600);
+        cfg.peers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 47191));
+        cfg.sim_cpu = Some(SimCpu { mint_threads: 1, slowdown: 1.0, mint_slowdown: 4.0, gpu_mint_rate: 0.0 });
+        let mut r = TestRng::seeded(72);
+        let plat = Platform {
+            vault: Box::new(InMemoryVault::new(&mut r)),
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(DefaultLanInterfaces),
+            clock: Arc::new(SystemClock),
+            rng: Box::new(hp_link::rng::OsRng),
+            net: Arc::new(hp_node::preview::OsNet),
+            internet: Arc::new(hp_node::ProductionNet),
+        };
+        let (tx, rx) = start(cfg, plat).unwrap();
+        Node { tx, rx, log: Vec::new(), dir }
+    };
+    ready(&mut a, "A");
+    ready(&mut b, "B");
+    a.tx.send(Command::CreateInvite { reusable: true });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    let t0 = Instant::now();
+    b.tx.send(Command::OpenInvite { link });
+    let (mut asked, mut slowest) = (0u32, Duration::ZERO);
+    loop {
+        if a.rx.recv_timeout(Duration::from_millis(100)).is_some_and(|e| matches!(e, Event::ContactRequest { .. })) {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(120), "no request after 120 s");
+        b.tx.send(Command::Stats);
+        let t = Instant::now();
+        loop {
+            match b.rx.recv_timeout(Duration::from_secs(5)) {
+                Some(Event::Stats { .. }) => break,
+                Some(_) => {}
+                None => panic!("B did not answer Stats within 5 s"),
+            }
+        }
+        asked += 1;
+        slowest = slowest.max(t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(1), "B answered Stats after {:?} while its request was built ({:?} after the tap)", t.elapsed(), t0.elapsed());
+    }
+    eprintln!("request at A after {:.1} s; {asked} Stats asked of B meanwhile, the slowest answered in {:?}", t0.elapsed().as_secs_f64(), slowest);
 }

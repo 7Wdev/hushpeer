@@ -24,7 +24,7 @@ and, as a correction the same day:
 
 1. **A6: the three old low-end profiles miss the first-contact targets at suite `0x02`.** On the calibration PC (`8a9c07d`) the joiner's p50 is 6.29–8.42 s against ≤ 5 s. "Old low-end as the joiner" is new: it met the targets at `0x01`. The cause is the minting of 24 request fragments instead of 13. No change that keeps the postage closes it, and "old low-end, cautious" can't meet 5 s by code alone (A6). Accepted by the owner.
 2. **A6, phones from 2018 on, at the slow end of the farm's estimates:** the SC9863A, Helio A22 and Snapdragon 429 miss with either GPU estimate; the Snapdragon 439 misses with one of the two. The Snapdragon 215 and SC9832E miss even at their fast ends. Accepted by the owner.
-3. **A7: the flood test stops in its setup in some runs, on both trees** (3 of 8 at `0x02`, 4 of 6 at `0x01`). A requester's engine builds its request on the engine thread and answers no command for up to 16 s; that is from M4, not M4c. The runs that get through pass (A7).
+3. **A7: the flood test stopped in its setup in some runs, on both trees** (3 of 8 at `0x02`, 4 of 6 at `0x01`). A requester's engine built its request on the engine thread and answered no command for up to 16 s; that was from M4, not M4c. **Fixed by finishing item 6:** at the tip, 8 runs of 8 pass (A7).
 
 ### Not measured
 
@@ -119,7 +119,8 @@ None is a copy that C has acknowledged. Chunks and fragments carry no ack, so th
 | — | `docs/spec/M4c-crypto.md` §8: the PowerVR case patched; P2 and P3 on the audit list | `31befff` |
 | — | `hp-crypto`: the burst test checks the early start without a race (it failed on Windows) | `aa08527` |
 | Decision 5 | `hp-route`: a new own message goes ahead of older spray copies on a carrier link | `fe571b9` |
-| 4 | This report | this commit |
+| 4 | This report | `fd1ff28` |
+| 6 | `hp-node`: a first request's work and postage are built off the engine thread, so the engine answers commands meanwhile (A7) | this commit |
 
 ## Acceptance (spec §6)
 
@@ -151,7 +152,8 @@ Pass, with item 3 above to confirm:
 - Linux x86-64, 4 cores, rustc 1.100.1, clippy 0.1.100. The same commands as on Windows:
   - `cargo clippy -p <crate> --all-targets --all-features -- -D warnings` over the 17 `hp-*` crates;
   - `HP_CRASH_STRIDE=10 cargo test --release -p <crate> --no-fail-fast` per crate;
-  - `cargo test --release -p hp-netsim --no-fail-fast -- --test-threads 1`.
+  - `cargo test --release -p hp-netsim --no-fail-fast -- --test-threads 1`;
+  - `HP_CRASH_STRIDE=10 cargo test --release -p hp-node --features crash-points --test crash` (the per-crate run skips it: it needs that feature).
 - clippy clean; 379 passed, 0 failed, 17 ignored.
 - `hp-netsim` single-threaded: acceptance 8 passed, 1 ignored (the flood, A7), in 674 s; app 10 passed, 8 ignored, in 533 s; every other test file passed.
 - `hp-api`'s `a_carried_bundle_survives_the_relays_restart` passed with the 10 s wait.
@@ -409,8 +411,10 @@ The owner's rule for all of them: "always speed things up, but never at the cost
 - **(i), the GPU plus 2 CPU threads when the GPU is at least 4× the CPU:** on the S24 with (b), CPU threads beside the GPU make bursts slower (1–2 threads about 0.26 s, 4 threads 0.29 s, 6–8 threads 0.32 s). Not merged.
 - **The single-use request's 768 B of zero tokens (24 → 22 fragments):** lowers the work of a junk request by 8 %, so it is a security cost. Declined by the owner.
 
+**Built after the acceptance:**
+- **The request built off the engine thread** (A7's setup stop; finishing item 6): the same work and checks, only the thread changes. The engine now answers commands while a request is built (A7).
+
 **Ideas, not built:**
-- **The request built off the engine thread** (A7's setup stop): the same work and checks, only the thread changes. Not prototyped.
 - **The desktop app's build profile:** with LTO at `"z"` the minter is 2.2× slower on the S24's cores (48.0 / 149.1 against 22.2 / 66.3 ns a try, big / little core), 1.44× on x86. The Android app is built without LTO (its `rlib` crate type), so its hp-* crates keep opt 3 and lose nothing. `hushpeer-desktop` is a `bin` at `"z"` with thin LTO. Proposal for the UI milestone: `hushpeer-desktop` at opt 3 (+0.3 MB). Neither app links the node yet.
 
 **Checked and dropped:**
@@ -422,25 +426,24 @@ The owner's rule for all of them: "always speed things up, but never at the cost
 
 ### A7: the flood
 
-**Passes when the test's setup gets through, at `0x02` as at `0x01`. The setup stops in some runs on both trees, for a reason from M4, not M4c** (Cloud helper). `cargo test --release -p hp-netsim --test acceptance -- --ignored --exact ten_thousand_junk_requests_while_the_inviter_is_offline --test-threads 1`, alone on the same machine as A6, the two trees alternating.
+**Passes every time at the tip, 8 runs of 8: every run got through its setup** (Cloud helper). Finishing item 6 builds the request off the engine thread, so a requester's engine answers commands while its request is built. `cargo test --release -p hp-netsim --test acceptance -- --ignored --exact ten_thousand_junk_requests_while_the_inviter_is_offline --test-threads 1`, alone on the same machine as A6.
 
-| | `93e7c4a` (`0x02`) | `75f5aa4` (`0x01`) |
-|---|---|---|
-| Runs | 8 | 6 |
-| Passed | 5 | 2 |
-| Stopped in setup | 3 | 4 |
-| B's held message at A | 0.42–0.52 s | 0.18–0.19 s |
-| C's request at A | 0.42–0.52 s | 0.18–0.19 s |
-| S's request at A | 78.7–82.0 s | 37.7–39.1 s |
-| Protected mode | at 21 stored requests, every pass | at 21 stored requests, every pass |
+| | tip, item 6 (`0x02`) | `93e7c4a` (`0x02`) | `75f5aa4` (`0x01`) |
+|---|---|---|---|
+| Runs | 8 | 8 | 6 |
+| Passed | 8 | 5 | 2 |
+| Stopped in setup | 0 | 3 | 4 |
+| B's held message at A | 0.30–0.67 s | 0.42–0.52 s | 0.18–0.19 s |
+| C's request at A | 0.30–0.67 s | 0.42–0.52 s | 0.18–0.19 s |
+| S's request at A | 69.4–80.7 s | 78.7–82.0 s | 37.7–39.1 s |
+| Protected mode | at 21 stored requests, every run | at 21 stored requests, every pass | at 21 stored requests, every pass |
 
-- Times are after A's return; every run handed R over a million junk requests in 145 s.
-- **S's request reaches A about twice as late at `0x02`**, inside the test's 300 s. That fits the request's 24 fragments against 13.
-- **The stopped runs:** a requester's engine (S, once a valid requester) did not answer the test's `Stats` command within the 10 s that `request_built` allows.
-  - One run with `HP_NODE_TRACE=1` (it passed) shows why. After a requester gets the invite bundle, its engine writes nothing for up to 16.1 s, then builds the request's bundles. Over the 24 requesters: 0.0–16.1 s, five of them over 7 s.
-  - That time is `send_request` on the engine thread: for a reusable invite, the setup, the Argon2id puzzle (64 MiB a try, `REQUEST_WORK_BASE` 5 bits) and the 12-bit postage (M4 §15.15). The test starts 24 such requesters at once on 4 cores.
-  - So an engine does not answer any command while it builds a request. This is from M4 and shows on both trees.
-- **Not built:** the request built off the engine thread, as the bundles already are; the same work and checks, only the thread changes. The stand-in agreed to a prototype; it wasn't built (A6, "Speed-ups").
+- Times are after A's return. Every run handed R over a million junk requests in 145 s (1.05–1.13 M at the tip). A run takes 320–330 s.
+- **S's request reaches A about twice as late at `0x02`** as at `0x01`, inside the test's 300 s. That fits the request's 24 fragments against 13.
+- **The setup stops before item 6:** a requester's engine (S, once a valid requester) did not answer the test's `Stats` command within the 10 s that `request_built` allows.
+  - One run with `HP_NODE_TRACE=1` showed why. After a requester got the invite bundle, its engine wrote nothing for up to 16.1 s. Over the 24 requesters: 0.0–16.1 s, five of them over 7 s.
+  - That time was the request built on the engine thread: for a reusable invite, the Argon2id puzzle (64 MiB a try, `REQUEST_WORK_BASE` 5 bits) and the 12-bit postage (M4 §15.15). The test starts 24 such requesters at once on 4 cores. This was from M4 and showed on both trees.
+- **Item 6:** the puzzle and the postage now run in a blocking task, as a re-sent request's already did; the body, the tokens and the session setup stay on the engine thread. The same work and checks; no secret crosses threads; the session and the setup secret wait in memory until the request goes. `two_nodes`' `the_engine_answers_while_a_request_is_built` shows it: with item 6 every `Stats` is answered within 5 ms during the build; on `fd1ff28` the slowest answer took 1.3–7.2 s.
 - The test and the constants were not changed.
 
 ### A8: benchmarks
