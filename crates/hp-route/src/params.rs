@@ -79,6 +79,10 @@ pub struct RouteParams {
     pub(crate) m3_dprime: bool,
     /// M4 (C2): an own bundle not yet sent on any link skips the summary Bloom test.
     pub(crate) m4_unsent_skips_summary: bool,
+    /// M4c decision 5 (the owner, 2026-12-12): an own bundle queued after a link's plan, or offered
+    /// again after a refusal, goes in its class's place in the own queue instead of at the back,
+    /// and ahead of the plan's case-R spray copies. Only the order of this router's own queue.
+    pub(crate) m4c_late_own_first: bool,
     /// M4 latency pass (stand-in 2026-12-03, provisional for orch): contact step 4 skips what the
     /// peer's last summary lists, as the plan does. Step 4 runs on every new interest; once a
     /// summary has arrived (and cleared "sent since"), it offered every case-D bundle again.
@@ -161,6 +165,7 @@ impl RouteParams {
             diag_sat_guard_pct: None,
             m3_dprime: true,
             m4_unsent_skips_summary: true,
+            m4c_late_own_first: true,
             m4_step4_reads_summary: true,
             m4_summary_race_ms: 2_000,
             m4_deferred_delete: true,
@@ -225,6 +230,12 @@ impl RouteParams {
     }
     /// Simulator only: the M4 refusal signal off (before/after comparison).
     #[cfg(feature = "sim")]
+    /// M4c decision 5, for comparisons: off appends late own bundles at the back (before M4c).
+    pub fn with_late_own_first(mut self, on: bool) -> Self {
+        self.m4c_late_own_first = on;
+        self
+    }
+
     pub fn with_refusal_signal(mut self, on: bool) -> Self {
         self.m4_refusal_signal = on;
         self
@@ -356,6 +367,7 @@ mod tests {
         assert!(p.m3_h_m_only, "(h) on M-frame links only (A1 bisect)");
         assert!(p.m4_refusal_signal, "M4 §7.1 refusal signal on");
         assert!(p.m4_unsent_skips_summary, "M4: unsent own bundles skip the summary Bloom test");
+        assert!(p.m4c_late_own_first, "M4c decision 5: a late own bundle goes ahead of the plan's spray copies");
         assert!(p.m4_step4_reads_summary, "M4: contact step 4 skips what the peer's summary lists");
         assert_eq!(p.m4_summary_race_ms, 2_000, "M4 §15.33: a bundle sent within 2 s of a summary that misses it keeps its mark");
         assert!(p.m4_deferred_delete, "M4: deferred delete of handed-over copies");

@@ -212,6 +212,9 @@ struct Link {
     d_queue: VecDeque<[u8; 16]>,
     own_q: VecDeque<([u8; 16], Case)>,
     oth_q: VecDeque<([u8; 16], Case)>,
+    /// M4c decision 5: the own case-R bundles of this link's last plan (spray copies). An own
+    /// bundle queued later goes ahead of them (`place_own`).
+    planned_r: BTreeSet<[u8; 16]>,
     next_own: bool,
     requests: usize,
     tokens_milli: u64,
@@ -1182,6 +1185,7 @@ impl Router {
             reasm: Reassembly::default(),
             d_queue: VecDeque::new(),
             own_q: VecDeque::new(),
+            planned_r: BTreeSet::new(),
             oth_q: VecDeque::new(),
             next_own: true,
             requests: 0,
@@ -1603,6 +1607,7 @@ impl Router {
         if ready && let Some(k) = self.links.get_mut(&link) {
             k.plan_pending = false;
             k.own_q.clear();
+            k.planned_r.clear();
             k.oth_q.clear();
             k.next_own = true;
         }
@@ -1719,12 +1724,20 @@ impl Router {
                 k.summary_held.insert(id);
             }
             let c = why.and_then(|(r, own)| r.ok().map(|c| (c, own)));
+            let late_first = self.p.m4c_late_own_first;
+            let held = &self.stores.held;
             if let Some((c, own)) = c
                 && let Some(k) = self.links.get_mut(&link)
                 && !k.own_q.iter().chain(k.oth_q.iter()).any(|(x, _)| *x == id)
             {
                 if own {
-                    k.own_q.push_back((id, c));
+                    // M4c decision 5: a refused spray copy of the plan goes back at the end, as
+                    // before; any other own bundle is placed by `place_own`
+                    if late_first && !k.planned_r.contains(&id) {
+                        place_own(k, id, c, held);
+                    } else {
+                        k.own_q.push_back((id, c));
+                    }
                 } else {
                     k.oth_q.push_back((id, c));
                 }
@@ -1744,12 +1757,18 @@ impl Router {
                 k.summary_held.insert(id);
             }
             let case = why.and_then(|r| r.ok());
+            let late_first = self.p.m4c_late_own_first;
+            let held = &self.stores.held;
             if let Some(c) = case
                 && let Some(k) = self.links.get_mut(&l)
                 && !k.own_q.iter().chain(k.oth_q.iter()).any(|(x, _)| *x == id)
             {
                 if own {
-                    k.own_q.push_back((id, c));
+                    if late_first {
+                        place_own(k, id, c, held);
+                    } else {
+                        k.own_q.push_back((id, c));
+                    }
                 } else {
                     k.oth_q.push_back((id, c));
                 }
@@ -2178,6 +2197,7 @@ impl Router {
         }
         if let Some(k) = self.links.get_mut(&link) {
             k.summary_held = held_back;
+            k.planned_r = own.iter().filter(|x| x.2 == Case::R).map(|x| x.1).collect();
             k.own_q = own.into_iter().map(|(_, id, c)| (id, c)).collect();
             k.oth_q = oth.into_iter().map(|(_, id, c)| (id, c)).collect();
             k.next_own = true;
@@ -2512,6 +2532,36 @@ impl Router {
 /// (`StoreKind::Reserved`) after every other bundle. A request's sender chooses its priority, so a
 /// flood on a reserved tag could otherwise go to a returning client before its held messages
 /// (M4 §6.3: "held ordinary messages are unaffected").
+/// M4c decision 5 (the owner, 2026-12-12): puts own bundle `id` (case `c`), decided after the
+/// link's plan, in the own queue:
+/// - after everything queued of its class or a lower one, so the plan's class order holds and
+///   bundles of one class keep the order they were queued in;
+/// - for case R, also ahead of the plan's own case-R bundles. Those are spray copies already
+///   waiting when the link came up (after a first contact: the setup and identity copies, sprayed
+///   for up to 72 h because they carry no routing ack). So a new message no longer waits for the
+///   peer's tokens (TOKEN_BURST, then TOKEN_RATE_M) to take them all first;
+/// - but never ahead of a queued bundle with the same destination tag (`tags[0]`), such as a setup
+///   its message needs: those move up with it, in their order, just ahead of it.
+///
+/// Only the order of this router's own queue changes, from what the router already has: which
+/// plan put a bundle in the queue, its case and its routing tag. Nothing is added, removed, held
+/// longer or refused differently; no constant, field or message changes; the peer's tokens limit
+/// the link as before. A peer could already tell the bundles queued after the plan by where they
+/// came (at the end); they now come first. A carrier passes bundles on in its own plan's order
+/// (class, priority, postage, expiry, random), as before, and the recipient holds an envelope that
+/// comes before its session (§6.5).
+fn place_own(k: &mut Link, id: [u8; 16], c: Case, held: &BTreeMap<[u8; 16], Held>) {
+    let dest = |x: &[u8; 16]| held.get(x).map(|h| h.bundle.tags()[0]);
+    let to = dest(&id);
+    let base = k.own_q.iter().position(|(x, e)| e.class() > c.class() || (c == Case::R && *e == Case::R && k.planned_r.contains(x))).unwrap_or(k.own_q.len());
+    // older bundles to the same tag behind `base` move up to it, in their order
+    let mut tail: VecDeque<([u8; 16], Case)> = k.own_q.split_off(base);
+    let (same, rest): (VecDeque<_>, VecDeque<_>) = tail.drain(..).partition(|(x, _)| to.is_some() && dest(x) == to);
+    k.own_q.extend(same);
+    k.own_q.push_back((id, c));
+    k.own_q.extend(rest);
+}
+
 fn order(h: &Held) -> u8 {
     let reserved = matches!(h.store, StoreKind::Reserved(_));
     h.bundle.priority() + if reserved { hp_wire::consts::BUNDLE_PRIORITY_MAX + 1 } else { 0 }

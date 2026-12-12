@@ -1596,3 +1596,76 @@ fn pairing_keeps_each_announcement_before_its_bundle() {
     }
     assert!(announced > 0, "the scenario announces");
 }
+
+/// M4c decision 5: how long (ms) a new own message waits to be taken by carrier C, when A's 100
+/// older own bundles were already sprayed to carrier B and C's token bucket is spent on their
+/// copies first. With `same_tag`, the message goes to the tag of an older bundle that C refused
+/// (as a message goes to the device its setup went to): it must not be taken before that one.
+fn late_message_wait(late_first: bool, same_tag: bool) -> u64 {
+    let mut rng = TestRng::seeded(61);
+    let p = params().with_late_own_first(late_first);
+    let mk = |i: u8, rng: &mut TestRng| {
+        let mut r = Router::new(p.clone(), T0);
+        r.step(Input::SetSources { own: TagSource { tag_key: key(i), device_id: [i; 16] }, duties: vec![] }, T0, rng);
+        r
+    };
+    let (mut a, mut b, mut c) = (mk(1, &mut rng), mk(2, &mut rng), mk(3, &mut rng));
+    let mut old = Vec::new();
+    let mut old_to = Vec::new();
+    for i in 0..100u8 {
+        let x = bundle([rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], i, 8, 2, T0);
+        old_to.push(x.tags()[0]);
+        old.push(*x.bundle_id());
+        a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    }
+    // carrier B takes a copy of each (case R), on a link that then ends
+    let s = contact(&mut [&mut a, &mut b], 1, T0, &mut rng, &|_, _| None);
+    assert_eq!(s.transfers.iter().filter(|t| t.0 == 0 && t.2 == Case::R).count(), 100);
+    // a link to carrier C: its 64 tokens go to the first copies, the rest are refused
+    let t1 = T0 + 60_000;
+    let _ = swap_frames(&mut [&mut a, &mut c], 2, t1, &mut rng, true);
+    let taken = old.iter().filter(|id| c.holds(id)).count();
+    assert!((60..100).contains(&taken), "C takes its burst only: {taken}");
+    // a new message 0.3 s later, while the refused copies are being offered again
+    let refused = (0..100).rev().find(|&i| !c.holds(&old[i])).unwrap();
+    let to = if same_tag { old_to[refused] } else { rand_tag(&mut rng) };
+    let x = bundle([to, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 200, 8, 2, t1);
+    let new = *x.bundle_id();
+    let same: Vec<[u8; 16]> = if same_tag { vec![old[refused]] } else { Vec::new() };
+    let mut x = Some(x);
+    for step in 0..600u64 {
+        let now = t1 + step * 100;
+        if step == 3
+            && let Some(x) = x.take()
+        {
+            a.step(Input::Own { bundle: x, ack_secret: None }, now, &mut rng);
+        }
+        a.step(Input::Tick, now, &mut rng);
+        c.step(Input::Tick, now, &mut rng);
+        let _ = swap_frames(&mut [&mut a, &mut c], 2, now, &mut rng, false);
+        if c.holds(&new) {
+            assert!(old.iter().all(|id| a.holds(id)), "A still holds every older bundle (nothing dropped)");
+            assert!(same.iter().all(|id| c.holds(id)), "an older bundle to the same tag went first");
+            return step * 100 - 300;
+        }
+    }
+    panic!("C never took the new message");
+}
+
+#[test]
+fn a_new_own_message_goes_ahead_of_older_spray_copies_on_a_carrier_link() {
+    let before = late_message_wait(false, false);
+    let after = late_message_wait(true, false);
+    // S links refill 2 tokens a second: offered again behind the 36 refused copies, it took 18.3 s;
+    // ahead of them, it takes C's next token (0.3 s)
+    assert!(before >= 10_000, "before: {before} ms");
+    assert!(after <= 1_000, "after: {after} ms (before: {before} ms)");
+}
+
+#[test]
+fn a_new_own_message_never_goes_ahead_of_an_older_bundle_to_the_same_tag() {
+    // the older bundle to that tag, refused by C, moves up with the new one and goes just before it
+    let after = late_message_wait(true, true);
+    assert!(after <= 1_500, "after: {after} ms");
+    let _ = late_message_wait(false, true);
+}
