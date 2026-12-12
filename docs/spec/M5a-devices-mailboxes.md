@@ -73,7 +73,7 @@ E's user starts a link (`Command::LinkDevice`, §8). E draws an ephemeral X-Wing
 | 37 | 1 | `hint_count` | `1..=4` |
 | 38 | var | hints | each `family (1: 4 or 6) ‖ addr (4 or 16) ‖ port (2)` |
 
-- Text form: `hushpeer-link:` followed by base64url without padding. Parsing rejects an unknown `ver`, a count out of range, a family other than 4 or 6, a zero port, and trailing bytes.
+- Text form: `hushpeer-link:` followed by base64url without padding. Parsing rejects an unknown `ver`, a count out of range, a family other than 4 or 6, a zero port, a hint that is not a LAN address (below), an IPv4 hint after an IPv6 one, a hint given twice, and trailing bytes.
 - Hints are E's LAN link addresses (private and link-local addresses only; a public address is never put in a code, *provisional, for orch*). At most 4: IPv4 first, then IPv6.
 - One code is good for **one** link session (§2.4). It expires after `LINK_CODE_LIFETIME`. E keeps `sk_E` in memory only, in a zeroizing type, and wipes it when the code ends.
 
@@ -86,7 +86,7 @@ N's user enters the code (`Command::JoinWithCode`, §8). N dials each hint in or
 
 ### 2.3 Handshake
 
-Messages (all `ver = 0x01`; layouts in §7.2). `‖` is concatenation; `th_k` is the BLAKE3 hash of every device-link message so far, in order, each as encoded.
+Messages (all `ver = 0x01`; layouts in §7.2). `‖` is concatenation; `th_k` is the BLAKE3 hash of every device-link message so far, in order, each as `msg_type ‖ body` (§7.2).
 
 1. **N → E `Hello`:** `pk_N` (a fresh ephemeral X-Wing key, 1 216 B) ‖ `nonce_N` (16 B) ‖ `proof = BLAKE3-keyed(derive_key(DEVLINK_HELLO, commit), pk_N ‖ nonce_N)` (32 B).
    - E checks `proof` in constant time against its live code's `commit`. A wrong proof is dropped silently and counted (§2.6).
@@ -152,7 +152,7 @@ After both confirmations:
 
 | Case | What happens |
 |---|---|
-| Code expired, or used | E answers nothing on `CHANNEL_DEVLINK`. N reports `CodeExpired` after `LINK_DIAL_TIMEOUT` with no `Offer`. |
+| Code expired, or used | E answers nothing on `CHANNEL_DEVLINK`. N reports `CodeExpired` after `LINK_OFFER_TIMEOUT` (§7.5) with no `Offer`. |
 | No hint reachable | N reports `Unreachable` after trying each hint (the M3 dial timeout per hint). |
 | Wrong proof | Dropped silently and counted. It never burns the code: a wrong proof cannot succeed against a 256-bit `commit`, and burning would give any LAN device a free way to stop linking. E checks at most `LINK_HELLO_RATE` (4) `Hello`s per second per link and drops the rest unchecked. After `LINK_BAD_HELLO_MAX` (8) wrong proofs within one code's life, E shows `CodeAttacked`; the code stays live and the user may cancel it. *Provisional, for orch.* |
 | A second valid `Hello` | Both sessions abort with `CodeSeenTwice` and E shows that another device knew the code. |
@@ -411,31 +411,49 @@ What a `Reintroduce` reveals: nothing to anyone but the two accounts. A carrier,
 
 ### 7.2 Device-link messages (`CHANNEL_DEVLINK = 0x03`)
 
-Each message body: `ver (1) = 0x01 ‖ type (1) ‖ fields`. Plain types before keys exist; `Sealed` after.
+The part header carries the message type (`channel ‖ msg_type ‖ msg_seq ‖ part ‖ parts`, as the net channel, §2.2). Each message body: `ver (1) = 0x01 ‖ fields`; the type is not repeated in the body. The transcript hash `th_k` (§2.3) takes each message as `msg_type ‖ body`. An unknown `msg_type`, an unknown `ver` or a body of the wrong size aborts the session (§2.6). Plain types before keys exist; `Sealed` after. Sizes are of the body.
 
-| type | Name | Fields | Size |
+| type | Name | Fields after `ver` | Body |
 |---|---|---|---|
-| `0x01` | `Hello` | `pk_N (1216) ‖ nonce_N (16) ‖ proof (32)` | 1 266 B |
-| `0x02` | `Offer` | `pk_E (1216) ‖ ct_1 (1120) ‖ nonce_E (16)` | 2 354 B |
-| `0x03` | `Accept` | `ct_2 (1120) ‖ mac_N (32)` | 1 154 B |
-| `0x04` | `Confirm` | `mac_E (32)` | 34 B |
-| `0x05` | `Abort` | `reason (1)` (plain, before keys only) | 3 B |
-| `0x06` | `Sealed` | `ctr (8) ‖ len (4) ‖ ct (len, ≤ 1 MiB + 16)` | |
-| `0x07` | `ResumeHello` | `nonce_N' (16) ‖ resume_id (16)` (§2.7) | 34 B |
-| `0x08` | `ResumeOffer` | `nonce_E' (16)` | 18 B |
+| `0x01` | `Hello` | `pk_N (1216) ‖ nonce_N (16) ‖ proof (32)` | 1 265 B |
+| `0x02` | `Offer` | `pk_E (1216) ‖ ct_1 (1120) ‖ nonce_E (16)` | 2 353 B |
+| `0x03` | `Accept` | `ct_2 (1120) ‖ mac_N (32)` | 1 153 B |
+| `0x04` | `Confirm` | `mac_E (32)` | 33 B |
+| `0x05` | `Abort` | `reason (1)` (plain, before keys only) | 2 B |
+| `0x06` | `Sealed` | `ctr (8) ‖ len (4) ‖ ct (len)`; `ctr < 2³²`; `16 ≤ len ≤ DEVLINK_SEALED_CT_MAX` and `len` = the rest of the body | 29 B to 61 469 B |
+| `0x07` | `ResumeHello` | `nonce_N' (16) ‖ resume_id (16)` (§2.7) | 33 B |
+| `0x08` | `ResumeOffer` | `nonce_E' (16)` | 17 B |
+
+`Abort.reason`: `1` Declined, `2` WrongDigits, `3` AuthRefused, `4` Timeout, `5` TooManyDevices, `6` BadAccount, `7` BadRecord, `8` CodeSeenTwice, `9` BadCommit, `10` BadMac, `11` Cancelled, `12` Internal; any other value is rejected.
+
+**Size of a sealed message.** A device-link message is at most `ROUTE_MSG_PARTS_MAX` (64) parts of an M frame: `DEVLINK_MSG_MAX` = 64 × (1 003 − 8) = 63 680 B. So one `Sealed` carries at most `DEVLINK_SEALED_PLAIN_MAX` = 60 KiB of plaintext (the earlier "≤ 1 MiB" could not be carried). A larger state item is split into several records (§7.3); a stream needs no record over 60 KiB.
 
 **The sealed phase (`Sealed`):**
 
 - **Keys:** `k_EN` for E → N, `k_NE` for N → E (§2.3), or the resume keys (§2.7).
 - **Nonce** (12 B): `dir (1) ‖ 0x000000 (3) ‖ ctr (8, big-endian)`, with `dir = 0x01` for E → N and `0x02` for N → E.
-- **Associated data:** `ver (1) ‖ dir (1) ‖ ctr (8) ‖ th (32)`, where `th` is `th_hs` (§2.3), or `th_r` after a resume (§2.7).
-- **Counters:** each direction starts at 0 and adds 1 per message. The receiver accepts only exactly the next counter: a lower one (a replay) or a higher one (a gap) aborts the session. Reaching 2³² messages in one direction aborts. So a key and nonce pair is never used twice.
+- **Associated data** (42 B): `ver (1) ‖ dir (1) ‖ ctr (8) ‖ th (32)`, where `th` is `th_hs` (§2.3), or `th_r` after a resume (§2.7).
+- **Counters:** each direction starts at 0 and adds 1 per message. The receiver accepts only exactly the next counter: a lower one (a replay) or a higher one (a gap) aborts the session. Reaching 2³² messages in one direction aborts, and the decoder rejects `ctr ≥ 2³²`. So a key and nonce pair is never used twice.
 
-Inside `Sealed`: `inner_type (1) ‖ body`. Inner types: `AccountHello`, `JoinAnswer`, `DeviceOffer`, `StateRecord`, `Stored`, `HistoryRecord`, `HistoryAck`, `Resume`, `Abort`. Exact field tables are written with the code into this section before the `hp-wire` commit (the stand-in reviews them there); all have fixed-width headers and explicit lengths.
+**Inside `Sealed`** (the plaintext): `inner_type (1) ‖ body`, at most `DEVLINK_SEALED_PLAIN_MAX`. Names and labels are padded to a fixed size, so `AccountHello` and `JoinAnswer` do not show their lengths.
+
+| inner | Name | Way | Body | Plaintext |
+|---|---|---|---|---|
+| `0x01` | `AccountHello` | E → N | `name_len (1) ‖ name (64, zero padded) ‖ device_count (1, 1..=8) ‖ label_len (1) ‖ label (32, zero padded)` | 100 B |
+| `0x02` | `JoinAnswer` | N → E | `accept (1: 0 or 1) ‖ label_len (1) ‖ label (32, zero padded)`; a declining answer has `label_len = 0` | 35 B |
+| `0x03` | `DeviceOffer` | N → E | `device entry (3 224: device_id ‖ dsk_pub ‖ dik_pub ‖ added_at, as in the manifest) ‖ prekey record (6 860)`; `device_id` not zero and equal to the record's | 10 085 B |
+| `0x04` | `StateRecords` | E → N | `count (2, ≥ 1) ‖ records` (§7.3) | up to 60 KiB |
+| `0x05` | `Stored` | N → E | `hash (32)`, the `End` hash | 33 B |
+| `0x06` | `HistoryRecords` | E → N | `count (2, ≥ 1) ‖ records` (§7.3) | up to 60 KiB |
+| `0x07` | `HistoryAck` | N → E | `upto (8)`: records stored so far, counted from 1 | 9 B |
+| `0x08` | `Resume` | N → E | `upto (8)`, first under the resume keys | 9 B |
+| `0x09` | `Abort` | either | `reason (1)` | 2 B |
+
+Names and labels are bytes, as display names in M1a: the receiver normalises them (M1a §9). Padding bytes must be zero.
 
 ### 7.3 `StateRecord` and `HistoryRecord`
 
-`kind (1) ‖ ver (1) ‖ len (4) ‖ body`. Kinds as §2.5 step 3 (1–10) and `Padding` (`0xFF`, zero body). The bodies reuse the existing encodings where they exist (manifest bytes, prekey record bytes, `AddressKeySet` payload, invite fields) and add only framing. History kinds: conversation, message, reaction, parent edge.
+`kind (1) ‖ ver (1) = 0x01 ‖ len (4) ‖ body`, several to a `StateRecords` or `HistoryRecords` message. State kinds as §2.5 step 3, in stream order: `1` root seed, `2` own devices (manifest, prekey records), `3` own address key sets, `4` contact, `5` blocklist, `6` invite, `7` settings, `8` mailboxes, `9` sync clock and labels, `10` `End`; and `Padding` (`0xFF`: a body of zero bytes, any length, so the stream reaches a multiple of `DEVLINK_STATE_PAD_STEP`). A kind may repeat: a contact with its manifest and prekey records takes several records (its row first). History kinds: `1` conversation, `2` message, `3` reaction, `4` parent edge; no padding. The `hp-wire` framing checks the kind, `ver`, `len` and zero padding; the kind bodies (step 2b) are checked by the code that stores them, which aborts with `BadRecord`. The bodies reuse the existing encodings where they exist (manifest bytes, prekey record bytes, `AddressKeySet` payload, invite fields) and add only framing. History kinds: conversation, message, reaction, parent edge.
 
 ### 7.4 New content types (M1b §9.2) and objects
 
@@ -474,6 +492,12 @@ None of the HLD §17 constants changes. New ones, all *provisional*; the owner d
 | `MBOX_HANDOVER_SKIP` | 4 bundles (ordering only; never adds waiting) | implementation (Q5 rules) |
 | `MBOX_EXPIRY_JITTER` | 6 h | implementation (Q5 rules) |
 | `DEVICE_LABEL_MAX` | 32 B | implementation |
+| `LINK_OFFER_TIMEOUT` | 20 s (§2.6; was named `LINK_DIAL_TIMEOUT`) | implementation |
+| `LINK_DIGIT_TRIES` | 3 | implementation |
+| `HISTORY_TXN_RECORDS` | 500 | implementation |
+| `HISTORY_AHEAD_MAX` | 4 MiB | implementation |
+| `DEVLINK_SEALED_PLAIN_MAX` | 60 KiB (§7.2) | implementation |
+| `DEVLINK_STATE_PAD_STEP` | 64 KiB (§2.5) | implementation |
 
 ### 7.6 New labels (`hp_crypto::labels`)
 

@@ -15,6 +15,7 @@ pub mod base64url;
 pub mod bundle;
 mod codec;
 pub mod consts;
+pub mod devlink;
 pub mod endpoint;
 pub mod error;
 pub mod frame;

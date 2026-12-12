@@ -575,6 +575,66 @@ pub const SETUP_INVITE_LEN: usize = 9280;
 /// A contact request: its header and an invite-mode setup message (M4c: 24 fragments).
 pub const CONTACT_REQUEST_LEN: usize = CONTACT_REQUEST_HEADER_LEN + SETUP_INVITE_LEN;
 
+// ---------------------------------------------------------------------------------------------
+// M5a: own devices (docs/spec/M5a-devices-mailboxes.md §2, §7.2, §7.5). All provisional; the
+// owner decides those marked §17 (Q7), the others are implementation constants for orch.
+// ---------------------------------------------------------------------------------------------
+
+/// `ver` of `LinkCode` (§2.1).
+pub const LINK_CODE_VER: u8 = 0x01;
+/// Text form prefix of a `LinkCode`, followed by base64url without padding.
+pub const LINK_CODE_PREFIX: &str = "hushpeer-link:";
+/// Most address hints in a `LinkCode`.
+pub const LINK_CODE_HINTS_MAX: usize = 4;
+/// A code's life (§17, the owner).
+pub const LINK_CODE_LIFETIME: Duration = secs(10 * MIN);
+/// From `Hello` to both confirmations.
+pub const LINK_CONFIRM_TIMEOUT: Duration = secs(2 * MIN);
+/// Longest gap with no device-link message after the confirmations.
+pub const LINK_TRANSFER_IDLE: Duration = secs(30);
+/// N reports `CodeExpired` when no `Offer` came this long after its `Hello` (§2.6; the spec
+/// named it `LINK_DIAL_TIMEOUT`): the QUIC connect timeout, then the same again for E's answer.
+pub const LINK_OFFER_TIMEOUT: Duration = secs(20);
+/// Wrong proofs within one code's life before E shows `CodeAttacked`; never burns the code.
+pub const LINK_BAD_HELLO_MAX: u32 = 8;
+/// `Hello`s E checks per second per link; the rest are dropped unchecked.
+pub const LINK_HELLO_RATE: u32 = 4;
+/// Digits of the short code (§17, the owner).
+pub const LINK_SAS_DIGITS: u32 = 6;
+/// Wrong digit entries on E before the session aborts with `WrongDigits`.
+pub const LINK_DIGIT_TRIES: u32 = 3;
+/// How long N may resume an interrupted history copy (§2.7).
+pub const HISTORY_RESUME: Duration = secs(5 * MIN);
+/// History records per transaction on N, each acknowledged by `HistoryAck`.
+pub const HISTORY_TXN_RECORDS: u32 = 500;
+/// E sends at most this far past the last acknowledged history record.
+pub const HISTORY_AHEAD_MAX: usize = 4 << 20;
+/// A device label (§2.8): normalised UTF-8, never in a manifest.
+pub const DEVICE_LABEL_MAX: usize = 32;
+/// `nonce_N`, `nonce_E`, `nonce_N'`, `nonce_E'`.
+pub const DEVLINK_NONCE_LEN: usize = 16;
+/// `ResumeHello.resume_id`.
+pub const DEVLINK_RESUME_ID_LEN: usize = 16;
+/// `ver` of every device-link message body and of every state and history record.
+pub const DEVLINK_VERSION: u8 = 0x01;
+/// Largest device-link message: `ROUTE_MSG_PARTS_MAX` parts of an M frame (the part header is
+/// the route channel's).
+pub const DEVLINK_MSG_MAX: usize = ROUTE_MSG_PARTS_MAX as usize * (FRAME_M_CAP - crate::route::PART_HEADER_LEN);
+/// Largest plaintext of one `Sealed` message (`inner_type ‖ body`). The spec's 1 MiB cannot be
+/// carried by one device-link message (`DEVLINK_MSG_MAX`); a large state record is split into
+/// several records instead (§7.3).
+pub const DEVLINK_SEALED_PLAIN_MAX: usize = 60 * 1024;
+/// Largest `Sealed.ct`: the plaintext and the tag.
+pub const DEVLINK_SEALED_CT_MAX: usize = DEVLINK_SEALED_PLAIN_MAX + AEAD_TAG_LEN;
+/// Messages per direction of one sealed session (keys and counters); reaching it aborts.
+pub const DEVLINK_SEALED_MSGS_MAX: u64 = 1 << 32;
+/// The account-state stream is padded with `Padding` records to a multiple of this (§2.5).
+pub const DEVLINK_STATE_PAD_STEP: usize = 64 * 1024;
+/// Smallest framed record: `kind ‖ ver ‖ len` and an empty body.
+pub const DEVLINK_RECORD_HEADER_LEN: usize = 6;
+// One `Sealed` (ver ‖ ctr ‖ len ‖ ct) fits one device-link message.
+const _: () = assert!(1 + 8 + 4 + DEVLINK_SEALED_CT_MAX <= DEVLINK_MSG_MAX);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +648,7 @@ mod tests {
         assert_eq!(BUNDLE_PAYLOAD_OFFSET, 8 + BUNDLE_ID_LEN + POSTAGE_NONCE_LEN + TAG_SLOTS * TAG_LEN);
         assert_eq!(SYMBOL_USED_LEN, 353);
         assert_eq!(MANIFEST_DEVICE_ENTRY_LEN, 3224);
+        assert_eq!(DEVLINK_MSG_MAX, 63_680);
         // M4c sizes, S7 §9.6
         assert_eq!(PREKEY_RECORD_LEN, 6860);
         assert_eq!(PRESENCE_SEALED_LEN, 554);

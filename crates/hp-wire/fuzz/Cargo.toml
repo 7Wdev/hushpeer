@@ -215,3 +215,24 @@ path = "fuzz_targets/net_msg.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "link_code"
+path = "fuzz_targets/link_code.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "devlink_msg"
+path = "fuzz_targets/devlink_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "devlink_sealed_inner"
+path = "fuzz_targets/devlink_sealed_inner.rs"
+test = false
+doc = false
+bench = false

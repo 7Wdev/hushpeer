@@ -64,6 +64,17 @@ pub enum Field {
     NetCount,
     NetLen,
     NetStatus,
+    // M5a (docs/spec/M5a-devices-mailboxes.md §7.2, §7.3)
+    LinkHintCount,
+    LinkHint,
+    DevlinkPart,
+    DevlinkLen,
+    DevlinkCounter,
+    DevlinkCount,
+    DevlinkRecordKind,
+    DevlinkReason,
+    DevlinkAccept,
+    DeviceLabel,
 }
 
 /// What went wrong.

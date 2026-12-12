@@ -37,6 +37,8 @@ SEEDS = {
     "content_object": ["content_*.hex"],
     "position_set": ["route_position_set_*.hex"],
     "route_frame_body": ["route_part_first.hex"],
+    "link_code": ["devlink_link_code.hex", "devlink_link_code.txt"],
+    "devlink_sealed_inner": ["devlink_in_*.hex"],
 }
 
 # route_msg: the target reads the msg_type first.
@@ -44,6 +46,9 @@ ROUTE_MSG_SEEDS = [("route_hello.hex", 1), ("route_ack_offer.hex", 2), ("route_a
 
 # net_msg: the target reads the msg_type first (M4 §5; InvitePunch 0x12, §15.28).
 NET_MSG_SEEDS = [("net_relay_hello.hex", 0x01), ("net_register.hex", 0x02), ("net_registered.hex", 0x03), ("net_unregister.hex", 0x04), ("net_cache_bundle.hex", 0x05), ("net_fetch_bundle.hex", 0x06), ("net_bundle_reply_found.hex", 0x07), ("net_bundle_reply_none.hex", 0x07), ("net_drop_bundle.hex", 0x08), ("net_punch_request.hex", 0x09), ("net_punch_forward.hex", 0x0A), ("net_relay_open.hex", 0x0B), ("net_relay_incoming.hex", 0x0C), ("net_relay_accept.hex", 0x0D), ("net_relay_close.hex", 0x0E), ("net_probe_request.hex", 0x0F), ("net_probe_ask.hex", 0x10), ("net_probe_done.hex", 0x11), ("net_invite_punch.hex", 0x12)]
+
+# devlink_msg: the target reads the msg_type first (M5a §7.2); the part vector is a part as is.
+DEVLINK_MSG_SEEDS = [("devlink_hello.hex", 0x01), ("devlink_offer.hex", 0x02), ("devlink_accept.hex", 0x03), ("devlink_confirm.hex", 0x04), ("devlink_abort.hex", 0x05), ("devlink_sealed.hex", 0x06), ("devlink_resume_hello.hex", 0x07), ("devlink_resume_offer.hex", 0x08), ("devlink_part0.hex", None)]
 
 # ratchet_body: the target reads the piece count first.
 BODY_N_SEEDS = [("ratchet_body.hex", 3)]
@@ -103,6 +108,16 @@ def main():
         with open(os.path.join(out, "seed-" + name), "wb") as f:
             f.write(data)
     print(f"net_msg: {len(NET_MSG_SEEDS)} seeds")
+    out = os.path.join(HERE, "corpus", "devlink_msg")
+    os.makedirs(out, exist_ok=True)
+    for name, k in DEVLINK_MSG_SEEDS:
+        with open(os.path.join(VEC, name), encoding="utf-8") as f:
+            data = bytes.fromhex("".join(f.read().split()))
+        if k is not None:
+            data = bytes([k]) + data
+        with open(os.path.join(out, "seed-" + name), "wb") as f:
+            f.write(data)
+    print(f"devlink_msg: {len(DEVLINK_MSG_SEEDS)} seeds")
 
 
 if __name__ == "__main__":

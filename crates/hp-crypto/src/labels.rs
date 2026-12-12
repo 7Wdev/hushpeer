@@ -113,6 +113,29 @@ pub const XWH_LABEL: Label = Label("hushpeer/v1/crypto/xwh");
 // HKDF labels, inside handshakes and ratchets (spec §5.3).
 pub const SESSION_SETUP: Label = Label("hushpeer/v1/session/setup");
 
+// M5a device link (docs/spec/M5a-devices-mailboxes.md §2.3, §2.7, §7.6).
+/// `commit = BLAKE3(label ‖ pk_E)`: plain hash with the label as prefix.
+pub const DEVLINK_COMMIT: Label = Label("hushpeer/v1/devlink/commit");
+/// Key of `Hello.proof = BLAKE3-keyed(derive_key(label, commit), pk_N ‖ nonce_N)`.
+pub const DEVLINK_HELLO: Label = Label("hushpeer/v1/devlink/hello");
+/// `prk = derive_key(label, commit ‖ th_3' ‖ ss_1 ‖ ss_2)`.
+pub const DEVLINK_KEY: Label = Label("hushpeer/v1/devlink/key");
+pub const DEVLINK_MAC_N: Label = Label("hushpeer/v1/devlink/mac-n");
+pub const DEVLINK_MAC_E: Label = Label("hushpeer/v1/devlink/mac-e");
+/// Sealed-phase key, E → N.
+pub const DEVLINK_SEAL_EN: Label = Label("hushpeer/v1/devlink/seal-en");
+/// Sealed-phase key, N → E.
+pub const DEVLINK_SEAL_NE: Label = Label("hushpeer/v1/devlink/seal-ne");
+/// The short code: `derive_key(label, prk)` read as a big-endian u64, modulo 10⁶.
+pub const DEVLINK_SAS: Label = Label("hushpeer/v1/devlink/sas");
+pub const DEVLINK_RESUME: Label = Label("hushpeer/v1/devlink/resume");
+pub const DEVLINK_RESUME_ID: Label = Label("hushpeer/v1/devlink/resume-id");
+pub const DEVLINK_RESUME_KEY: Label = Label("hushpeer/v1/devlink/resume-key");
+/// M5a §6.3: the `Reintroduce` object key.
+pub const IDENTITY_REINTRODUCE: Label = Label("hushpeer/v1/identity/reintroduce");
+/// M5a §6.3: `reintro_secret = derive_key(label, S ‖ TH)` of the contact request's session.
+pub const IDENTITY_REINTRO_SECRET: Label = Label("hushpeer/v1/identity/reintro-secret");
+
 /// Every Hushpeer label, for the uniqueness test.
 pub const ALL: &[Label] = &[
     SIG_MANIFEST,
@@ -169,6 +192,19 @@ pub const ALL: &[Label] = &[
     INVITE_LAN_BUNDLE,
     XWH_SEED,
     XWH_LABEL,
+    DEVLINK_COMMIT,
+    DEVLINK_HELLO,
+    DEVLINK_KEY,
+    DEVLINK_MAC_N,
+    DEVLINK_MAC_E,
+    DEVLINK_SEAL_EN,
+    DEVLINK_SEAL_NE,
+    DEVLINK_SAS,
+    DEVLINK_RESUME,
+    DEVLINK_RESUME_ID,
+    DEVLINK_RESUME_KEY,
+    IDENTITY_REINTRODUCE,
+    IDENTITY_REINTRO_SECRET,
 ];
 
 /// Triple Ratchet constants (M1b §2.3; step-0 answer A2): raw HKDF/HMAC info, no length prefix.
