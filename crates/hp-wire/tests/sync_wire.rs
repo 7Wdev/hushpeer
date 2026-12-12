@@ -1,4 +1,4 @@
-//! M5a sync ops, mailbox content types, backup v2, backup pieces and `Reintroduce`
+//! M5a sync ops, mailbox content types, backup v2 and backup pieces
 //! (docs/spec/M5a-devices-mailboxes.md §4.2, §5.2, §6, §7.4): golden vectors, round trips,
 //! rejections, sizes.
 
@@ -11,7 +11,7 @@ use hp_wire::backup::*;
 use hp_wire::consts::*;
 use hp_wire::devrecord::*;
 use hp_wire::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
-use hp_wire::session::{ctype, Content, ContentObject, Envelope, Fragment};
+use hp_wire::session::{ctype, Content, ContentObject};
 use hp_wire::sync::*;
 use hp_wire::{ErrorKind, Field};
 
@@ -513,55 +513,6 @@ fn backup_pieces() {
     let small = BackupPiece::split(&[9; 100]).unwrap();
     assert_eq!(small.len(), 1);
     golden("backup_piece", &small[0].encode().unwrap());
-}
-
-#[test]
-fn reintroduce() {
-    assert_eq!(REINTRODUCE_MAX, 25_152);
-    let plain = ReintroducePlain { manifest: manifest_min(), prekey: prekey() };
-    let p = plain.encode().unwrap();
-    golden("reintroduce_plain", &p);
-    assert_eq!(p.len(), 4 + MANIFEST_MIN_LEN + PREKEY_RECORD_LEN);
-    let back = ReintroducePlain::decode(&p).unwrap();
-    assert_eq!(back.manifest, plain.manifest);
-    assert_eq!(back.prekey, plain.prekey);
-    // a one-device manifest fits in 60 fragments; a full one does not fit at all
-    let total = REINTRODUCE_HEADER_LEN + p.len() + AEAD_TAG_LEN;
-    assert_eq!(total, 23_419);
-    assert_eq!(total.div_ceil(FRAGMENT_DATA_LEN), 60);
-    assert_eq!(ReintroducePlain { manifest: manifest_max(), prekey: prekey() }.encode().unwrap_err().kind, ErrorKind::OutOfRange(Field::ReintroduceLen));
-    let mut x = p.clone();
-    x.push(0);
-    assert!(ReintroducePlain::decode(&x).is_err());
-    let mut x = p.clone();
-    x[..4].copy_from_slice(&(MANIFEST_MIN_LEN as u32 - 1).to_be_bytes());
-    assert!(ReintroducePlain::decode(&x).is_err());
-
-    let r = Reintroduce { nonce: pat(0x76), ct: (0..p.len() + AEAD_TAG_LEN).map(|i| (i % 253) as u8).collect() };
-    let e = golden("reintroduce", &r.encode().unwrap());
-    assert_eq!(e.len(), 23_419);
-    assert_eq!(Reintroduce::decode(&e).unwrap(), r);
-    let mut x = e.clone();
-    x[0] = 1;
-    assert_eq!(Reintroduce::decode(&x).unwrap_err().kind, ErrorKind::UnknownSuite);
-    let mut x = e.clone();
-    x[1] = 2;
-    assert_eq!(Reintroduce::decode(&x).unwrap_err().kind, ErrorKind::UnknownVersion);
-    assert_eq!(Reintroduce::decode(&e[..REINTRODUCE_HEADER_LEN + REINTRODUCE_CT_MIN - 1]).unwrap_err().kind, ErrorKind::OutOfRange(Field::ReintroduceLen));
-    assert!(Reintroduce::decode(&vec![2; REINTRODUCE_MAX + 1]).is_err());
-    assert!(Reintroduce { nonce: [0; 24], ct: vec![0; REINTRODUCE_MAX] }.encode().is_err());
-    assert!(Reintroduce { nonce: [0; 24], ct: vec![0; 10] }.encode().is_err());
-    // the AD binds both accounts and the direction
-    let ad = reintroduce_aad(&pat(1), &pat(2));
-    golden("reintroduce_aad", &ad);
-    assert_ne!(ad, reintroduce_aad(&pat(2), &pat(1)));
-    assert_eq!(&ad[..2], &[REINTRODUCE_SUITE, REINTRODUCE_VERSION]);
-    // its fragments use obj 0x04
-    let f = Fragment { obj: 0x04, object_id: pat(1), index: 0, count: 60, total_len: 23_419, data: boxed(2) };
-    let env = Envelope::Fragment(f.clone()).encode().unwrap();
-    assert!(Envelope::decode(&env).is_ok());
-    let env5 = Envelope::Fragment(Fragment { obj: 0x05, ..f }).encode();
-    assert!(env5.is_err() || Envelope::decode(&env5.unwrap()).is_err());
 }
 
 #[test]

@@ -11,6 +11,12 @@
 //!   `object_key` and [`manifest_object_ad`] into [`ManifestObjectSealed`], at most
 //!   `MANIFEST_OBJECT_MAX`, cut into `BackupPiece`s.
 //!
+//! - [`ReintroNotice`]: `suite (1) = 0x02 ‖ ver (1) = 0x02 ‖ nonce (24) ‖ ct`, where `ct` is
+//!   XChaCha20-Poly1305 of [`ReintroNoticePlain`] (`manifest_version (8) ‖ ObjectRef ‖
+//!   anchor_count (1) ‖ anchors ‖ zeros`, padded to `REINTRO_NOTICE_PLAIN_LEN`) under
+//!   `derive_key(REINTRODUCE, reintro_secret)` and [`reintro_notice_ad`], 266 B, one fragment
+//!   (`obj 0x04`). It replaces `Reintroduce` (`ver = 0x01`), which is accepted nowhere.
+//!
 //! Sealing, opening, the blinded BEP-44 key and the signature checks are done by `hp-identity`;
 //! this module checks layout only. Layouts are provisional, for orch.
 
@@ -20,7 +26,8 @@ use crate::backup::BackupPiece;
 use crate::codec::{Reader, Writer};
 use crate::consts::{
     ACCOUNT_ID_LEN, AEAD_TAG_LEN, ANCHORS_MAX, BACKUP_PIECE_DATA_MAX, BEACON_SEALED_LEN, BEACON_VALUE_LEN, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN,
-    MANIFEST_OBJECT_MAX, MANIFEST_OBJECT_PIECES_MAX, OBJECT_REF_LEN, PREKEY_RECORD_LEN, PRESENCE_ANCHOR_LEN, SUITE_V2, XNONCE_LEN,
+    MANIFEST_OBJECT_MAX, MANIFEST_OBJECT_PIECES_MAX, OBJECT_REF_LEN, PREKEY_RECORD_LEN, PRESENCE_ANCHOR_LEN, REINTRO_NOTICE_LEN, REINTRO_NOTICE_PLAIN_LEN, SUITE_V2,
+    XNONCE_LEN,
 };
 use crate::devrecord::get_prekey;
 use crate::endpoint::Endpoint;
@@ -346,5 +353,96 @@ impl ManifestObjectSealed {
     /// Pieces of a sealed object of `len` bytes.
     pub fn piece_count(len: usize) -> usize {
         len.div_ceil(BACKUP_PIECE_DATA_MAX)
+    }
+}
+
+// --------------------------------------------------------------------------- reintro notice
+
+/// `ReintroNotice.ver`. `0x01` was `Reintroduce`, retired and never released.
+pub const REINTRO_NOTICE_VERSION: u8 = 0x02;
+
+/// The notice's AEAD AD: `0x02 ‖ 0x02 ‖ sender account_id ‖ recipient account_id`, so a notice
+/// cannot be reflected to its sender or moved to another contact.
+pub fn reintro_notice_ad(sender: &[u8; ACCOUNT_ID_LEN], recipient: &[u8; ACCOUNT_ID_LEN]) -> [u8; 2 + 2 * ACCOUNT_ID_LEN] {
+    let mut a = [0u8; 2 + 2 * ACCOUNT_ID_LEN];
+    a[0] = SUITE_V2;
+    a[1] = REINTRO_NOTICE_VERSION;
+    a[2..2 + ACCOUNT_ID_LEN].copy_from_slice(sender);
+    a[2 + ACCOUNT_ID_LEN..].copy_from_slice(recipient);
+    a
+}
+
+/// The notice's plaintext: where the restored account's manifest object is. `manifest_version`
+/// is non-zero. Padded with zeros to `REINTRO_NOTICE_PLAIN_LEN`, so the anchor count does not
+/// show in its size.
+#[derive(Debug)]
+pub struct ReintroNoticePlain {
+    pub manifest_version: u64,
+    pub object: ObjectRef,
+    pub anchors: Vec<Anchor>,
+}
+
+impl ReintroNoticePlain {
+    /// The padded plaintext, `REINTRO_NOTICE_PLAIN_LEN` B. Secret (it holds `object_key`).
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        if self.manifest_version == 0 {
+            return Err(oor(Field::Version, 0));
+        }
+        let mut v = Zeroizing::new(Vec::with_capacity(REINTRO_NOTICE_PLAIN_LEN));
+        v.extend_from_slice(&self.manifest_version.to_be_bytes());
+        self.object.put(&mut v, 8)?;
+        put_anchors(&mut v, &self.anchors, 8 + OBJECT_REF_LEN)?;
+        v.resize(REINTRO_NOTICE_PLAIN_LEN, 0);
+        Ok(v)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        if input.len() != REINTRO_NOTICE_PLAIN_LEN {
+            let at = input.len().min(REINTRO_NOTICE_PLAIN_LEN);
+            return Err(WireError::new(if input.len() < REINTRO_NOTICE_PLAIN_LEN { ErrorKind::Truncated } else { ErrorKind::TrailingBytes }, at));
+        }
+        let mut r = Reader::new(input);
+        let manifest_version = r.u64()?;
+        if manifest_version == 0 {
+            return Err(oor(Field::Version, 0));
+        }
+        let object = ObjectRef::get(&mut r)?;
+        let anchors = get_anchors(&mut r)?;
+        let n = r.remaining();
+        r.zeros(n, ErrorKind::PaddingNonZero)?;
+        r.finish()?;
+        Ok(Self { manifest_version, object, anchors })
+    }
+}
+
+/// A restored account's notice to one contact (M5a §6.3), `REINTRO_NOTICE_LEN` B: one fragment
+/// with `obj = 0x04` in one message-kind bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReintroNotice {
+    pub nonce: [u8; XNONCE_LEN],
+    pub ct: Box<[u8; REINTRO_NOTICE_PLAIN_LEN + AEAD_TAG_LEN]>,
+}
+
+impl ReintroNotice {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(REINTRO_NOTICE_LEN);
+        v.extend_from_slice(&[SUITE_V2, REINTRO_NOTICE_VERSION]);
+        v.extend_from_slice(&self.nonce);
+        v.extend_from_slice(self.ct.as_slice());
+        v
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(input);
+        if r.u8()? != SUITE_V2 {
+            return Err(WireError::new(ErrorKind::UnknownSuite, 0));
+        }
+        if r.u8()? != REINTRO_NOTICE_VERSION {
+            return Err(WireError::new(ErrorKind::UnknownVersion, 1));
+        }
+        let nonce = *r.array()?;
+        let ct = Box::new(*r.array::<{ REINTRO_NOTICE_PLAIN_LEN + AEAD_TAG_LEN }>()?);
+        r.finish()?;
+        Ok(Self { nonce, ct })
     }
 }

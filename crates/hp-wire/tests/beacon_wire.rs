@@ -231,3 +231,76 @@ fn debug_hides_the_object_key() {
     assert!(s.contains("redacted"));
     assert!(!s.contains(&format!("{:?}", pat::<32>(0x31))));
 }
+
+#[test]
+fn reintro_notice() {
+    assert_eq!(REINTRO_NOTICE_PLAIN_LEN, 224);
+    assert_eq!(REINTRO_NOTICE_LEN, 266);
+    // the plaintext, with no anchors and with three, is always the same size
+    for (name, n) in [("reintro_notice_plain_min", 0u8), ("reintro_notice_plain_max", 3)] {
+        let p = ReintroNoticePlain { manifest_version: 9, object: oref(2), anchors: anchors(n) };
+        let v = golden(name, &p.encode().unwrap());
+        assert_eq!(v.len(), REINTRO_NOTICE_PLAIN_LEN);
+        let back = ReintroNoticePlain::decode(&v).unwrap();
+        assert_eq!(back.manifest_version, 9);
+        assert_eq!(back.anchors, p.anchors);
+        assert_eq!(back.encode().unwrap()[..], v[..]);
+    }
+    let good = ReintroNoticePlain { manifest_version: 9, object: oref(2), anchors: anchors(1) }.encode().unwrap().to_vec();
+    assert_eq!(kind(ReintroNoticePlain { manifest_version: 0, object: oref(2), anchors: vec![] }.encode()), ErrorKind::OutOfRange(Field::Version));
+    let mut x = good.clone();
+    x[..8].fill(0);
+    assert_eq!(kind(ReintroNoticePlain::decode(&x)), ErrorKind::OutOfRange(Field::Version));
+    let mut x = good.clone();
+    x[8..40].fill(0);
+    assert_eq!(kind(ReintroNoticePlain::decode(&x)), ErrorKind::OutOfRange(Field::ObjectKey));
+    let mut x = good.clone();
+    x[8 + 64] = 0;
+    assert_eq!(kind(ReintroNoticePlain::decode(&x)), ErrorKind::OutOfRange(Field::ObjectPieces));
+    let mut x = good.clone();
+    x[8 + OBJECT_REF_LEN] = 4;
+    assert_eq!(kind(ReintroNoticePlain::decode(&x)), ErrorKind::OutOfRange(Field::AnchorCount));
+    let mut x = good.clone();
+    x[REINTRO_NOTICE_PLAIN_LEN - 1] = 1;
+    assert_eq!(kind(ReintroNoticePlain::decode(&x)), ErrorKind::PaddingNonZero);
+    assert_eq!(kind(ReintroNoticePlain::decode(&good[1..])), ErrorKind::Truncated);
+    let mut x = good.clone();
+    x.push(0);
+    assert_eq!(kind(ReintroNoticePlain::decode(&x)), ErrorKind::TrailingBytes);
+
+    // the sealed notice
+    let n = ReintroNotice { nonce: pat(0x60), ct: boxed(0x61) };
+    let v = golden("reintro_notice", &n.encode());
+    assert_eq!(v.len(), REINTRO_NOTICE_LEN);
+    assert_eq!(v[..2], [SUITE_V2, REINTRO_NOTICE_VERSION]);
+    assert_eq!(ReintroNotice::decode(&v).unwrap(), n);
+    let mut x = v.clone();
+    x[0] = 1;
+    assert_eq!(kind(ReintroNotice::decode(&x)), ErrorKind::UnknownSuite);
+    // `ver = 0x01`, the retired `Reintroduce`, is refused
+    let mut x = v.clone();
+    x[1] = 0x01;
+    assert_eq!(kind(ReintroNotice::decode(&x)), ErrorKind::UnknownVersion);
+    assert_eq!(kind(ReintroNotice::decode(&v[..v.len() - 1])), ErrorKind::Truncated);
+    let mut x = v.clone();
+    x.push(0);
+    assert_eq!(kind(ReintroNotice::decode(&x)), ErrorKind::TrailingBytes);
+
+    // the AD binds both accounts and the direction
+    let ad = golden("reintro_notice_ad", &reintro_notice_ad(&pat(1), &pat(2)));
+    assert_eq!(ad[..2], [0x02, 0x02]);
+    assert_ne!(ad[..], reintro_notice_ad(&pat(2), &pat(1))[..]);
+
+    // it travels as exactly one fragment with obj 0x04
+    use hp_wire::session::{Envelope, Fragment};
+    let mut data = [0u8; FRAGMENT_DATA_LEN];
+    data[..v.len()].copy_from_slice(&v);
+    let f = Fragment { obj: 0x04, object_id: pat(1), index: 0, count: 1, total_len: v.len() as u16, data: Box::new(data) };
+    let env = Envelope::Fragment(f.clone()).encode().unwrap();
+    assert!(Envelope::decode(&env).is_ok());
+    let two = Fragment { count: 2, total_len: (FRAGMENT_DATA_LEN + 1) as u16, data: boxed(2), ..f.clone() };
+    let e2 = Envelope::Fragment(two).encode();
+    assert!(e2.is_err() || Envelope::decode(&e2.unwrap()).is_err());
+    let e5 = Envelope::Fragment(Fragment { obj: 0x05, ..f }).encode();
+    assert!(e5.is_err() || Envelope::decode(&e5.unwrap()).is_err());
+}

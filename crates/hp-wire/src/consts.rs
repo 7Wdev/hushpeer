@@ -673,8 +673,11 @@ pub const MBOX_HANDOVER_SKIP: u32 = 4;
 /// A bundle with mailbox tags gets its expiry shortened by a uniform draw up to this
 /// (M5a §5.3 rule 5).
 pub const MBOX_EXPIRY_JITTER: Duration = secs(6 * HOUR);
-/// Largest `Reintroduce` (M5a §6.3): what 64 fragments carry (provisional).
-pub const REINTRODUCE_MAX: usize = 64 * FRAGMENT_DATA_LEN;
+/// `ReintroNotice`'s plaintext: `manifest_version (8) ‖ ObjectRef (65) ‖ anchor_count (1) ‖
+/// anchors ‖ zeros`, padded to three anchors so every notice has one size (M5a §7.4; provisional).
+pub const REINTRO_NOTICE_PLAIN_LEN: usize = 8 + OBJECT_REF_LEN + 1 + ANCHORS_MAX as usize * PRESENCE_ANCHOR_LEN;
+/// `ReintroNotice`: `suite ‖ ver ‖ nonce (24) ‖ ct`, 266 B, one fragment.
+pub const REINTRO_NOTICE_LEN: usize = 2 + XNONCE_LEN + REINTRO_NOTICE_PLAIN_LEN + AEAD_TAG_LEN;
 /// The account beacon's padded plaintext (M5a §6.3, §7.4; provisional, for orch).
 pub const BEACON_VALUE_LEN: usize = 512;
 /// The sealed beacon, the BEP-44 value: `nonce ‖ ct ‖ tag`, 552 B.
@@ -702,6 +705,8 @@ const _: () = assert!(1 + 8 + 4 + DEVLINK_SEALED_CT_MAX <= DEVLINK_MSG_MAX);
 const _: () = assert!(BACKUP_V2_MAX.is_multiple_of(BACKUP_V2_STEP));
 // Every backup piece's index and count fit one byte.
 const _: () = assert!(BACKUP_PIECES_MAX <= 255);
+// A `ReintroNotice` is one fragment (M5a §7.4).
+const _: () = assert!(REINTRO_NOTICE_LEN <= FRAGMENT_DATA_LEN);
 // The sealed beacon fits a BEP-44 value (1 000 B).
 const _: () = assert!(BEACON_SEALED_LEN <= 1000);
 // An 8-device manifest object fits: `ver ‖ manifest_len ‖ manifest ‖ count ‖ (len ‖ record) × 8`,

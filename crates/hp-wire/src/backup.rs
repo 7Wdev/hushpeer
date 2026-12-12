@@ -1,4 +1,4 @@
-//! The account-state backup version 2, its pieces, and `Reintroduce` (M5a spec §6.2, §6.3, §7.4).
+//! The account-state backup version 2 and its pieces (M5a spec §6.2, §7.4).
 //!
 //! - [`AccountBackupV2`]: `ver (1) = 0x02 ‖ seq (8) ‖ seq_device (16) ‖ made_week (4) ‖ body_len (4)
 //!   ‖ body ‖ pad`. The body is nine counted sections in order, each `section (1) ‖ count (2) ‖
@@ -9,9 +9,8 @@
 //!   16 KiB.
 //! - [`BackupPiece`]: `ver (1) = 0x02 ‖ index (1) ‖ count (1) ‖ data`, a cut of the sealed blob
 //!   small enough to be held and served as one cached bundle (`INVITE_BUNDLE_MAX`; provisional).
-//! - [`Reintroduce`]: `suite (1) = 0x02 ‖ ver (1) = 0x01 ‖ nonce (24) ‖ ct`, where `ct` is
-//!   XChaCha20-Poly1305 of [`ReintroducePlain`] under `derive_key(REINTRODUCE, reintro_secret)`
-//!   with [`reintroduce_aad`]. The sealing is in `hp-identity`; this module is the framing.
+//!
+//! `Reintroduce` (`ver = 0x01`) is retired; its replacement is `beacon::ReintroNotice`.
 //!
 //! The backup holds no messages, sessions, device keys or `root_seed` (§6.2). Every buffer that
 //! holds a secret is one `Zeroizing` allocation sized up front.
@@ -20,17 +19,15 @@ use zeroize::Zeroizing;
 
 use crate::codec::Reader;
 use crate::consts::{
-    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, AEAD_TAG_LEN, BACKUP_PIECES_MAX, BACKUP_PIECE_DATA_MAX, BACKUP_V2_MAX, BACKUP_V2_SEALED_MAX,
-    BACKUP_V2_STEP, DEVICE_ID_LEN, SYNC_COUNTER_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX, MANIFEST_MAX_DEVICES, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN,
-    PREKEY_RECORD_LEN, REINTRODUCE_MAX, TAG_LEN,
+    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, BACKUP_PIECES_MAX, BACKUP_PIECE_DATA_MAX, BACKUP_V2_MAX, BACKUP_V2_SEALED_MAX,
+    BACKUP_V2_STEP, DEVICE_ID_LEN, SYNC_COUNTER_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX, MANIFEST_MAX_DEVICES, TAG_LEN,
 };
 use crate::devrecord::{
-    get_aks, get_invite_prekey, get_own_aks, get_prekey, put_aks, put_own_aks, put_invite_prekey, secret, InvitePrekeyFields, InviteRow, MailboxOwn, Setting,
+    get_aks, get_invite_prekey, get_own_aks, put_aks, put_own_aks, put_invite_prekey, secret, InvitePrekeyFields, InviteRow, MailboxOwn, Setting,
     UserText, INVITE_PREKEY_LEN, INVITE_ROW_LEN, MAILBOX_ROW_LEN,
 };
 use crate::error::{ErrorKind, Field, Result, WireError};
 use crate::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
-use crate::manifest::{Manifest, PrekeyRecord};
 
 /// `ver` of `AccountBackupV2` and of a `BackupPiece`.
 pub const BACKUP_V2_VERSION: u8 = 0x02;
@@ -521,101 +518,5 @@ impl BackupPiece {
             out.extend_from_slice(&p.data);
         }
         Ok(out)
-    }
-}
-
-// ------------------------------------------------------------------------------ reintroduce
-
-/// `Reintroduce.suite`.
-pub const REINTRODUCE_SUITE: u8 = 0x02;
-/// `Reintroduce.ver`.
-pub const REINTRODUCE_VERSION: u8 = 0x01;
-/// `suite ‖ ver ‖ nonce`.
-pub const REINTRODUCE_HEADER_LEN: usize = 2 + 24;
-/// Smallest `Reintroduce.ct`: a one-device manifest and a prekey record, sealed.
-pub const REINTRODUCE_CT_MIN: usize = 4 + MANIFEST_MIN_LEN + PREKEY_RECORD_LEN + AEAD_TAG_LEN;
-
-/// The AEAD's AD (provisional, for orch): `suite ‖ ver ‖ sender account_id ‖ recipient
-/// account_id`, so a `Reintroduce` cannot be reflected to its sender or moved to another pair.
-pub fn reintroduce_aad(sender: &[u8; ACCOUNT_ID_LEN], recipient: &[u8; ACCOUNT_ID_LEN]) -> [u8; 2 + 2 * ACCOUNT_ID_LEN] {
-    let mut a = [0u8; 2 + 2 * ACCOUNT_ID_LEN];
-    a[0] = REINTRODUCE_SUITE;
-    a[1] = REINTRODUCE_VERSION;
-    a[2..2 + ACCOUNT_ID_LEN].copy_from_slice(sender);
-    a[2 + ACCOUNT_ID_LEN..].copy_from_slice(recipient);
-    a
-}
-
-/// A restored device's introduction to one contact device (§6.3), carried in fragments
-/// (`obj 0x04`; provisional), at most `REINTRODUCE_MAX`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reintroduce {
-    pub nonce: [u8; 24],
-    pub ct: Vec<u8>,
-}
-
-impl Reintroduce {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.ct.len() < REINTRODUCE_CT_MIN || REINTRODUCE_HEADER_LEN + self.ct.len() > REINTRODUCE_MAX {
-            return Err(oor(Field::ReintroduceLen, REINTRODUCE_HEADER_LEN));
-        }
-        let mut v = Vec::with_capacity(REINTRODUCE_HEADER_LEN + self.ct.len());
-        v.extend_from_slice(&[REINTRODUCE_SUITE, REINTRODUCE_VERSION]);
-        v.extend_from_slice(&self.nonce);
-        v.extend_from_slice(&self.ct);
-        Ok(v)
-    }
-
-    pub fn decode(input: &[u8]) -> Result<Self> {
-        if input.len() > REINTRODUCE_MAX {
-            return Err(oor(Field::ReintroduceLen, 0));
-        }
-        let mut r = Reader::new(input);
-        if r.u8()? != REINTRODUCE_SUITE {
-            return Err(WireError::new(ErrorKind::UnknownSuite, 0));
-        }
-        if r.u8()? != REINTRODUCE_VERSION {
-            return Err(WireError::new(ErrorKind::UnknownVersion, 1));
-        }
-        let nonce = *r.array()?;
-        let n = r.remaining();
-        if n < REINTRODUCE_CT_MIN {
-            return Err(oor(Field::ReintroduceLen, REINTRODUCE_HEADER_LEN));
-        }
-        Ok(Self { nonce, ct: r.bytes(n)?.to_vec() })
-    }
-}
-
-/// `Reintroduce`'s plaintext: `manifest_len (4) ‖ manifest ‖ prekey record (6 860)`. Public keys
-/// only.
-#[derive(Debug)]
-pub struct ReintroducePlain {
-    pub manifest: Manifest,
-    pub prekey: PrekeyRecord,
-}
-
-impl ReintroducePlain {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let m = self.manifest.encode()?;
-        let mut v = Vec::with_capacity(4 + m.len() + PREKEY_RECORD_LEN);
-        v.extend_from_slice(&(m.len() as u32).to_be_bytes());
-        v.extend_from_slice(&m);
-        v.extend_from_slice(&self.prekey.encode());
-        if REINTRODUCE_HEADER_LEN + v.len() + AEAD_TAG_LEN > REINTRODUCE_MAX {
-            return Err(oor(Field::ReintroduceLen, 0));
-        }
-        Ok(v)
-    }
-
-    pub fn decode(input: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(input);
-        let n = r.u32()? as usize;
-        if !(MANIFEST_MIN_LEN..=MANIFEST_MAX_LEN).contains(&n) {
-            return Err(oor(Field::ReintroduceLen, 0));
-        }
-        let manifest = Manifest::decode(r.bytes(n)?).map_err(|e| WireError::new(e.kind, e.offset + 4))?;
-        let prekey = get_prekey(&mut r)?;
-        r.finish()?;
-        Ok(Self { manifest, prekey })
     }
 }

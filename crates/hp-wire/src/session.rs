@@ -269,11 +269,11 @@ impl Envelope {
 
 fn check_fragment(f: &Fragment) -> Result<()> {
     // 0x01 setup message, 0x02 contact request, 0x03 sealed invite bundle (M3 V8),
-    // 0x04 `Reintroduce` (M5a §6.3; provisional)
+    // 0x04 `ReintroNotice` (M5a §6.3, §7.4; provisional), always one fragment
     if !(0x01..=0x04).contains(&f.obj) {
         return Err(oor(Field::Kind, 2));
     }
-    if f.count == 0 || f.count > 64 || f.index >= f.count {
+    if f.count == 0 || f.count > 64 || f.index >= f.count || (f.obj == 0x04 && f.count != 1) {
         return Err(oor(Field::Kind, 11));
     }
     let tl = usize::from(f.total_len);

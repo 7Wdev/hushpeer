@@ -274,8 +274,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "reintroduce"
-path = "fuzz_targets/reintroduce.rs"
+name = "reintro_notice"
+path = "fuzz_targets/reintro_notice.rs"
 test = false
 doc = false
 bench = false

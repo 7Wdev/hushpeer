@@ -89,7 +89,7 @@ pub enum Field {
     DevlinkAccept,
     DeviceLabel,
     DevlinkValue,
-    // M5a §7.4 (sync ops, mailbox content, backup v2, reintroduce)
+    // M5a §7.4 (sync ops, mailbox content, backup v2)
     SyncKind,
     SyncCounter,
     SyncLen,
@@ -98,7 +98,6 @@ pub enum Field {
     BackupSection,
     BackupLen,
     BackupPiece,
-    ReintroduceLen,
 }
 
 /// What went wrong.
