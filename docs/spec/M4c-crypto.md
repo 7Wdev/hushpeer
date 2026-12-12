@@ -85,7 +85,7 @@ HLink (§7.1) is unchanged. So are group per-message signatures (§10.3) and eve
    - `KDF_OK_HQC`;
    - the `SessionState` additions, version `0x02`.
 7. **Sizes** for `consts.rs` and `params.rs`: S7 §9.6's lists, plus `INVITE_TAG_QUOTA = 232 * KIB` (Q2). The HLD §17 row changes from 128 KB to 232 KB in the same commit.
-   - **`INVITE_BUNDLE_MAX` (M4 §8) becomes 7 200 B, was 6 144** (stand-in, 2026-12-11, step 3; provisional, for the owner and orch to confirm). The 7 185 B sealed bundle no longer fits 6 144. 7 200 = 8 × 900 B, so the joiner's `⌈INVITE_BUNDLE_MAX / 900⌉` DHT pieces are exactly D7's 8, with no extra lookups. The recovery backup (M4 §15, "Blob") shares the cap. It is not padded, so a backup now holds about 210 account ids instead of about 180, and small backups stay as small as before.
+   - **`INVITE_BUNDLE_MAX` (M4 §8) becomes 7 200 B, was 6 144** (stand-in, 2026-12-11, step 3; confirmed by the owner, 2026-12-12). The 7 185 B sealed bundle no longer fits 6 144. 7 200 = 8 × 900 B, so the joiner's `⌈INVITE_BUNDLE_MAX / 900⌉` DHT pieces are exactly D7's 8, with no extra lookups. The recovery backup (M4 §15, "Blob") shares the cap. It is not padded, so a backup now holds about 210 account ids instead of about 180, and small backups stay as small as before.
    - Every `suite_id` byte is `0x02`, including on objects whose layout did not change: invite link and QR payload, presence record, request body, address key set, vault blob and vault file (D4 as clarified: no `0x01` object of any type). Their golden vectors differ from M1's in byte 0 only. Containers (`ver`) and every net and route message are unchanged.
 
 ---

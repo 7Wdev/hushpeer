@@ -1,22 +1,38 @@
 # M4c report: the crypto change (suite `0x02`: XWH, HQC-1, the AIK triple signature)
 
-**DRAFT (stand-in, 2026-12-11).** Steps 1–8 are on `main`. A1–A5 and A8 are done; A6 and A7 are pending (Cloud helper). This draft is completed when they are in. Orch and the owner then confirm the decisions under "Decisions to confirm".
+**Final (2026-12-12).** Steps 1–8, the A6 fix and the speed-ups that measured good are on `main`, or on `claude/m4-finish` for the stand-in's Windows gate. A1–A8 are done. The old low-end profiles, and some chips from 2018 on at their slow ends, miss the first-contact targets. The owner accepted the numbers on 2026-12-12 ("The owner's acceptance", below), and answered every decision.
 
 - Spec: `docs/spec/M4c-crypto.md` (approved by the owner; Q1–Q4 answered). Brief: `docs/briefs/M4c-crypto.md`.
-- Who did what: steps 1, 3, 4, 5 and 7, the `hp-hqc` hookup and A8 by the stand-in. Step 2, step 6 and the SLH-DSA half of A5 by orch's implementor. A3 (second gate), A4, A6 and A7 by the owner's Cloud helper agent on Linux (issue #1).
+- Who did what: steps 1, 3, 4, 5 and 7, the `hp-hqc` hookup and A8 by the stand-in. Step 2, step 6 and the SLH-DSA half of A5 by orch's implementor. A3 (second gate), A4, A6, A7, the old-phone farm's Linux half and the finishing items by the owner's Cloud helper agent on Linux (issue #1). The farm's other half, the Galaxy S24 and RTX runs and the Windows gates by the stand-in.
+
+## The owner's acceptance
+
+The owner, 2026-12-12, on issue #1 (quoted by the stand-in):
+
+> i am happy with these numbers, just do necessary fixes. finish m4 and m4c completly with the help of the helper
+
+and, as a correction the same day:
+
+> i happy with the numbers but any improvements or fixes that were done to speed up to merge if they are good like do not remove them
+
+- So the misses below are accepted as they stand. Speed-ups that measured good are merged; the ones that didn't help stay off ("Speed-ups", under A6).
+- The owner's rule for old phones, earlier the same day, was every target met on chips from 2018 on, with no security sacrifice. "Phones from 2018" (under A6) shows where that holds and where it doesn't. The acceptance above came after those tables.
 
 ## Failures, misses, gaps and NOT MEASURED first
 
-### Pending (this draft)
+### Misses
 
-1. **A6**, first contact at suite `0x02` against `0x01`, both trees on the same Linux machine (Cloud helper).
-2. **A7**, the flood at the new request size and the 232 KiB quota (Cloud helper).
+1. **A6: the three old low-end profiles miss the first-contact targets at suite `0x02`.** On the calibration PC (`8a9c07d`) the joiner's p50 is 6.29–8.42 s against ≤ 5 s. "Old low-end as the joiner" is new: it met the targets at `0x01`. The cause is the minting of 24 request fragments instead of 13. No change that keeps the postage closes it, and "old low-end, cautious" can't meet 5 s by code alone (A6). Accepted by the owner.
+2. **A6, phones from 2018 on, at the slow end of the farm's estimates:** the SC9863A, Helio A22 and Snapdragon 429 miss with either GPU estimate; the Snapdragon 439 misses with one of the two. The Snapdragon 215 and SC9832E miss even at their fast ends. Accepted by the owner.
+3. **A7: the flood test stops in its setup in some runs, on both trees** (3 of 8 at `0x02`, 4 of 6 at `0x01`). A requester's engine builds its request on the engine thread and answers no command for up to 16 s; that is from M4, not M4c. The runs that get through pass (A7).
 
 ### Not measured
 
-1. **No real-network run at suite `0x02`.** The friend test's accounts are suite `0x01`. `hp-store` migration 7 refuses them (owner Q1), so they must be deleted and created again before any real run.
-2. **SLH-DSA signing on an old SoC without the ARMv8 SHA-2 instructions** is not measured, because there is no such phone here. The estimate is up to about 6 s (HANDOFF, 2026-12-10). It is paid at account creation, device add and device revoke, not per message.
-3. **No microarchitectural measurement of `hp-hqc`** (A5 residual R4). The review reads the source and lists the compiled branches; it does not time cache or address effects.
+1. **No real-network run at suite `0x02`.** The friend test's accounts are suite `0x01`. `hp-store` migration 7 refuses them (owner Q1, decision 2), so they must be deleted and created again before any real run.
+2. **No old phone was measured.** Every old-phone row is the simulator with rates estimated from published specs (A6, "Phones from 2018"). A device farm was offered to the owner and not taken up.
+3. **SLH-DSA signing on an old SoC without the ARMv8 SHA-2 instructions** is not measured, because there is no such phone here. The estimate is up to about 6 s (HANDOFF, 2026-12-10). It is paid at account creation, device add and device revoke, not per message.
+4. **No microarchitectural measurement of `hp-hqc`** (A5 residual R4). The review reads the source and lists the compiled branches; it does not time cache or address effects.
+5. **One farm batch failed without its output:** `sd439-high` (`4,11.1,4.27,43`) exited 101 once on the stand-in's PC, with the PC idle. It didn't happen again in 30 runs there or in 65 runs on the Cloud helper's machine, so the cause is unknown. That row's numbers come from the rerun. `latency_table.py` now prints a failed test's last 40 lines (`7fa6f8f`), so a repeat will show the cause.
 
 ### Costs that come with suite `0x02`
 
@@ -28,16 +44,51 @@
 | Session setup, initiator / responder (phone, little cores) | — | 3 884 / 7 515 µs | the slowest case measured (A8) |
 | AIK sign (account, device add or revoke) | — | 101 ms (PC), 149 / 280 ms (phone, prime / little cores) | the SLH-DSA part dominates |
 
-### Decisions to confirm (orch, owner)
+### Decisions (the owner's answers, 2026-12-12)
 
-1. **`INVITE_BUNDLE_MAX` = 7 200 B** (8 × 900, the D7 item count). This is the stand-in's choice and is marked provisional in the spec.
-2. **Migration 7** refuses a v6 store that holds a suite-`0x01` account. Accounts must be created again (owner Q1).
-3. **A2's "crossing at least two rekey epochs".** The M1 exchange test (3 channel steps per send) reaches only Braid epoch 3–4, because its queue grows for the whole run. It is kept as it was. A second test at 8 channel steps per send reaches epoch 152–188 on every device pair, and that test is how A2 is met.
-4. **`hp-api`'s `a_carried_bundle_survives_the_relays_restart`** now waits 10 s instead of 2 s; no assertion changed.
-   - "Carried" is set when A hands the bundle to the link, not when B has it.
-   - At suite `0x02` sizes, A sends B 86 own bundles for C first. B takes 64 at once, then 8 a second (`TOKEN_BURST`, `TOKEN_RATE_M`).
-   - So the message reached B about 3 s after the link opened, and B stopped without it.
-5. **For orch (`hp-route`, not changed in M4c):** a new message waits behind older setup copies on a carrier link. This is item 4 seen from the router. The §17 constants were not touched.
+1. **`INVITE_BUNDLE_MAX` = 7 200 B** (8 × 900, the D7 item count): **confirmed** ("no problem"). The spec no longer calls it provisional.
+2. **Migration 7** refuses a v6 store that holds a suite-`0x01` account, so accounts must be created again (owner Q1): **confirmed.** "yea delete all accounts, the app isnt out yet so deleting old accounts is okay app still under dev."
+   - **A new owner requirement, for later:** "maybe after m10 (I want u to implement mechanism to migrate accounts into any new changes in the network or cryptography we may introduce)". Recorded in HANDOFF as a future milestone item.
+3. **A2's "crossing at least two rekey epochs":** **confirmed** ("yea do all necessay testing !"). The M1 exchange test (3 channel steps per send) reaches only Braid epoch 3–4, because its queue grows for the whole run. A second test at 8 channel steps per send reaches epoch 152–188 on every device pair, and that test is how A2 is met. Both tests stay in the gate.
+4. **`hp-api`'s `a_carried_bundle_survives_the_relays_restart` waits 10 s instead of 2 s:** **confirmed.** No assertion changed.
+   - The 10 s is a pause in the test, not a delivery time. "Carried" is set when A hands the bundle to the link, not when B has it, and the test stops B right after.
+   - Before decision 5's fix, the message reached B about 3 s after the link opened. Real chat in the friend test ran at a 27 ms round-trip p50.
+5. **A new message waited behind older copies on a carrier link** (`hp-route`): the owner said "do the fix only if it doesnt affect security or privacy". **Built**, under the conditions the stand-in set (decision 5 below).
+6. **A6's old low-end misses: accepted** with the numbers ("The owner's acceptance").
+
+#### Decision 5: a new message ahead of older spray copies
+
+**What the wait was.** In the restart test, A's plan on its new link to B held 87 of A's own bundles, all case R (spray copies for others to carry, class 3):
+- 66 content chunks (`Envelope::Chunk`, no ack): A's identity objects for C (manifest, prekey record, address key set; about 24 KB at 370 B a chunk);
+- 19 fragments of an invite on its LAN tag (no ack);
+- 2 ratchet messages with an ack.
+
+None is a copy that C has acknowledged. Chunks and fragments carry no ack, so they are sprayed until they expire (72 h). B takes 64 bundles at once and then 8 a second (`TOKEN_BURST`, `TOKEN_RATE_M`), and names the rest in a `Refused` every 200 ms. A put each refused bundle at the back of its queue, and a new message joined the back too, so it waited about 18 s in a router test.
+
+**Online contacts too.** The same wait can hit a message to an online contact when it goes through a relay or carrier link that has just come up while spray copies are pending. A message on a direct link (case D) never waited.
+
+**The change** (`hp-route`, `place_own`, `fe571b9`; spec `M3-link-node-api.md` (b)):
+- A new own bundle goes after the queued own bundles of its class or a lower one, not at the back; for case R it goes ahead of the current plan's own case-R spray copies.
+- Queued own bundles to the same destination tag move up with it and stay ahead of it, so per-destination order on the link is kept.
+- A refused own bundle goes back the same way; a refused spray copy of the plan goes to the back, as before.
+- Only the order of the router's own queue changes.
+
+**Against the conditions:**
+- No constant changes; the token bucket is untouched.
+- No new message type or field. Bundles look as before: an ack-less bundle carries a random commitment where an acked one carries its ack, so a peer can't tell messages from setup copies by their fields.
+- What a peer could already see: a bundle queued after the plan was already recognisable by its place at the end. Now that same set comes first. No new information.
+- Nothing stored, carried or refused changes, nor for how long.
+- Order: bundles to the same destination tag keep their order on the link, and the receiver already holds an envelope that comes early (§6.5).
+- The rule uses only what the router knows locally: own against carried, this plan's copies against later bundles, and the destination tag, which every bundle carries in the clear. It never reads bundle contents.
+
+**Caveats:**
+- A carrier's onward order is its own plan's (postage, expiry, random), so the change speeds the first hop.
+- A destination tag can change with its epoch, so two bundles for the same contact in different epochs are not tied together. The receiver's hold for early envelopes covers that case.
+
+**Tests:**
+- `a_new_own_message_goes_ahead_of_older_spray_copies_on_a_carrier_link`: the message reaches C 18.3 s after it is sent without the change, 0.3 s with it.
+- `a_new_own_message_never_goes_ahead_of_an_older_bundle_to_the_same_tag`: an older bundle to the same tag still arrives first. A version without the same-tag rule fails it.
+- The `hp-route` tests and the netsim acceptance tests are in the gate (A3).
 
 ## What was built
 
@@ -51,7 +102,24 @@
 | 6 | Python reference: XWH, setup, the rekey, ML-DSA-65, SLH-DSA, the AIK; 23 scripts at suite `0x02` (3 new) | `1d4a24c`, `ff307f9` |
 | 7 | `hp-node`, `hp-net`, `hp-netsim`, `hp-bench`, `hp-sim`, `hp-api`: sizes and counts | `17a7ab9`, `b85db11` |
 | A4 | fuzz targets for `hp-hqc` (`decaps`, `kem_roundtrip`) and XWH (Cloud helper) | `5aa2954`, `f46b9cf`, `3ef3052`, `a3b4674` |
-| 8 | `hp-bench`: XWH, HQC-1 and AIK rows; the desktop and phone runs | this commit |
+| 8 | `hp-bench`: XWH, HQC-1 and AIK rows; the desktop and phone runs | `fe842f2` |
+| A6 fix | `hp-node`, `hp-route`: the link binding goes first; a bundle the inviter can't keep is named in `Refused` and sent again at once | `93e7c4a` |
+| Speed-ups | `hp-mint-gpu`: (b) round 1's fixed part on the CPU once per call; (h) the rotate as a shift and a bit-field insert; (k) a workgroup after a known hit skips its hashes; workgroups of 128 | `bfbe73f`, `9ea6424`, `c12ee9c`, `cb314a1` |
+
+**Finishing items** (Cloud helper, branch `claude/m4-finish`, reviewed and gated on Windows by the stand-in before `main`):
+
+| Item | Work | Commits |
+|---|---|---|
+| 1 | `hp-mint-gpu`: a lost GPU doesn't stop the app. An uncaptured-error handler and a device-lost callback set `broken`, which is checked before every `submit` and `poll`; the device isn't touched after. The residue (a loss first seen inside `poll`) is on the §8 audit list | `e10e712` |
+| 1a | `hp-crypto`, `hp-mint-gpu`: burst stamping, speed-ups (g)+(j), with the S24 fixes (no fence wait under 5 ms; a lost device fails the call) | `c1f4f3a` |
+| 1b | `vendor/wgpu-hal`: two upstream fixes for Imagination GPUs (a `vkQueueSubmit` crash on PowerVR drivers, which a signal handler can't catch) | `ad9223e` |
+| 1c | `hp-node`: an outbox burst is minted as one `PostageBurst` | `8045689` |
+| 2 | `hp-session`: the store-only item encodings are built with the store feature, so `hp-sim`'s clippy passes (M4's open item) | `f1a10dd` |
+| 3 | `hp-netsim`: `latency_table.py --phones FILE`, a failed test's last 40 lines, and `old-phones-2018.tsv` with every farm row | `d84341b`, `7fa6f8f`, `2c9bf5d` |
+| — | `docs/spec/M4c-crypto.md` §8: the PowerVR case patched; P2 and P3 on the audit list | `31befff` |
+| — | `hp-crypto`: the burst test checks the early start without a race (it failed on Windows) | `aa08527` |
+| Decision 5 | `hp-route`: a new own message goes ahead of older spray copies on a carrier link | `fe571b9` |
+| 4 | This report | this commit |
 
 ## Acceptance (spec §6)
 
@@ -87,6 +155,7 @@ Pass, with item 3 above to confirm:
 - clippy clean; 379 passed, 0 failed, 17 ignored.
 - `hp-netsim` single-threaded: acceptance 8 passed, 1 ignored (the flood, A7), in 674 s; app 10 passed, 8 ignored, in 533 s; every other test file passed.
 - `hp-api`'s `a_carried_bundle_survives_the_relays_restart` passed with the 10 s wait.
+- `hp-session`'s crash test at stride 1 on its own, at `93e7c4a`: 840 restarts (420 persist points, before and after commit), passed in 374 s.
 - `hp-mint-gpu`: its 3 tests passed in a container without a GPU device. Which adapter they ran on was not checked.
 - Older toolchains: rustc 1.97's clippy flags `needless_range_loop` three times in `hp-hqc/src/reed_solomon.rs`; 1.100 does not. The workspace pins no toolchain and declares no `rust-version`, and that code is under the A5 review, so it was not changed.
 
@@ -156,11 +225,223 @@ Done, recorded in two places:
 
 ### A6: first contact at suite `0x02`
 
-*Pending (Cloud helper):* seven phone-profile conditions × 30 runs, IW 20, `crates/hp-netsim/latency_table.py`. The tree at suite `0x02` and `75f5aa4` (suite `0x01`) run on the same machine. Targets: knock p50 ≤ 3 s; joiner p50 ≤ 5 s, p95 ≤ 8 s.
+**Met on the flagship and budget profiles, missed on the three old low-end profiles. Accepted by the owner, 2026-12-12.** `crates/hp-netsim/latency_table.py`, phone-profile conditions × 30 runs, IW 20, seed 1, internet paths. Targets: knock p50 ≤ 3 s; joiner and inviter p50 ≤ 5 s, p95 ≤ 8 s. Cells are p50 / p95 for the knock and p50 / p95 / worst for contact, in seconds.
+
+**The stand-in's calibration PC, `8a9c07d` (the authoritative table for these four rows):**
+
+| Condition | Knock (p50 ≤ 3) | At the joiner (p50 ≤ 5, p95 ≤ 8) | At the inviter (p50 ≤ 5, p95 ≤ 8) |
+|---|---|---|---|
+| Budget 2022, cautious, both sides | 2.27 / 3.77 | 4.43 / 5.63 / 5.68 | 4.15 / 5.00 / 5.22 |
+| Old low-end as the joiner | 2.22 / 3.52 | 6.29 / 7.73 / 8.22 ✗ | 5.95 / 7.23 / 7.83 ✗ |
+| Old low-end on both sides | 2.41 / 3.47 | 7.03 / 9.35 / 9.98 ✗ | 6.24 / 8.84 / 9.49 ✗ |
+| Old low-end, cautious, both sides | 2.31 / 3.75 | 8.42 / 11.04 / 11.21 ✗ | 7.87 / 10.54 / 10.79 ✗ |
+
+- The GPU shader changes since `8a9c07d` ((b), (h), (k), workgroups of 128, the burst) don't change the sim, which models the GPU by its rate.
+
+**The Cloud helper's Linux machine (x86-64, 4 cores), all seven rows: the cross-check.** Each tree ran alone. This machine is slower than the calibration PC on the CPU-bound rows ("old low-end as the joiner": 7.77 s here against 6.29 s there), so its old rows count only as a cross-check.
+
+`93e7c4a` (suite `0x02`, with the A6 fix; the same sim as `8a9c07d`):
+
+| Condition | Knock (p50 ≤ 3) | At the joiner (p50 ≤ 5, p95 ≤ 8) | At the inviter (p50 ≤ 5, p95 ≤ 8) |
+|---|---|---|---|
+| Flagship on both sides | 1.87 / 3.56 | 3.22 / 5.35 / 5.55 | 2.98 / 4.73 / 5.08 |
+| Budget 2022 as the joiner | 2.13 / 3.24 | 4.01 / 4.97 / 5.16 | 3.54 / 4.56 / 4.60 |
+| Budget 2022 on both sides | 2.07 / 3.26 | 4.17 / 5.42 / 5.46 | 3.64 / 4.85 / 5.13 |
+| Budget 2022, cautious, both sides | 2.03 / 3.46 | 4.95 / 6.37 / 6.78 | 4.68 / 5.88 / 6.52 |
+| Old low-end as the joiner | 1.72 / 3.14 | 7.77 / 9.17 / 9.93 ✗ | 7.61 / 8.86 / 8.98 ✗ |
+| Old low-end on both sides | 1.91 / 3.21 | 7.92 / 9.86 / 10.64 ✗ | 7.35 / 9.42 / 10.17 ✗ |
+| Old low-end, cautious, both sides | 2.13 / 3.12 | 11.08 / 14.05 / 14.98 ✗ | 10.69 / 13.48 / 14.70 ✗ |
+
+`75f5aa4` (suite `0x01`), the baseline on the same machine:
+
+| Condition | Knock (p50 ≤ 3) | At the joiner (p50 ≤ 5, p95 ≤ 8) | At the inviter (p50 ≤ 5, p95 ≤ 8) |
+|---|---|---|---|
+| Flagship on both sides | 2.15 / 3.25 | 3.17 / 4.90 / 5.32 | 2.78 / 4.47 / 5.09 |
+| Budget 2022 as the joiner | 2.07 / 3.14 | 3.24 / 3.96 / 4.93 | 2.99 / 3.78 / 4.70 |
+| Budget 2022 on both sides | 2.17 / 3.23 | 3.37 / 4.70 / 5.63 | 3.00 / 4.41 / 5.18 |
+| Budget 2022, cautious, both sides | 2.16 / 3.24 | 3.50 / 5.00 / 5.32 | 3.17 / 4.67 / 4.70 |
+| Old low-end as the joiner | 1.97 / 3.25 | 4.45 / 6.21 / 6.38 | 4.17 / 5.97 / 6.13 |
+| Old low-end on both sides | 1.78 / 3.23 | 5.04 / 6.31 / 8.51 ✗ | 4.64 / 6.01 / 7.91 |
+| Old low-end, cautious, both sides | 1.88 / 3.59 | 7.03 / 8.63 / 9.79 ✗ | 6.76 / 8.30 / 9.79 ✗ |
+
+- **The first run at suite `0x02` (`a8566c2`, before the fix) missed in every row**, at the joiner, the inviter or both; the inviter's p95 was 25–46 s. The knock met its target everywhere.
+  - The cause (stand-in): the joiner sent its identity (69 bundles at `0x02`, without postage) ahead of its link-binding answer. That was more than the inviter lets wait on a link it has not bound (`PARK_MAX`, `PARK_MS` in `hp-route`).
+  - The bundles that could not wait were dropped without a word, and came again only with their stamp, 20 s later (`STAMP_LATER_MS`).
+  - The fix (`93e7c4a`, approved by the owner): the link binding goes first; a bundle the inviter cannot keep is named in a `Refused` message and sent again at once; a regression test (`a_budget_joiner_makes_first_contact_without_the_late_stamp`). No §17 constant changed, and every bundle is checked and stamped or not as before.
+  - Security review of the fix (Cloud helper, issue #1): nothing weakened.
+- **With the fix, no contact waits for the 20 s stamp.** The flagship and the four budget rows meet every target.
+- **The three old low-end rows miss.** "Old low-end as the joiner" is a new miss: it met the targets at `0x01`. The other two also missed at `0x01`, by less.
+- **The added time follows the phone's minting speed, not the network.** The joiner's p50 against `0x01` (the Linux machine): flagship +0.05 s, budget +0.77 / +0.80 / +1.45 s, old low-end +3.32 / +2.88 / +4.05 s.
+- **The cause is the contact request's postage** (`latency_first_contact_timeline`, 8 runs on each tree with the "old low-end as the joiner" profile and `HP_NODE_TRACE=1`):
+  - The request is 24 fragments at `0x02` against 13 at `0x01`. Each is a bundle stamped at `POSTAGE_BITS_MSG` (22 bits).
+  - The cost per fragment did not change (about 0.22 s on average on that profile, on both trees). 11 more fragments ≈ 2.4 s, close to the 2.9–3.3 s added.
+  - At `0x02` the link to the inviter was up 1–7 s before the last fragment was minted in all 8 runs, and contact followed the last fragment by 0.2–0.4 s. At `0x01` the network was the limit in 2 of 8 runs.
+- **Per run** (old low-end as the joiner, the Linux machine; seconds from the moment the joiner starts building the request, about 0.3 s after it has the invite bundle; "contact" is when the joiner starts building its identity bundles):
+
+| Run | `93e7c4a`: fragments | last minted | link up | contact | `75f5aa4`: fragments | last minted | link up | contact |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 24 | 4.16 | 1.90 | 4.34 | 13 | 3.19 | 1.45 | 3.34 |
+| 1 | 24 | 6.17 | 2.82 | 6.54 | 13 | 2.23 | 0.73 | 2.56 |
+| 2 | 24 | 4.05 | 1.90 | 4.32 | 13 | 3.77 | 1.51 | 4.01 |
+| 3 | 24 | 7.64 | 2.73 | 8.00 | 13 | 2.22 | 2.39 | 3.13 |
+| 4 | 24 | 4.02 | 0.91 | 3.91 | 13 | 3.11 | 0.58 | 3.36 |
+| 5 | 24 | 3.28 | 1.37 | 3.54 | 13 | 2.65 | 2.04 | 2.97 |
+| 6 | 24 | 7.33 | 0.05 | 7.53 | 13 | 2.63 | 2.95 | 3.27 |
+| 7 | 24 | 7.66 | 1.01 | 8.04 | 13 | 3.96 | 1.16 | 4.82 |
+
+- **The model, measured per bundle on the calibration PC** (stand-in; a temporary print, reverted; old-b, 8 runs):
+  - The joiner mints 26 stamps: the request's own, its 24 fragments, and the link binding, minted in its own task beside the fragments.
+  - The modelled rate is 22.2–26.0 M tries/s, 22.8 typical, against the 26.1 the profile means: the host's contention makes the sim on that PC about 13 % pessimistic in the minting. No model change was made.
+  - So minting is 4.4–5.7 s of each run's 5.3–6.5 s. Before it: about 0.35 s (bundle, request built). After it: about 0.45 s to `ContactAdded`.
+  - Each concurrent mint task gets its own modelled cores, which is optimistic.
+- **A bound for "old low-end, cautious"** (stand-in): the inviter's contact needs 25 stamps at 2^22 expected tries each, about 105 M tries. At the profile's 13.4 (CPU) + 6 (GPU) = 19.4 M tries/s, minting alone averages 5.4 s, above the 5 s p50 target before any network. With the CPU minter at its floor, only the GPU share can move: +30 % on the GPU still leaves about 5.0 s. So that row needs other rates or the owner's decision; code alone can't close it.
+- **Ruled out because they lower security or can't work:**
+  1. **Pre-minting the stamps before the invite is opened:** a bundle's id is a hash of its content, and the content needs the inviter's bundle.
+  2. **Minting the fragments in parallel instead of all cores on one:** the same total work, and it waits on the unluckiest fragment (the reason for the M4 latency pass's one-at-a-time order).
+  3. **One stamp for the whole request at higher bits:** the same expected work with a worse p95 (one geometric draw instead of the sum of 24), and a wire change.
+  4. **No stamp on fragments sent over the invite's punched link:** lowers the postage for anyone who holds a link.
+  5. **Fewer, larger fragments (`FRAGMENT_DATA_LEN`):** a constant change that lowers the work per request, so a flood gets cheaper.
+  - Any change that lowers the work of a valid request lowers an attacker's cost equally. Only better use of the honest phone's hardware, and less time that isn't minting, are free. "Speed-ups" below lists what was tried.
+
+#### Phones from 2018 (the owner's acceptance)
+
+The owner's rule (2026-12-12): every target met on chips from 2018 on, with no security sacrifice. The owner then accepted the numbers below as they are. Every row runs `main` `2f7fdfb` at full security, both sides old, 30 runs, with `latency_table.py --phones crates/hp-netsim/old-phones-2018.tsv`.
+
+**Method.** No old phone was measured. Each chip's rates are estimates from published specs, run in the simulator at a slow end and a fast end (`HP_SIM_OLD_PHONE` = threads, slowdown, mint slowdown, GPU rate).
+- **CPU minting:** the S24's A520 measures 151 cycles a nonce. An A53 runs a 128-bit integer vector op at about one a cycle (llvm-project#237523, measured on a Raspberry Pi 3). So the A53 takes 250–360 cycles a nonce, × 0.7 for a hot phone at the slow end. An A55 is taken as an A53, which is cautious.
+- **Calibration:** the stand-in's PC at 58.9 M tries/s per minter thread. Mint slowdown = 4 × 58.9 ÷ the phone's CPU rate. The Cloud helper's rows ran at 2 threads on a machine at 37.31 M/s per thread, with the slowdown × 1.579, so the same phone rate is modelled. The two machines agree within 0.13 s at p50 on the Snapdragon 625 and 0.01 s on the SC9863A with its GPU.
+- **GPU minting, two estimates** (`M tries/s` in the GPU column):
+  - **Lane-cycles:** the Adreno 750 measures 1.63–1.90 G nonces/s, which is 808–851 lane-cycles a nonce (1536 lanes at 903–1000 MHz). Each GPU's rate = its integer lanes × clock ÷ those cycles; the slow end takes the lowest clock × 0.7. A PowerVR Rogue lane has one INT32 multiply-add slot a clock against two FP32, so this is the lower estimate for PowerVR.
+  - **Per GFLOPS:** FP32 GFLOPS × the Adreno 750's measured 0.53–0.68 M/s per GFLOPS; the slow end is halved. This is the lower estimate for the Adreno 504 and 505.
+  - Both assume Adreno 5xx and PowerVR do the same integer work per lane-cycle as Adreno 7xx, which nothing published confirms.
+- **GPU support:** Geekbench 5 Vulkan compute scores show compute kernels running on the GE8320 (88–101) and IMG8322 (114; one kernel scored 0) drivers, and on the Mali-G52 MP1 (602). The Adreno 308 (Snapdragon 425 and 215) has no compute shaders (GLES 3.0, no Vulkan). The Mali-T820 (SC9832E) has compute only through GLES 3.1, which needs wgpu's `gles` backend, not built today. The CPU re-checks every GPU nonce either way.
+- **Sources:** per row in `old-phones-2018.tsv`. Release dates: Qualcomm's announcement of the Snapdragon 632/439/429 (2018-06-26); Notebookcheck for the Helio P35 (late 2018) and SC9863A (2018-11-27); GSMArena for the Helio A22 (2018-07-17) and the Snapdragon 215 (2019); Notebookcheck for the Exynos 850 (2020). GPU figures: Wikipedia's Adreno and PowerVR tables, Notebookcheck's GE8320 and GE8322 pages, WikiChip, Imagination's Rogue USC guide.
+- "Made in 2018 and up" is read as the chip's release year, not the year a phone was built.
+
+**Slow end** (joiner p50 / p95 / worst; ✗ marks a miss at the joiner or the inviter). "C" is the Cloud helper's machine, "S" the stand-in's PC.
+
+| Chip (year) | GPU | Lane-cycles: GPU, knock, joiner, inviter | Per GFLOPS: GPU, knock, joiner, inviter |
+|---|---|---|---|
+| Exynos 850 (2020) | Mali-G52 MP1 | — | 9: 2.41 / 3.23; 4.85 / 5.86 / 6.01; 4.24 / 5.23 / 5.37 (C) |
+| Helio P35 (2018) | GE8320 | 8: 2.15 / 3.39; 4.92 / 6.20 / 6.25; 4.32 / 5.58 / 5.79 (C) | 11: 2.29 / 3.51; 4.65 / 5.83 / 7.71; 4.18 / 5.33 / 7.34 (S) |
+| Snapdragon 439 (2018) | Adreno 505 | 17: 2.24 / 3.32; 4.57 / 5.54 / 6.91; 4.08 / 5.03 / 5.49 (C) | 11: 2.26 / 3.80; 5.38 / 6.43 / 6.44 ✗; 4.67 / 5.81 / 5.82 (S) |
+| SC9863A (2018) | IMG8322 | 7: 2.12 / 3.26; 5.94 / 7.44 / 9.81 ✗; 5.39 / 6.97 / 9.49 ✗ (C) | 9: 2.06 / 3.30; 5.93 / 8.30 / 8.44 ✗; 5.45 / 7.46 / 7.69 ✗ (S) |
+| Snapdragon 429 (2018) | Adreno 504 | 12: 1.81 / 3.08; 5.90 / 6.98 / 7.92 ✗; 5.36 / 6.50 / 7.55 ✗ (C) | 8: 1.96 / 3.31; 6.89 / 8.62 / 8.81 ✗; 6.34 / 8.03 / 8.21 ✗ (S) |
+| Helio A22 (2018) | GE8320 | 8: 2.07 / 3.63; 6.48 / 8.31 / 9.17 ✗; 5.86 / 7.92 / 8.44 ✗ (C) | 11: 2.13 / 3.28; 6.28 / 7.85 / 8.60 ✗; 5.69 / 7.40 / 8.07 ✗ (S) |
+| Snapdragon 215 (2019) | Adreno 308, no compute | not run: the fast end misses | |
+| SC9832E (2018) | Mali-T820, GLES only | not run: the fast end misses | |
+
+- A first P35 run with the lane-cycle GPU (C) read 4.83 / 7.52 / 8.72 with a stray build on the machine for about 2 minutes; the row above is the clean rerun.
+- **Without a GPU** the slow ends are: P35 5.19 / 6.59 / 7.03 ✗ (C), SC9863A 7.35 / 8.79 / 9.22 ✗ (C).
+
+**Fast end:**
+
+| Chip | GPU (M/s) | Knock | At the joiner | At the inviter |
+|---|---|---|---|---|
+| Helio P35 | none | 2.10 / 3.46 | 3.76 / 5.65 / 6.16 | 3.26 / 5.12 / 5.37 (C) |
+| SC9863A | IMG8322, lane-cycles (11) | 2.04 / 3.29 | 4.66 / 6.16 / 6.75 | 4.14 / 5.42 / 5.68 (C) |
+| SC9863A | none | 1.96 / 3.38 | 4.49 / 5.63 / 6.24 | 3.94 / 5.15 / 5.39 (C) |
+| Snapdragon 439 | Adreno 505, per GFLOPS (43) | 2.56 / 3.77 | 4.51 / 6.76 / 7.23 | 3.95 / 5.88 / 6.85 (S, the rerun) |
+| Snapdragon 429 | Adreno 504, per GFLOPS (21) | 2.28 / 3.65 | 4.40 / 5.43 / 6.42 | 3.90 / 5.03 / 5.50 (S) |
+| Helio A22 | GE8320, lane-cycles (13) | 2.12 / 3.43 | 4.65 / 5.97 / 6.13 | 4.05 / 5.30 / 5.60 (C) |
+| Helio A22 | GE8320, per GFLOPS (28) | 2.08 / 3.51 | 4.37 / 5.91 / 6.61 | 3.55 / 5.21 / 5.85 (S) |
+| Helio A22 | none | 2.06 / 3.53 | 5.33 / 6.82 / 8.35 ✗ | 4.60 / 6.43 / 8.48 (S) |
+| Snapdragon 215 | none (no compute) | 1.69 / 3.13 | 9.06 / 12.46 / 12.69 ✗ | 8.56 / 11.64 / 12.00 ✗ (S) |
+| SC9832E | none | 2.37 / 3.75 | 7.74 / 10.04 / 10.35 ✗ | 7.25 / 9.65 / 9.66 ✗ (S) |
+| SC9832E | Mali-T820 via `gles`, per GFLOPS (7) | 1.94 / 3.53 | 6.63 / 8.13 / 8.43 ✗ | 5.95 / 7.43 / 7.67 ✗ (S) |
+
+- The SC9863A's two fast-end rows (with and without the GPU) differ by 0.17 s at p50 in the wrong direction. That's run-to-run spread, about the size of the GPU's share at that end.
+- **Where the chips from 2018 on stand:**
+  - **Slow end:** the Exynos 850 and Helio P35 pass. The Snapdragon 439 passes with the lane-cycle estimate and misses by 0.38 s with the per-GFLOPS one. The SC9863A (+0.9 s), Snapdragon 429 (+0.9 s) and Helio A22 (+1.3 s) miss with either.
+  - **Fast end:** the P35, SC9863A, Snapdragon 439, Snapdragon 429 and Helio A22 pass (the A22 only with its GPU). The Snapdragon 215 and SC9832E miss: their GPUs can't help today, and their CPUs are the slowest in the farm.
+  - The misses follow the minting rate: a faster GPU or CPU estimate gives a faster row, and the knock, which mints little, meets its target everywhere. In the P35 slow-end trace (issue #1), minting the 24 request stamps took 3.2 s of the joiner's 5.2 s p50, and no other step took over 0.5 s.
+- **Open, for the owner:** many Snapdragon 215 and SC9832E phones shipped Android Go with a 32-bit-only userspace, which can't install an `arm64-v8a`-only app. Whether those two chips count for the rule is the owner's call.
+
+**Chips from before 2018, for context** (slow end unless marked):
+
+| Chip (year) | GPU (M/s) | Knock | At the joiner | At the inviter |
+|---|---|---|---|---|
+| Snapdragon 625 (2016) | Adreno 506 (15) | 2.05 / 3.27 | 4.41 / 6.36 / 6.43 | 3.84 / 5.41 / 5.56 (C) |
+| Snapdragon 625 (2016) | Adreno 506 (15) | 1.81 / 3.76 | 4.28 / 5.83 / 6.23 | 3.74 / 5.60 / 5.92 (S) |
+| Snapdragon 450 (2017) | Adreno 506 (15) | 2.09 / 3.28 | 4.38 / 5.63 / 6.56 | 3.85 / 4.97 / 6.05 (S) |
+| Exynos 7870 (2016) | none | 2.16 / 3.19 | 6.65 / 7.45 / 8.15 ✗ | 5.97 / 7.07 / 7.56 ✗ (C) |
+| Exynos 7870, fast end | Mali-T830 (15) | 1.79 / 3.11 | 3.99 / 5.35 / 5.48 | 3.43 / 4.65 / 4.88 (C) |
+| Snapdragon 425 (2016) | none | 2.20 / 3.54 | 12.61 / 15.40 / 16.02 ✗ | 11.99 / 14.58 / 15.40 ✗ (S) |
+
+- The Snapdragon 425's Adreno 308 has no compute shaders, so its 105 M tries run on the CPU alone; even at an optimistic 22.4 M/s that is 4.7 s of minting.
+
+#### Speed-ups
+
+The owner's rule for all of them: "always speed things up, but never at the cost of security". Each one below keeps the same math, the same postage per bundle, the same smallest nonce and the same checks. Every GPU nonce is re-checked on the CPU.
+
+**Built, on `main`** (`hp-mint-gpu`; the stand-in measured on the Galaxy S24, 41 stamps at 22 bits, alternating builds, the same nonces):
+- **(b)** round 1's fixed part computed once per call on the CPU (`bfbe73f`): GPU + 1 thread 0.271 → 0.242 s, 9 rounds each (−11 %).
+- **(h)** the rotate as a shift and a bit-field insert, **(k)** a workgroup that starts after a known hit skips its hashes (the smallest nonce is still kept), and workgroups of 128 (`9ea6424`, `c12ee9c`, `cb314a1`): GPU + 1 thread 0.251 → 0.209 s, GPU + 2 threads 0.255 → 0.222 s, 9 rounds each.
+
+**Built, on `claude/m4-finish` for `main`:**
+- **(g)+(j), burst stamping** (`c1f4f3a`, `8045689`): a first contact's stamps are minted as one burst. While the CPU finishes one bundle, the GPU helper already searches the next, with two calls queued and smaller ranges a call. Before it, the call that found a hit ran to its end, so bursts ran at 55–65 % of the GPU's raw rate. The S24 at `aa08527` (stand-in; 41 stamps at 22 bits, 3 alternating rounds per thread count, n = 9 a cell, mean seconds):
+
+  | CPU threads | GPU + 1 thread | GPU + threads, one call at a time | Burst + threads |
+  |---|---|---|---|
+  | 1 | 0.214 | 0.204 | **0.177** (−13 %) |
+  | 2 | 0.208 | 0.198 | **0.141** (−29 %) |
+
+  - Every probe found the Adreno 750 (Vulkan, 1.17–1.27 G nonces/s). The same nonces in all 18 runs, no device loss, no panic. The `hp-mint-gpu` tests pass on the phone (`gpu.rs` 2/2, lib 9/9), the lost-device and uncaptured-error tests included.
+  - A burst saves a few hundredths of a second per first contact on the S24, where the GPU is fast. The same share of GPU time is worth more on a slow GPU.
+  - While a second call could be queued, the GPU's thread waits up to 250 µs on its channel for the next call (`NEXT_CALL_WAIT`). Windows rounds such a wait up to its timer's granularity (1 ms or more), so the next call can come later there; the stand-in kept the wait, since a spin would cost CPU and battery on phones, where the wait is precise.
+  - Two bugs the S24 found were fixed first: the Adreno 750's driver lost the device on fence waits of 250 µs, so no fence wait is now under 5 ms; and a lost device fails its call instead of being touched again.
+  - Nothing is minted before the tap, and nothing is kept after a dropped burst.
+
+**Tried, not merged:**
+- **(f), the joiner's link-binding answer minted while it waits for the offer** (`412db4e`, `890be7e`, `48da85b`, kept on the Cloud helper's branch for the record). It was sent only on a session-authenticated offer for its link, and dropped and wiped otherwise, with a test for each.
+  - **An ordering bug, found and fixed in `48da85b`:** when the offer arrived during the early mint (11 of 30 runs), the inviter's ack came with it and sent the joiner's 68 identity bundles at once, ahead of the answer, on a link the inviter hadn't bound. The inviter parked them and its bucket filled: the answer took up to 8.34 s to arrive, and the two slowest runs were 17.00 and 10.95 s. With the fix (old-b, 30 runs, the Linux machine): joiner 7.37 / 10.95 / 17.00 → 7.11 / 9.60 / 10.11, inviter 7.04 / 10.63 / 16.46 → 6.74 / 9.26 / 9.92.
+  - **Paired against `main`, old-b:**
+
+    | Machine | Tree | Joiner p50 / p95 / worst | Inviter p50 / p95 / worst |
+    |---|---|---|---|
+    | Calibration PC, 30 runs each | `main` `2f7fdfb` | 5.89 / 7.93 / 8.23 | 5.64 / 7.53 / 7.75 |
+    | | (f) with the fix | 6.07 / 7.62 / 10.14 | 5.67 / 7.42 / 9.71 |
+    | | `main` again | 5.92 / 7.78 / 8.94 | 5.52 / 7.28 / 8.44 |
+    | Linux machine, 2 rounds × 15, alternating | `main` | 7.38 / 9.24 / 9.49 | 7.10 / 8.72 / 8.78 |
+    | | (f) with the fix | 7.29 / 9.71 / 10.60 | 6.79 / 9.33 / 10.34 |
+
+  - No measured gain at p50 and a worse worst run, for 400 lines that hold session secrets between steps and a new ordering rule. Not merged (the stand-in's decision, under "security first"). Why the shorter wait for the answer didn't reach the totals is not known.
+- **(i), the GPU plus 2 CPU threads when the GPU is at least 4× the CPU:** on the S24 with (b), CPU threads beside the GPU make bursts slower (1–2 threads about 0.26 s, 4 threads 0.29 s, 6–8 threads 0.32 s). Not merged.
+- **The single-use request's 768 B of zero tokens (24 → 22 fragments):** lowers the work of a junk request by 8 %, so it is a security cost. Declined by the owner.
+
+**Ideas, not built:**
+- **The request built off the engine thread** (A7's setup stop): the same work and checks, only the thread changes. Not prototyped.
+- **The desktop app's build profile:** with LTO at `"z"` the minter is 2.2× slower on the S24's cores (48.0 / 149.1 against 22.2 / 66.3 ns a try, big / little core), 1.44× on x86. The Android app is built without LTO (its `rlib` crate type), so its hp-* crates keep opt 3 and lose nothing. `hushpeer-desktop` is a `bin` at `"z"` with thin LTO. Proposal for the UI milestone: `hushpeer-desktop` at opt 3 (+0.3 MB). Neither app links the node yet.
+
+**Checked and dropped:**
+- Pre-minting: a bundle's id hashes its content.
+- (d) Identity bundles built early: they take 15 ms.
+- (e) "Start before the tap": declined by the owner, because it would fetch the invite bundle before the person decides.
+- A faster CPU minter: at its floor on the A53 model (`llvm-mca`), and a NEON path would need `unsafe` in crates that forbid it.
+- A faster HQC multiply: the faster ones leak timing.
 
 ### A7: the flood
 
-*Pending (Cloud helper):* `ten_thousand_junk_requests_while_the_inviter_is_offline` at the new request size and the 232 KiB reserved-tag quota.
+**Passes when the test's setup gets through, at `0x02` as at `0x01`. The setup stops in some runs on both trees, for a reason from M4, not M4c** (Cloud helper). `cargo test --release -p hp-netsim --test acceptance -- --ignored --exact ten_thousand_junk_requests_while_the_inviter_is_offline --test-threads 1`, alone on the same machine as A6, the two trees alternating.
+
+| | `93e7c4a` (`0x02`) | `75f5aa4` (`0x01`) |
+|---|---|---|
+| Runs | 8 | 6 |
+| Passed | 5 | 2 |
+| Stopped in setup | 3 | 4 |
+| B's held message at A | 0.42–0.52 s | 0.18–0.19 s |
+| C's request at A | 0.42–0.52 s | 0.18–0.19 s |
+| S's request at A | 78.7–82.0 s | 37.7–39.1 s |
+| Protected mode | at 21 stored requests, every pass | at 21 stored requests, every pass |
+
+- Times are after A's return; every run handed R over a million junk requests in 145 s.
+- **S's request reaches A about twice as late at `0x02`**, inside the test's 300 s. That fits the request's 24 fragments against 13.
+- **The stopped runs:** a requester's engine (S, once a valid requester) did not answer the test's `Stats` command within the 10 s that `request_built` allows.
+  - One run with `HP_NODE_TRACE=1` (it passed) shows why. After a requester gets the invite bundle, its engine writes nothing for up to 16.1 s, then builds the request's bundles. Over the 24 requesters: 0.0–16.1 s, five of them over 7 s.
+  - That time is `send_request` on the engine thread: for a reusable invite, the setup, the Argon2id puzzle (64 MiB a try, `REQUEST_WORK_BASE` 5 bits) and the 12-bit postage (M4 §15.15). The test starts 24 such requesters at once on 4 cores.
+  - So an engine does not answer any command while it builds a request. This is from M4 and shows on both trees.
+- **Not built:** the request built off the engine thread, as the bundles already are; the same work and checks, only the thread changes. The stand-in agreed to a prototype; it wasn't built (A6, "Speed-ups").
+- The test and the constants were not changed.
 
 ### A8: benchmarks
 
@@ -206,4 +487,4 @@ Done, recorded in two places:
 
 ## Regression
 
-See A3. Privacy check (`tools/privacy-check.py --tree`): clean at `a8566c2`.
+See A3. Privacy check (`tools/privacy-check.py --tree`): clean at `a8566c2`, and at the tip of `claude/m4-finish` (A3).
