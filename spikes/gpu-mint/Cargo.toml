@@ -15,3 +15,8 @@ hp-mint-gpu = { path = "../../crates/hp-mint-gpu" }
 
 [profile.release]
 opt-level = 3
+
+# The workspace's patched wgpu-hal (two upstream fixes for Imagination GPUs; see
+# vendor/wgpu-hal/HUSHPEER.md), so the spike runs what the app runs.
+[patch.crates-io]
+wgpu-hal = { path = "../../vendor/wgpu-hal" }

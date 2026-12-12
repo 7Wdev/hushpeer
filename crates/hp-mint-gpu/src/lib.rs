@@ -21,16 +21,17 @@
 //! release profile has `panic = "abort"`, so a panic in wgpu ends the app. wgpu's default
 //! handler for an uncaptured error panics, and so does `Device::poll` on a device that is
 //! already lost. So an uncaptured error and a lost device each set `broken` (they never panic),
-//! and `batch` checks `broken` before every `submit` and every `poll` and does not touch the
-//! device after. What remains: a loss that wgpu 30 first sees inside a `poll` still panics there
-//! (M4c-crypto §8, the audit list).
+//! and the GPU's thread checks `broken` before every `submit`, every `poll` and every read, and
+//! does not touch the device after. No fence wait is shorter than `FENCE_WAIT`: the S24's Adreno
+//! driver lost the device at every probe with 250 µs waits. What remains: a loss that wgpu 30
+//! first sees inside a `poll` still panics there (M4c-crypto §8, the audit list).
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use hp_crypto::{MintHelper, MintHelperFailed};
+use hp_crypto::{MintCall, MintHelper, MintHelperFailed, MintNext, MintSource};
 
 /// The BLAKE3 message permutation.
 const PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
@@ -71,9 +72,13 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// known), and every index below the smallest hit is still computed, so the call's answer is the
 /// same; `atomicMin` keeps the smallest. One read per group, not per invocation: an atomic load in
 /// every invocation cost more than it saved on the S24's Adreno.
+///
+/// `best` holds `off + i`, an index from the first nonce of the search's first call on the GPU
+/// (speed-up g+j): the calls of one search share it, so a call queued behind the one that found a
+/// hit sees that hit and skips everything above it.
 fn shader() -> String {
     let mut s = String::from(
-        "struct P { s: array<vec4<u32>, 4>, id: vec4<u32>, m4: u32, base: u32, mask: u32, row: u32 }
+        "struct P { s: array<vec4<u32>, 4>, id: vec4<u32>, m4: u32, base: u32, mask: u32, row: u32, off: u32, pad0: u32, pad1: u32, pad2: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read_write> best: atomic<u32>;
 var<workgroup> wbest: u32;
@@ -82,9 +87,10 @@ fn bswap(x: u32) -> u32 { return (x >> 24u) | ((x >> 8u) & 0xff00u) | ((x << 8u)
 @compute @workgroup_size(128)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let i = gid.x + gid.y * p.row;
+  let g = i + p.off;
   if (li == 0u) { wbest = atomicLoad(&best); }
   let wb = workgroupUniformLoad(&wbest);
-  if (wb < i) { return; }
+  if (wb < g) { return; }
   var m: array<u32, 6>;
   m[0] = p.id.x; m[1] = p.id.y; m[2] = p.id.z; m[3] = p.id.w; m[4] = p.m4; m[5] = bswap(p.base + i);
   var s0 = p.s[0].x; var s1 = p.s[0].y; var s2 = p.s[0].z; var s3 = p.s[0].w;
@@ -121,7 +127,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
         g(&mut s, 3, 4, 9, 14, w[14], w[15]);
         w = core::array::from_fn(|i| w[PERM[i]]);
     }
-    s.push_str("  if (((s0 ^ s8) & p.mask) == 0u) { atomicMin(&best, i); }\n}\n");
+    s.push_str("  if (((s0 ^ s8) & p.mask) == 0u) { atomicMin(&best, g); }\n}\n");
     s
 }
 
@@ -146,63 +152,132 @@ fn fixed_part(id: &[u8; 16], m4: u32) -> [u32; 16] {
     s
 }
 
+/// What the GPU's thread drives: the GPU, or a stand-in in the tests (speed-up g+j). Two calls
+/// may be queued at once, in call slots 0 and 1, and run in the order queued; a call keeps its
+/// hits in a best slot (0 or 1), which the calls of one search share.
+trait Device: Send {
+    /// Queues a call: over `i < 2^log2`, the nonces `u64_be(hi ‖ lo + i)` that pass `mask` give
+    /// `off + i` to an atomic minimum in best slot `b`, which is first set to none when `fresh`.
+    fn submit(&mut self, c: usize, b: usize, fresh: bool, call: &Call) -> Result<(), MintHelperFailed>;
+    /// Whether the call in slot `c` has ended, waiting for it at most `wait` (`None`: a check
+    /// that does not wait).
+    fn done(&mut self, c: usize, wait: Option<Duration>) -> Result<bool, MintHelperFailed>;
+    /// Its best slot's value when the call in slot `c` ended (`None`: no hit).
+    fn read(&mut self, c: usize) -> Result<Option<u32>, MintHelperFailed>;
+}
+
+/// One call's work, as `Device::submit` takes it.
+struct Call {
+    id: [u8; 16],
+    hi: u32,
+    lo: u32,
+    mask: u32,
+    log2: u32,
+    off: u32,
+}
+
 struct Gpu {
     /// Set by an uncaptured error or a lost device: the device is not used again.
     broken: Arc<AtomicBool>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
-    bind: wgpu::BindGroup,
-    params: wgpu::Buffer,
-    best: wgpu::Buffer,
-    read: wgpu::Buffer,
+    /// Per call slot.
+    params: [wgpu::Buffer; 2],
+    read: [wgpu::Buffer; 2],
+    sub: [Option<wgpu::SubmissionIndex>; 2],
+    /// The mapping of `read`: 0 pending, 1 mapped, 2 failed.
+    mapped: [Arc<AtomicU8>; 2],
+    /// Per best slot.
+    best: [wgpu::Buffer; 2],
+    /// Per call slot and best slot.
+    bind: [[wgpu::BindGroup; 2]; 2],
 }
 
 impl Gpu {
-    /// The smallest `i < 2^log2` whose nonce `u64_be(hi ‖ lo + i)` passes `mask`; `lo + 2^log2`
-    /// must not pass 2^32. `Err`: the GPU did not answer.
-    fn batch(&self, id: &[u8; 16], hi: u32, lo: u32, mask: u32, log2: u32) -> Result<Option<u32>, MintHelperFailed> {
-        // a broken device is not touched: on a lost one, `poll` would panic
-        let ok = || if self.broken.load(Ordering::Acquire) { Err(MintHelperFailed) } else { Ok(()) };
-        ok()?;
-        let groups_log2 = log2.saturating_sub(GROUP.trailing_zeros());
+    /// `Err` once the device is broken: it is not touched after that, since on a lost device
+    /// `poll` would panic, and the release profile aborts on a panic.
+    fn ok(&self) -> Result<(), MintHelperFailed> {
+        if self.broken.load(Ordering::Acquire) {
+            Err(MintHelperFailed)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Device for Gpu {
+    fn submit(&mut self, c: usize, b: usize, fresh: bool, call: &Call) -> Result<(), MintHelperFailed> {
+        self.ok()?;
+        let groups_log2 = call.log2.saturating_sub(GROUP.trailing_zeros());
         let row_groups = 1u32 << groups_log2.min(15);
         let rows = 1u32 << (groups_log2 - groups_log2.min(15));
-        let p = params(id, hi, lo, mask, row_groups * GROUP);
-        self.queue.write_buffer(&self.params, 0, &p);
-        self.queue.write_buffer(&self.best, 0, &u32::MAX.to_le_bytes());
+        let p = params(&call.id, call.hi, call.lo, call.mask, row_groups * GROUP, call.off);
+        // the writes take effect at the next submit, after the calls submitted before it
+        self.queue.write_buffer(&self.params[c], 0, &p);
+        if fresh {
+            self.queue.write_buffer(&self.best[b], 0, &u32::MAX.to_le_bytes());
+        }
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(0, &self.bind[c][b], &[]);
             pass.dispatch_workgroups(row_groups, rows, 1);
         }
-        enc.copy_buffer_to_buffer(&self.best, 0, &self.read, 0, 4);
-        ok()?;
+        enc.copy_buffer_to_buffer(&self.best[b], 0, &self.read[c], 0, 4);
+        self.ok()?;
         let sub = self.queue.submit([enc.finish()]);
-        let mapped = Arc::new(AtomicBool::new(false));
-        let m = mapped.clone();
-        self.read.map_async(wgpu::MapMode::Read, .., move |r| m.store(r.is_ok(), Ordering::Release));
-        ok()?;
-        self.device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(CALL_TIMEOUT) }).map_err(|_| MintHelperFailed)?;
-        ok()?;
-        if !mapped.load(Ordering::Acquire) {
-            return Err(MintHelperFailed);
+        self.mapped[c].store(0, Ordering::Release);
+        let m = self.mapped[c].clone();
+        self.read[c].map_async(wgpu::MapMode::Read, .., move |r| m.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release));
+        self.sub[c] = Some(sub);
+        Ok(())
+    }
+
+    fn done(&mut self, c: usize, wait: Option<Duration>) -> Result<bool, MintHelperFailed> {
+        self.ok()?;
+        match self.mapped[c].load(Ordering::Acquire) {
+            1 => return Ok(true),
+            2 => return Err(MintHelperFailed),
+            _ => {}
         }
+        let sub = self.sub[c].clone().ok_or(MintHelperFailed)?;
+        let how = match wait {
+            Some(w) => wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(w) },
+            None => wgpu::PollType::Poll,
+        };
+        match self.device.poll(how) {
+            Ok(_) if self.ok().is_err() => Err(MintHelperFailed),
+            Ok(_) => match self.mapped[c].load(Ordering::Acquire) {
+                1 => Ok(true),
+                2 => Err(MintHelperFailed),
+                // after a wait the submission has ended and its callbacks have run
+                _ if wait.is_some() => Err(MintHelperFailed),
+                _ => Ok(false),
+            },
+            Err(wgpu::PollError::Timeout) => Ok(false),
+            Err(_) => Err(MintHelperFailed),
+        }
+    }
+
+    fn read(&mut self, c: usize) -> Result<Option<u32>, MintHelperFailed> {
+        self.ok()?;
         let v = {
-            let view = self.read.get_mapped_range(..).map_err(|_| MintHelperFailed)?;
+            let view = self.read[c].get_mapped_range(..).map_err(|_| MintHelperFailed)?;
             let b: [u8; 4] = view.get(..4).and_then(|x| x.try_into().ok()).ok_or(MintHelperFailed)?;
             u32::from_le_bytes(b)
         };
-        self.read.unmap();
+        self.read[c].unmap();
+        self.sub[c] = None;
         Ok((v != u32::MAX).then_some(v))
     }
 }
 
 /// The shader's uniform `P`: the state after `fixed_part`, the bundle id, message word 4 (the
-/// nonce's high word as the block holds it), the first low word, the mask and the row length.
-fn params(id: &[u8; 16], hi: u32, lo: u32, mask: u32, row: u32) -> [u8; PARAMS_LEN] {
+/// nonce's high word as the block holds it), the first low word, the mask, the row length and the
+/// offset of this call's indices in `best`.
+fn params(id: &[u8; 16], hi: u32, lo: u32, mask: u32, row: u32, off: u32) -> [u8; PARAMS_LEN] {
     let mut p = [0u8; PARAMS_LEN];
     for (k, w) in fixed_part(id, hi.swap_bytes()).iter().enumerate() {
         p[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
@@ -212,27 +287,135 @@ fn params(id: &[u8; 16], hi: u32, lo: u32, mask: u32, row: u32) -> [u8; PARAMS_L
     p[84..88].copy_from_slice(&lo.to_le_bytes());
     p[88..92].copy_from_slice(&mask.to_le_bytes());
     p[92..96].copy_from_slice(&row.to_le_bytes());
+    p[96..100].copy_from_slice(&off.to_le_bytes());
     p
 }
 
 /// The size of `P` in the shader.
-const PARAMS_LEN: usize = 96;
+const PARAMS_LEN: usize = 112;
 
-/// One call for the GPU's thread: the smallest `i < 2^log2` whose nonce `u64_be(hi ‖ lo + i)`
-/// passes `mask`.
+/// One call for the GPU's thread: the smallest `n` in `start..start + 2^log2` whose nonce
+/// `u64_be(n)` passes `mask`, or a smaller hit of the same search (`key`, 0 for a call that shares
+/// nothing) found by an earlier call.
 struct Job {
     id: [u8; 16],
-    hi: u32,
-    lo: u32,
+    start: u64,
     mask: u32,
     log2: u32,
-    reply: mpsc::SyncSender<Result<Option<u32>, MintHelperFailed>>,
+    key: u64,
+    reply: mpsc::SyncSender<Result<Option<u64>, MintHelperFailed>>,
+}
+
+/// The GPU's thread (speed-up g+j): up to two calls queued on the device, so the GPU does not
+/// idle while one call's answer is read and the next is set up. The calls of one search share a
+/// best slot (from the first nonce of the search's first call there), so a call queued behind a
+/// hit of its search skips everything above it (option k). Ends when the minter is dropped, or
+/// after the minter has given up.
+/// The shortest wait on a GPU fence. The S24's Adreno 750 driver lost the device at every probe
+/// with 250 µs waits (the stand-in's finding on `7fa29d8`); 5 ms waits run clean there.
+const FENCE_WAIT: Duration = Duration::from_millis(5);
+/// While a second call could be queued: how long to wait for one on the channel between checks
+/// of the GPU that do not wait (`done(c, None)`), so the next call is taken soon.
+const NEXT_CALL_WAIT: Duration = Duration::from_micros(250);
+
+fn drive(mut dev: impl Device, rx: mpsc::Receiver<Job>, broken: Arc<AtomicBool>) {
+    // per best slot: the search and its first nonce there
+    let mut slots: [Option<(u64, u64)>; 2] = [None; 2];
+    // queued on the device: the job, its call slot, its best slot and that slot's first nonce
+    let mut q: std::collections::VecDeque<(Job, usize, usize, u64)> = Default::default();
+    let mut open = true;
+    // a call taken off the channel while waiting for the GPU, not yet queued
+    let mut held: Option<Job> = None;
+    loop {
+        while (open || held.is_some()) && q.len() < 2 {
+            let j = if let Some(j) = held.take() {
+                j
+            } else if q.is_empty() {
+                match rx.recv() {
+                    Ok(j) => j,
+                    Err(_) => {
+                        open = false;
+                        break;
+                    }
+                }
+            } else {
+                match rx.try_recv() {
+                    Ok(j) => j,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        open = false;
+                        break;
+                    }
+                }
+            };
+            // a call queued behind one that failed or timed out fails at once
+            if broken.load(Ordering::Relaxed) {
+                let _ = j.reply.send(Err(MintHelperFailed));
+                continue;
+            }
+            let c = q.front().map_or(0, |f| 1 - f.1);
+            let span = 1u64 << j.log2;
+            let shared = (0..2).find(|&b| j.key != 0 && slots[b].is_some_and(|(k, first)| k == j.key && j.start >= first && j.start - first + span <= 1 << 32));
+            let (b, fresh) = match shared {
+                Some(b) => (b, false),
+                // a slot no queued call uses
+                None => (if q.iter().any(|x| x.2 == 0) { 1 } else { 0 }, true),
+            };
+            if fresh {
+                slots[b] = Some((j.key, j.start));
+            }
+            let first = slots[b].map_or(j.start, |s| s.1);
+            let call = Call { id: j.id, hi: (j.start >> 32) as u32, lo: j.start as u32, mask: j.mask, log2: j.log2, off: (j.start - first) as u32 };
+            match dev.submit(c, b, fresh, &call) {
+                Ok(()) => q.push_back((j, c, b, first)),
+                Err(e) => {
+                    broken.store(true, Ordering::Relaxed);
+                    let _ = j.reply.send(Err(e));
+                }
+            }
+        }
+        let Some(&(_, c, _, _)) = q.front() else {
+            if open {
+                continue;
+            }
+            return;
+        };
+        // While another call could be queued: a check that does not wait, then a short wait on
+        // the channel, so that call is taken soon. No fence wait shorter than `FENCE_WAIT`.
+        let next = q.len() < 2 && open;
+        let r = match dev.done(c, if next { None } else { Some(FENCE_WAIT) }) {
+            Ok(false) => {
+                if next {
+                    match rx.recv_timeout(NEXT_CALL_WAIT) {
+                        Ok(j) => held = Some(j),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => open = false,
+                    }
+                }
+                if broken.load(Ordering::Relaxed) {
+                    // given up (a call past its deadline): the queued calls fail
+                    for (j, ..) in q.drain(..) {
+                        let _ = j.reply.send(Err(MintHelperFailed));
+                    }
+                    slots = [None; 2];
+                }
+                continue;
+            }
+            Ok(true) => dev.read(c),
+            Err(e) => Err(e),
+        };
+        let Some((j, _, _, first)) = q.pop_front() else { continue };
+        if r.is_err() {
+            broken.store(true, Ordering::Relaxed);
+        }
+        let _ = j.reply.send(r.map(|v| v.map(|i| first + u64::from(i))));
+    }
 }
 
 /// A GPU that takes part in postage searches.
 pub struct GpuMinter {
-    /// To the thread that makes the GPU calls, one at a time. It ends when this is dropped (or
-    /// stays blocked in a hung driver, which no longer matters then).
+    /// To the thread that drives the GPU (`drive`). It ends when this is dropped (or stays
+    /// blocked in a hung driver, which no longer matters then).
     jobs: mpsc::Sender<Job>,
     /// How long a call may take (`CALL_TIMEOUT`; shorter in the tests).
     deadline: Duration,
@@ -250,21 +433,15 @@ fn mask(bits: u32) -> u32 {
     if bits == 0 { 0 } else { (u32::MAX << (32 - bits.min(32))).swap_bytes() }
 }
 
+/// A call sent to the GPU's thread, and when.
+type Pending = (mpsc::Receiver<Result<Option<u64>, MintHelperFailed>>, Instant);
+
 impl GpuMinter {
-    /// A minter whose calls `run` answers on a thread of its own. `None`: no thread.
-    fn new(mut run: impl FnMut(&Job) -> Result<Option<u32>, MintHelperFailed> + Send + 'static, broken: Arc<AtomicBool>, name: String, deadline: Duration) -> Option<Self> {
+    /// A minter whose calls `dev` answers, on a thread of its own. `None`: no thread.
+    fn new(dev: impl Device + 'static, broken: Arc<AtomicBool>, name: String, deadline: Duration) -> Option<Self> {
         let (jobs, rx) = mpsc::channel::<Job>();
         let b = broken.clone();
-        std::thread::Builder::new()
-            .name("hp-mint-gpu".into())
-            .spawn(move || {
-                while let Ok(j) = rx.recv() {
-                    // a call queued behind one that failed or timed out fails at once
-                    let r = if b.load(Ordering::Relaxed) { Err(MintHelperFailed) } else { run(&j) };
-                    let _ = j.reply.send(r);
-                }
-            })
-            .ok()?;
+        std::thread::Builder::new().name("hp-mint-gpu".into()).spawn(move || drive(dev, rx, b)).ok()?;
         Some(GpuMinter { jobs, deadline, span_log2: SPAN_LOG2_MIN, broken, installed: AtomicBool::new(false), name, rate: 0.0 })
     }
 
@@ -286,26 +463,60 @@ impl GpuMinter {
         self.rate
     }
 
-    fn call(&self, id: &[u8; 16], start: u64, bits: u32, log2: u32) -> Result<Option<u64>, MintHelperFailed> {
+    /// Measurement only (`spikes/gpu-mint sweep`): the mean wall time of `calls` calls of
+    /// `2^log2` nonces that cannot hit (32 bits), as `search` makes them. Over several spans,
+    /// time = fixed cost per call + nonces / GPU rate, which gives the GPU's idle time between
+    /// calls. `None`: the GPU did not answer, or `log2` is outside 10..=24.
+    pub fn time_calls(&self, log2: u32, calls: u32) -> Option<f64> {
+        if !(10..=24).contains(&log2) || calls == 0 {
+            return None;
+        }
+        let id = [0xa5u8; 16];
+        let t = Instant::now();
+        for k in 0..calls {
+            self.call(&id, u64::from(k) << log2, 32, log2).ok()?;
+        }
+        Some(t.elapsed().as_secs_f64() / f64::from(calls))
+    }
+
+    /// Sends a call to the GPU's thread.
+    fn send(&self, id: &[u8; 16], start: u64, bits: u32, log2: u32, key: u64) -> Result<Pending, MintHelperFailed> {
         if self.broken.load(Ordering::Relaxed) || bits == 0 || bits > 32 {
             return Err(MintHelperFailed);
         }
-        let (hi, lo) = ((start >> 32) as u32, start as u32);
         // the low word must not carry inside the range (the CPU takes such a range)
-        if u64::from(lo) + (1u64 << log2) > 1u64 << 32 {
+        if (start & 0xffff_ffff) + (1u64 << log2) > 1u64 << 32 {
             return Err(MintHelperFailed);
         }
         let (reply, answer) = mpsc::sync_channel(1);
-        let job = Job { id: *id, hi, lo, mask: mask(bits), log2, reply };
-        let r = match self.jobs.send(job) {
-            Ok(()) => answer.recv_timeout(self.deadline).unwrap_or(Err(MintHelperFailed)),
-            Err(_) => Err(MintHelperFailed),
-        };
+        let job = Job { id: *id, start, mask: mask(bits), log2, key, reply };
+        match self.jobs.send(job) {
+            Ok(()) => Ok((answer, Instant::now())),
+            Err(_) => {
+                self.give_up();
+                Err(MintHelperFailed)
+            }
+        }
+    }
+
+    /// A call's answer, by its deadline from when it was sent; a call that fails or misses its
+    /// deadline gives the GPU up. In `stream` the second call queued counts its deadline from
+    /// its send too, while it waits behind the first on the GPU's thread. That is fine while
+    /// `CALL_TIMEOUT` (3 s) is far longer than two calls: `probe` sizes a call near `CALL_TARGET`
+    /// and keeps no GPU whose call takes over twice that. A deadline from the GPU's own start of
+    /// a call would need the GPU's thread to report that start.
+    fn wait(&self, (answer, sent): Pending) -> Result<Option<u64>, MintHelperFailed> {
+        let r = answer.recv_timeout(self.deadline.saturating_sub(sent.elapsed())).unwrap_or(Err(MintHelperFailed));
         if r.is_err() || self.broken.load(Ordering::Relaxed) {
             self.give_up();
             return Err(MintHelperFailed);
         }
-        r.map(|o| o.map(|i| start + u64::from(i)))
+        r
+    }
+
+    fn call(&self, id: &[u8; 16], start: u64, bits: u32, log2: u32) -> Result<Option<u64>, MintHelperFailed> {
+        let p = self.send(id, start, bits, log2, 0)?;
+        self.wait(p)
     }
 }
 
@@ -316,6 +527,33 @@ impl MintHelper for GpuMinter {
 
     fn search(&self, bundle_id: &[u8; 16], start: u64, bits: u32) -> Result<Option<u64>, MintHelperFailed> {
         self.call(bundle_id, start, bits, self.span_log2)
+    }
+
+    /// Two calls in flight (speed-up g+j): the next is on the GPU's thread while one runs, and the
+    /// calls of one search share their hits on the GPU (see `drive`).
+    fn stream(&self, src: &dyn MintSource) {
+        let mut q: std::collections::VecDeque<(MintCall, Pending)> = Default::default();
+        let mut ended = false;
+        loop {
+            while q.len() < 2 && !ended {
+                match src.next(q.is_empty()) {
+                    MintNext::Call(c) => match self.send(&c.bundle_id, c.start, c.bits, self.span_log2, c.search) {
+                        Ok(p) => q.push_back((c, p)),
+                        Err(e) => {
+                            if !src.answer(c, Err(e)) {
+                                return;
+                            }
+                        }
+                    },
+                    MintNext::Empty => break,
+                    MintNext::End => ended = true,
+                }
+            }
+            let Some((c, p)) = q.pop_front() else { return };
+            if !src.answer(c, self.wait(p)) {
+                return;
+            }
+        }
     }
 }
 
@@ -333,7 +571,7 @@ pub fn probe() -> Option<Arc<GpuMinter>> {
     let name = format!("{} ({:?})", info.name, info.backend);
     let gpu = open(&adapter)?;
     let broken = gpu.broken.clone();
-    let mut m = GpuMinter::new(move |j: &Job| gpu.batch(&j.id, j.hi, j.lo, j.mask, j.log2), broken, name, CALL_TIMEOUT)?;
+    let mut m = GpuMinter::new(gpu, broken, name, CALL_TIMEOUT)?;
     check_and_measure(&mut m)?;
     Some(Arc::new(m))
 }
@@ -353,15 +591,20 @@ fn open(adapter: &wgpu::Adapter) -> Option<Gpu> {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(shader().into()) });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
     let buf = |size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
-    let params = buf(PARAMS_LEN as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-    let best = buf(4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
-    let read = buf(4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: best.as_entire_binding() }],
+    let params = [(); 2].map(|_| buf(PARAMS_LEN as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST));
+    let best = [(); 2].map(|_| buf(4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC));
+    let read = [(); 2].map(|_| buf(4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST));
+    let layout = pipeline.get_bind_group_layout(0);
+    let bind = [0, 1].map(|c: usize| {
+        [0, 1].map(|b: usize| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: params[c].as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: best[b].as_entire_binding() }],
+            })
+        })
     });
-    Some(Gpu { broken, device, queue, pipeline, bind, params, best, read })
+    Some(Gpu { broken, device, queue, pipeline, params, read, sub: [None, None], mapped: [Arc::default(), Arc::default()], best, bind })
 }
 
 /// Checks a new minter against the CPU and measures it, setting its span and rate. `None`: wrong
@@ -418,7 +661,7 @@ pub fn install() -> Option<(String, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
 
     use hp_crypto::postage_bits;
 
@@ -436,7 +679,7 @@ mod tests {
         let body = &body[body.find('{').unwrap() + 1..];
         let (mut s, mut m) = ([None::<u32>; 16], [None::<u32>; 6]);
         let reg = |t: &str| -> usize { t.trim().strip_prefix('s').unwrap().parse().unwrap() };
-        let mut wb = None;
+        let (mut wb, mut g) = (None, None);
         for st in body.split(';').map(|x| x.trim().trim_start_matches('}').trim()).filter(|x| !x.is_empty()) {
             if st.starts_with("let i =") || st.starts_with("var m:") {
                 continue;
@@ -449,8 +692,12 @@ mod tests {
                 wb = Some(wbest);
                 continue;
             }
-            if st == "if (wb < i) { return" {
-                if wb.expect("read before the skip") < i {
+            if st == "let g = i + p.off" {
+                g = Some(i.wrapping_add(word(24)));
+                continue;
+            }
+            if st == "if (wb < g) { return" {
+                if wb.expect("read before the skip") < g.expect("g before the skip") {
                     return None;
                 }
                 continue;
@@ -507,9 +754,9 @@ mod tests {
     fn the_early_exit_keeps_the_smallest_hit() {
         let src = shader();
         let main = src.split("fn main").nth(1).unwrap();
-        assert!(main.contains("if (wb < i) { return; }") && main.matches("atomicLoad").count() == 1, "one read of best per group");
+        assert!(main.contains("if (wb < g) { return; }") && main.matches("atomicLoad").count() == 1, "one read of best per group");
         let (id, hi, lo, bits) = ([0x3cu8; 16], 0u32, 1u32 << 20, 8u32);
-        let p = params(&id, hi, lo, mask(bits), 1 << 12);
+        let p = params(&id, hi, lo, mask(bits), 1 << 12, 0);
         let group = GROUP as usize;
         let n = 4096usize;
         let hits: Vec<u32> = (0..n as u32).filter(|i| postage_bits(&id, &((u64::from(hi) << 32) | u64::from(lo + i)).to_be_bytes()) >= bits).collect();
@@ -592,10 +839,123 @@ mod tests {
             };
             let lo = next() as u32 & !0xfff;
             let i = (next() % 4096) as u32;
-            let p = params(&id, hi, lo, 0, 64);
+            let p = params(&id, hi, lo, 0, 64, 0);
             let n = (u64::from(hi) << 32) | u64::from(lo.wrapping_add(i));
             assert_eq!(run_shader(&src, &p, i), hp_crypto::postage::postage_search_words(&id, n)[0], "case {case}");
         }
+    }
+
+    /// A driver that does not return from its first submit (for longer than the tests run).
+    struct Hung(Arc<AtomicU32>);
+
+    impl Device for Hung {
+        fn submit(&mut self, _: usize, _: usize, _: bool, _: &Call) -> Result<(), MintHelperFailed> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_secs(600));
+            Ok(())
+        }
+        fn done(&mut self, _: usize, _: Option<Duration>) -> Result<bool, MintHelperFailed> {
+            Ok(false)
+        }
+        fn read(&mut self, _: usize) -> Result<Option<u32>, MintHelperFailed> {
+            Err(MintHelperFailed)
+        }
+    }
+
+    /// A GPU on the CPU, with the shader's rules: a call runs at its submit, in the order queued,
+    /// over the nonces below its best slot's hit (option k), and takes `delay` to end. It counts
+    /// the nonces it hashed and how many calls it had queued at most.
+    struct CpuGpu {
+        best: [u32; 2],
+        ended: [Option<u32>; 2],
+        queued: usize,
+        delay: Duration,
+        hashed: Arc<AtomicU64>,
+        most: Arc<AtomicUsize>,
+    }
+
+    impl Device for CpuGpu {
+        fn submit(&mut self, c: usize, b: usize, fresh: bool, call: &Call) -> Result<(), MintHelperFailed> {
+            assert!(self.ended[c].is_none() && self.queued < 2, "a call slot in use");
+            if fresh {
+                self.best[b] = u32::MAX;
+            }
+            let bits = call.mask.swap_bytes().count_ones();
+            for i in 0..1u32 << call.log2 {
+                let g = call.off + i;
+                if self.best[b] < g {
+                    break;
+                }
+                self.hashed.fetch_add(1, Ordering::Relaxed);
+                let n = (u64::from(call.hi) << 32) | u64::from(call.lo + i);
+                if postage_bits(&call.id, &n.to_be_bytes()) >= bits {
+                    self.best[b] = self.best[b].min(g);
+                }
+            }
+            self.ended[c] = Some(self.best[b]);
+            self.queued += 1;
+            self.most.fetch_max(self.queued, Ordering::Relaxed);
+            Ok(())
+        }
+        fn done(&mut self, c: usize, wait: Option<Duration>) -> Result<bool, MintHelperFailed> {
+            assert!(wait.is_none_or(|w| w >= Duration::from_millis(1)), "a fence wait under 1 ms: {wait:?}");
+            std::thread::sleep(wait.unwrap_or_default().min(self.delay));
+            Ok(self.ended[c].is_some())
+        }
+        fn read(&mut self, c: usize) -> Result<Option<u32>, MintHelperFailed> {
+            self.queued -= 1;
+            let v = self.ended[c].take().ok_or(MintHelperFailed)?;
+            Ok((v != u32::MAX).then_some(v))
+        }
+    }
+
+    fn cpu_gpu(delay: Duration) -> (GpuMinter, Arc<AtomicU64>, Arc<AtomicUsize>) {
+        let (hashed, most) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)));
+        let dev = CpuGpu { best: [u32::MAX; 2], ended: [None; 2], queued: 0, delay, hashed: hashed.clone(), most: most.clone() };
+        (GpuMinter::new(dev, Arc::default(), "cpu".into(), Duration::from_secs(20)).unwrap(), hashed, most)
+    }
+
+    /// Speed-up g+j: with two calls queued, a call queued behind a hit of its search skips its
+    /// nonces and answers the earlier hit (the smaller one), a call of another search starts
+    /// fresh, and an answer is the smallest hit from the search's first nonce on the GPU.
+    #[test]
+    fn queued_calls_of_a_search_share_its_hit() {
+        let (m, hashed, most) = cpu_gpu(Duration::from_millis(20));
+        let id = [3u8; 16];
+        let log2 = SPAN_LOG2_MIN;
+        let span = 1u64 << log2;
+        // the first range with a hit at 12 bits, from 0
+        let first = (0u64..).step_by(span as usize).find(|&s| m.call(&id, s, 12, log2).unwrap().is_some()).unwrap();
+        let hit = m.call(&id, first, 12, log2).unwrap().unwrap();
+        assert!(hit >= first && hit < first + span);
+        let before = hashed.load(Ordering::Relaxed);
+        let a = m.send(&id, first, 12, log2, 77).unwrap();
+        let b = m.send(&id, first + span, 12, log2, 77).unwrap();
+        let other = [4u8; 16];
+        let c = m.send(&other, first + span, 12, log2, 78).unwrap();
+        assert_eq!(m.wait(a).unwrap(), Some(hit));
+        assert_eq!(m.wait(b).unwrap(), Some(hit), "the queued call answers the search's hit");
+        let want = m.call(&other, first + span, 12, log2).unwrap();
+        assert_eq!(m.wait(c).unwrap(), want, "another search starts fresh");
+        let skipped = hashed.load(Ordering::Relaxed) - before;
+        // a: up to its hit; b: nothing (its first nonce is above the hit); c and the check: a span each at most
+        assert!(skipped <= (hit - first + 1) + 2 * span, "{skipped}");
+        assert_eq!(most.load(Ordering::Relaxed), 2, "two calls queued");
+    }
+
+    /// Speed-up g+j through `PostageBurst`: each bundle's nonce is `postage_mint`'s, with the GPU
+    /// stand-in streaming two calls at a time.
+    #[test]
+    fn a_burst_on_the_gpu_minter_mints_as_postage_mint() {
+        let (m, _, most) = cpu_gpu(Duration::from_millis(2));
+        let m: Arc<dyn MintHelper> = Arc::new(m);
+        let ids: Vec<[u8; 16]> = (0..6u8).map(|k| [k.wrapping_mul(37).wrapping_add(5); 16]).collect();
+        let mut burst = hp_crypto::PostageBurst::with(17, 1, Some(m)).unwrap();
+        for (k, id) in ids.iter().enumerate() {
+            let got = burst.mint(id, ids.get(k + 1));
+            assert_eq!(got, hp_crypto::postage_mint(id, 17).unwrap(), "bundle {k}");
+        }
+        assert_eq!(most.load(Ordering::Relaxed), 2, "two calls queued");
     }
 
     /// M4 §15.19 (orch's condition 3(b) on Decision 12, and review finding 2): a GPU call that
@@ -606,14 +966,7 @@ mod tests {
     fn a_hung_gpu_costs_a_search_its_deadline_and_is_given_up() {
         let deadline = Duration::from_millis(300);
         let asked = Arc::new(AtomicU32::new(0));
-        let hung = |asked: Arc<AtomicU32>| {
-            move |_: &Job| {
-                asked.fetch_add(1, Ordering::Relaxed);
-                // a driver that does not return (for longer than the test runs)
-                std::thread::sleep(Duration::from_secs(600));
-                Ok(None)
-            }
-        };
+        let hung = |asked: Arc<AtomicU32>| Hung(asked);
         let m = Arc::new(GpuMinter::new(hung(asked.clone()), Arc::default(), "hung".into(), deadline).unwrap());
         hp_crypto::set_mint_helper(Some(m.clone()));
         m.installed.store(true, Ordering::Relaxed);
@@ -652,49 +1005,72 @@ mod tests {
         open(&adapter).expect("a device on the no-op adapter")
     }
 
+    /// One call on `gpu` in call slot 0 and best slot 0, as the GPU's thread makes it.
+    fn batch(gpu: &mut Gpu, id: &[u8; 16]) -> Result<Option<u32>, MintHelperFailed> {
+        let call = Call { id: *id, hi: 0, lo: 0, mask: mask(10), log2: SPAN_LOG2_MIN, off: 0 };
+        gpu.submit(0, 0, true, &call)?;
+        if !gpu.done(0, Some(Duration::from_secs(5)))? {
+            return Err(MintHelperFailed);
+        }
+        gpu.read(0)
+    }
+
+    /// A device that counts the calls submitted to it.
+    struct Counted(Gpu, Arc<AtomicU32>);
+
+    impl Device for Counted {
+        fn submit(&mut self, c: usize, b: usize, fresh: bool, call: &Call) -> Result<(), MintHelperFailed> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.submit(c, b, fresh, call)
+        }
+        fn done(&mut self, c: usize, wait: Option<Duration>) -> Result<bool, MintHelperFailed> {
+            self.0.done(c, wait)
+        }
+        fn read(&mut self, c: usize) -> Result<Option<u32>, MintHelperFailed> {
+            self.0.read(c)
+        }
+    }
+
     /// The stand-in's finding on the S24 (2026-12-12): a lost device must not stop the process,
     /// whose release profile aborts on a panic. The device-lost callback sets `broken`, and after
     /// it no call reaches the device (wgpu's `poll` panics on a lost device), so the call fails
     /// without a panic, the GPU is given up, and later calls fail at once.
     #[test]
     fn a_lost_device_gives_the_gpu_up_without_a_panic() {
-        let gpu = noop_gpu();
+        let mut gpu = noop_gpu();
         let id = [3u8; 16];
-        assert!(gpu.batch(&id, 0, 0, mask(10), SPAN_LOG2_MIN).is_ok(), "a working device answers");
+        assert!(batch(&mut gpu, &id).is_ok(), "a working device answers");
         assert!(!gpu.broken.load(Ordering::Acquire));
         // `destroy` marks the device invalid at once and runs the device-lost callback at the next
         // poll; a lost device (a driver's error) runs it at once
         gpu.device.destroy();
         let _ = gpu.device.poll(wgpu::PollType::Poll);
         assert!(gpu.broken.load(Ordering::Acquire), "the device-lost callback set broken");
-        assert_eq!(gpu.batch(&id, 0, 0, mask(10), SPAN_LOG2_MIN), Err(MintHelperFailed));
-        // `broken` alone stops a call on a device that still works: nothing reaches the device
-        let gpu = noop_gpu();
+        assert_eq!(batch(&mut gpu, &id), Err(MintHelperFailed));
+        // `broken` alone stops each step on a device that still works: nothing reaches the device
+        let mut gpu = noop_gpu();
         gpu.broken.store(true, Ordering::Release);
-        assert_eq!(gpu.batch(&id, 0, 0, mask(10), SPAN_LOG2_MIN), Err(MintHelperFailed));
+        assert_eq!(batch(&mut gpu, &id), Err(MintHelperFailed));
+        let mut gpu = noop_gpu();
+        let call = Call { id, hi: 0, lo: 0, mask: mask(10), log2: SPAN_LOG2_MIN, off: 0 };
+        gpu.submit(0, 0, true, &call).unwrap();
+        gpu.broken.store(true, Ordering::Release);
+        assert_eq!(gpu.done(0, Some(Duration::from_secs(5))), Err(MintHelperFailed), "no poll once broken");
+        assert_eq!(gpu.read(0), Err(MintHelperFailed));
         // a call on a destroyed device before its callback has run fails, without a panic (the
         // buffer is not mapped)
-        let gpu = noop_gpu();
+        let mut gpu = noop_gpu();
         gpu.device.destroy();
-        assert_eq!(gpu.batch(&id, 0, 0, mask(10), SPAN_LOG2_MIN), Err(MintHelperFailed));
+        assert_eq!(batch(&mut gpu, &id), Err(MintHelperFailed));
         // through the minter: the call fails, the GPU is given up, and the next call does not
         // reach the device
         let gpu = noop_gpu();
         let broken = gpu.broken.clone();
         let device = gpu.device.clone();
         let asked = Arc::new(AtomicU32::new(0));
-        let a = asked.clone();
-        let m = GpuMinter::new(
-            move |j: &Job| {
-                a.fetch_add(1, Ordering::Relaxed);
-                gpu.batch(&j.id, j.hi, j.lo, j.mask, j.log2)
-            },
-            broken,
-            "noop".into(),
-            Duration::from_secs(5),
-        )
-        .unwrap();
+        let m = GpuMinter::new(Counted(gpu, asked.clone()), broken, "noop".into(), Duration::from_secs(5)).unwrap();
         assert!(m.call(&id, 0, 10, SPAN_LOG2_MIN).is_ok());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
         device.destroy();
         let _ = device.poll(wgpu::PollType::Poll);
         assert_eq!(m.call(&id, 1 << 14, 10, SPAN_LOG2_MIN), Err(MintHelperFailed));
@@ -707,10 +1083,10 @@ mod tests {
     /// the next call fails without touching the device.
     #[test]
     fn an_uncaptured_error_gives_the_gpu_up_without_a_panic() {
-        let gpu = noop_gpu();
+        let mut gpu = noop_gpu();
         // MAP_READ with STORAGE needs a feature the device was not given
         let _ = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 4, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
         assert!(gpu.broken.load(Ordering::Acquire), "the error handler set broken");
-        assert_eq!(gpu.batch(&[4u8; 16], 0, 0, mask(10), SPAN_LOG2_MIN), Err(MintHelperFailed));
+        assert_eq!(batch(&mut gpu, &[4u8; 16]), Err(MintHelperFailed));
     }
 }
