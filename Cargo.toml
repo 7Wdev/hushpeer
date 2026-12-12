@@ -239,3 +239,6 @@ opt-level = 3
 # direction from the first strong character. See vendor/gpui-pre-windows/HUSHPEER_PATCH.md.
 [patch.crates-io]
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+# Two upstream fixes for Imagination (PowerVR) GPUs, backported from wgpu-hal 31.0.1.
+# Remove when wgpu >= 31. See vendor/wgpu-hal/HUSHPEER.md.
+wgpu-hal = { path = "vendor/wgpu-hal" }
