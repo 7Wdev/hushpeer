@@ -34,8 +34,9 @@ The brief also binds D2 (QR device-to-device transfer), D3 (full multi-device in
 | V8 | ALGORITHMS §10, `meet(c)`: "radio encounters" | Until radio links exist (M6), a LAN link to a device of c counts as an encounter. *Provisional, for orch.* | Without it, `meet` is 0 for everyone in M5a and the overlap rule has nothing to spread. |
 | V9 | §5.4: linking "connects directly" (no transport named) | **LAN only in M5a** (no internet path for linking; the owner, Q2). For M6 the owner allows linking over Bluetooth (BLE, inside HLink) for the account state, **without history**. | Both devices are in the same place to show and read the code. An internet path needs a rendezvous through the DHT or an anchor, which would show third parties a fresh, short-lived identity at the moment of a link. |
 | V10 | §7.4: whoever holds bundles for a tag announces `IH_held` for it | A mailbox **does not** announce `IH_held` for the owner's mailbox tags. The owner reaches its mailboxes by the M4 contact race (they are its contacts). A mailbox announces `IH_held` only for the owner's **recovery tag** (§6.1), which only the owner can compute, from `root_seed`. *For the owner, Q8.* | Every contact of the owner holds all of its mailbox keys (M1a §8.4), so it can compute the mailbox tags, look up `IH_held` in the DHT and get the mailbox device's own address: a device of another contact, possibly a stranger to it, often a phone at home. HLD §7.4's rule for own tags (announce through a relay, never from one's own address) shows the intent. |
+| V11 | §5.1, §7.2, §8.1: the address key set holds `tag_key`, `addr_key`, `intro_key` and the mailbox keys; presence is per device; the account tag carries content chunks only | **The account beacon (§6.3):** the address key set gains `beacon_pub`. Every account publishes one more BEP-44 item per epoch, signed by a new account-level key `BK`, which is not the AIK and can only publish a pointer. Its manifest object is cached at its anchors. A `ReintroNotice` (one bundle) is addressed like a chunk, to the account tag and the mailbox tags. *Provisional; the owner decides (Q9).* | The owner's 10-minute restore target for a full backup on 2018 chips. A push that needs a stamp per contact device cannot meet it at the slow end; a pull that contacts start on demand can, with no stamp on its path. |
 
-Nothing else in the HLD changes. The manifest, the prekey record, the address key set payload, the bundle, the invite bundle and the HLink design stay as they are.
+Nothing else in the HLD changes. The manifest, the prekey record, the bundle, the invite bundle and the HLink design stay as they are.
 
 ---
 
@@ -168,9 +169,23 @@ After both confirmations:
 
 ### 2.7 History copy
 
-When `copy_history` is on, after the commit point E sends `HistoryRecord`s (sealed, §7.3) over the same session: per conversation, its row, then its messages in `graph_pos` order with their reactions and parent edges. Messages whose `expires_ms` has passed are not sent; disappearing timers keep their absolute `expires_ms`.
+When `copy_history` is on, after the commit point E sends `HistoryRecord`s (sealed, §7.3) over the same session, **newest first**. N is usable from the commit point, and the chat list works as soon as the first round is in. The owner, 2026-12-12: "for message history i know it will take time, just try to keep it as fast as possible".
 
-- N stores them as they come, in transactions of up to 500 records, and acknowledges each transaction (`HistoryAck { upto }`, sealed).
+1. **The order is fixed at the commit point.** E reads one snapshot: the conversations, ordered by last activity, newest first. Messages whose `expires_ms` has passed are not sent; disappearing timers keep their absolute `expires_ms`.
+2. **Tails first.** In the first round, for each conversation in that order, E sends its row, then its newest `HISTORY_TAIL` (50) messages, newest first, each with its reactions and parent edges.
+3. **Then the rest**, newest first, round-robin across the conversations in batches of `HISTORY_TAIL`.
+4. **Seek.** When the user opens a conversation whose older part is not copied yet, N sends `HistorySeek { conv_id }` (sealed, §7.2). E then sends the rest of that conversation next, after the records already in flight.
+   - The flow-control window bounds the wait to those records: at most `HISTORY_AHEAD_MAX`, about 1 s at 5 MB/s. So no second stream is needed.
+   - There is one seek at a time, and a new one replaces it.
+   - A seek for a conversation already done, or not in the copy, is ignored.
+
+- **Any order works on N.** Each `Message` and `Reaction` carries its own `graph_pos`, and each `ParentEdge` names its parent. A parent edge whose parent has not arrived yet is kept as pending, as for a message delivered out of order (M1b), and is resolved when the parent arrives.
+- **Acknowledgements.** N stores records as they come, in transactions of `HISTORY_TXN_RECORDS` records, and acknowledges each transaction (`HistoryAck { upto }`, sealed). `upto` counts records in the order E sent them, seeks included. E keeps that order, so a resume (below) is unchanged.
+- **N's writes** (the ≥ 5 MB/s target, D2) run as a pipeline: receive, open on a worker thread, then one writer thread.
+  - Each acknowledged batch is one transaction, with prepared statements and inserts in key order.
+  - The database is WAL with `synchronous=NORMAL`, never `OFF`. A crash loses at most the unacknowledged batch, which the resume sends again.
+  - Step 6 measures 500 against 5 000 records per transaction and keeps the faster as `HISTORY_TXN_RECORDS`.
+- **No compression.** The copy has no padding, so compressed sizes would show something of the content to anyone watching the LAN.
 - E sends ahead at most 4 MiB past the last acknowledged record (flow control).
 - **Resume:** if the link drops, N re-dials the same hints within `HISTORY_RESUME` (5 min). A resume **never reuses a key or a nonce**: it runs with fresh keys and counters from 0. *Provisional, for orch.*
   1. N draws a fresh `nonce_N'` (16 B) and sends `ResumeHello { nonce_N', resume_id }` (plain, §7.2), with `resume_id = BLAKE3-keyed(derive_key(DEVLINK_RESUME_ID, resume_secret), nonce_N')[0..16]`. No fixed session id is ever sent: the id changes with every resume, and only a holder of `resume_secret` can make one.
@@ -394,17 +409,145 @@ After `RestoreAccount` (M4 §15.8), the new device looks for 14 weeks of recover
 
 From a version 2 blob the device restores the blocklist (as M4), its own address key set and mailbox assignments (it keeps listening on the old tags, so contacts' new messages reach it), the contact list, invites and settings, and raises its manifest version above `manifest_floor`.
 
-**Contacts after a restore.** The restored device has its contacts' address key sets and device ids but not their manifests or prekey records, so it cannot yet set up sessions to them, and contacts do not yet know its new device. It sends each contact device a `Reintroduce` (§7.4) addressed to that device's tag, as Fragments with `obj = 0x04` (it travels without a session; at most 64 fragments, so at most `REINTRODUCE_MAX` = 25 152 B, which a one-device manifest fits: 23 419 B, 60 fragments; a `Reintroduce` is made only while the manifest fits): its new manifest and its prekey record, sealed with XChaCha20-Poly1305 under `derive_key(REINTRODUCE, reintro_secret)`, a random nonce and AD = `0x02 ‖ 0x01 ‖ sender account_id ‖ recipient account_id` (so it cannot be reflected to its sender or replayed to another contact), where `reintro_secret` is that contact's per-contact secret below. A contact with no `reintro_secret` gets no `Reintroduce`. The contact opens it, verifies the manifest by M1a §5.2 (the AIK signature and the `account_id` it already knows), accepts it by M1a §5.3 (which drops the lost devices) and sets up a session to the new device. *Provisional, for orch, and part of Q3:* without it, a phrase restore gets the contact list back but no working conversation until each contact writes first, and a contact never writes to a device it does not know.
+**Contacts after a restore: the target.** The owner, 2026-12-12: at most **10 minutes from the end of the phrase entry until every contact in the backup can message the restored device R, and R can message it**. That holds for a full backup (about 1 300 contacts, 1.5 devices each), on the S24 and on the 2018 farm chips (M4c A6). Further rules:
+- The 22-bit postage stays.
+- Nothing adds a delay.
+- Nothing lowers security or privacy.
+- Paths are chosen by ALGORITHMS §15 and §9.
+
+The design takes the stand-in's **account beacon**, which has contacts pull and needs no stamp for each contact. It adds a **push in the background** for an old device that is still running. *Provisional. The beacon changes the address key set and adds a DHT item per account, so it needs the owner's yes before it is built (Q9, §0 V11).*
+
+From the backup, R has:
+- its own address key set, with `beacon_seed`;
+- every contact's address key set, with `beacon_pub`;
+- every contact's device ids;
+- every contact's `reintro_secret`.
+
+R does not have the contacts' manifests or prekey records, and contacts do not know R's new device.
+
+**The account beacon.** Every account keeps one pointer to its current devices. Only holders of its address key set can find or read the pointer.
+
+- **The key.** `BK` is the Ed25519 key whose seed is `derive_key(IDENTITY_BEACON, beacon_seed)`.
+  - `beacon_seed` is 32 random bytes, drawn with each new address key set version.
+  - It goes to own devices only (`AksUpdate`, the link transfer) and into the backup (§7.4). Contacts receive `beacon_pub` in the address key set.
+  - `BK` is not the AIK, which HLD §5.1 keeps for adding and revoking devices. `BK` can only publish a pointer.
+  - It is held in the device slot, so a running device republishes it with no user authentication.
+- **The item.** One BEP-44 mutable item per account per 6 h epoch, blinded as presence is (HLD §7.2): `pk = h · BK_pub`, with `h = H(IDENTITY_BEACON_BLIND ‖ addr_key ‖ BK_pub ‖ epoch)`.
+  - Its value is `AccountBeacon` (§7.4), padded to `BEACON_VALUE_LEN` (512 B). It is sealed with XChaCha20-Poly1305 under `derive_key(IDENTITY_BEACON_SEAL, addr_key ‖ epoch_be8)`, with a fresh random 24 B nonce on each publication.
+  - It holds the manifest version and an `ObjectRef` (the object key, the object's hash and its piece count), plus up to 3 anchors.
+  - Any running own device republishes it as it republishes presence. A DHT put needs no postage.
+- **The manifest object** (`ManifestObject`, §7.4). It holds the current manifest and one signed prekey record per device.
+  - It is sealed under a random 32 B `object_key`, new on every change, and cut into pieces of at most `BACKUP_PIECE_MAX`.
+  - Each piece is cached at each own device's anchors with `CacheBundle`, under `object_tag(i) = keyed_hash(derive_key(IDENTITY_MANIFEST_OBJECT, object_key), u8(i))[..8]`.
+  - The anchors hold it for `RESTORE_BEACON_HOLD`, renewed while the account is in use, and within `ANCHOR_HOLD_QUOTA`. An 8-device object is about 94 KB in 14 pieces.
+  - It costs no postage: an anchor holds for its registered client, as M4 parks the backup.
+  - Every own device also serves it on any link (`FetchBundle` by tag).
+  - A new object is made when the manifest changes or a prekey record rotates.
+
+**The restore, step by step** (R; ALGORITHMS §15 plans each step's path):
+
+1. **Start at once.** R uses the first backup blob that opens and does not wait out `RESTORE_SEARCH_MS`. A newer week's blob found later is merged; the newer one wins for each entry.
+2. **New device.** R makes its device keys, its manifest and its prekey record. The manifest's version is above `manifest_floor`, and it carries one AIK triple signature: 0.15 s on the S24, about 0.8 s on a 2018 A53.
+3. **New address key set.** R rotates at once to version v + 1 (V4, §3.2), with a new `beacon_seed`, and sends v + 1 in each session as it forms. For `RESTORE_BEACON_HOLD` it also:
+   - keeps listening on version v's tags, registered at its anchors;
+   - keeps publishing the beacon under v, with v's `beacon_seed`.
+   This lets contacts that hold only v find R and write to it. R publishes **no presence under v**, so a holder of v does not learn R's address.
+4. **Publish.** R caches its manifest object and publishes its beacon under v and v + 1. From now on, a contact that looks finds R.
+5. **Pull.** R reads every contact's beacon, `REINTRO_PARALLEL` (32) at a time, fetches its manifest object, checks it (below), and stores the manifest and prekey records.
+   - It goes in backup order, most active first (§7.4).
+   - On a metered link (ALGORITHMS §8), it pulls only the `REINTRO_PARALLEL` most active contacts. It pulls each of the others when its chat is opened, when it writes, or once the link is unmetered.
+   - R can now message every contact, online or not. Its first message to a device sets up an M1b session from the stored prekey record.
+   - A contact whose beacon is not found (its devices have been offline longer than an epoch) is pulled again when it writes, and gets the push below.
+6. **Push in the background.** This is for an old device that is still running with its account slot locked (§3.3, first bullet). Contacts' races to it still succeed, so they would never look at the beacon. The push is not on the 10-minute path.
+   - It runs the live handshake below with every contact device it can reach.
+   - It sends one `ReintroNotice` to each contact that has a device it did not reach.
+
+**Contacts look on demand, never by a periodic sweep.** A contact device reads an account's beacon in five cases:
+- (a) its race to every known device of that account fails;
+- (b) it is about to send by bundles, and its last read of that beacon is older than one epoch;
+- (c) a message to that account has had no acknowledgement for `BEACON_ACK_WAIT`;
+- (d) a setup arrives from a device of that account that is not in its stored manifest;
+- (e) a `ReintroNotice` or a `ReintroOffer` arrives, which carries the `ObjectRef` itself, so no beacon read is needed.
+
+If the version is newer, the device fetches the object, checks it, and accepts the manifest by M1a §5.3, which drops the lost devices. It then sends to the new device.
+
+**Checking an object** (contacts and R alike):
+1. It opens under `object_key`, and its BLAKE3 equals the hash in the `ObjectRef`.
+2. The manifest verifies by M1a §5.2: the AIK triple signature, an `account_id` equal to the stored one, and a version above the stored one (for R's pull, above none).
+3. Each prekey record is signed by a device key in that manifest (M1b).
+
+Anything else is discarded, and the stored manifest stays. A beacon, a notice or an object can therefore only point to a manifest that the account itself signed. A forged or replayed beacon can hide the account (a denial of service) but cannot change who it is.
+
+**The live handshake** (`CHANNEL_REINTRO = 0x04`, with the M4 net-message part header, §7.4).
+
+Let `k_pair = derive_key(IDENTITY_REINTRO_LINK, reintro_secret)` and `lb = derive_key(ROUTE_LINK_BINDING, link_secret ‖ 0x02)[..16]`. Kind `0x02` is new, so `lb` never equals the value M4 decision 2 sends. Both ends of the link can compute `lb`, and nobody else can.
+
+R has each contact's manifest from the pull, so it races that contact's devices by ALGORITHMS §9, with up to `REINTRO_PARALLEL` contacts at once, most active first. On each link that comes up:
+
+1. R → C `ReintroHello { nonce_R (16), probe (16) }`, with `probe = keyed_hash(k_pair, 0x01 ‖ lb ‖ nonce_R)[..16]`.
+2. C computes the probe for every contact it holds a `reintro_secret` for, all of them, each compared in constant time.
+   - If one matches, C answers `ReintroProof { nonce_C (16), mac_C (32) }`, with `mac_C = keyed_hash(k_pair, 0x02 ‖ lb ‖ nonce_R ‖ nonce_C)`.
+   - If none matches, C drops it with no answer, as a device that is not a contact would.
+   - C checks at most `LINK_HELLO_RATE` (4) hellos a second per link and drops the rest unchecked. One check is about 1 300 keyed hashes, under 1 ms.
+3. R checks `mac_C` in constant time, or aborts. It then sends `ReintroOffer { mac_R (32), ObjectRef }`, with `mac_R = keyed_hash(k_pair, 0x03 ‖ lb ‖ nonce_R ‖ nonce_C ‖ ObjectRef)`.
+4. C checks `mac_R`, fetches the object's pieces from R over the same link (`FetchBundle` by tag), checks the object and accepts the manifest.
+5. C sends `ReintroAnswer { mac_A (32), setup_len (4), setup }`, with `mac_A = keyed_hash(k_pair, 0x04 ‖ lb ‖ nonce_R ‖ nonce_C ‖ BLAKE3(setup))`.
+   - `setup` is an M1b setup to R's new device, made from its prekey record.
+   - `setup_len = 0` means that C already has a session with that device.
+6. R checks `mac_A`, then opens the setup exactly as M1b opens one that arrived in fragments.
+
+Both directions now work over the link with no bundle and no stamp. Any failed check aborts the handshake on that link with no answer, and the link stays up for other traffic.
+
+A probe made without the secret matches nothing, so C's silence tells the prober nothing, not even whether the two accounts are contacts. Every MAC binds `lb` and both nonces, so a handshake replayed on another link, or later, fails.
+
+**The notice.** A `ReintroNotice` (§7.4) is one bundle per contact.
+- It is sealed under `derive_key(REINTRODUCE, reintro_secret)`.
+- It carries the `ObjectRef`, the manifest version and up to 3 anchors.
+- It is addressed like a content chunk (M2 C1): slot 0 is the contact's account tag, and slots 1 to 3 are its mailbox tags. So every device of the contact, and its mailboxes, get the same bundle (§0 V11).
+- It is minted on the mint threads in backup order, as soon as that contact's race ends with a device unreached.
+- A contact device that opens it first tries R's devices (ALGORITHMS §9; on a link, it waits for R's hello for `LINK_OFFER_TIMEOUT`). Otherwise it fetches the object from the anchors, checks it, accepts it, and sets up an M1b session to R the usual way. That setup is the contact's work, not R's.
+- The notice carries the object's location itself, so an old phone that hides the beacon cannot hide the notice.
+- A contact with no `reintro_secret` (contacts made before migration 8, §7.7) gets no notice and no handshake. It still finds R by the beacon.
+
+**Messages that R writes before a contact's manifest is known** are queued until the pull or the push brings it. They are never sent under `reintro_secret` or any other long-term key, because that would lose the forward secrecy that M1b sessions give.
 
 **`reintro_secret`.** A 32-byte secret per pair of accounts, known only to those two accounts:
 
 - Both sides derive it locally, with no wire change, from the session set up by the **contact request that created the contact** (the request's setup, on the joiner's side and on the inviter's): `reintro_secret = derive_key(REINTRO_SECRET, S ‖ TH)`, where `S` and `TH` are that setup's 128-byte output and its transcript hash (M1b §3.2 step 9 for Alice, the same values on Bob's side). A contact made again later (after a removal or an unblock, by a new request) gets a new `reintro_secret` from its new request.
 - It is stored sealed in the `contact` row on both sides (§7.7), carried to the account's other devices in the `ContactAdded` sync op and in the link transfer, and kept in backup V2.
-- Contacts made before migration 8 (test accounts only so far, M4c decision 2) have none, and get no `Reintroduce`.
+- Contacts made before migration 8 (test accounts only so far, M4c decision 2) have none. They get no notice and no handshake, and still find the account by its beacon.
 
-*Cost:* about 60 postage bundles per contact device, so about 9 000 for 100 contacts with 1.5 devices each, well under §5.6's 200 000.
+**Numbers** (estimates from the M4c farm rates, to be measured by M10; 1 300 contacts and 1 950 contact devices; a 2018 A53 is scaled from the S24 cores 0–1 row, M4c A8):
 
-What a `Reintroduce` reveals: nothing to anyone but the two accounts. A carrier, or a contact of that contact, sees a message-kind bundle to the contact's device tag, like any other, and cannot open it, so it learns neither the manifest nor that the two accounts are contacts. Its arrival tells the contact that the account restored from its phrase.
+| Step | S24 | Slowest 2018 chip (4 × A53, CPU only) |
+|---|---|---|
+| Find and open the backup | M6: p50 ≤ 30 s ⚑ | the same |
+| New device (keys, manifest, AIK triple signature) | about 0.3 s | about 2 s |
+| Publish (object at the anchors, beacon) | about 2 s (network) | the same |
+| **Contacts can message R** | **under 1 min after the phrase** | **under 1 min** |
+| Pull: beacons (32 at a time, 0.25 s each) | about 10 s | the same |
+| Pull: objects (about 30 MB) and their checks (about 7 ms a contact on an A53) | about 30 s on Wi-Fi | about 30–60 s, plus 3 s of CPU on 4 cores |
+| **R can message every contact** | **about 1 min** | **about 1.5–2 min** |
+| Background push: live handshakes | 0 stamps | 0 stamps |
+| Background push: notices to the unreached contacts | ≤ 1 300 stamps: about 5 s with the GPU, about 1.5 min on 4 CPU threads | 4 min (fast end) to 8.3 min (slow end) |
+
+- The **10-minute target is met on every chip, whoever is online**, and with no stamp on its path. A contact can message R at its next send: within about 1 min, the time for its race to the old devices to fail (15 s, 40 s for tier 4) plus one beacon read and one object fetch.
+- The push is background work. A chip at the slow end of its 2018 range finishes it in about 8 min.
+- Contacts the owner talks to most come first at every step.
+
+**What the restore reveals:**
+- **To a DHT node:** the publisher's IP next to one more opaque, rotating key per account, as with presence today. Beacon reads come from many addresses; with "hide my IP" they go over Tor (tier 6).
+- **To an anchor:** that its client cached a few pieces under random tags.
+- **To a carrier:** a notice is one message-kind bundle to a contact's account and mailbox tags, like any other.
+- **To a holder of the address key set (a contact):** the manifest and the anchors, which contacts receive anyway; that the account restored from its phrase; and, on a direct link (tier 2), the new device's address.
+- **To a removed contact or a revoked device:** nothing new after the next rotation. Its key set no longer finds the beacon.
+- **To nobody else:** whether the two accounts are contacts.
+
+V10 holds: nobody announces `IH_held` for a mailbox tag or a contact address. Anchors hold only the object pieces, under their random tags.
+
+*Post-quantum note:* BEP-44 signs with Ed25519 only, as presence does today. A quantum attacker could forge the pointer, but never the manifest, which carries the AIK triple signature (Ed25519, ML-DSA-65 and SLH-DSA; all three must verify). So the worst it can do is hide the account, as with presence. The beacon value, the object, the notice and the handshake are sealed or MACed with symmetric keys only (XChaCha20-Poly1305, keyed BLAKE3), which harvest-now-decrypt-later does not threaten.
+
+*Cost to an account in normal use:* one DHT put per 6 h epoch, and one object at the anchors (about 23 KB for one device), remade when a prekey record rotates (`SPK_ROTATION`, 7 days).
 
 ---
 
@@ -455,6 +598,7 @@ The part header carries the message type (`channel ‖ msg_type ‖ msg_seq ‖ 
 | `0x07` | `HistoryAck` | N → E | `upto (8)`: records stored so far, counted from 1 | 9 B |
 | `0x08` | `Resume` | N → E | `upto (8)`, first under the resume keys | 9 B |
 | `0x09` | `Abort` | either | `reason (1)` | 2 B |
+| `0x0A` | `HistorySeek` | N → E | `conv_id (16, not zero)` (§2.7) | 17 B |
 
 Names and labels are bytes, as display names in M1a: the receiver normalises them (M1a §9). Padding bytes must be zero.
 
@@ -546,7 +690,20 @@ The parser checks `ver`, the kind, `1 ≤ counter < SYNC_COUNTER_MAX`, a non-zer
 - **`BackupPiece`** (§6.1): `ver (1) = 0x02 ‖ index (1) ‖ count (1, 1..=BACKUP_PIECES_MAX) ‖ data`, at most `BACKUP_PIECE_MAX`. Every piece but the last is full (`BACKUP_PIECE_DATA_MAX` = 7 197 B of data); the last is not empty. Joining refuses a missing, repeated or mismatched piece.
 
 - **`AccountBackupV2`** (§6.2): `ver (1) = 0x02 ‖ body_len (4) ‖ body ‖ pad`, where `body` is counted sections, each `section (1) ‖ count (2) ‖ entries`, and `pad` is zero bytes up to the next multiple of `BACKUP_V2_STEP`. The parser requires every pad byte to be zero and the total to be exactly the next multiple of the step (one backup, one encoding). Sealed as M4. Sections, each once and in this order: 1 own address key set (count 1), 2 contacts, 3 blocks (`account_id ‖ blocked_ms ‖ source`), 4 mailboxes (own mailbox rows, at most 5, distinct slots), 5 reusable invites (invite rows, kind 2 only), 6 invite prekeys (as `InvitePrekey`), 7 settings, 8 `manifest_floor (8)` (count 1), 9 `left_out (4)` (count 1). A contact: `account_id (32) ‖ name_len (1) ‖ name ‖ nick_len (1) ‖ nickname ‖ flags (1: 1 verified, 2 has reintro_secret) ‖ AddressKeySet (278) ‖ device_count (1, 1..=8) ‖ device_id (16) × device_count (distinct, non-zero) ‖ reintro_secret (32, non-zero, if flag 2)`. Names are length-prefixed here, since the whole blob is padded. *Provisional, for orch.*
-- **`Reintroduce`**: `suite (1) = 0x02 ‖ ver (1) = 0x01 ‖ nonce (24) ‖ XChaCha20-Poly1305(manifest_len (4) ‖ manifest ‖ prekey record)`, AD = `0x02 ‖ 0x01 ‖ sender account_id (32) ‖ recipient account_id (32)`, at most `REINTRODUCE_MAX`, carried as Fragments with `obj = 0x04` (§6.3) in message-kind bundles to the contact device's tag, with postage.
+- **`AddressKeySet`** (M1a §8.4) gains `beacon_pub (32)` (§6.3), appended before its 2 trailing zero bytes, so it grows from 278 to 310 B. Every record that carries one grows by 32 B: `OwnAks`, `ContactAks`, `AksUpdate` and the backup's contacts. The account's own set also travels with its `beacon_seed (32)`, which never goes to a contact: in `OwnAks`, in `AksUpdate`, in the link transfer and in backup section 1, each as `AddressKeySet (310) ‖ beacon_seed (32)`. `beacon_pub` must equal the public key made from `beacon_seed`; a decoder that has both checks it. *Provisional, with Q9; the sizes in this section change in the step that builds it.*
+- **`ObjectRef`** (65 B): `object_key (32) ‖ object_hash (32, BLAKE3 of the sealed object) ‖ piece_count (1, 1..=MANIFEST_OBJECT_PIECES_MAX)`.
+- **`AccountBeacon`** (the BEP-44 value, §6.3): `nonce (24) ‖ XChaCha20-Poly1305(plain)`, with AD = `0x02 ‖ 0x10 ‖ epoch_be8`, where `plain` = `ver (1) = 0x01 ‖ manifest_version (8) ‖ ObjectRef (65) ‖ anchor_count (1, 0..=3) ‖ anchors (as the presence record's anchor entries, M0 §6.7) ‖ zeros`, padded to `BEACON_VALUE_LEN` (512 B). The sealed value is 552 B, within BEP-44's 1 000 B.
+- **`ManifestObject`** (§6.3): `nonce (24) ‖ XChaCha20-Poly1305(object_key, plain)`, with AD = `0x02 ‖ 0x11 ‖ account_id (32)`, where `plain` = `ver (1) = 0x01 ‖ manifest_len (4) ‖ manifest ‖ count (1, = the manifest's devices) ‖ (record_len (4) ‖ prekey record) × count`, in the manifest's device order. At most `MANIFEST_OBJECT_MAX`. It is cut into pieces in the `BackupPiece` format (§6.1), piece `i` under `object_tag(i)`.
+- **`ReintroNotice`** (§6.3): `suite (1) = 0x02 ‖ ver (1) = 0x02 ‖ nonce (24) ‖ XChaCha20-Poly1305(manifest_version (8) ‖ ObjectRef (65) ‖ anchor_count (1, 0..=3) ‖ anchors)`, under `derive_key(REINTRODUCE, reintro_secret)`, with AD = `0x02 ‖ 0x02 ‖ sender account_id (32) ‖ recipient account_id (32)`, so it cannot be reflected to its sender or replayed to another contact. It is one Fragment with `obj = 0x04` in one message-kind bundle with postage, addressed like a content chunk (slot 0 the account tag, slots 1 to 3 the mailbox tags; §0 V11). `ver = 0x01` (the earlier `Reintroduce`) is retired and accepted nowhere; it was never released.
+- **Reintroduction handshake** on `CHANNEL_REINTRO = 0x04`, with the M4 net-message part header (§6.3). Each body is `ver (1) = 0x01 ‖ fields`. A wrong size, an unknown type or an unknown `ver` ends the handshake on that link with no answer.
+
+| type | Name | Way | Fields after `ver` | Body |
+|---|---|---|---|---|
+| `0x01` | `ReintroHello` | R → C | `nonce_R (16) ‖ probe (16)` | 33 B |
+| `0x02` | `ReintroProof` | C → R | `nonce_C (16) ‖ mac_C (32)` | 49 B |
+| `0x03` | `ReintroOffer` | R → C | `mac_R (32) ‖ ObjectRef (65)` | 98 B |
+| `0x04` | `ReintroAnswer` | C → R | `mac_A (32) ‖ setup_len (4) ‖ setup`; `setup_len = 0` means "already have a session"; at most an M1b setup's size | 37 B + setup |
+
 
 ### 7.5 New constants (`hp-wire/src/consts.rs`)
 
@@ -566,7 +723,13 @@ None of the HLD §17 constants changes. New ones, all *provisional*; the owner d
 | `BACKUP_V2_STEP` | 16 KiB | implementation |
 | `BACKUP_PIECE_MAX` | 7 200 B (= `INVITE_BUNDLE_MAX`; one `BundleReply`) | implementation |
 | `BACKUP_PIECES_MAX` | 37 (follows from the two above) | implementation |
-| `REINTRODUCE_MAX` | 25 152 B (64 fragments of 393 B) | implementation |
+| `RESTORE_BEACON_HOLD` | 31 days: the old key set's beacon and tags after a restore (§6.3); also the manifest object's hold at an anchor, renewed while in use | owner, with Q9 |
+| `REINTRO_PARALLEL` | 32 contacts at once (the restore's pull and push) | implementation |
+| `BEACON_VALUE_LEN` | 512 B (the sealed `AccountBeacon` is 552 B) | implementation |
+| `BEACON_ACK_WAIT` | 2 min: no acknowledgement, so read the beacon (§6.3, case c) | implementation |
+| `MANIFEST_OBJECT_MAX` | 96 KiB (8 devices: about 94 KB) | implementation |
+| `MANIFEST_OBJECT_PIECES_MAX` | 14 (`MANIFEST_OBJECT_MAX` in pieces of `BACKUP_PIECE_MAX`) | implementation |
+| `HISTORY_TAIL` | 50 messages per conversation per round (§2.7) | implementation |
 | `SYNC_TOMBSTONE` | 90 d | implementation |
 | `SYNC_COUNTER_MAX` | 2⁶³ | implementation |
 | `SYNC_COUNTER_JUMP` | 2³² | implementation |
@@ -584,7 +747,7 @@ None of the HLD §17 constants changes. New ones, all *provisional*; the owner d
 
 ### 7.6 New labels (`hp_crypto::labels`)
 
-`hushpeer/v1/devlink/commit`, `…/devlink/hello`, `…/devlink/key`, `…/devlink/mac-n`, `…/devlink/mac-e`, `…/devlink/seal-en`, `…/devlink/seal-ne`, `…/devlink/sas`, `…/devlink/resume`, `…/devlink/resume-id`, `…/devlink/resume-key`, `hushpeer/v1/identity/reintroduce`, `hushpeer/v1/identity/reintro-secret`, `hushpeer/v1/identity/backup-piece` (§6.1). Each is added to `labels::ALL` and to the label uniqueness test.
+`hushpeer/v1/devlink/commit`, `…/devlink/hello`, `…/devlink/key`, `…/devlink/mac-n`, `…/devlink/mac-e`, `…/devlink/seal-en`, `…/devlink/seal-ne`, `…/devlink/sas`, `…/devlink/resume`, `…/devlink/resume-id`, `…/devlink/resume-key`, `hushpeer/v1/identity/reintroduce`, `hushpeer/v1/identity/reintro-secret`, `hushpeer/v1/identity/backup-piece` (§6.1), `hushpeer/v1/identity/beacon`, `…/identity/beacon-blind`, `…/identity/beacon-seal`, `…/identity/manifest-object`, `…/identity/reintro-link` (§6.3). Each is added to `labels::ALL` and to the label uniqueness test.
 
 ### 7.7 Migrations
 
@@ -680,10 +843,11 @@ Numbers marked ⚑ are proposed targets for the owner to approve (Q7); HLD gives
 | M3 | Quotas: 100 000 random bundles over 8 owners on a mailbox with a small total cap | the relay-store invariant of M1a §3.3 holds; a ninth owner past the cap is answered `full` and takes another contact |
 | M4 | Selection: 30 contacts with scripted uptime and encounters | the 5 chosen match ALGORITHMS §10's formula; an excluded contact is never chosen; a mailbox unreachable 72 h is replaced |
 | M5 | A blocked owner's duty ends and its bucket is deleted | as stated |
-| M6 | Recovery: A has 3 mailboxes and posts its backup; every anchor restarts (losing its cache); A's device is deleted; A restores from its 24 words | the backup is found at a mailbox (p50 ≤ 30 s ⚑ in the sim); blocklist, contacts and own address key set restored; with `Reintroduce`, a conversation with each contact works again |
+| M6 | Recovery: A has 3 mailboxes and posts its backup; every anchor restarts (losing its cache); A's device is deleted; A restores from its 24 words | the backup is found at a mailbox (p50 ≤ 30 s ⚑ in the sim); blocklist, contacts and own address key set restored; by the beacon and the push (§6.3), a conversation with each contact works again |
 | M7 | No setting or command turns duty off (D17): a test lists `Command` and `Setting` variants | none touches mailbox duty |
 | M8 | The Q5 rules (§5.3), router tests: an own bundle that matches a neighbour only in a mailbox slot | it is not placed by `place_own` and is queued as carried; with other bundles queued it is not among the link's first 4; with nothing else queued it goes at once (no added wait); after another carrier took a copy it is not sent directly to that mailbox; alone on a LAN it is handed over with no hold; its expiry has the jitter; a match on the owner's device tag is still delivered at once |
 | M9 | The Q5 leak, in `hp-sim`: 200 accounts with mailboxes, mixed LAN meetings, a week of sim time. Each mailbox guesses "the link peer is the sender" with four simple guessers: every bundle from a peer; the first bundles on a fresh link; bundles within 30 s of link-up; bundles whose expiry is within 6 h of the maximum lifetime | **a measurement, not a gate:** the report gives each guesser's precision and the base rate (the share of all bundles a mailbox receives that came first-hand from their sender), as the baseline that the mixnet (milestone M8) must improve |
+| M10 | Restore speed (§6.3): A has 1 300 contacts (1.5 devices each) and a full backup at its mailboxes, and restores from its 24 words. Three runs: every contact online, half online, none online. Each runs with A's minting rates as the S24 and as the 2018 farm's slow and fast ends (M4c A6), 10 runs each. A fourth run leaves A's old device running with its account slot locked | from the end of the phrase entry: every contact's next message reaches the restored device, and its first message reaches every contact (an offline contact on its return), **all within 10 min** ⚑, the 32 most active within 2 min ⚑; no stamp before the pull is done; the report gives the stamps and the time of the background push. In the fourth run, every contact drops the old device once the push reaches it |
 
 ### 9.3 Real devices (decision 4)
 
@@ -692,7 +856,7 @@ This PC and the S24 on the same Wi-Fi, `hp-cli` on both (adb for the phone). Acc
 | # | Run | Target ⚑ |
 |---|---|---|
 | D1 | Link the phone from the PC, 20 contacts, no history; from both confirmations to `LinkDone` | p50 ≤ 5 s, p95 ≤ 10 s over 10 runs (includes the AIK triple signature, 0.13 s on the S24's big core, M4c A8) |
-| D2 | The same with 2 000 messages of history | history at ≥ 5 MB/s |
+| D2 | The same with 2 000 messages of history, then again with 100 000 in 200 conversations | history at ≥ 5 MB/s; the report gives MB/s, messages a second and the time until the chat list is usable (the first round of §2.7) on the PC and on the S24, and the transaction size kept |
 | D3 | A message sent on the PC appears on the phone (S1) | p50 ≤ 2 s |
 | D4 | Revoke the phone from the PC; a contact's next message does not reach the phone | as R1 |
 | D5 | Two `hp-cli` nodes on the PC with separate accounts, as M4 did: a sender and a mailbox contact that the phone's account chose. The phone goes offline (airplane mode) for 10 min while the sender sends; the sender stops before the phone returns | the phone collects every message from the mailbox node, not from the sender |
@@ -712,7 +876,7 @@ As M4c: clippy `-D warnings` on every `hp-*` crate; the per-crate tests at `HP_C
 | 1 | This spec; review; the owner's answers | Cloud helper drafts; stand-in reviews; owner approves |
 | 2 | `hp-wire`: §7 types, constants, golden vectors, fuzz targets; `hp-crypto` labels | Cloud helper |
 | 3 | `hp-store`: migrations 8 and relay 2 | Cloud helper |
-| 4 | `hp-identity`: device-link state machine, revocation, sync, mailbox selection, backup v2, `Reintroduce` (pure, unit and property tests) | Cloud helper |
+| 4 | `hp-identity`: device-link state machine, revocation, sync, mailbox selection, backup v2, the restore of §6.3 (pure, unit and property tests) | Cloud helper |
 | 5 | `hp-session`: `SYNC` and mailbox content types, own-device sessions | Cloud helper |
 | 6 | `hp-route`, `hp-net`, `hp-node`: the device-link driver, mailbox duty and handover, backup posting and restore | Cloud helper |
 | 7 | `hp-api`, `hp-cli`: §8 | Cloud helper |
@@ -730,7 +894,7 @@ Both post on issue #1 before starting anything new and before every push. Each s
 - New secrets in memory (`sk_E`, `sk_N`, `ss_1`, `ss_2`, `prk`, the sealing keys, `root_seed` in transit, mailbox keys) are `Zeroize`/`ZeroizeOnDrop`, never `Clone` or `Debug`.
 - The digits, the code, passphrases, keys and tags are never logged.
 - Revocation cannot keep out a device whose vault the attacker can open (§3.3). This is a property of the HLD's shared root, stated, not fixed.
-- The privacy costs added by M5a: §5.5 (what a mailbox learns, with its two residuals), §2.9 (what the LAN sees during a link). A mailbox never announces the owner's mailbox tags in the DHT (V10), a `Reintroduce` opens only for the two accounts (§6.3), and a sender's own bundle reaches a mailbox only under the rules that hide the sender (§5.3).
+- The privacy costs added by M5a: §5.5 (what a mailbox learns, with its two residuals), §2.9 (what the LAN sees during a link). A mailbox never announces the owner's mailbox tags in the DHT (V10), a `ReintroNotice` and the reintroduction handshake open only for the two accounts, and the beacon only for holders of the address key set (§6.3), and a sender's own bundle reaches a mailbox only under the rules that hide the sender (§5.3).
 - The device-link session never reuses a key and nonce pair, also across a resume (§2.7, §7.2), and no account detail reaches N before the digits are typed on E (§2.4).
 - **Path choice** (the owner, 2026-12-12: "always be smart and choose the fastest most secure and effiecient path"). Every M5a path choice uses orch's algorithms in `docs/ALGORITHMS.md`, not ad-hoc rules: §15 the scheduler (class and path for each item, re-planned on every link change), §7 leg selection, §9 the connection race, §4 the forwarding decision and §8 unmetered first. That covers own-device sync (a direct link to the own device first, then live paths, then bundles and mailboxes), the mailbox handover, the backup posting, the history copy (the device link, the direct LAN path) and the restore lookup. Where a choice is not covered, the fastest path that lowers no security or privacy is chosen, the reason is stated, and it is marked *provisional, for orch*. Fastest never means a weaker path.
 
@@ -744,11 +908,12 @@ The owner's answers, passed on by the stand-in on issue #1. Quoted where quoted.
 |---|---|---|
 | Q1 | **History copy default** when linking. | **On by default.** "on by default. and the ui will ask the user for more convenience". `copy_history` defaults to on in `hp-api` and `hp-cli`; the UI milestone asks each time, with on preselected. |
 | Q2 | **Linking over the internet**, or LAN only? | **LAN only in M5a** (V9). "I agree. maybe also bluetooth(without message history)". Recorded for M6: linking over BLE, inside HLink, is allowed for the account state, without history. |
-| Q3 | **The anchor backup (M4 stopgap)** as a fallback, and `Reintroduce`. | Left to the stand-in: **keep the anchor copy** as a fallback for accounts with no mailbox yet, and **yes to `Reintroduce`**, as recommended. |
+| Q3 | **The anchor backup (M4 stopgap)** as a fallback, and `Reintroduce`. | Left to the stand-in: **keep the anchor copy** as a fallback for accounts with no mailbox yet, and **yes to `Reintroduce`**, as recommended. `Reintroduce` was later replaced by the beacon and the push (§6.3, Q9). |
 | Q4 | **Reusable invite links after a revocation.** | **Replace them**, as recommended. |
 | Q5 | **A sender's own bundle handed to a mailbox** (§5.5). | **Allowed, with the sender hidden.** "yea no problem but we gotta make it in a way that keeps the identity of the two devices talking to each other hidden from the mailbox. also since it is a network it isnt always the same path and same mailbox. and later when we add mixnet that will increase security. for now allow it just try to hide identities". The rules are in §5.3 (the stand-in's proposals and the Cloud helper's design, provisional for orch), tested by M8 and measured by M9. Later (2026-12-12): "random delays will be introduced in the mixnet part not now", so §5.3 adds no delay or hold; timing defences belong to milestone M8. |
 | Q6 | **The 32-revocation limit.** | **Keep**, as recommended. |
 | Q7 | **New constants and ⚑ targets.** | **As proposed.** |
 | Q8 | **Mailboxes in the DHT** (V10). | Left to the stand-in: **no**, a mailbox never announces `IH_held` for the owner's mailbox tags, as recommended. |
+| Q9 | **The account beacon** (§6.3, V11): a restore that contacts find by pulling, meeting the 10-minute target with no stamp on its path. It costs one more DHT item per account per epoch, and the address key set grows by 32 B. | **Open:** the stand-in takes it to the owner before it is built. |
 
-Choices marked *provisional, for orch* (not the owner's unless the owner wants them): V4, V8, the hint rule (§2.1), typing the digits on E (§2.4), the 64 KiB padding (§2.5), `LINK_BAD_HELLO_MAX` and `LINK_HELLO_RATE`, history resume (§2.7), the backup padding step (§6.2), the Q5 rules and their constants (§5.3), single-use invites answered by their creating device (§4.2), the device that chooses mailboxes and merges presence (§5.2), not registering owner tags at anchors (§5.4), the mailbox's own release after 60 days (§5.4), the passphrase in commands on `hp-cli` (§3.5).
+Choices marked *provisional, for orch* (not the owner's unless the owner wants them): V4, V8, the hint rule (§2.1), typing the digits on E (§2.4), the 64 KiB padding (§2.5), `LINK_BAD_HELLO_MAX` and `LINK_HELLO_RATE`, history resume and its newest-first order (§2.7), the restore steps and their constants (§6.3), the backup padding step (§6.2), the Q5 rules and their constants (§5.3), single-use invites answered by their creating device (§4.2), the device that chooses mailboxes and merges presence (§5.2), not registering owner tags at anchors (§5.4), the mailbox's own release after 60 days (§5.4), the passphrase in commands on `hp-cli` (§3.5).
