@@ -31,7 +31,7 @@ pub use store::{PendingStore, Store, MAIN_DB, RELAY_DB, VAULT_FILE};
 /// The `rusqlite` types callers need for their queries.
 pub mod sql {
     pub use rusqlite::types::Value;
-    pub use rusqlite::{params, Connection, Error, OptionalExtension, Row, Transaction};
+    pub use rusqlite::{params, params_from_iter, Connection, Error, OptionalExtension, Row, Transaction};
 }
 
 pub type Result<T> = core::result::Result<T, StoreError>;
