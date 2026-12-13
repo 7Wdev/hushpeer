@@ -34,6 +34,7 @@ pub mod prekey;
 pub mod reintro;
 pub mod safety;
 pub mod sync;
+pub mod transfer;
 
 pub use account::{Account, IdentityEvent, OpenedSetup, RequestOutcome, SetupKeys, SetupOpener};
 pub use error::{IdentityError, Result};

@@ -25,17 +25,17 @@ use crate::names::{normalize_name, skeleton};
 use crate::prekey::{create_spk, rotation_due, verify_prekey, PrekeyOutcome};
 
 /// One transaction with the identity error type.
-fn txn<T>(store: &mut Store, f: impl FnOnce(&Transaction<'_>, &ColumnSealer) -> Result<T>) -> Result<T> {
+pub(crate) fn txn<T>(store: &mut Store, f: impl FnOnce(&Transaction<'_>, &ColumnSealer) -> Result<T>) -> Result<T> {
     store.transaction_with(f)
 }
 
-fn secs(ms: u64) -> u64 {
+pub(crate) fn secs(ms: u64) -> u64 {
     ms / 1000
 }
 fn ms_of(d: core::time::Duration) -> u64 {
     d.as_millis() as u64
 }
-fn copy32(k: &SecretBytes<32>) -> SecretBytes<32> {
+pub(crate) fn copy32(k: &SecretBytes<32>) -> SecretBytes<32> {
     SecretBytes::from_array(*k.expose_secret())
 }
 fn dik_hash(dik_pub: &[u8]) -> [u8; 16] {
@@ -44,7 +44,7 @@ fn dik_hash(dik_pub: &[u8]) -> [u8; 16] {
     o.copy_from_slice(&h[..16]);
     o
 }
-fn arr<const N: usize>(v: &[u8], what: &'static str) -> Result<[u8; N]> {
+pub(crate) fn arr<const N: usize>(v: &[u8], what: &'static str) -> Result<[u8; N]> {
     v.try_into().map_err(|_| IdentityError::Corrupt(what))
 }
 
@@ -325,7 +325,7 @@ fn load_seed(store: &Store, invite_id: i64) -> Result<SecretBytes<32>> {
     Ok(store.sealer().open_array::<32>("invite", "seed_sealed", &(invite_id as u64).to_be_bytes(), &s)?)
 }
 
-fn build_bundle(account: &Account, kind: InviteKind, prekey_id: u32, prekey_created_s: u64, prekey_pub: &[u8; XWH_PUBLIC_KEY_LEN], min_work: u8) -> InviteBundle {
+pub(crate) fn build_bundle(account: &Account, kind: InviteKind, prekey_id: u32, prekey_created_s: u64, prekey_pub: &[u8; XWH_PUBLIC_KEY_LEN], min_work: u8) -> InviteBundle {
     InviteBundle {
         kind,
         account_id: account.account_id,
