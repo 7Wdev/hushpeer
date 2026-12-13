@@ -529,3 +529,27 @@ fn m4c_values_equal_the_python_reference() {
     assert_eq!(hex(&p[2000..]), "e69b1328128524330dee5ea7e432f1ff");
     assert_eq!(hex(&hash(&[&[0x02u8][..], &p[..]].concat())), "f7b61ed0cfbcf493ef2671cf5c0722af197b44187e8a4b2f4d699b947dc4e736");
 }
+
+/// `CounterAead::with_prefix` uses nonces `prefix ‖ u64_be(counter)` (M5a §7.2: `dir ‖
+/// 0x000000 ‖ ctr`), the same bytes an explicit-nonce seal with that nonce gives; `new` keeps
+/// the prefix `[0; 4]`.
+#[test]
+fn counter_aead_prefix_is_the_nonce_head() {
+    use hp_crypto::{aead_seal, CounterAead, SecretBytes};
+    for prefix in [[0u8; 4], [1, 0, 0, 0], [2, 0, 0, 0]] {
+        let mut a = if prefix == [0; 4] { CounterAead::new(SecretBytes::from_array([9; 32])) } else { CounterAead::with_prefix(SecretBytes::from_array([9; 32]), prefix) };
+        for ctr in 0u64..3 {
+            let mut buf = *b"device link";
+            let (c, tag) = a.seal(b"ad", &mut buf).unwrap();
+            assert_eq!(c, ctr);
+            let mut nonce = [0u8; 12];
+            nonce[..4].copy_from_slice(&prefix);
+            nonce[4..].copy_from_slice(&ctr.to_be_bytes());
+            let want = aead_seal(&SecretBytes::from_array([9; 32]), &nonce, b"ad", b"device link");
+            assert_eq!([&buf[..], &tag[..]].concat(), want);
+            let mut back = buf;
+            a.open(ctr, b"ad", &mut back, &tag).unwrap();
+            assert_eq!(&back, b"device link");
+        }
+    }
+}

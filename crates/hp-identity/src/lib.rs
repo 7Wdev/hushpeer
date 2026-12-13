@@ -7,6 +7,7 @@
 //! - [`aks`]: address key sets and rotation batching.
 //! - [`beacon`]: the account beacon, manifest object and reintroduction notice (M5a §6.3).
 //! - [`reintro`]: the live reintroduction handshake (M5a §6.3).
+//! - [`devlink`]: the device-link handshake, digits, sealed channel and resume (M5a §2, §7.2).
 //! - [`names`], [`safety`]: display names and the safety code.
 //! - [`account`]: everything above persisted through `hp-store`.
 
@@ -17,6 +18,7 @@ pub mod account;
 pub mod aks;
 pub mod backup;
 pub mod beacon;
+pub mod devlink;
 pub mod error;
 pub mod invite;
 pub mod keys;

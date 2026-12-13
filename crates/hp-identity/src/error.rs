@@ -40,6 +40,8 @@ pub enum IdentityError {
     /// A reintroduction message out of order, or one whose MAC or probe does not check (M5a
     /// §6.3); the handshake on that link is aborted with no answer.
     HandshakeFailed,
+    /// A device-link session ended (M5a §2.6), with the reason to send or show.
+    LinkAborted(hp_wire::devlink::AbortReason),
     /// Signing failed (ML-DSA rejection sampling gave up; retry).
     SigningFailed,
     Store(StoreError),
