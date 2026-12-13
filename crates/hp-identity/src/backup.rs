@@ -4,13 +4,13 @@
 //! restored from the phrase derives the same keys, looks up the recent weeks' tags and restores
 //! the blocklist (the other fields wait for M5).
 
-use hp_crypto::labels::{NET_RECOVERY_BACKUP, NET_RECOVERY_TAG};
+use hp_crypto::labels::{IDENTITY_BACKUP_PIECE, NET_RECOVERY_BACKUP, NET_RECOVERY_TAG};
 use hp_crypto::ratchet::{aead_open, aead_seal};
 use hp_crypto::{derive_key, keyed_hash, SecretBytes};
 use hp_store::sql::params;
 use hp_store::Store;
 use hp_wire::backup::{AccountBackupV2, BACKUP_V2_VERSION};
-use hp_wire::consts::{INVITE_BUNDLE_MAX, RECOVERY_LOOKBACK_WEEKS};
+use hp_wire::consts::{BACKUP_FULL_REPOST, BACKUP_PIECES_MAX, BACKUP_V2_MAX, INVITE_BUNDLE_MAX, KEY_ROTATION_BATCH, RECOVERY_LOOKBACK_WEEKS};
 use rand_core::CryptoRng;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -35,11 +35,37 @@ pub fn week_of(now_ms: u64) -> u32 {
 pub struct RecoveryKeys {
     backup_key: SecretBytes<32>,
     tag_key: SecretBytes<32>,
+    piece_key: SecretBytes<32>,
 }
 
 impl RecoveryKeys {
     pub fn derive(root_seed: &SecretBytes<32>) -> Self {
-        Self { backup_key: backup_key(root_seed), tag_key: derive_key(&NET_RECOVERY_TAG, root_seed.expose_secret()) }
+        Self {
+            backup_key: backup_key(root_seed),
+            tag_key: derive_key(&NET_RECOVERY_TAG, root_seed.expose_secret()),
+            piece_key: derive_key(&IDENTITY_BACKUP_PIECE, root_seed.expose_secret()),
+        }
+    }
+
+    /// `piece_tag(week, i) = keyed_hash(derive_key(IDENTITY_BACKUP_PIECE, root_seed), week_be4 ‖
+    /// u8(i))[..8]` (M5a §6.1). Another label from the version 1 recovery tag, so the two never
+    /// collide.
+    pub fn piece_tag(&self, week: u32, index: u8) -> [u8; 8] {
+        let mut m = [0u8; 5];
+        m[..4].copy_from_slice(&week.to_be_bytes());
+        m[4] = index;
+        let h = keyed_hash(&self.piece_key, &m);
+        let mut t = [0u8; 8];
+        t.copy_from_slice(&h[..8]);
+        t
+    }
+
+    /// The tags of a week's `count` pieces, piece 0 first (a weekly retag's `piece_tags`).
+    pub fn piece_tags(&self, week: u32, count: usize) -> Result<Vec<[u8; 8]>> {
+        if count == 0 || count > BACKUP_PIECES_MAX {
+            return Err(IdentityError::InvalidInput("backup piece count"));
+        }
+        Ok((0..count).map(|i| self.piece_tag(week, i as u8)).collect())
     }
 
     /// `recovery_tag(w)`: the first 8 bytes of `keyed_hash(tag_key, w_be4)`, with `tag_key` from
@@ -157,6 +183,71 @@ impl V2Restore {
     pub fn best(&self) -> Option<&AccountBackupV2> {
         self.best.as_ref()
     }
+}
+
+/// Drops the least recently active contacts until the padded blob fits `BACKUP_V2_MAX`, and counts
+/// them in `left_out` (M5a §6.2). `b.contacts` must be ordered newest-active first. Returns how
+/// many were dropped; an error if even no contacts do not fit.
+pub fn fit_v2(b: &mut AccountBackupV2) -> Result<usize> {
+    let mut dropped = 0usize;
+    while b.padded_len() > BACKUP_V2_MAX {
+        if b.contacts.pop().is_none() {
+            return Err(IdentityError::InvalidInput("backup too large without contacts"));
+        }
+        dropped += 1;
+    }
+    let add = u32::try_from(dropped).map_err(|_| IdentityError::InvalidInput("left out"))?;
+    b.left_out = b.left_out.checked_add(add).ok_or(IdentityError::InvalidInput("left out"))?;
+    Ok(dropped)
+}
+
+/// The last post to the mailboxes (`backup_state`, M5a §7.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastPost {
+    /// When the last full post was made.
+    pub full_ms: u64,
+    /// The week whose tags the pieces are under now (the full post's, or the last retag's).
+    pub week: u32,
+}
+
+/// What the posting device does now (M5a §6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostAction {
+    /// Post the backup in full, under this week's piece tags.
+    Full,
+    /// Send each mailbox `MailboxBackupRetag { from_week, to_week, .. }`.
+    Retag { from_week: u32, to_week: u32 },
+    /// The contents changed, but a full post was made less than `KEY_ROTATION_BATCH` ago: post
+    /// when that has passed.
+    Wait { until_ms: u64 },
+    Nothing,
+}
+
+/// The posting rule of §6.1: a full post when the contents changed (at most one per
+/// `KEY_ROTATION_BATCH`), when none was ever made, or `BACKUP_FULL_REPOST` after the last full
+/// post; otherwise a retag when the week moved on; otherwise nothing.
+pub fn post_action(last: Option<LastPost>, changed: bool, now_ms: u64) -> PostAction {
+    let Some(last) = last else { return PostAction::Full };
+    let since = now_ms.saturating_sub(last.full_ms);
+    if changed {
+        let batch = KEY_ROTATION_BATCH.as_millis() as u64;
+        return if since >= batch { PostAction::Full } else { PostAction::Wait { until_ms: last.full_ms + batch } };
+    }
+    if since >= BACKUP_FULL_REPOST.as_millis() as u64 {
+        return PostAction::Full;
+    }
+    let week = week_of(now_ms);
+    if week > last.week {
+        return PostAction::Retag { from_week: last.week, to_week: week };
+    }
+    PostAction::Nothing
+}
+
+/// A version 1 anchor copy adds its blocks to a version 2 restore only when it is from a later
+/// week than the chosen blob's `made_week` (M5a §6.1, §6.3); blocks are only added by it, never
+/// removed. With no version 2 blob, the version 1 copy is the restore, as in M4.
+pub fn v1_adds_blocks(v1_week: u32, chosen_made_week: Option<u32>) -> bool {
+    chosen_made_week.is_none_or(|w| v1_week > w)
 }
 
 /// The backup's contents. `own_aks` is secret: equality (not constant-time) exists for tests only
