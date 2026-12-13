@@ -129,6 +129,13 @@ pub fn object_tag(object_key: &SecretKey32, index: u8) -> [u8; 8] {
     t
 }
 
+/// Whether a beacon's or a notice's `manifest_version` is worth a fetch: only one above the
+/// stored manifest's. A lower or equal one is ignored, so a stale beacon or a replayed notice
+/// cannot roll a contact back; [`check_object`] refuses such an object again on its own version.
+pub fn newer_than_stored(claimed: u64, stored: Option<u64>) -> bool {
+    stored.is_none_or(|s| claimed > s)
+}
+
 /// An object that passed every check: the manifest (with its exact bytes, to store) and one
 /// verified prekey record per device, in manifest order.
 #[derive(Debug)]

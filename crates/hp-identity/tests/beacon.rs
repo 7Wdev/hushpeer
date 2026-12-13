@@ -178,3 +178,60 @@ fn a_notice_opens_for_its_pair_only() {
     // a fresh nonce each time
     assert_ne!(seal_notice(&plain, &secret, &r_id, &c_id, &mut rng).unwrap().nonce, n.nonce);
 }
+
+/// The same account's object at a newer manifest version (the stored one is `old`).
+fn newer_object(n: &mut Node, old: &ManifestObject) -> ManifestObject {
+    let keys = n.account.aik(&n.store, &mut n.vault, &mut hp_platform::NoAuth).unwrap();
+    let bytes = hp_identity::manifest::build_manifest(&keys.aik, old.manifest.devices.clone(), vec![], old.manifest.version, NOW_S, &mut n.rng).unwrap();
+    let manifest = hp_wire::Manifest::decode(&bytes).unwrap();
+    assert!(manifest.version > old.manifest.version);
+    ManifestObject { manifest, prekeys: old.prekeys.clone() }
+}
+
+#[test]
+fn a_lower_or_equal_version_from_a_beacon_a_notice_or_an_offer_never_rolls_back() {
+    let mut n = Node::new("beacon-rollback", 7);
+    let mut rng = TestRng::seeded(7);
+    let id = n.account.account_id;
+    let old = object_of(&n);
+    let new = newer_object(&mut n, &old);
+    let (v_old, v_new) = (old.manifest.version, new.manifest.version);
+    let old_sealed = seal_object(&old, &id, &mut rng).unwrap();
+    let new_sealed = seal_object(&new, &id, &mut rng).unwrap();
+    // a contact holds v_new; an old object would be a rollback
+    let stored = Some(v_new);
+    let addr = SecretKey32::from_bytes([7; 32]);
+    let e = beacon_epoch(NOW_S);
+
+    // a stale beacon (replayed from an earlier epoch's value, or simply old): equal or lower
+    for claimed in [v_old, v_new] {
+        let b = AccountBeacon { manifest_version: claimed, object: copy_ref(&old_sealed.object), anchors: vec![] };
+        let o = open_beacon(&seal_beacon(&b, &addr, e, &mut rng).unwrap(), &addr, e).unwrap();
+        assert!(!newer_than_stored(o.manifest_version, stored), "no fetch for {claimed}");
+    }
+    // a replayed notice
+    let secret = SecretKey32::from_bytes([3; 32]);
+    let plain = ReintroNoticePlain { manifest_version: v_old, object: copy_ref(&old_sealed.object), anchors: vec![] };
+    let notice = seal_notice(&plain, &secret, &id, &[2; 32], &mut rng).unwrap();
+    let o = open_notice(&notice, &secret, &id, &[2; 32]).unwrap();
+    assert!(!newer_than_stored(o.manifest_version, stored));
+    // a beacon or notice that lies (claims v_new + 1 but points at the old object): the fetch
+    // happens, and the object's own version is refused
+    assert!(newer_than_stored(v_new + 1, stored));
+    let old_bytes = old_sealed.sealed.encode().unwrap();
+    assert!(matches!(check_object(&old_bytes, &old_sealed.object, &id, stored, NOW_S), Err(IdentityError::StaleVersion { stored: s }) if s == v_new));
+    // an Offer carries only the ObjectRef: the check after the fetch is what refuses it, also
+    // at the same version
+    use hp_identity::reintro::{link_binding, PairKey, Reintroducer, Responder};
+    let lb = link_binding(&[9; 32]);
+    let (mut r, (t, hello)) = Reintroducer::start(&secret, lb, &mut rng).unwrap();
+    let (_, mut c, (t, proof)) = Responder::on_hello(&[PairKey::new(&secret)], lb, t, &hello, &mut rng).unwrap();
+    let (t, offer) = r.on_proof(t, &proof, &old_sealed.object).unwrap();
+    let offered = c.on_offer(t, &offer).unwrap();
+    assert!(matches!(check_object(&old_bytes, &offered, &id, stored, NOW_S), Err(IdentityError::StaleVersion { .. })));
+    let new_bytes = new_sealed.sealed.encode().unwrap();
+    assert!(matches!(check_object(&new_bytes, &new_sealed.object, &id, stored, NOW_S), Err(IdentityError::StaleVersion { .. })));
+    // and the newer object is accepted by a contact that holds the older one, or nothing
+    assert!(newer_than_stored(v_new, Some(v_old)) && newer_than_stored(v_old, None));
+    assert_eq!(check_object(&new_bytes, &new_sealed.object, &id, Some(v_old), NOW_S).unwrap().manifest.version, v_new);
+}
