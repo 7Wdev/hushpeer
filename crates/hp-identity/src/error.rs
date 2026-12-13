@@ -42,6 +42,9 @@ pub enum IdentityError {
     HandshakeFailed,
     /// A device-link session ended (M5a §2.6), with the reason to send or show.
     LinkAborted(hp_wire::devlink::AbortReason),
+    /// A sync op refused (M5a §4.2): from a device not in the current own manifest, not made by
+    /// the device that sent it, or with a counter out of range. It is dropped.
+    SyncRefused,
     /// Signing failed (ML-DSA rejection sampling gave up; retry).
     SigningFailed,
     Store(StoreError),

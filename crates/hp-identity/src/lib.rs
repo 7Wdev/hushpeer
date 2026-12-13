@@ -9,6 +9,7 @@
 //! - [`reintro`]: the live reintroduction handshake (M5a §6.3).
 //! - [`devlink`]: the device-link handshake, digits, sealed channel and resume (M5a §2, §7.2).
 //! - [`devstate`]: the account-state stream's order, padding and `End` check (M5a §2.5, §7.3).
+//! - [`sync`]: own-device sync rules: clock, sender, last writer wins, block against unblock (M5a §4.2).
 //! - [`names`], [`safety`]: display names and the safety code.
 //! - [`account`]: everything above persisted through `hp-store`.
 
@@ -30,6 +31,7 @@ pub mod names;
 pub mod prekey;
 pub mod reintro;
 pub mod safety;
+pub mod sync;
 
 pub use account::{Account, IdentityEvent, OpenedSetup, RequestOutcome, SetupKeys, SetupOpener};
 pub use error::{IdentityError, Result};
