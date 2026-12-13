@@ -6,6 +6,7 @@
 //! - [`lanes`]: tokens, access word, lanes, eviction, flood detection (pure, `now_ms`).
 //! - [`aks`]: address key sets and rotation batching.
 //! - [`beacon`]: the account beacon, manifest object and reintroduction notice (M5a §6.3).
+//! - [`reintro`]: the live reintroduction handshake (M5a §6.3).
 //! - [`names`], [`safety`]: display names and the safety code.
 //! - [`account`]: everything above persisted through `hp-store`.
 
@@ -23,6 +24,7 @@ pub mod lanes;
 pub mod manifest;
 pub mod names;
 pub mod prekey;
+pub mod reintro;
 pub mod safety;
 
 pub use account::{Account, IdentityEvent, OpenedSetup, RequestOutcome, SetupKeys, SetupOpener};
