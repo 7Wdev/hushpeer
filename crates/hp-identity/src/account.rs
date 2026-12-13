@@ -9,7 +9,7 @@ use hp_store::sql::{params, OptionalExtension, Transaction};
 use hp_store::{open_value, seal_value, ColumnSealer, Store};
 use hp_wire::consts::{
     DEVICE_ID_LEN, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
-    REUSABLE_PREKEY_ROTATION, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
+    REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
 use rand_core::CryptoRng;
@@ -1257,6 +1257,301 @@ pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, d
     store.note_key_deletion();
     store.checkpoint(now_ms)?;
     Ok(Revocation { manifest, aks: new.set, notify, mailbox_asks, revoked_invites, replaced_links })
+}
+
+// ------------------------------------------------------------------------------ restore, v2
+
+/// What a version 2 restore leaves to do (M5a §6.3 steps 3 to 6), after its one transaction.
+pub struct RestoredV2 {
+    /// The new manifest, its version above `manifest_floor`: it goes in the manifest object.
+    pub manifest: Vec<u8>,
+    /// The backup's own set version `v`: listened on, and its beacon published, through
+    /// `old_listen_until_epoch` (`RESTORE_BEACON_HOLD`). No presence is published under it.
+    pub old_aks_version: u64,
+    pub old_listen_until_epoch: u64,
+    /// The new own set `v + 1`, with a new `beacon_seed`: sent in each session as it forms.
+    pub aks: AddressKeySet,
+    /// Each contact with its device ids, in backup order (most active first), for the pull and
+    /// the race. *Provisional, for orch:* the ids are not stored; the pull brings the manifests.
+    pub contacts: Vec<([u8; 32], Vec<[u8; DEVICE_ID_LEN]>)>,
+    /// A `MailboxAsk` with a new key for each asked or active mailbox (as §3.2 step 3).
+    pub mailbox_asks: Vec<([u8; 32], hp_wire::sync::MailboxAsk)>,
+    /// Contacts the backup left out because they did not fit.
+    pub left_out: u32,
+}
+
+fn user_text(t: &hp_wire::devrecord::UserText, what: &'static str) -> Result<String> {
+    String::from_utf8(t.0.clone()).map_err(|_| IdentityError::Corrupt(what))
+}
+
+fn new_key32(rng: &mut dyn CryptoRng) -> hp_wire::SecretKey32 {
+    let mut b = [0u8; 32];
+    rng.fill_bytes(&mut b);
+    let k = hp_wire::SecretKey32::from_bytes(b);
+    b.zeroize();
+    k
+}
+
+/// Applies the first version 2 backup blob that opened (M5a §6.3) to a store just made by
+/// [`Account::restore`]: blocklist, own address key set `v` (kept for listening) and a new set
+/// `v + 1`, mailbox assignments with new keys, contacts with their address key sets and
+/// `reintro_secret`, reusable invites with their prekeys (bundles re-sealed for this device),
+/// settings, and a manifest above `manifest_floor`. All in one transaction after the sealing.
+///
+/// *Provisional, for orch:* only a fresh store is accepted (no contact, no mailbox, own set 1
+/// only); a later blob with a greater `(seq, seq_device)` replacing this one whole (§6.1) is a
+/// separate step.
+pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, backup: &hp_wire::backup::AccountBackupV2, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<RestoredV2> {
+    if keys.account_id != account.account_id {
+        return Err(IdentityError::WrongAccountId);
+    }
+    let fresh: (i64, i64, i64) = store.conn().query_row(
+        "SELECT (SELECT count(*) FROM contact), (SELECT count(*) FROM mailbox_own), (SELECT coalesce(max(aks_version), 0) FROM address_key_set WHERE account_id = ?1)",
+        [&account.account_id[..]],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if fresh != (0, 0, 1) {
+        return Err(IdentityError::InvalidInput("restore into a fresh store only"));
+    }
+    if !aks::check_own(&backup.own_aks) {
+        return Err(IdentityError::Corrupt("backup: own address key set"));
+    }
+    let v = backup.own_aks.set.aks_version;
+    let next_v = v.checked_add(1).ok_or(IdentityError::Corrupt("backup: address key set version"))?;
+
+    // the manifest, above the floor
+    let (cur, _) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
+    let manifest = build_manifest(&keys.aik, cur.devices.clone(), cur.revoked.clone(), cur.version.max(backup.manifest_floor), secs(now_ms), rng)?;
+    let version = Manifest::decode(&manifest)?.version;
+    let mhash = hash(&manifest);
+
+    // own sets: v kept for listening, v + 1 new (mailbox keys new, as in §3.2 step 3)
+    let epoch = aks::tag_epoch(now_ms);
+    let old_until = aks::tag_epoch(now_ms + ms_of(RESTORE_BEACON_HOLD));
+    let active = backup.mailboxes.iter().filter(|m| m.state == 2).count();
+    let new = aks::generate(next_v, epoch, backup.own_aks.set.intro_key.is_some(), active, rng);
+    let mut enc = backup.own_aks.encode()?;
+    let old_sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, v), &enc)?;
+    enc.zeroize();
+    let mut enc = new.encode()?;
+    let new_sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, next_v), &enc)?;
+    enc.zeroize();
+
+    // mailboxes
+    let mut mbox = Vec::with_capacity(backup.mailboxes.len());
+    let mut mailbox_asks = Vec::new();
+    let mut next_active = new.set.mbox_keys.iter();
+    let mut slots = [false; 5];
+    for m in &backup.mailboxes {
+        let seen = slots.get_mut(usize::from(m.slot)).ok_or(IdentityError::Corrupt("backup: mailbox slot"))?;
+        if core::mem::replace(seen, true) {
+            return Err(IdentityError::Corrupt("backup: mailbox slot twice"));
+        }
+        let key = match m.state {
+            2 => hp_wire::SecretKey32::from_bytes(*next_active.next().ok_or(IdentityError::Corrupt("mailbox keys"))?.expose_secret()),
+            1 => new_key32(rng),
+            _ => hp_wire::SecretKey32::from_bytes(*m.key.expose_secret()),
+        };
+        let sealed = store.sealer().seal(rng, "mailbox_own", "key_sealed", &[m.slot], key.expose_secret())?;
+        mbox.push((m.slot, m.account_id, sealed, m.state, m.listen_until_epoch));
+        if m.state != 3 {
+            mailbox_asks.push((m.account_id, hp_wire::sync::MailboxAsk { slot: m.slot, key, quota: MAILBOX_QUOTA_PER_OWNER }));
+        }
+    }
+
+    // contacts
+    struct C {
+        id: [u8; 32],
+        name: String,
+        nick: Option<String>,
+        verified: bool,
+        aks_v: u64,
+        aks_epoch: u64,
+        intro: bool,
+        aks: Vec<u8>,
+        reintro: Option<Vec<u8>>,
+    }
+    let mut contacts = Vec::with_capacity(backup.contacts.len());
+    let mut order = Vec::with_capacity(backup.contacts.len());
+    for c in &backup.contacts {
+        if c.account_id == account.account_id {
+            return Err(IdentityError::Corrupt("backup: own account as a contact"));
+        }
+        let name = normalize_name(&c.name.0);
+        let nick = if c.nickname.0.is_empty() { None } else { Some(normalize_name(&c.nickname.0)) };
+        let mut e = c.aks.encode()?;
+        let aks = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&c.account_id, c.aks.aks_version), &e)?;
+        e.zeroize();
+        let reintro = match &c.reintro_secret {
+            Some(k) => Some(store.sealer().seal(rng, "contact", "reintro_secret_sealed", &c.account_id, k.expose_secret())?),
+            None => None,
+        };
+        contacts.push(C {
+            id: c.account_id,
+            name,
+            nick,
+            verified: c.verified,
+            aks_v: c.aks.aks_version,
+            aks_epoch: c.aks.effective_epoch,
+            intro: c.aks.intro_key.is_some(),
+            aks,
+            reintro,
+        });
+        order.push((c.account_id, c.device_ids.clone()));
+    }
+
+    // reusable invites, re-sealed for this device
+    struct I {
+        kind: i64,
+        seed: Vec<u8>,
+        tag: [u8; 8],
+        access: Option<Vec<u8>>,
+        label: Option<String>,
+        created_ms: u64,
+        expiry_min: u32,
+        state: u8,
+        min_work: u8,
+        bundle: Vec<u8>,
+        prekeys: Vec<P>,
+    }
+    // prekey_id, created_s, pub, seed sealed, superseded_ms, delete_after_ms
+    type P = (u32, u64, [u8; XWH_PUBLIC_KEY_LEN], Vec<u8>, Option<u64>, Option<u64>);
+    let first_id: i64 = store.conn().query_row("SELECT coalesce(max(invite_id), 0) + 1 FROM invite", [], |r| r.get(0))?;
+    let mut invites = Vec::new();
+    for row in backup.invites.iter().filter(|r| r.kind == 2) {
+        let id = first_id + invites.len() as i64;
+        let rk = (id as u64).to_be_bytes();
+        let seed = SecretBytes::<32>::from_array(*row.seed.expose_secret());
+        let sec = InviteSecrets::derive(&seed);
+        if sec.invite_tag != row.invite_tag {
+            return Err(IdentityError::Corrupt("backup: invite tag"));
+        }
+        let mut prekeys = Vec::new();
+        for pk in backup.invite_prekeys.iter().filter(|p| p.invite_tag == row.invite_tag) {
+            let pseed = SecretBytes::<32>::from_array(*pk.seed.expose_secret());
+            let pubk = *XwhSecretKey::from_seed(copy32(&pseed)).public_key().as_bytes();
+            let mut prk = rk.to_vec();
+            prk.extend_from_slice(&pk.prekey_id.to_be_bytes());
+            let sealed = store.sealer().seal(rng, "invite_prekey", "seed_sealed", &prk, pseed.expose_secret())?;
+            prekeys.push((pk.prekey_id, pk.created_s, pubk, sealed, pk.superseded_ms, pk.delete_after_ms));
+        }
+        let label = if row.label.0.is_empty() { None } else { Some(user_text(&row.label, "backup: invite label")?) };
+        let bundle = match prekeys.iter().max_by_key(|p| p.0) {
+            Some(newest) if row.state == 1 => {
+                let b = build_bundle(account, InviteKind::Reusable, newest.0, newest.1, &newest.2, row.min_work);
+                seal_bundle(&b, &sec.bundle_key, rng)?
+            }
+            _ => Vec::new(),
+        };
+        let seed_sealed = store.sealer().seal(rng, "invite", "seed_sealed", &rk, seed.expose_secret())?;
+        let access = match &row.access_key {
+            Some(k) => Some(store.sealer().seal(rng, "invite", "access_key_sealed", &rk, k.expose_secret())?),
+            None => None,
+        };
+        invites.push(I {
+            kind: 2,
+            seed: seed_sealed,
+            tag: row.invite_tag,
+            access,
+            label,
+            created_ms: row.created_ms,
+            expiry_min: row.expiry_min,
+            state: row.state,
+            min_work: row.min_work,
+            bundle,
+            prekeys,
+        });
+    }
+
+    // settings
+    let mut settings: Vec<(&'static str, Vec<u8>)> = Vec::new();
+    for st in &backup.settings {
+        settings.push(match st {
+            hp_wire::devrecord::Setting::ReadReceipts(b) => ("read_receipts", vec![u8::from(*b)]),
+            hp_wire::devrecord::Setting::LinkPreviews(b) => ("link_previews", vec![u8::from(*b)]),
+            hp_wire::devrecord::Setting::DisappearDefault(s) => ("disappear_default", s.to_be_bytes().to_vec()),
+            hp_wire::devrecord::Setting::DisplayName(n) => ("display_name", user_text(n, "backup: display name")?.into_bytes()),
+        });
+    }
+
+    txn(store, |tx, _| {
+        tx.execute(
+            "UPDATE manifest SET version = ?1, bytes = ?2, hash = ?3, received_ms = ?4 WHERE account_id = ?5",
+            params![version as i64, manifest, &mhash[..], now_ms as i64, &account.account_id[..]],
+        )?;
+        tx.execute(
+            "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
+            [version as i64],
+        )?;
+        // the set made by `Account::restore` was never sent: the backup's replaces it
+        tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account.account_id[..]])?;
+        tx.execute(
+            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &account.account_id[..],
+                v as i64,
+                backup.own_aks.set.effective_epoch as i64,
+                old_until as i64,
+                i64::from(backup.own_aks.set.intro_key.is_some()),
+                old_sealed,
+                now_ms as i64
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![&account.account_id[..], next_v as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), new_sealed, now_ms as i64],
+        )?;
+        tx.execute("UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1", [now_ms as i64])?;
+        for (slot, acc, sealed, state, until) in &mbox {
+            tx.execute(
+                "INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms, listen_until_epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![slot, &acc[..], sealed, state, now_ms as i64, until.map(|e| e as i64)],
+            )?;
+        }
+        for b in &backup.blocks {
+            tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&b.account_id[..], b.blocked_ms as i64, b.source])?;
+        }
+        for c in &contacts {
+            let n = tx.execute(
+                "INSERT INTO contact (account_id, display_name, name_skeleton, nickname, nickname_skeleton, verified, added_ms, reintro_secret_sealed) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (account_id) DO NOTHING",
+                params![&c.id[..], c.name, skeleton(&c.name), c.nick, c.nick.as_deref().map(skeleton), i64::from(c.verified), now_ms as i64, c.reintro],
+            )?;
+            if n == 0 {
+                return Err(IdentityError::Corrupt("backup: contact twice"));
+            }
+            tx.execute(
+                "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![&c.id[..], c.aks_v as i64, c.aks_epoch as i64, i64::from(c.intro), c.aks, now_ms as i64],
+            )?;
+        }
+        for (i, inv) in invites.iter().enumerate() {
+            let id = first_id + i as i64;
+            tx.execute(
+                "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![id, inv.kind, inv.seed, &inv.tag[..], inv.access, inv.label, inv.created_ms as i64, inv.expiry_min, inv.state, inv.min_work, inv.bundle],
+            )?;
+            for (pid, created, pubk, sealed, sup, del) in &inv.prekeys {
+                tx.execute(
+                    "INSERT INTO invite_prekey (invite_id, prekey_id, created_s, pub, seed_sealed, superseded_ms, delete_after_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![id, pid, *created as i64, &pubk[..], sealed, sup.map(|x| x as i64), del.map(|x| x as i64)],
+                )?;
+            }
+            if inv.state == 1 {
+                tx.execute(
+                    "INSERT INTO flood_state (invite_id, ring, ring_hour, protected, quiet_hours, min_work_prev, min_work_changed_ms) VALUES (?1, ?2, ?3, 0, 0, ?4, 0)",
+                    params![id, FloodState::new(now_ms).ring_bytes(), (now_ms / 3_600_000) as i64, inv.min_work],
+                )?;
+            }
+        }
+        for (k, val) in &settings {
+            tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, val])?;
+        }
+        Ok(())
+    })?;
+    store.checkpoint(now_ms)?;
+    Ok(RestoredV2 { manifest, old_aks_version: v, old_listen_until_epoch: old_until, aks: new.set, contacts: order, mailbox_asks, left_out: backup.left_out })
 }
 
 /// Same-name check of M1a §9.3: the contact (or own account) whose name or nickname has the same
