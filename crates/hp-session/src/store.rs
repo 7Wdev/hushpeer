@@ -420,7 +420,7 @@ pub fn load(store: &Store, dik: XWingSecretKey, spk_id: u32, spk: XwhSecretKey) 
         for row in rows {
             let (peer, id, sa, sd, body) = row?;
             let obj = ContentObject::decode(&body).map_err(|_| StoreError::Corrupt("message body"))?;
-            let node = Node { sent_ms: obj.sent_ms, parents: obj.parents, sender_account: arr(&sa, "sender_account_id")?, sender_device: arr(&sd, "sender_device_id")?, content: body };
+            let node = Node { sent_ms: obj.sent_ms, parents: obj.parents.clone(), sender_account: arr(&sa, "sender_account_id")?, sender_device: arr(&sd, "sender_device_id")?, content: body };
             d.restore_message(arr(&peer, "peer_account_id")?, arr(&id, "message_id")?, node);
         }
     }

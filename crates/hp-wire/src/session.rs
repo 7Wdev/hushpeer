@@ -2,6 +2,8 @@
 //! ratchet header and body plaintext (§5.7, C1), device message (§7.1), content object and
 //! content payloads (§9). Structure only; all cryptography is in `hp-session`.
 
+use zeroize::Zeroize;
+
 use crate::codec::{Reader, Writer};
 use crate::consts::{
     CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, OBJECT_FMT_V1, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, RATCHET_HEADER_LEN, SUITE_V2,
@@ -605,14 +607,32 @@ pub const PREVIEW_URL_MAX: usize = 2048;
 pub const PREVIEW_TITLE_MAX: usize = 200;
 pub const PREVIEW_DESC_MAX: usize = 500;
 
-/// Content object (§9.1).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Content object (§9.1). The payload is wiped on drop, because `SYNC`, `MAILBOX_ASK` and
+/// `MAILBOX_BACKUP` payloads carry keys (M5a §7.4), and `Debug` prints only its length.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ContentObject {
     pub ctype: u8,
     pub sent_ms: u64,
     /// 0..=4, distinct.
     pub parents: Vec<[u8; 8]>,
     pub payload: Vec<u8>,
+}
+
+impl Drop for ContentObject {
+    fn drop(&mut self) {
+        self.payload.zeroize();
+    }
+}
+
+impl core::fmt::Debug for ContentObject {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ContentObject")
+            .field("ctype", &self.ctype)
+            .field("sent_ms", &self.sent_ms)
+            .field("parents", &self.parents)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
 }
 
 impl ContentObject {

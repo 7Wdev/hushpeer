@@ -459,7 +459,8 @@ enum IdOp {
     Request(Vec<u8>, Option<u64>),
     Bundle(Vec<u8>),
     PeerAck([u8; 32]),
-    Control([u8; 32], u8, Vec<u8>),
+    /// A control payload; wiped on drop, because the M5a sync and mailbox types carry keys.
+    Control([u8; 32], u8, zeroize::Zeroizing<Vec<u8>>),
     /// M4 §6.3: a first request built off the engine thread (`EngineInput::FirstRequestBuilt`).
     RequestBuilt([u8; 32], u64, Option<Vec<u8>>),
 }
@@ -2879,7 +2880,7 @@ impl Live {
                         continue;
                     }
                     if obj.ctype >= ctype::MANIFEST {
-                        self.identity.push(IdOp::Control(conv, obj.ctype, obj.payload.clone()));
+                        self.identity.push(IdOp::Control(conv, obj.ctype, zeroize::Zeroizing::new(obj.payload.clone())));
                         continue;
                     }
                     if view::is_shown(obj.ctype) {

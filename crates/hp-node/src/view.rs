@@ -66,7 +66,7 @@ fn apply_edit(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], editor: &
         _ => return Ok(Some(false)),
     };
     // the previous body is not kept (HLD §6.5): the row holds the new text, same id and parents
-    let new = ContentObject { ctype: orig.ctype, sent_ms: orig.sent_ms, parents: orig.parents, payload };
+    let new = ContentObject { ctype: orig.ctype, sent_ms: orig.sent_ms, parents: orig.parents.clone(), payload };
     let Ok(bytes) = new.encode() else { return Ok(Some(false)) };
     tx.execute("UPDATE message SET body = ?1, edited = 1 WHERE conv_id = ?2 AND message_id = ?3", params![bytes, &conv[..], &target[..]])?;
     Ok(Some(true))

@@ -545,6 +545,9 @@ fn secrets_and_user_text_are_not_printed() {
         format!("{:?}", SyncOp { id: id(1), body: SyncBody::DeviceLabel { device_id: pat(1), label: UserText(b"Beatrice".to_vec()) } }),
         format!("{:?}", SyncOp { id: id(1), body: SyncBody::Setting(Setting::DisplayName(UserText(b"Beatrice".to_vec()))) }),
         format!("{:?}", AccountBackupV2 { contacts: vec![BackupContact { name: UserText(b"Beatrice".to_vec()), reintro_secret: Some(hot()), ..backup_contact(1, 0) }], ..backup() }),
+        // a content object carrying a key prints the payload's length only
+        format!("{:?}", ContentObject { ctype: ctype::MAILBOX_ASK, sent_ms: 1, parents: vec![], payload: MailboxAsk { slot: 0, key: hot(), quota: 1 }.encode().unwrap().to_vec() }),
+        format!("{:?}", ContentObject { ctype: ctype::TEXT, sent_ms: 1, parents: vec![], payload: b"Beatrice".to_vec() }),
     ];
     for (i, dbg) in items.iter().enumerate() {
         assert!(!dbg.contains(&secret[1..40]), "item {i} prints a secret");
