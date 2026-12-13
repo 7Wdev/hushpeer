@@ -553,3 +553,23 @@ fn counter_aead_prefix_is_the_nonce_head() {
         }
     }
 }
+
+#[test]
+fn stream_hash_is_the_hash_of_the_parts_joined() {
+    let data: Vec<u8> = (0..5000u32).map(|i| (i * 7 + 3) as u8).collect();
+    for cuts in [vec![], vec![0], vec![1, 64], vec![1023, 1024, 1025], vec![2000, 4999]] {
+        let mut h = hp_crypto::StreamHash::new();
+        let mut at = 0;
+        for c in cuts {
+            h.update(&data[at..c]);
+            at = c;
+        }
+        h.update(&data[at..]);
+        assert_eq!(h.finish(), hp_crypto::hash(&data));
+    }
+    let mut h = hp_crypto::StreamHash::new();
+    h.update(b"ab");
+    assert_eq!(h.finish(), hp_crypto::hash(b"ab"), "finish does not consume");
+    h.update(b"c");
+    assert_eq!(h.finish(), hp_crypto::hash(b"abc"));
+}

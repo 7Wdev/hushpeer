@@ -53,6 +53,32 @@ pub fn hash(data: &[u8]) -> [u8; 32] {
     *blake3::hash(data).as_bytes()
 }
 
+/// BLAKE3 hash over input given in parts; `finish` equals [`hash`] over the parts joined. For
+/// long streams (the device-link state stream's `End` hash) without holding them whole.
+#[derive(Default)]
+pub struct StreamHash(blake3::Hasher);
+
+impl core::fmt::Debug for StreamHash {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("StreamHash(..)")
+    }
+}
+
+impl StreamHash {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    /// The hash of everything so far; more parts may follow.
+    pub fn finish(&self) -> [u8; 32] {
+        *self.0.finalize().as_bytes()
+    }
+}
+
 /// Tag kinds of ALGORITHMS §1.
 #[derive(Clone, Copy, Debug)]
 pub enum TagKind<'a> {

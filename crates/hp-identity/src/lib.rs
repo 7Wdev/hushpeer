@@ -8,6 +8,7 @@
 //! - [`beacon`]: the account beacon, manifest object and reintroduction notice (M5a §6.3).
 //! - [`reintro`]: the live reintroduction handshake (M5a §6.3).
 //! - [`devlink`]: the device-link handshake, digits, sealed channel and resume (M5a §2, §7.2).
+//! - [`devstate`]: the account-state stream's order, padding and `End` check (M5a §2.5, §7.3).
 //! - [`names`], [`safety`]: display names and the safety code.
 //! - [`account`]: everything above persisted through `hp-store`.
 
@@ -19,6 +20,7 @@ pub mod aks;
 pub mod backup;
 pub mod beacon;
 pub mod devlink;
+pub mod devstate;
 pub mod error;
 pub mod invite;
 pub mod keys;
