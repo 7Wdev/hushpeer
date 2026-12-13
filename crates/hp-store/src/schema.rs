@@ -7,9 +7,9 @@ use crate::error::StoreError;
 use crate::Result;
 
 /// Migrations of the main database, in order; migration `i + 1` is `MAIN[i]`.
-const MAIN: &[&str] = &[include_str!("sql/main_v1.sql"), include_str!("sql/main_v2.sql"), include_str!("sql/main_v3.sql"), include_str!("sql/main_v4.sql"), include_str!("sql/main_v5.sql"), include_str!("sql/main_v6.sql"), include_str!("sql/main_v7.sql")];
+const MAIN: &[&str] = &[include_str!("sql/main_v1.sql"), include_str!("sql/main_v2.sql"), include_str!("sql/main_v3.sql"), include_str!("sql/main_v4.sql"), include_str!("sql/main_v5.sql"), include_str!("sql/main_v6.sql"), include_str!("sql/main_v7.sql"), include_str!("sql/main_v8.sql")];
 /// Migrations of the relay store.
-const RELAY: &[&str] = &[include_str!("sql/relay_v1.sql")];
+const RELAY: &[&str] = &[include_str!("sql/relay_v1.sql"), include_str!("sql/relay_v2.sql")];
 
 pub const MAIN_SCHEMA_VERSION: u32 = MAIN.len() as u32;
 pub const RELAY_SCHEMA_VERSION: u32 = RELAY.len() as u32;
@@ -127,7 +127,7 @@ mod tests {
         assert_eq!(version(&old).unwrap(), 6);
         // a fresh store at v7: 2 016 B and 3 457 B fit, the old sizes do not
         let mut c = Connection::open_in_memory().unwrap();
-        assert_eq!(migrate(&mut c, Db::Main).unwrap(), 7);
+        assert_eq!(migrate(&mut c, Db::Main).unwrap(), MAIN_SCHEMA_VERSION);
         let ins = |len: usize| {
             c.execute(
                 "INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms) VALUES (1, ?1, ?2, x'00', 'a', 5)",
@@ -164,5 +164,60 @@ mod tests {
         let mut empty = Connection::open_in_memory().unwrap();
         run(&mut empty, &MAIN[..(SUITE_V2_FROM - 1) as usize]).unwrap();
         assert_eq!(migrate(&mut empty, Db::Main).unwrap(), MAIN_SCHEMA_VERSION);
+    }
+
+    /// Migration 8 (M5a): a store at 7 with an own device and a contact migrates, keeps both rows
+    /// as they were (the new columns NULL), and every new table holds its CHECKs.
+    #[test]
+    fn migration_8_is_additive_and_checks_its_tables() {
+        let mut c = Connection::open_in_memory().unwrap();
+        assert_eq!(run(&mut c, &MAIN[..7]).unwrap(), 7);
+        c.execute("INSERT INTO device_self (id, device_id, dsk_seed_sealed, dik_seed_sealed, created_ms) VALUES (1, ?1, x'01', x'02', 3)", [&[5u8; 16][..]])
+            .unwrap();
+        c.execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'b', 'b', 4)", [&[6u8; 32][..]]).unwrap();
+        assert_eq!(migrate(&mut c, Db::Main).unwrap(), 8);
+        assert_eq!(version(&c).unwrap(), 8);
+        let (dev, label): (Vec<u8>, Option<String>) = c.query_row("SELECT device_id, label FROM device_self", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((dev, label), (vec![5u8; 16], None));
+        let (name, sealed): (String, Option<Vec<u8>>) =
+            c.query_row("SELECT display_name, reintro_secret_sealed FROM contact", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((name.as_str(), sealed), ("b", None));
+        let ok = |sql: &str| c.execute(sql, []).map(|_| ()).map_err(|e| format!("{sql}: {e}"));
+        // the CHECKs of the new tables
+        ok("INSERT INTO own_device (device_id, label) VALUES (zeroblob(16), 'phone')").unwrap();
+        assert!(ok("INSERT INTO own_device (device_id) VALUES (zeroblob(15))").is_err());
+        ok("INSERT INTO sync_clock (id, counter) VALUES (1, 0)").unwrap();
+        assert!(ok("INSERT INTO sync_clock (id, counter) VALUES (2, 0)").is_err());
+        ok("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, x'aa', 1, zeroblob(16))").unwrap();
+        assert!(ok("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, x'aa', 2, zeroblob(16))").is_err());
+        assert!(ok("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, x'bb', 1, zeroblob(8))").is_err());
+        ok("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (4, zeroblob(32), x'01', 1, 0)").unwrap();
+        assert!(ok("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (5, zeroblob(32), x'01', 1, 0)").is_err());
+        ok("INSERT INTO mailbox_duty (owner, key_sealed, slot, accepted_ms, last_owner_seen_ms, state) VALUES (zeroblob(32), x'01', 0, 0, 0, 1)").unwrap();
+        ok("INSERT INTO contact_presence (account_id, hours, meets, unmetered, ring_hour) VALUES (zeroblob(32), zeroblob(42), zeroblob(14), zeroblob(42), 0)").unwrap();
+        assert!(ok("INSERT INTO contact_presence (account_id, hours, meets, unmetered, ring_hour) VALUES (zeroblob(32), zeroblob(41), zeroblob(14), zeroblob(42), 0)").is_err());
+        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "backup_state"] {
+            let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "{t}");
+        }
+        // every new table carries `ver` (§7.1)
+        for t in ["own_device", "sync_clock", "sync_lww", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact"] {
+            let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "{t}");
+        }
+    }
+
+    /// Relay migration 2 (M5a): an item stored at 1 is kept, with no tag; buckets gain `ver`.
+    #[test]
+    fn relay_migration_2_keeps_items() {
+        let mut r = Connection::open_in_memory().unwrap();
+        assert_eq!(run(&mut r, &RELAY[..1]).unwrap(), 1);
+        r.execute("INSERT INTO bucket (bucket_id, kind, owner, quota, used) VALUES (1, 3, x'aa', 100, 0)", []).unwrap();
+        r.execute("INSERT INTO item (bucket_id, item_id, rank, arrival_ms, expires_ms, bytes) VALUES (1, zeroblob(16), 0, 1, 2, x'0102')", []).unwrap();
+        assert_eq!(migrate(&mut r, Db::Relay).unwrap(), 2);
+        let (bytes, tag): (Vec<u8>, Option<Vec<u8>>) = r.query_row("SELECT bytes, tag FROM item", [], |x| Ok((x.get(0)?, x.get(1)?))).unwrap();
+        assert_eq!((bytes, tag), (vec![1, 2], None));
+        let ver: i64 = r.query_row("SELECT ver FROM bucket", [], |x| x.get(0)).unwrap();
+        assert_eq!(ver, 1);
     }
 }

@@ -18,6 +18,8 @@ pub enum BucketKind {
     Mailbox = 3,
     /// Bundles carried for strangers (M2).
     Carried = 4,
+    /// A recovery backup held for one owner (M5a spec §6.1, §7.7; relay migration 2).
+    Recovery = 5,
 }
 
 /// What `put` does when a quota would be exceeded.
