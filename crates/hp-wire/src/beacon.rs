@@ -73,12 +73,18 @@ pub fn manifest_object_ad(account_id: &[u8; ACCOUNT_ID_LEN]) -> [u8; 2 + ACCOUNT
 // ------------------------------------------------------------------------------- object ref
 
 /// Where a manifest object is and how to open it. `object_key` is non-zero (it is random);
-/// `piece_count` is `1..=MANIFEST_OBJECT_PIECES_MAX`.
-#[derive(Debug)]
+/// `piece_count` is `1..=MANIFEST_OBJECT_PIECES_MAX`. `Debug` prints only the piece count: the
+/// hash names the object, which anchors hold under tags.
 pub struct ObjectRef {
     pub object_key: SecretKey32,
     pub object_hash: [u8; 32],
     pub piece_count: u8,
+}
+
+impl core::fmt::Debug for ObjectRef {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ObjectRef").field("piece_count", &self.piece_count).finish_non_exhaustive()
+    }
 }
 
 impl ObjectRef {

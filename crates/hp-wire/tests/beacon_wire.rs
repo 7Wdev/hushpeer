@@ -228,7 +228,7 @@ fn decoders_never_panic_on_noise() {
 #[test]
 fn debug_hides_the_object_key() {
     let s = format!("{:?}", beacon(1));
-    assert!(s.contains("redacted"));
+    assert!(s.contains("ObjectRef { piece_count"), "the key and hash are left out: {s}");
     assert!(!s.contains(&format!("{:?}", pat::<32>(0x31))));
 }
 

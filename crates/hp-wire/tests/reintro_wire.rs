@@ -105,3 +105,15 @@ fn rejections() {
     big.resize(REINTRO_MSG_MAX + 1, 0);
     assert!(ReintroMsg::decode(msg_type::ANSWER, &big).is_err());
 }
+
+#[test]
+fn debug_prints_no_nonce_probe_mac_or_hash() {
+    // a printed byte array would show as `[..]`
+    for (name, m, _) in all() {
+        let d = format!("{m:?}");
+        assert!(!d.contains('[') && d.len() < 40, "{name} prints bytes: {d}");
+    }
+    assert_eq!(format!("{:?}", ReintroMsg::Answer { mac_a: pat(1), setup: Some(Box::new(setup(SetupMode::Contact))) }), "ReintroAnswer { setup: true }");
+    assert_eq!(format!("{:?}", ReintroMsg::Answer { mac_a: pat(1), setup: None }), "ReintroAnswer { setup: false }");
+    assert_eq!(format!("{:?}", oref()), "ObjectRef { piece_count: 3, .. }");
+}

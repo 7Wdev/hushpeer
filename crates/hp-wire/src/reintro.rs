@@ -36,8 +36,8 @@ pub mod msg_type {
     pub const ANSWER: u8 = 0x04;
 }
 
-/// A message of channel `CHANNEL_REINTRO`.
-#[derive(Debug)]
+/// A message of channel `CHANNEL_REINTRO`. `Debug` prints only the type (and whether an
+/// `Answer` carries a setup): a nonce, probe or MAC in a log could link a handshake.
 pub enum ReintroMsg {
     /// R → C: `nonce_R ‖ probe`.
     Hello { nonce_r: [u8; REINTRO_NONCE_LEN], probe: [u8; REINTRO_PROBE_LEN] },
@@ -47,6 +47,17 @@ pub enum ReintroMsg {
     Offer { mac_r: [u8; 32], object: ObjectRef },
     /// C → R: `mac_A ‖ setup_len ‖ setup`; `None` means C already has a session.
     Answer { mac_a: [u8; 32], setup: Option<Box<SetupMessage>> },
+}
+
+impl core::fmt::Debug for ReintroMsg {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Hello { .. } => f.write_str("ReintroHello"),
+            Self::Proof { .. } => f.write_str("ReintroProof"),
+            Self::Offer { .. } => f.write_str("ReintroOffer"),
+            Self::Answer { setup, .. } => f.debug_struct("ReintroAnswer").field("setup", &setup.is_some()).finish(),
+        }
+    }
 }
 
 impl ReintroMsg {
