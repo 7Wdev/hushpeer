@@ -8,7 +8,7 @@ use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::{params, OptionalExtension, Transaction};
 use hp_store::{open_value, seal_value, ColumnSealer, Store};
 use hp_wire::consts::{
-    DEVICE_ID_LEN, INVITE_LIFETIME, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
+    DEVICE_ID_LEN, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
     REUSABLE_PREKEY_ROTATION, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
@@ -1111,6 +1111,152 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
         Ok(())
     })?;
     Ok(Some(Rotation { aks: new.set, notify }))
+}
+
+// ------------------------------------------------------------------------------------ revocation
+
+/// A reusable link that a revocation revoked (M5a §3.2 step 4, Q4 "Replace them"): the user
+/// re-shares a new one, made with [`create_invite`] (an access word has to be given again, since
+/// only the key derived from it is stored).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedLink {
+    pub invite_id: i64,
+    pub label: Option<String>,
+    pub expiry_min: u32,
+    pub had_access_word: bool,
+}
+
+/// What a revocation leaves to send (M5a §3.2 step 6), after its one transaction committed.
+pub struct Revocation {
+    /// The new manifest: to every contact and every remaining own device.
+    pub manifest: Vec<u8>,
+    /// The new public address key set: the notice (M1a §8.4) goes to each of `notify`.
+    pub aks: AddressKeySet,
+    /// Contacts that get the notice (not provisional, not blocked), by `account_id`.
+    pub notify: Vec<[u8; 32]>,
+    /// For each mailbox (asked or active), its contact account and the `MailboxAsk` with the new
+    /// key, for every device of that contact.
+    pub mailbox_asks: Vec<([u8; 32], hp_wire::sync::MailboxAsk)>,
+    /// Single-use links revoked.
+    pub revoked_invites: Vec<i64>,
+    /// Reusable links revoked, to be replaced by the user.
+    pub replaced_links: Vec<ReplacedLink>,
+}
+
+/// Revokes another own device (M5a §3.2) in one transaction: the manifest without it, an address
+/// key set rotated at once with new keys for every mailbox, every open invite revoked, and the
+/// device's sessions, skipped keys and prekey record deleted. The caller sends what it returns.
+///
+/// `keys` is the AIK, unlocked with the command's own passphrase (§3.2 step 1, §3.5). Revoking
+/// this device itself is the "leave" path of §3.4 (crypto-erase), not this function.
+///
+/// *Provisional, for orch:* the new set's `mbox_keys` are the keys of the active (`state` 2)
+/// mailboxes in slot order; asked mailboxes (`state` 1) get a new key too and are asked again,
+/// their key going into the set only after `accept` (§5.2).
+pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, device_id: &[u8; DEVICE_ID_LEN], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Revocation> {
+    if device_id == &account.device.device_id {
+        return Err(IdentityError::InvalidInput("revoking this device is the leave path"));
+    }
+    if keys.account_id != account.account_id {
+        return Err(IdentityError::WrongAccountId);
+    }
+    let (cur, _) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
+    if !cur.devices.iter().any(|d| &d.device_id == device_id) {
+        return Err(IdentityError::InvalidInput("not a device of this account"));
+    }
+    // step 2: the manifest (TooManyRevoked at the 33rd)
+    let manifest = crate::manifest::revoke_device(&keys.aik, &cur, device_id, secs(now_ms), rng)?;
+    let version = Manifest::decode(&manifest)?.version;
+    let mhash = hash(&manifest);
+
+    // step 3: the address key set, rotated at once, with new keys for every mailbox
+    let rows: Vec<(u8, Vec<u8>, u8)> = {
+        let mut st = store.conn().prepare("SELECT slot, account_id, state FROM mailbox_own WHERE state IN (1, 2) ORDER BY slot")?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let active = rows.iter().filter(|r| r.2 == 2).count();
+    let epoch = aks::tag_epoch(now_ms);
+    let old = own_aks(store, account)?;
+    let new = aks::generate(old.aks_version + 1, epoch, old.intro_key.is_some(), active, rng);
+    let mut enc = new.encode()?;
+    let aks_sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, new.set.aks_version), &enc)?;
+    enc.zeroize();
+    let mut mailbox_asks = Vec::with_capacity(rows.len());
+    let mut mbox_seals = Vec::with_capacity(rows.len());
+    let mut next_active = new.set.mbox_keys.iter();
+    for (slot, acc, state) in &rows {
+        let key = if *state == 2 {
+            hp_wire::SecretKey32::from_bytes(*next_active.next().ok_or(IdentityError::Corrupt("mailbox keys"))?.expose_secret())
+        } else {
+            let mut b = [0u8; 32];
+            rng.fill_bytes(&mut b);
+            let k = hp_wire::SecretKey32::from_bytes(b);
+            b.zeroize();
+            k
+        };
+        mbox_seals.push((*slot, store.sealer().seal(rng, "mailbox_own", "key_sealed", &[*slot], key.expose_secret())?));
+        mailbox_asks.push((arr::<32>(acc, "account_id")?, hp_wire::sync::MailboxAsk { slot: *slot, key, quota: MAILBOX_QUOTA_PER_OWNER }));
+    }
+    let notify: Vec<[u8; 32]> = {
+        let mut s = store.conn().prepare("SELECT account_id FROM contact WHERE provisional = 0 AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY account_id")?;
+        let it = s.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let v: Vec<Vec<u8>> = it.collect::<core::result::Result<_, _>>()?;
+        v.iter().map(|b| arr(b, "account_id")).collect::<Result<_>>()?
+    };
+
+    // step 4: invites (Q4: reusable links are replaced, so every open link is revoked)
+    let open: Vec<(i64, i64, Option<String>, i64, bool)> = {
+        let mut st = store.conn().prepare("SELECT invite_id, kind, label, expiry_min, access_key_sealed IS NOT NULL FROM invite WHERE state = 1 ORDER BY invite_id")?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut revoked_invites = Vec::new();
+    let mut replaced_links = Vec::new();
+    for (id, kind, label, expiry, word) in &open {
+        if *kind == 1 {
+            revoked_invites.push(*id);
+        } else {
+            let expiry_min = u32::try_from(*expiry).map_err(|_| IdentityError::Corrupt("invite expiry"))?;
+            replaced_links.push(ReplacedLink { invite_id: *id, label: label.clone(), expiry_min, had_access_word: *word });
+        }
+    }
+
+    // steps 2 to 5 in one transaction
+    txn(store, |tx, _| {
+        tx.execute(
+            "UPDATE manifest SET version = ?1, bytes = ?2, hash = ?3, received_ms = ?4 WHERE account_id = ?5",
+            params![version as i64, manifest, &mhash[..], now_ms as i64, &account.account_id[..]],
+        )?;
+        tx.execute(
+            "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
+            [version as i64],
+        )?;
+        tx.execute(
+            "UPDATE address_key_set SET listen_until_epoch = ?1 WHERE account_id = ?2 AND aks_version = ?3",
+            params![aks::listen_until(epoch) as i64, &account.account_id[..], old.aks_version as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![&account.account_id[..], new.set.aks_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), aks_sealed, now_ms as i64],
+        )?;
+        // the rotation of a pending block is folded in
+        tx.execute("UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1", [now_ms as i64])?;
+        for (slot, sealed) in &mbox_seals {
+            tx.execute("UPDATE mailbox_own SET key_sealed = ?1 WHERE slot = ?2", params![sealed, slot])?;
+        }
+        tx.execute("UPDATE mailbox_own SET asked_ms = ?1 WHERE state = 1", [now_ms as i64])?;
+        for (id, ..) in &open {
+            tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [id])?;
+            tx.execute("DELETE FROM request WHERE invite_id = ?1", [id])?;
+            tx.execute("UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE invite_id = ?1", [id])?;
+        }
+        delete_device_state(tx, &account.account_id, device_id)?;
+        Ok(())
+    })?;
+    store.note_key_deletion();
+    store.checkpoint(now_ms)?;
+    Ok(Revocation { manifest, aks: new.set, notify, mailbox_asks, revoked_invites, replaced_links })
 }
 
 /// Same-name check of M1a §9.3: the contact (or own account) whose name or nickname has the same

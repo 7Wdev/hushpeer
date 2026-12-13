@@ -1,0 +1,164 @@
+//! Device revocation (M5a §3.2): one transaction, then the sends.
+
+mod common;
+
+use common::*;
+use hp_crypto::test_rng::TestRng;
+use hp_identity::account::{self, InviteOptions, ReplacedLink};
+use hp_identity::manifest::{build_manifest, verify_manifest};
+use hp_identity::IdentityError;
+use hp_platform::NoAuth;
+use hp_store::sql::params;
+use hp_wire::{DeviceEntry, InviteKind};
+
+fn entry(seed: u64) -> DeviceEntry {
+    let mut r = TestRng::seeded(seed + 100);
+    let d = hp_identity::keys::DeviceKeys::generate(&mut r, &[]);
+    DeviceEntry { device_id: d.device_id, dsk_pub: Box::new(*d.dsk.verifying_key().as_bytes()), dik_pub: Box::new(*d.dik.public_key().as_bytes()), added_at: 1 }
+}
+
+/// A node whose manifest lists itself and `others`, with `revoked` already revoked.
+fn node_with(name: &str, seed: u64, others: &[DeviceEntry], revoked: Vec<[u8; 16]>) -> Node {
+    let mut a = Node::new(name, seed);
+    let keys = a.account.aik(&a.store, &mut a.vault, &mut NoAuth).unwrap();
+    let (cur, _) = account::load_manifest(&a.store, &a.account.account_id).unwrap().unwrap();
+    let mut devs = vec![a.account.device_entry(1)];
+    devs.extend(others.iter().cloned());
+    let m = build_manifest(&keys.aik, devs, revoked, cur.version, 1, &mut a.rng).unwrap();
+    account::accept_manifest(&mut a.store, &m, Some(&a.account.account_id), T0).unwrap();
+    a
+}
+
+fn count(n: &Node, sql: &str) -> i64 {
+    n.store.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn revocation_replaces_keys_links_and_sessions_in_one_go() {
+    let dev2 = entry(1);
+    let mut a = node_with("rv-a", 40, &[dev2.clone(), entry(2)], vec![]);
+    let me = a.account.account_id;
+    let keys = a.account.aik(&a.store, &mut a.vault, &mut NoAuth).unwrap();
+    // invites: one single-use, one reusable with an access word and a label
+    let (single, _) = account::create_invite(&mut a.store, &a.account, InviteKind::SingleUse, InviteOptions::default(), T0, &mut a.rng).unwrap();
+    let opts = InviteOptions { label: Some("club"), access_word: Some("otter"), expiry_min: 0 };
+    let (reusable, _) = account::create_invite(&mut a.store, &a.account, InviteKind::Reusable, opts, T0, &mut a.rng).unwrap();
+    // contacts: one plain, one blocked
+    let b = Node::new("rv-b", 41);
+    let c = Node::new("rv-c", 42);
+    let set_b = account::own_aks(&b.store, &b.account).unwrap();
+    let set_c = account::own_aks(&c.store, &c.account).unwrap();
+    account::add_contact(&mut a.store, &b.account.account_id, "b", &set_b, T0, &mut a.rng).unwrap();
+    account::add_contact(&mut a.store, &c.account.account_id, "c", &set_c, T0, &mut a.rng).unwrap();
+    account::block(&mut a.store, &c.account.account_id, 1, T0).unwrap();
+    // mailboxes: slots 0 and 3 active, 2 asked, 4 released
+    for (slot, state, who) in [(0u8, 2u8, [10u8; 32]), (2, 1, [12; 32]), (3, 2, [13; 32]), (4, 3, [14; 32])] {
+        a.store
+            .conn()
+            .execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, x'01', ?3, 5)", params![slot, &who[..], state])
+            .unwrap();
+    }
+    // the revoked device's prekey record, session and skipped key; another device's session stays
+    let sess = |n: &Node, sid: u8, dev: &[u8; 16]| {
+        n.store
+            .conn()
+            .execute(
+                "INSERT INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, updated_ms) VALUES (?1, ?2, ?3, ?4, 2, 1, x'00', 0)",
+                params![&[sid; 16][..], &[sid + 100; 16][..], &me[..], &dev[..]],
+            )
+            .unwrap();
+    };
+    sess(&a, 1, &dev2.device_id);
+    sess(&a, 2, &entry(2).device_id);
+    a.store.conn().execute("INSERT INTO skipped_key (session_id, chain, epoch, n, key_sealed, expires_ms) VALUES (?1, 1, 0, 0, x'00', 0)", [&[1u8; 16][..]]).unwrap();
+    a.store
+        .conn()
+        .execute("INSERT INTO prekey (account_id, device_id, spk_id, created_s, record) VALUES (?1, ?2, 1, 0, x'00')", params![&me[..], &dev2.device_id[..]])
+        .unwrap();
+    let old = account::own_aks(&a.store, &a.account).unwrap();
+    let (before, _) = account::load_manifest(&a.store, &me).unwrap().unwrap();
+
+    let now = T0 + 10_000_000;
+    let r = account::revoke_device(&mut a.store, &a.account, &keys, &dev2.device_id, now, &mut a.rng).unwrap();
+
+    // the manifest: without the device, the device in `revoked`, stored and marked unpublished
+    let m = verify_manifest(&r.manifest, Some(&me)).unwrap();
+    assert!(m.version > before.version);
+    assert_eq!(m.devices.len(), 2);
+    assert!(m.devices.iter().all(|d| d.device_id != dev2.device_id));
+    assert_eq!(m.revoked, vec![dev2.device_id]);
+    assert_eq!(account::load_manifest(&a.store, &me).unwrap().unwrap().1, r.manifest);
+    assert_eq!(count(&a, "SELECT version FROM manifest_publish_pending WHERE id = 1"), m.version as i64);
+    // the address key set: rotated at once, one mailbox key per active slot, the old set listened on
+    assert_eq!(r.aks.aks_version, old.aks_version + 1);
+    assert_eq!(account::own_aks(&a.store, &a.account).unwrap().aks_version, r.aks.aks_version);
+    assert_ne!(r.aks.tag_key.expose_secret(), old.tag_key.expose_secret());
+    assert_ne!(r.aks.addr_key.expose_secret(), old.addr_key.expose_secret());
+    assert_eq!(r.aks.mbox_keys.len(), 2);
+    let q = format!("SELECT count(*) FROM address_key_set WHERE aks_version = {} AND listen_until_epoch IS NOT NULL", old.aks_version);
+    assert_eq!(count(&a, &q), 1);
+    // the notice: contacts that are not blocked
+    assert_eq!(r.notify, vec![b.account.account_id]);
+    // mailboxes: every asked or active slot gets a new key and a new ask; released stays
+    let slots: Vec<u8> = r.mailbox_asks.iter().map(|(_, ask)| ask.slot).collect();
+    assert_eq!(slots, vec![0, 2, 3]);
+    assert_eq!(r.mailbox_asks[0].0, [10; 32]);
+    assert_eq!(r.mailbox_asks[0].1.key.expose_secret(), r.aks.mbox_keys[0].expose_secret());
+    assert_eq!(r.mailbox_asks[2].1.key.expose_secret(), r.aks.mbox_keys[1].expose_secret());
+    assert!(r.aks.mbox_keys.iter().all(|k| k.expose_secret() != r.mailbox_asks[1].1.key.expose_secret()));
+    for (_, ask) in &r.mailbox_asks {
+        let sealed: Vec<u8> = a.store.conn().query_row("SELECT key_sealed FROM mailbox_own WHERE slot = ?1", [ask.slot], |x| x.get(0)).unwrap();
+        let k = a.store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[ask.slot], &sealed).unwrap();
+        assert_eq!(k.expose_secret(), ask.key.expose_secret());
+        assert_eq!(ask.quota, hp_wire::consts::MAILBOX_QUOTA_PER_OWNER);
+    }
+    assert_eq!(count(&a, "SELECT count(*) FROM mailbox_own WHERE slot = 4 AND key_sealed = x'01'"), 1);
+    assert_eq!(count(&a, "SELECT asked_ms FROM mailbox_own WHERE slot = 2"), now as i64);
+    assert_eq!(count(&a, "SELECT asked_ms FROM mailbox_own WHERE slot = 0"), 5);
+    // invites: all open links revoked, reusable ones listed for replacing
+    assert_eq!(r.revoked_invites, vec![single]);
+    assert_eq!(r.replaced_links, vec![ReplacedLink { invite_id: reusable, label: Some("club".into()), expiry_min: 0, had_access_word: true }]);
+    assert_eq!(count(&a, "SELECT count(*) FROM invite WHERE state != 4"), 0);
+    assert_eq!(count(&a, "SELECT count(*) FROM invite_prekey"), 0);
+    assert_eq!(count(&a, "SELECT count(*) FROM invite WHERE length(seed_sealed) > 0 OR length(bundle_sealed) > 0 OR access_key_sealed IS NOT NULL"), 0);
+    // the device's sessions, skipped keys and prekey record are gone; the other device's stay
+    assert_eq!(count(&a, "SELECT count(*) FROM session"), 1);
+    assert_eq!(count(&a, "SELECT count(*) FROM skipped_key"), 0);
+    assert_eq!(count(&a, "SELECT count(*) FROM prekey"), 0);
+    // the revocation was the rotation: none follows within the batch
+    assert!(account::rotation_tick(&mut a.store, &a.account, now + 1, &mut a.rng).unwrap().is_none());
+}
+
+#[test]
+fn revocation_refuses_this_device_and_unknown_ones_and_changes_nothing() {
+    let dev2 = entry(3);
+    let mut a = node_with("rv-r", 43, &[dev2], vec![]);
+    let keys = a.account.aik(&a.store, &mut a.vault, &mut NoAuth).unwrap();
+    let (before, bytes) = account::load_manifest(&a.store, &a.account.account_id).unwrap().unwrap();
+    let own = a.account.device.device_id;
+    let e = account::revoke_device(&mut a.store, &a.account, &keys, &own, T0, &mut a.rng);
+    assert!(matches!(e, Err(IdentityError::InvalidInput(_))));
+    let e = account::revoke_device(&mut a.store, &a.account, &keys, &[0xEE; 16], T0, &mut a.rng);
+    assert!(matches!(e, Err(IdentityError::InvalidInput(_))));
+    // another account's AIK is refused
+    let mut b = Node::new("rv-r2", 44);
+    let other = b.account.aik(&b.store, &mut b.vault, &mut NoAuth).unwrap();
+    let e = account::revoke_device(&mut a.store, &a.account, &other, &entry(3).device_id, T0, &mut a.rng);
+    assert!(matches!(e, Err(IdentityError::WrongAccountId)));
+    let (after, after_bytes) = account::load_manifest(&a.store, &a.account.account_id).unwrap().unwrap();
+    assert_eq!((before.version, bytes), (after.version, after_bytes));
+    assert_eq!(count(&a, "SELECT count(*) FROM address_key_set"), 1);
+}
+
+#[test]
+fn the_33rd_revocation_fails_before_anything_changes() {
+    let dev2 = entry(4);
+    let full: Vec<[u8; 16]> = (0..32u8).map(|i| [i + 1; 16]).collect();
+    let mut a = node_with("rv-f", 45, std::slice::from_ref(&dev2), full);
+    let keys = a.account.aik(&a.store, &mut a.vault, &mut NoAuth).unwrap();
+    let (inv, _) = account::create_invite(&mut a.store, &a.account, InviteKind::SingleUse, InviteOptions::default(), T0, &mut a.rng).unwrap();
+    let e = account::revoke_device(&mut a.store, &a.account, &keys, &dev2.device_id, T0, &mut a.rng);
+    assert!(matches!(e, Err(IdentityError::TooManyRevoked)));
+    assert_eq!(count(&a, "SELECT count(*) FROM address_key_set"), 1);
+    assert_eq!(count(&a, &format!("SELECT state FROM invite WHERE invite_id = {inv}")), 1);
+}
