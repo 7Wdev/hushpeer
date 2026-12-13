@@ -5,6 +5,7 @@
 //! - [`invite`]: invite derivations, bundle, request work and postage.
 //! - [`lanes`]: tokens, access word, lanes, eviction, flood detection (pure, `now_ms`).
 //! - [`aks`]: address key sets and rotation batching.
+//! - [`beacon`]: the account beacon, manifest object and reintroduction notice (M5a §6.3).
 //! - [`names`], [`safety`]: display names and the safety code.
 //! - [`account`]: everything above persisted through `hp-store`.
 
@@ -14,6 +15,7 @@
 pub mod account;
 pub mod aks;
 pub mod backup;
+pub mod beacon;
 pub mod error;
 pub mod invite;
 pub mod keys;

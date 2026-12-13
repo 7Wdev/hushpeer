@@ -34,6 +34,12 @@ pub enum IdentityError {
     Corrupt(&'static str),
     /// No account in this store.
     NoAccount,
+    /// A sealed beacon, manifest object or notice did not open: another key, epoch, account or
+    /// pair, a hash that does not match its `ObjectRef`, or tampering (M5a §6.3).
+    NotOpened,
+    /// A reintroduction message out of order, or one whose MAC or probe does not check (M5a
+    /// §6.3); the handshake on that link is aborted with no answer.
+    HandshakeFailed,
     /// Signing failed (ML-DSA rejection sampling gave up; retry).
     SigningFailed,
     Store(StoreError),
