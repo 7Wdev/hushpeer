@@ -117,6 +117,19 @@ impl BlindingFactor {
         Self(h)
     }
 
+    /// The account beacon's blinding value (M5a §6.3): `h_raw = BLAKE3_derive(
+    /// "hushpeer/v1/identity/beacon-blind", addr_key ‖ BK_pub ‖ u64_be(epoch))`. It takes no
+    /// device id, because the beacon is one item per account.
+    pub fn derive_beacon(addr_key: &SecretBytes<32>, bk_pub: &Ed25519PublicKey, epoch: u64) -> Self {
+        let mut m = [0u8; 32 + 32 + 8];
+        m[..32].copy_from_slice(addr_key.expose_secret());
+        m[32..64].copy_from_slice(bk_pub.as_bytes());
+        m[64..].copy_from_slice(&epoch.to_be_bytes());
+        let h = crate::kdf::derive_key::<32>(&labels::IDENTITY_BEACON_BLIND, &m);
+        m.zeroize();
+        Self(h)
+    }
+
     /// A raw parameter, for test vectors only.
     #[cfg(any(test, feature = "test-vectors"))]
     pub fn from_raw(h: SecretBytes<32>) -> Self {
@@ -209,6 +222,16 @@ impl Ed25519SigningKey {
 
     pub fn sign(&self, msg: &[u8]) -> Ed25519Signature {
         Ed25519Signature(self.0.sign(msg).to_bytes())
+    }
+
+    /// The blinded key `(a', RH')` (spec §4.3), as presence blinds a device key: the account
+    /// beacon's per-epoch BEP-44 key (M5a §6.3). Its public key equals
+    /// `self.public_key().blind(h)`.
+    pub fn blind(&self, h: &BlindingFactor) -> BlindedSigningKey {
+        let mut seed = self.0.to_bytes();
+        let b = BlindedSigningKey::new(&seed, h);
+        seed.zeroize();
+        b
     }
 }
 

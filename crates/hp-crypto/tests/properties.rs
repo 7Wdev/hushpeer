@@ -115,6 +115,34 @@ fn blinding_identities() {
 }
 
 #[test]
+fn beacon_blinding_identities() {
+    // M5a §6.3: a plain Ed25519 key BK, blinded per epoch with addr_key and BK_pub
+    let mut rng = TestRng::seeded(3);
+    for i in 0..300u64 {
+        let bk = Ed25519SigningKey::from_seed(&SecretBytes::random(&mut rng));
+        let pk = bk.public_key();
+        let addr = SecretBytes::<32>::random(&mut rng);
+        let epoch = 80_000 + i;
+        let h = BlindingFactor::derive_beacon(&addr, &pk, epoch);
+        let bsk = bk.blind(&h);
+        let pk_blind = pk.blind(&h).unwrap();
+        assert_eq!(bsk.public_key(), pk_blind, "blind(BK_pub, h) == public(blind(BK, h))");
+        let msg = epoch.to_le_bytes();
+        let sig = bsk.sign(&msg);
+        pk_blind.verify_strict(&msg, &sig).unwrap();
+        assert!(pk.verify_strict(&msg, &sig).is_err(), "not valid under BK_pub");
+        assert_ne!(pk_blind, pk);
+        if i % 50 == 0 {
+            // another epoch or addr_key gives another key
+            assert_ne!(pk.blind(&BlindingFactor::derive_beacon(&addr, &pk, epoch + 1)).unwrap(), pk_blind);
+            assert_ne!(pk.blind(&BlindingFactor::derive_beacon(&SecretBytes::random(&mut rng), &pk, epoch)).unwrap(), pk_blind);
+            // the presence blinding of the same key never gives the beacon's (another label)
+            assert_ne!(pk.blind(&BlindingFactor::derive(&addr, &[0u8; 16], &pk, epoch)).unwrap(), pk_blind);
+        }
+    }
+}
+
+#[test]
 fn blinding_rejects_bad_points() {
     let h = BlindingFactor::from_raw(SecretBytes::from_array([7u8; 32]));
     let mut id = [0u8; 32];
