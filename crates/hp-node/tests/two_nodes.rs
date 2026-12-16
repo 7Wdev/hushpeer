@@ -459,3 +459,63 @@ fn the_engine_answers_while_a_request_is_built() {
     }
     eprintln!("request at A after {:.1} s; {asked} Stats asked of B meanwhile, the slowest answered in {:?}", t0.elapsed().as_secs_f64(), slowest);
 }
+
+// z1 (Stand-in, 2026-12-16): an own object that `Content::parse` refuses was stored, and the next
+// start could not load the account
+fn reopens_after(port: u16, seed: u64, send: impl Fn(&mut Node, ConvId, hp_node::api::MessageId)) -> Result<(), String> {
+    let (mut a, mut b, ca, _) = contacts(port, port + 1, seed);
+    a.tx.send(Command::SendText { conv: ca, text: "first".into(), reply_to: None, preview: None });
+    let m1 = b.wait(60, "Bob receives first", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "first").then_some(item.id) } else { None });
+    send(&mut a, ca, m1);
+    std::thread::sleep(Duration::from_secs(3));
+    a.tx.send(Command::Shutdown);
+    std::thread::sleep(Duration::from_secs(3));
+    // the same installation, started again
+    let mut cfg = Config::new(a.dir.clone());
+    cfg.discovery = false;
+    cfg.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    cfg.port = port + 2;
+    cfg.lan = Some(Vec::new());
+    let mut r = TestRng::seeded(seed);
+    let plat = Platform {
+        vault: Box::new(InMemoryVault::new(&mut r)),
+        auth: Box::new(NoAuth),
+        power: Arc::new(SimulatedPower::full()),
+        lan_interfaces: Box::new(DefaultLanInterfaces),
+        clock: Arc::new(SystemClock),
+        rng: Box::new(hp_link::rng::OsRng),
+        net: Arc::new(hp_node::preview::OsNet),
+        internet: Arc::new(hp_node::ProductionNet),
+    };
+    let (tx, mut rx) = start(cfg, plat).map_err(|e| format!("start: {e:?}"))?;
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut seen = vec![];
+    let mut ok = false;
+    while Instant::now() < end && !ok {
+        if let Some(e) = rx.recv_timeout(Duration::from_millis(100)) {
+            ok = matches!(e, Event::Started { has_account: true, .. });
+            if let Event::Error { .. } = &e {
+                seen.push(format!("{e:?}"));
+            }
+        }
+    }
+    tx.send(Command::Shutdown);
+    std::thread::sleep(Duration::from_millis(300));
+    if ok { Ok(()) } else { Err(format!("the account does not open: {seen:?}")) }
+}
+
+#[test]
+fn z1_control_a_normal_edit() {
+    assert_eq!(reopens_after(47901, 61, |a, conv, target| { a.tx.send(Command::Edit { conv, target, text: "second".into() }); }), Ok(()));
+}
+
+#[test]
+fn z1_an_edit_to_empty_text() {
+    assert_eq!(reopens_after(47911, 63, |a, conv, target| { a.tx.send(Command::Edit { conv, target, text: String::new() }); }), Ok(()));
+}
+
+#[test]
+fn z1_a_preview_with_an_http_address() {
+    let p = hp_node::api::Preview { url: "http://example.com".into(), title: "t".into(), description: String::new() };
+    assert_eq!(reopens_after(47921, 65, move |a, conv, _| { a.tx.send(Command::SendText { conv, text: "x".into(), reply_to: None, preview: Some(p.clone()) }); }), Ok(()));
+}

@@ -19,7 +19,7 @@ use hp_route::{Input as RIn, Output as ROut, PersistChange, RouteEvent, Router, 
 use hp_session::opener::InviteOpener;
 use hp_session::setup::{self, SetupTo};
 use hp_session::store::{self as sstore, OutRow};
-use hp_session::{Device, Event as SEv, Known, NoTrace};
+use hp_session::{Device, Event as SEv, Known, NoTrace, SessionError};
 use hp_store::sql::{params, OptionalExtension};
 use hp_store::{BucketKind, RelayOp, Store};
 use hp_wire::consts::{ENVELOPE_LEN, FRAME_M_PLAIN, POSTAGE_BITS_MSG, RECEIPT_BATCH, TYPING_RESEND, TYPING_TIMEOUT};
@@ -237,6 +237,9 @@ struct Live {
     // per iteration
     out: Vec<OutRow>,
     arrivals: Vec<Arrived>,
+    /// Content objects the session layer refused to send (content type, error); nothing of them
+    /// was stored or sent. `Engine::input` reports them as `Event::Error` (z1).
+    refused: Vec<(u8, SessionError)>,
     extra_fx: Vec<Effect>,
     frames: Vec<(u64, Vec<u8>)>,
     /// Sender-side pacing per link (M3): bundle frames wait for the tokens the receiver's bucket
@@ -638,6 +641,7 @@ impl Engine {
             }
             if !self.crashed {
                 self.commit_and_release();
+                self.report_refused(None);
             }
             self.sim_catch_up();
             self.busy_us += t0.elapsed().saturating_sub(self.sim_slept).as_micros() as u64;
@@ -765,6 +769,7 @@ impl Engine {
             },
             out: Vec::new(),
             arrivals: Vec::new(),
+            refused: Vec::new(),
             extra_fx: Vec::new(),
             frames: Vec::new(),
             pace: HashMap::new(),
@@ -1072,6 +1077,7 @@ impl Engine {
 
     fn input(&mut self, i: EngineInput) {
         let now = self.now();
+        let command = if let EngineInput::Command(id, _) = &i { Some(*id) } else { None };
         match i {
             EngineInput::Command(id, c) => self.command(id, c),
             EngineInput::Link(e) => self.link(e, now),
@@ -1203,6 +1209,17 @@ impl Engine {
                     let _ = self.ev.send(Event::PreviewFailed { url, reason });
                 }
             },
+        }
+        self.report_refused(command);
+    }
+
+    /// z1: a send the session layer refused reaches the user, answering the command that caused
+    /// it (`None` for the node's own sends).
+    fn report_refused(&mut self, command: Option<CommandId>) {
+        if let Some(live) = self.live.as_mut() {
+            for (ct, e) in std::mem::take(&mut live.refused) {
+                err(&self.ev, command, ErrorKind::Invalid, &format!("content type {ct:#04x} not sent: {e:?}"));
+            }
         }
     }
 
@@ -2684,7 +2701,12 @@ impl Live {
             Some(s) => self.dev.send_in_session(&s, &c, now, rng),
             None => self.dev.send_content(peer, &c, now, rng),
         };
-        let Ok(evs) = evs else { return };
+        let evs = match evs {
+            Ok(evs) => evs,
+            // a refused object is reported; no session yet is not (the binding is sent later)
+            Err(SessionError::Malformed) => return self.refused.push((ctype::LINK_BINDING, SessionError::Malformed)),
+            Err(_) => return,
+        };
         self.hinted.insert((*peer, l, answer));
         let first = self.out.len();
         self.emit_rows(peer, evs, now);
@@ -2883,7 +2905,15 @@ impl Live {
     fn send_obj(&mut self, peer: &[u8; 32], ct: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> Option<[u8; 8]> {
         let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
         let c = ContentObject { ctype: ct, sent_ms: now, parents, payload };
-        let evs = self.dev.send_content(peer, &c, now, rng).ok()?;
+        let evs = match self.dev.send_content(peer, &c, now, rng) {
+            Ok(evs) => evs,
+            Err(e) => {
+                // nothing was stored or sent (z1: an object `Content::parse` refuses is refused)
+                trace(format_args!("send refused: content type {ct:#04x}, {e:?}"));
+                self.refused.push((ct, e));
+                return None;
+            }
+        };
         self.emit_rows(peer, evs, now)
     }
 
