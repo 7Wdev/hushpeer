@@ -93,6 +93,7 @@ fn an_expired_reusable_link_wipes_its_access_key() {
     assert!(key(&a).is_some());
     account::invite_tick(&mut a.store, &a.account, T0 + 2 * DAY, &mut a.rng).unwrap();
     assert_eq!(key(&a), None, "the expired link still holds its access key");
+}
 
 fn seen(n: &Node) -> Vec<u8> {
     let mut st = n.store.conn().prepare("SELECT setup_id FROM seen_setup ORDER BY setup_id").unwrap();
