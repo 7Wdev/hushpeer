@@ -275,13 +275,15 @@ async fn simultaneous_dials_leave_one_link() {
     let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(9)), 0).unwrap();
     a.add_peer(b.local_addrs()[0]);
     b.add_peer(a.local_addrs()[0]);
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let count = |rx: &mut UnboundedReceiver<LinkEvent>| {
-        let mut live = std::collections::BTreeSet::new();
+    // the losing link may come up first; it is then retired like a rotated one and stays up for
+    // the rotation overlap (5 s, `831dee1`), so the count is taken once that has passed
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let live = |rx: &mut UnboundedReceiver<LinkEvent>| {
+        let mut live = std::collections::BTreeMap::new();
         while let Ok(e) = rx.try_recv() {
             match e {
-                LinkEvent::Up { id, .. } => {
-                    live.insert(id);
+                LinkEvent::Up { id, link_secret, .. } => {
+                    live.insert(id, link_secret);
                 }
                 LinkEvent::Down { id, .. } => {
                     live.remove(&id);
@@ -289,10 +291,12 @@ async fn simultaneous_dials_leave_one_link() {
                 _ => {}
             }
         }
-        live.len()
+        live.into_values().collect::<Vec<_>>()
     };
-    assert_eq!(count(&mut ae), 1);
-    assert_eq!(count(&mut be), 1);
+    let (la, lb) = (live(&mut ae), live(&mut be));
+    assert_eq!(la.len(), 1, "one link left on A");
+    assert_eq!(lb.len(), 1, "one link left on B");
+    assert_eq!(la[0], lb[0], "both ends kept the same link");
     a.shutdown();
     b.shutdown();
 }
