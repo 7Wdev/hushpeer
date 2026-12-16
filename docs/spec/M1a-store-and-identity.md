@@ -574,6 +574,7 @@ After a restore, a new manifest that omits all old devices makes contacts drop t
   - Mark the old one `superseded_ms = now_ms`, `delete_after_ms = now_ms + SPK_GRACE`.
   - Delete the seed of every SPK past its `delete_after_ms`.
   - A device that was off for longer than a period rotates once on its next tick, and the previous key still gets its full grace from that moment.
+  - On every rotation, the held SPK that contacts use (the latest `created_s` not more than `PREKEY_FUTURE_SKEW` ahead of the clock, before the new one is added) also gets `delete_after_ms = now_ms + SPK_GRACE`, whatever deadline it had. Normally it is the SPK just replaced. After a clock that ran slow it is an older SPK, because contacts ignored the record dated before it (step 6). A reusable invite's prekeys follow the same rule with `REUSABLE_PREKEY_GRACE` (§6.2).
   - The new record is sent to contacts over sessions (M1b fan-out). In the harness it is handed over directly.
 - **Received record** (`accept_prekey(bytes, now_ms)`):
   1. `hp-wire` decode.
