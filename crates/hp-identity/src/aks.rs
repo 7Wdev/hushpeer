@@ -90,7 +90,8 @@ impl RotationState {
         if self.pending_since_ms.is_none() {
             return false;
         }
-        let due = self.last_rotation_ms.is_none_or(|last| now_ms >= last.saturating_add(KEY_ROTATION_BATCH.as_secs() * 1000));
+        // a last rotation dated ahead of the clock (a clock that ran fast) is no reason to wait
+        let due = self.last_rotation_ms.is_none_or(|last| crate::due::due(last, KEY_ROTATION_BATCH.as_secs() * 1000, now_ms));
         if due {
             self.last_rotation_ms = Some(now_ms);
             self.pending_since_ms = None;

@@ -228,12 +228,12 @@ pub enum PostAction {
 /// post; otherwise a retag when the week moved on; otherwise nothing.
 pub fn post_action(last: Option<LastPost>, changed: bool, now_ms: u64) -> PostAction {
     let Some(last) = last else { return PostAction::Full };
-    let since = now_ms.saturating_sub(last.full_ms);
+    // a last post dated ahead of the clock (a clock that ran fast) counts as long ago
     if changed {
         let batch = KEY_ROTATION_BATCH.as_millis() as u64;
-        return if since >= batch { PostAction::Full } else { PostAction::Wait { until_ms: last.full_ms + batch } };
+        return if crate::due::due(last.full_ms, batch, now_ms) { PostAction::Full } else { PostAction::Wait { until_ms: last.full_ms + batch } };
     }
-    if since >= BACKUP_FULL_REPOST.as_millis() as u64 {
+    if crate::due::due(last.full_ms, BACKUP_FULL_REPOST.as_millis() as u64, now_ms) {
         return PostAction::Full;
     }
     let week = week_of(now_ms);

@@ -15,7 +15,7 @@
 //! - **Score** in fixed point (thousandths), so every device and platform computes the same pick;
 //!   ties go to the lower `account_id`.
 
-use hp_wire::consts::{DEVICE_ID_LEN, MAILBOXES_MAX};
+use hp_wire::consts::{DEVICE_ID_LEN, MAILBOXES_MAX, PREKEY_FUTURE_SKEW};
 use hp_wire::sync::ContactPresence;
 
 /// Hours in the ring (14 days).
@@ -86,6 +86,23 @@ impl Presence {
         self.ring_hour = now_hour;
     }
 
+    /// Whether the ring was moved past `now_hour` by more than the allowed clock skew: by a clock
+    /// that ran fast, here or on another own device (Stand-in's review of step 5).
+    pub fn ahead_of(&self, now_hour: u64) -> bool {
+        self.ring_hour > now_hour.saturating_add(PREKEY_FUTURE_SKEW.as_secs().div_ceil(3600))
+    }
+
+    /// Brings the ring to the clock's `now_hour`. The driver calls this before it records or scores
+    /// (`seen` and `met` take an event's hour, which may be past, so they cannot tell a fast
+    /// clock). A ring [`ahead_of`](Self::ahead_of) the clock starts again empty: its bits are
+    /// hours that have not come yet, and no hour before its `ring_hour` could be recorded in it.
+    pub fn at(&mut self, now_hour: u64) {
+        if self.ahead_of(now_hour) {
+            *self = Self::new(now_hour);
+        }
+        self.advance(now_hour);
+    }
+
     /// Any device of the contact answered or was seen in `hour`; `unmetered` when over an
     /// unmetered internet link. An hour outside the ring is ignored.
     pub fn seen(&mut self, hour: u64, unmetered: bool) {
@@ -106,6 +123,18 @@ impl Presence {
         {
             *c = c.saturating_add(1);
         }
+    }
+
+    /// Another own device's rings received at `now_hour` (a `ContactPresence` sync op): a ring
+    /// [`ahead_of`](Self::ahead_of) the clock is ignored, so one device's fast clock does not
+    /// spread to the others; otherwise [`merge`](Self::merge). Returns whether it was merged.
+    pub fn merge_received(&mut self, other: &Presence, now_hour: u64) -> bool {
+        self.at(now_hour);
+        if other.ahead_of(now_hour) {
+            return false;
+        }
+        self.merge(other);
+        true
     }
 
     /// Merges another device's rings for the same contact: commutative, associative, idempotent.

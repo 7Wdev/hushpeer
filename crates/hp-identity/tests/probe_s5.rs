@@ -10,7 +10,6 @@ use hp_wire::DeviceEntry;
 
 const DAY: u64 = 86_400_000;
 
-
 fn second_device(a: &mut Node, seed: u64) -> DeviceEntry {
     let d = hp_identity::keys::DeviceKeys::generate(&mut TestRng::seeded(seed), &[]);
     let dev = DeviceEntry { device_id: d.device_id, dsk_pub: Box::new(*d.dsk.verifying_key().as_bytes()), dik_pub: Box::new(*d.dik.public_key().as_bytes()), added_at: 1 };
@@ -21,7 +20,6 @@ fn second_device(a: &mut Node, seed: u64) -> DeviceEntry {
     dev
 }
 
-/// A contact drops a device (lost or stolen) from its manifest: what is queued for it must go too.
 /// The clock ran a year fast once, and the keys rotated then. Back on the right time, a revocation's
 /// new set must still reach contacts.
 #[test]
@@ -41,6 +39,19 @@ fn q1_contacts_take_the_new_keys_after_a_clock_that_once_ran_fast() {
     assert!(got.is_ok(), "a contact with the right time refuses the keys made by the revocation: {got:?}");
 }
 
+/// The same fast clock: a block after the clock is right again must still rotate the keys.
+#[test]
+fn q2_a_block_still_rotates_after_a_clock_that_once_ran_fast() {
+    let mut a = Node::new("q2-a", 304);
+    let wrong = T0 + 365 * DAY;
+    account::block(&mut a.store, &[77; 32], 1, wrong).unwrap();
+    assert!(account::rotation_tick(&mut a.store, &a.account, wrong, &mut a.rng).unwrap().is_some());
+    account::block(&mut a.store, &[78; 32], 1, T0 + DAY).unwrap();
+    let r = account::rotation_tick(&mut a.store, &a.account, T0 + 30 * DAY, &mut a.rng).unwrap();
+    assert!(r.is_some(), "29 days after the block the blocked contact still knows our address keys");
+}
+
+/// A contact drops a device (lost or stolen) from its manifest: what is queued for it must go too.
 #[test]
 fn q3_nothing_stays_queued_for_a_dropped_device() {
     let mut a = Node::new("q3-a", 305);

@@ -328,6 +328,7 @@ The overlap term spreads mailboxes across the user's social circles, which is wh
   - `meets`: 14 daily counts, one byte each, saturating at 255. `meets[d]` is the day `ring_hour / 24 − d`. An encounter is a radio link, and until radio exists (M6) a LAN link (M5a V8).
   - `ring_hour`: the hour since the Unix epoch of bit 0. Moving the ring to a later hour shifts the bits and the days; whatever falls past 14 days is dropped. An event for an hour before the ring is ignored.
 - **Merge** of two devices' rings for one contact: both are moved to the later `ring_hour`; then `hours` and `unmetered` by OR, and `meets` day by day by the larger count. A sum would count one encounter twice and would depend on how often the rings were merged; the larger count gives the same rings in any order, and again when repeated.
+- **A clock that ran fast** (Stand-in's review of step 5). A ring whose `ring_hour` is more than `PREKEY_FUTURE_SKEW` (rounded up to one hour) ahead of the clock starts again empty when the device brings it to the clock (`Presence::at`), and a ring received from another own device that is that far ahead is not merged (`Presence::merge_received`), so one device's fast clock does not spread to the others. The merge itself stays a pure function of the two rings.
 - **Terms**, in integer thousandths, each rounded down:
   - `uptime(c)` = set bits of `hours` × 1000 / 336;
   - `meet(c)` = min(1000, sum of `meets` × 1000 / 14);

@@ -28,7 +28,8 @@ pub struct RotationPlan {
 
 /// `rotate` when the newest key's age reaches `period` (M1a §5.4).
 pub fn rotation_due(newest_created_s: u64, now_s: u64, period_s: u64) -> RotationPlan {
-    RotationPlan { rotate: now_s >= newest_created_s.saturating_add(period_s) }
+    // a newest prekey dated ahead of the clock (a clock that ran fast) is replaced now
+    RotationPlan { rotate: crate::due::due(newest_created_s.saturating_mul(1000), period_s.saturating_mul(1000), now_s.saturating_mul(1000)) }
 }
 
 /// What happened to a received prekey record.

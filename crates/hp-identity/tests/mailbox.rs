@@ -236,3 +236,24 @@ fn two_own_devices_fed_the_same_presence_in_any_order_choose_the_same_mailboxes(
         }
     }
 }
+
+/// Stand-in's review of step 5: a ring from another own device whose clock ran fast is ignored,
+/// and one stored under such a clock starts again empty.
+#[test]
+fn a_ring_ahead_of_the_clock_is_ignored_or_starts_again() {
+    use hp_identity::mailbox::Presence;
+    let h = 500_000;
+    let mut mine = Presence::new(h);
+    mine.seen(h, true);
+    let mut fast = Presence::new(h + 24 * 365);
+    fast.seen(h + 24 * 365, true);
+    assert!(!mine.merge_received(&fast, h), "a ring a year ahead is not merged");
+    assert_eq!(mine.uptime(), 1000 / 336, "mine is unchanged");
+    let mut near = Presence::new(h + 1);
+    near.seen(h + 1, false);
+    assert!(mine.merge_received(&near, h), "one hour ahead is within the skew");
+    let mut stale = fast.clone();
+    stale.at(h + 2);
+    stale.seen(h + 2, true);
+    assert_eq!(stale.uptime(), 1000 / 336, "a ring ahead of the clock starts again with only this hour");
+}

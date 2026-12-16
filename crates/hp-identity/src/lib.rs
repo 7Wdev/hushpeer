@@ -23,6 +23,7 @@ pub mod backup;
 pub mod beacon;
 pub mod devlink;
 pub mod devstate;
+pub mod due;
 pub mod error;
 pub mod invite;
 pub mod keys;

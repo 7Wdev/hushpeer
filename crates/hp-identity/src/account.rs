@@ -273,7 +273,10 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
             out = Some(rec.to_vec());
         }
     }
-    let n = txn(store, |tx, _| Ok(tx.execute("DELETE FROM own_spk WHERE delete_after_ms IS NOT NULL AND delete_after_ms <= ?1", [now_ms as i64])?))?;
+    // a deadline set under a clock that ran fast is past too: the old secret is not kept for the
+    // time the clock was ahead (`due::deadline_passed`)
+    let late = (now_ms.saturating_add(ms_of(SPK_GRACE)).saturating_add(hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64)) as i64;
+    let n = txn(store, |tx, _| Ok(tx.execute("DELETE FROM own_spk WHERE delete_after_ms IS NOT NULL AND (delete_after_ms <= ?1 OR delete_after_ms > ?2)", params![now_ms as i64, late])?))?;
     if n > 0 {
         store.note_key_deletion();
     }
