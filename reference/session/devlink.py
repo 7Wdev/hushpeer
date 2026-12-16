@@ -1,0 +1,359 @@
+"""Device-link handshake of M5a (docs/spec/M5a-devices-mailboxes.md §2.1-§2.7, wire §7.2-§7.3).
+
+An independent Python reference, written from the spec only (clean room: nothing under crates/
+read). It implements the link code, the handshake bound to the code's commitment, the 6-digit
+short code typed on E with its try limit, the sealed phase, the state stream with its 64 KiB
+padding, the history copy with acknowledgements, resume (th_hs kept apart from th), aborts and
+the timeouts. Readings that the spec does not fix are marked `READING (Q-M5a-n)`; each is in
+reference/QUESTIONS.md.
+
+Primitives: prims.derive = BLAKE3 derive-key mode (context = the label, ASCII), prims.blake3,
+BLAKE3 keyed mode (blake3.blake3(data, key=k)), X-Wing (prims.XWingKey / xw_encaps / xw_decaps),
+ChaCha20-Poly1305 (prims.aead_seal / aead_open).
+"""
+
+import base64
+import ipaddress
+
+import blake3 as _b3
+
+import prims
+
+# --- labels (§7.6) ----------------------------------------------------------------------------
+L_COMMIT = "hushpeer/v1/devlink/commit"
+L_HELLO = "hushpeer/v1/devlink/hello"
+L_KEY = "hushpeer/v1/devlink/key"
+L_MAC_N = "hushpeer/v1/devlink/mac-n"
+L_MAC_E = "hushpeer/v1/devlink/mac-e"
+L_SEAL_EN = "hushpeer/v1/devlink/seal-en"
+L_SEAL_NE = "hushpeer/v1/devlink/seal-ne"
+L_SAS = "hushpeer/v1/devlink/sas"
+L_RESUME = "hushpeer/v1/devlink/resume"
+L_RESUME_ID = "hushpeer/v1/devlink/resume-id"
+L_RESUME_KEY = "hushpeer/v1/devlink/resume-key"
+
+# --- constants (§7.5) -----------------------------------------------------------------------------
+MIN = 60_000
+LINK_CODE_LIFETIME_MIN = 10
+LINK_CONFIRM_TIMEOUT = 2 * MIN
+LINK_TRANSFER_IDLE = 30_000
+LINK_BAD_HELLO_MAX = 8
+LINK_HELLO_RATE = 4          # per second per link
+LINK_SAS_DIGITS = 6
+LINK_DIGIT_TRIES = 3
+LINK_OFFER_TIMEOUT = 20_000
+HISTORY_RESUME = 5 * MIN
+HISTORY_TXN_RECORDS = 500
+HISTORY_AHEAD_MAX = 4 * 1024 * 1024
+DEVLINK_SEALED_PLAIN_MAX = 60 * 1024
+DEVLINK_SEALED_CT_MAX = DEVLINK_SEALED_PLAIN_MAX + 16
+DEVLINK_STATE_PAD_STEP = 64 * 1024
+DEVICE_LABEL_MAX = 32
+
+# message types (§7.2)
+HELLO, OFFER, ACCEPT, CONFIRM, ABORT, SEALED, RESUME_HELLO, RESUME_OFFER = range(1, 9)
+BODY_LEN = {HELLO: 1265, OFFER: 2353, ACCEPT: 1153, CONFIRM: 33, ABORT: 2, RESUME_HELLO: 33, RESUME_OFFER: 17}
+# inner types (§7.2)
+I_ACCOUNT_HELLO, I_JOIN_ANSWER, I_DEVICE_OFFER, I_STATE, I_STORED, I_HISTORY, I_HISTORY_ACK, \
+    I_RESUME, I_ABORT, I_HISTORY_SEEK = range(1, 11)
+INNER_LEN = {I_ACCOUNT_HELLO: 100, I_JOIN_ANSWER: 35, I_DEVICE_OFFER: 10085, I_STORED: 33,
+             I_HISTORY_ACK: 9, I_RESUME: 9, I_ABORT: 2, I_HISTORY_SEEK: 17}
+# abort reasons (§7.2)
+DECLINED, WRONG_DIGITS, AUTH_REFUSED, TIMEOUT, TOO_MANY_DEVICES, BAD_ACCOUNT, BAD_RECORD, \
+    CODE_SEEN_TWICE, BAD_COMMIT, BAD_MAC, CANCELLED, INTERNAL = range(1, 13)
+REASON_NAME = {1: "Declined", 2: "WrongDigits", 3: "AuthRefused", 4: "Timeout", 5: "TooManyDevices",
+               6: "BadAccount", 7: "BadRecord", 8: "CodeSeenTwice", 9: "BadCommit", 10: "BadMac",
+               11: "Cancelled", 12: "Internal"}
+
+DIR_EN, DIR_NE = 0x01, 0x02
+VER = 0x01
+
+
+class Abort(Exception):
+    """Abort the session with a reason code (§2.6)."""
+
+    def __init__(self, reason, note=""):
+        super().__init__(f"{REASON_NAME.get(reason, reason)} {note}".strip())
+        self.reason = reason
+
+
+class Malformed(Exception):
+    pass
+
+
+def b3k(key, data):
+    return _b3.blake3(data, key=key).digest()
+
+
+def u8(x): return x.to_bytes(1, "big")
+def u16(x): return x.to_bytes(2, "big")
+def u32(x): return x.to_bytes(4, "big")
+def u64(x): return x.to_bytes(8, "big")
+
+
+def ct_eq(a, b):
+    """Constant-time comparison (the reference only needs the result)."""
+    import hmac
+    return hmac.compare_digest(a, b)
+
+
+# --- §2.1 the link code -------------------------------------------------------------------------
+
+LAN4 = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                          "169.254.0.0/16", "127.0.0.0/8")]
+LAN6 = [ipaddress.ip_network(n) for n in ("fc00::/7", "::1/128")]
+
+
+def commit_of(pk_e):
+    """`commit = BLAKE3(DEVLINK_COMMIT ‖ pk_E)`: READING (Q-M5a-1): the label's ASCII bytes, no
+    length prefix, as M1b's TH1 prefix."""
+    return prims.blake3(L_COMMIT.encode("ascii") + pk_e)
+
+
+def encode_link_code(commit, expires_min, hints):
+    """hints: list of (family 4|6, address bytes, port)."""
+    out = u8(VER) + commit + u32(expires_min) + u8(len(hints))
+    for fam, addr, port in hints:
+        out += u8(fam) + addr + u16(port)
+    return out
+
+
+def link_code_text(code):
+    return "hushpeer-link:" + base64.urlsafe_b64encode(code).rstrip(b"=").decode("ascii")
+
+
+def parse_link_code_text(text):
+    pre = "hushpeer-link:"
+    if not text.startswith(pre):
+        raise Malformed("prefix")
+    s = text[len(pre):]
+    if "=" in s or len(s) % 4 == 1:
+        raise Malformed("base64url")
+    raw = base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode() != s:
+        raise Malformed("non-canonical base64url")
+    return parse_link_code(raw)
+
+
+def parse_link_code(raw):
+    if len(raw) < 38 or raw[0] != VER:
+        raise Malformed("ver or length")
+    commit, expires_min, count = raw[1:33], int.from_bytes(raw[33:37], "big"), raw[37]
+    if not 1 <= count <= 4:
+        raise Malformed("hint count")
+    hints, o, seen6 = [], 38, False
+    for _ in range(count):
+        if o >= len(raw):
+            raise Malformed("truncated")
+        fam = raw[o]
+        if fam == 4:
+            n = 4
+            if seen6:
+                raise Malformed("IPv4 after IPv6")
+        elif fam == 6:
+            n = 16
+            seen6 = True
+        else:
+            raise Malformed("family")
+        if o + 1 + n + 2 > len(raw):
+            raise Malformed("truncated")
+        addr, port = raw[o + 1:o + 1 + n], int.from_bytes(raw[o + 1 + n:o + 3 + n], "big")
+        if port == 0:
+            raise Malformed("zero port")
+        ip = ipaddress.ip_address(addr)
+        nets = LAN4 if fam == 4 else LAN6
+        if not any(ip in net for net in nets):
+            raise Malformed("not a LAN address")
+        if (fam, addr, port) in hints:
+            raise Malformed("hint given twice")
+        hints.append((fam, addr, port))
+        o += 3 + n
+    if o != len(raw):
+        raise Malformed("trailing bytes")
+    return commit, expires_min, hints
+
+
+# --- §7.2 message encodings ---------------------------------------------------------------------
+
+def enc(msg_type, body):
+    """A message as the transcript takes it: `msg_type ‖ body`."""
+    return u8(msg_type) + body
+
+
+def check_body(msg_type, body):
+    if msg_type == SEALED:
+        if len(body) < 29 or body[0] != VER:
+            raise Malformed("sealed size or ver")
+        ctr, ln = int.from_bytes(body[1:9], "big"), int.from_bytes(body[9:13], "big")
+        if ctr >= 1 << 32 or not 16 <= ln <= DEVLINK_SEALED_CT_MAX or ln != len(body) - 13:
+            raise Malformed("sealed ctr or len")
+        return
+    if msg_type not in BODY_LEN:
+        raise Malformed("unknown msg_type")
+    if len(body) != BODY_LEN[msg_type] or body[0] != VER:
+        raise Malformed("size or ver")
+    if msg_type == ABORT and body[1] not in REASON_NAME:
+        raise Malformed("abort reason")
+
+
+def nonce(direction, ctr):
+    return u8(direction) + bytes(3) + u64(ctr)
+
+
+def ad(direction, ctr, th):
+    return u8(VER) + u8(direction) + u64(ctr) + th
+
+
+class SealState:
+    """One sealed phase: two keys, two counters, one `th` for the associated data (§7.2)."""
+
+    def __init__(self, k_en, k_ne, th):
+        self.k = {DIR_EN: k_en, DIR_NE: k_ne}
+        self.th = th
+        self.next_send = {DIR_EN: 0, DIR_NE: 0}
+        self.next_recv = {DIR_EN: 0, DIR_NE: 0}
+
+    def seal(self, direction, plain, trace=None):
+        assert len(plain) <= DEVLINK_SEALED_PLAIN_MAX
+        ctr = self.next_send[direction]
+        if ctr >= 1 << 32:
+            raise Abort(INTERNAL, "counter exhausted")
+        self.next_send[direction] += 1
+        ct = prims.aead_seal(self.k[direction], nonce(direction, ctr), ad(direction, ctr, self.th), plain)
+        body = u8(VER) + u64(ctr) + u32(len(ct)) + ct
+        if trace is not None:
+            trace.append(("sealed", direction, ctr, nonce(direction, ctr), ad(direction, ctr, self.th), plain, body))
+        return body
+
+    def open(self, direction, body):
+        check_body(SEALED, body)
+        ctr = int.from_bytes(body[1:9], "big")
+        if ctr != self.next_recv[direction]:
+            raise Abort(BAD_RECORD, "counter not the next one")   # READING (Q-M5a-9): reason code
+        try:
+            plain = prims.aead_open(self.k[direction], nonce(direction, ctr), ad(direction, ctr, self.th), body[13:])
+        except prims.AeadFail:
+            raise Abort(BAD_RECORD, "sealed message does not open")  # READING (Q-M5a-9)
+        self.next_recv[direction] += 1
+        if len(plain) < 1:
+            raise Abort(BAD_RECORD, "empty plaintext")
+        t = plain[0]
+        if t in INNER_LEN and len(plain) != INNER_LEN[t]:
+            raise Abort(BAD_RECORD, "inner size")
+        if t not in INNER_LEN and t not in (I_STATE, I_HISTORY):
+            raise Abort(BAD_RECORD, "unknown inner type")
+        return plain
+
+
+# --- §7.3 records ---------------------------------------------------------------------------------
+
+def record(kind, body):
+    return u8(kind) + u8(VER) + u32(len(body)) + body
+
+
+def records_messages(inner_type, recs):
+    """Pack encoded records into `StateRecords` / `HistoryRecords` plaintexts, greedily, each at
+    most DEVLINK_SEALED_PLAIN_MAX. READING (Q-M5a-5): the packing is not specified; this packs
+    records in order into as few messages as fit."""
+    msgs, cur = [], []
+    size = 3
+    for r in recs:
+        assert 3 + len(r) <= DEVLINK_SEALED_PLAIN_MAX, "record too large for one message"
+        if cur and size + len(r) > DEVLINK_SEALED_PLAIN_MAX:
+            msgs.append(u8(inner_type) + u16(len(cur)) + b"".join(cur))
+            cur, size = [], 3
+        cur.append(r)
+        size += len(r)
+    if cur:
+        msgs.append(u8(inner_type) + u16(len(cur)) + b"".join(cur))
+    return msgs
+
+
+def parse_records(plain):
+    if len(plain) < 3:
+        raise Abort(BAD_RECORD, "short records message")
+    count = int.from_bytes(plain[1:3], "big")
+    if count < 1:
+        raise Abort(BAD_RECORD, "count 0")
+    out, o = [], 3
+    for _ in range(count):
+        if o + 6 > len(plain):
+            raise Abort(BAD_RECORD, "truncated record")
+        kind, ver, ln = plain[o], plain[o + 1], int.from_bytes(plain[o + 2:o + 6], "big")
+        if ver != VER or o + 6 + ln > len(plain):
+            raise Abort(BAD_RECORD, "record ver or len")
+        out.append(plain[o:o + 6 + ln])
+        o += 6 + ln
+    if o != len(plain):
+        raise Abort(BAD_RECORD, "trailing bytes")
+    return out
+
+
+STATE_END, STATE_PADDING = 21, 0xFF
+
+
+def pad_state_stream(recs_before_padding):
+    """Insert `Padding` before `End` so that the stream reaches a multiple of 64 KiB, and append
+    `End { count, hash }`. READING (Q-M5a-4): "total length" is the sum of the record encodings
+    (`kind ‖ ver ‖ len ‖ body`), End included. READING (Q-M5a-4b): if the gap is under one record
+    header (6 B) the stream grows by one more step; padding larger than one message holds is
+    split into several `Padding` records. READING (Q-M5a-3): `End.count` counts every record
+    before `End`, the padding records included."""
+    end_len = 6 + 36
+    total = sum(len(r) for r in recs_before_padding) + end_len
+    gap = (-total) % DEVLINK_STATE_PAD_STEP
+    if 0 < gap < 6:
+        gap += DEVLINK_STATE_PAD_STEP
+    pads = []
+    max_rec = DEVLINK_SEALED_PLAIN_MAX - 3          # one Padding record per StateRecords message at most
+    while gap > 0:
+        take = min(gap, max_rec)
+        if 0 < gap - take < 6:                       # leave a remainder that fits a record header
+            take = gap - 6
+        pads.append(record(STATE_PADDING, bytes(take - 6)))
+        gap -= take
+    before = recs_before_padding + pads
+    h = prims.blake3(b"".join(before))
+    end = record(STATE_END, u32(len(before)) + h)
+    stream = before + [end]
+    assert sum(len(r) for r in stream) % DEVLINK_STATE_PAD_STEP == 0
+    return stream, h
+
+
+# --- §2.3 the handshake -----------------------------------------------------------------------------
+
+def hello_key(commit):
+    return prims.derive(L_HELLO, commit, 32)
+
+
+def sas_digits(prk):
+    """`derive_key(DEVLINK_SAS, prk)` read as a big-endian u64, modulo 10^6, 6 digits. The first
+    8 bytes of a longer output are the same (BLAKE3's XOF), so the output length does not
+    matter."""
+    v = int.from_bytes(prims.derive(L_SAS, prk, 8), "big") % 10 ** LINK_SAS_DIGITS
+    return f"{v:0{LINK_SAS_DIGITS}d}"
+
+
+def derive_after_confirm(prk, th_hs):
+    return {
+        "k_EN": prims.derive(L_SEAL_EN, prk, 32),
+        "k_NE": prims.derive(L_SEAL_NE, prk, 32),
+        "resume_secret": prims.derive(L_RESUME, prk, 32),
+        "sas": sas_digits(prk),
+        "th_hs": th_hs,
+    }
+
+
+def resume_id(resume_secret, nonce_n2):
+    return b3k(prims.derive(L_RESUME_ID, resume_secret, 32), nonce_n2)[:16]
+
+
+def resume_keys(resume_secret, nonce_n2, nonce_e2):
+    prk2 = prims.derive(L_RESUME_KEY, resume_secret + nonce_n2 + nonce_e2, 32)
+    return prims.derive(L_SEAL_EN, prk2, 32), prims.derive(L_SEAL_NE, prk2, 32), prk2
+
+
+def th_resume(th_hs, resume_hello_body, resume_offer_body):
+    """`th_r = BLAKE3(th_hs ‖ ResumeHello ‖ ResumeOffer)`. READING (Q-M5a-7): each message as the
+    transcript takes it, `msg_type ‖ body`; and always from th_hs, never from an earlier th_r."""
+    return prims.blake3(th_hs + enc(RESUME_HELLO, resume_hello_body) + enc(RESUME_OFFER, resume_offer_body))

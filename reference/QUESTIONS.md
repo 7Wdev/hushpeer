@@ -87,3 +87,142 @@ These are recorded so that the spec can close them.
 4. **The own-account check and the ACVP files.** The brief allows reading the ACVP files in `crates/hp-crypto/tests/vectors/`, but the owner's instruction for this session was "never read anything under `crates/`". The reference fetched the same NIST ACVP-Server files directly (`reference/session/vectors/`, source SHA-256 recorded) instead.
 5. **ReceiveKey replay in the current post-quantum chain.** When `pq_n ≤ chains[r_e].recv.N` and the key is not in `MKSKIPPED_PQ`, §5.6's pseudo-code (`N += 1`, then `KDF_SCKA_CK(CK, pq_n)`) yields a wrong key, and the body AEAD then fails. The reference follows the pseudo-code literally. Any other handling also ends in failure with the copy discarded, so no record differs (given Q-R1).
 6. **Conversation order of `ORDER` records within one device.** The reference writes them in ascending order of the conversation's peer account bytes. Every script has one conversation per device.
+
+---
+
+# M5a device link (raised 2026-12-16 by the reference session)
+
+These are readings of `docs/spec/M5a-devices-mailboxes.md` §2 and §7.2–§7.3 that the Python reference (`reference/session/devlink*.py`) had to choose. Each one changes bytes in `reference/vectors/m5a-devlink.kat`, or the behaviour, if Rust reads it differently. The first two are gaps in the spec rather than readings.
+
+## Q-M5a-27. Resume after the code is used: §2.2 contradicts §2.7 (a gap)
+
+§2.2 says "E accepts device-link messages only while it has a live code. Otherwise the channel's messages are dropped without an answer." §2.1 says one code is good for one session. So after the commit point E has no live code, but §2.7's resume needs E to answer a `ResumeHello` on a new link.
+
+- **Reference does:** E accepts `ResumeHello` (and only that message type) while it holds a resume entry (from the commit point until the copy ends), whether or not a code is live.
+- **The spec needs to say this.**
+
+## Q-M5a-6. Nothing marks the end of the history copy (a gap)
+
+No message tells N how many history records there are, or that the last one has been sent. So N cannot:
+
+- acknowledge a final partial transaction (`HistoryAck` is sent per `HISTORY_TXN_RECORDS`);
+- know it is done;
+- show "how many conversations were copied in full";
+- wipe `resume_secret` at the end.
+
+E learns completion only from an acknowledgement covering its last record, which N has no rule to send.
+
+- **Reference does:** the scenario tells N the total (a test shortcut, not a protocol rule). N acknowledges early when its count reaches that total, and both wipe `resume_secret` on that acknowledgement.
+- **Proposal:** a `HistoryEnd { count }` inner message (E → N), or a total count in the first `HistoryRecords`. N then acknowledges the remainder at once.
+
+## Q-M5a-4. What the 64 KiB padding pads
+
+§2.5: "padded with `Padding` records so that its total length is a multiple of 64 KiB".
+
+- **Reference does:** "total length" is the sum of the record encodings (`kind ‖ ver ‖ len ‖ body`), `End` included. The `StateRecords` framing (`inner_type ‖ count`) and the AEAD tags are not counted.
+- **The other possible readings** give different padding: the `StateRecords` plaintexts, the `Sealed` bodies, or the bytes on the wire. Only a wire-level reading would make what an observer sees a multiple of 64 KiB.
+- **Q-M5a-4b, edge cases.** If the gap is 1–5 B, smaller than one record header, the reference adds one more step of 64 KiB. Padding larger than one message holds is split into several `Padding` records, each in its own message. §7.3 says "`Padding` comes just before `End`" (singular); several consecutive `Padding` records are the reference's reading.
+
+## Q-M5a-5. How records are packed into messages
+
+`StateRecords` and `HistoryRecords` carry "several" records each, at most 60 KiB of plaintext. The packing is not specified, but it fixes every byte of every sealed message.
+
+- **Reference does:** greedy packing. Records go in order into as few messages as fit, and a new message starts only when the next record would not fit.
+- Rust must pack the same way, or the vectors can only be compared after decryption.
+
+## Q-M5a-3. Does `End.count` count the padding?
+
+- **Reference does:** `count` = every record before `End`, the `Padding` records included. This mirrors the hash, which §7.3 says covers them. `End` itself is not counted.
+
+## Q-M5a-8. Order of the random draws, and the "code nonce"
+
+Fixed-seed vectors need the order of every draw. The spec lists none.
+
+- **Reference does (E):** `sk_E` seed (32), then at the first valid `Hello`: `nonce_E` (16) and the encapsulation `eseed` for `ct_1` (64); at a resume, `nonce_E'` (16).
+- **Reference does (N):** `sk_N` seed (32), `nonce_N` (16), at `Offer` the `eseed` for `ct_2` (64); at a resume, `nonce_N'` (16).
+- Every drawn value is also listed in the vectors as an input, so Rust can inject them instead.
+- **§2.1 says E draws "a code nonce", but `LinkCode` has no nonce field**, and no other message uses one. The reference draws none. What is it, and where does it go? Perhaps it is `nonce_E`, drawn early?
+
+## Q-M5a-1. Encoding of the label in `commit`
+
+`commit = BLAKE3(DEVLINK_COMMIT ‖ pk_E)`, "plain hash with the label as prefix".
+
+- **Reference does:** the label's ASCII bytes (`hushpeer/v1/devlink/commit`, 26 B), with no length prefix, then `pk_E`. This is how M1b's `TH1` uses its prefix.
+- `derive_key` calls take the label as the BLAKE3 derive-key context, with outputs of 32 B.
+
+## Q-M5a-2. "The `Accept` up to `ct_2`" in `th_3'`
+
+- **Reference does:** `th_3' = BLAKE3(0x01 ‖ Hello body ‖ 0x02 ‖ Offer body ‖ 0x03 ‖ 0x01 ‖ ct_2)`, that is `Accept`'s `msg_type`, its `ver` byte, then `ct_2`.
+
+## Q-M5a-7. `th_r`: encoding, and which base
+
+- **Reference does:** `th_r = BLAKE3(th_hs ‖ 0x07 ‖ ResumeHello body ‖ 0x08 ‖ ResumeOffer body)`, each message as the transcript takes it (`msg_type ‖ body`).
+- Every resume starts from `th_hs`, never from an earlier `th_r`. This is the reading of "kept apart" that the scenario `history_two_drops` exercises: two resumes, each from `th_hs`.
+
+## Q-M5a-9. Abort reason for a sealed message that does not open, or a wrong counter
+
+§2.6 says these abort, but §7.2's reason list has no code for them.
+
+- **Reference does:** sends `7` BadRecord for:
+  - a sealed message that does not open;
+  - a counter that is not the next one;
+  - an unknown or wrongly sized inner message;
+  - an unknown or wrongly sized plain message;
+  - a message out of order.
+- Perhaps `12` Internal, or a new code, is meant.
+
+## Q-M5a-10. `expires_min` rounding and the expiry test
+
+- **Reference does:** `expires_min = floor(now_ms / 60 000) + 10`. The code is expired when `floor(now_ms / 60 000) ≥ expires_min`. So a code lives between 9 and 10 minutes, not exactly 10.
+
+## Q-M5a-11. `added_at` in `DeviceOffer`
+
+N sends a full manifest device entry, which ends in `added_at`, but E sets `added_at = now_s` itself (§2.5 step 2).
+
+- **Reference does:** N sends `added_at = 0`, and E ignores the field.
+- Should N put its own clock there, and should E check or ignore it?
+
+## Q-M5a-12. `LINK_CONFIRM_TIMEOUT`: which end, and which side
+
+"From `Hello` to both confirmations".
+
+- **Reference does:** "both confirmations" means the correct digits typed on E and an accepting `JoinAnswer`.
+- Both sides enforce it: E from its first valid `Hello`, N from sending `Hello`. In `timeout_confirm` both abort at the same moment, and N then also receives E's sealed `Abort`.
+
+## Q-M5a-13. When `HISTORY_RESUME` starts, and whether it restarts
+
+- **Reference does:** the 5-minute window starts at each link drop and restarts at the next drop. E keeps the resume entry while it is inside a window.
+- Alternatives: the window could run from the commit point, or the whole copy could have to finish within 5 minutes of the first drop.
+
+## Q-M5a-14. Is there a resume when `copy_history` is off?
+
+- **Reference does:** no. `resume_secret` is wiped at the commit point when no history is copied, and once an acknowledgement covers the last record.
+
+## Q-M5a-17. A plain or a sealed `Abort` between `Accept` and `Confirm`
+
+- **Reference does:** "keys exist" from the moment the side has derived `k_EN` and `k_NE`.
+  - E has them once `mac_N` has been checked, and sends `Confirm` with them.
+  - N has them only after checking `mac_E`.
+- So E aborting on a bad `mac_N`, and N aborting on a bad `mac_E` or a bad commit, send a plain `Abort`. Every abort after that is sealed.
+
+## Q-M5a-18. The `Hello` rate limit and `CodeAttacked`
+
+- **Reference does:**
+  - every `Hello` on a link counts toward `LINK_HELLO_RATE` (4 per rolling second), valid or not;
+  - Hellos over the rate are dropped unchecked, and are **not** counted toward `LINK_BAD_HELLO_MAX`;
+  - `CodeAttacked` is shown once, when the 8th wrong proof is counted.
+
+## Q-M5a-16. A second valid `Hello` after the commit point
+
+§2.3 aborts "while the session is not finished".
+
+- **Reference does:** after the commit point a valid `Hello` gets no answer, since the code is used (§2.6), and nothing is aborted.
+- Before the commit point both sessions abort: the first with its plain or sealed `Abort`, the second with a plain one.
+
+## Not modelled (no reading needed for these vectors)
+
+- the M4 part header and `msg_seq`: the transcript takes only `msg_type ‖ body`;
+- `HistorySeek` reordering: accepted and ignored;
+- the 4 MiB send-ahead limit: the histories in the vectors are smaller than that;
+- user authentication: a flag;
+- the meaning of state and history record bodies: these are `hp-identity`'s. The vectors use synthetic bodies of the right sizes and framing.

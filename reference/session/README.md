@@ -137,3 +137,31 @@ Changes for `docs/spec/M4c-crypto.md` (normative: S7 §9 in `docs/spikes/pq-dive
   - `KDF_OK_HQC`, with `KDF_OK` for contrast;
   - the AIK keys and `account_id` for two root seeds;
   - one triple signature.
+
+
+## M5a: the device-link handshake (added 2026-12-16)
+
+From `docs/spec/M5a-devices-mailboxes.md` §2.1–§2.7 and §7.2–§7.3 only:
+
+- **`devlink.py`: the wire layer.**
+  - The link code (encoding, text form, every parse rule of §2.1).
+  - The message bodies and their checks.
+  - The handshake derivations (commit, proof, `prk`, the MACs, `th_hs`, the seal keys, `resume_secret`, the 6-digit short code).
+  - The sealed phase (nonce, associated data, exact-next counters).
+  - Record framing, the 64 KiB state padding and `End`.
+  - The resume derivations (`resume_id`, `prk'`, `th_r` from `th_hs`).
+- **`devlink_sm.py`: the two state machines** (E and N), driven by explicit time.
+  - The digit try limit, the timeouts, aborts (plain before keys, sealed after), `CodeSeenTwice` and the `Hello` rate limit with `CodeAttacked`.
+  - The commit point, the history copy with acknowledgements, and resume.
+  - State and history record bodies are synthetic: right kinds, sizes and framing. Their meaning is `hp-identity`'s.
+- **`devlink_vectors.py`** writes `../vectors/m5a-devlink.kat` (3.0 MB, deterministic) with 13 scenarios:
+  - `history_two_drops`: the link drops twice during history; it resumes from 500, then from 1 000. A replayed `ResumeHello` gets no answer, and the resumed N shows no digits.
+  - `wrong_digits_2`, `wrong_digits_3`.
+  - `bad_proofs`: the rate limit and `CodeAttacked`.
+  - `code_seen_twice`, `bad_commit`, `bad_mac`, `declined`, `too_many_devices`.
+  - Timeouts: of the offer, of the confirmation, and of the resume window.
+  - `drop_before_stored`.
+
+  Every message is written as `msg_type ‖ body`. Sealed messages come with counter, nonce, associated data and plaintext; messages over 4 KiB are given as SHA3-256 and length. Every derived key, every drawn input and every event is written too.
+- **`devlink_tests.py`**: 24 rejection tests (the link-code rules, counters, sizes, versions). All pass.
+- **The 18 readings** the spec left open (numbered Q-M5a-1 to Q-M5a-27, with gaps) are in `reference/QUESTIONS.md`. Two are gaps: resume after the code is used (Q-M5a-27), and no end-of-history marker (Q-M5a-6).

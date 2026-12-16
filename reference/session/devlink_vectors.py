@@ -1,0 +1,350 @@
+"""Runs the M5a device-link scenarios and writes ../vectors/m5a-devlink.kat.
+
+Usage: python devlink_vectors.py            (deterministic; prints one line per scenario)
+
+Every message is written as `msg_type ‖ body`, with the sealed phase's counter, nonce,
+associated data and plaintext; every key derived along the way; every value drawn from the
+DRBGs (so a Rust test can inject them); and the events each side reports. Format: M0 §9.2 KAT
+records (`name = hex`, `text:` for text, `int:` for numbers).
+"""
+
+import os
+
+import devlink as D
+import prims
+from devlink_sm import E, N, pattern
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.normpath(os.path.join(HERE, "..", "vectors", "m5a-devlink.kat"))
+T0 = 1_766_000_000_000                       # a fixed start time (ms)
+BIG = 4096                                   # sealed messages above this are written with a SHA3-256
+HINTS = [(4, bytes([127, 0, 0, 1]), 47001), (6, bytes(15) + b"\x01", 47001)]   # loopback only
+
+
+# --- synthetic content (§7.3 sizes and framing; meaning is hp-identity's) -------------------------
+
+def state_records():
+    r = D.record
+    recs = [
+        r(1, pattern(1, 32)),                         # RootSeed
+        r(2, pattern(2, 16513)),                      # OwnManifest (suite 0x02, two devices: size as one, synthetic)
+        r(3, pattern(3, 6860)),                       # OwnPrekey (E)
+        r(4, D.u64(0) + pattern(4, 342)),             # OwnAks (current set)
+        r(12, bytes([1, 1])),                         # Setting: read receipts on
+        r(12, bytes([3]) + D.u32(0)),                 # Setting: default disappearing off
+        r(17, D.u64(7)),                              # SyncClock
+        r(20, pattern(20, 16) + bytes([11]) + b"work laptop".ljust(32, b"\0") + D.u64(T0)),  # DeviceLabel
+    ]
+    return recs
+
+
+def history_records(n_conv=3, per_conv=400, body_len=400):
+    recs = []
+    for c in range(n_conv):
+        conv = bytes([0x70 + c]) * 16
+        recs.append(D.record(1, conv + b"\x01" + bytes([0xB0 + c]) * 32 + D.u32(0)))
+    for i in range(per_conv):
+        for c in range(n_conv):
+            conv = bytes([0x70 + c]) * 16
+            body = f"message {i} in conversation {c} ".encode().ljust(body_len, b".")
+            msg = (conv + D.u64(i * 16 + c) + bytes([0xB0 + c]) * 32 + bytes([0x11]) * 16 + D.u64(T0 - i * 1000)
+                   + D.u64(T0 - i * 1000 + 50) + b"\x01" + b"\x02" + b"\x03" + b"\x00" + D.u64(0) + D.u64(0)
+                   + D.u64(i) + D.u32(len(body)) + body)
+            recs.append(D.record(2, msg))
+    return recs
+
+
+# --- network ------------------------------------------------------------------------------------
+
+class Net:
+    def __init__(self, name, e, n):
+        self.name, self.e, self.n = name, e, n
+        self.queue = []          # (to, link, msg_type, body)
+        self.log = []            # (from, link, msg_type, body)
+        self.now = T0
+
+    def send(self, frm, outs):
+        for link, mt, body in outs:
+            to = "N" if frm == "E" else "E"
+            if link.startswith("x"):              # an attacker's link: messages to it are logged, not delivered
+                to = "X"
+            self.log.append((frm, link, mt, body))
+            self.queue.append((to, link, mt, body))
+
+    def inject(self, frm, link, mt, body, to):
+        self.log.append((frm, link, mt, body))
+        self.queue.append((to, link, mt, body))
+
+    def step(self):
+        to, link, mt, body = self.queue.pop(0)
+        if to == "E":
+            self.send("E", self.e.recv(link, mt, body, self.now))
+        elif to == "N":
+            self.send("N", self.n.recv(link, mt, body, self.now))
+
+    def run(self, limit=None):
+        k = 0
+        while self.queue and (limit is None or k < limit):
+            self.step()
+            k += 1
+        return k
+
+    def deliver_history(self, k):
+        """Deliver queued messages until N has received k more sealed messages in its history phase."""
+        got = 0
+        while self.queue and got < k:
+            to, link, mt, body = self.queue[0]
+            if to == "N" and mt == D.SEALED and self.n.phase == "wait_history":
+                got += 1
+            self.step()
+
+    def drop(self, link):
+        self.queue = [q for q in self.queue if q[1] != link]
+        self.e.link_dropped(link, self.now)
+        self.n.link_dropped(self.now)
+
+    def advance(self, ms):
+        self.now += ms
+        self.send("E", self.e.tick(self.now))
+        self.send("N", self.n.tick(self.now))
+
+
+# --- output -------------------------------------------------------------------------------------
+
+class Kat:
+    def __init__(self):
+        self.recs = []
+
+    def add(self, comment, **kv):
+        lines = [f"# {comment}"] if comment else []
+        for k, v in kv.items():
+            if isinstance(v, (bytes, bytearray)):
+                lines.append(f"{k} = {bytes(v).hex()}")
+            elif isinstance(v, int):
+                lines.append(f"{k} = int:{v}")
+            else:
+                lines.append(f"{k} = text:{v}")
+        self.recs.append("\n".join(lines))
+
+    def scenario(self, net, title, parties):
+        self.add(f"===== scenario {net.name}: {title}", scenario=net.name)
+        for p in parties:
+            for what, v in p.drawn:
+                self.add(f"{p.name} draws {what}", party=p.name, input=v)
+        for i, (frm, link, mt, body) in enumerate(net.log):
+            if len(body) > BIG:
+                self.add(None, step=i, frm=frm, link=link, msg_type=mt, message_len=len(body) + 1,
+                         message_sha3=prims.sha3_256(D.enc(mt, body)))
+            else:
+                self.add(None, step=i, frm=frm, link=link, msg_type=mt, message=D.enc(mt, body))
+        for p in parties:
+            for t in p.trace:
+                _, direction, ctr, nonce, ad, plain, body = t
+                if len(body) > BIG:
+                    self.add(f"{p.name} sealed, dir {direction:#04x} (body as SHA3-256)", party=p.name, dir=direction,
+                             ctr=ctr, nonce=nonce, ad=ad, plaintext=plain, body_len=len(body),
+                             body_sha3=prims.sha3_256(body))
+                else:
+                    self.add(f"{p.name} sealed, dir {direction:#04x}", party=p.name, dir=direction, ctr=ctr,
+                             nonce=nonce, ad=ad, plaintext=plain, body=body)
+            for what, v in p.keys:
+                self.add(None, party=p.name, key=what, value=v)
+            for now, what, detail in p.events:
+                self.add(None, party=p.name, t_ms=now - T0, event=f"{what}{': ' + detail if detail else ''}")
+
+
+def link_code_and_parties(seed, **ekw):
+    e = E(seed, T0, HINTS, state_records=state_records(), **ekw)
+    return e, D.link_code_text(e.code)
+
+
+# --- scenarios -----------------------------------------------------------------------------------
+
+def handshake(net, e, n, link="L1"):
+    net.send("N", n.hello(link, net.now))
+    net.run()
+
+
+def s_history_two_drops(kat):
+    e, code = link_code_and_parties(501, history_records=history_records())
+    n = N(502, code, T0)
+    n.history_total_known = len(e.history_records)            # READING (Q-M5a-6)
+    net = Net("history_two_drops", e, n)
+    handshake(net, e, n)
+    net.advance(5_000)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.deliver_history(6)                                    # about 690 records: N has acknowledged 500
+    net.drop("L1")                                            # drop 1 during history
+    up1 = n.history_stored
+    net.advance(60_000)
+    net.send("N", n.resume_hello("L2", net.now))
+    first_resume_hello = net.log[-1]
+    net.deliver_history(5)                                    # N reaches 1 000 acknowledged
+    net.drop("L2")                                            # drop 2 during history
+    up2 = n.history_stored
+    net.advance(30_000)
+    net.inject("X", "L3", D.RESUME_HELLO, first_resume_hello[3], "E")   # replay of the first ResumeHello
+    net.run()
+    net.send("N", n.resume_hello("L3", net.now))
+    net.run()
+    assert 0 < up1 < up2 < len(e.history_records), (up1, up2)
+    assert n.phase == "done" and e.session["phase"] == "done", (n.phase, e.session["phase"])
+    assert sum(1 for ev in n.events if ev[1] == "N shows digits") == 1   # a resumed N shows no digits
+    kat.scenario(net, f"full link with history ({len(e.history_records)} records); the link drops twice "
+                      f"(resumes from {up1} and {up2}); a replayed ResumeHello gets no answer", [e, n])
+    return net
+
+
+def s_wrong_digits(kat, tries_wrong):
+    e, code = link_code_and_parties(510 + tries_wrong)
+    n = N(520 + tries_wrong, code, T0)
+    net = Net(f"wrong_digits_{tries_wrong}", e, n)
+    handshake(net, e, n)
+    wrong = f"{(int(n.shown_sas) + 1) % 10 ** 6:06d}"
+    for _ in range(tries_wrong):
+        net.advance(2_000)
+        net.send("E", e.type_digits(wrong, net.now))
+    if tries_wrong < D.LINK_DIGIT_TRIES:
+        net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.run(limit=1)
+    kat.scenario(net, f"{tries_wrong} wrong digit entries"
+                 + (", then the right ones" if tries_wrong < 3 else ": WrongDigits, code burned"), [e, n])
+
+
+def s_bad_proofs(kat):
+    e, code = link_code_and_parties(530)
+    n = N(531, code, T0)
+    net = Net("bad_proofs", e, n)
+    junk = bytes([1]) + pattern(9, 1216) + pattern(8, 16) + pattern(7, 32)
+    for i in range(5):                                        # 5 within one second: the 5th is unchecked
+        net.inject("X", "x1", D.HELLO, junk, "E")
+    net.run()
+    for i in range(4):
+        net.advance(1_100)
+        net.inject("X", "x1", D.HELLO, junk, "E")
+        net.run()
+    handshake(net, e, n)
+    assert n.shown_sas is not None
+    kat.scenario(net, "wrong proofs: rate limit, CodeAttacked after 8, the code still links", [e, n])
+
+
+def s_code_seen_twice(kat):
+    e, code = link_code_and_parties(540)
+    n = N(541, code, T0)
+    thief = N(542, code, T0)
+    thief.name = "X"
+    net = Net("code_seen_twice", e, n)
+    net.send("X", [(l, mt, b) for l, mt, b in thief.hello("x2", net.now)])
+    net.queue[-1] = ("E",) + net.queue[-1][1:]
+    net.run()
+    handshake(net, e, n)
+    kat.scenario(net, "a second valid Hello: both sessions abort with CodeSeenTwice, code burned", [e, n, thief])
+
+
+def s_bad_commit(kat):
+    e, code = link_code_and_parties(550)
+    impostor, _ = link_code_and_parties(551)
+    impostor.commit = e.commit                                # it knows the code, not sk_E
+    n = N(552, code, T0)
+    net = Net("bad_commit", impostor, n)
+    handshake(net, impostor, n)
+    kat.scenario(net, "an impostor that saw the code answers with its own pk_E: N aborts BadCommit", [impostor, n])
+
+
+def s_bad_mac(kat):
+    e, code = link_code_and_parties(560)
+    n = N(561, code, T0, tamper_accept=True)
+    net = Net("bad_mac", e, n)
+    handshake(net, e, n)
+    kat.scenario(net, "a wrong mac_N: E aborts BadMac (plain Abort)", [e, n])
+
+
+def s_declined(kat):
+    e, code = link_code_and_parties(570)
+    n = N(571, code, T0, accept=False)
+    net = Net("declined", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.run()
+    kat.scenario(net, "N's user declines: JoinAnswer accept 0, E aborts Declined", [e, n])
+
+
+def s_too_many(kat):
+    e, code = link_code_and_parties(580, full=True)
+    n = N(581, code, T0)
+    net = Net("too_many_devices", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.run()
+    kat.scenario(net, "E's manifest already has 8 devices: TooManyDevices at DeviceOffer", [e, n])
+
+
+def s_timeouts(kat):
+    # (a) the code expired before N used it: E answers nothing, N reports CodeExpired
+    e, code = link_code_and_parties(590)
+    n = N(591, code, T0)
+    net = Net("timeout_offer", e, n)
+    net.advance(D.LINK_CODE_LIFETIME_MIN * D.MIN)
+    handshake(net, e, n)
+    net.advance(D.LINK_OFFER_TIMEOUT + 1)
+    kat.scenario(net, "the code expired: no Offer; N reports CodeExpired after LINK_OFFER_TIMEOUT", [e, n])
+    # (b) the digits are never typed: Timeout after LINK_CONFIRM_TIMEOUT, sealed Abort
+    e, code = link_code_and_parties(592)
+    n = N(593, code, T0)
+    net = Net("timeout_confirm", e, n)
+    handshake(net, e, n)
+    net.advance(D.LINK_CONFIRM_TIMEOUT + 1)
+    net.run()
+    kat.scenario(net, "no digits typed within LINK_CONFIRM_TIMEOUT: E aborts Timeout (sealed)", [e, n])
+    # (c) the link drops during history and N comes back after HISTORY_RESUME: no resume
+    e, code = link_code_and_parties(594, history_records=history_records(1, 40))
+    n = N(595, code, T0)
+    n.history_total_known = len(e.history_records)
+    net = Net("timeout_resume", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    while e.session["phase"] != "history":                    # up to the commit point
+        net.step()
+    net.drop("L1")                                            # before any history reaches N
+    net.advance(D.HISTORY_RESUME + 1)
+    net.send("N", n.resume_hello("L2", net.now))
+    net.run()
+    kat.scenario(net, "the link drops during history and N comes back after HISTORY_RESUME: no resume",
+                 [e, n])
+
+
+def s_drop_before_stored(kat):
+    e, code = link_code_and_parties(600, history_records=history_records(1, 10))
+    n = N(601, code, T0)
+    net = Net("drop_before_stored", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.run(limit=3)                                          # AccountHello, JoinAnswer, DeviceOffer
+    net.drop("L1")
+    net.advance(10_000)
+    kat.scenario(net, "the link drops during the state transfer: abort, nothing published, no resume", [e, n])
+
+
+def main():
+    kat = Kat()
+    s_history_two_drops(kat)
+    s_wrong_digits(kat, 2)
+    s_wrong_digits(kat, 3)
+    s_bad_proofs(kat)
+    s_code_seen_twice(kat)
+    s_bad_commit(kat)
+    s_bad_mac(kat)
+    s_declined(kat)
+    s_too_many(kat)
+    s_timeouts(kat)
+    s_drop_before_stored(kat)
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT, "w", encoding="utf-8", newline="\n") as f:
+        f.write("# M5a device-link vectors of the Python reference (docs/spec/M5a-devices-mailboxes.md §2, §7.2-§7.3).\n"
+                "# Generated by reference/session/devlink_vectors.py; every input is listed. Readings: reference/QUESTIONS.md Q-M5a-*.\n\n")
+        f.write("\n\n".join(kat.recs) + "\n")
+    print(f"{len(kat.recs)} records -> {OUT}")
+
+
+if __name__ == "__main__":
+    main()
