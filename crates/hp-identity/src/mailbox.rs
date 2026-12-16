@@ -3,8 +3,8 @@
 //! plan, and which own device chooses. Asking, answers and the address key set update are the
 //! driver's (step 6).
 //!
-//! *Provisional, for orch* (ALGORITHMS §10 leaves these open; each is the simplest reading that
-//! costs nothing and changes no wire format):
+//! ALGORITHMS §10 left these open; orch confirmed them on 2026-12-16, and §10 records them as built
+//! (the definitions later versions must reproduce):
 //! - **Ring layout.** Bit `i` of `hours`/`unmetered` is the hour `ring_hour − i` (byte `i / 8`,
 //!   bit `i % 8`, least significant first); `meets[d]` is the day `ring_hour / 24 − d`.
 //! - **Merge** of two devices' rings: aligned to the later `ring_hour`, the hour bits by OR (§5.2)

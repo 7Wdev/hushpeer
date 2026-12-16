@@ -304,7 +304,7 @@ Tiers of HLD §7.3 are started staggered so a fast success does not waste radio 
 
 On the first success the flow starts. Attempts for tiers ranked better than the winner continue to completion or their own timeout (15 s; 40 s for tier 4); worse-ranked attempts are cancelled, except one relayed leg kept as standby during calls. Presence-record lookups are cached for 10 minutes and refreshed in the background while a conversation is open.
 
-## 10. Mailbox selection [specified]
+## 10. Mailbox selection [specified; as built in M5a]
 
 Daily, and when a mailbox has been unreachable for 72 h, each account scores its contacts and picks the top 5 not excluded by the user:
 
@@ -319,6 +319,24 @@ overlap     1 if c is in the same encounter cluster as an already chosen mailbox
 ```
 
 The overlap term spreads mailboxes across the user's social circles, which is what makes several mailboxes worth more than one. A replaced mailbox keeps what it holds until expiry and is still listened for during that time.
+
+**As built (M5a, `hp-identity::mailbox`; confirmed by orch, 2026-12-16).** These are the definitions later versions must reproduce, so that every device of an account, on every platform, picks the same mailboxes:
+
+- **Inputs, per contact account** (M5a §5.2, `contact_presence`, synced as `ContactPresence`):
+  - `hours`: 336 bits, one per hour of the last 14 days. Bit `i` is the hour `ring_hour − i` (byte `i / 8`, bit `i % 8`, least significant first). Set when any device of the contact answered or was seen in that hour.
+  - `unmetered`: the same layout. Set when that hour's contact was over an unmetered internet link.
+  - `meets`: 14 daily counts, one byte each, saturating at 255. `meets[d]` is the day `ring_hour / 24 − d`. An encounter is a radio link, and until radio exists (M6) a LAN link (M5a V8).
+  - `ring_hour`: the hour since the Unix epoch of bit 0. Moving the ring to a later hour shifts the bits and the days; whatever falls past 14 days is dropped. An event for an hour before the ring is ignored.
+- **Merge** of two devices' rings for one contact: both are moved to the later `ring_hour`; then `hours` and `unmetered` by OR, and `meets` day by day by the larger count. A sum would count one encounter twice and would depend on how often the rings were merged; the larger count gives the same rings in any order, and again when repeated.
+- **Terms**, in integer thousandths, each rounded down:
+  - `uptime(c)` = set bits of `hours` × 1000 / 336;
+  - `meet(c)` = min(1000, sum of `meets` × 1000 / 14);
+  - `internet(c)` = set bits of (`hours` AND `unmetered`) × 1000 / set bits of `hours`, and 0 when `hours` is empty;
+  - `overlap(c, chosen)` = 1000 if `c` is in the same cluster as any already chosen mailbox, else 0. **Cluster:** two contacts whose `hours`, moved to the same `ring_hour`, share more than half of their union (`2 · |a AND b| > |a OR b|`, and the union is not empty).
+- **Score** in millionths: `500·uptime + 300·meet + 200·internet − 300·overlap`.
+- **Pick:** greedy. The candidates (not excluded, not blocked, not provisional, not `full` or silent for 72 h today) are sorted by `account_id`, duplicates dropped; then, up to `MAILBOXES_MAX` times, the highest score given the ones already chosen is taken. A tie goes to the lower `account_id`.
+- **Which device picks** (M5a §5.2): the lowest `device_id` among the own devices that saw the account's newest sync op in the last 24 h. Because the merge is order-free and the score is integer, any device that holds the same merged rings picks the same mailboxes (test `two_own_devices_fed_the_same_presence_in_any_order_choose_the_same_mailboxes`).
+- **Slots:** a kept mailbox keeps its slot (so its key and tags do not change); a dropped one is released and its slot is free at once; new ones take the free slots, lowest first (M5a §5.2).
 
 ## 11. Relay selection for anchors and circuits [specified]
 
