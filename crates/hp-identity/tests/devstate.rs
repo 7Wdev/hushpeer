@@ -114,7 +114,7 @@ fn with_end(items: &[StateItem]) -> Vec<Record> {
     let mut all = Vec::new();
     for r in &recs {
         all.push(r.kind);
-        all.push(1);
+        all.push(hp_wire::consts::DEVLINK_VERSION);
         all.extend_from_slice(&(r.body.len() as u32).to_be_bytes());
         all.extend_from_slice(&r.body);
     }

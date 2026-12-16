@@ -52,6 +52,11 @@ fn abort(r: AbortReason) -> IdentityError {
     IdentityError::LinkAborted(r)
 }
 
+/// A message that does not parse: `BadRecord` (§2.6, Q-M5a-9).
+fn bad_record<E>(_: E) -> IdentityError {
+    abort(AbortReason::BadRecord)
+}
+
 /// The plain `Abort` sent before keys exist (§2.6).
 pub fn plain_abort(reason: AbortReason) -> Result<Outgoing> {
     out(&DevlinkMsg::Abort { reason })
@@ -244,13 +249,14 @@ impl EHandshake {
     /// E's session and the `Confirm`.
     pub fn on_accept(mut self, ty: u8, body: &[u8]) -> Result<(Session, Outgoing)> {
         if self.dead || ty != msg_type::ACCEPT {
-            return Err(abort(AbortReason::BadMac));
+            self.dead = true;
+            return Err(abort(AbortReason::BadRecord));
         }
         self.dead = true;
-        let DevlinkMsg::Accept { ct_2, mac_n } = DevlinkMsg::decode(ty, body)? else { return Err(abort(AbortReason::BadMac)) };
+        let DevlinkMsg::Accept { ct_2, mac_n } = DevlinkMsg::decode(ty, body).map_err(bad_record)? else { return Err(abort(AbortReason::BadRecord)) };
         let ss_2 = self.kp.secret.decapsulate(&XWingCiphertext::from_bytes(&ct_2));
         let mut t3 = self.transcript.clone();
-        t3.extend_from_slice(&unit(ty, body.get(..ACCEPT_HEAD).ok_or(abort(AbortReason::BadMac))?));
+        t3.extend_from_slice(&unit(ty, body.get(..ACCEPT_HEAD).ok_or(abort(AbortReason::BadRecord))?));
         let th3 = hash(&t3);
         let k = keys(&self.commit, &th3, &self.ss_1, &ss_2);
         if !bool::from(k.mac_n.ct_eq(&mac_n)) {
@@ -311,14 +317,14 @@ impl Joiner {
     pub fn on_offer<R: CryptoRng + ?Sized>(&mut self, ty: u8, body: &[u8], rng: &mut R) -> Result<Outgoing> {
         if self.state != JState::SentHello || ty != msg_type::OFFER {
             self.state = JState::Done;
-            return Err(abort(AbortReason::BadCommit));
+            return Err(abort(AbortReason::BadRecord));
         }
         self.state = JState::Done;
-        let DevlinkMsg::Offer { pk_e, ct_1, .. } = DevlinkMsg::decode(ty, body)? else { return Err(abort(AbortReason::BadCommit)) };
+        let DevlinkMsg::Offer { pk_e, ct_1, .. } = DevlinkMsg::decode(ty, body).map_err(bad_record)? else { return Err(abort(AbortReason::BadRecord)) };
         if !bool::from(commit(&pk_e[..]).ct_eq(&self.commit)) {
             return Err(abort(AbortReason::BadCommit));
         }
-        let pk_e = XWingPublicKey::from_bytes(&pk_e).map_err(|_| abort(AbortReason::BadCommit))?;
+        let pk_e = XWingPublicKey::from_bytes(&pk_e).map_err(bad_record)?;
         let ss_1 = self.kp.secret.decapsulate(&XWingCiphertext::from_bytes(&ct_1));
         let (ct_2, ss_2) = pk_e.encapsulate(rng);
         self.transcript.extend_from_slice(&unit(ty, body));
@@ -340,9 +346,9 @@ impl Joiner {
     pub fn on_confirm(mut self, ty: u8, body: &[u8]) -> Result<Session> {
         let prk = self.prk.take();
         let (true, Some(prk)) = (self.state == JState::SentAccept && ty == msg_type::CONFIRM, prk) else {
-            return Err(abort(AbortReason::BadMac));
+            return Err(abort(AbortReason::BadRecord));
         };
-        let DevlinkMsg::Confirm { mac_e: m } = DevlinkMsg::decode(ty, body)? else { return Err(abort(AbortReason::BadMac)) };
+        let DevlinkMsg::Confirm { mac_e: m } = DevlinkMsg::decode(ty, body).map_err(bad_record)? else { return Err(abort(AbortReason::BadRecord)) };
         if !bool::from(mac_e(&prk, &hash(&self.transcript)).ct_eq(&m)) {
             return Err(abort(AbortReason::BadMac));
         }
@@ -430,7 +436,7 @@ fn way_ok(from: Role, ty: u8) -> bool {
     use inner_type::*;
     match ty {
         ABORT => true,
-        ACCOUNT_HELLO | STATE_RECORDS | HISTORY_RECORDS => from == Role::E,
+        ACCOUNT_HELLO | STATE_RECORDS | HISTORY_RECORDS | HISTORY_END => from == Role::E,
         JOIN_ANSWER | DEVICE_OFFER | STORED | HISTORY_ACK | RESUME | HISTORY_SEEK => from == Role::N,
         _ => false,
     }
@@ -521,7 +527,7 @@ impl Session {
         if ty != msg_type::SEALED {
             return Err(abort(AbortReason::BadRecord));
         }
-        let DevlinkMsg::Sealed { ctr, ct } = DevlinkMsg::decode(ty, body)? else { return Err(abort(AbortReason::BadRecord)) };
+        let DevlinkMsg::Sealed { ctr, ct } = DevlinkMsg::decode(ty, body).map_err(bad_record)? else { return Err(abort(AbortReason::BadRecord)) };
         if ctr != self.recv_next {
             return Err(abort(AbortReason::BadMac));
         }
@@ -531,7 +537,7 @@ impl Session {
         let mut tag = [0u8; 16];
         tag.copy_from_slice(&ct[split..]);
         self.recv.open(ctr, &sealed_ad(dir, ctr, &self.th), &mut buf, &tag).map_err(|_| abort(AbortReason::BadMac))?;
-        let inner = SealedInner::decode(&buf)?;
+        let inner = SealedInner::decode(&buf).map_err(bad_record)?;
         let peer = match self.role {
             Role::E => Role::N,
             Role::N => Role::E,
@@ -628,7 +634,7 @@ impl ResumeStart {
 
     /// E's `ResumeOffer`: the session under fresh keys. N then seals `Resume { upto }` first.
     pub fn on_offer(self, ty: u8, body: &[u8]) -> Result<Session> {
-        let Ok(DevlinkMsg::ResumeOffer { nonce_e }) = DevlinkMsg::decode(ty, body) else { return Err(abort(AbortReason::BadMac)) };
+        let Ok(DevlinkMsg::ResumeOffer { nonce_e }) = DevlinkMsg::decode(ty, body) else { return Err(abort(AbortReason::BadRecord)) };
         Ok(resumed(Role::N, &self.resume_secret, &self.th_hs, &self.hello, &(ty, body.to_vec()), &self.nonce_n, &nonce_e))
     }
 }

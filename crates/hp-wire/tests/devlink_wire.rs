@@ -42,6 +42,7 @@ fn offer() -> DeviceOffer {
     let mut entry = device(0x50, 0x01);
     let pk = prekey();
     entry.device_id = pk.device_id;
+    entry.added_at = 0;
     DeviceOffer { entry, prekey: pk }
 }
 
@@ -61,6 +62,7 @@ fn inners() -> Vec<(&'static str, SealedInner)> {
         ("devlink_in_resume", SealedInner::Resume(1_000)),
         ("devlink_in_abort", SealedInner::Abort(AbortReason::WrongDigits)),
         ("devlink_in_history_seek", SealedInner::HistorySeek(pat(0x5A))),
+        ("devlink_in_history_end", SealedInner::HistoryEnd(500)),
     ]
 }
 
@@ -176,6 +178,7 @@ fn messages_golden_and_round_trips() {
         let data = m.encode().unwrap();
         assert_eq!(data.len(), size, "{name}");
         assert_eq!(data[0], DEVLINK_VERSION);
+        assert_eq!(DEVLINK_VERSION, 0x02);
         golden(name, &data);
         assert_eq!(DevlinkMsg::decode(m.msg_type(), &data).unwrap(), m, "{name}");
         let tb = m.transcript_bytes().unwrap();
@@ -185,16 +188,18 @@ fn messages_golden_and_round_trips() {
         t.push(0);
         assert!(DevlinkMsg::decode(m.msg_type(), &t).is_err(), "{name}: trailing byte");
         assert!(DevlinkMsg::decode(m.msg_type(), &data[..data.len() - 1]).is_err(), "{name}: truncated");
-        let mut v = data.clone();
-        v[0] = DEVLINK_VERSION + 1;
-        assert_eq!(DevlinkMsg::decode(m.msg_type(), &v).unwrap_err().kind, ErrorKind::UnknownVersion, "{name}");
+        for ver in [0x01, DEVLINK_VERSION + 1] {
+            let mut v = data.clone();
+            v[0] = ver;
+            assert_eq!(DevlinkMsg::decode(m.msg_type(), &v).unwrap_err().kind, ErrorKind::UnknownVersion, "{name}: ver {ver}");
+        }
     }
     // unknown types abort, unlike the net channel
     for ty in [0x00, 0x09, 0xff] {
         assert_eq!(DevlinkMsg::decode(ty, &[DEVLINK_VERSION]).unwrap_err().kind, ErrorKind::UnknownType);
     }
-    assert_eq!(DevlinkMsg::decode(msg_type::ABORT, &[1, 0]).unwrap_err().kind, ErrorKind::OutOfRange(Field::DevlinkReason));
-    assert_eq!(DevlinkMsg::decode(msg_type::ABORT, &[1, 13]).unwrap_err().kind, ErrorKind::OutOfRange(Field::DevlinkReason));
+    assert_eq!(DevlinkMsg::decode(msg_type::ABORT, &[DEVLINK_VERSION, 0]).unwrap_err().kind, ErrorKind::OutOfRange(Field::DevlinkReason));
+    assert_eq!(DevlinkMsg::decode(msg_type::ABORT, &[DEVLINK_VERSION, 13]).unwrap_err().kind, ErrorKind::OutOfRange(Field::DevlinkReason));
 }
 
 #[test]
@@ -240,7 +245,7 @@ fn nonce_and_ad() {
 fn inner_golden_and_round_trips() {
     let all = inners();
     let types: std::collections::BTreeSet<u8> = all.iter().map(|(_, m)| m.inner_type()).collect();
-    assert_eq!(types, (0x01..=0x0A).collect());
+    assert_eq!(types, (0x01..=0x0B).collect());
     for (name, m) in all {
         let data = m.encode().unwrap();
         assert_eq!(data[0], m.inner_type());
@@ -276,7 +281,17 @@ fn inner_rejections() {
     let enc = |m: SealedInner| m.encode().unwrap().to_vec();
     let kind = |d: &[u8]| SealedInner::decode(d).unwrap_err().kind;
     assert_eq!(kind(&[0x00]), ErrorKind::UnknownType);
-    assert_eq!(kind(&[0x0B]), ErrorKind::UnknownType);
+    assert_eq!(kind(&[0x0C]), ErrorKind::UnknownType);
+    // HistoryEnd: 9 B, `count` big-endian, 0 allowed; nothing after it
+    let end = enc(SealedInner::HistoryEnd(0x0102));
+    assert_eq!(end, [inner_type::HISTORY_END, 0, 0, 0, 0, 0, 0, 1, 2]);
+    assert!(matches!(SealedInner::decode(&enc(SealedInner::HistoryEnd(0))).unwrap(), SealedInner::HistoryEnd(0)));
+    assert_eq!(SealedInner::HistoryEnd(7).encoded_len(), 9);
+    assert!(SealedInner::decode(&end[..8]).is_err());
+    let mut v = end.clone();
+    v.push(0);
+    assert!(SealedInner::decode(&v).is_err());
+    assert_eq!(format!("{:?}", SealedInner::HistoryEnd(3)), "HistoryEnd(3)");
     // HistorySeek: 17 B, a non-zero conversation id
     let seek = enc(SealedInner::HistorySeek(pat(0x5A)));
     assert_eq!(seek.len(), 17);
@@ -320,6 +335,13 @@ fn inner_rejections() {
     let mut v = good.clone();
     v[1..17].fill(0);
     assert_eq!(kind(&v), ErrorKind::OutOfRange(Field::Device));
+    // DeviceOffer: `added_at` must be 0 (E sets it), both ways (Q-M5a-11)
+    let mut v = good.clone();
+    v[MANIFEST_DEVICE_ENTRY_LEN] = 1; // last byte of added_at
+    assert_eq!(kind(&v), ErrorKind::OutOfRange(Field::Device));
+    let mut o = offer();
+    o.entry.added_at = 1;
+    assert_eq!(SealedInner::DeviceOffer(Box::new(o)).encode().unwrap_err().kind, ErrorKind::OutOfRange(Field::Device));
     // records: empty list, unknown kind, wrong ver, len past the end, non-zero padding
     assert!(SealedInner::StateRecords(vec![]).encode().is_err());
     assert_eq!(kind(&[inner_type::STATE_RECORDS, 0, 0]), ErrorKind::OutOfRange(Field::DevlinkCount));
@@ -329,9 +351,12 @@ fn inner_rejections() {
         v[3] = k;
         assert_eq!(kind(&v), ErrorKind::OutOfRange(Field::DevlinkRecordKind), "{k}");
     }
-    let mut v = good.clone();
-    v[4] = 2;
-    assert_eq!(kind(&v), ErrorKind::UnknownVersion);
+    // a record `ver` other than `DEVLINK_VERSION`, the unreleased 0x01 included (§7.2)
+    for ver in [0x01, DEVLINK_VERSION + 1] {
+        let mut v = good.clone();
+        v[4] = ver;
+        assert_eq!(kind(&v), ErrorKind::UnknownVersion, "{ver}");
+    }
     let mut v = good.clone();
     v[8] = 5;
     assert_eq!(kind(&v), ErrorKind::OutOfRange(Field::DevlinkLen));

@@ -625,8 +625,10 @@ pub const DEVICE_LABEL_MAX: usize = 32;
 pub const DEVLINK_NONCE_LEN: usize = 16;
 /// `ResumeHello.resume_id`.
 pub const DEVLINK_RESUME_ID_LEN: usize = 16;
-/// `ver` of every device-link message body and of every state and history record.
-pub const DEVLINK_VERSION: u8 = 0x01;
+/// `ver` of every device-link message body, of the sealed associated data, of `th_3'` and of
+/// every state and history record (§7.2). `0x02` since `HistoryEnd`; `0x01` was never released
+/// and is accepted nowhere. `LinkCode` keeps its own version.
+pub const DEVLINK_VERSION: u8 = 0x02;
 /// Largest device-link message: `ROUTE_MSG_PARTS_MAX` parts of an M frame (the part header is
 /// the route channel's).
 pub const DEVLINK_MSG_MAX: usize = ROUTE_MSG_PARTS_MAX as usize * (FRAME_M_CAP - crate::route::PART_HEADER_LEN);

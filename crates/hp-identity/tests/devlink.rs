@@ -140,8 +140,8 @@ fn n_refuses_an_offer_whose_key_does_not_match_the_commit() {
     let mut forged = offer.1.clone();
     forged[5] ^= 1;
     aborted(n.on_offer(offer.0, &forged, &mut rng), AbortReason::BadCommit);
-    // the joiner is spent
-    aborted(n.on_offer(offer.0, &offer.1, &mut rng), AbortReason::BadCommit);
+    // the joiner is spent: a second offer is out of order (Q-M5a-9)
+    aborted(n.on_offer(offer.0, &offer.1, &mut rng), AbortReason::BadRecord);
 }
 
 #[test]
@@ -183,11 +183,12 @@ fn messages_out_of_order_are_refused() {
     let (mut holder, code) = CodeHolder::new(&mut rng, hints(), NOW).unwrap();
     let (mut n, hello) = Joiner::start(&typed(&code), &mut rng).unwrap();
     let HelloOutcome::Bound(e, offer) = holder.on_hello(&hello.1, NOW, &mut rng).unwrap() else { panic!() };
+    // out of order is `BadRecord`, not `BadCommit` or `BadMac` (Q-M5a-9)
     // a confirm before the offer
     let confirm = (msg_type::CONFIRM, DevlinkMsg::Confirm { mac_e: [0; 32] }.encode().unwrap());
-    aborted(n.on_offer(confirm.0, &confirm.1, &mut rng), AbortReason::BadCommit);
+    aborted(n.on_offer(confirm.0, &confirm.1, &mut rng), AbortReason::BadRecord);
     // E given the offer back in place of an accept
-    aborted(e.on_accept(offer.0, &offer.1), AbortReason::BadMac);
+    aborted(e.on_accept(offer.0, &offer.1), AbortReason::BadRecord);
 }
 
 #[test]

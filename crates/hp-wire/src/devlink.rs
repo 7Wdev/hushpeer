@@ -66,6 +66,7 @@ pub mod inner_type {
     pub const RESUME: u8 = 0x08;
     pub const ABORT: u8 = 0x09;
     pub const HISTORY_SEEK: u8 = 0x0A;
+    pub const HISTORY_END: u8 = 0x0B;
 }
 
 /// State record kinds (§2.5 step 3, §7.3), in stream order, and `Padding`. Bodies:
@@ -546,7 +547,7 @@ pub enum SealedInner {
     AccountHello(AccountHello),
     /// N → E: `accept (1: 0 or 1) ‖ label (1 + 32)`; 35 B with the type.
     JoinAnswer(JoinAnswer),
-    /// N → E: device entry (3 224) ‖ prekey record (6 860); 10 085 B with the type.
+    /// N → E: device entry (3 224, `added_at` 0) ‖ prekey record (6 860); 10 085 B with the type.
     DeviceOffer(Box<DeviceOffer>),
     /// E → N: `count (2, ≥ 1) ‖ records`.
     StateRecords(Vec<Record>),
@@ -562,6 +563,9 @@ pub enum SealedInner {
     Abort(AbortReason),
     /// N → E: `conv_id (16, not zero)`, the conversation to send next (§2.7); 17 B with the type.
     HistorySeek([u8; 16]),
+    /// E → N: `count (8)`, the position of the last history record in E's order, 0 when none;
+    /// E's last message of every link (§2.7).
+    HistoryEnd(u64),
 }
 
 impl fmt::Debug for SealedInner {
@@ -577,6 +581,7 @@ impl fmt::Debug for SealedInner {
             Self::Resume(u) => f.debug_tuple("Resume").field(u).finish(),
             Self::Abort(a) => f.debug_tuple("Abort").field(a).finish(),
             Self::HistorySeek(_) => f.write_str("HistorySeek(..)"),
+            Self::HistoryEnd(u) => f.debug_tuple("HistoryEnd").field(u).finish(),
         }
     }
 }
@@ -675,7 +680,15 @@ fn decode_entry(r: &mut Reader<'_>) -> Result<DeviceEntry> {
     if device_id == [0u8; DEVICE_ID_LEN] {
         return Err(oor(Field::Device, at));
     }
-    Ok(DeviceEntry { device_id, dsk_pub: boxed::<HYBRID_PUBLIC_KEY_LEN>(r)?, dik_pub: boxed::<XWING_PUBLIC_KEY_LEN>(r)?, added_at: r.u64()? })
+    let dsk_pub = boxed::<HYBRID_PUBLIC_KEY_LEN>(r)?;
+    let dik_pub = boxed::<XWING_PUBLIC_KEY_LEN>(r)?;
+    // N sends `added_at = 0`; E sets the field itself (§2.5 step 1, Q-M5a-11).
+    let at = r.offset();
+    let added_at = r.u64()?;
+    if added_at != 0 {
+        return Err(oor(Field::Device, at));
+    }
+    Ok(DeviceEntry { device_id, dsk_pub, dik_pub, added_at })
 }
 
 impl SealedInner {
@@ -692,6 +705,7 @@ impl SealedInner {
             Self::Resume(_) => RESUME,
             Self::Abort(_) => ABORT,
             Self::HistorySeek(_) => HISTORY_SEEK,
+            Self::HistoryEnd(_) => HISTORY_END,
         }
     }
 
@@ -704,7 +718,7 @@ impl SealedInner {
             Self::DeviceOffer(_) => MANIFEST_DEVICE_ENTRY_LEN + PREKEY_RECORD_LEN,
             Self::StateRecords(r) | Self::HistoryRecords(r) => records(r),
             Self::Stored(_) => 32,
-            Self::HistoryAck(_) | Self::Resume(_) => 8,
+            Self::HistoryAck(_) | Self::Resume(_) | Self::HistoryEnd(_) => 8,
             Self::Abort(_) => 1,
             Self::HistorySeek(_) => 16,
         }
@@ -736,7 +750,7 @@ impl SealedInner {
                 write_padded(&mut v, &a.label, DEVICE_LABEL_MAX, Field::DeviceLabel)?;
             }
             Self::DeviceOffer(o) => {
-                if o.entry.device_id == [0u8; DEVICE_ID_LEN] || o.prekey.device_id != o.entry.device_id {
+                if o.entry.device_id == [0u8; DEVICE_ID_LEN] || o.prekey.device_id != o.entry.device_id || o.entry.added_at != 0 {
                     return Err(oor(Field::Device, 1));
                 }
                 encode_entry(&mut v, &o.entry);
@@ -745,7 +759,7 @@ impl SealedInner {
             Self::StateRecords(recs) => write_records(&mut v, recs, RecordList::State)?,
             Self::Stored(h) => v.extend_from_slice(h),
             Self::HistoryRecords(recs) => write_records(&mut v, recs, RecordList::History)?,
-            Self::HistoryAck(u) | Self::Resume(u) => v.extend_from_slice(&u.to_be_bytes()),
+            Self::HistoryAck(u) | Self::Resume(u) | Self::HistoryEnd(u) => v.extend_from_slice(&u.to_be_bytes()),
             Self::Abort(a) => v.push(*a as u8),
             Self::HistorySeek(c) => {
                 if c == &[0u8; 16] {
@@ -815,6 +829,7 @@ impl SealedInner {
                 }
                 Self::HistorySeek(c)
             }
+            HISTORY_END => Self::HistoryEnd(r.u64()?),
             _ => return Err(WireError::new(ErrorKind::UnknownType, 0)),
         };
         r.finish()?;
