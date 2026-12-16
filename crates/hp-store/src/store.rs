@@ -57,13 +57,27 @@ fn temp_prefix(dir: &Path) -> Result<(PathBuf, String)> {
     Ok((parent, format!("{name}.creating-")))
 }
 
-/// Removes leftover `<dir>.creating-*` directories: they never held a committed account (C4).
+/// Deletes a temporary installation directory, its vault file first: if the deletion stops
+/// halfway, no vault is left next to a database (the stand-in's review of `3f48b51`).
+fn remove_temp(tmp: &Path) -> Result<()> {
+    match fs::remove_file(tmp.join(VAULT_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+/// Removes leftover `<dir>.creating-*` directories. They were never renamed into place, so the
+/// installation never started from them; since M5a one may hold a committed account that a device
+/// link left before E confirmed it (§2.5 step 4), and it is deleted all the same.
 fn remove_leftovers(dir: &Path) -> Result<()> {
     let (parent, prefix) = temp_prefix(dir)?;
     let Ok(rd) = fs::read_dir(&parent) else { return Ok(()) };
     for e in rd.flatten() {
         if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) && e.path().is_dir() {
-            fs::remove_dir_all(e.path())?;
+            remove_temp(&e.path())?;
         }
     }
     Ok(())
@@ -109,9 +123,9 @@ impl Store {
         Ok(PendingStore { store, final_dir: dir.to_path_buf(), dmk, auk })
     }
 
-    /// Removes leftover `<dir>.creating-*` directories, which never held a committed account
-    /// (C4), without creating or opening anything: for a node that starts with no account
-    /// (M5a: a device link that died between creation and rename).
+    /// Removes leftover `<dir>.creating-*` directories (vault file first), without creating or
+    /// opening anything: for a node that starts with no account (M5a: a device link that ended
+    /// between N's commit and its rename leaves one, which may hold a committed account).
     pub fn remove_leftovers_at(dir: &Path) -> Result<()> {
         remove_leftovers(dir)
     }
@@ -250,7 +264,7 @@ impl PendingStore {
         let PendingStore { store, final_dir, dmk: _, auk: _ } = self;
         let tmp = store.dir.clone();
         store.close()?;
-        fs::remove_dir_all(&tmp)?;
+        remove_temp(&tmp)?;
         let parent = final_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         sync_dir(parent)?;
         Ok(())

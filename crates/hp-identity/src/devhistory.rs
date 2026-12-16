@@ -21,11 +21,18 @@
 //! - A message body longer than one record holds goes as one `Message` record and its
 //!   `MessageMore` pieces, in order.
 //! - After the last record: `HistoryEnd { count }`, `count` the last position (0 with no history).
+//! - **Two acks at the last position** (the stand-in's review of `3f48b51`, x1 and x2): when N's
+//!   ack rule puts an ordinary ack exactly at the last position, N acknowledges it twice, the
+//!   ordinary ack and then the final one after `HistoryEnd`. E counts records and encodings by
+//!   N's rule (both counts start again at every ack point and after a resume), so it knows to
+//!   wait for the second; only that one ends the copy.
 //! - **Resume:** `Resume { upto }` sends again every record after `upto`, and `HistoryEnd` after
 //!   them; the window counts again from `upto`. First each kept message is checked against the
 //!   store again ([`Fresh`], the stand-in's point, issue #1, 19:34Z): one that expired since is left
-//!   out with its reactions and edges; one deleted since goes as its deletion marker (the deleted
-//!   flag, no text, no pieces), because other messages may name it as a parent. Positions after
+//!   out with its reactions and edges; one deleted since goes as its deletion marker (the store's
+//!   marker body, a Delete content object that keeps the parents, with the deleted flag; no
+//!   pieces and no reactions, as the store dropped them), because other messages may name it as
+//!   a parent and N's row must still decode as a graph node. Positions after
 //!   `upto` are then given again, in order. A message whose `Message` record N already
 //!   acknowledged and whose pieces were kept goes on unchanged: N holds it half received and must
 //!   finish it (a later sync carries the deletion).
@@ -41,6 +48,8 @@
 //!   start again at every ack and after a resume (Q-M5a-29).
 //! - Only whole items are given to store: a message whose pieces continue past a commit stays
 //!   pending in memory, and is part of what a resume returns to.
+//! - A `Message` whose whole body does not decode as a content object is refused: every stored
+//!   message must load as a graph node (`hp-session::store::load`), or the account would not open.
 //! - **Resume:** everything after the last commit is forgotten; `Resume.upto` is the committed
 //!   position.
 //! - **End:** `HistoryEnd.count` must be the last position received, with no message pending,
@@ -205,14 +214,25 @@ pub enum Acked {
 }
 
 /// A message as the store has it at a resume ([`HistorySender::on_resume`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Fresh {
     /// Unchanged: send the kept records again.
     Keep,
     /// Its `expires_ms` has passed, or it is gone: leave it out, with its reactions and edges.
     Expired,
-    /// Deleted (a deletion marker in the store): send the marker instead.
-    Deleted,
+    /// Deleted: the store's marker body (a Delete content object naming the message, with its
+    /// parents) replaces the kept body; its reactions go, its parent edges stay.
+    Deleted(Vec<u8>),
+}
+
+impl core::fmt::Debug for Fresh {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Keep => f.write_str("Keep"),
+            Self::Expired => f.write_str("Expired"),
+            Self::Deleted(m) => write!(f, "Deleted(marker len {})", m.len()),
+        }
+    }
 }
 
 /// A message's key: `(conv_id, message_id)`.
@@ -224,8 +244,8 @@ enum Role {
     Row,
     Head,
     More,
-    /// A reaction or a parent edge of a message.
-    Tail,
+    Reaction,
+    Edge,
 }
 
 /// One queued record: its position, the record, and the message it belongs to.
@@ -239,7 +259,13 @@ struct Queued {
 /// E's side of the history copy.
 pub struct HistorySender {
     order: Order,
-    now_ms: u64,
+    /// N's ack rule: records per transaction (`HISTORY_TXN_RECORDS`).
+    txn_records: u32,
+    /// The encodings of every record since the start or the last resume, in position order: N's
+    /// ack points follow from them.
+    lens: Vec<usize>,
+    /// Acks seen at the last position, to tell N's ordinary ack there from its final one.
+    acks_at_last: u32,
     /// Records made and not yet sent, with their positions.
     unsent: VecDeque<Queued>,
     /// Records sent and not yet acknowledged, kept for a resume.
@@ -260,11 +286,44 @@ impl core::fmt::Debug for HistorySender {
 }
 
 impl HistorySender {
-    /// The copy of `plan` (conversations by last activity, newest first). `now_ms`: messages
-    /// whose `expires_ms` has passed by then are not sent. An empty plan copies nothing and ends
-    /// at once with `HistoryEnd { count: 0 }`.
-    pub fn new(plan: &[ConvPlan], now_ms: u64) -> Self {
-        Self { order: Order::new(plan), now_ms, unsent: VecDeque::new(), inflight: VecDeque::new(), outstanding: 0, last_pos: 0, acked: 0, end_sent: false, done: false }
+    /// The copy of `plan` (conversations by last activity, newest first), for an N with the
+    /// default ack rule. An empty plan copies nothing and ends at once with `HistoryEnd { count: 0 }`.
+    pub fn new(plan: &[ConvPlan]) -> Self {
+        Self::with_txn(plan, HISTORY_TXN_RECORDS)
+    }
+
+    /// As [`Self::new`], for an N whose transactions hold `txn_records` records (measurement only).
+    pub fn with_txn(plan: &[ConvPlan], txn_records: u32) -> Self {
+        Self {
+            order: Order::new(plan),
+            txn_records: txn_records.max(1),
+            lens: Vec::new(),
+            acks_at_last: 0,
+            unsent: VecDeque::new(),
+            inflight: VecDeque::new(),
+            outstanding: 0,
+            last_pos: 0,
+            acked: 0,
+            end_sent: false,
+            done: false,
+        }
+    }
+
+    /// Whether N's ack rule puts an ordinary ack exactly at the last position.
+    fn ordinary_ack_at_last(&self) -> bool {
+        let (mut recs, mut bytes) = (0u32, 0usize);
+        let mut at_end = false;
+        for &l in &self.lens {
+            recs += 1;
+            bytes += l;
+            at_end = false;
+            if recs >= self.txn_records || bytes >= HISTORY_AHEAD_MAX / 2 {
+                recs = 0;
+                bytes = 0;
+                at_end = true;
+            }
+        }
+        at_end
     }
 
     /// The conversation id of plan index `conv`.
@@ -294,6 +353,7 @@ impl HistorySender {
     fn queue(&mut self, item: &HistoryItem, msg: Option<MsgKey>, role: Role) -> Result<()> {
         let rec = item.to_record().map_err(|_| IdentityError::InvalidInput("history record"))?;
         self.last_pos += 1;
+        self.lens.push(encoded_len(&rec));
         self.unsent.push_back(Queued { pos: self.last_pos, rec, msg, role });
         Ok(())
     }
@@ -308,10 +368,11 @@ impl HistorySender {
 
     /// A [`Unit::Message`]: the message with its whole body in `head.body` (`body_len` its
     /// length), then its reactions and its parent edges. A message whose `expires_ms` has passed
-    /// is skipped, with its reactions and edges. A body longer than one record goes as
-    /// `Message` and `MessageMore` pieces.
-    pub fn push_message(&mut self, head: &MessageHead, reactions: &[HistoryItem], parents: &[HistoryItem]) -> Result<()> {
-        if head.expires_ms.is_some_and(|t| t <= self.now_ms) {
+    /// by `now_ms` (the time of this load, not of the commit point) is skipped, with its
+    /// reactions and edges. A body longer than one record goes as `Message` and `MessageMore`
+    /// pieces.
+    pub fn push_message(&mut self, head: &MessageHead, reactions: &[HistoryItem], parents: &[HistoryItem], now_ms: u64) -> Result<()> {
+        if head.expires_ms.is_some_and(|t| t <= now_ms) {
             return Ok(());
         }
         if head.body.len() != head.body_len as usize {
@@ -338,13 +399,13 @@ impl HistorySender {
             if !matches!(r, HistoryItem::Reaction { .. }) {
                 return Err(IdentityError::InvalidInput("a reaction"));
             }
-            self.queue(r, key, Role::Tail)?;
+            self.queue(r, key, Role::Reaction)?;
         }
         for p in parents {
             if !matches!(p, HistoryItem::ParentEdge { .. }) {
                 return Err(IdentityError::InvalidInput("a parent edge"));
             }
-            self.queue(p, key, Role::Tail)?;
+            self.queue(p, key, Role::Edge)?;
         }
         Ok(())
     }
@@ -404,9 +465,14 @@ impl HistorySender {
             }
         }
         self.acked = upto;
-        if self.end_sent && upto == self.last_pos && self.unsent.is_empty() && self.inflight.is_empty() {
-            self.done = true;
-            return Ok(Acked::Done);
+        if upto == self.last_pos && self.order.exhausted() && self.unsent.is_empty() && self.inflight.is_empty() {
+            self.acks_at_last += 1;
+            // N acknowledges the last position twice when its rule puts an ordinary ack there
+            let need = if self.ordinary_ack_at_last() { 2 } else { 1 };
+            if self.end_sent && self.acks_at_last >= need {
+                self.done = true;
+                return Ok(Acked::Done);
+            }
         }
         Ok(Acked::Continue)
     }
@@ -434,24 +500,28 @@ impl HistorySender {
                 && let Some(key) = q.msg
             {
                 let f = fresh(&key.0, &key.1);
-                verdict = Some((key, f));
-                if f == Fresh::Deleted {
+                if let Fresh::Deleted(marker) = &f {
                     let HistoryItem::Message(mut h) = HistoryItem::from_record(&q.rec).map_err(|_| IdentityError::InvalidInput("a kept record"))? else {
                         return Err(IdentityError::InvalidInput("a kept record"));
                     };
+                    if marker.is_empty() || marker.len() > RECORD_BODY_MAX - MESSAGE_HEAD_LEN {
+                        return Err(IdentityError::InvalidInput("a deletion marker"));
+                    }
                     h.deleted = true;
                     h.edited = false;
-                    h.body = UserText(Vec::new());
-                    h.body_len = 0;
+                    h.body = UserText(marker.clone());
+                    h.body_len = u32::try_from(marker.len()).map_err(|_| IdentityError::InvalidInput("a deletion marker"))?;
                     q.rec = HistoryItem::Message(h).to_record().map_err(|_| IdentityError::InvalidInput("a deletion marker"))?;
                 }
+                verdict = Some((key, f));
             }
-            let applies = matches!((verdict, q.msg), (Some((k, _)), Some(m)) if k == m) && q.role != Role::Row;
-            let f = if applies { verdict.map(|(_, f)| f).unwrap_or(Fresh::Keep) } else { Fresh::Keep };
-            match (f, q.role) {
-                (Fresh::Expired, _) => continue,
-                (Fresh::Deleted, Role::More) => continue,
-                _ => out.push_back(q),
+            let mine = matches!((&verdict, q.msg), (Some((k, _)), Some(m)) if *k == m) && q.role != Role::Row;
+            let keep = !matches!(
+                (mine.then(|| verdict.as_ref().map(|(_, f)| f)).flatten(), q.role),
+                (Some(Fresh::Expired), _) | (Some(Fresh::Deleted(_)), Role::More | Role::Reaction)
+            );
+            if keep {
+                out.push_back(q);
             }
         }
         let mut pos = upto;
@@ -460,6 +530,9 @@ impl HistorySender {
             q.pos = pos;
         }
         self.last_pos = pos;
+        // N's counts start again after a resume
+        self.lens = out.iter().map(|q| encoded_len(&q.rec)).collect();
+        self.acks_at_last = 0;
         self.unsent = out;
         self.outstanding = 0;
         self.acked = upto;
@@ -479,6 +552,12 @@ impl HistorySender {
 }
 
 // -------------------------------------------------------------------------------- N: receiver
+
+/// A whole message's body must decode as a content object, as every stored message must load as a
+/// graph node (`hp-session::store::load`; the stand-in's x3).
+fn whole(head: &MessageHead) -> Result<()> {
+    hp_wire::session::ContentObject::decode(&head.body.0).map(|_| ()).map_err(|_| bad())
+}
 
 /// A message whose `MessageMore` pieces are still coming.
 #[derive(Clone)]
@@ -563,6 +642,7 @@ impl HistoryReceiver {
                 if p.head.body.len() == p.head.body_len as usize
                     && let Some(p) = self.pending.take()
                 {
+                    whole(&p.head)?;
                     self.batch.push(HistoryItem::Message(p.head));
                 }
             }
@@ -572,6 +652,7 @@ impl HistoryReceiver {
                     return Err(bad());
                 }
                 if head.body.len() == head.body_len as usize {
+                    whole(&head)?;
                     self.batch.push(HistoryItem::Message(head));
                 } else {
                     self.pending = Some(Pending { head });

@@ -14,6 +14,17 @@ fn row(conv: usize) -> HistoryItem {
     HistoryItem::Conversation { conv_id: cid(conv), kind: 1, peer: [conv as u8 + 1; 32], disappearing_s: 0 }
 }
 
+/// A text content object of about `len` bytes (at least its 13-byte head; ASCII, so it parses), as a
+/// stored message body is.
+fn obj_body(index: u32, len: usize) -> Vec<u8> {
+    hp_wire::session::ContentObject { ctype: 1, sent_ms: 1_000 + u64::from(index), parents: vec![], payload: (0..len.saturating_sub(13)).map(|i| b'a' + ((i + index as usize) % 26) as u8).collect() }.encode().unwrap()
+}
+
+/// The store's deletion marker for message `id` (as `view::deleted_body` makes it).
+fn marker_body(id: [u8; 8]) -> Vec<u8> {
+    hp_wire::session::ContentObject { ctype: hp_wire::session::ctype::DELETE, sent_ms: 1_000, parents: vec![[3; 8]], payload: id.to_vec() }.encode().unwrap()
+}
+
 fn head(conv: usize, index: u32, body_len: usize) -> MessageHead {
     let mut message_id = [0u8; 8];
     message_id[..4].copy_from_slice(&index.to_be_bytes());
@@ -33,8 +44,8 @@ fn head(conv: usize, index: u32, body_len: usize) -> MessageHead {
         read_ms: None,
         expires_ms: None,
         graph_pos: u64::from(index) + 1,
-        body_len: body_len as u32,
-        body: UserText((0..body_len).map(|i| (i as u8) ^ (index as u8)).collect()),
+        body_len: obj_body(index, body_len).len() as u32,
+        body: UserText(obj_body(index, body_len)),
     }
 }
 
@@ -51,12 +62,12 @@ fn edge(conv: usize, index: u32) -> HistoryItem {
 fn load(s: &mut HistorySender, u: Unit, body: usize) {
     match u {
         Unit::Row { conv } => s.push_row(&row(conv)).unwrap(),
-        Unit::Message { conv, index } => s.push_message(&head(conv, index, body), &[reaction(conv, index)], &[edge(conv, index)]).unwrap(),
+        Unit::Message { conv, index } => s.push_message(&head(conv, index, body), &[reaction(conv, index)], &[edge(conv, index)], 0).unwrap(),
     }
 }
 
 fn units(plan: &[ConvPlan]) -> Vec<Unit> {
-    let mut s = HistorySender::new(plan, 0);
+    let mut s = HistorySender::new(plan);
     let mut v = vec![];
     while let Some(u) = s.next_unit() {
         v.push(u);
@@ -91,7 +102,7 @@ fn tails_first_then_round_robin() {
 #[test]
 fn a_seek_sends_the_rest_of_that_conversation_next() {
     let p = plan(&[60, 60, 60]);
-    let mut s = HistorySender::new(&p, 0);
+    let mut s = HistorySender::new(&p);
     for _ in 0..3 {
         s.next_unit();
     }
@@ -142,7 +153,7 @@ fn lockstep(sizes: &[u32], body: usize, txn: u32, drops: &[usize]) -> (Vec<Histo
 /// (`now_ms` is 5 000; they carry `expires_ms` 4 000).
 fn lockstep_gone(sizes: &[u32], body: usize, txn: u32, drops: &[usize], deleted: &[(usize, u32)], expired: &[(usize, u32)]) -> (Vec<HistoryItem>, usize) {
     let p = plan(sizes);
-    let mut e = HistorySender::new(&p, 5_000);
+    let mut e = HistorySender::with_txn(&p, txn);
     let mut n = HistoryReceiver::new(txn);
     let mut stored = vec![];
     let mut commits = 0;
@@ -155,7 +166,7 @@ fn lockstep_gone(sizes: &[u32], body: usize, txn: u32, drops: &[usize], deleted:
                 Unit::Message { conv, index } if expired.contains(&(conv, index)) => {
                     let mut h = head(conv, index, body);
                     h.expires_ms = Some(4_000);
-                    e.push_message(&h, &[reaction(conv, index)], &[edge(conv, index)]).unwrap();
+                    e.push_message(&h, &[reaction(conv, index)], &[edge(conv, index)], 5_000).unwrap();
                 }
                 u => load(&mut e, u, body),
             }
@@ -205,7 +216,7 @@ fn a_copy_reaches_the_end_with_every_item_once() {
 /// No history: E's first message is `HistoryEnd { count: 0 }`, and N's final ack is 0.
 #[test]
 fn no_history_ends_at_once_with_zero() {
-    let mut e = HistorySender::new(&[], 0);
+    let mut e = HistorySender::new(&[]);
     assert!(!e.wants_units());
     let Some(SealedInner::HistoryEnd(0)) = e.next_message() else { panic!("HistoryEnd(0) first") };
     assert!(e.next_message().is_none(), "HistoryEnd once");
@@ -226,7 +237,7 @@ fn a_resume_at_any_point_gives_the_same_copy() {
     // count the messages of the full run, to drop at each one and at the end
     {
         let p = plan(&sizes);
-        let mut e = HistorySender::new(&p, 0);
+        let mut e = HistorySender::with_txn(&p, 50);
         let mut n = HistoryReceiver::new(50);
         loop {
             while e.wants_units() {
@@ -264,7 +275,7 @@ fn a_resume_at_any_point_gives_the_same_copy() {
 /// whole body once.
 #[test]
 fn long_bodies_are_cut_and_joined_also_across_a_commit_and_a_resume() {
-    let body = 150_000; // three records
+    let body = 64_000; // two records (a body is at most 64 KiB)
     let (want, _) = lockstep(&[2], body, 2, &[]);
     let msgs: Vec<&HistoryItem> = want.iter().filter(|i| i.kind() == hp_wire::devlink::history_kind::MESSAGE).collect();
     assert_eq!(msgs.len(), 2);
@@ -307,7 +318,7 @@ fn small_records_are_acknowledged_every_txn_records() {
 #[test]
 fn the_window_holds_without_acks_and_opens_on_an_ack() {
     let p = plan(&[200]);
-    let mut e = HistorySender::new(&p, 0);
+    let mut e = HistorySender::new(&p);
     let body = RECORD_BODY_MAX - MESSAGE_HEAD_LEN;
     let mut sent = 0u64;
     loop {
@@ -333,7 +344,7 @@ fn the_window_holds_without_acks_and_opens_on_an_ack() {
 #[test]
 fn acks_and_resumes_stay_within_what_was_sent() {
     let p = plan(&[3]);
-    let mut e = HistorySender::new(&p, 0);
+    let mut e = HistorySender::new(&p);
     while e.wants_units() {
         let Some(u) = e.next_unit() else { break };
         load(&mut e, u, 10);
@@ -341,7 +352,7 @@ fn acks_and_resumes_stay_within_what_was_sent() {
     let Some(SealedInner::HistoryRecords(r)) = e.next_message() else { panic!() };
     let n = r.len() as u64;
     assert!(e.on_ack(n + 1).is_err(), "past what was sent");
-    let mut e2 = HistorySender::new(&p, 0);
+    let mut e2 = HistorySender::new(&p);
     while e2.wants_units() {
         let Some(u) = e2.next_unit() else { break };
         load(&mut e2, u, 10);
@@ -361,13 +372,16 @@ fn pieces_out_of_place_are_refused() {
     let mut first = h.clone();
     first.body = UserText(h.body.0[..40].to_vec());
     let msg = HistoryItem::Message(first).to_record().unwrap();
-    let more = |offset: u32, len: usize, id: [u8; 8]| HistoryItem::MessageMore { conv_id: cid(0), message_id: id, offset, data: UserText(vec![1; len]) }.to_record().unwrap();
+    let more = |offset: u32, len: usize, id: [u8; 8]| {
+        let data = h.body.0.get(offset as usize..offset as usize + len).map(|d| d.to_vec()).unwrap_or_else(|| vec![1; len]);
+        HistoryItem::MessageMore { conv_id: cid(0), message_id: id, offset, data: UserText(data) }.to_record().unwrap()
+    };
     let id = h.message_id;
     let cases: Vec<(&str, Vec<Record>)> = vec![
         ("no message", vec![more(0, 10, id)]),
         ("wrong offset", vec![copy(&msg), more(41, 10, id)]),
         ("another message", vec![copy(&msg), more(40, 10, [9; 8])]),
-        ("past body_len", vec![copy(&msg), more(40, 61, id)]),
+        ("past body_len", vec![copy(&msg), more(40, h.body.len() - 40 + 1, id)]),
         ("something between", vec![copy(&msg), edge(0, 0).to_record().unwrap()]),
     ];
     for (name, recs) in cases {
@@ -375,7 +389,8 @@ fn pieces_out_of_place_are_refused() {
     }
     // the right pieces join
     let mut n = HistoryReceiver::new(1_000);
-    n.on_records(&[copy(&msg), more(40, 30, id), more(70, 30, id)]).unwrap();
+    let rest = h.body.len() - 70;
+    n.on_records(&[copy(&msg), more(40, 30, id), more(70, rest, id)]).unwrap();
     let c = n.on_end(3).unwrap();
     assert_eq!(c.items.len(), 1);
 }
@@ -406,13 +421,13 @@ fn history_end_must_match() {
 /// reactions and edges.
 #[test]
 fn expired_messages_are_not_sent() {
-    let mut e = HistorySender::new(&plan(&[2]), 5_000);
+    let mut e = HistorySender::new(&plan(&[2]));
     let mut gone = head(0, 0, 10);
     gone.expires_ms = Some(5_000);
     let mut kept = head(0, 1, 10);
     kept.expires_ms = Some(5_001);
-    e.push_message(&gone, &[reaction(0, 0)], &[edge(0, 0)]).unwrap();
-    e.push_message(&kept, &[reaction(0, 1)], &[edge(0, 1)]).unwrap();
+    e.push_message(&gone, &[reaction(0, 0)], &[edge(0, 0)], 5_000).unwrap();
+    e.push_message(&kept, &[reaction(0, 1)], &[edge(0, 1)], 5_000).unwrap();
     let Some(SealedInner::HistoryRecords(r)) = e.next_message() else { panic!() };
     assert_eq!(r.len(), 3);
     let HistoryItem::Message(m) = HistoryItem::from_record(&r[0]).unwrap() else { panic!() };
@@ -463,7 +478,7 @@ fn messages_gone_by_their_turn_leave_no_gap_also_across_a_resume() {
 #[test]
 fn a_resume_rechecks_kept_messages_against_the_store() {
     let p = plan(&[6]);
-    let mut e = HistorySender::new(&p, 0);
+    let mut e = HistorySender::new(&p);
     let mut n = HistoryReceiver::new(1_000);
     let body = 25_000; // three messages are made before the first send
     while e.wants_units() {
@@ -480,13 +495,15 @@ fn a_resume_rechecks_kept_messages_against_the_store() {
     assert_eq!(upto, 0, "nothing committed yet");
     let m1 = head(0, 1, 0).message_id;
     let m2 = head(0, 2, 0).message_id;
+    // the store's marker body (any content-object bytes here)
+    let marker = marker_body(head(0, 2, 0).message_id);
     let mut asked = vec![];
     e.on_resume(upto, |_, id| {
         asked.push(*id);
         if *id == m1 {
             Fresh::Expired
         } else if *id == m2 {
-            Fresh::Deleted
+            Fresh::Deleted(marker.clone())
         } else {
             Fresh::Keep
         }
@@ -503,12 +520,15 @@ fn a_resume_rechecks_kept_messages_against_the_store() {
                 Unit::Message { conv, index } if index == 1 => {
                     let mut h = head(conv, index, body);
                     h.expires_ms = Some(0);
-                    e.push_message(&h, &[reaction(conv, index)], &[edge(conv, index)]).unwrap();
+                    e.push_message(&h, &[reaction(conv, index)], &[edge(conv, index)], 0).unwrap();
                 }
                 Unit::Message { conv, index } if index == 2 => {
+                    // as the store has it: the marker, no reactions
                     let mut h = head(conv, index, 0);
                     h.deleted = true;
-                    e.push_message(&h, &[reaction(conv, index)], &[edge(conv, index)]).unwrap();
+                    h.body = UserText(marker.clone());
+                    h.body_len = marker.len() as u32;
+                    e.push_message(&h, &[], &[edge(conv, index)], 0).unwrap();
                 }
                 u => load(&mut e, u, body),
             }
@@ -531,9 +551,131 @@ fn a_resume_rechecks_kept_messages_against_the_store() {
     }
     let msgs: Vec<MessageHead> = stored.iter().filter_map(|i| if let HistoryItem::Message(h) = i { Some(h.clone()) } else { None }).collect();
     assert!(!msgs.iter().any(|h| h.message_id == m1), "the expired message is left out");
-    let marker = msgs.iter().find(|h| h.message_id == m2).expect("the deleted message goes as its marker");
-    assert!(marker.deleted && marker.body.is_empty() && marker.body_len == 0);
+    let got = msgs.iter().find(|h| h.message_id == m2).expect("the deleted message goes as its marker");
+    assert!(got.deleted && got.body.0 == marker && got.body_len as usize == marker.len(), "the store's marker body");
+    let reactions = stored.iter().filter(|i| i.kind() == hp_wire::devlink::history_kind::REACTION).count();
+    assert_eq!(reactions, 4, "neither the expired nor the deleted message keeps its reaction");
     assert_eq!(msgs.len(), 5);
     let edges = stored.iter().filter(|i| i.kind() == hp_wire::devlink::history_kind::PARENT_EDGE).count();
     assert_eq!(edges, 5, "the expired message's edge goes with it; the marker keeps its own");
+}
+
+// ------------------------------------------------- the stand-in's review of 3f48b51 (x1 to x4)
+
+fn fill(e: &mut HistorySender, body: usize) {
+    while e.wants_units() {
+        let Some(u) = e.next_unit() else { break };
+        load(e, u, body);
+    }
+}
+
+/// Sends everything; returns the messages, `HistoryEnd` last.
+fn send_all(e: &mut HistorySender) -> Vec<SealedInner> {
+    let mut v = vec![];
+    loop {
+        fill(e, 40);
+        match e.next_message() {
+            Some(m) => v.push(m),
+            None => return v,
+        }
+    }
+}
+
+/// x1: exactly HISTORY_TXN_RECORDS records. N's ordinary ack for 500 and its final ack for 500 carry
+/// the same number; only the second ends the copy.
+#[test]
+fn x1_the_final_ack_after_an_ordinary_one_at_the_same_position() {
+    let p = plan(&[100, 66]); // 2 rows + 166 * 3 records = 500
+    let mut e = HistorySender::new(&p);
+    let mut n = HistoryReceiver::default();
+    let sent = send_all(&mut e);
+    assert!(matches!(sent.last(), Some(SealedInner::HistoryEnd(500))), "500 records");
+    let mut acks = vec![];
+    for m in sent {
+        let cs = match m {
+            SealedInner::HistoryRecords(r) => n.on_records(&r).unwrap(),
+            SealedInner::HistoryEnd(c) => vec![n.on_end(c).unwrap()],
+            _ => unreachable!(),
+        };
+        for c in cs {
+            n.committed(c.upto).unwrap();
+            acks.push((c.upto, c.last));
+        }
+    }
+    assert_eq!(acks, vec![(500, false), (500, true)], "N sends two acks with the same number");
+    assert_eq!(e.on_ack(500).unwrap(), Acked::Continue, "the ordinary ack does not end the copy");
+    assert_eq!(e.on_ack(500).unwrap(), Acked::Done, "the final one does");
+}
+
+/// x2: the same, and the link drops after the ordinary ack, before N gets `HistoryEnd`: E still
+/// accepts the resume and sends `HistoryEnd` again.
+#[test]
+fn x2_a_resume_after_the_ordinary_ack_when_history_end_was_lost() {
+    let p = plan(&[100, 66]);
+    let mut e = HistorySender::new(&p);
+    let mut n = HistoryReceiver::default();
+    for m in send_all(&mut e) {
+        if let SealedInner::HistoryRecords(r) = m {
+            for c in n.on_records(&r).unwrap() {
+                n.committed(c.upto).unwrap();
+                assert_eq!(e.on_ack(c.upto).unwrap(), Acked::Continue, "N has not seen HistoryEnd yet");
+            }
+        }
+    }
+    let upto = n.resume_upto();
+    e.on_resume(upto, |_, _| Fresh::Keep).expect("N can resume to get HistoryEnd");
+    let Some(SealedInner::HistoryEnd(c)) = e.next_message() else { panic!("HistoryEnd again") };
+    let fin = n.on_end(c).unwrap();
+    n.committed(fin.upto).unwrap();
+    assert_eq!(e.on_ack(fin.upto).unwrap(), Acked::Done, "after a resume the counts start again: one ack at the end now");
+}
+
+/// x4: a message deleted since has no reactions in E's store (`apply_delete` removes them), so the
+/// resume sends its marker and its edges only.
+#[test]
+fn x4_a_deleted_message_is_sent_again_without_its_reactions() {
+    let p = plan(&[3]);
+    let mut e = HistorySender::new(&p);
+    fill(&mut e, 40);
+    let _lost = e.next_message();
+    let gone = head(0, 1, 0).message_id;
+    e.on_resume(0, |_, id| if *id == gone { Fresh::Deleted(marker_body(gone)) } else { Fresh::Keep }).unwrap();
+    let Some(SealedInner::HistoryRecords(r)) = e.next_message() else { panic!() };
+    let items: Vec<HistoryItem> = r.iter().map(|r| HistoryItem::from_record(r).unwrap()).collect();
+    assert!(items.iter().any(|i| matches!(i, HistoryItem::Message(h) if h.message_id == gone && h.deleted && h.body.0 == marker_body(gone))), "the marker is there");
+    assert!(!items.iter().any(|i| matches!(i, HistoryItem::Reaction { target, .. } if *target == gone)), "no reaction to the deleted message");
+    assert!(items.iter().any(|i| matches!(i, HistoryItem::ParentEdge { message_id, .. } if *message_id == gone)), "its edge stays");
+}
+
+/// x3, N's side: a `Message` whose whole body does not decode as a content object never reaches the
+/// store (an empty one, or junk, joined from pieces or not).
+#[test]
+fn x3_a_message_whose_body_does_not_decode_is_refused() {
+    for body in [vec![], vec![0xAB; 40]] {
+        let mut h = head(0, 0, 0);
+        h.body = UserText(body.clone());
+        h.body_len = body.len() as u32;
+        let rec = HistoryItem::Message(h).to_record().unwrap();
+        assert!(HistoryReceiver::default().on_records(&[rec]).is_err(), "body of {} bytes", body.len());
+    }
+    // the store's marker is fine
+    let mut h = head(0, 0, 0);
+    h.deleted = true;
+    h.body = UserText(marker_body(h.message_id));
+    h.body_len = h.body.len() as u32;
+    assert!(HistoryReceiver::default().on_records(&[HistoryItem::Message(h).to_record().unwrap()]).is_ok());
+}
+
+/// The fourth point of the review: a message is judged expired at the time it is loaded, not at
+/// the commit point.
+#[test]
+fn expiry_is_judged_when_a_message_is_loaded() {
+    let mut e = HistorySender::new(&plan(&[1]));
+    let mut h = head(0, 0, 10);
+    h.expires_ms = Some(2_000);
+    e.push_message(&h, &[], &[], 1_999).unwrap();
+    let mut e2 = HistorySender::new(&plan(&[1]));
+    e2.push_message(&h, &[], &[], 2_000).unwrap();
+    assert!(matches!(e.next_message(), Some(SealedInner::HistoryRecords(r)) if r.len() == 1), "still live at its load");
+    assert!(e2.next_message().is_none() || matches!(e2.next_message(), Some(SealedInner::HistoryEnd(_))), "expired by its load");
 }
