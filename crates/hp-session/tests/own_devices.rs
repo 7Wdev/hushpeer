@@ -42,7 +42,7 @@ fn sync_block() -> ContentObject {
 
 /// Emitted envelopes with their recipient.
 fn emits(ev: &[Event]) -> Vec<([u8; 408], Option<[u8; 16]>)> {
-    ev.iter().filter_map(|e| if let Event::Emit { envelope, to } = e { Some((*envelope, *to)) } else { None }).collect()
+    ev.iter().filter_map(|e| if let Event::Emit { envelope, to } = e { Some((*envelope, to.map(|t| t.device))) } else { None }).collect()
 }
 
 /// (account, device, content type, payload) of each `Event::Control`.

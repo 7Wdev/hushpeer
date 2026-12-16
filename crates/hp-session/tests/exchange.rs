@@ -67,7 +67,7 @@ impl Net {
             if let Event::Emit { envelope, to } = e {
                 match to {
                     Some(id) => {
-                        let j = self.idx(id);
+                        let j = self.idx(&id.device);
                         self.queue.push((*envelope, j));
                     }
                     None => {

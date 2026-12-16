@@ -2754,11 +2754,13 @@ impl Live {
                         Some(SEv::Ack { tag: None, ack }) => Some(*ack),
                         _ => None,
                     };
-                    let to_acc = to.and_then(|d| self.dev.known.iter().find(|k| k.device_id == d).map(|k| k.account)).or(Some(*peer));
+                    // the session names the account with the device: a device id alone could be
+                    // claimed by any contact's manifest (Stand-in's review of step 5, finding 1)
+                    let to_acc = to.map_or(*peer, |t| t.account);
                     self.out.push(OutRow {
                         envelope: *envelope,
-                        to_account: to_acc,
-                        to_device: *to,
+                        to_account: Some(to_acc),
+                        to_device: to.map(|t| t.device),
                         kind: 0,
                         conv_id: Some(conv),
                         message_id: mid,
@@ -3760,8 +3762,8 @@ mod revoked_device_tests {
     fn recipients(a: &mut Device, rng: &mut TestRng) -> Vec<[u8; 16]> {
         let c = ContentObject { ctype: ctype::TEXT, sent_ms: 5, parents: vec![], payload: b"hi".to_vec() };
         let ev = a.send_content(&B, &c, 10, rng).unwrap();
-        let mut v: Vec<[u8; 16]> = ev.iter().filter_map(|e| if let SEv::Emit { to: Some(d), .. } = e { Some(*d) } else { None }).collect();
-        assert!(!ev.iter().any(|e| matches!(e, SEv::NoSession { to } if *to == X)), "no session is even looked for with X");
+        let mut v: Vec<[u8; 16]> = ev.iter().filter_map(|e| if let SEv::Emit { to: Some(d), .. } = e { Some(d.device) } else { None }).collect();
+        assert!(!ev.iter().any(|e| matches!(e, SEv::NoSession { to } if to.device == X)), "no session is even looked for with X");
         v.sort_unstable();
         v
     }
@@ -3833,6 +3835,55 @@ mod revoked_device_tests {
         store.conn().execute("UPDATE contact SET provisional = 0 WHERE account_id = ?1", params![&B[..]]).unwrap();
         assert!(!known_devices(&store, &A, &a).iter().any(|k| k.device_id == BD), "a confirmed contact is known from its manifest only");
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(test)]
+mod standin_probe {
+    use super::known_devices;
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_session::{Device, Event as SEv, Known};
+    use hp_store::sql::params;
+    use hp_store::Store;
+    use hp_wire::manifest::{DeviceEntry, Manifest};
+    use hp_wire::session::{ctype, ContentObject};
+
+    fn dev(i: u8, account: [u8; 32]) -> Device {
+        Device::new(account, [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i + 1; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([i + 2; 32])))
+    }
+
+    /// Contact M lists the device id of our contact B in its own manifest. What we send to B must
+    /// still be addressed to B (the expression is the one `emit_rows` uses).
+    #[test]
+    fn q4_a_contact_cannot_claim_another_contacts_device() {
+        const A: [u8; 32] = [0xA; 32];
+        const M: [u8; 32] = [0x1; 32];
+        const B: [u8; 32] = [0xB; 32];
+        let dir = std::env::temp_dir().join(format!("hp-node-standin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rng = TestRng::seeded(9);
+        let store = Store::create_plain_for_test(&dir, &mut rng).unwrap();
+        let (mut a, bd) = (dev(1, A), dev(2, B));
+        for acc in [M, B] {
+            let devices = vec![DeviceEntry { device_id: bd.device_id, dsk_pub: Box::new([0; hp_wire::consts::HYBRID_PUBLIC_KEY_LEN]), dik_pub: Box::new(*bd.dik_public().as_bytes()), added_at: 1 }];
+            let b = Manifest { account_id: acc, aik_pub: Box::new([0; hp_wire::consts::AIK_PUBLIC_KEY_LEN]), version: 1, devices, revoked: vec![], sig_aik: Box::new([0; hp_wire::consts::AIK_SIGNATURE_LEN]) }.encode().unwrap();
+            store.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, provisional, added_ms) VALUES (?1, 'x', 'x', 0, 0)", params![&acc[..]]).unwrap();
+            store.conn().execute("INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, 1, ?2, ?3, 0)", params![&acc[..], &b, &[0u8; 32][..]]).unwrap();
+        }
+        let (spk_id, spk_pub) = bd.spk_public();
+        a.setup(&Known { account: B, device_id: bd.device_id, dik_pub: bd.dik_public(), spk_id, spk_pub }, None, 0, &mut rng).unwrap();
+        a.known = known_devices(&store, &A, &a);
+        println!("PROBE known: {:?}", a.known.iter().map(|k| (k.account[0], k.device_id[0])).collect::<Vec<_>>());
+        let evs = a.send_content(&B, &ContentObject { ctype: ctype::TEXT, sent_ms: 5, parents: vec![], payload: b"hi".to_vec() }, 10, &mut rng).unwrap();
+        for e in &evs {
+            if let SEv::Emit { to, .. } = e {
+                // the expression `emit_rows` uses
+                let to_acc = to.map_or(B, |t| t.account);
+                assert_eq!(to_acc, B, "an envelope for B is addressed to contact M");
+            }
+        }
+        assert!(!evs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

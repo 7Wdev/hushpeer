@@ -32,5 +32,5 @@ pub mod store;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
-pub use device::{is_control, ControlPayload, Device, Event, Known, RowChange};
+pub use device::{is_control, ControlPayload, Device, Event, Known, RowChange, To};
 pub use error::{NoTrace, SessionError, Trace};

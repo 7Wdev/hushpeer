@@ -31,20 +31,29 @@ pub struct Known {
     pub spk_pub: XwhPublicKey,
 }
 
+/// The recipient of an envelope: an account and one of its devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct To {
+    pub account: [u8; 32],
+    pub device: [u8; 16],
+}
+
 /// Outputs and transcript records, in order. `Emit` carries the 408 B envelope inline: events
 /// are short-lived and boxing every envelope would cost an allocation per emitted message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum Event {
     Key(String, Vec<u8>),
-    /// An envelope to release (`to = None`: for every recipient of the fan-out).
-    Emit { envelope: [u8; ENVELOPE_LEN], to: Option<[u8; 16]> },
+    /// An envelope to release (`to = None`: for every recipient of the fan-out). The recipient
+    /// is named by account and device: device ids are not secret, and a contact can list another
+    /// contact's device id in its own manifest, so nothing looks an account up by device id alone.
+    Emit { envelope: [u8; ENVELOPE_LEN], to: Option<To> },
     Recv { tag: u64, result: &'static str },
     /// `direct`: the content came inline from the session's own peer device. False for a C6
     /// re-send (whose `orig_device` is only a claim of the same account) and for content
     /// reassembled from a pointer. M4 §15.34: a link binding counts only when direct.
     Msg { conv: [u8; 32], id: [u8; 8], content: Vec<u8>, direct: bool },
-    NoSession { to: [u8; 16] },
+    NoSession { to: To },
     /// Routing ack secret of a ratchet envelope (M2 spec §4.2). `tag = None`: the envelope of the
     /// preceding `Emit` (sender); `Some(t)`: the envelope delivered with tag `t` (recipient). Not a
     /// transcript record.
@@ -489,7 +498,7 @@ impl Device {
         };
         let oid = object_id(&obj);
         for (i, f) in fragment(obj_type, &obj)?.into_iter().enumerate() {
-            ev.push(Event::Emit { envelope: f, to: Some(to.device_id) });
+            ev.push(Event::Emit { envelope: f, to: Some(To { account: to.account, device: to.device_id }) });
             ev.push(Event::FragmentAck { object_id: oid, index: i as u8, ack: setup::fragment_ack(&setup_secret, i as u8) });
         }
         self.setups.insert(sess.id, [&[obj_type][..], &obj].concat());
@@ -541,7 +550,7 @@ impl Device {
         for (acc, dev) in &recips {
             match self.active(acc, dev) {
                 Some(i) => with_session.push((*acc, *dev, self.sessions[i].id)),
-                None => ev.push(Event::NoSession { to: *dev }),
+                None => ev.push(Event::NoSession { to: To { account: *acc, device: *dev } }),
             }
         }
         let inline_fits = with_session.iter().all(|(acc, _, sid)| {
@@ -582,13 +591,13 @@ impl Device {
             if self.sessions[i].status == Status::Initiated && now_ms >= self.sessions[i].setup_sent_ms.saturating_add(SETUP_RESEND.as_millis() as u64) {
                 if let Some(obj) = self.setups.get(&sid) {
                     for f in fragment(obj[0], &obj[1..])? {
-                        ev.push(Event::Emit { envelope: f, to: Some(dev) });
+                        ev.push(Event::Emit { envelope: f, to: Some(To { account: acc, device: dev }) });
                     }
                 }
                 self.sessions[i].setup_sent_ms = now_ms;
             }
             let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
-            ev.push(Event::Emit { envelope: env, to: Some(dev) });
+            ev.push(Event::Emit { envelope: env, to: Some(To { account: acc, device: dev }) });
             ev.push(Event::Ack { tag: None, ack });
             self.reindex(sid);
         }
@@ -616,7 +625,7 @@ impl Device {
         }
         ev.push(Event::Msg { conv: to_account, id, content: bytes, direct: true });
         let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
-        ev.push(Event::Emit { envelope: env, to: Some(dev) });
+        ev.push(Event::Emit { envelope: env, to: Some(To { account: to_account, device: dev }) });
         ev.push(Event::Ack { tag: None, ack });
         self.reindex(*sid);
         Ok(ev)
@@ -640,7 +649,7 @@ impl Device {
             }
             let sid = self.sessions[i].id;
             let (env, _ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
-            ev.push(Event::Emit { envelope: env, to: Some(dev) });
+            ev.push(Event::Emit { envelope: env, to: Some(To { account: *to_account, device: dev }) });
             self.reindex(sid);
         }
         Ok(ev)
