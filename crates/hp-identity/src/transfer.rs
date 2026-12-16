@@ -290,6 +290,26 @@ impl Account {
         spk_seed: &SecretBytes<32>,
         items: Vec<StateItem>,
     ) -> Result<(Store, Account)> {
+        let (pending, account) = Self::create_from_link_pending(dir, vault, auth, rng, now_ms, device, spk_record, spk_seed, items)?;
+        Ok((pending.finalize()?, account))
+    }
+
+    /// As [`Self::create_from_link`], but the store stays in its temporary directory, committed
+    /// and not renamed into place: N renames it (`PendingStore::finalize`) only once E has
+    /// confirmed `Stored`, and deletes it (`PendingStore::abandon`) on an `Abort` before that
+    /// (M5a §2.5 step 4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_from_link_pending(
+        dir: &Path,
+        vault: &mut dyn KeyVault,
+        auth: &mut dyn UserAuth,
+        rng: &mut dyn CryptoRng,
+        now_ms: u64,
+        device: DeviceKeys,
+        spk_record: &[u8],
+        spk_seed: &SecretBytes<32>,
+        items: Vec<StateItem>,
+    ) -> Result<(hp_store::PendingStore, Account)> {
         // the own part first, checked before anything is written
         let mut it = items.into_iter();
         let root = match it.next() {
@@ -355,8 +375,7 @@ impl Account {
             Ok(())
         })?;
         import(store, &account, rest, now_ms, rng)?;
-        let store = pending.finalize()?;
-        Ok((store, account))
+        Ok((pending, account))
     }
 }
 

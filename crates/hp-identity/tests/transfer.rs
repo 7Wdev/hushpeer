@@ -148,3 +148,33 @@ fn a_wrong_root_or_a_device_not_in_the_manifest_leaves_no_store() {
     assert!(matches!(r, Err(IdentityError::InvalidInput(_))));
     assert!(!dir.exists());
 }
+
+/// M5a §2.5 step 4: `create_from_link_pending` commits the new store in its temporary directory
+/// and does not rename it; finalizing puts it in place with everything, and abandoning leaves
+/// nothing behind.
+#[test]
+fn the_new_store_is_renamed_only_when_told_and_abandoning_leaves_nothing() {
+    let (mut e, manifest, spk_record, spk_seed) = setup("tf-p", 90, 91);
+    let root = e.account.root_seed(&e.store, &mut e.vault, &mut NoAuth).unwrap();
+    let items = || through_stream(&export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap());
+    let mut rng = TestRng::seeded(92);
+    let mut vault = InMemoryVault::new(&mut rng);
+    // abandon: no directory, no temporary one
+    let dir = tmpdir("tf-p-a");
+    let (pending, _) = Account::create_from_link_pending(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(91), &spk_record, &spk_seed, items()).unwrap();
+    assert!(!dir.exists(), "not renamed before it is told");
+    pending.abandon().unwrap();
+    assert!(!dir.exists());
+    let parent = dir.parent().unwrap();
+    let name = dir.file_name().unwrap().to_str().unwrap().to_string();
+    let temps = std::fs::read_dir(parent).unwrap().flatten().filter(|x| x.file_name().to_str().is_some_and(|n| n.starts_with(&format!("{name}.creating-")))).count();
+    assert_eq!(temps, 0);
+    // finalize: the account is there, as create_from_link makes it
+    let dir = tmpdir("tf-p-f");
+    let (pending, acc) = Account::create_from_link_pending(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(91), &spk_record, &spk_seed, items()).unwrap();
+    assert!(!dir.exists());
+    let store = pending.finalize().unwrap();
+    assert!(dir.exists());
+    assert_eq!(Account::load(&store).unwrap().account_id, acc.account_id);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM contact"), 1);
+}
