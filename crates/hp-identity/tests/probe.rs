@@ -154,7 +154,7 @@ fn p6_old_mailbox_keys_are_kept_as_long_as_mailboxes_hold() {
 fn p6b_a_block_ends_the_listening_on_released_keys_early() {
     // the Stand-in's rule (orch, 2026-12-16): release a mailbox, then block a contact; after 4
     // epochs the released key is no longer listened on, but a bundle under it is still recognised
-    let mut a = Node::new("pe-a", 76);
+    let mut a = Node::new("ph-a", 76);
     let k = a.store.sealer().seal(&mut a.rng, "mailbox_own", "key_sealed", &[0u8], &[55; 32]).unwrap();
     a.store.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (0, ?1, ?2, 2, 5)", params![&[10u8; 32][..], k]).unwrap();
     let p = plan(&[(0, [10; 32])], &[]);
