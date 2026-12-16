@@ -652,6 +652,13 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
     if !kind_ok {
         return Ok((Dropped("kind"), None));
     }
+    // an open invite past its expiry is refused here, whether or not `invite_tick` has run yet:
+    // the requester's own check of the date is not one the inviter can rely on (M1a §6.2, §6.7)
+    let expiry_min: i64 = store.conn().query_row("SELECT expiry_min FROM invite WHERE invite_id = ?1", [invite_id], |r| r.get(0))?;
+    let expired = (kind == 1 || expiry_min != 0) && expiry_min as u64 <= now_ms / 60_000;
+    if state == 1 && expired {
+        return Ok((Dropped("invite expired"), None));
+    }
     // 2. postage, every request
     if !check_postage(&req)? {
         return Ok((Dropped("postage"), None));
