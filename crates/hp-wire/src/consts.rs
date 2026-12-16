@@ -676,6 +676,22 @@ pub const BACKUP_PIECES_MAX: usize = BACKUP_V2_SEALED_MAX.div_ceil(BACKUP_PIECE_
 pub const BACKUP_FULL_REPOST: Duration = secs(28 * DAY);
 /// A removed contact's tombstone on own devices (M5a §4.2).
 pub const SYNC_TOMBSTONE: Duration = secs(90 * DAY);
+/// `key_hash` of a lost-op list entry: `BLAKE3-keyed(sync_hash_key, kind ‖ key)[..8]` (M5a §4.4;
+/// orch, 2026-12-16).
+pub const SYNC_KEY_HASH_LEN: usize = 8;
+/// One kind's digest in a `SyncDigest`: `derive_key(SYNC_DIGEST, kind ‖ entries)[..16]` (M5a §4.4).
+pub const SYNC_DIGEST_LEN: usize = 16;
+/// Entries in one `SyncList` page; a full page of 32-byte entries is 64 035 B as a `SyncOp`, within
+/// one content payload (M5a §4.4).
+pub const SYNC_LIST_MAX: usize = 2_000;
+/// The most ops a device re-sends for one `SyncList` round (M5a §4.4; implementation constant,
+/// orch, 2026-12-16).
+pub const SYNC_RESEND_MAX: usize = 256;
+/// A device sends each own device a `SyncDigest` at least this often (M5a §4.4).
+pub const SYNC_DIGEST_EVERY: Duration = secs(DAY);
+/// At most one `SyncDigest` per own peer device per this long, whatever triggered it; also at most
+/// one `SyncList` round per kind per peer per this long (M5a §4.4).
+pub const SYNC_DIGEST_GAP: Duration = secs(HOUR);
 /// A sender's own bundle for an owner's mailbox is not among the first this many bundles sent on a
 /// busy link (M5a §5.3 rule 3; ordering only, never adds waiting).
 pub const MBOX_HANDOVER_SKIP: u32 = 4;

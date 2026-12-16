@@ -253,6 +253,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "sync_digest"
+path = "fuzz_targets/sync_digest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sync_list"
+path = "fuzz_targets/sync_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "mailbox_msg"
 path = "fuzz_targets/mailbox_msg.rs"
 test = false

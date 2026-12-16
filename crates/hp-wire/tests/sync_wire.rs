@@ -72,6 +72,40 @@ fn id(counter: u64) -> OpId {
     OpId { counter, device_id: pat(0x70) }
 }
 
+fn digest() -> SyncDigest {
+    let mut digests = [[0u8; SYNC_DIGEST_LEN]; DIGEST_KINDS.len()];
+    for (i, d) in digests.iter_mut().enumerate() {
+        *d = pat(0x80 + i as u8);
+    }
+    SyncDigest { digests }
+}
+
+fn entry(seed: u8, counter: u64) -> ListEntry {
+    ListEntry { key_hash: pat(seed), stamp: ListStamp::Counter(counter), device_id: pat(seed.wrapping_add(1)) }
+}
+
+/// Three entries of `ContactRemoved`, in ascending order; the second and third share a key hash
+/// (a forced collision: both are listed).
+fn list_entries() -> Vec<ListEntry> {
+    let mut e = vec![entry(0x90, 12), entry(0x91, 7), ListEntry { stamp: ListStamp::Counter(9), ..entry(0x91, 7) }];
+    e.sort_by_key(|x| x.to_bytes());
+    assert_eq!(e[1].key_hash, e[2].key_hash);
+    e
+}
+
+fn list() -> SyncList {
+    SyncList { kind: sync_kind::CONTACT_REMOVED, page: 0, pages: 1, entries: list_entries() }
+}
+
+fn aks_list() -> SyncList {
+    SyncList {
+        kind: sync_kind::AKS_UPDATE,
+        page: 0,
+        pages: 1,
+        entries: vec![ListEntry { key_hash: pat(0x92), stamp: ListStamp::Aks { manifest_version: 4, aks_version: 1_770_000_100 }, device_id: pat(0x93) }],
+    }
+}
+
 fn bodies() -> Vec<(&'static str, SyncBody)> {
     vec![
         ("sync_contact_added", SyncBody::ContactAdded(ContactAdded { row: contact(), manifest: manifest_max(), aks: vec![aks(2), aks(1)] })),
@@ -103,6 +137,8 @@ fn bodies() -> Vec<(&'static str, SyncBody)> {
             "sync_contact_presence",
             SyncBody::ContactPresence(ContactPresence { account_id: pat(0x40), hours: pat(0x72), meets: pat(0x73), unmetered: pat(0x74), ring_hour: 491_666 }),
         ),
+        ("sync_digest", SyncBody::SyncDigest(digest())),
+        ("sync_list", SyncBody::SyncList(list())),
     ]
 }
 
@@ -114,7 +150,7 @@ fn op_err(b: &[u8]) -> ErrorKind {
 fn sync_golden_and_round_trips() {
     let all = bodies();
     let kinds: Vec<u8> = all.iter().map(|(_, b)| b.kind()).collect();
-    assert_eq!(kinds, (sync_kind::CONTACT_ADDED..=sync_kind::CONTACT_PRESENCE).collect::<Vec<_>>(), "every kind has a vector, in order");
+    assert_eq!(kinds, (sync_kind::CONTACT_ADDED..=sync_kind::SYNC_LIST).collect::<Vec<_>>(), "every kind has a vector, in order");
     for (i, (name, body)) in all.into_iter().enumerate() {
         let op = SyncOp { id: id(1_000 + i as u64), body };
         let v = op.encode().unwrap();
@@ -159,11 +195,14 @@ fn op_ids_order_by_counter_then_device() {
 fn sync_rejections() {
     let op = |body| SyncOp { id: id(7), body };
     let base = op(SyncBody::ContactRemoved { account_id: pat(1) }).encode().unwrap().to_vec();
-    // version, kind
-    let mut v = base.clone();
-    v[0] = 2;
-    assert_eq!(op_err(&v), ErrorKind::UnknownVersion);
-    for k in [0u8, 21, 0xFF] {
+    // version (0x01 was never released and is refused), kind
+    assert_eq!(SYNC_VERSION, 0x02);
+    for ver in [0u8, 1, 3, 0xFF] {
+        let mut v = base.clone();
+        v[0] = ver;
+        assert_eq!(op_err(&v), ErrorKind::UnknownVersion, "{ver}");
+    }
+    for k in [0u8, 23, 0xFF] {
         let mut v = base.clone();
         v[1] = k;
         assert_eq!(op_err(&v), ErrorKind::OutOfRange(Field::SyncKind), "{k}");
@@ -223,6 +262,192 @@ fn sync_rejections() {
     assert!(op(SyncBody::DeviceLabel { device_id: [0; 16], label: UserText::default() }).encode().is_err());
     assert!(op(SyncBody::ConversationSetting { conv_id: [0; 16], peer: pat(1), disappearing_s: 0 }).encode().is_err());
     assert!(op(SyncBody::ContactUpdate { account_id: pat(1), nickname: UserText(vec![b'x'; DISPLAY_NAME_MAX + 1]), verified: false }).encode().is_err());
+}
+
+/// The lost-op repair kinds (§4.4): golden vectors beyond the one per kind, body-only codecs,
+/// sizes.
+#[test]
+fn sync_digest_and_list() {
+    // kinds 12, 19, 20 (and the repair kinds) are not in the digest
+    assert_eq!(DIGEST_KINDS.len(), 17);
+    for k in 1..=sync_kind::SYNC_LIST {
+        let left_out = [sync_kind::REQUEST_DONE, sync_kind::BACKUP_POSTED, sync_kind::CONTACT_PRESENCE, sync_kind::SYNC_DIGEST, sync_kind::SYNC_LIST];
+        assert_eq!(in_digest(k), !left_out.contains(&k), "{k}");
+    }
+    assert!(DIGEST_KINDS.windows(2).all(|w| w[0] < w[1]));
+    // the digest: 290 B, 320 as an op
+    let d = digest();
+    assert_eq!(SYNC_DIGEST_BODY_LEN, 290);
+    let op = SyncOp { id: id(5), body: SyncBody::SyncDigest(d.clone()) };
+    assert_eq!(op.encoded_len(), 320);
+    let v = op.encode().unwrap();
+    assert_eq!(&v[SYNC_HEADER_LEN..], &d.encode()[..]);
+    assert_eq!(SyncDigest::decode(&d.encode()).unwrap(), d);
+    assert_eq!(d.get(sync_kind::CONTACT_ADDED), Some(&pat(0x80)));
+    assert_eq!(d.get(sync_kind::SETTING), Some(&pat(0x80 + 11)));
+    assert_eq!(d.get(sync_kind::REQUEST_DONE), None);
+    // the kind 7 list: 40-byte entries, the version pair in place of the counter
+    let a = aks_list();
+    let op = SyncOp { id: id(6), body: SyncBody::SyncList(a.clone()) };
+    let v = golden("sync_list_aks", &op.encode().unwrap());
+    assert_eq!(v.len(), SYNC_HEADER_LEN + SYNC_LIST_HEADER_LEN + 40);
+    assert_eq!(&v[SYNC_HEADER_LEN + SYNC_LIST_HEADER_LEN + 8..SYNC_HEADER_LEN + SYNC_LIST_HEADER_LEN + 16], &4u64.to_be_bytes());
+    assert_eq!(&v[SYNC_HEADER_LEN + SYNC_LIST_HEADER_LEN + 16..SYNC_HEADER_LEN + SYNC_LIST_HEADER_LEN + 24], &1_770_000_100u64.to_be_bytes());
+    match SyncOp::decode(&v).unwrap().body {
+        SyncBody::SyncList(back) => assert_eq!(back, a),
+        b => panic!("{b:?}"),
+    }
+    assert_eq!(list_entry_len(sync_kind::AKS_UPDATE), 40);
+    assert_eq!(list_entry_len(sync_kind::CONTACT_ADDED), 32);
+    // an empty list (a side with no entries of a kind)
+    let empty = SyncList { kind: sync_kind::INVITE_REVOKED, page: 0, pages: 1, entries: vec![] };
+    let v = golden("sync_list_empty", &SyncOp { id: id(7), body: SyncBody::SyncList(empty.clone()) }.encode().unwrap());
+    assert_eq!(v.len(), SYNC_HEADER_LEN + SYNC_LIST_HEADER_LEN);
+    assert_eq!(SyncList::decode(&empty.encode().unwrap()).unwrap(), empty);
+    // a full page fits one content payload; page 0 of 2 must be full, the last page not empty
+    let full: Vec<ListEntry> = (0..SYNC_LIST_MAX as u32)
+        .map(|i| {
+            let mut h = [0u8; 8];
+            h[4..].copy_from_slice(&i.to_be_bytes());
+            ListEntry { key_hash: h, stamp: ListStamp::Counter(1), device_id: pat(1) }
+        })
+        .collect();
+    let page0 = SyncList { kind: sync_kind::CONTACT_PREKEY, page: 0, pages: 2, entries: full.clone() };
+    let op = SyncOp { id: id(8), body: SyncBody::SyncList(page0.clone()) };
+    assert_eq!(op.encoded_len(), 64_035);
+    let v = op.encode().unwrap();
+    assert!(v.len() <= SYNC_OP_MAX);
+    assert!(SyncOp::decode(&v).is_ok());
+    assert_eq!(SyncList::decode(&page0.encode().unwrap()).unwrap(), page0);
+    let last = SyncList { page: 1, entries: vec![entry(0xF0, 3)], ..page0.clone() };
+    assert!(last.encode().is_ok());
+    // body-only decoders reject trailing bytes
+    let mut b = d.encode();
+    b.push(0);
+    assert!(SyncDigest::decode(&b).is_err());
+    let mut b = list().encode().unwrap();
+    b.push(0);
+    assert!(SyncList::decode(&b).is_err());
+    // the key hash is not printed
+    let dbg = format!("{:?}", list());
+    assert!(!dbg.contains(&format!("{:?}", list_entries()[0].key_hash)[1..20]), "{dbg}");
+}
+
+fn list_err(b: &[u8]) -> ErrorKind {
+    SyncList::decode(b).unwrap_err().kind
+}
+
+#[test]
+fn sync_digest_rejections() {
+    let d = digest().encode();
+    let op = SyncOp { id: id(5), body: SyncBody::SyncDigest(digest()) }.encode().unwrap().to_vec();
+    // the count is exactly the 17 kinds
+    for n in [0u8, 1, 16, 18, 32, 0xFF] {
+        let mut v = d.clone();
+        v[0] = n;
+        assert_eq!(SyncDigest::decode(&v).unwrap_err().kind, ErrorKind::OutOfRange(Field::SyncLen), "{n}");
+        let mut v = op.clone();
+        v[SYNC_HEADER_LEN] = n;
+        assert_eq!(op_err(&v), ErrorKind::OutOfRange(Field::SyncLen), "{n}");
+    }
+    // each kind in its place: no kind left out, swapped, repeated or out of the digest
+    for (i, bad) in [(0usize, 0u8), (0, 2), (6, 12), (11, 12), (16, 19), (16, 20), (16, 21), (16, 22), (1, 1)] {
+        let mut v = d.clone();
+        v[1 + i * 17] = bad;
+        assert_eq!(SyncDigest::decode(&v).unwrap_err().kind, ErrorKind::OutOfRange(Field::SyncKind), "{i} {bad}");
+    }
+    // truncated and trailing, also inside an op (its len must match)
+    assert!(SyncDigest::decode(&d[..d.len() - 1]).is_err());
+    let mut v = op.clone();
+    v.push(0);
+    let n = (v.len() - SYNC_HEADER_LEN) as u32;
+    v[26..30].copy_from_slice(&n.to_be_bytes());
+    assert!(SyncOp::decode(&v).is_err());
+}
+
+#[test]
+fn sync_list_rejections() {
+    let l = list().encode().unwrap();
+    // only kinds of the digest
+    for k in [0u8, sync_kind::REQUEST_DONE, sync_kind::BACKUP_POSTED, sync_kind::CONTACT_PRESENCE, sync_kind::SYNC_DIGEST, sync_kind::SYNC_LIST, 0xFF] {
+        let mut v = l.clone();
+        v[0] = k;
+        assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncKind), "{k}");
+        assert!(SyncList { kind: k, ..list() }.encode().is_err(), "{k}");
+    }
+    // page < pages, pages ≥ 1
+    for (page, pages) in [(0u8, 0u8), (1, 1), (2, 1), (0xFF, 0xFF)] {
+        let mut v = l.clone();
+        v[1] = page;
+        v[2] = pages;
+        assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncListPage), "{page}/{pages}");
+        assert!(SyncList { page, pages, ..list() }.encode().is_err());
+    }
+    // a page that is not the last must be full; the last of several is not empty
+    let mut v = l.clone();
+    v[2] = 2;
+    assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncListPage));
+    assert!(SyncList { pages: 2, ..list() }.encode().is_err());
+    assert!(SyncList { page: 1, pages: 2, entries: vec![], ..list() }.encode().is_err());
+    let v = [sync_kind::CONTACT_REMOVED, 1, 2, 0, 0];
+    assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncListPage));
+    // n: at most SYNC_LIST_MAX, at most one for kind 7, and it must match the bytes
+    let mut v = l.clone();
+    v[3..5].copy_from_slice(&(SYNC_LIST_MAX as u16 + 1).to_be_bytes());
+    assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncLen));
+    let mut v = l.clone();
+    v[3..5].copy_from_slice(&2u16.to_be_bytes());
+    assert!(SyncList::decode(&v).is_err(), "n below the entries: trailing bytes");
+    let mut v = l.clone();
+    v[3..5].copy_from_slice(&4u16.to_be_bytes());
+    assert_eq!(list_err(&v), ErrorKind::Truncated);
+    let mut a = aks_list();
+    a.entries.push(ListEntry { key_hash: pat(0x99), ..a.entries[0] });
+    assert!(a.encode().is_err());
+    let mut v = aks_list().encode().unwrap();
+    v[3..5].copy_from_slice(&2u16.to_be_bytes());
+    let second = v[5..45].to_vec();
+    v.extend_from_slice(&second);
+    assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncLen));
+    // strictly ascending: no repeat, no swap (also between two entries that share a key hash)
+    let e = list_entries();
+    for bad in [vec![e[0], e[0]], vec![e[1], e[0]], vec![e[2], e[1]], vec![e[0], e[2], e[2]]] {
+        let x = SyncList { entries: bad.clone(), ..list() };
+        assert!(x.encode().is_err());
+        let mut v = vec![sync_kind::CONTACT_REMOVED, 0, 1];
+        v.extend_from_slice(&(bad.len() as u16).to_be_bytes());
+        for b in &bad {
+            b.put(&mut v);
+        }
+        assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncListOrder));
+    }
+    // an entry's counter in 1..SYNC_COUNTER_MAX, a non-zero device
+    for c in [0, SYNC_COUNTER_MAX, u64::MAX] {
+        let mut v = l.clone();
+        v[5 + 8..5 + 16].copy_from_slice(&c.to_be_bytes());
+        assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncCounter), "{c}");
+        assert!(SyncList { entries: vec![entry(1, c)], ..list() }.encode().is_err());
+    }
+    let mut v = l.clone();
+    v[5 + 16..5 + 32].fill(0);
+    assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::Device));
+    // kind 7: both versions non-zero; the stamp must fit the kind
+    for at in [8usize, 16] {
+        let mut v = aks_list().encode().unwrap();
+        v[5 + at..5 + at + 8].fill(0);
+        assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncListEntry), "{at}");
+    }
+    let mut v = aks_list().encode().unwrap();
+    v[5 + 24..5 + 40].fill(0);
+    assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::Device));
+    assert!(SyncList { kind: sync_kind::AKS_UPDATE, entries: vec![entry(1, 1)], ..list() }.encode().is_err());
+    assert!(SyncList { kind: sync_kind::CONTACT_ADDED, entries: aks_list().entries, ..list() }.encode().is_err());
+    // a 32-byte entry where kind 7 wants 40 bytes is truncated, not read at other offsets
+    let mut v = l.clone();
+    v[0] = sync_kind::AKS_UPDATE;
+    v[3..5].copy_from_slice(&1u16.to_be_bytes());
+    v.truncate(5 + 32);
+    assert_eq!(list_err(&v), ErrorKind::Truncated);
 }
 
 #[test]
@@ -528,6 +753,13 @@ fn constants() {
     assert_eq!(BACKUP_V2_STEP, 16 * 1024);
     assert_eq!(BACKUP_V2_SEAL_OVERHEAD, 28);
     assert_eq!(BACKUP_PIECE_MAX, INVITE_BUNDLE_MAX);
+    assert_eq!(SYNC_KEY_HASH_LEN, 8);
+    assert_eq!(SYNC_DIGEST_LEN, 16);
+    assert_eq!(SYNC_LIST_MAX, 2_000);
+    assert_eq!(SYNC_RESEND_MAX, 256);
+    assert_eq!(SYNC_DIGEST_EVERY, Duration::from_secs(DAY));
+    assert_eq!(SYNC_DIGEST_GAP, Duration::from_secs(3_600));
+    assert!(SYNC_HEADER_LEN + SYNC_LIST_HEADER_LEN + SYNC_LIST_MAX * list_entry_len(sync_kind::CONTACT_ADDED) <= SYNC_OP_MAX);
 }
 
 #[test]

@@ -6,6 +6,10 @@
 //! same in a link transfer and in a sync op. A body is fixed-size or carries its own lengths, and
 //! every parser rejects trailing bytes.
 //!
+//! Kinds 21 and 22 (`SyncDigest`, `SyncList`, §4.4) repair lost ops: own devices compare what
+//! they hold per kind and re-send what the other lacks. They change no state and are never stored;
+//! their header carries the sender's own device id and its clock as it stands.
+//!
 //! The receiver rules that need state (the sender is a device of the current own manifest and is
 //! the op's `device_id`, `SYNC_COUNTER_JUMP`, last writer wins per key, block wins over a
 //! concurrent unblock, tombstones) are in `hp-identity`, not here. This module checks only what
@@ -19,7 +23,8 @@ use zeroize::Zeroizing;
 use crate::codec::Reader;
 use crate::consts::{
     ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, BACKUP_PIECES_MAX, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX,
-    MAILBOX_QUOTA_PER_OWNER, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN, PREKEY_RECORD_LEN, SYNC_COUNTER_MAX, TAG_LEN,
+    MAILBOX_QUOTA_PER_OWNER, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN, PREKEY_RECORD_LEN, SYNC_COUNTER_MAX, SYNC_DIGEST_LEN, SYNC_KEY_HASH_LEN, SYNC_LIST_MAX,
+    TAG_LEN,
 };
 use crate::devrecord::{
     get_aks, get_invite_prekey, get_own_aks, get_prekey, nonzero_id, put_aks, put_own_aks, put_invite_prekey, read_padded, secret, write_padded, ContactRow,
@@ -30,8 +35,9 @@ use crate::error::{ErrorKind, Field, Result, WireError};
 use crate::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use crate::manifest::{Manifest, PrekeyRecord};
 
-/// `ver` of a `SyncOp` and of the mailbox content bodies.
-pub const SYNC_VERSION: u8 = 0x01;
+/// `ver` of a `SyncOp`. `0x02` since `SyncDigest` and `SyncList` (§4.4); `0x01` was never
+/// released and is accepted nowhere.
+pub const SYNC_VERSION: u8 = 0x02;
 /// `ver ‖ kind ‖ counter ‖ device_id ‖ len`.
 pub const SYNC_HEADER_LEN: usize = 1 + 1 + 8 + DEVICE_ID_LEN + 4;
 /// Largest encoded `SyncOp`: one content payload (u16 length).
@@ -51,7 +57,8 @@ pub mod sync_kind {
     pub const BLOCK: u8 = 5;
     /// Key `account_id`; applies only if it names the newest `Block` op stored for it.
     pub const UNBLOCK: u8 = 6;
-    /// Own `account_id`; the highest `aks_version` wins.
+    /// Own `account_id`; the set that wins by `(manifest_version, aks_version)` (§4.3), the
+    /// counter is not used.
     pub const AKS_UPDATE: u8 = 7;
     /// Key `invite_tag`.
     pub const INVITE_CREATED: u8 = 8;
@@ -79,6 +86,40 @@ pub mod sync_kind {
     pub const BACKUP_POSTED: u8 = 19;
     /// Key `account_id`: ALGORITHMS §10 rings, merged by OR (§5.2; provisional).
     pub const CONTACT_PRESENCE: u8 = 20;
+    /// Lost-op repair (§4.4): one digest per kind of [`super::DIGEST_KINDS`]. No key, not stored.
+    pub const SYNC_DIGEST: u8 = 21;
+    /// Lost-op repair (§4.4): one page of one kind's entries. No key, not stored.
+    pub const SYNC_LIST: u8 = 22;
+}
+
+/// The kinds a `SyncDigest` covers and a `SyncList` may name, in order: every op kind but
+/// `RequestDone`, `BackupPosted` and `ContactPresence`, which expire or are merged (§4.4).
+pub const DIGEST_KINDS: [u8; 17] = {
+    use sync_kind::*;
+    [
+        CONTACT_ADDED,
+        CONTACT_PREKEY,
+        CONTACT_UPDATE,
+        CONTACT_REMOVED,
+        BLOCK,
+        UNBLOCK,
+        AKS_UPDATE,
+        INVITE_CREATED,
+        INVITE_CHANGED,
+        INVITE_PREKEY,
+        INVITE_REVOKED,
+        SETTING,
+        CONVERSATION_SETTING,
+        MAILBOX_CHOICE,
+        MAILBOX_EXCLUDE,
+        MAILBOX_DUTY,
+        DEVICE_LABEL,
+    ]
+};
+
+/// Whether `kind` is in the digest (§4.4).
+pub fn in_digest(kind: u8) -> bool {
+    DIGEST_KINDS.contains(&kind)
 }
 
 fn oor(f: Field, at: usize) -> WireError {
@@ -210,6 +251,11 @@ pub enum SyncBody {
     BackupPosted { week: u32, posted_ms: u64 },
     /// `account_id (32) ‖ hours (42) ‖ meets (14) ‖ unmetered (42) ‖ ring_hour (8)`.
     ContactPresence(ContactPresence),
+    /// `count (1) ‖ (kind (1) ‖ digest (16)) × count`, every kind of [`DIGEST_KINDS`] once, in
+    /// order (§4.4).
+    SyncDigest(SyncDigest),
+    /// `kind (1) ‖ page (1) ‖ pages (1) ‖ n (2) ‖ entry × n` (§4.4).
+    SyncList(SyncList),
 }
 
 impl SyncBody {
@@ -236,6 +282,8 @@ impl SyncBody {
             Self::DeviceLabel { .. } => DEVICE_LABEL,
             Self::BackupPosted { .. } => BACKUP_POSTED,
             Self::ContactPresence(_) => CONTACT_PRESENCE,
+            Self::SyncDigest(_) => SYNC_DIGEST,
+            Self::SyncList(_) => SYNC_LIST,
         }
     }
 
@@ -259,6 +307,8 @@ impl SyncBody {
             Self::DeviceLabel { .. } => DEVICE_ID_LEN + 1 + DEVICE_LABEL_MAX,
             Self::BackupPosted { .. } => 4 + 8,
             Self::ContactPresence(_) => ACCOUNT_ID_LEN + 42 + 14 + 42 + 8,
+            Self::SyncDigest(_) => SYNC_DIGEST_BODY_LEN,
+            Self::SyncList(l) => l.encoded_len(),
         }
     }
 
@@ -340,6 +390,8 @@ impl SyncBody {
                 v.extend_from_slice(&p.unmetered);
                 v.extend_from_slice(&p.ring_hour.to_be_bytes());
             }
+            Self::SyncDigest(d) => d.put(v),
+            Self::SyncList(l) => l.put(v, SYNC_HEADER_LEN)?,
         }
         Ok(())
     }
@@ -410,6 +462,8 @@ impl SyncBody {
                 unmetered: *r.array()?,
                 ring_hour: r.u64()?,
             }),
+            SYNC_DIGEST => Self::SyncDigest(SyncDigest::read(r)?),
+            SYNC_LIST => Self::SyncList(SyncList::read(r)?),
             _ => return Err(oor(Field::SyncKind, 1)),
         })
     }
@@ -452,7 +506,7 @@ impl SyncOp {
             return Err(WireError::new(ErrorKind::UnknownVersion, 0));
         }
         let kind = r.u8()?;
-        if !(sync_kind::CONTACT_ADDED..=sync_kind::CONTACT_PRESENCE).contains(&kind) {
+        if !(sync_kind::CONTACT_ADDED..=sync_kind::SYNC_LIST).contains(&kind) {
             return Err(oor(Field::SyncKind, 1));
         }
         let id = OpId::get(&mut r)?;
@@ -464,6 +518,272 @@ impl SyncOp {
         let body = SyncBody::decode_from(kind, &mut r)?;
         r.finish()?;
         Ok(Self { id, body })
+    }
+}
+
+// ------------------------------------------------------------------------------ lost-op repair
+
+/// `SyncDigest`'s body: `count (1) ‖ (kind (1) ‖ digest (16)) × count`, 290 B.
+pub const SYNC_DIGEST_BODY_LEN: usize = 1 + DIGEST_KINDS.len() * (1 + SYNC_DIGEST_LEN);
+/// `SyncList`'s header: `kind (1) ‖ page (1) ‖ pages (1) ‖ n (2)`.
+pub const SYNC_LIST_HEADER_LEN: usize = 5;
+
+/// `SyncDigest` (kind 21, §4.4): for each kind of [`DIGEST_KINDS`], in that order,
+/// `derive_key(SYNC_DIGEST, kind ‖ entries)[..16]` over the kind's entries ([`ListEntry`]) in
+/// ascending order. The parser requires every kind exactly once and in order, so a digest has one
+/// size and one encoding; a kind with no entries has the digest of none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncDigest {
+    /// `digests[i]` is the digest of `DIGEST_KINDS[i]`.
+    pub digests: [[u8; SYNC_DIGEST_LEN]; DIGEST_KINDS.len()],
+}
+
+impl SyncDigest {
+    /// The digest of `kind`, if it is in the digest.
+    pub fn get(&self, kind: u8) -> Option<&[u8; SYNC_DIGEST_LEN]> {
+        DIGEST_KINDS.iter().position(|&k| k == kind).and_then(|i| self.digests.get(i))
+    }
+
+    fn put(&self, v: &mut Vec<u8>) {
+        v.push(DIGEST_KINDS.len() as u8);
+        for (k, d) in DIGEST_KINDS.iter().zip(self.digests.iter()) {
+            v.push(*k);
+            v.extend_from_slice(d);
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let at = r.offset();
+        if usize::from(r.u8()?) != DIGEST_KINDS.len() {
+            return Err(oor(Field::SyncLen, at));
+        }
+        let mut digests = [[0u8; SYNC_DIGEST_LEN]; DIGEST_KINDS.len()];
+        for (k, d) in DIGEST_KINDS.iter().zip(digests.iter_mut()) {
+            let at = r.offset();
+            if r.u8()? != *k {
+                return Err(oor(Field::SyncKind, at));
+            }
+            *d = *r.array()?;
+        }
+        Ok(Self { digests })
+    }
+
+    /// The body alone (`SYNC_DIGEST_BODY_LEN` bytes), as it follows a `SyncOp` header.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(SYNC_DIGEST_BODY_LEN);
+        self.put(&mut v);
+        v
+    }
+
+    /// Parses the body alone; rejects trailing bytes.
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(body);
+        let d = Self::read(&mut r)?;
+        r.finish()?;
+        Ok(d)
+    }
+}
+
+/// What orders a [`ListEntry`] (§4.4): the op id's counter for every kind but `AksUpdate`, whose
+/// set wins by `(manifest_version, aks_version)` (§4.3; orch's ruling 2, 2026-12-16), carried as
+/// 16 bytes in place of the counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListStamp {
+    /// `counter (8)`, `1..SYNC_COUNTER_MAX`.
+    Counter(u64),
+    /// `manifest_version (8) ‖ aks_version (8)`, both non-zero.
+    Aks { manifest_version: u64, aks_version: u64 },
+}
+
+/// One entry of a kind's list and digest input (§4.4): `key_hash (8) ‖ counter (8) ‖ device_id
+/// (16)`, or for kind 7 `key_hash (8) ‖ manifest_version (8) ‖ aks_version (8) ‖ device_id
+/// (16)`. `device_id` is the op's maker (for kind 7, the set's maker). A shrunk deletion
+/// (`sync_gone`) is an entry like any other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ListEntry {
+    /// `BLAKE3-keyed(sync_hash_key, kind ‖ key)[..8]`.
+    pub key_hash: [u8; SYNC_KEY_HASH_LEN],
+    pub stamp: ListStamp,
+    /// Never all zero.
+    pub device_id: [u8; DEVICE_ID_LEN],
+}
+
+/// The key hash is keyed so that a copied disk shows nothing about removed contacts (§4.4); it
+/// is left out of logs like a tag.
+impl core::fmt::Debug for ListEntry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ListEntry").field("stamp", &self.stamp).field("device_id", &self.device_id).finish_non_exhaustive()
+    }
+}
+
+/// The length of one entry of `kind`: 40 B for `AksUpdate`, 32 B otherwise.
+pub fn list_entry_len(kind: u8) -> usize {
+    if kind == sync_kind::AKS_UPDATE { SYNC_KEY_HASH_LEN + 16 + DEVICE_ID_LEN } else { SYNC_KEY_HASH_LEN + 8 + DEVICE_ID_LEN }
+}
+
+/// The most entries one page of `kind` may hold: one for `AksUpdate` (its only key is the own
+/// account), `SYNC_LIST_MAX` otherwise.
+pub fn list_entries_max(kind: u8) -> usize {
+    if kind == sync_kind::AKS_UPDATE { 1 } else { SYNC_LIST_MAX }
+}
+
+impl ListEntry {
+    /// Appends the entry's bytes: the same bytes in a `SyncList` and in the digest's input.
+    pub fn put(&self, v: &mut Vec<u8>) {
+        v.extend_from_slice(&self.key_hash);
+        match self.stamp {
+            ListStamp::Counter(c) => v.extend_from_slice(&c.to_be_bytes()),
+            ListStamp::Aks { manifest_version, aks_version } => {
+                v.extend_from_slice(&manifest_version.to_be_bytes());
+                v.extend_from_slice(&aks_version.to_be_bytes());
+            }
+        }
+        v.extend_from_slice(&self.device_id);
+    }
+
+    /// The entry's bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(SYNC_KEY_HASH_LEN + 16 + DEVICE_ID_LEN);
+        self.put(&mut v);
+        v
+    }
+
+    /// Checks the entry against its kind; `at` is the entry's offset, for the error.
+    fn check(&self, kind: u8, at: usize) -> Result<()> {
+        match (kind == sync_kind::AKS_UPDATE, self.stamp) {
+            (false, ListStamp::Counter(c)) => {
+                if c == 0 || c >= SYNC_COUNTER_MAX {
+                    return Err(oor(Field::SyncCounter, at + SYNC_KEY_HASH_LEN));
+                }
+            }
+            (true, ListStamp::Aks { manifest_version, aks_version }) => {
+                if manifest_version == 0 || aks_version == 0 {
+                    return Err(oor(Field::SyncListEntry, at + SYNC_KEY_HASH_LEN));
+                }
+            }
+            _ => return Err(oor(Field::SyncListEntry, at)),
+        }
+        if self.device_id == [0; DEVICE_ID_LEN] {
+            return Err(oor(Field::Device, at + list_entry_len(kind) - DEVICE_ID_LEN));
+        }
+        Ok(())
+    }
+
+    fn read(kind: u8, r: &mut Reader<'_>) -> Result<Self> {
+        let at = r.offset();
+        let key_hash = *r.array()?;
+        let stamp = if kind == sync_kind::AKS_UPDATE {
+            ListStamp::Aks { manifest_version: r.u64()?, aks_version: r.u64()? }
+        } else {
+            ListStamp::Counter(r.u64()?)
+        };
+        let e = Self { key_hash, stamp, device_id: *r.array()? };
+        e.check(kind, at)?;
+        Ok(e)
+    }
+}
+
+/// `SyncList` (kind 22, §4.4): page `page` (from 0) of `pages` of one kind's entries, sent for a
+/// kind whose digest differed. Entries are in strictly ascending byte order across the pages
+/// (so no entry twice), every page but the last holds exactly `list_entries_max(kind)` entries,
+/// and the last of several pages is not empty: one list has one encoding. A side that holds a
+/// greater entry for a key hash, or one the other lacks, re-sends that op.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncList {
+    /// A kind of [`DIGEST_KINDS`].
+    pub kind: u8,
+    pub page: u8,
+    /// At least 1.
+    pub pages: u8,
+    pub entries: Vec<ListEntry>,
+}
+
+impl SyncList {
+    pub fn encoded_len(&self) -> usize {
+        SYNC_LIST_HEADER_LEN + self.entries.len() * list_entry_len(self.kind)
+    }
+
+    /// The checks on the header and the count; `base` is the body's offset, for the error.
+    fn check_head(kind: u8, page: u8, pages: u8, n: usize, base: usize) -> Result<()> {
+        if !in_digest(kind) {
+            return Err(oor(Field::SyncKind, base));
+        }
+        if pages == 0 || page >= pages {
+            return Err(oor(Field::SyncListPage, base + 1));
+        }
+        if n > list_entries_max(kind) {
+            return Err(oor(Field::SyncLen, base + 3));
+        }
+        let last = page + 1 == pages;
+        if (!last && n != list_entries_max(kind)) || (last && pages > 1 && n == 0) {
+            return Err(oor(Field::SyncListPage, base + 3));
+        }
+        Ok(())
+    }
+
+    fn check(&self, base: usize) -> Result<()> {
+        Self::check_head(self.kind, self.page, self.pages, self.entries.len(), base)?;
+        let el = list_entry_len(self.kind);
+        let mut prev: Option<Vec<u8>> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            let at = base + SYNC_LIST_HEADER_LEN + i * el;
+            e.check(self.kind, at)?;
+            let b = e.to_bytes();
+            if prev.as_ref().is_some_and(|p| *p >= b) {
+                return Err(oor(Field::SyncListOrder, at));
+            }
+            prev = Some(b);
+        }
+        Ok(())
+    }
+
+    fn put(&self, v: &mut Vec<u8>, base: usize) -> Result<()> {
+        self.check(base)?;
+        v.push(self.kind);
+        v.push(self.page);
+        v.push(self.pages);
+        v.extend_from_slice(&(self.entries.len() as u16).to_be_bytes());
+        for e in &self.entries {
+            e.put(v);
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let base = r.offset();
+        let kind = r.u8()?;
+        let page = r.u8()?;
+        let pages = r.u8()?;
+        let n = usize::from(r.u16()?);
+        Self::check_head(kind, page, pages, n, base)?;
+        if r.remaining() < n * list_entry_len(kind) {
+            return Err(WireError::new(ErrorKind::Truncated, r.offset()));
+        }
+        let mut entries: Vec<ListEntry> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let at = r.offset();
+            let e = ListEntry::read(kind, r)?;
+            if entries.last().is_some_and(|p| p.to_bytes() >= e.to_bytes()) {
+                return Err(oor(Field::SyncListOrder, at));
+            }
+            entries.push(e);
+        }
+        Ok(Self { kind, page, pages, entries })
+    }
+
+    /// The body alone, as it follows a `SyncOp` header.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut v = Vec::with_capacity(self.encoded_len());
+        self.put(&mut v, 0)?;
+        Ok(v)
+    }
+
+    /// Parses the body alone; rejects trailing bytes.
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(body);
+        let l = Self::read(&mut r)?;
+        r.finish()?;
+        Ok(l)
     }
 }
 

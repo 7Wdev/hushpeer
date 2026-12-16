@@ -95,6 +95,13 @@ pub enum Field {
     SyncKind,
     SyncCounter,
     SyncLen,
+    /// M5a §4.4: a `SyncList`'s `page` or `pages`, or a page that is not full but not the last.
+    SyncListPage,
+    /// M5a §4.4: `SyncList` entries not in strictly ascending order.
+    SyncListOrder,
+    /// M5a §4.4: a `SyncList` entry's value (a kind 7 version of zero, the wrong stamp for the
+    /// kind).
+    SyncListEntry,
     MailboxSlot,
     MailboxAnswer,
     BackupSection,
