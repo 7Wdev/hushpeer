@@ -42,8 +42,7 @@ fn rows<T>(store: &Store, sql: &str, f: impl FnMut(&hp_store::sql::Row<'_>) -> c
 /// published). Never read: sessions, skipped keys, own signed prekey seeds, E's device keys,
 /// outbox rows, held envelopes, fragments, request lanes, the relay store, `engine_state`.
 ///
-/// *Provisional, for orch:* every open invite goes out with E as its creator, since invites are
-/// made only on the device that holds them until §4 syncs them.
+/// Each open invite goes out with the device that made it (`creator_device_id`, E when NULL).
 pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32>, manifest: &[u8], new_prekey: &[u8]) -> Result<Vec<StateItem>> {
     let me = account.account_id;
     let m = Manifest::decode(manifest)?;
@@ -129,13 +128,17 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
     }
 
     // open invites with their prekey seeds
-    type InviteCols = (i64, i64, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<String>, i64, i64, u8, u8);
+    type InviteCols = (i64, i64, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<String>, i64, i64, u8, u8, Option<Vec<u8>>);
     let invites: Vec<InviteCols> = rows(
         store,
-        "SELECT invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work FROM invite WHERE state = 1 ORDER BY invite_id",
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+        "SELECT invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, creator_device_id FROM invite WHERE state = 1 ORDER BY invite_id",
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
     )?;
-    for (iid, kind, seed, tag, access, label, created, expiry, state, min_work) in invites {
+    for (iid, kind, seed, tag, access, label, created, expiry, state, min_work, creator) in invites {
+        let creator_device_id = match creator {
+            Some(c) => arr(&c, "creator_device_id")?,
+            None => account.device.device_id,
+        };
         let rk = (iid as u64).to_be_bytes();
         let invite_tag: [u8; 8] = arr(&tag, "invite_tag")?;
         let seed = store.sealer().open_array::<32>("invite", "seed_sealed", &rk, &seed)?;
@@ -153,7 +156,7 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
             expiry_min: u32::try_from(expiry).map_err(|_| IdentityError::Corrupt("invite expiry"))?,
             state,
             min_work,
-            creator_device_id: account.device.device_id,
+            creator_device_id,
         }));
         type PrekeyCols = (u32, i64, Vec<u8>, Option<i64>, Option<i64>);
         let pks: Vec<PrekeyCols> = rows(
@@ -251,8 +254,9 @@ impl Account {
     /// The root seed must give the manifest's `account_id`, else `WrongAccountId` (`BadAccount`
     /// on the link), and the manifest must list `device` with its keys.
     ///
-    /// *Provisional, for orch:* single-use invites stay with the device that made them (§4.2),
-    /// so N stores only reusable ones; their bundles are sealed for N.
+    /// Invites (§4.2): N stores every open one, so it can show and revoke it, with the device
+    /// that made it. Reusable ones are answered by N too (their bundles are sealed for N);
+    /// single-use ones are answered only by their creator, so N gets no prekey or bundle for them.
     #[allow(clippy::too_many_arguments)]
     pub fn create_from_link(
         dir: &Path,
@@ -343,7 +347,7 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
     let mut invite_pks: HashMap<[u8; 8], Vec<Pk>> = HashMap::new();
     for i in &items {
         match i {
-            StateItem::Invite(r) if r.kind == 2 => {
+            StateItem::Invite(r) if matches!(r.kind, 1 | 2) => {
                 invite_ids.insert(r.invite_tag, invite_ids.len() as i64 + 1);
                 invite_rows.push(r);
             }
@@ -368,7 +372,9 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
         if sec.invite_tag != r.invite_tag {
             return Err(IdentityError::Corrupt("invite tag"));
         }
-        let pks = invite_pks.remove(&r.invite_tag).unwrap_or_default();
+        // a single-use invite is answered only by its creator: no prekey, no bundle here
+        let pks = if r.kind == 2 { invite_pks.remove(&r.invite_tag).unwrap_or_default() } else { Vec::new() };
+        let creator = if r.creator_device_id == account.device.device_id { V::Null } else { b(&r.creator_device_id) };
         let mut newest: Option<(u32, u64, [u8; hp_wire::consts::XWH_PUBLIC_KEY_LEN])> = None;
         let mut pk_sql = Vec::new();
         for (pid, created_s, s, sup, del) in &pks {
@@ -395,11 +401,26 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
         };
         let label = if r.label.0.is_empty() { V::Null } else { V::Text(text(&r.label, "invite label")?) };
         sql.push((
-            "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed) VALUES (?1, 2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)".to_string(),
-            vec![i(id), V::Blob(seed_sealed), b(&r.invite_tag), access, label, i(r.created_ms as i64), i(i64::from(r.expiry_min)), i(i64::from(r.state)), i(i64::from(r.min_work)), V::Blob(bundle)],
+            "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed, creator_device_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+                .to_string(),
+            vec![
+                i(id),
+                i(i64::from(r.kind)),
+                V::Blob(seed_sealed),
+                b(&r.invite_tag),
+                access,
+                label,
+                i(r.created_ms as i64),
+                i(i64::from(r.expiry_min)),
+                i(i64::from(r.state)),
+                i(i64::from(r.min_work)),
+                V::Blob(bundle),
+                creator,
+            ],
         ));
         sql.extend(pk_sql);
-        if r.state == 1 {
+        if r.state == 1 && r.kind == 2 {
             sql.push((
                 "INSERT INTO flood_state (invite_id, ring, ring_hour, protected, quiet_hours, min_work_prev, min_work_changed_ms) VALUES (?1, ?2, ?3, 0, 0, ?4, 0)".to_string(),
                 vec![i(id), V::Blob(FloodState::new(now_ms).ring_bytes().to_vec()), i((now_ms / 3_600_000) as i64), i(i64::from(r.min_work))],

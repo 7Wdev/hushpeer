@@ -199,6 +199,8 @@ pub fn load_manifest(store: &Store, account_id: &[u8; 32]) -> Result<Option<(Man
 fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &[u8; DEVICE_ID_LEN]) -> Result<()> {
     tx.execute("DELETE FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND peer_device_id = ?2", params![&account_id[..], &device_id[..]])?;
+    // an own device's label and last sight go with it (M5a §3.2)
+    tx.execute("DELETE FROM own_device WHERE device_id = ?1", [&device_id[..]])?;
     Ok(())
 }
 
@@ -542,10 +544,14 @@ pub enum RequestOutcome {
     NotStored(&'static str),
 }
 
-fn invite_by_tag(store: &Store, tag: &[u8; 8]) -> Result<Option<(i64, i64, i64)>> {
+/// `(invite_id, kind, state, made here)`: `made here` is false for an invite another own device
+/// made (§4.2).
+fn invite_by_tag(store: &Store, tag: &[u8; 8]) -> Result<Option<(i64, i64, i64, bool)>> {
     Ok(store
         .conn()
-        .query_row("SELECT invite_id, kind, state FROM invite WHERE invite_tag = ?1", [&tag[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row("SELECT invite_id, kind, state, creator_device_id IS NULL FROM invite WHERE invite_tag = ?1", [&tag[..]], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .optional()?)
 }
 
@@ -630,7 +636,11 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
     use RequestOutcome::*;
     // 1. outer object and invite
     let Ok(req) = ContactRequest::decode(request) else { return Ok((Dropped("malformed"), None)) };
-    let Some((invite_id, kind, state)) = invite_by_tag(store, &req.invite_tag)? else { return Ok((Dropped("unknown invite tag"), None)) };
+    let Some((invite_id, kind, state, made_here)) = invite_by_tag(store, &req.invite_tag)? else { return Ok((Dropped("unknown invite tag"), None)) };
+    // a single-use invite is answered only by the device that made it (M5a §4.2)
+    if kind == 1 && !made_here {
+        return Ok((Dropped("single-use invite of another own device"), None));
+    }
     let kind_ok = (kind == 1 && req.kind == InviteKind::SingleUse) || (kind == 2 && req.kind == InviteKind::Reusable);
     if !kind_ok {
         return Ok((Dropped("kind"), None));

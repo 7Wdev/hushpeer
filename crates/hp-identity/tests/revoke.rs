@@ -79,7 +79,9 @@ fn revocation_replaces_keys_links_and_sessions_in_one_go() {
     let (before, _) = account::load_manifest(&a.store, &me).unwrap().unwrap();
 
     let now = T0 + 10_000_000;
+    a.store.conn().execute("INSERT INTO own_device (device_id, label) VALUES (?1, 'old phone')", params![&dev2.device_id[..]]).unwrap();
     let r = account::revoke_device(&mut a.store, &a.account, &keys, &dev2.device_id, now, &mut a.rng).unwrap();
+    assert_eq!(count(&a, "SELECT count(*) FROM own_device"), 0, "the revoked device's label goes too");
 
     // the manifest: without the device, the device in `revoked`, stored and marked unpublished
     let m = verify_manifest(&r.manifest, Some(&me)).unwrap();

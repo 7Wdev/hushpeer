@@ -101,7 +101,12 @@ fn a_new_device_gets_the_whole_account_and_nothing_it_must_not() {
     assert_eq!(count(&n_store, "SELECT COUNT(*) FROM address_key_set WHERE account_id <> (SELECT account_id FROM account)"), 1);
     assert_eq!(count(&n_store, "SELECT COUNT(*) FROM blocklist"), 1);
     assert_eq!(count(&n_store, "SELECT COUNT(*) FROM invite WHERE kind = 2 AND state = 1 AND length(bundle_sealed) > 0"), 1);
-    assert_eq!(count(&n_store, "SELECT COUNT(*) FROM invite WHERE kind = 1"), 0);
+    // the single-use link is there to show and revoke, with E as its maker, but N holds no
+    // prekey or bundle for it and never answers it (§4.2)
+    let e_dev: String = e.account.device.device_id.iter().map(|x| format!("{x:02x}")).collect();
+    assert_eq!(count(&n_store, &format!("SELECT COUNT(*) FROM invite WHERE kind = 1 AND state = 1 AND creator_device_id = x'{e_dev}' AND length(bundle_sealed) = 0")), 1);
+    assert_eq!(count(&n_store, "SELECT COUNT(*) FROM invite_prekey WHERE invite_id IN (SELECT invite_id FROM invite WHERE kind = 1)"), 0);
+    assert_eq!(count(&n_store, "SELECT COUNT(*) FROM invite WHERE kind = 2 AND creator_device_id IS NOT NULL"), 1);
     assert_eq!(count(&n_store, "SELECT COUNT(*) FROM flood_state"), 1);
     assert_eq!(count(&n_store, "SELECT COUNT(*) FROM mailbox_own WHERE slot = 0 AND state = 2"), 1);
     assert_eq!(count(&n_store, "SELECT COUNT(*) FROM settings WHERE key = 'disappear_default' AND value = x'00000e10'"), 1);

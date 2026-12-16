@@ -149,6 +149,22 @@ fn prekey_rotation_and_grace_over_simulated_time() {
 // ---------------------------------------------------------------------------------- item 5
 
 #[test]
+fn a_single_use_link_another_own_device_made_is_never_answered_here() {
+    let mut inv = Node::new("su-other", 14);
+    let (id, link, bundle) = invite(&mut inv, InviteKind::SingleUse, None);
+    // as a linked device stores it (M5a §4.2): made by another own device
+    inv.store.conn().execute("UPDATE invite SET creator_device_id = ?1 WHERE invite_id = ?2", hp_store::sql::params![&[0xD2u8; 16][..], id]).unwrap();
+    let r = Node::new("su-other-r", 15);
+    let mut rng = TestRng::seeded(16);
+    let q = make_request(&link, &bundle, &Req::from_node(&r, "R"), &mut rng);
+    let mut op = StubOpener { opened: 0 };
+    let (o, _) = account::process_request(&mut inv.store, &inv.account, &q, &mut op, T0, &mut inv.rng).unwrap();
+    assert_eq!(o, RequestOutcome::Dropped("single-use invite of another own device"));
+    assert_eq!(op.opened, 0, "not even decrypted");
+    assert_eq!(account::contact_state(&inv.store, &r.account.account_id).unwrap(), None);
+}
+
+#[test]
 fn single_use_first_valid_request_wins() {
     let mut inv = Node::new("su-inviter", 10);
     let (_id, link, bundle) = invite(&mut inv, InviteKind::SingleUse, None);
