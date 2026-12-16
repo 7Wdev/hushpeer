@@ -2377,6 +2377,11 @@ fn forget_removed(dev: &mut Device, account: &[u8; 32], decision: &ManifestDecis
     }
 }
 
+/// Drops the rows of `out` addressed to one of `account`'s `removed` devices.
+fn drop_queued(out: &mut Vec<OutRow>, account: &[u8; 32], removed: &[[u8; 16]]) {
+    out.retain(|r| !(r.to_account.as_ref() == Some(account) && r.to_device.is_some_and(|d| removed.contains(&d))));
+}
+
 /// The bundles built for `account`'s devices, with the device each is for.
 fn queued_bundles(store: &Store, account: &[u8; 32]) -> Vec<([u8; 16], [u8; 16])> {
     let Ok(mut st) = store.conn().prepare("SELECT to_device, bundle_id FROM outbox WHERE to_account = ?1 AND to_device IS NOT NULL AND bundle_id IS NOT NULL") else { return Vec::new() };
@@ -3372,6 +3377,9 @@ impl Live {
                             if let Ok((decision, _)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
                                 forget_removed(&mut self.dev, &peer, &decision);
                                 if let ManifestDecision::Store { removed } = &decision {
+                                    // rows an identity op earlier in this batch queued for them,
+                                    // not yet in the outbox (Stand-in, issue #1, upkeep point 6)
+                                    drop_queued(&mut self.out, &peer, removed);
                                     let ids: Vec<[u8; 16]> = queued.iter().filter(|(d, _)| removed.contains(d)).map(|(_, b)| *b).collect();
                                     if !ids.is_empty() {
                                         let outs = self.router.step(RIn::DropOwn(ids), now, rng);
@@ -4005,7 +4013,8 @@ mod standin_probe {
 
 #[cfg(test)]
 mod upkeep_tests {
-    use super::{run_upkeep, set_held_prekeys};
+    use super::{drop_queued, run_upkeep, set_held_prekeys};
+    use hp_session::store::OutRow;
     use hp_crypto::test_rng::TestRng;
     use hp_crypto::{SecretBytes, XWingSecretKey};
     use hp_identity::account::{self, InviteOptions};
@@ -4061,5 +4070,16 @@ mod upkeep_tests {
         assert!(u.prekey.is_none() && !u.invites_changed && u.dropped.is_empty(), "a second run does nothing");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rows queued for a device that a manifest in the same batch dropped never reach the outbox
+    /// (Stand-in, issue #1, upkeep point 6).
+    #[test]
+    fn rows_queued_for_a_dropped_device_are_dropped() {
+        let row = |acc: u8, dev: Option<u8>| OutRow { to_account: Some([acc; 32]), to_device: dev.map(|d| [d; 16]), ..OutRow::bare([0; hp_wire::consts::ENVELOPE_LEN]) };
+        let mut out = vec![row(0xB, Some(1)), row(0xB, Some(2)), row(0xC, Some(1)), row(0xB, None)];
+        drop_queued(&mut out, &[0xB; 32], &[[1; 16]]);
+        let left: Vec<(u8, Option<u8>)> = out.iter().map(|r| (r.to_account.unwrap()[0], r.to_device.map(|d| d[0]))).collect();
+        assert_eq!(left, vec![(0xB, Some(2)), (0xC, Some(1)), (0xB, None)]);
     }
 }
