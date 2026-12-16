@@ -199,8 +199,9 @@ pub fn load_manifest(store: &Store, account_id: &[u8; 32]) -> Result<Option<(Man
 fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &[u8; DEVICE_ID_LEN]) -> Result<()> {
     tx.execute("DELETE FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND peer_device_id = ?2", params![&account_id[..], &device_id[..]])?;
-    // an own device's label and last sight go with it (M5a §3.2)
-    tx.execute("DELETE FROM own_device WHERE device_id = ?1", [&device_id[..]])?;
+    // an own device's label and last sight go with it (M5a §3.2), and only the own account's: a
+    // contact knows our device ids from our manifest and could list and drop one of them
+    tx.execute("DELETE FROM own_device WHERE device_id = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     Ok(())
 }
 

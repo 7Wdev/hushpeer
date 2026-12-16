@@ -160,3 +160,22 @@ fn p8_a_blocked_contact_gets_no_new_mailbox_key() {
     let r = account::revoke_device(&mut a.store, &a.account, &keys, &dev, T0 + DAY, &mut a.rng).unwrap();
     assert!(r.mailbox_asks.iter().all(|(who, _)| who != &id), "the blocked contact is sent the new mailbox key");
 }
+
+#[test]
+fn p9_a_contacts_manifest_does_not_touch_own_device_rows() {
+    let (mut a, n_id) = node2("pf-a", 80);
+    a.store.conn().execute("INSERT INTO own_device (device_id, label, last_seen_ms) VALUES (?1, 'tablet', 5)", params![&n_id[..]]).unwrap();
+    // a contact lists a device with the id of A's own second device (contacts know it from A's manifest), then drops it
+    let mut c = Node::new("pf-c", 81);
+    let keys = c.account.aik(&c.store, &mut c.vault, &mut NoAuth).unwrap();
+    let (cur, _) = account::load_manifest(&c.store, &c.account.account_id).unwrap().unwrap();
+    let d = hp_identity::keys::DeviceKeys::generate(&mut TestRng::seeded(82), &[]);
+    let fake = DeviceEntry { device_id: n_id, dsk_pub: Box::new(*d.dsk.verifying_key().as_bytes()), dik_pub: Box::new(*d.dik.public_key().as_bytes()), added_at: 1 };
+    let m1 = build_manifest(&keys.aik, vec![c.account.device_entry(1), fake], vec![], cur.version, 1, &mut c.rng).unwrap();
+    let v1 = hp_wire::Manifest::decode(&m1).unwrap().version;
+    let m2 = build_manifest(&keys.aik, vec![c.account.device_entry(1)], vec![], v1, 2, &mut c.rng).unwrap();
+    account::accept_manifest(&mut a.store, &m1, Some(&c.account.account_id), T0).unwrap();
+    account::accept_manifest(&mut a.store, &m2, Some(&c.account.account_id), T0).unwrap();
+    let n: i64 = a.store.conn().query_row("SELECT count(*) FROM own_device", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1, "a contact's manifest deleted the label and last sight of our own device");
+}
