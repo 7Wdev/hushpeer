@@ -369,6 +369,28 @@ def converged_except(devs, kind):
     return all(all(d[k] == ds[0][k] for k in W.DIGEST_KINDS if k != kind) for d in ds)
 
 
+def sc_aks_tie_one_side(order):
+    """Ruling on Q-S11: the link is up and quiet; both devices then make sets with equal pairs, each
+    lost to the other; a day later only one side's daily trigger starts a round. Order 0: A starts;
+    order 1: B starts. One of the two starters holds the losing set; both orders converge."""
+    a, b = devices("AB")
+    net = Net([a, b])
+    net.op(a, 1, X, "contact X", deliver_to="B")
+    net.link(a, b, 0)                                 # digests match: nothing to repair
+    net.advance(2 * HOUR)
+    sa, sb = pat(50, 318), pat(51, 318)
+    net.op(a, 7, ACCT, (3, 5, sa), lose_to="B")
+    net.op(b, 7, ACCT, (3, 5, sb), lose_to="A")
+    net.advance(DAY)
+    starter = a if order == 0 else b
+    net.push(starter, starter.trigger(net.now, "daily"))
+    net.run()
+    win = sa if prims.blake3(sa) < prims.blake3(sb) else sb
+    assert a.lww[(7, ACCT)]["val"][2] == win and b.lww[(7, ACCT)]["val"][2] == win
+    return net, [a, b], {"starter": starter.name, "starter_set_wins": int(starter.lww[(7, ACCT)]["val"][2] ==
+                         (sa if starter is a else sb))}
+
+
 def main():
     kat = Kat()
     part_bytes(kat)
@@ -382,6 +404,9 @@ def main():
              "and 6; order 1: B lost 7; X stays blocked", sc_block_newer_than_unblock)
     run_both(kat, "aks_tie", "A and B make sets with equal (manifest_version, aks_version); each re-sends its "
              "set once; both keep the lower BLAKE3", sc_aks_tie)
+    run_both(kat, "aks_tie_one_side", "equal kind 7 pairs while the link is up; a day later only one side "
+             "starts a round (order 0: A, order 1: B); each side that sees kind 7 differ re-sends its set "
+             "once; both keep the lower BLAKE3", sc_aks_tie_one_side)
     run_both(kat, "off_91_days", "B off 91 days misses ContactRemoved, which A shrank to sync_gone; B re-sends "
              "ContactAdded; A sends back the removal under its stored id", sc_off_91_days)
     quiet = []

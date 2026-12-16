@@ -54,6 +54,7 @@ class Device:
         self.quiet = {}          # (peer, kind) -> (own digest, peer digest) of the last list sent
         self.due_digest = {}     # peer -> time of the end-of-hour digest
         self.pages = {}          # (peer, kind) -> [parsed pages]
+        self.rounds = {}         # peer -> {"aks": set re-sent, "backs": {(kind, key)} sent back}; READING (Q-S16)
         self.events = []
 
     def ev(self, now, what):
@@ -120,9 +121,14 @@ class Device:
             if rid is not None and rid > oid:
                 self.ev(now, f"op kind {kind} dropped: removed by a newer op")
                 if gone_hit is not None and session_dev is not None:
-                    rk = gone_hit[0]
-                    out.append((session_dev, ("op", rk, owner_key(kind, key), gone_hit[2], gone_hit[3], None)))
-                    self.ev(now, f"sync_gone hit: removal (kind {rk}) sent back under its stored id")
+                    rk, ok = gone_hit[0], owner_key(kind, key)
+                    backs = self._round(session_dev)["backs"]
+                    if (rk, ok) in backs:                         # ruling on Q-S8: once per key per round
+                        self.ev(now, f"sync_gone hit: removal (kind {rk}) already sent back this round")
+                    else:
+                        backs.add((rk, ok))
+                        out.append((session_dev, ("op", rk, ok, gone_hit[2], gone_hit[3], None)))
+                        self.ev(now, f"sync_gone hit: removal (kind {rk}) sent back under its stored id")
                 return out
         if kind in NEEDS and (NEEDS[kind], owner_key(kind, key)) not in self.lww:
             self.ev(now, f"op kind {kind} dropped: no contact or invite (no row)")
@@ -243,8 +249,25 @@ class Device:
             self.ev(now, f"digest to {peer.hex()[:8]} suppressed ({why}); one goes at the end of the hour")
             return []
         self.pace_digest[peer] = now
+        self._new_round(peer)
         d = self.digests()
         return [(peer, self._hdr(W.K_DIGEST, W.encode_digest_body(d)))]
+
+    def _round(self, peer):
+        return self.rounds.setdefault(peer, {"aks": False, "backs": set()})
+
+    def _new_round(self, peer):
+        self.rounds[peer] = {"aks": False, "backs": set()}
+
+    def _resend_aks(self, peer, now, why):
+        """Ruling on Q-S11: a side that sees a differing kind 7 digest re-sends its own set once
+        in that round, whether or not it marked 'the peer holds newer'."""
+        r = self._round(peer)
+        if r["aks"] or (W.K_AKS, self.acct) not in self.lww:
+            return []
+        r["aks"] = True
+        self.ev(now, f"kind 7 differs: own set re-sent once this round ({why})")
+        return [(peer, self._rebuild(W.K_AKS, self.acct))]
 
     def _send_list(self, peer, kind, own_d, peer_d, now):
         if peer not in self.links:
@@ -274,10 +297,13 @@ class Device:
             return []
         if kind == W.K_DIGEST:
             peer_d = W.parse_digest_body(body)
+            self._new_round(peer)
             own = self.digests()
             out = []
             for k in W.DIGEST_KINDS:
                 if own[k] != peer_d[k]:
+                    if k == W.K_AKS:
+                        out += self._resend_aks(peer, now, "digest")
                     out += self._send_list(peer, k, own[k], peer_d[k], now)
             return out
         if kind == W.K_LIST:
@@ -303,6 +329,9 @@ class Device:
             key = src[e]
             if key is None:
                 self.ev(now, f"kind {kind}: a sync_gone entry cannot be rebuilt, skipped")
+                continue
+            if kind == W.K_AKS:
+                out += self._resend_aks(peer, now, "list")
                 continue
             out.append((peer, self._rebuild(kind, key)))
         if more:

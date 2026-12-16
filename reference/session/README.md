@@ -177,7 +177,7 @@ From `docs/spec/M5a-devices-mailboxes.md` §2.1–§2.7 and §7.2–§7.3 only:
 
 ## M5a lost-op repair (§4.4)
 
-From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and orch's rulings. The readings are in `reference/QUESTIONS.md` (Q-S1–Q-S15). Nothing here is random.
+From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and orch's rulings. The readings are in `reference/QUESTIONS.md` (Q-S1–Q-S16). Nothing here is random.
 
 - **`sync_wire.py`:**
   - key bytes and `key_hash` per kind, and the entries;
@@ -194,5 +194,5 @@ From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and 
   - `key_hash` for every hashed kind, every empty digest, a `SyncDigest`;
   - lists: short, kind 7, empty, and two pages;
   - every row of the compare table, the kind 7 cases, a crafted collision, the 256 cut;
-  - seven scenarios, each in both arrival orders: `lost_update`, `unblock_after_revoke`, `block_newer_than_unblock`, `aks_tie`, `off_91_days`, `quiet_after_no_change`, `paging_and_cut`.
+  - eight scenarios, each in both arrival orders: `lost_update`, `unblock_after_revoke`, `block_newer_than_unblock`, `aks_tie`, `aks_tie_one_side`, `off_91_days`, `quiet_after_no_change`, `paging_and_cut`.
 - **Ops of kinds 1–20** appear in the vectors as kind, key and id, not body bytes (Q-S6).

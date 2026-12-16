@@ -1859,13 +1859,17 @@ step = int:5
 t_ms = int:0
 frm = text:B
 to = text:A
-message = 02160000000000000002a198a3aeb9c4cfdae5f0fb06111c27320000002d0700010001a229d768f8358d7500000000000000030000000000000005a198a3aeb9c4cfdae5f0fb06111c2732
+op_kind = int:7
+op_key = 4b56616c77828d98a3aeb9c4cfdae5f0fb06111c27323d48535e69747f8a95a0
+op_counter = int:2
+op_device = a198a3aeb9c4cfdae5f0fb06111c2732
+lost = int:0
 
 step = int:6
 t_ms = int:0
-frm = text:A
-to = text:B
-message = 02160000000000000002a0737e89949faab5c0cbd6e1ecf7020d0000002d0700010001a229d768f8358d7500000000000000030000000000000005a0737e89949faab5c0cbd6e1ecf7020d
+frm = text:B
+to = text:A
+message = 02160000000000000002a198a3aeb9c4cfdae5f0fb06111c27320000002d0700010001a229d768f8358d7500000000000000030000000000000005a198a3aeb9c4cfdae5f0fb06111c2732
 
 step = int:7
 t_ms = int:0
@@ -1879,13 +1883,13 @@ lost = int:0
 
 step = int:8
 t_ms = int:0
-frm = text:B
-to = text:A
-op_kind = int:7
-op_key = 4b56616c77828d98a3aeb9c4cfdae5f0fb06111c27323d48535e69747f8a95a0
-op_counter = int:2
-op_device = a198a3aeb9c4cfdae5f0fb06111c2732
-lost = int:0
+frm = text:A
+to = text:B
+message = 02160000000000000002a0737e89949faab5c0cbd6e1ecf7020d0000002d0700010001a229d768f8358d7500000000000000030000000000000005a0737e89949faab5c0cbd6e1ecf7020d
+
+party = text:A
+t_ms = int:0
+event = text:kind 7 differs: own set re-sent once this round (digest)
 
 party = text:A
 final_kind = int:1
@@ -1957,6 +1961,10 @@ final_digest = 006a465b17771a784768db5d458c7a6f
 
 party = text:A
 final_clock = int:2
+
+party = text:B
+t_ms = int:0
+event = text:kind 7 differs: own set re-sent once this round (digest)
 
 party = text:B
 t_ms = int:0
@@ -2091,13 +2099,17 @@ step = int:5
 t_ms = int:0
 frm = text:A
 to = text:B
-message = 02160000000000000002a0737e89949faab5c0cbd6e1ecf7020d0000002d0700010001a229d768f8358d7500000000000000030000000000000005a0737e89949faab5c0cbd6e1ecf7020d
+op_kind = int:7
+op_key = 4b56616c77828d98a3aeb9c4cfdae5f0fb06111c27323d48535e69747f8a95a0
+op_counter = int:2
+op_device = a0737e89949faab5c0cbd6e1ecf7020d
+lost = int:0
 
 step = int:6
 t_ms = int:0
-frm = text:B
-to = text:A
-message = 02160000000000000002a198a3aeb9c4cfdae5f0fb06111c27320000002d0700010001a229d768f8358d7500000000000000030000000000000005a198a3aeb9c4cfdae5f0fb06111c2732
+frm = text:A
+to = text:B
+message = 02160000000000000002a0737e89949faab5c0cbd6e1ecf7020d0000002d0700010001a229d768f8358d7500000000000000030000000000000005a0737e89949faab5c0cbd6e1ecf7020d
 
 step = int:7
 t_ms = int:0
@@ -2111,13 +2123,13 @@ lost = int:0
 
 step = int:8
 t_ms = int:0
-frm = text:A
-to = text:B
-op_kind = int:7
-op_key = 4b56616c77828d98a3aeb9c4cfdae5f0fb06111c27323d48535e69747f8a95a0
-op_counter = int:2
-op_device = a0737e89949faab5c0cbd6e1ecf7020d
-lost = int:0
+frm = text:B
+to = text:A
+message = 02160000000000000002a198a3aeb9c4cfdae5f0fb06111c27320000002d0700010001a229d768f8358d7500000000000000030000000000000005a198a3aeb9c4cfdae5f0fb06111c2732
+
+party = text:A
+t_ms = int:0
+event = text:kind 7 differs: own set re-sent once this round (digest)
 
 party = text:A
 final_kind = int:1
@@ -2189,6 +2201,10 @@ final_digest = 006a465b17771a784768db5d458c7a6f
 
 party = text:A
 final_clock = int:2
+
+party = text:B
+t_ms = int:0
+event = text:kind 7 differs: own set re-sent once this round (digest)
 
 party = text:B
 t_ms = int:0
@@ -2270,6 +2286,468 @@ set_a = 3b46515c67727d88939ea9b4bfcad5e0ebf6010c17222d38434e59646f7a85909ba6b1bc
 set_b = 606b76818c97a2adb8c3ced9e4effa05101b26313c47525d68737e89949faab5c0cbd6e1ecf7020d18232e39444f5a65707b86919ca7b2bdc8d3dee9f4ff0a15202b36414c57626d78838e99a4afbac5d0dbe6f1fc07121d28333e49545f6a75808b96a1acb7c2cdd8e3eef9040f1a25303b46515c67727d88939ea9b4bfcad5e0ebf6010c17222d38434e59646f7a85909ba6b1bcc7d2dde8f3fe09141f2a35404b56616c77828d98a3aeb9c4cfdae5f0fb06111c27323d48535e69747f8a95a0abb6c1ccd7e2edf8030e19242f3a45505b66717c87929da8b3bec9d4dfeaf5000b16212c37424d58636e79848f9aa5b0bbc6d1dce7f2fd08131e29343f4a55606b76818c97a2adb8c3ced9e4effa05101b26313c47525d68737e89949faab5c0cbd6e1ecf7020d18232e39444f5a65707b86919ca7b2bdc8d3dee9f4ff
 
 winner_blake3 = 978afe71f229e0e8e917d5623dc157c727a41dca21c3f565f0c7cc3b52f14507
+
+# ===== scenario aks_tie_one_side, order 0: equal kind 7 pairs while the link is up; a day later only one side starts a round (order 0: A, order 1: B); each side that sees kind 7 differ re-sends its set once; both keep the lower BLAKE3
+scenario = text:aks_tie_one_side
+order = int:0
+
+step = int:0
+t_ms = int:0
+frm = text:A
+to = text:B
+op_kind = int:1
+op_key = 707b86919ca7b2bdc8d3dee9f4ff0a15202b36414c57626d78838e99a4afbac5
+op_counter = int:1
+op_device = a0737e89949faab5c0cbd6e1ecf7020d
+lost = int:0
+
+step = int:1
+t_ms = int:0
+frm = text:A
+to = text:B
+message = 02150000000000000001a0737e89949faab5c0cbd6e1ecf7020d0000012211011e5f9c8045e865e36255452a0b91a8cf024c0b0c356588183d5e478c75e06d70b5038c85a1b8f0919673626aa4dbc343ea4204364df685a354cf735c49ae2407c792b9050abf5596c33bae9e0854bb8227c6a31e063bed410f28259dca7692c09fa34c4eb207de240b8051ec9a8c937244ce40925c82083b8f348525512462622863e5d5a50fa509c2f17ea02fa4e81be0ff86b96a7635860ad5b62d9eb616f95ec0c0fab5baa091ef0bd2bbd46b3075bf1c446c9103367b57d80d50e5b56b48c0751cd865c1120709deb70e95c89e0ff175bff296f3d2dfc51dd2b30f8a5c99760da8f00b3713ebcf1ab26b151059275d85e66e7e5610c78344b1d95ab511da484a66501de4eea60dcd3ee007235012006a465b17771a784768db5d458c7a6f
+
+step = int:2
+t_ms = int:0
+frm = text:B
+to = text:A
+message = 02150000000000000001a198a3aeb9c4cfdae5f0fb06111c27320000012211011e5f9c8045e865e36255452a0b91a8cf024c0b0c356588183d5e478c75e06d70b5038c85a1b8f0919673626aa4dbc343ea4204364df685a354cf735c49ae2407c792b9050abf5596c33bae9e0854bb8227c6a31e063bed410f28259dca7692c09fa34c4eb207de240b8051ec9a8c937244ce40925c82083b8f348525512462622863e5d5a50fa509c2f17ea02fa4e81be0ff86b96a7635860ad5b62d9eb616f95ec0c0fab5baa091ef0bd2bbd46b3075bf1c446c9103367b57d80d50e5b56b48c0751cd865c1120709deb70e95c89e0ff175bff296f3d2dfc51dd2b30f8a5c99760da8f00b3713ebcf1ab26b151059275d85e66e7e5610c78344b1d95ab511da484a66501de4eea60dcd3ee007235012006a465b17771a784768db5d458c7a6f
+
+# an op lost on its way
+step = int:3
+t_ms = int:7200000
+frm = text:A
+to = text:B
+op_kind = int:7
+op_key = 4b56616c77828d98a3aeb9c4cfdae5f0fb06111c27323d48535e69747f8a95a0
+op_counter = int:2
+op_device = a0737e89949faab5c0cbd6e1ecf7020d
+lost = int:1
+
+# an op lost on its way
+step = int:4
+t_ms = int:7200000
+frm = text:B
+to = text:A
+op_kind = int:7
+op_key = 4b56616c77828d98a3aeb9c4cfdae5f0fb06111c27323d48535e69747f8a95a0
+op_counter = int:2
+op_device = a198a3aeb9c4cfdae5f0fb06111c2732
+lost = int:1
+
+step = int:5
+t_ms = int:93600000
+frm = text:A
+to = text:B
+message = 02150000000000000002a0737e89949faab5c0cbd6e1ecf7020d0000012211011e5f9c8045e865e36255452a0b91a8cf024c0b0c356588183d5e478c75e06d70b5038c85a1b8f0919673626aa4dbc343ea4204364df685a354cf735c49ae2407c792b9050abf5596c33bae9e0854bb8227c6a31e063bed410f28259dca7692c09fa34c4eb2072a53db85fd5666ecfff7cccf8befa0b5083b8f348525512462622863e5d5a50fa509c2f17ea02fa4e81be0ff86b96a7635860ad5b62d9eb616f95ec0c0fab5baa091ef0bd2bbd46b3075bf1c446c9103367b57d80d50e5b56b48c0751cd865c1120709deb70e95c89e0ff175bff296f3d2dfc51dd2b30f8a5c99760da8f00b3713ebcf1ab26b151059275d85e66e7e5610c78344b1d95ab511da484a66501de4eea60dcd3ee007235012006a465b17771a784768db5d458c7a6f
+
+step = int:6
+t_ms = int:93600000
+frm = text:B
+to = text:A
+op_kind = int:7
+op_key = 4b56616c77828d98a3aeb9c4cfdae5f0fb06111c27323d48535e69747f8a95a0
+op_counter = int:2
+op_device = a198a3aeb9c4cfdae5f0fb06111c2732
+lost = int:0
+
+step = int:7
+t_ms = int:93600000
+frm = text:B
+to = text:A
+message = 02160000000000000002a198a3aeb9c4cfdae5f0fb06111c27320000002d0700010001a229d768f8358d7500000000000000030000000000000005a198a3aeb9c4cfdae5f0fb06111c2732
+
+step = int:8
+t_ms = int:93600000
+frm = text:A
+to = text:B
+op_kind = int:7
+op_key = 4b56616c77828d98a3aeb9c4cfdae5f0fb06111c27323d48535e69747f8a95a0
+op_counter = int:2
+op_device = a0737e89949faab5c0cbd6e1ecf7020d
+lost = int:0
+
+party = text:A
+t_ms = int:93600000
+event = text:kind 7 differs: own set re-sent once this round (list)
+
+party = text:A
+final_kind = int:1
+final_digest = 1e5f9c8045e865e36255452a0b91a8cf
+
+party = text:A
+final_kind = int:2
+final_digest = 4c0b0c356588183d5e478c75e06d70b5
+
+party = text:A
+final_kind = int:3
+final_digest = 8c85a1b8f0919673626aa4dbc343ea42
+
+party = text:A
+final_kind = int:4
+final_digest = 364df685a354cf735c49ae2407c792b9
+
+party = text:A
+final_kind = int:5
+final_digest = 0abf5596c33bae9e0854bb8227c6a31e
+
+party = text:A
+final_kind = int:6
+final_digest = 3bed410f28259dca7692c09fa34c4eb2
+
+party = text:A
+final_kind = int:7
+final_digest = 2a53db85fd5666ecfff7cccf8befa0b5
+
+party = text:A
+final_kind = int:8
+final_digest = 3b8f348525512462622863e5d5a50fa5
+
+party = text:A
+final_kind = int:9
+final_digest = c2f17ea02fa4e81be0ff86b96a763586
+
+party = text:A
+final_kind = int:10
+final_digest = d5b62d9eb616f95ec0c0fab5baa091ef
+
+party = text:A
+final_kind = int:11
+final_digest = d2bbd46b3075bf1c446c9103367b57d8
+
+party = text:A
+final_kind = int:13
+final_digest = 50e5b56b48c0751cd865c1120709deb7
+
+party = text:A
+final_kind = int:14
+final_digest = 95c89e0ff175bff296f3d2dfc51dd2b3
+
+party = text:A
+final_kind = int:15
+final_digest = 8a5c99760da8f00b3713ebcf1ab26b15
+
+party = text:A
+final_kind = int:16
+final_digest = 59275d85e66e7e5610c78344b1d95ab5
+
+party = text:A
+final_kind = int:17
+final_digest = da484a66501de4eea60dcd3ee0072350
+
+party = text:A
+final_kind = int:18
+final_digest = 006a465b17771a784768db5d458c7a6f
+
+party = text:A
+final_clock = int:2
+
+party = text:B
+t_ms = int:93600000
+event = text:kind 7 differs: own set re-sent once this round (digest)
+
+party = text:B
+t_ms = int:93600000
+event = text:own address key set replaced: (3, 5) by a0737e89
+
+party = text:B
+final_kind = int:1
+final_digest = 1e5f9c8045e865e36255452a0b91a8cf
+
+party = text:B
+final_kind = int:2
+final_digest = 4c0b0c356588183d5e478c75e06d70b5
+
+party = text:B
+final_kind = int:3
+final_digest = 8c85a1b8f0919673626aa4dbc343ea42
+
+party = text:B
+final_kind = int:4
+final_digest = 364df685a354cf735c49ae2407c792b9
+
+party = text:B
+final_kind = int:5
+final_digest = 0abf5596c33bae9e0854bb8227c6a31e
+
+party = text:B
+final_kind = int:6
+final_digest = 3bed410f28259dca7692c09fa34c4eb2
+
+party = text:B
+final_kind = int:7
+final_digest = 2a53db85fd5666ecfff7cccf8befa0b5
+
+party = text:B
+final_kind = int:8
+final_digest = 3b8f348525512462622863e5d5a50fa5
+
+party = text:B
+final_kind = int:9
+final_digest = c2f17ea02fa4e81be0ff86b96a763586
+
+party = text:B
+final_kind = int:10
+final_digest = d5b62d9eb616f95ec0c0fab5baa091ef
+
+party = text:B
+final_kind = int:11
+final_digest = d2bbd46b3075bf1c446c9103367b57d8
+
+party = text:B
+final_kind = int:13
+final_digest = 50e5b56b48c0751cd865c1120709deb7
+
+party = text:B
+final_kind = int:14
+final_digest = 95c89e0ff175bff296f3d2dfc51dd2b3
+
+party = text:B
+final_kind = int:15
+final_digest = 8a5c99760da8f00b3713ebcf1ab26b15
+
+party = text:B
+final_kind = int:16
+final_digest = 59275d85e66e7e5610c78344b1d95ab5
+
+party = text:B
+final_kind = int:17
+final_digest = da484a66501de4eea60dcd3ee0072350
+
+party = text:B
+final_kind = int:18
+final_digest = 006a465b17771a784768db5d458c7a6f
+
+party = text:B
+final_clock = int:2
+
+starter = text:A
+
+starter_set_wins = int:1
+
+# ===== scenario aks_tie_one_side, order 1: equal kind 7 pairs while the link is up; a day later only one side starts a round (order 0: A, order 1: B); each side that sees kind 7 differ re-sends its set once; both keep the lower BLAKE3
+scenario = text:aks_tie_one_side
+order = int:1
+
+step = int:0
+t_ms = int:0
+frm = text:A
+to = text:B
+op_kind = int:1
+op_key = 707b86919ca7b2bdc8d3dee9f4ff0a15202b36414c57626d78838e99a4afbac5
+op_counter = int:1
+op_device = a0737e89949faab5c0cbd6e1ecf7020d
+lost = int:0
+
+step = int:1
+t_ms = int:0
+frm = text:A
+to = text:B
+message = 02150000000000000001a0737e89949faab5c0cbd6e1ecf7020d0000012211011e5f9c8045e865e36255452a0b91a8cf024c0b0c356588183d5e478c75e06d70b5038c85a1b8f0919673626aa4dbc343ea4204364df685a354cf735c49ae2407c792b9050abf5596c33bae9e0854bb8227c6a31e063bed410f28259dca7692c09fa34c4eb207de240b8051ec9a8c937244ce40925c82083b8f348525512462622863e5d5a50fa509c2f17ea02fa4e81be0ff86b96a7635860ad5b62d9eb616f95ec0c0fab5baa091ef0bd2bbd46b3075bf1c446c9103367b57d80d50e5b56b48c0751cd865c1120709deb70e95c89e0ff175bff296f3d2dfc51dd2b30f8a5c99760da8f00b3713ebcf1ab26b151059275d85e66e7e5610c78344b1d95ab511da484a66501de4eea60dcd3ee007235012006a465b17771a784768db5d458c7a6f
+
+step = int:2
+t_ms = int:0
+frm = text:B
+to = text:A
+message = 02150000000000000001a198a3aeb9c4cfdae5f0fb06111c27320000012211011e5f9c8045e865e36255452a0b91a8cf024c0b0c356588183d5e478c75e06d70b5038c85a1b8f0919673626aa4dbc343ea4204364df685a354cf735c49ae2407c792b9050abf5596c33bae9e0854bb8227c6a31e063bed410f28259dca7692c09fa34c4eb207de240b8051ec9a8c937244ce40925c82083b8f348525512462622863e5d5a50fa509c2f17ea02fa4e81be0ff86b96a7635860ad5b62d9eb616f95ec0c0fab5baa091ef0bd2bbd46b3075bf1c446c9103367b57d80d50e5b56b48c0751cd865c1120709deb70e95c89e0ff175bff296f3d2dfc51dd2b30f8a5c99760da8f00b3713ebcf1ab26b151059275d85e66e7e5610c78344b1d95ab511da484a66501de4eea60dcd3ee007235012006a465b17771a784768db5d458c7a6f
+
+# an op lost on its way
+step = int:3
+t_ms = int:7200000
+frm = text:A
+to = text:B
+op_kind = int:7
+op_key = 4b56616c77828d98a3aeb9c4cfdae5f0fb06111c27323d48535e69747f8a95a0
+op_counter = int:2
+op_device = a0737e89949faab5c0cbd6e1ecf7020d
+lost = int:1
+
+# an op lost on its way
+step = int:4
+t_ms = int:7200000
+frm = text:B
+to = text:A
+op_kind = int:7
+op_key = 4b56616c77828d98a3aeb9c4cfdae5f0fb06111c27323d48535e69747f8a95a0
+op_counter = int:2
+op_device = a198a3aeb9c4cfdae5f0fb06111c2732
+lost = int:1
+
+step = int:5
+t_ms = int:93600000
+frm = text:B
+to = text:A
+message = 02150000000000000002a198a3aeb9c4cfdae5f0fb06111c27320000012211011e5f9c8045e865e36255452a0b91a8cf024c0b0c356588183d5e478c75e06d70b5038c85a1b8f0919673626aa4dbc343ea4204364df685a354cf735c49ae2407c792b9050abf5596c33bae9e0854bb8227c6a31e063bed410f28259dca7692c09fa34c4eb207b698c1d8d5e55452dbd6afef9947bd93083b8f348525512462622863e5d5a50fa509c2f17ea02fa4e81be0ff86b96a7635860ad5b62d9eb616f95ec0c0fab5baa091ef0bd2bbd46b3075bf1c446c9103367b57d80d50e5b56b48c0751cd865c1120709deb70e95c89e0ff175bff296f3d2dfc51dd2b30f8a5c99760da8f00b3713ebcf1ab26b151059275d85e66e7e5610c78344b1d95ab511da484a66501de4eea60dcd3ee007235012006a465b17771a784768db5d458c7a6f
+
+step = int:6
+t_ms = int:93600000
+frm = text:A
+to = text:B
+op_kind = int:7
+op_key = 4b56616c77828d98a3aeb9c4cfdae5f0fb06111c27323d48535e69747f8a95a0
+op_counter = int:2
+op_device = a0737e89949faab5c0cbd6e1ecf7020d
+lost = int:0
+
+step = int:7
+t_ms = int:93600000
+frm = text:A
+to = text:B
+message = 02160000000000000002a0737e89949faab5c0cbd6e1ecf7020d0000002d0700010001a229d768f8358d7500000000000000030000000000000005a0737e89949faab5c0cbd6e1ecf7020d
+
+party = text:A
+t_ms = int:93600000
+event = text:kind 7 differs: own set re-sent once this round (digest)
+
+party = text:A
+final_kind = int:1
+final_digest = 1e5f9c8045e865e36255452a0b91a8cf
+
+party = text:A
+final_kind = int:2
+final_digest = 4c0b0c356588183d5e478c75e06d70b5
+
+party = text:A
+final_kind = int:3
+final_digest = 8c85a1b8f0919673626aa4dbc343ea42
+
+party = text:A
+final_kind = int:4
+final_digest = 364df685a354cf735c49ae2407c792b9
+
+party = text:A
+final_kind = int:5
+final_digest = 0abf5596c33bae9e0854bb8227c6a31e
+
+party = text:A
+final_kind = int:6
+final_digest = 3bed410f28259dca7692c09fa34c4eb2
+
+party = text:A
+final_kind = int:7
+final_digest = 2a53db85fd5666ecfff7cccf8befa0b5
+
+party = text:A
+final_kind = int:8
+final_digest = 3b8f348525512462622863e5d5a50fa5
+
+party = text:A
+final_kind = int:9
+final_digest = c2f17ea02fa4e81be0ff86b96a763586
+
+party = text:A
+final_kind = int:10
+final_digest = d5b62d9eb616f95ec0c0fab5baa091ef
+
+party = text:A
+final_kind = int:11
+final_digest = d2bbd46b3075bf1c446c9103367b57d8
+
+party = text:A
+final_kind = int:13
+final_digest = 50e5b56b48c0751cd865c1120709deb7
+
+party = text:A
+final_kind = int:14
+final_digest = 95c89e0ff175bff296f3d2dfc51dd2b3
+
+party = text:A
+final_kind = int:15
+final_digest = 8a5c99760da8f00b3713ebcf1ab26b15
+
+party = text:A
+final_kind = int:16
+final_digest = 59275d85e66e7e5610c78344b1d95ab5
+
+party = text:A
+final_kind = int:17
+final_digest = da484a66501de4eea60dcd3ee0072350
+
+party = text:A
+final_kind = int:18
+final_digest = 006a465b17771a784768db5d458c7a6f
+
+party = text:A
+final_clock = int:2
+
+party = text:B
+t_ms = int:93600000
+event = text:own address key set replaced: (3, 5) by a0737e89
+
+party = text:B
+final_kind = int:1
+final_digest = 1e5f9c8045e865e36255452a0b91a8cf
+
+party = text:B
+final_kind = int:2
+final_digest = 4c0b0c356588183d5e478c75e06d70b5
+
+party = text:B
+final_kind = int:3
+final_digest = 8c85a1b8f0919673626aa4dbc343ea42
+
+party = text:B
+final_kind = int:4
+final_digest = 364df685a354cf735c49ae2407c792b9
+
+party = text:B
+final_kind = int:5
+final_digest = 0abf5596c33bae9e0854bb8227c6a31e
+
+party = text:B
+final_kind = int:6
+final_digest = 3bed410f28259dca7692c09fa34c4eb2
+
+party = text:B
+final_kind = int:7
+final_digest = 2a53db85fd5666ecfff7cccf8befa0b5
+
+party = text:B
+final_kind = int:8
+final_digest = 3b8f348525512462622863e5d5a50fa5
+
+party = text:B
+final_kind = int:9
+final_digest = c2f17ea02fa4e81be0ff86b96a763586
+
+party = text:B
+final_kind = int:10
+final_digest = d5b62d9eb616f95ec0c0fab5baa091ef
+
+party = text:B
+final_kind = int:11
+final_digest = d2bbd46b3075bf1c446c9103367b57d8
+
+party = text:B
+final_kind = int:13
+final_digest = 50e5b56b48c0751cd865c1120709deb7
+
+party = text:B
+final_kind = int:14
+final_digest = 95c89e0ff175bff296f3d2dfc51dd2b3
+
+party = text:B
+final_kind = int:15
+final_digest = 8a5c99760da8f00b3713ebcf1ab26b15
+
+party = text:B
+final_kind = int:16
+final_digest = 59275d85e66e7e5610c78344b1d95ab5
+
+party = text:B
+final_kind = int:17
+final_digest = da484a66501de4eea60dcd3ee0072350
+
+party = text:B
+final_kind = int:18
+final_digest = 006a465b17771a784768db5d458c7a6f
+
+party = text:B
+final_clock = int:2
+
+starter = text:B
+
+starter_set_wins = int:0
 
 # ===== scenario off_91_days, order 0: B off 91 days misses ContactRemoved, which A shrank to sync_gone; B re-sends ContactAdded; A sends back the removal under its stored id
 scenario = text:off_91_days
@@ -2384,16 +2862,6 @@ op_counter = int:3
 op_device = a0737e89949faab5c0cbd6e1ecf7020d
 lost = int:0
 
-step = int:14
-t_ms = int:7862400000
-frm = text:A
-to = text:B
-op_kind = int:4
-op_key = 707b86919ca7b2bdc8d3dee9f4ff0a15202b36414c57626d78838e99a4afbac5
-op_counter = int:3
-op_device = a0737e89949faab5c0cbd6e1ecf7020d
-lost = int:0
-
 party = text:A
 t_ms = int:7862400000
 event = text:kind 4 row older than SYNC_TOMBSTONE shrunk to sync_gone
@@ -2424,7 +2892,7 @@ event = text:op kind 3 dropped: removed by a newer op
 
 party = text:A
 t_ms = int:7862400000
-event = text:sync_gone hit: removal (kind 4) sent back under its stored id
+event = text:sync_gone hit: removal (kind 4) already sent back this round
 
 party = text:A
 final_kind = int:1
@@ -2685,16 +3153,6 @@ op_counter = int:3
 op_device = a0737e89949faab5c0cbd6e1ecf7020d
 lost = int:0
 
-step = int:14
-t_ms = int:7862400000
-frm = text:A
-to = text:B
-op_kind = int:4
-op_key = 707b86919ca7b2bdc8d3dee9f4ff0a15202b36414c57626d78838e99a4afbac5
-op_counter = int:3
-op_device = a0737e89949faab5c0cbd6e1ecf7020d
-lost = int:0
-
 party = text:A
 t_ms = int:7862400000
 event = text:kind 4 row older than SYNC_TOMBSTONE shrunk to sync_gone
@@ -2725,7 +3183,7 @@ event = text:op kind 3 dropped: removed by a newer op
 
 party = text:A
 t_ms = int:7862400000
-event = text:sync_gone hit: removal (kind 4) sent back under its stored id
+event = text:sync_gone hit: removal (kind 4) already sent back this round
 
 party = text:A
 final_kind = int:1

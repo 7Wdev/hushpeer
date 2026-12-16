@@ -300,6 +300,10 @@ Source: `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (branch `claude/m5a-spec
 ## Readings the reference had to choose
 
 ### Q-S8. One send-back per dropped op
+
+**Ruled by orch on 2026-12-17:** once per key per round, as applied (see Q-S16). In `off_91_days`, A now sends the removal back once.
+
+The question as raised:
 In `off_91_days`, B re-sends `ContactAdded` and `ContactUpdate` for the removed contact. Both are dropped against the gone row, so A sends the removal back twice, once per dropped op.
 - The second is a repeat, so applying it changes nothing.
 - Should the holder send it once per key per round instead?
@@ -318,6 +322,10 @@ The padding ruling names no codes. The reference uses:
 The pad check comes after the entries are read.
 
 ### Q-S11. The kind 7 tie needs both sides to start a round
+
+**Ruled by orch on 2026-12-17:** in a kind 7 tie, either side that sees a differing kind 7 digest re-sends its own set once in that round, whether or not it marked "the peer holds newer". Applied; scenario `aks_tie_one_side` has only one side start the round (A, then B), and both converge.
+
+The question as raised:
 With equal pairs, neither side marks "the peer holds newer", so neither sends its list in reply. Each side re-sends its set only on receiving the other's list.
 - On a link coming up both send a digest, so both get a list and the tie converges (`aks_tie`).
 - In a round only one side starts (for example a daily trigger on one device), only the starter's set moves. If the starter's set loses the BLAKE3 tie, nothing changes until the other side starts a round.
@@ -335,3 +343,9 @@ A row of kind 4 or 11 shrinks to `sync_gone` when `now_ms ≥ tombstone_until_ms
 
 ### Q-S15. The maker in a kind 7 entry
 The `device_id` of a kind 7 entry is the `AksUpdate` op's `device_id`. A re-sent op keeps it, so the maker survives the repair.
+
+### Q-S16. What "a round" is, for Q-S8 and Q-S11
+- **Reference does:** for each peer, a round starts when a device sends a `SyncDigest` to that peer, or receives one from it. The "re-sent once" mark for the own kind 7 set and the "sent back" marks of Q-S8 are cleared then.
+- So a round of A's and one of B's that overlap on one link can each re-send once.
+- A digest held back by the pace starts no round.
+
