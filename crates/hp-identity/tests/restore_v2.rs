@@ -21,7 +21,7 @@ fn contact(n: u8, nick: &[u8], reintro: bool, rng: &mut hp_crypto::test_rng::Tes
         name: UserText(b"Contact".to_vec()),
         nickname: UserText(nick.to_vec()),
         verified: n % 2 == 1,
-        aks: hp_identity::aks::generate(3, 100, true, 2, rng).set,
+        aks: hp_identity::aks::generate(3, 1, 100, true, 2, rng).set,
         device_ids: vec![[n; 16], [n + 1; 16]],
         reintro_secret: reintro.then(|| SecretKey32::from_bytes([n + 50; 32])),
     }
@@ -38,7 +38,7 @@ fn backup(floor: u64, rng: &mut hp_crypto::test_rng::TestRng) -> AccountBackupV2
         seq: 9,
         seq_device: [4; 16],
         made_week: 2900,
-        own_aks: hp_identity::aks::generate(5, 200, true, 1, rng),
+        own_aks: hp_identity::aks::generate(5, 1, 200, true, 1, rng),
         contacts: vec![contact(1, b"Nick", true, rng), contact(3, b"", false, rng)],
         blocks: vec![BackupBlock { account_id: [9; 32], blocked_ms: 55, source: 1 }],
         mailboxes: vec![mailbox(0, 3, 40), mailbox(1, 2, 41), mailbox(3, 1, 43)],

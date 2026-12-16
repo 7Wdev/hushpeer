@@ -47,6 +47,8 @@ pub enum Field {
     IntroKey,
     /// M5a §6.1: an `AccountBackupV2.seq` of zero or at least `SYNC_COUNTER_MAX`.
     BackupSeq,
+    /// M5a §7.4: a zero `manifest_version` in an address key set.
+    AksManifestVersion,
     /// M5a §7.4: an all-zero `beacon_pub` in an address key set.
     BeaconPub,
     /// M5a §7.4: an all-zero `beacon_seed` in an own address key set.

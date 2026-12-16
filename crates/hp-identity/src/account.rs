@@ -97,7 +97,7 @@ impl Account {
         let account = Account { account_id: keys.account_id, aik_pub: keys.aik_pub.clone(), device, display_name: name.clone() };
         let manifest = build_manifest(&keys.aik, vec![account.device_entry(secs(now_ms))], vec![], 0, secs(now_ms), rng)?;
         let (spk_record, spk_seed) = create_spk(&account.device.dsk, account.device.device_id, 1, secs(now_ms), rng)?;
-        let aks1 = aks::generate(1, aks::tag_epoch(now_ms), true, 0, rng);
+        let aks1 = aks::generate(1, Manifest::decode(&manifest)?.version, aks::tag_epoch(now_ms), true, 0, rng);
         let auk = copy32(pending.auk());
         let root_sealed = seal_value(&auk, rng, "account", "root_seed_sealed", &account.account_id, root.expose_secret())?;
         let store = pending.store();
@@ -108,7 +108,7 @@ impl Account {
             seals.push(s.seal(rng, "device_self", "dik_seed_sealed", &account.device.device_id, account.device.dik.expose_seed())?);
             seals.push(s.seal(rng, "own_spk", "seed_sealed", &1u32.to_be_bytes(), spk_seed.expose_secret())?);
             // An own row seals the own set with its `beacon_seed` (M5a §7.4); a contact's row holds
-            // the 310-byte set.
+            // the 318-byte set.
             let mut a = aks1.encode()?;
             seals.push(s.seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, 1), &a)?);
             a.zeroize();
@@ -1459,7 +1459,8 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
     let cur = own_aks(store, account)?;
     let rows = mailbox_rows(store)?;
     let next = aks::next_version(cur.aks_version, now_ms).ok_or(IdentityError::Corrupt("address key set version"))?;
-    let mut new = aks::generate(next, epoch, cur.intro_key.is_some(), 0, rng);
+    let (manifest, _) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
+    let mut new = aks::generate(next, manifest.version, epoch, cur.intro_key.is_some(), 0, rng);
     let (mbox_seals, mailbox_asks) = new_mailbox_keys(store, &rows, &mut new, rng)?;
     let held = seal_old_set_keys(store, &cur, &mut next_held_id(store)?, rng)?;
     let mut enc = new.encode()?;
@@ -1553,7 +1554,7 @@ pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, d
     let epoch = aks::tag_epoch(now_ms);
     let old = own_aks(store, account)?;
     let next = aks::next_version(old.aks_version, now_ms).ok_or(IdentityError::Corrupt("address key set version"))?;
-    let mut new = aks::generate(next, epoch, old.intro_key.is_some(), 0, rng);
+    let mut new = aks::generate(next, version, epoch, old.intro_key.is_some(), 0, rng);
     let (mbox_seals, mailbox_asks) = new_mailbox_keys(store, &rows, &mut new, rng)?;
     let held = seal_old_set_keys(store, &old, &mut next_held_id(store)?, rng)?;
     let mut enc = new.encode()?;
@@ -1696,7 +1697,7 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     let blocked = |a: &[u8; 32]| backup.blocks.iter().any(|b| &b.account_id == a);
     let rows: Vec<(u8, [u8; 32], u8)> =
         backup.mailboxes.iter().filter(|m| matches!(m.state, 1 | 2) && !blocked(&m.account_id)).map(|m| (m.slot, m.account_id, m.state)).collect();
-    let mut new = aks::generate(next_v, epoch, backup.own_aks.set.intro_key.is_some(), 0, rng);
+    let mut new = aks::generate(next_v, version, epoch, backup.own_aks.set.intro_key.is_some(), 0, rng);
     let (seals, mailbox_asks) = new_mailbox_keys(store, &rows, &mut new, rng)?;
     let mut enc = backup.own_aks.encode()?;
     let old_sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, v), &enc)?;

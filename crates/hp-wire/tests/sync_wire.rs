@@ -22,6 +22,7 @@ fn sk(seed: u8) -> SecretKey32 {
 fn aks(v: u64) -> AddressKeySet {
     AddressKeySet {
         aks_version: v,
+        manifest_version: 7,
         effective_epoch: 20_420 + v,
         tag_key: sk(20),
         addr_key: sk(21),
@@ -141,7 +142,7 @@ fn sync_golden_and_round_trips() {
     // content payload
     let big = SyncOp { id: id(1), body: bodies().remove(0).1 };
     assert_eq!(big.encoded_len(), SYNC_HEADER_LEN + CONTACT_ROW_LEN + 4 + MANIFEST_MAX_LEN + 1 + 2 * ADDRESS_KEY_SET_LEN);
-    assert_eq!(big.encoded_len(), 40_499);
+    assert_eq!(big.encoded_len(), 40_515);
     assert!(big.encoded_len() <= SYNC_OP_MAX);
     assert_eq!(SYNC_HEADER_LEN, 30);
 }

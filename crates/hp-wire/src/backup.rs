@@ -60,7 +60,7 @@ const CONTACT_FLAG_VERIFIED: u8 = 1;
 const CONTACT_FLAG_REINTRO: u8 = 2;
 
 /// One contact in the backup (§6.2): `account_id (32) ‖ name_len (1) ‖ name ‖ nickname_len (1) ‖
-/// nickname ‖ flags (1: 1 verified, 2 reintro) ‖ AddressKeySet (310) ‖ device_count (1, 1..=8) ‖
+/// nickname ‖ flags (1: 1 verified, 2 reintro) ‖ AddressKeySet (318) ‖ device_count (1, 1..=8) ‖
 /// device_id (16) × device_count ‖ reintro_secret (32, when the flag is set)`. Names are length
 /// prefixed here (the blob is padded as a whole), at most `DISPLAY_NAME_MAX` bytes each.
 #[derive(Debug)]

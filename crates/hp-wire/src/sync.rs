@@ -181,7 +181,7 @@ pub enum SyncBody {
     Block { account_id: [u8; ACCOUNT_ID_LEN], blocked_ms: u64, source: u8 },
     /// `undone counter (8) ‖ undone device_id (16) ‖ account_id (32)`: the `Block` op it undoes.
     Unblock { undoes: OpId, account_id: [u8; ACCOUNT_ID_LEN] },
-    /// The new own address key set with its `beacon_seed` (310 + 32).
+    /// The new own address key set with its `beacon_seed` (318 + 32).
     AksUpdate(OwnAddressKeySet),
     /// `InviteRow` (169).
     InviteCreated(InviteRow),

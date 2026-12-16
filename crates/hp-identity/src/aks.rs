@@ -8,7 +8,8 @@ use subtle::ConstantTimeEq;
 
 /// A fresh own address key set: random `tag_key`, `addr_key`, `intro_key` (when permitted),
 /// `mbox_count` mailbox keys and `beacon_seed`, with `beacon_pub` made from that seed (M5a §6.3).
-pub fn generate(aks_version: u64, effective_epoch: u64, intro_permitted: bool, mbox_count: usize, rng: &mut dyn CryptoRng) -> OwnAddressKeySet {
+/// `manifest_version` is the own manifest's version when the set is made (M5a §7.4).
+pub fn generate(aks_version: u64, manifest_version: u64, effective_epoch: u64, intro_permitted: bool, mbox_count: usize, rng: &mut dyn CryptoRng) -> OwnAddressKeySet {
     let mut k = || {
         let mut b = [0u8; 32];
         rng.fill_bytes(&mut b);
@@ -20,7 +21,7 @@ pub fn generate(aks_version: u64, effective_epoch: u64, intro_permitted: bool, m
     let mbox_keys = (0..mbox_count).map(|_| k()).collect();
     let beacon_seed = k();
     let beacon_pub = beacon_pub(&beacon_seed);
-    OwnAddressKeySet { set: AddressKeySet { aks_version, effective_epoch, tag_key, addr_key, intro_key, mbox_keys, beacon_pub }, beacon_seed }
+    OwnAddressKeySet { set: AddressKeySet { aks_version, manifest_version, effective_epoch, tag_key, addr_key, intro_key, mbox_keys, beacon_pub }, beacon_seed }
 }
 
 /// The seed of the account beacon key `BK`: `derive_key(IDENTITY_BEACON, beacon_seed)` (M5a §6.3).
@@ -124,11 +125,11 @@ mod tests {
     #[test]
     fn the_beacon_key_comes_from_the_seed() {
         let mut rng = hp_crypto::test_rng::TestRng::seeded(9);
-        let own = generate(1, 1, true, 0, &mut rng);
+        let own = generate(1, 1, 1, true, 0, &mut rng);
         assert!(check_own(&own));
         assert_ne!(own.set.beacon_pub, [0; 32]);
         assert_eq!(own.set.beacon_pub, beacon_pub(&own.beacon_seed), "deterministic");
-        let other = generate(1, 1, true, 0, &mut rng);
+        let other = generate(1, 1, 1, true, 0, &mut rng);
         assert_ne!(other.set.beacon_pub, own.set.beacon_pub, "a fresh seed per set");
         // a beacon_pub that is not the seed's key is caught
         let wrong = OwnAddressKeySet { set: AddressKeySet { beacon_pub: other.set.beacon_pub, ..own.set }, beacon_seed: own.beacon_seed };

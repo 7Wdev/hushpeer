@@ -506,7 +506,7 @@ pub enum StateItem {
     OwnManifest(Manifest),
     /// The prekey record of one own device (6 860).
     OwnPrekey(PrekeyRecord),
-    /// `listen_until_epoch (8) ‖ AddressKeySet (310) ‖ beacon_seed (32)`.
+    /// `listen_until_epoch (8) ‖ AddressKeySet (318) ‖ beacon_seed (32)`.
     OwnAks(OwnAks),
     /// `ContactRow` (251).
     Contact(ContactRow),
@@ -514,7 +514,7 @@ pub enum StateItem {
     ContactManifest(Manifest),
     /// `account_id (32) ‖ prekey record (6 860)`.
     ContactPrekey { account_id: [u8; ACCOUNT_ID_LEN], record: PrekeyRecord },
-    /// `account_id (32) ‖ AddressKeySet (310)`; the newest two per contact.
+    /// `account_id (32) ‖ AddressKeySet (318)`; the newest two per contact.
     ContactAks { account_id: [u8; ACCOUNT_ID_LEN], set: AddressKeySet },
     /// `account_id (32) ‖ blocked_ms (8) ‖ source (1: 1 contact, 2 group member, 3 request)`.
     Block { account_id: [u8; ACCOUNT_ID_LEN], blocked_ms: u64, source: u8 },

@@ -402,7 +402,7 @@ mod tests {
             seq,
             seq_device: [device; 16],
             made_week,
-            own_aks: crate::aks::generate(1, 1, true, 0, rng),
+            own_aks: crate::aks::generate(1, 1, 1, true, 0, rng),
             contacts: vec![],
             blocks: vec![],
             mailboxes: vec![],

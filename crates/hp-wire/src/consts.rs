@@ -431,9 +431,10 @@ pub const DISPLAY_NAME_MAX: usize = 64;
 pub const SUITE_V2: u8 = 0x02;
 /// Format version of every key-carrying object in M0.
 pub const OBJECT_FMT_V1: u8 = 0x01;
-/// Format version of `AddressKeySet` since M5a Q9 added `beacon_pub` (278 → 310 B; M5a §7.4,
-/// V11). Format 1 (278 B) is refused; it was never released.
-pub const AKS_FMT_V2: u8 = 0x02;
+/// Format version of `AddressKeySet` since M5a step 6a added `manifest_version` (310 → 318 B;
+/// orch's ruling 1 of 2026-12-16, M5a §7.4). Formats 1 (278 B, before `beacon_pub`) and 2 (310 B,
+/// before `manifest_version`) are refused; neither was released.
+pub const AKS_FMT_V3: u8 = 0x03;
 /// `ver` of the link frame (spec §6.1).
 pub const FRAME_VER: u8 = 0x01;
 /// `ver` of the bundle (spec §6.2).
@@ -563,8 +564,9 @@ pub const CONTACT_REQUEST_WORK_NONCE_OFFSET: usize = 12;
 pub const CONTACT_REQUEST_POSTAGE_OFFSET: usize = 20;
 /// Request body (M1a spec §6.6, C1).
 pub const REQUEST_BODY_LEN: usize = 912;
-/// Address key set payload (M1a spec §8.4; M5a §7.4 adds `beacon_pub`, 278 → 310).
-pub const ADDRESS_KEY_SET_LEN: usize = 310;
+/// Address key set payload (M1a spec §8.4; M5a §7.4 adds `beacon_pub`, 278 → 310, and
+/// `manifest_version`, 310 → 318).
+pub const ADDRESS_KEY_SET_LEN: usize = 318;
 /// The own address key set: `AddressKeySet ‖ beacon_seed (32)` (M5a §7.4).
 pub const OWN_ADDRESS_KEY_SET_LEN: usize = ADDRESS_KEY_SET_LEN + 32;
 /// Wrapped-key blob of the software vaults (M1a spec §2.2).
@@ -769,7 +771,7 @@ mod tests {
         // reserved invite tag (M4c D7, Q2)
         assert_eq!(INVITE_TAG_QUOTA / (24 * (BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD)), 18);
         assert_eq!(REQUEST_BODY_LEN, 2 + ACCOUNT_ID_LEN + 1 + DISPLAY_NAME_MAX + 8 + 1 + 32 + 1 + INTRO_TOKENS as usize * INTRO_TOKEN_LEN + 3);
-        assert_eq!(ADDRESS_KEY_SET_LEN, 2 + 8 + 8 + 32 + 32 + 1 + 32 + 1 + INVITE_MBOX_SLOTS * 32 + 32 + 2);
+        assert_eq!(ADDRESS_KEY_SET_LEN, 2 + 8 + 8 + 8 + 32 + 32 + 1 + 32 + 1 + INVITE_MBOX_SLOTS * 32 + 32 + 2);
         assert_eq!(10 + RATCHET_HEADER_LEN + 16 + RATCHET_BODY_LEN + 16, ENVELOPE_LEN);
         assert_eq!(15 + FRAGMENT_DATA_LEN, ENVELOPE_LEN);
         assert_eq!(22 + CONTENT_CHUNK_DATA_LEN + 16, ENVELOPE_LEN);

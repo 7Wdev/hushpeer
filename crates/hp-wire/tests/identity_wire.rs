@@ -65,6 +65,7 @@ pub fn body(k: InviteKind) -> RequestBody {
 pub fn aks(mbox: usize, intro: bool) -> AddressKeySet {
     AddressKeySet {
         aks_version: 3,
+        manifest_version: 7,
         effective_epoch: 20_420,
         tag_key: SecretKey32::from_bytes(pat(20)),
         addr_key: SecretKey32::from_bytes(pat(21)),
@@ -115,15 +116,16 @@ fn golden_aks_and_vault() {
     for (name, n, intro) in [("address_key_set_min", 0, false), ("address_key_set_max", 5, true)] {
         let a = aks(n, intro);
         let v = golden(name, &a.encode().unwrap());
-        assert_eq!(v.len(), 310);
+        assert_eq!(v.len(), 318);
         assert_eq!(v.len(), ADDRESS_KEY_SET_LEN);
+        assert_eq!(v[10..18], 7u64.to_be_bytes(), "manifest_version follows aks_version");
         assert_eq!(v[AddressKeySet::BEACON_PUB_OFFSET..AddressKeySet::BEACON_PUB_OFFSET + 32], pat::<32>(23));
         assert_eq!(AddressKeySet::decode(&v).unwrap().encode().unwrap().to_vec(), v);
-        assert_eq!(v[..2], [SUITE_V2, AKS_FMT_V2]);
+        assert_eq!(v[..2], [SUITE_V2, AKS_FMT_V3]);
     }
     let o = own_aks(2, true);
     let v = golden("own_address_key_set", &o.encode().unwrap());
-    assert_eq!(v.len(), 342);
+    assert_eq!(v.len(), 350);
     assert_eq!(v.len(), OWN_ADDRESS_KEY_SET_LEN);
     assert_eq!(v[..ADDRESS_KEY_SET_LEN], o.set.encode().unwrap()[..]);
     assert_eq!(OwnAddressKeySet::decode(&v).unwrap().encode().unwrap().to_vec(), v);
@@ -270,27 +272,37 @@ fn rejects_aks_and_vault() {
     let mut b = good.clone();
     b[2..10].fill(0);
     assert_eq!(kind(AddressKeySet::decode(&b)), ErrorKind::OutOfRange(Field::AksVersion));
-    assert_eq!(kind(m(82, 2)), ErrorKind::ReservedNonZero);
-    assert_eq!(kind(m(82, 0)), ErrorKind::PaddingNonZero); // intro key present without the flag
-    assert_eq!(kind(m(115, 6)), ErrorKind::OutOfRange(Field::MailboxCount));
-    assert_eq!(kind(m(116 + 2 * 32, 1)), ErrorKind::PaddingNonZero);
-    // format 1, the 278-byte set from before the beacon key, is refused, as is a format-1 byte
-    // on the new layout
+    let mut b = good.clone();
+    b[10..18].fill(0);
+    assert_eq!(kind(AddressKeySet::decode(&b)), ErrorKind::OutOfRange(Field::AksManifestVersion));
+    assert!(AddressKeySet { manifest_version: 0, ..aks(1, false) }.encode().is_err());
+    assert_eq!(kind(m(90, 2)), ErrorKind::ReservedNonZero);
+    assert_eq!(kind(m(90, 0)), ErrorKind::PaddingNonZero); // intro key present without the flag
+    assert_eq!(kind(m(123, 6)), ErrorKind::OutOfRange(Field::MailboxCount));
+    assert_eq!(kind(m(124 + 2 * 32, 1)), ErrorKind::PaddingNonZero);
+    // format 1 (278 B, before the beacon key) and format 2 (310 B, before `manifest_version`) are
+    // refused, as is either format byte on the new layout
     let mut old = good[..278].to_vec();
     old[1] = OBJECT_FMT_V1;
     old[276..].fill(0);
     assert_eq!(kind(AddressKeySet::decode(&old)), ErrorKind::UnknownFormat);
+    let mut v2 = good[..10].to_vec();
+    v2[1] = 0x02;
+    v2.extend_from_slice(&good[18..]);
+    assert_eq!(v2.len(), 310);
+    assert_eq!(kind(AddressKeySet::decode(&v2)), ErrorKind::UnknownFormat);
     assert_eq!(kind(m(1, OBJECT_FMT_V1)), ErrorKind::UnknownFormat);
-    assert_eq!(kind(m(1, 3)), ErrorKind::UnknownFormat);
-    assert_eq!(kind(m(308, 1)), ErrorKind::PaddingNonZero);
-    assert_eq!(kind(m(309, 1)), ErrorKind::PaddingNonZero);
+    assert_eq!(kind(m(1, 0x02)), ErrorKind::UnknownFormat);
+    assert_eq!(kind(m(1, 4)), ErrorKind::UnknownFormat);
+    assert_eq!(kind(m(316, 1)), ErrorKind::PaddingNonZero);
+    assert_eq!(kind(m(317, 1)), ErrorKind::PaddingNonZero);
     let mut b = good.clone();
     b[AddressKeySet::BEACON_PUB_OFFSET..AddressKeySet::BEACON_PUB_OFFSET + 32].fill(0);
     assert_eq!(kind(AddressKeySet::decode(&b)), ErrorKind::OutOfRange(Field::BeaconPub));
     assert!(AddressKeySet { beacon_pub: [0; 32], ..aks(1, false) }.encode().is_err());
     // the own set: exact length, a non-zero seed, the public set checked inside
     let own = own_aks(2, true).encode().unwrap();
-    assert_eq!(kind(OwnAddressKeySet::decode(&own[..341])), ErrorKind::Truncated);
+    assert_eq!(kind(OwnAddressKeySet::decode(&own[..349])), ErrorKind::Truncated);
     let mut b = own.clone();
     b.push(0);
     assert_eq!(kind(OwnAddressKeySet::decode(&b)), ErrorKind::TrailingBytes);
@@ -302,7 +314,7 @@ fn rejects_aks_and_vault() {
     b[AddressKeySet::BEACON_PUB_OFFSET..AddressKeySet::BEACON_PUB_OFFSET + 32].fill(0);
     assert_eq!(kind(OwnAddressKeySet::decode(&b)), ErrorKind::OutOfRange(Field::BeaconPub));
     let mut b = aks(0, false).encode().unwrap();
-    b[82] = 1;
+    b[90] = 1;
     assert_eq!(kind(AddressKeySet::decode(&b)), ErrorKind::OutOfRange(Field::IntroKey));
 
     let blob = VaultBlob { kind: VaultKind::InMemory, slot: VaultSlot::Device, salt: [0; 16], nonce: pat(1), sealed: pat(2) }.encode();
@@ -324,7 +336,7 @@ fn rejects_aks_and_vault() {
 #[test]
 fn new_decoders_never_panic_on_noise() {
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
-    for len in [0usize, 1, 2, 30, 92, 278, 310, 330, 342, 912, 7143, 7185] {
+    for len in [0usize, 1, 2, 30, 92, 278, 310, 318, 330, 342, 350, 912, 7143, 7185] {
         for _ in 0..200 {
             let v: Vec<u8> = (0..len)
                 .map(|_| {

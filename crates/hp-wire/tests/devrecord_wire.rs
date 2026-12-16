@@ -18,6 +18,7 @@ fn sk(seed: u8) -> SecretKey32 {
 fn aks(v: u64) -> AddressKeySet {
     AddressKeySet {
         aks_version: v,
+        manifest_version: 7,
         effective_epoch: 20_420 + v,
         tag_key: sk(20),
         addr_key: sk(21),
