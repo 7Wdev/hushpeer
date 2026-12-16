@@ -23,11 +23,16 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
           SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
         # A new branch has no old tip, and after a rebase the old tip is not in the checkout:
-        # then every commit not on main is checked, so no commit message goes unread.
+        # then every commit not on main is checked, so no commit message goes unread. On main
+        # itself that range would be empty (origin/main is the pushed tip), so the whole history
+        # is checked instead (about ten seconds).
         run: |
           if [ "$BEFORE" != 0000000000000000000000000000000000000000 ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             range="$BEFORE..$SHA"
+          elif [ "$REF" = refs/heads/main ]; then
+            range="$SHA"
           else
             range="origin/main..$SHA"
           fi
