@@ -2655,10 +2655,17 @@ fn run_publish(store: &mut Store, account: &Account) -> Option<Publish> {
 }
 
 /// What `hp-session` passed up from the own conversation as a control object (step 6a): the own
-/// manifest from an own other device, named with the session's peer device. Sync and mailbox
-/// objects are not taken here.
+/// manifest or a prekey record from an own other device, named with the session's peer device.
+/// Sync and mailbox objects are not taken here.
 fn own_direct_op(own: &[u8; 32], account: &[u8; 32], device: [u8; 16], ct: u8, payload: hp_session::ControlPayload) -> Option<IdOp> {
-    (account == own && ct == ctype::MANIFEST).then(|| IdOp::Control(*own, ct, payload.0, Some(device)))
+    (account == own && matches!(ct, ctype::MANIFEST | ctype::PREKEY)).then(|| IdOp::Control(*own, ct, payload.0, Some(device)))
+}
+
+/// Whether a prekey record may be applied as `peer`'s: a contact's always (its stored manifest
+/// checks it, `apply_prekey`); an own device's sent straight to this device only from a device of
+/// the current own manifest (step 6a). An own copy (`own_copy_op`, no sender) keeps its rule.
+fn prekey_sender_ok(store: &Store, account: &Account, peer: &[u8; 32], from: Option<[u8; 16]>) -> bool {
+    *peer != account.account_id || from.is_none() || own_sender_current(store, account, from)
 }
 
 /// Whether the session's peer device `from` is a device of the current own manifest: own
@@ -3479,21 +3486,24 @@ impl Live {
     }
 
     /// The upkeep of M1a §5.4, §6.2 and §6.9 (`run_upkeep`): a new own prekey record goes to
-    /// every final contact in its session, as a new address key set does. Returns whether invites
+    /// every final contact in its session, as a new address key set does, and straight to the own
+    /// other devices (step 6a). Returns whether invites
     /// changed (their tags and cached bundles are refreshed) and whether contacts were dropped.
     fn upkeep(&mut self, now: u64, rng: &mut dyn CryptoRng) -> (bool, bool) {
         let u = run_upkeep(&mut self.store, &self.account, &mut self.dev, now, rng);
         if let (Some((rec, to)), Some(id)) = (&u.prekey, u.prekey_id)
             && self.queued_spk != Some(id)
         {
-            // each send's fan-out also takes it to the own other devices (`self_sync`), which
-            // apply it (`own_copy_op`); with no final contact it reaches none of them yet
             for acc in to {
                 self.send_obj(acc, ctype::PREKEY, rec.clone(), now, rng);
             }
+            // and straight to the own other devices (step 6a), with or without a final contact;
+            // a contact send's own copies (`self_sync`, `own_copy_op`) carry it there too
+            let own = self.account.account_id;
+            self.send_obj(&own, ctype::PREKEY, rec.clone(), now, rng);
             // the commit of these rows clears the mark
             self.queued_spk = Some(id);
-            trace(format_args!("upkeep: new prekey record sent to {} contacts", to.len()));
+            trace(format_args!("upkeep: new prekey record sent to {} contacts and the own devices", to.len()));
         }
         for acc in &u.dropped {
             self.contacts.remove(acc);
@@ -3749,7 +3759,11 @@ impl Live {
                             }
                         }
                     }
-                    ctype::PREKEY => apply_prekey(&mut self.store, &self.account, &peer, &bytes, now),
+                    ctype::PREKEY => {
+                        if prekey_sender_ok(&self.store, &self.account, &peer, from) {
+                            apply_prekey(&mut self.store, &self.account, &peer, &bytes, now);
+                        }
+                    }
                     ctype::ADDRESS_KEY_SET => {
                         if let Ok(aks) = AddressKeySet::decode(&bytes) {
                             let name = self.contacts.get(&peer).map(|c| c.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| {
@@ -5310,6 +5324,92 @@ mod revoke_tests {
         }
         assert_eq!(removed, vec![r_id]);
         assert!(account::load_manifest(&o.store_n, &own).unwrap().unwrap().0.revoked.contains(&r_id));
+        o.cleanup();
+    }
+}
+
+/// Step 6a: an own device's prekey record sent straight to own devices in the own conversation
+/// (the upkeep's, and a new device's at a link's commit point), applied as an own device's record.
+/// This closes the gap that with no final contact a rotated record reached no own device.
+#[cfg(test)]
+mod own_prekey_tests {
+    use super::own_fixture::{linked, targets, Own, B, BD, T0};
+    use super::{apply_prekey, own_direct_op, prekey_sender_ok, run_upkeep, IdOp};
+    use hp_session::Event as SEv;
+    use hp_store::sql::params;
+    use hp_wire::session::{ctype, ContentObject};
+
+    const DAY: u64 = 86_400_000;
+
+    fn spk_of(store: &hp_store::Store, acc: &[u8; 32], device: &[u8; 16]) -> Option<u32> {
+        store.conn().query_row("SELECT spk_id FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&acc[..], &device[..]], |r| r.get(0)).ok()
+    }
+
+    /// E sends `rec` to its own devices as `Live` does; N takes what arrives as `identity_op`
+    /// does. Returns how many records N applied.
+    fn send_own_record(o: &mut Own, rec: Vec<u8>, now: u64) -> usize {
+        let own = o.e.account_id;
+        let evs = o.dev_e.send_content(&own, &ContentObject { ctype: ctype::PREKEY, sent_ms: now, parents: vec![], payload: rec }, now, &mut o.rng).unwrap();
+        let t = targets(&evs);
+        assert!(!t.is_empty() && t.iter().all(|x| *x == (own, o.n.device.device_id)), "the own other device only");
+        let mut applied = 0;
+        for ev in o.to_n(&evs, now) {
+            assert!(!matches!(ev, SEv::Msg { .. }), "nothing enters a graph");
+            if let SEv::Control { account, device, ctype: ct, payload, .. } = ev
+                && let Some(IdOp::Control(peer, ctype::PREKEY, bytes, from)) = own_direct_op(&own, &account, device, ct, payload)
+                && prekey_sender_ok(&o.store_n, &o.n, &peer, from)
+            {
+                apply_prekey(&mut o.store_n, &o.n, &peer, &bytes, now);
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    #[test]
+    fn own_device_n_gets_es_rotated_record_with_no_contact() {
+        let mut o = linked("opk-none", 81);
+        let own = o.e.account_id;
+        o.store_e.conn().execute("DELETE FROM contact", []).unwrap();
+        o.dev_e.known.retain(|k| k.account == own);
+        assert_eq!(spk_of(&o.store_n, &own, &o.e.device.device_id), Some(1));
+        let now = T0 + 8 * DAY;
+        let u = run_upkeep(&mut o.store_e, &o.e, &mut o.dev_e, now, &mut o.rng);
+        let (rec, to) = u.prekey.expect("the prekey rotated");
+        assert!(to.is_empty(), "no final contact");
+        assert_eq!(send_own_record(&mut o, rec, now), 1);
+        assert_eq!(spk_of(&o.store_n, &own, &o.e.device.device_id), Some(2), "N holds E's new record");
+        o.cleanup();
+    }
+
+    #[test]
+    fn a_contact_or_a_device_not_in_the_own_manifest_cannot_make_n_apply_an_own_record() {
+        let mut o = linked("opk-contact", 82);
+        let own = o.e.account_id;
+        let now = T0 + 8 * DAY;
+        let (rec, _) = run_upkeep(&mut o.store_e, &o.e, &mut o.dev_e, now, &mut o.rng).prekey.unwrap();
+        // a contact's control object is never an own record
+        let payload = || hp_session::ControlPayload(zeroize::Zeroizing::new(rec.clone()));
+        assert!(own_direct_op(&own, &B, BD, ctype::PREKEY, payload()).is_none());
+        // a contact's prekey content is checked against the contact's manifest, never the own one
+        apply_prekey(&mut o.store_n, &o.n, &B, &rec, now);
+        assert_eq!(spk_of(&o.store_n, &own, &o.e.device.device_id), Some(1));
+        // an own session whose peer device is no longer in the own manifest
+        let Some(IdOp::Control(peer, _, _, _)) = own_direct_op(&own, &own, [0x77; 16], ctype::PREKEY, payload()) else { panic!() };
+        assert!(!prekey_sender_ok(&o.store_n, &o.n, &peer, Some([0x77; 16])));
+        assert!(prekey_sender_ok(&o.store_n, &o.n, &peer, Some(o.e.device.device_id)));
+        assert!(prekey_sender_ok(&o.store_n, &o.n, &B, Some(BD)), "a contact's own record keeps its rule");
+        o.cleanup();
+    }
+
+    #[test]
+    fn a_record_naming_n_itself_is_ignored() {
+        let mut o = linked("opk-self", 83);
+        let own = o.e.account_id;
+        // E sends N's own record (as a publish does, with every listed device's record)
+        let rec = o.n_rec.clone();
+        assert_eq!(send_own_record(&mut o, rec, T0 + 1_000), 1);
+        assert_eq!(spk_of(&o.store_n, &own, &o.n.device.device_id), None, "N's prekeys are its own (own_spk)");
         o.cleanup();
     }
 }
