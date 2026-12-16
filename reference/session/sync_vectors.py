@@ -391,10 +391,49 @@ def sc_aks_tie_one_side(order):
                          (sa if starter is a else sb))}
 
 
+def sc_orphan_update(order):
+    """The stand-in's smallest case: an update (3, hi) against a removal (3, lo) of the same contact,
+    made apart, where the update's device id is the higher. Here B (0xA1...) updates and A (0xA0...)
+    removes. Without the orphan rule the kind 3 row stays on B with no contact behind it."""
+    a, b = devices("AB")
+    assert b.dev > a.dev
+    net = Net([a, b])
+    net.op(a, 1, X, "contact X", deliver_to="B")          # counter 1
+    net.op(a, 18, DEV["A"], "label", deliver_to="B")      # counter 2
+    net.op(b, 3, X, "nickname (B)", lose_to="A")          # (3, B)
+    net.op(a, 4, X, "removed (A)", lose_to="B")           # (3, A)
+    net.link(a, b, order)
+    for x in (a, b):
+        assert not any(k[0] in (1, 2, 3) and k[1][:32] == X for k in x.lww), x.name
+    return net, [a, b], {"update_id": "(3, B)", "removal_id": "(3, A)"}
+
+
+def part_block_orders(kat):
+    """The stand-in's BlockState case, in all 24 arrival orders on a device that receives the four
+    ops: blocks 5 (A) and 7 (C); C undoes 7 (op 9); A, which never saw 7, undoes 5 (op 10). The newest
+    Unblock (10) names 5, and the newest Block is 7: X stays blocked."""
+    import itertools
+    kat.add("===== part 6: BlockState, all 24 arrival orders (orch ruling 2026-12-17)", part="block_orders")
+    ops = [("op", 5, X, 5, DEV["A"], "block"), ("op", 5, X, 7, DEV["C"], "block"),
+           ("op", 6, X, 9, DEV["C"], (7, DEV["C"])), ("op", 6, X, 10, DEV["A"], (5, DEV["A"]))]
+    for i, (_, kind, key, c, d, val) in enumerate(ops):
+        kat.add(None, op=i, op_kind=kind, op_key=key, op_counter=c, op_device=d,
+                **({"names_counter": val[0], "names_device": val[1]} if kind == 6 else {}))
+    results = set()
+    for perm in itertools.permutations(range(4)):
+        (b,) = devices("B", manifest="ABC")
+        for i in perm:
+            b.recv(ops[i][4], ops[i], T0)
+        results.add(b.blocked(X))
+        kat.add(None, arrival="".join(str(i) for i in perm), x_blocked=int(b.blocked(X)))
+    assert results == {True}
+
+
 def main():
     kat = Kat()
     part_bytes(kat)
     part_compare(kat)
+    part_block_orders(kat)
     run_both(kat, "lost_update", "a lost ContactUpdate and a lost DeviceLabel are re-sent with their ids",
              sc_lost_update)
     run_both(kat, "unblock_after_revoke", "D blocks X, A unblocks naming D's block, D is revoked; B lost both; "
@@ -404,6 +443,9 @@ def main():
              "and 6; order 1: B lost 7; X stays blocked", sc_block_newer_than_unblock)
     run_both(kat, "aks_tie", "A and B make sets with equal (manifest_version, aks_version); each re-sends its "
              "set once; both keep the lower BLAKE3", sc_aks_tie)
+    run_both(kat, "orphan_update", "an update (3, B) against a removal (3, A) of contact X, B's device id the "
+             "higher: the removal deletes the kind 3 row whatever its id, since no kind 1 row is left",
+             sc_orphan_update)
     run_both(kat, "aks_tie_one_side", "equal kind 7 pairs while the link is up; a day later only one side "
              "starts a round (order 0: A, order 1: B); each side that sees kind 7 differ re-sends its set "
              "once; both keep the lower BLAKE3", sc_aks_tie_one_side)

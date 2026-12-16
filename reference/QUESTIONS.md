@@ -274,6 +274,13 @@ Source: `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (branch `claude/m5a-spec
 ## Ruled by orch on 2026-12-17, as proposed, and applied
 
 - **Q-S1.** Applying `ContactRemoved` (or `InviteRevoked`) deletes that key's `sync_lww` rows of kinds 1–3 (or 8–10). The reference deletes only rows with a lower op id, so a contact added again by a newer op is kept.
+  - **Amended by orch on 2026-12-17,** after the Stand-in's fuzz found a row left with no contact behind it. If no kind 1 (or kind 8) row is left for the key after a removal, its kind 2 and 3 (or 9 and 10) rows are deleted too, whatever their ids.
+  - Smallest case: scenario `orphan_update`, an update (3, B) against a removal (3, A), where B's device id is the higher. Without the rule, kind 3 differs for good; with it, the scenario converges.
+- **BlockState (orch, 2026-12-17):** the newest `Unblock` decides, and it undoes only the Block it names. This was already the reference's rule. The vector in part 6 of the .kat gives the Stand-in's case in all 24 arrival orders, and X is blocked in every one:
+  - blocks 5 and 7;
+  - C undoes 7 (op 9);
+  - A, which never saw 7, undoes 5 (op 10).
+- **Known residue (orch):** after more than 90 days, a kind 4 or 11 digest can stay different for good. One device holds a `sync_gone` row, and the other never heard of the contact or invite. Left as it is. `sync_fuzz.py` with `long` shows it: 13 of 1,200 runs, in kinds 4 and 11 only.
 - **Q-S2.** Only an op names a key that can match a `sync_gone` row: an op of kinds 1–3 against `key_hash(4, account_id)`, or of kinds 8–10 against `key_hash(11, invite_tag)`.
   - When such an op is dropped against a gone row with a greater id, the holder sends back the removal under the stored id, built from the op's key.
   - A list carries only `key_hash(kind, key)`, so it never matches a gone row.

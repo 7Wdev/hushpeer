@@ -189,10 +189,15 @@ From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and 
   - §4.2's receive rules with the widened sender rule;
   - Block and Unblock with the named id, removals and `sync_gone`, the kind 7 order;
   - pace, the quiet stop and the end-of-hour digest.
-- **`sync_tests.py`:** 57 rejection and rule tests.
+- **`sync_tests.py`:** 59 rejection and rule tests.
+- **`sync_fuzz.py`:** the Stand-in's convergence fuzz (issue #1), with the orphan rule built into `sync_sm.py`. Run it as `python sync_fuzz.py 400 -`, `… 400 - small` or `… 400 - long`.
+  - It uses BLAKE2b in place of BLAKE3 for speed, so it tests convergence, not bytes.
+  - 400 seeds × 3 lengths: 0 of 1,200 runs fail to converge, in both the normal and the small-page setting.
+  - `long` shows only the known kind 4/11 residue.
 - **`sync_vectors.py`** writes `../vectors/m5a-sync.kat` (2.1 MB, deterministic):
   - `key_hash` for every hashed kind, every empty digest, a `SyncDigest`;
   - lists: short, kind 7, empty, and two pages;
   - every row of the compare table, the kind 7 cases, a crafted collision, the 256 cut;
-  - eight scenarios, each in both arrival orders: `lost_update`, `unblock_after_revoke`, `block_newer_than_unblock`, `aks_tie`, `aks_tie_one_side`, `off_91_days`, `quiet_after_no_change`, `paging_and_cut`.
+  - BlockState in all 24 arrival orders: blocks 5 and 7, Unblock 9 naming 7, Unblock 10 naming 5; X stays blocked;
+  - nine scenarios, each in both arrival orders: `lost_update`, `unblock_after_revoke`, `block_newer_than_unblock`, `aks_tie`, `orphan_update`, `aks_tie_one_side`, `off_91_days`, `quiet_after_no_change`, `paging_and_cut`.
 - **Ops of kinds 1–20** appear in the vectors as kind, key and id, not body bytes (Q-S6).

@@ -141,5 +141,22 @@ check("an Unblock naming another Block undoes nothing", b.blocked(bytes([9]) * 3
 b.recv(A, ("op", 6, bytes([9]) * 32, 7, A, (5, A)), 0)
 check("an Unblock naming the newest Block undoes it", not b.blocked(bytes([9]) * 32))
 
+# orphan rule (orch ruling 2026-12-17): a removal with no kind 1 (8) row left deletes kinds 2, 3 (9, 10)
+c = Device("C", B, acct, root, [A, B])
+cx = bytes([5]) * 32
+c.recv(A, ("op", 1, cx, 1, A, "add"), 0)
+c.recv(B, ("op", 3, cx, 3, B, "nick"), 0)
+c.recv(B, ("op", 2, cx + A, 4, B, "prekey"), 0)
+c.recv(A, ("op", 4, cx, 3, A, "removed"), 0)
+check("a removal with no ContactAdded left deletes newer kind 2 and 3 rows",
+      (3, cx) not in c.lww and (2, cx + A) not in c.lww and (4, cx) in c.lww)
+tag = bytes([6]) * 8
+c.recv(A, ("op", 8, tag, 5, A, "invite"), 0)
+c.recv(B, ("op", 9, tag, 7, B, "changed"), 0)
+c.recv(B, ("op", 10, tag + bytes(4), 8, B, "prekey"), 0)
+c.recv(A, ("op", 11, tag, 7, A, "revoked"), 0)
+check("an InviteRevoked with no InviteCreated left deletes newer kind 9 and 10 rows",
+      (9, tag) not in c.lww and (10, tag + bytes(4)) not in c.lww and (11, tag) in c.lww)
+
 print("FAILURES:", fails)
 raise SystemExit(1 if fails else 0)

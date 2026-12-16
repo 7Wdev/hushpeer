@@ -146,6 +146,14 @@ class Device:
             for (k2, key2) in list(self.lww):
                 if k2 in COVERED_BY[kind] and owner_key(k2, key2) == ok and self.lww[(k2, key2)]["id"] < oid:
                     del self.lww[(k2, key2)]
+            # orch ruling 2026-12-17 (the stand-in's fuzz): with no ContactAdded (InviteCreated) row
+            # left for the key, its rows of kinds 2 and 3 (9 and 10) go too, whatever their ids
+            head = COVERED_BY[kind][0]
+            if (head, ok) not in self.lww:
+                for (k2, key2) in list(self.lww):
+                    if k2 in COVERED_BY[kind][1:] and owner_key(k2, key2) == ok:
+                        del self.lww[(k2, key2)]
+                        self.ev(now, f"kind {k2} row with no kind {head} row left deleted (orphan)")
         return out
 
     def _aks_greater(self, a, b):
