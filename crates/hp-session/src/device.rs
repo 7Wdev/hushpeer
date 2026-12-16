@@ -554,7 +554,7 @@ impl Device {
             }
         }
         let inline_fits = with_session.iter().all(|(acc, _, sid)| {
-            let dm_len = dm_for(acc, DmBody::Inline(bytes.to_vec())).encode().map(|v| v.len()).unwrap_or(usize::MAX);
+            let dm_len = dm_for(acc, DmBody::Inline(zeroize::Zeroizing::new(bytes.to_vec()))).encode().map(|v| v.len()).unwrap_or(usize::MAX);
             self.sessions.iter().find(|s| s.id == *sid).is_some_and(|s| s.fits(dm_len))
         });
         let pointer = if inline_fits || with_session.is_empty() {
@@ -583,7 +583,7 @@ impl Device {
         };
         for (acc, dev, sid) in with_session {
             let body = match &pointer {
-                None => DmBody::Inline(bytes.to_vec()),
+                None => DmBody::Inline(zeroize::Zeroizing::new(bytes.to_vec())),
                 Some((ck, h, len, count)) => DmBody::Pointer { ck: SecretKey32::from_bytes(*ck.expose_secret()), content_hash: *h, content_len: *len, count: *count },
             };
             let dm = dm_for(&acc, body).encode()?;
@@ -611,7 +611,7 @@ impl Device {
     pub fn send_in_session(&mut self, sid: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let Some(i) = self.sessions.iter().position(|s| &s.id == sid && s.status != Status::Retired && s.ec.cks.is_some()) else { return Err(SessionError::CannotSend) };
         let bytes = c.encode()?;
-        let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Inline(bytes.clone()) }.encode()?;
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Inline(zeroize::Zeroizing::new(bytes.clone())) }.encode()?;
         if !self.sessions[i].fits(dm.len()) {
             return Err(SessionError::TooLarge);
         }
@@ -905,7 +905,7 @@ impl Device {
         let direct = m.orig_device.is_none();
         match m.body {
             DmBody::Inline(c) => self.deliver_content(conv, sender_account, sender_device, c, direct, ev),
-            DmBody::Setup(Some(c)) => self.deliver_content(conv, sender_account, sender_device, c, direct, ev),
+            DmBody::Setup(Some(c)) => self.deliver_content(conv, sender_account, sender_device, zeroize::Zeroizing::new(c), direct, ev),
             DmBody::Pointer { ck, content_hash, content_len, count } => {
                 let k = SecretBytes::from_array(*ck.expose_secret());
                 let cid = *derive_key::<16>(&SESSION_CONTENT_ID, k.expose_secret()).expose_secret();
@@ -942,13 +942,12 @@ impl Device {
             return;
         }
         // pointer content is never `direct` (a link binding is small and always inline)
-        self.deliver_content(p.conv, p.sender_account, p.sender_device, obj, false, ev);
+        self.deliver_content(p.conv, p.sender_account, p.sender_device, zeroize::Zeroizing::new(obj), false, ev);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: Vec<u8>, direct: bool, ev: &mut Vec<Event>) {
-        let c = zeroize::Zeroizing::new(c);
-        let Ok(obj) = ContentObject::decode(&c) else { return };
+    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: zeroize::Zeroizing<Vec<u8>>, direct: bool, ev: &mut Vec<Event>) {
+        let Ok(mut obj) = ContentObject::decode(&c) else { return };
         // ephemeral types never enter the graph (M3 §6.2)
         if obj.ctype == ctype::TYPING {
             return;
@@ -960,7 +959,7 @@ impl Device {
             // mailbox object only from a contact, in its own conversation. Then its parser.
             let ok = if obj.ctype == ctype::SYNC { own_sender && own_conv } else { !own_sender && conv == sender_account };
             if ok && Content::parse(&obj).is_ok() {
-                ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, payload: ControlPayload(zeroize::Zeroizing::new(obj.payload.clone())) });
+                ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
             }
             return;
         }

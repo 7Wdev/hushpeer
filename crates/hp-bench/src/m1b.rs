@@ -100,7 +100,7 @@ pub fn run(base: &Path) {
             let mut best = 0;
             for len in 1..RATCHET_BODY_LEN {
                 let c = ContentObject { ctype: ctype::TEXT, sent_ms: 1, parents: (0..parents).map(|i| [i; 8]).collect(), payload: vec![b'a'; len] };
-                let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Inline(c.encode().unwrap()) }.encode().unwrap();
+                let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Inline(c.encode().unwrap().into()) }.encode().unwrap();
                 if encode_body(&p, &dm).is_ok() {
                     best = len;
                 }

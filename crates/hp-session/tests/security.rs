@@ -53,7 +53,7 @@ fn dm(i: u32) -> Vec<u8> {
     DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode().map(|mut v| {
         v.extend_from_slice(&[]);
         let _ = i;
-        v
+        v.to_vec()
     }).unwrap()
 }
 

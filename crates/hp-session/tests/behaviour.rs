@@ -199,7 +199,7 @@ fn a_re_sent_message_is_not_direct_so_its_link_binding_binds_nothing() {
     let mut sa: Session = a.sessions.remove(0);
     let binding = |v: u8| ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 5, parents: vec![], payload: [&[0u8][..], &[v; 16][..]].concat() }.encode().unwrap();
     let mut direct_of = |orig: Option<[u8; 16]>, v: u8, tag: u64| -> Vec<bool> {
-        let dm = DeviceMessage { conv_peer: None, orig_device: orig, body: DmBody::Inline(binding(v)) }.encode().unwrap();
+        let dm = DeviceMessage { conv_peer: None, orig_device: orig, body: DmBody::Inline(zeroize::Zeroizing::new(binding(v))) }.encode().unwrap();
         let e = sa.encrypt(&dm, 10 + tag, &mut ra, &mut hp_session::NoTrace).unwrap();
         b.deliver(100 + tag, &e, 10 + tag, &mut rb).into_iter().filter_map(|x| if let Event::Msg { direct, .. } = x { Some(direct) } else { None }).collect()
     };

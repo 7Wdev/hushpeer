@@ -435,8 +435,9 @@ pub mod dtype {
 /// The body of a device message.
 #[derive(Debug)]
 pub enum DmBody {
-    /// A content object's bytes.
-    Inline(Vec<u8>),
+    /// A content object's bytes (it may hold secrets, such as a `SYNC`'s invite seed or mailbox
+    /// key: wiped on drop).
+    Inline(zeroize::Zeroizing<Vec<u8>>),
     Pointer { ck: SecretKey32, content_hash: [u8; 32], content_len: u32, count: u16 },
     Ack,
     /// Empty, or a content object.
@@ -456,8 +457,18 @@ pub struct DeviceMessage {
 }
 
 impl DeviceMessage {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut v = Vec::with_capacity(80);
+    /// The encoding, wiped on drop: it holds the content object or a pointer's key. Sized up front,
+    /// so no growth leaves an unwiped copy behind.
+    pub fn encode(&self) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let body_len = match &self.body {
+            DmBody::Inline(c) => c.len(),
+            DmBody::Pointer { .. } => 32 + 32 + 4 + 2,
+            DmBody::Ack => 0,
+            DmBody::Setup(c) => c.as_ref().map_or(0, |c| c.len()),
+            DmBody::Ephemeral(c) => c.len(),
+        };
+        let len = 2 + if self.conv_peer.is_some() { 32 } else { 0 } + if self.orig_device.is_some() { 16 } else { 0 } + body_len;
+        let mut v = zeroize::Zeroizing::new(Vec::with_capacity(len));
         let dt = match &self.body {
             DmBody::Inline(_) => dtype::INLINE,
             DmBody::Pointer { .. } => dtype::POINTER,
@@ -523,7 +534,7 @@ impl DeviceMessage {
                 }
                 // the body is exactly one content object (self-delimiting: no trailing bytes)
                 ContentObject::decode(rest)?;
-                DmBody::Inline(rest.to_vec())
+                DmBody::Inline(zeroize::Zeroizing::new(rest.to_vec()))
             }
             dtype::POINTER => {
                 let ck = SecretKey32::from_bytes(*r.array::<32>()?);

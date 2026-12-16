@@ -131,7 +131,7 @@ fn body_vector_and_rejections() {
 #[test]
 fn device_message_vectors() {
     let cases: Vec<(&str, DeviceMessage)> = vec![
-        ("dm_inline", DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Inline(content().encode().unwrap()) }),
+        ("dm_inline", DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Inline(zeroize::Zeroizing::new(content().encode().unwrap())) }),
         ("dm_pointer", DeviceMessage { conv_peer: Some(pat(30)), orig_device: Some(pat(31)), body: DmBody::Pointer { ck: SecretKey32::from_bytes(pat(32)), content_hash: pat(33), content_len: 1000, count: 3 } }),
         ("dm_ack", DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }),
         ("dm_setup_empty", DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Setup(None) }),
