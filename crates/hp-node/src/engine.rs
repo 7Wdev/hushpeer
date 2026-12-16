@@ -5089,7 +5089,7 @@ mod own_fixture {
             }
             let evs = o.dev_e.setup(&k, None, T0, &mut o.rng).unwrap();
             if k.account == own {
-                o.to_n(&evs, T0);
+                o.deliver_n(&evs, T0);
             }
         }
         o
@@ -5097,7 +5097,7 @@ mod own_fixture {
 
     impl Own {
         /// Delivers to N every envelope of `evs` addressed to N or to every reader.
-        pub fn to_n(&mut self, evs: &[SEv], now: u64) -> Vec<SEv> {
+        pub fn deliver_n(&mut self, evs: &[SEv], now: u64) -> Vec<SEv> {
             let (own, nd) = (self.e.account_id, self.n.device.device_id);
             let mut out = Vec::new();
             for e in evs {
@@ -5176,7 +5176,7 @@ mod publish_tests {
         let to_own = o.dev_e.send_content(&own, &obj(ctype::MANIFEST, p.manifest.clone()), T0, &mut o.rng).unwrap();
         assert_eq!(targets(&to_own), vec![(own, o.n.device.device_id)], "the own other device only, never this one");
         let mut applied = 0;
-        for ev in o.to_n(&to_own, T0) {
+        for ev in o.deliver_n(&to_own, T0) {
             assert!(!matches!(ev, SEv::Msg { .. }), "nothing enters a graph");
             if let SEv::Control { account, device, ctype: ct, payload, .. } = ev
                 && let Some(IdOp::Control(peer, ctype::MANIFEST, bytes, from)) = own_direct_op(&own, &account, device, ct, payload)
@@ -5313,7 +5313,7 @@ mod revoke_tests {
         }
         // N applies the manifest that drops R
         let mut removed = Vec::new();
-        for ev in o.to_n(&to_own, now) {
+        for ev in o.deliver_n(&to_own, now) {
             if let SEv::Control { account, device, ctype: ct, payload, .. } = ev
                 && let Some(IdOp::Control(_, _, bytes, from)) = own_direct_op(&own, &account, device, ct, payload)
                 && own_manifest_ok(&o.store_n, &o.n, from, &bytes)
@@ -5353,7 +5353,7 @@ mod own_prekey_tests {
         let t = targets(&evs);
         assert!(!t.is_empty() && t.iter().all(|x| *x == (own, o.n.device.device_id)), "the own other device only");
         let mut applied = 0;
-        for ev in o.to_n(&evs, now) {
+        for ev in o.deliver_n(&evs, now) {
             assert!(!matches!(ev, SEv::Msg { .. }), "nothing enters a graph");
             if let SEv::Control { account, device, ctype: ct, payload, .. } = ev
                 && let Some(IdOp::Control(peer, ctype::PREKEY, bytes, from)) = own_direct_op(&own, &account, device, ct, payload)
