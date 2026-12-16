@@ -375,8 +375,8 @@ fn direct_link_now(bound: &BTreeMap<u64, [u8; 32]>, acc: &[u8; 32], link: u64) -
 /// `SetContacts`, and in `NetConfig::contacts` at start (§15.35).
 fn contact_devices(live: &Live) -> Vec<hp_net::node::ContactDevice> {
     let latest_aks = |acc: &[u8; 32]| {
-        let ver: Option<i64> = live.store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = ?1", [&acc[..]], |r| r.get(0)).ok().flatten();
-        ver.and_then(|v| account::load_aks(&live.store, acc, v as u64).ok().flatten())
+        // step 6a: the current set ranks by (manifest_version, aks_version)
+        account::current_aks(&live.store, acc).ok().flatten()
     };
     let mut devs = Vec::new();
     let (mut n_ann, mut n_aks, mut n_man) = (0, 0, 0);
@@ -468,8 +468,11 @@ enum IdOp {
     Request(Vec<u8>, Option<u64>),
     Bundle(Vec<u8>),
     PeerAck([u8; 32]),
-    /// A control payload; wiped on drop, because the M5a sync and mailbox types carry keys.
-    Control([u8; 32], u8, zeroize::Zeroizing<Vec<u8>>),
+    /// A control payload; wiped on drop, because the M5a sync and mailbox types carry keys. The
+    /// last field is the sender device, set only when the content came directly from the
+    /// session's peer device (step 6a: an address key set that waits on a newer manifest needs a
+    /// sender it can be dropped by; a re-sent object names a device by claim only).
+    Control([u8; 32], u8, zeroize::Zeroizing<Vec<u8>>, Option<[u8; 16]>),
     /// M4 §6.3: a first request built off the engine thread (`EngineInput::FirstRequestBuilt`).
     RequestBuilt([u8; 32], u64, Option<Vec<u8>>),
 }
@@ -935,8 +938,7 @@ impl Engine {
         };
         for (acc, name, prov) in rows {
             let Ok(acc) = <[u8; 32]>::try_from(acc.as_slice()) else { continue };
-            let ver: Option<i64> = live.store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = ?1", [&acc[..]], |r| r.get(0)).ok().flatten();
-            let tag_key = ver.and_then(|v| account::load_aks(&live.store, &acc, v as u64).ok().flatten()).map(|a| SecretBytes::from_array(*a.tag_key.expose_secret()));
+            let tag_key = account::current_aks(&live.store, &acc).ok().flatten().map(|a| SecretBytes::from_array(*a.tag_key.expose_secret()));
             let route_tag: Option<[u8; 8]> = live.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&acc[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
             let announced = live.contacts.get(&acc).is_some_and(|c| c.announced);
             let c = Contact { name: name.clone(), tag_key, route_tag, announced };
@@ -968,8 +970,7 @@ impl Engine {
     fn net_sync(&mut self) {
         let (Some(n), Some(live)) = (&self.net, self.live.as_ref()) else { return };
         let latest_aks = |acc: &[u8; 32]| {
-            let ver: Option<i64> = live.store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = ?1", [&acc[..]], |r| r.get(0)).ok().flatten();
-            ver.and_then(|v| account::load_aks(&live.store, acc, v as u64).ok().flatten())
+            account::current_aks(&live.store, acc).ok().flatten()
         };
         let me = live.account.account_id;
         if let Some(aks) = latest_aks(&me) {
@@ -3121,7 +3122,8 @@ impl Live {
                         continue;
                     }
                     if obj.ctype >= ctype::MANIFEST {
-                        self.identity.push(IdOp::Control(conv, obj.ctype, zeroize::Zeroizing::new(obj.payload.clone())));
+                        let from = if direct { sender_dev } else { None };
+                        self.identity.push(IdOp::Control(conv, obj.ctype, zeroize::Zeroizing::new(obj.payload.clone()), from));
                         continue;
                     }
                     if view::is_shown(obj.ctype) {
@@ -3364,7 +3366,7 @@ impl Live {
                 IdOp::Bundle(_) => "invite bundle".to_string(),
                 IdOp::PeerAck(_) => "peer ack".to_string(),
                 IdOp::RequestBuilt(..) => "request built".to_string(),
-                IdOp::Control(_, c, _) => format!("control {c:#04x}"),
+                IdOp::Control(_, c, _, _) => format!("control {c:#04x}"),
             }
         ));
         match op {
@@ -3474,7 +3476,7 @@ impl Live {
                 }
                 false
             }
-            IdOp::Control(peer, ct, bytes) => {
+            IdOp::Control(peer, ct, bytes, from) => {
                 match ct {
                     ctype::MANIFEST => {
                         if account::contact_state(&self.store, &peer).ok().flatten() == Some(true) {
@@ -3514,7 +3516,14 @@ impl Live {
                                 let b: Option<Vec<u8>> = self.store.conn().query_row("SELECT bundle FROM joining WHERE inviter_account = ?1", [&peer[..]], |r| r.get(0)).ok().flatten();
                                 b.and_then(|b| hp_wire::InviteBundle::decode(&b).ok()).map(|ib| String::from_utf8_lossy(&ib.name).into_owned()).unwrap_or_else(|| "contact".into())
                             });
-                            let _ = account::add_contact(&mut self.store, &peer, &name, &aks, now, rng);
+                            // step 6a: a set naming a newer manifest than the one held waits, and
+                            // only with a direct sender; without one it is dropped, and the join
+                            // is not done by it
+                            let r = account::accept_contact_aks(&mut self.store, &peer, &name, &aks, from, now, rng);
+                            if matches!(r, Ok(account::AksOutcome::Dropped)) {
+                                trace(format_args!("address key set dropped: it waits on a newer manifest and came indirectly"));
+                                return true;
+                            }
                             let _ = self.store.transaction(|tx, _| {
                                 tx.execute("UPDATE joining SET state = 4 WHERE inviter_account = ?1", [&peer[..]])?;
                                 Ok(())
