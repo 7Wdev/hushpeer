@@ -612,8 +612,23 @@ The mobile renderer passes the surface configuration required by the locked vers
   - **Chunk 2a, built and gated, uncommitted:**
     - `hp-node/src/linkhistory.rs`: E's snapshot (one transaction; the id list fixed at the commit point), the load rules, `fresh` for a resume, and N's `Importer`. The importer is idempotent, never overwrites newer state, does not revive a removed or blocked contact, applies held edits, and returns graph nodes for `Device::restore_message`. 7 tests.
     - `view::apply_held`, factored out of `arrive` unchanged.
-  - **Fixes from the stand-in's second review** (y1: an ack at the last position counts even before every unit is loaded; running counts in place of `lens`; `edited` kept on deleted messages; its tests y1, and y2 at 500 random copies, which also passed once at 20 000): built, gate running, uncommitted.
+  - **Committed** (orch, rebased onto the upkeep on `main`, tip `5ddd558`): chunk 2a (`bb95aa3`) and the fixes from the stand-in's second review (y1, running counts, `edited`; `5ddd558`). The rebased tip is gated from scratch: clippy clean on all 18 `hp-*` crates, every test passes.
+  - **The stand-in's review of chunk 2a (issue #1, 2026-12-16 22:07Z): fixed and gated from scratch (clippy clean on all 18 `hp-*` crates, every test passes; `hp-node` 59), uncommitted, handed to orch.** Its tests a1 to a6 are in `linkhistory/tests.rs`; a1 to a5 failed first.
+    - Files: `hp-node/src/linkhistory.rs`, `linkhistory/tests.rs`, `view.rs`.
+    - **(a4, a4b) Reactions:** a copied reaction is written with `INSERT OR IGNORE` and `graph_pos = -1`, so a reaction N gets live always wins: positions of E's graph and N's can't be compared. The row-compare test no longer compares the reaction's `graph_pos`.
+    - **(a2, a5) N's last commit** (`Importer::import(tx, items, Some(&Finish))`) runs one more pass in the same transaction:
+      - copied edits and deletes whose target was not copied are held (`view::hold_body`), and applied if the target reached N live;
+      - copied reactions to such targets are written, newest first in E's order, below N's own;
+      - the receipts N got live are run again (`view::apply_receipts`).
+      - Copied edits whose target was copied are not replayed: E has applied or refused them, and replaying them could bring back an older edit.
+      - What was copied is a set in memory for the whole copy.
+    - **(a1, a1b) Contacts:** the contact cache lasts one commit. `peer()` checks the conversation, the contact and the blocklist.
+    - **(a3)** `load_message` skips a body that doesn't decode.
+    - `Snapshot::take` leaves out a conversation with no contact row (new test).
+    - `prepare_cached` throughout.
+    - **Speed (a6, 200 000 messages, 57 MB, this PC, two runs):** snapshot 0.75 s; E loads 3.2 s; N imports 3.0 s.
   - **Driver design** (`hp-node/src/devlink.rs`, not started):
+    - From the stand-in's review: `Snapshot::take` runs off the engine thread. Messages N gets live during the copy get positions after the copied ones, and positions are rewritten once, at the end. The driver passes `Some(&Finish)` to the import of the commit whose `Commit::last` is set.
     - Two state machines, `ELink` and `NLink`, each `fn on_*(…, now, rng) -> Vec<DlOut>`, where `DlOut` is `Send { link, msg_type, body }` (framed with `hp_wire::devlink::split`/`DevlinkReassembly`), `Event(…)` or `Publish { manifest, prekeys }`.
     - Store, account, vault and auth are passed in explicitly; time and randomness are injected.
     - `engine.rs` only routes `CHANNEL_DEVLINK` control frames and ticks into them and performs `Publish` (store the manifest and `manifest_publish_pending` in one transaction, then send the identity to every contact and own device).

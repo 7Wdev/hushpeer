@@ -14,6 +14,8 @@ use super::*;
 const ALICE: [u8; 32] = [0xA1; 32];
 const BOB: [u8; 32] = [0xB0; 32];
 const CAROL: [u8; 32] = [0xCA; 32];
+/// N's last commit, as the driver gives it: Alice's account, read receipts on.
+const FIN: Finish = Finish { own_account: ALICE, read_receipts: true };
 
 fn cv(peer: &[u8; 32]) -> [u8; 16] {
     let mut c = [0u8; 16];
@@ -107,7 +109,7 @@ fn copy(e: &mut Store, n: &mut Store, now: u64) -> Importer {
             _ => unreachable!(),
         };
         for c in cs {
-            n.transaction(|tx, _| imp.import(tx, &c.items)).unwrap();
+            n.transaction(|tx, _| imp.import(tx, &c.items, c.last.then_some(&FIN))).unwrap();
             rx.committed(c.upto).unwrap();
             if tx_e.on_ack(c.upto).unwrap() == Acked::Done {
                 return imp;
@@ -118,15 +120,16 @@ fn copy(e: &mut Store, n: &mut Store, now: u64) -> Importer {
 
 type Dump = Vec<(Vec<u8>, Vec<u8>, Vec<u8>, i64, i64, i64)>;
 type Edges = Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>;
-type Reactions = Vec<(Vec<u8>, Vec<u8>, i64)>;
+type Reactions = Vec<(Vec<u8>, Vec<u8>, Vec<u8>, String, i64)>;
 
 fn dump(s: &Store) -> (Dump, Edges, Reactions) {
     let mut st = s.conn().prepare("SELECT conv_id, message_id, body, deleted, delivery, graph_pos FROM message ORDER BY conv_id, message_id").unwrap();
     let m = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap().map(|x| x.unwrap()).collect();
     let mut st = s.conn().prepare("SELECT conv_id, message_id, parent_id FROM message_parent ORDER BY 1, 2, 3").unwrap();
     let p = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect();
-    let mut st = s.conn().prepare("SELECT conv_id, target, graph_pos FROM reaction ORDER BY 1, 2").unwrap();
-    let r = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect();
+    // a reaction's graph_pos is its own device's (a copied one is -1 on N): not compared
+    let mut st = s.conn().prepare("SELECT conv_id, target, account, emoji, op FROM reaction ORDER BY 1, 2, 3, 4").unwrap();
+    let r = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(|x| x.unwrap()).collect();
     (m, p, r)
 }
 
@@ -141,8 +144,20 @@ fn a_copy_gives_n_the_same_rows_and_repeating_it_changes_nothing() {
     }
     copy(&mut e, &mut n, 0);
     assert_eq!(dump(&n), dump(&e));
+    let pos: Vec<i64> = n.conn().prepare("SELECT graph_pos FROM reaction").unwrap().query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
+    assert_eq!(pos, vec![-1], "a copied reaction sits below N's own graph");
     copy(&mut e, &mut n, 0);
     assert_eq!(dump(&n), dump(&e), "idempotent");
+}
+
+/// A conversation whose contact E removed or blocked (`account::block` removes the contact) is
+/// not sent at all.
+#[test]
+fn the_snapshot_leaves_out_a_conversation_without_a_contact() {
+    let mut s = e_store();
+    s.conn().execute("DELETE FROM contact WHERE account_id = ?1", [&CAROL[..]]).unwrap();
+    let snap = s.transaction(|tx, _| Snapshot::take(tx)).unwrap();
+    assert_eq!(snap.plan.iter().map(|p| p.conv_id).collect::<Vec<_>>(), vec![cv(&BOB), cv(&[0xDD; 32])]);
 }
 
 /// A deleted message goes as the store's marker and keeps its edges, not its reactions; an
@@ -243,7 +258,7 @@ fn written_messages_come_back_as_graph_nodes() {
     rx.on_records(&r).unwrap();
     let c = rx.on_end(r.len() as u64).unwrap_or_else(|_| panic!("all in one message"));
     let mut imp = Importer::new();
-    let done = n.transaction(|tx, _| imp.import(tx, &c.items)).unwrap();
+    let done = n.transaction(|tx, _| imp.import(tx, &c.items, None)).unwrap();
     let ids: Vec<[u8; 8]> = done.nodes.iter().map(|x| x.id).collect();
     assert_eq!(ids, vec![[3; 8], [2; 8], [1; 8]], "Bob's three; Carol is not a contact of N here");
     let three = &done.nodes[0];
@@ -266,4 +281,324 @@ fn fresh_reads_the_store_as_it_is_now() {
     assert_eq!(f(1, 50), Fresh::Expired);
     assert_eq!(f(4, 0), Fresh::Expired, "already replaced by the expiry pass");
     assert_eq!(f(9, 0), Fresh::Expired, "gone");
+}
+
+// ------------------------------------------------- the stand-in's review of 5ddd558 (a1 to a6)
+
+
+/// The items of every commit of a copy from `e`, one unit per commit batch of `txn` records.
+fn commits(e: &mut Store, txn: u32, now: u64) -> Vec<Vec<HistoryItem>> {
+    let snap = e.transaction(|tx, _| Snapshot::take(tx)).unwrap();
+    let mut tx_e = HistorySender::with_txn(&snap.plan, txn);
+    let mut rx = HistoryReceiver::new(txn);
+    let mut v = Vec::new();
+    loop {
+        while tx_e.wants_units() {
+            let Some(u) = tx_e.next_unit() else { break };
+            e.transaction(|tx, _| snap.load(tx, u, &mut tx_e, now)).unwrap();
+        }
+        let cs = match tx_e.next_message().expect("no stall") {
+            SealedInner::HistoryRecords(r) => rx.on_records(&r).unwrap(),
+            SealedInner::HistoryEnd(c) => vec![rx.on_end(c).unwrap()],
+            _ => unreachable!(),
+        };
+        for c in cs {
+            rx.committed(c.upto).unwrap();
+            let done = tx_e.on_ack(c.upto).unwrap() == Acked::Done;
+            v.push(c.items);
+            if done {
+                return v;
+            }
+        }
+    }
+}
+
+/// N receives `body` live from `sender`: the row as the session commit writes it, then the view
+/// rule, with the position N's own graph gives it.
+fn live(n: &mut Store, peer: &[u8; 32], id: u8, sender: &[u8; 32], body: &[u8]) {
+    let o = ContentObject::decode(body).unwrap();
+    conv(n, peer);
+    n.conn()
+        .execute(
+            "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, 1)",
+            params![&cv(peer)[..], &[id; 8][..], &sender[..], &[7u8; 16][..], o.sent_ms as i64, i64::from(o.ctype), body],
+        )
+        .unwrap();
+    let mut g = hp_session::graph::Graph::default();
+    {
+        let mut st = n.conn().prepare("SELECT message_id, sender_account_id, body FROM message WHERE conv_id = ?1").unwrap();
+        let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = st.query_map([&cv(peer)[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect();
+        for (i, s, b) in rows {
+            let o = ContentObject::decode(&b).unwrap();
+            g.add(arr::<8>(&i).unwrap(), Node { sent_ms: o.sent_ms, parents: o.parents.clone(), sender_account: arr::<32>(&s).unwrap(), sender_device: [7; 16], content: b });
+        }
+    }
+    let pos = g.order().iter().position(|x| *x == [id; 8]).unwrap() as i64;
+    n.transaction(|tx, _| {
+        view::arrive(tx, &view::Arrival { conv: cv(peer), id: [id; 8], sender: *sender, own_account: ALICE, content: body, graph_pos: pos, now_ms: o.sent_ms, read_receipts: true })?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn react(sent: u64, target: u8, add: bool) -> Vec<u8> {
+    let e = "👍".as_bytes();
+    let mut p = vec![target; 8];
+    p.push(if add { 1 } else { 2 });
+    p.push(e.len() as u8);
+    p.extend_from_slice(e);
+    let b = ContentObject { ctype: ctype::REACTION, sent_ms: sent, parents: vec![[target; 8]], payload: p }.encode().unwrap();
+    assert!(hp_wire::session::Content::parse(&ContentObject::decode(&b).unwrap()).is_ok());
+    b
+}
+
+fn op(n: &Store, target: u8) -> Option<i64> {
+    n.conn().query_row("SELECT op FROM reaction WHERE target = ?1 AND account = ?2", params![&[target; 8][..], &BOB[..]], |r| r.get(0)).optional().unwrap()
+}
+
+/// a1: the contact is blocked on N after its `Conversation` record was stored.
+#[test]
+fn a1_a_contact_blocked_mid_copy_gets_no_more_messages() {
+    let mut e = e_store();
+    let mut n = store("a1");
+    contact(&n, &BOB);
+    contact(&n, &CAROL);
+    let cs = commits(&mut e, 2, 0);
+    let mut imp = Importer::new();
+    n.transaction(|tx, _| imp.import(tx, &cs[0], None)).unwrap();
+    // as `account::block` does
+    n.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", [&BOB[..]]).unwrap();
+    n.conn().execute("DELETE FROM contact WHERE account_id = ?1", [&BOB[..]]).unwrap();
+    let count = |n: &Store| -> i64 { n.conn().query_row("SELECT count(*) FROM message WHERE conv_id = ?1", [&cv(&BOB)[..]], |r| r.get(0)).unwrap() };
+    let before = count(&n);
+    for c in &cs[1..] {
+        n.transaction(|tx, _| imp.import(tx, c, None)).unwrap();
+    }
+    assert_eq!(count(&n), before, "messages of a blocked contact were still written");
+}
+
+/// a1b: the conversation goes on N mid-copy (contact removed with its conversation).
+#[test]
+fn a1b_a_conversation_deleted_mid_copy_does_not_stop_the_copy() {
+    let mut e = e_store();
+    let mut n = store("a1b");
+    contact(&n, &BOB);
+    contact(&n, &CAROL);
+    let cs = commits(&mut e, 2, 0);
+    let mut imp = Importer::new();
+    n.transaction(|tx, _| imp.import(tx, &cs[0], None)).unwrap();
+    n.conn().execute("DELETE FROM contact WHERE account_id = ?1", [&BOB[..]]).unwrap();
+    n.conn().execute("DELETE FROM conversation WHERE conv_id = ?1", [&cv(&BOB)[..]]).unwrap();
+    for (i, c) in cs[1..].iter().enumerate() {
+        let r = n.transaction(|tx, _| imp.import(tx, c, None));
+        assert!(r.is_ok(), "commit {}: {:?}", i + 1, r.err());
+    }
+}
+
+/// a2: Carol's delete reached E before the message it deletes; the message then reaches N live.
+#[test]
+fn a2_a_delete_held_on_e_still_deletes_on_n() {
+    let mut e = e_store();
+    let mut n = store("a2");
+    contact(&n, &BOB);
+    contact(&n, &CAROL);
+    let del = ContentObject { ctype: ctype::DELETE, sent_ms: 2_000, parents: vec![[0x50; 8]], payload: vec![0x50; 8] }.encode().unwrap();
+    live(&mut e, &CAROL, 0x51, &CAROL, &del);
+    let held: i64 = e.conn().query_row("SELECT count(*) FROM pending_edit", [], |r| r.get(0)).unwrap();
+    assert_eq!(held, 1, "E holds it");
+    copy(&mut e, &mut n, 0);
+    for s in [&mut e, &mut n] {
+        live(s, &CAROL, 0x50, &CAROL, &text(1_900, vec![], "a secret sent by mistake"));
+    }
+    let deleted = |s: &Store| -> i64 { s.conn().query_row("SELECT deleted FROM message WHERE message_id = ?1", [&[0x50u8; 8][..]], |r| r.get(0)).unwrap() };
+    assert_eq!(deleted(&e), 1, "control: E shows it deleted");
+    assert_eq!(deleted(&n), 1, "N shows a message its sender deleted");
+}
+
+/// a3: one body on E that does not decode (z1 on `main` can store one).
+#[test]
+fn a3_one_bad_body_on_e_does_not_stop_the_copy() {
+    let mut e = e_store();
+    let mut n = store("a3");
+    contact(&n, &BOB);
+    contact(&n, &CAROL);
+    e.conn().execute("UPDATE message SET body = x'01' WHERE message_id = ?1", [&[2u8; 8][..]]).unwrap();
+    let snap = e.transaction(|tx, _| Snapshot::take(tx)).unwrap();
+    let mut tx_e = HistorySender::new(&snap.plan);
+    let mut rx = HistoryReceiver::default();
+    let mut imp = Importer::new();
+    while tx_e.wants_units() {
+        let Some(u) = tx_e.next_unit() else { break };
+        e.transaction(|tx, _| snap.load(tx, u, &mut tx_e, 0)).unwrap();
+    }
+    while let Some(m) = tx_e.next_message() {
+        let cs = match m {
+            SealedInner::HistoryRecords(r) => rx.on_records(&r),
+            SealedInner::HistoryEnd(c) => rx.on_end(c).map(|c| vec![c]),
+            _ => unreachable!(),
+        };
+        assert!(cs.is_ok(), "N aborts the whole copy: {:?}", cs.err());
+        for c in cs.unwrap() {
+            n.transaction(|tx, _| imp.import(tx, &c.items, c.last.then_some(&FIN))).unwrap();
+        }
+    }
+    let msgs: i64 = n.conn().query_row("SELECT count(*) FROM message", [], |r| r.get(0)).unwrap();
+    assert_eq!(msgs, 3);
+}
+
+/// a4: E's positions count messages N never gets (expired ones); Bob takes his reaction back
+/// after the copy.
+#[test]
+fn a4_a_reaction_taken_back_after_the_copy_goes_on_n() {
+    let mut e = e_store();
+    for id in 0x60..0x70u8 {
+        msg(&e, &BOB, id, &BOB, 50, vec![]);
+        e.conn().execute("UPDATE message SET deleted = 2, sent_ms = 10 WHERE message_id = ?1", [&[id; 8][..]]).unwrap();
+        let b = ContentObject { ctype: ctype::DELETE, sent_ms: 10, parents: vec![], payload: vec![id; 8] }.encode().unwrap();
+        e.conn().execute("UPDATE message SET body = ?1 WHERE message_id = ?2", params![b, &[id; 8][..]]).unwrap();
+    }
+    e.conn().execute("DELETE FROM reaction", []).unwrap();
+    live(&mut e, &BOB, 0x30, &BOB, &react(2_000, 2, true));
+    let mut n = store("a4");
+    contact(&n, &BOB);
+    contact(&n, &CAROL);
+    copy(&mut e, &mut n, 100);
+    assert_eq!(op(&n, 2), Some(1), "the reaction is copied");
+    for s in [&mut e, &mut n] {
+        live(s, &BOB, 0x31, &BOB, &react(3_000, 2, false));
+    }
+    assert_eq!(op(&e, 2), Some(2), "control: E shows it taken back");
+    assert_eq!(op(&n, 2), Some(2), "N still shows the reaction");
+}
+
+/// a4c, control: the same with nothing expired and the copy finished.
+#[test]
+fn a4c_control_a_reaction_taken_back_with_equal_graphs() {
+    let mut e = e_store();
+    e.conn().execute("DELETE FROM reaction", []).unwrap();
+    live(&mut e, &BOB, 0x30, &BOB, &react(2_000, 2, true));
+    let mut n = store("a4c");
+    contact(&n, &BOB);
+    contact(&n, &CAROL);
+    copy(&mut e, &mut n, 100);
+    live(&mut n, &BOB, 0x31, &BOB, &react(3_000, 2, false));
+    assert_eq!(op(&n, 2), Some(2));
+}
+
+/// a4b: the same with nothing expired, while the copy still runs (N holds few messages yet).
+#[test]
+fn a4b_a_reaction_taken_back_during_the_copy_goes_on_n() {
+    let mut e = store("e4b");
+    contact(&e, &BOB);
+    conv(&e, &BOB);
+    for id in 1..=40u8 {
+        msg(&e, &BOB, id, &BOB, i64::from(id) * 10, if id == 1 { vec![] } else { vec![[id - 1; 8]] });
+    }
+    live(&mut e, &BOB, 0x70, &BOB, &react(1_041, 40, true));
+    let mut n = store("a4b");
+    contact(&n, &BOB);
+    let cs = commits(&mut e, 10, 0);
+    let mut imp = Importer::new();
+    n.transaction(|tx, _| imp.import(tx, &cs[0], None)).unwrap();
+    assert_eq!(op(&n, 40), Some(1), "the reaction is copied first (newest first)");
+    for s in [&mut e, &mut n] {
+        live(s, &BOB, 0x71, &BOB, &react(3_000, 40, false));
+    }
+    for c in &cs[1..] {
+        n.transaction(|tx, _| imp.import(tx, c, None)).unwrap();
+    }
+    assert_eq!(op(&e, 40), Some(2), "control: E shows it taken back");
+    assert_eq!(op(&n, 40), Some(2), "N still shows the reaction");
+}
+
+/// a5: Bob's read receipt reaches N between E's load of the message and N's import of it.
+#[test]
+fn a5_a_receipt_that_comes_before_its_message_is_not_lost() {
+    let mut e = e_store();
+    let mut n = store("a5");
+    contact(&n, &BOB);
+    contact(&n, &CAROL);
+    let cs = commits(&mut e, 500, 0);
+    let rd = [vec![1u8], vec![0, 1], vec![]]
+        .iter()
+        .filter_map(|h| ContentObject { ctype: ctype::READ, sent_ms: 4_000, parents: vec![[2; 8]], payload: [&h[..], &[2u8; 8][..]].concat() }.encode().ok())
+        .find(|b| ContentObject::decode(b).is_ok_and(|o| matches!(hp_wire::session::Content::parse(&o), Ok(hp_wire::session::Content::Read(v)) if v == vec![[2u8; 8]])))
+        .expect("the probe's receipt");
+    assert!(hp_wire::session::Content::parse(&ContentObject::decode(&rd).unwrap()).is_ok(), "the probe's receipt parses");
+    for s in [&mut e, &mut n] {
+        live(s, &BOB, 0x32, &BOB, &rd);
+    }
+    let mut imp = Importer::new();
+    for (i, c) in cs.iter().enumerate() {
+        n.transaction(|tx, _| imp.import(tx, c, (i + 1 == cs.len()).then_some(&FIN))).unwrap();
+    }
+    let d = |s: &Store| -> i64 { s.conn().query_row("SELECT delivery FROM message WHERE message_id = ?1", [&[2u8; 8][..]], |r| r.get(0)).unwrap() };
+    assert_eq!(d(&e), 3, "control: E shows it read");
+    assert_eq!(d(&n), 3, "N never shows it read");
+}
+
+/// a6: times of the snapshot, the loads and the import, and what it costs per message.
+#[test]
+#[ignore]
+fn a6_speed() {
+    let count: i64 = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+    let mut e = store("e6");
+    let mut n = store("a6");
+    let peers: Vec<[u8; 32]> = (1..=50u8).map(|i| { let mut p = [i; 32]; p[0] = 0x80 | i; p }).collect();
+    for p in &peers {
+        contact(&e, p);
+        contact(&n, p);
+        conv(&e, p);
+    }
+    e.transaction(|tx, _| {
+        for i in 0..count {
+            let p = &peers[(i % 50) as usize];
+            let id = (i as u64 + 1).to_be_bytes();
+            let parents = if i >= 50 { vec![((i - 50) as u64 + 1).to_be_bytes()] } else { vec![] };
+            let b = text(1_000 + i as u64, parents.clone(), &"x".repeat(100));
+            tx.execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6, 1, 2, ?7)",
+                params![&cv(p)[..], &id[..], &p[..], &[7u8; 16][..], 1_000 + i, b, i / 50],
+            )?;
+            for q in parents {
+                tx.execute("INSERT INTO message_parent (conv_id, message_id, parent_id) VALUES (?1, ?2, ?3)", params![&cv(p)[..], &id[..], &q[..]])?;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let t = std::time::Instant::now();
+    let snap = e.transaction(|tx, _| Snapshot::take(tx)).unwrap();
+    println!("PROBE snapshot of {count}: {:?}", t.elapsed());
+    let mut tx_e = HistorySender::new(&snap.plan);
+    let mut rx = HistoryReceiver::default();
+    let mut imp = Importer::new();
+    let (mut load, mut import, mut bytes) = (std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
+    'o: loop {
+        let t = std::time::Instant::now();
+        while tx_e.wants_units() {
+            let Some(u) = tx_e.next_unit() else { break };
+            e.transaction(|tx, _| snap.load(tx, u, &mut tx_e, 0)).unwrap();
+        }
+        load += t.elapsed();
+        let cs = match tx_e.next_message().expect("no stall") {
+            SealedInner::HistoryRecords(r) => {
+                bytes += r.iter().map(|x| x.body.len() + 6).sum::<usize>();
+                rx.on_records(&r).unwrap()
+            }
+            SealedInner::HistoryEnd(c) => vec![rx.on_end(c).unwrap()],
+            _ => unreachable!(),
+        };
+        for c in cs {
+            let t = std::time::Instant::now();
+            n.transaction(|tx, _| imp.import(tx, &c.items, c.last.then_some(&FIN))).unwrap();
+            import += t.elapsed();
+            rx.committed(c.upto).unwrap();
+            if tx_e.on_ack(c.upto).unwrap() == Acked::Done {
+                break 'o;
+            }
+        }
+    }
+    let mb = bytes as f64 / 1e6;
+    println!("PROBE {mb:.1} MB of records; E loads {load:?} ({:.1} MB/s); N imports {import:?} ({:.1} MB/s)", mb / load.as_secs_f64(), mb / import.as_secs_f64());
 }

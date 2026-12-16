@@ -171,16 +171,7 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
             if read && !a.read_receipts {
                 return Ok(fx);
             }
-            let st = if read { Delivery::Read } else { Delivery::Delivered };
-            for id in ids {
-                let n = tx.execute(
-                    "UPDATE message SET delivery = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND sender_account_id = ?4 AND delivery < ?1",
-                    params![st as i64, &a.conv[..], &id[..], &a.own_account[..]],
-                )?;
-                if n > 0 {
-                    fx.push(Effect::State { conv: a.conv, id, state: st });
-                }
-            }
+            fx.extend(apply_receipts(tx, &a.conv, &a.own_account, &ids, read)?);
         }
         Content::Disappearing { seconds } => {
             tx.execute("UPDATE conversation SET disappearing_s = ?1 WHERE conv_id = ?2", params![if seconds == 0 { None } else { Some(i64::from(seconds)) }, &a.conv[..]])?;
@@ -218,12 +209,35 @@ pub fn apply_held(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result
     Ok(fx)
 }
 
+/// A delivery or read receipt from the contact for `ids`: the own messages among them move on
+/// to that state, never back. The caller has checked the read-receipt setting.
+pub fn apply_receipts(tx: &Transaction<'_>, conv: &[u8; 16], own_account: &[u8; 32], ids: &[[u8; 8]], read: bool) -> Result<Vec<Effect>, StoreError> {
+    let mut fx = Vec::new();
+    let st = if read { Delivery::Read } else { Delivery::Delivered };
+    for id in ids {
+        let n = tx.execute(
+            "UPDATE message SET delivery = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND sender_account_id = ?4 AND delivery < ?1",
+            params![st as i64, &conv[..], &id[..], &own_account[..]],
+        )?;
+        if n > 0 {
+            fx.push(Effect::State { conv: *conv, id: *id, state: st });
+        }
+    }
+    Ok(fx)
+}
+
 fn hold(tx: &Transaction<'_>, a: &Arrival<'_>, target: &[u8; 8]) -> Result<(), StoreError> {
-    let n: i64 = tx.query_row("SELECT count(*) FROM pending_edit WHERE conv_id = ?1", [&a.conv[..]], |r| r.get(0))?;
+    hold_body(tx, &a.conv, &a.id, target, a.content, a.now_ms)
+}
+
+/// Holds edit or delete `id` (its content object `body`) until its target arrives, at most
+/// `PENDING_EDITS_MAX` per conversation (`apply_held` applies it).
+pub fn hold_body(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], target: &[u8; 8], body: &[u8], arrived_ms: u64) -> Result<(), StoreError> {
+    let n: i64 = tx.query_row("SELECT count(*) FROM pending_edit WHERE conv_id = ?1", [&conv[..]], |r| r.get(0))?;
     if n < i64::from(hp_wire::consts::PENDING_EDITS_MAX) {
         tx.execute(
             "INSERT OR IGNORE INTO pending_edit (conv_id, message_id, target, body, arrived_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![&a.conv[..], &a.id[..], &target[..], a.content, a.now_ms as i64],
+            params![&conv[..], &id[..], &target[..], body, arrived_ms as i64],
         )?;
     }
     Ok(())
