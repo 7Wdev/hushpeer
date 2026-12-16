@@ -1851,6 +1851,10 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     let old_until = aks::tag_epoch(now_ms + ms_of(RESTORE_BEACON_HOLD));
     let mut slots = [false; 5];
     for m in &backup.mailboxes {
+        // no device ever wrote a released row (state 3) into a backup (orch, 2026-12-16)
+        if !matches!(m.state, 1 | 2) {
+            return Err(IdentityError::Corrupt("backup: mailbox state"));
+        }
         let seen = slots.get_mut(usize::from(m.slot)).ok_or(IdentityError::Corrupt("backup: mailbox slot"))?;
         if core::mem::replace(seen, true) {
             return Err(IdentityError::Corrupt("backup: mailbox slot twice"));
@@ -1868,17 +1872,12 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     let new_sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, next_v), &enc)?;
     enc.zeroize();
 
-    // mailboxes: asked and active ones with the new keys; a released one's key is held and
-    // listened on until its end (§5.2), its slot free; a blocked account's slot is left free
+    // mailboxes: asked and active ones with the new keys; a blocked account's slot is left free
     let mut mbox = Vec::with_capacity(backup.mailboxes.len());
-    let mut released = Vec::new();
     let mut next = next_held_id(store)?;
     for m in &backup.mailboxes {
         if let Some((_, s)) = seals.iter().find(|(slot, _)| *slot == m.slot) {
             mbox.push((m.slot, m.account_id, s.clone(), m.state));
-        } else if m.state == 3 && !blocked(&m.account_id) {
-            let until = m.listen_until_epoch.unwrap_or_else(|| aks::release_until(epoch));
-            released.push((seal_held(store, &mut next, m.key.expose_secret(), rng)?, until));
         }
     }
     // the backup's set `v` is superseded now: its mailbox keys are held recognise only (§5.2)
@@ -2027,9 +2026,6 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
         )?;
         for h in &held_v {
             insert_held(tx, h, HELD_RECOGNISE, None, aks::hold_until(old_until), epoch)?;
-        }
-        for (h, until) in &released {
-            insert_held(tx, h, HELD_LISTEN, Some(*until), *until, epoch)?;
         }
         prune_held(tx, epoch)?;
         tx.execute(

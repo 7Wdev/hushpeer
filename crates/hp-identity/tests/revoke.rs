@@ -51,8 +51,8 @@ fn revocation_replaces_keys_links_and_sessions_in_one_go() {
     account::add_contact(&mut a.store, &b.account.account_id, "b", &set_b, T0, &mut a.rng).unwrap();
     account::add_contact(&mut a.store, &c.account.account_id, "c", &set_c, T0, &mut a.rng).unwrap();
     account::block(&mut a.store, &c.account.account_id, 1, T0).unwrap();
-    // mailboxes: slots 0 and 3 active, 2 asked, 4 released
-    for (slot, state, who) in [(0u8, 2u8, [10u8; 32]), (2, 1, [12; 32]), (3, 2, [13; 32]), (4, 3, [14; 32])] {
+    // mailboxes: slots 0 and 3 active, 2 asked, 4 free (a released key lives in mailbox_key_held)
+    for (slot, state, who) in [(0u8, 2u8, [10u8; 32]), (2, 1, [12; 32]), (3, 2, [13; 32])] {
         a.store
             .conn()
             .execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, x'01', ?3, 5)", params![slot, &who[..], state])
@@ -101,7 +101,7 @@ fn revocation_replaces_keys_links_and_sessions_in_one_go() {
     assert_eq!(count(&a, &q), 1);
     // the notice: contacts that are not blocked
     assert_eq!(r.notify, vec![b.account.account_id]);
-    // mailboxes: every asked or active slot gets a new key and a new ask; released stays
+    // mailboxes: every asked or active slot gets a new key and a new ask; a free slot stays free
     let slots: Vec<u8> = r.mailbox_asks.iter().map(|(_, ask)| ask.slot).collect();
     assert_eq!(slots, vec![0, 2, 3]);
     assert_eq!(r.mailbox_asks[0].0, [10; 32]);
@@ -114,7 +114,7 @@ fn revocation_replaces_keys_links_and_sessions_in_one_go() {
         assert_eq!(k.expose_secret(), ask.key.expose_secret());
         assert_eq!(ask.quota, hp_wire::consts::MAILBOX_QUOTA_PER_OWNER);
     }
-    assert_eq!(count(&a, "SELECT count(*) FROM mailbox_own WHERE slot = 4 AND key_sealed = x'01'"), 1);
+    assert_eq!(count(&a, "SELECT count(*) FROM mailbox_own WHERE slot = 4"), 0);
     assert_eq!(count(&a, "SELECT asked_ms FROM mailbox_own WHERE slot = 2"), now as i64);
     assert_eq!(count(&a, "SELECT asked_ms FROM mailbox_own WHERE slot = 0"), 5);
     // invites: all open links revoked, reusable ones listed for replacing

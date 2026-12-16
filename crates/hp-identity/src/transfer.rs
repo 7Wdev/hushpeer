@@ -205,11 +205,11 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
     }
 
     // mailboxes, both sides
-    for (slot, acc, key, state, asked, until) in rows(store, "SELECT slot, account_id, key_sealed, state, asked_ms, listen_until_epoch FROM mailbox_own ORDER BY slot", |r| {
-        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, u8>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<i64>>(5)?))
+    for (slot, acc, key, state, asked) in rows(store, "SELECT slot, account_id, key_sealed, state, asked_ms FROM mailbox_own ORDER BY slot", |r| {
+        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, u8>(3)?, r.get::<_, i64>(4)?))
     })? {
         let key = key32(&store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[slot], &key)?);
-        out.push(StateItem::MailboxOwn(MailboxOwn { slot, account_id: arr(&acc, "account_id")?, key, state, asked_ms: asked as u64, listen_until_epoch: opt_u64(until) }));
+        out.push(StateItem::MailboxOwn(MailboxOwn { slot, account_id: arr(&acc, "account_id")?, key, state, asked_ms: asked as u64, listen_until_epoch: None }));
     }
     for id in rows(store, "SELECT account_id FROM mailbox_exclude ORDER BY account_id", |r| r.get::<_, Vec<u8>>(0))? {
         out.push(StateItem::MailboxExclude(arr(&id, "account_id")?));
@@ -541,14 +541,15 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
                 "INSERT INTO conversation (conv_id, kind, peer_account_id, disappearing_s) VALUES (?1, 1, ?2, ?3)".to_string(),
                 vec![b(conv_id), b(peer), i(i64::from(*disappearing_s))],
             )),
-            // held mailbox keys (a released mailbox's, state 3) stay on the device that holds them
-            // (§5.2): what a mailbox holds under them was sealed for the devices of that time
+            // held mailbox keys stay on the device that holds them (§5.2): what a mailbox holds
+            // under them was sealed for the devices of that time. No device sends a released row
+            // (state 3, only in the `MailboxChoice` sync op); one read here is dropped.
             StateItem::MailboxOwn(m) if m.state == 3 => {}
             StateItem::MailboxOwn(m) => {
                 let sealed = store.sealer().seal(rng, "mailbox_own", "key_sealed", &[m.slot], m.key.expose_secret())?;
                 sql.push((
-                    "INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms, listen_until_epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6)".to_string(),
-                    vec![i(i64::from(m.slot)), b(&m.account_id), V::Blob(sealed), i(i64::from(m.state)), i(m.asked_ms as i64), on(m.listen_until_epoch)],
+                    "INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, ?4, ?5)".to_string(),
+                    vec![i(i64::from(m.slot)), b(&m.account_id), V::Blob(sealed), i(i64::from(m.state)), i(m.asked_ms as i64)],
                 ));
             }
             StateItem::MailboxExclude(id) => sql.push(("INSERT INTO mailbox_exclude (account_id) VALUES (?1)".to_string(), vec![b(id)])),

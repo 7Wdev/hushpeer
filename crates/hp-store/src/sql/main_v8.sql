@@ -27,8 +27,8 @@ CREATE TABLE manifest_publish_pending (id INTEGER PRIMARY KEY CHECK (id = 1), ve
 CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(slot)
   slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 4),
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
-  key_sealed BLOB NOT NULL, state INTEGER NOT NULL,   -- 1 asked, 2 active (a released key moves to mailbox_key_held)
-  asked_ms INTEGER NOT NULL, listen_until_epoch INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+  key_sealed BLOB NOT NULL, state INTEGER NOT NULL CHECK (state IN (1, 2)),   -- 1 asked, 2 active (a released key moves to mailbox_key_held)
+  asked_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_key_held (      -- own mailbox keys kept after a release or a rotation (§5.2). row_key = u64(id)
   id INTEGER PRIMARY KEY, key_sealed BLOB NOT NULL,
   mode INTEGER NOT NULL CHECK (mode IN (1, 2)),   -- 1 listen (a released mailbox's key), 2 recognise only

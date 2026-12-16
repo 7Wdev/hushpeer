@@ -360,7 +360,7 @@ Daily, and when a chosen mailbox has had no device reachable for 72 h, one own d
   - **Listen rows:** a released mailbox's key moves here, and is in the interest filter until the end of the release's epoch + `MAILBOX_HOLD_EPOCHS` − 1. At most `MAILBOXES_MAX` (5); at the cap the oldest goes.
   - **Recognise rows:** a superseded own set is deleted when its listening ends (M1a §8.3), and its mailbox keys move here, kept until that end + `MAILBOX_HOLD_EPOCHS`. They are never in the interest filter and never listened on: a bundle under them that reaches the device (from a mailbox, on a bound link, step 6/7) is still recognised. A listen row whose listening ends becomes a recognise row. At most `AKS_HELD_KEYS_MAX` = `AKS_HELD_MAX` × `MAILBOXES_MAX` (160 rows, 32 sets' worth; orch, 2026-12-16); at the cap the oldest goes.
   - **A block or a revocation** (any rotation that one of them starts) ends every listen row's listening at `AKS_OLD_LISTEN` epochs from then at the latest; the row then counts as recognise-only until its own end.
-  - Held keys are not sent to a new device (§2.5) and are not in the backup: what a mailbox holds under them was sealed for the devices of that time. A version 2 backup's released mailbox rows (state 3, §7.3) become listen rows on restore.
+  - Held keys are not sent to a new device (§2.5) and are not in the backup: what a mailbox holds under them was sealed for the devices of that time. A version 2 backup never carries a released mailbox row (state 3, §7.3); a restore refuses one as malformed.
 - **Rate:** mailbox updates are batched with rotations, at most one per `KEY_ROTATION_BATCH`.
 
 ### 5.3 Senders
@@ -705,7 +705,7 @@ Names and labels are bytes, as display names in M1a: the receiver normalises the
 | 11 | `InvitePrekey` | `invite_tag (8) ‖ prekey_id (4) ‖ created_s (8) ‖ seed (32) ‖ superseded_ms (8) ‖ delete_after_ms (8)`; N derives the public key from the seed | 68 |
 | 12 | `Setting` | `id (1) ‖ value`: `1` read receipts (1: 0 or 1), `2` link previews (1: 0 or 1), `3` default disappearing time (4, seconds; 0 = off), `4` display name (1 + 64) | 2–66 |
 | 13 | `ConversationSetting` | `conv_id (16, not zero) ‖ peer (32) ‖ disappearing_s (4; 0 = off)` | 52 |
-| 14 | `MailboxOwn` | `slot (1, 0..=4) ‖ account_id (32) ‖ key (32) ‖ state (1: 1 asked, 2 active, 3 released) ‖ asked_ms (8) ‖ listen_until_epoch (8)`. Since the held-key table (§5.2) no device sends state 3; a state 3 row read from a link transfer is dropped, and one from a backup becomes a held listen row | 82 |
+| 14 | `MailboxOwn` | `slot (1, 0..=4) ‖ account_id (32) ‖ key (32) ‖ state (1: 1 asked, 2 active, 3 released) ‖ asked_ms (8) ‖ listen_until_epoch (8)`. State 3 travels only in the `MailboxChoice` sync op (§4.2): it tells the other own devices that the slot is free and until which epoch to listen on its old key, and the receiver moves that key to a held listen row (§5.2). The store never holds state 3 (orch, 2026-12-16). A state 3 row read from a link transfer is dropped; one in a backup is refused | 82 |
 | 15 | `MailboxExclude` | `account_id (32)` | 32 |
 | 16 | `MailboxDuty` | `owner (32) ‖ key (32) ‖ slot (1, 0..=4) ‖ accepted_ms (8) ‖ last_owner_seen_ms (8) ‖ state (1: 1 serving, 2 released)` | 82 |
 | 17 | `SyncClock` | `counter (8)`, below `SYNC_COUNTER_MAX` | 8 |
@@ -874,8 +874,8 @@ CREATE TABLE manifest_publish_pending (id INTEGER PRIMARY KEY CHECK (id = 1), ve
 CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(slot)
   slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 4),
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
-  key_sealed BLOB NOT NULL, state INTEGER NOT NULL,   -- 1 asked, 2 active (a released key moves to mailbox_key_held)
-  asked_ms INTEGER NOT NULL, listen_until_epoch INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+  key_sealed BLOB NOT NULL, state INTEGER NOT NULL CHECK (state IN (1, 2)),   -- 1 asked, 2 active (a released key moves to mailbox_key_held)
+  asked_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_key_held (      -- own mailbox keys kept after a release or a rotation (§5.2). row_key = u64(id)
   id INTEGER PRIMARY KEY, key_sealed BLOB NOT NULL,
   mode INTEGER NOT NULL CHECK (mode IN (1, 2)),   -- 1 listen (a released mailbox's key), 2 recognise only

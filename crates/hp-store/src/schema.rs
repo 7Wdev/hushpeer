@@ -244,6 +244,7 @@ mod tests {
         assert_eq!(n, 3);
         ok("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (4, zeroblob(32), x'01', 1, 0)").unwrap();
         assert!(ok("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (5, zeroblob(32), x'01', 1, 0)").is_err());
+        assert!(ok("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (3, zeroblob(32), x'01', 3, 0)").is_err(), "no released row");
         ok("INSERT INTO mailbox_duty (owner, key_sealed, slot, accepted_ms, last_owner_seen_ms, state) VALUES (zeroblob(32), x'01', 0, 0, 0, 1)").unwrap();
         ok("INSERT INTO contact_presence (account_id, hours, meets, unmetered, ring_hour) VALUES (zeroblob(32), zeroblob(42), zeroblob(14), zeroblob(42), 0)").unwrap();
         assert!(ok("INSERT INTO contact_presence (account_id, hours, meets, unmetered, ring_hour) VALUES (zeroblob(32), zeroblob(41), zeroblob(14), zeroblob(42), 0)").is_err());
