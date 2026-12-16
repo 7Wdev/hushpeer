@@ -135,7 +135,7 @@ After both confirmations:
    3. own address key sets (the current one and any old one still listened on, M1a §8.3);
    4. contacts: per contact its row (name, nickname, verified flag, origin), its stored manifest, its prekey records, its newest two address key sets;
    5. the blocklist;
-   6. invites: every open invite with its seed, kind, options, state, label and its prekey seeds;
+   6. invites: every open invite with its seed, kind, options, state, label and maker (`creator_device_id`), and a reusable invite's prekey seeds. A single-use invite's prekey seeds are never sent: its invite seed may go, so N can show and revoke the link, but a single-use secret that opens a request exists on one device only, so the link is answered exactly once (orch);
    7. settings (§8.3);
    8. mailboxes: the account's own mailbox assignments (§5.3) and the owners the account serves (§5.4), with their keys;
    9. the sync state (§4.2: the clock, the newest op per key, contact tombstones) and the own device labels (§2.8);
@@ -295,7 +295,7 @@ Sync bundles are addressed to the receiving own device's device tag and up to 3 
 | `Block` / `Unblock` | `account_id` | M1a §8.5 locally, without a second rotation: the device that blocked requests the rotation, and the new address key set arrives by `AksUpdate`. |
 | `AksUpdate` | own `account_id` | The new own address key set (rotation or mailbox update); highest `aks_version` wins, the counter is ignored for it. |
 | `InviteCreated` / `InviteChanged` | `invite_tag` | Store or update the invite with its seed, options, state and label. |
-| `InvitePrekey` | `invite_tag`, `prekey_id` | One prekey seed of the invite, one op each (as `ContactPrekey`). *Provisional, for orch.* |
+| `InvitePrekey` | `invite_tag`, `prekey_id` | One prekey seed of a **reusable** invite, one op each (as `ContactPrekey`). Never made for a single-use invite, and dropped if one arrives for an invite stored as single-use: invite seed yes, prekey seed never (orch). |
 | `InviteRevoked` | `invite_tag` | Revoke. |
 | `RequestDone` | `request_id` | A request on a reusable link was answered on another own device: drop it from the lanes here. |
 | `Setting` | setting id | `ReadReceipts`, `LinkPreviews`, `DisappearDefault`, `DisplayName` (the account's name, also sent to contacts as today). |

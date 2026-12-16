@@ -179,3 +179,16 @@ fn p9_a_contacts_manifest_does_not_touch_own_device_rows() {
     let n: i64 = a.store.conn().query_row("SELECT count(*) FROM own_device", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 1, "a contact's manifest deleted the label and last sight of our own device");
 }
+
+#[test]
+fn p10_a_single_use_links_prekey_never_leaves_its_maker() {
+    use hp_wire::devrecord::StateItem;
+    let mut a = Node::new("pg-a", 83);
+    account::create_invite(&mut a.store, &a.account, hp_wire::InviteKind::SingleUse, account::InviteOptions::default(), T0, &mut a.rng).unwrap();
+    let n = hp_identity::keys::DeviceKeys::generate(&mut TestRng::seeded(84), &[]);
+    let (rec, _) = hp_identity::prekey::create_spk(&n.dsk, n.device_id, 1, T0 / 1000, &mut a.rng).unwrap();
+    let (_, m) = account::load_manifest(&a.store, &a.account.account_id).unwrap().unwrap();
+    let items = hp_identity::transfer::export_state(&a.store, &a.account, &hp_crypto::SecretBytes::from_array([1; 32]), &m, &rec).unwrap();
+    let pks = items.iter().filter(|i| matches!(i, StateItem::InvitePrekey { .. })).count();
+    assert_eq!(pks, 0, "the single-use link's prekey seed is sent to the new device");
+}

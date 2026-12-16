@@ -127,7 +127,7 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
         out.push(StateItem::Block { account_id: arr(&id, "account_id")?, blocked_ms: ms as u64, source });
     }
 
-    // open invites with their prekey seeds
+    // open invites; reusable ones with their prekey seeds
     type InviteCols = (i64, i64, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<String>, i64, i64, u8, u8, Option<Vec<u8>>);
     let invites: Vec<InviteCols> = rows(
         store,
@@ -158,6 +158,11 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
             min_work,
             creator_device_id,
         }));
+        // a single-use link's prekey seed never leaves the device that made it (orch, §2.5): N
+        // gets the invite seed to show and revoke the link, never the seed that opens a request
+        if kind != 2 {
+            continue;
+        }
         type PrekeyCols = (u32, i64, Vec<u8>, Option<i64>, Option<i64>);
         let pks: Vec<PrekeyCols> = rows(
             store,
