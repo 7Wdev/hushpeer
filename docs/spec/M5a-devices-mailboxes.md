@@ -328,6 +328,19 @@ Sync bundles are addressed to the receiving own device's device tag and up to 3 
 
 The address key set is one per account. Any device may start a rotation (block, revocation, intro toggle) or a mailbox update. When two devices rotate concurrently, the higher `aks_version` wins on every device; on equal versions, the set from the lower `device_id` wins, and the other device keeps listening on its set for `AKS_OLD_LISTEN` epochs like any old set (no message to it is lost). Only the winning set is sent to contacts; a device whose set lost sends nothing more for it. A set made by a device that is no longer in the current own manifest never wins, and a stored set made by such a device loses to any set from a current device, whatever the versions (§3.3).
 
+### 4.4 Lost ops (step 6b; issue #1, orch's rulings of 2026-12-16)
+
+`SYNC` ops have no parents, so a gap request never asks for one. Two parts repair a lost op; both are state-based, so nothing new is kept at rest but device ids, kinds, keys and keyed hashes.
+
+- **An op waits until it has left** (`sync_pending (to_device, kind, key)`, §7.7): making an op adds a row for each own other device of the current manifest; a newer op for the same `(kind, key)` keeps the one row. When a session to that device can send, the op is rebuilt from the state at its key with the id stored in `sync_lww`, sent, and the row deleted in the same transaction as the session state. No op bytes are stored.
+- **Own devices compare when they meet.** `SyncDigest` (kind 21) carries, for every kind of `DIGEST_KINDS` (all op kinds but 12, 19 and 20, which expire or are merged), `derive_key(SYNC_DIGEST, kind ‖ entries)[..16]` over that kind's entries in ascending byte order. An entry is `key_hash (8) ‖ counter (8) ‖ device_id (16)`; for kind 7 the pair `manifest_version (8) ‖ aks_version (8)` stands in place of the counter (§4.3). `key_hash = BLAKE3-keyed(sync_hash_key, kind ‖ key)[..8]`, with `sync_hash_key = derive_key(SYNC_KEY_HASH, root_seed)` made at creation, linking and restore and stored sealed in `account.sync_hash_key_sealed`.
+- **When:** to an own device when a session with it comes up, once a day (`SYNC_DIGEST_EVERY`), and after being offline longer than `BUNDLE_MAX_LIFETIME` or after a restore; at most one digest per peer device per `SYNC_DIGEST_GAP` (1 h), whatever triggered it.
+- For each kind whose digest differs, the receiver answers with its `SyncList` (kind 22) of that kind, at most one round per kind per peer per `SYNC_DIGEST_GAP`. The side that holds a greater entry for a key hash, or one the other lacks, re-sends that op **with its original id** (never minted again), at most `SYNC_RESEND_MAX` (256) per round; the other side applies it by the usual rules, so a re-sent op that is no longer newest changes nothing. Kind 7 is compared by the `aks_wins` rule on its version pair. If two keys of one kind share a `key_hash`, the side that notices sends all of its ops under it.
+- A `SyncDigest` or `SyncList` header carries the sender's own device id and its clock as it stands (not advanced); the receiver runs the usual sender and counter checks, then uses them and stores nothing. A device whose clock is 0 sends neither.
+- **Deletions are kept for good.** A `ContactRemoved` or `InviteRevoked` older than `SYNC_TOMBSTONE` shrinks to `sync_gone (kind, key_hash, counter, device_id)`, so a device that was off longer cannot bring the contact or the link back. The separate table is the clear mark of a shrunk row: its `key_hash` is never read as an 8-byte invite tag, and two keys sharing a `key_hash` keep two rows.
+- **Sender (§4.2, as agreed):** the session's device must be in the current own manifest; a re-sent op's `device_id` must be in the current manifest or in its `revoked` list.
+- **What the keyed hash protects:** a copied disk or a locked device shows nothing about removed contacts or revoked links. Someone who opens the vault can test a known `account_id` against the hashes, because the running device must be able to do so too.
+
 ---
 
 ## 5. Mailboxes
@@ -720,7 +733,7 @@ The receiver checks that each message's `MessageMore` pieces follow it, in order
 
 | Code | Name | Body (ver `0x01`) | Sent to |
 |---|---|---|---|
-| `0x15` | `SYNC` | `SyncOp`: `ver ‖ kind (1) ‖ counter (8) ‖ device_id (16) ‖ len (4) ‖ body`; for `Unblock`, the body starts with the undone op's `(counter, device_id)` | own other devices only |
+| `0x15` | `SYNC` | `SyncOp`: `ver (0x02) ‖ kind (1) ‖ counter (8) ‖ device_id (16) ‖ len (4) ‖ body`; for `Unblock`, the body starts with the undone op's `(counter, device_id)`. `ver = 0x01` was never released and is refused | own other devices only |
 | `0x16` | `MAILBOX_ASK` | `slot (1) ‖ key (32, non-zero) ‖ quota (8)`; a `quota` above `MAILBOX_QUOTA_PER_OWNER` is clamped (§5.4) | every device of the chosen contact |
 | `0x17` | `MAILBOX_ANSWER` | `slot (1) ‖ answer (1: 1 accept, 2 full)` | every device of the owner |
 | `0x18` | `MAILBOX_RELEASE` | `slot (1)` | every device of the mailbox |
@@ -752,6 +765,8 @@ A content payload is at most 65 535 B (u16), Pointer content included, so every 
 | 18 | `DeviceLabel` | `device_id (16) ‖ label (1 + 32)` |
 | 19 | `BackupPosted` | `week (4) ‖ posted_ms (8)` |
 | 20 | `ContactPresence` | `account_id (32) ‖ hours (42) ‖ meets (14) ‖ unmetered (42) ‖ ring_hour (8)` |
+| 21 | `SyncDigest` (§4.4) | `count (1, = 17) ‖ (kind (1) ‖ digest (16)) × count`: every kind of `DIGEST_KINDS` (1–11, 13–18) exactly once, in order; 290 B |
+| 22 | `SyncList` (§4.4) | `kind (1, a digest kind) ‖ page (1) ‖ pages (1, ≥ 1, > page) ‖ n (2) ‖ entry × n`; an entry is `key_hash (8) ‖ counter (8, 1..SYNC_COUNTER_MAX) ‖ device_id (16, non-zero)`, for kind 7 `key_hash (8) ‖ manifest_version (8, ≥ 1) ‖ aks_version (8, ≥ 1) ‖ device_id (16)`; entries strictly ascending; every page but the last holds exactly `SYNC_LIST_MAX` (2 000) entries (kind 7: one, and one page), the last of several is not empty. A full page is 64 035 B as an op |
 
 The parser checks `ver`, the kind, `1 ≤ counter < SYNC_COUNTER_MAX`, a non-zero `device_id`, `len` equal to the rest, and each body's own rules; it rejects trailing bytes. The receiver rules that need state (§4.2) are `hp-identity`'s.
 
@@ -806,6 +821,12 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 | `SYNC_TOMBSTONE` | 90 d | implementation |
 | `SYNC_COUNTER_MAX` | 2⁶³ | implementation |
 | `SYNC_COUNTER_JUMP` | 2³² | implementation |
+| `SYNC_KEY_HASH_LEN` | 8 B (§4.4) | implementation |
+| `SYNC_DIGEST_LEN` | 16 B (§4.4) | implementation |
+| `SYNC_LIST_MAX` | 2 000 entries per `SyncList` page (§4.4) | implementation |
+| `SYNC_RESEND_MAX` | 256 ops re-sent per round (§4.4) | implementation (orch, 2026-12-16) |
+| `SYNC_DIGEST_EVERY` | 1 day (§4.4) | implementation (orch, 2026-12-16) |
+| `SYNC_DIGEST_GAP` | 1 h: one digest per peer device, one list round per kind per peer (§4.4) | implementation (orch, 2026-12-16) |
 | `MBOX_HANDOVER_SKIP` | 4 bundles (ordering only; never adds waiting) | implementation (Q5 rules) |
 | `MBOX_EXPIRY_JITTER` | 6 h | implementation (Q5 rules) |
 | `DEVICE_LABEL_MAX` | 32 B | implementation |
@@ -820,7 +841,7 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 
 ### 7.6 New labels (`hp_crypto::labels`)
 
-`hushpeer/v1/devlink/commit`, `…/devlink/hello`, `…/devlink/key`, `…/devlink/mac-n`, `…/devlink/mac-e`, `…/devlink/seal-en`, `…/devlink/seal-ne`, `…/devlink/sas`, `…/devlink/resume`, `…/devlink/resume-id`, `…/devlink/resume-key`, `hushpeer/v1/identity/reintroduce`, `hushpeer/v1/identity/reintro-secret`, `hushpeer/v1/identity/backup-piece` (§6.1), `hushpeer/v1/identity/beacon`, `…/identity/beacon-blind`, `…/identity/beacon-seal`, `…/identity/manifest-object`, `…/identity/reintro-link` (§6.3). Each is added to `labels::ALL` and to the label uniqueness test.
+`hushpeer/v1/devlink/commit`, `…/devlink/hello`, `…/devlink/key`, `…/devlink/mac-n`, `…/devlink/mac-e`, `…/devlink/seal-en`, `…/devlink/seal-ne`, `…/devlink/sas`, `…/devlink/resume`, `…/devlink/resume-id`, `…/devlink/resume-key`, `hushpeer/v1/identity/reintroduce`, `hushpeer/v1/identity/reintro-secret`, `hushpeer/v1/identity/backup-piece` (§6.1), `hushpeer/v1/identity/beacon`, `…/identity/beacon-blind`, `…/identity/beacon-seal`, `…/identity/manifest-object`, `…/identity/reintro-link` (§6.3), `hushpeer/v1/sync/key-hash`, `…/sync/digest` (§4.4). Each is added to `labels::ALL` and to the label uniqueness test.
 
 ### 7.7 Migrations
 
@@ -838,6 +859,16 @@ CREATE TABLE sync_lww (              -- newest op applied per key (§4.2)
   kind INTEGER NOT NULL, key BLOB NOT NULL, counter INTEGER NOT NULL,
   device_id BLOB NOT NULL CHECK (length(device_id) = 16), tombstone_until_ms INTEGER,
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key));
+ALTER TABLE account ADD COLUMN sync_hash_key_sealed BLOB;  -- §4.4: 32 B sync_hash_key, sealed under the device key; made at creation, linking and restore
+CREATE TABLE sync_pending (          -- §4.4: an op that has not yet left for an own device; no op bytes
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),
+  kind INTEGER NOT NULL CHECK (kind BETWEEN 1 AND 20), key BLOB NOT NULL CHECK (length(key) >= 1),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_device, kind, key));
+CREATE TABLE sync_gone (             -- §4.4: a deletion older than SYNC_TOMBSTONE, shrunk to key_hash and op id, kept for good
+  kind INTEGER NOT NULL CHECK (kind IN (4, 11)),   -- ContactRemoved, InviteRevoked
+  key_hash BLOB NOT NULL CHECK (length(key_hash) = 8), counter INTEGER NOT NULL CHECK (counter >= 1),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key_hash, counter, device_id));
 CREATE TABLE manifest_publish_pending (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(slot)
