@@ -47,14 +47,6 @@ pub fn next_version(prev: u64, now_ms: u64) -> Option<u64> {
     Some(prev.checked_add(1)?.max(now_ms / 1000))
 }
 
-/// Whether a received `aks_version` is not too far ahead of the clock: at most
-/// `PREKEY_FUTURE_SKEW` past `now`, as for a prekey record (Stand-in's review of step 3). Versions
-/// follow the clock ([`next_version`]), so a stolen device that is still running cannot hand
-/// contacts a huge version that no later rotation beats. What is left is the window in M5a §3.3.
-pub fn version_not_future(version: u64, now_ms: u64) -> bool {
-    version <= (now_ms / 1000).saturating_add(hp_wire::consts::PREKEY_FUTURE_SKEW.as_secs())
-}
-
 /// Tag epoch of a Unix time in milliseconds (HLD §8.1, 24 h).
 pub fn tag_epoch(now_ms: u64) -> u64 {
     now_ms / 1000 / 86_400

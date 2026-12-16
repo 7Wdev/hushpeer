@@ -8,6 +8,8 @@ use hp_platform::NoAuth;
 use hp_store::sql::params;
 use hp_wire::DeviceEntry;
 
+const DAY: u64 = 86_400_000;
+
 
 fn second_device(a: &mut Node, seed: u64) -> DeviceEntry {
     let d = hp_identity::keys::DeviceKeys::generate(&mut TestRng::seeded(seed), &[]);
@@ -20,6 +22,25 @@ fn second_device(a: &mut Node, seed: u64) -> DeviceEntry {
 }
 
 /// A contact drops a device (lost or stolen) from its manifest: what is queued for it must go too.
+/// The clock ran a year fast once, and the keys rotated then. Back on the right time, a revocation's
+/// new set must still reach contacts.
+#[test]
+fn q1_contacts_take_the_new_keys_after_a_clock_that_once_ran_fast() {
+    let mut a = Node::new("q1-a", 301);
+    let dev = second_device(&mut a, 302);
+    let mut c = Node::new("q1-c", 303);
+    let wrong = T0 + 365 * DAY;
+    account::block(&mut a.store, &[77; 32], 1, wrong).unwrap();
+    assert!(account::rotation_tick(&mut a.store, &a.account, wrong, &mut a.rng).unwrap().is_some());
+    // the clock is right again
+    let now = T0 + DAY;
+    let keys = a.account.aik(&a.store, &mut a.vault, &mut NoAuth).unwrap();
+    let r = account::revoke_device(&mut a.store, &a.account, &keys, &dev.device_id, now, &mut a.rng).unwrap();
+    println!("PROBE q1: the new set's version is {} days ahead of the clock", (r.aks.aks_version - now / 1000) / 86_400);
+    let got = account::add_contact(&mut c.store, &a.account.account_id, "a", &r.aks, now, &mut c.rng);
+    assert!(got.is_ok(), "a contact with the right time refuses the keys made by the revocation: {got:?}");
+}
+
 #[test]
 fn q3_nothing_stays_queued_for_a_dropped_device() {
     let mut a = Node::new("q3-a", 305);
