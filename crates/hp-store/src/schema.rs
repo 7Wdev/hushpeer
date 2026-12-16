@@ -175,7 +175,19 @@ mod tests {
         c.execute("INSERT INTO device_self (id, device_id, dsk_seed_sealed, dik_seed_sealed, created_ms) VALUES (1, ?1, x'01', x'02', 3)", [&[5u8; 16][..]])
             .unwrap();
         c.execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'b', 'b', 4)", [&[6u8; 32][..]]).unwrap();
+        c.execute(
+            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, 3, 1, 1, x'01', 4)",
+            [&[6u8; 32][..]],
+        )
+        .unwrap();
         assert_eq!(migrate(&mut c, Db::Main).unwrap(), 8);
+        // step 6a: a set stored before ranks with manifest version 0 and no sending device
+        let (mv, from): (i64, Option<Vec<u8>>) = c.query_row("SELECT manifest_version, from_device FROM address_key_set", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((mv, from), (0, None));
+        assert!(c
+            .execute("UPDATE address_key_set SET from_device = zeroblob(15)", [])
+            .is_err());
+        c.execute("UPDATE address_key_set SET from_device = zeroblob(16)", []).unwrap();
         assert_eq!(version(&c).unwrap(), 8);
         let (dev, label): (Vec<u8>, Option<String>) = c.query_row("SELECT device_id, label FROM device_self", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((dev, label), (vec![5u8; 16], None));

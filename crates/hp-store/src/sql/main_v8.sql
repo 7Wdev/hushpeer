@@ -46,3 +46,8 @@ CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contact
   spk_id INTEGER,                          -- that writes the outbox rows; while set, the upkeep sends again
   aks_version INTEGER,
   ver INTEGER NOT NULL DEFAULT 1);
+-- Step 6a (orch's ruling 1, 2026-12-16): sets rank by (manifest_version, aks_version). A contact's
+-- set that names a newer manifest than the contact holds waits for it, kept with the device that
+-- sent it (own rows: NULL); a waiting set whose sender a newer manifest drops is deleted.
+ALTER TABLE address_key_set ADD COLUMN manifest_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE address_key_set ADD COLUMN from_device BLOB CHECK (from_device IS NULL OR length(from_device) = 16);
