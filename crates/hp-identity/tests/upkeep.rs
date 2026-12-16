@@ -81,3 +81,16 @@ fn a_superseded_invite_prekey_keeps_its_full_grace_after_a_fast_clock() {
     account::invite_tick(&mut inv.store, &inv.account, now + 7 * DAY, &mut inv.rng).unwrap();
     assert!(!held(&inv, id, 1), "and goes when that grace ends, not a year later");
 }
+
+/// A reusable link past its expiry behaves like a revocation (reviewer): its access key goes with
+/// its seed and bundle.
+#[test]
+fn an_expired_reusable_link_wipes_its_access_key() {
+    let mut a = Node::new("up-acc", 431);
+    let opts = InviteOptions { expiry_min: ((T0 + DAY) / 60_000) as u32, access_word: Some("otter"), label: None };
+    let (id, _) = account::create_invite(&mut a.store, &a.account, InviteKind::Reusable, opts, T0, &mut a.rng).unwrap();
+    let key = |a: &Node| -> Option<Vec<u8>> { a.store.conn().query_row("SELECT access_key_sealed FROM invite WHERE invite_id = ?1", [id], |r| r.get(0)).unwrap() };
+    assert!(key(&a).is_some());
+    account::invite_tick(&mut a.store, &a.account, T0 + 2 * DAY, &mut a.rng).unwrap();
+    assert_eq!(key(&a), None, "the expired link still holds its access key");
+}

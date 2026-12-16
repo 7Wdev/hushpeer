@@ -457,7 +457,7 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
         tx.execute("DELETE FROM invite_prekey WHERE invite_id IN (SELECT invite_id FROM invite WHERE state IN (3, 4))", [])?;
         // reusable links with an expiry behave like a revocation at that time
         let r = tx.execute(
-            "UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'' WHERE kind = 2 AND state = 1 AND expiry_min != 0 AND expiry_min <= ?1",
+            "UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE kind = 2 AND state = 1 AND expiry_min != 0 AND expiry_min <= ?1",
             [now_min as i64],
         )?;
         tx.execute("DELETE FROM invite_prekey WHERE invite_id IN (SELECT invite_id FROM invite WHERE state IN (3, 4))", [])?;
