@@ -104,15 +104,16 @@ impl BlockState {
     }
 }
 
-/// The address key set across devices (§4.3): a higher `aks_version` wins; on equal versions the
-/// set made by the lower `device_id` wins. Whether `new` replaces `stored`; the same set twice
-/// does not. The sync counter is not used.
+/// The address key set across devices (§4.3; step 6a): the higher `(manifest_version,
+/// aks_version)` pair wins (orch's ruling 1, 2026-12-16); on equal pairs the set made by the lower
+/// `device_id` wins. Whether `new` replaces `stored`; the same set twice does not. The sync counter
+/// is not used.
 ///
 /// `own_devices` is the current own manifest's device list. A set made by a device no longer in
 /// it never wins, and a stored set made by such a device loses to any set from a current device,
 /// whatever the versions: the revoked device knows its own set, so on a tie its lower
 /// `device_id` must not beat the revoker's (Stand-in's review of step 3).
-pub fn aks_wins(stored: (u64, [u8; DEVICE_ID_LEN]), new: (u64, [u8; DEVICE_ID_LEN]), own_devices: &[[u8; DEVICE_ID_LEN]]) -> bool {
+pub fn aks_wins(stored: ((u64, u64), [u8; DEVICE_ID_LEN]), new: ((u64, u64), [u8; DEVICE_ID_LEN]), own_devices: &[[u8; DEVICE_ID_LEN]]) -> bool {
     if !own_devices.contains(&new.1) {
         return false;
     }

@@ -179,20 +179,21 @@ fn p6b_a_block_ends_the_listening_on_released_keys_early() {
 
 #[test]
 fn p7_a_contact_takes_the_restored_set() {
-    // the contact holds v + 3 (rotations after the backup was made); R restores the backup at v
+    // the contact holds v + 3 (rotations after the backup was made); R restores the backup at v,
+    // under the newer manifest the restore makes (step 6a: sets rank by the manifest version first)
     // (fix-up: R's version is `next_version(v, now)`, as `restore_v2` makes it, not `v + 1`; a
     // contact that took a lower version than it holds could be rolled back by anyone who had one)
     let mut c = Node::new("pd-c", 74);
     let mut rng = TestRng::seeded(75);
     let v = 5;
-    let newest = hp_identity::aks::generate(v + 3, 100, true, 0, &mut rng).set;
+    let newest = hp_identity::aks::generate(v + 3, 1, 100, true, 0, &mut rng).set;
     account::add_contact(&mut c.store, &[50; 32], "r", &newest, T0, &mut c.rng).unwrap();
     let rv = hp_identity::aks::next_version(v, 120 * DAY).unwrap();
     assert!(rv > v + 3);
-    let restored = hp_identity::aks::generate(rv, 120, true, 0, &mut rng).set;
+    let restored = hp_identity::aks::generate(rv, 2, 120, true, 0, &mut rng).set;
     account::add_contact(&mut c.store, &[50; 32], "r", &restored, T0, &mut c.rng).unwrap();
-    let used: i64 = c.store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = ?1", [&[50u8; 32][..]], |r| r.get(0)).unwrap();
-    assert_eq!(used as u64, rv, "the contact goes on using a set the restored device does not have");
+    let used = account::current_aks_version(&c.store, &[50; 32]).unwrap().unwrap();
+    assert_eq!(used, rv, "the contact goes on using a set the restored device does not have");
     // the jump does not delete the previous set at once: the newest two are kept by rank
     let n: i64 = c.store.conn().query_row("SELECT count(*) FROM address_key_set WHERE account_id = ?1", [&[50u8; 32][..]], |r| r.get(0)).unwrap();
     assert_eq!(n, 2);

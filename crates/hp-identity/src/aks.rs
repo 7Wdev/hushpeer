@@ -48,6 +48,21 @@ pub fn next_version(prev: u64, now_ms: u64) -> Option<u64> {
     Some(prev.checked_add(1)?.max(now_ms / 1000))
 }
 
+/// The version of a new own set made under own manifest `new_manifest_version`, after the current
+/// set `(cur_manifest_version, cur_version)` (step 6a, orch's ruling 1). Under the same manifest
+/// it is [`next_version`]. When the manifest has moved since the current set (a revocation, a
+/// device added), sets already rank above every earlier one by the manifest version, so the
+/// version starts again from `now_s`: a version planted far ahead (a clock that once ran fast, or
+/// a stolen device's maximum) cannot make it overflow and block the rotation. It never repeats
+/// `cur_version`. `None` only where [`next_version`] gives `None`.
+pub fn next_version_after(cur_version: u64, cur_manifest_version: u64, new_manifest_version: u64, now_ms: u64) -> Option<u64> {
+    if new_manifest_version > cur_manifest_version {
+        let v = (now_ms / 1000).max(1);
+        return Some(if v == cur_version { v + 1 } else { v });
+    }
+    next_version(cur_version, now_ms)
+}
+
 /// Tag epoch of a Unix time in milliseconds (HLD §8.1, 24 h).
 pub fn tag_epoch(now_ms: u64) -> u64 {
     now_ms / 1000 / 86_400

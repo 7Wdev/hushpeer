@@ -64,7 +64,7 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
         let rec = prekeys.get(d).ok_or(IdentityError::InvalidInput("no prekey record for an own device"))?;
         out.push(StateItem::OwnPrekey(PrekeyRecord::decode(rec)?));
     }
-    let own: Vec<(i64, Option<i64>)> = rows(store, &format!("SELECT aks_version, listen_until_epoch FROM address_key_set WHERE account_id = x'{}' ORDER BY aks_version", hex(&me)), |r| {
+    let own: Vec<(i64, Option<i64>)> = rows(store, &format!("SELECT aks_version, listen_until_epoch FROM address_key_set WHERE account_id = x'{}' ORDER BY manifest_version, aks_version", hex(&me)), |r| {
         Ok((r.get(0)?, r.get(1)?))
     })?;
     for (v, until) in own {
@@ -116,9 +116,11 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
         for rec in rows(store, &format!("SELECT record FROM prekey WHERE account_id = x'{}' ORDER BY device_id", hex(&account_id)), |r| r.get::<_, Vec<u8>>(0))? {
             out.push(StateItem::ContactPrekey { account_id, record: PrekeyRecord::decode(&rec)? });
         }
-        let vs: Vec<i64> = rows(store, &format!("SELECT aks_version FROM address_key_set WHERE account_id = x'{}' ORDER BY aks_version DESC LIMIT 2", hex(&account_id)), |r| r.get(0))?;
+        // the newest two usable sets by (manifest_version, aks_version); a set waiting on a newer
+        // manifest stays behind (its sender is known only to this device)
+        let vs = crate::account::usable_aks_versions(store, &account_id, 2)?;
         for v in vs.into_iter().rev() {
-            let set = crate::account::load_aks(store, &account_id, v as u64)?.ok_or(IdentityError::Corrupt("contact address key set"))?;
+            let set = crate::account::load_aks(store, &account_id, v)?.ok_or(IdentityError::Corrupt("contact address key set"))?;
             out.push(StateItem::ContactAks { account_id, set });
         }
     }
@@ -445,15 +447,19 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
                 if !crate::aks::check_own(&set) {
                     return Err(IdentityError::Corrupt("own address key set: beacon key"));
                 }
+                if i64::try_from(set.set.aks_version).is_err() || i64::try_from(set.set.manifest_version).is_err() {
+                    return Err(IdentityError::Corrupt("own address key set: version"));
+                }
                 let mut e = set.encode()?;
                 let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&me, set.set.aks_version), &e)?;
                 e.zeroize();
                 sql.push((
-                    "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                    "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
                         .to_string(),
                     vec![
                         b(&me),
                         i(set.set.aks_version as i64),
+                        i(set.set.manifest_version as i64),
                         i(set.set.effective_epoch as i64),
                         on(o.listen_until_epoch),
                         i(i64::from(set.set.intro_key.is_some())),
@@ -507,12 +513,15 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
                 vec![b(account_id), b(&record.device_id), i(i64::from(record.spk_id)), i(record.created_at as i64), b(&record.encode())],
             )),
             StateItem::ContactAks { account_id, set } => {
+                if i64::try_from(set.aks_version).is_err() || i64::try_from(set.manifest_version).is_err() {
+                    return Err(IdentityError::Corrupt("contact address key set: version"));
+                }
                 let mut e = set.encode()?;
                 let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(account_id, set.aks_version), &e)?;
                 e.zeroize();
                 sql.push((
-                    "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)".to_string(),
-                    vec![b(account_id), i(set.aks_version as i64), i(set.effective_epoch as i64), i(i64::from(set.intro_key.is_some())), V::Blob(sealed), i(now_ms as i64)],
+                    "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)".to_string(),
+                    vec![b(account_id), i(set.aks_version as i64), i(set.manifest_version as i64), i(set.effective_epoch as i64), i(i64::from(set.intro_key.is_some())), V::Blob(sealed), i(now_ms as i64)],
                 ));
             }
             StateItem::Block { account_id, blocked_ms, source } => sql.push((
