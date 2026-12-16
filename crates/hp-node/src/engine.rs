@@ -994,15 +994,7 @@ impl Engine {
         n.send(hp_net::node::NetCmd::SetInviteKnocks(knocks));
         n.send(hp_net::node::NetCmd::SetInvitePunch { own: punch_own, joins: punch_joins });
         // M4 §6.2 (inviter): the sealed bundles of open invites, cached on the anchors
-        let mut cache = Vec::new();
-        if let Ok(inv) = account::open_invites(&live.store) {
-            for (id, t, _, _) in inv {
-                let kind: i64 = live.store.conn().query_row("SELECT kind FROM invite WHERE invite_id = ?1", [id], |r| r.get(0)).unwrap_or(1);
-                if let Ok(s) = account::invite_bundle_sealed(&live.store, id) {
-                    cache.push((t, hp_net::tagdir::Sealed(s), kind != 1));
-                }
-            }
-        }
+        let cache = invite_cache(&live.store).into_iter().map(|(t, s, r)| (t, hp_net::tagdir::Sealed(s), r)).collect();
         n.send(hp_net::node::NetCmd::SetInviteCache(cache));
         // M4 §6.2 (inviter): single-use bundles also on the DHT, signed with `invite_dht_key`
         let mut items = Vec::new();
@@ -1063,24 +1055,7 @@ impl Engine {
     fn set_private_tags(&mut self) {
         let relay = self.cfg.internet.as_ref().is_some_and(|i| i.relay);
         let Some(live) = self.live.as_mut() else { return };
-        let tags: Vec<[u8; 8]> = if relay {
-            let ids: Vec<(i64, Vec<u8>)> = live.store.conn().prepare("SELECT invite_id, invite_tag FROM invite WHERE state IN (1, 2) AND kind = 2").and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect())).unwrap_or_default();
-            // the invite tag, and the LAN tag its own bundle fragments travel on (M3 V8): a
-            // reusable invite's bundle never leaves the inviter except to its anchors (acceptance
-            // item 4; orch, 2026-12-09)
-            let mut v: Vec<[u8; 8]> = Vec::new();
-            for (id, t) in ids {
-                if let Ok(t) = <[u8; 8]>::try_from(t.as_slice()) {
-                    v.push(t);
-                }
-                if let Ok((_, _, lan)) = account::invite_tags(&live.store, id) {
-                    v.push(lan);
-                }
-            }
-            v
-        } else {
-            Vec::new()
-        };
+        let tags: Vec<[u8; 8]> = if relay { private_invite_tags(&live.store) } else { Vec::new() };
         let now = self.plat.clock.now_ms();
         let outs = live.router.step(RIn::SetPrivateTags { tags, links: live.anchor_links.clone() }, now, &mut *self.plat.rng);
         live.handle_router(outs, now, &mut *self.plat.rng);
@@ -2326,6 +2301,40 @@ fn decode_relay_hint(v: &[u8]) -> RelayHints {
 
 fn setting_bool(store: &Store, key: &str, default: bool) -> bool {
     store.conn().query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.first().copied()).map(|b| b != 0).unwrap_or(default)
+}
+
+/// M4 §6.2 (inviter): what the internet node caches on the anchors, `(invite_tag, sealed bundle,
+/// reusable)`, for every invite listened on. An expired reusable link still drained (its tag
+/// listened on while a join through it is under way, `account::invite_tick`) has no bundle
+/// left: its entry is empty, so the node neither caches nor hands out a bundle for it, but keeps
+/// its tag (a relay keeps it registered) and sends no `DropBundle` yet, which would make the
+/// anchor purge what it holds on the tag, the joiner's identity included. That goes when the
+/// entry leaves the list, at the end of the drain (reviewer, upkeep B3).
+fn invite_cache(store: &Store) -> Vec<([u8; 8], Vec<u8>, bool)> {
+    let mut cache = Vec::new();
+    for (id, t, _, _) in account::open_invites(store).unwrap_or_default() {
+        let kind: i64 = store.conn().query_row("SELECT kind FROM invite WHERE invite_id = ?1", [id], |r| r.get(0)).unwrap_or(1);
+        if let Ok(s) = account::invite_bundle_sealed(store, id) {
+            cache.push((t, s, kind != 1));
+        }
+    }
+    cache
+}
+
+/// M4 §6.2, address privacy: the tags a publicly reachable inviter shows only to its own anchors:
+/// every listened reusable invite's tag, a drained expired one's too, and the LAN tag its own
+/// bundle fragments travel on (M3 V8; an expired link has none). A reusable invite's bundle never
+/// leaves the inviter except to its anchors (acceptance item 4; orch, 2026-12-09).
+fn private_invite_tags(store: &Store) -> Vec<[u8; 8]> {
+    let mut v: Vec<[u8; 8]> = Vec::new();
+    for (id, t, lan, _) in account::open_invites(store).unwrap_or_default() {
+        let kind: i64 = store.conn().query_row("SELECT kind FROM invite WHERE invite_id = ?1", [id], |r| r.get(0)).unwrap_or(1);
+        if kind == 2 {
+            v.push(t);
+            v.extend(lan);
+        }
+    }
+    v
 }
 
 /// How long a done join keeps listening on its reply tag at most, from the join's start: the
@@ -4112,6 +4121,52 @@ mod upkeep_tests {
             }
         }
         assert_eq!(results.last(), Some(&"ok"), "a setup naming prekey 1 opens: {results:?}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reusable link expires while a join through it is under way (reviewer, upkeep B3): its
+    /// bundle is no longer cached, but its tag stays in the cache list with an empty bundle, so the
+    /// internet node sends no `DropBundle` (which would purge the joiner's identity held on the
+    /// tag) and a relay inviter keeps the tag private; at most `INVITE_LIFETIME` after the
+    /// expiry the entry goes, and with it the `DropBundle`.
+    #[test]
+    fn an_expired_link_keeps_its_tag_without_its_bundle_while_a_join_drains() {
+        use super::{invite_cache, private_invite_tags};
+        let dir = std::env::temp_dir().join(format!("hp-node-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rng = TestRng::seeded(39);
+        let mut vault = InMemoryVault::new(&mut rng);
+        let (mut store, acc) = Account::create(&dir, &mut vault, &mut NoAuth, &mut rng, T0, "A").unwrap();
+        let spk = account::own_spk_secret(&store, 1).unwrap().unwrap();
+        let mut dev = Device::new(acc.account_id, acc.device.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*acc.device.dik.expose_seed())), 1, spk);
+        set_held_prekeys(&store, &mut dev);
+        let opts = InviteOptions { expiry_min: ((T0 + DAY) / 60_000) as u32, ..Default::default() };
+        let (inv, _) = account::create_invite(&mut store, &acc, InviteKind::Reusable, opts, T0, &mut rng).unwrap();
+        let (tag, _, lan) = account::invite_tags(&store, inv).unwrap();
+        // a joiner accepted through the link, still provisional (it outlives the drain)
+        store
+            .conn()
+            .execute(
+                "INSERT INTO contact (account_id, display_name, name_skeleton, provisional, provisional_until_ms, origin_invite, added_ms) VALUES (?1, 'J', 'j', 1, ?2, ?3, ?4)",
+                params![&[0xDu8; 32][..], (T0 + 30 * DAY) as i64, inv, T0 as i64],
+            )
+            .unwrap();
+        let open = invite_cache(&store);
+        assert!(open.len() == 1 && open[0].0 == tag && !open[0].1.is_empty() && open[0].2);
+        assert_eq!(private_invite_tags(&store), vec![tag, lan]);
+
+        assert!(run_upkeep(&mut store, &acc, &mut dev, T0 + DAY + 60_000, &mut rng).invites_changed, "the expiry");
+        assert_eq!(invite_cache(&store), vec![(tag, Vec::new(), true)], "the tag stays, without a bundle");
+        assert_eq!(private_invite_tags(&store), vec![tag], "still private; no LAN tag without a bundle");
+
+        let life = hp_wire::consts::INVITE_LIFETIME.as_millis() as u64;
+        assert!(!run_upkeep(&mut store, &acc, &mut dev, T0 + DAY + life - 60_000, &mut rng).invites_changed);
+        assert_eq!(invite_cache(&store).len(), 1);
+        assert!(run_upkeep(&mut store, &acc, &mut dev, T0 + DAY + life, &mut rng).invites_changed, "the end of the drain");
+        assert!(invite_cache(&store).is_empty(), "the entry goes: the anchors drop the tag now");
+        assert!(private_invite_tags(&store).is_empty());
+        assert_eq!(account::contact_state(&store, &[0xD; 32]).unwrap(), Some(true), "the contact itself is left to its own deadline");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -462,26 +462,52 @@ fn reseal_bundle(store: &mut Store, account: &Account, invite_id: i64, rng: &mut
     Ok(())
 }
 
-/// Periodic invite work (M1a §6.2, §6.7): expiry of single-use invites, rotation and grace of
-/// reusable invites' prekeys, deletion of old `invite_used` rows. True if an invite expired or a
-/// bundle was resealed: the driver refreshes its invite tags and cached bundles.
+/// SQL condition on an `invite` row: something that came through the link is still under way, so
+/// the inviter keeps listening on its tag after the link expired (reviewer, upkeep B3): a stored
+/// request, or a contact from it whose identity is not complete yet. The joiner sends its
+/// manifest, prekey and address key set to the invite tag as separate objects that arrive in any
+/// order, and keeps using that tag until it has the inviter's address key set, so a final
+/// contact (its manifest arrived) is not enough: its prekey and address key set must be here too
+/// (as a done join waits for the inviter's, `listened_joins` in hp-node; provisional, for orch).
+const UNDER_WAY: &str = "(EXISTS (SELECT 1 FROM request q WHERE q.invite_id = invite.invite_id) OR EXISTS (SELECT 1 FROM contact c WHERE c.origin_invite = invite.invite_id AND (\
+     c.provisional = 1 OR NOT EXISTS (SELECT 1 FROM address_key_set a WHERE a.account_id = c.account_id) OR NOT EXISTS (SELECT 1 FROM prekey p WHERE p.account_id = c.account_id))))";
+
+/// Periodic invite work (M1a §6.2, §6.7): expiry of single-use invites and of reusable links,
+/// the end of an expired link's drain, rotation and grace of reusable invites' prekeys, deletion
+/// of old `invite_used` rows. True if an invite expired, a drain ended or a bundle was resealed:
+/// the driver refreshes its invite tags and cached bundles.
+///
+/// A reusable link past its expiry (state 3) takes no new request, and its seed, bundle, access
+/// key and prekeys go at once. Its tag (the `invite_tag` column) is still listened on while
+/// something from it is under way (`UNDER_WAY`), for at most `INVITE_LIFETIME` after the expiry
+/// (M1a §6.8, "Expiry"; reviewer, upkeep B3). Then it is closed (state 4, as a revoked link)
+/// and its stored requests go. A link the user revokes is closed at once ([`revoke_invite`]).
 pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
     let now_min = now_ms / 60_000;
-    let expired = txn(store, |tx, _| {
+    let (expired, drained) = txn(store, |tx, _| {
         let n = tx.execute(
             "UPDATE invite SET state = 3, seed_sealed = x'', bundle_sealed = x'' WHERE kind = 1 AND state = 1 AND expiry_min <= ?1",
             [now_min as i64],
         )?;
-        tx.execute("DELETE FROM invite_prekey WHERE invite_id IN (SELECT invite_id FROM invite WHERE state IN (3, 4))", [])?;
-        // reusable links with an expiry behave like a revocation at that time
         let r = tx.execute(
-            "UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE kind = 2 AND state = 1 AND expiry_min != 0 AND expiry_min <= ?1",
+            "UPDATE invite SET state = 3, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE kind = 2 AND state = 1 AND expiry_min != 0 AND expiry_min <= ?1",
             [now_min as i64],
         )?;
         tx.execute("DELETE FROM invite_prekey WHERE invite_id IN (SELECT invite_id FROM invite WHERE state IN (3, 4))", [])?;
+        // the end of the drain: nothing from the link under way, or INVITE_LIFETIME past its expiry
+        let ended: Vec<i64> = {
+            let mut st = tx.prepare(&format!("SELECT invite_id FROM invite WHERE kind = 2 AND state = 3 AND (expiry_min * 60000 + ?1 <= ?2 OR NOT {UNDER_WAY})"))?;
+            let it = st.query_map(params![ms_of(INVITE_LIFETIME) as i64, now_ms as i64], |r| r.get(0))?;
+            it.collect::<core::result::Result<_, _>>()?
+        };
+        for id in &ended {
+            tx.execute("DELETE FROM request WHERE invite_id = ?1", [id])?;
+            tx.execute("UPDATE invite SET state = 4 WHERE invite_id = ?1", [id])?;
+        }
         tx.execute("DELETE FROM invite_used WHERE used_ms + ?1 <= ?2", params![ms_of(INVITE_LIFETIME) as i64, now_ms as i64])?;
-        Ok(n + r)
+        Ok((n + r, ended.len()))
     })?;
+    let expired = expired + drained;
     let reusable: Vec<(i64, u32, i64)> = {
         let mut st = store.conn().prepare(
             "SELECT i.invite_id, p.prekey_id, p.created_s FROM invite i JOIN invite_prekey p ON p.invite_id = i.invite_id \
@@ -1922,24 +1948,32 @@ pub fn request_reply_tag(store: &Store, request_id: &[u8; 16]) -> Result<[u8; 8]
     Ok(body.reply_tag)
 }
 
-/// Invites whose tag the inviter listens on: open ones, and used single-use ones (their requester
-/// addresses the inviter by the invite tag until the contact is final; M3 §5.6).
-/// `(invite_id, invite_tag, lan_bundle_tag, expiry_min)`.
-pub type OpenInvite = (i64, [u8; 8], [u8; 8], u32);
+/// Invites whose tag the inviter listens on: open ones, used single-use ones (their requester
+/// addresses the inviter by the invite tag until the contact is final; M3 §5.6), and expired
+/// reusable links while something from them is under way (see [`invite_tick`]).
+/// `(invite_id, invite_tag, lan_bundle_tag, expiry_min)`: an expired link has no seed and no
+/// bundle left, so no LAN bundle tag (`None`).
+pub type OpenInvite = (i64, [u8; 8], Option<[u8; 8]>, u32);
 
-/// The open invites this device answers (see [`OpenInvite`]): a single-use link another own
+/// The invites this device listens for (see [`OpenInvite`]): a single-use link another own
 /// device made is left out (M5a §4.2), so this device neither listens for it nor publishes it.
 pub fn open_invites(store: &Store) -> Result<Vec<OpenInvite>> {
-    let ids: Vec<(i64, u32)> = {
+    let ids: Vec<(i64, Vec<u8>, u32, i64)> = {
         // not a single-use link another own device made: only its maker answers it (M5a §4.2)
-        let mut st = store.conn().prepare("SELECT invite_id, expiry_min FROM invite WHERE state IN (1, 2) AND (kind = 2 OR creator_device_id IS NULL)")?;
-        let it = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u32)))?;
+        let mut st = store.conn().prepare(&format!(
+            "SELECT invite_id, invite_tag, expiry_min, state FROM invite WHERE (state IN (1, 2) AND (kind = 2 OR creator_device_id IS NULL)) OR (state = 3 AND kind = 2 AND {UNDER_WAY})"
+        ))?;
+        let it = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get::<_, i64>(2)? as u32, r.get(3)?)))?;
         it.collect::<core::result::Result<_, _>>()?
     };
     let mut out = Vec::new();
-    for (id, exp) in ids {
-        let (t, _, l) = invite_tags(store, id)?;
-        out.push((id, t, l, exp));
+    for (id, tag, exp, state) in ids {
+        if state == 3 {
+            out.push((id, arr(&tag, "invite_tag")?, None, exp));
+        } else {
+            let (t, _, l) = invite_tags(store, id)?;
+            out.push((id, t, Some(l), exp));
+        }
     }
     Ok(out)
 }
