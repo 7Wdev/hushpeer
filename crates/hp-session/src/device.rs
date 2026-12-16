@@ -172,6 +172,9 @@ pub struct Device {
     pub blocked: BTreeSet<[u8; 32]>,
     /// Messages dropped because of the blocklist.
     pub dropped_blocked: u64,
+    /// Message rows whose content did not decode at the last `store::load`, loaded without
+    /// parents (z1; counted so that it is noticed). Not serialised.
+    pub unreadable_rows: u64,
     /// Row changes not yet taken by the driver (M1-review D9): the graph and `seen_envelope` are
     /// stored as rows, not in the `engine_state` blob. Not serialised.
     pub(crate) rows: Vec<RowChange>,
@@ -288,6 +291,7 @@ impl Device {
             decrypted: 0,
             blocked: BTreeSet::new(),
             dropped_blocked: 0,
+            unreadable_rows: 0,
             rows: Vec::new(),
             committed: Committed::default(),
         }

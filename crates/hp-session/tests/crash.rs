@@ -222,3 +222,40 @@ fn kill_and_restart_at_every_persist_point() {
     }
     println!("crash runs: {runs} (every {stride}. persist point, before and after commit)");
 }
+
+/// z1 (Stand-in, 2026-12-16; orch's ruling): one unreadable message row no longer costs the whole
+/// account. It loads without parents, with `sent_ms` from its column, and is counted.
+#[test]
+fn an_unreadable_message_row_loads_without_parents() {
+    let mut a = Node::new("A", 1, "z1");
+    let b = Node::new("B", 2, "z1");
+    let kb = known(&b.dev);
+    a.dev.known = vec![kb.clone()];
+    a.dev.setup(&kb, None, 0, &mut a.rng).unwrap();
+    let mut ids = Vec::new();
+    for t in 1..=3u64 {
+        let parents = a.dev.graphs.get(&[2; 32]).map(|g| g.parents_for_new()).unwrap_or_default();
+        let c = ContentObject { ctype: ctype::TEXT, sent_ms: t, parents, payload: format!("m{t}").into_bytes() };
+        let ev = a.dev.send_content(&[2; 32], &c, t, &mut a.rng).unwrap();
+        ids.extend(ev.iter().filter_map(|e| if let Event::Msg { id, .. } = e { Some(*id) } else { None }));
+    }
+    assert_eq!(ids.len(), 3);
+    a.commit(&[], 10);
+    // the second message's body becomes one that does not decode (as an empty edit did)
+    let bad = ContentObject { ctype: ctype::EDIT, sent_ms: 99, parents: vec![ids[0]], payload: ids[0].to_vec() }.encode().unwrap();
+    assert!(ContentObject::decode(&bad).is_err());
+    let n = a.store().conn().execute("UPDATE message SET body = ?1 WHERE message_id = ?2", hp_store::sql::params![&bad, &ids[1][..]]).unwrap();
+    assert_eq!(n, 1);
+    a.restart(std::slice::from_ref(&kb));
+    assert_eq!(a.dev.unreadable_rows, 1);
+    let g = a.dev.graphs.get(&[2; 32]).unwrap();
+    assert_eq!(g.nodes.len(), 3, "every row loaded");
+    let row = &g.nodes[&ids[1]];
+    assert!(row.parents.is_empty(), "the unreadable row has no parents");
+    assert_eq!(row.sent_ms, 2, "sent_ms from its column");
+    assert_eq!(row.content, bad);
+    assert_eq!(g.nodes[&ids[2]].parents, vec![ids[1]], "the others keep theirs");
+    // and the device still sends
+    let c = ContentObject { ctype: ctype::TEXT, sent_ms: 20, parents: g.parents_for_new(), payload: b"after".to_vec() };
+    a.dev.send_content(&[2; 32], &c, 20, &mut a.rng).unwrap();
+}

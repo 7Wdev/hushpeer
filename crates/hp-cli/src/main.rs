@@ -138,7 +138,9 @@ fn event(e: &Event) -> Value {
         Event::NetStage { stage } => json!({"ev": "NetStage", "stage": stage}),
         Event::ContributionChanged { level, reason } => json!({"ev": "ContributionChanged", "level": format!("{level:?}"), "reason": reason}),
         Event::Error { command, kind, detail } => json!({"ev": "Error", "command": command, "kind": format!("{kind:?}"), "detail": detail}),
-        Event::Stats { outbox, built, flow_sent, commits, busy_us, own_off_anchor } => json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent, "commits": commits, "busy_us": busy_us, "own_off_anchor": own_off_anchor}),
+        Event::Stats { outbox, built, flow_sent, commits, busy_us, own_off_anchor, unreadable_rows } => {
+            json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent, "commits": commits, "busy_us": busy_us, "own_off_anchor": own_off_anchor, "unreadable_rows": unreadable_rows})
+        }
         Event::Stopped => json!({"ev": "Stopped"}),
         other => json!({"ev": format!("{other:?}")}),
     }

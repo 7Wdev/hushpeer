@@ -553,3 +553,48 @@ fn z1_an_invalid_preview_sends_the_text_only() {
     a.wait(10, "A stored y", |e| matches!(e, Event::MessageChanged { item, .. } if item.text == "y").then_some(()));
     assert!(!a.log.iter().any(|e| matches!(e, Event::Error { command: Some(c), .. } if *c == id)), "the text went: no error");
 }
+
+/// z1 part 3: an account that already holds an unreadable own message (stored before part 1)
+/// opens again; the row is counted in `Stats`.
+#[test]
+fn z1_an_affected_account_opens_and_counts_the_row() {
+    use hp_wire::session::{ctype, ContentObject};
+    let seed = 71;
+    let (a, mut b, ca, _) = contacts(47951, 47952, seed);
+    a.tx.send(Command::SendText { conv: ca, text: "first".into(), reply_to: None, preview: None });
+    b.wait(60, "Bob receives first", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "first").then_some(()) } else { None });
+    a.tx.send(Command::Shutdown);
+    std::thread::sleep(Duration::from_secs(3));
+    // what an empty edit left before part 1: a stored own object that does not decode
+    {
+        let mut vault = InMemoryVault::new(&mut TestRng::seeded(seed));
+        let store = hp_store::Store::open(&a.dir, &mut vault, &mut NoAuth).unwrap();
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = store.conn().prepare("SELECT message_id, body FROM message").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        let (id, orig) = rows.iter().find_map(|(id, body)| ContentObject::decode(body).ok().filter(|o| o.ctype == ctype::TEXT && o.payload == b"first").map(|o| (id.clone(), o))).unwrap();
+        let bad = ContentObject { ctype: ctype::EDIT, sent_ms: orig.sent_ms, parents: orig.parents.clone(), payload: vec![0; 8] }.encode().unwrap();
+        assert!(ContentObject::decode(&bad).is_err());
+        assert_eq!(store.conn().execute("UPDATE message SET body = ?1 WHERE message_id = ?2", hp_store::sql::params![&bad, &id]).unwrap(), 1);
+    }
+    let mut cfg = Config::new(a.dir.clone());
+    cfg.discovery = false;
+    cfg.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    cfg.port = 47953;
+    cfg.lan = Some(Vec::new());
+    let plat = Platform {
+        vault: Box::new(InMemoryVault::new(&mut TestRng::seeded(seed))),
+        auth: Box::new(NoAuth),
+        power: Arc::new(SimulatedPower::full()),
+        lan_interfaces: Box::new(DefaultLanInterfaces),
+        clock: Arc::new(SystemClock),
+        rng: Box::new(hp_link::rng::OsRng),
+        net: Arc::new(hp_node::preview::OsNet),
+        internet: Arc::new(hp_node::ProductionNet),
+    };
+    let (tx, rx) = start(cfg, plat).unwrap();
+    let mut r = Node { tx, rx, log: Vec::new(), dir: std::env::temp_dir().join(format!("hp-node-z1-unused-{}", std::process::id())) };
+    r.wait(20, "the account opens", |e| matches!(e, Event::Started { has_account: true, .. }).then_some(()));
+    r.tx.send(Command::Stats);
+    let n = r.wait(10, "stats", |e| if let Event::Stats { unreadable_rows, .. } = e { Some(*unreadable_rows) } else { None });
+    assert_eq!(n, 1);
+    assert!(!r.log.iter().any(|e| matches!(e, Event::Error { .. })), "{:?}", r.log);
+}

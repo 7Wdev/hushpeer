@@ -692,6 +692,10 @@ impl Engine {
                 Device::new(account.account_id, account.device.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*keys.dik.expose_seed())), spk_id, spk)
             }
         };
+        if dev.unreadable_rows > 0 {
+            // z1: counted in `Stats`; the count only, never the content
+            trace(format_args!("{} message rows unreadable: loaded without parents", dev.unreadable_rows));
+        }
         // the previous signed prekey while it is in its grace (M1a §5.4)
         set_held_prekeys(&store, &mut dev);
         let aks = account::own_aks(&store, &account).map_err(|e| format!("aks: {e:?}"))?;
@@ -1839,7 +1843,7 @@ impl Engine {
             }
             Command::Stats => {
                 let outbox: i64 = live.store.conn().query_row("SELECT count(*) FROM outbox", [], |r| r.get(0)).unwrap_or(0);
-                let _ = self.ev.send(Event::Stats { outbox: outbox as u32, built: live.stats_built, flow_sent: live.stats_flow, commits: self.crash_n[0], busy_us: self.busy_us, own_off_anchor: live.own_off_anchor });
+                let _ = self.ev.send(Event::Stats { outbox: outbox as u32, built: live.stats_built, flow_sent: live.stats_flow, commits: self.crash_n[0], busy_us: self.busy_us, own_off_anchor: live.own_off_anchor, unreadable_rows: live.dev.unreadable_rows });
             }
             Command::LoadMessages { conv, limit } => {
                 let items = live.messages(&conv.0, limit);
