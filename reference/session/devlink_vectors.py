@@ -126,7 +126,9 @@ class Kat:
                 lines.append(f"{k} = text:{v}")
         self.recs.append("\n".join(lines))
 
-    def scenario(self, net, title, parties):
+    def scenario(self, net, title, parties, digest_plaintexts=False):
+        """digest_plaintexts: plaintexts above BIG are written as length and SHA3-256 too. Used only
+        by the scenarios whose history exceeds HISTORY_AHEAD_MAX, to keep the file small."""
         self.add(f"===== scenario {net.name}: {title}", scenario=net.name)
         for p in parties:
             for what, v in p.drawn:
@@ -140,7 +142,11 @@ class Kat:
         for p in parties:
             for t in p.trace:
                 _, direction, ctr, nonce, ad, plain, body = t
-                if len(body) > BIG:
+                if digest_plaintexts and len(plain) > BIG:
+                    self.add(f"{p.name} sealed, dir {direction:#04x} (plaintext and body as SHA3-256)", party=p.name,
+                             dir=direction, ctr=ctr, nonce=nonce, ad=ad, plaintext_len=len(plain),
+                             plaintext_sha3=prims.sha3_256(plain), body_len=len(body), body_sha3=prims.sha3_256(body))
+                elif len(body) > BIG:
                     self.add(f"{p.name} sealed, dir {direction:#04x} (body as SHA3-256)", party=p.name, dir=direction,
                              ctr=ctr, nonce=nonce, ad=ad, plaintext=plain, body_len=len(body),
                              body_sha3=prims.sha3_256(body))
@@ -388,6 +394,54 @@ def s_resume_while_link_up(kat):
                       "messages still arriving on the old link are ignored", [e, n])
 
 
+def _settle_E(net):
+    """Deliver to E everything N has sent so far (one direction, in order); E's replies queue behind."""
+    to_e = [q for q in net.queue if q[0] == "E"]
+    net.queue = [q for q in net.queue if q[0] != "E"]
+    for to, link, mt, body in to_e:
+        net.send("E", net.e.recv(link, mt, body, net.now))
+
+
+def s_post_publish_bad_message(kat, after_ack):
+    e, code = link_code_and_parties(660 + after_ack, history_records=history_records(2, 6000))
+    n = N(670 + after_ack, code, T0)
+    name = "post_publish_bad_message_" + ("after_ack" if after_ack else "before_ack")
+    net = Net(name, e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.deliver_history(6 if after_ack else 2)
+    _settle_E(net)
+    # N sends a sealed message that is out of order in the history phase (a JoinAnswer)
+    bad = bytes([D.I_JOIN_ANSWER, 1, 0]) + bytes(32)
+    net.send("N", [(n.link, D.SEALED, n.seal.seal(D.DIR_NE, bad, n.trace))])
+    net.queue.insert(0, net.queue.pop())                      # E sees it before N's later messages
+    net.run()                                                 # N gets E's in-flight window, then the Abort
+    net.advance(D.HISTORY_RESUME + 1)
+    assert e.published and e.resume is None and n.renamed and e.n_confirmed == after_ack
+    assert n.phase == "aborted"
+    kat.scenario(net, "after publishing, N sends an out-of-order sealed message: E aborts (BadRecord) and drops "
+                 "the resume entry; " + ("N had acknowledged, so it stays an own device" if after_ack else
+                 "N never acknowledged, so after HISTORY_RESUME E offers to remove it")
+                 + "; N, renamed, stays linked with the history incomplete", [e, n], digest_plaintexts=True)
+
+
+def s_n_abort_after_renamed(kat):
+    e, code = link_code_and_parties(680, history_records=history_records(2, 400))
+    n = N(681, code, T0)
+    net = Net("n_abort_after_renamed", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.deliver_history(6)                                    # N has acknowledged 500
+    _settle_E(net)
+    net.send("N", n.abort_now(D.CANCELLED, net.now))          # N's user cancels the history copy
+    net.queue.insert(0, net.queue.pop())
+    net.run()
+    net.advance(D.HISTORY_RESUME + 1)
+    assert n.renamed and n.phase == "aborted" and e.n_confirmed and e.resume is None
+    kat.scenario(net, "N aborts after renaming (its user cancels the history copy): N stays linked with the "
+                      "history incomplete; E keeps N (it had acknowledged)", [e, n])
+
+
 def main():
     kat = Kat()
     s_history_two_drops(kat)
@@ -406,6 +460,9 @@ def main():
     s_history_end_lost_no_history(kat)
     s_abort_after_stored(kat)
     s_resume_while_link_up(kat)
+    s_post_publish_bad_message(kat, True)
+    s_post_publish_bad_message(kat, False)
+    s_n_abort_after_renamed(kat)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         f.write("# M5a device-link vectors of the Python reference (docs/spec/M5a-devices-mailboxes.md §2, §7.2-§7.3).\n"

@@ -112,6 +112,18 @@ These are readings of `docs/spec/M5a-devices-mailboxes.md` §2 and §7.2–§7.3
 - **Q-M5a-8:** the draw order is free, and the unused code nonce is removed.
 - **Versions:** `DEVLINK_VERSION` = `0x02` in every message body, in the sealed AD, in `th_3'` and in every record. `LinkCode` stays `0x01`.
 - **Confirmed as read:** Q-M5a-1, -2, -3, -4 (-4b: a receiver accepts any cut of the padding), -5, -7, -10, -12, -13, -16, -17 and -18.
+- **After publishing (orch, 2026-12-16):** E decides on `Stored`: it publishes or aborts, never both, and never undoes a publish.
+  - If a bad message arrives after publishing, E still sends `Abort` (BadRecord/BadMac) and drops the resume entry at once (resume is for drops, not bad messages).
+  - E offers to remove N only if no `HistoryAck` (or normal-session message) came from N by the end of `HISTORY_RESUME`. The same rule now applies when a drop's window runs out.
+  - N's own `Abort` stays. Before renaming it deletes its directory; after renaming it stays linked and reports "history copy incomplete".
+
+## Q-M5a-28. How `HISTORY_AHEAD_MAX` is counted (a reading)
+
+§2.5: "E sends ahead at most 4 MiB past the last acknowledged record". The reference needed this so that an `Abort` can reach N in the middle of a copy.
+
+- **Reference does:** "past" counts the record encodings (`kind ‖ ver ‖ len ‖ body`) after the last acknowledged record. E sends a `HistoryRecords` message only if all of its records fit inside the window, and packs as in Q-M5a-5, from the resume point.
+- `HistoryEnd` is not counted, and is sent as soon as the last record is.
+- This changes no bytes in the vectors, only the interleaving of the two directions. It shows only in histories over 4 MiB: the `post_publish_*` scenarios.
 
 ## Q-M5a-27. Resume after the code is used: §2.2 contradicts §2.7 (a gap)
 

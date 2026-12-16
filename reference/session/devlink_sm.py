@@ -69,6 +69,9 @@ class E(Party):
         self.copy_history = copy_history
         self.full = full
         self.resume = None               # the resume entry: from Stored until the final ack
+        self.published = False
+        self.n_confirmed = False         # a HistoryAck (or, later, a normal-session message) came from N
+        self.removal_check_at = None     # orch ruling: offer removal only if N never confirmed
         self.trace = []
         self.key("commit", self.commit)
 
@@ -80,9 +83,16 @@ class E(Party):
         s["phase"] = "aborted"
         self.event(now, "abort", REASON_NAME[reason])
         self.code_live = False
+        self._after_publish_end(now, "E aborted")
+
+    def _after_publish_end(self, now, why):
+        """After publishing, E never undoes the publish: it drops the resume entry (resume is for
+        drops, not bad messages) and offers removal only if N never confirmed (orch ruling)."""
         if self.resume is not None:
             self.resume = None
-            self.event(now, "resume entry dropped (session aborted)")
+            self.event(now, "resume entry dropped", why)
+        if self.published and self.removal_check_at is None:
+            self.removal_check_at = now + HISTORY_RESUME
 
     def tick(self, now):
         out = []
@@ -97,10 +107,19 @@ class E(Party):
             self.event(now, "code expired")
         r = self.resume
         if r and not r["live"] and now - r["t_drop"] > HISTORY_RESUME:
-            self.event(now, "no final ack within HISTORY_RESUME: E offers its user to remove the device",
-                       f"records sent {r['next']}")
             self.resume = None
+            self.event(now, "no final ack within HISTORY_RESUME", f"records sent {r['next']}")
+            self._removal_verdict(now)
+        if self.removal_check_at is not None and now >= self.removal_check_at:
+            self.removal_check_at = None
+            self._removal_verdict(now)
         return out
+
+    def _removal_verdict(self, now):
+        if self.n_confirmed:
+            self.event(now, "N confirmed earlier: N stays an own device; history copy incomplete")
+        else:
+            self.event(now, "N never confirmed: E offers its user to remove the device (a revocation)")
 
     def link_dropped(self, link, now):
         s = self.session
@@ -161,8 +180,8 @@ class E(Party):
             return out                                   # no session on that link: drop
         if mt == ABORT:
             s["phase"] = "aborted"
-            self.resume = None
             self.event(now, "peer aborted", REASON_NAME[body[1]])
+            self._after_publish_end(now, "N aborted")
             return out
         try:
             if s["phase"] == "wait_accept":
@@ -239,22 +258,49 @@ class E(Party):
         return (s["link"], SEALED, s["seal"].seal(DIR_EN, u8(I_HISTORY_END) + u64(len(self.history_records)), self.trace))
 
     def _send_rest(self, s, now):
-        """Every record from the resume entry's `next`, then HistoryEnd (E's last message of every link)."""
-        out = []
+        """Every record from the resume entry's `next`, then HistoryEnd (E's last message of every link).
+        Flow control (§2.5): E sends at most HISTORY_AHEAD_MAX past the last acknowledged record.
+        READING (Q-M5a-28): "past" counts record encodings, and a message is sent only if all of its
+        records fit inside the window."""
         r = self.resume
+        if "prefix" not in r:
+            pre = [0]
+            for rec in self.history_records:
+                pre.append(pre[-1] + len(rec))
+            r["prefix"] = pre
+        r["acked"] = r["next"]
+        r["pending"] = []
+        o = r["next"]
         for p in records_messages(I_HISTORY, self.history_records[r["next"]:]):
+            k = int.from_bytes(p[1:3], "big")
+            r["pending"].append((p, k))
+            o += k
+        r["end_sent"] = False
+        s["phase"] = "history"
+        return self._pump(s)
+
+    def _pump(self, s):
+        out, r = [], self.resume
+        pre = r["prefix"]
+        while r["pending"]:
+            p, k = r["pending"][0]
+            if pre[r["next"] + k] - pre[r["acked"]] > HISTORY_AHEAD_MAX:
+                break
+            r["pending"].pop(0)
             out.append((s["link"], SEALED, s["seal"].seal(DIR_EN, p, self.trace)))
-        r["next"] = len(self.history_records)
-        out.append(self._history_end(s))
-        s["phase"] = "wait_final_ack"
+            r["next"] += k
+        if not r["pending"] and not r["end_sent"]:
+            out.append(self._history_end(s))
+            r["end_sent"] = True
+            s["phase"] = "wait_final_ack"
         return out
 
     def _sealed(self, s, plain, now):
         t = plain[0]
         if t == I_ABORT:
             s["phase"] = "aborted"
-            self.resume = None
             self.event(now, "peer aborted", REASON_NAME.get(plain[1], plain[1]))
+            self._after_publish_end(now, "N aborted")
             return []
         ph = s["phase"]
         if ph == "wait_join" and t == I_JOIN_ANSWER:
@@ -287,6 +333,7 @@ class E(Party):
                 self.event(now, "Stored received, but E's user cancels before publishing")
                 raise Abort(CANCELLED, "after Stored, before publishing")
             self.event(now, "commit point: manifest stored and published")
+            self.published = True
             self.resume = {"secret": s["resume_secret"], "seen": set(), "live": True, "next": 0,
                            "t_drop": None, "th_hs": s["th_hs"]}
             if not (self.copy_history and self.history_records):
@@ -296,11 +343,14 @@ class E(Party):
             upto = int.from_bytes(plain[1:9], "big")
             if upto > self.resume["next"]:
                 raise Abort(BAD_RECORD, "ack beyond sent")
+            self.n_confirmed = True
             if ph == "wait_final_ack" and upto == len(self.history_records):
                 s["phase"] = "done"
                 self.resume = None                                   # resume_secret wiped
                 self.event(now, "final ack: the link is done", str(upto))
-            return []
+                return []
+            self.resume["acked"] = max(self.resume["acked"], upto)
+            return self._pump(s)
         if ph == "resumed" and t == I_RESUME:
             upto = int.from_bytes(plain[1:9], "big")
             if upto > self.resume["next"]:
@@ -374,8 +424,9 @@ class N(Party):
         return [(link, HELLO, body)]
 
     def _delete_dir(self, now, why):
-        if not self.renamed and self.phase in ("wait_state", "wait_confirm_stored", "dropped_unconfirmed",
-                                               "wait_resume_offer"):
+        if self.renamed:
+            self.event(now, "N stays linked; history copy incomplete", why)
+        elif self.phase in ("wait_state", "wait_confirm_stored", "dropped_unconfirmed", "wait_resume_offer"):
             self.event(now, "temporary directory deleted; the link failed", why)
 
     def _abort(self, reason, now, out):
@@ -386,6 +437,13 @@ class N(Party):
         self._delete_dir(now, REASON_NAME[reason])
         self.phase = "aborted"
         self.event(now, "abort", REASON_NAME[reason])
+
+    def abort_now(self, reason, now):
+        """N's user cancels (or N fails) at any point."""
+        out = []
+        if self.phase not in ("aborted", "failed", "done"):
+            self._abort(reason, now, out)
+        return out
 
     def tick(self, now):
         out = []
