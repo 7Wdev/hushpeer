@@ -77,15 +77,38 @@ try:
     check("an inner message of the wrong size aborts", False)
 except D.Abort:
     check("an inner message of the wrong size aborts", True)
-for mt, body, name in ((D.HELLO, b"\x01" + bytes(100), "a Hello of the wrong size"),
-                       (D.CONFIRM, b"\x02" + bytes(32), "an unknown ver"),
-                       (0x09, b"\x01", "an unknown msg_type"),
-                       (D.ABORT, b"\x01\x0d", "an Abort reason 13")):
+for mt, body, name in ((D.HELLO, b"\x02" + bytes(100), "a Hello of the wrong size"),
+                       (D.CONFIRM, b"\x01" + bytes(32), "ver 0x01 (retired; DEVLINK_VERSION is 0x02)"),
+                       (D.CONFIRM, b"\x03" + bytes(32), "an unknown ver"),
+                       (0x09, b"\x02", "an unknown msg_type"),
+                       (D.ABORT, b"\x02\x0d", "an Abort reason 13")):
     try:
         D.check_body(mt, body)
         check(f"{name} is rejected", False)
     except D.Malformed:
         check(f"{name} is rejected", True)
+
+# abort reasons (ruling on Q-M5a-9): BadMac for a wrong counter or a message that does not open
+st_r = D.SealState(bytes(32), bytes([1]) * 32, bytes([2]) * 32)
+try:
+    st_r.open(D.DIR_EN, m1)
+except D.Abort as a:
+    check("a wrong counter aborts with BadMac", a.reason == D.BAD_MAC)
+st_t = D.SealState(bytes(32), bytes([1]) * 32, bytes([9]) * 32)
+try:
+    st_t.open(D.DIR_EN, m0)
+except D.Abort as a:
+    check("a message that does not open aborts with BadMac", a.reason == D.BAD_MAC)
+st_s = D.SealState(bytes(32), bytes([1]) * 32, bytes([2]) * 32)
+st_s.next_recv[D.DIR_EN] = 2
+try:
+    st_s.open(D.DIR_EN, bad_size)
+except D.Abort as a:
+    check("a wrongly sized inner message aborts with BadRecord", a.reason == D.BAD_RECORD)
+check("HistoryEnd is inner type 0x0B with 9 B of plaintext", D.I_HISTORY_END == 0x0B and D.INNER_LEN[0x0B] == 9)
+check("records carry ver 0x02", D.record(1, b"x")[1] == 0x02)
+check("the sealed AD starts with 0x02", D.ad(D.DIR_EN, 0, bytes(32))[0] == 0x02)
+check("LinkCode stays ver 0x01", good[0] == 0x01)
 
 # resume keys never repeat the original keys
 rs = prims.derive(D.L_RESUME, bytes([9]) * 32, 32)

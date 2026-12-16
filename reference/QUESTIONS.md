@@ -94,6 +94,25 @@ These are recorded so that the spec can close them.
 
 These are readings of `docs/spec/M5a-devices-mailboxes.md` §2 and §7.2–§7.3 that the Python reference (`reference/session/devlink*.py`) had to choose. Each one changes bytes in `reference/vectors/m5a-devlink.kat`, or the behaviour, if Rust reads it differently. The first two are gaps in the spec rather than readings.
 
+**Ruled by orch on 2026-12-16, and applied to the reference and the vectors** (the spec text is the Cloud helper's delta; see the M5a spec once it is merged):
+
+- **Q-M5a-27:** the reading stands. E answers `ResumeHello` while it holds a resume entry.
+- **Q-M5a-6:** new inner `HistoryEnd` (`0x0B`, `count (8)`).
+  - It is E's last message of every link; `count` is 0 without history.
+  - `count` is the position of the last record in E's order, so a re-sent record counts once.
+  - N answers with the final `HistoryAck { upto = count }`, then wipes `resume_secret`. E is done on that ack.
+  - A wrong `count` → BadRecord.
+- **Q-M5a-14:** replaced. E keeps the resume entry until the final ack, with or without history.
+  - N renames its directory only on `HistoryRecords`, `HistoryEnd` or `ResumeOffer`.
+  - A sealed `Abort`, or `HISTORY_RESUME` passing unconfirmed, deletes it.
+  - Any other sealed message after `Stored` → BadRecord (fail closed).
+- **New rule:** a valid `ResumeHello` ends any old session at once, even while its link is up.
+- **Q-M5a-9:** BadMac for a wrong counter or a sealed message that does not open; BadRecord for anything malformed, unknown or out of order; BadCommit for the wrong `pk_E`.
+- **Q-M5a-11:** N sends `added_at = 0`, and E refuses anything else with BadRecord.
+- **Q-M5a-8:** the draw order is free, and the unused code nonce is removed.
+- **Versions:** `DEVLINK_VERSION` = `0x02` in every message body, in the sealed AD, in `th_3'` and in every record. `LinkCode` stays `0x01`.
+- **Confirmed as read:** Q-M5a-1, -2, -3, -4 (-4b: a receiver accepts any cut of the padding), -5, -7, -10, -12, -13, -16, -17 and -18.
+
 ## Q-M5a-27. Resume after the code is used: §2.2 contradicts §2.7 (a gap)
 
 §2.2 says "E accepts device-link messages only while it has a live code. Otherwise the channel's messages are dropped without an answer." §2.1 says one code is good for one session. So after the commit point E has no live code, but §2.7's resume needs E to answer a `ResumeHello` on a new link.

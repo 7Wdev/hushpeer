@@ -2,8 +2,14 @@
 
 Both are driven explicitly: `recv(link, msg_type, body, now)` returns the messages to send as
 `(link, msg_type, body)` and records events in `self.events`; `tick(now)` applies the timeouts.
-All randomness comes from a prims.Drbg in a fixed order (READING, Q-M5a-8), and every drawn
+All randomness comes from a prims.Drbg; the draw order is free (spec, Q-M5a-8), and every drawn
 value is logged in `self.drawn` so vectors can list it as an input.
+
+Rules of the spec delta of 2026-12-16 (orch): `HistoryEnd { count }` closes every link and is
+answered by the final `HistoryAck`; N renames its directory only on `HistoryRecords`,
+`HistoryEnd` or `ResumeOffer`, and deletes it on an `Abort` or when `HISTORY_RESUME` passes
+unconfirmed; E keeps the resume entry until the final ack, with or without history; a valid
+`ResumeHello` ends any old session and replaces it; anything else after `Stored` is BadRecord.
 
 Content of the account state and of the history is synthetic: records of the right kinds,
 sizes and framing (§7.3) with fixed byte patterns, because their meaning is checked by
@@ -40,70 +46,76 @@ class Party:
 
 # ==========================================================================================
 class E(Party):
-    """The existing device. One live code; sessions per link; resume table after the commit."""
+    """The existing device: one live code, one session, and a resume entry after the commit."""
 
     def __init__(self, seed, now, hints, account_name=b"Alice", device_count=1, label_e=b"work laptop",
-                 state_records=None, history_records=None, copy_history=True, full=False):
+                 state_records=None, history_records=None, copy_history=True, full=False,
+                 abort_after_stored=False):
         super().__init__("E", seed)
+        self.abort_after_stored = abort_after_stored
         sk_seed = self.draw("sk_E seed (X-Wing secret key)", 32)
         self.xw = prims.XWingKey(sk_seed)
         self.pk_E = self.xw.pk
         self.commit = commit_of(self.pk_E)
-        self.expires_min = now // MIN + LINK_CODE_LIFETIME_MIN   # READING (Q-M5a-10): floor(now)
+        self.expires_min = now // MIN + LINK_CODE_LIFETIME_MIN   # Q-M5a-10
         self.code = encode_link_code(self.commit, self.expires_min, hints)
         self.code_live = True
         self.bad_hellos = 0
-        self.hello_times = {}            # link -> recent valid-or-not Hello times (rate limit)
-        self.session = None              # dict for the bound session
+        self.hello_times = {}
+        self.session = None
         self.account_name, self.device_count, self.label_e = account_name, device_count, label_e
         self.state_records = state_records or []
         self.history_records = history_records or []
         self.copy_history = copy_history
         self.full = full
-        self.resume = None               # resume entry after the commit point
+        self.resume = None               # the resume entry: from Stored until the final ack
         self.trace = []
         self.key("commit", self.commit)
 
-    # -- helpers --
     def _abort(self, s, reason, now, out):
-        """Send Abort (sealed if keys exist, else plain) and end the session."""
         if s.get("seal") is not None:
             out.append((s["link"], SEALED, s["seal"].seal(DIR_EN, u8(I_ABORT) + u8(reason), self.trace)))
         else:
             out.append((s["link"], ABORT, u8(VER) + u8(reason)))
         s["phase"] = "aborted"
         self.event(now, "abort", REASON_NAME[reason])
-        if s["phase_code_burn"]:
-            self.code_live = False
+        self.code_live = False
+        if self.resume is not None:
+            self.resume = None
+            self.event(now, "resume entry dropped (session aborted)")
 
     def tick(self, now):
         out = []
         s = self.session
-        if s and s["phase"] not in ("aborted", "done", "history", "stored"):
+        if s and s["phase"] in ("wait_accept", "wait_digits", "wait_join", "wait_offer", "wait_stored"):
             if not s["confirmed_both"] and now - s["t_hello"] > LINK_CONFIRM_TIMEOUT:
                 self._abort(s, TIMEOUT, now, out)
             elif s["confirmed_both"] and now - s["t_last"] > LINK_TRANSFER_IDLE:
                 self._abort(s, TIMEOUT, now, out)
-        if self.code_live and now // MIN >= self.expires_min:   # READING (Q-M5a-10)
+        if self.code_live and now // MIN >= self.expires_min:
             self.code_live = False
             self.event(now, "code expired")
-        if self.resume and now - self.resume["t_drop"] > HISTORY_RESUME and not self.resume["live"]:
-            self.event(now, "history copy ended (resume window over)", f"sent {self.resume['next']}")
+        r = self.resume
+        if r and not r["live"] and now - r["t_drop"] > HISTORY_RESUME:
+            self.event(now, "no final ack within HISTORY_RESUME: E offers its user to remove the device",
+                       f"records sent {r['next']}")
             self.resume = None
         return out
 
     def link_dropped(self, link, now):
         s = self.session
-        if s and s["link"] == link:
-            if s["phase"] in ("history",) and self.resume is not None:
-                self.resume["live"] = False
-                self.resume["t_drop"] = now
-                self.event(now, "link lost during history; resume possible")
-            elif s["phase"] not in ("aborted", "done"):
-                s["phase"] = "aborted"
-                self.event(now, "link lost before Stored: abort, nothing published")
+        if not s or s["link"] != link:
+            return
+        if self.resume is not None and s["phase"] in ("history", "wait_final_ack", "resumed"):
+            self.resume["live"] = False
+            self.resume["t_drop"] = now
+            s["phase"] = "dropped"
+            self.event(now, "link lost after Stored; resume possible")
+        elif s["phase"] not in ("aborted", "done"):
+            s["phase"] = "aborted"
+            self.code_live = False
+            self.event(now, "link lost before Stored: abort, nothing published")
 
-    # -- digits typed on E (§2.4) --
     def type_digits(self, digits, now, auth_ok=True):
         s, out = self.session, []
         if not s or s["phase"] != "wait_digits":
@@ -113,14 +125,11 @@ class E(Party):
             return out
         if ct_eq(digits.encode(), s["sas"].encode()):
             self.event(now, "digits accepted")
-            s["digits_ok"] = True
-            name = self.account_name
-            label = self.label_e
+            name, label = self.account_name, self.label_e
             plain = (u8(I_ACCOUNT_HELLO) + u8(len(name)) + name.ljust(64, b"\0") + u8(self.device_count)
                      + u8(len(label)) + label.ljust(32, b"\0"))
             out.append((s["link"], SEALED, s["seal"].seal(DIR_EN, plain, self.trace)))
-            s["phase"] = "wait_join"
-            s["t_last"] = now
+            s["phase"], s["t_last"] = "wait_join", now
         else:
             s["tries"] += 1
             self.event(now, "wrong digits", f"try {s['tries']} of {LINK_DIGIT_TRIES}")
@@ -128,24 +137,31 @@ class E(Party):
                 self._abort(s, WRONG_DIGITS, now, out)
         return out
 
-    # -- receive --
+    def abort_now(self, reason, now):
+        """E's user cancels (or E fails) at any point."""
+        out = []
+        if self.session and self.session["phase"] not in ("aborted", "done"):
+            self._abort(self.session, reason, now, out)
+        return out
+
     def recv(self, link, mt, body, now):
         out = []
+        s = self.session
         try:
             check_body(mt, body)
         except Malformed:
-            if self.session and self.session["link"] == link and self.session["phase"] != "aborted":
-                self._abort(self.session, BAD_RECORD, now, out)   # READING (Q-M5a-9)
+            if s and s["link"] == link and s["phase"] not in ("aborted", "done"):
+                self._abort(s, BAD_RECORD, now, out)
             return out
         if mt == RESUME_HELLO:
             return self._resume_hello(link, body, now)
-        s = self.session
         if mt == HELLO:
             return self._hello(link, body, now)
-        if not s or s["link"] != link or s["phase"] == "aborted":
+        if not s or s["link"] != link or s["phase"] in ("aborted", "done", "dropped"):
             return out                                   # no session on that link: drop
         if mt == ABORT:
             s["phase"] = "aborted"
+            self.resume = None
             self.event(now, "peer aborted", REASON_NAME[body[1]])
             return out
         try:
@@ -180,158 +196,147 @@ class E(Party):
             return out
         if self.session is not None:
             s = self.session
-            if s["link"] != link and s["phase"] not in ("aborted", "done", "stored", "history"):
-                # §2.3: a second valid Hello while the session is not finished
+            if s["link"] != link and s["phase"] in ("wait_accept", "wait_digits", "wait_join", "wait_offer", "wait_stored"):
                 self._abort(s, CODE_SEEN_TWICE, now, out)
                 out.append((link, ABORT, u8(VER) + u8(CODE_SEEN_TWICE)))
-                self.code_live = False
                 self.event(now, "code burned: another device knew the code")
             return out
-        # the first valid Hello binds the code
         nonce_E = self.draw("nonce_E", 16)
         eseed = self.draw("eseed for ct_1 = XWing.Encaps(pk_N)", 64)
         ct_1, ss_1 = prims.xw_encaps(pk_N, eseed)
         offer = u8(VER) + self.pk_E + ct_1 + nonce_E
-        s = {"link": link, "phase": "wait_accept", "t_hello": now, "t_last": now, "seal": None,
-             "msgs": [enc(HELLO, body), enc(OFFER, offer)], "ss_1": ss_1, "tries": 0,
-             "confirmed_both": False, "phase_code_burn": True, "digits_ok": False}
-        self.session = s
+        self.session = {"link": link, "phase": "wait_accept", "t_hello": now, "t_last": now, "seal": None,
+                        "msgs": [enc(HELLO, body), enc(OFFER, offer)], "ss_1": ss_1, "tries": 0,
+                        "confirmed_both": False}
         self.key("proof key = derive_key(hello, commit)", hello_key(self.commit))
         self.key("ss_1", ss_1)
         out.append((link, OFFER, offer))
         return out
 
     def _accept(self, s, body, now):
-        out = []
         ct_2, mac_N = body[1:1121], body[1121:1153]
         ss_2 = prims.xw_decaps(self.xw, ct_2)
-        th3p = prims.blake3(b"".join(s["msgs"]) + u8(ACCEPT) + body[:1121])     # READING (Q-M5a-2)
+        th3p = prims.blake3(b"".join(s["msgs"]) + u8(ACCEPT) + body[:1121])     # ... ‖ 0x03 ‖ ver ‖ ct_2
         prk = prims.derive(L_KEY, self.commit + th3p + s["ss_1"] + ss_2, 32)
         if not ct_eq(b3k(prims.derive(L_MAC_N, prk, 32), th3p), mac_N):
             raise Abort(BAD_MAC)
         s["msgs"].append(enc(ACCEPT, body))
         th4p = prims.blake3(b"".join(s["msgs"]))
-        mac_E = b3k(prims.derive(L_MAC_E, prk, 32), th4p)
-        confirm = u8(VER) + mac_E
+        confirm = u8(VER) + b3k(prims.derive(L_MAC_E, prk, 32), th4p)
         s["msgs"].append(enc(CONFIRM, confirm))
         th_hs = prims.blake3(b"".join(s["msgs"]))
         d = derive_after_confirm(prk, th_hs)
-        self.key("ss_2", ss_2)
-        self.key("th_3'", th3p)
-        self.key("prk", prk)
-        self.key("th_4'", th4p)
-        self.key("th_hs", th_hs)
-        for k in ("k_EN", "k_NE", "resume_secret"):
-            self.key(k, d[k])
-        self.key("sas (6 digits, ASCII)", d["sas"].encode())
+        for what, v in (("ss_2", ss_2), ("th_3'", th3p), ("prk", prk), ("th_4'", th4p), ("th_hs", th_hs),
+                        ("k_EN", d["k_EN"]), ("k_NE", d["k_NE"]), ("resume_secret", d["resume_secret"]),
+                        ("sas (6 digits, ASCII)", d["sas"].encode())):
+            self.key(what, v)
         s.update(sas=d["sas"], resume_secret=d["resume_secret"], th_hs=th_hs,
                  seal=SealState(d["k_EN"], d["k_NE"], th_hs), phase="wait_digits", t_last=now)
         del s["ss_1"]
-        out.append((s["link"], CONFIRM, confirm))
+        return [(s["link"], CONFIRM, confirm)]
+
+    def _history_end(self, s):
+        return (s["link"], SEALED, s["seal"].seal(DIR_EN, u8(I_HISTORY_END) + u64(len(self.history_records)), self.trace))
+
+    def _send_rest(self, s, now):
+        """Every record from the resume entry's `next`, then HistoryEnd (E's last message of every link)."""
+        out = []
+        r = self.resume
+        for p in records_messages(I_HISTORY, self.history_records[r["next"]:]):
+            out.append((s["link"], SEALED, s["seal"].seal(DIR_EN, p, self.trace)))
+        r["next"] = len(self.history_records)
+        out.append(self._history_end(s))
+        s["phase"] = "wait_final_ack"
         return out
 
     def _sealed(self, s, plain, now):
-        out = []
         t = plain[0]
         if t == I_ABORT:
             s["phase"] = "aborted"
+            self.resume = None
             self.event(now, "peer aborted", REASON_NAME.get(plain[1], plain[1]))
-            return out
-        if s["phase"] == "wait_join" and t == I_JOIN_ANSWER:
+            return []
+        ph = s["phase"]
+        if ph == "wait_join" and t == I_JOIN_ANSWER:
             if plain[1] == 0:
                 raise Abort(DECLINED, "N declined")
             s["confirmed_both"] = True
             self.event(now, "N accepted", plain[3:3 + plain[2]].decode())
             s["phase"] = "wait_offer"
-            return out
-        if s["phase"] == "wait_offer" and t == I_DEVICE_OFFER:
-            dev_id = plain[1:17]
-            if dev_id == bytes(16) or plain[1 + 3224 + 2:1 + 3224 + 18] != dev_id:
+            return []
+        if ph == "wait_offer" and t == I_DEVICE_OFFER:
+            entry = plain[1:3225]
+            dev_id = entry[:16]
+            if dev_id == bytes(16) or plain[3225 + 2:3225 + 18] != dev_id:
                 raise Abort(BAD_RECORD, "device_id")
+            if entry[3216:3224] != bytes(8):                       # ruling on Q-M5a-11
+                raise Abort(BAD_RECORD, "added_at not 0")
             if self.full:
                 raise Abort(TOO_MANY_DEVICES)
             self.event(now, "DeviceOffer accepted; manifest built, not published")
             stream, h = pad_state_stream(self.state_records)
             s["end_hash"] = h
-            for p in records_messages(I_STATE, stream):
-                out.append((s["link"], SEALED, s["seal"].seal(DIR_EN, p, self.trace)))
+            out = [(s["link"], SEALED, s["seal"].seal(DIR_EN, p, self.trace)) for p in records_messages(I_STATE, stream)]
             s["phase"] = "wait_stored"
             self.key("state End hash", h)
             return out
-        if s["phase"] == "wait_stored" and t == I_STORED:
+        if ph == "wait_stored" and t == I_STORED:
             if not ct_eq(plain[1:33], s["end_hash"]):
                 raise Abort(BAD_RECORD, "Stored hash")
+            if self.abort_after_stored:
+                self.event(now, "Stored received, but E's user cancels before publishing")
+                raise Abort(CANCELLED, "after Stored, before publishing")
             self.event(now, "commit point: manifest stored and published")
-            if self.copy_history and self.history_records:
-                s["phase"] = "history"
-                self.resume = {"secret": s["resume_secret"], "seen": set(), "live": True, "next": 0,
-                               "acked": 0, "t_drop": None, "th_hs": s["th_hs"]}
-                out += self._send_history(s, now)
-            else:
-                s["phase"] = "done"
-                self.event(now, "link complete (no history)")
-            return out
-        if s["phase"] == "history" and t == I_HISTORY_ACK:
+            self.resume = {"secret": s["resume_secret"], "seen": set(), "live": True, "next": 0,
+                           "t_drop": None, "th_hs": s["th_hs"]}
+            if not (self.copy_history and self.history_records):
+                self.history_records = []
+            return self._send_rest(s, now)
+        if ph in ("history", "wait_final_ack") and t == I_HISTORY_ACK:
             upto = int.from_bytes(plain[1:9], "big")
             if upto > self.resume["next"]:
                 raise Abort(BAD_RECORD, "ack beyond sent")
-            self.resume["acked"] = upto
-            if upto == len(self.history_records):
+            if ph == "wait_final_ack" and upto == len(self.history_records):
                 s["phase"] = "done"
-                self.event(now, "history copy complete", str(upto))
-                self.resume = None                          # both wipe resume_secret
-            return out
-        if s["phase"] == "resumed" and t == I_RESUME:
+                self.resume = None                                   # resume_secret wiped
+                self.event(now, "final ack: the link is done", str(upto))
+            return []
+        if ph == "resumed" and t == I_RESUME:
             upto = int.from_bytes(plain[1:9], "big")
             if upto > self.resume["next"]:
                 raise Abort(BAD_RECORD, "resume beyond sent")
             self.resume["next"] = upto
-            self.resume["acked"] = upto
-            s["phase"] = "history"
-            self.event(now, "resumed history", f"from record {upto + 1}")
-            out += self._send_history(s, now)
-            return out
-        if t == I_HISTORY_SEEK:
-            return out                                      # accepted; order of this reference unchanged
-        raise Abort(BAD_RECORD, f"inner type {t} in phase {s['phase']}")
-
-    def _send_history(self, s, now):
-        """Send the rest of the history, at most HISTORY_AHEAD_MAX past the last acknowledgement."""
-        out = []
-        r = self.resume
-        rest = self.history_records[r["next"]:]
-        for p in records_messages(I_HISTORY, rest):
-            out.append((s["link"], SEALED, s["seal"].seal(DIR_EN, p, self.trace)))
-        r["next"] = len(self.history_records)
-        return out
+            self.event(now, "resumed", f"from record {upto + 1}")
+            return self._send_rest(s, now)
+        if t == I_HISTORY_SEEK and ph in ("history", "wait_final_ack"):
+            return []                                              # accepted; this reference keeps its order
+        raise Abort(BAD_RECORD, f"inner type {t} in phase {ph}")
 
     def _resume_hello(self, link, body, now):
-        out = []
         r = self.resume
-        if r is None or r["live"]:
-            return out                                       # nothing to resume: no answer
-        if now - r["t_drop"] > HISTORY_RESUME:
-            return out
+        if r is None:
+            return []                                              # no resume entry: no answer
+        if not r["live"] and now - r["t_drop"] > HISTORY_RESUME:
+            return []
         nonce_n2, rid = body[1:17], body[17:33]
         if not ct_eq(resume_id(r["secret"], nonce_n2), rid):
-            return out
+            return []
         if nonce_n2 in r["seen"]:
             self.event(now, "replayed ResumeHello: no answer")
-            return out
+            return []
         r["seen"].add(nonce_n2)
+        s = self.session
+        if r["live"]:
+            self.event(now, "valid ResumeHello while the old link is up: the old session ends", s["link"])
         nonce_e2 = self.draw("nonce_E' (resume)", 16)
         offer = u8(VER) + nonce_e2
         k_en, k_ne, prk2 = resume_keys(r["secret"], nonce_n2, nonce_e2)
         th_r = th_resume(r["th_hs"], body, offer)
-        self.key("resume prk'", prk2)
-        self.key("resume k_EN'", k_en)
-        self.key("resume k_NE'", k_ne)
-        self.key("th_r", th_r)
-        s = self.session
+        for what, v in (("resume prk'", prk2), ("resume k_EN'", k_en), ("resume k_NE'", k_ne), ("th_r", th_r)):
+            self.key(what, v)
         s.update(link=link, seal=SealState(k_en, k_ne, th_r), phase="resumed", t_last=now)
         r["live"] = True
-        out.append((link, RESUME_OFFER, offer))
-        return out
+        return [(link, RESUME_OFFER, offer)]
 
 
 # ==========================================================================================
@@ -342,17 +347,20 @@ class N(Party):
                  tamper_accept=False):
         super().__init__("N", seed)
         self.commit, self.expires_min, self.hints = parse_link_code_text(code_text)
+        self.key("commit (from the code)", self.commit)
         self.label_n, self.accept_join, self.txn = label_n, accept, history_txn
         self.tamper_accept = tamper_accept
         self.phase = "start"
         self.trace = []
         self.state_recs = []
-        self.history_stored = 0
-        self.history_pending = 0
-        self.history_total_known = None   # READING (Q-M5a-6): set by the scenario
+        self.received = 0                # history records received, by position in E's order
+        self.stored = 0                  # records in acknowledged transactions
+        self.renamed = False             # the directory is in place
         self.resume_secret = None
         self.shown_sas = None
         self.t_hello = None
+        self.seal = None
+        self.link = None
 
     def hello(self, link, now):
         sk_seed = self.draw("sk_N seed (X-Wing secret key)", 32)
@@ -365,11 +373,17 @@ class N(Party):
         self.key("proof", proof)
         return [(link, HELLO, body)]
 
+    def _delete_dir(self, now, why):
+        if not self.renamed and self.phase in ("wait_state", "wait_confirm_stored", "dropped_unconfirmed",
+                                               "wait_resume_offer"):
+            self.event(now, "temporary directory deleted; the link failed", why)
+
     def _abort(self, reason, now, out):
-        if getattr(self, "seal", None) is not None:
+        if self.seal is not None:
             out.append((self.link, SEALED, self.seal.seal(DIR_NE, u8(I_ABORT) + u8(reason), self.trace)))
         else:
             out.append((self.link, ABORT, u8(VER) + u8(reason)))
+        self._delete_dir(now, REASON_NAME[reason])
         self.phase = "aborted"
         self.event(now, "abort", REASON_NAME[reason])
 
@@ -378,21 +392,43 @@ class N(Party):
         if self.phase == "wait_offer" and now - self.t_hello > LINK_OFFER_TIMEOUT:
             self.phase = "failed"
             self.event(now, "CodeExpired (no Offer within LINK_OFFER_TIMEOUT)")
-        elif self.phase in ("wait_confirm", "shown_sas", "wait_user") and now - self.t_hello > LINK_CONFIRM_TIMEOUT:
+        elif self.phase in ("wait_confirm", "shown_sas") and now - self.t_hello > LINK_CONFIRM_TIMEOUT:
             self._abort(TIMEOUT, now, out)
-        elif self.phase in ("wait_state", "wait_history") and now - self.t_last > LINK_TRANSFER_IDLE:
-            if self.phase == "wait_state":
-                self._abort(TIMEOUT, now, out)
+        elif self.phase == "wait_state" and now - self.t_last > LINK_TRANSFER_IDLE:
+            self._abort(TIMEOUT, now, out)
+        elif self.phase in ("dropped", "dropped_unconfirmed", "wait_resume_offer") and now - self.t_drop > HISTORY_RESUME:
+            if self.renamed:
+                self.event(now, "resume window over: the copy ends", f"{self.stored} records stored")
+                self.phase = "done"
+            else:
+                self._delete_dir(now, "HISTORY_RESUME passed with Stored unconfirmed")
+                self.phase = "failed"
+            self.resume_secret = None
         return out
+
+    def link_dropped(self, now):
+        self.received = self.stored          # records outside an acknowledged transaction are lost
+        if self.phase in ("wait_history", "wait_confirm_stored", "wait_resume_offer"):
+            self.phase = "dropped" if self.renamed else "dropped_unconfirmed"
+            self.t_drop = now
+            self.event(now, "link lost after Stored" + ("" if self.renamed else " (Stored not yet confirmed)"))
+        elif self.phase not in ("done", "aborted", "failed"):
+            self.phase = "aborted"
+            self.event(now, "link lost before Stored: temporary directory deleted")
 
     def recv(self, link, mt, body, now):
         out = []
+        if link != self.link:
+            return out                       # an old link after a resume: ignored
+        if self.phase in ("aborted", "failed", "done"):
+            return out
         try:
             check_body(mt, body)
         except Malformed:
             self._abort(BAD_RECORD, now, out)
             return out
         if mt == ABORT:
+            self._delete_dir(now, "plain Abort")
             self.phase = "aborted"
             self.event(now, "peer aborted", REASON_NAME[body[1]])
             return out
@@ -403,7 +439,7 @@ class N(Party):
                 return self._confirm(body, now)
             if self.phase == "wait_resume_offer" and mt == RESUME_OFFER:
                 return self._resume_offer(body, now)
-            if mt == SEALED and getattr(self, "seal", None) is not None:
+            if mt == SEALED and self.seal is not None and self.phase not in ("wait_resume_offer",):
                 plain = self.seal.open(DIR_EN, body)
                 self.t_last = now
                 return self._sealed(plain, now)
@@ -413,9 +449,9 @@ class N(Party):
             return out
 
     def _offer(self, body, now):
-        out = []
-        pk_E, ct_1, nonce_E = body[1:1217], body[1217:2337], body[2337:2353]
+        pk_E, ct_1 = body[1:1217], body[1217:2337]
         if not ct_eq(commit_of(pk_E), self.commit):
+            self.key("commit of the received pk_E (does not match)", commit_of(pk_E))
             raise Abort(BAD_COMMIT)
         self.msgs.append(enc(OFFER, body))
         ss_1 = prims.xw_decaps(self.xw, ct_1)
@@ -440,16 +476,21 @@ class N(Party):
         d = derive_after_confirm(self.prk, th_hs)
         del self.prk
         self.seal = SealState(d["k_EN"], d["k_NE"], th_hs)
-        self.th_hs, self.resume_secret = th_hs, d["resume_secret"]
-        self.shown_sas = d["sas"]
+        self.th_hs, self.resume_secret, self.shown_sas = th_hs, d["resume_secret"], d["sas"]
         self.phase = "shown_sas"
         self.event(now, "N shows digits", d["sas"])
         return []
+
+    def _confirm_stored(self, now, by):
+        if not self.renamed:
+            self.renamed = True
+            self.event(now, "Stored confirmed: directory renamed into place", by)
 
     def _sealed(self, plain, now):
         out = []
         t = plain[0]
         if t == I_ABORT:
+            self._delete_dir(now, "sealed Abort")
             self.phase = "aborted"
             self.event(now, "peer aborted", REASON_NAME.get(plain[1], plain[1]))
             return out
@@ -464,7 +505,7 @@ class N(Party):
                 return out
             ans = u8(I_JOIN_ANSWER) + u8(1) + u8(len(self.label_n)) + self.label_n.ljust(32, b"\0")
             dev_id = pattern(0x0D, 16)
-            entry = dev_id + pattern(0x1D, 1984) + pattern(0x2D, 1216) + u64(0)   # READING (Q-M5a-11)
+            entry = dev_id + pattern(0x1D, 1984) + pattern(0x2D, 1216) + u64(0)    # added_at = 0
             prekey = bytes([0x02, 0x01]) + dev_id + pattern(0x3D, 6860 - 18)
             out.append((self.link, SEALED, self.seal.seal(DIR_NE, ans, self.trace)))
             out.append((self.link, SEALED, self.seal.seal(DIR_NE, u8(I_DEVICE_OFFER) + entry + prekey, self.trace)))
@@ -480,49 +521,42 @@ class N(Party):
                         raise Abort(BAD_RECORD, "End count or hash")
                     if sum(len(x) for x in self.state_recs) % DEVLINK_STATE_PAD_STEP:
                         raise Abort(BAD_RECORD, "stream not a multiple of 64 KiB")
-                    self.event(now, "state stored", f"{len(self.state_recs)} records")
+                    self.event(now, "state written to the temporary directory", f"{len(self.state_recs)} records")
                     out.append((self.link, SEALED, self.seal.seal(DIR_NE, u8(I_STORED) + h, self.trace)))
-                    self.phase = "wait_history"
+                    self.phase = "wait_confirm_stored"
             return out
-        if self.phase == "wait_history" and t == I_HISTORY:
-            recs = parse_records(plain)
-            for _ in recs:
-                self.history_pending += 1
-                if self.history_pending == self.txn or (
-                        self.history_total_known == self.history_stored + self.history_pending):
-                    self.history_stored += self.history_pending
-                    self.history_pending = 0
-                    out.append((self.link, SEALED, self.seal.seal(DIR_NE, u8(I_HISTORY_ACK) + u64(self.history_stored), self.trace)))
-            if self.history_total_known == self.history_stored:
-                self.event(now, "history complete", str(self.history_stored))
-                self.phase = "done"
-                self.resume_secret = None
+        if self.phase in ("wait_confirm_stored", "wait_history") and t == I_HISTORY:
+            self._confirm_stored(now, "HistoryRecords")
+            self.phase = "wait_history"
+            for _ in parse_records(plain):
+                self.received += 1
+                if self.received - self.stored == self.txn:
+                    self.stored = self.received
+                    out.append((self.link, SEALED, self.seal.seal(DIR_NE, u8(I_HISTORY_ACK) + u64(self.stored), self.trace)))
+            return out
+        if self.phase in ("wait_confirm_stored", "wait_history") and t == I_HISTORY_END:
+            self._confirm_stored(now, "HistoryEnd")
+            count = int.from_bytes(plain[1:9], "big")
+            if count != self.received:
+                raise Abort(BAD_RECORD, f"HistoryEnd count {count} but {self.received} records")
+            self.stored = self.received
+            out.append((self.link, SEALED, self.seal.seal(DIR_NE, u8(I_HISTORY_ACK) + u64(count), self.trace)))
+            self.resume_secret = None
+            self.phase = "done"
+            self.event(now, "history complete; final ack sent; resume_secret wiped", str(count))
             return out
         raise Abort(BAD_RECORD, f"inner type {t} in phase {self.phase}")
 
-    # -- resume (§2.7) --
-    def link_dropped(self, now):
-        self.history_pending = 0           # records not in an acknowledged transaction are lost
-        if self.phase == "wait_history":
-            self.phase = "dropped"
-            self.t_drop = now
-            self.event(now, "link lost during history")
-        elif self.phase not in ("done", "aborted"):
-            self.phase = "aborted"
-            self.event(now, "link lost before Stored: temporary directory deleted")
-
     def resume_hello(self, link, now):
-        if self.phase != "dropped":
+        if self.phase not in ("dropped", "dropped_unconfirmed"):
             return []
         if now - self.t_drop > HISTORY_RESUME:
-            self.phase = "done"
-            self.resume_secret = None
-            self.event(now, "resume window over: the copy ends", f"{self.history_stored} records stored")
-            return []
+            return self.tick(now)
         nonce_n2 = self.draw("nonce_N' (resume)", 16)
         rid = resume_id(self.resume_secret, nonce_n2)
         body = u8(VER) + nonce_n2 + rid
-        self.link, self.phase, self.last_resume_hello = link, "wait_resume_offer", body
+        self.link, self.last_resume_hello = link, body
+        self.phase = "wait_resume_offer"
         self.key("resume_id", rid)
         return [(link, RESUME_HELLO, body)]
 
@@ -531,6 +565,7 @@ class N(Party):
         k_en, k_ne, _ = resume_keys(self.resume_secret, nonce_n2, body[1:17])
         th_r = th_resume(self.th_hs, self.last_resume_hello, body)
         self.seal = SealState(k_en, k_ne, th_r)
-        self.phase = "wait_history"         # a resumed N shows no digits
-        self.event(now, "resumed (no digits shown)", f"upto {self.history_stored}")
-        return [(self.link, SEALED, self.seal.seal(DIR_NE, u8(I_RESUME) + u64(self.history_stored), self.trace))]
+        self._confirm_stored(now, "ResumeOffer")
+        self.phase = "wait_history"          # a resumed N shows no digits
+        self.event(now, "resumed (no digits shown)", f"upto {self.stored}")
+        return [(self.link, SEALED, self.seal.seal(DIR_NE, u8(I_RESUME) + u64(self.stored), self.trace))]

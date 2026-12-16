@@ -94,7 +94,7 @@ class Net:
         got = 0
         while self.queue and got < k:
             to, link, mt, body = self.queue[0]
-            if to == "N" and mt == D.SEALED and self.n.phase == "wait_history":
+            if to == "N" and mt == D.SEALED and self.n.phase in ("wait_history", "wait_confirm_stored"):
                 got += 1
             self.step()
 
@@ -168,20 +168,19 @@ def handshake(net, e, n, link="L1"):
 def s_history_two_drops(kat):
     e, code = link_code_and_parties(501, history_records=history_records())
     n = N(502, code, T0)
-    n.history_total_known = len(e.history_records)            # READING (Q-M5a-6)
     net = Net("history_two_drops", e, n)
     handshake(net, e, n)
     net.advance(5_000)
     net.send("E", e.type_digits(n.shown_sas, net.now))
     net.deliver_history(6)                                    # about 690 records: N has acknowledged 500
     net.drop("L1")                                            # drop 1 during history
-    up1 = n.history_stored
+    up1 = n.stored
     net.advance(60_000)
     net.send("N", n.resume_hello("L2", net.now))
     first_resume_hello = net.log[-1]
     net.deliver_history(5)                                    # N reaches 1 000 acknowledged
     net.drop("L2")                                            # drop 2 during history
-    up2 = n.history_stored
+    up2 = n.stored
     net.advance(30_000)
     net.inject("X", "L3", D.RESUME_HELLO, first_resume_hello[3], "E")   # replay of the first ResumeHello
     net.run()
@@ -299,11 +298,10 @@ def s_timeouts(kat):
     # (c) the link drops during history and N comes back after HISTORY_RESUME: no resume
     e, code = link_code_and_parties(594, history_records=history_records(1, 40))
     n = N(595, code, T0)
-    n.history_total_known = len(e.history_records)
     net = Net("timeout_resume", e, n)
     handshake(net, e, n)
     net.send("E", e.type_digits(n.shown_sas, net.now))
-    while e.session["phase"] != "history":                    # up to the commit point
+    while e.session["phase"] != "wait_final_ack":             # up to the commit point
         net.step()
     net.drop("L1")                                            # before any history reaches N
     net.advance(D.HISTORY_RESUME + 1)
@@ -325,6 +323,71 @@ def s_drop_before_stored(kat):
     kat.scenario(net, "the link drops during the state transfer: abort, nothing published, no resume", [e, n])
 
 
+def _to_stored(net, e, n):
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    while n.phase != "wait_confirm_stored":                   # N has sent Stored
+        net.step()
+
+
+def s_stored_lost(kat, with_history):
+    e, code = link_code_and_parties(610 + with_history, history_records=history_records(1, 30),
+                                    copy_history=with_history)
+    n = N(620 + with_history, code, T0)
+    net = Net("stored_lost_" + ("with_history" if with_history else "no_history"), e, n)
+    _to_stored(net, e, n)
+    net.drop("L1")                                            # Stored never reaches E
+    net.advance(20_000)
+    net.send("N", n.resume_hello("L2", net.now))              # E holds no resume entry: no answer
+    net.run()
+    net.advance(D.HISTORY_RESUME)
+    assert n.phase == "failed" and not n.renamed and e.session["phase"] == "aborted"
+    kat.scenario(net, "Stored is lost" + (" (history on)" if with_history else " (history off)")
+                 + ": E never commits; N's ResumeHello gets no answer; after HISTORY_RESUME N deletes its "
+                   "directory", [e, n])
+
+
+def s_history_end_lost_no_history(kat):
+    e, code = link_code_and_parties(630, copy_history=False)
+    n = N(631, code, T0)
+    net = Net("history_end_lost_no_history", e, n)
+    _to_stored(net, e, n)
+    net.step()                                                # E gets Stored and sends HistoryEnd { 0 }
+    net.drop("L1")                                            # ... which is lost
+    net.advance(15_000)
+    net.send("N", n.resume_hello("L2", net.now))
+    net.run()
+    assert n.phase == "done" and n.renamed and e.session["phase"] == "done"
+    kat.scenario(net, "history off, HistoryEnd { 0 } lost: the resume confirms Stored (ResumeOffer), "
+                      "Resume { 0 }, HistoryEnd { 0 } again, final HistoryAck { 0 }", [e, n])
+
+
+def s_abort_after_stored(kat):
+    e, code = link_code_and_parties(640, history_records=history_records(1, 30), abort_after_stored=True)
+    n = N(641, code, T0)
+    net = Net("abort_after_stored", e, n)
+    _to_stored(net, e, n)
+    net.run()
+    assert n.phase == "aborted" and not n.renamed
+    kat.scenario(net, "E aborts after Stored (sealed Cancelled): N deletes its directory; no linked N", [e, n])
+
+
+def s_resume_while_link_up(kat):
+    e, code = link_code_and_parties(650, history_records=history_records(2, 300))
+    n = N(651, code, T0)
+    net = Net("resume_hello_while_link_up", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.deliver_history(3)
+    n.link_dropped(net.now)                                   # N thinks L1 is dead; E still has it up
+    net.advance(2_000)
+    net.send("N", n.resume_hello("L2", net.now))
+    net.run()                                                 # E's in-flight L1 messages reach N and are ignored
+    assert n.phase == "done" and e.session["phase"] == "done" and e.session["link"] == "L2"
+    kat.scenario(net, "a valid ResumeHello on a new link while the old one is up: the old session ends at once; "
+                      "messages still arriving on the old link are ignored", [e, n])
+
+
 def main():
     kat = Kat()
     s_history_two_drops(kat)
@@ -338,6 +401,11 @@ def main():
     s_too_many(kat)
     s_timeouts(kat)
     s_drop_before_stored(kat)
+    s_stored_lost(kat, True)
+    s_stored_lost(kat, False)
+    s_history_end_lost_no_history(kat)
+    s_abort_after_stored(kat)
+    s_resume_while_link_up(kat)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         f.write("# M5a device-link vectors of the Python reference (docs/spec/M5a-devices-mailboxes.md §2, §7.2-§7.3).\n"

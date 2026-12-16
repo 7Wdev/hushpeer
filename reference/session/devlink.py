@@ -55,9 +55,9 @@ HELLO, OFFER, ACCEPT, CONFIRM, ABORT, SEALED, RESUME_HELLO, RESUME_OFFER = range
 BODY_LEN = {HELLO: 1265, OFFER: 2353, ACCEPT: 1153, CONFIRM: 33, ABORT: 2, RESUME_HELLO: 33, RESUME_OFFER: 17}
 # inner types (§7.2)
 I_ACCOUNT_HELLO, I_JOIN_ANSWER, I_DEVICE_OFFER, I_STATE, I_STORED, I_HISTORY, I_HISTORY_ACK, \
-    I_RESUME, I_ABORT, I_HISTORY_SEEK = range(1, 11)
+    I_RESUME, I_ABORT, I_HISTORY_SEEK, I_HISTORY_END = range(1, 12)
 INNER_LEN = {I_ACCOUNT_HELLO: 100, I_JOIN_ANSWER: 35, I_DEVICE_OFFER: 10085, I_STORED: 33,
-             I_HISTORY_ACK: 9, I_RESUME: 9, I_ABORT: 2, I_HISTORY_SEEK: 17}
+             I_HISTORY_ACK: 9, I_RESUME: 9, I_ABORT: 2, I_HISTORY_SEEK: 17, I_HISTORY_END: 9}
 # abort reasons (§7.2)
 DECLINED, WRONG_DIGITS, AUTH_REFUSED, TIMEOUT, TOO_MANY_DEVICES, BAD_ACCOUNT, BAD_RECORD, \
     CODE_SEEN_TWICE, BAD_COMMIT, BAD_MAC, CANCELLED, INTERNAL = range(1, 13)
@@ -66,7 +66,8 @@ REASON_NAME = {1: "Declined", 2: "WrongDigits", 3: "AuthRefused", 4: "Timeout", 
                11: "Cancelled", 12: "Internal"}
 
 DIR_EN, DIR_NE = 0x01, 0x02
-VER = 0x01
+VER = 0x02           # DEVLINK_VERSION (spec delta 2026-12-16): message bodies, sealed AD, th_3', records
+LINKCODE_VER = 0x01  # LinkCode keeps 0x01
 
 
 class Abort(Exception):
@@ -112,7 +113,7 @@ def commit_of(pk_e):
 
 def encode_link_code(commit, expires_min, hints):
     """hints: list of (family 4|6, address bytes, port)."""
-    out = u8(VER) + commit + u32(expires_min) + u8(len(hints))
+    out = u8(LINKCODE_VER) + commit + u32(expires_min) + u8(len(hints))
     for fam, addr, port in hints:
         out += u8(fam) + addr + u16(port)
     return out
@@ -136,7 +137,7 @@ def parse_link_code_text(text):
 
 
 def parse_link_code(raw):
-    if len(raw) < 38 or raw[0] != VER:
+    if len(raw) < 38 or raw[0] != LINKCODE_VER:
         raise Malformed("ver or length")
     commit, expires_min, count = raw[1:33], int.from_bytes(raw[33:37], "big"), raw[37]
     if not 1 <= count <= 4:
@@ -229,11 +230,11 @@ class SealState:
         check_body(SEALED, body)
         ctr = int.from_bytes(body[1:9], "big")
         if ctr != self.next_recv[direction]:
-            raise Abort(BAD_RECORD, "counter not the next one")   # READING (Q-M5a-9): reason code
+            raise Abort(BAD_MAC, "counter not the next one")      # ruling on Q-M5a-9
         try:
             plain = prims.aead_open(self.k[direction], nonce(direction, ctr), ad(direction, ctr, self.th), body[13:])
         except prims.AeadFail:
-            raise Abort(BAD_RECORD, "sealed message does not open")  # READING (Q-M5a-9)
+            raise Abort(BAD_MAC, "sealed message does not open")  # ruling on Q-M5a-9
         self.next_recv[direction] += 1
         if len(plain) < 1:
             raise Abort(BAD_RECORD, "empty plaintext")
