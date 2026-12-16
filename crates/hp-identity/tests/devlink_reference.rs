@@ -6,18 +6,20 @@
 //!
 //! What the vectors cannot check, because the reference's record bodies are synthetic: the bodies
 //! of state and history records. What the driver owns (timeouts, the `Hello` rate, the resume
-//! window) is taken from the scenario, not checked here.
+//! window, N's directory, keeping a resume entry only once `Stored` is accepted) is taken from the
+//! scenario, not checked here.
 
 use core::convert::Infallible;
 use std::collections::{HashMap, VecDeque};
 
-use hp_crypto::{keyed_hash, sha3_256, SecretBytes};
+use hp_crypto::sha3_256;
 use hp_identity::devlink::*;
 use hp_identity::devstate::{pack, pad_bodies};
 use hp_identity::IdentityError;
-use hp_wire::consts::{DEVLINK_RECORD_HEADER_LEN, DEVLINK_STATE_PAD_STEP, LINK_CODE_LIFETIME};
-use hp_wire::devlink::{inner_type, msg_type, sealed_ad, sealed_nonce, state_kind, AbortReason, Dir, LinkCode, LinkHint, SealedInner};
+use hp_wire::consts::{DEVLINK_RECORD_HEADER_LEN, DEVLINK_SEALED_PLAIN_MAX, DEVLINK_STATE_PAD_STEP, LINK_CODE_LIFETIME};
+use hp_wire::devlink::{history_kind, inner_type, msg_type, sealed_ad, sealed_nonce, state_kind, AbortReason, Dir, LinkCode, LinkHint, Record, SealedInner};
 use rand_core::{TryCryptoRng, TryRng};
+use zeroize::Zeroizing;
 
 /// The reference's start time, in seconds.
 const T0: u64 = 1_766_000_000;
@@ -29,7 +31,7 @@ fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
-/// A message or a sealed body: whole, or its length and SHA3-256.
+/// A message, a sealed body or a plaintext: whole, or its length and SHA3-256.
 enum Want {
     Bytes(Vec<u8>),
     Hash(usize, Vec<u8>),
@@ -59,8 +61,60 @@ struct Sealed {
     ctr: u64,
     nonce: Vec<u8>,
     ad: Vec<u8>,
-    plain: Vec<u8>,
+    plain: Want,
     body: Want,
+}
+
+impl Sealed {
+    /// The plaintext. A hashed one is looked up among `known`.
+    fn plain<'a>(&'a self, known: &'a Known) -> &'a [u8] {
+        match &self.plain {
+            Want::Bytes(b) => b,
+            Want::Hash(len, h) => {
+                let p = known.get(h).expect("a hashed plaintext that is neither elsewhere in the file nor in the history");
+                assert_eq!(p.len(), *len);
+                p
+            }
+        }
+    }
+}
+
+/// Plaintexts by SHA3-256.
+type Known = HashMap<Vec<u8>, Vec<u8>>;
+
+/// The scenarios with more than 4 MiB of history give their large plaintexts as hashes. Their
+/// state and device offer stand in full in the other scenarios; their history (2 conversations
+/// of 6 000 messages) is made here as the reference makes it, packed greedily.
+fn known(all: &[Scenario]) -> Known {
+    let whole = all.iter().flat_map(|s| s.sealed.values().flatten()).filter_map(|t| match &t.plain {
+        Want::Bytes(b) => Some(b.clone()),
+        Want::Hash(..) => None,
+    });
+    let rec = |kind, body: Vec<u8>| Record { kind, body: Zeroizing::new(body) };
+    let (conv, sender) = (|c: u8| [0x70 + c; 16], |c: u8| [0xB0 + c; 32]);
+    let mut recs: Vec<Record> = (0..2).map(|c| rec(history_kind::CONVERSATION, [&conv(c)[..], &[1], &sender(c), &[0; 4]].concat())).collect();
+    for i in 0..6_000u64 {
+        for c in 0..2u8 {
+            let mut body = format!("message {i} in conversation {c} ").into_bytes();
+            body.resize(400, b'.');
+            let sent = T0 * 1_000 - i * 1_000;
+            let head = [&conv(c)[..], &(i * 16 + u64::from(c)).to_be_bytes(), &sender(c), &[0x11; 16], &sent.to_be_bytes(), &(sent + 50).to_be_bytes(), &[1, 2, 3, 0], &[0; 16], &i.to_be_bytes(), &400u32.to_be_bytes()].concat();
+            recs.push(rec(history_kind::MESSAGE, [head, body].concat()));
+        }
+    }
+    let mut history = Vec::new();
+    let mut cur: Vec<Record> = Vec::new();
+    let mut size = 3;
+    for x in recs {
+        let n = DEVLINK_RECORD_HEADER_LEN + x.body.len();
+        if size + n > DEVLINK_SEALED_PLAIN_MAX {
+            history.push(SealedInner::HistoryRecords(core::mem::take(&mut cur)).encode().unwrap().to_vec());
+            size = 3;
+        }
+        size += n;
+        cur.push(x);
+    }
+    whole.chain(history).map(|p| (sha3_256(&p).to_vec(), p)).collect()
 }
 
 #[derive(Default)]
@@ -118,8 +172,8 @@ fn load() -> Vec<Scenario> {
             let p = text("party");
             let what = comment.strip_prefix(&format!("{p} draws ")).unwrap().to_string();
             s.draws.entry((p, what)).or_default().push_back(unhex(kv["input"]));
-        } else if kv.contains_key("plaintext") {
-            let t = Sealed { dir: int("dir") as u8, ctr: int("ctr"), nonce: unhex(kv["nonce"]), ad: unhex(kv["ad"]), plain: unhex(kv["plaintext"]), body: want("body", "body_len", "body_sha3") };
+        } else if kv.contains_key("ctr") {
+            let t = Sealed { dir: int("dir") as u8, ctr: int("ctr"), nonce: unhex(kv["nonce"]), ad: unhex(kv["ad"]), plain: want("plaintext", "plaintext_len", "plaintext_sha3"), body: want("body", "body_len", "body_sha3") };
             s.sealed.entry(text("party")).or_default().push_back(t);
         } else if kv.contains_key("value") {
             s.keys.push((text("party"), text("key"), unhex(kv["value"])));
@@ -186,6 +240,7 @@ fn code_of(sc: &mut Scenario) -> (CodeHolder, LinkCode) {
     let hints = vec![LinkHint::V4 { addr: [127, 0, 0, 1], port: 47_001 }, LinkHint::V6 { addr: loopback, port: 47_001 }];
     let (h, code) = CodeHolder::new(&mut Script::new([sc.draw("E", SK_E)]), hints, T0).unwrap();
     assert_eq!(&code.commit[..], sc.key("E", "commit"), "{}: commit", sc.name);
+    assert_eq!(sc.name == "bad_commit", sc.key("E", "commit") != sc.key("N", "commit (from the code)"), "{}: N's code", sc.name);
     assert_eq!(u64::from(code.expires_min), T0 / 60 + LINK_CODE_LIFETIME.as_secs() / 60, "{}: expires_min", sc.name);
     (h, LinkCode::from_text(&code.to_text().unwrap()).unwrap())
 }
@@ -199,7 +254,7 @@ struct Live {
 }
 
 /// Replays one scenario; returns how many messages Rust made itself and compared.
-fn replay(mut sc: Scenario) -> usize {
+fn replay(mut sc: Scenario, known: &Known) -> usize {
     let name = sc.name.clone();
     let now = if name == "timeout_offer" { T0 + LINK_CODE_LIFETIME.as_secs() } else { T0 };
     let (mut holder, code) = code_of(&mut sc);
@@ -234,7 +289,8 @@ fn replay(mut sc: Scenario) -> usize {
             msg_type::ABORT if due.get(&st.from).is_none_or(VecDeque::is_empty) => panic!("{what}: Rust did not abort"),
             msg_type::SEALED => {
                 let t = sc.sealed.get_mut(&st.from).and_then(VecDeque::pop_front).unwrap();
-                let inner = SealedInner::decode(&t.plain).unwrap_or_else(|e| panic!("{what}: plaintext does not parse: {e:?}"));
+                let plain = t.plain(known);
+                let inner = SealedInner::decode(plain).unwrap_or_else(|e| panic!("{what}: plaintext does not parse: {e:?}"));
                 if st.from == "E" && !live.e.as_ref().unwrap().confirmed() {
                     digits(&sc, live.e.as_mut().unwrap(), inner.inner_type() == inner_type::ABORT);
                 }
@@ -245,9 +301,17 @@ fn replay(mut sc: Scenario) -> usize {
                 assert_eq!(t.ad[..], sealed_ad(dir, t.ctr, t.ad[10..].try_into().unwrap())[..], "{what}: associated data");
                 t.body.check(&m.1, &format!("{what}, sealed body"));
                 st.msg.check(&unit(&m), &what);
-                let got = peer.as_mut().unwrap().open(m.0, &m.1).unwrap_or_else(|e| panic!("{what}: not opened: {e:?}"));
-                assert!(got.encode().unwrap()[..] == t.plain[..], "{what}: opened to something else");
                 made += 1;
+                let stored = inner.inner_type() == inner_type::STORED;
+                if stored && name.starts_with("stored_lost") {
+                    continue; // the link drops under it
+                }
+                let got = peer.as_mut().unwrap().open(m.0, &m.1).unwrap_or_else(|e| panic!("{what}: not opened: {e:?}"));
+                assert!(got.encode().unwrap()[..] == *plain, "{what}: opened to something else");
+                if stored && sc.events("E", "commit point") == 1 {
+                    // E keeps a resume entry from here on, with or without history.
+                    live.keepers.push(live.e.as_ref().unwrap().resume_keeper());
+                }
                 continue;
             }
             _ => {}
@@ -317,17 +381,15 @@ fn replay(mut sc: Scenario) -> usize {
                 live.n = Some(s);
             }
             msg_type::RESUME_HELLO => {
-                if live.keepers.is_empty() {
-                    live.keepers.push(live.e.as_ref().unwrap().resume_keeper());
-                }
-                let mut rng = if st.from == "N" { Script::new([sc.draw("E", "nonce_E' (resume)")]) } else { Script::new([]) };
+                let answers = st.from == "N" && !live.keepers.is_empty();
+                let mut rng = if answers { Script::new([sc.draw("E", "nonce_E' (resume)")]) } else { Script::new([]) };
                 match on_resume_hello(&mut live.keepers, &b, &mut rng).unwrap() {
                     Some((_, s, offer)) => {
-                        assert_eq!(st.from, "N", "{what}: a replay was answered");
+                        assert!(answers, "{what}: a replay was answered");
                         live.e = Some(s);
                         e_due(&mut due, offer);
                     }
-                    None => assert_eq!(st.from, "X", "{what}: no answer"),
+                    None => assert!(!answers, "{what}: no answer"),
                 }
             }
             msg_type::RESUME_OFFER => {
@@ -362,41 +424,36 @@ fn digits(sc: &Scenario, e: &mut Session, aborts: bool) {
 fn every_message_is_the_references() {
     let mut seen = Vec::new();
     let mut made = 0;
-    for sc in load() {
+    let all = load();
+    let known = known(&all);
+    for sc in all {
         // An impostor with its own pk_E: its own test below.
         if sc.name == "bad_commit" {
             continue;
         }
         seen.push(sc.name.clone());
-        let n = replay(sc);
+        let n = replay(sc, &known);
         println!("{}: {n} messages", seen.last().unwrap());
         made += n;
     }
-    assert_eq!(seen.len(), 12, "{seen:?}");
-    assert!(made > 90, "only {made} messages compared");
+    assert_eq!(seen.len(), 20, "{seen:?}");
+    assert!(made > 350, "only {made} messages compared");
 }
 
-/// The impostor knows the code but not `sk_E`. The file does not give the code's `commit`, so the
-/// `Hello`'s proof is checked from the proof key it does give.
+/// The impostor knows the code but not `sk_E`, so it offers its own `pk_E`.
 #[test]
 fn an_offer_with_another_key_is_bad_commit() {
     let mut sc = load().into_iter().find(|s| s.name == "bad_commit").unwrap();
     let (_, own) = code_of(&mut sc);
-    let code = LinkCode { commit: [0x42; 32], expires_min: own.expires_min, hints: own.hints.clone() };
+    let commit = sc.key("N", "commit (from the code)").try_into().unwrap();
+    let code = LinkCode { commit, expires_min: own.expires_min, hints: own.hints.clone() };
     let (mut n, hello) = Joiner::start(&code, &mut Script::new([sc.draw("N", SK_N), sc.draw("N", "nonce_N")])).unwrap();
-    let msg = |i: usize| match &sc.steps[i].msg {
-        Want::Bytes(b) => b.clone(),
-        Want::Hash(..) => unreachable!(),
-    };
-    let (want, got) = (msg(0), unit(&hello));
-    let at = want.len() - 32;
-    assert!(want[..at] == got[..at]);
-    let k = SecretBytes::from_array(sc.key("E", "proof key = derive_key(hello, commit)").try_into().unwrap());
-    assert_eq!(want[at..], keyed_hash(&k, &want[2..at])[..]);
-    let offer = msg(1);
+    sc.steps[0].msg.check(&unit(&hello), "bad_commit: Hello");
+    let Want::Bytes(offer) = &sc.steps[1].msg else { unreachable!() };
     let r = reason(n.on_offer(offer[0], &offer[1..], &mut Script::new([])));
     assert_eq!(r, AbortReason::BadCommit);
     sc.steps[2].msg.check(&unit(&plain_abort(r).unwrap()), "bad_commit: abort");
+    assert_eq!(sc.steps.len(), 3);
 }
 
 /// §7.3: records are packed greedily, and padding brings the records' total to a multiple of
@@ -404,9 +461,11 @@ fn an_offer_with_another_key_is_bad_commit() {
 #[test]
 fn the_state_stream_is_packed_and_padded_alike() {
     let mut checked = 0;
-    for sc in load() {
+    let all = load();
+    let known = known(&all);
+    for sc in &all {
         let Some(sealed) = sc.sealed.get("E") else { continue };
-        let plains: Vec<&[u8]> = sealed.iter().map(|t| &t.plain[..]).filter(|p| p[0] == inner_type::STATE_RECORDS).collect();
+        let plains: Vec<&[u8]> = sealed.iter().map(|t| t.plain(&known)).filter(|p| p[0] == inner_type::STATE_RECORDS).collect();
         if plains.is_empty() {
             continue;
         }
@@ -427,5 +486,5 @@ fn the_state_stream_is_packed_and_padded_alike() {
         assert_eq!(ours, len(true), "{}: padding", sc.name);
         checked += 1;
     }
-    assert_eq!(checked, 3);
+    assert!(checked >= 3, "{checked}");
 }
