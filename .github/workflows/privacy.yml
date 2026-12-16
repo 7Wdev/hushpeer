@@ -19,8 +19,19 @@ jobs:
       - name: Tree
         run: python3 tools/privacy-check.py --tree
       - name: Pushed commits
-        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
-        run: python3 tools/privacy-check.py --log "${{ github.event.before }}..${{ github.sha }}"
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        # A new branch has no old tip, and after a rebase the old tip is not in the checkout:
+        # then every commit not on main is checked, so no commit message goes unread.
+        run: |
+          if [ "$BEFORE" != 0000000000000000000000000000000000000000 ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            range="$BEFORE..$SHA"
+          else
+            range="origin/main..$SHA"
+          fi
+          python3 tools/privacy-check.py --log "$range"
       - name: Pull request commits
         if: github.event_name == 'pull_request'
         run: python3 tools/privacy-check.py --log "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
