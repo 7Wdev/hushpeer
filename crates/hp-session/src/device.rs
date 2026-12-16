@@ -141,6 +141,10 @@ pub struct Device {
     pub(crate) dik: XWingSecretKey,
     pub(crate) spk_id: u32,
     pub(crate) spk: XwhSecretKey,
+    /// The signed prekey before the current one, while it is in its grace (M1a §5.4): setups made
+    /// with it by contacts that have not yet received the new record still open. The driver sets
+    /// both from the store (`set_prekeys`); not serialised.
+    pub(crate) prev_spk: Option<(u32, XwhSecretKey)>,
     /// Invite pre-shared keys by prekey id (harness: invite mode uses the SPK as invite prekey).
     pub psk: HashMap<u32, SecretBytes<32>>,
     pub known: Vec<Known>,
@@ -234,11 +238,14 @@ struct BKeys<'a> {
 }
 impl SetupKeysB for BKeys<'_> {
     fn prekey(&self, id: u32) -> Option<(XwhSecretKey, XwhPublicKey)> {
-        (id == self.d.spk_id).then(|| {
-            let s = XwhSecretKey::from_seed(SecretBytes::from_array(*self.d.spk.expose_seed()));
-            let p = s.public_key();
-            (s, p)
-        })
+        let k = if id == self.d.spk_id {
+            &self.d.spk
+        } else {
+            self.d.prev_spk.as_ref().filter(|(pid, _)| *pid == id).map(|(_, k)| k)?
+        };
+        let s = XwhSecretKey::from_seed(SecretBytes::from_array(*k.expose_seed()));
+        let p = s.public_key();
+        Some((s, p))
     }
     fn dik(&self) -> &XWingSecretKey {
         &self.d.dik
@@ -262,6 +269,7 @@ impl Device {
             dik,
             spk_id,
             spk,
+            prev_spk: None,
             psk: HashMap::new(),
             known: Vec::new(),
             sessions: Vec::new(),
@@ -288,6 +296,14 @@ impl Device {
     }
     pub fn spk_public(&self) -> (u32, XwhPublicKey) {
         (self.spk_id, self.spk.public_key())
+    }
+
+    /// The device's signed prekeys after a rotation or at load (M1a §5.4): the current one, and
+    /// the previous one while it is in its grace. A setup naming either opens; one naming any
+    /// other fails. `seen_setup` keeps every accepted setup, so none is accepted twice.
+    pub fn set_prekeys(&mut self, current: (u32, XwhSecretKey), previous: Option<(u32, XwhSecretKey)>) {
+        (self.spk_id, self.spk) = current;
+        self.prev_spk = previous.filter(|(id, _)| *id != self.spk_id);
     }
 
     /// `session_tick` (M1b §5.9, §6.3–§6.6, Q-R3). Every time limit is applied here and only here
