@@ -170,14 +170,17 @@ fn an_old_sets_mailbox_keys_are_held_not_listened_on_and_the_hold_is_bounded() {
     const DAY: u64 = 86_400_000;
     let mut a = node_with("rv-h", 60, &[entry(61)], vec![]);
     let me = a.account.account_id;
-    a.store.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (0, ?1, x'01', 2, 5)", params![&[10u8; 32][..]]).unwrap();
-    // a set with one mailbox key, then a rotation every hour (a block each time)
+    // all five mailboxes, so every set holds `MAILBOXES_MAX` mailbox keys
+    for slot in 0..hp_wire::consts::MAILBOXES_MAX as u8 {
+        a.store.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, x'01', 2, 5)", params![slot, &[10 + slot; 32][..]]).unwrap();
+    }
+    // a rotation every hour (a block each time)
     let mut versions = Vec::new();
     for h in 0..(hp_wire::consts::AKS_HELD_MAX as u64 + 6) {
         let now = T0 + h * 3_600_000;
         account::block(&mut a.store, &[h as u8 + 100; 32], 1, now).unwrap();
         if let Some(r) = account::rotation_tick(&mut a.store, &a.account, now, &mut a.rng).unwrap() {
-            assert_eq!(r.aks.mbox_keys.len(), 1);
+            assert_eq!(r.aks.mbox_keys.len(), hp_wire::consts::MAILBOXES_MAX as usize);
             versions.push(r.aks.aks_version);
         }
     }
@@ -191,13 +194,13 @@ fn an_old_sets_mailbox_keys_are_held_not_listened_on_and_the_hold_is_bounded() {
     assert_eq!(listened, 1, "only the set superseded today is listened on");
     assert_eq!(old, 0, "an old set goes when its listening ends (M1a §8.3); only its mailbox keys are held");
     let held = count(&a, "SELECT count(*) FROM mailbox_key_held WHERE mode = 2");
-    assert_eq!(held as usize, hp_wire::consts::AKS_HELD_MAX, "the hold is bounded");
+    assert_eq!(held as usize, hp_wire::consts::AKS_HELD_KEYS_MAX, "the hold is bounded: 32 sets' worth of keys (orch)");
     // the oldest went first: the rows left are the newest ones
     let first: i64 = count(&a, "SELECT min(id) FROM mailbox_key_held");
     let last: i64 = count(&a, "SELECT max(id) FROM mailbox_key_held");
     assert_eq!(last - first + 1, held, "the oldest held keys went first");
-    // the first set was made before the mailbox, so it had no mailbox key; every later one had one
-    assert_eq!(versions.len(), last as usize, "one held key per superseded set that had one");
+    // the first set was made before the mailboxes, so it had no mailbox key; every later one had five
+    assert_eq!(versions.len() * hp_wire::consts::MAILBOXES_MAX as usize, last as usize, "five held keys per superseded set that had them");
     assert!(account::held_mailbox_keys(&a.store, epoch as u64).unwrap().listen.is_empty(), "none of them is listened on");
     // 40 days later every held key is gone (the hold is MAILBOX_HOLD_EPOCHS after the listening)
     let much_later = later + 40 * DAY;

@@ -8,7 +8,7 @@ use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::{params, OptionalExtension, Transaction};
 use hp_store::{open_value, seal_value, ColumnSealer, Store};
 use hp_wire::consts::{
-    AKS_HELD_MAX, DEVICE_ID_LEN, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
+    AKS_HELD_KEYS_MAX, DEVICE_ID_LEN, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
     REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
@@ -1399,7 +1399,7 @@ fn insert_held(tx: &Transaction<'_>, h: &HeldSeal, mode: i64, listen_until: Opti
 }
 
 /// Held keys at `epoch` (§5.2): a listen row whose listening ended becomes recognise only from the
-/// epoch after; rows past their hold go; beyond `MAILBOXES_MAX` listen rows and `AKS_HELD_MAX`
+/// epoch after; rows past their hold go; beyond `MAILBOXES_MAX` listen rows and `AKS_HELD_KEYS_MAX`
 /// recognise-only rows, the oldest go. Returns how many rows went.
 fn prune_held(tx: &Transaction<'_>, epoch: u64) -> Result<usize> {
     let e = epoch as i64;
@@ -1408,7 +1408,7 @@ fn prune_held(tx: &Transaction<'_>, epoch: u64) -> Result<usize> {
         params![HELD_RECOGNISE, HELD_LISTEN, e],
     )?;
     let mut n = tx.execute("DELETE FROM mailbox_key_held WHERE hold_until_epoch < ?1", [e])?;
-    for (mode, cap) in [(HELD_LISTEN, i64::from(MAILBOXES_MAX)), (HELD_RECOGNISE, AKS_HELD_MAX as i64)] {
+    for (mode, cap) in [(HELD_LISTEN, i64::from(MAILBOXES_MAX)), (HELD_RECOGNISE, AKS_HELD_KEYS_MAX as i64)] {
         n += tx.execute(
             "DELETE FROM mailbox_key_held WHERE mode = ?1 AND id NOT IN (SELECT id FROM mailbox_key_held WHERE mode = ?1 ORDER BY since_epoch DESC, id DESC LIMIT ?2)",
             params![mode, cap],

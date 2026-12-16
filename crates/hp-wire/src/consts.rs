@@ -262,6 +262,9 @@ pub const AKS_OLD_LISTEN: u32 = TAG_LISTEN_EPOCHS;
 /// or revocation ended early): at most this many; the oldest goes first. They are never listened
 /// on. (Orch, 2026-12-16.)
 pub const AKS_HELD_MAX: usize = 32;
+/// `mailbox_key_held` mode 2 rows: `AKS_HELD_MAX` sets' worth, each with up to `MAILBOXES_MAX`
+/// mailbox keys (160). At the cap the oldest row goes first. (Orch, 2026-12-16.)
+pub const AKS_HELD_KEYS_MAX: usize = AKS_HELD_MAX * MAILBOXES_MAX as usize;
 /// Accepted clock skew for a received prekey record's `created_at` (M1a spec §5.4).
 pub const PREKEY_FUTURE_SKEW: Duration = secs(10 * MIN);
 /// Longest session setup message inside a contact request (M1a spec §6.4).
