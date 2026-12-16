@@ -83,38 +83,47 @@ impl Sealed {
 type Known = HashMap<Vec<u8>, Vec<u8>>;
 
 /// The scenarios with more than 4 MiB of history give their large plaintexts as hashes. Their
-/// state and device offer stand in full in the other scenarios; their history (2 conversations
-/// of 6 000 messages) is made here as the reference makes it, packed greedily.
+/// state and device offer stand in full in the other scenarios; their histories are made here as
+/// the reference makes them.
 fn known(all: &[Scenario]) -> Known {
     let whole = all.iter().flat_map(|s| s.sealed.values().flatten()).filter_map(|t| match &t.plain {
         Want::Bytes(b) => Some(b.clone()),
         Want::Hash(..) => None,
     });
+    let made = history(2, 6_000, 400).into_iter().chain(history(1, 200, 59_800));
+    whole.chain(made).map(|p| (sha3_256(&p).to_vec(), p)).collect()
+}
+
+/// The reference's synthetic history, as `HistoryRecords` plaintexts packed greedily: the rows of
+/// `convs` conversations, then `messages` messages of `len` bytes in each, round-robin.
+fn history(convs: u8, messages: u64, len: usize) -> Vec<Vec<u8>> {
     let rec = |kind, body: Vec<u8>| Record { kind, body: Zeroizing::new(body) };
     let (conv, sender) = (|c: u8| [0x70 + c; 16], |c: u8| [0xB0 + c; 32]);
-    let mut recs: Vec<Record> = (0..2).map(|c| rec(history_kind::CONVERSATION, [&conv(c)[..], &[1], &sender(c), &[0; 4]].concat())).collect();
-    for i in 0..6_000u64 {
-        for c in 0..2u8 {
+    let mut recs: Vec<Record> = (0..convs).map(|c| rec(history_kind::CONVERSATION, [&conv(c)[..], &[1], &sender(c), &[0; 4]].concat())).collect();
+    for i in 0..messages {
+        for c in 0..convs {
             let mut body = format!("message {i} in conversation {c} ").into_bytes();
-            body.resize(400, b'.');
+            body.resize(len, b'.');
             let sent = T0 * 1_000 - i * 1_000;
-            let head = [&conv(c)[..], &(i * 16 + u64::from(c)).to_be_bytes(), &sender(c), &[0x11; 16], &sent.to_be_bytes(), &(sent + 50).to_be_bytes(), &[1, 2, 3, 0], &[0; 16], &i.to_be_bytes(), &400u32.to_be_bytes()].concat();
+            let head = [&conv(c)[..], &(i * 16 + u64::from(c)).to_be_bytes(), &sender(c), &[0x11; 16], &sent.to_be_bytes(), &(sent + 50).to_be_bytes(), &[1, 2, 3, 0], &[0; 16], &i.to_be_bytes(), &(len as u32).to_be_bytes()].concat();
             recs.push(rec(history_kind::MESSAGE, [head, body].concat()));
         }
     }
-    let mut history = Vec::new();
+    let mut out = Vec::new();
     let mut cur: Vec<Record> = Vec::new();
     let mut size = 3;
+    let mut close = |cur: &mut Vec<Record>| out.push(SealedInner::HistoryRecords(core::mem::take(cur)).encode().unwrap().to_vec());
     for x in recs {
         let n = DEVLINK_RECORD_HEADER_LEN + x.body.len();
         if size + n > DEVLINK_SEALED_PLAIN_MAX {
-            history.push(SealedInner::HistoryRecords(core::mem::take(&mut cur)).encode().unwrap().to_vec());
+            close(&mut cur);
             size = 3;
         }
         size += n;
         cur.push(x);
     }
-    whole.chain(history).map(|p| (sha3_256(&p).to_vec(), p)).collect()
+    close(&mut cur);
+    out
 }
 
 #[derive(Default)]
@@ -436,8 +445,8 @@ fn every_message_is_the_references() {
         println!("{}: {n} messages", seen.last().unwrap());
         made += n;
     }
-    assert_eq!(seen.len(), 20, "{seen:?}");
-    assert!(made > 350, "only {made} messages compared");
+    assert_eq!(seen.len(), 21, "{seen:?}");
+    assert!(made > 600, "only {made} messages compared");
 }
 
 /// The impostor knows the code but not `sk_E`, so it offers its own `pk_E`.
