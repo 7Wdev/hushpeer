@@ -306,3 +306,28 @@ fn one_pair_of_sets_ranks_the_same_as_a_contact_and_as_an_own_device() {
         }
     }
 }
+
+/// Orch's case (7778200899): any current own device may deliver the account's set, not only the
+/// one that made it. D1 revokes S and cannot reach contact C; D2, still current, delivers D1's
+/// new set later. C takes it (it waits, kept with D2), and it survives the next manifest because
+/// D2 is still in it; it stays current through a later manifest too.
+#[test]
+fn a_current_device_delivers_the_set_another_device_made() {
+    for set_first in [true, false] {
+        let (mut a, s, d2, mut c) = setup_two(if set_first { "pair11a" } else { "pair11b" }, 501);
+        let acc = a.account.account_id;
+        let keys = a.account.aik(&a.store, &mut a.vault, &mut NoAuth).unwrap();
+        let r = account::revoke_device(&mut a.store, &a.account, &keys, &s.device_id, T0 + DAY, &mut a.rng).unwrap();
+        if set_first {
+            assert_eq!(account::accept_contact_aks(&mut c.store, &acc, "a", &r.aks, Some(d2.device_id), T0 + DAY, &mut c.rng).unwrap(), AksOutcome::Waiting);
+            account::accept_manifest(&mut c.store, &r.manifest, Some(&acc), T0 + DAY).unwrap();
+        } else {
+            account::accept_manifest(&mut c.store, &r.manifest, Some(&acc), T0 + DAY).unwrap();
+            assert_eq!(account::accept_contact_aks(&mut c.store, &acc, "a", &r.aks, Some(d2.device_id), T0 + DAY, &mut c.rng).unwrap(), AksOutcome::Stored);
+        }
+        assert_eq!(current_tag(&c, &acc), *r.aks.tag_key.expose_secret(), "D1's set, delivered by D2");
+        let m = bump_manifest(&mut a, r.aks.manifest_version + 1);
+        account::accept_manifest(&mut c.store, &m, Some(&acc), T0 + 2 * DAY).unwrap();
+        assert_eq!(current_tag(&c, &acc), *r.aks.tag_key.expose_secret());
+    }
+}
