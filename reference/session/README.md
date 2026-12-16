@@ -155,6 +155,7 @@ From `docs/spec/M5a-devices-mailboxes.md` §2.1–§2.7 and §7.2–§7.3 only:
   - The commit point, the history copy with acknowledgements, and resume.
   - State and history record bodies are synthetic: right kinds, sizes and framing. Their meaning is `hp-identity`'s.
 - **Updated 2026-12-16 to orch's rulings** (see `reference/QUESTIONS.md`, M5a): `DEVLINK_VERSION` `0x02`, `HistoryEnd` (`0x0B`) closing every link, the rename and resume-entry rules, `ResumeHello` replacing a live session, and the BadMac/BadRecord split.
+- **Only half of N's confirmation is modelled.** After publishing, the spec counts N as confirmed on a `HistoryAck`, or on any message from N that opens in a normal session (outside the device link). The reference has no normal sessions, so it models only the `HistoryAck` half. Its "offer to remove" verdicts assume no such message arrived.
 - **`devlink_vectors.py`** writes `../vectors/m5a-devlink.kat` (6.2 MB, deterministic) with 21 scenarios. They are the 13 below, plus:
   - `stored_lost_with_history`, `stored_lost_no_history`;
   - `history_end_lost_no_history`;
