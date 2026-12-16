@@ -2504,6 +2504,69 @@ fn run_rotation(store: &mut Store, account: &Account, now: u64, rng: &mut dyn Cr
     KeySetUpkeep { rotated, unsent }
 }
 
+/// The tag to address a contact's device (or its account, for chunks), or its interim route tag.
+/// This account's own other devices are addressed under the own current address key set (M5a
+/// §4.1): their device tag, and the own account tag for chunks. A contact's key never addresses an
+/// own device, nor the own key a contact's, and this device is never addressed.
+fn address_of(store: &Store, account: &Account, contacts: &BTreeMap<[u8; 32], Contact>, acc: &[u8; 32], dev: Option<[u8; 16]>, now: u64) -> Option<[u8; 8]> {
+    if *acc == account.account_id {
+        if dev == Some(account.device.device_id) {
+            return None;
+        }
+        // *Provisional, for orch:* the device tag only. §4.1 also names up to 3 of the own
+        // mailbox tags, which come with the mailboxes (6d); a bundle carries one recipient tag.
+        let set = account::own_aks(store, account).ok()?;
+        let k = SecretBytes::from_array(*set.tag_key.expose_secret());
+        return Some(match dev {
+            Some(d) => outbound::device_tag(&k, &d, now),
+            None => hp_crypto::tag(&k, hp_crypto::TagKind::Account, outbound::epoch_of(now)),
+        });
+    }
+    let c = contacts.get(acc)?;
+    match (&c.tag_key, dev) {
+        (Some(k), Some(d)) => Some(outbound::device_tag(k, &d, now)),
+        (Some(k), None) => Some(hp_crypto::tag(k, hp_crypto::TagKind::Account, outbound::epoch_of(now))),
+        (None, _) => c.route_tag,
+    }
+}
+
+/// The outbox rows of a send to `peer` (its session events, `emit_rows`): one per envelope, to
+/// the device the session names, and the id of the message sent, if any.
+fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutRow>, Option<[u8; 8]>) {
+    let conv = conv_of(peer);
+    let mut mid = None;
+    let mut rows = Vec::new();
+    for (i, e) in evs.iter().enumerate() {
+        match e {
+            SEv::Msg { id, .. } => mid = Some(*id),
+            SEv::Emit { envelope, to } => {
+                let ack = match evs.get(i + 1) {
+                    Some(SEv::Ack { tag: None, ack }) => Some(*ack),
+                    _ => None,
+                };
+                // the session names the account with the device: a device id alone could be
+                // claimed by any contact's manifest (Stand-in's review of step 5, finding 1)
+                let to_acc = to.map_or(*peer, |t| t.account);
+                rows.push(OutRow {
+                    envelope: *envelope,
+                    to_account: Some(to_acc),
+                    to_device: to.map(|t| t.device),
+                    kind: 0,
+                    conv_id: Some(conv),
+                    // a copy for an own device (`self_sync`) does not name the message: a relay
+                    // carrying it says nothing about the contact's copy (`Delivery::Carried`)
+                    message_id: if to_acc == *own { None } else { mid },
+                    ack_secret: ack,
+                    tag0: None,
+                    expiry_ms: now + outbound::LIFETIME_MS,
+                });
+            }
+            _ => {}
+        }
+    }
+    (rows, mid)
+}
+
 /// What one run of the upkeep did.
 struct Upkeep {
     /// A new own prekey record not yet sent, and the final contacts it goes to.
@@ -2692,14 +2755,9 @@ impl Live {
         r.is_some_and(|(s, t, d)| s == self.account.account_id[..] && d == 0 && (!window || now.saturating_sub(t as u64) <= hp_wire::consts::EDIT_WINDOW.as_millis() as u64))
     }
 
-    /// The tag to address a contact's device (or its account, for chunks), or its interim route tag.
+    /// The tag to address a device (or its account, for chunks): `address_of`.
     fn address(&self, acc: &[u8; 32], dev: Option<[u8; 16]>, now: u64) -> Option<[u8; 8]> {
-        let c = self.contacts.get(acc)?;
-        match (&c.tag_key, dev) {
-            (Some(k), Some(d)) => Some(outbound::device_tag(k, &d, now)),
-            (Some(k), None) => Some(hp_crypto::tag(k, hp_crypto::TagKind::Account, outbound::epoch_of(now))),
-            (None, _) => c.route_tag,
-        }
+        address_of(&self.store, &self.account, &self.contacts, acc, dev, now)
     }
 
     /// M4 §15.15: sends `peer` the offer or the answer value of link `l` (once per contact, link
@@ -2939,39 +2997,14 @@ impl Live {
     fn emit_rows(&mut self, peer: &[u8; 32], evs: Vec<SEv>, now: u64) -> Option<[u8; 8]> {
         self.dirty = true;
         let conv = conv_of(peer);
-        let mut mid = None;
-        let mut i = 0;
-        while i < evs.len() {
-            match &evs[i] {
-                SEv::Msg { id, content, .. } => {
-                    mid = Some(*id);
-                    let pos = self.dev.graphs.get(peer).map(|g| g.order().iter().position(|x| x == id).unwrap_or(0) as i64).unwrap_or(0);
-                    self.arrivals.push(Arrived { conv, id: *id, sender: self.account.account_id, graph_pos: pos, content: content.clone() });
-                }
-                SEv::Emit { envelope, to } => {
-                    let ack = match evs.get(i + 1) {
-                        Some(SEv::Ack { tag: None, ack }) => Some(*ack),
-                        _ => None,
-                    };
-                    // the session names the account with the device: a device id alone could be
-                    // claimed by any contact's manifest (Stand-in's review of step 5, finding 1)
-                    let to_acc = to.map_or(*peer, |t| t.account);
-                    self.out.push(OutRow {
-                        envelope: *envelope,
-                        to_account: Some(to_acc),
-                        to_device: to.map(|t| t.device),
-                        kind: 0,
-                        conv_id: Some(conv),
-                        message_id: mid,
-                        ack_secret: ack,
-                        tag0: None,
-                        expiry_ms: now + outbound::LIFETIME_MS,
-                    });
-                }
-                _ => {}
+        for e in &evs {
+            if let SEv::Msg { id, content, .. } = e {
+                let pos = self.dev.graphs.get(peer).map(|g| g.order().iter().position(|x| x == id).unwrap_or(0) as i64).unwrap_or(0);
+                self.arrivals.push(Arrived { conv, id: *id, sender: self.account.account_id, graph_pos: pos, content: content.clone() });
             }
-            i += 1;
         }
+        let (rows, mid) = out_rows(peer, &self.account.account_id, &evs, now);
+        self.out.extend(rows);
         mid
     }
 
@@ -4390,5 +4423,84 @@ mod standin_probe2 {
         assert_eq!(left, None, "the stale mark is cleared");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod own_delivery_tests {
+    use super::{address_of, conv_of, out_rows, Contact};
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_identity::account;
+    use hp_identity::Account;
+    use hp_platform::{InMemoryVault, NoAuth};
+    use hp_session::{Device, Event as SEv, Known};
+    use hp_wire::session::{ctype, ContentObject};
+    use std::collections::BTreeMap;
+
+    const T0: u64 = 1_800_000_000_000;
+    const A: [u8; 32] = [0xA; 32];
+    const B: [u8; 32] = [0xB; 32];
+
+    fn dev(i: u8, account: [u8; 32]) -> Device {
+        Device::new(account, [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i + 1; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([i + 2; 32])))
+    }
+
+    fn known(d: &Device, account: [u8; 32], i: u8) -> Known {
+        let (spk_id, spk_pub) = d.spk_public();
+        Known { account, device_id: [i; 16], dik_pub: d.dik_public(), spk_id, spk_pub }
+    }
+
+    /// A1 (account A) with sessions to its own other device A2 and to contact B's device B1, and
+    /// the events of a send to B of a text of `len` bytes.
+    fn send_to_b(len: usize) -> Vec<SEv> {
+        let mut rng = TestRng::seeded(31);
+        let (mut a1, a2, b1) = (dev(1, A), dev(2, A), dev(3, B));
+        a1.known = vec![known(&b1, B, 3), known(&a2, A, 2)];
+        for k in a1.known.clone() {
+            a1.setup(&k, None, T0, &mut rng).unwrap();
+        }
+        a1.send_content(&B, &ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: vec![b'x'; len] }, T0, &mut rng).unwrap()
+    }
+
+    /// Step 6 (Stand-in, issue #1): `address()` found tags only for contacts, so a row for an own
+    /// device never left. An own other device is addressed under the account's own current
+    /// address key set (its device tag; the own account tag for chunks), this device never, and
+    /// a contact still under its own set only.
+    #[test]
+    fn own_other_devices_are_addressed_under_the_own_current_set() {
+        let dir = std::env::temp_dir().join(format!("hp-node-own-addr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rng = TestRng::seeded(32);
+        let mut vault = InMemoryVault::new(&mut rng);
+        let (store, acc) = Account::create(&dir, &mut vault, &mut NoAuth, &mut rng, T0, "A").unwrap();
+        let own = acc.account_id;
+        let k = SecretBytes::from_array(*account::own_aks(&store, &acc).unwrap().tag_key.expose_secret());
+        let other = [0x0E; 16];
+        let mut contacts = BTreeMap::new();
+        let now = T0 + 5_000;
+        assert_eq!(address_of(&store, &acc, &contacts, &own, Some(other), now), Some(crate::outbound::device_tag(&k, &other, now)));
+        assert_eq!(address_of(&store, &acc, &contacts, &own, None, now), Some(hp_crypto::tag(&k, hp_crypto::TagKind::Account, crate::outbound::epoch_of(now))));
+        assert_eq!(address_of(&store, &acc, &contacts, &own, Some(acc.device.device_id), now), None, "this device is never addressed");
+        let kb = SecretBytes::from_array([7; 32]);
+        contacts.insert(B, Contact { name: "B".into(), tag_key: Some(SecretBytes::from_array([7; 32])), route_tag: None, announced: true });
+        assert_eq!(address_of(&store, &acc, &contacts, &B, Some(other), now), Some(crate::outbound::device_tag(&kb, &other, now)));
+        assert_eq!(address_of(&store, &acc, &contacts, &[0xC; 32], Some(other), now), None, "an unknown account gets no tag");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rows of a short message to B: one to B1 and one to A2, each to its own account. Only
+    /// B1's row names the message, so a relay carrying the copy for A2 does not mark the message
+    /// as carried towards B.
+    #[test]
+    fn a_send_has_one_row_per_device_and_only_the_contacts_name_the_message() {
+        let evs = send_to_b(10);
+        let (rows, mid) = out_rows(&B, &A, &evs, T0);
+        let ratchet: Vec<_> = rows.iter().filter(|r| r.to_device.is_some()).map(|r| (r.to_account.unwrap()[0], r.to_device.unwrap()[0], r.message_id)).collect();
+        assert!(ratchet.contains(&(0xB, 3, mid)), "{ratchet:?}");
+        assert!(ratchet.contains(&(0xA, 2, None)), "{ratchet:?}");
+        assert!(mid.is_some());
+        assert!(rows.iter().all(|r| r.conv_id == Some(conv_of(&B))));
     }
 }
