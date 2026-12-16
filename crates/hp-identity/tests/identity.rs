@@ -483,6 +483,29 @@ fn same_name_label() {
     assert_eq!(account::same_name_as(&inv.store, "names", "Anne").unwrap(), None);
 }
 
+/// Stand-in's review of step 3: a contact's address key set whose version is further ahead of the
+/// clock than `PREKEY_FUTURE_SKEW` is refused, so no stolen device can plant a version that no
+/// later rotation beats. Up to the skew it is taken.
+#[test]
+fn a_far_future_address_key_set_version_is_refused() {
+    let mut me = Node::new("future", 130);
+    let mut rng = TestRng::seeded(131);
+    let skew = hp_wire::consts::PREKEY_FUTURE_SKEW.as_secs();
+    let now_s = T0 / 1000;
+    let at = |v: u64, rng: &mut TestRng| {
+        let mut set = aks::generate(1, 1, true, 0, rng).set;
+        set.aks_version = v;
+        set
+    };
+    let far = at(now_s + skew + 1, &mut rng);
+    assert!(matches!(account::add_contact(&mut me.store, &[7; 32], "F", &far, T0, &mut rng), Err(IdentityError::FromFuture)));
+    let n: i64 = me.store.conn().query_row("SELECT count(*) FROM contact WHERE account_id = ?1", [&[7u8; 32][..]], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0, "nothing is stored");
+    let edge = at(now_s + skew, &mut rng);
+    account::add_contact(&mut me.store, &[7; 32], "F", &edge, T0, &mut rng).unwrap();
+    assert!(aks::version_not_future(now_s + skew, T0) && !aks::version_not_future(u64::MAX, T0));
+}
+
 // ---------------------------------------------------------------------------------- item 8
 
 #[test]

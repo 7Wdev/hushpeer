@@ -953,6 +953,9 @@ pub fn contact_state(store: &Store, account_id: &[u8; 32]) -> Result<Option<bool
 /// Adds a final contact with its address key set (M1 harness and tests; in the product this follows
 /// the manifest exchange of §6.9 inside the session).
 pub fn add_contact(store: &mut Store, account_id: &[u8; 32], name: &str, set: &AddressKeySet, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+    if !crate::aks::version_not_future(set.aks_version, now_ms) {
+        return Err(IdentityError::FromFuture);
+    }
     let n = normalize_name(name.as_bytes());
     let mut enc = set.encode()?;
     let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(account_id, set.aks_version), &enc)?;

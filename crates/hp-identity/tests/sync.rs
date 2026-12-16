@@ -118,11 +118,23 @@ fn block_wins_over_a_concurrent_unblock_in_every_order() {
 
 #[test]
 fn the_newer_address_key_set_wins_and_ties_go_to_the_lower_device() {
-    assert!(aks_wins((3, B), (4, B)));
-    assert!(!aks_wins((4, A), (3, A)));
-    assert!(aks_wins((4, B), (4, A)), "equal versions: the lower device_id");
-    assert!(!aks_wins((4, A), (4, B)));
-    assert!(!aks_wins((4, A), (4, A)), "the same set twice");
+    let both = [A, B];
+    assert!(aks_wins((3, B), (4, B), &both));
+    assert!(!aks_wins((4, A), (3, A), &both));
+    assert!(aks_wins((4, B), (4, A), &both), "equal versions: the lower device_id");
+    assert!(!aks_wins((4, A), (4, B), &both));
+    assert!(!aks_wins((4, A), (4, A), &both), "the same set twice");
+}
+
+#[test]
+fn a_set_from_a_device_no_longer_in_the_own_manifest_always_loses() {
+    // A (the lower id) was revoked; B is the only device left
+    let left = [B];
+    assert!(!aks_wins((4, B), (4, A), &left), "on a tie the revoked device's lower id does not win");
+    assert!(!aks_wins((4, B), (9, A), &left), "nor with a higher version");
+    assert!(aks_wins((9, A), (4, B), &left), "a stored set of the revoked device loses to the revoker's");
+    assert!(aks_wins((4, A), (4, B), &left));
+    assert!(!aks_wins((4, A), (5, A), &left), "one revoked set never replaces another");
 }
 
 #[test]
