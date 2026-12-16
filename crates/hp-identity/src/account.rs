@@ -287,6 +287,15 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
                 )?;
                 tx.execute("INSERT INTO own_spk (spk_id, created_s, record, seed_sealed) VALUES (?1, ?2, ?3, ?4)", params![new_id, secs(now_ms) as i64, &rec[..], sealed])?;
                 mark_unsent(tx, "spk_id", i64::from(new_id))?;
+                // M1b C3: a setup accepted until now named the prekey just superseded or the one
+                // before it (the session layer opens no other), so its `seen_setup` row may go
+                // once this prekey is deleted, plus the skew. A row written later (`until_ms` 0)
+                // may name the new prekey and waits for the next rotation. Every error here
+                // keeps a row longer, never shorter.
+                tx.execute(
+                    "UPDATE seen_setup SET until_ms = ?1 WHERE until_ms = 0",
+                    [(now_ms + ms_of(SPK_GRACE) + hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64) as i64],
+                )?;
                 Ok(())
             })?;
             out = Some(rec.to_vec());
@@ -294,6 +303,7 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
     }
     let n = txn(store, |tx, _| {
         clamp_deadlines(tx, "own_spk", now_ms, ms_of(SPK_GRACE))?;
+        tx.execute("DELETE FROM seen_setup WHERE until_ms > 0 AND until_ms <= ?1", [now_ms as i64])?;
         Ok(tx.execute("DELETE FROM own_spk WHERE delete_after_ms IS NOT NULL AND delete_after_ms <= ?1", [now_ms as i64])?)
     })?;
     if n > 0 {

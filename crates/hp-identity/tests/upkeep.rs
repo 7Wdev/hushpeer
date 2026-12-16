@@ -93,6 +93,40 @@ fn an_expired_reusable_link_wipes_its_access_key() {
     assert!(key(&a).is_some());
     account::invite_tick(&mut a.store, &a.account, T0 + 2 * DAY, &mut a.rng).unwrap();
     assert_eq!(key(&a), None, "the expired link still holds its access key");
+
+fn seen(n: &Node) -> Vec<u8> {
+    let mut st = n.store.conn().prepare("SELECT setup_id FROM seen_setup ORDER BY setup_id").unwrap();
+    st.query_map([], |r| r.get::<_, Vec<u8>>(0)).unwrap().map(|v| v.unwrap()[0]).collect()
+}
+
+/// M1b C3: a `seen_setup` row lasts until the prekey its setup named is deleted, plus
+/// `PREKEY_FUTURE_SKEW`, and then goes (it had lasted for ever). A setup accepted before a
+/// rotation named the superseded prekey or the one before it; one accepted after it may name the
+/// new prekey, so it lasts until that one is deleted.
+#[test]
+fn a_seen_setup_goes_with_the_prekey_it_named() {
+    let mut a = Node::new("up-seen", 408);
+    let skew = hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64;
+    let add = |n: &Node, id: u8| {
+        n.store.conn().execute("INSERT INTO seen_setup (setup_id, until_ms) VALUES (?1, 0)", [&[id; 16][..]]).unwrap();
+    };
+    add(&a, 1);
+    assert!(account::spk_tick(&mut a.store, &a.account, T0 + DAY, &mut a.rng).unwrap().is_none());
+    assert_eq!(seen(&a), vec![1], "nothing goes while its prekey is current");
+    let rot = T0 + 8 * DAY;
+    assert!(account::spk_tick(&mut a.store, &a.account, rot, &mut a.rng).unwrap().is_some(), "SPK 1 superseded");
+    add(&a, 2);
+    // SPK 1 is deleted at the end of its grace (and SPK 2 is superseded in the same run)
+    assert!(account::spk_tick(&mut a.store, &a.account, rot + 7 * DAY, &mut a.rng).unwrap().is_some());
+    assert!(account::own_spk_secret(&a.store, 1).unwrap().is_none());
+    assert_eq!(seen(&a), vec![1, 2], "the row outlives its prekey by the skew");
+    account::spk_tick(&mut a.store, &a.account, rot + 7 * DAY + skew - 1, &mut a.rng).unwrap();
+    assert_eq!(seen(&a), vec![1, 2]);
+    account::spk_tick(&mut a.store, &a.account, rot + 7 * DAY + skew, &mut a.rng).unwrap();
+    assert_eq!(seen(&a), vec![2], "the setup that named SPK 1 is forgotten; one that may name SPK 2 is kept");
+    account::spk_tick(&mut a.store, &a.account, rot + 14 * DAY + skew, &mut a.rng).unwrap();
+    assert!(account::own_spk_secret(&a.store, 2).unwrap().is_none());
+    assert_eq!(seen(&a), Vec::<u8>::new());
 }
 
 /// The same for a reusable link's prekey after a clock that ran slow (Stand-in's review of the
