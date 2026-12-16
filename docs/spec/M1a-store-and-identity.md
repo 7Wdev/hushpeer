@@ -761,6 +761,12 @@ Working on the claim is safe here (C1):
 - **Revocation** (`revoke_invite`): in one transaction, delete every invite prekey seed, the seed and the bundle, and every stored request of the link. Set the state to `revoked`. Then checkpoint (§2.7).
   - Afterwards a request cannot be decrypted, because its setup needs a deleted prekey. The acceptance test uses three requests accepted, then revocation, then a fourth that fails at step 1 (state `revoked`), and fails at step 4 even when step 1 is bypassed in the test.
   - Contacts already made are unaffected.
+- **Expiry** (a reusable link with an expiry; `invite_tick`; reviewer, upkeep B3, 2026-12-16): at `expiry` the link becomes `expired` (state 3). It takes no new request (§6.5, step 1), and its invite prekeys, seed, bundle and access key are deleted at once. Its tag (the `invite_tag` column, since the seed is gone) is still listened on while something that came through the link is under way:
+  - a stored request, which the user can still accept or decline;
+  - or a contact made from it (`contact.origin_invite`) that is still provisional, or whose prekey or address key set has not arrived yet. The requester sends its manifest, prekey and address key set as separate objects that may arrive in any order, and addresses the inviter by the invite tag until it has the inviter's address key set (M3 §14, item 3), so the manifest alone (the contact final) is not enough. *Provisional, for orch.*
+  - When nothing is under way, and at the latest `INVITE_LIFETIME` after `expiry`, the link becomes `revoked` (state 4, closed) and its stored requests are deleted. A provisional contact accepted late keeps its own deadline (§6.9), but its tag is no longer listened on.
+  - The inviter's internet node keeps the tag at the anchors without a bundle meanwhile, and sends `DropBundle` (which purges what an anchor holds on the tag, the requester's identity included) only when the drain ends (M4 §15.4, "Upkeep B3").
+  - A link the user revokes is closed at once, also while it drains. *Provisional, for orch.*
 
 ### 6.9 Provisional contacts (C1)
 

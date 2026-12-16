@@ -839,6 +839,7 @@ Clarifications made while building. None changes a byte layout.
 3. **Invite flow (V8).**
    - The invite bundle travels as fragment object `0x03` on the LAN bundle tag. That tag is `derive_key(hushpeer/v1/invite/lan-bundle, seed)[0..8]`, separate from the invite tag, so the inviter's own router does not keep the bundle as "mine".
    - The inviter keeps listening on the invite tags of used single-use invites. Its requester addresses it by that tag until the contact is final.
+   - An expired reusable link is listened on, by its `invite_tag` column, while a stored request or a join through it is under way, for at most `INVITE_LIFETIME` after its expiry (M1a §6.8, "Expiry"; reviewer, upkeep B3). `open_invites` returns it with no LAN bundle tag.
    - Until each side has the other's address key set, the requester addresses the inviter by the invite tag, and the inviter addresses the requester by its reply tag (`contact_route`).
    - Requests go to `hp-identity::process_request`, not the M1 harness path.
 4. **Router changes found while building:**
