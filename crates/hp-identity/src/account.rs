@@ -273,14 +273,26 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
             out = Some(rec.to_vec());
         }
     }
-    // a deadline set under a clock that ran fast is past too: the old secret is not kept for the
-    // time the clock was ahead (`due::deadline_passed`)
-    let late = (now_ms.saturating_add(ms_of(SPK_GRACE)).saturating_add(hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64)) as i64;
-    let n = txn(store, |tx, _| Ok(tx.execute("DELETE FROM own_spk WHERE delete_after_ms IS NOT NULL AND (delete_after_ms <= ?1 OR delete_after_ms > ?2)", params![now_ms as i64, late])?))?;
+    let n = txn(store, |tx, _| {
+        clamp_deadlines(tx, "own_spk", now_ms, ms_of(SPK_GRACE))?;
+        Ok(tx.execute("DELETE FROM own_spk WHERE delete_after_ms IS NOT NULL AND delete_after_ms <= ?1", [now_ms as i64])?)
+    })?;
     if n > 0 {
         store.note_key_deletion();
     }
     Ok(out)
+}
+
+/// A grace deadline set under a clock that ran fast lies further ahead than the grace allows
+/// (`due::ahead`). It moves to `now + grace`: the superseded key gets its full grace from the
+/// moment the clock is right again (M1a §5.4), because contacts that refused its successor as
+/// from the future still use it. Deleting it at once would lose setups on their way; keeping it
+/// until real time reaches the deadline would keep it for as long as the clock was ahead.
+fn clamp_deadlines(tx: &Transaction<'_>, table: &str, now_ms: u64, grace_ms: u64) -> Result<()> {
+    let late = now_ms.saturating_add(grace_ms);
+    let far = late.saturating_add(hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64);
+    tx.execute(&format!("UPDATE {table} SET delete_after_ms = ?1 WHERE delete_after_ms IS NOT NULL AND delete_after_ms > ?2"), params![late as i64, far as i64])?;
+    Ok(())
 }
 
 /// The secret of own SPK `spk_id`, if it is still held (current or in grace).
@@ -481,7 +493,10 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
             reseal_bundle(store, account, invite_id, rng)?;
         }
     }
-    let graced = txn(store, |tx, _| Ok(tx.execute("DELETE FROM invite_prekey WHERE delete_after_ms IS NOT NULL AND delete_after_ms <= ?1", [now_ms as i64])?))?;
+    let graced = txn(store, |tx, _| {
+        clamp_deadlines(tx, "invite_prekey", now_ms, ms_of(REUSABLE_PREKEY_GRACE))?;
+        Ok(tx.execute("DELETE FROM invite_prekey WHERE delete_after_ms IS NOT NULL AND delete_after_ms <= ?1", [now_ms as i64])?)
+    })?;
     if expired + graced > 0 {
         store.note_key_deletion();
     }

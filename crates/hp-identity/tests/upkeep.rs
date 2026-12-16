@@ -45,3 +45,39 @@ fn an_expired_reusable_invite_is_refused_without_its_tick() {
     let (out, _) = account::process_request(&mut inv.store, &inv.account, &q, &mut op, T0 + 59 * MIN, &mut inv.rng).unwrap();
     assert!(matches!(out, RequestOutcome::Stored { .. }), "{out:?}");
 }
+
+#[test]
+fn a_superseded_prekey_keeps_its_full_grace_after_a_fast_clock() {
+    let mut a = Node::new("up-spk", 407);
+    let wrong = T0 + 365 * DAY;
+    // the clock runs a year fast: SPK 1 is superseded with a deadline a year ahead
+    assert!(account::spk_tick(&mut a.store, &a.account, wrong, &mut a.rng).unwrap().is_some());
+    // the clock is right again: contacts refused SPK 2 as from the future and still use SPK 1
+    let now = T0 + DAY;
+    account::spk_tick(&mut a.store, &a.account, now, &mut a.rng).unwrap();
+    assert!(account::own_spk_secret(&a.store, 1).unwrap().is_some(), "SPK 1 is not deleted at once");
+    account::spk_tick(&mut a.store, &a.account, now + 7 * DAY - 1000, &mut a.rng).unwrap();
+    assert!(account::own_spk_secret(&a.store, 1).unwrap().is_some(), "SPK 1 keeps its full grace from now");
+    account::spk_tick(&mut a.store, &a.account, now + 7 * DAY, &mut a.rng).unwrap();
+    assert!(account::own_spk_secret(&a.store, 1).unwrap().is_none(), "and goes when that grace ends, not a year later");
+}
+
+fn held(n: &Node, invite_id: i64, prekey_id: u32) -> bool {
+    n.store.conn().query_row("SELECT count(*) FROM invite_prekey WHERE invite_id = ?1 AND prekey_id = ?2", (invite_id, prekey_id), |r| r.get::<_, i64>(0)).unwrap() == 1
+}
+
+#[test]
+fn a_superseded_invite_prekey_keeps_its_full_grace_after_a_fast_clock() {
+    let mut inv = Node::new("up-ipk", 408);
+    let (id, _, _) = invite(&mut inv, InviteKind::Reusable, None);
+    let wrong = T0 + 365 * DAY;
+    account::invite_tick(&mut inv.store, &inv.account, wrong, &mut inv.rng).unwrap();
+    assert!(held(&inv, id, 1) && held(&inv, id, 2), "rotated under the fast clock");
+    let now = T0 + DAY;
+    account::invite_tick(&mut inv.store, &inv.account, now, &mut inv.rng).unwrap();
+    assert!(held(&inv, id, 1), "prekey 1 is not deleted at once");
+    account::invite_tick(&mut inv.store, &inv.account, now + 7 * DAY - 1000, &mut inv.rng).unwrap();
+    assert!(held(&inv, id, 1), "prekey 1 keeps its full grace from now");
+    account::invite_tick(&mut inv.store, &inv.account, now + 7 * DAY, &mut inv.rng).unwrap();
+    assert!(!held(&inv, id, 1), "and goes when that grace ends, not a year later");
+}

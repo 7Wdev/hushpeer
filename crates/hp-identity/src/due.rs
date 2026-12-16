@@ -19,12 +19,6 @@ pub fn due(since_ms: u64, period_ms: u64, now_ms: u64) -> bool {
     now_ms >= since_ms.saturating_add(period_ms) || ahead(since_ms, now_ms)
 }
 
-/// Whether a stored deadline `until_ms`, set `period_ms` after some time, has passed, or lies
-/// further ahead than the period itself allows (it was set under a clock that ran fast).
-pub fn deadline_passed(until_ms: u64, period_ms: u64, now_ms: u64) -> bool {
-    until_ms <= now_ms || ahead(until_ms, now_ms.saturating_add(period_ms))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,7 +31,5 @@ mod tests {
         assert!(!due(now + skew, h, now), "within the skew it waits");
         assert!(due(now + skew + 1, h, now), "past the skew it is due now");
         assert!(due(u64::MAX, h, now));
-        assert!(!deadline_passed(now + h, h, now) && deadline_passed(now, h, now));
-        assert!(!deadline_passed(now + h + skew, h, now) && deadline_passed(now + h + skew + 1, h, now));
     }
 }
