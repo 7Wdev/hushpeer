@@ -141,7 +141,6 @@ fn event(e: &Event) -> Value {
         Event::Stats { outbox, built, flow_sent, commits, busy_us, own_off_anchor, unreadable_rows } => {
             json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent, "commits": commits, "busy_us": busy_us, "own_off_anchor": own_off_anchor, "unreadable_rows": unreadable_rows})
         }
-        Event::Stats { outbox, built, flow_sent, commits, busy_us, own_off_anchor } => json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent, "commits": commits, "busy_us": busy_us, "own_off_anchor": own_off_anchor}),
         Event::DeviceRevoked { device, root_exposed_if_unlocked } => json!({"ev": "DeviceRevoked", "device": device.to_string(), "root_exposed_if_unlocked": root_exposed_if_unlocked}),
         Event::Stopped => json!({"ev": "Stopped"}),
         other => json!({"ev": format!("{other:?}")}),
