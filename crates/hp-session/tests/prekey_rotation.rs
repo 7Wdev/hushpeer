@@ -1,5 +1,5 @@
 //! A rotated signed prekey (M1a §5.4) in the session layer: setups made with the previous prekey
-//! still open during its grace, a setup is never accepted twice, and once the previous prekey is
+//! still open during its grace, the same envelope is never accepted twice, and once the previous prekey is
 //! dropped its setups fail (Stand-in, issue #1, upkeep point 3).
 
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
@@ -52,7 +52,7 @@ fn a_setup_with_the_previous_prekey_opens_until_it_is_dropped() {
     assert_eq!(deliver(&mut b, &s, &mut tag, &mut rb).last(), Some(&"ok"), "the previous prekey still opens a setup");
     assert!(b.active_session(&a.account, &a.device_id).is_some());
     let again = deliver(&mut b, &s, &mut tag, &mut rb);
-    assert!(again.iter().all(|r| *r != "ok"), "a setup is never accepted twice: {again:?}");
+    assert!(again.iter().all(|r| *r != "ok"), "the same envelope is never accepted twice: {again:?}");
     // the previous prekey's grace ends
     b.set_prekeys((2, spk(0x77)), Vec::new());
     let s = c.setup(&old, None, 0, &mut rc).unwrap();
