@@ -2398,13 +2398,16 @@ fn forget_account(dev: &mut Device, account: &[u8; 32]) {
     }
 }
 
-/// The device's signed prekeys from the store (M1a §5.4): the newest, and the one before it while
-/// its seed is still held (in its grace). Setups naming either open.
+/// The device's signed prekeys from the store (M1a §5.4): the newest, and every earlier one whose
+/// seed is still held (in its grace; `spk_tick` deletes the seed when the grace ends). Setups
+/// naming any of them open. After a clock that once ran fast the store can hold three: the one
+/// contacts still use, one made under the fast clock that they refused, and the current one, so
+/// taking only the newest two would lose the one in use (reviewer, upkeep 3).
 fn set_held_prekeys(store: &Store, dev: &mut Device) {
-    let ids: Vec<u32> = store.conn().prepare("SELECT spk_id FROM own_spk ORDER BY spk_id DESC LIMIT 2").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
+    let ids: Vec<u32> = store.conn().prepare("SELECT spk_id FROM own_spk ORDER BY spk_id DESC").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
     let held = |id: u32| account::own_spk_secret(store, id).ok().flatten().map(|k| (id, k));
     let Some(current) = ids.first().and_then(|id| held(*id)) else { return };
-    dev.set_prekeys(current, ids.get(1).and_then(|id| held(*id)));
+    dev.set_prekeys(current, ids.iter().skip(1).filter_map(|id| held(*id)).collect());
 }
 
 /// What one run of the upkeep did.
@@ -4068,6 +4071,47 @@ mod upkeep_tests {
 
         let u = run_upkeep(&mut store, &acc, &mut dev, now + 60_000, &mut rng);
         assert!(u.prekey.is_none() && !u.invites_changed && u.dropped.is_empty(), "a second run does nothing");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clock that once ran a year fast (reviewer, upkeep 3): the store then holds the prekey that
+    /// contacts still use, the one made under the fast clock that they refused, and the current
+    /// one. A setup naming the first must still open on the device, not only in the store.
+    #[test]
+    fn after_a_fast_clock_the_prekey_contacts_use_still_opens_setups() {
+        use hp_crypto::XwhSecretKey;
+        use hp_session::{Event, Known};
+        let dir = std::env::temp_dir().join(format!("hp-node-upkeep-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rng = TestRng::seeded(11);
+        let mut vault = InMemoryVault::new(&mut rng);
+        let (mut store, acc) = Account::create(&dir, &mut vault, &mut NoAuth, &mut rng, T0, "A").unwrap();
+        let spk = account::own_spk_secret(&store, 1).unwrap().unwrap();
+        let spk1_pub = spk.public_key();
+        let mut dev = Device::new(acc.account_id, acc.device.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*acc.device.dik.expose_seed())), 1, spk);
+        set_held_prekeys(&store, &mut dev);
+        assert!(run_upkeep(&mut store, &acc, &mut dev, T0 + 365 * DAY, &mut rng).prekey.is_some(), "the fast clock rotates");
+        assert!(run_upkeep(&mut store, &acc, &mut dev, T0 + DAY, &mut rng).prekey.is_some(), "the right clock rotates again");
+        assert_eq!(dev.spk_public().0, 3);
+        assert!(account::own_spk_secret(&store, 1).unwrap().is_some(), "prekey 1 is in its grace");
+        let mut a = Device::new([0xA; 32], [0xA; 16], XWingSecretKey::from_seed(SecretBytes::from_array([0x21; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([0x22; 32])));
+        let (aid, apub) = a.spk_public();
+        dev.known = vec![Known { account: a.account, device_id: a.device_id, dik_pub: a.dik_public(), spk_id: aid, spk_pub: apub }];
+        let k = Known { account: acc.account_id, device_id: acc.device.device_id, dik_pub: dev.dik_public(), spk_id: 1, spk_pub: spk1_pub };
+        a.known = vec![Known { account: acc.account_id, device_id: acc.device.device_id, dik_pub: dev.dik_public(), spk_id: 1, spk_pub: k.spk_pub.clone() }];
+        let evs = a.setup(&k, None, 0, &mut rng).unwrap();
+        let mut results = Vec::new();
+        for (tag, e) in evs.iter().enumerate() {
+            if let Event::Emit { envelope, .. } = e {
+                for r in dev.deliver(tag as u64 + 1, envelope, 10, &mut rng) {
+                    if let Event::Recv { result, .. } = r {
+                        results.push(result);
+                    }
+                }
+            }
+        }
+        assert_eq!(results.last(), Some(&"ok"), "a setup naming prekey 1 opens: {results:?}");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -44,7 +44,7 @@ fn a_setup_with_the_previous_prekey_opens_until_it_is_dropped() {
     b.known = vec![known(&a), known(&c)];
     // B rotates; A and C still hold B's previous record
     let prev = spk(2u8.wrapping_mul(5).wrapping_add(2));
-    b.set_prekeys((2, spk(0x77)), Some((1, prev)));
+    b.set_prekeys((2, spk(0x77)), vec![(1, prev)]);
     assert_eq!(b.spk_public().0, 2);
     assert_ne!(b.spk_public().1.as_bytes(), old.spk_pub.as_bytes());
     let mut tag = 0;
@@ -54,7 +54,7 @@ fn a_setup_with_the_previous_prekey_opens_until_it_is_dropped() {
     let again = deliver(&mut b, &s, &mut tag, &mut rb);
     assert!(again.iter().all(|r| *r != "ok"), "a setup is never accepted twice: {again:?}");
     // the previous prekey's grace ends
-    b.set_prekeys((2, spk(0x77)), None);
+    b.set_prekeys((2, spk(0x77)), Vec::new());
     let s = c.setup(&old, None, 0, &mut rc).unwrap();
     let r = deliver(&mut b, &s, &mut tag, &mut rb);
     assert!(r.iter().all(|r| *r != "ok"), "a dropped prekey opens nothing: {r:?}");

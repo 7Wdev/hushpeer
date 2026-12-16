@@ -141,10 +141,12 @@ pub struct Device {
     pub(crate) dik: XWingSecretKey,
     pub(crate) spk_id: u32,
     pub(crate) spk: XwhSecretKey,
-    /// The signed prekey before the current one, while it is in its grace (M1a §5.4): setups made
-    /// with it by contacts that have not yet received the new record still open. The driver sets
-    /// both from the store (`set_prekeys`); not serialised.
-    pub(crate) prev_spk: Option<(u32, XwhSecretKey)>,
+    /// The signed prekeys before the current one whose seeds are still held, each in its grace
+    /// (M1a §5.4): setups made with them by contacts that have not yet received a newer record
+    /// still open. Usually one; more after a clock that once ran fast, when a prekey contacts
+    /// refused sits between the current one and the one they still use (reviewer, upkeep 3). The
+    /// driver sets them from the store (`set_prekeys`); not serialised.
+    pub(crate) prev_spks: Vec<(u32, XwhSecretKey)>,
     /// Invite pre-shared keys by prekey id (harness: invite mode uses the SPK as invite prekey).
     pub psk: HashMap<u32, SecretBytes<32>>,
     pub known: Vec<Known>,
@@ -241,7 +243,7 @@ impl SetupKeysB for BKeys<'_> {
         let k = if id == self.d.spk_id {
             &self.d.spk
         } else {
-            self.d.prev_spk.as_ref().filter(|(pid, _)| *pid == id).map(|(_, k)| k)?
+            self.d.prev_spks.iter().find(|(pid, _)| *pid == id).map(|(_, k)| k)?
         };
         let s = XwhSecretKey::from_seed(SecretBytes::from_array(*k.expose_seed()));
         let p = s.public_key();
@@ -269,7 +271,7 @@ impl Device {
             dik,
             spk_id,
             spk,
-            prev_spk: None,
+            prev_spks: Vec::new(),
             psk: HashMap::new(),
             known: Vec::new(),
             sessions: Vec::new(),
@@ -299,11 +301,13 @@ impl Device {
     }
 
     /// The device's signed prekeys after a rotation or at load (M1a §5.4): the current one, and
-    /// the previous one while it is in its grace. A setup naming either opens; one naming any
-    /// other fails. `seen_setup` keeps every accepted setup, so none is accepted twice.
-    pub fn set_prekeys(&mut self, current: (u32, XwhSecretKey), previous: Option<(u32, XwhSecretKey)>) {
+    /// every earlier one whose seed the store still holds (each in its grace). A setup naming one
+    /// of them opens; one naming any other fails. `seen_setup` keeps every accepted setup, so
+    /// none is accepted twice.
+    pub fn set_prekeys(&mut self, current: (u32, XwhSecretKey), previous: Vec<(u32, XwhSecretKey)>) {
         (self.spk_id, self.spk) = current;
-        self.prev_spk = previous.filter(|(id, _)| *id != self.spk_id);
+        let cur = self.spk_id;
+        self.prev_spks = previous.into_iter().filter(|(id, _)| *id != cur).collect();
     }
 
     /// `session_tick` (M1b §5.9, §6.3–§6.6, Q-R3). Every time limit is applied here and only here
