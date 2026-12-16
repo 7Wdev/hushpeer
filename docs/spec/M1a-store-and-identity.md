@@ -574,7 +574,7 @@ After a restore, a new manifest that omits all old devices makes contacts drop t
   - Mark the old one `superseded_ms = now_ms`, `delete_after_ms = now_ms + SPK_GRACE`.
   - Delete the seed of every SPK past its `delete_after_ms`.
   - A device that was off for longer than a period rotates once on its next tick, and the previous key still gets its full grace from that moment.
-  - On every rotation, the held SPK that contacts use (the latest `created_s` not more than `PREKEY_FUTURE_SKEW` ahead of the clock, before the new one is added) also gets `delete_after_ms = now_ms + SPK_GRACE`, whatever deadline it had. Normally it is the SPK just replaced. After a clock that ran slow it is an older SPK, because contacts ignored the record dated before it (step 6). A reusable invite's prekeys follow the same rule with `REUSABLE_PREKEY_GRACE` (§6.2).
+  - On every rotation, the held SPK that contacts use (the latest `created_s` not more than `PREKEY_FUTURE_SKEW` ahead of the clock, before the new one is added) also gets `delete_after_ms = now_ms + SPK_GRACE`, whatever deadline it had. Normally it is the SPK just replaced. After a clock that ran slow it is an older SPK, because contacts ignored the record dated before it (step 6). A reusable invite's prekeys follow the same rule with `REUSABLE_PREKEY_GRACE` (§6.2). *Accepted limit (orch, 2026-12-16):* a device cannot tell that its clock runs slow, so if the slow clock keeps running past the old SPK's grace before it is corrected, that SPK is deleted; the grace is the bound.
   - The new record is sent to contacts over sessions (M1b fan-out). In the harness it is handed over directly.
 - **Received record** (`accept_prekey(bytes, now_ms)`):
   1. `hp-wire` decode.
@@ -766,7 +766,7 @@ Working on the claim is safe here (C1):
   - or a contact made from it (`contact.origin_invite`) that is still provisional, or whose prekey or address key set has not arrived yet. The requester sends its manifest, prekey and address key set as separate objects that may arrive in any order, and addresses the inviter by the invite tag until it has the inviter's address key set (M3 §14, item 3), so the manifest alone (the contact final) is not enough. *Provisional, for orch.*
   - When nothing is under way, and at the latest `INVITE_LIFETIME` after `expiry`, the link becomes `revoked` (state 4, closed) and its stored requests are deleted. A provisional contact accepted late keeps its own deadline (§6.9), but its tag is no longer listened on.
   - The inviter's internet node keeps the tag at the anchors without a bundle meanwhile, and sends `DropBundle` (which purges what an anchor holds on the tag, the requester's identity included) only when the drain ends (M4 §15.4, "Upkeep B3").
-  - A link the user revokes is closed at once, also while it drains. *Provisional, for orch.*
+  - A link the user revokes is closed at once, also while it drains (orch confirmed, 2026-12-16).
 
 ### 6.9 Provisional contacts (C1)
 
