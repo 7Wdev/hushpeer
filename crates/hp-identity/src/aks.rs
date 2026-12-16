@@ -1,7 +1,7 @@
 //! Address key sets and their rotation (HLD §5.1, §5.6; M1a spec §8.1–§8.4).
 
 use hp_crypto::{derive_key, labels, Ed25519PublicKey, SecretBytes};
-use hp_wire::consts::{AKS_OLD_LISTEN, KEY_ROTATION_BATCH};
+use hp_wire::consts::{AKS_OLD_LISTEN, KEY_ROTATION_BATCH, MAILBOX_HOLD_EPOCHS};
 use hp_wire::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use rand_core::CryptoRng;
 use subtle::ConstantTimeEq;
@@ -47,6 +47,14 @@ pub fn tag_epoch(now_ms: u64) -> u64 {
 /// Last epoch on which a device keeps listening on its previous own set (§8.3).
 pub fn listen_until(new_effective_epoch: u64) -> u64 {
     new_effective_epoch + u64::from(AKS_OLD_LISTEN) - 1
+}
+
+/// Last epoch on which an old own set that has mailbox keys is kept, after its listening ends at
+/// `listen_until_epoch`: mailboxes hold what arrived under those keys for `MAILBOX_HOLD_EPOCHS`
+/// (M5a §5.2). The set is kept only to recognise and accept those bundles; it is never put in an
+/// interest filter. `None` for a set with no mailbox keys.
+pub fn hold_until(listen_until_epoch: u64, mbox_count: usize) -> Option<u64> {
+    (mbox_count > 0).then(|| listen_until_epoch + u64::from(MAILBOX_HOLD_EPOCHS))
 }
 
 /// Rotation batching state (§8.2), pure.

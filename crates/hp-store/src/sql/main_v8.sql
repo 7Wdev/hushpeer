@@ -2,6 +2,7 @@
 -- and the account-beacon restore (§6.3). Additive only: a store at 7 opens and migrates.
 ALTER TABLE device_self ADD COLUMN label TEXT;
 ALTER TABLE contact ADD COLUMN reintro_secret_sealed BLOB;   -- §6.3; NULL for contacts made before migration 8
+ALTER TABLE address_key_set ADD COLUMN hold_until_epoch INTEGER;  -- §5.2: an old own set with mailbox keys is kept (not listened on) until then
 CREATE TABLE own_device (            -- labels and last sight of own devices (synced)
   device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),
   label TEXT, last_seen_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);

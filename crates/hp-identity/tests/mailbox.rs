@@ -1,6 +1,6 @@
 //! The owner's mailbox choice (M5a §5.2, ALGORITHMS §10).
 
-use hp_identity::mailbox::{choose, chooser, plan, score, Candidate, Presence, SlotPlan, RING_HOURS};
+use hp_identity::mailbox::{choose, chooser, plan, plan_held, score, Candidate, Presence, SlotPlan, RING_HOURS};
 
 const NOW: u64 = 500_000;
 
@@ -106,7 +106,11 @@ fn the_pick_spreads_over_clusters_and_is_capped() {
 fn kept_mailboxes_keep_their_slots() {
     let current = [(0, id(1)), (1, id(2)), (3, id(4))];
     let p = plan(&current, &[id(4), id(5), id(1), id(6)]);
-    assert_eq!(p, SlotPlan { ask: vec![(1, id(5)), (2, id(6))], release: vec![(1, id(2))] });
+    // the released slot 1 keeps its row and key for listening, so it is not handed out
+    assert_eq!(p, SlotPlan { ask: vec![(2, id(5)), (4, id(6))], release: vec![(1, id(2))] });
+    // a slot released earlier and still listened on is not handed out either
+    let p = plan_held(&current, &[2], &[id(4), id(5), id(1), id(6)]);
+    assert_eq!(p, SlotPlan { ask: vec![(4, id(5))], release: vec![(1, id(2))] }, "no free slot left for the second");
     assert_eq!(plan(&current, &[id(1), id(2), id(4)]), SlotPlan::default(), "no change sends nothing");
     let p = plan(&[], &[id(1), id(2), id(3), id(4), id(5)]);
     assert_eq!(p.ask.iter().map(|a| a.0).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);

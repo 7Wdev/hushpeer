@@ -423,8 +423,20 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
                 let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&me, set.set.aks_version), &e)?;
                 e.zeroize();
                 sql.push((
-                    "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)".to_string(),
-                    vec![b(&me), i(set.set.aks_version as i64), i(set.set.effective_epoch as i64), on(o.listen_until_epoch), i(i64::from(set.set.intro_key.is_some())), V::Blob(sealed), i(now_ms as i64)],
+                    "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, listen_until_epoch, hold_until_epoch, intro_permitted, keys_sealed, received_ms) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                        .to_string(),
+                    vec![
+                        b(&me),
+                        i(set.set.aks_version as i64),
+                        i(set.set.effective_epoch as i64),
+                        on(o.listen_until_epoch),
+                        // the hold follows from the listening and the mailbox keys (M5a §5.2)
+                        on(o.listen_until_epoch.and_then(|u| crate::aks::hold_until(u, set.set.mbox_keys.len()))),
+                        i(i64::from(set.set.intro_key.is_some())),
+                        V::Blob(sealed),
+                        i(now_ms as i64),
+                    ],
                 ));
             }
             StateItem::Contact(c) => {

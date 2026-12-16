@@ -162,3 +162,42 @@ fn the_33rd_revocation_fails_before_anything_changes() {
     assert_eq!(count(&a, "SELECT count(*) FROM address_key_set"), 1);
     assert_eq!(count(&a, &format!("SELECT state FROM invite WHERE invite_id = {inv}")), 1);
 }
+
+#[test]
+fn an_old_set_with_mailbox_keys_is_held_not_listened_on_and_the_hold_is_bounded() {
+    const DAY: u64 = 86_400_000;
+    let mut a = node_with("rv-h", 60, &[entry(61)], vec![]);
+    let me = a.account.account_id;
+    a.store.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (0, ?1, x'01', 2, 5)", params![&[10u8; 32][..]]).unwrap();
+    // a set with one mailbox key, then a rotation every hour (a block each time)
+    let mut versions = Vec::new();
+    for h in 0..(hp_wire::consts::AKS_HELD_MAX as u64 + 6) {
+        let now = T0 + h * 3_600_000;
+        account::block(&mut a.store, &[h as u8 + 100; 32], 1, now).unwrap();
+        if let Some(r) = account::rotation_tick(&mut a.store, &a.account, now, &mut a.rng).unwrap() {
+            assert_eq!(r.aks.mbox_keys.len(), 1);
+            versions.push(r.aks.aks_version);
+        }
+    }
+    // 10 days later: past every listening window, inside the hold
+    let later = T0 + 10 * DAY;
+    account::block(&mut a.store, &[250; 32], 1, later).unwrap();
+    account::rotation_tick(&mut a.store, &a.account, later, &mut a.rng).unwrap();
+    let epoch = hp_identity::aks::tag_epoch(later) as i64;
+    let listened = count(&a, &format!("SELECT count(*) FROM address_key_set WHERE account_id = x'{}' AND listen_until_epoch >= {epoch}", hex(&me)));
+    let held = count(&a, &format!("SELECT count(*) FROM address_key_set WHERE account_id = x'{}' AND listen_until_epoch < {epoch}", hex(&me)));
+    assert_eq!(listened, 1, "only the set superseded today is listened on");
+    assert_eq!(held as usize, hp_wire::consts::AKS_HELD_MAX, "the hold is bounded");
+    // the lowest versions went first
+    let lowest: i64 = count(&a, &format!("SELECT min(aks_version) FROM address_key_set WHERE account_id = x'{}'", hex(&me)));
+    assert!(lowest as u64 > versions[0], "the oldest held set went first");
+    // 40 days later every held set is gone (the hold is MAILBOX_HOLD_EPOCHS after the listening)
+    let much_later = later + 40 * DAY;
+    account::rotation_tick(&mut a.store, &a.account, much_later, &mut a.rng).unwrap();
+    let left = count(&a, &format!("SELECT count(*) FROM address_key_set WHERE account_id = x'{}'", hex(&me)));
+    assert_eq!(left, 1, "only the current set is left");
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}

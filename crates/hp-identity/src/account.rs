@@ -8,7 +8,7 @@ use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::{params, OptionalExtension, Transaction};
 use hp_store::{open_value, seal_value, ColumnSealer, Store};
 use hp_wire::consts::{
-    DEVICE_ID_LEN, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
+    AKS_HELD_MAX, DEVICE_ID_LEN, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
     REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
@@ -1062,6 +1062,34 @@ pub fn blocked(store: &Store, account_id: &[u8; 32]) -> Result<bool> {
     is_blocked(store, account_id)
 }
 
+/// Marks the own set `cur` as superseded at `epoch`: listened on through `listen_until` (M1a
+/// §8.3), and, when it has mailbox keys, kept but not listened on through `hold_until` (M5a §5.2).
+fn supersede_own_set(tx: &Transaction<'_>, account_id: &[u8; 32], cur: &AddressKeySet, epoch: u64) -> Result<()> {
+    let until = aks::listen_until(epoch);
+    tx.execute(
+        "UPDATE address_key_set SET listen_until_epoch = ?1, hold_until_epoch = ?2 WHERE account_id = ?3 AND aks_version = ?4",
+        params![until as i64, aks::hold_until(until, cur.mbox_keys.len()).map(|e| e as i64), &account_id[..], cur.aks_version as i64],
+    )?;
+    Ok(())
+}
+
+/// Deletes old own sets past both their listening and their hold, and, beyond `AKS_HELD_MAX`
+/// sets kept only for the hold, the lowest versions (M5a §5.2). Returns how many went.
+fn delete_old_own_sets(store: &mut Store, account_id: &[u8; 32], epoch: u64) -> Result<usize> {
+    txn(store, |tx, _| {
+        let mut n = tx.execute(
+            "DELETE FROM address_key_set WHERE account_id = ?1 AND listen_until_epoch IS NOT NULL AND max(listen_until_epoch, coalesce(hold_until_epoch, 0)) < ?2",
+            params![&account_id[..], epoch as i64],
+        )?;
+        n += tx.execute(
+            "DELETE FROM address_key_set WHERE account_id = ?1 AND listen_until_epoch IS NOT NULL AND listen_until_epoch < ?2 AND aks_version NOT IN \
+             (SELECT aks_version FROM address_key_set WHERE account_id = ?1 AND listen_until_epoch IS NOT NULL AND listen_until_epoch < ?2 ORDER BY aks_version DESC LIMIT ?3)",
+            params![&account_id[..], epoch as i64, AKS_HELD_MAX as i64],
+        )?;
+        Ok(n)
+    })
+}
+
 /// The asked (1) and active (2) mailboxes, in slot order, of accounts not blocked.
 fn mailbox_rows(store: &Store) -> Result<Vec<(u8, [u8; 32], u8)>> {
     let rows: Vec<(u8, Vec<u8>, u8)> = {
@@ -1125,13 +1153,7 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
         store.conn().query_row("SELECT last_rotation_ms, pending_since_ms FROM rotation_state WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let mut st = RotationState { last_rotation_ms: last.map(|v| v as u64), pending_since_ms: pending.map(|v| v as u64) };
     let epoch = aks::tag_epoch(now_ms);
-    // old own sets past their listening period lose their keys
-    let old = txn(store, |tx, _| {
-        Ok(tx.execute(
-            "DELETE FROM address_key_set WHERE account_id = ?1 AND listen_until_epoch IS NOT NULL AND listen_until_epoch < ?2",
-            params![&account.account_id[..], epoch as i64],
-        )?)
-    })?;
+    let old = delete_old_own_sets(store, &account.account_id, epoch)?;
     if old > 0 {
         store.note_key_deletion();
     }
@@ -1152,10 +1174,7 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
         v.iter().map(|b| arr(b, "account_id")).collect::<Result<_>>()?
     };
     txn(store, |tx, _| {
-        tx.execute(
-            "UPDATE address_key_set SET listen_until_epoch = ?1 WHERE account_id = ?2 AND aks_version = ?3",
-            params![aks::listen_until(epoch) as i64, &account.account_id[..], cur.aks_version as i64],
-        )?;
+        supersede_own_set(tx, &account.account_id, &cur, epoch)?;
         tx.execute(
             "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![&account.account_id[..], new.set.aks_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), sealed, now_ms as i64],
@@ -1269,10 +1288,7 @@ pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, d
             "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
             [version as i64],
         )?;
-        tx.execute(
-            "UPDATE address_key_set SET listen_until_epoch = ?1 WHERE account_id = ?2 AND aks_version = ?3",
-            params![aks::listen_until(epoch) as i64, &account.account_id[..], old.aks_version as i64],
-        )?;
+        supersede_own_set(tx, &account.account_id, &old, epoch)?;
         tx.execute(
             "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![&account.account_id[..], new.set.aks_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), aks_sealed, now_ms as i64],
@@ -1522,12 +1538,14 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
         // the set made by `Account::restore` was never sent: the backup's replaces it
         tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account.account_id[..]])?;
         tx.execute(
-            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, listen_until_epoch, hold_until_epoch, intro_permitted, keys_sealed, received_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 &account.account_id[..],
                 v as i64,
                 backup.own_aks.set.effective_epoch as i64,
                 old_until as i64,
+                aks::hold_until(old_until, backup.own_aks.set.mbox_keys.len()).map(|e| e as i64),
                 i64::from(backup.own_aks.set.intro_key.is_some()),
                 old_sealed,
                 now_ms as i64

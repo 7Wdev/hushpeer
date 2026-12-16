@@ -257,6 +257,10 @@ pub const REQUEST_INBOX_BYTES: u64 = 25 * MIB;
 pub const ACCESS_WORD_MAX: usize = 32;
 /// Tag epochs a device keeps listening on its previous address key set (M1a spec §8.3).
 pub const AKS_OLD_LISTEN: u32 = TAG_LISTEN_EPOCHS;
+/// Old own address key sets kept past their listening only because they hold mailbox keys
+/// (M5a §5.2: a mailbox holds bundles for `MAILBOX_HOLD_EPOCHS`): at most this many; the lowest
+/// version goes first. They are never listened on. *Provisional, for orch.*
+pub const AKS_HELD_MAX: usize = 32;
 /// Accepted clock skew for a received prekey record's `created_at` (M1a spec §5.4).
 pub const PREKEY_FUTURE_SKEW: Duration = secs(10 * MIN);
 /// Longest session setup message inside a contact request (M1a spec §6.4).

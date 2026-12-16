@@ -217,17 +217,33 @@ pub struct SlotPlan {
     pub release: Vec<(u8, [u8; 32])>,
 }
 
-/// `current` holds `(slot, account_id)` of today's mailboxes; `picked` is [`choose`]'s result.
+/// `current` holds `(slot, account_id)` of today's asked and active mailboxes; `picked` is
+/// [`choose`]'s result. Same as [`plan_held`] with no released slot still listened on.
 pub fn plan(current: &[(u8, [u8; 32])], picked: &[[u8; 32]]) -> SlotPlan {
+    plan_held(current, &[], picked)
+}
+
+/// As [`plan`], where `held` lists the slots of released mailboxes still listened on (§5.2). A
+/// released slot keeps its row, and so its key, until its `MAILBOX_HOLD_EPOCHS` of listening end:
+/// neither a slot released by this plan nor a held one is handed to a new mailbox. A new mailbox
+/// that finds no free slot is not asked; a later choice asks it once a slot is free.
+///
+/// *Provisional, for orch:* with all 5 slots in use, a replaced mailbox is replaced only when its
+/// slot's listening ends.
+pub fn plan_held(current: &[(u8, [u8; 32])], held: &[u8], picked: &[[u8; 32]]) -> SlotPlan {
     let mut p = SlotPlan::default();
     let mut used = [false; MAILBOXES_MAX as usize];
     for &(slot, id) in current {
-        if picked.contains(&id) {
-            if let Some(u) = used.get_mut(usize::from(slot)) {
-                *u = true;
-            }
-        } else {
+        if let Some(u) = used.get_mut(usize::from(slot)) {
+            *u = true;
+        }
+        if !picked.contains(&id) {
             p.release.push((slot, id));
+        }
+    }
+    for &slot in held {
+        if let Some(u) = used.get_mut(usize::from(slot)) {
+            *u = true;
         }
     }
     let mut free = (0..MAILBOXES_MAX as u8).filter(|s| !used.get(usize::from(*s)).copied().unwrap_or(true));
