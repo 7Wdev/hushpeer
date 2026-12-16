@@ -137,27 +137,7 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
                 tx.execute("UPDATE message SET expires_ms = ?1 WHERE conv_id = ?2 AND message_id = ?3", params![(obj.sent_ms + s as u64 * 1000) as i64, &a.conv[..], &a.id[..]])?;
             }
             fx.push(Effect::New { conv: a.conv, id: a.id, own });
-            // edits and deletes that arrived before their target (held)
-            let held: Vec<(Vec<u8>, Vec<u8>)> = {
-                let mut st = tx.prepare("SELECT message_id, body FROM pending_edit WHERE conv_id = ?1 AND target = ?2 ORDER BY arrived_ms")?;
-                let it = st.query_map(params![&a.conv[..], &a.id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                it.collect::<Result<_, _>>()?
-            };
-            for (hid, body) in held {
-                tx.execute("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2", params![&a.conv[..], &hid])?;
-                let sender: Option<Vec<u8>> = tx.query_row("SELECT sender_account_id FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&a.conv[..], &hid], |r| r.get(0)).optional()?;
-                let Some(sender) = sender.and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok()) else { continue };
-                let Ok(o) = ContentObject::decode(&body) else { continue };
-                match Content::parse(&o) {
-                    Ok(Content::Edit { text, .. }) if apply_edit(tx, &a.conv, &a.id, &sender, o.sent_ms, &text)? == Some(true) => {
-                        fx.push(Effect::Changed { conv: a.conv, id: a.id });
-                    }
-                    Ok(Content::Delete { .. }) if apply_delete(tx, &a.conv, &a.id, &sender)? == Some(true) => {
-                        fx.push(Effect::Changed { conv: a.conv, id: a.id });
-                    }
-                    _ => {}
-                }
-            }
+            fx.extend(apply_held(tx, &a.conv, &a.id)?);
         }
         Content::Edit { target, text } => match apply_edit(tx, &a.conv, &target, &a.sender, obj.sent_ms, &text)? {
             Some(true) => fx.push(Effect::Changed { conv: a.conv, id: target }),
@@ -206,6 +186,34 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
             tx.execute("UPDATE conversation SET disappearing_s = ?1 WHERE conv_id = ?2", params![if seconds == 0 { None } else { Some(i64::from(seconds)) }, &a.conv[..]])?;
         }
         _ => {}
+    }
+    Ok(fx)
+}
+
+/// Applies the edits and deletes that arrived before their target `id` (held in `pending_edit`),
+/// in arrival order, and drops them. Called when the target enters: received, or copied by a
+/// device link's history (M5a §2.7, the stand-in's point 1).
+pub fn apply_held(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result<Vec<Effect>, StoreError> {
+    let mut fx = Vec::new();
+    let held: Vec<(Vec<u8>, Vec<u8>)> = {
+        let mut st = tx.prepare("SELECT message_id, body FROM pending_edit WHERE conv_id = ?1 AND target = ?2 ORDER BY arrived_ms")?;
+        let it = st.query_map(params![&conv[..], &id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        it.collect::<Result<_, _>>()?
+    };
+    for (hid, body) in held {
+        tx.execute("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &hid])?;
+        let sender: Option<Vec<u8>> = tx.query_row("SELECT sender_account_id FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &hid], |r| r.get(0)).optional()?;
+        let Some(sender) = sender.and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok()) else { continue };
+        let Ok(o) = ContentObject::decode(&body) else { continue };
+        match Content::parse(&o) {
+            Ok(Content::Edit { text, .. }) if apply_edit(tx, conv, id, &sender, o.sent_ms, &text)? == Some(true) => {
+                fx.push(Effect::Changed { conv: *conv, id: *id });
+            }
+            Ok(Content::Delete { .. }) if apply_delete(tx, conv, id, &sender)? == Some(true) => {
+                fx.push(Effect::Changed { conv: *conv, id: *id });
+            }
+            _ => {}
+        }
     }
     Ok(fx)
 }

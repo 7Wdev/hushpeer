@@ -608,8 +608,23 @@ The mobile renderer passes the surface configuration required by the locked vers
   - **Done, uncommitted on the branch:**
     - `hp-identity::devhistory` (new; pure, spec §2.7): E's `HistorySender` (the order fixed at the commit point, tails then round-robin, `HistorySeek`, the 4 MiB window, a resume from `upto`, `HistoryEnd`) and N's `HistoryReceiver` (both ack rules, the piece checks, the rollback on a resume). 15 tests, L8 among them. No history `Padding` record is needed: orch withdrew that ruling, since positions go only to records made.
     - `PendingStore::abandon` and `Store::remove_leftovers_at` (`hp-store`), and `Account::create_from_link_pending` (`transfer.rs`; `create_from_link` stays), with tests.
+  - **Chunk 1** is committed (`3f48b51`); the fixes from the stand-in's review (the marker body, the double ack at the last position, a deleted message's reactions, expiry at load time, the vault file deleted first) are ready for orch's commit.
+  - **Chunk 2a, built and gated, uncommitted:**
+    - `hp-node/src/linkhistory.rs`: E's snapshot (one transaction; the id list fixed at the commit point), the load rules, `fresh` for a resume, and N's `Importer`. The importer is idempotent, never overwrites newer state, does not revive a removed or blocked contact, applies held edits, and returns graph nodes for `Device::restore_message`. 7 tests.
+    - `view::apply_held`, factored out of `arrive` unchanged.
+  - **Fixes from the stand-in's second review** (y1: an ack at the last position counts even before every unit is loaded; running counts in place of `lens`; `edited` kept on deleted messages; its tests y1, and y2 at 500 random copies, which also passed once at 20 000): built, gate running, uncommitted.
+  - **Driver design** (`hp-node/src/devlink.rs`, not started):
+    - Two state machines, `ELink` and `NLink`, each `fn on_*(…, now, rng) -> Vec<DlOut>`, where `DlOut` is `Send { link, msg_type, body }` (framed with `hp_wire::devlink::split`/`DevlinkReassembly`), `Event(…)` or `Publish { manifest, prekeys }`.
+    - Store, account, vault and auth are passed in explicitly; time and randomness are injected.
+    - `engine.rs` only routes `CHANNEL_DEVLINK` control frames and ticks into them and performs `Publish` (store the manifest and `manifest_publish_pending` in one transaction, then send the identity to every contact and own device).
+    - **E's order:** code, Hello rate, handshake, digits (`ConfirmLink`, auth unlocks the AIK), `AccountHello`, `JoinAnswer`, `DeviceOffer` (checks of §2.5 step 1), `build_manifest` (not published), `export_state` through `StateWriter` and `pack`, sealed.
+      - `Stored` with the `End` hash is the commit point: publish, then the `linkhistory::Snapshot` and `HistorySender`.
+      - A `ResumeKeeper` until the final ack or `HISTORY_RESUME`; then the verdict (any `HistoryAck` or a normal-session message confirms, else "offer to remove").
+    - **N's order:** `Joiner`, digits shown, `ConfirmJoin`, `DeviceOffer` (`DeviceKeys::generate` and `create_spk`), `StateReader`, `create_from_link_pending`, `Stored`.
+      - It finalizes on `HistoryRecords`, `HistoryEnd` or `ResumeOffer`, and abandons on an `Abort` before that.
+      - It imports with `linkhistory::Importer` and adds the nodes with `restore_message`, re-dials within `HISTORY_RESUME`, and deletes its directory if nothing confirms.
+    - **Open, to check with the helper:** who consumes `manifest_publish_pending` at start (only `hp-identity` writes it today), and N's prekey record in E's fan-out.
   - **To do, in order:**
-    1. history export and import against the store (`hp-node`);
     2. the E and N drivers in `hp-node/src/devlink.rs`;
     3. the pre-account mode (only `CHANNEL_DEVLINK`, the leftover sweep at every start with no account, and `CreateAccount`, `RestoreAccount` and a second `JoinWithCode` refused while a link runs);
     4. small `engine.rs` hooks;
