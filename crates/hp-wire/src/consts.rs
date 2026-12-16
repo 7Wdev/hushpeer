@@ -624,6 +624,9 @@ pub const HISTORY_RESUME: Duration = secs(5 * MIN);
 pub const HISTORY_TXN_RECORDS: u32 = 500;
 /// E sends at most this far past the last acknowledged history record.
 pub const HISTORY_AHEAD_MAX: usize = 4 << 20;
+/// Messages per conversation per round of the history copy (§2.7): first each conversation's
+/// newest `HISTORY_TAIL`, newest first, then the rest round-robin in batches of this size.
+pub const HISTORY_TAIL: usize = 50;
 /// A device label (§2.8): normalised UTF-8, never in a manifest.
 pub const DEVICE_LABEL_MAX: usize = 32;
 /// `nonce_N`, `nonce_E`, `nonce_N'`, `nonce_E'`.
@@ -741,6 +744,8 @@ const _: () = assert!(1 + 8 + 4 + DEVLINK_SEALED_CT_MAX <= DEVLINK_MSG_MAX);
 const _: () = assert!(BACKUP_V2_MAX.is_multiple_of(BACKUP_V2_STEP));
 // Every backup piece's index and count fit one byte.
 const _: () = assert!(BACKUP_PIECES_MAX <= 255);
+// Every round of the history copy moves each conversation on (§2.7).
+const _: () = assert!(HISTORY_TAIL >= 1);
 // A `ReintroNotice` is one fragment (M5a §7.4).
 const _: () = assert!(REINTRO_NOTICE_LEN <= FRAGMENT_DATA_LEN);
 // The sealed beacon fits a BEP-44 value (1 000 B).
