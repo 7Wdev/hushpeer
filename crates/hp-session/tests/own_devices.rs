@@ -49,7 +49,7 @@ fn emits(ev: &[Event]) -> Vec<([u8; 408], Option<[u8; 16]>)> {
 type Ctl<'a> = (&'a [u8; 32], &'a [u8; 16], u8, Vec<u8>);
 
 fn controls(ev: &[Event]) -> Vec<Ctl<'_>> {
-    ev.iter().filter_map(|e| if let Event::Control { account, device, ctype, payload } = e { Some((account, device, *ctype, payload.0.to_vec())) } else { None }).collect()
+    ev.iter().filter_map(|e| if let Event::Control { account, device, ctype, payload, .. } = e { Some((account, device, *ctype, payload.0.to_vec())) } else { None }).collect()
 }
 
 fn msgs(ev: &[Event]) -> usize {

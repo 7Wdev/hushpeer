@@ -40,7 +40,7 @@ pub struct To {
 
 /// Outputs and transcript records, in order. `Emit` carries the 408 B envelope inline: events
 /// are short-lived and boxing every envelope would cost an allocation per emitted message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum Event {
     Key(String, Vec<u8>),
@@ -73,14 +73,25 @@ pub enum Event {
     Ephemeral { account: [u8; 32], device: [u8; 16], content: Vec<u8> },
     /// M5a §4.1, §5.2, §6.1: a `SYNC` op from an own device, or a mailbox object from a contact,
     /// that passed the receive rules and its parser. Never put in the message graph, never
-    /// persisted here: the node applies it through `hp-identity`. Not a transcript record.
-    Control { account: [u8; 32], device: [u8; 16], ctype: u8, payload: ControlPayload },
+    /// persisted here: the node applies it through `hp-identity`. `sent_ms` is the content
+    /// object's, so the node can order two objects for one key that arrive out of order (step 6d).
+    /// Not a transcript record.
+    Control { account: [u8; 32], device: [u8; 16], ctype: u8, sent_ms: u64, payload: ControlPayload },
 }
 
 /// The payload of a control object: it may hold secrets (invite seeds, mailbox keys, the own
-/// `beacon_seed`), so it is wiped on drop and never shown by `Debug`.
-#[derive(Clone, PartialEq, Eq)]
+/// `beacon_seed`), so it is wiped on drop, never shown by `Debug`, never copied by `Clone`, and
+/// compared in constant time (the length is not secret).
 pub struct ControlPayload(pub zeroize::Zeroizing<Vec<u8>>);
+
+impl PartialEq for ControlPayload {
+    fn eq(&self, other: &Self) -> bool {
+        use subtle::ConstantTimeEq;
+        self.0.len() == other.0.len() && bool::from(self.0.as_slice().ct_eq(other.0.as_slice()))
+    }
+}
+
+impl Eq for ControlPayload {}
 
 impl core::fmt::Debug for ControlPayload {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -959,7 +970,7 @@ impl Device {
             // mailbox object only from a contact, in its own conversation. Then its parser.
             let ok = if obj.ctype == ctype::SYNC { own_sender && own_conv } else { !own_sender && conv == sender_account };
             if ok && Content::parse(&obj).is_ok() {
-                ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
+                ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, sent_ms: obj.sent_ms, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
             }
             return;
         }

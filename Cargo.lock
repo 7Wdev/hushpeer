@@ -3947,6 +3947,7 @@ dependencies = [
  "hp-store",
  "hp-wire",
  "rand_core 0.10.1",
+ "subtle",
  "zeroize",
 ]
 

@@ -21,6 +21,7 @@ hp-wire = { workspace = true }
 hp-identity = { workspace = true, optional = true }
 hp-store = { workspace = true, optional = true }
 rand_core = { workspace = true }
+subtle = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
