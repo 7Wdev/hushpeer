@@ -125,6 +125,13 @@ These are readings of `docs/spec/M5a-devices-mailboxes.md` §2 and §7.2–§7.3
 - `HistoryEnd` is not counted, and is sent as soon as the last record is.
 - This changes no bytes in the vectors, only the interleaving of the two directions. It shows only in histories over 4 MiB: the `post_publish_*` scenarios.
 
+## Q-M5a-29. When the 2 MiB acknowledgement fires (a reading)
+
+Orch ruled on 2026-12-16 (from the Stand-in's deadlock find): N commits and sends `HistoryAck` at `HISTORY_TXN_RECORDS` records, or at `HISTORY_AHEAD_MAX/2` (2 MiB) of record encodings past the last ack, whichever comes first.
+
+- **Reference does:** N counts record encodings (`kind ‖ ver ‖ len ‖ body`) record by record, and acknowledges right after the record that brings the count to 2 MiB or more (`>=`). The count restarts at 0 after every ack and after a link drop.
+- Scenario `history_large_messages` (201 records of about 60 KB): the acks fall at 36, 71, 106, 141 and 176, then the final 201.
+
 ## Q-M5a-27. Resume after the code is used: §2.2 contradicts §2.7 (a gap)
 
 §2.2 says "E accepts device-link messages only while it has a live code. Otherwise the channel's messages are dropped without an answer." §2.1 says one code is good for one session. So after the commit point E has no live code, but §2.7's resume needs E to answer a `ResumeHello` on a new link.

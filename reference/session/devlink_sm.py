@@ -405,6 +405,7 @@ class N(Party):
         self.state_recs = []
         self.received = 0                # history records received, by position in E's order
         self.stored = 0                  # records in acknowledged transactions
+        self.since_ack = 0               # bytes of record encodings received past the last ack
         self.renamed = False             # the directory is in place
         self.resume_secret = None
         self.shown_sas = None
@@ -466,6 +467,7 @@ class N(Party):
 
     def link_dropped(self, now):
         self.received = self.stored          # records outside an acknowledged transaction are lost
+        self.since_ack = 0
         if self.phase in ("wait_history", "wait_confirm_stored", "wait_resume_offer"):
             self.phase = "dropped" if self.renamed else "dropped_unconfirmed"
             self.t_drop = now
@@ -586,10 +588,15 @@ class N(Party):
         if self.phase in ("wait_confirm_stored", "wait_history") and t == I_HISTORY:
             self._confirm_stored(now, "HistoryRecords")
             self.phase = "wait_history"
-            for _ in parse_records(plain):
+            for rec in parse_records(plain):
                 self.received += 1
-                if self.received - self.stored == self.txn:
+                self.since_ack += len(rec)
+                # orch ruling 2026-12-16: commit at HISTORY_TXN_RECORDS records or at HISTORY_AHEAD_MAX/2
+                # of record encodings past the last ack, whichever comes first, so E's window never stalls.
+                # READING (Q-M5a-29): "at" 2 MiB means once the count reaches it (>=), record by record.
+                if self.received - self.stored == self.txn or self.since_ack >= HISTORY_AHEAD_MAX // 2:
                     self.stored = self.received
+                    self.since_ack = 0
                     out.append((self.link, SEALED, self.seal.seal(DIR_NE, u8(I_HISTORY_ACK) + u64(self.stored), self.trace)))
             return out
         if self.phase in ("wait_confirm_stored", "wait_history") and t == I_HISTORY_END:

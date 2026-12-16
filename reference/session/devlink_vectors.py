@@ -442,6 +442,26 @@ def s_n_abort_after_renamed(kat):
                       "history incomplete; E keeps N (it had acknowledged)", [e, n])
 
 
+def s_history_large_messages(kat):
+    # one conversation of 200 messages of about 60 KB each: one record per HistoryRecords message.
+    # E's 4 MiB window holds about 69 records, far fewer than HISTORY_TXN_RECORDS, so without the
+    # 2 MiB ack rule the copy would stall.
+    recs = history_records(1, 200, body_len=59_800)
+    e, code = link_code_and_parties(690, history_records=recs)
+    n = N(691, code, T0)
+    net = Net("history_large_messages", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.run()
+    acks = [p for (_, d, _, _, _, p, _) in n.trace if d == D.DIR_NE and p[0] == D.I_HISTORY_ACK]
+    assert n.phase == "done" and e.session["phase"] == "done" and len(acks) > 2
+    assert max(len(r) for r in recs) <= D.DEVLINK_SEALED_PLAIN_MAX - 3
+    kat.scenario(net, "about 200 history records of ~60 KB each, copied to the end: N acknowledges every 2 MiB "
+                      "(HISTORY_AHEAD_MAX/2) of records, before HISTORY_TXN_RECORDS, so E's 4 MiB window never "
+                      "stalls; acks at " + ", ".join(str(int.from_bytes(p[1:9], "big")) for p in acks),
+                 [e, n], digest_plaintexts=True)
+
+
 def main():
     kat = Kat()
     s_history_two_drops(kat)
@@ -463,6 +483,7 @@ def main():
     s_post_publish_bad_message(kat, True)
     s_post_publish_bad_message(kat, False)
     s_n_abort_after_renamed(kat)
+    s_history_large_messages(kat)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         f.write("# M5a device-link vectors of the Python reference (docs/spec/M5a-devices-mailboxes.md §2, §7.2-§7.3).\n"
