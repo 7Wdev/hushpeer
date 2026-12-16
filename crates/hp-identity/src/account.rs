@@ -1793,6 +1793,8 @@ pub struct Revocation {
 /// Revokes another own device (M5a §3.2) in one transaction: the manifest without it, an address
 /// key set rotated at once with new keys for every mailbox, every open invite revoked, and the
 /// device's sessions, skipped keys and prekey record deleted. The caller sends what it returns.
+/// The manifest carries its `manifest_publish_pending` mark and the set its `rotation_unsent`
+/// mark, so both still go out after a stop before the commit of their sends (step 6a).
 ///
 /// `keys` is the AIK, unlocked with the command's own passphrase (§3.2 step 1, §3.5). Revoking
 /// this device itself is the "leave" path of §3.4 (crypto-erase), not this function.
@@ -1872,6 +1874,9 @@ pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, d
         )?;
         // the rotation of a pending block is folded in
         tx.execute("UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1", [now_ms as i64])?;
+        // the new set is sent by the B4 path (`unsent_aks`), as a rotation's: a stop before the
+        // commit of its sends must not leave the contacts on the set the revoked device knows
+        mark_unsent(tx, "aks_version", new.set.aks_version as i64)?;
         store_mailbox_keys(tx, &mbox_seals, now_ms)?;
         for (id, ..) in &open {
             tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [id])?;

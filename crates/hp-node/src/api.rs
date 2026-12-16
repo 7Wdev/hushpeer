@@ -46,6 +46,7 @@ macro_rules! id {
 id!(ConvId, 16);
 id!(MessageId, 8);
 id!(RequestId, 16);
+id!(DeviceId, 16);
 
 /// A command's identifier, for correlating its result or error.
 pub type CommandId = u64;
@@ -116,6 +117,38 @@ impl fmt::Debug for Phrase {
     }
 }
 
+/// A passphrase a command carries for its own user authentication (M5a §3.5): a handle like
+/// [`Phrase`], wiped when the last handle is dropped, compared by identity only, and never shown
+/// by `Debug`. M5a only: the platform vaults replace it before the app (HANDOFF).
+#[derive(Clone)]
+pub struct Secret(std::sync::Arc<PhraseCell>);
+
+impl Secret {
+    pub fn new(passphrase: String) -> Self {
+        Self(std::sync::Arc::new(PhraseCell(zeroize::Zeroizing::new(passphrase))))
+    }
+
+    /// Runs `f` with the passphrase; nothing is copied unless `f` copies it.
+    pub fn with_secret<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        f(self.0.0.as_str())
+    }
+}
+
+impl PartialEq for Secret {
+    /// The same handle (identity), never a comparison of the secret.
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Secret {}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Command {
@@ -144,6 +177,10 @@ pub enum Command {
     FetchPreview { url: String },
     ListConversations,
     LoadMessages { conv: ConvId, limit: u32 },
+    /// M5a §3.2: revokes another own device. `auth` unlocks the account slot for this command
+    /// alone (§3.5); a wrong one gives `Error { NotAllowed }` and changes nothing. Revoking this
+    /// device itself ("leave", §3.4) is not built yet (`NotYet`).
+    RevokeDevice { device: DeviceId, auth: Secret },
     /// Diagnostics (tests): counts only.
     Stats,
     /// The app is in the foreground (true) or not (M4: the knock is polled every
@@ -223,6 +260,9 @@ pub enum Event {
     Blocked { conv: ConvId, blocked: bool },
     /// The answer to `ShowPhrase`.
     Phrase(Phrase),
+    /// M5a §3.2, §3.3: an own device was revoked. A device whose vault was open to someone can
+    /// still sign a newer manifest (`root_exposed_if_unlocked`, always true): the UI says so.
+    DeviceRevoked { device: DeviceId, root_exposed_if_unlocked: bool },
     /// M4 §6.6: a restored account found its backup; `blocked` accounts are blocked again.
     BackupRestored { blocked: u32 },
     Conversations(Vec<ConversationItem>),

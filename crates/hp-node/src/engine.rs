@@ -1686,6 +1686,26 @@ impl Engine {
                 keys_changed = live.rotate_keys(now, rng);
                 let _ = self.ev.send(Event::Blocked { conv, blocked: true });
             }
+            // M5a §3.2, §3.5: the command's own passphrase unlocks the account slot for it alone
+            Command::RevokeDevice { device, auth } => {
+                if device.0 == live.account.device.device_id {
+                    return err(&self.ev, Some(id), ErrorKind::NotYet, "revoking this device (leave) is not built yet");
+                }
+                let mut a = auth.with_secret(hp_platform::FixedAuth::new);
+                let keys = match live.account.aik(&live.store, &mut *self.plat.vault, &mut a) {
+                    Ok(k) => k,
+                    Err(_) => return err(&self.ev, Some(id), ErrorKind::NotAllowed, "user authentication failed"),
+                };
+                match live.revoke_device(&keys, &device.0, now, rng) {
+                    Ok(()) => {
+                        keys_changed = true;
+                        let _ = self.ev.send(Event::DeviceRevoked { device, root_exposed_if_unlocked: true });
+                    }
+                    Err(hp_identity::IdentityError::InvalidInput(_)) => return err(&self.ev, Some(id), ErrorKind::NotFound, "not a device of this account"),
+                    Err(hp_identity::IdentityError::TooManyRevoked) => return err(&self.ev, Some(id), ErrorKind::Invalid, "the manifest's revoked list is full"),
+                    Err(e) => return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}")),
+                }
+            }
             Command::ShowPhrase => match live.account.phrase(&live.store, &mut *self.plat.vault, &mut *self.plat.auth) {
                 Ok(m) => {
                     let _ = self.ev.send(Event::Phrase(crate::api::Phrase::new(m.expose_secret().to_string())));
@@ -3402,6 +3422,38 @@ impl Live {
             self.out.push(r);
         }
         self.dirty = true;
+    }
+
+    /// M5a §3.2: revokes own device `device` in one transaction (`account::revoke_device`), then
+    /// the sends of step 6. Its sessions, its rows not yet committed and its bundles already built
+    /// go, as for a contact's manifest that drops a device, so it gets nothing more. The new
+    /// manifest and address key set go by their marks (`publish_manifest`, then `rotate_keys`), so
+    /// a stop before this iteration's commit still sends them at the next start.
+    fn revoke_device(&mut self, keys: &hp_identity::keys::AccountKeys, device: &[u8; 16], now: u64, rng: &mut dyn CryptoRng) -> Result<(), hp_identity::IdentityError> {
+        let own = self.account.account_id;
+        let queued = queued_bundles(&self.store, &own);
+        let r = account::revoke_device(&mut self.store, &self.account, keys, device, now, rng)?;
+        self.dev.forget_device(&own, device);
+        drop_queued(&mut self.out, &own, &[*device]);
+        let ids: Vec<[u8; 16]> = queued.iter().filter(|(d, _)| d == device).map(|(_, b)| *b).collect();
+        if !ids.is_empty() {
+            let outs = self.router.step(RIn::DropOwn(ids), now, rng);
+            self.handle_router(outs, now, rng);
+        }
+        // the router listens on the new set at once; the old one's tags stay for `AKS_OLD_LISTEN`
+        let src = TagSource { tag_key: SecretBytes::from_array(*r.aks.tag_key.expose_secret()), device_id: self.account.device.device_id };
+        let outs = self.router.step(RIn::SetSources { own: src, duties: Vec::new() }, now, rng);
+        self.handle_router(outs, now, rng);
+        // §3.2: the backup is posted again
+        self.backup_dirty = true;
+        self.publish_manifest(now, rng);
+        self.rotate_keys(now, rng);
+        if !r.mailbox_asks.is_empty() {
+            // *Provisional, for orch:* the mailboxes' new keys go with 6d (as `rotate_keys`'s)
+            trace(format_args!("revocation: {} mailbox asks wait for 6d", r.mailbox_asks.len()));
+        }
+        self.dirty = true;
+        Ok(())
     }
 
     /// M5a §2.5 step 5, §2.6, §3.2 step 6: publishes the own manifest marked as not yet published
@@ -5175,6 +5227,89 @@ mod publish_tests {
         // a contact's control objects never become own manifests
         assert!(own_direct_op(&own, &B, BD, ctype::MANIFEST, hp_session::ControlPayload(zeroize::Zeroizing::new(m.clone()))).is_none());
         assert!(own_direct_op(&own, &own, e_id, ctype::SYNC, hp_session::ControlPayload(zeroize::Zeroizing::new(m))).is_none());
+        o.cleanup();
+    }
+}
+
+/// M5a §3.2 in the engine (step 6a): a revocation marks the new manifest and the new address key
+/// set as not yet sent, both go to the contacts and the remaining own devices by those marks, and
+/// the revoked device gets nothing.
+#[cfg(test)]
+mod revoke_tests {
+    use super::own_fixture::{linked, targets, B, BD, T0};
+    use super::{known_devices, own_direct_op, own_manifest_ok, run_publish, run_rotation, IdOp};
+    use hp_crypto::test_rng::TestRng;
+    use hp_identity::keys::DeviceKeys;
+    use hp_identity::manifest::{build_manifest, ManifestDecision};
+    use hp_identity::prekey::create_spk;
+    use hp_identity::{account, Account};
+    use hp_platform::NoAuth;
+    use hp_session::Event as SEv;
+    use hp_wire::session::{ctype, ContentObject};
+
+    #[test]
+    fn a_revocation_goes_to_contacts_and_remaining_own_devices_and_never_to_the_revoked_one() {
+        let mut o = linked("rv-engine", 71);
+        let own = o.e.account_id;
+        let n_id = o.n.device.device_id;
+        // a third own device R, with a session from E, which E then revokes
+        let keys = o.e.aik(&o.store_e, &mut o.vault_e, &mut NoAuth).unwrap();
+        let rk = DeviceKeys::generate(&mut TestRng::seeded(171), &[]);
+        let r_id = rk.device_id;
+        let (r_rec, _) = create_spk(&rk.dsk, r_id, 1, T0 / 1000, &mut o.rng).unwrap();
+        let r_entry = Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: rk, display_name: String::new() }.device_entry(3);
+        let (cur, _) = account::load_manifest(&o.store_e, &own).unwrap().unwrap();
+        let mut devs = cur.devices.clone();
+        devs.push(r_entry);
+        let m3 = build_manifest(&keys.aik, devs, vec![], cur.version, 1, &mut o.rng).unwrap();
+        account::accept_manifest(&mut o.store_e, &m3, Some(&own), T0).unwrap();
+        account::accept_manifest(&mut o.store_n, &m3, Some(&own), T0).unwrap();
+        account::accept_prekey(&mut o.store_e, &own, &r_rec, T0).unwrap();
+        o.dev_e.known = known_devices(&o.store_e, &own, &o.dev_e);
+        o.dev_e.known.push(super::own_fixture::b_known());
+        let to_r = o.dev_e.known.iter().find(|k| k.device_id == r_id).cloned().unwrap();
+        o.dev_e.setup(&to_r, None, T0, &mut o.rng).unwrap();
+        assert!(o.dev_e.active_session(&own, &r_id).is_some());
+
+        // `Live::revoke_device`: the one transaction, then R's sessions go
+        let now = T0 + 60_000;
+        let r = account::revoke_device(&mut o.store_e, &o.e, &keys, &r_id, now, &mut o.rng).unwrap();
+        o.dev_e.forget_device(&own, &r_id);
+        assert!(o.dev_e.active_session(&own, &r_id).is_none());
+        assert!(!o.dev_e.known.iter().any(|k| k.device_id == r_id));
+
+        // both are marked: the manifest to publish, the set not yet sent
+        let p = run_publish(&mut o.store_e, &o.e).expect("the revoking manifest is published");
+        assert_eq!((&p.manifest, &p.to), (&r.manifest, &vec![B]));
+        assert!(!p.prekeys.iter().any(|rec| hp_wire::PrekeyRecord::decode(rec).unwrap().device_id == r_id), "no record of R");
+        let k = run_rotation(&mut o.store_e, &o.e, now, &mut o.rng);
+        assert!(k.rotated.is_none(), "the revocation was the rotation");
+        let (set, to) = k.unsent.expect("the new set is sent by its mark");
+        assert_eq!((set.aks_version, to), (r.aks.aks_version, vec![B]));
+
+        // as `publish_manifest` and `rotate_keys` send them
+        let obj = |ct, payload| ContentObject { ctype: ct, sent_ms: now, parents: vec![], payload };
+        let to_b = o.dev_e.send_content(&B, &obj(ctype::MANIFEST, p.manifest.clone()), now, &mut o.rng).unwrap();
+        let to_own = o.dev_e.send_content(&own, &obj(ctype::MANIFEST, p.manifest.clone()), now, &mut o.rng).unwrap();
+        let set_b = o.dev_e.send_content(&B, &obj(ctype::ADDRESS_KEY_SET, set.encode().unwrap().to_vec()), now, &mut o.rng).unwrap();
+        assert!(targets(&to_b).contains(&(B, BD)) && targets(&set_b).contains(&(B, BD)), "B gets both");
+        assert_eq!(targets(&to_own), vec![(own, n_id)], "the remaining own device gets the manifest");
+        for evs in [&to_b, &to_own, &set_b] {
+            assert!(!targets(evs).iter().any(|(_, d)| *d == r_id), "R gets nothing");
+        }
+        // N applies the manifest that drops R
+        let mut removed = Vec::new();
+        for ev in o.to_n(&to_own, now) {
+            if let SEv::Control { account, device, ctype: ct, payload, .. } = ev
+                && let Some(IdOp::Control(_, _, bytes, from)) = own_direct_op(&own, &account, device, ct, payload)
+                && own_manifest_ok(&o.store_n, &o.n, from, &bytes)
+                && let (ManifestDecision::Store { removed: r }, _) = account::accept_manifest(&mut o.store_n, &bytes, Some(&own), now).unwrap()
+            {
+                removed = r;
+            }
+        }
+        assert_eq!(removed, vec![r_id]);
+        assert!(account::load_manifest(&o.store_n, &own).unwrap().unwrap().0.revoked.contains(&r_id));
         o.cleanup();
     }
 }
