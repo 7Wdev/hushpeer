@@ -62,7 +62,7 @@ Words used below: **E** is a device the account already has (the existing device
 
 ### 2.1 The code (the later QR)
 
-E's user starts a link (`Command::LinkDevice`, §8). E draws an ephemeral X-Wing key pair `(sk_E, pk_E)` and a code nonce, opens its LAN listener if it is not open, and shows the code. `hp-cli` prints the text form.
+E's user starts a link (`Command::LinkDevice`, §8). E draws an ephemeral X-Wing key pair `(sk_E, pk_E)`, opens its LAN listener if it is not open, and shows the code. `hp-cli` prints the text form.
 
 `LinkCode`, version `0x01` (`hp-wire`; not key-carrying, so no `suite_id`):
 
@@ -70,7 +70,7 @@ E's user starts a link (`Command::LinkDevice`, §8). E draws an ephemeral X-Wing
 |---|---|---|---|
 | 0 | 1 | `ver` | `0x01` |
 | 1 | 32 | `commit` | `BLAKE3(DEVLINK_COMMIT ‖ pk_E)` (plain hash with the label as prefix) |
-| 33 | 4 | `expires_min` | Unix minutes; `now + LINK_CODE_LIFETIME` (§7.5) |
+| 33 | 4 | `expires_min` | Unix minutes: `floor(now_ms / 60 000) + 10` (`LINK_CODE_LIFETIME`, §7.5). The code is expired once `floor(now_ms / 60 000) ≥ expires_min`, so it lives between 9 and 10 minutes (Q-M5a-10) |
 | 37 | 1 | `hint_count` | `1..=4` |
 | 38 | var | hints | each `family (1: 4 or 6) ‖ addr (4 or 16) ‖ port (2)` |
 
@@ -82,12 +82,12 @@ E's user starts a link (`Command::LinkDevice`, §8). E draws an ephemeral X-Wing
 
 N's user enters the code (`Command::JoinWithCode`, §8). N dials each hint in order with the M3 LAN dial (QUIC, `X25519MLKEM768`, masked datagrams) until one link is up. The link is an ordinary link of the link manager: it carries no account identity. Device-link messages travel on a new frame channel, `CHANNEL_DEVLINK = 0x03`, with the M4 net-message part header (`msg_type`, `msg_seq`, `part`, `parts`), so a message may span several frames.
 
-- E accepts device-link messages only while it has a live code. Otherwise the channel's messages are dropped without an answer.
+- E accepts device-link messages only while it has a live code, with one exception: while E holds a resume entry (§2.7, from the commit point until the final `HistoryAck` or the end of `HISTORY_RESUME`), it accepts `ResumeHello`, and only that type, whether or not a code is live (orch, Q-M5a-27). Otherwise the channel's messages are dropped without an answer.
 - The router and the net channel keep running on that link as on any LAN link. N has no account, so it has no interest filter and no tags.
 
 ### 2.3 Handshake
 
-Messages (all `ver = 0x01`; layouts in §7.2). `‖` is concatenation; `th_k` is the BLAKE3 hash of every device-link message so far, in order, each as `msg_type ‖ body` (§7.2).
+Messages (all `ver = DEVLINK_VERSION` = `0x02`; layouts in §7.2). `‖` is concatenation; `th_k` is the BLAKE3 hash of every device-link message so far, in order, each as `msg_type ‖ body` (§7.2).
 
 1. **N → E `Hello`:** `pk_N` (a fresh ephemeral X-Wing key, 1 216 B) ‖ `nonce_N` (16 B) ‖ `proof = BLAKE3-keyed(derive_key(DEVLINK_HELLO, commit), pk_N ‖ nonce_N)` (32 B).
    - E checks `proof` in constant time against its live code's `commit`. A wrong proof is dropped silently and counted (§2.6).
@@ -105,6 +105,13 @@ Messages (all `ver = 0x01`; layouts in §7.2). `‖` is concatenation; `th_k` is
    - `resume_secret = derive_key(DEVLINK_RESUME, prk)`, kept by both until the history copy ends (§2.7).
    - **Short code** `sas = derive_key(DEVLINK_SAS, prk)`, read as a big-endian u64, modulo 10⁶, shown as 6 digits.
    - `ss_1`, `ss_2`, `sk_N`, `sk_E` and `prk` are wiped once the values above exist.
+
+**Byte-level readings** (orch's Python reference, `reference/session/devlink*.py` and `reference/vectors/m5a-devlink.kat`, agrees with Rust on every byte; orch, 2026-12-16):
+- **Labels** (Q-M5a-1). In `commit` the label is its ASCII bytes (`hushpeer/v1/devlink/commit`, 26 B) with no length prefix, then `pk_E`, as M1b's `TH1` uses its prefix. Every `derive_key` takes its label as the BLAKE3 derive-key context and gives 32 B.
+- **`th_3'`** (Q-M5a-2) = `BLAKE3(0x01 ‖ Hello body ‖ 0x02 ‖ Offer body ‖ 0x03 ‖ ver ‖ ct_2)`: `Accept`'s `msg_type`, its `ver` byte, then `ct_2`.
+- **Random draws** (Q-M5a-8). E draws the `sk_E` seed (32) for the code, then at the first valid `Hello` `nonce_E` (16) and the encapsulation seed for `ct_1` (64), and at a resume `nonce_E'` (16). N draws the `sk_N` seed (32), `nonce_N` (16), at `Offer` the seed for `ct_2` (64), and at a resume `nonce_N'` (16). The order of draws is free: nothing depends on it.
+- **Plain or sealed `Abort`** (Q-M5a-17). A side "has keys" once it has derived `k_EN` and `k_NE`: E when `mac_N` has checked, N when `mac_E` has. E aborting on a bad `mac_N`, and N on a bad `mac_E` or a bad commit, send a plain `Abort`; every later abort is sealed.
+- **A second valid `Hello` after the commit point** (Q-M5a-16) gets no answer, since the code is used (§2.6), and aborts nothing. Before the commit point both sessions abort: the first with its plain or sealed `Abort`, the second with a plain one. E burns the code at the commit point.
 
 **What this gives.** Only the holder of `sk_E` (the device that showed the code) can learn `ss_2`, so N talks to the right E, by a post-quantum KEM and a BLAKE3 commitment. Only the holder of `sk_N` can learn `ss_1`. E does not yet know that its peer is the device the user is holding: that is what the short code is for (§2.4).
 
@@ -127,7 +134,7 @@ Typing the digits on E, rather than comparing two screens, was confirmed by orch
 
 After both confirmations:
 
-1. **N → E `DeviceOffer`** (sealed): N's new device entry (`device_id`, `dsk_pub`, `dik_pub`, generated by N from its own RNG, M1a §4) and N's first signed prekey record (signed by N's DSK). E checks the `device_id` rules of M1a §4 (not all zero, not in the current manifest, not in its `revoked` list), that the account has fewer than `MANIFEST_MAX_DEVICES` devices, and the prekey record's signature.
+1. **N → E `DeviceOffer`** (sealed): N's new device entry (`device_id`, `dsk_pub`, `dik_pub`, generated by N from its own RNG, M1a §4) and N's first signed prekey record (signed by N's DSK). E checks the `device_id` rules of M1a §4 (not all zero, not in the current manifest, not in its `revoked` list), that the account has fewer than `MANIFEST_MAX_DEVICES` devices, and the prekey record's signature. N sends `added_at = 0`, and E refuses any other value with `BadRecord` (Q-M5a-11): E sets the field itself.
 2. **E** builds manifest `version = max(stored + 1, now_s)` (M1a A2) with N added (`added_at = now_s`) and signs it with the AIK. It is **not published yet**.
 3. **E → N `AccountState`** (sealed, a stream of state records, §7.3), in this order:
    1. `root_seed` (32 B; N re-derives the AIK and checks that `BLAKE3(0x02 ‖ aik_pub)` equals the manifest's `account_id`, else it aborts with `BadAccount`);
@@ -139,15 +146,17 @@ After both confirmations:
    7. settings (§8.3);
    8. mailboxes: the account's own mailbox assignments (§5.3) and the owners the account serves (§5.4), with their keys;
    9. the sync state (§4.2: the clock, the newest op per key, contact tombstones) and the own device labels (§2.8);
-   10. `End { count, hash }`: the number of records and a BLAKE3 hash over all of them.
+   10. `End { count, hash }`: `count` is the number of records before `End`, the `Padding` records included; `End` itself is not counted (Q-M5a-3). The hash covers the same records.
 
-   The stream is padded with `Padding` records so that its total length is a multiple of 64 KiB (a LAN observer sees the size in steps of 64 KiB, not the contact count).
+   The stream is padded with `Padding` records so that its total length is a multiple of 64 KiB (a LAN observer sees the size in steps of 64 KiB, not the contact count). **Total length** is the sum of the record encodings (`kind ‖ ver ‖ len ‖ body`), `End` included; the `StateRecords` framing and the AEAD tags are not counted (Q-M5a-4). If the gap is smaller than one record header (1 to 5 B), one more step of 64 KiB is added. The padding may be cut into any number of consecutive `Padding` records (Rust uses records of at most 32 KiB), and N accepts any cut; only their total is fixed.
+
+   **Packing** (Q-M5a-5, for `StateRecords` and `HistoryRecords`): greedy. Records go in order into as few messages as fit, and a new message starts only when the next record would not fit in `DEVLINK_SEALED_PLAIN_MAX`.
 
    **Never sent:** ratchet sessions, skipped keys, own signed prekey seeds, E's device keys, outbox rows, held envelopes, fragments, lanes of received requests, the relay store, `engine_state`.
-4. **N** writes everything into a temporary sibling directory (`<dir>.creating-<16 hex>`, the M1a C4 rule), with its own vault: it wraps its own DMK and AUK with the passphrase its user gave N, and seals `root_seed` under its AUK. It checks the `End` count and hash, commits, renames the directory into place, and sends `Stored { hash }` (sealed).
+4. **N** writes everything into a temporary sibling directory (`<dir>.creating-<16 hex>`, the M1a C4 rule), with its own vault: it wraps its own DMK and AUK with the passphrase its user gave N, and seals `root_seed` under its AUK. It checks the `End` count and hash, commits, and sends `Stored { hash }` (sealed). **N renames the directory into place only when E confirms that it got `Stored`**: by a `HistoryRecords`, a `HistoryEnd` or a `ResumeOffer` (orch, 2026-12-16). Nothing else confirms it: an `Abort` from E after `Stored` (a hash that does not match, an idle timeout crossing `Stored`) makes N delete the directory and report that linking failed. If N hears nothing that confirms within `HISTORY_RESUME` (resume attempts included, §2.7), it deletes the directory and reports the failure. So no half-linked N survives a lost `Stored`.
 5. **Commit point.** On `Stored` with the matching hash, E stores the new manifest and publishes it: by fan-out to every contact (content `MANIFEST` 0x10, with N's prekey record, content `PREKEY` 0x11), and to its other own devices. Contacts accept it by M1a §5.3 and from then on encrypt to N as well (M1b fan-out).
 6. **Sessions of N.** N sets up a session to every own device (starting with E, over the device link as an ordinary route link) and to every contact device, each by the M1b setup with the stored prekey records. Contacts' devices learn N's prekey record from step 5. N never shares a ratchet with E.
-7. **History** (if chosen): §2.7, after the commit point.
+7. **History, and the end of the link** (§2.7): E always ends with `HistoryEnd { count }`, with `count` 0 when no history is copied, and N answers with the final `HistoryAck { upto = count }`. If E never gets that ack (after `HISTORY_RESUME`), E tells its user that the new device did not confirm, and offers to remove it (§3).
 
 ### 2.6 Failures
 
@@ -155,13 +164,13 @@ After both confirmations:
 |---|---|
 | Code expired, or used | E answers nothing on `CHANNEL_DEVLINK`. N reports `CodeExpired` after `LINK_OFFER_TIMEOUT` (§7.5) with no `Offer`. |
 | No hint reachable | N reports `Unreachable` after trying each hint (the M3 dial timeout per hint). |
-| Wrong proof | Dropped silently and counted. It never burns the code: a wrong proof cannot succeed against a 256-bit `commit`, and burning would give any LAN device a free way to stop linking. E checks at most `LINK_HELLO_RATE` (4) `Hello`s per second per link and drops the rest unchecked. After `LINK_BAD_HELLO_MAX` (8) wrong proofs within one code's life, E shows `CodeAttacked`; the code stays live and the user may cancel it. |
+| Wrong proof | Dropped silently and counted. It never burns the code: a wrong proof cannot succeed against a 256-bit `commit`, and burning would give any LAN device a free way to stop linking. E checks at most `LINK_HELLO_RATE` (4) `Hello`s per second per link and drops the rest unchecked. After `LINK_BAD_HELLO_MAX` (8) wrong proofs within one code's life, E shows `CodeAttacked`; the code stays live and the user may cancel it. Every `Hello` on a link counts toward the rate, valid or not, over a rolling second; one over the rate is dropped unchecked and not counted as a wrong proof; `CodeAttacked` shows once, when the 8th wrong proof is counted (Q-M5a-18). |
 | A second valid `Hello` | Both sessions abort with `CodeSeenTwice` and E shows that another device knew the code. |
-| `BadCommit`, `BadMac`, a sealed message that does not open, an unknown message, an out-of-order message | Abort, both sides. No retry with the same code. |
+| `BadCommit`, `BadMac`, a sealed message that does not open, a wrong counter, an unknown, malformed or out-of-order message | Abort, both sides. No retry with the same code. The reason (Q-M5a-9): `BadCommit` for a `pk_E` that is not the committed one; `BadMac` for a bad `mac_N` or `mac_E`, a sealed message that does not open, and a counter that is not the next one; `BadRecord` for anything malformed, unknown (a `msg_type`, `ver`, inner type or record kind) or out of order, plain or sealed. |
 | User declines on N or E; three wrong digit entries; `auth` refused | Abort. E wipes the unpublished manifest. |
-| Timeouts | From `Hello` to both confirmations: `LINK_CONFIRM_TIMEOUT` (2 min). Any later gap with no message: `LINK_TRANSFER_IDLE` (30 s). Then abort. |
+| Timeouts | From `Hello` to both confirmations: `LINK_CONFIRM_TIMEOUT` (2 min). "Both confirmations" are the right digits typed on E and an accepting `JoinAnswer`; both sides enforce it, E from its first valid `Hello`, N from sending `Hello` (Q-M5a-12). Any later gap with no message: `LINK_TRANSFER_IDLE` (30 s). Then abort. |
 | Link lost before `Stored` | Abort. Nothing was published by E. N deletes its temporary directory (a leftover one is removed at the next start, as M1a C4). The user starts again with a new code. |
-| Link lost after `Stored` | The account part is done on both. History: §2.7 resume. |
+| Link lost after `Stored` | E has published; N has not renamed its directory until E confirms (§2.5 step 4). N resumes (§2.7), with or without history; a `ResumeOffer` confirms `Stored`. No confirmation within `HISTORY_RESUME`: N deletes its directory and reports the failure, and E, missing the final ack, offers its user to remove the new device. |
 | E's manifest already has 8 devices | E refuses at `DeviceOffer` with `TooManyDevices`; the user must revoke a device first. |
 | Crash of E between `Stored` and publishing | On restart E finds the stored manifest unpublished (`manifest_publish_pending`, §7.7) and publishes it. |
 
@@ -181,18 +190,19 @@ When `copy_history` is on, after the commit point E sends `HistoryRecord`s (seal
 
 - **Any order works on N.** Each `Message` and `Reaction` carries its own `graph_pos`, and each `ParentEdge` names its parent. A parent edge whose parent has not arrived yet is kept as pending, as for a message delivered out of order (M1b), and is resolved when the parent arrives.
 - **Acknowledgements.** N stores records as they come, in transactions of `HISTORY_TXN_RECORDS` records, and acknowledges each transaction (`HistoryAck { upto }`, sealed). `upto` counts records in the order E sent them, seeks included. E keeps that order, so a resume (below) is unchanged.
+- **The end** (orch, Q-M5a-6). After its last history record, E sends `HistoryEnd { count }` (sealed, §7.2), where `count` is the number of history records before it (0 when `copy_history` is off: then `HistoryEnd` is E's first message after `Stored`). N stores what is left, sends the final `HistoryAck { upto = count }` at once, shows how many conversations were copied in full, and wipes `resume_secret`. E counts the link as done on that ack and wipes `resume_secret` and the resume entry. A `HistoryEnd` whose `count` is not the number of records N got aborts with `BadRecord`.
 - **N's writes** (the ≥ 5 MB/s target, D2) run as a pipeline: receive, open on a worker thread, then one writer thread.
   - Each acknowledged batch is one transaction, with prepared statements and inserts in key order.
   - The database is WAL with `synchronous=NORMAL`, never `OFF`. A crash loses at most the unacknowledged batch, which the resume sends again.
   - Step 6 measures 500 against 5 000 records per transaction and keeps the faster as `HISTORY_TXN_RECORDS`.
 - **No compression.** The copy has no padding, so compressed sizes would show something of the content to anyone watching the LAN.
 - E sends ahead at most 4 MiB past the last acknowledged record (flow control).
-- **Resume:** if the link drops, N re-dials the same hints within `HISTORY_RESUME` (5 min). A resume **never reuses a key or a nonce**: it runs with fresh keys and counters from 0.
+- **Resume:** if the link drops after `Stored`, with or without history (Q-M5a-14 as changed by orch: E keeps the resume entry until the final ack in both cases), N re-dials the same hints within `HISTORY_RESUME` (5 min). The window starts at each drop and starts again at the next one (Q-M5a-13). A resume **never reuses a key or a nonce**: it runs with fresh keys and counters from 0.
   1. N draws a fresh `nonce_N'` (16 B) and sends `ResumeHello { nonce_N', resume_id }` (plain, §7.2), with `resume_id = BLAKE3-keyed(derive_key(DEVLINK_RESUME_ID, resume_secret), nonce_N')[0..16]`. No fixed session id is ever sent: the id changes with every resume, and only a holder of `resume_secret` can make one.
-  2. E finds the session whose `resume_secret` gives that `resume_id` (it tries its few live copies, in constant time each). It refuses a `nonce_N'` it has already seen for that session (it keeps every `nonce_N'` until the copy ends), so a replayed `ResumeHello` gets no answer. Otherwise E draws `nonce_E'` (16 B) and sends `ResumeOffer { nonce_E' }`.
-  3. Both derive `prk' = derive_key(DEVLINK_RESUME_KEY, resume_secret ‖ nonce_N' ‖ nonce_E')`, then `k_EN' = derive_key(DEVLINK_SEAL_EN, prk')` and `k_NE' = derive_key(DEVLINK_SEAL_NE, prk')`, and wipe `prk'`. Counters start at 0 in both directions; the associated data uses `th_r = BLAKE3(th_hs ‖ ResumeHello ‖ ResumeOffer)` in place of `th_hs`. Because `nonce_E'` is fresh, even a `ResumeHello` replayed before E saw it gives keys that only N can use.
-  4. N sends `Resume { upto }` sealed under the new keys; E continues from `upto`. A first sealed message that does not open aborts the resume.
-  - After `HISTORY_RESUME` the copy ends, both wipe `resume_secret`, and N shows how many conversations were copied in full.
+  2. E finds the session whose `resume_secret` gives that `resume_id` (it tries its few live copies, in constant time each). It refuses a `nonce_N'` it has already seen for that session (it keeps every `nonce_N'` until the copy ends), so a replayed `ResumeHello` gets no answer. Otherwise E draws `nonce_E'` (16 B) and sends `ResumeOffer { nonce_E' }`. A valid `ResumeHello` ends E's old session for that copy at once and replaces it, even while E still thinks the old link is up (N may see a drop 30 s before E's link times out; orch, 2026-12-16). Only a holder of `resume_secret` can make one, so nobody else can cut a copy off this way.
+  3. Both derive `prk' = derive_key(DEVLINK_RESUME_KEY, resume_secret ‖ nonce_N' ‖ nonce_E')`, then `k_EN' = derive_key(DEVLINK_SEAL_EN, prk')` and `k_NE' = derive_key(DEVLINK_SEAL_NE, prk')`, and wipe `prk'`. Counters start at 0 in both directions; the associated data uses `th_r = BLAKE3(th_hs ‖ 0x07 ‖ ResumeHello body ‖ 0x08 ‖ ResumeOffer body)` (each message as `msg_type ‖ body`) in place of `th_hs`. Every resume starts from `th_hs`, never from an earlier `th_r` (Q-M5a-7). Because `nonce_E'` is fresh, even a `ResumeHello` replayed before E saw it gives keys that only N can use.
+  4. N sends `Resume { upto }` sealed under the new keys (`upto` 0 when nothing is stored yet); E continues from `upto`, and ends with `HistoryEnd` as above. A first sealed message that does not open aborts the resume.
+  - After `HISTORY_RESUME` with no resume, the copy ends and both wipe `resume_secret`. If N had already confirmed `Stored`, it shows how many conversations were copied in full; if not, it deletes its directory (§2.5 step 4). E, missing the final ack, offers its user to remove the new device.
 - History is never sent through a relay, an anchor, a mailbox or the internet; only on the device link.
 
 ### 2.8 Device labels
@@ -612,7 +622,7 @@ V10 holds: nobody announces `IH_held` for a mailbox tag or a contact address. An
 
 ### 7.2 Device-link messages (`CHANNEL_DEVLINK = 0x03`)
 
-The part header carries the message type (`channel ‖ msg_type ‖ msg_seq ‖ part ‖ parts`, as the net channel, §2.2). Each message body: `ver (1) = 0x01 ‖ fields`; the type is not repeated in the body. The transcript hash `th_k` (§2.3) takes each message as `msg_type ‖ body`. An unknown `msg_type`, an unknown `ver` or a body of the wrong size aborts the session (§2.6). Plain types before keys exist; `Sealed` after. Sizes are of the body.
+The part header carries the message type (`channel ‖ msg_type ‖ msg_seq ‖ part ‖ parts`, as the net channel, §2.2). Each message body: `ver (1) = DEVLINK_VERSION ‖ fields`; the type is not repeated in the body. **`DEVLINK_VERSION` is `0x02`** (orch, 2026-12-16: `HistoryEnd` and its rules change the protocol). The same byte is every body's `ver`, the sealed associated data's `ver`, the `ver` in `th_3'` and each state and history record's `ver` (§7.3). `0x01` is accepted nowhere; it was never released. `LinkCode` keeps its own version `0x01`, since its layout does not change. The transcript hash `th_k` (§2.3) takes each message as `msg_type ‖ body`. An unknown `msg_type`, an unknown `ver` or a body of the wrong size aborts the session with `BadRecord` (§2.6). Plain types before keys exist; `Sealed` after. Sizes are of the body.
 
 | type | Name | Fields after `ver` | Body |
 |---|---|---|---|
@@ -646,10 +656,11 @@ The part header carries the message type (`channel ‖ msg_type ‖ msg_seq ‖ 
 | `0x04` | `StateRecords` | E → N | `count (2, ≥ 1) ‖ records` (§7.3) | up to 60 KiB |
 | `0x05` | `Stored` | N → E | `hash (32)`, the `End` hash | 33 B |
 | `0x06` | `HistoryRecords` | E → N | `count (2, ≥ 1) ‖ records` (§7.3) | up to 60 KiB |
-| `0x07` | `HistoryAck` | N → E | `upto (8)`: records stored so far, counted from 1 | 9 B |
-| `0x08` | `Resume` | N → E | `upto (8)`, first under the resume keys | 9 B |
+| `0x07` | `HistoryAck` | N → E | `upto (8)`: records stored so far, counted from 1; the final ack's `upto` equals `HistoryEnd.count`, so it is 0 when no history was copied | 9 B |
+| `0x08` | `Resume` | N → E | `upto (8)`, first under the resume keys; 0 when nothing is stored yet | 9 B |
 | `0x09` | `Abort` | either | `reason (1)` | 2 B |
 | `0x0A` | `HistorySeek` | N → E | `conv_id (16, not zero)` (§2.7) | 17 B |
+| `0x0B` | `HistoryEnd` | E → N | `count (8)`: history records sent before it, 0 when none (§2.7). E's last message of every link | 9 B |
 
 Names and labels are bytes, as display names in M1a: the receiver normalises them (M1a §9). Padding bytes must be zero.
 
@@ -890,6 +901,8 @@ Numbers marked ⚑ are proposed targets for the owner to approve (Q7); HLD gives
 | L3 | Each failure row of §2.6 | `hp-identity` unit tests (pure state machine) + one `hp-netsim` test for link loss before and after `Stored` | the outcome in the table; nothing published before `Stored`; no temporary directory left |
 | L4 | Code seen twice; wrong digits ×3; wrong proofs ×8 then the real N | `hp-identity` + `hp-netsim` | the first two abort and burn the code; wrong proofs show `CodeAttacked`, are rate-limited, and the real N still links |
 | L5 | History resume after a link drop at 50 % | `hp-netsim` | complete copy, no duplicates |
+| L6 | `Stored` lost, with and without history; an `Abort` from E arriving after N sent `Stored`; a `ResumeHello` while E's old link is still up (orch and the Stand-in, 2026-12-16) | `hp-identity` unit tests + one `hp-netsim` test | no half-linked N survives: N renames its directory only after `HistoryRecords`, `HistoryEnd` or `ResumeOffer`, and deletes it on an `Abort` or after `HISTORY_RESUME`; E offers to remove a device that never sent the final ack; the `ResumeHello` gets an answer and replaces the old session |
+| L7 | Rust against orch's Python reference (`reference/vectors/m5a-devlink.kat`) | `hp-identity` test (the Stand-in's) | every message byte-equal in every scenario |
 | S1 | A message sent on E appears on N as sent; read on N shows read on E; delivery state reaches both | `hp-netsim` | within 2 s ⚑ on the LAN profile when both are online; on return when one was offline (§9.2 M1) |
 | S2 | Concurrent changes on two offline devices (block vs unblock, nickname, invite revoke, setting) then both online | `hp-identity` property test (random op orders, duplicates) + `hp-netsim` | every device ends in the same state; a concurrent block always wins |
 | R1 | Revoke N from E; contacts drop N's sessions; N cannot read messages sent after the contacts accepted the manifest | `hp-netsim` | every online contact within 60 s ⚑; N's trial decryption finds nothing new |
