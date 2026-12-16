@@ -379,9 +379,14 @@ pub struct Session {
     send: CounterAead,
     recv: CounterAead,
     recv_next: u64,
+    /// The transcript hash this session's sealed messages bind to: `th_hs`, or `th_r` after a resume.
     th: [u8; 32],
+    /// The first handshake's transcript hash. Every resume hashes this one (§2.7), however many
+    /// times the link dropped before.
+    th_hs: [u8; 32],
     resume_secret: SecretBytes<32>,
-    digits: u32,
+    /// The six digits of the first handshake; a resumed session has none to show or check.
+    digits: Option<u32>,
     tries: u32,
     confirmed: bool,
     dead: bool,
@@ -395,7 +400,10 @@ impl core::fmt::Debug for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.digits.zeroize();
+        if let Some(d) = self.digits.as_mut() {
+            d.zeroize();
+        }
+        self.digits = None;
     }
 }
 
@@ -437,8 +445,9 @@ impl Session {
             recv,
             recv_next: 0,
             th,
+            th_hs: th,
             resume_secret: derive_key(&labels::DEVLINK_RESUME, prk.expose_secret()),
-            digits: sas(prk),
+            digits: Some(sas(prk)),
             tries: 0,
             // N has nothing to confirm; E needs its user's digits first.
             confirmed: role == Role::N,
@@ -450,9 +459,10 @@ impl Session {
         self.role
     }
 
-    /// N: the six digits to show (§2.4 step 1). `None` on E, which never shows them.
+    /// N: the six digits to show (§2.4 step 1). `None` on E, which never shows them, and on a
+    /// resumed session, which has none.
     pub fn digits(&self) -> Option<u32> {
-        (self.role == Role::N).then_some(self.digits)
+        self.digits.filter(|_| self.role == Role::N)
     }
 
     /// E: whether its user has typed the right digits.
@@ -461,12 +471,14 @@ impl Session {
     }
 
     /// E: the digits its user typed, compared in constant time. `LINK_DIGIT_TRIES` wrong entries
-    /// end the session.
+    /// end the session: after the last one every entry is refused, the right digits too, and only
+    /// `Abort` may still be sealed.
     pub fn check_digits(&mut self, typed: u32) -> Result<Digits> {
-        if self.dead || self.role != Role::E || self.confirmed {
+        if self.dead || self.role != Role::E || self.confirmed || self.tries >= LINK_DIGIT_TRIES {
             return Err(abort(AbortReason::Internal));
         }
-        if bool::from(typed.to_be_bytes().ct_eq(&self.digits.to_be_bytes())) {
+        let Some(digits) = self.digits else { return Err(abort(AbortReason::Internal)) };
+        if bool::from(typed.to_be_bytes().ct_eq(&digits.to_be_bytes())) {
             self.confirmed = true;
             return Ok(Digits::Confirmed);
         }
@@ -537,14 +549,19 @@ impl Session {
         self.dead = true;
     }
 
-    /// E: what it keeps to accept N's resume until the history copy ends (§2.7).
+    /// E: what it keeps to accept N's resume until the history copy ends (§2.7). Only a live E
+    /// session whose digits were confirmed gives a keeper that answers; on N, before the digits or
+    /// after the session died the keeper never answers, so no resumed session can carry account
+    /// detail to a peer nobody confirmed.
     pub fn resume_keeper(&self) -> ResumeKeeper {
-        ResumeKeeper { resume_secret: SecretBytes::from_array(*self.resume_secret.expose_secret()), th_hs: self.th, seen: Vec::new() }
+        let live = self.role == Role::E && self.confirmed && !self.dead;
+        ResumeKeeper { resume_secret: SecretBytes::from_array(*self.resume_secret.expose_secret()), th_hs: self.th_hs, seen: Vec::new(), live }
     }
 
-    /// N: starts a resume of this session's history copy (§2.7).
+    /// N: starts a resume of this session's history copy (§2.7). It hashes the first handshake's
+    /// `th_hs`, also when this session is itself a resume.
     pub fn resume<R: CryptoRng + ?Sized>(&self, rng: &mut R) -> Result<(ResumeStart, Outgoing)> {
-        ResumeStart::new(&self.resume_secret, self.th, rng)
+        ResumeStart::new(&self.resume_secret, self.th_hs, rng)
     }
 }
 
@@ -575,10 +592,12 @@ fn resumed(role: Role, resume_secret: &SecretBytes<32>, th_hs: &[u8; 32], hello:
         recv,
         recv_next: 0,
         th: hash(&t),
+        th_hs: *th_hs,
         resume_secret: SecretBytes::from_array(*resume_secret.expose_secret()),
-        digits: 0,
+        digits: None,
         tries: 0,
-        // The digits were confirmed in the session this resumes.
+        // The digits were confirmed in the session this resumes: E answers only from a live keeper,
+        // which a confirmed session gave, and N has nothing to confirm.
         confirmed: true,
         dead: false,
     }
@@ -620,6 +639,8 @@ pub struct ResumeKeeper {
     resume_secret: SecretBytes<32>,
     th_hs: [u8; 32],
     seen: Vec<[u8; DEVLINK_NONCE_LEN]>,
+    /// Made by a live, confirmed E session. A keeper that is not never answers.
+    live: bool,
 }
 
 impl core::fmt::Debug for ResumeKeeper {
@@ -641,7 +662,7 @@ pub fn on_resume_hello<R: CryptoRng + ?Sized>(keepers: &mut [ResumeKeeper], body
     }
     let Some(i) = found else { return Ok(None) };
     let Some(k) = keepers.get_mut(i) else { return Ok(None) };
-    if k.seen.contains(&nonce_n) {
+    if !k.live || k.seen.contains(&nonce_n) {
         return Ok(None);
     }
     k.seen.push(nonce_n);
