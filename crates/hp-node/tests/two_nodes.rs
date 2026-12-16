@@ -519,3 +519,37 @@ fn z1_a_preview_with_an_http_address() {
     let p = hp_node::api::Preview { url: "http://example.com".into(), title: "t".into(), description: String::new() };
     assert_eq!(reopens_after(47921, 65, move |a, conv, _| { a.tx.send(Command::SendText { conv, text: "x".into(), reply_to: None, preview: Some(p.clone()) }); }), Ok(()));
 }
+
+/// z1 part 2: an edit to empty text is answered `Invalid`, as `SendText` is, and nothing is sent.
+#[test]
+fn z1_an_empty_edit_is_invalid() {
+    use hp_node::api::ErrorKind;
+    let (mut a, mut b, ca, _) = contacts(47931, 47932, 67);
+    a.tx.send(Command::SendText { conv: ca, text: "first".into(), reply_to: None, preview: None });
+    let m1 = b.wait(60, "Bob receives first", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "first").then_some(item.id) } else { None });
+    let id = a.tx.send(Command::Edit { conv: ca, target: m1, text: String::new() });
+    let (kind, detail) = a.wait(10, "the edit's answer", |e| if let Event::Error { command: Some(c), kind, detail } = e { (*c == id).then(|| (*kind, detail.clone())) } else { None });
+    assert_eq!((kind, detail.as_str()), (ErrorKind::Invalid, "empty text"));
+    // a normal edit after it still arrives, and nothing else changed the message before it
+    a.tx.send(Command::Edit { conv: ca, target: m1, text: "second".into() });
+    b.wait(60, "Bob sees the edit", |e| if let Event::MessageChanged { item, .. } = e { (item.id == m1 && item.text == "second").then_some(()) } else { None });
+    assert!(!b.log.iter().any(|e| matches!(e, Event::MessageChanged { item, .. } if item.id == m1 && item.text.is_empty())), "no empty edit reached Bob");
+}
+
+/// z1 part 2: a link preview `Content::parse` would refuse (an `http://` address) is dropped and
+/// the text goes alone; a valid one still goes with its text.
+#[test]
+fn z1_an_invalid_preview_sends_the_text_only() {
+    use hp_node::api::Preview;
+    let (mut a, mut b, ca, _) = contacts(47941, 47942, 69);
+    let bad = Preview { url: "http://example.com".into(), title: "t".into(), description: String::new() };
+    let id = a.tx.send(Command::SendText { conv: ca, text: "x".into(), reply_to: None, preview: Some(bad) });
+    let got = b.wait(60, "Bob receives x", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "x").then(|| item.preview.clone()) } else { None });
+    assert_eq!(got, None, "sent without the preview");
+    let good = Preview { url: "https://example.com".into(), title: "t".into(), description: String::new() };
+    a.tx.send(Command::SendText { conv: ca, text: "y".into(), reply_to: None, preview: Some(good.clone()) });
+    let got = b.wait(60, "Bob receives y", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "y").then(|| item.preview.clone()) } else { None });
+    assert_eq!(got, Some(good));
+    a.wait(10, "A stored y", |e| matches!(e, Event::MessageChanged { item, .. } if item.text == "y").then_some(()));
+    assert!(!a.log.iter().any(|e| matches!(e, Event::Error { command: Some(c), .. } if *c == id)), "the text went: no error");
+}

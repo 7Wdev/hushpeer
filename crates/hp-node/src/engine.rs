@@ -1715,9 +1715,17 @@ impl Engine {
                 if text.is_empty() {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "empty text");
                 }
-                let (ct, payload) = match (reply_to, preview) {
-                    (_, Some(p)) if live.link_previews => (ctype::TEXT_PREVIEW, view::encode_preview(&text, &p)),
-                    (Some(t), _) => {
+                // z1: a preview the receiver would refuse is dropped; the text goes alone
+                let previewed = preview.filter(|_| live.link_previews).and_then(|p| {
+                    let v = view::preview_payload(&text, &p);
+                    if v.is_none() {
+                        trace(format_args!("link preview dropped: not a valid preview"));
+                    }
+                    v
+                });
+                let (ct, payload) = match (reply_to, previewed) {
+                    (_, Some(p)) => (ctype::TEXT_PREVIEW, p),
+                    (Some(t), None) => {
                         let ex = live.excerpt(&conv.0, &t.0);
                         let mut p = t.0.to_vec();
                         p.push(ex.len() as u8);
@@ -1745,6 +1753,10 @@ impl Engine {
                 if !live.own_within(&conv.0, &target.0, now, true) {
                     return err(&self.ev, Some(id), ErrorKind::NotAllowed, "not own, or older than 24 h");
                 }
+                // z1: as `SendText`; to remove a message, `Delete`
+                if text.is_empty() {
+                    return err(&self.ev, Some(id), ErrorKind::Invalid, "empty text");
+                }
                 let mut p = target.0.to_vec();
                 p.extend_from_slice(text.as_bytes());
                 live.send_obj(&peer, ctype::EDIT, p, now, rng);
@@ -1764,8 +1776,8 @@ impl Engine {
                     return err(&self.ev, Some(id), ErrorKind::NotAllowed, "nothing to forward");
                 }
                 // a new message: new sent_ms, parents of the target conversation, no reference
-                let _ = match item.preview {
-                    Some(p) => live.send_obj(&peer, ctype::TEXT_PREVIEW, view::encode_preview(&item.text, &p), now, rng),
+                let _ = match item.preview.and_then(|p| view::preview_payload(&item.text, &p)) {
+                    Some(p) => live.send_obj(&peer, ctype::TEXT_PREVIEW, p, now, rng),
                     None => live.send_obj(&peer, ctype::TEXT, item.text.into_bytes(), now, rng),
                 };
             }
