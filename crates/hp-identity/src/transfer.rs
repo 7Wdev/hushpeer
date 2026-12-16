@@ -116,11 +116,17 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
         for rec in rows(store, &format!("SELECT record FROM prekey WHERE account_id = x'{}' ORDER BY device_id", hex(&account_id)), |r| r.get::<_, Vec<u8>>(0))? {
             out.push(StateItem::ContactPrekey { account_id, record: PrekeyRecord::decode(&rec)? });
         }
-        // the newest two usable sets by (manifest_version, aks_version); a set waiting on a newer
-        // manifest stays behind (its sender is known only to this device)
-        let vs = crate::account::usable_aks_versions(store, &account_id, 2)?;
-        for v in vs.into_iter().rev() {
-            let set = crate::account::load_aks(store, &account_id, v)?.ok_or(IdentityError::Corrupt("contact address key set"))?;
+        // the sets of the two highest usable pairs by (manifest_version, aks_version); a set
+        // waiting on a newer manifest stays behind (its sender is known only to this device). The
+        // new device stores them without a sender, keyed by version alone: of two pairs with one
+        // version, only the higher goes.
+        let mut sets = crate::account::usable_aks(store, &account_id, 2)?;
+        if let [hi, lo] = sets.as_slice()
+            && hi.aks_version == lo.aks_version
+        {
+            sets.truncate(1);
+        }
+        for set in sets.into_iter().rev() {
             out.push(StateItem::ContactAks { account_id, set });
         }
     }

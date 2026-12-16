@@ -186,10 +186,23 @@ mod tests {
         // step 6a: a set stored before ranks with manifest version 0 and no sending device
         let (mv, from): (i64, Option<Vec<u8>>) = c.query_row("SELECT manifest_version, from_device FROM address_key_set", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((mv, from), (0, None));
+        let kept: (Vec<u8>, i64, i64, Vec<u8>, i64) =
+            c.query_row("SELECT account_id, aks_version, effective_epoch, keys_sealed, received_ms FROM address_key_set", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
+        assert_eq!(kept, (vec![6u8; 32], 3, 1, vec![1u8], 4), "the rebuilt table keeps its rows");
         assert!(c
             .execute("UPDATE address_key_set SET from_device = zeroblob(15)", [])
             .is_err());
         c.execute("UPDATE address_key_set SET from_device = zeroblob(16)", []).unwrap();
+        // A2: a contact's sets are keyed by (account, version, sending device); a row without a
+        // sender by (account, version)
+        let set = |v: i64, from: &str| c.execute(&format!("INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms, from_device) VALUES (zeroblob(32), {v}, 1, 1, x'01', 4, {from})"), []);
+        set(9, "NULL").unwrap();
+        assert!(set(9, "NULL").is_err(), "a row without a sender, keyed by version");
+        set(9, "zeroblob(16)").unwrap();
+        set(9, "x'01010101010101010101010101010101'").unwrap();
+        assert!(set(9, "zeroblob(16)").is_err(), "the same version from the same device");
+        set(10, "zeroblob(16)").unwrap();
+        c.execute("DELETE FROM address_key_set WHERE account_id = zeroblob(32)", []).unwrap();
         assert_eq!(version(&c).unwrap(), 8);
         let (dev, label): (Vec<u8>, Option<String>) = c.query_row("SELECT device_id, label FROM device_self", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((dev, label), (vec![5u8; 16], None));

@@ -1,5 +1,6 @@
 -- Migration 8 (docs/spec/M5a-devices-mailboxes.md §7.7): multi-device, sync, mailboxes, backup v2
--- and the account-beacon restore (§6.3). Additive only: a store at 7 opens and migrates.
+-- and the account-beacon restore (§6.3). Additive but for address_key_set, rebuilt with its rows (step
+-- 6a): a store at 7 opens and migrates.
 ALTER TABLE device_self ADD COLUMN label TEXT;
 ALTER TABLE contact ADD COLUMN reintro_secret_sealed BLOB;   -- §6.3; NULL for contacts made before migration 8
 ALTER TABLE invite ADD COLUMN creator_device_id BLOB CHECK (creator_device_id IS NULL OR length(creator_device_id) = 16);  -- §4.2: NULL = this device; a single-use invite is answered only by its creator
@@ -58,6 +59,23 @@ CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contact
   ver INTEGER NOT NULL DEFAULT 1);
 -- Step 6a (orch's ruling 1, 2026-12-16): sets rank by (manifest_version, aks_version). A contact's
 -- set that names a newer manifest than the contact holds waits for it, kept with the device that
--- sent it (own rows: NULL); a waiting set whose sender a newer manifest drops is deleted.
-ALTER TABLE address_key_set ADD COLUMN manifest_version INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE address_key_set ADD COLUMN from_device BLOB CHECK (from_device IS NULL OR length(from_device) = 16);
+-- sent it (own rows: NULL); a waiting set whose sender a newer manifest drops is deleted. A
+-- contact's sets are keyed by sending device as well as version (A2, 7778249499), so a guessed
+-- duplicate from a device that is later dropped cannot hide the real set with the same pair; a
+-- row without a sender (own sets; a contact's set from a link, a backup or before migration 8) is
+-- keyed by version alone. row_key = account_id ‖ u64_be(aks_version) ‖ from_device (if set).
+CREATE TABLE address_key_set_v8 (
+  account_id      BLOB NOT NULL,
+  aks_version     INTEGER NOT NULL,
+  effective_epoch INTEGER NOT NULL,
+  listen_until_epoch INTEGER,
+  intro_permitted INTEGER NOT NULL,
+  keys_sealed     BLOB NOT NULL,
+  received_ms     INTEGER NOT NULL,
+  manifest_version INTEGER NOT NULL DEFAULT 0,
+  from_device     BLOB CHECK (from_device IS NULL OR length(from_device) = 16));
+INSERT INTO address_key_set_v8 (account_id, aks_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms)
+  SELECT account_id, aks_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms FROM address_key_set;
+DROP TABLE address_key_set;
+ALTER TABLE address_key_set_v8 RENAME TO address_key_set;
+CREATE UNIQUE INDEX address_key_set_key ON address_key_set (account_id, aks_version, ifnull(from_device, x''));

@@ -223,3 +223,40 @@ fn a_set_naming_the_revoking_manifest_is_deleted_by_it() {
     assert_eq!(account::accept_contact_aks(&mut c.store, &acc, "a", &r.aks, Some(a.account.device.device_id), T0 + DAY, &mut c.rng).unwrap(), AksOutcome::Stored);
     assert_eq!(current_tag(&c, &acc), *r.aks.tag_key.expose_secret());
 }
+
+/// Owner `a` with devices D1 (its own), `s` and `d2`, and contact `c` that holds that manifest
+/// and `a`'s current set.
+fn setup_two(name: &str, seed: u64) -> (Node, DeviceEntry, DeviceEntry, Node) {
+    let mut a = Node::new(&format!("{name}-a"), seed);
+    let s = device(seed + 1);
+    let d2 = device(seed + 3);
+    add_device(&mut a, &s);
+    let m = add_device(&mut a, &d2);
+    let mut c = Node::new(&format!("{name}-c"), seed + 2);
+    account::accept_manifest(&mut c.store, &m, Some(&a.account.account_id), T0).unwrap();
+    let set = account::own_aks(&a.store, &a.account).unwrap();
+    assert_eq!(account::accept_contact_aks(&mut c.store, &a.account.account_id, "a", &set, Some(a.account.device.device_id), T0, &mut c.rng).unwrap(), AksOutcome::Stored);
+    (a, s, d2, c)
+}
+
+/// Stand-in's A2 (7778249499): a stolen device S guesses the pair of the revoker's next set and
+/// plants its own set under it. The revoker's real set, with the same pair, arrives from D2: it is
+/// kept beside S's (sets are keyed by sending device too), S's goes with the manifest that drops
+/// S, and the real set is current.
+#[test]
+fn a_guessed_duplicate_from_a_stolen_device_does_not_hide_the_real_set() {
+    let (mut a, s, d2, mut c) = setup_two("pair9", 481);
+    let acc = a.account.account_id;
+    let keys = a.account.aik(&a.store, &mut a.vault, &mut NoAuth).unwrap();
+    let r = account::revoke_device(&mut a.store, &a.account, &keys, &s.device_id, T0 + DAY, &mut a.rng).unwrap();
+    let planted = forged(r.aks.aks_version, r.aks.manifest_version, &mut c.rng);
+    assert_eq!(account::accept_contact_aks(&mut c.store, &acc, "a", &planted, Some(s.device_id), T0, &mut c.rng).unwrap(), AksOutcome::Waiting);
+    assert_eq!(account::accept_contact_aks(&mut c.store, &acc, "a", &r.aks, Some(d2.device_id), T0 + DAY, &mut c.rng).unwrap(), AksOutcome::Waiting, "the real set is kept beside the guess");
+    account::accept_manifest(&mut c.store, &r.manifest, Some(&acc), T0 + DAY).unwrap();
+    assert_eq!(current_tag(&c, &acc), *r.aks.tag_key.expose_secret());
+    let from: Vec<Option<Vec<u8>>> = {
+        let mut st = c.store.conn().prepare("SELECT from_device FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2").unwrap();
+        st.query_map(hp_store::sql::params![&acc[..], r.aks.aks_version as i64], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+    };
+    assert_eq!(from, vec![Some(d2.device_id.to_vec())], "only D2's copy is left");
+}

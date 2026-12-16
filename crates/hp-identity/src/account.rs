@@ -5,7 +5,7 @@ use std::path::Path;
 
 use hp_crypto::{hash, mnemonic_from_seed, seed_from_mnemonic, AikPublicKey, Mnemonic, SecretBytes, XwhSecretKey};
 use hp_platform::{KeyVault, UserAuth};
-use hp_store::sql::{params, OptionalExtension, Transaction};
+use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{open_value, seal_value, ColumnSealer, Store};
 use hp_wire::consts::{
     AKS_HELD_KEYS_MAX, DEVICE_ID_LEN, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
@@ -180,8 +180,18 @@ impl Account {
 }
 
 pub(crate) fn aks_row_key(account_id: &[u8; 32], version: u64) -> Vec<u8> {
+    aks_row_key_from(account_id, version, None)
+}
+
+/// The row key of an `address_key_set` row: `account_id ‖ u64_be(aks_version)`, then the sending
+/// device of a contact's set stored with one (step 6a, A2: such sets are keyed by sending device
+/// too, so two rows can share a version and each must open only in its own row).
+pub(crate) fn aks_row_key_from(account_id: &[u8; 32], version: u64, from: Option<&[u8; DEVICE_ID_LEN]>) -> Vec<u8> {
     let mut k = account_id.to_vec();
     k.extend_from_slice(&version.to_be_bytes());
+    if let Some(d) = from {
+        k.extend_from_slice(d);
+    }
     k
 }
 
@@ -1114,7 +1124,8 @@ pub enum AksOutcome {
     /// Stored, waiting for the manifest it names; used once that manifest arrives, deleted if a
     /// manifest arrives that no longer lists the device that sent it.
     Waiting,
-    /// Not stored: its version repeats a stored one, or it ranks below the sets kept.
+    /// Not stored: its version repeats one stored from the same sending device, or it ranks below
+    /// the sets kept.
     Ignored,
     /// Not stored: it names a newer manifest, and its sending device is not known.
     Dropped,
@@ -1133,17 +1144,22 @@ pub fn add_contact(store: &mut Store, account_id: &[u8; 32], name: &str, set: &A
 }
 
 /// Takes a contact's address key set, sent by its device `from_device` (`None` when not known:
-/// only content that came inline from the session's own peer device names it), and adds the
-/// contact if it is new (step 6a; the gap in Cloud helper's 7778160678 on orch's ruling 1).
+/// only content that came from the session's own peer device, inline or by a pointer, names it),
+/// and adds the contact if it is new (step 6a; the gap in Cloud helper's 7778160678 on orch's
+/// ruling 1; Stand-in's A1 and A2 in 7778249499).
 ///
 /// - Sets rank by `(manifest_version, aks_version)`. The set is not signed, so its
 ///   `manifest_version` is its sender's claim: a set that names a newer manifest than the one
 ///   held waits, kept with its sender, and only while a known device sent it. When a manifest
 ///   arrives, waiting sets whose sender it does not list are deleted ([`accept_manifest`]), so a
-///   revoked device's set never becomes usable later.
+///   revoked device's set never becomes usable later. Any current device may deliver the
+///   account's set, not only the one that made it.
+/// - Sets are stored per `(sending device, aks_version)`: a set that repeats a version stored
+///   from the same sending device is ignored, never written over it, but one from another device
+///   is kept beside it, so a guess sent ahead by a device that is later dropped cannot hide the
+///   real set with the same pair (A2).
 /// - At most one waiting set per sending device (the higher pair), so no device can push out
-///   another's; the two highest usable sets are kept (§8.3).
-/// - A set that repeats a stored version is ignored, never written over it.
+///   another's; the two highest usable pairs are kept (§8.3), one set for each.
 /// - Versions above `i64::MAX` are refused: the store could not rank them.
 pub fn accept_contact_aks(store: &mut Store, account_id: &[u8; 32], name: &str, set: &AddressKeySet, from_device: Option<[u8; DEVICE_ID_LEN]>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<AksOutcome> {
     let (Ok(v), Ok(mv)) = (i64::try_from(set.aks_version), i64::try_from(set.manifest_version)) else {
@@ -1154,14 +1170,17 @@ pub fn accept_contact_aks(store: &mut Store, account_id: &[u8; 32], name: &str, 
     if waits && from_device.is_none() {
         return Ok(AksOutcome::Dropped);
     }
-    let repeated: Option<i64> =
-        store.conn().query_row("SELECT 1 FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2", params![&account_id[..], v], |r| r.get(0)).optional()?;
+    let from = from_device.as_ref().map(|d| &d[..]);
+    let repeated: Option<i64> = store
+        .conn()
+        .query_row("SELECT 1 FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2 AND from_device IS ?3", params![&account_id[..], v, from], |r| r.get(0))
+        .optional()?;
     if repeated.is_some() {
         return Ok(AksOutcome::Ignored);
     }
     let n = normalize_name(name.as_bytes());
     let mut enc = set.encode()?;
-    let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(account_id, set.aks_version), &enc)?;
+    let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key_from(account_id, set.aks_version, from_device.as_ref()), &enc)?;
     enc.zeroize();
     let kept = txn(store, |tx, _| {
         tx.execute(
@@ -1171,10 +1190,11 @@ pub fn accept_contact_aks(store: &mut Store, account_id: &[u8; 32], name: &str, 
         tx.execute(
             "INSERT INTO address_key_set (account_id, aks_version, manifest_version, from_device, effective_epoch, intro_permitted, keys_sealed, received_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![&account_id[..], v, mv, from_device.as_ref().map(|d| &d[..]), set.effective_epoch as i64, i64::from(set.intro_key.is_some()), sealed, now_ms as i64],
+            params![&account_id[..], v, mv, from, set.effective_epoch as i64, i64::from(set.intro_key.is_some()), sealed, now_ms as i64],
         )?;
         prune_contact_sets(tx, account_id)?;
-        let kept: Option<i64> = tx.query_row("SELECT 1 FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2", params![&account_id[..], v], |r| r.get(0)).optional()?;
+        let kept: Option<i64> =
+            tx.query_row("SELECT 1 FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2 AND from_device IS ?3", params![&account_id[..], v, from], |r| r.get(0)).optional()?;
         Ok(kept.is_some())
     })?;
     Ok(match (kept, waits) {
@@ -1190,21 +1210,22 @@ pub fn accept_contact_aks(store: &mut Store, account_id: &[u8; 32], name: &str, 
 fn drop_unlisted_waiting(tx: &Transaction<'_>, account_id: &[u8; 32], held: u64, devices: &[DeviceEntry]) -> Result<()> {
     let Ok(held) = i64::try_from(held) else { return Ok(()) };
     let rows: Vec<(i64, Option<Vec<u8>>)> = {
-        let mut st = tx.prepare("SELECT aks_version, from_device FROM address_key_set WHERE account_id = ?1 AND manifest_version > ?2")?;
+        let mut st = tx.prepare("SELECT rowid, from_device FROM address_key_set WHERE account_id = ?1 AND manifest_version > ?2")?;
         let it = st.query_map(params![&account_id[..], held], |r| Ok((r.get(0)?, r.get(1)?)))?;
         it.collect::<core::result::Result<_, _>>()?
     };
-    for (v, from) in rows {
+    for (row, from) in rows {
         let listed = from.is_some_and(|d| devices.iter().any(|x| x.device_id[..] == d[..]));
         if !listed {
-            tx.execute("DELETE FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2", params![&account_id[..], v])?;
+            tx.execute("DELETE FROM address_key_set WHERE rowid = ?1", [row])?;
         }
     }
     Ok(())
 }
 
-/// Keeps a contact's two highest usable sets and, per sending device still in the held manifest,
-/// its highest waiting set; deletes the rest (step 6a, [`accept_contact_aks`]).
+/// Keeps a contact's two highest usable pairs, one set for each ([`usable_rows`]), and, per
+/// sending device still in the held manifest, its highest waiting set; deletes the rest (step 6a,
+/// [`accept_contact_aks`]).
 fn prune_contact_sets(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
     let manifest: Option<Vec<u8>> = tx.query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
     let (held, devices): (Option<u64>, Vec<[u8; DEVICE_ID_LEN]>) = match manifest {
@@ -1214,18 +1235,17 @@ fn prune_contact_sets(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()>
         }
         None => (None, Vec::new()),
     };
+    let keep_usable = usable_rows(tx, account_id, 2)?;
     let rows: Vec<(i64, i64, Option<Vec<u8>>)> = {
-        let mut st = tx.prepare("SELECT aks_version, manifest_version, from_device FROM address_key_set WHERE account_id = ?1 ORDER BY manifest_version DESC, aks_version DESC")?;
+        let mut st = tx.prepare("SELECT rowid, manifest_version, from_device FROM address_key_set WHERE account_id = ?1 ORDER BY manifest_version DESC, aks_version DESC, rowid")?;
         let it = st.query_map([&account_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         it.collect::<core::result::Result<_, _>>()?
     };
-    let mut usable = 0;
     let mut waiting_from: Vec<Vec<u8>> = Vec::new();
-    for (v, mv, from) in rows {
+    for (row, mv, from) in rows {
         let waits = held.is_some_and(|h| mv as u64 > h);
         let keep = if !waits {
-            usable += 1;
-            usable <= 2
+            keep_usable.iter().any(|u| u.rowid == row)
         } else {
             match from {
                 Some(d) if devices.iter().any(|x| x[..] == d[..]) && !waiting_from.contains(&d) => {
@@ -1236,47 +1256,97 @@ fn prune_contact_sets(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()>
             }
         };
         if !keep {
-            tx.execute("DELETE FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2", params![&account_id[..], v])?;
+            tx.execute("DELETE FROM address_key_set WHERE rowid = ?1", [row])?;
         }
     }
     Ok(())
+}
+
+/// One stored set: its row, version, `(manifest_version, aks_version)` pair and sending device.
+struct AksRow {
+    rowid: i64,
+    pair: (u64, u64),
+    from: Option<[u8; DEVICE_ID_LEN]>,
+}
+
+impl AksRow {
+    fn version(&self) -> u64 {
+        self.pair.1
+    }
+}
+
+/// `account_id`'s `n` highest usable pairs, highest first, one row for each (step 6a). Sets of a
+/// contact are keyed by sending device too (A2), so two rows can share a pair; then the one
+/// stored first stands for it.
+fn usable_rows(conn: &Connection, account_id: &[u8; 32], n: usize) -> Result<Vec<AksRow>> {
+    let rows: Vec<(i64, i64, i64, Option<Vec<u8>>)> = {
+        let mut st = conn.prepare(&format!(
+            "SELECT a.rowid, a.manifest_version, a.aks_version, a.from_device FROM address_key_set a WHERE a.account_id = ?1 AND {USABLE} ORDER BY a.manifest_version DESC, a.aks_version DESC, a.rowid"
+        ))?;
+        let it = st.query_map([&account_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut out: Vec<AksRow> = Vec::new();
+    for (rowid, mv, v, from) in rows {
+        let pair = (mv as u64, v as u64);
+        if out.last().is_some_and(|l| l.pair == pair) {
+            continue;
+        }
+        if out.len() == n {
+            break;
+        }
+        let from = match from {
+            Some(d) => Some(arr(&d, "address_key_set.from_device")?),
+            None => None,
+        };
+        out.push(AksRow { rowid, pair, from });
+    }
+    Ok(out)
+}
+
+/// The public set of one `address_key_set` row (an own row gives its public part).
+fn open_aks_row(conn: &Connection, sealer: &ColumnSealer, account_id: &[u8; 32], row: &AksRow) -> Result<AddressKeySet> {
+    let s: Vec<u8> = conn.query_row("SELECT keys_sealed FROM address_key_set WHERE rowid = ?1", [row.rowid], |r| r.get(0))?;
+    let v = sealer.open("address_key_set", "keys_sealed", &aks_row_key_from(account_id, row.version(), row.from.as_ref()), &s)?;
+    if v.expose_secret().len() == OWN_ADDRESS_KEY_SET_LEN {
+        return Ok(OwnAddressKeySet::decode(v.expose_secret())?.set);
+    }
+    let set = AddressKeySet::decode(v.expose_secret())?;
+    if (set.manifest_version, set.aks_version) != row.pair {
+        return Err(IdentityError::Corrupt("address key set: versions"));
+    }
+    Ok(set)
 }
 
 /// The version of `account_id`'s current address key set: the highest `(manifest_version,
 /// aks_version)` pair among its usable sets (step 6a: a contact's set that waits for its manifest
 /// is not used yet). `None` if it has none.
 pub fn current_aks_version(store: &Store, account_id: &[u8; 32]) -> Result<Option<u64>> {
-    Ok(usable_aks_versions(store, account_id, 1)?.pop())
+    Ok(usable_rows(store.conn(), account_id, 1)?.first().map(AksRow::version))
 }
 
-/// The versions of `account_id`'s `n` highest usable sets, highest first (step 6a).
-pub fn usable_aks_versions(store: &Store, account_id: &[u8; 32], n: u32) -> Result<Vec<u64>> {
-    let mut st = store
-        .conn()
-        .prepare(&format!("SELECT a.aks_version FROM address_key_set a WHERE a.account_id = ?1 AND {USABLE} ORDER BY a.manifest_version DESC, a.aks_version DESC LIMIT ?2"))?;
-    let it = st.query_map(params![&account_id[..], n], |r| r.get::<_, i64>(0))?;
-    let v: Vec<i64> = it.collect::<core::result::Result<_, _>>()?;
-    Ok(v.into_iter().map(|x| x as u64).collect())
+/// `account_id`'s sets of its `n` highest usable pairs, highest first, one for each (step 6a).
+pub fn usable_aks(store: &Store, account_id: &[u8; 32], n: usize) -> Result<Vec<AddressKeySet>> {
+    usable_rows(store.conn(), account_id, n)?.iter().map(|r| open_aks_row(store.conn(), store.sealer(), account_id, r)).collect()
 }
 
-/// `account_id`'s current address key set ([`current_aks_version`]), public part.
+/// `account_id`'s current address key set (the highest usable pair), public part.
 pub fn current_aks(store: &Store, account_id: &[u8; 32]) -> Result<Option<AddressKeySet>> {
-    match current_aks_version(store, account_id)? {
-        Some(v) => load_aks(store, account_id, v),
-        None => Ok(None),
-    }
+    Ok(usable_aks(store, account_id, 1)?.pop())
 }
 
-/// The sealed row of address key set `version` of `account_id`.
+/// The sealed row of address key set `version` of `account_id` stored without a sending device.
 fn aks_sealed(store: &Store, account_id: &[u8; 32], version: u64) -> Result<Option<Vec<u8>>> {
     Ok(store
         .conn()
-        .query_row("SELECT keys_sealed FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2", params![&account_id[..], version as i64], |r| r.get(0))
+        .query_row("SELECT keys_sealed FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2 AND from_device IS NULL", params![&account_id[..], version as i64], |r| r.get(0))
         .optional()?)
 }
 
-/// Address key set `version` of `account_id`. An own row (M5a §7.4: the set with its
-/// `beacon_seed`) gives only the public set.
+/// Address key set `version` of `account_id`, as stored without a sending device: an own set
+/// (M5a §7.4: the set with its `beacon_seed`; only the public set is given), or a contact's set
+/// from a link, a backup or [`add_contact`]. A contact's set stored with its sending device is
+/// read through [`current_aks`] and [`usable_aks`].
 pub fn load_aks(store: &Store, account_id: &[u8; 32], version: u64) -> Result<Option<AddressKeySet>> {
     let Some(s) = aks_sealed(store, account_id, version)? else { return Ok(None) };
     let v = store.sealer().open("address_key_set", "keys_sealed", &aks_row_key(account_id, version), &s)?;
@@ -1311,22 +1381,23 @@ pub fn load_own_aks(store: &Store, account_id: &[u8; 32], version: u64) -> Resul
     Ok(Some(own))
 }
 
-/// Intro keys of every final contact that permits mutual-contact proofs (newest two versions).
+/// Intro keys of every final contact that permits mutual-contact proofs (its two highest usable
+/// pairs, [`usable_aks`]).
 fn contact_intro_keys(store: &Store, _now_ms: u64) -> Result<Vec<([u8; 32], SecretBytes<32>)>> {
-    let rows: Vec<(Vec<u8>, i64)> = {
-        let mut st = store.conn().prepare(
-            &format!("SELECT a.account_id, a.aks_version FROM address_key_set a JOIN contact c ON c.account_id = a.account_id WHERE c.provisional = 0 AND a.intro_permitted = 1 AND {USABLE}"),
-        )?;
-        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let ids: Vec<Vec<u8>> = {
+        let mut st = store.conn().prepare(&format!(
+            "SELECT DISTINCT a.account_id FROM address_key_set a JOIN contact c ON c.account_id = a.account_id WHERE c.provisional = 0 AND a.intro_permitted = 1 AND {USABLE} ORDER BY a.account_id"
+        ))?;
+        let it = st.query_map([], |r| r.get(0))?;
         it.collect::<core::result::Result<_, _>>()?
     };
     let mut out = Vec::new();
-    for (id, v) in rows {
+    for id in ids {
         let id: [u8; 32] = arr(&id, "account_id")?;
-        if let Some(set) = load_aks(store, &id, v as u64)?
-            && let Some(k) = &set.intro_key
-        {
-            out.push((id, SecretBytes::from_array(*k.expose_secret())));
+        for set in usable_aks(store, &id, 2)? {
+            if let Some(k) = &set.intro_key {
+                out.push((id, SecretBytes::from_array(*k.expose_secret())));
+            }
         }
     }
     Ok(out)
