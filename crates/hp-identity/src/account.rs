@@ -250,7 +250,9 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
 // ------------------------------------------------------------------------------------- prekeys
 
 /// Own SPK rotation (M1a §5.4): rotates when due and deletes seeds past their grace. Returns the
-/// new record to distribute, if one was made.
+/// new record to distribute, if one was made. The rotation's transaction marks the new prekey as
+/// unsent (`rotation_unsent`): the caller sends [`unsent_prekey`] until the commit that writes its
+/// outbox rows clears the mark ([`clear_unsent`]), so a stop in between loses nothing.
 pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Option<Vec<u8>>> {
     let newest: Option<(u32, u64)> =
         store.conn().query_row("SELECT spk_id, created_s FROM own_spk ORDER BY spk_id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))).optional()?;
@@ -273,6 +275,7 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
                     params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, latest_not_ahead_s(now_ms)],
                 )?;
                 tx.execute("INSERT INTO own_spk (spk_id, created_s, record, seed_sealed) VALUES (?1, ?2, ?3, ?4)", params![new_id, secs(now_ms) as i64, &rec[..], sealed])?;
+                mark_unsent(tx, "spk_id", i64::from(new_id))?;
                 Ok(())
             })?;
             out = Some(rec.to_vec());
@@ -299,6 +302,54 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
 /// it, so peers ignored that record and still use the older prekey.
 fn latest_not_ahead_s(now_ms: u64) -> i64 {
     secs(now_ms.saturating_add(hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64)) as i64
+}
+
+/// Marks own key `col` (`spk_id` or `aks_version`) of `rotation_unsent` as rotated and not yet sent.
+fn mark_unsent(tx: &Transaction<'_>, col: &str, v: i64) -> Result<()> {
+    tx.execute(&format!("INSERT INTO rotation_unsent (id, {col}) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET {col} = excluded.{col}"), [v])?;
+    Ok(())
+}
+
+/// The id and record of the own prekey that a rotation marked as not yet sent, if it is still the
+/// newest one. A mark for an older prekey is never sent (a newer record supersedes it); it is
+/// cleared here.
+pub fn unsent_prekey(store: &mut Store) -> Result<Option<(u32, Vec<u8>)>> {
+    let mark: Option<i64> = store.conn().query_row("SELECT spk_id FROM rotation_unsent WHERE id = 1", [], |r| r.get(0)).optional()?.flatten();
+    let Some(mark) = mark else { return Ok(None) };
+    let newest: Option<(u32, Vec<u8>)> = store.conn().query_row("SELECT spk_id, record FROM own_spk ORDER BY spk_id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    match newest {
+        Some((id, rec)) if i64::from(id) == mark => Ok(Some((id, rec))),
+        _ => {
+            txn(store, |tx, _| Ok(clear_unsent(tx, u32::try_from(mark).ok(), None)?))?;
+            Ok(None)
+        }
+    }
+}
+
+/// The own address key set that a rotation marked as not yet sent, if it is still the current one.
+/// A mark for an older set (a revocation or a restore made a newer one since) is never sent; it is
+/// cleared here.
+pub fn unsent_aks(store: &mut Store, account: &Account) -> Result<Option<AddressKeySet>> {
+    let mark: Option<i64> = store.conn().query_row("SELECT aks_version FROM rotation_unsent WHERE id = 1", [], |r| r.get(0)).optional()?.flatten();
+    let Some(mark) = mark else { return Ok(None) };
+    let cur = own_aks(store, account)?;
+    if i64::try_from(cur.aks_version).ok() == Some(mark) {
+        return Ok(Some(cur));
+    }
+    txn(store, |tx, _| Ok(clear_unsent(tx, None, u64::try_from(mark).ok())?))?;
+    Ok(None)
+}
+
+/// Clears the marks of exactly the prekey `spk_id` and the set `aks_version` that were sent, in
+/// the transaction that writes their outbox rows. A mark that a newer rotation set meanwhile stays.
+pub fn clear_unsent(tx: &Transaction<'_>, spk_id: Option<u32>, aks_version: Option<u64>) -> core::result::Result<(), hp_store::sql::Error> {
+    if let Some(id) = spk_id {
+        tx.execute("UPDATE rotation_unsent SET spk_id = NULL WHERE id = 1 AND spk_id = ?1", [i64::from(id)])?;
+    }
+    if let Some(v) = aks_version.and_then(|v| i64::try_from(v).ok()) {
+        tx.execute("UPDATE rotation_unsent SET aks_version = NULL WHERE id = 1 AND aks_version = ?1", [v])?;
+    }
+    Ok(())
 }
 
 /// A grace deadline set under a clock that ran fast lies further ahead than the grace allows
@@ -1390,7 +1441,9 @@ pub struct Rotation {
     pub mailbox_asks: Vec<([u8; 32], hp_wire::sync::MailboxAsk)>,
 }
 
-/// Address-key-set rotation with batching (M1a §8.2–§8.3).
+/// Address-key-set rotation with batching (M1a §8.2–§8.3). Its transaction marks the new set as
+/// unsent, as [`spk_tick`] does for a prekey: the caller sends [`unsent_aks`] until the commit
+/// that writes its outbox rows clears the mark.
 pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Option<Rotation>> {
     let (last, pending): (Option<i64>, Option<i64>) =
         store.conn().query_row("SELECT last_rotation_ms, pending_since_ms FROM rotation_state WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -1432,6 +1485,8 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
             params![st.last_rotation_ms.map(|v| v as i64)],
         )?;
         store_mailbox_keys(tx, &mbox_seals, now_ms)?;
+        // sent from `unsent_aks` until the commit of its outbox rows clears the mark
+        mark_unsent(tx, "aks_version", new.set.aks_version as i64)?;
         Ok(())
     })?;
     Ok(Some(Rotation { aks: new.set, notify, mailbox_asks }))

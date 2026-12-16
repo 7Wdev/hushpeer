@@ -41,3 +41,8 @@ CREATE TABLE backup_state (id INTEGER PRIMARY KEY CHECK (id = 1),
   last_week INTEGER, last_post_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE sync_tombstone_contact (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contacts is not yet in the outbox
+  id INTEGER PRIMARY KEY CHECK (id = 1),   -- set in the rotation's transaction, cleared in the commit
+  spk_id INTEGER,                          -- that writes the outbox rows; while set, the upkeep sends again
+  aks_version INTEGER,
+  ver INTEGER NOT NULL DEFAULT 1);

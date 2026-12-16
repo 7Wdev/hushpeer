@@ -196,12 +196,16 @@ mod tests {
         ok("INSERT INTO mailbox_duty (owner, key_sealed, slot, accepted_ms, last_owner_seen_ms, state) VALUES (zeroblob(32), x'01', 0, 0, 0, 1)").unwrap();
         ok("INSERT INTO contact_presence (account_id, hours, meets, unmetered, ring_hour) VALUES (zeroblob(32), zeroblob(42), zeroblob(14), zeroblob(42), 0)").unwrap();
         assert!(ok("INSERT INTO contact_presence (account_id, hours, meets, unmetered, ring_hour) VALUES (zeroblob(32), zeroblob(41), zeroblob(14), zeroblob(42), 0)").is_err());
-        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "backup_state"] {
+        // the upkeep's mark of a rotated key not yet sent: one row, both parts optional
+        ok("INSERT INTO rotation_unsent (id, spk_id) VALUES (1, 2)").unwrap();
+        assert!(ok("INSERT INTO rotation_unsent (id, aks_version) VALUES (2, 3)").is_err());
+        ok("UPDATE rotation_unsent SET spk_id = NULL, aks_version = 3 WHERE id = 1").unwrap();
+        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "backup_state", "rotation_unsent"] {
             let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
