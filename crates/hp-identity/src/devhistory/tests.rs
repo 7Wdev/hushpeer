@@ -679,3 +679,255 @@ fn expiry_is_judged_when_a_message_is_loaded() {
     assert!(matches!(e.next_message(), Some(SealedInner::HistoryRecords(r)) if r.len() == 1), "still live at its load");
     assert!(e2.next_message().is_none() || matches!(e2.next_message(), Some(SealedInner::HistoryEnd(_))), "expired by its load");
 }
+
+// ------------------------------------------------- the stand-in's review of 864bbb6 (y1, y2)
+
+/// The stand-in's tests on 864bbb6 (issue #1, 20:49Z).
+///
+/// y1: the ordinary ack at the last position arrives while E still has units to load, and those
+/// turn out to have expired, so no record follows. N then sends its final ack.
+#[test]
+fn y1_the_last_units_have_expired_and_the_ordinary_ack_came_before_they_were_loaded() {
+    let p = plan(&[100, 67]); // 2 rows + 166 * 3 records = 500, then one expired message
+    let mut e = HistorySender::new(&p);
+    let mut n = HistoryReceiver::default();
+    let mut acks = vec![];
+    for _ in 0..2 + 166 {
+        let u = e.next_unit().unwrap();
+        load(&mut e, u, 40);
+        if !e.wants_units() {
+            while let Some(SealedInner::HistoryRecords(r)) = e.next_message() {
+                acks.extend(n.on_records(&r).unwrap().iter().map(|c| c.upto));
+            }
+        }
+    }
+    while let Some(SealedInner::HistoryRecords(r)) = e.next_message() {
+        acks.extend(n.on_records(&r).unwrap().iter().map(|c| c.upto));
+    }
+    assert_eq!(acks, vec![500], "N's ordinary ack");
+    n.committed(500).unwrap();
+    assert_eq!(e.on_ack(500).unwrap(), Acked::Continue);
+    let Some(Unit::Message { conv, index }) = e.next_unit() else { panic!("one unit is left") };
+    let mut h = head(conv, index, 40);
+    h.expires_ms = Some(1);
+    e.push_message(&h, &[], &[], 2).unwrap();
+    assert!(matches!(e.next_message(), Some(SealedInner::HistoryEnd(500))));
+    let c = n.on_end(500).unwrap();
+    assert!(c.last);
+    assert_eq!(e.on_ack(500).unwrap(), Acked::Done, "N's final ack: N has finished and forgotten the resume, E still waits");
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum St {
+    Live,
+    Deleted,
+    Expired,
+}
+
+struct Rand(u64);
+impl Rand {
+    fn n(&mut self, m: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % m
+    }
+}
+
+fn deleted_head(conv: usize, index: u32) -> MessageHead {
+    let mut h = head(conv, index, 0);
+    h.deleted = true;
+    h.body = UserText(marker_body(h.message_id));
+    h.body_len = h.body.len() as u32;
+    h
+}
+
+/// One random copy: units loaded, messages, commits and acks each at their own pace, with drops
+/// (commits in progress lost or kept), seeks, deletions and expiries at any moment.
+fn random_copy(seed: u64) -> std::result::Result<(), String> {
+    use std::collections::BTreeMap;
+    let mut r = Rand(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    for _ in 0..5 {
+        r.n(2);
+    }
+    let sizes: Vec<u32> = (0..1 + r.n(4)).map(|_| r.n(90) as u32).collect();
+    let txn = 1 + r.n(12) as u32;
+    let body = match r.n(8) {
+        0 => 62_000,
+        1 => 30_000,
+        _ => 14 + r.n(2_000) as usize,
+    };
+    let mutate = r.n(3); // 0: never
+    let drops = r.n(3);
+    let p = plan(&sizes);
+    let mut state: BTreeMap<(usize, u32), St> = sizes.iter().enumerate().flat_map(|(c, &n)| (0..n).map(move |i| ((c, i), St::Live))).collect();
+    let keys: Vec<(usize, u32)> = state.keys().copied().collect();
+    let by_id: BTreeMap<[u8; 8], (usize, u32)> = keys.iter().map(|&(c, i)| (head(c, i, 0).message_id, (c, i))).collect();
+    let mut e = HistorySender::with_txn(&p, txn);
+    let mut n = HistoryReceiver::new(txn);
+    let (mut en, mut commits, mut ne) = (VecDeque::new(), VecDeque::new(), VecDeque::new());
+    let mut stored: Vec<HistoryItem> = vec![];
+    let mut gone: BTreeMap<[u8; 8], St> = BTreeMap::new();
+    let mut n_done = false;
+    let mut e_done = false;
+    let mut idle = 0;
+    for _step in 0..400_000 {
+        if e_done {
+            break;
+        }
+        if n_done && en.is_empty() && ne.is_empty() && commits.is_empty() {
+            return Err(format!("seed {seed}: N has finished and its final ack has arrived, but E still waits ({e:?})"));
+        }
+        idle += 1;
+        if idle > 5_000 {
+            return Err(format!("seed {seed}: stall ({e:?}, {n:?})"));
+        }
+        match r.n(100) {
+            0..=39 if e.wants_units() => {
+                idle = 0;
+                let Some(u) = e.next_unit() else { continue };
+                match u {
+                    Unit::Row { conv } => e.push_row(&row(conv)).unwrap(),
+                    Unit::Message { conv, index } => match state[&(conv, index)] {
+                        St::Live => e.push_message(&head(conv, index, body), &[reaction(conv, index)], &[edge(conv, index)], 0).unwrap(),
+                        St::Deleted => e.push_message(&deleted_head(conv, index), &[], &[edge(conv, index)], 0).unwrap(),
+                        St::Expired => {}
+                    },
+                }
+            }
+            40..=59 => {
+                if let Some(m) = e.next_message() {
+                    idle = 0;
+                    if let SealedInner::HistoryRecords(rs) = &m {
+                        for x in rs {
+                            if let HistoryItem::Message(h) = HistoryItem::from_record(x).unwrap() {
+                                match gone.get(&h.message_id) {
+                                    Some(St::Expired) => return Err(format!("seed {seed}: an expired message was sent after a resume")),
+                                    Some(St::Deleted) if !h.deleted => return Err(format!("seed {seed}: a deleted message's text was sent after a resume")),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    en.push_back(m);
+                }
+            }
+            60..=74 => {
+                if let Some(m) = en.pop_front() {
+                    idle = 0;
+                    let cs = match m {
+                        SealedInner::HistoryRecords(rs) => n.on_records(&rs).map_err(|x| format!("seed {seed}: N refused records: {x:?}"))?,
+                        SealedInner::HistoryEnd(c) => vec![n.on_end(c).map_err(|x| format!("seed {seed}: N refused the end: {x:?}"))?],
+                        _ => unreachable!(),
+                    };
+                    commits.extend(cs);
+                }
+            }
+            75..=84 => {
+                if let Some(c) = commits.pop_front() {
+                    idle = 0;
+                    let c: Commit = c;
+                    stored.extend(c.items);
+                    n.committed(c.upto).unwrap();
+                    n_done |= c.last;
+                    ne.push_back(c.upto);
+                }
+            }
+            85..=94 => {
+                if let Some(a) = ne.pop_front() {
+                    idle = 0;
+                    e_done = e.on_ack(a).map_err(|x| format!("seed {seed}: E refused ack {a}: {x:?}"))? == Acked::Done;
+                    if e_done && !n_done {
+                        return Err(format!("seed {seed}: E is done before N"));
+                    }
+                }
+            }
+            95..=96 if mutate > 0 && !keys.is_empty() => {
+                let k = keys[r.n(keys.len() as u64) as usize];
+                let to = if r.n(2) == 0 { St::Deleted } else { St::Expired };
+                if state[&k] != St::Expired {
+                    state.insert(k, to);
+                }
+            }
+            97 if !sizes.is_empty() => e.seek(&cid(r.n(sizes.len() as u64) as usize)),
+            98 if drops > 0 && r.n(8) == 0 => {
+                en.clear();
+                ne.clear();
+                if r.n(2) == 0 {
+                    for c in commits.drain(..) {
+                        stored.extend(c.items);
+                        n.committed(c.upto).unwrap();
+                        n_done |= c.last;
+                    }
+                }
+                commits.clear();
+                if n_done {
+                    return Ok(()); // the final ack was lost: N is complete and does not resume
+                }
+                let upto = n.resume_upto();
+                gone.clear();
+                e.on_resume(upto, |_, id| match state[&by_id[id]] {
+                    St::Live => Fresh::Keep,
+                    s @ St::Deleted => {
+                        gone.insert(*id, s);
+                        Fresh::Deleted(marker_body(*id))
+                    }
+                    s @ St::Expired => {
+                        gone.insert(*id, s);
+                        Fresh::Expired
+                    }
+                })
+                .map_err(|x| format!("seed {seed}: E refused the resume at {upto}: {x:?}"))?;
+            }
+            _ => {}
+        }
+    }
+    if !e_done {
+        return Err(format!("seed {seed}: not finished"));
+    }
+    // what N holds
+    let mut seen: BTreeMap<[u8; 8], bool> = BTreeMap::new();
+    let mut rows = 0;
+    for i in &stored {
+        match i {
+            HistoryItem::Conversation { .. } => rows += 1,
+            HistoryItem::Message(h) => {
+                if seen.insert(h.message_id, h.deleted).is_some() {
+                    return Err(format!("seed {seed}: a message was stored twice"));
+                }
+                let (c, ix) = by_id[&h.message_id];
+                if !h.deleted && h.body != head(c, ix, body).body {
+                    return Err(format!("seed {seed}: a body changed"));
+                }
+            }
+            HistoryItem::Reaction { target, .. } if seen.get(target) != Some(&false) => return Err(format!("seed {seed}: a reaction without its message, or to a deleted one")),
+            HistoryItem::ParentEdge { message_id, .. } if !seen.contains_key(message_id) => return Err(format!("seed {seed}: an edge without its message")),
+            _ => {}
+        }
+    }
+    if rows != sizes.len() {
+        return Err(format!("seed {seed}: {rows} rows for {} conversations", sizes.len()));
+    }
+    for (k, s) in &state {
+        if *s == St::Live && seen.get(&head(k.0, k.1, 0).message_id) != Some(&false) {
+            return Err(format!("seed {seed}: a live message is missing"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn y2_random_copies() {
+    let mut bad: std::collections::BTreeMap<String, (u32, String)> = Default::default();
+    let runs = 500; // the stand-in ran 20 000 (about 100 s); 500 in the normal suite
+    for s in 1..=runs {
+        if let Err(x) = random_copy(s) {
+            let kind = x.split_once(": ").map(|(_, k)| k.split('(').next().unwrap_or(k).to_string()).unwrap_or_default();
+            bad.entry(kind).or_insert((0, x)).0 += 1;
+        }
+    }
+    for (k, (n, x)) in &bad {
+        println!("{n} of {runs}: {k} | first: {x}");
+    }
+    assert!(bad.is_empty());
+}

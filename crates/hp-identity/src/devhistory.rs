@@ -261,10 +261,13 @@ pub struct HistorySender {
     order: Order,
     /// N's ack rule: records per transaction (`HISTORY_TXN_RECORDS`).
     txn_records: u32,
-    /// The encodings of every record since the start or the last resume, in position order: N's
-    /// ack points follow from them.
-    lens: Vec<usize>,
-    /// Acks seen at the last position, to tell N's ordinary ack there from its final one.
+    /// N's ack rule replayed over the records since the start or the last resume: records and
+    /// encodings since the last ack point, and whether the last record was one.
+    since_recs: u32,
+    since_bytes: usize,
+    last_is_ack_point: bool,
+    /// Acks seen at the current last position, to tell N's ordinary ack there from its final
+    /// one; back to 0 whenever a new position is given.
     acks_at_last: u32,
     /// Records made and not yet sent, with their positions.
     unsent: VecDeque<Queued>,
@@ -297,7 +300,9 @@ impl HistorySender {
         Self {
             order: Order::new(plan),
             txn_records: txn_records.max(1),
-            lens: Vec::new(),
+            since_recs: 0,
+            since_bytes: 0,
+            last_is_ack_point: false,
             acks_at_last: 0,
             unsent: VecDeque::new(),
             inflight: VecDeque::new(),
@@ -309,21 +314,15 @@ impl HistorySender {
         }
     }
 
-    /// Whether N's ack rule puts an ordinary ack exactly at the last position.
-    fn ordinary_ack_at_last(&self) -> bool {
-        let (mut recs, mut bytes) = (0u32, 0usize);
-        let mut at_end = false;
-        for &l in &self.lens {
-            recs += 1;
-            bytes += l;
-            at_end = false;
-            if recs >= self.txn_records || bytes >= HISTORY_AHEAD_MAX / 2 {
-                recs = 0;
-                bytes = 0;
-                at_end = true;
-            }
+    /// N's ack rule, one more record of encoding `len`: whether it is an ack point.
+    fn count(&mut self, len: usize) {
+        self.since_recs += 1;
+        self.since_bytes += len;
+        self.last_is_ack_point = self.since_recs >= self.txn_records || self.since_bytes >= HISTORY_AHEAD_MAX / 2;
+        if self.last_is_ack_point {
+            self.since_recs = 0;
+            self.since_bytes = 0;
         }
-        at_end
     }
 
     /// The conversation id of plan index `conv`.
@@ -353,7 +352,8 @@ impl HistorySender {
     fn queue(&mut self, item: &HistoryItem, msg: Option<MsgKey>, role: Role) -> Result<()> {
         let rec = item.to_record().map_err(|_| IdentityError::InvalidInput("history record"))?;
         self.last_pos += 1;
-        self.lens.push(encoded_len(&rec));
+        self.count(encoded_len(&rec));
+        self.acks_at_last = 0;
         self.unsent.push_back(Queued { pos: self.last_pos, rec, msg, role });
         Ok(())
     }
@@ -465,14 +465,16 @@ impl HistorySender {
             }
         }
         self.acked = upto;
-        if upto == self.last_pos && self.order.exhausted() && self.unsent.is_empty() && self.inflight.is_empty() {
+        // every ack at the current last position counts, also one that comes before every unit is
+        // loaded (the stand-in's y1: the units left may all have expired, so no record follows)
+        if upto == self.last_pos {
             self.acks_at_last += 1;
-            // N acknowledges the last position twice when its rule puts an ordinary ack there
-            let need = if self.ordinary_ack_at_last() { 2 } else { 1 };
-            if self.end_sent && self.acks_at_last >= need {
-                self.done = true;
-                return Ok(Acked::Done);
-            }
+        }
+        // N acknowledges the last position twice when its rule puts an ordinary ack there
+        let need = if self.last_is_ack_point { 2 } else { 1 };
+        if self.end_sent && upto == self.last_pos && self.order.exhausted() && self.unsent.is_empty() && self.inflight.is_empty() && self.acks_at_last >= need {
+            self.done = true;
+            return Ok(Acked::Done);
         }
         Ok(Acked::Continue)
     }
@@ -507,8 +509,8 @@ impl HistorySender {
                     if marker.is_empty() || marker.len() > RECORD_BODY_MAX - MESSAGE_HEAD_LEN {
                         return Err(IdentityError::InvalidInput("a deletion marker"));
                     }
+                    // the deleted flag; `edited` stays as it was, as in E's store
                     h.deleted = true;
-                    h.edited = false;
                     h.body = UserText(marker.clone());
                     h.body_len = u32::try_from(marker.len()).map_err(|_| IdentityError::InvalidInput("a deletion marker"))?;
                     q.rec = HistoryItem::Message(h).to_record().map_err(|_| IdentityError::InvalidInput("a deletion marker"))?;
@@ -531,7 +533,12 @@ impl HistorySender {
         }
         self.last_pos = pos;
         // N's counts start again after a resume
-        self.lens = out.iter().map(|q| encoded_len(&q.rec)).collect();
+        self.since_recs = 0;
+        self.since_bytes = 0;
+        self.last_is_ack_point = false;
+        for q in &out {
+            self.count(encoded_len(&q.rec));
+        }
         self.acks_at_last = 0;
         self.unsent = out;
         self.outstanding = 0;
