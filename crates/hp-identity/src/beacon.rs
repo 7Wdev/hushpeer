@@ -136,25 +136,44 @@ pub fn newer_than_stored(claimed: u64, stored: Option<u64>) -> bool {
     stored.is_none_or(|s| claimed > s)
 }
 
+/// Whether a beacon's or a notice's object is worth a fetch: a newer `manifest_version`
+/// ([`newer_than_stored`]), or the stored version with an `object_hash` other than the last
+/// object fetched for it. The object is remade when a prekey record rotates, with the same
+/// manifest, so a contact holding an old record still gets the fresh one while that device is off
+/// (Stand-in's review of step 3). [`check_object`] then takes the object only if its manifest
+/// bytes are the stored ones, and the caller keeps only the newer prekey records. *Provisional,
+/// for orch*: a replayed older object at the stored version costs one fetch, after which its
+/// hash is the last one fetched.
+pub fn worth_a_fetch(claimed: u64, object_hash: &[u8; 32], stored: Option<(u64, &[u8; 32])>) -> bool {
+    match stored {
+        None => true,
+        Some((v, last)) => claimed > v || (claimed == v && !bool::from(object_hash.ct_eq(last))),
+    }
+}
+
 /// An object that passed every check: the manifest (with its exact bytes, to store) and one
-/// verified prekey record per device, in manifest order.
+/// verified prekey record per device, in manifest order. `same_manifest` is set when the
+/// manifest is the stored one, byte for byte: the caller then stores nothing of the manifest
+/// and only the prekey records newer than its stored ones (M1a §5.4, `PrekeyOutcome::Store`).
 #[derive(Debug)]
 pub struct CheckedObject {
     pub manifest: Manifest,
     pub manifest_bytes: Vec<u8>,
     pub prekeys: Vec<(PrekeyRecord, Vec<u8>)>,
+    pub same_manifest: bool,
 }
 
 /// Checks a fetched object (M5a §6.3, "Checking an object"), contacts and R alike:
 ///
 /// 1. BLAKE3 of `sealed` equals the `ObjectRef`'s hash (in constant time), and it opens under
 ///    `object_key` with the account's associated data;
-/// 2. the manifest verifies by M1a §5.2 for `account_id`, and its version is above `stored`
-///    (`None` for R's pull);
+/// 2. the manifest verifies by M1a §5.2 for `account_id`, and its version is above the stored
+///    one (`None` for R's pull), or equal with exactly the stored manifest bytes (a prekey
+///    update, `same_manifest`);
 /// 3. each prekey record is signed by its device in that manifest (M1a §5.4).
 ///
 /// Any failure discards the whole object; the caller keeps its stored manifest.
-pub fn check_object(sealed: &[u8], r: &ObjectRef, account_id: &[u8; 32], stored: Option<u64>, now_s: u64) -> Result<CheckedObject> {
+pub fn check_object(sealed: &[u8], r: &ObjectRef, account_id: &[u8; 32], stored: Option<(u64, &[u8])>, now_s: u64) -> Result<CheckedObject> {
     if !bool::from(hash(sealed).ct_eq(&r.object_hash)) {
         return Err(IdentityError::NotOpened);
     }
@@ -172,10 +191,13 @@ pub fn check_object(sealed: &[u8], r: &ObjectRef, account_id: &[u8; 32], stored:
     let mlen = obj.manifest.encode()?.len();
     let mbytes = plain.get(5..5 + mlen).ok_or(IdentityError::Corrupt("object layout"))?.to_vec();
     let manifest = verify_manifest(&mbytes, Some(account_id))?;
-    if let Some(v) = stored
-        && manifest.version <= v
-    {
-        return Err(IdentityError::StaleVersion { stored: v });
+    let mut same_manifest = false;
+    if let Some((v, stored_bytes)) = stored {
+        if manifest.version == v && mbytes == stored_bytes {
+            same_manifest = true;
+        } else if manifest.version <= v {
+            return Err(IdentityError::StaleVersion { stored: v });
+        }
     }
     let mut prekeys = Vec::with_capacity(obj.prekeys.len());
     let mut at = 5 + mlen + 1;
@@ -185,11 +207,11 @@ pub fn check_object(sealed: &[u8], r: &ObjectRef, account_id: &[u8; 32], stored:
         prekeys.push((rec, b.to_vec()));
         at += 4 + PREKEY_RECORD_LEN;
     }
-    Ok(CheckedObject { manifest, manifest_bytes: mbytes, prekeys })
+    Ok(CheckedObject { manifest, manifest_bytes: mbytes, prekeys, same_manifest })
 }
 
 /// [`check_object`] on fetched pieces, joined by `ManifestObjectSealed::from_pieces`.
-pub fn check_object_pieces(pieces: &[BackupPiece], r: &ObjectRef, account_id: &[u8; 32], stored: Option<u64>, now_s: u64) -> Result<CheckedObject> {
+pub fn check_object_pieces(pieces: &[BackupPiece], r: &ObjectRef, account_id: &[u8; 32], stored: Option<(u64, &[u8])>, now_s: u64) -> Result<CheckedObject> {
     let s = ManifestObjectSealed::from_pieces(pieces, r.piece_count)?;
     check_object(&s.encode()?, r, account_id, stored, now_s)
 }

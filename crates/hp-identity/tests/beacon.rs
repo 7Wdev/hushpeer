@@ -85,14 +85,17 @@ fn an_object_round_trips_and_every_check_holds() {
     assert_eq!(c.manifest_bytes, account::load_manifest(&n.store, &id).unwrap().unwrap().1, "the exact signed bytes");
     assert_eq!(c.prekeys.len(), 1);
     assert_eq!(c.prekeys[0].1, account::own_prekey_record(&n.store).unwrap());
-    check_object(&bytes, &s.object, &id, Some(version - 1), NOW_S).unwrap();
+    check_object(&bytes, &s.object, &id, Some((version - 1, &[][..])), NOW_S).unwrap();
     // pieces
     let pieces = s.pieces().unwrap();
     assert_eq!(pieces.len(), usize::from(s.object.piece_count));
     check_object_pieces(&pieces, &s.object, &id, None, NOW_S).unwrap();
 
-    // the version must be above the stored one
-    assert!(matches!(check_object(&bytes, &s.object, &id, Some(version), NOW_S), Err(IdentityError::StaleVersion { .. })));
+    // the version must be above the stored one, or equal with the very same manifest bytes
+    assert!(matches!(check_object(&bytes, &s.object, &id, Some((version, &[][..])), NOW_S), Err(IdentityError::StaleVersion { .. })));
+    assert!(!c.same_manifest);
+    let same = check_object(&bytes, &s.object, &id, Some((version, c.manifest_bytes.as_slice())), NOW_S).unwrap();
+    assert!(same.same_manifest, "a prekey update under the stored manifest");
     // another account's id: the associated data does not match
     assert!(matches!(check_object(&bytes, &s.object, &[1; 32], None, NOW_S), Err(IdentityError::NotOpened)));
     // a hash that does not match, a wrong key, a wrong piece count
@@ -200,6 +203,8 @@ fn a_lower_or_equal_version_from_a_beacon_a_notice_or_an_offer_never_rolls_back(
     let new_sealed = seal_object(&new, &id, &mut rng).unwrap();
     // a contact holds v_new; an old object would be a rollback
     let stored = Some(v_new);
+    let new_mbytes = new.manifest.encode().unwrap();
+    let old_mbytes = old.manifest.encode().unwrap();
     let addr = SecretKey32::from_bytes([7; 32]);
     let e = beacon_epoch(NOW_S);
 
@@ -219,7 +224,7 @@ fn a_lower_or_equal_version_from_a_beacon_a_notice_or_an_offer_never_rolls_back(
     // happens, and the object's own version is refused
     assert!(newer_than_stored(v_new + 1, stored));
     let old_bytes = old_sealed.sealed.encode().unwrap();
-    assert!(matches!(check_object(&old_bytes, &old_sealed.object, &id, stored, NOW_S), Err(IdentityError::StaleVersion { stored: s }) if s == v_new));
+    assert!(matches!(check_object(&old_bytes, &old_sealed.object, &id, Some((v_new, new_mbytes.as_slice())), NOW_S), Err(IdentityError::StaleVersion { stored: s }) if s == v_new));
     // an Offer carries only the ObjectRef: the check after the fetch is what refuses it, also
     // at the same version
     use hp_identity::reintro::{link_binding, PairKey, Reintroducer, Responder};
@@ -228,10 +233,19 @@ fn a_lower_or_equal_version_from_a_beacon_a_notice_or_an_offer_never_rolls_back(
     let (_, mut c, (t, proof)) = Responder::on_hello(&[PairKey::new(&secret)], lb, t, &hello, &mut rng).unwrap();
     let (t, offer) = r.on_proof(t, &proof, &old_sealed.object).unwrap();
     let offered = c.on_offer(t, &offer).unwrap();
-    assert!(matches!(check_object(&old_bytes, &offered, &id, stored, NOW_S), Err(IdentityError::StaleVersion { .. })));
+    assert!(matches!(check_object(&old_bytes, &offered, &id, Some((v_new, new_mbytes.as_slice())), NOW_S), Err(IdentityError::StaleVersion { .. })));
     let new_bytes = new_sealed.sealed.encode().unwrap();
-    assert!(matches!(check_object(&new_bytes, &new_sealed.object, &id, stored, NOW_S), Err(IdentityError::StaleVersion { .. })));
+    // the same version: refused unless the manifest bytes are the stored ones (then only its
+    // newer prekey records count, `same_manifest`)
+    assert!(matches!(check_object(&new_bytes, &new_sealed.object, &id, Some((v_new, old_mbytes.as_slice())), NOW_S), Err(IdentityError::StaleVersion { .. })));
+    assert!(check_object(&new_bytes, &new_sealed.object, &id, Some((v_new, new_mbytes.as_slice())), NOW_S).unwrap().same_manifest);
+    // a fetch at the stored version only for an object other than the last one fetched
+    assert!(!worth_a_fetch(v_old, &old_sealed.object.object_hash, Some((v_new, &new_sealed.object.object_hash))));
+    assert!(!worth_a_fetch(v_new, &new_sealed.object.object_hash, Some((v_new, &new_sealed.object.object_hash))));
+    assert!(worth_a_fetch(v_new, &old_sealed.object.object_hash, Some((v_new, &new_sealed.object.object_hash))));
+    assert!(worth_a_fetch(v_new + 1, &old_sealed.object.object_hash, Some((v_new, &old_sealed.object.object_hash))));
+    assert!(worth_a_fetch(1, &old_sealed.object.object_hash, None));
     // and the newer object is accepted by a contact that holds the older one, or nothing
     assert!(newer_than_stored(v_new, Some(v_old)) && newer_than_stored(v_old, None));
-    assert_eq!(check_object(&new_bytes, &new_sealed.object, &id, Some(v_old), NOW_S).unwrap().manifest.version, v_new);
+    assert_eq!(check_object(&new_bytes, &new_sealed.object, &id, Some((v_old, old_mbytes.as_slice())), NOW_S).unwrap().manifest.version, v_new);
 }
