@@ -34,10 +34,32 @@ fn version(c: &Connection) -> Result<u32> {
 /// Runs every migration above the stored version, each in its own transaction that also updates
 /// `schema_version`. A newer file is refused (`TooNew`); there are no down-migrations.
 pub(crate) fn migrate(c: &mut Connection, db: Db) -> Result<u32> {
+    if matches!(db, Db::Main) {
+        refuse_retired_suite(c)?;
+    }
     run(c, match db {
         Db::Main => MAIN,
         Db::Relay => RELAY,
     })
+}
+
+/// The first main-database version written by a suite-`0x02` build (migration 7, M4c).
+const SUITE_V2_FROM: u32 = 7;
+
+/// M4c (owner Q1): a main database from before migration 7 that holds an account or invite
+/// prekeys holds suite-`0x01` keys, which this build cannot use. Migration 7 would fail on them
+/// with a bare constraint error; this says so plainly first (`RetiredSuite`), and the store is
+/// left exactly as it was.
+fn refuse_retired_suite(c: &Connection) -> Result<()> {
+    let found = version(c)?;
+    if found == 0 || found >= SUITE_V2_FROM {
+        return Ok(());
+    }
+    let rows: i64 = c.query_row("SELECT (SELECT count(*) FROM account) + (SELECT count(*) FROM invite_prekey)", [], |r| r.get(0))?;
+    if rows > 0 {
+        return Err(StoreError::RetiredSuite);
+    }
+    Ok(())
 }
 
 fn run(c: &mut Connection, steps: &[&str]) -> Result<u32> {
@@ -118,5 +140,29 @@ mod tests {
         assert_eq!(n, 2016);
         let sql: String = c.query_row("SELECT sql FROM sqlite_master WHERE name = 'invite_prekey'", [], |r| r.get(0)).unwrap();
         assert!(sql.contains("length(pub) = 3457") && sql.contains("REFERENCES invite(invite_id) ON DELETE CASCADE"), "{sql}");
+    }
+
+    /// M4c: a store from before migration 7 that holds a suite-0x01 account is refused by
+    /// `migrate` with `RetiredSuite` and a plain message, and is left exactly as it was; one
+    /// with no account and no invite prekeys migrates as before.
+    #[test]
+    fn an_old_suite_store_is_refused_plainly_and_left_untouched() {
+        let mut old = Connection::open_in_memory().unwrap();
+        run(&mut old, &MAIN[..(SUITE_V2_FROM - 1) as usize]).unwrap();
+        old.execute(
+            "INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms) VALUES (1, ?1, ?2, x'00', 'a', 5)",
+            rusqlite::params![&[7u8; 32][..], &vec![9u8; 1984]],
+        )
+        .unwrap();
+        let e = migrate(&mut old, Db::Main).unwrap_err();
+        assert!(matches!(e, StoreError::RetiredSuite), "{e:?}");
+        assert!(e.to_string().contains("create the account again"), "{e}");
+        assert_eq!(version(&old).unwrap(), SUITE_V2_FROM - 1);
+        let n: i64 = old.query_row("SELECT count(*) FROM account", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        // no account and no invite prekeys: migrates to the current version
+        let mut empty = Connection::open_in_memory().unwrap();
+        run(&mut empty, &MAIN[..(SUITE_V2_FROM - 1) as usize]).unwrap();
+        assert_eq!(migrate(&mut empty, Db::Main).unwrap(), MAIN_SCHEMA_VERSION);
     }
 }

@@ -11,6 +11,10 @@ pub enum StoreError {
     Config(&'static str),
     /// The file was written by a newer schema than this code knows.
     TooNew { found: u32, known: u32 },
+    /// The data directory holds an account (or invite prekeys) from an older version of
+    /// Hushpeer, whose keys this version no longer uses (M4c: suite `0x01` retired, owner Q1).
+    /// Nothing is converted or deleted; the account must be created again.
+    RetiredSuite,
     /// A sealed value failed to open, or a stored value has the wrong shape.
     Corrupt(&'static str),
     /// Creating over an existing installation.
@@ -29,6 +33,9 @@ impl core::fmt::Display for StoreError {
         match self {
             Self::Sql(e) => write!(f, "sql: {e}"),
             Self::Io(e) => write!(f, "io: {e}"),
+            Self::RetiredSuite => f.write_str(
+                "this data directory holds an account from an older version of Hushpeer, whose keys this version no longer                  uses; create the account again in a new data directory (the old one is left untouched)",
+            ),
             other => write!(f, "{other:?}"),
         }
     }
