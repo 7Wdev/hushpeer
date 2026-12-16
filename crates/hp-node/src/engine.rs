@@ -2582,6 +2582,26 @@ fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutR
     (rows, mid)
 }
 
+/// The identity work for a content object that an own other device sent to a contact (its
+/// `self_sync` copy, M5a §4.1): only a prekey record, which an own device sends to every contact
+/// when its signed prekey rotates (M1a §5.4) and so also to its own other devices, which need it
+/// to set up new sessions with it. It is taken as an own device's record (`peer` = own account),
+/// checked against the own manifest by `apply_prekey`. Nothing else in a copy is identity work
+/// here: the contact's manifest and address key set are the contact's, not ours.
+fn own_copy_op(own: &[u8; 32], sender: &[u8; 32], obj: &ContentObject) -> Option<IdOp> {
+    (sender == own && obj.ctype == ctype::PREKEY).then(|| IdOp::Control(*own, ctype::PREKEY, zeroize::Zeroizing::new(obj.payload.clone())))
+}
+
+/// A prekey record from `peer`'s fan-out (M1a §5.4), checked against `peer`'s stored manifest: a
+/// contact's, or the own one for an own other device's record (`own_copy_op`). A record naming
+/// this device is not stored: this device's prekeys are its own (`own_spk`).
+fn apply_prekey(store: &mut Store, account: &Account, peer: &[u8; 32], bytes: &[u8], now: u64) {
+    if *peer == account.account_id && hp_wire::PrekeyRecord::decode(bytes).is_ok_and(|r| r.device_id == account.device.device_id) {
+        return;
+    }
+    let _ = account::accept_prekey(store, peer, bytes, now);
+}
+
 /// What one run of the upkeep did.
 struct Upkeep {
     /// A new own prekey record not yet sent, and the final contacts it goes to.
@@ -3152,6 +3172,10 @@ impl Live {
                     let sender = self.dev.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|n| n.sender_account).unwrap_or(conv);
                     let sender_dev = self.dev.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|n| n.sender_device);
                     if sender == own {
+                        // an own other device's copy: only its prekey record is applied here
+                        if let Some(op) = own_copy_op(&own, &sender, &obj) {
+                            self.identity.push(op);
+                        }
                         continue;
                     }
                     let c = conv_of(&conv);
@@ -3298,6 +3322,8 @@ impl Live {
         if let (Some((rec, to)), Some(id)) = (&u.prekey, u.prekey_id)
             && self.queued_spk != Some(id)
         {
+            // each send's fan-out also takes it to the own other devices (`self_sync`), which
+            // apply it (`own_copy_op`); with no final contact it reaches none of them yet
             for acc in to {
                 self.send_obj(acc, ctype::PREKEY, rec.clone(), now, rng);
             }
@@ -3555,9 +3581,7 @@ impl Live {
                             }
                         }
                     }
-                    ctype::PREKEY => {
-                        let _ = account::accept_prekey(&mut self.store, &peer, &bytes, now);
-                    }
+                    ctype::PREKEY => apply_prekey(&mut self.store, &self.account, &peer, &bytes, now),
                     ctype::ADDRESS_KEY_SET => {
                         if let Ok(aks) = AddressKeySet::decode(&bytes) {
                             let name = self.contacts.get(&peer).map(|c| c.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| {
@@ -4443,7 +4467,13 @@ mod standin_probe2 {
 
 #[cfg(test)]
 mod own_delivery_tests {
-    use super::{address_of, conv_of, out_rows, Contact};
+    use super::{address_of, apply_prekey, conv_of, known_devices, out_rows, own_copy_op, run_upkeep, set_held_prekeys, Contact, IdOp};
+    use hp_identity::keys::DeviceKeys;
+    use hp_identity::manifest::build_manifest;
+    use hp_identity::prekey::create_spk;
+    use hp_identity::transfer::export_state;
+    use hp_store::sql::params;
+    use hp_store::Store;
     use hp_crypto::test_rng::TestRng;
     use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
     use hp_identity::account;
@@ -4553,5 +4583,103 @@ mod own_delivery_tests {
         let (rows, _) = out_rows(&B, &A, &evs, T0);
         assert!(rows.iter().any(|r| r.to_device.is_none()));
         assert!(rows.iter().all(|r| r.to_account == Some(B)));
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("hp-node-own-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn device_of(store: &Store, a: &Account) -> Device {
+        let spk = account::own_spk_secret(store, 1).unwrap().unwrap();
+        Device::new(a.account_id, a.device.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*a.device.dik.expose_seed())), 1, spk)
+    }
+
+    fn spk_of(store: &Store, acc: &[u8; 32], device: &[u8; 16]) -> Option<u32> {
+        store.conn().query_row("SELECT spk_id FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&acc[..], &device[..]], |r| r.get(0)).ok()
+    }
+
+    /// Step 6 groundwork (the upkeep's "not done": own devices did not get the new prekey
+    /// record). E rotates its signed prekey in the upkeep and sends the record to its contact B;
+    /// the fan-out's copy for E's own other device N (`self_sync`) goes by pointer and chunks
+    /// under the own tags, and N stores E's new record, checked against the own manifest. A
+    /// record naming N itself, and anything from a contact, is not taken this way.
+    #[test]
+    fn a_rotated_prekey_record_reaches_the_own_other_device() {
+        const DAY: u64 = 86_400_000;
+        let (dir_e, dir_n) = (tmp("pk-e"), tmp("pk-n"));
+        let mut rng = TestRng::seeded(34);
+        let mut vault = InMemoryVault::new(&mut rng);
+        let (mut store_e, e) = Account::create(&dir_e, &mut vault, &mut NoAuth, &mut rng, T0, "E").unwrap();
+        let own = e.account_id;
+        // N is linked to E's account (M5a §2.5)
+        let keys = e.aik(&store_e, &mut vault, &mut NoAuth).unwrap();
+        let root = e.root_seed(&store_e, &mut vault, &mut NoAuth).unwrap();
+        let n_keys = || DeviceKeys::generate(&mut TestRng::seeded(35), &[]);
+        let nk = n_keys();
+        let (n_rec, n_seed) = create_spk(&nk.dsk, nk.device_id, 1, T0 / 1000, &mut rng).unwrap();
+        let (cur, _) = account::load_manifest(&store_e, &own).unwrap().unwrap();
+        let n_entry = Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: nk, display_name: String::new() }.device_entry(2);
+        let manifest = build_manifest(&keys.aik, vec![e.device_entry(1), n_entry], vec![], cur.version, 1, &mut rng).unwrap();
+        let items = export_state(&store_e, &e, &root, &manifest, &n_rec).unwrap();
+        let mut vault_n = InMemoryVault::new(&mut rng);
+        let (mut store_n, n) = Account::create_from_link(&dir_n, &mut vault_n, &mut NoAuth, &mut rng, T0, n_keys(), &n_rec, &n_seed, items).unwrap();
+        assert_eq!(spk_of(&store_n, &own, &e.device.device_id), Some(1));
+
+        let mut dev_e = device_of(&store_e, &e);
+        set_held_prekeys(&store_e, &mut dev_e);
+        let mut dev_n = device_of(&store_n, &n);
+        dev_n.known = known_devices(&store_n, &own, &dev_n);
+        let b1 = dev(3, B);
+        store_e.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'B', 'b', 0)", params![&B[..]]).unwrap();
+        let (spk_id, spk_pub) = dev_n.spk_public();
+        let to_n = Known { account: own, device_id: n.device.device_id, dik_pub: dev_n.dik_public(), spk_id, spk_pub };
+        dev_e.known = vec![known(&b1, B, 3), to_n.clone()];
+        let mut tag = 0u64;
+        for ev in dev_e.setup(&to_n, None, T0, &mut rng).unwrap() {
+            if let SEv::Emit { envelope, .. } = ev {
+                tag += 1;
+                dev_n.deliver(tag, &envelope, T0, &mut rng);
+            }
+        }
+
+        let now = T0 + 8 * DAY;
+        let u = run_upkeep(&mut store_e, &e, &mut dev_e, now, &mut rng);
+        let (rec, to) = u.prekey.expect("the prekey rotated");
+        assert_eq!(to, vec![B]);
+        // as `Live::upkeep` sends it (`send_obj`)
+        let evs = dev_e.send_content(&B, &ContentObject { ctype: ctype::PREKEY, sent_ms: now, parents: vec![], payload: rec }, now, &mut rng).unwrap();
+        let (rows, _) = out_rows(&B, &own, &evs, now);
+        let mut got = Vec::new();
+        for r in rows.iter().filter(|r| r.to_account == Some(own)) {
+            assert!(r.to_device.is_none() || r.to_device == Some(n.device.device_id));
+            tag += 1;
+            got.extend(dev_n.deliver(tag, &r.envelope, now, &mut rng));
+        }
+        let mut applied = 0;
+        for ev in got {
+            let SEv::Msg { conv, id, content, .. } = ev else { continue };
+            assert_eq!(conv, B, "the copy is in B's conversation");
+            let sender = dev_n.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|x| x.sender_account).unwrap();
+            let obj = ContentObject::decode(&content).unwrap();
+            if let Some(IdOp::Control(peer, ctype::PREKEY, bytes)) = own_copy_op(&own, &sender, &obj) {
+                apply_prekey(&mut store_n, &n, &peer, &bytes, now);
+                applied += 1;
+            }
+        }
+        assert_eq!(applied, 1, "N took E's record from the copy");
+        assert_eq!(spk_of(&store_n, &own, &e.device.device_id), Some(2), "N holds E's new prekey record");
+
+        // a record that names N itself is not stored as an own device's record
+        apply_prekey(&mut store_n, &n, &own, &n_rec, now);
+        assert_eq!(spk_of(&store_n, &own, &n.device.device_id), None);
+        // a contact's content and an own copy of anything else are no own prekey records
+        let pk = ContentObject { ctype: ctype::PREKEY, sent_ms: now, parents: vec![], payload: n_rec.clone() };
+        assert!(own_copy_op(&own, &B, &pk).is_none());
+        assert!(own_copy_op(&own, &own, &ContentObject { ctype: ctype::MANIFEST, sent_ms: now, parents: vec![], payload: n_rec.clone() }).is_none());
+        drop((store_e, store_n));
+        let _ = std::fs::remove_dir_all(&dir_e);
+        let _ = std::fs::remove_dir_all(&dir_n);
     }
 }
