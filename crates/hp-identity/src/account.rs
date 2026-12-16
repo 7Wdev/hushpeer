@@ -1708,10 +1708,12 @@ pub fn request_reply_tag(store: &Store, request_id: &[u8; 16]) -> Result<[u8; 8]
 /// `(invite_id, invite_tag, lan_bundle_tag, expiry_min)`.
 pub type OpenInvite = (i64, [u8; 8], [u8; 8], u32);
 
-/// See [`OpenInvite`].
+/// The open invites this device answers (see [`OpenInvite`]): a single-use link another own
+/// device made is left out (M5a §4.2), so this device neither listens for it nor publishes it.
 pub fn open_invites(store: &Store) -> Result<Vec<OpenInvite>> {
     let ids: Vec<(i64, u32)> = {
-        let mut st = store.conn().prepare("SELECT invite_id, expiry_min FROM invite WHERE state IN (1, 2)")?;
+        // not a single-use link another own device made: only its maker answers it (M5a §4.2)
+        let mut st = store.conn().prepare("SELECT invite_id, expiry_min FROM invite WHERE state IN (1, 2) AND (kind = 2 OR creator_device_id IS NULL)")?;
         let it = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u32)))?;
         it.collect::<core::result::Result<_, _>>()?
     };

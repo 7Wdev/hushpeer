@@ -162,6 +162,8 @@ fn a_single_use_link_another_own_device_made_is_never_answered_here() {
     assert_eq!(o, RequestOutcome::Dropped("single-use invite of another own device"));
     assert_eq!(op.opened, 0, "not even decrypted");
     assert_eq!(account::contact_state(&inv.store, &r.account.account_id).unwrap(), None);
+    // nor listened for or published here
+    assert!(account::open_invites(&inv.store).unwrap().iter().all(|o| o.0 != id));
 }
 
 #[test]

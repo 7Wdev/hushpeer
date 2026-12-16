@@ -990,7 +990,7 @@ impl Engine {
         // their invite punch keys too (never a reusable invite's)
         let mut knocks = Vec::new();
         let (mut punch_own, mut punch_joins) = (Vec::new(), Vec::new());
-        let ids: Vec<i64> = live.store.conn().prepare("SELECT invite_id FROM invite WHERE state = 1 AND kind = 1").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
+        let ids: Vec<i64> = live.store.conn().prepare("SELECT invite_id FROM invite WHERE state = 1 AND kind = 1 AND creator_device_id IS NULL").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
         for id in ids {
             if let Ok(k) = account::invite_knock(&live.store, id) {
                 knocks.push(k);
@@ -1024,7 +1024,7 @@ impl Engine {
         n.send(hp_net::node::NetCmd::SetInviteCache(cache));
         // M4 §6.2 (inviter): single-use bundles also on the DHT, signed with `invite_dht_key`
         let mut items = Vec::new();
-        let single: Vec<i64> = live.store.conn().prepare("SELECT invite_id FROM invite WHERE state = 1 AND kind = 1").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
+        let single: Vec<i64> = live.store.conn().prepare("SELECT invite_id FROM invite WHERE state = 1 AND kind = 1 AND creator_device_id IS NULL").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
         for id in single {
             if let (Ok(signer), Ok(s)) = (account::invite_dht_signer(&live.store, id), account::invite_bundle_sealed(&live.store, id)) {
                 items.extend(hp_net::invitedht::items(&signer, &s));
