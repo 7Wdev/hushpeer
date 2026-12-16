@@ -210,13 +210,7 @@ pub struct ListCompare {
 pub fn entry_greater(kind: u8, a: &ListEntry, b: &ListEntry, own_devices: &[[u8; DEVICE_ID_LEN]]) -> bool {
     match (kind == sync_kind::AKS_UPDATE, a.stamp, b.stamp) {
         (true, ListStamp::Aks { manifest_version: am, aks_version: av }, ListStamp::Aks { manifest_version: bm, aks_version: bv }) => {
-            if !own_devices.contains(&a.device_id) {
-                return false;
-            }
-            if !own_devices.contains(&b.device_id) {
-                return true;
-            }
-            (am, av) > (bm, bv) || ((am, av) == (bm, bv) && a.device_id < b.device_id)
+            crate::sync::aks_wins(((bm, bv), b.device_id), ((am, av), a.device_id), own_devices)
         }
         (false, ListStamp::Counter(ac), ListStamp::Counter(bc)) => (ac, a.device_id) > (bc, b.device_id),
         // a stamp that does not fit the kind is never greater (the parser refuses one anyway)
