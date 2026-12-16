@@ -28,7 +28,7 @@ fn contact(n: u8, nick: &[u8], reintro: bool, rng: &mut hp_crypto::test_rng::Tes
 }
 
 fn mailbox(slot: u8, state: u8, key: u8) -> MailboxOwn {
-    MailboxOwn { slot, account_id: [slot + 30; 32], key: SecretKey32::from_bytes([key; 32]), state, asked_ms: 1, listen_until_epoch: (state == 3).then_some(777) }
+    MailboxOwn { slot, account_id: [slot + 30; 32], key: SecretKey32::from_bytes([key; 32]), state, asked_ms: 1, listen_until_epoch: (state == 3).then_some(hp_identity::aks::tag_epoch(T0) + 20) }
 }
 
 fn backup(floor: u64, rng: &mut hp_crypto::test_rng::TestRng) -> AccountBackupV2 {
@@ -95,7 +95,7 @@ fn a_v2_backup_restores_contacts_keys_mailboxes_invites_and_settings() {
     assert_eq!(out.old_listen_until_epoch, hp_identity::aks::tag_epoch(now) + hold_epochs);
     assert_eq!(count(&r, "SELECT listen_until_epoch FROM address_key_set WHERE aks_version = 5"), out.old_listen_until_epoch as i64);
     assert_eq!(count(&r, &format!("SELECT count(*) FROM address_key_set WHERE account_id = x'{}'", hex(&me))), 2);
-    // mailboxes: new keys and asks for the active and the asked slot; the released one keeps its key
+    // mailboxes: new keys and asks for the active and the asked slot
     assert_eq!(out.aks.mbox_keys.len(), 1);
     let asked: Vec<u8> = out.mailbox_asks.iter().map(|(_, a)| a.slot).collect();
     assert_eq!(asked, vec![1, 3]);
@@ -106,9 +106,14 @@ fn a_v2_backup_restores_contacts_keys_mailboxes_invites_and_settings() {
         let s: Vec<u8> = r.store.conn().query_row("SELECT key_sealed FROM mailbox_own WHERE slot = ?1", [slot], |x| x.get(0)).unwrap();
         *r.store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[slot], &s).unwrap().expose_secret()
     };
-    assert_eq!(key_of(0), [40; 32]);
     assert_eq!(&key_of(3), out.mailbox_asks[1].1.key.expose_secret());
-    assert_eq!(count(&r, "SELECT listen_until_epoch FROM mailbox_own WHERE slot = 0"), 777);
+    // the released one's key is held and listened on until its end; its slot is free (§5.2)
+    assert_eq!(count(&r, "SELECT count(*) FROM mailbox_own WHERE slot = 0"), 0);
+    let held = account::held_mailbox_keys(&r.store, hp_identity::aks::tag_epoch(now)).unwrap();
+    assert!(held.listen.iter().any(|k| k.expose_secret() == &[40; 32]));
+    assert_eq!(count(&r, "SELECT listen_until_epoch FROM mailbox_key_held WHERE mode = 1"), hp_identity::aks::tag_epoch(T0) as i64 + 20);
+    // the backup's set 5 is superseded: its mailbox key is held, recognise only
+    assert_eq!(held.recognise.len(), 1 + b.own_aks.set.mbox_keys.len());
     // contacts: address key sets, names, nickname, verified, reintro_secret; ids in backup order
     assert_eq!(out.contacts, vec![([1; 32], vec![[1; 16], [2; 16]]), ([3; 32], vec![[3; 16], [4; 16]])]);
     for c in &b.contacts {

@@ -449,16 +449,13 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
                 let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&me, set.set.aks_version), &e)?;
                 e.zeroize();
                 sql.push((
-                    "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, listen_until_epoch, hold_until_epoch, intro_permitted, keys_sealed, received_ms) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                    "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
                         .to_string(),
                     vec![
                         b(&me),
                         i(set.set.aks_version as i64),
                         i(set.set.effective_epoch as i64),
                         on(o.listen_until_epoch),
-                        // the hold follows from the listening and the mailbox keys (M5a §5.2)
-                        on(o.listen_until_epoch.and_then(|u| crate::aks::hold_until(u, set.set.mbox_keys.len()))),
                         i(i64::from(set.set.intro_key.is_some())),
                         V::Blob(sealed),
                         i(now_ms as i64),
@@ -535,6 +532,9 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
                 "INSERT INTO conversation (conv_id, kind, peer_account_id, disappearing_s) VALUES (?1, 1, ?2, ?3)".to_string(),
                 vec![b(conv_id), b(peer), i(i64::from(*disappearing_s))],
             )),
+            // held mailbox keys (a released mailbox's, state 3) stay on the device that holds them
+            // (§5.2): what a mailbox holds under them was sealed for the devices of that time
+            StateItem::MailboxOwn(m) if m.state == 3 => {}
             StateItem::MailboxOwn(m) => {
                 let sealed = store.sealer().seal(rng, "mailbox_own", "key_sealed", &[m.slot], m.key.expose_secret())?;
                 sql.push((

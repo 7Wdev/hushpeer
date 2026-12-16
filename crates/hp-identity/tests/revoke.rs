@@ -166,7 +166,7 @@ fn the_33rd_revocation_fails_before_anything_changes() {
 }
 
 #[test]
-fn an_old_set_with_mailbox_keys_is_held_not_listened_on_and_the_hold_is_bounded() {
+fn an_old_sets_mailbox_keys_are_held_not_listened_on_and_the_hold_is_bounded() {
     const DAY: u64 = 86_400_000;
     let mut a = node_with("rv-h", 60, &[entry(61)], vec![]);
     let me = a.account.account_id;
@@ -187,16 +187,23 @@ fn an_old_set_with_mailbox_keys_is_held_not_listened_on_and_the_hold_is_bounded(
     account::rotation_tick(&mut a.store, &a.account, later, &mut a.rng).unwrap();
     let epoch = hp_identity::aks::tag_epoch(later) as i64;
     let listened = count(&a, &format!("SELECT count(*) FROM address_key_set WHERE account_id = x'{}' AND listen_until_epoch >= {epoch}", hex(&me)));
-    let held = count(&a, &format!("SELECT count(*) FROM address_key_set WHERE account_id = x'{}' AND listen_until_epoch < {epoch}", hex(&me)));
+    let old = count(&a, &format!("SELECT count(*) FROM address_key_set WHERE account_id = x'{}' AND listen_until_epoch < {epoch}", hex(&me)));
     assert_eq!(listened, 1, "only the set superseded today is listened on");
+    assert_eq!(old, 0, "an old set goes when its listening ends (M1a §8.3); only its mailbox keys are held");
+    let held = count(&a, "SELECT count(*) FROM mailbox_key_held WHERE mode = 2");
     assert_eq!(held as usize, hp_wire::consts::AKS_HELD_MAX, "the hold is bounded");
-    // the lowest versions went first
-    let lowest: i64 = count(&a, &format!("SELECT min(aks_version) FROM address_key_set WHERE account_id = x'{}'", hex(&me)));
-    assert!(lowest as u64 > versions[0], "the oldest held set went first");
-    // 40 days later every held set is gone (the hold is MAILBOX_HOLD_EPOCHS after the listening)
+    // the oldest went first: the rows left are the newest ones
+    let first: i64 = count(&a, "SELECT min(id) FROM mailbox_key_held");
+    let last: i64 = count(&a, "SELECT max(id) FROM mailbox_key_held");
+    assert_eq!(last - first + 1, held, "the oldest held keys went first");
+    // the first set was made before the mailbox, so it had no mailbox key; every later one had one
+    assert_eq!(versions.len(), last as usize, "one held key per superseded set that had one");
+    assert!(account::held_mailbox_keys(&a.store, epoch as u64).unwrap().listen.is_empty(), "none of them is listened on");
+    // 40 days later every held key is gone (the hold is MAILBOX_HOLD_EPOCHS after the listening)
     let much_later = later + 40 * DAY;
     account::rotation_tick(&mut a.store, &a.account, much_later, &mut a.rng).unwrap();
     let left = count(&a, &format!("SELECT count(*) FROM address_key_set WHERE account_id = x'{}'", hex(&me)));
+    assert_eq!(count(&a, "SELECT count(*) FROM mailbox_key_held"), 0, "every held key is gone");
     assert_eq!(left, 1, "only the current set is left");
 }
 

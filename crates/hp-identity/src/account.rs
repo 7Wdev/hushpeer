@@ -8,7 +8,7 @@ use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::{params, OptionalExtension, Transaction};
 use hp_store::{open_value, seal_value, ColumnSealer, Store};
 use hp_wire::consts::{
-    AKS_HELD_MAX, DEVICE_ID_LEN, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
+    AKS_HELD_MAX, DEVICE_ID_LEN, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
     REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
@@ -1075,32 +1075,178 @@ pub fn blocked(store: &Store, account_id: &[u8; 32]) -> Result<bool> {
     is_blocked(store, account_id)
 }
 
-/// Marks the own set `cur` as superseded at `epoch`: listened on through `listen_until` (M1a
-/// §8.3), and, when it has mailbox keys, kept but not listened on through `hold_until` (M5a §5.2).
-fn supersede_own_set(tx: &Transaction<'_>, account_id: &[u8; 32], cur: &AddressKeySet, epoch: u64) -> Result<()> {
-    let until = aks::listen_until(epoch);
+// ------------------------------------------------------------------------ held mailbox keys
+
+/// How a held own mailbox key is used (M5a §5.2, `mailbox_key_held.mode`).
+const HELD_LISTEN: i64 = 1;
+const HELD_RECOGNISE: i64 = 2;
+
+/// A sealed held key with its row id, made before the transaction that stores it.
+struct HeldSeal {
+    id: i64,
+    sealed: Vec<u8>,
+}
+
+/// The next free `mailbox_key_held` row id: ids grow, so at a cap the oldest row goes first even
+/// among rows held from the same epoch.
+fn next_held_id(store: &Store) -> Result<i64> {
+    Ok(store.conn().query_row("SELECT coalesce(max(id), 0) + 1 FROM mailbox_key_held", [], |r| r.get(0))?)
+}
+
+/// Seals `key` for a new `mailbox_key_held` row with id `*next`, and moves `next` on.
+fn seal_held(store: &Store, next: &mut i64, key: &[u8; 32], rng: &mut dyn CryptoRng) -> Result<HeldSeal> {
+    let id = *next;
+    *next += 1;
+    let sealed = store.sealer().seal(rng, "mailbox_key_held", "key_sealed", &(id as u64).to_be_bytes(), key)?;
+    Ok(HeldSeal { id, sealed })
+}
+
+fn insert_held(tx: &Transaction<'_>, h: &HeldSeal, mode: i64, listen_until: Option<u64>, hold_until: u64, since: u64) -> Result<()> {
     tx.execute(
-        "UPDATE address_key_set SET listen_until_epoch = ?1, hold_until_epoch = ?2 WHERE account_id = ?3 AND aks_version = ?4",
-        params![until as i64, aks::hold_until(until, cur.mbox_keys.len()).map(|e| e as i64), &account_id[..], cur.aks_version as i64],
+        "INSERT INTO mailbox_key_held (id, key_sealed, mode, listen_until_epoch, hold_until_epoch, since_epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![h.id, h.sealed, mode, listen_until.map(|e| e as i64), hold_until as i64, since as i64],
     )?;
     Ok(())
 }
 
-/// Deletes old own sets past both their listening and their hold, and, beyond `AKS_HELD_MAX`
-/// sets kept only for the hold, the lowest versions (M5a §5.2). Returns how many went.
+/// Held keys at `epoch` (§5.2): a listen row whose listening ended becomes recognise only from the
+/// epoch after; rows past their hold go; beyond `MAILBOXES_MAX` listen rows and `AKS_HELD_MAX`
+/// recognise-only rows, the oldest go. Returns how many rows went.
+fn prune_held(tx: &Transaction<'_>, epoch: u64) -> Result<usize> {
+    let e = epoch as i64;
+    tx.execute(
+        "UPDATE mailbox_key_held SET mode = ?1, since_epoch = listen_until_epoch + 1 WHERE mode = ?2 AND listen_until_epoch < ?3",
+        params![HELD_RECOGNISE, HELD_LISTEN, e],
+    )?;
+    let mut n = tx.execute("DELETE FROM mailbox_key_held WHERE hold_until_epoch < ?1", [e])?;
+    for (mode, cap) in [(HELD_LISTEN, i64::from(MAILBOXES_MAX)), (HELD_RECOGNISE, AKS_HELD_MAX as i64)] {
+        n += tx.execute(
+            "DELETE FROM mailbox_key_held WHERE mode = ?1 AND id NOT IN (SELECT id FROM mailbox_key_held WHERE mode = ?1 ORDER BY since_epoch DESC, id DESC LIMIT ?2)",
+            params![mode, cap],
+        )?;
+    }
+    Ok(n)
+}
+
+/// A rotation caused by a block or a revocation at `epoch` (orch, 2026-12-16): the blocked contact
+/// or revoked device knows the released keys too, so no released key stays in the interest filter
+/// longer than the old set does (`AKS_OLD_LISTEN`); after that it is recognise only until its end.
+fn shorten_listening(tx: &Transaction<'_>, epoch: u64) -> Result<()> {
+    tx.execute(
+        "UPDATE mailbox_key_held SET listen_until_epoch = min(listen_until_epoch, ?1) WHERE mode = ?2",
+        params![aks::listen_until(epoch) as i64, HELD_LISTEN],
+    )?;
+    Ok(())
+}
+
+/// Seals the mailbox keys of the own set being superseded, to be held recognise only.
+fn seal_old_set_keys(store: &Store, cur: &AddressKeySet, next: &mut i64, rng: &mut dyn CryptoRng) -> Result<Vec<HeldSeal>> {
+    cur.mbox_keys.iter().map(|k| seal_held(store, next, k.expose_secret(), rng)).collect()
+}
+
+/// Marks the own set `cur` as superseded at `epoch`: listened on through `listen_until` and then
+/// deleted (M1a §8.3). Its mailbox keys (`held`, from [`seal_old_set_keys`]) are held recognise
+/// only, never listened on, until `hold_until`: mailboxes keep what arrived under them for
+/// `MAILBOX_HOLD_EPOCHS` (M5a §5.2).
+fn supersede_own_set(tx: &Transaction<'_>, account_id: &[u8; 32], cur: &AddressKeySet, held: &[HeldSeal], epoch: u64) -> Result<()> {
+    let until = aks::listen_until(epoch);
+    tx.execute(
+        "UPDATE address_key_set SET listen_until_epoch = ?1 WHERE account_id = ?2 AND aks_version = ?3",
+        params![until as i64, &account_id[..], cur.aks_version as i64],
+    )?;
+    for h in held {
+        insert_held(tx, h, HELD_RECOGNISE, None, aks::hold_until(until), epoch)?;
+    }
+    prune_held(tx, epoch)?;
+    Ok(())
+}
+
+/// Deletes old own sets past their listening (M1a §8.3) and held mailbox keys past their hold or
+/// over a cap (M5a §5.2). Returns how many went.
 fn delete_old_own_sets(store: &mut Store, account_id: &[u8; 32], epoch: u64) -> Result<usize> {
     txn(store, |tx, _| {
-        let mut n = tx.execute(
-            "DELETE FROM address_key_set WHERE account_id = ?1 AND listen_until_epoch IS NOT NULL AND max(listen_until_epoch, coalesce(hold_until_epoch, 0)) < ?2",
+        let n = tx.execute(
+            "DELETE FROM address_key_set WHERE account_id = ?1 AND listen_until_epoch IS NOT NULL AND listen_until_epoch < ?2",
             params![&account_id[..], epoch as i64],
         )?;
-        n += tx.execute(
-            "DELETE FROM address_key_set WHERE account_id = ?1 AND listen_until_epoch IS NOT NULL AND listen_until_epoch < ?2 AND aks_version NOT IN \
-             (SELECT aks_version FROM address_key_set WHERE account_id = ?1 AND listen_until_epoch IS NOT NULL AND listen_until_epoch < ?2 ORDER BY aks_version DESC LIMIT ?3)",
-            params![&account_id[..], epoch as i64, AKS_HELD_MAX as i64],
-        )?;
-        Ok(n)
+        Ok(n + prune_held(tx, epoch)?)
     })
+}
+
+/// Own mailbox keys held after a release or a rotation (M5a §5.2).
+pub struct HeldMailboxKeys {
+    /// Released mailboxes' keys whose tags go in the interest filter today.
+    pub listen: Vec<hp_wire::SecretKey32>,
+    /// Every held key, listened on or not: a bundle a mailbox still holds under one is recognised
+    /// and accepted.
+    pub recognise: Vec<hp_wire::SecretKey32>,
+}
+
+/// The held own mailbox keys at `epoch`.
+pub fn held_mailbox_keys(store: &Store, epoch: u64) -> Result<HeldMailboxKeys> {
+    let rows: Vec<(i64, Vec<u8>, i64, Option<i64>)> = {
+        let mut st = store.conn().prepare("SELECT id, key_sealed, mode, listen_until_epoch FROM mailbox_key_held WHERE hold_until_epoch >= ?1 ORDER BY id")?;
+        let it = st.query_map([epoch as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut out = HeldMailboxKeys { listen: Vec::new(), recognise: Vec::new() };
+    for (id, sealed, mode, until) in rows {
+        let k = store.sealer().open_array::<32>("mailbox_key_held", "key_sealed", &(id as u64).to_be_bytes(), &sealed)?;
+        if mode == HELD_LISTEN && until.is_some_and(|u| u >= epoch as i64) {
+            out.listen.push(hp_wire::SecretKey32::from_bytes(*k.expose_secret()));
+        }
+        out.recognise.push(hp_wire::SecretKey32::from_bytes(*k.expose_secret()));
+    }
+    Ok(out)
+}
+
+/// Applies a [`crate::mailbox::plan`] (M5a §5.2) in one transaction: each released slot's key moves
+/// to the held keys, listened on for `MAILBOX_HOLD_EPOCHS`, and the slot is free at once; each new
+/// mailbox gets a fresh key in its slot, asked from now. A blocked account is never asked. Returns
+/// the `MailboxAsk`s to send (to every device of that contact); the caller also sends each released
+/// mailbox its `MailboxRelease`.
+pub fn apply_mailbox_plan(store: &mut Store, plan: &crate::mailbox::SlotPlan, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<([u8; 32], hp_wire::sync::MailboxAsk)>> {
+    let epoch = aks::tag_epoch(now_ms);
+    let mut released = Vec::with_capacity(plan.release.len());
+    let mut next = next_held_id(store)?;
+    for (slot, acc) in &plan.release {
+        let row: Option<Vec<u8>> = store
+            .conn()
+            .query_row("SELECT key_sealed FROM mailbox_own WHERE slot = ?1 AND account_id = ?2", params![slot, &acc[..]], |r| r.get(0))
+            .optional()?;
+        let Some(sealed) = row else { return Err(IdentityError::InvalidInput("released mailbox not in its slot")) };
+        let key = store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[*slot], &sealed)?;
+        released.push((*slot, seal_held(store, &mut next, key.expose_secret(), rng)?));
+    }
+    let mut asks = Vec::with_capacity(plan.ask.len());
+    let mut seals = Vec::with_capacity(plan.ask.len());
+    for (slot, acc) in &plan.ask {
+        if u32::from(*slot) >= MAILBOXES_MAX {
+            return Err(IdentityError::InvalidInput("mailbox slot"));
+        }
+        if is_blocked(store, acc)? {
+            continue;
+        }
+        let key = new_key32(rng);
+        seals.push((*slot, *acc, store.sealer().seal(rng, "mailbox_own", "key_sealed", &[*slot], key.expose_secret())?));
+        asks.push((*acc, hp_wire::sync::MailboxAsk { slot: *slot, key, quota: MAILBOX_QUOTA_PER_OWNER }));
+    }
+    let until = aks::release_until(epoch);
+    txn(store, |tx, _| {
+        for (slot, h) in &released {
+            insert_held(tx, h, HELD_LISTEN, Some(until), until, epoch)?;
+            tx.execute("DELETE FROM mailbox_own WHERE slot = ?1", [slot])?;
+        }
+        for (slot, acc, sealed) in &seals {
+            tx.execute(
+                "INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, 1, ?4)",
+                params![slot, &acc[..], sealed, now_ms as i64],
+            )?;
+        }
+        prune_held(tx, epoch)?;
+        Ok(())
+    })?;
+    Ok(asks)
 }
 
 /// The asked (1) and active (2) mailboxes, in slot order, of accounts not blocked.
@@ -1178,6 +1324,7 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
     let next = aks::next_version(cur.aks_version, now_ms).ok_or(IdentityError::Corrupt("address key set version"))?;
     let mut new = aks::generate(next, epoch, cur.intro_key.is_some(), 0, rng);
     let (mbox_seals, mailbox_asks) = new_mailbox_keys(store, &rows, &mut new, rng)?;
+    let held = seal_old_set_keys(store, &cur, &mut next_held_id(store)?, rng)?;
     let mut enc = new.encode()?;
     let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, new.set.aks_version), &enc)?;
     enc.zeroize();
@@ -1188,7 +1335,10 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
         v.iter().map(|b| arr(b, "account_id")).collect::<Result<_>>()?
     };
     txn(store, |tx, _| {
-        supersede_own_set(tx, &account.account_id, &cur, epoch)?;
+        // only a block asks for a rotation through the store (`block`), so this one shortens the
+        // listening on released keys (§5.2)
+        shorten_listening(tx, epoch)?;
+        supersede_own_set(tx, &account.account_id, &cur, &held, epoch)?;
         tx.execute(
             "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![&account.account_id[..], new.set.aks_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), sealed, now_ms as i64],
@@ -1266,6 +1416,7 @@ pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, d
     let next = aks::next_version(old.aks_version, now_ms).ok_or(IdentityError::Corrupt("address key set version"))?;
     let mut new = aks::generate(next, epoch, old.intro_key.is_some(), 0, rng);
     let (mbox_seals, mailbox_asks) = new_mailbox_keys(store, &rows, &mut new, rng)?;
+    let held = seal_old_set_keys(store, &old, &mut next_held_id(store)?, rng)?;
     let mut enc = new.encode()?;
     let aks_sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, new.set.aks_version), &enc)?;
     enc.zeroize();
@@ -1303,7 +1454,9 @@ pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, d
             "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
             [version as i64],
         )?;
-        supersede_own_set(tx, &account.account_id, &old, epoch)?;
+        // the revoked device knows the released keys: their listening is shortened (§5.2)
+        shorten_listening(tx, epoch)?;
+        supersede_own_set(tx, &account.account_id, &old, &held, epoch)?;
         tx.execute(
             "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![&account.account_id[..], new.set.aks_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), aks_sealed, now_ms as i64],
@@ -1413,19 +1566,21 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     let new_sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, next_v), &enc)?;
     enc.zeroize();
 
-    // mailboxes: asked and active ones with the new keys; released ones keep theirs for listening;
-    // a blocked account's slot is left free
+    // mailboxes: asked and active ones with the new keys; a released one's key is held and
+    // listened on until its end (§5.2), its slot free; a blocked account's slot is left free
     let mut mbox = Vec::with_capacity(backup.mailboxes.len());
+    let mut released = Vec::new();
+    let mut next = next_held_id(store)?;
     for m in &backup.mailboxes {
-        let sealed = if let Some((_, s)) = seals.iter().find(|(slot, _)| *slot == m.slot) {
-            s.clone()
+        if let Some((_, s)) = seals.iter().find(|(slot, _)| *slot == m.slot) {
+            mbox.push((m.slot, m.account_id, s.clone(), m.state));
         } else if m.state == 3 && !blocked(&m.account_id) {
-            store.sealer().seal(rng, "mailbox_own", "key_sealed", &[m.slot], m.key.expose_secret())?
-        } else {
-            continue;
-        };
-        mbox.push((m.slot, m.account_id, sealed, m.state, m.listen_until_epoch));
+            let until = m.listen_until_epoch.unwrap_or_else(|| aks::release_until(epoch));
+            released.push((seal_held(store, &mut next, m.key.expose_secret(), rng)?, until));
+        }
     }
+    // the backup's set `v` is superseded now: its mailbox keys are held recognise only (§5.2)
+    let held_v = seal_old_set_keys(store, &backup.own_aks.set, &mut next, rng)?;
 
     // contacts
     struct C {
@@ -1554,28 +1709,33 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
         // the set made by `Account::restore` was never sent: the backup's replaces it
         tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account.account_id[..]])?;
         tx.execute(
-            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, listen_until_epoch, hold_until_epoch, intro_permitted, keys_sealed, received_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 &account.account_id[..],
                 v as i64,
                 backup.own_aks.set.effective_epoch as i64,
                 old_until as i64,
-                aks::hold_until(old_until, backup.own_aks.set.mbox_keys.len()).map(|e| e as i64),
                 i64::from(backup.own_aks.set.intro_key.is_some()),
                 old_sealed,
                 now_ms as i64
             ],
         )?;
+        for h in &held_v {
+            insert_held(tx, h, HELD_RECOGNISE, None, aks::hold_until(old_until), epoch)?;
+        }
+        for (h, until) in &released {
+            insert_held(tx, h, HELD_LISTEN, Some(*until), *until, epoch)?;
+        }
+        prune_held(tx, epoch)?;
         tx.execute(
             "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![&account.account_id[..], next_v as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), new_sealed, now_ms as i64],
         )?;
         tx.execute("UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1", [now_ms as i64])?;
-        for (slot, acc, sealed, state, until) in &mbox {
+        for (slot, acc, sealed, state) in &mbox {
             tx.execute(
-                "INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms, listen_until_epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![slot, &acc[..], sealed, state, now_ms as i64, until.map(|e| e as i64)],
+                "INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![slot, &acc[..], sealed, state, now_ms as i64],
             )?;
         }
         for b in &backup.blocks {

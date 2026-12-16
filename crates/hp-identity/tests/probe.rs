@@ -67,10 +67,24 @@ fn p3_no_resume_before_the_digits() {
 
 #[test]
 fn p4_a_replaced_mailbox_does_not_lose_its_slot_row() {
+    // orch (2026-12-16): with all 5 slots in use, the new mailbox is asked in the same plan; the
+    // released key moves to the held keys and is still listened on
     let id = |n: u8| [n; 32];
     let cur: Vec<(u8, [u8; 32])> = (0..5u8).map(|s| (s, id(s + 1))).collect();
     let p = plan(&cur, &[id(1), id(2), id(3), id(4), id(9)]);
-    assert!(p.ask.iter().all(|(s, _)| p.release.iter().all(|(r, _)| r != s)), "the new mailbox takes the released slot, whose row holds the old key: {p:?}");
+    assert_eq!(p.ask, vec![(4, id(9))], "the new mailbox is not asked in the same plan: {p:?}");
+    assert_eq!(p.release, vec![(4, id(5))]);
+    let mut a = Node::new("pa-a", 66);
+    for (s, acc) in &cur {
+        let k = a.store.sealer().seal(&mut a.rng, "mailbox_own", "key_sealed", &[*s], &[*s + 40; 32]).unwrap();
+        a.store.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, 2, 5)", params![s, &acc[..], k]).unwrap();
+    }
+    let asks = account::apply_mailbox_plan(&mut a.store, &p, T0, &mut a.rng).unwrap();
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].0, id(9));
+    assert_eq!(slot_key_at(&a, 4), *asks[0].1.key.expose_secret(), "slot 4 holds the new mailbox's key");
+    let held = account::held_mailbox_keys(&a.store, hp_identity::aks::tag_epoch(T0) + 30).unwrap();
+    assert!(held.listen.iter().any(|k| k.expose_secret() == &[44; 32]), "the released key is no longer listened on");
 }
 
 fn node2(name: &str, seed: u64) -> (Node, [u8; 16]) {
@@ -84,6 +98,11 @@ fn node2(name: &str, seed: u64) -> (Node, [u8; 16]) {
     account::accept_manifest(&mut a.store, &m, Some(&a.account.account_id), T0).unwrap();
     a.store.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (0, ?1, x'01', 2, 5)", params![&[10u8; 32][..]]).unwrap();
     (a, dev.device_id)
+}
+
+fn slot_key_at(a: &Node, slot: u8) -> [u8; 32] {
+    let s: Vec<u8> = a.store.conn().query_row("SELECT key_sealed FROM mailbox_own WHERE slot = ?1", [slot], |r| r.get(0)).unwrap();
+    *a.store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[slot], &s).unwrap().expose_secret()
 }
 
 fn slot_key(a: &Node) -> [u8; 32] {
@@ -116,14 +135,46 @@ fn p6_old_mailbox_keys_are_kept_as_long_as_mailboxes_hold() {
     let keys = a.account.aik(&a.store, &mut a.vault, &mut NoAuth).unwrap();
     let r = account::revoke_device(&mut a.store, &a.account, &keys, &dev, T0, &mut a.rng).unwrap();
     let old = r.aks.aks_version;
+    let old_key = *r.aks.mbox_keys[0].expose_secret();
     // a second rotation (a block), then 6 days pass; mailboxes hold bundles for 31 epochs
     account::block(&mut a.store, &[77; 32], 1, T0 + DAY).unwrap();
     for i in 0..5 {
         account::rotation_tick(&mut a.store, &a.account, T0 + DAY + i * 3_600_000, &mut a.rng).unwrap();
     }
-    account::rotation_tick(&mut a.store, &a.account, T0 + 7 * DAY, &mut a.rng).unwrap();
-    let kept = account::load_own_aks(&a.store, &a.account.account_id, old).unwrap().is_some();
-    assert!(kept, "after 6 days the old mailbox key is gone, but mailboxes still hold bundles under it for 31 epochs");
+    let later = T0 + 7 * DAY;
+    account::rotation_tick(&mut a.store, &a.account, later, &mut a.rng).unwrap();
+    let held = account::held_mailbox_keys(&a.store, hp_identity::aks::tag_epoch(later)).unwrap();
+    assert!(held.recognise.iter().any(|k| k.expose_secret() == &old_key), "after 6 days the old mailbox key is gone, but mailboxes still hold bundles under it for 31 epochs");
+    assert!(!held.listen.iter().any(|k| k.expose_secret() == &old_key), "an old set's mailbox key is never listened on");
+    // orch: the old set itself goes after its listening (M1a §8.3); only its mailbox keys are held
+    assert!(account::load_own_aks(&a.store, &a.account.account_id, old).unwrap().is_none(), "the old set's tag, address and intro keys are kept a month longer");
+}
+
+#[test]
+fn p6b_a_block_ends_the_listening_on_released_keys_early() {
+    // the Stand-in's rule (orch, 2026-12-16): release a mailbox, then block a contact; after 4
+    // epochs the released key is no longer listened on, but a bundle under it is still recognised
+    let mut a = Node::new("pe-a", 76);
+    let k = a.store.sealer().seal(&mut a.rng, "mailbox_own", "key_sealed", &[0u8], &[55; 32]).unwrap();
+    a.store.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (0, ?1, ?2, 2, 5)", params![&[10u8; 32][..], k]).unwrap();
+    let p = plan(&[(0, [10; 32])], &[]);
+    account::apply_mailbox_plan(&mut a.store, &p, T0, &mut a.rng).unwrap();
+    let e0 = hp_identity::aks::tag_epoch(T0);
+    let listened = |a: &Node, e: u64| account::held_mailbox_keys(&a.store, e).unwrap().listen.iter().any(|k| k.expose_secret() == &[55; 32]);
+    let recognised = |a: &Node, e: u64| account::held_mailbox_keys(&a.store, e).unwrap().recognise.iter().any(|k| k.expose_secret() == &[55; 32]);
+    assert!(listened(&a, e0 + 20), "without a block a released key is listened on for its full time");
+    account::block(&mut a.store, &[77; 32], 1, T0 + DAY).unwrap();
+    account::rotation_tick(&mut a.store, &a.account, T0 + DAY, &mut a.rng).unwrap();
+    let eb = hp_identity::aks::tag_epoch(T0 + DAY);
+    assert!(listened(&a, eb + 3), "listened on for the old set's 4 epochs");
+    let after = T0 + DAY + 5 * DAY;
+    account::rotation_tick(&mut a.store, &a.account, after, &mut a.rng).unwrap();
+    let ea = hp_identity::aks::tag_epoch(after);
+    assert!(!listened(&a, ea), "the blocked contact could recognise our devices by the filter for a month");
+    assert!(recognised(&a, ea), "a bundle under the released key is still recognised");
+    let n: i64 = a.store.conn().query_row("SELECT count(*) FROM mailbox_key_held WHERE mode = 2", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1, "it now counts as recognise only");
+    assert!(!recognised(&a, e0 + 31), "and goes at its original end");
 }
 
 #[test]

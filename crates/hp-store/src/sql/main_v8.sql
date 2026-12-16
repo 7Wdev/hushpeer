@@ -3,7 +3,6 @@
 ALTER TABLE device_self ADD COLUMN label TEXT;
 ALTER TABLE contact ADD COLUMN reintro_secret_sealed BLOB;   -- §6.3; NULL for contacts made before migration 8
 ALTER TABLE invite ADD COLUMN creator_device_id BLOB CHECK (creator_device_id IS NULL OR length(creator_device_id) = 16);  -- §4.2: NULL = this device; a single-use invite is answered only by its creator
-ALTER TABLE address_key_set ADD COLUMN hold_until_epoch INTEGER;  -- §5.2: an old own set with mailbox keys is kept (not listened on) until then
 CREATE TABLE own_device (            -- labels and last sight of own devices (synced)
   device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),
   label TEXT, last_seen_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
@@ -18,8 +17,14 @@ CREATE TABLE manifest_publish_pending (id INTEGER PRIMARY KEY CHECK (id = 1), ve
 CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(slot)
   slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 4),
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
-  key_sealed BLOB NOT NULL, state INTEGER NOT NULL,   -- 1 asked, 2 active, 3 released
+  key_sealed BLOB NOT NULL, state INTEGER NOT NULL,   -- 1 asked, 2 active (a released key moves to mailbox_key_held)
   asked_ms INTEGER NOT NULL, listen_until_epoch INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE mailbox_key_held (      -- own mailbox keys kept after a release or a rotation (§5.2). row_key = u64(id)
+  id INTEGER PRIMARY KEY, key_sealed BLOB NOT NULL,
+  mode INTEGER NOT NULL CHECK (mode IN (1, 2)),   -- 1 listen (a released mailbox's key), 2 recognise only
+  listen_until_epoch INTEGER,                     -- mode 1: last epoch in the interest filter
+  hold_until_epoch INTEGER NOT NULL,              -- last epoch kept
+  since_epoch INTEGER NOT NULL);                  -- when it took its mode; at a cap the oldest goes
 CREATE TABLE mailbox_exclude (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_duty (          -- owners this account serves. row_key = owner account_id

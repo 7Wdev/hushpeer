@@ -57,12 +57,17 @@ pub fn listen_until(new_effective_epoch: u64) -> u64 {
     new_effective_epoch + u64::from(AKS_OLD_LISTEN) - 1
 }
 
-/// Last epoch on which an old own set that has mailbox keys is kept, after its listening ends at
-/// `listen_until_epoch`: mailboxes hold what arrived under those keys for `MAILBOX_HOLD_EPOCHS`
-/// (M5a §5.2). The set is kept only to recognise and accept those bundles; it is never put in an
-/// interest filter. `None` for a set with no mailbox keys.
-pub fn hold_until(listen_until_epoch: u64, mbox_count: usize) -> Option<u64> {
-    (mbox_count > 0).then(|| listen_until_epoch + u64::from(MAILBOX_HOLD_EPOCHS))
+/// Last epoch on which an old own set's mailbox keys are kept to recognise bundles, after the set's
+/// listening ends at `listen_until_epoch`: mailboxes hold what arrived under those keys for
+/// `MAILBOX_HOLD_EPOCHS` (M5a §5.2). The set itself goes when its listening ends (M1a §8.3).
+pub fn hold_until(listen_until_epoch: u64) -> u64 {
+    listen_until_epoch + u64::from(MAILBOX_HOLD_EPOCHS)
+}
+
+/// Last epoch a released mailbox's key is listened on, when released at `epoch` (§5.2): the old
+/// mailbox keeps what it holds for `MAILBOX_HOLD_EPOCHS`.
+pub fn release_until(epoch: u64) -> u64 {
+    epoch + u64::from(MAILBOX_HOLD_EPOCHS) - 1
 }
 
 /// Rotation batching state (§8.2), pure.
