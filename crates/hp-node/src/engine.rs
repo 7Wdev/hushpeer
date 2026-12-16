@@ -11,6 +11,7 @@ use std::time::Duration;
 use hp_crypto::{SecretBytes, XWingPublicKey, XWingSecretKey};
 use hp_identity::account::{self, InviteOptions, RequestOutcome};
 use hp_identity::invite::{build_request_on, InviteSecrets};
+use hp_identity::manifest::ManifestDecision;
 use hp_identity::Account;
 use hp_link::{LinkEvent, LinkManager, ManagerConfig, ManagerHandle};
 use hp_platform::{KeyVault, LanIf, UserAuth};
@@ -914,7 +915,6 @@ impl Engine {
             let Ok(mut st) = live.store.conn().prepare("SELECT account_id, display_name, provisional FROM contact") else { return };
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
         };
-        let mut known: Vec<Known> = Vec::new();
         for (acc, name, prov) in rows {
             let Ok(acc) = <[u8; 32]>::try_from(acc.as_slice()) else { continue };
             let ver: Option<i64> = live.store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = ?1", [&acc[..]], |r| r.get(0)).ok().flatten();
@@ -927,41 +927,21 @@ impl Engine {
             }
             let announced = announced || (prov == 0 && c.tag_key.is_some());
             live.contacts.insert(acc, Contact { announced, ..c });
-            known.extend(known_from_manifest(&live.store, &acc));
         }
         // joiners: the inviter as known from its bundle until its manifest arrives
-        let joins: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
-            let Ok(mut st) = live.store.conn().prepare("SELECT inviter_account, bundle FROM joining WHERE bundle IS NOT NULL") else { return };
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+        let joins: Vec<Vec<u8>> = {
+            let Ok(mut st) = live.store.conn().prepare("SELECT inviter_account FROM joining WHERE bundle IS NOT NULL") else { return };
+            st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()).unwrap_or_default()
         };
-        for (acc, b) in joins {
-            let (Ok(acc), Some(b)) = (<[u8; 32]>::try_from(acc.as_slice()), b) else { continue };
-            if known.iter().any(|k| k.account == acc) {
-                continue;
-            }
-            if let Ok(ib) = hp_wire::InviteBundle::decode(&b)
-                && let (Ok(dik), Ok(pk)) = (XWingPublicKey::from_bytes(&ib.dik_pub), hp_crypto::XwhPublicKey::from_bytes(&ib.prekey_pub))
-            {
-                known.push(Known { account: acc, device_id: ib.device_id, dik_pub: dik, spk_id: ib.prekey_id, spk_pub: pk });
-            }
+        for acc in joins {
+            let Ok(acc) = <[u8; 32]>::try_from(acc.as_slice()) else { continue };
             let route_tag: Option<[u8; 8]> = live.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&acc[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
             let c = live.contacts.entry(acc).or_insert(Contact { name: String::new(), tag_key: None, route_tag: None, announced: false });
             if c.tag_key.is_none() {
                 c.route_tag = route_tag;
             }
         }
-        // provisional contacts the inviter has a session with: a Known entry with the claimed
-        // device, keys from the session (only sessions matter for sending)
-        for s in &live.dev.sessions {
-            if s.peer_account != [0; 32] && s.peer_account != live.account.account_id && !known.iter().any(|k| k.account == s.peer_account && k.device_id == s.peer_device) {
-                // placeholder public keys: only used to start a *new* session, which needs the manifest
-                let own = live.dev.dik_public();
-                let (spk_id, spk_pub) = live.dev.spk_public();
-                let _ = own;
-                known.push(Known { account: s.peer_account, device_id: s.peer_device, dik_pub: live.dev.dik_public(), spk_id, spk_pub });
-            }
-        }
-        live.dev.known = known;
+        live.dev.known = known_devices(&live.store, &live.account.account_id, &live.dev);
         self.net_sync();
     }
 
@@ -2367,6 +2347,67 @@ fn open_link(store: &Store, sealed: &[u8]) -> Option<Invite> {
     Invite::from_link(std::str::from_utf8(text.expose_secret()).ok()?).ok()
 }
 
+/// M5a §3.2: the devices a newer manifest of `account` dropped (a contact's or the own one) leave
+/// the session layer as `accept_manifest` deletes their rows: sessions, hints, held setups,
+/// pending pointers and `known`.
+fn forget_removed(dev: &mut Device, account: &[u8; 32], decision: &ManifestDecision) {
+    if let ManifestDecision::Store { removed } = decision {
+        for d in removed {
+            dev.forget_device(account, d);
+        }
+    }
+}
+
+/// Every session with `account`'s devices goes (its contact was dropped, M1a §6.9).
+fn forget_account(dev: &mut Device, account: &[u8; 32]) {
+    let devs: BTreeSet<[u8; 16]> = dev.sessions.iter().filter(|s| &s.peer_account == account).map(|s| s.peer_device).collect();
+    for d in devs {
+        dev.forget_device(account, &d);
+    }
+}
+
+/// The devices `send_content` fans out to and own-device content is accepted from (M5a §3.2):
+/// every device of each contact's stored manifest and of the own manifest; a joiner's inviter
+/// from its bundle until its manifest arrives; and, for a *provisional* contact only, the device
+/// its session claims (keys from the session; only sessions matter for sending). A device a
+/// contact's newer manifest dropped is in none of these, so a session left over for it is never
+/// a reason to send to it again.
+fn known_devices(store: &Store, own: &[u8; 32], dev: &Device) -> Vec<Known> {
+    let rows: Vec<(Vec<u8>, i64)> = store.conn().prepare("SELECT account_id, provisional FROM contact").and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect())).unwrap_or_default();
+    let mut known: Vec<Known> = Vec::new();
+    let mut provisional: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for (acc, prov) in rows {
+        let Ok(acc) = <[u8; 32]>::try_from(acc.as_slice()) else { continue };
+        if prov != 0 {
+            provisional.insert(acc);
+        }
+        known.extend(known_from_manifest(store, &acc));
+    }
+    // own devices (M5a §4.1): the own manifest, this device included (`send_content` skips it)
+    known.extend(known_from_manifest(store, own));
+    let joins: Vec<(Vec<u8>, Option<Vec<u8>>)> = store.conn().prepare("SELECT inviter_account, bundle FROM joining WHERE bundle IS NOT NULL").and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect())).unwrap_or_default();
+    for (acc, b) in joins {
+        let (Ok(acc), Some(b)) = (<[u8; 32]>::try_from(acc.as_slice()), b) else { continue };
+        if known.iter().any(|k| k.account == acc) {
+            continue;
+        }
+        if let Ok(ib) = hp_wire::InviteBundle::decode(&b)
+            && let (Ok(dik), Ok(pk)) = (XWingPublicKey::from_bytes(&ib.dik_pub), hp_crypto::XwhPublicKey::from_bytes(&ib.prekey_pub))
+        {
+            known.push(Known { account: acc, device_id: ib.device_id, dik_pub: dik, spk_id: ib.prekey_id, spk_pub: pk });
+        }
+    }
+    // provisional contacts the inviter has a session with: a Known entry with the claimed device.
+    // Placeholder public keys: only used to start a *new* session, which needs the manifest.
+    for s in &dev.sessions {
+        if provisional.contains(&s.peer_account) && s.peer_account != *own && !known.iter().any(|k| k.account == s.peer_account && k.device_id == s.peer_device) {
+            let (spk_id, spk_pub) = dev.spk_public();
+            known.push(Known { account: s.peer_account, device_id: s.peer_device, dik_pub: dev.dik_public(), spk_id, spk_pub });
+        }
+    }
+    known
+}
+
 fn known_from_manifest(store: &Store, acc: &[u8; 32]) -> Vec<Known> {
     let mut v = Vec::new();
     let Ok(Some((m, _))) = account::load_manifest(store, acc) else { return v };
@@ -3212,11 +3253,15 @@ impl Live {
                 match ct {
                     ctype::MANIFEST => {
                         if account::contact_state(&self.store, &peer).ok().flatten() == Some(true) {
-                            if let Ok(Ok(())) = account::confirm_provisional(&mut self.store, &peer, &bytes, now) {
-                                self.send_identity(&peer, now, rng);
+                            match account::confirm_provisional(&mut self.store, &peer, &bytes, now) {
+                                Ok(Ok(())) => self.send_identity(&peer, now, rng),
+                                // the contact and its session rows are gone: its sessions go too,
+                                // or the next commit would write them back
+                                Ok(Err(_)) => forget_account(&mut self.dev, &peer),
+                                Err(_) => {}
                             }
-                        } else {
-                            let _ = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now);
+                        } else if let Ok((decision, _)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
+                            forget_removed(&mut self.dev, &peer, &decision);
                         }
                     }
                     ctype::PREKEY => {
@@ -3667,6 +3712,126 @@ mod join_tag_tests {
         // the prekey arrives: the reply tag goes
         prekey(3);
         assert_eq!(tags(), vec![1, 2]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod revoked_device_tests {
+    use super::{forget_removed, known_devices};
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_identity::manifest::{decide, ManifestDecision};
+    use hp_session::store as sstore;
+    use hp_session::{Device, Event as SEv, Known};
+    use hp_store::sql::params;
+    use hp_store::Store;
+    use hp_wire::manifest::{DeviceEntry, Manifest};
+    use hp_wire::session::{ctype, ContentObject};
+
+    const A: [u8; 32] = [0xA; 32];
+    const B: [u8; 32] = [0xB; 32];
+    const BD: [u8; 16] = [2; 16];
+    const X: [u8; 16] = [9; 16];
+
+    fn keys(i: u8) -> (XWingSecretKey, XwhSecretKey) {
+        (XWingSecretKey::from_seed(SecretBytes::from_array([i.wrapping_mul(3).wrapping_add(1); 32])), XwhSecretKey::from_seed(SecretBytes::from_array([i.wrapping_mul(5).wrapping_add(2); 32])))
+    }
+
+    fn dev(i: u8, account: [u8; 32]) -> Device {
+        let (dik, spk) = keys(i);
+        Device::new(account, [i; 16], dik, 1, spk)
+    }
+
+    fn known(d: &Device) -> Known {
+        let (spk_id, spk_pub) = d.spk_public();
+        Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
+    }
+
+    fn manifest(version: u64, devs: &[&Device], revoked: Vec<[u8; 16]>) -> (Manifest, Vec<u8>) {
+        let devices = devs.iter().map(|d| DeviceEntry { device_id: d.device_id, dsk_pub: Box::new([0; hp_wire::consts::HYBRID_PUBLIC_KEY_LEN]), dik_pub: Box::new(*d.dik_public().as_bytes()), added_at: 1 }).collect();
+        let m = Manifest { account_id: B, aik_pub: Box::new([0; hp_wire::consts::AIK_PUBLIC_KEY_LEN]), version, devices, revoked, sig_aik: Box::new([0; hp_wire::consts::AIK_SIGNATURE_LEN]) };
+        let b = m.encode().unwrap();
+        (m, b)
+    }
+
+    /// The devices one message to B is encrypted for.
+    fn recipients(a: &mut Device, rng: &mut TestRng) -> Vec<[u8; 16]> {
+        let c = ContentObject { ctype: ctype::TEXT, sent_ms: 5, parents: vec![], payload: b"hi".to_vec() };
+        let ev = a.send_content(&B, &c, 10, rng).unwrap();
+        let mut v: Vec<[u8; 16]> = ev.iter().filter_map(|e| if let SEv::Emit { to: Some(d), .. } = e { Some(*d) } else { None }).collect();
+        assert!(!ev.iter().any(|e| matches!(e, SEv::NoSession { to } if *to == X)), "no session is even looked for with X");
+        v.sort_unstable();
+        v
+    }
+
+    /// Stand-in's change 2 (M5a §3.2): a contact's newer manifest drops device X. A forgets X's
+    /// sessions, so nothing is encrypted to X, and X does not come back from a left-over session,
+    /// also after A restarts from its store.
+    #[test]
+    fn a_device_a_contact_revoked_gets_nothing_also_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("hp-node-revoked-dev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rng = TestRng::seeded(7);
+        let mut store = Store::create_plain_for_test(&dir, &mut rng).unwrap();
+        let (mut a, bd, x) = (dev(1, A), dev(2, B), dev(9, B));
+        store
+            .conn()
+            .execute("INSERT INTO contact (account_id, display_name, name_skeleton, provisional, added_ms) VALUES (?1, 'b', 'b', 0, 0)", params![&B[..]])
+            .unwrap();
+        let (m1, b1) = manifest(1, &[&bd, &x], vec![]);
+        store.conn().execute("INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, 1, ?2, ?3, 0)", params![&B[..], &b1, &[0u8; 32][..]]).unwrap();
+        // A has sessions with both of B's devices
+        for d in [&bd, &x] {
+            a.setup(&known(d), None, 0, &mut rng).unwrap();
+        }
+        a.known = known_devices(&store, &A, &a);
+        assert_eq!(recipients(&mut a, &mut rng), vec![BD, X]);
+
+        // B's manifest 2 revokes X
+        let (m2, b2) = manifest(2, &[&bd], vec![X]);
+        let d = decide(Some((&m1, &b1)), &m2, &b2).unwrap();
+        assert!(matches!(&d, ManifestDecision::Store { removed } if removed == &vec![X]));
+        store.conn().execute("UPDATE manifest SET version = 2, bytes = ?2 WHERE account_id = ?1", params![&B[..], &b2]).unwrap();
+        forget_removed(&mut a, &B, &d);
+        a.known = known_devices(&store, &A, &a);
+        assert!(!a.sessions.iter().any(|s| s.peer_device == X), "X's sessions are deleted, not retired");
+        assert_eq!(recipients(&mut a, &mut rng), vec![BD]);
+
+        // restart: the committed state holds no session with X
+        sstore::commit_rows(&mut store, &mut a, &[], 20, &mut rng, |_| Ok(())).unwrap();
+        drop(a);
+        let (dik, spk) = keys(1);
+        let mut a = sstore::load(&store, dik, 1, spk).unwrap().unwrap();
+        a.known = known_devices(&store, &A, &a);
+        assert!(!a.sessions.iter().any(|s| s.peer_device == X));
+        assert!(!a.known.iter().any(|k| k.device_id == X));
+        assert_eq!(recipients(&mut a, &mut rng), vec![BD]);
+        let rows: i64 = store.conn().query_row("SELECT count(*) FROM session WHERE peer_device_id = ?1", params![&X[..]], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The provisional-contact rule still holds: a provisional contact's session device is sent
+    /// to, and stops being once the contact is no longer provisional and its manifest leaves the
+    /// device out.
+    #[test]
+    fn only_a_provisional_contact_is_known_from_its_session() {
+        let dir = std::env::temp_dir().join(format!("hp-node-prov-known-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rng = TestRng::seeded(8);
+        let store = Store::create_plain_for_test(&dir, &mut rng).unwrap();
+        let (mut a, bd) = (dev(1, A), dev(2, B));
+        a.setup(&known(&bd), None, 0, &mut rng).unwrap();
+        store
+            .conn()
+            .execute("INSERT INTO contact (account_id, display_name, name_skeleton, provisional, added_ms) VALUES (?1, 'b', 'b', 1, 0)", params![&B[..]])
+            .unwrap();
+        assert!(known_devices(&store, &A, &a).iter().any(|k| k.account == B && k.device_id == BD));
+        store.conn().execute("UPDATE contact SET provisional = 0 WHERE account_id = ?1", params![&B[..]]).unwrap();
+        assert!(!known_devices(&store, &A, &a).iter().any(|k| k.device_id == BD), "a confirmed contact is known from its manifest only");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
