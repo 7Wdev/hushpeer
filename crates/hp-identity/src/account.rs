@@ -383,6 +383,30 @@ pub fn clear_unsent(tx: &Transaction<'_>, spk_id: Option<u32>, aks_version: Opti
     Ok(())
 }
 
+/// The own manifest that a link, a revocation or a restore stored and marked as not yet published
+/// (`manifest_publish_pending`, M5a §2.6, §3.2), with its version, if it is still the current one.
+/// A mark naming another version (a newer manifest replaced it, which is published by its own
+/// mark) is never sent; it is cleared here.
+pub fn unpublished_manifest(store: &mut Store, account: &Account) -> Result<Option<(u64, Vec<u8>)>> {
+    let mark: Option<i64> = store.conn().query_row("SELECT version FROM manifest_publish_pending WHERE id = 1", [], |r| r.get(0)).optional()?;
+    let Some(mark) = mark else { return Ok(None) };
+    let (cur, bytes) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
+    if i64::try_from(cur.version).ok() == Some(mark) {
+        return Ok(Some((cur.version, bytes)));
+    }
+    txn(store, |tx, _| Ok(tx.execute("DELETE FROM manifest_publish_pending WHERE id = 1 AND version = ?1", [mark])?))?;
+    Ok(None)
+}
+
+/// Clears the `manifest_publish_pending` mark of exactly the manifest `version` that was sent, in
+/// the transaction that writes its outbox rows. A mark that a newer manifest set meanwhile stays.
+pub fn clear_published(tx: &Transaction<'_>, version: Option<u64>) -> core::result::Result<(), hp_store::sql::Error> {
+    if let Some(v) = version.and_then(|v| i64::try_from(v).ok()) {
+        tx.execute("DELETE FROM manifest_publish_pending WHERE id = 1 AND version = ?1", [v])?;
+    }
+    Ok(())
+}
+
 /// A grace deadline set under a clock that ran fast lies further ahead than the grace allows
 /// (`due::ahead`). It moves to `now + grace`: the superseded key gets its full grace from the
 /// moment the clock is right again (M1a §5.4), because contacts that refused its successor as

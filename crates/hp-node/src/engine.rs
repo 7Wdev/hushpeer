@@ -290,6 +290,10 @@ struct Live {
     /// they are not queued a second time.
     queued_spk: Option<u32>,
     queued_aks: Option<u64>,
+    /// The own manifest version whose publish is in `out` (M5a §2.6): the commit that writes
+    /// those rows clears its `manifest_publish_pending` mark, and until then it is not queued a
+    /// second time.
+    queued_manifest: Option<u64>,
     /// M4 §6.3: inviters whose request is being rebuilt for a re-send.
     resending: BTreeSet<[u8; 32]>,
     /// M4 §6.3: first requests being built off the engine thread, by inviter (one at a time per
@@ -746,6 +750,7 @@ impl Engine {
             rotation_checked_ms: 0,
             queued_spk: None,
             queued_aks: None,
+            queued_manifest: None,
             resending: BTreeSet::new(),
             pending_requests: BTreeMap::new(),
             request_jobs: Vec::new(),
@@ -1340,6 +1345,10 @@ impl Engine {
             live.flush_join_queues(now, &mut *self.plat.rng);
             if now >= live.rotation_checked_ms.saturating_add(ROTATION_CHECK_MS) {
                 live.rotation_checked_ms = now;
+                // M5a §2.6: a new own manifest stored but not published (a stop between a link's
+                // commit point or a revocation and the commit of its sends) goes first, at the
+                // first tick after start: the address key set and prekey records sent below name it
+                live.publish_manifest(now, &mut *self.plat.rng);
                 rotated = live.rotate_keys(now, &mut *self.plat.rng);
                 // M4 §6.3: the flood detectors' time (protected mode is entered on a burst and left
                 // after 72 quiet hours); a changed min_work resealed a bundle, cached again below
@@ -1928,6 +1937,7 @@ impl Engine {
         let purged = std::mem::take(&mut live.purged);
         let carried = std::mem::take(&mut live.carried);
         let (sent_spk, sent_aks) = (live.queued_spk.take(), live.queued_aks.take());
+        let sent_manifest = live.queued_manifest.take();
         let mut fx: Vec<Effect> = std::mem::take(&mut live.extra_fx);
         let own = live.account.account_id;
         let rr = live.read_receipts;
@@ -1984,6 +1994,8 @@ impl Engine {
             fx.extend(view::expire(tx, now)?);
             // the rotated keys' notices are in the outbox now: the upkeep stops sending them
             account::clear_unsent(tx, sent_spk, sent_aks)?;
+            // so is the publish of a new own manifest
+            account::clear_published(tx, sent_manifest)?;
             let _ = own;
             Ok(())
         });
@@ -2581,6 +2593,68 @@ fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutR
         }
     }
     (rows, mid)
+}
+
+/// A new own manifest to publish (M5a §2.5 step 5, §2.6, §3.2 step 6).
+struct Publish {
+    version: u64,
+    manifest: Vec<u8>,
+    /// The prekey record of each device the manifest lists, as stored here: this device's
+    /// newest, and the stored one of every own other device (a new device's, at a link's commit
+    /// point). A receiver ignores the one naming itself.
+    prekeys: Vec<Vec<u8>>,
+    /// The final contacts it goes to.
+    to: Vec<[u8; 32]>,
+}
+
+/// The own manifest that a link, a revocation or a restore stored with its
+/// `manifest_publish_pending` mark, while the mark names the current manifest (a stale mark is
+/// cleared, never sent): what `Live::publish_manifest` sends, at the first tick after every
+/// start and right after a revocation.
+fn run_publish(store: &mut Store, account: &Account) -> Option<Publish> {
+    let (version, manifest) = match account::unpublished_manifest(store, account) {
+        Ok(Some(x)) => x,
+        Ok(None) => return None,
+        Err(e) => {
+            trace(format_args!("publish: {e:?}"));
+            return None;
+        }
+    };
+    let mut prekeys = Vec::new();
+    if let Ok(m) = hp_wire::manifest::Manifest::decode(&manifest) {
+        for d in &m.devices {
+            let rec: Option<Vec<u8>> = if d.device_id == account.device.device_id {
+                account::own_prekey_record(store).ok()
+            } else {
+                store.conn().query_row("SELECT record FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account.account_id[..], &d.device_id[..]], |r| r.get(0)).ok()
+            };
+            prekeys.extend(rec);
+        }
+    }
+    Some(Publish { version, manifest, prekeys, to: final_contacts(store) })
+}
+
+/// What `hp-session` passed up from the own conversation as a control object (step 6a): the own
+/// manifest from an own other device, named with the session's peer device. Sync and mailbox
+/// objects are not taken here.
+fn own_direct_op(own: &[u8; 32], account: &[u8; 32], device: [u8; 16], ct: u8, payload: hp_session::ControlPayload) -> Option<IdOp> {
+    (account == own && ct == ctype::MANIFEST).then(|| IdOp::Control(*own, ct, payload.0, Some(device)))
+}
+
+/// Whether the session's peer device `from` is a device of the current own manifest: own
+/// records sent straight to this device are taken only from one (as a `SyncOp`, M5a §4.2). A
+/// revoked device's session can outlive its revocation here until the manifest that drops it
+/// arrives.
+fn own_sender_current(store: &Store, account: &Account, from: Option<[u8; 16]>) -> bool {
+    let Some(d) = from else { return false };
+    account::load_manifest(store, &account.account_id).ok().flatten().is_some_and(|(m, _)| m.devices.iter().any(|x| x.device_id == d))
+}
+
+/// Whether an own manifest sent straight to this device may be applied (M1a §5.3 still decides
+/// whether it is newer): from a current own device, and still listing this device. A manifest
+/// that drops this device is the account beacon watch's to report (§3.6), never applied here.
+fn own_manifest_ok(store: &Store, account: &Account, from: Option<[u8; 16]>, bytes: &[u8]) -> bool {
+    own_sender_current(store, account, from) && hp_wire::manifest::Manifest::decode(bytes).is_ok_and(|m| m.devices.iter().any(|d| d.device_id == account.device.device_id))
 }
 
 /// The identity work for a content object that an own other device sent to a contact (its
@@ -3226,6 +3300,13 @@ impl Live {
                 SEv::ContactRequest { request } => self.identity.push(IdOp::Request(request, self.deliver_link)),
                 SEv::InviteBundle { sealed } => self.identity.push(IdOp::Bundle(sealed)),
                 SEv::PeerAck { account, .. } => self.identity.push(IdOp::PeerAck(account)),
+                SEv::Control { account, device, ctype: ct, payload, .. } => {
+                    // the own manifest from an own other device (step 6a); the sync and mailbox
+                    // types are 6b's and 6d's
+                    if let Some(op) = own_direct_op(&own, &account, device, ct, payload) {
+                        self.identity.push(op);
+                    }
+                }
                 SEv::Ephemeral { account, content, .. } => {
                     if let Ok(o) = ContentObject::decode(&content)
                         && o.ctype == ctype::TYPING
@@ -3321,6 +3402,28 @@ impl Live {
             self.out.push(r);
         }
         self.dirty = true;
+    }
+
+    /// M5a §2.5 step 5, §2.6, §3.2 step 6: publishes the own manifest marked as not yet published
+    /// (`run_publish`): to every final contact in its session, with the prekey records of the
+    /// devices it lists, and the same straight to the own other devices in the own conversation.
+    /// The commit of these rows clears the mark; a stop before it publishes again at the next start.
+    fn publish_manifest(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let Some(p) = run_publish(&mut self.store, &self.account) else { return };
+        if self.queued_manifest == Some(p.version) {
+            return;
+        }
+        let own = self.account.account_id;
+        for acc in p.to.iter().chain(std::iter::once(&own)) {
+            self.send_obj(acc, ctype::MANIFEST, p.manifest.clone(), now, rng);
+            for rec in &p.prekeys {
+                self.send_obj(acc, ctype::PREKEY, rec.clone(), now, rng);
+            }
+        }
+        // the commit of these rows clears the mark
+        self.queued_manifest = Some(p.version);
+        self.dirty = true;
+        trace(format_args!("manifest v{} published to {} contacts and the own devices", p.version, p.to.len()));
     }
 
     /// The upkeep of M1a §5.4, §6.2 and §6.9 (`run_upkeep`): a new own prekey record goes to
@@ -3562,6 +3665,10 @@ impl Live {
             IdOp::Control(peer, ct, bytes, from) => {
                 match ct {
                     ctype::MANIFEST => {
+                        if peer == self.account.account_id && !own_manifest_ok(&self.store, &self.account, from, &bytes) {
+                            trace(format_args!("own manifest not applied: its sender is not a current own device, or it drops this device"));
+                            return false;
+                        }
                         if account::contact_state(&self.store, &peer).ok().flatten() == Some(true) {
                             match account::confirm_provisional(&mut self.store, &peer, &bytes, now) {
                                 Ok(Ok(())) => self.send_identity(&peer, now, rng),
@@ -4828,5 +4935,246 @@ mod aks_sender_tests {
         assert!(stored_from(&store).is_empty());
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Two own devices of one account, linked (M5a §2.5): E with a session to N and to contact B's
+/// device, both stores holding the manifest that lists E and N and each other's prekey record.
+#[cfg(test)]
+mod own_fixture {
+    use super::{known_devices, set_held_prekeys};
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_identity::keys::DeviceKeys;
+    use hp_identity::manifest::build_manifest;
+    use hp_identity::prekey::create_spk;
+    use hp_identity::transfer::export_state;
+    use hp_identity::{account, Account};
+    use hp_platform::{InMemoryVault, NoAuth};
+    use hp_session::{Device, Event as SEv, Known};
+    use hp_store::sql::params;
+    use hp_store::Store;
+
+    pub(super) const T0: u64 = 1_800_000_000_000;
+    pub(super) const B: [u8; 32] = [0xB; 32];
+    pub(super) const BD: [u8; 16] = [3; 16];
+
+    pub(super) struct Own {
+        pub dirs: [std::path::PathBuf; 2],
+        pub vault_e: InMemoryVault,
+        pub store_e: Store,
+        pub e: Account,
+        pub dev_e: Device,
+        pub store_n: Store,
+        pub n: Account,
+        pub dev_n: Device,
+        pub n_rec: Vec<u8>,
+        pub rng: TestRng,
+        pub tag: u64,
+    }
+
+    fn device_of(store: &Store, a: &Account) -> Device {
+        let spk = account::own_spk_secret(store, 1).unwrap().unwrap();
+        let mut d = Device::new(a.account_id, a.device.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*a.device.dik.expose_seed())), 1, spk);
+        set_held_prekeys(store, &mut d);
+        d
+    }
+
+    /// Contact B's one device, as E knows it.
+    pub(super) fn b_known() -> Known {
+        let b = Device::new(B, BD, XWingSecretKey::from_seed(SecretBytes::from_array([4; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([5; 32])));
+        let (spk_id, spk_pub) = b.spk_public();
+        Known { account: B, device_id: BD, dik_pub: b.dik_public(), spk_id, spk_pub }
+    }
+
+    pub(super) fn linked(name: &str, seed: u64) -> Own {
+        let dirs = ["e", "n"].map(|x| {
+            let d = std::env::temp_dir().join(format!("hp-node-{name}-{x}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            d
+        });
+        let mut rng = TestRng::seeded(seed);
+        let mut vault_e = InMemoryVault::new(&mut rng);
+        let (mut store_e, e) = Account::create(&dirs[0], &mut vault_e, &mut NoAuth, &mut rng, T0, "E").unwrap();
+        let own = e.account_id;
+        let keys = e.aik(&store_e, &mut vault_e, &mut NoAuth).unwrap();
+        let root = e.root_seed(&store_e, &mut vault_e, &mut NoAuth).unwrap();
+        let n_keys = || DeviceKeys::generate(&mut TestRng::seeded(seed + 1), &[]);
+        let nk = n_keys();
+        let (n_rec, n_seed) = create_spk(&nk.dsk, nk.device_id, 1, T0 / 1000, &mut rng).unwrap();
+        let (cur, _) = account::load_manifest(&store_e, &own).unwrap().unwrap();
+        let n_entry = Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: nk, display_name: String::new() }.device_entry(2);
+        let manifest = build_manifest(&keys.aik, vec![e.device_entry(1), n_entry], vec![], cur.version, 1, &mut rng).unwrap();
+        let items = export_state(&store_e, &e, &root, &manifest, &n_rec).unwrap();
+        let mut vault_n = InMemoryVault::new(&mut rng);
+        let (store_n, n) = Account::create_from_link(&dirs[1], &mut vault_n, &mut NoAuth, &mut rng, T0, n_keys(), &n_rec, &n_seed, items).unwrap();
+        account::accept_manifest(&mut store_e, &manifest, Some(&own), T0).unwrap();
+        account::accept_prekey(&mut store_e, &own, &n_rec, T0).unwrap();
+        store_e.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'B', 'b', 0)", params![&B[..]]).unwrap();
+        let mut dev_e = device_of(&store_e, &e);
+        dev_e.known = known_devices(&store_e, &own, &dev_e);
+        dev_e.known.push(b_known());
+        let mut dev_n = device_of(&store_n, &n);
+        dev_n.known = known_devices(&store_n, &own, &dev_n);
+        let mut o = Own { dirs, vault_e, store_e, e, dev_e, store_n, n, dev_n, n_rec, rng, tag: 0 };
+        for k in o.dev_e.known.clone() {
+            if k.device_id == o.e.device.device_id {
+                continue;
+            }
+            let evs = o.dev_e.setup(&k, None, T0, &mut o.rng).unwrap();
+            if k.account == own {
+                o.to_n(&evs, T0);
+            }
+        }
+        o
+    }
+
+    impl Own {
+        /// Delivers to N every envelope of `evs` addressed to N or to every reader.
+        pub fn to_n(&mut self, evs: &[SEv], now: u64) -> Vec<SEv> {
+            let (own, nd) = (self.e.account_id, self.n.device.device_id);
+            let mut out = Vec::new();
+            for e in evs {
+                if let SEv::Emit { envelope, to } = e
+                    && to.is_none_or(|t| t.account == own && t.device == nd)
+                {
+                    self.tag += 1;
+                    out.extend(self.dev_n.deliver(self.tag, envelope, now, &mut self.rng));
+                }
+            }
+            out
+        }
+
+        pub fn cleanup(self) {
+            let dirs = self.dirs.clone();
+            drop(self);
+            for d in dirs {
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+
+    /// The (account, device) of each envelope of `evs` sent to one device.
+    pub(super) fn targets(evs: &[SEv]) -> Vec<([u8; 32], [u8; 16])> {
+        evs.iter().filter_map(|e| if let SEv::Emit { to: Some(t), .. } = e { Some((t.account, t.device)) } else { None }).collect()
+    }
+}
+
+/// M5a §2.6 (6c's question 1): a new own manifest that a link's commit point, a revocation or a
+/// restore stored with its `manifest_publish_pending` mark is published at the next start, to the
+/// final contacts and straight to the own other devices, and the commit of its rows clears the
+/// mark.
+#[cfg(test)]
+mod publish_tests {
+    use super::own_fixture::{linked, targets, B, BD, T0};
+    use super::{own_direct_op, own_manifest_ok, run_publish, IdOp};
+    use hp_identity::account;
+    use hp_identity::manifest::{build_manifest, ManifestDecision};
+    use hp_platform::NoAuth;
+    use hp_session::Event as SEv;
+    use hp_wire::session::{ctype, ContentObject};
+
+    fn pending(o: &super::own_fixture::Own) -> Option<i64> {
+        o.store_e.conn().query_row("SELECT version FROM manifest_publish_pending WHERE id = 1", [], |r| r.get(0)).ok()
+    }
+
+    /// E stores a newer manifest (the same two devices) and marks it, as a link's commit point
+    /// does, then stops before publishing it.
+    fn newer_manifest(o: &mut super::own_fixture::Own) -> (u64, Vec<u8>) {
+        let own = o.e.account_id;
+        let keys = o.e.aik(&o.store_e, &mut o.vault_e, &mut NoAuth).unwrap();
+        let (cur, _) = account::load_manifest(&o.store_e, &own).unwrap().unwrap();
+        let m = build_manifest(&keys.aik, cur.devices.clone(), vec![], cur.version, 1, &mut o.rng).unwrap();
+        account::accept_manifest(&mut o.store_e, &m, Some(&own), T0).unwrap();
+        let v = cur.version + 1;
+        o.store_e.conn().execute("INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1)", [v as i64]).unwrap();
+        (v, m)
+    }
+
+    #[test]
+    fn a_pending_manifest_is_published_at_start_and_the_commit_clears_it() {
+        let mut o = linked("pub-start", 61);
+        let own = o.e.account_id;
+        assert!(run_publish(&mut o.store_e, &o.e).is_none(), "nothing to publish without a mark");
+        let (v, m) = newer_manifest(&mut o);
+        let p = run_publish(&mut o.store_e, &o.e).expect("the pending manifest is published");
+        assert_eq!((p.version, &p.manifest, &p.to), (v, &m, &vec![B]));
+        // with the prekey record of each device it lists: N's (stored at the link) and E's own
+        assert!(p.prekeys.contains(&o.n_rec));
+        assert!(p.prekeys.contains(&account::own_prekey_record(&o.store_e).unwrap()));
+        assert_eq!(p.prekeys.len(), 2);
+        // as `Live::publish_manifest` sends it: to B in B's session, to N in the own conversation
+        let obj = |ct, payload| ContentObject { ctype: ct, sent_ms: T0, parents: vec![], payload };
+        let to_b = o.dev_e.send_content(&B, &obj(ctype::MANIFEST, p.manifest.clone()), T0, &mut o.rng).unwrap();
+        assert!(targets(&to_b).contains(&(B, BD)));
+        let to_own = o.dev_e.send_content(&own, &obj(ctype::MANIFEST, p.manifest.clone()), T0, &mut o.rng).unwrap();
+        assert_eq!(targets(&to_own), vec![(own, o.n.device.device_id)], "the own other device only, never this one");
+        let mut applied = 0;
+        for ev in o.to_n(&to_own, T0) {
+            assert!(!matches!(ev, SEv::Msg { .. }), "nothing enters a graph");
+            if let SEv::Control { account, device, ctype: ct, payload, .. } = ev
+                && let Some(IdOp::Control(peer, ctype::MANIFEST, bytes, from)) = own_direct_op(&own, &account, device, ct, payload)
+            {
+                assert_eq!((peer, from), (own, Some(o.e.device.device_id)));
+                assert!(own_manifest_ok(&o.store_n, &o.n, from, &bytes));
+                let (d, _) = account::accept_manifest(&mut o.store_n, &bytes, Some(&own), T0).unwrap();
+                assert!(matches!(d, ManifestDecision::Store { .. }));
+                applied += 1;
+            }
+        }
+        assert_eq!(applied, 1);
+        assert_eq!(account::load_manifest(&o.store_n, &own).unwrap().unwrap().0.version, v, "N holds the new manifest");
+        // the commit that writes the rows clears the mark
+        o.store_e.transaction(|tx, _| Ok(account::clear_published(tx, Some(v))?)).unwrap();
+        assert_eq!(pending(&o), None);
+        assert!(run_publish(&mut o.store_e, &o.e).is_none(), "published once");
+        o.cleanup();
+    }
+
+    /// The app stops after the manifest is stored and before the commit of its sends: the next
+    /// start publishes it again, and the late clear of an older version leaves a newer mark.
+    #[test]
+    fn a_stop_before_the_commit_publishes_again() {
+        let mut o = linked("pub-stop", 62);
+        let (v, m) = newer_manifest(&mut o);
+        assert_eq!(run_publish(&mut o.store_e, &o.e).map(|p| (p.version, p.manifest)), Some((v, m.clone())));
+        // killed here: the envelopes were only in memory
+        assert_eq!(run_publish(&mut o.store_e, &o.e).map(|p| (p.version, p.manifest)), Some((v, m)), "no contact ever gets this manifest");
+        o.store_e.transaction(|tx, _| Ok(account::clear_published(tx, Some(v - 1))?)).unwrap();
+        assert_eq!(pending(&o), Some(v as i64), "a clear of another version leaves the mark");
+        o.cleanup();
+    }
+
+    /// A mark naming a version other than the current manifest's sends nothing and is cleared.
+    #[test]
+    fn a_stale_publish_mark_is_cleared_without_sending() {
+        let mut o = linked("pub-stale", 63);
+        let (v, _) = newer_manifest(&mut o);
+        o.store_e.conn().execute("UPDATE manifest_publish_pending SET version = ?1", [v as i64 - 1]).unwrap();
+        assert!(run_publish(&mut o.store_e, &o.e).is_none());
+        assert_eq!(pending(&o), None, "the stale mark is cleared");
+        o.cleanup();
+    }
+
+    /// N takes an own manifest sent straight to it only from a device of its current own
+    /// manifest, and never one that drops N itself (the beacon watch's case, §3.6).
+    #[test]
+    fn an_own_manifest_is_taken_only_from_a_current_device_and_never_without_this_device() {
+        let mut o = linked("pub-checks", 64);
+        let own = o.e.account_id;
+        let (_, m) = newer_manifest(&mut o);
+        let (e_id, n_id) = (o.e.device.device_id, o.n.device.device_id);
+        assert!(own_manifest_ok(&o.store_n, &o.n, Some(e_id), &m));
+        assert!(!own_manifest_ok(&o.store_n, &o.n, None, &m), "no session's own peer device");
+        assert!(!own_manifest_ok(&o.store_n, &o.n, Some([0x77; 16]), &m), "not a device of the own manifest");
+        let keys = o.e.aik(&o.store_e, &mut o.vault_e, &mut NoAuth).unwrap();
+        let (cur, _) = account::load_manifest(&o.store_e, &own).unwrap().unwrap();
+        let without_n: Vec<_> = cur.devices.iter().filter(|d| d.device_id != n_id).cloned().collect();
+        let drop_n = build_manifest(&keys.aik, without_n, vec![n_id], cur.version, 1, &mut o.rng).unwrap();
+        assert!(!own_manifest_ok(&o.store_n, &o.n, Some(e_id), &drop_n), "a manifest that drops N");
+        // a contact's control objects never become own manifests
+        assert!(own_direct_op(&own, &B, BD, ctype::MANIFEST, hp_session::ControlPayload(zeroize::Zeroizing::new(m.clone()))).is_none());
+        assert!(own_direct_op(&own, &own, e_id, ctype::SYNC, hp_session::ControlPayload(zeroize::Zeroizing::new(m))).is_none());
+        o.cleanup();
     }
 }

@@ -78,7 +78,10 @@ pub enum Event {
     /// An ephemeral content object (typing; M3 V6): never stored. Not a transcript record.
     Ephemeral { account: [u8; 32], device: [u8; 16], content: Vec<u8> },
     /// M5a §4.1, §5.2, §6.1: a `SYNC` op from an own device, or a mailbox object from a contact,
-    /// that passed the receive rules and its parser. Never put in the message graph, never
+    /// that passed the receive rules and its parser. Also the account's own manifest or a prekey
+    /// record that an own other device sent straight to own devices in the own conversation
+    /// (§2.5 step 5, §3.2 step 6, step 6a): `account` is then the own account and `device` the
+    /// session's peer device, never a claimed `orig_device`. Never put in the message graph, never
     /// persisted here: the node applies it through `hp-identity`. `sent_ms` is the content
     /// object's, so the node can order two objects for one key that arrive out of order (step 6d).
     /// Not a transcript record.
@@ -108,6 +111,12 @@ impl core::fmt::Debug for ControlPayload {
 /// M5a: the content types that stay out of the message graph (`SYNC` and the five mailbox types).
 pub fn is_control(ct: u8) -> bool {
     (ctype::SYNC..=ctype::MAILBOX_BACKUP_RETAG).contains(&ct)
+}
+
+/// The types the own conversation carries (M5a §4.1): a `SYNC` op, and the account's own
+/// `MANIFEST` and `PREKEY` records sent to own other devices (§2.5 step 5, §3.2 step 6, step 6a).
+pub fn own_conv_type(ct: u8) -> bool {
+    matches!(ct, ctype::SYNC | ctype::MANIFEST | ctype::PREKEY)
 }
 
 struct Rec<'a>(&'a mut Vec<Event>);
@@ -553,8 +562,9 @@ impl Device {
     /// `send` of a content object to an account (M1b §7.2).
     ///
     /// M5a §4.1: a `SYNC` goes to the own account only, and reaches own other devices with
-    /// `conv_peer` = the own `account_id`; nothing else goes to the own account
-    /// (`WrongConversation`). A mailbox object (§5.2, §6.1) goes to the peer account's devices
+    /// `conv_peer` = the own `account_id`. The account's own `MANIFEST` and `PREKEY` objects may go
+    /// there too, to own other devices only (§2.5 step 5, §3.2 step 6, step 6a); nothing else goes
+    /// to the own account (`WrongConversation`). A mailbox object (§5.2, §6.1) goes to the peer account's devices
     /// only. Neither enters the message graph.
     ///
     /// An object that `Content::parse` refuses is refused (`Malformed`) before anything is stored
@@ -574,13 +584,14 @@ impl Device {
     fn send_parsed(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let me = self.account;
         let own_conv = *to_account == me;
-        if own_conv != (c.ctype == ctype::SYNC) {
+        if if own_conv { !own_conv_type(c.ctype) } else { c.ctype == ctype::SYNC } {
             return Err(SessionError::WrongConversation);
         }
         let control = is_control(c.ctype);
         let mut ev = Vec::new();
         let bytes = zeroize::Zeroizing::new(c.encode()?);
-        if !control {
+        // nothing in the own conversation enters the message graph
+        if !control && !own_conv {
             let id = message_id(&self.account, &self.device_id, &bytes);
             let g = self.graphs.entry(*to_account).or_default();
             let node = Node { sent_ms: c.sent_ms, parents: c.parents.clone(), sender_account: self.account, sender_device: self.device_id, content: bytes.to_vec() };
@@ -1026,7 +1037,12 @@ impl Device {
             return;
         }
         if own_conv {
-            // nothing but a `SYNC` lives in the own conversation
+            // nothing but a `SYNC` lives in the own conversation; the account's own manifest and
+            // prekey records pass through it to the node from the session's own peer device (an
+            // own device, step 6a), and never enter the graph
+            if own_sender && from_peer && own_conv_type(obj.ctype) && Content::parse(&obj).is_ok() {
+                ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, sent_ms: obj.sent_ms, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
+            }
             return;
         }
         let c = c.to_vec();
