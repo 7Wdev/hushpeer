@@ -45,7 +45,10 @@ fn emits(ev: &[Event]) -> Vec<([u8; 408], Option<[u8; 16]>)> {
     ev.iter().filter_map(|e| if let Event::Emit { envelope, to } = e { Some((*envelope, *to)) } else { None }).collect()
 }
 
-fn controls(ev: &[Event]) -> Vec<(&[u8; 32], &[u8; 16], u8, Vec<u8>)> {
+/// (account, device, content type, payload) of each `Event::Control`.
+type Ctl<'a> = (&'a [u8; 32], &'a [u8; 16], u8, Vec<u8>);
+
+fn controls(ev: &[Event]) -> Vec<Ctl<'_>> {
     ev.iter().filter_map(|e| if let Event::Control { account, device, ctype, payload } = e { Some((account, device, *ctype, payload.0.to_vec())) } else { None }).collect()
 }
 
@@ -117,7 +120,7 @@ fn a_sync_reaches_own_devices_only_and_never_a_graph() {
     let got = w.to(N, &ev);
     assert_eq!(controls(&got), vec![(&A, &E, ctype::SYNC, c.payload.clone())]);
     assert_eq!(msgs(&got), 0);
-    assert!(w.e.graphs.get(&A).is_none() && w.n.graphs.get(&A).is_none(), "no own-conversation graph");
+    assert!(!w.e.graphs.contains_key(&A) && !w.n.graphs.contains_key(&A), "no own-conversation graph");
     assert!(w.e.take_rows().iter().all(|r| !matches!(r, hp_session::RowChange::Message { .. })));
     assert!(!w.n.save().windows(c.payload.len()).any(|x| x == c.payload.as_slice()), "the op is not in the saved state");
 }
@@ -134,7 +137,7 @@ fn a_large_sync_goes_by_pointer_to_own_devices() {
     assert_eq!(ctl.len(), 1);
     assert_eq!((ctl[0].0, ctl[0].1, ctl[0].2), (&A, &E, ctype::SYNC));
     assert_eq!(ctl[0].3, c.payload);
-    assert!(w.n.graphs.get(&A).is_none());
+    assert!(!w.n.graphs.contains_key(&A));
 }
 
 #[test]
@@ -238,5 +241,5 @@ fn own_device_content_needs_the_device_in_the_own_manifest() {
     let ev = w.e.send_content(&B, &c, 11, &mut w.re).unwrap();
     let got = w.to(N, &ev);
     assert_eq!(msgs(&got), 0);
-    assert!(w.n.graphs.get(&B).is_none());
+    assert!(!w.n.graphs.contains_key(&B));
 }
