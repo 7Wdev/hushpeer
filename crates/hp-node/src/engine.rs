@@ -2531,9 +2531,19 @@ fn address_of(store: &Store, account: &Account, contacts: &BTreeMap<[u8; 32], Co
 }
 
 /// The outbox rows of a send to `peer` (its session events, `emit_rows`): one per envelope, to
-/// the device the session names, and the id of the message sent, if any.
+/// the device the session names, and the id of the message sent, if any. An envelope for every
+/// recipient (a content chunk, `to = None`) goes to the account tag of each account that got a
+/// device envelope in this send, the peer and, for a `self_sync` copy, the own account (M5a
+/// §4.1): one row each, since a bundle carries one recipient tag and never both accounts' tags.
 fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutRow>, Option<[u8; 8]>) {
     let conv = conv_of(peer);
+    // the accounts whose devices got the pointer (only the peer and the own account can be)
+    let mut readers: Vec<[u8; 32]> = Vec::new();
+    for acc in [*peer, *own] {
+        if !readers.contains(&acc) && evs.iter().any(|e| matches!(e, SEv::Emit { to: Some(t), .. } if t.account == acc)) {
+            readers.push(acc);
+        }
+    }
     let mut mid = None;
     let mut rows = Vec::new();
     for (i, e) in evs.iter().enumerate() {
@@ -2546,20 +2556,25 @@ fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutR
                 };
                 // the session names the account with the device: a device id alone could be
                 // claimed by any contact's manifest (Stand-in's review of step 5, finding 1)
-                let to_acc = to.map_or(*peer, |t| t.account);
-                rows.push(OutRow {
-                    envelope: *envelope,
-                    to_account: Some(to_acc),
-                    to_device: to.map(|t| t.device),
-                    kind: 0,
-                    conv_id: Some(conv),
-                    // a copy for an own device (`self_sync`) does not name the message: a relay
-                    // carrying it says nothing about the contact's copy (`Delivery::Carried`)
-                    message_id: if to_acc == *own { None } else { mid },
-                    ack_secret: ack,
-                    tag0: None,
-                    expiry_ms: now + outbound::LIFETIME_MS,
-                });
+                let accs: Vec<[u8; 32]> = match to {
+                    Some(t) => vec![t.account],
+                    None => readers.clone(),
+                };
+                for to_acc in accs {
+                    rows.push(OutRow {
+                        envelope: *envelope,
+                        to_account: Some(to_acc),
+                        to_device: to.map(|t| t.device),
+                        kind: 0,
+                        conv_id: Some(conv),
+                        // a copy for an own device (`self_sync`) does not name the message: a
+                        // relay carrying it says nothing of the contact's copy (`Carried`)
+                        message_id: if to_acc == *own { None } else { mid },
+                        ack_secret: ack,
+                        tag0: None,
+                        expiry_ms: now + outbound::LIFETIME_MS,
+                    });
+                }
             }
             _ => {}
         }
@@ -4502,5 +4517,41 @@ mod own_delivery_tests {
         assert!(ratchet.contains(&(0xA, 2, None)), "{ratchet:?}");
         assert!(mid.is_some());
         assert!(rows.iter().all(|r| r.conv_id == Some(conv_of(&B))));
+    }
+
+    /// Step 6 (Stand-in, issue #1): a long message's chunks went only to the contact's account
+    /// tag, so an own device got the pointer but never the content. Each chunk now goes once to
+    /// the contact's account and once to the own account, as separate rows (one tag per bundle:
+    /// a bundle never carries both accounts' tags); the own copy does not name the message.
+    #[test]
+    fn a_long_messages_chunks_go_to_the_contact_and_to_own_devices() {
+        let evs = send_to_b(2_000);
+        let (rows, mid) = out_rows(&B, &A, &evs, T0);
+        let chunks: Vec<_> = rows.iter().filter(|r| r.to_device.is_none()).collect();
+        let n = evs.iter().filter(|e| matches!(e, SEv::Emit { to: None, .. })).count();
+        assert!(n > 1, "the message goes by pointer and chunks");
+        assert_eq!(chunks.len(), 2 * n);
+        for acc in [A, B] {
+            let mine: Vec<_> = chunks.iter().filter(|r| r.to_account == Some(acc)).collect();
+            assert_eq!(mine.len(), n, "every chunk once to account {:x}", acc[0]);
+            assert!(mine.iter().all(|r| r.message_id == if acc == B { mid } else { None }));
+        }
+        let to_b: Vec<_> = chunks.iter().filter(|r| r.to_account == Some(B)).map(|r| r.envelope).collect();
+        let to_a: Vec<_> = chunks.iter().filter(|r| r.to_account == Some(A)).map(|r| r.envelope).collect();
+        assert_eq!(to_a, to_b, "the same chunks");
+    }
+
+    /// Chunks go only to accounts that got a pointer: with no own other device in the fan-out,
+    /// none goes to the own account.
+    #[test]
+    fn no_chunk_goes_to_the_own_account_without_an_own_device_in_the_send() {
+        let mut rng = TestRng::seeded(33);
+        let (mut a1, b1) = (dev(1, A), dev(3, B));
+        a1.known = vec![known(&b1, B, 3)];
+        a1.setup(&a1.known[0].clone(), None, T0, &mut rng).unwrap();
+        let evs = a1.send_content(&B, &ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: vec![b'x'; 2_000] }, T0, &mut rng).unwrap();
+        let (rows, _) = out_rows(&B, &A, &evs, T0);
+        assert!(rows.iter().any(|r| r.to_device.is_none()));
+        assert!(rows.iter().all(|r| r.to_account == Some(B)));
     }
 }
