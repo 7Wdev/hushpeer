@@ -267,6 +267,11 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
                     "UPDATE own_spk SET superseded_ms = ?1, delete_after_ms = ?2 WHERE spk_id = ?3",
                     params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, id],
                 )?;
+                tx.execute(
+                    "UPDATE own_spk SET superseded_ms = coalesce(superseded_ms, ?1), delete_after_ms = ?2 \
+                     WHERE spk_id = (SELECT spk_id FROM own_spk WHERE created_s <= ?3 ORDER BY created_s DESC, spk_id DESC LIMIT 1)",
+                    params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, latest_not_ahead_s(now_ms)],
+                )?;
                 tx.execute("INSERT INTO own_spk (spk_id, created_s, record, seed_sealed) VALUES (?1, ?2, ?3, ?4)", params![new_id, secs(now_ms) as i64, &rec[..], sealed])?;
                 Ok(())
             })?;
@@ -281,6 +286,19 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
         store.note_key_deletion();
     }
     Ok(out)
+}
+
+/// The latest `created_s` that peers accept as not from the future (M1a §5.4, step 6: at most
+/// `PREKEY_FUTURE_SKEW` ahead, as `due::ahead`).
+///
+/// On every rotation, the held prekey that peers use gets its full grace from now, whatever
+/// deadline it had (Stand-in's review of the upkeep, B2). Peers keep the record with the latest
+/// `created_s` and ignore an older one, so that is the held prekey with the latest `created_s`
+/// not past this bound, the new one left out. Normally it is the prekey just replaced. After a
+/// clock that ran slow it is an older one: the record made under the slow clock is dated before
+/// it, so peers ignored that record and still use the older prekey.
+fn latest_not_ahead_s(now_ms: u64) -> i64 {
+    secs(now_ms.saturating_add(hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64)) as i64
 }
 
 /// A grace deadline set under a clock that ran fast lies further ahead than the grace allows
@@ -485,6 +503,11 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
                 tx.execute(
                     "UPDATE invite_prekey SET superseded_ms = ?1, delete_after_ms = ?2 WHERE invite_id = ?3 AND prekey_id = ?4",
                     params![now_ms as i64, (now_ms + ms_of(REUSABLE_PREKEY_GRACE)) as i64, invite_id, pid],
+                )?;
+                tx.execute(
+                    "UPDATE invite_prekey SET superseded_ms = coalesce(superseded_ms, ?1), delete_after_ms = ?2 WHERE invite_id = ?3 AND prekey_id = \
+                     (SELECT prekey_id FROM invite_prekey WHERE invite_id = ?3 AND created_s <= ?4 ORDER BY created_s DESC, prekey_id DESC LIMIT 1)",
+                    params![now_ms as i64, (now_ms + ms_of(REUSABLE_PREKEY_GRACE)) as i64, invite_id, latest_not_ahead_s(now_ms)],
                 )?;
                 tx.execute(
                     "INSERT INTO invite_prekey (invite_id, prekey_id, created_s, pub, seed_sealed) VALUES (?1, ?2, ?3, ?4, ?5)",

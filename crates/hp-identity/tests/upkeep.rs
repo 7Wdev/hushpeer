@@ -94,3 +94,21 @@ fn an_expired_reusable_link_wipes_its_access_key() {
     account::invite_tick(&mut a.store, &a.account, T0 + 2 * DAY, &mut a.rng).unwrap();
     assert_eq!(key(&a), None, "the expired link still holds its access key");
 }
+
+/// The same for a reusable link's prekey after a clock that ran slow (Stand-in's review of the
+/// upkeep, B2): the prekey made under the slow clock is dated before prekey 1, so joiners keep
+/// prekey 1, and it gets its full grace from the rotation after the clock is right again.
+#[test]
+fn a_slow_clock_does_not_delete_the_invite_prekey_joiners_use() {
+    let mut inv = Node::new("up-ipk-slow", 432);
+    let (id, _, _) = invite(&mut inv, InviteKind::Reusable, None);
+    account::invite_tick(&mut inv.store, &inv.account, T0 - 365 * DAY, &mut inv.rng).unwrap();
+    assert!(held(&inv, id, 1) && held(&inv, id, 2), "rotated under the slow clock");
+    let now = T0 + DAY;
+    account::invite_tick(&mut inv.store, &inv.account, now, &mut inv.rng).unwrap();
+    assert!(held(&inv, id, 1), "the prekey joiners still use is gone once the clock is right");
+    account::invite_tick(&mut inv.store, &inv.account, now + 7 * DAY - 1000, &mut inv.rng).unwrap();
+    assert!(held(&inv, id, 1), "prekey 1 keeps its full grace from now");
+    account::invite_tick(&mut inv.store, &inv.account, now + 7 * DAY, &mut inv.rng).unwrap();
+    assert!(!held(&inv, id, 1), "and goes when that grace ends");
+}
