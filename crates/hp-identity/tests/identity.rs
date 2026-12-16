@@ -427,8 +427,8 @@ fn provisional_contacts_expire() {
     let q = make_request(&link, &bundle, &Req::from_node(&r, "R"), &mut rng);
     let mut op = StubOpener { opened: 0 };
     account::process_request(&mut inv.store, &inv.account, &q, &mut op, T0, &mut inv.rng).unwrap();
-    assert_eq!(account::provisional_tick(&mut inv.store, T0 + 7 * DAY - 1).unwrap(), 0);
-    assert_eq!(account::provisional_tick(&mut inv.store, T0 + 7 * DAY).unwrap(), 1);
+    assert_eq!(account::provisional_tick(&mut inv.store, T0 + 7 * DAY - 1).unwrap().len(), 0);
+    assert_eq!(account::provisional_tick(&mut inv.store, T0 + 7 * DAY).unwrap().len(), 1);
     assert_eq!(account::contact_state(&inv.store, &r.account.account_id).unwrap(), None);
 }
 

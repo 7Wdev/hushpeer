@@ -676,13 +676,15 @@ impl Engine {
         let keys = Account::load(&store).map_err(|e| format!("account: {e:?}"))?.device;
         let spk_id: u32 = store.conn().query_row("SELECT spk_id FROM own_spk ORDER BY spk_id DESC LIMIT 1", [], |r| r.get(0)).map_err(|e| format!("spk: {e}"))?;
         let spk = account::own_spk_secret(&store, spk_id).map_err(|e| format!("spk: {e:?}"))?.ok_or("no spk")?;
-        let dev = match sstore::load(&store, XWingSecretKey::from_seed(SecretBytes::from_array(*keys.dik.expose_seed())), spk_id, spk).map_err(|e| format!("device: {e:?}"))? {
+        let mut dev = match sstore::load(&store, XWingSecretKey::from_seed(SecretBytes::from_array(*keys.dik.expose_seed())), spk_id, spk).map_err(|e| format!("device: {e:?}"))? {
             Some(d) => d,
             None => {
                 let spk = account::own_spk_secret(&store, spk_id).map_err(|e| format!("spk: {e:?}"))?.ok_or("no spk")?;
                 Device::new(account.account_id, account.device.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*keys.dik.expose_seed())), spk_id, spk)
             }
         };
+        // the previous signed prekey while it is in its grace (M1a §5.4)
+        set_held_prekeys(&store, &mut dev);
         let aks = account::own_aks(&store, &account).map_err(|e| format!("aks: {e:?}"))?;
         let params = RouteParams::production();
         #[cfg(feature = "sim")]
@@ -1327,7 +1329,7 @@ impl Engine {
     fn tick(&mut self, now: u64) {
         self.policy(false);
         // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
-        let (mut rotated, mut new_epoch, mut flood_changed) = (false, false, false);
+        let (mut rotated, mut new_epoch, mut flood_changed, mut contacts_dropped) = (false, false, false, false);
         if let Some(live) = self.live.as_mut() {
             // M4 §15.21: first messages still queued go as soon as they can
             live.flush_join_queues(now, &mut *self.plat.rng);
@@ -1346,6 +1348,11 @@ impl Engine {
                     }
                 }
                 flood_changed = works(&live.store) != before;
+                // M1a §5.4, §6.2, §6.9: the prekey, invite and provisional-contact upkeep, at the
+                // first tick after start and then with the rotation check (Stand-in, issue #1)
+                let (invites, dropped) = live.upkeep(now, &mut *self.plat.rng);
+                flood_changed |= invites;
+                contacts_dropped = dropped;
                 // M4 §6.3: requests to re-send are rebuilt off the engine thread (the work)
                 let threads = live.mint_threads;
                 for r in live.due_resends(now) {
@@ -1359,6 +1366,9 @@ impl Engine {
                 }
             }
             new_epoch = outbound::epoch_of(now) != live.extra_epoch;
+        }
+        if contacts_dropped {
+            self.refresh_contacts();
         }
         if rotated {
             self.after_key_rotation();
@@ -2383,6 +2393,61 @@ fn forget_account(dev: &mut Device, account: &[u8; 32]) {
     }
 }
 
+/// The device's signed prekeys from the store (M1a §5.4): the newest, and the one before it while
+/// its seed is still held (in its grace). Setups naming either open.
+fn set_held_prekeys(store: &Store, dev: &mut Device) {
+    let ids: Vec<u32> = store.conn().prepare("SELECT spk_id FROM own_spk ORDER BY spk_id DESC LIMIT 2").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
+    let held = |id: u32| account::own_spk_secret(store, id).ok().flatten().map(|k| (id, k));
+    let Some(current) = ids.first().and_then(|id| held(*id)) else { return };
+    dev.set_prekeys(current, ids.get(1).and_then(|id| held(*id)));
+}
+
+/// What one run of the upkeep did.
+struct Upkeep {
+    /// A new own prekey record, and the final contacts it goes to.
+    prekey: Option<(Vec<u8>, Vec<[u8; 32]>)>,
+    /// An invite expired or a bundle was resealed.
+    invites_changed: bool,
+    /// Provisional contacts past `INVITE_LIFETIME`, dropped with their sessions.
+    dropped: Vec<[u8; 32]>,
+}
+
+/// The upkeep the app never ran before (Stand-in, issue #1): own signed prekey rotation and the
+/// deletion of superseded ones (M1a §5.4), invite expiry and invite prekey rotation (§6.2, §6.7),
+/// provisional contacts past their lifetime (§6.9). The session layer follows the store's
+/// prekeys, and a dropped contact's sessions go too, or the next commit would write them back.
+fn run_upkeep(store: &mut Store, account: &Account, dev: &mut Device, now: u64, rng: &mut dyn CryptoRng) -> Upkeep {
+    let mut u = Upkeep { prekey: None, invites_changed: false, dropped: Vec::new() };
+    match account::spk_tick(store, account, now, rng) {
+        Ok(rec) => {
+            set_held_prekeys(store, dev);
+            if let Some(rec) = rec {
+                let to: Vec<[u8; 32]> = store
+                    .conn()
+                    .prepare("SELECT account_id FROM contact WHERE provisional = 0 AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY account_id")
+                    .and_then(|mut st| st.query_map([], |r| r.get::<_, Vec<u8>>(0)).map(|it| it.flatten().filter_map(|v| <[u8; 32]>::try_from(v.as_slice()).ok()).collect()))
+                    .unwrap_or_default();
+                u.prekey = Some((rec, to));
+            }
+        }
+        Err(e) => trace(format_args!("upkeep: prekey: {e:?}")),
+    }
+    match account::invite_tick(store, account, now, rng) {
+        Ok(changed) => u.invites_changed = changed,
+        Err(e) => trace(format_args!("upkeep: invites: {e:?}")),
+    }
+    match account::provisional_tick(store, now) {
+        Ok(ids) => {
+            for acc in &ids {
+                forget_account(dev, acc);
+            }
+            u.dropped = ids;
+        }
+        Err(e) => trace(format_args!("upkeep: provisional contacts: {e:?}")),
+    }
+    u
+}
+
 /// The devices `send_content` fans out to and own-device content is accepted from (M5a §3.2):
 /// every device of each contact's stored manifest and of the own manifest; a joiner's inviter
 /// from its bundle until its manifest arrives; and, for a *provisional* contact only, the device
@@ -3057,6 +3122,26 @@ impl Live {
             self.out.push(r);
         }
         self.dirty = true;
+    }
+
+    /// The upkeep of M1a §5.4, §6.2 and §6.9 (`run_upkeep`): a new own prekey record goes to
+    /// every final contact in its session, as a new address key set does. Returns whether invites
+    /// changed (their tags and cached bundles are refreshed) and whether contacts were dropped.
+    fn upkeep(&mut self, now: u64, rng: &mut dyn CryptoRng) -> (bool, bool) {
+        let u = run_upkeep(&mut self.store, &self.account, &mut self.dev, now, rng);
+        if let Some((rec, to)) = &u.prekey {
+            for acc in to {
+                self.send_obj(acc, ctype::PREKEY, rec.clone(), now, rng);
+            }
+            trace(format_args!("upkeep: new prekey record sent to {} contacts", to.len()));
+        }
+        for acc in &u.dropped {
+            self.contacts.remove(acc);
+        }
+        if u.prekey.is_some() || u.invites_changed || !u.dropped.is_empty() {
+            self.dirty = true;
+        }
+        (u.invites_changed, !u.dropped.is_empty())
     }
 
     /// Sends this account's manifest, prekey record and address key set to `peer` (M1a §6.9).
@@ -3914,6 +3999,67 @@ mod standin_probe {
             }
         }
         assert!(!evs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod upkeep_tests {
+    use super::{run_upkeep, set_held_prekeys};
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey};
+    use hp_identity::account::{self, InviteOptions};
+    use hp_identity::Account;
+    use hp_platform::{InMemoryVault, NoAuth};
+    use hp_session::Device;
+    use hp_store::sql::params;
+    use hp_wire::InviteKind;
+
+    const DAY: u64 = 86_400_000;
+    const T0: u64 = 1_800_000_000_000;
+
+    /// The app runs the upkeep (Stand-in, issue #1): after 8 days the own prekey rotates and its
+    /// record goes to the final contacts only, the session layer keeps the previous prekey, the
+    /// single-use invite expires and the provisional contact goes with its sessions. A second run
+    /// does nothing.
+    #[test]
+    fn the_upkeep_rotates_the_prekey_expires_invites_and_drops_provisional_contacts() {
+        let dir = std::env::temp_dir().join(format!("hp-node-upkeep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rng = TestRng::seeded(9);
+        let mut vault = InMemoryVault::new(&mut rng);
+        let (mut store, acc) = Account::create(&dir, &mut vault, &mut NoAuth, &mut rng, T0, "A").unwrap();
+        let spk = account::own_spk_secret(&store, 1).unwrap().unwrap();
+        let mut dev = Device::new(acc.account_id, acc.device.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*acc.device.dik.expose_seed())), 1, spk);
+        set_held_prekeys(&store, &mut dev);
+        let (fin, prov) = ([0xB; 32], [0xC; 32]);
+        store.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'B', 'b', 0)", params![&fin[..]]).unwrap();
+        store
+            .conn()
+            .execute("INSERT INTO contact (account_id, display_name, name_skeleton, provisional, provisional_until_ms, added_ms) VALUES (?1, 'C', 'c', 1, ?2, 0)", params![&prov[..], (T0 + 7 * DAY) as i64])
+            .unwrap();
+        let (inv, _) = account::create_invite(&mut store, &acc, InviteKind::SingleUse, InviteOptions::default(), T0, &mut rng).unwrap();
+
+        let u = run_upkeep(&mut store, &acc, &mut dev, T0 + DAY, &mut rng);
+        assert!(u.prekey.is_none() && !u.invites_changed && u.dropped.is_empty(), "nothing is due after a day");
+
+        let now = T0 + 8 * DAY;
+        let u = run_upkeep(&mut store, &acc, &mut dev, now, &mut rng);
+        let (rec, to) = u.prekey.expect("the prekey rotated");
+        assert_eq!(hp_wire::PrekeyRecord::decode(&rec).unwrap().spk_id, 2);
+        assert_eq!(to, vec![fin], "the record goes to final contacts");
+        assert_eq!(dev.spk_public().0, 2, "the session layer uses the new prekey");
+        assert!(account::own_spk_secret(&store, 1).unwrap().is_some(), "the previous one is in its grace");
+        assert!(u.invites_changed);
+        let state: i64 = store.conn().query_row("SELECT state FROM invite WHERE invite_id = ?1", [inv], |r| r.get(0)).unwrap();
+        assert_eq!(state, 3, "the single-use invite expired");
+        assert_eq!(u.dropped, vec![prov]);
+        assert_eq!(account::contact_state(&store, &prov).unwrap(), None);
+        assert_eq!(account::contact_state(&store, &fin).unwrap(), Some(false));
+
+        let u = run_upkeep(&mut store, &acc, &mut dev, now + 60_000, &mut rng);
+        assert!(u.prekey.is_none() && !u.invites_changed && u.dropped.is_empty(), "a second run does nothing");
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

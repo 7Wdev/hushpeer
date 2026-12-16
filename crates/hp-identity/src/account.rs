@@ -445,8 +445,9 @@ fn reseal_bundle(store: &mut Store, account: &Account, invite_id: i64, rng: &mut
 }
 
 /// Periodic invite work (M1a §6.2, §6.7): expiry of single-use invites, rotation and grace of
-/// reusable invites' prekeys, deletion of old `invite_used` rows.
-pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+/// reusable invites' prekeys, deletion of old `invite_used` rows. True if an invite expired or a
+/// bundle was resealed: the driver refreshes its invite tags and cached bundles.
+pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
     let now_min = now_ms / 60_000;
     let expired = txn(store, |tx, _| {
         let n = tx.execute(
@@ -471,6 +472,7 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
         let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         it.collect::<core::result::Result<_, _>>()?
     };
+    let mut rotated = false;
     for (invite_id, pid, created) in reusable {
         if rotation_due(created as u64, secs(now_ms), REUSABLE_PREKEY_ROTATION.as_secs()).rotate {
             let new_id = pid + 1;
@@ -491,6 +493,7 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
                 Ok(())
             })?;
             reseal_bundle(store, account, invite_id, rng)?;
+            rotated = true;
         }
     }
     let graced = txn(store, |tx, _| {
@@ -500,7 +503,7 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
     if expired + graced > 0 {
         store.note_key_deletion();
     }
-    Ok(())
+    Ok(expired > 0 || rotated)
 }
 
 /// Revokes a reusable invite (M1a §6.8): prekeys, seed, bundle and stored requests deleted.
@@ -955,17 +958,21 @@ fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-/// Deletes provisional contacts past `INVITE_LIFETIME` (M1a §6.9).
-pub fn provisional_tick(store: &mut Store, now_ms: u64) -> Result<u32> {
+/// Deletes provisional contacts past `INVITE_LIFETIME` (M1a §6.9). Returns their accounts: the
+/// driver forgets their sessions too.
+pub fn provisional_tick(store: &mut Store, now_ms: u64) -> Result<Vec<[u8; 32]>> {
     let ids: Vec<Vec<u8>> = {
         let mut st = store.conn().prepare("SELECT account_id FROM contact WHERE provisional = 1 AND provisional_until_ms <= ?1")?;
         let it = st.query_map([now_ms as i64], |r| r.get(0))?;
         it.collect::<core::result::Result<_, _>>()?
     };
+    let mut out = Vec::with_capacity(ids.len());
     for id in &ids {
-        drop_contact(store, &arr(id, "account_id")?)?;
+        let id = arr(id, "account_id")?;
+        drop_contact(store, &id)?;
+        out.push(id);
     }
-    Ok(ids.len() as u32)
+    Ok(out)
 }
 
 /// Whether `account_id` is a contact, and whether provisional.
