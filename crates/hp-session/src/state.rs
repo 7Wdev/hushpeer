@@ -6,12 +6,12 @@
 
 use std::collections::BTreeMap;
 
-use hp_crypto::mlkem_incremental::{DecapsKey, EncapsState, CT1_LEN, ENCAPS_STATE_LEN, EK_VECTOR_LEN};
+use hp_crypto::mlkem_incremental::{DecapsKey, EncapsState, CT1_LEN, CT2_LEN, ENCAPS_STATE_LEN, EK_VECTOR_LEN};
 use hp_crypto::params::{HQC_CIPHERTEXT_LEN, HQC_PUBLIC_KEY_LEN};
 use hp_crypto::{SecretBytes, X25519Secret, XWingSecretKey};
 use hp_wire::Reader;
 
-use crate::braid::Braid;
+use crate::braid::{ct1_len, header_len, is_rekey, Braid};
 use crate::ec::{Dhs, Ec};
 use crate::error::SessionError;
 use crate::rs::{Decoder, Encoder};
@@ -104,8 +104,14 @@ fn enc(r: &mut Reader<'_>) -> Result<Encoder, SessionError> {
     let next = r.u16()?;
     Ok(Encoder::with_next(&m, next))
 }
-fn dec(r: &mut Reader<'_>) -> Result<Decoder, SessionError> {
+/// A stored decoder, whose message length must be `want`: it follows from the state and the
+/// epoch (the header and `ct1` are longer in a rekey epoch), so a stored value is checked, not
+/// trusted.
+fn dec(r: &mut Reader<'_>, want: usize) -> Result<Decoder, SessionError> {
     let l = usize::from(r.u16()?);
+    if l != want {
+        return Err(SessionError::Malformed);
+    }
     let n = r.u16()?;
     let mut d = Decoder::new(l);
     for _ in 0..n {
@@ -123,6 +129,12 @@ fn chain(r: &mut Reader<'_>) -> Result<Option<Chain>, SessionError> {
 }
 fn boxed<const N: usize>(r: &mut Reader<'_>) -> Result<Box<[u8; N]>, SessionError> {
     Ok(Box::new(*r.array::<N>()?))
+}
+/// A rekey field (`hqc_seed`, `ct_hqc`, `pk_hqc`) is present exactly in a rekey epoch. Without
+/// this check a stored state could carry HQC material in an ordinary epoch, and transition (5)
+/// would then derive that epoch's key with `KDF_OK_HQC` instead of failing.
+fn rekey_field<T>(epoch: u64, v: Option<T>) -> Result<Option<T>, SessionError> {
+    if v.is_some() == is_rekey(epoch) { Ok(v) } else { Err(SessionError::Malformed) }
 }
 fn dk(r: &mut Reader<'_>) -> Result<DecapsKey, SessionError> {
     Ok(DecapsKey::from_seed(SecretBytes::from_array(*r.array::<64>()?)))
@@ -343,27 +355,39 @@ pub fn decode(bytes: &[u8]) -> Result<Session, SessionError> {
             ek_vector: boxed::<EK_VECTOR_LEN>(&mut r)?,
             hek: *r.array::<32>()?,
             header_enc: enc(&mut r)?,
-            hqc_seed: opt(&mut r)?,
+            hqc_seed: rekey_field(be, opt(&mut r)?)?,
         },
-        2 => Braid::HeaderSent { epoch: be, dk: dk(&mut r)?, ct1_dec: dec(&mut r)?, ek_enc: enc(&mut r)?, hqc_seed: opt(&mut r)? },
+        2 => Braid::HeaderSent {
+            epoch: be,
+            dk: dk(&mut r)?,
+            ct1_dec: dec(&mut r, ct1_len(be))?,
+            ek_enc: enc(&mut r)?,
+            hqc_seed: rekey_field(be, opt(&mut r)?)?,
+        },
         3 => Braid::Ct1Received {
             epoch: be,
             dk: dk(&mut r)?,
             ct1: boxed::<CT1_LEN>(&mut r)?,
             ek_enc: enc(&mut r)?,
-            hqc_seed: opt(&mut r)?,
-            ct_hqc: optb::<HQC_CIPHERTEXT_LEN>(&mut r)?,
+            hqc_seed: rekey_field(be, opt(&mut r)?)?,
+            ct_hqc: rekey_field(be, optb::<HQC_CIPHERTEXT_LEN>(&mut r)?)?,
         },
         4 => Braid::EkSentCt1Received {
             epoch: be,
             dk: dk(&mut r)?,
             ct1: boxed::<CT1_LEN>(&mut r)?,
-            ct2_dec: dec(&mut r)?,
-            hqc_seed: opt(&mut r)?,
-            ct_hqc: optb::<HQC_CIPHERTEXT_LEN>(&mut r)?,
+            ct2_dec: dec(&mut r, CT2_LEN)?,
+            hqc_seed: rekey_field(be, opt(&mut r)?)?,
+            ct_hqc: rekey_field(be, optb::<HQC_CIPHERTEXT_LEN>(&mut r)?)?,
         },
-        5 => Braid::NoHeaderReceived { epoch: be, header_dec: dec(&mut r)? },
-        6 => Braid::HeaderReceived { epoch: be, ek_seed: *r.array::<32>()?, hek: *r.array::<32>()?, ek_dec: dec(&mut r)?, pk_hqc: optb::<HQC_PUBLIC_KEY_LEN>(&mut r)? },
+        5 => Braid::NoHeaderReceived { epoch: be, header_dec: dec(&mut r, header_len(be))? },
+        6 => Braid::HeaderReceived {
+            epoch: be,
+            ek_seed: *r.array::<32>()?,
+            hek: *r.array::<32>()?,
+            ek_dec: dec(&mut r, EK_VECTOR_LEN)?,
+            pk_hqc: rekey_field(be, optb::<HQC_PUBLIC_KEY_LEN>(&mut r)?)?,
+        },
         7 => Braid::Ct1Sampled {
             epoch: be,
             ek_seed: *r.array::<32>()?,
@@ -371,7 +395,7 @@ pub fn decode(bytes: &[u8]) -> Result<Session, SessionError> {
             encaps: es(&mut r)?,
             ct1: boxed::<CT1_LEN>(&mut r)?,
             ct1_enc: enc(&mut r)?,
-            ek_dec: dec(&mut r)?,
+            ek_dec: dec(&mut r, EK_VECTOR_LEN)?,
         },
         8 => Braid::EkReceivedCt1Sampled {
             epoch: be,
@@ -381,7 +405,7 @@ pub fn decode(bytes: &[u8]) -> Result<Session, SessionError> {
             ek_vector: boxed::<EK_VECTOR_LEN>(&mut r)?,
             ct1_enc: enc(&mut r)?,
         },
-        9 => Braid::Ct1Acknowledged { epoch: be, ek_seed: *r.array::<32>()?, hek: *r.array::<32>()?, encaps: es(&mut r)?, ct1: boxed::<CT1_LEN>(&mut r)?, ek_dec: dec(&mut r)? },
+        9 => Braid::Ct1Acknowledged { epoch: be, ek_seed: *r.array::<32>()?, hek: *r.array::<32>()?, encaps: es(&mut r)?, ct1: boxed::<CT1_LEN>(&mut r)?, ek_dec: dec(&mut r, EK_VECTOR_LEN)? },
         10 => Braid::Ct2Sampled { epoch: be, ct2_enc: enc(&mut r)? },
         _ => return Err(SessionError::Malformed),
     };

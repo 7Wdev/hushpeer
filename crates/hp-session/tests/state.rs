@@ -176,3 +176,73 @@ fn device_blob_golden_vector() {
     t.push(0);
     assert!(Device::load(&t, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).is_err(), "trailing byte");
 }
+
+/// A fresh session (Alice's, right after the setup), for the decode checks below.
+fn alice() -> Session {
+    let mut ra = Drbg::new(5, "A");
+    let a_dik = XWingSecretKey::from_seed(SecretBytes::from_array([1; 32]));
+    let bob = Bob(XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik.public_key());
+    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &bob.1.public_key(), dik_b: &bob.0.public_key(), psk: None, body: None };
+    setup::initiate(&[1; 32], &[1; 16], &a_dik, &to, None, 0, &mut ra, &mut hp_session::NoTrace).unwrap().0
+}
+
+/// The session with its Braid replaced by `b`, encoded and decoded again.
+fn with_braid(b: hp_session::braid::Braid) -> Result<Session, hp_session::SessionError> {
+    let mut s = alice();
+    s.spqr.braid = b;
+    state::decode(&state::encode(&s))
+}
+
+/// M4c, defence in depth: a stored decoder must have the length its state and epoch imply (the
+/// header and `ct1` are longer in a rekey epoch); any other length is refused on decode.
+#[test]
+fn a_stored_decoder_of_the_wrong_length_is_refused() {
+    use hp_crypto::mlkem_incremental::EK_VECTOR_LEN;
+    use hp_session::braid::{ct1_len, header_len, Braid};
+    use hp_session::rs::Decoder;
+    // the header decoder: 64 B in an ordinary epoch, 2 305 B in a rekey epoch
+    assert!(with_braid(Braid::NoHeaderReceived { epoch: 2, header_dec: Decoder::new(header_len(2)) }).is_ok());
+    assert!(with_braid(Braid::NoHeaderReceived { epoch: 30, header_dec: Decoder::new(header_len(30)) }).is_ok());
+    assert!(with_braid(Braid::NoHeaderReceived { epoch: 2, header_dec: Decoder::new(header_len(30)) }).is_err());
+    assert!(with_braid(Braid::NoHeaderReceived { epoch: 30, header_dec: Decoder::new(header_len(2)) }).is_err());
+    // the ek_vector decoder never changes length
+    let hr = |epoch: u64, len: usize| Braid::HeaderReceived {
+        epoch,
+        ek_seed: [4; 32],
+        hek: [5; 32],
+        ek_dec: Decoder::new(len),
+        pk_hqc: hp_session::braid::is_rekey(epoch).then(|| Box::new([0u8; hp_crypto::params::HQC_PUBLIC_KEY_LEN])),
+    };
+    assert!(with_braid(hr(2, EK_VECTOR_LEN)).is_ok());
+    assert!(with_braid(hr(2, EK_VECTOR_LEN + 1)).is_err());
+    assert!(with_braid(hr(2, ct1_len(2))).is_err());
+}
+
+/// M4c, defence in depth: a rekey field (here `pk_hqc`, and `hqc_seed`) is present exactly in a
+/// rekey epoch. HQC material in an ordinary epoch would otherwise make transition (5) derive that
+/// epoch's key with `KDF_OK_HQC`.
+#[test]
+fn a_rekey_field_outside_a_rekey_epoch_or_missing_in_one_is_refused() {
+    use hp_crypto::mlkem_incremental::EK_VECTOR_LEN;
+    use hp_session::braid::Braid;
+    use hp_session::rs::Decoder;
+    let pk = || Some(Box::new([0u8; hp_crypto::params::HQC_PUBLIC_KEY_LEN]));
+    let hr = |epoch: u64, pk_hqc| Braid::HeaderReceived { epoch, ek_seed: [4; 32], hek: [5; 32], ek_dec: Decoder::new(EK_VECTOR_LEN), pk_hqc };
+    assert!(with_braid(hr(30, pk())).is_ok());
+    assert!(with_braid(hr(29, None)).is_ok());
+    assert!(with_braid(hr(29, pk())).is_err(), "pk_hqc in an ordinary epoch");
+    assert!(with_braid(hr(30, None)).is_err(), "no pk_hqc in a rekey epoch");
+    // hqc_seed, on the keygen side
+    let mut s = alice();
+    let mut rng = Drbg::new(6, "A");
+    let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode().unwrap();
+    s.encrypt(&dm, 1, &mut rng, &mut hp_session::NoTrace).unwrap();
+    let Braid::KeysSampled { epoch, ek_vector, hek, header_enc, .. } = s.spqr.braid.snapshot() else { panic!("Alice samples her keys on the first send") };
+    assert_eq!(epoch, 1);
+    let dk = match &s.spqr.braid {
+        Braid::KeysSampled { dk, .. } => dk.snapshot(),
+        _ => unreachable!(),
+    };
+    s.spqr.braid = Braid::KeysSampled { epoch, dk, ek_vector, hek, header_enc, hqc_seed: Some(SecretBytes::from_array([7; 32])) };
+    assert!(state::decode(&state::encode(&s)).is_err(), "hqc_seed in an ordinary epoch");
+}
