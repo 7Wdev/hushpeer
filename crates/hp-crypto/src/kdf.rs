@@ -2,6 +2,7 @@
 
 use hkdf::Hkdf;
 use sha2::Sha256;
+use zeroize::Zeroize;
 
 use crate::labels::{self, external, Label};
 use crate::secret::SecretBytes;
@@ -32,7 +33,12 @@ pub fn derive_key<const N: usize>(label: &Label, material: &[u8]) -> SecretBytes
     let mut h = blake3::Hasher::new_derive_key(label.as_str());
     h.update(material);
     let mut out = SecretBytes::<N>::zero();
-    h.finalize_xof().fill(out.as_mut());
+    let mut xof = h.finalize_xof();
+    xof.fill(out.as_mut());
+    // the hasher's buffer holds the tail of `material`, and the reader the root chaining value:
+    // both are wiped (the blake3 `zeroize` feature; not used in the postage loop)
+    xof.zeroize();
+    h.zeroize();
     out
 }
 
@@ -54,9 +60,16 @@ pub fn hash(data: &[u8]) -> [u8; 32] {
 }
 
 /// BLAKE3 hash over input given in parts; `finish` equals [`hash`] over the parts joined. For
-/// long streams (the device-link state stream's `End` hash) without holding them whole.
+/// long streams (the device-link state stream's `End` hash) without holding them whole. The
+/// stream holds secrets, so the hasher's buffer and chaining values are wiped on drop.
 #[derive(Default)]
 pub struct StreamHash(blake3::Hasher);
+
+impl Drop for StreamHash {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl core::fmt::Debug for StreamHash {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
