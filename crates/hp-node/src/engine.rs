@@ -282,6 +282,11 @@ struct Live {
     /// address key sets are listened to per epoch), and the last rotation check.
     extra_epoch: u64,
     rotation_checked_ms: u64,
+    /// The own prekey and address key set whose notice to contacts is in `out` (reviewer, upkeep
+    /// B4): the commit that writes those rows clears their `rotation_unsent` marks, and until then
+    /// they are not queued a second time.
+    queued_spk: Option<u32>,
+    queued_aks: Option<u64>,
     /// M4 §6.3: inviters whose request is being rebuilt for a re-send.
     resending: BTreeSet<[u8; 32]>,
     /// M4 §6.3: first requests being built off the engine thread, by inviter (one at a time per
@@ -727,6 +732,8 @@ impl Engine {
             own_off_anchor: 0,
             extra_epoch: u64::MAX,
             rotation_checked_ms: 0,
+            queued_spk: None,
+            queued_aks: None,
             resending: BTreeSet::new(),
             pending_requests: BTreeMap::new(),
             request_jobs: Vec::new(),
@@ -1885,6 +1892,7 @@ impl Engine {
         let built = std::mem::take(&mut live.built_rows);
         let purged = std::mem::take(&mut live.purged);
         let carried = std::mem::take(&mut live.carried);
+        let (sent_spk, sent_aks) = (live.queued_spk.take(), live.queued_aks.take());
         let mut fx: Vec<Effect> = std::mem::take(&mut live.extra_fx);
         let own = live.account.account_id;
         let rr = live.read_receipts;
@@ -1939,6 +1947,8 @@ impl Engine {
                 }
             }
             fx.extend(view::expire(tx, now)?);
+            // the rotated keys' notices are in the outbox now: the upkeep stops sending them
+            account::clear_unsent(tx, sent_spk, sent_aks)?;
             let _ = own;
             Ok(())
         });
@@ -2419,10 +2429,53 @@ fn set_held_prekeys(store: &Store, dev: &mut Device) {
     dev.set_prekeys(current, ids.iter().skip(1).filter_map(|id| held(*id)).collect());
 }
 
+/// The final contacts (not provisional, not blocked): who gets a new own prekey record or address
+/// key set.
+fn final_contacts(store: &Store) -> Vec<[u8; 32]> {
+    store
+        .conn()
+        .prepare("SELECT account_id FROM contact WHERE provisional = 0 AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY account_id")
+        .and_then(|mut st| st.query_map([], |r| r.get::<_, Vec<u8>>(0)).map(|it| it.flatten().filter_map(|v| <[u8; 32]>::try_from(v.as_slice()).ok()).collect()))
+        .unwrap_or_default()
+}
+
+/// What one run of the address key set rotation did.
+struct KeySetUpkeep {
+    /// The new set, if a rotation ran now.
+    rotated: Option<AddressKeySet>,
+    /// The own set not yet sent (made now, or before a stop whose envelopes never reached the
+    /// outbox), and the final contacts it goes to.
+    unsent: Option<(AddressKeySet, Vec<[u8; 32]>)>,
+}
+
+/// M4 §6.4: a due address-key-set rotation (`rotation_tick`), and the set to send while its
+/// `rotation_unsent` mark is set (reviewer, upkeep B4). Without the mark a stop between the
+/// rotation and the commit of its envelopes would leave every contact on the old set, and after
+/// `AKS_OLD_LISTEN` unable to reach the account.
+fn run_rotation(store: &mut Store, account: &Account, now: u64, rng: &mut dyn CryptoRng) -> KeySetUpkeep {
+    let rotated = match account::rotation_tick(store, account, now, rng) {
+        Ok(r) => r.map(|r| r.aks),
+        Err(e) => {
+            trace(format_args!("rotation: {e:?}"));
+            None
+        }
+    };
+    let unsent = match account::unsent_aks(store, account) {
+        Ok(set) => set.map(|s| (s, final_contacts(store))),
+        Err(e) => {
+            trace(format_args!("rotation: unsent set: {e:?}"));
+            None
+        }
+    };
+    KeySetUpkeep { rotated, unsent }
+}
+
 /// What one run of the upkeep did.
 struct Upkeep {
-    /// A new own prekey record, and the final contacts it goes to.
+    /// A new own prekey record not yet sent, and the final contacts it goes to.
     prekey: Option<(Vec<u8>, Vec<[u8; 32]>)>,
+    /// That record's prekey id (its `rotation_unsent` mark).
+    prekey_id: Option<u32>,
     /// An invite expired or a bundle was resealed.
     invites_changed: bool,
     /// Provisional contacts past `INVITE_LIFETIME`, dropped with their sessions.
@@ -2434,20 +2487,20 @@ struct Upkeep {
 /// provisional contacts past their lifetime (§6.9). The session layer follows the store's
 /// prekeys, and a dropped contact's sessions go too, or the next commit would write them back.
 fn run_upkeep(store: &mut Store, account: &Account, dev: &mut Device, now: u64, rng: &mut dyn CryptoRng) -> Upkeep {
-    let mut u = Upkeep { prekey: None, invites_changed: false, dropped: Vec::new() };
+    let mut u = Upkeep { prekey: None, prekey_id: None, invites_changed: false, dropped: Vec::new() };
     match account::spk_tick(store, account, now, rng) {
-        Ok(rec) => {
-            set_held_prekeys(store, dev);
-            if let Some(rec) = rec {
-                let to: Vec<[u8; 32]> = store
-                    .conn()
-                    .prepare("SELECT account_id FROM contact WHERE provisional = 0 AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY account_id")
-                    .and_then(|mut st| st.query_map([], |r| r.get::<_, Vec<u8>>(0)).map(|it| it.flatten().filter_map(|v| <[u8; 32]>::try_from(v.as_slice()).ok()).collect()))
-                    .unwrap_or_default();
-                u.prekey = Some((rec, to));
-            }
-        }
+        Ok(_) => set_held_prekeys(store, dev),
         Err(e) => trace(format_args!("upkeep: prekey: {e:?}")),
+    }
+    // a record made now, or one made before a stop whose envelopes never reached the outbox
+    // (reviewer, upkeep B4): the rotation marked it, and the mark stays until that commit
+    match account::unsent_prekey(store) {
+        Ok(Some((id, rec))) => {
+            u.prekey = Some((rec, final_contacts(store)));
+            u.prekey_id = Some(id);
+        }
+        Ok(None) => {}
+        Err(e) => trace(format_args!("upkeep: unsent prekey: {e:?}")),
     }
     match account::invite_tick(store, account, now, rng) {
         Ok(changed) => u.invites_changed = changed,
@@ -3146,10 +3199,14 @@ impl Live {
     /// changed (their tags and cached bundles are refreshed) and whether contacts were dropped.
     fn upkeep(&mut self, now: u64, rng: &mut dyn CryptoRng) -> (bool, bool) {
         let u = run_upkeep(&mut self.store, &self.account, &mut self.dev, now, rng);
-        if let Some((rec, to)) = &u.prekey {
+        if let (Some((rec, to)), Some(id)) = (&u.prekey, u.prekey_id)
+            && self.queued_spk != Some(id)
+        {
             for acc in to {
                 self.send_obj(acc, ctype::PREKEY, rec.clone(), now, rng);
             }
+            // the commit of these rows clears the mark
+            self.queued_spk = Some(id);
             trace(format_args!("upkeep: new prekey record sent to {} contacts", to.len()));
         }
         for acc in &u.dropped {
@@ -3167,25 +3224,26 @@ impl Live {
     /// and the router listens on the new tags at once (the previous set's tags stay as extra tags
     /// until `AKS_OLD_LISTEN` has passed, `old_own_tags`). True if a rotation ran.
     fn rotate_keys(&mut self, now: u64, rng: &mut dyn CryptoRng) -> bool {
-        let rot = match account::rotation_tick(&mut self.store, &self.account, now, rng) {
-            Ok(Some(r)) => r,
-            Ok(None) => return false,
-            Err(e) => {
-                trace(format_args!("rotation: {e:?}"));
-                return false;
-            }
-        };
-        // `b` is wiped on drop; each send takes its own copy into the session, as before
-        if let Ok(b) = rot.aks.encode() {
-            for acc in &rot.notify {
+        let k = run_rotation(&mut self.store, &self.account, now, rng);
+        // a set made now, or one made before a stop and never sent (its mark is still set)
+        if let Some((set, to)) = &k.unsent
+            && self.queued_aks != Some(set.aks_version)
+            // `b` is wiped on drop; each send takes its own copy into the session, as before
+            && let Ok(b) = set.encode()
+        {
+            for acc in to {
                 self.send_obj(acc, ctype::ADDRESS_KEY_SET, b.to_vec(), now, rng);
             }
+            // the commit of these rows clears the mark
+            self.queued_aks = Some(set.aks_version);
+            self.dirty = true;
+            trace(format_args!("rotation: address key set v{} sent to {} contacts", set.aks_version, to.len()));
         }
-        let own = TagSource { tag_key: SecretBytes::from_array(*rot.aks.tag_key.expose_secret()), device_id: self.account.device.device_id };
+        let Some(aks) = k.rotated else { return false };
+        let own = TagSource { tag_key: SecretBytes::from_array(*aks.tag_key.expose_secret()), device_id: self.account.device.device_id };
         let outs = self.router.step(RIn::SetSources { own, duties: Vec::new() }, now, rng);
         self.handle_router(outs, now, rng);
         self.dirty = true;
-        trace(format_args!("rotation: address key set v{} sent to {} contacts", rot.aks.aks_version, rot.notify.len()));
         true
     }
 
@@ -4078,6 +4136,8 @@ mod upkeep_tests {
         assert_eq!(account::contact_state(&store, &prov).unwrap(), None);
         assert_eq!(account::contact_state(&store, &fin).unwrap(), Some(false));
 
+        // the commit that writes the record's outbox rows clears its mark (`commit_and_release`)
+        store.transaction(|tx, _| Ok(account::clear_unsent(tx, Some(2), None)?)).unwrap();
         let u = run_upkeep(&mut store, &acc, &mut dev, now + 60_000, &mut rng);
         assert!(u.prekey.is_none() && !u.invites_changed && u.dropped.is_empty(), "a second run does nothing");
         drop(store);
@@ -4180,5 +4240,100 @@ mod upkeep_tests {
         drop_queued(&mut out, &[0xB; 32], &[[1; 16]]);
         let left: Vec<(u8, Option<u8>)> = out.iter().map(|r| (r.to_account.unwrap()[0], r.to_device.map(|d| d[0]))).collect();
         assert_eq!(left, vec![(0xB, Some(2)), (0xC, Some(1)), (0xB, None)]);
+    }
+}
+
+#[cfg(test)]
+mod standin_probe2 {
+    use super::{run_upkeep, set_held_prekeys};
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey};
+    use hp_identity::{account, Account};
+    use hp_platform::{InMemoryVault, NoAuth};
+    use hp_session::Device;
+
+    const DAY: u64 = 86_400_000;
+    const T0: u64 = 1_800_000_000_000;
+
+    fn own(name: &str, rng: &mut TestRng) -> (hp_store::Store, Account, Device, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hp-node-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut vault = InMemoryVault::new(rng);
+        let (store, acc) = Account::create(&dir, &mut vault, &mut NoAuth, rng, T0, "A").unwrap();
+        let spk = account::own_spk_secret(&store, 1).unwrap().unwrap();
+        let mut dev = Device::new(acc.account_id, acc.device.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*acc.device.dik.expose_seed())), 1, spk);
+        set_held_prekeys(&store, &mut dev);
+        (store, acc, dev, dir)
+    }
+
+    /// The app stops between the rotation (committed) and the commit of what it sends: after the
+    /// restart the new record must still go out.
+    #[test]
+    fn w2_a_new_record_goes_out_after_a_crash() {
+        let mut rng = TestRng::seeded(29);
+        let (mut store, acc, mut dev, dir) = own("w2", &mut rng);
+        let now = T0 + 8 * DAY;
+        assert!(run_upkeep(&mut store, &acc, &mut dev, now, &mut rng).prekey.is_some());
+        // killed here: the envelopes were only in memory. The next start runs the upkeep again
+        assert!(run_upkeep(&mut store, &acc, &mut dev, now + 60_000, &mut rng).prekey.is_some(), "no contact ever gets this record");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same stop after an address key set rotation (reviewer, upkeep B4): after the restart
+    /// the new set still goes to every final contact, which would otherwise keep the old set and
+    /// lose the account after `AKS_OLD_LISTEN`. Once the commit of its rows clears the mark, it
+    /// is not sent again.
+    #[test]
+    fn w2_a_new_address_key_set_goes_out_after_a_crash() {
+        use super::{run_rotation, BLOCK_SOURCE_CONTACT};
+        use hp_store::sql::params;
+        let mut rng = TestRng::seeded(31);
+        let (mut store, acc, _dev, dir) = own("w2-aks", &mut rng);
+        let fin = [0xB; 32];
+        store.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'B', 'b', 0)", params![&fin[..]]).unwrap();
+        assert!(run_rotation(&mut store, &acc, T0, &mut rng).unsent.is_none(), "nothing to send before a rotation");
+        // a block asks for a rotation, which runs at once
+        account::block(&mut store, &[0xD; 32], BLOCK_SOURCE_CONTACT, T0 + DAY).unwrap();
+        let k = run_rotation(&mut store, &acc, T0 + DAY, &mut rng);
+        let v = k.rotated.expect("the rotation runs").aks_version;
+        assert_eq!(k.unsent.map(|(s, to)| (s.aks_version, to)), Some((v, vec![fin])));
+        // killed here: the envelopes were only in memory. The next start checks the rotation again
+        let k = run_rotation(&mut store, &acc, T0 + DAY + 60_000, &mut rng);
+        assert!(k.rotated.is_none());
+        assert_eq!(k.unsent.map(|(s, to)| (s.aks_version, to)), Some((v, vec![fin])), "no contact ever gets this set");
+        // the commit that writes its outbox rows clears the mark
+        store.transaction(|tx, _| Ok(account::clear_unsent(tx, None, Some(v))?)).unwrap();
+        assert!(run_rotation(&mut store, &acc, T0 + DAY + 120_000, &mut rng).unsent.is_none(), "sent once");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mark never sends a stale record: after a second rotation before the first one's commit,
+    /// only the newer record goes, and the late clear of the older mark leaves the newer one set.
+    /// A mark naming a set that is no longer the own one (a revocation or a restore replaced it)
+    /// sends nothing and is cleared.
+    #[test]
+    fn an_unsent_mark_never_sends_a_superseded_key() {
+        let mut rng = TestRng::seeded(37);
+        let (mut store, acc, mut dev, dir) = own("w2-stale", &mut rng);
+        assert!(run_upkeep(&mut store, &acc, &mut dev, T0 + 8 * DAY, &mut rng).prekey_id == Some(2));
+        let u = run_upkeep(&mut store, &acc, &mut dev, T0 + 16 * DAY, &mut rng);
+        assert_eq!(u.prekey_id, Some(3));
+        assert_eq!(hp_wire::PrekeyRecord::decode(&u.prekey.unwrap().0).unwrap().spk_id, 3);
+        store.transaction(|tx, _| Ok(account::clear_unsent(tx, Some(2), None)?)).unwrap();
+        assert_eq!(run_upkeep(&mut store, &acc, &mut dev, T0 + 16 * DAY + 60_000, &mut rng).prekey_id, Some(3), "prekey 3 is still unsent");
+        // a mark for an older prekey (not made by a rotation now, but never sent either way)
+        store.conn().execute("UPDATE rotation_unsent SET spk_id = 2", []).unwrap();
+        assert!(run_upkeep(&mut store, &acc, &mut dev, T0 + 16 * DAY + 120_000, &mut rng).prekey.is_none());
+        let left: Option<i64> = store.conn().query_row("SELECT spk_id FROM rotation_unsent", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, None, "the stale mark is cleared");
+        let cur = account::own_aks(&store, &acc).unwrap().aks_version;
+        store.conn().execute("UPDATE rotation_unsent SET aks_version = ?1", [cur as i64 + 1]).unwrap();
+        assert!(account::unsent_aks(&mut store, &acc).unwrap().is_none());
+        let left: Option<i64> = store.conn().query_row("SELECT aks_version FROM rotation_unsent", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, None, "the stale mark is cleared");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
