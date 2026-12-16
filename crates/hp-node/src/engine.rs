@@ -469,9 +469,10 @@ enum IdOp {
     Bundle(Vec<u8>),
     PeerAck([u8; 32]),
     /// A control payload; wiped on drop, because the M5a sync and mailbox types carry keys. The
-    /// last field is the sender device, set only when the content came directly from the
-    /// session's peer device (step 6a: an address key set that waits on a newer manifest needs a
-    /// sender it can be dropped by; a re-sent object names a device by claim only).
+    /// last field is the sender device, set only when the content came from the session's own
+    /// peer device, inline or by a pointer (step 6a, A1: an address key set that waits on a
+    /// newer manifest needs a sender it can be dropped by; a re-sent object names a device by
+    /// claim only).
     Control([u8; 32], u8, zeroize::Zeroizing<Vec<u8>>, Option<[u8; 16]>),
     /// M4 §6.3: a first request built off the engine thread (`EngineInput::FirstRequestBuilt`).
     RequestBuilt([u8; 32], u64, Option<Vec<u8>>),
@@ -2588,6 +2589,15 @@ fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutR
 /// to set up new sessions with it. It is taken as an own device's record (`peer` = own account),
 /// checked against the own manifest by `apply_prekey`. Nothing else in a copy is identity work
 /// here: the contact's manifest and address key set are the contact's, not ours.
+/// A contact's object of type `MANIFEST` or above as an identity op. Its sending device is named
+/// only when the content came from the session's own peer device (`from_peer`): inline, or by a
+/// pointer that itself arrived without `orig_device` (step 6a, A1: a contact's address key set is
+/// larger than one ratchet body, so it always comes by a pointer and is never `direct`). A
+/// re-sent object names a device by claim only, and gets none.
+fn control_op(conv: [u8; 32], obj: &ContentObject, sender_dev: Option<[u8; 16]>, from_peer: bool) -> IdOp {
+    IdOp::Control(conv, obj.ctype, zeroize::Zeroizing::new(obj.payload.clone()), if from_peer { sender_dev } else { None })
+}
+
 fn own_copy_op(own: &[u8; 32], sender: &[u8; 32], obj: &ContentObject) -> Option<IdOp> {
     (sender == own && obj.ctype == ctype::PREKEY).then(|| IdOp::Control(*own, ctype::PREKEY, zeroize::Zeroizing::new(obj.payload.clone()), None))
 }
@@ -3167,7 +3177,7 @@ impl Live {
         let own = self.account.account_id;
         for e in evs {
             match e {
-                SEv::Msg { conv, id, content, direct } => {
+                SEv::Msg { conv, id, content, direct, from_peer } => {
                     let Ok(obj) = ContentObject::decode(&content) else { continue };
                     let sender = self.dev.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|n| n.sender_account).unwrap_or(conv);
                     let sender_dev = self.dev.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|n| n.sender_device);
@@ -3194,8 +3204,7 @@ impl Live {
                         continue;
                     }
                     if obj.ctype >= ctype::MANIFEST {
-                        let from = if direct { sender_dev } else { None };
-                        self.identity.push(IdOp::Control(conv, obj.ctype, zeroize::Zeroizing::new(obj.payload.clone()), from));
+                        self.identity.push(control_op(conv, &obj, sender_dev, from_peer));
                         continue;
                     }
                     if view::is_shown(obj.ctype) {
@@ -3589,11 +3598,11 @@ impl Live {
                                 b.and_then(|b| hp_wire::InviteBundle::decode(&b).ok()).map(|ib| String::from_utf8_lossy(&ib.name).into_owned()).unwrap_or_else(|| "contact".into())
                             });
                             // step 6a: a set naming a newer manifest than the one held waits, and
-                            // only with a direct sender; without one it is dropped, and the join
-                            // is not done by it
+                            // only with a known sender (the session's peer device, A1); without
+                            // one it is dropped, and the join is not done by it
                             let r = account::accept_contact_aks(&mut self.store, &peer, &name, &aks, from, now, rng);
                             if matches!(r, Ok(account::AksOutcome::Dropped)) {
-                                trace(format_args!("address key set dropped: it waits on a newer manifest and came indirectly"));
+                                trace(format_args!("address key set dropped: it waits on a newer manifest and its sender is not known"));
                                 return true;
                             }
                             let _ = self.store.transaction(|tx, _| {
@@ -4681,5 +4690,143 @@ mod own_delivery_tests {
         drop((store_e, store_n));
         let _ = std::fs::remove_dir_all(&dir_e);
         let _ = std::fs::remove_dir_all(&dir_n);
+    }
+}
+
+#[cfg(test)]
+mod aks_sender_tests {
+    use super::{control_op, IdOp};
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_identity::account::{self, AksOutcome};
+    use hp_identity::aks;
+    use hp_identity::Account;
+    use hp_platform::{InMemoryVault, NoAuth};
+    use hp_session::{Device, Event as SEv, Known, NoTrace};
+    use hp_store::sql::params;
+    use hp_store::Store;
+    use hp_wire::consts::ADDRESS_KEY_SET_LEN;
+    use hp_wire::manifest::{DeviceEntry, Manifest};
+    use hp_wire::session::{ctype, ContentObject, DeviceMessage, DmBody, Envelope};
+    use hp_wire::AddressKeySet;
+
+    const T0: u64 = 1_800_000_000_000;
+    const B: [u8; 32] = [0xB; 32];
+    const B1: [u8; 16] = [3; 16];
+
+    fn dev(i: u8, account: [u8; 32]) -> Device {
+        Device::new(account, [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i + 1; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([i + 2; 32])))
+    }
+
+    fn known(d: &Device) -> Known {
+        let (spk_id, spk_pub) = d.spk_public();
+        Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("hp-node-aks-sender-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// Contact A's store, holding B's manifest version 1 (device B1) and no set of B's yet; A's
+    /// device `a1` and B's device `b1` with a session from B1 to A1.
+    fn setup(name: &str, rng: &mut TestRng) -> (std::path::PathBuf, Store, Device, Device) {
+        let dir = tmp(name);
+        let mut vault = InMemoryVault::new(rng);
+        let (store, acc) = Account::create(&dir, &mut vault, &mut NoAuth, rng, T0, "A").unwrap();
+        let devices = vec![DeviceEntry { device_id: B1, dsk_pub: Box::new([0; hp_wire::consts::HYBRID_PUBLIC_KEY_LEN]), dik_pub: Box::new([0; hp_wire::consts::XWING_PUBLIC_KEY_LEN]), added_at: 1 }];
+        let m = Manifest { account_id: B, aik_pub: Box::new([0; hp_wire::consts::AIK_PUBLIC_KEY_LEN]), version: 1, devices, revoked: vec![], sig_aik: Box::new([0; hp_wire::consts::AIK_SIGNATURE_LEN]) }.encode().unwrap();
+        store.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'B', 'b', 0)", params![&B[..]]).unwrap();
+        store.conn().execute("INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, 1, ?2, ?3, 0)", params![&B[..], &m, &[0u8; 32][..]]).unwrap();
+        let (mut a1, mut b1) = (dev(1, acc.account_id), dev(3, B));
+        a1.known = vec![known(&b1)];
+        b1.known = vec![known(&a1)];
+        let mut tag = 0;
+        for ev in b1.setup(&known(&a1), None, T0, rng).unwrap() {
+            if let SEv::Emit { envelope, .. } = ev {
+                tag += 1;
+                a1.deliver(tag, &envelope, T0, rng);
+            }
+        }
+        (dir, store, a1, b1)
+    }
+
+    /// B's set naming manifest version 2, which A does not hold yet: it waits, and only with a
+    /// known sending device.
+    fn waiting_set(rng: &mut TestRng) -> (ContentObject, AddressKeySet) {
+        let set = aks::generate(7, 2, 1, true, 0, rng).set;
+        let payload = set.encode().unwrap();
+        assert_eq!(payload.len(), ADDRESS_KEY_SET_LEN);
+        (ContentObject { ctype: ctype::ADDRESS_KEY_SET, sent_ms: T0, parents: vec![], payload: payload.to_vec() }, set)
+    }
+
+    /// What A's engine does with B's events: the identity op of each address key set, taken.
+    fn apply(store: &mut Store, a1: &Device, evs: Vec<SEv>, rng: &mut TestRng) -> Vec<(AksOutcome, Option<[u8; 16]>)> {
+        let mut out = Vec::new();
+        for ev in evs {
+            let SEv::Msg { conv, id, content, from_peer, .. } = ev else { continue };
+            let obj = ContentObject::decode(&content).unwrap();
+            let sender_dev = a1.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|n| n.sender_device);
+            let IdOp::Control(peer, ctype::ADDRESS_KEY_SET, bytes, from) = control_op(conv, &obj, sender_dev, from_peer) else { continue };
+            let set = AddressKeySet::decode(&bytes).unwrap();
+            out.push((account::accept_contact_aks(store, &peer, "B", &set, from, T0, rng).unwrap(), from));
+        }
+        out
+    }
+
+    fn stored_from(store: &Store) -> Vec<Option<Vec<u8>>> {
+        let mut st = store.conn().prepare("SELECT from_device FROM address_key_set WHERE account_id = ?1").unwrap();
+        st.query_map(params![&B[..]], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+    }
+
+    /// Stand-in's A1 (7778249499): a 318 B set is larger than one ratchet body, so it always comes
+    /// as a pointer and a chunk, and pointer content was never `direct`. Sent normally from B1, the
+    /// contact's set that waits on a newer manifest was dropped; it is taken, with B1 recorded.
+    #[test]
+    fn a_set_sent_normally_by_pointer_is_taken_with_its_sender() {
+        let mut rng = TestRng::seeded(61);
+        let (dir, mut store, mut a1, mut b1) = setup("normal", &mut rng);
+        let (obj, _) = waiting_set(&mut rng);
+        let sent = b1.send_content(&a1.account, &obj, T0, &mut rng).unwrap();
+        assert!(sent.iter().any(|e| matches!(e, SEv::Emit { to: None, .. })), "the set goes as a pointer and chunks");
+        let mut got = Vec::new();
+        for (i, e) in sent.iter().enumerate() {
+            if let SEv::Emit { envelope, .. } = e {
+                got.extend(a1.deliver(100 + i as u64, envelope, T0, &mut rng));
+            }
+        }
+        assert_eq!(apply(&mut store, &a1, got, &mut rng), vec![(AksOutcome::Waiting, Some(B1))]);
+        assert_eq!(stored_from(&store), vec![Some(B1.to_vec())]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same set relayed under `orig_device` (a C6 re-send names its device by claim only): no
+    /// sender, so the set that would wait is dropped.
+    #[test]
+    fn a_set_relayed_with_orig_device_gets_no_sender() {
+        let mut rng = TestRng::seeded(62);
+        let (dir, mut store, mut a1, mut b1) = setup("relayed", &mut rng);
+        let (obj, _) = waiting_set(&mut rng);
+        let bytes = obj.encode().unwrap();
+        // the chunks and the content key of a normal send; the pointer is sent again by hand
+        let sent = b1.send_content(&a1.account, &obj, T0, &mut rng).unwrap();
+        let ck = sent.iter().find_map(|e| if let SEv::Key(k, v) = e { (k == "ck").then(|| <[u8; 32]>::try_from(v.as_slice()).unwrap()) } else { None }).unwrap();
+        let chunks: Vec<_> = sent.iter().filter_map(|e| if let SEv::Emit { envelope, to: None } = e { Some(*envelope) } else { None }).collect();
+        assert!(chunks.iter().all(|c| matches!(Envelope::decode(c), Ok(Envelope::Chunk(_)))));
+        let count = chunks.len() as u16;
+        let body = DmBody::Pointer { ck: hp_wire::SecretKey32::from_bytes(ck), content_hash: hp_crypto::hash(&bytes), content_len: bytes.len() as u32, count };
+        let dm = DeviceMessage { conv_peer: None, orig_device: Some([0x77; 16]), body }.encode().unwrap();
+        let i = b1.sessions.iter().position(|s| s.peer_device == a1.device_id).unwrap();
+        let env = b1.sessions[i].encrypt(&dm, T0, &mut rng, &mut NoTrace).unwrap();
+        let mut got = Vec::new();
+        for (k, c) in chunks.iter().chain([&env]).enumerate() {
+            got.extend(a1.deliver(200 + k as u64, c, T0, &mut rng));
+        }
+        assert_eq!(apply(&mut store, &a1, got, &mut rng), vec![(AksOutcome::Dropped, None)]);
+        assert!(stored_from(&store).is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

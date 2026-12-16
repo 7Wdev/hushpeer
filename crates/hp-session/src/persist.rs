@@ -184,6 +184,8 @@ impl Device {
                 sender_account: *r.array::<32>()?,
                 sender_device: *r.array::<16>()?,
                 conv: *r.array::<32>()?,
+                // the M1 blob does not carry it: such a pointer counts as not from the peer
+                from_peer: false,
             };
             d.pointers.insert(cid, p);
         }
@@ -232,9 +234,10 @@ pub(crate) mod item {
         v
     }
 
-    /// Secret: holds the content key.
+    /// Secret: holds the content key. Ends with `u8(from_peer)` (step 6a, A1); a row written
+    /// before has no such byte and reads as not from the peer.
     pub fn pointer(p: &PendingPointer) -> zeroize::Zeroizing<Vec<u8>> {
-        let mut v = zeroize::Zeroizing::new(Vec::with_capacity(32 + 32 + 4 + 2 + 32 + 16 + 32));
+        let mut v = zeroize::Zeroizing::new(Vec::with_capacity(POINTER_LEN_V1 + 1));
         v.extend_from_slice(p.ck.expose_secret());
         v.extend_from_slice(&p.content_hash);
         v.extend_from_slice(&p.content_len.to_be_bytes());
@@ -242,12 +245,16 @@ pub(crate) mod item {
         v.extend_from_slice(&p.sender_account);
         v.extend_from_slice(&p.sender_device);
         v.extend_from_slice(&p.conv);
+        v.push(u8::from(p.from_peer));
         v
     }
 
+    /// The length of a pointer row written before step 6a, without `from_peer`.
+    const POINTER_LEN_V1: usize = 32 + 32 + 4 + 2 + 32 + 16 + 32;
+
     pub fn pointer_from(bytes: &[u8]) -> Result<PendingPointer, SessionError> {
         let mut r = Reader::new(bytes);
-        let p = PendingPointer {
+        let mut p = PendingPointer {
             ck: SecretBytes::from_array(*r.array::<32>()?),
             content_hash: *r.array::<32>()?,
             content_len: r.u32()?,
@@ -255,7 +262,15 @@ pub(crate) mod item {
             sender_account: *r.array::<32>()?,
             sender_device: *r.array::<16>()?,
             conv: *r.array::<32>()?,
+            from_peer: false,
         };
+        if bytes.len() > POINTER_LEN_V1 {
+            p.from_peer = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(SessionError::Malformed),
+            };
+        }
         r.finish()?;
         Ok(p)
     }
@@ -319,5 +334,34 @@ impl Device {
         d.dropped_blocked = r.u64()?;
         r.finish()?;
         Ok(d)
+    }
+}
+
+#[cfg(all(test, feature = "store"))]
+mod tests {
+    use super::item::{pointer, pointer_from};
+    use crate::device::PendingPointer;
+    use hp_crypto::SecretBytes;
+
+    fn p(from_peer: bool) -> PendingPointer {
+        PendingPointer { ck: SecretBytes::from_array([1; 32]), content_hash: [2; 32], content_len: 318, count: 1, sender_account: [3; 32], sender_device: [4; 16], conv: [5; 32], from_peer }
+    }
+
+    /// Step 6a (A1): a pending pointer row keeps whether the pointer came from the session's own
+    /// peer device; a row written before has no such byte and reads as not from the peer.
+    #[test]
+    fn a_pointer_row_keeps_from_peer() {
+        for f in [true, false] {
+            let enc = pointer(&p(f));
+            let back = pointer_from(&enc).unwrap();
+            assert_eq!((back.from_peer, back.sender_device, back.content_len), (f, [4; 16], 318));
+        }
+        let enc = pointer(&p(true));
+        assert!(!pointer_from(&enc[..enc.len() - 1]).unwrap().from_peer, "a row from before step 6a");
+        let mut bad = enc.to_vec();
+        *bad.last_mut().unwrap() = 2;
+        assert!(pointer_from(&bad).is_err());
+        bad.push(1);
+        assert!(pointer_from(&bad).is_err(), "trailing bytes");
     }
 }

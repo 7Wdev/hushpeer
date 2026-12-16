@@ -52,7 +52,13 @@ pub enum Event {
     /// `direct`: the content came inline from the session's own peer device. False for a C6
     /// re-send (whose `orig_device` is only a claim of the same account) and for content
     /// reassembled from a pointer. M4 §15.34: a link binding counts only when direct.
-    Msg { conv: [u8; 32], id: [u8; 8], content: Vec<u8>, direct: bool },
+    ///
+    /// `from_peer`: the content came from the session's own peer device, inline or by a pointer
+    /// that itself arrived without `orig_device` (the pointer carries the content's hash, so the
+    /// reassembled content is the peer's as surely as inline content). False for a C6 re-send.
+    /// M5a step 6a (A1): what names a contact's address key set's sending device, which is
+    /// larger than one ratchet body and so always comes by a pointer.
+    Msg { conv: [u8; 32], id: [u8; 8], content: Vec<u8>, direct: bool, from_peer: bool },
     NoSession { to: To },
     /// Routing ack secret of a ratchet envelope (M2 spec §4.2). `tag = None`: the envelope of the
     /// preceding `Emit` (sender); `Some(t)`: the envelope delivered with tag `t` (recipient). Not a
@@ -133,6 +139,9 @@ pub(crate) struct PendingPointer {
     pub(crate) sender_account: [u8; 32],
     pub(crate) sender_device: [u8; 16],
     pub(crate) conv: [u8; 32],
+    /// The pointer itself arrived without `orig_device`, from the session's own peer device
+    /// (`Event::Msg::from_peer`; step 6a, A1).
+    pub(crate) from_peer: bool,
 }
 
 pub struct Device {
@@ -579,7 +588,7 @@ impl Device {
                 self.changed.insert(*to_account);
                 self.rows.push(RowChange::Message { conv: *to_account, id, node });
             }
-            ev.push(Event::Msg { conv: *to_account, id, content: bytes.to_vec(), direct: true });
+            ev.push(Event::Msg { conv: *to_account, id, content: bytes.to_vec(), direct: true, from_peer: true });
         }
         // recipients: the peer account's devices, then own other devices (not for a mailbox
         // object, which own devices learn by `SYNC`), by (account, device)
@@ -674,7 +683,7 @@ impl Device {
             self.changed.insert(to_account);
             self.rows.push(RowChange::Message { conv: to_account, id, node });
         }
-        ev.push(Event::Msg { conv: to_account, id, content: bytes, direct: true });
+        ev.push(Event::Msg { conv: to_account, id, content: bytes, direct: true, from_peer: true });
         let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
         ev.push(Event::Emit { envelope: env, to: Some(To { account: to_account, device: dev }) });
         ev.push(Event::Ack { tag: None, ack });
@@ -952,15 +961,16 @@ impl Device {
             Some(d) => (d, *acc), // C6: re-sent messages keep the original sender of the same account
             None => (*dev, *acc),
         };
-        // M4 §15.34: from the session's own peer device, not a re-send claiming another device
-        let direct = m.orig_device.is_none();
+        // M4 §15.34: from the session's own peer device, not a re-send claiming another device;
+        // inline content is then `direct` too, a pointer's content only `from_peer` (step 6a, A1)
+        let from_peer = m.orig_device.is_none();
         match m.body {
-            DmBody::Inline(c) => self.deliver_content(conv, sender_account, sender_device, c, direct, ev),
-            DmBody::Setup(Some(c)) => self.deliver_content(conv, sender_account, sender_device, zeroize::Zeroizing::new(c), direct, ev),
+            DmBody::Inline(c) => self.deliver_content(conv, sender_account, sender_device, c, from_peer, from_peer, ev),
+            DmBody::Setup(Some(c)) => self.deliver_content(conv, sender_account, sender_device, zeroize::Zeroizing::new(c), from_peer, from_peer, ev),
             DmBody::Pointer { ck, content_hash, content_len, count } => {
                 let k = SecretBytes::from_array(*ck.expose_secret());
                 let cid = *derive_key::<16>(&SESSION_CONTENT_ID, k.expose_secret()).expose_secret();
-                self.pointers.insert(cid, PendingPointer { ck: k, content_hash, content_len, count, sender_account, sender_device, conv });
+                self.pointers.insert(cid, PendingPointer { ck: k, content_hash, content_len, count, sender_account, sender_device, conv, from_peer });
                 self.try_content(cid, ev);
             }
             DmBody::Ack | DmBody::Setup(None) | DmBody::Ephemeral(_) => {}
@@ -992,12 +1002,13 @@ impl Device {
         if hash(&obj) != p.content_hash {
             return;
         }
-        // pointer content is never `direct` (a link binding is small and always inline)
-        self.deliver_content(p.conv, p.sender_account, p.sender_device, zeroize::Zeroizing::new(obj), false, ev);
+        // pointer content is never `direct` (a link binding is small and always inline), but it
+        // is `from_peer` when the pointer was (step 6a, A1)
+        self.deliver_content(p.conv, p.sender_account, p.sender_device, zeroize::Zeroizing::new(obj), false, p.from_peer, ev);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: zeroize::Zeroizing<Vec<u8>>, direct: bool, ev: &mut Vec<Event>) {
+    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: zeroize::Zeroizing<Vec<u8>>, direct: bool, from_peer: bool, ev: &mut Vec<Event>) {
         let Ok(mut obj) = ContentObject::decode(&c) else { return };
         // ephemeral types never enter the graph (M3 §6.2)
         if obj.ctype == ctype::TYPING {
@@ -1025,7 +1036,7 @@ impl Device {
         if g.add(id, node.clone()) {
             self.rows.push(RowChange::Message { conv, id, node });
             self.changed.insert(conv);
-            ev.push(Event::Msg { conv, id, content: c, direct });
+            ev.push(Event::Msg { conv, id, content: c, direct, from_peer });
         }
     }
 }
