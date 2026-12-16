@@ -16,7 +16,7 @@ fn keys(seed: u8) -> RecoveryKeys {
 }
 
 fn backup(contacts: usize, rng: &mut TestRng) -> AccountBackupV2 {
-    let aks = hp_identity::aks::generate(1, 1, true, 3, rng);
+    let aks = hp_identity::aks::generate(1, 1, 1, true, 3, rng);
     let contacts = (0..contacts)
         .map(|i| BackupContact {
             account_id: {
@@ -27,7 +27,7 @@ fn backup(contacts: usize, rng: &mut TestRng) -> AccountBackupV2 {
             name: UserText(b"Contact name".to_vec()),
             nickname: UserText(vec![]),
             verified: i % 2 == 0,
-            aks: hp_identity::aks::generate(1, 1, true, 3, rng).set,
+            aks: hp_identity::aks::generate(1, 1, 1, true, 3, rng).set,
             device_ids: vec![[1; 16], [2; 16]],
             reintro_secret: Some(hp_wire::SecretKey32::from_bytes([9; 32])),
         })
