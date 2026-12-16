@@ -2589,7 +2589,7 @@ fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutR
 /// checked against the own manifest by `apply_prekey`. Nothing else in a copy is identity work
 /// here: the contact's manifest and address key set are the contact's, not ours.
 fn own_copy_op(own: &[u8; 32], sender: &[u8; 32], obj: &ContentObject) -> Option<IdOp> {
-    (sender == own && obj.ctype == ctype::PREKEY).then(|| IdOp::Control(*own, ctype::PREKEY, zeroize::Zeroizing::new(obj.payload.clone())))
+    (sender == own && obj.ctype == ctype::PREKEY).then(|| IdOp::Control(*own, ctype::PREKEY, zeroize::Zeroizing::new(obj.payload.clone()), None))
 }
 
 /// A prekey record from `peer`'s fan-out (M1a §5.4), checked against `peer`'s stored manifest: a
@@ -4663,7 +4663,7 @@ mod own_delivery_tests {
             assert_eq!(conv, B, "the copy is in B's conversation");
             let sender = dev_n.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|x| x.sender_account).unwrap();
             let obj = ContentObject::decode(&content).unwrap();
-            if let Some(IdOp::Control(peer, ctype::PREKEY, bytes)) = own_copy_op(&own, &sender, &obj) {
+            if let Some(IdOp::Control(peer, ctype::PREKEY, bytes, _)) = own_copy_op(&own, &sender, &obj) {
                 apply_prekey(&mut store_n, &n, &peer, &bytes, now);
                 applied += 1;
             }
