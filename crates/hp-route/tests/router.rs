@@ -1669,3 +1669,27 @@ fn a_new_own_message_never_goes_ahead_of_an_older_bundle_to_the_same_tag() {
     assert!(after <= 1_500, "after: {after} ms");
     let _ = late_message_wait(false, true);
 }
+
+/// M5a §3.2 (Stand-in's review of step 5, finding 2): own bundles for a device its account
+/// dropped are removed and never offered; a relay copy with the same id is not touched.
+#[test]
+fn dropped_own_bundles_are_never_offered() {
+    let mut rng = TestRng::seeded(41);
+    let mut a = node(1, vec![]);
+    let mut b = node(2, vec![]);
+    let x = bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 41, 8, 2, T0);
+    let keep = bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 42, 8, 2, T0);
+    let (id, kid) = (*x.bundle_id(), *keep.bundle_id());
+    let relay = bundle([rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 43, 8, 2, T0);
+    let rid = *relay.bundle_id();
+    a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    a.step(Input::Own { bundle: keep, ack_secret: None }, T0, &mut rng);
+    a.step(Input::OracleBundle { bundle: relay }, T0, &mut rng);
+    let out = a.step(Input::DropOwn(vec![id, rid]), T0, &mut rng);
+    assert!(out.iter().any(|o| matches!(o, Output::Event(RouteEvent::Purged { bundle_id }) if *bundle_id == id)));
+    assert!(!a.holds(&id), "the dropped own bundle is gone");
+    assert!(a.holds(&rid), "a relay copy is not an own bundle");
+    let s = contact(&mut [&mut a, &mut b], 1, T0, &mut rng, &|_, _| None);
+    assert!(s.transfers.iter().all(|t| t.1 != id), "never offered");
+    assert!(s.transfers.iter().any(|t| t.1 == kid), "the other own bundle still goes");
+}
