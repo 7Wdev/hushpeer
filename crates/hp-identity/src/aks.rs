@@ -39,6 +39,14 @@ pub fn check_own(own: &OwnAddressKeySet) -> bool {
     bool::from(beacon_pub(&own.beacon_seed).ct_eq(&own.set.beacon_pub))
 }
 
+/// The version of the next own address key set after `prev`: `max(prev + 1, now_s)`, the
+/// manifest's rule (M1a A2). A device restored from an older backup, or one whose set lost a race,
+/// still makes a version above any that a contact already holds, as long as its clock is right.
+/// `None` only at `u64::MAX`.
+pub fn next_version(prev: u64, now_ms: u64) -> Option<u64> {
+    Some(prev.checked_add(1)?.max(now_ms / 1000))
+}
+
 /// Tag epoch of a Unix time in milliseconds (HLD §8.1, 24 h).
 pub fn tag_epoch(now_ms: u64) -> u64 {
     now_ms / 1000 / 86_400

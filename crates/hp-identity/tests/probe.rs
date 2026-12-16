@@ -129,15 +129,22 @@ fn p6_old_mailbox_keys_are_kept_as_long_as_mailboxes_hold() {
 #[test]
 fn p7_a_contact_takes_the_restored_set() {
     // the contact holds v + 3 (rotations after the backup was made); R restores the backup at v
+    // (fix-up: R's version is `next_version(v, now)`, as `restore_v2` makes it, not `v + 1`; a
+    // contact that took a lower version than it holds could be rolled back by anyone who had one)
     let mut c = Node::new("pd-c", 74);
     let mut rng = TestRng::seeded(75);
     let v = 5;
     let newest = hp_identity::aks::generate(v + 3, 100, true, 0, &mut rng).set;
     account::add_contact(&mut c.store, &[50; 32], "r", &newest, T0, &mut c.rng).unwrap();
-    let restored = hp_identity::aks::generate(v + 1, 120, true, 0, &mut rng).set;
+    let rv = hp_identity::aks::next_version(v, 120 * DAY).unwrap();
+    assert!(rv > v + 3);
+    let restored = hp_identity::aks::generate(rv, 120, true, 0, &mut rng).set;
     account::add_contact(&mut c.store, &[50; 32], "r", &restored, T0, &mut c.rng).unwrap();
     let used: i64 = c.store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = ?1", [&[50u8; 32][..]], |r| r.get(0)).unwrap();
-    assert_eq!(used as u64, v + 1, "the contact goes on using a set the restored device does not have");
+    assert_eq!(used as u64, rv, "the contact goes on using a set the restored device does not have");
+    // the jump does not delete the previous set at once: the newest two are kept by rank
+    let n: i64 = c.store.conn().query_row("SELECT count(*) FROM address_key_set WHERE account_id = ?1", [&[50u8; 32][..]], |r| r.get(0)).unwrap();
+    assert_eq!(n, 2);
 }
 
 #[test]

@@ -83,8 +83,9 @@ fn a_v2_backup_restores_contacts_keys_mailboxes_invites_and_settings() {
     assert_eq!(account::load_manifest(&r.store, &me).unwrap().unwrap().1, out.manifest);
     assert_eq!(count(&r, "SELECT version FROM manifest_publish_pending"), m.version as i64);
     // own sets: v kept for listening for the beacon hold, v + 1 new with a new beacon key
-    assert_eq!((out.old_aks_version, out.aks.aks_version), (5, 6));
-    assert_eq!(account::own_aks(&r.store, &r.account).unwrap().aks_version, 6);
+    let next = now / 1000;
+    assert_eq!((out.old_aks_version, out.aks.aks_version), (5, next), "max(v + 1, now_s)");
+    assert_eq!(account::own_aks(&r.store, &r.account).unwrap().aks_version, next);
     let old = account::load_own_aks(&r.store, &me, 5).unwrap().unwrap();
     assert_eq!(old.set.tag_key.expose_secret(), b.own_aks.set.tag_key.expose_secret());
     assert_eq!(old.beacon_seed.expose_secret(), b.own_aks.beacon_seed.expose_secret());

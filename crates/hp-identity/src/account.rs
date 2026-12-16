@@ -955,9 +955,11 @@ pub fn add_contact(store: &mut Store, account_id: &[u8; 32], name: &str, set: &A
             "INSERT OR REPLACE INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![&account_id[..], set.aks_version as i64, set.effective_epoch as i64, i64::from(set.intro_key.is_some()), sealed, now_ms as i64],
         )?;
-        // keep the newest two versions of a contact's set (§8.3)
+        // keep the newest two versions of a contact's set (§8.3), by rank: versions can jump
+        // (`aks::next_version`), so `max - 1` would delete the previous set at once
         tx.execute(
-            "DELETE FROM address_key_set WHERE account_id = ?1 AND aks_version < (SELECT max(aks_version) - 1 FROM address_key_set WHERE account_id = ?1)",
+            "DELETE FROM address_key_set WHERE account_id = ?1 AND aks_version NOT IN \
+             (SELECT aks_version FROM address_key_set WHERE account_id = ?1 ORDER BY aks_version DESC LIMIT 2)",
             [&account_id[..]],
         )?;
         Ok(())
@@ -1162,7 +1164,8 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
     }
     let cur = own_aks(store, account)?;
     let rows = mailbox_rows(store)?;
-    let mut new = aks::generate(cur.aks_version + 1, epoch, cur.intro_key.is_some(), 0, rng);
+    let next = aks::next_version(cur.aks_version, now_ms).ok_or(IdentityError::Corrupt("address key set version"))?;
+    let mut new = aks::generate(next, epoch, cur.intro_key.is_some(), 0, rng);
     let (mbox_seals, mailbox_asks) = new_mailbox_keys(store, &rows, &mut new, rng)?;
     let mut enc = new.encode()?;
     let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, new.set.aks_version), &enc)?;
@@ -1249,7 +1252,8 @@ pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, d
     let rows = mailbox_rows(store)?;
     let epoch = aks::tag_epoch(now_ms);
     let old = own_aks(store, account)?;
-    let mut new = aks::generate(old.aks_version + 1, epoch, old.intro_key.is_some(), 0, rng);
+    let next = aks::next_version(old.aks_version, now_ms).ok_or(IdentityError::Corrupt("address key set version"))?;
+    let mut new = aks::generate(next, epoch, old.intro_key.is_some(), 0, rng);
     let (mbox_seals, mailbox_asks) = new_mailbox_keys(store, &rows, &mut new, rng)?;
     let mut enc = new.encode()?;
     let aks_sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, new.set.aks_version), &enc)?;
@@ -1319,7 +1323,7 @@ pub struct RestoredV2 {
     /// `old_listen_until_epoch` (`RESTORE_BEACON_HOLD`). No presence is published under it.
     pub old_aks_version: u64,
     pub old_listen_until_epoch: u64,
-    /// The new own set `v + 1`, with a new `beacon_seed`: sent in each session as it forms.
+    /// The new own set, version `max(v + 1, now_s)`, with a new `beacon_seed`: sent in each session as it forms.
     pub aks: AddressKeySet,
     /// Each contact with its device ids, in backup order (most active first), for the pull and
     /// the race. *Provisional, for orch:* the ids are not stored; the pull brings the manifests.
@@ -1344,7 +1348,7 @@ fn new_key32(rng: &mut dyn CryptoRng) -> hp_wire::SecretKey32 {
 
 /// Applies the first version 2 backup blob that opened (M5a §6.3) to a store just made by
 /// [`Account::restore`]: blocklist, own address key set `v` (kept for listening) and a new set
-/// `v + 1`, mailbox assignments with new keys, contacts with their address key sets and
+/// `max(v + 1, now_s)`, mailbox assignments with new keys, contacts with their address key sets and
 /// `reintro_secret`, reusable invites with their prekeys (bundles re-sealed for this device),
 /// settings, and a manifest above `manifest_floor`. All in one transaction after the sealing.
 ///
@@ -1367,7 +1371,8 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
         return Err(IdentityError::Corrupt("backup: own address key set"));
     }
     let v = backup.own_aks.set.aks_version;
-    let next_v = v.checked_add(1).ok_or(IdentityError::Corrupt("backup: address key set version"))?;
+    // max(v + 1, now_s): contacts may hold a version made after this backup (M1a A2)
+    let next_v = aks::next_version(v, now_ms).ok_or(IdentityError::Corrupt("backup: address key set version"))?;
 
     // the manifest, above the floor
     let (cur, _) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
@@ -1375,7 +1380,7 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     let version = Manifest::decode(&manifest)?.version;
     let mhash = hash(&manifest);
 
-    // own sets: v kept for listening, v + 1 new (mailbox keys new, as in §3.2 step 3)
+    // own sets: v kept for listening, the next one new (mailbox keys new, as in §3.2 step 3)
     let epoch = aks::tag_epoch(now_ms);
     let old_until = aks::tag_epoch(now_ms + ms_of(RESTORE_BEACON_HOLD));
     let mut slots = [false; 5];

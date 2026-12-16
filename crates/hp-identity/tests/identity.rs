@@ -478,7 +478,7 @@ fn blocking_rotates_keys_once_per_hour_and_drops_requests() {
     let before = account::own_aks(&me.store, &me.account).unwrap();
     account::block(&mut me.store, &[1; 32], 1, T0).unwrap();
     let rot = account::rotation_tick(&mut me.store, &me.account, T0, &mut me.rng).unwrap().expect("rotates");
-    assert_eq!(rot.aks.aks_version, before.aks_version + 1);
+    assert_eq!(rot.aks.aks_version, aks::next_version(before.aks_version, T0).unwrap(), "max(v + 1, now_s)");
     assert_ne!(rot.aks.tag_key.expose_secret(), before.tag_key.expose_secret());
     assert_ne!(rot.aks.addr_key.expose_secret(), before.addr_key.expose_secret());
     assert_eq!(rot.notify, vec![[2; 32], [3; 32], [4; 32]], "one notice per remaining contact");

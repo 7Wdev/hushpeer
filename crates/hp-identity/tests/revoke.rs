@@ -90,7 +90,7 @@ fn revocation_replaces_keys_links_and_sessions_in_one_go() {
     assert_eq!(account::load_manifest(&a.store, &me).unwrap().unwrap().1, r.manifest);
     assert_eq!(count(&a, "SELECT version FROM manifest_publish_pending WHERE id = 1"), m.version as i64);
     // the address key set: rotated at once, one mailbox key per active slot, the old set listened on
-    assert_eq!(r.aks.aks_version, old.aks_version + 1);
+    assert_eq!(r.aks.aks_version, hp_identity::aks::next_version(old.aks_version, now).unwrap(), "max(v + 1, now_s)");
     assert_eq!(account::own_aks(&a.store, &a.account).unwrap().aks_version, r.aks.aks_version);
     assert_ne!(r.aks.tag_key.expose_secret(), old.tag_key.expose_secret());
     assert_ne!(r.aks.addr_key.expose_secret(), old.addr_key.expose_secret());
