@@ -1,0 +1,242 @@
+//! M5a §4.1, §5.2, §3.2 in the session layer: `SYNC` to own devices only, mailbox objects from
+//! contacts only, neither in the message graph, and a revoked device forgotten.
+
+use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+use hp_session::testkit::Drbg;
+use hp_session::{Device, Event, Known, SessionError};
+use hp_wire::session::{ctype, ContentObject};
+
+const A: [u8; 32] = [0xA; 32];
+const B: [u8; 32] = [0xB; 32];
+const E: [u8; 16] = [1; 16];
+const N: [u8; 16] = [3; 16];
+const BD: [u8; 16] = [2; 16];
+
+fn dev(i: u8, account: [u8; 32]) -> Device {
+    Device::new(
+        account,
+        [i; 16],
+        XWingSecretKey::from_seed(SecretBytes::from_array([i.wrapping_mul(3).wrapping_add(1); 32])),
+        1,
+        XwhSecretKey::from_seed(SecretBytes::from_array([i.wrapping_mul(5).wrapping_add(2); 32])),
+    )
+}
+
+fn known(d: &Device) -> Known {
+    let (spk_id, spk_pub) = d.spk_public();
+    Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    let s: Vec<u8> = s.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
+    s.chunks(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap()).collect()
+}
+
+fn obj(ct: u8, payload: Vec<u8>) -> ContentObject {
+    ContentObject { ctype: ct, sent_ms: 5, parents: vec![], payload }
+}
+
+fn sync_block() -> ContentObject {
+    obj(ctype::SYNC, unhex(include_str!("../../hp-wire/tests/vectors/sync_block.hex")))
+}
+
+/// Emitted envelopes with their recipient.
+fn emits(ev: &[Event]) -> Vec<([u8; 408], Option<[u8; 16]>)> {
+    ev.iter().filter_map(|e| if let Event::Emit { envelope, to } = e { Some((*envelope, *to)) } else { None }).collect()
+}
+
+fn controls(ev: &[Event]) -> Vec<(&[u8; 32], &[u8; 16], u8, Vec<u8>)> {
+    ev.iter().filter_map(|e| if let Event::Control { account, device, ctype, payload } = e { Some((account, device, *ctype, payload.0.to_vec())) } else { None }).collect()
+}
+
+fn msgs(ev: &[Event]) -> usize {
+    ev.iter().filter(|e| matches!(e, Event::Msg { .. })).count()
+}
+
+fn results(ev: &[Event]) -> Vec<&'static str> {
+    ev.iter().filter_map(|e| if let Event::Recv { result, .. } = e { Some(*result) } else { None }).collect()
+}
+
+struct World {
+    e: Device,
+    n: Device,
+    b: Device,
+    re: Drbg,
+    rn: Drbg,
+    rb: Drbg,
+    tag: u64,
+}
+
+impl World {
+    /// E and N are devices of account A, B the one device of a contact. E sets up sessions to N
+    /// (an own device, contact mode, as for any device) and to B.
+    fn new() -> World {
+        let mut w = World { e: dev(1, A), n: dev(3, A), b: dev(2, B), re: Drbg::new(1, "E"), rn: Drbg::new(1, "N"), rb: Drbg::new(1, "B"), tag: 0 };
+        let (ke, kn, kb) = (known(&w.e), known(&w.n), known(&w.b));
+        w.e.known = vec![kn.clone(), kb.clone()];
+        w.n.known = vec![ke.clone(), kb];
+        w.b.known = vec![ke, kn.clone()];
+        let to_n = w.e.setup(&kn, None, 0, &mut w.re).unwrap();
+        let r = w.to(N, &to_n);
+        assert_eq!(results(&r).last(), Some(&"ok"), "N accepts E's setup: {:?}", results(&r));
+        let kb = known(&w.b);
+        let to_b = w.e.setup(&kb, None, 0, &mut w.re).unwrap();
+        let r = w.to(BD, &to_b);
+        assert_eq!(results(&r).last(), Some(&"ok"));
+        w
+    }
+
+    /// Delivers to device `d` every envelope of `ev` addressed to it or to everyone.
+    fn to(&mut self, d: [u8; 16], ev: &[Event]) -> Vec<Event> {
+        let mut out = Vec::new();
+        for (env, to) in emits(ev) {
+            if to.is_some_and(|t| t != d) {
+                continue;
+            }
+            self.tag += 1;
+            let (dv, rng) = match d {
+                E => (&mut self.e, &mut self.re),
+                N => (&mut self.n, &mut self.rn),
+                _ => (&mut self.b, &mut self.rb),
+            };
+            out.extend(dv.deliver(self.tag, &env, 10, rng));
+        }
+        out
+    }
+}
+
+#[test]
+fn a_sync_reaches_own_devices_only_and_never_a_graph() {
+    let mut w = World::new();
+    let c = sync_block();
+    let ev = w.e.send_content(&A, &c, 10, &mut w.re).unwrap();
+    assert_eq!(msgs(&ev), 0, "the sender keeps no message");
+    let out = emits(&ev);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].1, Some(N), "only the own other device");
+    let got = w.to(N, &ev);
+    assert_eq!(controls(&got), vec![(&A, &E, ctype::SYNC, c.payload.clone())]);
+    assert_eq!(msgs(&got), 0);
+    assert!(w.e.graphs.get(&A).is_none() && w.n.graphs.get(&A).is_none(), "no own-conversation graph");
+    assert!(w.e.take_rows().iter().all(|r| !matches!(r, hp_session::RowChange::Message { .. })));
+    assert!(!w.n.save().windows(c.payload.len()).any(|x| x == c.payload.as_slice()), "the op is not in the saved state");
+}
+
+#[test]
+fn a_large_sync_goes_by_pointer_to_own_devices() {
+    let mut w = World::new();
+    let c = obj(ctype::SYNC, unhex(include_str!("../../hp-wire/tests/vectors/sync_contact_added.hex")));
+    assert!(c.payload.len() > 40_000);
+    let ev = w.e.send_content(&A, &c, 10, &mut w.re).unwrap();
+    assert!(emits(&ev).iter().any(|(_, to)| to.is_none()), "chunks");
+    let got = w.to(N, &ev);
+    let ctl = controls(&got);
+    assert_eq!(ctl.len(), 1);
+    assert_eq!((ctl[0].0, ctl[0].1, ctl[0].2), (&A, &E, ctype::SYNC));
+    assert_eq!(ctl[0].3, c.payload);
+    assert!(w.n.graphs.get(&A).is_none());
+}
+
+#[test]
+fn the_wrong_conversation_is_refused_when_sending() {
+    let mut w = World::new();
+    assert_eq!(w.e.send_content(&B, &sync_block(), 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+    let text = obj(ctype::TEXT, b"note".to_vec());
+    assert_eq!(w.e.send_content(&A, &text, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+    let release = obj(ctype::MAILBOX_RELEASE, vec![0]);
+    assert_eq!(w.e.send_content(&A, &release, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+}
+
+#[test]
+fn a_sync_from_a_contact_is_dropped() {
+    let mut w = World::new();
+    // B answers once so it has a sending chain, then forges a `SYNC` in its session with E
+    let hi = obj(ctype::TEXT, b"hi".to_vec());
+    let ev = w.e.send_content(&B, &hi, 10, &mut w.re).unwrap();
+    let got = w.to(BD, &ev);
+    assert_eq!(msgs(&got), 1);
+    let sid = w.b.active_session(&A, &E).unwrap();
+    let ev = w.b.send_in_session(&sid, &sync_block(), 11, &mut w.rb).unwrap();
+    let got = w.to(E, &ev);
+    assert_eq!(results(&got), vec!["ok"], "it decrypts");
+    assert!(controls(&got).is_empty(), "but is not passed on");
+    assert_eq!(msgs(&got), 0);
+}
+
+#[test]
+fn mailbox_objects_go_to_the_contact_only_and_come_from_contacts_only() {
+    let mut w = World::new();
+    let release = obj(ctype::MAILBOX_RELEASE, unhex(include_str!("../../hp-wire/tests/vectors/mbox_release.hex")));
+    let ev = w.e.send_content(&B, &release, 10, &mut w.re).unwrap();
+    assert_eq!(msgs(&ev), 0);
+    assert!(emits(&ev).iter().all(|(_, to)| *to == Some(BD)), "not to own devices");
+    let got = w.to(BD, &ev);
+    assert_eq!(controls(&got), vec![(&A, &E, ctype::MAILBOX_RELEASE, release.payload.clone())]);
+    assert!(w.b.graphs.get(&A).is_none_or(|g| g.order().is_empty()));
+
+    // a malformed one is dropped after decryption
+    let bad = obj(ctype::MAILBOX_RELEASE, vec![9, 9]);
+    let ev = w.e.send_content(&B, &bad, 11, &mut w.re).unwrap();
+    let got = w.to(BD, &ev);
+    assert_eq!(results(&got), vec!["ok"]);
+    assert!(controls(&got).is_empty());
+
+    // from an own device (in its session, so without `conv_peer`) it is dropped
+    let ev = w.e.send_content(&A, &sync_block(), 12, &mut w.re).unwrap();
+    w.to(N, &ev);
+    let sid = w.n.active_session(&A, &E).unwrap();
+    let ev = w.n.send_in_session(&sid, &release, 13, &mut w.rn).unwrap();
+    let got = w.to(E, &ev);
+    assert_eq!(results(&got), vec!["ok"]);
+    assert!(controls(&got).is_empty());
+}
+
+#[test]
+fn a_message_reaches_the_contact_and_own_devices_in_the_contacts_conversation() {
+    let mut w = World::new();
+    let hi = obj(ctype::TEXT, b"hello".to_vec());
+    let ev = w.e.send_content(&B, &hi, 10, &mut w.re).unwrap();
+    let to: Vec<_> = emits(&ev).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(to, vec![Some(N), Some(BD)], "by (account, device)");
+    let got = w.to(N, &ev);
+    assert!(got.iter().any(|e| matches!(e, Event::Msg { conv, .. } if *conv == B)), "stored in B's conversation");
+    let node = w.n.graphs.get(&B).unwrap().nodes.values().next().unwrap();
+    assert_eq!((node.sender_account, node.sender_device), (A, E), "as sent by the account");
+}
+
+#[test]
+fn a_forgotten_device_gets_nothing_and_is_heard_no_more() {
+    let mut w = World::new();
+    let ev = w.e.send_content(&A, &sync_block(), 10, &mut w.re).unwrap();
+    w.to(N, &ev);
+    let sid = w.n.active_session(&A, &E).unwrap();
+    w.e.forget_device(&A, &N);
+    assert!(w.e.active_session(&A, &N).is_none());
+    assert!(w.e.known.iter().all(|k| k.device_id != N));
+    // nothing more goes to N
+    let ev = w.e.send_content(&A, &sync_block(), 11, &mut w.re).unwrap();
+    assert!(emits(&ev).is_empty());
+    // and what N still sends opens in no session
+    let ev = w.n.send_in_session(&sid, &sync_block(), 12, &mut w.rn).unwrap();
+    let got = w.to(E, &ev);
+    assert!(controls(&got).is_empty());
+    assert!(!results(&got).contains(&"ok"), "{:?}", results(&got));
+}
+
+/// Stand-in's addition 1 (M5a §3.2): own-device content only from a device in the own manifest.
+/// A session with a device of the own account that `known` doesn't list carries nothing.
+#[test]
+fn own_device_content_needs_the_device_in_the_own_manifest() {
+    let mut w = World::new();
+    // N no longer lists E (as if E were not in N's copy of the own manifest)
+    w.n.known.retain(|k| k.device_id != E);
+    let ev = w.e.send_content(&A, &sync_block(), 10, &mut w.re).unwrap();
+    let got = w.to(N, &ev);
+    assert!(controls(&got).is_empty(), "a SYNC from an unlisted own device is dropped");
+    // nor does a copy of a message to the contact's conversation arrive
+    let c = obj(ctype::TEXT, b"hi".to_vec());
+    let ev = w.e.send_content(&B, &c, 11, &mut w.re).unwrap();
+    let got = w.to(N, &ev);
+    assert_eq!(msgs(&got), 0);
+    assert!(w.n.graphs.get(&B).is_none());
+}

@@ -9,7 +9,7 @@ use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublic
 use hp_wire::consts::{
     BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX, HINT_WINDOW, REQUEST_BODY_LEN, SETUP_RESEND,
 };
-use hp_wire::session::{ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode};
+use hp_wire::session::{ctype, Content, ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode};
 use hp_wire::{ContactRequest, InviteKind, SecretKey32};
 use rand_core::CryptoRng;
 
@@ -62,6 +62,26 @@ pub enum Event {
     PeerAck { account: [u8; 32], device: [u8; 16] },
     /// An ephemeral content object (typing; M3 V6): never stored. Not a transcript record.
     Ephemeral { account: [u8; 32], device: [u8; 16], content: Vec<u8> },
+    /// M5a §4.1, §5.2, §6.1: a `SYNC` op from an own device, or a mailbox object from a contact,
+    /// that passed the receive rules and its parser. Never put in the message graph, never
+    /// persisted here: the node applies it through `hp-identity`. Not a transcript record.
+    Control { account: [u8; 32], device: [u8; 16], ctype: u8, payload: ControlPayload },
+}
+
+/// The payload of a control object: it may hold secrets (invite seeds, mailbox keys, the own
+/// `beacon_seed`), so it is wiped on drop and never shown by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ControlPayload(pub zeroize::Zeroizing<Vec<u8>>);
+
+impl core::fmt::Debug for ControlPayload {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ControlPayload({} B)", self.0.len())
+    }
+}
+
+/// M5a: the content types that stay out of the message graph (`SYNC` and the five mailbox types).
+pub fn is_control(ct: u8) -> bool {
+    (ctype::SYNC..=ctype::MAILBOX_BACKUP_RETAG).contains(&ct)
 }
 
 struct Rec<'a>(&'a mut Vec<Event>);
@@ -304,6 +324,23 @@ impl Device {
         self.hints.retain(|_, v| !gone.contains(v));
     }
 
+    /// M5a §3.2: a device revoked from its account's manifest (an own device or a contact's).
+    /// Its sessions, held setups and pending pointers go, and it leaves `known`, so nothing more
+    /// is sent to it and an envelope it sends later opens in no session. The sessions are deleted,
+    /// not retired, because `on_ratchet` tries every session, a retired one too (as `block` does);
+    /// `commit_rows` then deletes their rows, and `hp-identity` deletes the device's other stored
+    /// rows in the same revocation.
+    pub fn forget_device(&mut self, account: &[u8; 32], device: &[u8; 16]) {
+        let gone: Vec<[u8; 16]> = self.sessions.iter().filter(|s| &s.peer_account == account && &s.peer_device == device).map(|s| s.id).collect();
+        self.sessions.retain(|s| !(&s.peer_account == account && &s.peer_device == device));
+        self.hints.retain(|_, v| !gone.contains(v));
+        for id in &gone {
+            self.setups.remove(id);
+        }
+        self.pointers.retain(|_, p| !(&p.sender_account == account && &p.sender_device == device));
+        self.known.retain(|k| !(&k.account == account && &k.device_id == device));
+    }
+
     /// The session id this device would send in to a peer device (tests of §3.7, C5).
     pub fn active_session(&self, account: &[u8; 32], device: &[u8; 16]) -> Option<[u8; 16]> {
         self.active(account, device).map(|i| self.sessions[i].id)
@@ -461,30 +498,44 @@ impl Device {
     }
 
     /// `send` of a content object to an account (M1b §7.2).
+    ///
+    /// M5a §4.1: a `SYNC` goes to the own account only, and reaches own other devices with
+    /// `conv_peer` = the own `account_id`; nothing else goes to the own account
+    /// (`WrongConversation`). A mailbox object (§5.2, §6.1) goes to the peer account's devices
+    /// only. Neither enters the message graph.
     pub fn send_content(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
-        let mut ev = Vec::new();
-        let bytes = c.encode()?;
-        let id = message_id(&self.account, &self.device_id, &bytes);
-        let g = self.graphs.entry(*to_account).or_default();
-        let node = Node { sent_ms: c.sent_ms, parents: c.parents.clone(), sender_account: self.account, sender_device: self.device_id, content: bytes.clone() };
-        if g.add(id, node.clone()) {
-            self.changed.insert(*to_account);
-            self.rows.push(RowChange::Message { conv: *to_account, id, node });
+        let me = self.account;
+        let own_conv = *to_account == me;
+        if own_conv != (c.ctype == ctype::SYNC) {
+            return Err(SessionError::WrongConversation);
         }
-        ev.push(Event::Msg { conv: *to_account, id, content: bytes.clone(), direct: true });
-        // recipients: the peer account's devices, then own other devices, by (account, device)
+        let control = is_control(c.ctype);
+        let mut ev = Vec::new();
+        let bytes = zeroize::Zeroizing::new(c.encode()?);
+        if !control {
+            let id = message_id(&self.account, &self.device_id, &bytes);
+            let g = self.graphs.entry(*to_account).or_default();
+            let node = Node { sent_ms: c.sent_ms, parents: c.parents.clone(), sender_account: self.account, sender_device: self.device_id, content: bytes.to_vec() };
+            if g.add(id, node.clone()) {
+                self.changed.insert(*to_account);
+                self.rows.push(RowChange::Message { conv: *to_account, id, node });
+            }
+            ev.push(Event::Msg { conv: *to_account, id, content: bytes.to_vec(), direct: true });
+        }
+        // recipients: the peer account's devices, then own other devices (not for a mailbox
+        // object, which own devices learn by `SYNC`), by (account, device)
         let mut recips: Vec<([u8; 32], [u8; 16])> = self
             .known
             .iter()
-            .filter(|k| (&k.account == to_account || k.account == self.account) && k.device_id != self.device_id)
+            .filter(|k| (&k.account == to_account || (k.account == me && !(control && !own_conv))) && k.device_id != self.device_id)
             .map(|k| (k.account, k.device_id))
             .collect();
         recips.sort();
         recips.dedup();
-        let me = self.account;
         let dm_for = |acc: &[u8; 32], body: DmBody| -> DeviceMessage {
-            let self_sync = *acc == me && *to_account != me;
-            DeviceMessage { conv_peer: self_sync.then_some(*to_account), orig_device: None, body }
+            // to an own device, `self_sync = 1` with the conversation named (the own account for
+            // a `SYNC`, M5a §4.1)
+            DeviceMessage { conv_peer: (*acc == me).then_some(*to_account), orig_device: None, body }
         };
         let mut with_session = Vec::new();
         for (acc, dev) in &recips {
@@ -494,7 +545,7 @@ impl Device {
             }
         }
         let inline_fits = with_session.iter().all(|(acc, _, sid)| {
-            let dm_len = dm_for(acc, DmBody::Inline(bytes.clone())).encode().map(|v| v.len()).unwrap_or(usize::MAX);
+            let dm_len = dm_for(acc, DmBody::Inline(bytes.to_vec())).encode().map(|v| v.len()).unwrap_or(usize::MAX);
             self.sessions.iter().find(|s| s.id == *sid).is_some_and(|s| s.fits(dm_len))
         });
         let pointer = if inline_fits || with_session.is_empty() {
@@ -523,7 +574,7 @@ impl Device {
         };
         for (acc, dev, sid) in with_session {
             let body = match &pointer {
-                None => DmBody::Inline(bytes.clone()),
+                None => DmBody::Inline(bytes.to_vec()),
                 Some((ck, h, len, count)) => DmBody::Pointer { ck: SecretKey32::from_bytes(*ck.expose_secret()), content_hash: *h, content_len: *len, count: *count },
             };
             let dm = dm_for(&acc, body).encode()?;
@@ -805,6 +856,11 @@ impl Device {
         }
         let Ok(m) = DeviceMessage::decode(dm) else { return };
         let own = *acc == self.account;
+        // M5a §3.2: content from an own device only from a device of the own manifest (`known`), a
+        // second lock after `process_request`'s refusal of a request claiming the own account
+        if own && !self.known.iter().any(|k| k.account == self.account && &k.device_id == dev) {
+            return;
+        }
         // §7.4 with Q-R10.2: content from an own device needs `self_sync = 1` (Inline, Pointer,
         // and a non-empty Setup body); content from a peer needs `self_sync = 0`. An empty Setup
         // body or an Ack carries nothing and needs neither.
@@ -827,6 +883,11 @@ impl Device {
             (true, Some(p)) => p,
             _ => return,
         };
+        // M5a §4.2: an op's `device_id` must be the sending device, so the own conversation takes
+        // nothing re-sent under a claimed `orig_device` (C6)
+        if conv == self.account && m.orig_device.is_some() {
+            return;
+        }
         let (sender_device, sender_account) = match m.orig_device {
             Some(d) => (d, *acc), // C6: re-sent messages keep the original sender of the same account
             None => (*dev, *acc),
@@ -877,11 +938,28 @@ impl Device {
 
     #[allow(clippy::too_many_arguments)]
     fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: Vec<u8>, direct: bool, ev: &mut Vec<Event>) {
+        let c = zeroize::Zeroizing::new(c);
         let Ok(obj) = ContentObject::decode(&c) else { return };
         // ephemeral types never enter the graph (M3 §6.2)
-        if obj.ctype == hp_wire::session::ctype::TYPING {
+        if obj.ctype == ctype::TYPING {
             return;
         }
+        let own_sender = sender_account == self.account;
+        let own_conv = conv == self.account;
+        if is_control(obj.ctype) {
+            // M5a §4.1: a `SYNC` only from an own device, in the own conversation; §5.2, §6.1: a
+            // mailbox object only from a contact, in its own conversation. Then its parser.
+            let ok = if obj.ctype == ctype::SYNC { own_sender && own_conv } else { !own_sender && conv == sender_account };
+            if ok && Content::parse(&obj).is_ok() {
+                ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, payload: ControlPayload(zeroize::Zeroizing::new(obj.payload.clone())) });
+            }
+            return;
+        }
+        if own_conv {
+            // nothing but a `SYNC` lives in the own conversation
+            return;
+        }
+        let c = c.to_vec();
         let id = message_id(&sender_account, &sender_device, &c);
         let g = self.graphs.entry(conv).or_default();
         let node = Node { sent_ms: obj.sent_ms, parents: obj.parents.clone(), sender_account, sender_device, content: c.clone() };

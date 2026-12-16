@@ -22,6 +22,8 @@ pub enum SessionError {
     KeyConfirmationFailed,
     /// Content too large for the chosen path.
     TooLarge,
+    /// M5a §4.1: a `SYNC` sent to another account, or anything else sent to the own account.
+    WrongConversation,
 }
 
 impl core::fmt::Display for SessionError {
