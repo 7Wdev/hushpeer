@@ -115,3 +115,38 @@ async fn a_changed_invite_bundle_is_cached_again_and_its_tag_is_reserved() {
     a.shutdown();
     b.shutdown();
 }
+
+/// Upkeep B3 (reviewer): an expired link still drained is an empty entry. The anchor gets no
+/// `DropBundle` for it, so what it holds on the tag (a joiner's identity) is not purged; the
+/// `DropBundle` goes when the entry leaves the list.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_drained_invite_tag_is_dropped_at_the_anchor_only_when_it_leaves_the_list() {
+    use hp_net::tagdir::{Sealed, Tags};
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 51), None);
+    let na = world.add_nat(NatCfg::new(Mapping::EndpointIndependent, Filtering::AddressPortDependent), Ipv4Addr::new(192, 0, 2, 63), None);
+    let ha = world.add_host(Ipv4Addr::new(10, 0, 0, 2), Some(na));
+    let mut rcfg = NetConfig::new(false);
+    rcfg.relay = true;
+    rcfg.pow_bits = 4;
+    let mut acfg = NetConfig::new(false);
+    acfg.pow_bits = 4;
+    let mut r = SimNode::start(&world, &store, hr, rcfg, 1);
+    let mut a = SimNode::start(&world, &store, ha, acfg, 2);
+    r.net.send(NetCmd::SetOwn(own(1)));
+    a.net.send(NetCmd::SetOwn(own(2)));
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some(), "relay identity");
+    assert!(wait_for(&mut a.events, 120, |e| matches!(e, NetEvent::Anchored { .. })).await.is_some(), "A anchors");
+    let t = [0x5b; 8];
+    a.net.send(NetCmd::SetInviteCache(vec![(t, Sealed(vec![3u8; 300]), true)]));
+    assert!(wait_for(&mut a.events, 30, |e| matches!(e, NetEvent::InviteCached)).await.is_some(), "the anchor cached the bundle");
+    // the link expired, a join through it is under way
+    a.net.send(NetCmd::SetInviteCache(vec![(t, Sealed(Vec::new()), true)]));
+    assert!(wait_for(&mut r.events, 30, |e| matches!(e, NetEvent::DroppedTags(_))).await.is_none(), "the anchor purged the tag while the join drains");
+    // the drain ended
+    a.net.send(NetCmd::SetInviteCache(vec![]));
+    assert!(wait_for(&mut r.events, 30, |e| matches!(e, NetEvent::DroppedTags(Tags(v)) if v == &vec![t])).await.is_some(), "dropped when the entry goes");
+    r.shutdown();
+    a.shutdown();
+}

@@ -337,7 +337,10 @@ pub enum NetCmd {
     /// anchor (`CacheBundle`); an invite that leaves the list is dropped there (`DropBundle`).
     /// `true` marks a reusable invite: a reusable bundle is never handed out by the inviter
     /// itself, and a publicly reachable (relay) inviter caches it on another relay (address
-    /// privacy, §6.2).
+    /// privacy, §6.2). An empty bundle marks an expired link whose tag is still listened on
+    /// (no bundle is ever empty on the wire): nothing is cached or handed out for it, but its tag
+    /// stays (a relay keeps it registered) and no `DropBundle` goes, which would purge what the
+    /// anchors hold on the tag, until the entry leaves the list.
     SetInviteCache(Vec<([u8; 8], Sealed, bool)>),
     /// M4 §6.6: this device's sealed account-state backup on this week's recovery tag, parked at
     /// every anchor with a `RECOVERY_BACKUP_HOLD` reservation (`Register` with
@@ -937,7 +940,9 @@ impl<D: DhtApi> Actor<D> {
                         let gone: Vec<[u8; 8]> = self.invite_cache.iter().filter(|(t, _, _)| !v.iter().any(|(u, _, _)| u == t)).map(|(t, _, _)| *t).collect();
                         // §6.3: a bundle that changed for a tag already cached (protected mode's
                         // min_work + 3, a prekey rotation) is cached again; the anchor replaces it
-                        let new: Vec<([u8; 8], Vec<u8>)> = v.iter().filter(|(t, b, _)| !self.invite_cache.iter().any(|(u, c, _)| u == t && c == b)).map(|(t, b, _)| (*t, b.clone())).collect();
+                        // an empty bundle (an expired link still listened on) is never sent: the
+                        // anchor keeps the copy it has until the entry goes, or its hold ends
+                        let new: Vec<([u8; 8], Vec<u8>)> = v.iter().filter(|(t, b, _)| !b.is_empty() && !self.invite_cache.iter().any(|(u, c, _)| u == t && c == b)).map(|(t, b, _)| (*t, b.clone())).collect();
                         self.invite_cache = v;
                         for t in gone {
                             self.tell_anchors(|| NetMsg::DropBundle { invite_tag: t });
@@ -1630,7 +1635,7 @@ impl<D: DhtApi> Actor<D> {
             NetMsg::FetchBundle { invite_tag } => {
                 // an anchor answers from its cache; an inviter from its own single-use invites
                 // (a reusable bundle never comes from the inviter itself: address privacy)
-                let b = self.cached.get(&invite_tag).map(|(_, _, b)| b.clone()).or_else(|| self.invite_cache.iter().find(|(t, _, r)| *t == invite_tag && !*r).map(|(_, b, _)| b.clone()));
+                let b = self.cached.get(&invite_tag).map(|(_, _, b)| b.clone()).or_else(|| self.invite_cache.iter().find(|(t, b, r)| *t == invite_tag && !*r && !b.is_empty()).map(|(_, b, _)| b.clone()));
                 self.send_net(link, NetMsg::BundleReply { invite_tag, bundle: b });
                 return;
             }
@@ -1776,7 +1781,9 @@ impl<D: DhtApi> Actor<D> {
                 let _ = self.events.send(NetEvent::AnchorLinks(self.anchors.iter().map(|a| a.link).collect()));
                 self.register(link);
                 for (t, b, _) in self.invite_cache.clone() {
-                    self.send_net(link, NetMsg::CacheBundle { invite_tag: t, bundle: b });
+                    if !b.is_empty() {
+                        self.send_net(link, NetMsg::CacheBundle { invite_tag: t, bundle: b });
+                    }
                 }
                 self.post_backup(link);
             }
