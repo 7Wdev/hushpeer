@@ -174,3 +174,25 @@ From `docs/spec/M5a-devices-mailboxes.md` §2.1–§2.7 and §7.2–§7.3 only:
   Every message is written as `msg_type ‖ body`. Sealed messages come with counter, nonce, associated data and plaintext; messages over 4 KiB are given as SHA3-256 and length. Every derived key, every drawn input and every event is written too.
 - **`devlink_tests.py`**: 24 rejection tests (the link-code rules, counters, sizes, versions). All pass.
 - **The 18 readings** the spec left open (numbered Q-M5a-1 to Q-M5a-27, with gaps) are in `reference/QUESTIONS.md`. Two are gaps: resume after the code is used (Q-M5a-27), and no end-of-history marker (Q-M5a-6).
+
+## M5a lost-op repair (§4.4)
+
+From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and orch's rulings. The readings are in `reference/QUESTIONS.md` (Q-S1–Q-S15). Nothing here is random.
+
+- **`sync_wire.py`:**
+  - key bytes and `key_hash` per kind, and the entries;
+  - `digest`, and the `SyncDigest` and `SyncList` bodies with paging and zero padding to 64 entries;
+  - the parsers, their checks in the stated order;
+  - the join, and the `SyncOp` header at ver `0x02`.
+- **`sync_repair.py`:** `entry_greater` and `compare`, §4.4's table, the 256 cut.
+- **`sync_sm.py`:** one device's sync state and its part in a round:
+  - §4.2's receive rules with the widened sender rule;
+  - Block and Unblock with the named id, removals and `sync_gone`, the kind 7 order;
+  - pace, the quiet stop and the end-of-hour digest.
+- **`sync_tests.py`:** 57 rejection and rule tests.
+- **`sync_vectors.py`** writes `../vectors/m5a-sync.kat` (2.1 MB, deterministic):
+  - `key_hash` for every hashed kind, every empty digest, a `SyncDigest`;
+  - lists: short, kind 7, empty, and two pages;
+  - every row of the compare table, the kind 7 cases, a crafted collision, the 256 cut;
+  - seven scenarios, each in both arrival orders: `lost_update`, `unblock_after_revoke`, `block_newer_than_unblock`, `aks_tie`, `off_91_days`, `quiet_after_no_change`, `paging_and_cut`.
+- **Ops of kinds 1–20** appear in the vectors as kind, key and id, not body bytes (Q-S6).

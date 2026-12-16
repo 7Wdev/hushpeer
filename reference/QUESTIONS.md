@@ -264,3 +264,74 @@ N sends a full manifest device entry, which ends in `added_at`, but E sets `adde
 - the 4 MiB send-ahead limit: the histories in the vectors are smaller than that;
 - user authentication: a flag;
 - the meaning of state and history record bodies: these are `hp-identity`'s. The vectors use synthetic bodies of the right sizes and framing.
+
+---
+
+# M5a lost-op repair (§4.4; raised 2026-12-17 by the reference session)
+
+Source: `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (branch `claude/m5a-spec-4.4`), §4.4 and §7.4–§7.7, plus orch's rulings on issue #1. Reference: `reference/session/sync_*.py`; vectors in `reference/vectors/m5a-sync.kat`.
+
+## Ruled by orch on 2026-12-17, as proposed, and applied
+
+- **Q-S1.** Applying `ContactRemoved` (or `InviteRevoked`) deletes that key's `sync_lww` rows of kinds 1–3 (or 8–10). The reference deletes only rows with a lower op id, so a contact added again by a newer op is kept.
+- **Q-S2.** Only an op names a key that can match a `sync_gone` row: an op of kinds 1–3 against `key_hash(4, account_id)`, or of kinds 8–10 against `key_hash(11, invite_tag)`.
+  - When such an op is dropped against a gone row with a greater id, the holder sends back the removal under the stored id, built from the op's key.
+  - A list carries only `key_hash(kind, key)`, so it never matches a gone row.
+- **Q-S3.** The send-back goes at once on that session, outside `SYNC_RESEND_MAX`, `sync_pending` and `RepairPace`.
+- **Q-S4.** "After one exchange that changes nothing, the round for that kind stops":
+  - per (peer, kind), a device remembers the pair (own digest, peer digest) of the last list it sent, and sends no list of that kind while the pair is unchanged;
+  - a local change alters the own digest, so it ends the stop by itself;
+  - the daily trigger, an offline past `BUNDLE_MAX_LIFETIME` and a restore clear the memory, but a link coming up does not. It lives in memory only.
+- **Q-S5.** The 318 B kind 7 set is opaque; a tie goes to the lower BLAKE3 of it, the 32 B hashes compared byte by byte.
+- **Q-S6.** The vectors name ops of kinds 1–20 by kind, key and id, not by body bytes.
+- **Q-S7.** The three stand-in cases are modelled as proposed. The key_hash collision is tested with crafted entries in `compare` (Rust injects a fixed hash).
+- **Later rulings, applied:**
+  - the Unblock row stores the id of the Block it names;
+  - lists, pending ops and re-sends go in ascending kind order;
+  - an op dropped for a missing contact or invite leaves no row;
+  - a suppressed digest trigger, or a 256-op cut, sends one digest at the end of the hour;
+  - pending ops go before the digest;
+  - lists go only over a live link;
+  - a SyncList is padded with zeros to a multiple of 64 entries (an empty one to 64; kind 7 unpadded), and `SYNC_LIST_MAX` = 1984.
+- **Not modelled:**
+  - the mailbox path for lists;
+  - the rebuilt `MailboxChoice` release body (key and account zero), since bodies are not encoded (Q-S6).
+
+## Readings the reference had to choose
+
+### Q-S8. One send-back per dropped op
+In `off_91_days`, B re-sends `ContactAdded` and `ContactUpdate` for the removed contact. Both are dropped against the gone row, so A sends the removal back twice, once per dropped op.
+- The second is a repeat, so applying it changes nothing.
+- Should the holder send it once per key per round instead?
+
+### Q-S9. When "the end of the hour" is
+- **After a suppressed digest trigger:** the next digest goes at `last digest to that peer + SYNC_DIGEST_GAP`, the first moment the pace allows.
+- **After a cut:** the digest goes at `max(now, last digest + SYNC_DIGEST_GAP)`.
+- It is sent only if the link is up then.
+
+### Q-S10. Error codes for a bad pad
+The padding ruling names no codes. The reference uses:
+- a pad shorter than its length: `Truncated`;
+- a longer one: `TrailingBytes`;
+- a non-zero pad byte: `OutOfRange(SyncListPad)`, a new name.
+
+The pad check comes after the entries are read.
+
+### Q-S11. The kind 7 tie needs both sides to start a round
+With equal pairs, neither side marks "the peer holds newer", so neither sends its list in reply. Each side re-sends its set only on receiving the other's list.
+- On a link coming up both send a digest, so both get a list and the tie converges (`aks_tie`).
+- In a round only one side starts (for example a daily trigger on one device), only the starter's set moves. If the starter's set loses the BLAKE3 tie, nothing changes until the other side starts a round.
+
+### Q-S12. Pending rows whose key is gone
+On link up, a `sync_pending` row whose key no longer has a `sync_lww` row (removed meanwhile by Q-S1) is dropped without sending.
+
+### Q-S13. Which kinds need a stored contact or invite
+- Kinds 2 and 3 need a kind 1 row for the account.
+- Kinds 9 and 10 need a kind 8 row for the invite.
+- Kinds 5 and 6 need none, since a block can name a requester who is not a contact.
+
+### Q-S14. When a removal shrinks
+A row of kind 4 or 11 shrinks to `sync_gone` when `now_ms ≥ tombstone_until_ms`, which is the time applied plus `SYNC_TOMBSTONE`, on each device's own clock.
+
+### Q-S15. The maker in a kind 7 entry
+The `device_id` of a kind 7 entry is the `AksUpdate` op's `device_id`. A re-sent op keeps it, so the maker survives the repair.

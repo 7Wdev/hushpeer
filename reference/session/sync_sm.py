@@ -1,0 +1,314 @@
+"""One own device's sync state and its part in lost-op repair (M5a §4.2, §4.4), driven explicitly.
+
+`recv(peer, item, now)` and the triggers return what to send as (peer, item). An item is either
+("bytes", SyncOp encoding) for kinds 21 and 22, whose bytes are fixed by §4.4, or
+("op", kind, key, counter, device_id, value) for an op of kinds 1-20, whose body is rebuilt from
+the state by hp-identity (Q-S6: the vectors name these ops by kind, key and id, not by body bytes).
+
+Rulings folded in (orch, 2026-12-16/17; Q-S1..Q-S7 and the six that followed):
+- a removal deletes the overridden rows of its key (Q-S1);
+- an op of kinds 1-3 (8-10) dropped against a sync_gone row with a greater id makes the holder
+  send back the removal under the stored id, rebuilt with the op's key, at once (Q-S2, Q-S3);
+- the stop after an exchange that changes nothing: per (peer, kind) the pair (own digest, peer
+  digest) of the last list sent; no list while it is unchanged; cleared by the daily trigger, an
+  offline past BUNDLE_MAX_LIFETIME and a restore (Q-S4);
+- the Unblock row stores the id of the Block it names; X is blocked while the newest Block is not
+  the one the stored Unblock names;
+- pending ops, lists and re-sends in ascending kind order; an op dropped for a missing contact or
+  invite leaves no row;
+- a suppressed digest trigger, or a 256-op cut, sends one digest at the end of the hour;
+- on link up the pending ops go first, then the digest;
+- lists only over a live link (the 7-day mailbox path is not modelled).
+"""
+
+from sync_wire import *  # noqa: F401,F403
+import sync_wire as W
+from sync_repair import compare
+
+# kinds that need a stored contact or invite, and the removal that guards each
+NEEDS = {2: 1, 3: 1, 9: 8, 10: 8}
+REMOVAL_OF = {1: 4, 2: 4, 3: 4, 8: 11, 9: 11, 10: 11}
+COVERED_BY = {4: (1, 2, 3), 11: (8, 9, 10)}
+
+
+def owner_key(kind, key):
+    """The contact's account_id or the invite_tag that a key belongs to."""
+    if kind in (1, 2, 3, 4):
+        return key[:32]
+    if kind in (8, 9, 10, 11):
+        return key[:8]
+    return None
+
+
+class Device:
+    def __init__(self, name, device_id, account_id, root_seed, manifest, revoked=()):
+        self.name, self.dev, self.acct = name, device_id, account_id
+        self.shk = W.sync_hash_key(root_seed)
+        self.clock = 0
+        self.manifest, self.revoked = set(manifest), set(revoked)
+        self.lww = {}            # (kind, key) -> {"id": (counter, dev), "val": ..., "until": ms or None}
+        self.gone = set()        # (kind, key_hash, counter, dev)
+        self.pending = {}        # peer -> set of (kind, key)
+        self.links = {}          # peer -> time the link came up
+        self.pace_digest, self.pace_list = {}, {}
+        self.quiet = {}          # (peer, kind) -> (own digest, peer digest) of the last list sent
+        self.due_digest = {}     # peer -> time of the end-of-hour digest
+        self.pages = {}          # (peer, kind) -> [parsed pages]
+        self.events = []
+
+    def ev(self, now, what):
+        self.events.append((now, what))
+
+    # --- making ops ------------------------------------------------------------------------------
+    def make(self, kind, key, val, now):
+        if self.clock + 1 >= W.SYNC_COUNTER_MAX:
+            raise ValueError("clock exhausted")
+        self.clock += 1
+        op = ("op", kind, key, self.clock, self.dev, val)
+        out = self._apply(None, op, now, local=True)
+        assert not out
+        for d in self.manifest - {self.dev}:          # a row per own other device; a newer op keeps it
+            self.pending.setdefault(d, set()).add((kind, key))
+        return op
+
+    def set_aks(self, mv, av, set318, now):
+        return self.make(W.K_AKS, self.acct, (mv, av, set318), now)
+
+    # --- applying ops (§4.2 with §4.4's additions) -----------------------------------------------
+    def _sender_ok(self, session_dev, op_dev):
+        if session_dev is None:
+            return True
+        if session_dev not in self.manifest:
+            return False
+        return op_dev == session_dev or op_dev in self.manifest or op_dev in self.revoked
+
+    def _accept_counter(self, counter):
+        if counter >= W.SYNC_COUNTER_MAX or counter > self.clock + W.SYNC_COUNTER_JUMP:
+            return False
+        self.clock = max(self.clock, counter)
+        return True
+
+    def _removal_id(self, kind, key):
+        """The newest removal op id that guards (kind, key): a held row or a sync_gone row."""
+        rk = REMOVAL_OF.get(kind)
+        if rk is None:
+            return None, None
+        ok = owner_key(kind, key)
+        best, gone_hit = None, None
+        r = self.lww.get((rk, ok))
+        if r:
+            best = r["id"]
+        kh = W.key_hash(self.shk, rk, ok)
+        for g in self.gone:
+            if g[0] == rk and g[1] == kh and (best is None or (g[2], g[3]) > best):
+                best, gone_hit = (g[2], g[3]), g
+        return best, gone_hit
+
+    def _apply(self, session_dev, op, now, local=False):
+        _, kind, key, counter, dev, val = op
+        out = []
+        if not local:
+            if not self._sender_ok(session_dev, dev):
+                self.ev(now, f"op kind {kind} dropped: sender")
+                return out
+            if not self._accept_counter(counter):
+                self.ev(now, f"op kind {kind} dropped: counter")
+                return out
+        oid = (counter, dev)
+        if kind in REMOVAL_OF:
+            rid, gone_hit = self._removal_id(kind, key)
+            if rid is not None and rid > oid:
+                self.ev(now, f"op kind {kind} dropped: removed by a newer op")
+                if gone_hit is not None and session_dev is not None:
+                    rk = gone_hit[0]
+                    out.append((session_dev, ("op", rk, owner_key(kind, key), gone_hit[2], gone_hit[3], None)))
+                    self.ev(now, f"sync_gone hit: removal (kind {rk}) sent back under its stored id")
+                return out
+        if kind in NEEDS and (NEEDS[kind], owner_key(kind, key)) not in self.lww:
+            self.ev(now, f"op kind {kind} dropped: no contact or invite (no row)")
+            return out
+        if kind == W.K_AKS:
+            self._apply_aks(op, now)
+            return out
+        cur = self.lww.get((kind, key))
+        if cur is not None and cur["id"] >= oid:
+            return out                                   # not newer: nothing changes
+        until = now + W.SYNC_TOMBSTONE_MS if kind in COVERED_BY else None
+        self.lww[(kind, key)] = {"id": oid, "val": val, "until": until}
+        if kind in COVERED_BY:
+            ok = owner_key(kind, key)
+            for (k2, key2) in list(self.lww):
+                if k2 in COVERED_BY[kind] and owner_key(k2, key2) == ok and self.lww[(k2, key2)]["id"] < oid:
+                    del self.lww[(k2, key2)]
+        return out
+
+    def _aks_greater(self, a, b):
+        """a, b: (mv, av, maker, set318). §4.3 with step 6a's order; ties to the lower BLAKE3."""
+        if a[2] not in self.manifest:
+            return False
+        if b[2] not in self.manifest:
+            return True
+        if (a[0], a[1]) != (b[0], b[1]):
+            return (a[0], a[1]) > (b[0], b[1])
+        if a[2] == b[2]:
+            return False
+        return W.prims.blake3(a[3]) < W.prims.blake3(b[3])
+
+    def _apply_aks(self, op, now):
+        _, _, key, counter, dev, (mv, av, s) = op
+        if key != self.acct:
+            return
+        new = (mv, av, dev, s)
+        cur = self.lww.get((W.K_AKS, key))
+        if cur is not None:
+            c = cur["val"]
+            if not self._aks_greater(new, (c[0], c[1], cur["id"][1], c[2])):
+                return
+            self.ev(now, f"own address key set replaced: ({mv}, {av}) by {dev.hex()[:8]}")
+        self.lww[(W.K_AKS, key)] = {"id": (counter, dev), "val": (mv, av, s), "until": None}
+
+    def blocked(self, account_id):
+        b = self.lww.get((5, account_id))
+        u = self.lww.get((6, account_id))
+        return b is not None and not (u is not None and u["val"] == b["id"])
+
+    # --- shrinking --------------------------------------------------------------------------------
+    def tick(self, now):
+        for (k, key), r in list(self.lww.items()):
+            if k in COVERED_BY and r["until"] is not None and now >= r["until"]:
+                self.gone.add((k, W.key_hash(self.shk, k, key), r["id"][0], r["id"][1]))
+                del self.lww[(k, key)]
+                self.ev(now, f"kind {k} row older than SYNC_TOMBSTONE shrunk to sync_gone")
+        out = []
+        for peer, t in sorted(self.due_digest.items()):
+            if now >= t and peer in self.links:
+                del self.due_digest[peer]
+                out += self._try_digest(peer, now, "end of the hour")
+        return out
+
+    # --- entries and digests ------------------------------------------------------------------------
+    def entries(self, kind):
+        """(sorted entries, entry -> key or None for a sync_gone row)."""
+        src = {}
+        for (k, key), r in self.lww.items():
+            if k != kind:
+                continue
+            kh = W.key_hash(self.shk, k, key)
+            if k == W.K_AKS:
+                e = W.entry_aks(kh, r["val"][0], r["val"][1], r["id"][1])
+            else:
+                e = W.entry(kh, r["id"][0], r["id"][1])
+            src[e] = key
+        for g in self.gone:
+            if g[0] == kind:
+                src.setdefault(W.entry(g[1], g[2], g[3]), None)
+        return W.sort_entries(kind, list(src)), src
+
+    def digests(self):
+        return {k: W.digest(k, self.entries(k)[0]) for k in W.DIGEST_KINDS}
+
+    # --- sending ------------------------------------------------------------------------------------
+    def _rebuild(self, kind, key):
+        r = self.lww[(kind, key)]
+        return ("op", kind, key, r["id"][0], r["id"][1], r["val"])
+
+    def _hdr(self, kind, body):
+        return ("bytes", W.encode_op(kind, self.clock, self.dev, body))
+
+    def link_up(self, peer, now):
+        self.links[peer] = now
+        out = []
+        for kind, key in sorted(self.pending.pop(peer, set())):
+            if (kind, key) in self.lww:
+                out.append((peer, self._rebuild(kind, key)))
+        return out + self._try_digest(peer, now, "link up")
+
+    def link_down(self, peer):
+        self.links.pop(peer, None)
+
+    def trigger(self, now, why):
+        """'daily', 'offline' (past BUNDLE_MAX_LIFETIME) or 'restore': clears the stops (Q-S4)."""
+        self.quiet = {}
+        out = []
+        for peer in sorted(self.links):
+            out += self._try_digest(peer, now, why)
+        return out
+
+    def _try_digest(self, peer, now, why):
+        if self.clock == 0:
+            return []
+        last = self.pace_digest.get(peer)
+        if last is not None and now < last + W.SYNC_DIGEST_GAP_MS:
+            self.due_digest[peer] = last + W.SYNC_DIGEST_GAP_MS
+            self.ev(now, f"digest to {peer.hex()[:8]} suppressed ({why}); one goes at the end of the hour")
+            return []
+        self.pace_digest[peer] = now
+        d = self.digests()
+        return [(peer, self._hdr(W.K_DIGEST, W.encode_digest_body(d)))]
+
+    def _send_list(self, peer, kind, own_d, peer_d, now):
+        if peer not in self.links:
+            return []
+        last = self.pace_list.get((peer, kind))
+        if last is not None and now < last + W.SYNC_DIGEST_GAP_MS:
+            self.ev(now, f"list kind {kind} not sent: one went within the hour")
+            return []
+        if self.quiet.get((peer, kind)) == (own_d, peer_d):
+            self.ev(now, f"list kind {kind} not sent: the last exchange changed nothing")
+            return []
+        self.pace_list[(peer, kind)] = now
+        self.quiet[(peer, kind)] = (own_d, peer_d)
+        ents = self.entries(kind)[0]
+        return [(peer, self._hdr(W.K_LIST, p)) for p in W.encode_list_pages(kind, ents)]
+
+    # --- receiving ----------------------------------------------------------------------------------
+    def recv(self, peer, item, now):
+        if item[0] == "op":
+            return self._apply(peer, item, now)
+        kind, counter, dev, body = W.parse_op_header(item[1])
+        if peer not in self.manifest or dev != peer:
+            self.ev(now, f"kind {kind} dropped: session device or header device")
+            return []
+        if not self._accept_counter(counter):
+            self.ev(now, f"kind {kind} dropped: header counter")
+            return []
+        if kind == W.K_DIGEST:
+            peer_d = W.parse_digest_body(body)
+            own = self.digests()
+            out = []
+            for k in W.DIGEST_KINDS:
+                if own[k] != peer_d[k]:
+                    out += self._send_list(peer, k, own[k], peer_d[k], now)
+            return out
+        if kind == W.K_LIST:
+            p = W.parse_list_body(body)
+            buf = self.pages.setdefault((peer, p[0]), [])
+            buf.append(p)
+            if len(buf) < p[2]:
+                return []
+            del self.pages[(peer, p[0])]
+            try:
+                k, theirs = W.join_pages(buf)
+            except W.JoinError as e:
+                self.ev(now, f"list dropped: {e.what}")
+                return []
+            return self._compare(peer, k, theirs, now)
+        return []
+
+    def _compare(self, peer, kind, theirs, now):
+        own, src = self.entries(kind)
+        resend, more, newer = compare(kind, own, theirs, self.manifest)
+        out = []
+        for e in resend:
+            key = src[e]
+            if key is None:
+                self.ev(now, f"kind {kind}: a sync_gone entry cannot be rebuilt, skipped")
+                continue
+            out.append((peer, self._rebuild(kind, key)))
+        if more:
+            last = self.pace_digest.get(peer, now)
+            self.due_digest[peer] = max(now, last + W.SYNC_DIGEST_GAP_MS)
+            self.ev(now, f"kind {kind}: cut at {W.SYNC_RESEND_MAX}; a digest goes at the end of the hour")
+        if newer:
+            out += self._send_list(peer, kind, W.digest(kind, own), W.digest(kind, theirs), now)
+        return out
