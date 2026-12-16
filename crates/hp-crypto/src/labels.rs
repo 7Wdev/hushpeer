@@ -151,6 +151,12 @@ pub const IDENTITY_MANIFEST_OBJECT: Label = Label("hushpeer/v1/identity/manifest
 /// M5a §6.3: the live reintroduction handshake's key, `k_pair = derive_key(label,
 /// reintro_secret)`.
 pub const IDENTITY_REINTRO_LINK: Label = Label("hushpeer/v1/identity/reintro-link");
+// M5a §4.4: lost sync ops (orch, 2026-12-16).
+/// `sync_hash_key = derive_key(label, root_seed)`, made at creation, linking and restore; the key
+/// of `key_hash = BLAKE3-keyed(sync_hash_key, kind ‖ key)[..8]`.
+pub const SYNC_KEY_HASH: Label = Label("hushpeer/v1/sync/key-hash");
+/// One kind's digest, `derive_key(label, kind ‖ entries)[..16]`.
+pub const SYNC_DIGEST: Label = Label("hushpeer/v1/sync/digest");
 
 /// Every Hushpeer label, for the uniqueness test.
 pub const ALL: &[Label] = &[
@@ -227,6 +233,8 @@ pub const ALL: &[Label] = &[
     IDENTITY_BEACON_SEAL,
     IDENTITY_MANIFEST_OBJECT,
     IDENTITY_REINTRO_LINK,
+    SYNC_KEY_HASH,
+    SYNC_DIGEST,
 ];
 
 /// Triple Ratchet constants (M1b §2.3; step-0 answer A2): raw HKDF/HMAC info, no length prefix.
