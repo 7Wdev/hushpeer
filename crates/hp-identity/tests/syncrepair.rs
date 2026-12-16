@@ -190,7 +190,7 @@ fn a_forced_key_hash_collision_sends_both_ops() {
 }
 
 /// The Stand-in's case 2: kind 7 compares by `(manifest_version, aks_version)` through the
-/// `aks_wins` rule, never by the counter, and a revoked maker's set never wins.
+/// `aks_order` rule, never by the counter, and a revoked maker's set never wins.
 #[test]
 fn kind_7_compares_by_the_version_pair() {
     let own = [A, B];
@@ -205,9 +205,19 @@ fn kind_7_compares_by_the_version_pair() {
     // the manifest version comes first (a revocation raises it; aks_version restarts from now)
     assert!(entry_greater(k, &aks(2, 1, B), &aks(1, 1_000_000, A), &own));
     assert!(!entry_greater(k, &aks(1, 1_000_000, A), &aks(2, 1, B), &own));
-    // equal pairs: the lower device id wins
+    // equal pairs: the sets' bytes decide (the lower BLAKE3, orch's tie rule), and a list has
+    // none, so entries of different makers are each greater: both sides re-send, and the
+    // receiver ranks the sets; one maker's entry is one op, never greater
     assert!(entry_greater(k, &aks(1, 100, A), &aks(1, 100, B), &own));
-    assert!(!entry_greater(k, &aks(1, 100, B), &aks(1, 100, A), &own));
+    assert!(entry_greater(k, &aks(1, 100, B), &aks(1, 100, A), &own));
+    assert!(!entry_greater(k, &aks(1, 100, A), &aks(1, 100, A), &own));
+    let (ta, tb) = (vec![aks(1, 100, A)], vec![aks(1, 100, B)]);
+    assert_eq!(compare(k, &ta, &tb, &own).resend, ta, "A re-sends its set");
+    assert_eq!(compare(k, &tb, &ta, &own).resend, tb, "and B its own");
+    assert!(compare(k, &ta, &ta, &own).resend.is_empty(), "the same op on both sides: nothing to send");
+    // a revoked maker's entry still never wins a tie
+    assert!(!entry_greater(k, &aks(1, 100, GONE), &aks(1, 100, A), &own));
+    assert!(entry_greater(k, &aks(1, 100, A), &aks(1, 100, GONE), &own));
     // a set made by a device no longer in the own manifest never wins and loses to any current one
     let revoked = vec![aks(9, 9, GONE)];
     assert!(compare(k, &revoked, &d2, &own).resend.is_empty());

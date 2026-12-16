@@ -13,8 +13,9 @@
 //!   rebuilt from the state at its key **with its original id** (never minted again), at most
 //!   `SYNC_RESEND_MAX` per round; when two keys of one kind share a key hash on either side, the
 //!   side that notices sends all of its ops under that hash;
-//! - kind 7 (`AksUpdate`) compares by `(manifest_version, aks_version)` as `aks_wins` does, not by
-//!   the counter.
+//! - kind 7 (`AksUpdate`) compares by `(manifest_version, aks_version)` as `aks_order` does, not
+//!   by the counter; equal pairs from different makers count as greater on both sides, since only
+//!   the sets' bytes decide between them (`aks_wins`).
 //!
 //! Nothing here decides what a device applies: a re-sent op goes through the normal receive rules
 //! (sender, clock, last writer wins), so a re-sent op that is no longer newest changes nothing.
@@ -28,7 +29,7 @@ use hp_wire::sync::{in_digest, list_entries_max, sync_kind, ListEntry, ListStamp
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{IdentityError, Result};
-use crate::sync::SyncClock;
+use crate::sync::{AksOrder, SyncClock};
 
 /// The account's key for `key_hash` (§4.4): `derive_key(SYNC_KEY_HASH, root_seed)`, the same on
 /// every own device. Made when `root_seed` is at hand (creation, linking, restore) and stored
@@ -203,14 +204,22 @@ pub struct ListCompare {
 }
 
 /// Whether entry `a` is greater than `b` of the same key hash. For every kind but `AksUpdate` the
-/// op order, `(counter, device_id)`. For `AksUpdate` the rule of `sync::aks_wins` on the version
+/// op order, `(counter, device_id)`. For `AksUpdate` the rule of `sync::aks_order` on the version
 /// pair (§4.3; orch's ruling 1): a set made by a device not in the current own manifest is never
 /// greater, and loses to any set from a current device; otherwise the greater
-/// `(manifest_version, aks_version)`, then the lower `device_id`.
+/// `(manifest_version, aks_version)`. On equal pairs the sets' bytes decide (the lower BLAKE3,
+/// `sync::aks_wins`; orch's tie rule), and a list carries no set bytes: entries of different
+/// makers may stand for different sets, so each counts as greater than the other and both sides
+/// re-send their op, which the receiver ranks by the bytes (one extra op per round, once: then
+/// both hold the winner's op). One maker's entries stand for one op: neither is greater.
 pub fn entry_greater(kind: u8, a: &ListEntry, b: &ListEntry, own_devices: &[[u8; DEVICE_ID_LEN]]) -> bool {
     match (kind == sync_kind::AKS_UPDATE, a.stamp, b.stamp) {
         (true, ListStamp::Aks { manifest_version: am, aks_version: av }, ListStamp::Aks { manifest_version: bm, aks_version: bv }) => {
-            crate::sync::aks_wins(((bm, bv), b.device_id), ((am, av), a.device_id), own_devices)
+            match crate::sync::aks_order(((bm, bv), b.device_id), ((am, av), a.device_id), own_devices) {
+                AksOrder::Wins => true,
+                AksOrder::Loses => false,
+                AksOrder::Tie => a.device_id != b.device_id,
+            }
         }
         (false, ListStamp::Counter(ac), ListStamp::Counter(bc)) => (ac, a.device_id) > (bc, b.device_id),
         // a stamp that does not fit the kind is never greater (the parser refuses one anyway)

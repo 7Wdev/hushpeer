@@ -1,6 +1,9 @@
 //! Own-device sync rules (M5a §4.2, §4.3).
 
-use hp_identity::sync::{aks_wins, lww_wins, sender_ok, tombstone_until_ms, BlockState, SyncClock};
+use hp_crypto::hash;
+use hp_crypto::test_rng::TestRng;
+use hp_identity::aks;
+use hp_identity::sync::{aks_order, aks_tie_wins, aks_wins, lww_wins, sender_ok, tombstone_until_ms, AksOrder, BlockState, SyncClock};
 use hp_wire::consts::{SYNC_COUNTER_JUMP, SYNC_COUNTER_MAX};
 use hp_wire::sync::OpId;
 
@@ -117,32 +120,54 @@ fn block_wins_over_a_concurrent_unblock_in_every_order() {
 }
 
 #[test]
-fn the_newer_address_key_set_wins_and_ties_go_to_the_lower_device() {
+fn the_newer_address_key_set_wins_and_ties_go_to_the_lower_hash() {
     let both = [A, B];
-    assert!(aks_wins(((7, 3), B), ((7, 4), B), &both));
-    assert!(!aks_wins(((7, 4), A), ((7, 3), A), &both));
-    assert!(aks_wins(((7, 4), B), ((7, 4), A), &both), "equal versions: the lower device_id");
-    assert!(!aks_wins(((7, 4), A), ((7, 4), B), &both));
-    assert!(!aks_wins(((7, 4), A), ((7, 4), A), &both), "the same set twice");
+    assert_eq!(aks_order(((7, 3), B), ((7, 4), B), &both), AksOrder::Wins);
+    assert_eq!(aks_order(((7, 4), A), ((7, 3), A), &both), AksOrder::Loses);
+    // equal pairs: the sets decide, not the makers (orch's tie rule, 7778263408)
+    assert_eq!(aks_order(((7, 4), B), ((7, 4), A), &both), AksOrder::Tie);
+    assert_eq!(aks_order(((7, 4), A), ((7, 4), B), &both), AksOrder::Tie);
+    let mut rng = TestRng::seeded(5);
+    let x = aks::generate(4, 7, 1, true, 0, &mut rng).set;
+    let y = aks::generate(4, 7, 1, true, 0, &mut rng).set;
+    let lower_y = hash(&y.encode().unwrap()) < hash(&x.encode().unwrap());
+    for (mx, my) in [(A, B), (B, A)] {
+        assert_eq!(aks_wins((&x, mx), (&y, my), &both).unwrap(), lower_y, "the lower BLAKE3 of the 318 B set, whoever made it");
+        assert_eq!(aks_wins((&y, my), (&x, mx), &both).unwrap(), !lower_y);
+    }
+    assert_eq!(aks_tie_wins(&x, &y).unwrap(), lower_y);
+    assert!(!aks_wins((&x, A), (&x, A), &both).unwrap(), "the same set twice");
+    assert!(!aks_wins((&x, A), (&x, B), &both).unwrap(), "the same set from another maker");
+    assert!(!aks_tie_wins(&x, &x).unwrap());
+    // the pair still ranks first
+    let z = aks::generate(5, 7, 1, true, 0, &mut rng).set;
+    assert!(aks_wins((&x, A), (&z, B), &both).unwrap());
+    assert!(!aks_wins((&z, B), (&x, A), &both).unwrap());
 }
 
 #[test]
 fn a_set_from_a_device_no_longer_in_the_own_manifest_always_loses() {
     // A (the lower id) was revoked; B is the only device left
     let left = [B];
-    assert!(!aks_wins(((7, 4), B), ((7, 4), A), &left), "on a tie the revoked device's lower id does not win");
-    assert!(!aks_wins(((7, 4), B), ((7, 9), A), &left), "nor with a higher version");
-    assert!(aks_wins(((7, 9), A), ((7, 4), B), &left), "a stored set of the revoked device loses to the revoker's");
-    assert!(aks_wins(((7, 4), A), ((7, 4), B), &left));
-    assert!(!aks_wins(((7, 4), A), ((7, 5), A), &left), "one revoked set never replaces another");
+    assert_eq!(aks_order(((7, 4), B), ((7, 4), A), &left), AksOrder::Loses, "on a tie the revoked device's set does not win");
+    assert_eq!(aks_order(((7, 4), B), ((7, 9), A), &left), AksOrder::Loses, "nor with a higher version");
+    assert_eq!(aks_order(((7, 9), A), ((7, 4), B), &left), AksOrder::Wins, "a stored set of the revoked device loses to the revoker's");
+    assert_eq!(aks_order(((7, 4), A), ((7, 4), B), &left), AksOrder::Wins);
+    assert_eq!(aks_order(((7, 4), A), ((7, 5), A), &left), AksOrder::Loses, "one revoked set never replaces another");
+    // whatever the sets' hashes
+    let mut rng = TestRng::seeded(6);
+    let x = aks::generate(4, 7, 1, true, 0, &mut rng).set;
+    let y = aks::generate(4, 7, 1, true, 0, &mut rng).set;
+    assert!(!aks_wins((&x, B), (&y, A), &left).unwrap() && !aks_wins((&y, B), (&x, A), &left).unwrap());
+    assert!(aks_wins((&x, A), (&y, B), &left).unwrap() && aks_wins((&y, A), (&x, B), &left).unwrap());
 }
 
 #[test]
 fn the_manifest_version_ranks_first() {
     let both = [A, B];
-    assert!(aks_wins(((7, u64::MAX), A), ((8, 1), B), &both), "a newer manifest beats any version under an older one");
-    assert!(!aks_wins(((8, 1), B), ((7, u64::MAX), A), &both));
-    assert!(aks_wins(((8, 5), B), ((8, 5), A), &both), "equal pairs: the lower device_id");
+    assert_eq!(aks_order(((7, u64::MAX), A), ((8, 1), B), &both), AksOrder::Wins, "a newer manifest beats any version under an older one");
+    assert_eq!(aks_order(((8, 1), B), ((7, u64::MAX), A), &both), AksOrder::Loses);
+    assert_eq!(aks_order(((8, 5), B), ((8, 5), A), &both), AksOrder::Tie, "equal pairs: the sets decide");
 }
 
 #[test]

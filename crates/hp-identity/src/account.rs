@@ -227,7 +227,7 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
     match &d {
         ManifestDecision::Store { removed } => {
             let h = hash(bytes);
-            txn(store, |tx, _| {
+            txn(store, |tx, sealer| {
                 tx.execute(
                     "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
                      ON CONFLICT (account_id) DO UPDATE SET version = excluded.version, bytes = excluded.bytes, hash = excluded.hash, received_ms = excluded.received_ms",
@@ -245,7 +245,7 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
                     if let Some((old, _)) = &stored {
                         drop_unlisted_waiting(tx, &m.account_id, old.version, &m.devices)?;
                     }
-                    prune_contact_sets(tx, &m.account_id)?;
+                    prune_contact_sets(tx, sealer, &m.account_id)?;
                 }
                 Ok(())
             })?;
@@ -1182,7 +1182,7 @@ pub fn accept_contact_aks(store: &mut Store, account_id: &[u8; 32], name: &str, 
     let mut enc = set.encode()?;
     let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key_from(account_id, set.aks_version, from_device.as_ref()), &enc)?;
     enc.zeroize();
-    let kept = txn(store, |tx, _| {
+    let kept = txn(store, |tx, sealer| {
         tx.execute(
             "INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (account_id) DO NOTHING",
             params![&account_id[..], n, skeleton(&n), now_ms as i64],
@@ -1192,7 +1192,7 @@ pub fn accept_contact_aks(store: &mut Store, account_id: &[u8; 32], name: &str, 
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![&account_id[..], v, mv, from, set.effective_epoch as i64, i64::from(set.intro_key.is_some()), sealed, now_ms as i64],
         )?;
-        prune_contact_sets(tx, account_id)?;
+        prune_contact_sets(tx, sealer, account_id)?;
         let kept: Option<i64> =
             tx.query_row("SELECT 1 FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2 AND from_device IS ?3", params![&account_id[..], v, from], |r| r.get(0)).optional()?;
         Ok(kept.is_some())
@@ -1226,7 +1226,7 @@ fn drop_unlisted_waiting(tx: &Transaction<'_>, account_id: &[u8; 32], held: u64,
 /// Keeps a contact's two highest usable pairs, one set for each ([`usable_rows`]), and, per
 /// sending device still in the held manifest, its highest waiting set; deletes the rest (step 6a,
 /// [`accept_contact_aks`]).
-fn prune_contact_sets(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+fn prune_contact_sets(tx: &Transaction<'_>, sealer: &ColumnSealer, account_id: &[u8; 32]) -> Result<()> {
     let manifest: Option<Vec<u8>> = tx.query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
     let (held, devices): (Option<u64>, Vec<[u8; DEVICE_ID_LEN]>) = match manifest {
         Some(b) => {
@@ -1235,7 +1235,7 @@ fn prune_contact_sets(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()>
         }
         None => (None, Vec::new()),
     };
-    let keep_usable = usable_rows(tx, account_id, 2)?;
+    let keep_usable = usable_rows(tx, sealer, account_id, 2)?;
     let rows: Vec<(i64, i64, Option<Vec<u8>>)> = {
         let mut st = tx.prepare("SELECT rowid, manifest_version, from_device FROM address_key_set WHERE account_id = ?1 ORDER BY manifest_version DESC, aks_version DESC, rowid")?;
         let it = st.query_map([&account_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -1276,9 +1276,10 @@ impl AksRow {
 }
 
 /// `account_id`'s `n` highest usable pairs, highest first, one row for each (step 6a). Sets of a
-/// contact are keyed by sending device too (A2), so two rows can share a pair; then the one
-/// stored first stands for it.
-fn usable_rows(conn: &Connection, account_id: &[u8; 32], n: usize) -> Result<Vec<AksRow>> {
+/// contact are keyed by sending device too (A2), so two rows can share a pair; then the set with
+/// the lower BLAKE3 of its 318 B encoding stands for it, as on own devices (orch's tie rule,
+/// `sync::aks_tie_wins`), and of two equal sets the one stored first.
+fn usable_rows(conn: &Connection, sealer: &ColumnSealer, account_id: &[u8; 32], n: usize) -> Result<Vec<AksRow>> {
     let rows: Vec<(i64, i64, i64, Option<Vec<u8>>)> = {
         let mut st = conn.prepare(&format!(
             "SELECT a.rowid, a.manifest_version, a.aks_version, a.from_device FROM address_key_set a WHERE a.account_id = ?1 AND {USABLE} ORDER BY a.manifest_version DESC, a.aks_version DESC, a.rowid"
@@ -1287,19 +1288,36 @@ fn usable_rows(conn: &Connection, account_id: &[u8; 32], n: usize) -> Result<Vec
         it.collect::<core::result::Result<_, _>>()?
     };
     let mut out: Vec<AksRow> = Vec::new();
+    // the set of the last row in `out`, opened only once its pair is held twice
+    let mut best: Option<AddressKeySet> = None;
     for (rowid, mv, v, from) in rows {
         let pair = (mv as u64, v as u64);
-        if out.last().is_some_and(|l| l.pair == pair) {
+        let from = match from {
+            Some(d) => Some(arr(&d, "address_key_set.from_device")?),
+            None => None,
+        };
+        let row = AksRow { rowid, pair, from };
+        if let Some(last) = out.last_mut()
+            && last.pair == pair
+        {
+            let held = match best.take() {
+                Some(b) => b,
+                None => open_aks_row(conn, sealer, account_id, last)?,
+            };
+            let set = open_aks_row(conn, sealer, account_id, &row)?;
+            if crate::sync::aks_tie_wins(&held, &set)? {
+                *last = row;
+                best = Some(set);
+            } else {
+                best = Some(held);
+            }
             continue;
         }
         if out.len() == n {
             break;
         }
-        let from = match from {
-            Some(d) => Some(arr(&d, "address_key_set.from_device")?),
-            None => None,
-        };
-        out.push(AksRow { rowid, pair, from });
+        best = None;
+        out.push(row);
     }
     Ok(out)
 }
@@ -1322,12 +1340,12 @@ fn open_aks_row(conn: &Connection, sealer: &ColumnSealer, account_id: &[u8; 32],
 /// aks_version)` pair among its usable sets (step 6a: a contact's set that waits for its manifest
 /// is not used yet). `None` if it has none.
 pub fn current_aks_version(store: &Store, account_id: &[u8; 32]) -> Result<Option<u64>> {
-    Ok(usable_rows(store.conn(), account_id, 1)?.first().map(AksRow::version))
+    Ok(usable_rows(store.conn(), store.sealer(), account_id, 1)?.first().map(AksRow::version))
 }
 
 /// `account_id`'s sets of its `n` highest usable pairs, highest first, one for each (step 6a).
 pub fn usable_aks(store: &Store, account_id: &[u8; 32], n: usize) -> Result<Vec<AddressKeySet>> {
-    usable_rows(store.conn(), account_id, n)?.iter().map(|r| open_aks_row(store.conn(), store.sealer(), account_id, r)).collect()
+    usable_rows(store.conn(), store.sealer(), account_id, n)?.iter().map(|r| open_aks_row(store.conn(), store.sealer(), account_id, r)).collect()
 }
 
 /// `account_id`'s current address key set (the highest usable pair), public part.

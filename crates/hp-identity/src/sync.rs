@@ -5,8 +5,12 @@
 //! Every rule here only refuses or orders; none can make a device accept what M1a/M1b would
 //! refuse from the contact itself.
 
+use hp_crypto::hash;
 use hp_wire::consts::{DEVICE_ID_LEN, SYNC_COUNTER_JUMP, SYNC_COUNTER_MAX, SYNC_TOMBSTONE};
 use hp_wire::sync::OpId;
+use hp_wire::AddressKeySet;
+use subtle::{Choice, ConstantTimeEq, ConstantTimeLess};
+use zeroize::Zeroize;
 
 use crate::error::{IdentityError, Result};
 
@@ -104,23 +108,77 @@ impl BlockState {
     }
 }
 
-/// The address key set across devices (§4.3; step 6a): the higher `(manifest_version,
-/// aks_version)` pair wins (orch's ruling 1, 2026-12-16); on equal pairs the set made by the lower
-/// `device_id` wins. Whether `new` replaces `stored`; the same set twice does not. The sync counter
-/// is not used.
+/// How a new own address key set compares with the stored one before their bytes are looked at
+/// (§4.3; step 6a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AksOrder {
+    /// The new set wins.
+    Wins,
+    /// The stored set stays.
+    Loses,
+    /// Both makers are current and the pairs are equal: the sets decide ([`aks_tie_wins`]).
+    Tie,
+}
+
+/// The address key set across devices (§4.3; step 6a), on what a `SyncList` entry shows: the
+/// higher `(manifest_version, aks_version)` pair wins (orch's ruling 1, 2026-12-16); equal pairs
+/// are a [`AksOrder::Tie`], which the sets' bytes decide. The sync counter is not used.
 ///
 /// `own_devices` is the current own manifest's device list. A set made by a device no longer in
 /// it never wins, and a stored set made by such a device loses to any set from a current device,
-/// whatever the versions: the revoked device knows its own set, so on a tie its lower
-/// `device_id` must not beat the revoker's (Stand-in's review of step 3).
-pub fn aks_wins(stored: ((u64, u64), [u8; DEVICE_ID_LEN]), new: ((u64, u64), [u8; DEVICE_ID_LEN]), own_devices: &[[u8; DEVICE_ID_LEN]]) -> bool {
+/// whatever the versions: the revoked device knows its own set and could make one that wins a
+/// tie (Stand-in's review of step 3).
+pub fn aks_order(stored: ((u64, u64), [u8; DEVICE_ID_LEN]), new: ((u64, u64), [u8; DEVICE_ID_LEN]), own_devices: &[[u8; DEVICE_ID_LEN]]) -> AksOrder {
     if !own_devices.contains(&new.1) {
-        return false;
+        return AksOrder::Loses;
     }
     if !own_devices.contains(&stored.1) {
-        return true;
+        return AksOrder::Wins;
     }
-    new.0 > stored.0 || (new.0 == stored.0 && new.1 < stored.1)
+    match new.0.cmp(&stored.0) {
+        core::cmp::Ordering::Greater => AksOrder::Wins,
+        core::cmp::Ordering::Less => AksOrder::Loses,
+        core::cmp::Ordering::Equal => AksOrder::Tie,
+    }
+}
+
+/// Whether own set `new` (made by device `new.1`) replaces the stored one ([`aks_order`]); on
+/// equal pairs, whether it has the lower BLAKE3 of its 318 B encoding ([`aks_tie_wins`]), the
+/// rule a contact uses too (orch, 7778263408). The same set twice does not. Pass the public
+/// [`AddressKeySet`], never the own form with its `beacon_seed`, so that contacts and own
+/// devices hash the same bytes (7778289952).
+pub fn aks_wins(stored: (&AddressKeySet, [u8; DEVICE_ID_LEN]), new: (&AddressKeySet, [u8; DEVICE_ID_LEN]), own_devices: &[[u8; DEVICE_ID_LEN]]) -> Result<bool> {
+    let pair = |s: &AddressKeySet| (s.manifest_version, s.aks_version);
+    Ok(match aks_order((pair(stored.0), stored.1), (pair(new.0), new.1), own_devices) {
+        AksOrder::Wins => true,
+        AksOrder::Loses => false,
+        AksOrder::Tie => aks_tie_wins(stored.0, new.0)?,
+    })
+}
+
+/// Two sets with the same `(manifest_version, aks_version)` from current devices of one account
+/// (orch's tie rule, 7778263408 and 7778322560): whether `new` has the lower BLAKE3 of its 318 B
+/// `AddressKeySet` encoding than `stored`, so that every own device and every contact picks the
+/// same one without knowing which device made which. Equal bytes: false. The hashes are made
+/// from secret keys: they are compared here in constant time, and never logged, stored or sent.
+pub fn aks_tie_wins(stored: &AddressKeySet, new: &AddressKeySet) -> Result<bool> {
+    let mut hs = hash(&stored.encode()?);
+    let mut hn = hash(&new.encode()?);
+    let lower = ct_less(&hn, &hs);
+    hs.zeroize();
+    hn.zeroize();
+    Ok(lower)
+}
+
+/// `a < b` as big-endian numbers, without a branch on their bytes.
+fn ct_less(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut less = Choice::from(0);
+    let mut equal = Choice::from(1);
+    for (x, y) in a.iter().zip(b.iter()) {
+        less |= equal & x.ct_lt(y);
+        equal &= x.ct_eq(y);
+    }
+    less.into()
 }
 
 /// Until when a removed contact's tombstone keeps older ops from bringing it back.

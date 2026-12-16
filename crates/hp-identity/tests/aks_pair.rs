@@ -6,6 +6,7 @@ use common::*;
 use hp_crypto::test_rng::TestRng;
 use hp_identity::account::{self, AksOutcome};
 use hp_identity::aks;
+use hp_identity::sync;
 use hp_identity::manifest::build_manifest;
 use hp_platform::NoAuth;
 use hp_wire::{AddressKeySet, DeviceEntry};
@@ -156,15 +157,23 @@ fn one_waiting_set_per_device_and_none_without_a_sender() {
     assert_eq!(rows(&c, &acc), 3);
 }
 
-/// A set that repeats a stored version with other keys is ignored, never written over it.
+/// A set that repeats a version stored from the same sending device, with other keys, is
+/// ignored, never written over it (A2: sets are keyed by sending device too). From another
+/// current device it is a tie of equal pairs, which the lower BLAKE3 of the 318 B set decides.
 #[test]
 fn a_repeated_version_is_ignored() {
     let (a, s, mut c) = setup("pair5", 441);
     let acc = a.account.account_id;
     let cur = account::own_aks(&a.store, &a.account).unwrap();
     let copy = forged(cur.aks_version, cur.manifest_version, &mut c.rng);
-    assert_eq!(account::accept_contact_aks(&mut c.store, &acc, "a", &copy, Some(s.device_id), T0, &mut c.rng).unwrap(), AksOutcome::Ignored);
+    assert_eq!(account::accept_contact_aks(&mut c.store, &acc, "a", &copy, Some(a.account.device.device_id), T0, &mut c.rng).unwrap(), AksOutcome::Ignored);
     assert_eq!(current_tag(&c, &acc), *cur.tag_key.expose_secret());
+    assert_eq!(account::accept_contact_aks(&mut c.store, &acc, "a", &cur, Some(a.account.device.device_id), T0, &mut c.rng).unwrap(), AksOutcome::Ignored, "the same set again");
+    let copy_wins = sync::aks_tie_wins(&cur, &copy).unwrap();
+    let got = account::accept_contact_aks(&mut c.store, &acc, "a", &copy, Some(s.device_id), T0, &mut c.rng).unwrap();
+    assert_eq!(got, if copy_wins { AksOutcome::Stored } else { AksOutcome::Ignored });
+    assert_eq!(current_tag(&c, &acc), *if copy_wins { &copy } else { &cur }.tag_key.expose_secret());
+    assert_eq!(rows(&c, &acc), 1);
 }
 
 /// Versions the store cannot rank (above `i64::MAX`) are refused.
@@ -259,4 +268,41 @@ fn a_guessed_duplicate_from_a_stolen_device_does_not_hide_the_real_set() {
         st.query_map(hp_store::sql::params![&acc[..], r.aks.aks_version as i64], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
     };
     assert_eq!(from, vec![Some(d2.device_id.to_vec())], "only D2's copy is left");
+}
+
+/// Orch's tie rule (7778263408, 7778322560): two current devices made different sets with the
+/// same `(manifest_version, aks_version)`. A contact and the own devices pick the same one, the
+/// set with the lower BLAKE3 of its 318 B encoding, whichever device made or sent which and in
+/// whichever order they arrive.
+#[test]
+fn one_pair_of_sets_ranks_the_same_as_a_contact_and_as_an_own_device() {
+    let (a, _s, d2, _c) = setup_two("pair10", 491);
+    let acc = a.account.account_id;
+    let d1 = a.account.device.device_id;
+    let own = [d1, d2.device_id];
+    let cur = account::own_aks(&a.store, &a.account).unwrap();
+    let mut rng = TestRng::seeded(492);
+    let (v, mv) = (cur.aks_version + 1, cur.manifest_version);
+    let x = aks::generate(v, mv, 1, true, 0, &mut rng);
+    let y = aks::generate(v, mv, 1, true, 0, &mut rng);
+    for (mx, my) in [(d1, d2.device_id), (d2.device_id, d1)] {
+        // as own devices: X made by `mx`, Y by `my`; the own form is ranked by its public set
+        let y_over_x = sync::aks_wins((&x.set, mx), (&y.set, my), &own).unwrap();
+        let x_over_y = sync::aks_wins((&y.set, my), (&x.set, mx), &own).unwrap();
+        assert_ne!(y_over_x, x_over_y, "exactly one wins");
+        let own_pick = if y_over_x { &y.set } else { &x.set };
+        // as a contact, both arrival orders; each set from its own maker
+        for x_first in [true, false] {
+            let mut c = Node::new(&format!("pair10-c-{}-{x_first}", mx[0]), 493);
+            let (held, mb) = own_manifest(&a);
+            assert!(held >= mv, "both sets are usable at once");
+            account::accept_manifest(&mut c.store, &mb, Some(&acc), T0).unwrap();
+            let order = if x_first { [(&x.set, mx), (&y.set, my)] } else { [(&y.set, my), (&x.set, mx)] };
+            for (set, from) in order {
+                account::accept_contact_aks(&mut c.store, &acc, "a", set, Some(from), T0, &mut c.rng).unwrap();
+            }
+            assert_eq!(current_tag(&c, &acc), *own_pick.tag_key.expose_secret(), "makers {:x}/{:x}, X first: {x_first}", mx[0], my[0]);
+            assert_eq!(rows(&c, &acc), 1, "the losing set of the pair is not kept");
+        }
+    }
 }
