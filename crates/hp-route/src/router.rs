@@ -118,6 +118,9 @@ pub enum Input {
     /// M4 §6.2 (anchor): a revoked invite. Held relay copies whose first tag is one of these are
     /// purged (the requests held for it); own bundles are kept.
     DropTags(Vec<[u8; 8]>),
+    /// M5a §3.2: own bundles for a device its account dropped (lost or stolen). They are
+    /// removed from the store and never offered again; a copy already handed on is out of reach.
+    DropOwn(Vec<[u8; 16]>),
     /// The contribution level of the policy engine (M3 §5.8).
     SetContribution(Contribution),
     /// A bundle received over the internet oracle (spec §12.6).
@@ -885,6 +888,15 @@ impl Router {
                 for id in gone {
                     self.stores.remove(&id);
                     out.push(Output::Event(RouteEvent::Purged { bundle_id: id }));
+                }
+            }
+            Input::DropOwn(ids) => {
+                for id in ids {
+                    self.direct.remove(&id);
+                    if self.stores.held.get(&id).is_some_and(|h| h.from == From::Own) {
+                        self.stores.remove(&id);
+                        out.push(Output::Event(RouteEvent::Purged { bundle_id: id }));
+                    }
                 }
             }
             Input::Restore { blob, mailbox } => self.restore(&blob, mailbox, now_ms),

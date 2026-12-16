@@ -1917,6 +1917,7 @@ impl Engine {
             live.last_order.insert(conv, order.clone());
             repos.push((conv_of(&conv), order.into_iter().enumerate().skip(first).map(|(i, id)| (i as i64, id)).collect()));
         }
+        let mut gone_rows: Vec<i64> = Vec::new();
         let r = sstore::commit_rows(&mut live.store, &mut live.dev, &out, now, &mut *self.plat.rng, |tx| {
             for a in &arrivals {
                 let v = view::Arrival { conv: a.conv, id: a.id, sender: a.sender, own_account: own, content: &a.content, graph_pos: a.graph_pos, now_ms: now, read_receipts: rr };
@@ -1932,7 +1933,11 @@ impl Engine {
                 }
             }
             for (row, b, _) in &built {
-                tx.execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], row])?;
+                // a row deleted while its bundle was built (its device was dropped) stays gone,
+                // and its bundle is not released
+                if tx.execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], row])? == 0 {
+                    gone_rows.push(*row);
+                }
             }
             for bid in &purged {
                 tx.execute("DELETE FROM outbox WHERE bundle_id = ?1", [&bid[..]])?;
@@ -1977,6 +1982,10 @@ impl Engine {
         }
         if !built.is_empty() {
             trace(format_args!("{} own bundles to the router", built.len()));
+        }
+        let built: Vec<_> = built.into_iter().filter(|(row, _, _)| !gone_rows.contains(row)).collect();
+        for row in &gone_rows {
+            live.building_direct.remove(row);
         }
         let nb = built.len();
         for (row, b, direct) in built {
@@ -2356,6 +2365,14 @@ fn forget_removed(dev: &mut Device, account: &[u8; 32], decision: &ManifestDecis
             dev.forget_device(account, d);
         }
     }
+}
+
+/// The bundles built for `account`'s devices, with the device each is for.
+fn queued_bundles(store: &Store, account: &[u8; 32]) -> Vec<([u8; 16], [u8; 16])> {
+    let Ok(mut st) = store.conn().prepare("SELECT to_device, bundle_id FROM outbox WHERE to_account = ?1 AND to_device IS NOT NULL AND bundle_id IS NOT NULL") else { return Vec::new() };
+    st.query_map([&account[..]], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))
+        .map(|it| it.flatten().filter_map(|(d, b)| Some((<[u8; 16]>::try_from(d.as_slice()).ok()?, <[u8; 16]>::try_from(b.as_slice()).ok()?))).collect())
+        .unwrap_or_default()
 }
 
 /// Every session with `account`'s devices goes (its contact was dropped, M1a §6.9).
@@ -3262,8 +3279,21 @@ impl Live {
                                 Ok(Err(_)) => forget_account(&mut self.dev, &peer),
                                 Err(_) => {}
                             }
-                        } else if let Ok((decision, _)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
-                            forget_removed(&mut self.dev, &peer, &decision);
+                        } else {
+                            // the own bundles already built for each device: `accept_manifest`
+                            // deletes the outbox rows of the devices it drops, and the router
+                            // drops their bundles (Stand-in's review of step 5, finding 2)
+                            let queued = queued_bundles(&self.store, &peer);
+                            if let Ok((decision, _)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
+                                forget_removed(&mut self.dev, &peer, &decision);
+                                if let ManifestDecision::Store { removed } = &decision {
+                                    let ids: Vec<[u8; 16]> = queued.iter().filter(|(d, _)| removed.contains(d)).map(|(_, b)| *b).collect();
+                                    if !ids.is_empty() {
+                                        let outs = self.router.step(RIn::DropOwn(ids), now, rng);
+                                        self.handle_router(outs, now, rng);
+                                    }
+                                }
+                            }
                         }
                     }
                     ctype::PREKEY => {
