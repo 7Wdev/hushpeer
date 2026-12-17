@@ -1664,10 +1664,8 @@ pub(crate) fn release_slot(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mu
         tx.query_row("SELECT account_id, key_sealed FROM mailbox_own WHERE slot = ?1", [slot], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let Some((acc, sealed)) = row else { return Ok(None) };
     let key = sealer.open_array::<32>("mailbox_own", "key_sealed", &[slot], &sealed)?;
-    let id: i64 = tx.query_row("SELECT coalesce(max(id), 0) + 1 FROM mailbox_key_held", [], |r| r.get(0))?;
-    let h = HeldSeal { id, sealed: sealer.seal(rng, "mailbox_key_held", "key_sealed", &(id as u64).to_be_bytes(), key.expose_secret())? };
     let until = aks::release_until(epoch);
-    insert_held(tx, &h, HELD_LISTEN, Some(until), until, epoch)?;
+    hold_tx(tx, sealer, rng, &mut next_held_id_tx(tx)?, key.expose_secret(), HELD_LISTEN, Some(until), until, epoch)?;
     tx.execute("DELETE FROM mailbox_own WHERE slot = ?1", [slot])?;
     prune_held(tx, epoch)?;
     Ok(Some(arr(&acc, "account_id")?))
@@ -1778,6 +1776,110 @@ pub fn current_mailboxes(store: &Store) -> Result<Vec<OwnMailbox>> {
     rows.into_iter()
         .map(|(slot, acc, state, since)| Ok(OwnMailbox { slot, account_id: arr(&acc, "account_id")?, active: state == 2, since_ms: u64::try_from(since).unwrap_or(0) }))
         .collect()
+}
+
+// ------------------------------------------------- own-device sync bodies, kind 7 (M5a step 6d)
+
+/// The next free `mailbox_key_held` row id, inside a transaction (as [`next_held_id`]).
+fn next_held_id_tx(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT coalesce(max(id), 0) + 1 FROM mailbox_key_held", [], |r| r.get(0))?)
+}
+
+/// Holds `key` in a new `mailbox_key_held` row with id `*next` (sealed here), and moves `next` on.
+#[allow(clippy::too_many_arguments)]
+fn hold_tx(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, next: &mut i64, key: &[u8; 32], mode: i64, listen_until: Option<u64>, hold_until: u64, since: u64) -> Result<()> {
+    let id = *next;
+    *next += 1;
+    let h = HeldSeal { id, sealed: sealer.seal(rng, "mailbox_key_held", "key_sealed", &(id as u64).to_be_bytes(), key)? };
+    insert_held(tx, &h, mode, listen_until, hold_until, since)
+}
+
+/// `account_id`'s current address key set (the highest usable pair), inside a transaction.
+pub(crate) fn current_aks_tx(conn: &Connection, sealer: &ColumnSealer, account_id: &[u8; 32]) -> Result<Option<AddressKeySet>> {
+    match usable_rows(conn, sealer, account_id, 1)?.first() {
+        Some(r) => Ok(Some(open_aks_row(conn, sealer, account_id, r)?)),
+        None => Ok(None),
+    }
+}
+
+/// The public set of a sealed own row.
+fn open_own_row(sealer: &ColumnSealer, account_id: &[u8; 32], version: u64, sealed: &[u8]) -> Result<AddressKeySet> {
+    let v = sealer.open("address_key_set", "keys_sealed", &aks_row_key(account_id, version), sealed)?;
+    if v.expose_secret().len() == OWN_ADDRESS_KEY_SET_LEN {
+        return Ok(OwnAddressKeySet::decode(v.expose_secret())?.set);
+    }
+    Ok(AddressKeySet::decode(v.expose_secret())?)
+}
+
+/// Makes own set `new` the standing one, on another own device's `AksUpdate` that won (M5a §4.3,
+/// §4.4; step 6d). As at a rotation made here: the set that stood is superseded (listened on
+/// until `AKS_OLD_LISTEN` ends, its mailbox keys held recognise only), and nothing more is sent
+/// to contacts for a set that lost (its `rotation_unsent` mark goes). Two cases a rotation here
+/// never meets:
+/// - another own set at `new`'s version (a tie that set lost): the store keeps one own set per
+///   version, so it goes; its mailbox keys are held recognise only.
+/// - an own set with a higher `(manifest_version, aks_version)` pair (made by a device no longer
+///   in the manifest, or here without an op): it goes, so that `new` is the current set.
+///
+/// Returns whether anything changed (`false`: `new` already stood).
+pub(crate) fn put_own_set_tx(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, account_id: &[u8; 32], new: &OwnAddressKeySet, now_ms: u64) -> Result<bool> {
+    let pair = (new.set.manifest_version, new.set.aks_version);
+    let (Ok(mv), Ok(v)) = (i64::try_from(pair.0), i64::try_from(pair.1)) else { return Err(IdentityError::InvalidInput("own address key set: version")) };
+    if !aks::check_own(new) {
+        return Err(IdentityError::InvalidInput("own address key set: beacon key"));
+    }
+    let epoch = aks::tag_epoch(now_ms);
+    // rowid, manifest_version, aks_version, listen_until_epoch, keys_sealed
+    type OwnRow = (i64, i64, i64, Option<i64>, Vec<u8>);
+    let rows: Vec<OwnRow> = {
+        let mut st = tx.prepare("SELECT rowid, manifest_version, aks_version, listen_until_epoch, keys_sealed FROM address_key_set WHERE account_id = ?1 AND from_device IS NULL")?;
+        let it = st.query_map([&account_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let new_pub = new.set.encode()?;
+    let mut next = next_held_id_tx(tx)?;
+    let (mut present, mut changed) = (false, false);
+    let until = aks::listen_until(epoch);
+    for (rowid, rmv, rv, listen, sealed) in rows {
+        let old = open_own_row(sealer, account_id, rv as u64, &sealed)?;
+        if rv == v && bool::from(subtle::ConstantTimeEq::ct_eq(&old.encode()?[..], &new_pub[..])) {
+            // it stands again: no longer on its way out
+            if listen.is_some() {
+                tx.execute("UPDATE address_key_set SET listen_until_epoch = NULL WHERE rowid = ?1", [rowid])?;
+                changed = true;
+            }
+            present = true;
+            continue;
+        }
+        let gone = rv == v || (rmv, rv) > (mv, v);
+        if gone || listen.is_none() {
+            for k in &old.mbox_keys {
+                hold_tx(tx, sealer, rng, &mut next, k.expose_secret(), HELD_RECOGNISE, None, aks::hold_until(until), epoch)?;
+            }
+        }
+        if gone {
+            tx.execute("DELETE FROM address_key_set WHERE rowid = ?1", [rowid])?;
+            changed = true;
+        } else if listen.is_none() {
+            tx.execute("UPDATE address_key_set SET listen_until_epoch = ?1 WHERE rowid = ?2", params![until as i64, rowid])?;
+            changed = true;
+        }
+    }
+    if !present {
+        let mut enc = new.encode()?;
+        let sealed = sealer.seal(rng, "address_key_set", "keys_sealed", &aks_row_key(account_id, pair.1), &enc)?;
+        enc.zeroize();
+        tx.execute(
+            "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![&account_id[..], v, mv, new.set.effective_epoch.min(i64::MAX as u64) as i64, i64::from(new.set.intro_key.is_some()), sealed, now_ms.min(i64::MAX as u64) as i64],
+        )?;
+        changed = true;
+    }
+    if changed {
+        prune_held(tx, epoch)?;
+        tx.execute("UPDATE rotation_unsent SET aks_version = NULL WHERE id = 1", [])?;
+    }
+    Ok(changed)
 }
 
 /// The asked (1) and active (2) mailboxes, in slot order, of accounts not blocked.

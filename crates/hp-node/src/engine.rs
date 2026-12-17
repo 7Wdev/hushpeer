@@ -3467,8 +3467,19 @@ impl Live {
             self.link_only(link, evs, now);
         }
         let mut refresh = false;
+        let mut aks = false;
         for f in step.effects {
+            aks |= f == hp_identity::syncstore::Effect::AksChanged;
             refresh |= self.sync_effect(f, ev);
+        }
+        // another own device's address key set stands here now (M5a §4.3): the router listens on
+        // it, as after a rotation made here; the old set's tags stay (the extra tags, refreshed)
+        if aks && let Ok(set) = account::own_aks(&self.store, &self.account) {
+            let own = TagSource { tag_key: SecretBytes::from_array(*set.tag_key.expose_secret()), device_id: self.account.device.device_id };
+            let outs = self.router.step(RIn::SetSources { own, duties: Vec::new() }, now, rng);
+            self.handle_router(outs, now, rng);
+            self.dirty = true;
+            refresh = true;
         }
         refresh
     }
@@ -3525,6 +3536,17 @@ impl Live {
                 self.backup_dirty = true;
                 true
             }
+            // the router's sources follow in `repair_step`
+            S::AksChanged => {
+                self.backup_dirty = true;
+                false
+            }
+            S::MailboxesChanged => {
+                self.on_mailboxes_changed();
+                false
+            }
+            // serving an owner is the duty driver's (6d): its bucket and tags follow from the table
+            S::DutyChanged(_) => false,
             S::Other => false,
         }
     }

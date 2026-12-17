@@ -6,9 +6,10 @@
 //! `SyncDigest` and `SyncList`, shrinking old removals to `sync_gone`, and `sync_hash_key`.
 //!
 //! **Bodies.** An op's body is applied to, and rebuilt from, the tables only for the kinds of
-//! [`BODY_KINDS`] so far: `ContactUpdate`, `ContactRemoved`, `Block`, `Unblock`, `MailboxChoice`,
-//! `MailboxExclude`, `MailboxDuty` and `DeviceLabel` (the mailbox rows in
-//! [`crate::mailbox_store`]). `MailboxChoice` and `MailboxDuty` carry a key, sealed into their
+//! [`BODY_KINDS`] so far: `ContactUpdate`, `ContactRemoved`, `Block`, `Unblock`, `AksUpdate`,
+//! `MailboxChoice`, `MailboxExclude`, `MailboxDuty` and `DeviceLabel` (steps 6b and 6d; the mailbox
+//! rows in [`crate::mailbox_store`]; [`body_now`] builds the bodies of kinds 7, 15 and 17 from
+//! the state here). `MailboxChoice` and `MailboxDuty` carry a key, sealed into their
 //! rows: applying an op ([`apply_op`], [`make_op`], [`receive`]) takes the store's sealer and an
 //! rng, and rebuilding one ([`rebuild`], [`waiting`]) takes the `Store`.
 //! `ContactPresence` is merged into `contact_presence` and leaves no `sync_lww` row (§4.4: it is
@@ -28,14 +29,14 @@ use hp_store::{BucketKind, ColumnSealer, Store};
 use hp_wire::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, SYNC_KEY_HASH_LEN, SYNC_TOMBSTONE};
 use hp_wire::devrecord::UserText;
 use hp_wire::sync::{sync_kind, ListEntry, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
-use hp_wire::Manifest;
+use hp_wire::{Manifest, SecretKey32};
 use rand_core::CryptoRng;
 
-use crate::account::{arr, current_aks, txn, Account};
+use crate::account::{self, arr, current_aks, txn, Account};
 use crate::error::{IdentityError, Result};
 use crate::mailbox_store::{self, MailboxNews};
 use crate::names::{normalize_name, skeleton};
-use crate::sync::{op_sender_ok, sender_ok, BlockState, SyncClock};
+use crate::sync::{aks_order, aks_tie_wins, op_sender_ok, sender_ok, AksOrder, BlockState, SyncClock};
 use crate::syncrepair::{
     aks_entry, build_digest, build_lists, compare, covered, gone_entry, guarded_by, kind_digest, kind_entries, lww_entry, needs, owner_key, removal_deletes,
     repair_op_id, ListGate, ListRoute, RepairMemory, SyncHashKey,
@@ -43,13 +44,14 @@ use crate::syncrepair::{
 
 pub type Dev = [u8; DEVICE_ID_LEN];
 
-/// The kinds whose bodies the node applies and rebuilds (step 6b so far). Any other kind is
-/// dropped without a `sync_lww` row (module docs).
-pub const BODY_KINDS: [u8; 8] = [
+/// The kinds whose bodies the node applies and rebuilds (steps 6b and 6d so far). Any other kind
+/// is dropped without a `sync_lww` row (module docs).
+pub const BODY_KINDS: [u8; 9] = [
     sync_kind::CONTACT_UPDATE,
     sync_kind::CONTACT_REMOVED,
     sync_kind::BLOCK,
     sync_kind::UNBLOCK,
+    sync_kind::AKS_UPDATE,
     sync_kind::MAILBOX_CHOICE,
     sync_kind::MAILBOX_EXCLUDE,
     sync_kind::MAILBOX_DUTY,
@@ -173,9 +175,11 @@ pub fn block_state(conn: &Connection, account: &[u8]) -> Result<BlockState> {
     Ok(BlockState { block, unblock })
 }
 
-/// The key of an op (§4.4, the key bytes), for the kinds of [`BODY_KINDS`].
-pub fn key_of(body: &SyncBody) -> Option<Vec<u8>> {
+/// The key of an op (§4.4, the key bytes), for the kinds of [`BODY_KINDS`]. `own` is the own
+/// `account_id`, the key of an `AksUpdate`.
+pub fn key_of(body: &SyncBody, own: &[u8; ACCOUNT_ID_LEN]) -> Option<Vec<u8>> {
     match body {
+        SyncBody::AksUpdate(_) => Some(own.to_vec()),
         SyncBody::ContactUpdate { account_id, .. } | SyncBody::ContactRemoved { account_id } | SyncBody::Block { account_id, .. } | SyncBody::Unblock { account_id, .. } => {
             Some(account_id.to_vec())
         }
@@ -197,6 +201,23 @@ fn names_own(body: &SyncBody, own: &[u8; ACCOUNT_ID_LEN]) -> bool {
         || matches!(body, SyncBody::MailboxDuty(d) if d.owner == *own)
 }
 
+/// Whether a body of step 6d's kinds holds what its kind needs; one that does not is dropped
+/// with no `sync_lww` row (it came from an own device with a fault).
+/// - `AksUpdate`: `beacon_pub` is the key made from `beacon_seed`, and both versions fit the store.
+/// - `MailboxChoice`: an asked or active row names an account and carries a key; a released row
+///   (state 3) is all zeros but its slot (§4.4, "A released mailbox"): a key never travels in it.
+/// - `MailboxDuty`: a key.
+fn body_ok(body: &SyncBody) -> bool {
+    let zero = |k: &SecretKey32| bool::from(subtle::ConstantTimeEq::ct_eq(&k.expose_secret()[..], &[0u8; 32][..]));
+    match body {
+        SyncBody::AksUpdate(s) => crate::aks::check_own(s) && i64::try_from(s.set.manifest_version).is_ok() && i64::try_from(s.set.aks_version).is_ok(),
+        SyncBody::MailboxChoice(m) if m.state == 3 => m.account_id == [0u8; ACCOUNT_ID_LEN] && zero(&m.key) && m.asked_ms == 0 && m.listen_until_epoch.is_none(),
+        SyncBody::MailboxChoice(m) => m.account_id != [0u8; ACCOUNT_ID_LEN] && !zero(&m.key),
+        SyncBody::MailboxDuty(d) => !zero(&d.key),
+        _ => true,
+    }
+}
+
 // ---------------------------------------------------------------------------------- applying
 
 /// What applying an op changed beyond the sync tables, for the node (its sessions, its contact
@@ -211,7 +232,16 @@ pub enum Effect {
     ContactRemoved([u8; ACCOUNT_ID_LEN]),
     /// The contact's nickname or verified flag changed.
     ContactChanged([u8; ACCOUNT_ID_LEN]),
-    /// A setting without a node-side effect (an exclusion, a device label).
+    /// Another own device's address key set stands now (§4.3): the router listens on it.
+    AksChanged,
+    /// The own mailboxes changed (§5.2): one asked, accepted, keyed again or released.
+    /// [`Applied::mailbox`] says what to send.
+    MailboxesChanged,
+    /// This account serves the owner now, or released it, or its row changed (§5.4): the router's
+    /// duties are set again ([`crate::mailbox_store::duties`]).
+    DutyChanged([u8; ACCOUNT_ID_LEN]),
+    /// A change without a node-side effect (an exclusion, a device label, a mailbox op that
+    /// changed nothing here).
     Other,
 }
 
@@ -285,6 +315,21 @@ fn text(t: &UserText) -> Option<String> {
     String::from_utf8(t.0.clone()).ok()
 }
 
+/// Kind 7 (§4.3, step 6a's order): whether the own set `s`, made by `maker`, wins over the set that
+/// stands, made by the device stored in `sync_lww`. Never by the counter. The higher
+/// `(manifest_version, aks_version)` pair wins among makers of the current own manifest; equal
+/// pairs from two makers go to the lower BLAKE3 of the public set, the same maker's never wins;
+/// with no stored row it wins (as [`crate::syncsm`]).
+fn aks_wins_here(tx: &Transaction<'_>, sealer: &ColumnSealer, own: &OwnDevices, s: &hp_wire::OwnAddressKeySet, maker: &Dev) -> Result<bool> {
+    let Some(stored) = lww_id(tx, sync_kind::AKS_UPDATE, &own.account)? else { return Ok(true) };
+    let Some(cur) = account::current_aks_tx(tx, sealer, &own.account)? else { return Ok(true) };
+    Ok(match aks_order(((cur.manifest_version, cur.aks_version), stored.device_id), ((s.set.manifest_version, s.set.aks_version), *maker), &own.current) {
+        AksOrder::Wins => true,
+        AksOrder::Loses => false,
+        AksOrder::Tie => stored.device_id != *maker && aks_tie_wins(&cur, &s.set)?,
+    })
+}
+
 /// The body's effect on the tables, once its `sync_lww` row is stored. `sealing` seals the key
 /// that a `MailboxChoice` or a `MailboxDuty` carries.
 fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: &mut Sealing<'_>, news: &mut MailboxNews, now_ms: u64) -> Result<Option<Effect>> {
@@ -326,11 +371,11 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
         }
         SyncBody::MailboxChoice(m) => {
             *news = mailbox_store::apply_choice(tx, sealing, m, now_ms)?;
-            Some(Effect::Other)
+            Some(if news.mailboxes_changed { Effect::MailboxesChanged } else { Effect::Other })
         }
         SyncBody::MailboxDuty(d) => {
             *news = mailbox_store::apply_duty(tx, sealing, d)?;
-            Some(Effect::Other)
+            Some(if news.duties_changed { Effect::DutyChanged(d.owner) } else { Effect::Other })
         }
         SyncBody::DeviceLabel { device_id, label } => {
             let l = text(label).filter(|s| !s.is_empty());
@@ -354,7 +399,8 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
 /// `ContactPresence` is merged
 /// ([`mailbox_store::merge_presence`]) and leaves no `sync_lww` row. A `MailboxChoice` that loses
 /// to the slot's row by the rule of §5.2 makes the row's op again here, with a new id, so that
-/// every own device ends with the same row.
+/// every own device ends with the same row. An `AksUpdate` goes by the order of §4.3, never by
+/// the counter ([`aks_wins_here`]).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_op(
     tx: &Transaction<'_>,
@@ -388,8 +434,8 @@ pub fn apply_op(
         }
         return Ok(out);
     }
-    let Some(key) = key_of(&op.body) else { return Ok(out) };
-    if names_own(&op.body, &own.account) {
+    let Some(key) = key_of(&op.body, &own.account) else { return Ok(out) };
+    if names_own(&op.body, &own.account) || !body_ok(&op.body) {
         return Ok(out);
     }
     // a removal guards its key; one held only as sync_gone is sent back (Q-S2, Q-S3, Q-S8)
@@ -407,6 +453,21 @@ pub fn apply_op(
     if let (Some(head), Some(ok)) = (needs(kind), owner_key(kind, &key))
         && lww_id(tx, head, ok)?.is_none()
     {
+        return Ok(out);
+    }
+    if let SyncBody::AksUpdate(s) = &op.body {
+        // one made here stands: it was just made, above every pair stored (as in `syncsm`)
+        if session.is_some() && !aks_wins_here(tx, sealer, own, s, &op.id.device_id)? {
+            return Ok(out);
+        }
+        let changed = session.is_some() && account::put_own_set_tx(tx, sealer, rng, &own.account, s, now_ms)?;
+        tx.execute(
+            "INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (kind, key) DO UPDATE SET counter = excluded.counter, device_id = excluded.device_id, tombstone_until_ms = NULL, undoes = NULL",
+            params![kind, &key, op.id.counter as i64, &op.id.device_id[..]],
+        )?;
+        out.stored = true;
+        out.effect = Some(if changed { Effect::AksChanged } else { Effect::Other });
         return Ok(out);
     }
     if lww_id(tx, kind, &key)?.is_some_and(|s| s >= op.id) {
@@ -469,10 +530,18 @@ fn remake(tx: &Transaction<'_>, own: &OwnDevices, kind: u8, key: &[u8]) -> Resul
 /// Makes an op here (§4.2, §4.4): a new id from the clock, applied by the rules as any op, and a
 /// `sync_pending` row for each own other device of the current manifest (a newer op for the same
 /// key keeps the one row). Only the kinds of [`BODY_KINDS`]; a key the body carries is sealed into
-/// its row with `rng`.
+/// its row with `rng`. [`body_now`] builds the bodies of step 6d's kinds from the state here. An
+/// `AksUpdate` is made only for the own set that stands here, just made (a rotation, a revocation,
+/// a mailbox update): it stands, as in `syncsm`, where a new set's pair is above every stored one.
 pub fn make_op(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, body: SyncBody, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<(OpId, Applied)> {
     let kind = body.kind();
-    let key = key_of(&body).filter(|_| BODY_KINDS.contains(&kind)).ok_or(IdentityError::InvalidInput("sync op kind"))?;
+    let key = key_of(&body, &own.account).filter(|_| BODY_KINDS.contains(&kind)).ok_or(IdentityError::InvalidInput("sync op kind"))?;
+    if let SyncBody::AksUpdate(s) = &body {
+        let cur = current_aks(store, &own.account)?.ok_or(IdentityError::Corrupt("own address key set"))?;
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(&cur.encode()?[..], &s.set.encode()?[..])) {
+            return Err(IdentityError::InvalidInput("sync op: not the own set that stands"));
+        }
+    }
     txn(store, |tx, sealer| {
         let mut c = clock(tx)?;
         let id = c.next(own.device)?;
@@ -511,7 +580,7 @@ pub fn unblock_body(conn: &Connection, account: &[u8; ACCOUNT_ID_LEN]) -> Result
 /// or a released slot's body (§4.4) when the slot has none; a `MailboxDuty` is the owner's
 /// `mailbox_duty` row (their keys opened with the store's sealer).
 pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
-    let (conn, sealer) = (store.conn(), store.sealer());
+    let conn = store.conn();
     let row: Option<(i64, Vec<u8>, Option<Vec<u8>>)> =
         conn.query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = ?1 AND key = ?2", params![kind, key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     let Some((c, d, undoes)) = row else { return Ok(None) };
@@ -548,17 +617,37 @@ pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
             };
             SyncBody::DeviceLabel { device_id, label: UserText(label.unwrap_or_default().into_bytes()) }
         }
-        sync_kind::MAILBOX_CHOICE => {
-            let [slot] = key else { return Ok(None) };
-            SyncBody::MailboxChoice(mailbox_store::choice_row(conn, sealer, *slot)?)
-        }
-        sync_kind::MAILBOX_DUTY => {
-            let Some(d) = mailbox_store::duty_row(conn, sealer, &acc()?)? else { return Ok(None) };
-            SyncBody::MailboxDuty(d)
+        sync_kind::AKS_UPDATE | sync_kind::MAILBOX_CHOICE | sync_kind::MAILBOX_DUTY => {
+            let Some(b) = body_now(store, kind, key)? else { return Ok(None) };
+            b
         }
         _ => return Ok(None),
     };
     Ok(Some(SyncOp { id, body }))
+}
+
+/// The body of an op of step 6d's kinds, built from the state at `key` now (§4.2, §4.4): for
+/// [`make_op`] when that state changes here, and for re-sending. `None` when the state is gone.
+/// - `AksUpdate` (key: the own `account_id`): the own set that stands, with its `beacon_seed`.
+/// - `MailboxChoice` (key: the slot): the `mailbox_own` row (`listen_until_epoch` 0); a slot with
+///   no row is the released row: state 3, the account, the key, `asked_ms` and
+///   `listen_until_epoch` all zeros (§4.4, "A released mailbox").
+/// - `MailboxDuty` (key: the owner): the `mailbox_duty` row.
+pub fn body_now(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncBody>> {
+    let (conn, sealer) = (store.conn(), store.sealer());
+    Ok(match kind {
+        sync_kind::AKS_UPDATE => {
+            let acc: [u8; ACCOUNT_ID_LEN] = arr(key, "sync key")?;
+            let Some(v) = account::current_aks_version(store, &acc)? else { return Ok(None) };
+            account::load_own_aks(store, &acc, v)?.map(SyncBody::AksUpdate)
+        }
+        sync_kind::MAILBOX_CHOICE => {
+            let [slot] = *key else { return Err(IdentityError::Corrupt("sync key")) };
+            Some(SyncBody::MailboxChoice(mailbox_store::choice_row(conn, sealer, slot)?))
+        }
+        sync_kind::MAILBOX_DUTY => mailbox_store::duty_row(conn, sealer, &arr(key, "sync key")?)?.map(SyncBody::MailboxDuty),
+        _ => None,
+    })
 }
 
 // ------------------------------------------------------------------------- waiting ops
@@ -679,8 +768,8 @@ fn header(store: &Store, own: &OwnDevices, body: SyncBody) -> Result<Option<Sync
     Ok(repair_op_id(&clock(store.conn())?, own.device).map(|id| SyncOp { id, body }))
 }
 
-/// Q-S11: a side that sees kind 7 differ re-sends its own set once in that round. The own set is
-/// not rebuilt yet (kind 7 is not in [`BODY_KINDS`]), so nothing goes; the once-mark is kept.
+/// Q-S11: a side that sees kind 7 differ re-sends its own set once in that round: the stored
+/// `AksUpdate`, with its id and the set that stands (Q-S15).
 fn resend_aks(store: &Store, own: &OwnDevices, mem: &mut RepairMemory, peer: Dev) -> Result<Vec<SyncOp>> {
     if lww_id(store.conn(), sync_kind::AKS_UPDATE, &own.account)?.is_none() || !mem.aks_once(peer) {
         return Ok(Vec::new());
@@ -752,7 +841,8 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         if let Some(Effect::Blocked(acc)) = a.effect {
             store.relay().drop_bucket(BucketKind::Mailbox, &acc)?;
         }
-        if matches!(a.effect, Some(Effect::Blocked(_) | Effect::ContactRemoved(_))) {
+        // a superseded or lost own set, a released mailbox key moved: sealed keys were deleted
+        if matches!(a.effect, Some(Effect::Blocked(_) | Effect::ContactRemoved(_) | Effect::AksChanged | Effect::MailboxesChanged)) {
             store.note_key_deletion();
         }
         return Ok(ans);

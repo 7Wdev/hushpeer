@@ -499,3 +499,236 @@ fn presence_rings_from_another_device_are_merged_and_not_stored_as_ops() {
     let after: i64 = p.e.store.conn().query_row("SELECT count(*) FROM sync_lww", [], |r| r.get(0)).unwrap();
     assert_eq!(after, rows, "no row made on E either");
 }
+
+// ------------------------------------------------------------------------ step 6d's kinds
+
+fn op_bytes(op: &SyncOp) -> Vec<u8> {
+    op.encode().unwrap().to_vec()
+}
+
+/// The op stored at `(kind, key)`, rebuilt and encoded (its body holds keys: compared as bytes).
+fn stored(store: &Store, kind: u8, key: &[u8]) -> Option<Vec<u8>> {
+    syncstore::rebuild(store, kind, key).unwrap().map(|o| op_bytes(&o))
+}
+
+/// E's waiting ops leave for N, which applies each; the effects N reported.
+fn drain(p: &mut Pair, now: u64) -> Vec<syncstore::Effect> {
+    let (oe, on) = (own_e(p), own_n(p));
+    let mut eff = Vec::new();
+    for x in syncstore::waiting(&p.e.store, &on.device).unwrap() {
+        let op = x.op.expect("rebuilt");
+        let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, now, &mut rng()).unwrap();
+        eff.extend(a.effects);
+    }
+    p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    eff
+}
+
+fn same_digests(p: &Pair) {
+    let own = own_e(p).account;
+    assert_eq!(syncstore::digest(&p.e.store, &p.hk, &own).unwrap(), syncstore::digest(&p.n_store, &p.hk, &own).unwrap());
+}
+
+/// Makes the op of `(kind, key)` on E from E's state now; it waits for N with its stored id.
+fn make_from_state(p: &mut Pair, kind: u8, key: &[u8], now: u64) -> OpId {
+    let oe = own_e(p);
+    let body = syncstore::body_now(&p.e.store, kind, key).unwrap().expect("state to make it from");
+    let (id, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, body, now, &mut rng()).unwrap();
+    let w = syncstore::waiting(&p.e.store, &p.n.device.device_id).unwrap();
+    let x = w.iter().find(|x| x.kind == kind && x.key == key).expect("waiting for N");
+    assert_eq!(x.id, Some(id));
+    assert_eq!(x.op.as_ref().map(|o| o.id), Some(id), "rebuilt with the stored id");
+    id
+}
+
+fn held_listen(store: &Store, now: u64) -> Vec<[u8; 32]> {
+    account::held_mailbox_keys(store, hp_identity::aks::tag_epoch(now)).unwrap().listen.iter().map(|k| *k.expose_secret()).collect()
+}
+
+#[test]
+fn a_mailbox_choice_made_here_converges_on_the_other_device() {
+    let mut p = linked("ss-mbox", 1100);
+    let plan = hp_identity::mailbox::SlotPlan { ask: vec![(1, B)], release: vec![] };
+    account::apply_mailbox_plan(&mut p.e.store, &plan, T0 + 10, &mut p.e.rng).unwrap();
+    let id = make_from_state(&mut p, sync_kind::MAILBOX_CHOICE, &[1], T0 + 20);
+    let eff = drain(&mut p, T0 + 30);
+    assert_eq!(eff, vec![syncstore::Effect::MailboxesChanged]);
+    let n_boxes = account::current_mailboxes(&p.n_store).unwrap();
+    assert_eq!(n_boxes.len(), 1);
+    assert_eq!(n_boxes, account::current_mailboxes(&p.e.store).unwrap());
+    assert_eq!(stored(&p.n_store, sync_kind::MAILBOX_CHOICE, &[1]), stored(&p.e.store, sync_kind::MAILBOX_CHOICE, &[1]), "the same row, key included");
+    assert_eq!(syncstore::rebuild(&p.n_store, sync_kind::MAILBOX_CHOICE, &[1]).unwrap().unwrap().id, id);
+    same_digests(&p);
+}
+
+#[test]
+fn a_released_mailbox_goes_as_its_released_row_and_its_key_is_held_there() {
+    let mut p = linked("ss-mbox-rel", 1110);
+    let ask = hp_identity::mailbox::SlotPlan { ask: vec![(1, B)], release: vec![] };
+    account::apply_mailbox_plan(&mut p.e.store, &ask, T0 + 10, &mut p.e.rng).unwrap();
+    make_from_state(&mut p, sync_kind::MAILBOX_CHOICE, &[1], T0 + 20);
+    drain(&mut p, T0 + 30);
+    let now = T0 + DAY;
+    assert!(held_listen(&p.n_store, now).is_empty());
+    // E releases the slot: its op is the released row, all zeros but the slot
+    let rel = hp_identity::mailbox::SlotPlan { ask: vec![], release: vec![(1, B)] };
+    account::apply_mailbox_plan(&mut p.e.store, &rel, now, &mut p.e.rng).unwrap();
+    let id = make_from_state(&mut p, sync_kind::MAILBOX_CHOICE, &[1], now + 10);
+    let op = syncstore::rebuild(&p.e.store, sync_kind::MAILBOX_CHOICE, &[1]).unwrap().unwrap();
+    assert_eq!(op.id, id);
+    let SyncBody::MailboxChoice(m) = &op.body else { panic!("kind 15") };
+    assert_eq!((m.slot, m.state, m.account_id, *m.key.expose_secret(), m.asked_ms, m.listen_until_epoch), (1, 3, [0; 32], [0; 32], 0, None));
+    let e_held = held_listen(&p.e.store, now);
+    assert_eq!(e_held.len(), 1);
+    let eff = drain(&mut p, now + 20);
+    assert_eq!(eff, vec![syncstore::Effect::MailboxesChanged]);
+    assert!(account::current_mailboxes(&p.n_store).unwrap().is_empty(), "the slot is free on N");
+    assert_eq!(held_listen(&p.n_store, now), e_held, "N listens on the released key, as at a release made there");
+    assert_eq!(stored(&p.n_store, sync_kind::MAILBOX_CHOICE, &[1]), stored(&p.e.store, sync_kind::MAILBOX_CHOICE, &[1]));
+    same_digests(&p);
+
+    // a device that never had the slot only stores the row
+    let mut q = linked("ss-mbox-rel2", 1120);
+    account::apply_mailbox_plan(&mut q.e.store, &ask, T0 + 10, &mut q.e.rng).unwrap();
+    account::apply_mailbox_plan(&mut q.e.store, &rel, now, &mut q.e.rng).unwrap();
+    let id = make_from_state(&mut q, sync_kind::MAILBOX_CHOICE, &[1], now + 10);
+    let eff = drain(&mut q, now + 20);
+    assert_eq!(eff, vec![syncstore::Effect::Other]);
+    assert!(held_listen(&q.n_store, now).is_empty());
+    assert_eq!(syncstore::rebuild(&q.n_store, sync_kind::MAILBOX_CHOICE, &[1]).unwrap().unwrap().id, id);
+    same_digests(&q);
+}
+
+#[test]
+fn a_mailbox_released_with_a_key_or_an_account_is_dropped() {
+    let mut p = linked("ss-mbox-bad", 1125);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let bad = SyncOp {
+        id: OpId { counter: 7, device_id: oe.device },
+        body: SyncBody::MailboxChoice(hp_wire::devrecord::MailboxOwn { slot: 2, account_id: [0; 32], key: hp_wire::SecretKey32::from_bytes([9; 32]), state: 3, asked_ms: 0, listen_until_epoch: None }),
+    };
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&bad), None, T0, &mut rng()).unwrap();
+    assert!(syncstore::rebuild(&p.n_store, sync_kind::MAILBOX_CHOICE, &[2]).unwrap().is_none(), "no row");
+}
+
+#[test]
+fn a_mailbox_duty_converges_and_its_release_follows() {
+    let mut p = linked("ss-duty-row", 1130);
+    let c = [0xC; 32];
+    let mut r = TestRng::seeded(1131);
+    let sealed = p.e.store.sealer().seal(&mut r, "mailbox_duty", "key_sealed", &c, &[0x42; 32]).unwrap();
+    p.e.store
+        .conn()
+        .execute("INSERT INTO mailbox_duty (owner, key_sealed, slot, accepted_ms, last_owner_seen_ms, state) VALUES (?1, ?2, 3, ?3, ?3, 1)", params![&c[..], sealed, T0 as i64])
+        .unwrap();
+    let id = make_from_state(&mut p, sync_kind::MAILBOX_DUTY, &c, T0 + 10);
+    assert_eq!(drain(&mut p, T0 + 20), vec![syncstore::Effect::DutyChanged(c)]);
+    assert_eq!(stored(&p.n_store, sync_kind::MAILBOX_DUTY, &c), stored(&p.e.store, sync_kind::MAILBOX_DUTY, &c), "the same duty, key included");
+    assert_eq!(syncstore::rebuild(&p.n_store, sync_kind::MAILBOX_DUTY, &c).unwrap().unwrap().id, id);
+    same_digests(&p);
+    // released on E
+    p.e.store.conn().execute("UPDATE mailbox_duty SET state = 2 WHERE owner = ?1", [&c[..]]).unwrap();
+    make_from_state(&mut p, sync_kind::MAILBOX_DUTY, &c, T0 + 30);
+    drain(&mut p, T0 + 40);
+    let state: i64 = p.n_store.conn().query_row("SELECT state FROM mailbox_duty WHERE owner = ?1", [&c[..]], |r| r.get(0)).unwrap();
+    assert_eq!(state, 2);
+    same_digests(&p);
+}
+
+#[test]
+fn an_aks_update_after_a_rotation_converges_and_the_old_set_is_listened_on() {
+    let mut p = linked("ss-aks", 1150);
+    let own = own_e(&p).account;
+    let old = account::own_aks(&p.n_store, &p.n).unwrap();
+    account::block(&mut p.e.store, &X, 1, T0 + DAY).unwrap();
+    let rot = account::rotation_tick(&mut p.e.store, &p.e.account, T0 + DAY, &mut p.e.rng).unwrap().expect("rotates");
+    let id = make_from_state(&mut p, sync_kind::AKS_UPDATE, &own, T0 + DAY + 10);
+    assert_eq!(drain(&mut p, T0 + DAY + 20), vec![syncstore::Effect::AksChanged]);
+    let n_set = account::own_aks_full(&p.n_store, &p.n).unwrap();
+    assert_eq!(&n_set.set.encode().unwrap()[..], &rot.aks.encode().unwrap()[..], "N's set is E's new one");
+    assert_eq!(&n_set.encode().unwrap()[..], &account::own_aks_full(&p.e.store, &p.e.account).unwrap().encode().unwrap()[..], "with its beacon_seed");
+    let listen: Option<i64> = p
+        .n_store
+        .conn()
+        .query_row("SELECT listen_until_epoch FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2", params![&own[..], old.aks_version as i64], |r| r.get(0))
+        .unwrap();
+    assert!(listen.is_some(), "the old set is listened on until AKS_OLD_LISTEN ends");
+    assert_eq!(syncstore::rebuild(&p.n_store, sync_kind::AKS_UPDATE, &own).unwrap().unwrap().id, id);
+    same_digests(&p);
+    // the same op again changes nothing
+    let op = syncstore::rebuild(&p.e.store, sync_kind::AKS_UPDATE, &own).unwrap().unwrap();
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, T0 + DAY + 30, &mut rng()).unwrap();
+    assert!(a.effects.is_empty());
+}
+
+/// §4.3 with step 6a's order: equal pairs from two makers go to the lower BLAKE3 of the public
+/// set, in both orders of arrival; the same maker's other set with that pair never wins.
+#[test]
+fn an_aks_tie_goes_to_the_lower_hash_in_both_orders() {
+    let mut r = TestRng::seeded(1161);
+    let (own, e_dev, n_dev, cur) = {
+        let p = linked("ss-aks-tie0", 1160);
+        (own_e(&p).account, p.e.account.device.device_id, p.n.device.device_id, account::own_aks(&p.n_store, &p.n).unwrap())
+    };
+    let pair = (cur.manifest_version, cur.aks_version + 100);
+    let mk = |r: &mut TestRng| hp_identity::aks::generate(pair.1, pair.0, cur.effective_epoch, true, 0, r);
+    let h = |s: &hp_wire::OwnAddressKeySet| hp_crypto::hash(&s.set.encode().unwrap());
+    let (s_e, s_n) = (mk(&mut r), mk(&mut r));
+    let low = if h(&s_e) < h(&s_n) { (e_dev, h(&s_e)) } else { (n_dev, h(&s_n)) };
+    let op = |c: u64, d: [u8; 16], s: &hp_wire::OwnAddressKeySet| SyncOp { id: OpId { counter: c, device_id: d }, body: SyncBody::AksUpdate(hp_wire::OwnAddressKeySet::decode(&s.encode().unwrap()).unwrap()) };
+    for (name, seed, first) in [("ss-aks-tie1", 1160, true), ("ss-aks-tie2", 1160, false)] {
+        let mut p = linked(name, seed);
+        let (oe, on) = (own_e(&p), own_n(&p));
+        let (a, b) = (op(10, e_dev, &s_e), op(11, n_dev, &s_n));
+        let order = if first { [a, b] } else { [b, a] };
+        for o in &order {
+            // both come over E's session; N's own set is a re-sent op with its maker's id
+            syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(o), None, T0 + DAY, &mut rng()).unwrap();
+        }
+        let stands = account::own_aks(&p.n_store, &p.n).unwrap();
+        assert_eq!(hp_crypto::hash(&stands.encode().unwrap()), low.1, "{name}: the lower hash stands");
+        let st = syncstore::rebuild(&p.n_store, sync_kind::AKS_UPDATE, &own).unwrap().unwrap();
+        assert_eq!(st.id.device_id, low.0, "{name}: with its maker");
+        // the same maker's other set with the same pair never wins, even with a lower hash
+        let lower = loop {
+            let s = mk(&mut r);
+            if h(&s) < low.1 {
+                break s;
+            }
+        };
+        syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op(12, low.0, &lower)), None, T0 + DAY, &mut rng()).unwrap();
+        assert_eq!(hp_crypto::hash(&account::own_aks(&p.n_store, &p.n).unwrap().encode().unwrap()), low.1, "{name}: same maker, no win");
+    }
+}
+
+#[test]
+fn lost_aks_mailbox_and_duty_ops_are_repaired_by_one_round() {
+    let mut p = linked("ss-6d-round", 1170);
+    let own = own_e(&p).account;
+    account::block(&mut p.e.store, &X, 1, T0 + DAY).unwrap();
+    account::rotation_tick(&mut p.e.store, &p.e.account, T0 + DAY, &mut p.e.rng).unwrap().expect("rotates");
+    make_from_state(&mut p, sync_kind::AKS_UPDATE, &own, T0 + DAY + 1);
+    let plan = hp_identity::mailbox::SlotPlan { ask: vec![(0, B)], release: vec![] };
+    account::apply_mailbox_plan(&mut p.e.store, &plan, T0 + DAY + 2, &mut p.e.rng).unwrap();
+    make_from_state(&mut p, sync_kind::MAILBOX_CHOICE, &[0], T0 + DAY + 3);
+    let c = [0xC; 32];
+    let sealed = p.e.store.sealer().seal(&mut TestRng::seeded(1171), "mailbox_duty", "key_sealed", &c, &[0x42; 32]).unwrap();
+    p.e.store
+        .conn()
+        .execute("INSERT INTO mailbox_duty (owner, key_sealed, slot, accepted_ms, last_owner_seen_ms, state) VALUES (?1, ?2, 0, ?3, ?3, 1)", params![&c[..], sealed, T0 as i64])
+        .unwrap();
+    make_from_state(&mut p, sync_kind::MAILBOX_DUTY, &c, T0 + DAY + 4);
+    // the three ops left and never arrived
+    p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    let oe = own_e(&p);
+    assert_ne!(syncstore::digest(&p.e.store, &p.hk, &own).unwrap(), syncstore::digest(&p.n_store, &p.hk, &own).unwrap());
+    let (mut me, mut mn) = (RepairMemory::default(), RepairMemory::default());
+    assert!(me.start_digest(p.n.device.device_id, T0 + 2 * DAY));
+    let d = syncstore::digest_op(&p.e.store, &p.hk, &oe).unwrap().unwrap();
+    exchange(&mut p, vec![(true, d.encode().unwrap().to_vec())], &mut me, &mut mn, T0 + 2 * DAY);
+    same_digests(&p);
+    assert_eq!(&account::own_aks_full(&p.n_store, &p.n).unwrap().encode().unwrap()[..], &account::own_aks_full(&p.e.store, &p.e.account).unwrap().encode().unwrap()[..]);
+    assert_eq!(account::current_mailboxes(&p.n_store).unwrap(), account::current_mailboxes(&p.e.store).unwrap());
+    assert_eq!(stored(&p.n_store, sync_kind::MAILBOX_DUTY, &c), stored(&p.e.store, sync_kind::MAILBOX_DUTY, &c));
+}
