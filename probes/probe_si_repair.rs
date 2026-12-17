@@ -106,7 +106,9 @@ mod standin_probe_6b {
         let mut o = linked("si-s4", 84);
         let (own, nd) = (o.e.account_id, o.n.device.device_id);
         clock_one(&o.store_e);
-        account::block(&mut o.store_e, &X, 1, T0 + 1).unwrap();
+        // the engine's own call for `Command::Block` since 7b1f882
+        let k = Repair::new(&o.store_e, T0);
+        hp_identity::syncstore::block_with_op(&mut o.store_e, k.key(), &o.e, &X, 1, T0 + 1).unwrap();
         // the app stops here; it starts again, runs three days, with every trigger
         let mut re = Repair::new(&o.store_e, T0 + 60_000);
         let mut rn = Repair::new(&o.store_n, T0 + 60_000);
