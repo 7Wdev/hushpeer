@@ -3,7 +3,7 @@
 use hp_crypto::hash;
 use hp_crypto::test_rng::TestRng;
 use hp_identity::aks;
-use hp_identity::sync::{aks_order, aks_tie_wins, aks_wins, lww_wins, sender_ok, tombstone_until_ms, AksOrder, BlockState, SyncClock};
+use hp_identity::sync::{aks_order, aks_tie_wins, aks_wins, lww_wins, op_sender_ok, sender_ok, tombstone_until_ms, AksOrder, BlockState, SyncClock};
 use hp_wire::consts::{SYNC_COUNTER_JUMP, SYNC_COUNTER_MAX};
 use hp_wire::sync::OpId;
 
@@ -220,4 +220,26 @@ fn permutations<T: Copy>(v: &[T]) -> Vec<Vec<T>> {
         }
     }
     out
+}
+
+/// §4.4, "Re-sending" (orch 7768363794): the session's device must be current; the op's maker is
+/// that device, or, for a re-sent op, a current device or one of the manifest's revoked list.
+#[test]
+fn a_re_sent_op_may_carry_another_makers_id() {
+    let own = [A, B];
+    let revoked = [GONE];
+    let stranger = [7u8; 16];
+    assert!(op_sender_ok(&id(5, A), &A, &own, &revoked));
+    assert!(op_sender_ok(&id(5, B), &A, &own, &revoked), "a current device's op re-sent by A");
+    assert!(op_sender_ok(&id(5, GONE), &A, &own, &revoked), "a revoked device's op re-sent by A");
+    assert!(!op_sender_ok(&id(5, stranger), &A, &own, &revoked), "a maker in neither list");
+    assert!(!op_sender_ok(&id(5, A), &GONE, &own, &revoked), "never over a revoked device's session");
+    assert!(!op_sender_ok(&id(5, GONE), &GONE, &own, &revoked));
+    // the header rule stays strict
+    assert!(!sender_ok(&id(5, B), &A, &own));
+    let mut c = SyncClock::new(1).unwrap();
+    assert!(c.accept_op(&id(5, stranger), &A, &own, &revoked).is_err());
+    assert_eq!(c.counter(), 1, "a refused op does not move the clock");
+    c.accept_op(&id(5, GONE), &A, &own, &revoked).unwrap();
+    assert_eq!(c.counter(), 5);
 }

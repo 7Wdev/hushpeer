@@ -14,8 +14,8 @@ use zeroize::Zeroize;
 
 use crate::error::{IdentityError, Result};
 
-/// This device's sync clock: the highest counter it has made or accepted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// This device's sync clock: the highest counter it has made or accepted (0 on a new account).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyncClock {
     highest: u64,
 }
@@ -71,6 +71,25 @@ impl SyncClock {
 /// the op says it was made by that device. Ops from a revoked device, late ones included, fail.
 pub fn sender_ok(op: &OpId, session_device: &[u8; DEVICE_ID_LEN], own_devices: &[[u8; DEVICE_ID_LEN]]) -> bool {
     op.device_id == *session_device && own_devices.contains(session_device)
+}
+
+/// The sender rule for an op of kinds 1 to 20 from step 6b on, re-sent ops included (§4.4,
+/// "Re-sending"; orch, 7768363794): the session's device must be in the current own manifest, as
+/// for any op; the op's `device_id` is that device, or, for an op re-sent with its original id, a
+/// device of the current own manifest or of its `revoked` list. Anything else is dropped. A
+/// `SyncDigest` or `SyncList` header keeps the stricter [`sender_ok`].
+pub fn op_sender_ok(op: &OpId, session_device: &[u8; DEVICE_ID_LEN], own_devices: &[[u8; DEVICE_ID_LEN]], revoked: &[[u8; DEVICE_ID_LEN]]) -> bool {
+    own_devices.contains(session_device) && (op.device_id == *session_device || own_devices.contains(&op.device_id) || revoked.contains(&op.device_id))
+}
+
+impl SyncClock {
+    /// [`Self::accept`] with the sender rule of [`op_sender_ok`], for ops of kinds 1 to 20.
+    pub fn accept_op(&mut self, op: &OpId, session_device: &[u8; DEVICE_ID_LEN], own_devices: &[[u8; DEVICE_ID_LEN]], revoked: &[[u8; DEVICE_ID_LEN]]) -> Result<()> {
+        if !op_sender_ok(op, session_device, own_devices, revoked) {
+            return Err(IdentityError::SyncRefused);
+        }
+        self.observe(op.counter)
+    }
 }
 
 /// Last writer wins per key: the op applies only if its id is above the one stored for the key.
