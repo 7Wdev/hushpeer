@@ -3488,13 +3488,12 @@ impl Live {
         }
     }
 
-    /// M5a §4.5 rule A: the offers of ids that are due (`forward::due_offers`), to new own
-    /// devices with a session, and the upkeep of the windows that ended.
+    /// M5a §4.5 rule A: the offers of ids that are due, to new own devices with a session, then
+    /// the upkeep of the windows that ended (`forward::round`).
     fn forward_offers(&mut self, now: u64, rng: &mut dyn CryptoRng) {
-        let _ = crate::forward::expire(&mut self.store, now);
         let own = self.account.account_id;
         let with_session: BTreeSet<[u8; 16]> = self.dev.sessions.iter().filter(|s| s.peer_account == own).map(|s| s.peer_device).collect();
-        let Ok(due) = crate::forward::due_offers(self.store.conn(), now, &|d| with_session.contains(d)) else { return };
+        let Ok(due) = crate::forward::round(&mut self.store, now, &|d| with_session.contains(d)) else { return };
         for (n, peer, ids) in due {
             let c = crate::forward::offer_object(ctype::HAVE_IDS, &ids, now);
             if let Ok(evs) = self.dev.send_offer_to(&n, &peer, &c, now, rng)
@@ -6571,6 +6570,26 @@ mod forward_tests {
             o.store_e.transaction(|tx, _| forward::offered(tx, &due, t)).unwrap();
         }
         assert_eq!(offered as u32, put, "ids offered, of those kept");
+        o.cleanup();
+    }
+
+    /// f2: E gets a message after the day's offer, is switched off for 31 days, and starts again:
+    /// the id must be offered before it expires.
+    #[test]
+    fn si_f2_ids_kept_before_a_long_stop_are_still_offered() {
+        let mut o = linked("si-f2", 92);
+        let (own, nd) = (o.e.account_id, o.n.device.device_id);
+        let (mut b, _) = start(&mut o, true);
+        let t = T0 + 60_000;
+        let sent = b.send_content(&own, &text(&b, &own, "only E gets this", t), t, &mut o.rng).unwrap();
+        let id = msgs(&sent, &own)[0];
+        let got = o.deliver_e(&sent, t);
+        e_hears(&mut o, &got, t);
+        let n: i64 = o.store_e.conn().query_row("SELECT count(*) FROM forward_offer", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "kept for the next offer");
+        // E is off for 31 days; then what `Live::forward_offers` does at its first tick
+        let t = t + 31 * DAY;
+        assert_eq!(forward::round(&mut o.store_e, t, &|d| *d == nd).unwrap(), vec![(nd, B, vec![id])], "offered once before it goes");
         o.cleanup();
     }
 }

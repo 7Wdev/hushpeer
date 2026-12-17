@@ -232,6 +232,16 @@ pub(crate) fn due_offers(conn: &Connection, now: u64, reachable: &dyn Fn(&[u8; 1
     Ok(out)
 }
 
+/// Rule A, on E, once per upkeep tick: the offers due now ([`due_offers`]), then the windows that
+/// ended ([`expire`]). In this order, the ids kept before a stop longer than the window are
+/// offered once before they go (B6, 7801677280); the caller sends the offers returned (their rows
+/// are gone already, and [`offered`] finds none).
+pub(crate) fn round(store: &mut Store, now: u64, reachable: &dyn Fn(&[u8; 16]) -> bool) -> Result<Vec<Offer>, StoreError> {
+    let due = due_offers(store.conn(), now, reachable)?;
+    expire(store, now)?;
+    Ok(due)
+}
+
 /// In the commit that writes their outbox rows: the offered ids leave, and the offer time is kept.
 pub(crate) fn offered(tx: &Transaction<'_>, sent: &[Offer], now: u64) -> Result<(), StoreError> {
     for (n, acc, ids) in sent {
