@@ -22,6 +22,7 @@ use crate::consts::{
     INVITE_LABEL_MAX, MAILBOXES_MAX, PREKEY_RECORD_LEN, REACTION_EMOJI_MAX, SYNC_COUNTER_MAX, TAG_LEN,
 };
 use crate::devlink::{history_kind, state_kind, Record};
+use crate::sync::{sync_kind, OpId};
 use crate::error::{ErrorKind, Field, Result, WireError};
 use crate::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use crate::manifest::{Manifest, PrekeyRecord};
@@ -311,6 +312,18 @@ pub struct SyncLww {
     pub counter: u64,
     pub device_id: [u8; DEVICE_ID_LEN],
     pub tombstone_until_ms: Option<u64>,
+    /// `sync_lww.undoes`: the `Block` an `Unblock` names. On the wire, 24 B after the tombstone:
+    /// `counter (8, BE) ‖ device_id (16)`. It is present exactly for kind 6 (`Unblock`) and all
+    /// zero for every other kind; anything else is refused.
+    pub undoes: Option<OpId>,
+}
+
+/// `SyncLww.undoes` is a valid op id for kind 6 and absent for every other kind.
+fn undoes_fits(kind: u8, undoes: Option<&OpId>) -> bool {
+    match undoes {
+        Some(u) => kind == sync_kind::UNBLOCK && u.counter != 0 && u.counter < SYNC_COUNTER_MAX && u.device_id != [0; DEVICE_ID_LEN],
+        None => kind != sync_kind::UNBLOCK,
+    }
 }
 
 impl InviteRow {
@@ -626,7 +639,7 @@ impl StateItem {
             Self::MailboxExclude(_) => ACCOUNT_ID_LEN,
             Self::MailboxDuty(_) => MAILBOX_ROW_LEN,
             Self::SyncClock(_) => 8,
-            Self::SyncLww(l) => 2 + l.key.len() + 8 + DEVICE_ID_LEN + 8,
+            Self::SyncLww(l) => 2 + l.key.len() + 8 + DEVICE_ID_LEN + 8 + 8 + DEVICE_ID_LEN,
             Self::SyncTombstone { .. } => ACCOUNT_ID_LEN + 8,
             Self::DeviceLabel { .. } => DEVICE_ID_LEN + 1 + DEVICE_LABEL_MAX + 8,
             Self::End { .. } => 4 + 32,
@@ -684,7 +697,7 @@ impl StateItem {
                 v.extend_from_slice(&c.to_be_bytes());
             }
             Self::SyncLww(l) => {
-                if l.key.is_empty() || l.key.len() > 32 || l.counter >= SYNC_COUNTER_MAX {
+                if l.key.is_empty() || l.key.len() > 32 || l.counter >= SYNC_COUNTER_MAX || !undoes_fits(l.kind, l.undoes.as_ref()) {
                     return Err(bad(1));
                 }
                 v.push(l.kind);
@@ -693,6 +706,9 @@ impl StateItem {
                 v.extend_from_slice(&l.counter.to_be_bytes());
                 v.extend_from_slice(&l.device_id);
                 v.extend_from_slice(&some_or_zero(l.tombstone_until_ms).to_be_bytes());
+                let u = l.undoes.unwrap_or(OpId { counter: 0, device_id: [0; DEVICE_ID_LEN] });
+                v.extend_from_slice(&u.counter.to_be_bytes());
+                v.extend_from_slice(&u.device_id);
             }
             Self::SyncTombstone { account_id, until_ms } => {
                 v.extend_from_slice(account_id);
@@ -768,7 +784,15 @@ impl StateItem {
                 if counter >= SYNC_COUNTER_MAX {
                     return Err(bad(c_at));
                 }
-                Self::SyncLww(SyncLww { kind, key, counter, device_id: nonzero_id(r, Field::Device)?, tombstone_until_ms: opt(r.u64()?) })
+                let device_id = nonzero_id(r, Field::Device)?;
+                let tombstone_until_ms = opt(r.u64()?);
+                let u_at = r.offset();
+                let u = OpId { counter: r.u64()?, device_id: *r.array()? };
+                let undoes = (u.counter != 0 || u.device_id != [0; DEVICE_ID_LEN]).then_some(u);
+                if !undoes_fits(kind, undoes.as_ref()) {
+                    return Err(bad(u_at));
+                }
+                Self::SyncLww(SyncLww { kind, key, counter, device_id, tombstone_until_ms, undoes })
             }
             SYNC_TOMBSTONE => Self::SyncTombstone { account_id: *r.array()?, until_ms: r.u64()? },
             DEVICE_LABEL => Self::DeviceLabel {

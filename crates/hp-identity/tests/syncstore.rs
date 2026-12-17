@@ -45,6 +45,11 @@ fn n_keys(seed: u64) -> DeviceKeys {
 
 /// E with contact B (and a `ContactAdded` row for it, as if made before the link), linked to N.
 fn linked(name: &str, seed: u64) -> Pair {
+    linked_with(name, seed, |_| {})
+}
+
+/// [`linked`], with `before` run on E's store just before its state is exported.
+fn linked_with(name: &str, seed: u64, before: impl FnOnce(&Store)) -> Pair {
     let mut e = Node::new(name, seed);
     let keys = e.account.aik(&e.store, &mut e.vault, &mut NoAuth).unwrap();
     let b = Node::new(&format!("{name}-b"), seed + 1);
@@ -59,6 +64,7 @@ fn linked(name: &str, seed: u64) -> Pair {
     let devs = vec![e.account.device_entry(1), Account { account_id: e.account.account_id, aik_pub: keys.aik_pub.clone(), device: nk, display_name: String::new() }.device_entry(2)];
     let manifest = build_manifest(&keys.aik, devs, vec![], cur.version, 1, &mut e.rng).unwrap();
     let root = e.account.root_seed(&e.store, &mut e.vault, &mut NoAuth).unwrap();
+    before(&e.store);
     let items = export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap();
     let mut rng = TestRng::seeded(seed + 3);
     let n_dir = tmpdir(&format!("{name}-n"));
@@ -295,4 +301,26 @@ fn an_unblock_made_here_names_the_stored_block() {
     assert!(syncstore::unblock_body(p.e.store.conn(), &X).unwrap().is_none(), "no stored Block, no Unblock");
     let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(X), T0 + 10).unwrap();
     assert!(matches!(syncstore::unblock_body(p.e.store.conn(), &X).unwrap(), Some(SyncBody::Unblock { undoes, account_id }) if undoes == b1 && account_id == X));
+}
+
+/// §7.3 row 18: a kind 6 row's `undoes` goes with the link transfer, so N's stored `Unblock`
+/// names the same `Block` as E's (and passes N's CHECK on `undoes`).
+#[test]
+fn the_link_transfer_carries_an_unblocks_undoes() {
+    let undoes = OpId { counter: 2, device_id: [0x77; 16] };
+    let named = [&undoes.counter.to_be_bytes()[..], &undoes.device_id[..]].concat();
+    let p = linked_with("ss-transfer-undoes", 950, |st| {
+        st.conn()
+            .execute(
+                "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 3, ?2, ?3)",
+                params![&X[..], &[0x77u8; 16][..], &named],
+            )
+            .unwrap();
+    });
+    let row = |st: &Store| -> Option<(i64, Vec<u8>, Option<Vec<u8>>)> {
+        st.conn().query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = 6 AND key = ?1", [&X[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().unwrap()
+    };
+    assert_eq!(row(&p.n_store), row(&p.e.store));
+    assert_eq!(row(&p.n_store).unwrap().2, Some(named));
+    assert!(matches!(syncstore::rebuild(p.n_store.conn(), sync_kind::UNBLOCK, &X).unwrap().unwrap().body, SyncBody::Unblock { undoes: u, .. } if u == undoes));
 }
