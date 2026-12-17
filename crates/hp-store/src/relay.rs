@@ -330,6 +330,40 @@ impl RelayStore {
         Ok(v)
     }
 
+    /// Deletes the bucket of `(kind, owner)` with every item it holds, and takes their bytes off
+    /// the total (M5a §5.6: a blocked owner's mailbox bucket). Returns how many items went; a
+    /// missing bucket changes nothing. One transaction.
+    pub fn drop_bucket(&mut self, kind: BucketKind, owner: &[u8]) -> Result<u32> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(i64, i64)> = tx
+            .query_row("SELECT bucket_id, used FROM bucket WHERE kind = ?1 AND owner = ?2", params![kind as i64, owner], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((bucket, used)) = row else { return Ok(0) };
+        let n = tx.execute("DELETE FROM item WHERE bucket_id = ?1", [bucket])?;
+        tx.execute("DELETE FROM bucket WHERE bucket_id = ?1", [bucket])?;
+        tx.execute("UPDATE totals SET used = used - ?1 WHERE id = 1", [used])?;
+        tx.commit()?;
+        Ok(n as u32)
+    }
+
+    /// Bytes charged to all buckets of `kind` (M5a §5.4: the mailbox storage against its total
+    /// cap).
+    pub fn kind_used(&self, kind: BucketKind) -> Result<u64> {
+        let u: i64 = self.conn.query_row("SELECT coalesce(sum(used), 0) FROM bucket WHERE kind = ?1", [kind as i64], |r| r.get(0))?;
+        Ok(u.max(0) as u64)
+    }
+
+    /// Whether the bucket of `(kind, owner)` holds no item unexpired at `now_ms` (true for a
+    /// missing bucket).
+    pub fn bucket_empty(&self, kind: BucketKind, owner: &[u8], now_ms: u64) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT count(*) FROM item i JOIN bucket b ON b.bucket_id = i.bucket_id WHERE b.kind = ?1 AND b.owner = ?2 AND i.expires_ms > ?3",
+            params![kind as i64, owner, now_ms as i64],
+            |r| r.get(0),
+        )?;
+        Ok(n == 0)
+    }
+
     /// Deletes every item whose `expires_ms` has passed; returns the count.
     pub fn expire(&mut self, now_ms: u64) -> Result<u32> {
         let tx = self.conn.transaction()?;
@@ -548,5 +582,46 @@ mod piece_tests {
         put(&mut r, A, 7, 2, 0);
         assert!(!r.retag_pieces(A, 7, 8, &to[..2], 5_000).unwrap());
         r.check_invariant().unwrap();
+    }
+
+    /// M5a §5.6: blocking an owner deletes its mailbox bucket, with what it held, and the totals
+    /// follow; another owner's bucket and an owner's recovery bucket stay.
+    #[test]
+    fn dropping_an_owners_bucket_deletes_its_items_and_frees_the_total() {
+        let mut r = store(Q * 4);
+        let a = r.ensure_bucket(BucketKind::Mailbox, A, Q).unwrap();
+        let b = r.ensure_bucket(BucketKind::Mailbox, B, Q).unwrap();
+        for i in 0..3u8 {
+            r.put(a, &[i; 16], 0, 10, 1_000, &[i; 100], PutPolicy::Reject).unwrap();
+        }
+        r.put(b, &[9; 16], 0, 10, 1_000, &[9; 50], PutPolicy::Reject).unwrap();
+        put(&mut r, A, 7, 0, 1);
+        let before = r.totals().unwrap().0;
+        assert_eq!(r.kind_used(BucketKind::Mailbox).unwrap(), 3 * (100 + RELAY_ITEM_OVERHEAD) + 50 + RELAY_ITEM_OVERHEAD);
+        assert_eq!(r.drop_bucket(BucketKind::Mailbox, A).unwrap(), 3);
+        assert_eq!(r.totals().unwrap().0, before - 3 * (100 + RELAY_ITEM_OVERHEAD));
+        assert_eq!(r.kind_used(BucketKind::Mailbox).unwrap(), 50 + RELAY_ITEM_OVERHEAD);
+        assert_eq!(r.get(a, &[0; 16]).unwrap(), None);
+        assert_eq!(r.get(b, &[9; 16]).unwrap(), Some(vec![9; 50]));
+        assert_eq!(r.piece_by_tag(&tag(A, 7, 0), 20).unwrap(), Some(vec![1; 100]), "the recovery bucket is another kind");
+        let n: i64 = r.conn.query_row("SELECT count(*) FROM bucket WHERE kind = ?1 AND owner = ?2", params![BucketKind::Mailbox as i64, A], |x| x.get(0)).unwrap();
+        assert_eq!(n, 0, "the bucket row is gone too");
+        // a missing bucket: nothing to drop
+        assert_eq!(r.drop_bucket(BucketKind::Mailbox, A).unwrap(), 0);
+        assert_eq!(r.kind_used(BucketKind::Hold).unwrap(), 0);
+        r.check_invariant().unwrap();
+    }
+
+    /// M5a §5.6: whether an owner's mailbox bucket holds anything unexpired (a released duty is
+    /// forgotten once it holds nothing).
+    #[test]
+    fn an_owners_bucket_is_empty_once_its_items_expire() {
+        let mut r = store(Q * 4);
+        assert!(r.bucket_empty(BucketKind::Mailbox, A, 0).unwrap(), "no bucket");
+        let a = r.ensure_bucket(BucketKind::Mailbox, A, Q).unwrap();
+        assert!(r.bucket_empty(BucketKind::Mailbox, A, 0).unwrap());
+        r.put(a, &[1; 16], 0, 10, 1_000, &[1; 100], PutPolicy::Reject).unwrap();
+        assert!(!r.bucket_empty(BucketKind::Mailbox, A, 999).unwrap());
+        assert!(r.bucket_empty(BucketKind::Mailbox, A, 1_000).unwrap(), "expired at its expiry");
     }
 }
