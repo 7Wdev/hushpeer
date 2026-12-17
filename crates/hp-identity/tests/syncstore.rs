@@ -783,3 +783,39 @@ fn a_revoked_makers_aks_update_is_refused_with_or_without_a_stored_row() {
     assert_eq!(&account::own_aks_full(&p.n_store, &p.n).unwrap().encode().unwrap()[..], &set_now[..]);
     assert_eq!(n_clock(&p), 20, "the clock moved");
 }
+
+/// Orch's rule (7800012353): the counter check of §4.2 runs before any kind's own rule, so every
+/// op dropped after it still moves the clock: a malformed body, a kind whose body is not built,
+/// an op naming the own account, one whose contact is missing, one a newer removal guards, one
+/// that loses by last writer wins. No table but the clock changes.
+#[test]
+fn every_op_dropped_after_the_counter_check_moves_the_clock() {
+    let mut p = linked("ss-drop-clock", 1210);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let y = [0x6; 32];
+    // rows stored without the clock seeing their counters (as after a link transfer)
+    p.n_store.conn().execute("INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms) VALUES (4, ?1, 500, ?2, ?3)", params![&y[..], &oe.device[..], (T0 + 90 * DAY) as i64]).unwrap();
+    p.n_store.conn().execute("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (18, ?1, 900, ?2)", params![&on.device[..], &oe.device[..]]).unwrap();
+    let mut bad_aks = higher_set(&p, 1, 1211);
+    bad_aks.beacon_seed = hp_wire::SecretKey32::from_bytes([0x33; 32]);
+    let cases: Vec<(&str, SyncBody)> = vec![
+        ("an AksUpdate whose beacon_pub is not its beacon_seed's", SyncBody::AksUpdate(bad_aks)),
+        ("a kind whose body is not built", SyncBody::ConversationSetting { conv_id: [1; 16], peer: B, disappearing_s: 60 }),
+        ("an op naming the own account", SyncBody::ContactRemoved { account_id: on.account }),
+        ("an op whose contact is missing", SyncBody::ContactUpdate { account_id: X, nickname: UserText(b"x".to_vec()), verified: false }),
+        ("an op a newer removal guards", SyncBody::ContactUpdate { account_id: y, nickname: UserText(b"y".to_vec()), verified: false }),
+        ("an op that loses by last writer wins", SyncBody::DeviceLabel { device_id: on.device, label: UserText(b"older".to_vec()) }),
+    ];
+    let set_before = account::own_aks_full(&p.n_store, &p.n).unwrap().encode().unwrap();
+    let rows = lww_rows(&p.n_store);
+    for (i, (what, body)) in cases.into_iter().enumerate() {
+        let c = 10 * (i as u64 + 1);
+        let op = SyncOp { id: OpId { counter: c, device_id: oe.device }, body };
+        let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, T0 + DAY, &mut rng()).unwrap();
+        assert!(a.effects.is_empty() && a.send.is_empty(), "{what}");
+        assert_eq!(lww_rows(&p.n_store), rows, "{what}: no row changed");
+        assert_eq!(n_clock(&p), c, "{what}: the clock moved");
+    }
+    assert_eq!(&account::own_aks_full(&p.n_store, &p.n).unwrap().encode().unwrap()[..], &set_before[..]);
+    assert!(nickname(&p.n_store, &B).is_none() || nickname(&p.n_store, &B) == nickname(&p.e.store, &B));
+}

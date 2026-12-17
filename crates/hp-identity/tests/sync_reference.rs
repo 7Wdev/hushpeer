@@ -795,3 +795,42 @@ fn a_removal_is_sent_back_once_per_key_per_round() {
     n.run();
     assert_eq!(backs(&n), 2);
 }
+
+/// Orch's rule (issue #1, 7800012353): a dropped op still moves the receiver's clock, since the
+/// counter check of §4.2 runs before any kind's own rule. So does an `AksUpdate` refused because
+/// its maker is revoked (Q-6d-3), with or without a stored kind 7 row; one for another account
+/// or with another body; an op guarded by a newer removal; one whose contact is missing; one that
+/// loses by last writer wins. Only the sender check and a counter out of range leave the clock.
+#[test]
+fn a_dropped_op_still_moves_the_clock() {
+    let mut b = SyncDevice::new(dev('B'), acct(), root_seed(), &[dev('A'), dev('B'), dev('C')], &[dev('D')]);
+    let aks_at = |mv, av, tag| Val::Aks { manifest_version: mv, aks_version: av, set: pat(tag, 318) };
+    // rows stored without the clock seeing their counters (as after a link transfer)
+    let key18 = dev('C').to_vec();
+    b.lww.insert((4, y()), hp_identity::syncsm::Row { id: id(100, 'C'), val: s("removed Y"), until: Some(T0 + DAY) });
+    b.lww.insert((18, key18.clone()), hp_identity::syncsm::Row { id: id(200, 'C'), val: s("label"), until: None });
+    let before = b.lww.clone();
+    let cases: Vec<(&str, Op)> = vec![
+        ("a revoked maker's AksUpdate, no kind 7 row", Op { kind: 7, key: acct().to_vec(), id: id(10, 'D'), val: aks_at(9, 9, 70) }),
+        ("an AksUpdate naming another account", Op { kind: 7, key: x(), id: id(20, 'A'), val: aks_at(9, 9, 71) }),
+        ("an AksUpdate without a set", Op { kind: 7, key: acct().to_vec(), id: id(30, 'A'), val: s("not a set") }),
+        ("an op whose contact is missing", Op { kind: 3, key: x(), id: id(40, 'A'), val: s("nickname") }),
+        ("an op a newer removal guards", Op { kind: 3, key: y(), id: id(80, 'A'), val: s("nickname") }),
+        ("an op that loses by last writer wins", Op { kind: 18, key: key18.clone(), id: id(150, 'A'), val: s("older label") }),
+    ];
+    for (what, op) in cases {
+        let c = op.id.counter;
+        assert!(b.recv(dev('A'), &Item::Op(op), T0).unwrap().is_empty(), "{what}");
+        assert_eq!(b.lww, before, "{what}: no row changed");
+        assert_eq!(b.clock.counter(), c, "{what}: the clock moved");
+    }
+    // with a stored kind 7 row, a revoked maker's higher pair is refused too, and the clock moves
+    b.lww.insert((7, acct().to_vec()), hp_identity::syncsm::Row { id: id(300, 'A'), val: aks_at(1, 1, 72), until: None });
+    let before = b.lww.clone();
+    b.recv(dev('A'), &Item::Op(Op { kind: 7, key: acct().to_vec(), id: id(250, 'D'), val: aks_at(9, 9, 73) }), T0).unwrap();
+    assert_eq!((&b.lww, b.clock.counter()), (&before, 250), "a revoked maker's set over a stored one");
+    // the sender check and a counter out of range leave the clock
+    b.recv(dev('D'), &Item::Op(Op { kind: 3, key: x(), id: id(260, 'D'), val: s("from a revoked session") }), T0).unwrap();
+    b.recv(dev('A'), &Item::Op(Op { kind: 3, key: x(), id: id(250 + (1 << 32) + 1, 'A'), val: s("too far") }), T0).unwrap();
+    assert_eq!((&b.lww, b.clock.counter()), (&before, 250), "dropped before the counter check");
+}
