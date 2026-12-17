@@ -713,6 +713,23 @@ pub const MBOX_HANDOVER_SKIP: u32 = 4;
 /// A bundle with mailbox tags gets its expiry shortened by a uniform draw up to this
 /// (M5a §5.3 rule 5).
 pub const MBOX_EXPIRY_JITTER: Duration = secs(6 * HOUR);
+/// The owner's mailbox choice runs this often (M5a §5.2: daily; implementation constant).
+pub const MAILBOX_CHOICE_EVERY: Duration = secs(DAY);
+/// A `MailboxAsk` with no answer for this long counts as `full` (M5a §5.2).
+pub const MAILBOX_ANSWER_WAIT: Duration = secs(72 * HOUR);
+/// A contact with no device seen for this long is not chosen, and a chosen mailbox is replaced
+/// (M5a §5.2, ALGORITHMS §10: "silent for 72 h").
+pub const MAILBOX_UNREACHABLE: Duration = secs(72 * HOUR);
+/// A contact that answered `full`, or did not answer in `MAILBOX_ANSWER_WAIT`, is not chosen again
+/// for this long (M5a §5.2: "for that day"; implementation constant).
+pub const MAILBOX_FULL_FOR: Duration = secs(DAY);
+/// A device serving an owner makes a `MailboxDuty` op with the owner's newest sighting at most
+/// this often, so that the other own devices do not release the owner as idle (M5a §5.4;
+/// implementation constant).
+pub const MAILBOX_SEEN_SYNC_EVERY: Duration = secs(DAY);
+/// How often the platform's free disk is read for the mailbox storage's cap (M5a §5.4: never more
+/// than `MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT` of it; implementation constant).
+pub const MAILBOX_FREE_DISK_EVERY: Duration = secs(HOUR);
 /// `ver` of every message on `CHANNEL_REINTRO` (M5a §6.3, §7.4).
 pub const REINTRO_LINK_VERSION: u8 = 0x01;
 /// `nonce_R` and `nonce_C` of the reintroduction handshake.
