@@ -236,8 +236,11 @@ fn hold(tx: &Transaction<'_>, a: &Arrival<'_>, target: &[u8; 8]) -> Result<bool,
     Ok(tx.query_row("SELECT 1 FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2", params![&a.conv[..], &a.id[..]], |_| Ok(())).optional()?.is_some())
 }
 
-/// The held edits and deletes of `target` from `sender`: (id, body, standing in).
-fn held_from(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], sender: &[u8; 32]) -> Result<Vec<(Vec<u8>, Vec<u8>, bool)>, StoreError> {
+/// A held edit or delete: (id, body, standing in).
+type Held = (Vec<u8>, Vec<u8>, bool);
+
+/// The held edits and deletes of `target` from `sender`.
+fn held_from(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], sender: &[u8; 32]) -> Result<Vec<Held>, StoreError> {
     let mut st = tx.prepare(
         "SELECT p.message_id, p.body, m.stand_in_for IS NOT NULL FROM pending_edit p JOIN message m ON m.conv_id = p.conv_id AND m.message_id = p.message_id \
          WHERE p.conv_id = ?1 AND p.target = ?2 AND m.sender_account_id = ?3 ORDER BY p.arrived_ms, p.rowid",
