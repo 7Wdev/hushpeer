@@ -219,7 +219,7 @@ fn a_rotation_under_the_same_manifest_counts_on() {
 /// with that manifest, not made usable by it: the version reaches the set, but the sender is gone.
 #[test]
 fn a_set_naming_the_revoking_manifest_is_deleted_by_it() {
-    let (mut a, s, mut c) = setup("pair6", 461);
+    let (mut a, s, mut c) = setup("pair8", 461);
     let acc = a.account.account_id;
     let keys = a.account.aik(&a.store, &mut a.vault, &mut NoAuth).unwrap();
     let r = account::revoke_device(&mut a.store, &a.account, &keys, &s.device_id, T0 + DAY, &mut a.rng).unwrap();
