@@ -79,32 +79,42 @@ pub fn lww_wins(stored: Option<OpId>, op: OpId) -> bool {
     stored.is_none_or(|s| op > s)
 }
 
-/// Whether one account is blocked, from the `Block` and `Unblock` ops seen (§4.2, block wins).
+/// Whether one account is blocked, from its stored `Block` and `Unblock` (§4.3, block state; orch,
+/// 2026-12-16, after the Stand-in's fuzz).
 ///
-/// The account is blocked when a `Block` is known and no `Unblock` named exactly the newest one.
-/// A block made without knowledge of an unblock, or after it, therefore stands; an unblock made
-/// without knowledge of a newer block does nothing. *Provisional, for orch:* an `Unblock` that
-/// arrives before the `Block` it names is kept (as the highest op id any unblock named) rather
-/// than dropped, so ops in any order give the same state; it can only ever undo that exact block.
+/// Each of the two is the newest op of its kind by last writer wins (§4.2). The newest `Unblock`
+/// decides, and it undoes only the `Block` it names: the account is blocked when a `Block` is
+/// stored and the stored `Unblock` does not name exactly that `Block`'s id. So a `Block` newer
+/// than the one the newest `Unblock` names stands, in any order of arrival, and an `Unblock` that
+/// arrives before the `Block` it names is kept and takes effect once that `Block` is the stored
+/// one. When devices disagree this errs on the side of blocked, and all end in the same state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlockState {
-    /// The newest `Block` op.
-    pub newest_block: Option<OpId>,
-    /// The highest block op id any `Unblock` named.
-    pub undone: Option<OpId>,
+    /// The stored `Block` op (the newest by its id).
+    pub block: Option<OpId>,
+    /// The stored `Unblock` op (the newest by its id) and the `Block` id it names
+    /// (`sync_lww.undoes`).
+    pub unblock: Option<(OpId, OpId)>,
 }
 
 impl BlockState {
+    /// A `Block` op: stored if its id is above the stored one's.
     pub fn on_block(&mut self, id: OpId) {
-        self.newest_block = self.newest_block.max(Some(id));
+        if lww_wins(self.block, id) {
+            self.block = Some(id);
+        }
     }
 
-    pub fn on_unblock(&mut self, undoes: OpId) {
-        self.undone = self.undone.max(Some(undoes));
+    /// An `Unblock` op with id `id` naming the `Block` `undoes`: stored if its id is above the
+    /// stored `Unblock`'s.
+    pub fn on_unblock(&mut self, id: OpId, undoes: OpId) {
+        if lww_wins(self.unblock.map(|u| u.0), id) {
+            self.unblock = Some((id, undoes));
+        }
     }
 
     pub fn blocked(&self) -> bool {
-        self.newest_block.is_some() && self.newest_block != self.undone
+        self.block.is_some_and(|b| self.unblock.is_none_or(|(_, undoes)| undoes != b))
     }
 }
 

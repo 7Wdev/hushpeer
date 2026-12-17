@@ -81,7 +81,8 @@ fn last_writer_wins_in_any_order() {
 #[derive(Clone, Copy)]
 enum Op {
     Block(OpId),
-    Unblock(OpId),
+    /// The `Unblock`'s own id, and the `Block` it names.
+    Unblock(OpId, OpId),
 }
 
 fn blocked_after(ops: &[Op]) -> bool {
@@ -89,7 +90,7 @@ fn blocked_after(ops: &[Op]) -> bool {
     for op in ops {
         match *op {
             Op::Block(i) => s.on_block(i),
-            Op::Unblock(u) => s.on_unblock(u),
+            Op::Unblock(own, undoes) => s.on_unblock(own, undoes),
         }
     }
     s.blocked()
@@ -100,23 +101,52 @@ fn block_wins_over_a_concurrent_unblock_in_every_order() {
     let b1 = id(5, A);
     let b2 = id(6, B);
     // B blocks again while A, not knowing of it, unblocks b1.
-    let ops = [Op::Block(b1), Op::Unblock(b1), Op::Block(b2)];
+    let ops = [Op::Block(b1), Op::Unblock(id(6, A), b1), Op::Block(b2)];
     for p in permutations(&ops) {
         assert!(blocked_after(&p), "a block made without knowledge of the unblock stands");
     }
     // Unblocking the newest block unblocks, in every order.
-    let ops = [Op::Block(b1), Op::Block(b2), Op::Unblock(b2)];
+    let ops = [Op::Block(b1), Op::Block(b2), Op::Unblock(id(7, B), b2)];
     for p in permutations(&ops) {
         assert!(!blocked_after(&p));
     }
     // Block, unblock, block again.
     let b3 = id(9, A);
-    let ops = [Op::Block(b1), Op::Unblock(b1), Op::Block(b3)];
+    let ops = [Op::Block(b1), Op::Unblock(id(6, A), b1), Op::Block(b3)];
     for p in permutations(&ops) {
         assert!(blocked_after(&p));
     }
     assert!(!blocked_after(&[]));
-    assert!(!blocked_after(&[Op::Unblock(b1)]), "an unblock alone blocks nothing");
+    assert!(!blocked_after(&[Op::Unblock(id(6, A), b1)]), "an unblock alone blocks nothing");
+}
+
+/// §4.3 block state (orch 7788670091, the Stand-in's case): the newest `Unblock` decides, and it
+/// undoes only the `Block` it names. Blocks 5 (A) and 7 (C); C undoes 7 (op 9); A, which never saw
+/// 7, undoes 5 (op 10). Op 10 is the newest `Unblock`, it names 5, and 7 is the stored `Block`:
+/// X stays blocked in all 24 orders of arrival.
+#[test]
+fn the_newest_unblock_decides_in_all_24_orders() {
+    const C: [u8; 16] = [4; 16];
+    let ops = [Op::Block(id(5, A)), Op::Block(id(7, C)), Op::Unblock(id(9, C), id(7, C)), Op::Unblock(id(10, A), id(5, A))];
+    let all = permutations(&ops);
+    assert_eq!(all.len(), 24);
+    for p in all {
+        assert!(blocked_after(&p), "a newer Block than the one the newest Unblock names stands");
+    }
+    // the same ops without the late unblock of 5: op 9 names the stored block, X is unblocked
+    for p in permutations(&ops[..3]) {
+        assert!(!blocked_after(&p));
+    }
+    // an Unblock that arrives before the Block it names takes effect once that Block is stored
+    let mut s = BlockState::default();
+    s.on_unblock(id(8, A), id(5, A));
+    assert!(!s.blocked());
+    s.on_block(id(5, A));
+    assert!(!s.blocked());
+    // an older Unblock does not replace the stored one
+    s.on_unblock(id(6, B), id(3, B));
+    assert_eq!(s.unblock, Some((id(8, A), id(5, A))));
+    assert!(!s.blocked());
 }
 
 #[test]
