@@ -313,7 +313,7 @@ impl Repair {
         // what own devices sent
         for (peer, payload) in std::mem::take(&mut self.inbox) {
             let route = self.route(&peer, now);
-            let Ok(a) = syncstore::receive(store, hk, &own, &mut self.mem, peer, &payload, route, now) else { continue };
+            let Ok(a) = syncstore::receive(store, hk, &own, &mut self.mem, peer, &payload, route, now, rng) else { continue };
             out.effects.extend(a.effects);
             for op in &a.send {
                 // a list on the live-link route goes on that link only, never as a bundle (orch:
@@ -346,7 +346,7 @@ impl Repair {
             if self.draining.contains(d) || dev.active_session(&own.account, d).is_none() {
                 continue;
             }
-            let Ok(w) = syncstore::waiting(store.conn(), d) else { continue };
+            let Ok(w) = syncstore::waiting(store, d) else { continue };
             if w.is_empty() {
                 continue;
             }

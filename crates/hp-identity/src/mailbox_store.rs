@@ -1,0 +1,638 @@
+//! Mailbox duty and the owner's mailbox choice over the store (M5a §5.1, §5.2, §5.4, §5.6;
+//! ALGORITHMS §10): the rows, the rules and the sync ops that the engine's duty driver calls. SQL
+//! and rules only: no networking, no clock, no logging (account ids and keys stay out of traces).
+//!
+//! **Mailbox side.** [`on_ask`] answers a contact's `MailboxAsk` and stores the duty through a
+//! `MailboxDuty` op (kind 17), so the account's other devices serve too; [`on_release`],
+//! [`owner_seen`] and [`duty_tick`] (idle release after `MAILBOX_OWNER_IDLE`, and forgetting a
+//! released duty once its bucket holds nothing) keep it; [`duties`] lists what the router serves.
+//! A block ends the duty and deletes its bucket (`account::block`, and a synced `Block`).
+//!
+//! **Owner side.** [`record_seen`] and [`record_met`] keep the presence rings of ALGORITHMS §10
+//! (`contact_presence`); [`presence_ops`] sends them to the own devices (kind 20), where
+//! [`merge_presence`] merges them. [`choice_due`] and [`choose_now`] run the choice
+//! ([`crate::mailbox`]) and [`crate::account::apply_mailbox_plan`], and make a `MailboxChoice` op
+//! (kind 15) for each slot that changed; [`on_answer`] takes a mailbox's answer; an accepted
+//! mailbox's key reaches the address key set by [`crate::account::mailbox_update_tick`].
+//!
+//! **Decisions the spec left open** (recorded in M5a §5.2 and §5.4):
+//! - A duty's `accepted_ms` is the `sent_ms` of the ask it accepted, never later than the
+//!   mailbox's clock. An ask from an owner already served replaces the key and the slot only if
+//!   its `sent_ms` (so bounded) is not older, so a late copy of an older ask changes nothing.
+//! - The mailbox storage is at its cap when the bytes of every owner bucket reach
+//!   [`total_cap`]: the platform's cap, and never more than 10 % of the free disk the platform
+//!   reports (read every `MAILBOX_FREE_DISK_EVERY` by the caller).
+//! - Two own devices' `MailboxChoice` rows for one slot naming different accounts: the row with
+//!   the newer `asked_ms` stands, a tie to the lower account id (orch's ruling). An op that loses
+//!   is not stored and the slot's row is made again here with a new id, so last writer wins
+//!   brings every own device to the same row. Rows naming the same account: last writer wins
+//!   (orch's ruling), and the mailbox is asked again when the key differs, so it holds the key
+//!   the owner keeps. One account in two slots: the row with the older `asked_ms` goes (a tie:
+//!   the higher slot).
+
+use std::collections::BTreeMap;
+
+use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
+use hp_store::{BucketKind, ColumnSealer, Store};
+use hp_wire::consts::{
+    ACCOUNT_ID_LEN, MAILBOX_ANSWER_WAIT, MAILBOX_CHOICE_EVERY, MAILBOX_FULL_FOR, MAILBOX_OWNER_IDLE, MAILBOX_QUOTA_PER_OWNER, MAILBOX_SEEN_SYNC_EVERY,
+    MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT, MAILBOX_UNREACHABLE,
+};
+use hp_wire::devrecord::{MailboxDuty, MailboxOwn};
+use hp_wire::sync::{ContactPresence, MailboxAnswer, MailboxAsk, MailboxRelease, SyncBody, SyncOp};
+use hp_wire::SecretKey32;
+use rand_core::CryptoRng;
+use subtle::ConstantTimeEq;
+
+use crate::account::{self, arr, txn};
+use crate::aks;
+use crate::due::due;
+use crate::error::{IdentityError, Result};
+use crate::mailbox::{self, Candidate, Presence};
+use crate::syncrepair::{released_mailbox_choice, SyncHashKey};
+use crate::syncstore::{self, OwnDevices, Sealing};
+
+type Acc = [u8; ACCOUNT_ID_LEN];
+
+const HOUR_MS: u64 = 3_600_000;
+/// `mailbox_duty.state`.
+const SERVING: u8 = 1;
+const RELEASED: u8 = 2;
+/// `mailbox_own.state`.
+const ASKED: u8 = 1;
+const ACTIVE: u8 = 2;
+/// `settings` key: when the choice last ran here (u64 BE, ms).
+const SETTING_CHOICE: &str = "mailbox_choice_ms";
+
+fn ms(d: core::time::Duration) -> u64 {
+    d.as_millis() as u64
+}
+
+fn copy_key(k: &SecretKey32) -> SecretKey32 {
+    SecretKey32::from_bytes(*k.expose_secret())
+}
+
+fn same_key(a: &SecretKey32, b: &SecretKey32) -> bool {
+    bool::from(a.expose_secret()[..].ct_eq(&b.expose_secret()[..]))
+}
+
+fn blocked(conn: &Connection, acc: &Acc) -> Result<bool> {
+    Ok(conn.query_row("SELECT 1 FROM blocklist WHERE account_id = ?1", [&acc[..]], |_| Ok(())).optional()?.is_some())
+}
+
+/// A final contact (not provisional) that is not blocked: who may ask, and who may be chosen.
+fn final_contact(conn: &Connection, acc: &Acc) -> Result<bool> {
+    let p: Option<i64> = conn.query_row("SELECT provisional FROM contact WHERE account_id = ?1", [&acc[..]], |r| r.get(0)).optional()?;
+    Ok(p == Some(0) && !blocked(conn, acc)?)
+}
+
+/// What a mailbox op, an ask or an answer changed, for the node.
+#[derive(Debug, Default)]
+pub struct MailboxNews {
+    /// `MailboxRelease { slot }` to send to every device of each account: an own mailbox row
+    /// that another own device's op released or displaced here.
+    pub release: Vec<(Acc, u8)>,
+    /// `MailboxAsk`s to send again, to every device of each account: a row whose key another own
+    /// device's op changed, so that the mailbox holds the key the owner keeps.
+    pub ask: Vec<(Acc, MailboxAsk)>,
+    /// The served owners changed: the router's duties are set again from [`duties`].
+    pub duties_changed: bool,
+    /// The own mailboxes changed: a mailbox update may be due
+    /// ([`crate::account::mailbox_update_tick`]) and the backup is to be posted again.
+    pub mailboxes_changed: bool,
+    /// Slots whose row this device makes again ([`crate::syncstore::apply_op`] does it).
+    pub(crate) reassert: Vec<u8>,
+}
+
+// =================================================================================== mailbox side
+
+/// The mailbox storage's total cap (M5a §5.4): `platform_cap` (`MAILBOX_TOTAL_CAP_PHONE` or
+/// `MAILBOX_TOTAL_CAP_DESKTOP`), and never more than `MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT` of
+/// `free_disk`, the free bytes the platform reports (read every `MAILBOX_FREE_DISK_EVERY`).
+pub fn total_cap(platform_cap: u64, free_disk: u64) -> u64 {
+    let share = u128::from(free_disk) * u128::from(MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT) / 100;
+    platform_cap.min(u64::try_from(share).unwrap_or(u64::MAX))
+}
+
+/// An owner this account serves, for the router (`mailbox_duty`).
+#[derive(Debug)]
+pub struct ServedDuty {
+    pub owner: Acc,
+    pub key: SecretKey32,
+    pub slot: u8,
+    /// `false` once released: the bucket keeps what it holds until expiry and takes nothing new.
+    pub serving: bool,
+    /// The bucket's quota: `MAILBOX_QUOTA_PER_OWNER` (the duty row keeps no asked quota; an owner
+    /// asks for that much, `account::apply_mailbox_plan`).
+    pub quota: u64,
+    pub last_owner_seen_ms: u64,
+}
+
+/// The owner's `mailbox_duty` row as its sync body.
+pub fn duty_row(conn: &Connection, sealer: &ColumnSealer, owner: &Acc) -> Result<Option<MailboxDuty>> {
+    let row: Option<(Vec<u8>, u8, i64, i64, u8)> = conn
+        .query_row("SELECT key_sealed, slot, accepted_ms, last_owner_seen_ms, state FROM mailbox_duty WHERE owner = ?1", [&owner[..]], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?;
+    let Some((sealed, slot, accepted, seen, state)) = row else { return Ok(None) };
+    let key = sealer.open_array::<32>("mailbox_duty", "key_sealed", owner, &sealed)?;
+    Ok(Some(MailboxDuty {
+        owner: *owner,
+        key: SecretKey32::from_bytes(*key.expose_secret()),
+        slot,
+        accepted_ms: accepted.max(0) as u64,
+        last_owner_seen_ms: seen.max(0) as u64,
+        state,
+    }))
+}
+
+/// Every duty, serving or released, by owner: what the router serves (`SetDuties`).
+pub fn duties(store: &Store) -> Result<Vec<ServedDuty>> {
+    let owners: Vec<Vec<u8>> = {
+        let mut st = store.conn().prepare("SELECT owner FROM mailbox_duty ORDER BY owner")?;
+        let it = st.query_map([], |r| r.get(0))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut out = Vec::with_capacity(owners.len());
+    for o in owners {
+        let o: Acc = arr(&o, "mailbox_duty.owner")?;
+        if let Some(d) = duty_row(store.conn(), store.sealer(), &o)? {
+            out.push(ServedDuty { owner: o, key: d.key, slot: d.slot, serving: d.state == SERVING, quota: MAILBOX_QUOTA_PER_OWNER, last_owner_seen_ms: d.last_owner_seen_ms });
+        }
+    }
+    Ok(out)
+}
+
+/// Ends the duty for `owner` (a block, §5.6). The caller deletes its bucket after the commit.
+/// Returns whether there was one.
+pub(crate) fn end_duty(tx: &Transaction<'_>, owner: &Acc) -> Result<bool> {
+    Ok(tx.execute("DELETE FROM mailbox_duty WHERE owner = ?1", [&owner[..]])? > 0)
+}
+
+/// A `MailboxDuty` op (§4.2): the row by last writer wins, except that the owner's last sighting
+/// is the later of the two, so that no own device releases an owner another one still sees. A
+/// blocked owner is never served.
+pub(crate) fn apply_duty(tx: &Transaction<'_>, s: &mut Sealing<'_>, d: &MailboxDuty) -> Result<MailboxNews> {
+    let mut news = MailboxNews::default();
+    if blocked(tx, &d.owner)? {
+        return Ok(news);
+    }
+    let seen: Option<i64> = tx.query_row("SELECT last_owner_seen_ms FROM mailbox_duty WHERE owner = ?1", [&d.owner[..]], |r| r.get(0)).optional()?;
+    let seen = seen.map_or(d.last_owner_seen_ms, |v| (v.max(0) as u64).max(d.last_owner_seen_ms));
+    let sealed = s.sealer.seal(&mut *s.rng, "mailbox_duty", "key_sealed", &d.owner, d.key.expose_secret())?;
+    tx.execute(
+        "INSERT INTO mailbox_duty (owner, key_sealed, slot, accepted_ms, last_owner_seen_ms, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT (owner) DO UPDATE SET key_sealed = excluded.key_sealed, slot = excluded.slot, accepted_ms = excluded.accepted_ms, \
+         last_owner_seen_ms = excluded.last_owner_seen_ms, state = excluded.state",
+        params![&d.owner[..], sealed, d.slot, d.accepted_ms as i64, seen as i64, d.state],
+    )?;
+    news.duties_changed = true;
+    Ok(news)
+}
+
+fn put_duty(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, d: MailboxDuty, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+    syncstore::make_sealed_op(store, hk, own, SyncBody::MailboxDuty(d), now_ms, rng)?;
+    Ok(())
+}
+
+/// What [`on_ask`] decided.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AskOutcome {
+    /// No answer: not a final contact (provisional, blocked or unknown), the own account, or an
+    /// ask older than the one this account holds for that owner.
+    Ignored,
+    /// The answer to send to every device of the owner. On `accept` the duty is stored, and its
+    /// `MailboxDuty` op waits for the own other devices.
+    Answer(MailboxAnswer),
+}
+
+/// A `MailboxAsk` from `owner`, sent at `sent_ms` (§5.4). Accepted unless the mailbox storage is
+/// at `cap` ([`total_cap`]); an owner already served keeps its place and is never refused. The
+/// granted quota is `ask.granted_quota()`. An ask from a served owner that is not older than the
+/// held one replaces its key and slot (module docs); the same key and slot again is answered
+/// without a new op. A released duty is taken up again like a new one.
+#[allow(clippy::too_many_arguments)]
+pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, ask: &MailboxAsk, sent_ms: u64, cap: u64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<AskOutcome> {
+    if *owner == own.account || !final_contact(store.conn(), owner)? {
+        return Ok(AskOutcome::Ignored);
+    }
+    let sent = sent_ms.min(now_ms);
+    let accept = AskOutcome::Answer(MailboxAnswer { slot: ask.slot, accept: true });
+    match duty_row(store.conn(), store.sealer(), owner)? {
+        Some(d) if d.state == SERVING => {
+            if sent < d.accepted_ms {
+                return Ok(AskOutcome::Ignored);
+            }
+            if d.slot == ask.slot && same_key(&d.key, &ask.key) {
+                return Ok(accept);
+            }
+        }
+        _ => {
+            if store.relay().kind_used(BucketKind::Mailbox)? >= cap {
+                return Ok(AskOutcome::Answer(MailboxAnswer { slot: ask.slot, accept: false }));
+            }
+        }
+    }
+    let d = MailboxDuty { owner: *owner, key: copy_key(&ask.key), slot: ask.slot, accepted_ms: sent, last_owner_seen_ms: now_ms, state: SERVING };
+    put_duty(store, hk, own, d, now_ms, rng)?;
+    Ok(accept)
+}
+
+/// A `MailboxRelease` from `owner` (§5.4): the duty for that slot stops taking new bundles and
+/// keeps what it holds until expiry. A release naming another slot changes nothing (the owner
+/// asked this account again for a new slot since). Returns whether the duty was released.
+pub fn on_release(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, rel: &MailboxRelease, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
+    let Some(mut d) = duty_row(store.conn(), store.sealer(), owner)? else { return Ok(false) };
+    if d.state != SERVING || d.slot != rel.slot {
+        return Ok(false);
+    }
+    d.state = RELEASED;
+    put_duty(store, hk, own, d, now_ms, rng)?;
+    Ok(true)
+}
+
+/// A device of `owner` was seen (a link up, a hand-over): the duty's last sighting moves on, and
+/// at most once per `MAILBOX_SEEN_SYNC_EVERY` a `MailboxDuty` op tells the own other devices, so
+/// that none of them releases the owner as idle. Returns whether an op was made.
+pub fn owner_seen(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
+    let Some(mut d) = duty_row(store.conn(), store.sealer(), owner)? else { return Ok(false) };
+    if d.state != SERVING || !due(d.last_owner_seen_ms, ms(MAILBOX_SEEN_SYNC_EVERY), now_ms) {
+        return Ok(false);
+    }
+    d.last_owner_seen_ms = now_ms;
+    put_duty(store, hk, own, d, now_ms, rng)?;
+    Ok(true)
+}
+
+/// The duties' timers (§5.4): an owner not seen for `MAILBOX_OWNER_IDLE` is released by the
+/// mailbox itself (a `MailboxDuty` op); a released duty whose bucket holds nothing unexpired is
+/// forgotten here, with its empty bucket (each own device by its own bucket). Returns whether the
+/// duties changed.
+pub fn duty_tick(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
+    let mut changed = false;
+    for d in duties(store)? {
+        if d.serving {
+            if due(d.last_owner_seen_ms, ms(MAILBOX_OWNER_IDLE), now_ms) {
+                let row = duty_row(store.conn(), store.sealer(), &d.owner)?.ok_or(IdentityError::Corrupt("mailbox_duty"))?;
+                put_duty(store, hk, own, MailboxDuty { state: RELEASED, ..row }, now_ms, rng)?;
+                changed = true;
+            }
+        } else if store.relay().bucket_empty(BucketKind::Mailbox, &d.owner, now_ms)? {
+            txn(store, |tx, _| Ok(tx.execute("DELETE FROM mailbox_duty WHERE owner = ?1 AND state = ?2", params![&d.owner[..], RELEASED])?))?;
+            store.relay().drop_bucket(BucketKind::Mailbox, &d.owner)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+// ===================================================================================== owner side
+
+/// `hours, meets, unmetered, ring_hour` of a `contact_presence` row.
+type RingsRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
+
+/// A contact's presence rings (`contact_presence`), as stored.
+pub fn presence(conn: &Connection, acc: &Acc) -> Result<Option<Presence>> {
+    let row: Option<RingsRow> = conn
+        .query_row("SELECT hours, meets, unmetered, ring_hour FROM contact_presence WHERE account_id = ?1", [&acc[..]], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let Some((h, m, u, ring)) = row else { return Ok(None) };
+    Ok(Some(Presence { hours: arr(&h, "contact_presence.hours")?, meets: arr(&m, "contact_presence.meets")?, unmetered: arr(&u, "contact_presence.unmetered")?, ring_hour: ring.max(0) as u64 }))
+}
+
+fn put_presence(conn: &Connection, acc: &Acc, p: &Presence) -> Result<()> {
+    conn.execute(
+        "INSERT INTO contact_presence (account_id, hours, meets, unmetered, ring_hour) VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (account_id) DO UPDATE SET hours = excluded.hours, meets = excluded.meets, unmetered = excluded.unmetered, ring_hour = excluded.ring_hour",
+        params![&acc[..], &p.hours[..], &p.meets[..], &p.unmetered[..], p.ring_hour as i64],
+    )?;
+    Ok(())
+}
+
+fn contact_exists(conn: &Connection, acc: &Acc) -> Result<bool> {
+    Ok(conn.query_row("SELECT 1 FROM contact WHERE account_id = ?1", [&acc[..]], |_| Ok(())).optional()?.is_some())
+}
+
+/// Loads `acc`'s rings brought to `now_ms` (empty if none), lets `f` change them and stores them.
+/// Only for a contact; returns whether it is one.
+fn with_presence(store: &mut Store, acc: &Acc, now_ms: u64, f: impl FnOnce(&mut Presence)) -> Result<bool> {
+    let hour = now_ms / HOUR_MS;
+    txn(store, |tx, _| {
+        if !contact_exists(tx, acc)? {
+            return Ok(false);
+        }
+        let mut p = presence(tx, acc)?.unwrap_or_else(|| Presence::new(hour));
+        p.at(hour);
+        f(&mut p);
+        put_presence(tx, acc, &p)?;
+        Ok(true)
+    })
+}
+
+/// A device of contact `acc` answered or was seen now; `unmetered` when over an unmetered internet
+/// link (ALGORITHMS §10, `hours` and `unmetered`). Returns whether `acc` is a contact.
+pub fn record_seen(store: &mut Store, acc: &Acc, now_ms: u64, unmetered: bool) -> Result<bool> {
+    with_presence(store, acc, now_ms, |p| p.seen(now_ms / HOUR_MS, unmetered))
+}
+
+/// One encounter with contact `acc` now: a radio link, and until radio exists a LAN link (V8).
+pub fn record_met(store: &mut Store, acc: &Acc, now_ms: u64) -> Result<bool> {
+    with_presence(store, acc, now_ms, |p| p.met(now_ms / HOUR_MS))
+}
+
+/// A `ContactPresence` from an own device (§5.2): merged into the contact's rings unless it is
+/// ahead of the clock ([`Presence::merge_received`]). Only for a contact.
+pub(crate) fn merge_presence(tx: &Transaction<'_>, c: &ContactPresence, now_ms: u64) -> Result<()> {
+    if !contact_exists(tx, &c.account_id)? {
+        return Ok(());
+    }
+    let hour = now_ms / HOUR_MS;
+    let mut p = presence(tx, &c.account_id)?.unwrap_or_else(|| Presence::new(hour));
+    p.merge_received(&Presence::from_wire(c), hour);
+    put_presence(tx, &c.account_id, &p)
+}
+
+/// The daily `ContactPresence` ops (§5.2): one per contact with rings, brought to `now_ms`, each
+/// with a new id from the sync clock. They are sent to the own other devices and not stored.
+pub fn presence_ops(store: &mut Store, own: &OwnDevices, now_ms: u64) -> Result<Vec<SyncOp>> {
+    let hour = now_ms / HOUR_MS;
+    let ids: Vec<Vec<u8>> = {
+        let mut st = store.conn().prepare("SELECT p.account_id FROM contact_presence p JOIN contact c ON c.account_id = p.account_id ORDER BY p.account_id")?;
+        let it = st.query_map([], |r| r.get(0))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let acc: Acc = arr(&id, "contact_presence.account_id")?;
+        let Some(mut p) = presence(store.conn(), &acc)? else { continue };
+        p.at(hour);
+        let op_id = syncstore::next_id(store, own)?;
+        out.push(SyncOp { id: op_id, body: SyncBody::ContactPresence(p.to_wire(acc)) });
+    }
+    Ok(out)
+}
+
+/// Whether `p` has no hour seen in the last `MAILBOX_UNREACHABLE` (ALGORITHMS §10: "silent for
+/// 72 h").
+fn silent(p: Option<&Presence>, now_ms: u64) -> bool {
+    let Some(p) = p else { return true };
+    let mut p = p.clone();
+    p.at(now_ms / HOUR_MS);
+    let hours = MAILBOX_UNREACHABLE.as_secs().div_ceil(3600);
+    !(0..hours).any(|i| p.hours.get((i / 8) as usize).is_some_and(|b| b >> (i % 8) & 1 == 1))
+}
+
+/// What the owner's choice remembers between runs, in memory: contacts that answered `full`, or
+/// did not answer in `MAILBOX_ANSWER_WAIT`, are not chosen for `MAILBOX_FULL_FOR` (§5.2: "for
+/// that day"). Lost at a restart: such a contact may be asked once more.
+#[derive(Debug, Default)]
+pub struct ChoiceMemory {
+    full_until: BTreeMap<Acc, u64>,
+}
+
+impl ChoiceMemory {
+    /// `acc` counts as full until `MAILBOX_FULL_FOR` from now.
+    pub fn full(&mut self, acc: &Acc, now_ms: u64) {
+        self.full_until.insert(*acc, now_ms.saturating_add(ms(MAILBOX_FULL_FOR)));
+    }
+
+    pub fn is_full(&self, acc: &Acc, now_ms: u64) -> bool {
+        self.full_until.get(acc).is_some_and(|&u| now_ms < u && !crate::due::ahead(u, now_ms.saturating_add(ms(MAILBOX_FULL_FOR))))
+    }
+
+    fn prune(&mut self, now_ms: u64) {
+        self.full_until.retain(|_, u| now_ms < *u);
+    }
+}
+
+fn setting_u64(conn: &Connection, key: &str) -> Result<Option<u64>> {
+    let v: Option<Vec<u8>> = conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?;
+    Ok(v.and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok()).map(u64::from_be_bytes))
+}
+
+/// Whether the choice is due (§5.2): a day after the last one here (`MAILBOX_CHOICE_EVERY`), an
+/// ask unanswered for `MAILBOX_ANSWER_WAIT`, or an active mailbox silent for
+/// `MAILBOX_UNREACHABLE`. The driver runs it on the own device [`mailbox::chooser`] names.
+pub fn choice_due(store: &Store, now_ms: u64) -> Result<bool> {
+    if setting_u64(store.conn(), SETTING_CHOICE)?.is_none_or(|last| due(last, ms(MAILBOX_CHOICE_EVERY), now_ms)) {
+        return Ok(true);
+    }
+    for m in account::current_mailboxes(store)? {
+        if !m.active && due(m.since_ms, ms(MAILBOX_ANSWER_WAIT), now_ms) {
+            return Ok(true);
+        }
+        if m.active && silent(presence(store.conn(), &m.account_id)?.as_ref(), now_ms) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The contacts that may be chosen now (ALGORITHMS §10): final contacts, not blocked, not
+/// excluded, not full today ([`ChoiceMemory`]) and not silent for `MAILBOX_UNREACHABLE`, with
+/// their rings.
+pub fn candidates(store: &Store, mem: &ChoiceMemory, now_ms: u64) -> Result<Vec<Candidate>> {
+    let ids: Vec<Vec<u8>> = {
+        let mut st = store.conn().prepare(
+            "SELECT account_id FROM contact WHERE provisional = 0 AND account_id NOT IN (SELECT account_id FROM blocklist) \
+             AND account_id NOT IN (SELECT account_id FROM mailbox_exclude) ORDER BY account_id",
+        )?;
+        let it = st.query_map([], |r| r.get(0))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let hour = now_ms / HOUR_MS;
+    let mut out = Vec::new();
+    for id in ids {
+        let acc: Acc = arr(&id, "account_id")?;
+        let p = presence(store.conn(), &acc)?;
+        if mem.is_full(&acc, now_ms) || silent(p.as_ref(), now_ms) {
+            continue;
+        }
+        let Some(mut p) = p else { continue };
+        p.at(hour);
+        out.push(Candidate { account_id: acc, presence: p });
+    }
+    Ok(out)
+}
+
+/// What a choice did: the asks to send (every device of each contact), the releases to send
+/// (`MailboxRelease { slot }` to every device of each), and the `MailboxChoice` ops made.
+#[derive(Debug, Default)]
+pub struct ChoiceOutcome {
+    pub asks: Vec<(Acc, MailboxAsk)>,
+    pub releases: Vec<(Acc, u8)>,
+}
+
+/// Runs the choice now (§5.2, ALGORITHMS §10): asks unanswered for `MAILBOX_ANSWER_WAIT` count as
+/// full; the candidates are scored and picked ([`mailbox::choose`]); the plan
+/// ([`mailbox::plan`]) is applied ([`account::apply_mailbox_plan`]: a released key is held and
+/// listened on, a new mailbox gets a fresh key); each changed slot gets a `MailboxChoice` op for
+/// the own other devices. The new keys reach the address key set only after `accept`
+/// ([`on_answer`], [`account::mailbox_update_tick`]).
+pub fn choose_now(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut ChoiceMemory, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<ChoiceOutcome> {
+    mem.prune(now_ms);
+    let current = account::current_mailboxes(store)?;
+    for m in &current {
+        if !m.active && due(m.since_ms, ms(MAILBOX_ANSWER_WAIT), now_ms) {
+            mem.full(&m.account_id, now_ms);
+        }
+    }
+    let picked = mailbox::choose(&candidates(store, mem, now_ms)?);
+    let cur: Vec<(u8, Acc)> = current.iter().map(|m| (m.slot, m.account_id)).collect();
+    let plan = mailbox::plan(&cur, &picked);
+    let asks = account::apply_mailbox_plan(store, &plan, now_ms, rng)?;
+    for (slot, _) in &plan.release {
+        syncstore::make_sealed_op(store, hk, own, SyncBody::MailboxChoice(released_mailbox_choice(*slot)?), now_ms, rng)?;
+    }
+    for (acc, ask) in &asks {
+        let row = MailboxOwn { slot: ask.slot, account_id: *acc, key: copy_key(&ask.key), state: ASKED, asked_ms: now_ms, listen_until_epoch: None };
+        syncstore::make_sealed_op(store, hk, own, SyncBody::MailboxChoice(row), now_ms, rng)?;
+    }
+    txn(store, |tx, _| {
+        tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![SETTING_CHOICE, &now_ms.to_be_bytes()[..]])?;
+        Ok(())
+    })?;
+    Ok(ChoiceOutcome { asks, releases: plan.release.iter().map(|(slot, acc)| (*acc, *slot)).collect() })
+}
+
+/// What [`on_answer`] did.
+#[derive(Debug)]
+pub enum AnswerOutcome {
+    /// Not an answer to one of our asks (another account in that slot, or none).
+    Ignored,
+    /// Already active: nothing changed.
+    Unchanged,
+    /// The mailbox accepted: active from now (its `MailboxChoice` op made). Run
+    /// [`account::mailbox_update_tick`] for its key to reach the address key set.
+    Accepted,
+    /// The mailbox is full: it is not chosen today, and the choice ran again.
+    Replaced(ChoiceOutcome),
+}
+
+/// A `MailboxAnswer` from contact `from` (§5.2). `accept` makes an asked row active, with
+/// `asked_ms` set to now (the 6d/6e seam, §6.4: `OwnMailbox::since_ms`); `full` marks the contact
+/// full for today and chooses again, so another contact takes the slot.
+#[allow(clippy::too_many_arguments)]
+pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut ChoiceMemory, from: &Acc, answer: &MailboxAnswer, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<AnswerOutcome> {
+    let Some(row) = slot_row(store.conn(), store.sealer(), answer.slot)? else { return Ok(AnswerOutcome::Ignored) };
+    if row.account_id != *from {
+        return Ok(AnswerOutcome::Ignored);
+    }
+    if !answer.accept {
+        mem.full(from, now_ms);
+        return Ok(AnswerOutcome::Replaced(choose_now(store, hk, own, mem, now_ms, rng)?));
+    }
+    if row.state == ACTIVE {
+        return Ok(AnswerOutcome::Unchanged);
+    }
+    let active = MailboxOwn { state: ACTIVE, asked_ms: now_ms, ..row };
+    syncstore::make_sealed_op(store, hk, own, SyncBody::MailboxChoice(active), now_ms, rng)?;
+    Ok(AnswerOutcome::Accepted)
+}
+
+/// The user's exclusion of `acc` from being a mailbox (`Command::ExcludeMailbox`, §5.1), synced as
+/// `MailboxExclude` (kind 16). An excluded contact is never chosen; one that is a mailbox now is
+/// released by the next choice, which the caller may run at once ([`choose_now`]).
+pub fn set_excluded(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, acc: &Acc, excluded: bool, now_ms: u64) -> Result<()> {
+    syncstore::make_op(store, hk, own, SyncBody::MailboxExclude { account_id: *acc, excluded }, now_ms)?;
+    Ok(())
+}
+
+/// The `mailbox_own` row of `slot` as its sync body, `None` for an empty slot.
+fn slot_row(conn: &Connection, sealer: &ColumnSealer, slot: u8) -> Result<Option<MailboxOwn>> {
+    let row: Option<(Vec<u8>, Vec<u8>, u8, i64)> = conn
+        .query_row("SELECT account_id, key_sealed, state, asked_ms FROM mailbox_own WHERE slot = ?1", [slot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?;
+    let Some((acc, sealed, state, asked)) = row else { return Ok(None) };
+    let key = sealer.open_array::<32>("mailbox_own", "key_sealed", &[slot], &sealed)?;
+    Ok(Some(MailboxOwn {
+        slot,
+        account_id: arr(&acc, "mailbox_own.account_id")?,
+        key: SecretKey32::from_bytes(*key.expose_secret()),
+        state,
+        asked_ms: asked.max(0) as u64,
+        listen_until_epoch: None,
+    }))
+}
+
+/// The `MailboxChoice` body of `slot` (§4.4): its row, or a released slot's body when it has none.
+pub fn choice_row(conn: &Connection, sealer: &ColumnSealer, slot: u8) -> Result<MailboxOwn> {
+    match slot_row(conn, sealer, slot)? {
+        Some(m) => Ok(m),
+        None => released_mailbox_choice(slot),
+    }
+}
+
+/// Whether the row `(a_ms, a)` stands against `(b_ms, b)` in one slot: the newer ask, a tie to the
+/// lower account id (orch's ruling).
+fn stands(a_ms: u64, a: &Acc, b_ms: u64, b: &Acc) -> bool {
+    a_ms > b_ms || (a_ms == b_ms && a < b)
+}
+
+fn write_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &MailboxOwn) -> Result<()> {
+    let sealed = s.sealer.seal(&mut *s.rng, "mailbox_own", "key_sealed", &[m.slot], m.key.expose_secret())?;
+    tx.execute(
+        "INSERT OR REPLACE INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![m.slot, &m.account_id[..], sealed, m.state, m.asked_ms as i64],
+    )?;
+    Ok(())
+}
+
+fn ask_of(m: &MailboxOwn) -> MailboxAsk {
+    MailboxAsk { slot: m.slot, key: copy_key(&m.key), quota: MAILBOX_QUOTA_PER_OWNER }
+}
+
+/// A `MailboxChoice` op that won by last writer wins (§4.4, §5.2; module docs for the rules). A
+/// released slot's body moves the slot's key to a held listen row. A row for a blocked account is
+/// not stored.
+pub(crate) fn apply_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &MailboxOwn, now_ms: u64) -> Result<MailboxNews> {
+    let epoch = aks::tag_epoch(now_ms);
+    let mut news = MailboxNews::default();
+    if m.state == 3 {
+        if let Some(acc) = account::release_slot(tx, s.sealer, &mut *s.rng, m.slot, epoch)? {
+            news.release.push((acc, m.slot));
+            news.mailboxes_changed = true;
+        }
+        return Ok(news);
+    }
+    if m.state != ASKED && m.state != ACTIVE {
+        return Ok(news);
+    }
+    if blocked(tx, &m.account_id)? {
+        return Ok(news);
+    }
+    match slot_row(tx, s.sealer, m.slot)? {
+        Some(r) if r.account_id != m.account_id => {
+            if !stands(m.asked_ms, &m.account_id, r.asked_ms, &r.account_id) {
+                news.reassert.push(m.slot);
+                return Ok(news);
+            }
+            account::release_slot(tx, s.sealer, &mut *s.rng, m.slot, epoch)?;
+            news.release.push((r.account_id, m.slot));
+        }
+        Some(r) if !same_key(&r.key, &m.key) => news.ask.push((m.account_id, ask_of(m))),
+        _ => {}
+    }
+    write_choice(tx, s, m)?;
+    news.mailboxes_changed = true;
+    // one account in two slots: the older ask's row goes
+    let other: Option<u8> = tx
+        .query_row("SELECT slot FROM mailbox_own WHERE account_id = ?1 AND slot != ?2", params![&m.account_id[..], m.slot], |r| r.get(0))
+        .optional()?;
+    if let Some(o) = other
+        && let Some(r) = slot_row(tx, s.sealer, o)?
+    {
+        let keep_other = r.asked_ms > m.asked_ms || (r.asked_ms == m.asked_ms && r.slot < m.slot);
+        let (gone, kept) = if keep_other { (m.slot, &r) } else { (o, m) };
+        account::release_slot(tx, s.sealer, &mut *s.rng, gone, epoch)?;
+        if keep_other {
+            news.reassert.push(m.slot);
+        }
+        news.ask.retain(|(a, _)| a != &kept.account_id);
+        news.ask.push((kept.account_id, ask_of(kept)));
+    }
+    Ok(news)
+}

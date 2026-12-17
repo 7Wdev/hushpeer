@@ -6,9 +6,9 @@ use std::path::Path;
 use hp_crypto::{hash, mnemonic_from_seed, seed_from_mnemonic, AikPublicKey, Mnemonic, SecretBytes, XwhSecretKey};
 use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
-use hp_store::{open_value, seal_value, ColumnSealer, Store};
+use hp_store::{open_value, seal_value, BucketKind, ColumnSealer, Store};
 use hp_wire::consts::{
-    AKS_HELD_KEYS_MAX, DEVICE_ID_LEN, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
+    AKS_HELD_KEYS_MAX, DEVICE_ID_LEN, KEY_ROTATION_BATCH, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
     REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
@@ -1452,7 +1452,8 @@ pub fn eligible_intro_keys(store: &Store) -> Result<Vec<SecretBytes<32>>> {
     Ok(contact_intro_keys(store, 0)?.into_iter().map(|(_, k)| k).collect())
 }
 
-/// Blocks an account (M1a §8.5).
+/// Blocks an account (M1a §8.5). A blocked owner's mailbox duty ends and its bucket, with what it
+/// held, is deleted (M5a §5.6).
 pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
     txn(store, |tx, _| {
         tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
@@ -1463,9 +1464,11 @@ pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) 
         tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
         // a blocked account is no mailbox: its slot is freed and it is never asked again (§5.2)
         tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
+        crate::mailbox_store::end_duty(tx, account_id)?;
         tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
         Ok(())
     })?;
+    store.relay().drop_bucket(BucketKind::Mailbox, account_id)?;
     store.note_key_deletion();
     Ok(())
 }
@@ -1651,6 +1654,100 @@ pub fn apply_mailbox_plan(store: &mut Store, plan: &crate::mailbox::SlotPlan, no
         Ok(())
     })?;
     Ok(asks)
+}
+
+/// Moves the key of `slot`'s own mailbox row to a held listen row and deletes the row, in `tx`, as
+/// [`apply_mailbox_plan`] does for a release made here (M5a §5.2): for a release, or a row another
+/// own device's `MailboxChoice` displaced. Returns the row's account, `None` for an empty slot.
+pub(crate) fn release_slot(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, slot: u8, epoch: u64) -> Result<Option<[u8; 32]>> {
+    let row: Option<(Vec<u8>, Vec<u8>)> =
+        tx.query_row("SELECT account_id, key_sealed FROM mailbox_own WHERE slot = ?1", [slot], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((acc, sealed)) = row else { return Ok(None) };
+    let key = sealer.open_array::<32>("mailbox_own", "key_sealed", &[slot], &sealed)?;
+    let id: i64 = tx.query_row("SELECT coalesce(max(id), 0) + 1 FROM mailbox_key_held", [], |r| r.get(0))?;
+    let h = HeldSeal { id, sealed: sealer.seal(rng, "mailbox_key_held", "key_sealed", &(id as u64).to_be_bytes(), key.expose_secret())? };
+    let until = aks::release_until(epoch);
+    insert_held(tx, &h, HELD_LISTEN, Some(until), until, epoch)?;
+    tx.execute("DELETE FROM mailbox_own WHERE slot = ?1", [slot])?;
+    prune_held(tx, epoch)?;
+    Ok(Some(arr(&acc, "account_id")?))
+}
+
+/// A mailbox update (M5a V6, §5.2): once the keys of the active mailboxes, in slot order, are no
+/// longer the current own set's `mbox_keys` (a mailbox accepted, or one released), a new own set
+/// version that keeps `tag_key`, `addr_key`, `intro_key` and the beacon key and changes only the
+/// mailbox keys. Contacts get it like a rotation's set and cannot tell the two apart. Batched with
+/// rotations: at most one per `KEY_ROTATION_BATCH` (`rotation_state.last_rotation_ms`), and none
+/// while a rotation is pending, which folds the update in. The old set is listened on for
+/// `AKS_OLD_LISTEN` epochs as after a rotation; a mailbox key that the new set drops is held
+/// already, from its release ([`apply_mailbox_plan`], [`release_slot`]). Its transaction marks the new set unsent, as [`rotation_tick`] does.
+/// Returns the new set and who gets the notice, as a [`Rotation`] with no `MailboxAsk` (no
+/// mailbox key changes).
+pub fn mailbox_update_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Option<Rotation>> {
+    let (last, pending): (Option<i64>, Option<i64>) =
+        store.conn().query_row("SELECT last_rotation_ms, pending_since_ms FROM rotation_state WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if pending.is_some() {
+        return Ok(None);
+    }
+    let cur = own_aks_full(store, account)?;
+    let active: Vec<hp_wire::SecretKey32> = {
+        let rows: Vec<(u8, Vec<u8>)> = {
+            let mut st = store
+                .conn()
+                .prepare("SELECT slot, key_sealed FROM mailbox_own WHERE state = 2 AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY slot")?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            it.collect::<core::result::Result<_, _>>()?
+        };
+        let mut v = Vec::with_capacity(rows.len());
+        for (slot, sealed) in rows {
+            v.push(hp_wire::SecretKey32::from_bytes(*store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[slot], &sealed)?.expose_secret()));
+        }
+        v
+    };
+    let same = |a: &hp_wire::SecretKey32, b: &hp_wire::SecretKey32| bool::from(subtle::ConstantTimeEq::ct_eq(&a.expose_secret()[..], &b.expose_secret()[..]));
+    if active.len() == cur.set.mbox_keys.len() && active.iter().zip(&cur.set.mbox_keys).all(|(a, b)| same(a, b)) {
+        return Ok(None);
+    }
+    if last.is_some_and(|l| !crate::due::due(l.max(0) as u64, KEY_ROTATION_BATCH.as_millis() as u64, now_ms)) {
+        return Ok(None);
+    }
+    let epoch = aks::tag_epoch(now_ms);
+    let (manifest, _) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
+    let next = aks::next_version_after(cur.set.aks_version, cur.set.manifest_version, manifest.version, now_ms).ok_or(IdentityError::Corrupt("address key set version"))?;
+    let copy = |k: &hp_wire::SecretKey32| hp_wire::SecretKey32::from_bytes(*k.expose_secret());
+    let new = OwnAddressKeySet {
+        set: AddressKeySet {
+            aks_version: next,
+            manifest_version: manifest.version,
+            effective_epoch: epoch,
+            tag_key: copy(&cur.set.tag_key),
+            addr_key: copy(&cur.set.addr_key),
+            intro_key: cur.set.intro_key.as_ref().map(copy),
+            mbox_keys: active,
+            beacon_pub: cur.set.beacon_pub,
+        },
+        beacon_seed: copy(&cur.beacon_seed),
+    };
+    let mut enc = new.encode()?;
+    let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, new.set.aks_version), &enc)?;
+    enc.zeroize();
+    let notify: Vec<[u8; 32]> = {
+        let mut s = store.conn().prepare("SELECT account_id FROM contact WHERE provisional = 0 AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY account_id")?;
+        let it = s.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let v: Vec<Vec<u8>> = it.collect::<core::result::Result<_, _>>()?;
+        v.iter().map(|b| arr(b, "account_id")).collect::<Result<_>>()?
+    };
+    txn(store, |tx, _| {
+        supersede_own_set(tx, &account.account_id, &cur.set, &[], epoch)?;
+        tx.execute(
+            "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![&account.account_id[..], new.set.aks_version as i64, new.set.manifest_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), sealed, now_ms as i64],
+        )?;
+        tx.execute("UPDATE rotation_state SET last_rotation_ms = ?1 WHERE id = 1", [now_ms as i64])?;
+        mark_unsent(tx, "aks_version", new.set.aks_version as i64)?;
+        Ok(())
+    })?;
+    Ok(Some(Rotation { aks: new.set, notify, mailbox_asks: Vec::new() }))
 }
 
 /// One of this account's own mailboxes (`mailbox_own`, M5a §5.2).
