@@ -3879,11 +3879,13 @@ name = "hp-netsim"
 version = "0.1.0"
 dependencies = [
  "hp-crypto",
+ "hp-identity",
  "hp-link",
  "hp-net",
  "hp-node",
  "hp-platform",
  "hp-route",
+ "hp-session",
  "hp-store",
  "hp-wire",
  "n0-mainline",
