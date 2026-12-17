@@ -62,6 +62,10 @@ pub enum IdentityEvent {
     ManifestConflict { account_id: [u8; 32] },
     RequestIdentityMismatch { claimed: [u8; 32] },
     InviteFlood { invite_id: i64 },
+    /// An own manifest that removes a device was applied here, and it closed these open links
+    /// (M5a §3.2 step 4): the single-use ones, and the reusable ones for the user to replace, as
+    /// [`Revocation`] reports them on the revoker.
+    LinksClosed { revoked_invites: Vec<i64>, replaced_links: Vec<ReplacedLink> },
 }
 
 impl Account {
@@ -232,7 +236,7 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
     match &d {
         ManifestDecision::Store { removed } => {
             let h = hash(bytes);
-            txn(store, |tx, sealer| {
+            let closed = txn(store, |tx, sealer| {
                 tx.execute(
                     "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
                      ON CONFLICT (account_id) DO UPDATE SET version = excluded.version, bytes = excluded.bytes, hash = excluded.hash, received_ms = excluded.received_ms",
@@ -253,12 +257,19 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
                     prune_contact_sets(tx, sealer, &m.account_id)?;
                     // M5a §4.1 (opkinds): a contact complete now goes to the own other devices
                     crate::syncstore::contact_changed_in(tx, sealer, &m.account_id, None, now_ms)?;
+                    return Ok(None);
                 }
-                Ok(())
+                // an own manifest that removes a device (§3.2 step 4; orch 7812318125 and
+                // 7812439098): the removed device's open links and this device's own are closed
+                if own.is_some() && !removed.is_empty() {
+                    return crate::syncstore::links_closed_by_removal_in(tx, removed, now_ms);
+                }
+                Ok(None)
             })?;
             if !removed.is_empty() {
                 store.note_key_deletion();
             }
+            event = closed.map(|(revoked_invites, replaced_links)| IdentityEvent::LinksClosed { revoked_invites, replaced_links });
         }
         ManifestDecision::Duplicate => {}
         ManifestDecision::Conflict => {
@@ -711,15 +722,22 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
 /// Revokes a reusable invite (M1a §6.8): prekeys, seed, bundle and stored requests deleted.
 pub fn revoke_invite(store: &mut Store, invite_id: i64, now_ms: u64) -> Result<()> {
     txn(store, |tx, _| {
-        tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [invite_id])?;
-        tx.execute("DELETE FROM request WHERE invite_id = ?1", [invite_id])?;
-        tx.execute("UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE invite_id = ?1", [invite_id])?;
+        close_invite_in(tx, invite_id)?;
         // M5a §4.1: revoked on every own device (opkinds)
         crate::syncstore::invite_revoked_in(tx, invite_id, now_ms)?;
         Ok(())
     })?;
     store.note_key_deletion();
     store.checkpoint(now_ms)?;
+    Ok(())
+}
+
+/// The rows of a revoked invite (M1a §6.8): its prekeys, seed, bundle, access key and stored
+/// requests go, and it is state 4.
+pub(crate) fn close_invite_in(tx: &Transaction<'_>, invite_id: i64) -> Result<()> {
+    tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [invite_id])?;
+    tx.execute("DELETE FROM request WHERE invite_id = ?1", [invite_id])?;
+    tx.execute("UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE invite_id = ?1", [invite_id])?;
     Ok(())
 }
 
@@ -2104,7 +2122,8 @@ pub struct Revocation {
 }
 
 /// Revokes another own device (M5a §3.2) in one transaction: the manifest without it, an address
-/// key set rotated at once with new keys for every mailbox, every open invite revoked, and the
+/// key set rotated at once with new keys for every mailbox, every open invite revoked (each with
+/// its `InviteRevoked` for the own devices left), and the
 /// device's sessions, skipped keys and prekey record deleted. The caller sends what it returns.
 /// The manifest carries its `manifest_publish_pending` mark and the set its `rotation_unsent`
 /// mark, so both still go out after a stop before the commit of their sends (step 6a).
@@ -2151,7 +2170,8 @@ pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, d
         v.iter().map(|b| arr(b, "account_id")).collect::<Result<_>>()?
     };
 
-    // step 4: invites (Q4: reusable links are replaced, so every open link is revoked)
+    // step 4: invites (Q4: reusable links are replaced, so every open link is revoked; each
+    // with its `InviteRevoked`, ruling D)
     let open: Vec<(i64, i64, Option<String>, i64, bool)> = {
         let mut st = store.conn().prepare("SELECT invite_id, kind, label, expiry_min, access_key_sealed IS NOT NULL FROM invite WHERE state = 1 ORDER BY invite_id")?;
         let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
@@ -2191,10 +2211,11 @@ pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, d
         // commit of its sends must not leave the contacts on the set the revoked device knows
         mark_unsent(tx, "aks_version", new.set.aks_version as i64)?;
         store_mailbox_keys(tx, &mbox_seals, now_ms)?;
+        // ruling D (orch 7812439098): each link closed here goes as an `InviteRevoked` to the own
+        // devices of the new manifest, so the maker of a single-use one stops answering it too
         for (id, ..) in &open {
-            tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [id])?;
-            tx.execute("DELETE FROM request WHERE invite_id = ?1", [id])?;
-            tx.execute("UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE invite_id = ?1", [id])?;
+            close_invite_in(tx, *id)?;
+            crate::syncstore::invite_revoked_in(tx, *id, now_ms)?;
         }
         delete_device_state(tx, &account.account_id, device_id)?;
         Ok(())

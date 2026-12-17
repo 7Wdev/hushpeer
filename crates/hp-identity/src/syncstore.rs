@@ -499,8 +499,24 @@ fn put_contact(tx: &Transaction<'_>, sealing: &mut Sealing<'_>, c: &hp_wire::syn
 fn put_invite(tx: &Transaction<'_>, sealing: &mut Sealing<'_>, own: &OwnDevices, r: &InviteRow, now_ms: u64) -> Result<Option<Effect>> {
     let label = text(&r.label).filter(|l| !l.is_empty());
     let here: Option<(i64, i64)> = tx.query_row("SELECT invite_id, state FROM invite WHERE invite_tag = ?1", [&r.invite_tag[..]], |q| Ok((q.get(0)?, q.get(1)?))).optional()?;
+    // a link whose maker the own manifest lists as revoked is stored revoked, with no seed, access
+    // key or prekey seed: the revoked device knows them (orch 7812318125, ruling B)
+    let revoked_maker = own.revoked.contains(&r.creator_device_id);
     match here {
         Some((_, state)) if state >= 3 => return Ok(None),
+        Some((id, _)) if revoked_maker => {
+            account::close_invite_in(tx, id)?;
+            return Ok(Some(Effect::InviteRevoked(r.invite_tag)));
+        }
+        None if revoked_maker => {
+            let id: i64 = tx.query_row("SELECT coalesce(max(invite_id), 0) + 1 FROM invite", [], |q| q.get(0))?;
+            tx.execute(
+                "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed, creator_device_id) \
+                 VALUES (?1, ?2, x'', ?3, NULL, ?4, ?5, ?6, 4, ?7, x'', ?8)",
+                params![id, r.kind, &r.invite_tag[..], label, r.created_ms as i64, r.expiry_min, r.min_work, &r.creator_device_id[..]],
+            )?;
+            return Ok(None);
+        }
         Some((id, _)) => {
             tx.execute("UPDATE invite SET label = ?1, state = max(state, ?2) WHERE invite_id = ?3", params![label, r.state, id])?;
         }
@@ -544,9 +560,7 @@ fn put_timer(tx: &Transaction<'_>, conv_id: &[u8; 16], peer: &[u8; ACCOUNT_ID_LE
 fn revoke_here(tx: &Transaction<'_>, tag: &[u8; TAG_LEN]) -> Result<bool> {
     let id: Option<i64> = tx.query_row("SELECT invite_id FROM invite WHERE invite_tag = ?1", [&tag[..]], |r| r.get(0)).optional()?;
     let Some(id) = id else { return Ok(false) };
-    tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [id])?;
-    tx.execute("DELETE FROM request WHERE invite_id = ?1", [id])?;
-    tx.execute("UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE invite_id = ?1", [id])?;
+    account::close_invite_in(tx, id)?;
     Ok(true)
 }
 
@@ -651,9 +665,15 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
         }
         SyncBody::InviteCreated(r) | SyncBody::InviteChanged(r) => put_invite(tx, sealing, own, r, now_ms)?,
         SyncBody::InvitePrekey { invite_tag, prekey_id, created_s, seed, superseded_ms, delete_after_ms } => {
-            let here: Option<(i64, i64, i64)> = tx.query_row("SELECT invite_id, kind, state FROM invite WHERE invite_tag = ?1", [&invite_tag[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-            // an invite that expired or was revoked here keeps no prekey seed
-            let Some((id, 2, 1)) = here else { return Ok(None) };
+            let here: Option<(i64, i64, i64, Option<Vec<u8>>)> = tx
+                .query_row("SELECT invite_id, kind, state, creator_device_id FROM invite WHERE invite_tag = ?1", [&invite_tag[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .optional()?;
+            // an invite that expired or was revoked here keeps no prekey seed, nor one whose maker
+            // the own manifest lists as revoked (ruling B)
+            let Some((id, 2, 1, creator)) = here else { return Ok(None) };
+            if creator.is_some_and(|c| own.revoked.iter().any(|d| d[..] == c[..])) {
+                return Ok(None);
+            }
             let s = SecretBytes::<32>::from_array(*seed.expose_secret());
             let pubk = *hp_crypto::XwhSecretKey::from_seed(account::copy32(&s)).public_key().as_bytes();
             let mut rk = (id as u64).to_be_bytes().to_vec();
@@ -1054,6 +1074,47 @@ pub(crate) fn invite_revoked_in(tx: &Transaction<'_>, invite_id: i64, now_ms: u6
     let tag = invite_tag_of(tx, invite_id)?;
     make_in(tx, &own, SyncBody::InviteRevoked { invite_tag: tag }, now_ms)?;
     Ok(())
+}
+
+/// This device applies an own manifest that removes `removed`, inside that transaction (M5a §3.2
+/// step 4; orch 7812318125 and 7812439098, the Stand-in's 7812342121). The open links, single-use
+/// and reusable, that a removed or revoked device made are closed here, and so are the ones this
+/// device made itself: it cannot know which of its ops the removed device already took by sync.
+/// Each goes as an `InviteRevoked` to the own other devices of the new manifest. A link made by
+/// another current device is left alone (that device closes its own), so the revoker's
+/// replacement links stay open. Returns the links closed, `None` when none was, in the form the
+/// revoker reports them ([`account::Revocation`]): the single-use ones, and the reusable ones for
+/// the user to replace.
+#[allow(clippy::type_complexity)]
+pub(crate) fn links_closed_by_removal_in(tx: &Transaction<'_>, removed: &[Dev], now_ms: u64) -> Result<Option<(Vec<i64>, Vec<account::ReplacedLink>)>> {
+    let Some(own) = OwnDevices::load_here(tx)? else { return Ok(None) };
+    let open: Vec<(i64, Vec<u8>, i64, Option<String>, i64, bool, Option<Vec<u8>>)> = {
+        let mut st = tx.prepare(
+            "SELECT invite_id, invite_tag, kind, label, expiry_min, access_key_sealed IS NOT NULL, creator_device_id FROM invite WHERE state = 1 ORDER BY invite_id",
+        )?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let (mut single, mut reusable) = (Vec::new(), Vec::new());
+    for (id, tag, kind, label, expiry, word, creator) in open {
+        let maker: Dev = match creator {
+            Some(c) => arr(&c, "creator_device_id")?,
+            None => own.device,
+        };
+        if maker != own.device && !removed.contains(&maker) && !own.revoked.contains(&maker) {
+            continue;
+        }
+        let tag: [u8; TAG_LEN] = arr(&tag, "invite_tag")?;
+        account::close_invite_in(tx, id)?;
+        make_in(tx, &own, SyncBody::InviteRevoked { invite_tag: tag }, now_ms)?;
+        if kind == 1 {
+            single.push(id);
+        } else {
+            let expiry_min = u32::try_from(expiry).map_err(|_| IdentityError::Corrupt("invite expiry"))?;
+            reusable.push(account::ReplacedLink { invite_id: id, label, expiry_min, had_access_word: word });
+        }
+    }
+    Ok((!single.is_empty() || !reusable.is_empty()).then_some((single, reusable)))
 }
 
 /// A request on a reusable link was answered here (accepted or declined), inside that
