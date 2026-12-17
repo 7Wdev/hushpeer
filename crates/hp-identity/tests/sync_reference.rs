@@ -582,7 +582,7 @@ fn sc_pending_unblock_target(order: u64) -> (Net, &'static str) {
         Logged::Item(Item::Op(op)) if *f == dev('A') && *t == dev('C') => Some(op.clone()),
         _ => None,
     }).collect();
-    assert_eq!(sent.iter().filter(|op| op.kind == 6).last().map(|op| op.val.clone()), Some(Val::Undoes(blk_a)), "the rebuilt Unblock names the stored target");
+    assert_eq!(sent.iter().rfind(|op| op.kind == 6).map(|op| op.val.clone()), Some(Val::Undoes(blk_a)), "the rebuilt Unblock names the stored target");
     if order == 1 {
         assert!(sent.iter().any(|op| op.kind == 5 && op.id.device_id == dev('B')), "A re-sends B's Block to C in the same round");
     }
