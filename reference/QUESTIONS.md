@@ -333,6 +333,50 @@ Source: `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (branch `claude/m5a-spec
   - the mailbox path for lists;
   - the rebuilt `MailboxChoice` release body (key and account zero), since bodies are not encoded (Q-S6).
 
+## Q-S17. An Unblock cancels only its named Block (ruled by orch, 2026-12-17, issue #1)
+
+From the Cloud helper's property test, in which a concurrent block was lost in 107 of 800 orders. This replaces the morning's BlockState ruling.
+- **Rows.** One row per `Block`, keyed `account_id ‖ counter ‖ device_id` (56 B). One row per `Unblock`, keyed `account_id ‖` the id it undoes (56 B, the same key as its Block). `SYNC_LWW_KEY_MAX` becomes 56, and §7.3 row 18 is 59–114 B.
+- **Blocked** while any Block row of the account has no Unblock row with its key, even an older Block with a smaller id.
+- **One user unblock** makes one `Unblock` per live Block (`Device.unblock`).
+- **Cleanup.** 90 days after its Unblock, the pair moves to `sync_gone`. An Unblock whose Block never arrived goes too (orch's addition (b)). An op of kind 5 or 6 whose pair is in `sync_gone` is dropped. A freshly made Block skips this check, since a new id can't be gone.
+- **Row fields.** `blocked_ms` and `source` are stored with each kind 5 row (its value here). The account's are the newest live Block's (`Device.block_info`).
+- **Checks.** A kind 5 op whose key does not end with its own id is dropped, as is a kind 6 op whose key does not end with its `undoes`, or whose `undoes` is not a valid id.
+- **Part 6 flips.** Both Blocks are undone, so X is unblocked in all 24 orders.
+- **New scenario `older_block_survives`:** the helper's case, in both orders.
+- **Fuzz.** `sync_fuzz.py orders N` is the random-order property: 1,000 op sets with 0 failures. Under the old rule, 50 of 800 fail, the helper's case among them. Each fuzz run also checks the end state against the ops made ("blocks wrong").
+
+### Q-S18. A re-sent Block of a gone pair (orch: the reading stands)
+When a kind 5 op is dropped because its pair is in `sync_gone`, the holder sends the Unblock back under its stored id, built from the op's key (`undoes` = the key's last 24 B). It is sent at once and only once per round, as Q-S2 and Q-S8 do for removals.
+
+### Q-S19. A pair gone on one device, a live Block on another (ruled by orch, 2026-12-17)
+**The case.** `sync_fuzz.py 400 - long` gave "blocks wrong" in 10 of 1,200 runs:
+1. Device 0 unblocks, and the Unblock is lost to devices 1 and 2.
+2. 90 days later device 0's pair moves to `sync_gone`.
+3. Its kind 5 gone entry equals the others' live entry byte for byte, and a gone kind 6 entry can't be rebuilt.
+4. So devices 1 and 2 stay blocked for good.
+
+**The ruling** (orch, 2026-12-17; revised the same day to the stand-in's marks, which replace a time compare that a fast clock could defeat). A gone row keeps no key, since that is the account id the shrink removes. Instead:
+- **Marks.** Storing a kind 6 row adds a mark on it for each other device in the current own manifest.
+- **Clearing.** When a peer's kind 6 digest equals this device's own at the moment they are compared, all kind 6 marks for that peer are cleared.
+- **Shrinking.** A pair, or a lone Unblock, shrinks when its 90 days are over and it has no mark left. Until then it stays a full row, so repair can rebuild and re-send the Unblock.
+- **State.** Marks are part of the stored state. A revoked device's marks are dropped (`Device.revoke`), and linking a device adds a mark for it on every kind 6 row that exists then (`Device.add_device`).
+- A device that never reconnects leaves its marks, so the row waits. This is bounded by the account's own devices.
+- **Measured:** `long` gives "blocks wrong" 0 of 1,200. What's left is digest-only:
+  - kinds 4 and 11, the known residue;
+  - kind 5 in 6 runs (5 alone, 1 with kind 4). One device had a lone Unblock, since the Block never reached it, so only its kind 6 row shrank, while the others hold a kind 5 gone entry. Every device agrees on the block state. This follows from Q-S20.
+- **New scenario `unblock_waits_for_match`,** in both orders:
+  - A's Unblock is lost to B and C.
+  - At 91 days A's pair is still whole, and repair re-sends it, so X is unblocked everywhere.
+  - The pair shrinks only after both B and C have matched A's kind 6 digest.
+  - Checked: under the old shrink, both orders fail their first assertion.
+
+### Q-S20. A lone Unblock (ruled by orch, 2026-12-17: as the reference does)
+A lone Unblock moves only its kind 6 row (its key is the named Block's key). It leaves no kind 5 gone row. A later copy of that Block is still dropped, by the kind 6 gone row.
+
+### Q-S21. "Since that Unblock was made" (replaced)
+Orch first ruled that the reference's time compare was the rule: count from when the row was stored here, with each match strictly later. The stand-in's marks (Q-S19) replaced it the same day, because a fast clock could make a stored match look newer than a later Unblock. No time is compared now.
+
 ## Readings the reference had to choose
 
 ### Q-S8. One send-back per dropped op

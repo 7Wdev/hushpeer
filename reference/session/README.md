@@ -194,11 +194,13 @@ From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and 
 - **`sync_fuzz.py`:** the Stand-in's convergence fuzz (issue #1), with the orphan rule built into `sync_sm.py`. Run it as `python sync_fuzz.py 400 -`, `… 400 - small` or `… 400 - long`.
   - It uses BLAKE2b in place of BLAKE3 for speed, so it tests convergence, not bytes.
   - 400 seeds × 3 lengths: 0 of 1,200 runs fail to converge, in both the normal and the small-page setting.
-  - `long` shows only the known kind 4/11 residue.
-- **`sync_vectors.py`** writes `../vectors/m5a-sync.kat` (2.1 MB, deterministic):
+  - Each run also checks that the end block state is the one the ops made say (Q-S17).
+  - `long` shows only digest-only residue: the known kinds 4 and 11, and kind 5 after a lone Unblock (Q-S20). The block state agrees on every device (Q-S19: "blocks wrong" 0 of 1,200).
+  - `python sync_fuzz.py orders 1000`: the random-order block property (Q-S17), 1,000 op sets, the Cloud helper's case first; 0 failures.
+- **`sync_vectors.py`** writes `../vectors/m5a-sync.kat` (2.4 MB, deterministic):
   - `key_hash` for every hashed kind, every empty digest, a `SyncDigest`;
   - lists: short, kind 7, empty, and two pages;
   - every row of the compare table, the kind 7 cases, a crafted collision, the 256 cut;
-  - BlockState in all 24 arrival orders: blocks 5 and 7, Unblock 9 naming 7, Unblock 10 naming 5; X stays blocked;
-  - eleven scenarios, each in both arrival orders: `lost_update`, `unblock_after_revoke`, `block_newer_than_unblock`, `aks_tie`, `pending_unblock_target`, `orphan_update`, `aks_tie_one_side`, `off_91_days`, `quiet_after_no_change`, `paging_and_cut`, `aks_revoked_maker` (a revoked device's set is refused with no kind 7 row stored, Q-6d-3).
+  - block state in all 24 arrival orders: blocks 5 and 7, Unblock 9 naming 7, Unblock 10 naming 5; under Q-S17 both are undone and X ends unblocked;
+  - thirteen scenarios, each in both arrival orders: `lost_update`, `unblock_after_revoke`, `block_newer_than_unblock`, `aks_tie`, `pending_unblock_target`, `orphan_update`, `aks_tie_one_side`, `off_91_days`, `quiet_after_no_change`, `paging_and_cut`, `aks_revoked_maker` (a revoked device's set is refused with no kind 7 row stored, Q-6d-3), `older_block_survives` (an older Block keeps the account blocked after a newer one is undone, Q-S17), `unblock_waits_for_match` (a pair past 90 days stays whole while a mark is left: one per other own device, cleared by a matching kind 6 digest, Q-S19).
 - **Ops of kinds 1–20** appear in the vectors as kind, key and id, not body bytes (Q-S6).
