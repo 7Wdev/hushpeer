@@ -11,5 +11,6 @@ Take a test into the branch that fixes it. Points: issue #1, comments 7801525084
 | `probe_si_devlink.rs` | end of `crates/hp-node/src/devlink/tests.rs` | `4890383` | `d1`: B2 |
 | `probe_si_linking.rs` | inside `tests` in `crates/hp-node/src/engine/linking.rs` | `4890383` | `d2`: B3 (needs `Pair`'s `ns`, `nvault`, `ndir` as `pub(crate)`) |
 | `probe_si_forward.rs` | inside `forward_tests` in `crates/hp-node/src/engine.rs`, in place of its last `}` | `ddcc068` | `f1`: B5, `f2`: B6, `f3` and `f4`: B7, `f6`: B8, `f5`: B9 |
+| `probe_si_readd.rs` | end of `crates/hp-identity/tests/syncstore.rs` | `cd8a879` | `r1`: an older `ContactRemoved` after a newer `ContactAdded`, `r2`: control |
 
 Run with `cargo test --release -p hp-node --lib --features crash-points si_`.
