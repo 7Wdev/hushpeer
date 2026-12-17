@@ -109,3 +109,32 @@ fn reordered_and_duplicated_delivery() {
     assert!(dups >= queue.len());
     println!("oks {oks} dups {dups}");
 }
+
+/// z1 (Stand-in, 2026-12-16): an own object that `Content::parse` refuses is refused before
+/// anything is stored or sent; it would not load at the next start.
+#[test]
+fn a_refused_object_is_never_stored() {
+    use hp_session::SessionError;
+    let mut a = dev(5, 0xA);
+    let b = dev(6, 0xB);
+    a.known = vec![known(&b)];
+    let mut ra = Drbg::new(3, "A1");
+    a.setup(&known(&b), None, 0, &mut ra).unwrap();
+    a.send_content(&[0xB; 32], &text(1, "first"), 1, &mut ra).unwrap();
+    let _ = a.take_rows();
+    let before = a.graphs.get(&[0xB; 32]).map(|g| g.nodes.len());
+    let sid = a.sessions[0].id;
+    let empty_edit = ContentObject { ctype: ctype::EDIT, sent_ms: 2, parents: vec![], payload: vec![7; 8] };
+    let preview = |url: &str| {
+        let payload = [&4u16.to_be_bytes()[..], b"text", &(url.len() as u16).to_be_bytes(), url.as_bytes(), &[1], b"t", &0u16.to_be_bytes()].concat();
+        ContentObject { ctype: ctype::TEXT_PREVIEW, sent_ms: 2, parents: vec![], payload }
+    };
+    assert!(hp_wire::session::Content::parse(&preview("https://example.com")).is_ok(), "only the address is wrong");
+    let http_preview = preview("http://example.com");
+    for c in [&empty_edit, &text(2, ""), &http_preview] {
+        assert_eq!(a.send_content(&[0xB; 32], c, 2, &mut ra).err(), Some(SessionError::Malformed));
+        assert_eq!(a.send_in_session(&sid, c, 2, &mut ra).err(), Some(SessionError::Malformed));
+    }
+    assert_eq!(a.graphs.get(&[0xB; 32]).map(|g| g.nodes.len()), before, "nothing entered the graph");
+    assert!(a.take_rows().is_empty(), "no row to commit");
+}

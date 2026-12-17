@@ -459,3 +459,142 @@ fn the_engine_answers_while_a_request_is_built() {
     }
     eprintln!("request at A after {:.1} s; {asked} Stats asked of B meanwhile, the slowest answered in {:?}", t0.elapsed().as_secs_f64(), slowest);
 }
+
+// z1 (Stand-in, 2026-12-16): an own object that `Content::parse` refuses was stored, and the next
+// start could not load the account
+fn reopens_after(port: u16, seed: u64, send: impl Fn(&mut Node, ConvId, hp_node::api::MessageId)) -> Result<(), String> {
+    let (mut a, mut b, ca, _) = contacts(port, port + 1, seed);
+    a.tx.send(Command::SendText { conv: ca, text: "first".into(), reply_to: None, preview: None });
+    let m1 = b.wait(60, "Bob receives first", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "first").then_some(item.id) } else { None });
+    send(&mut a, ca, m1);
+    std::thread::sleep(Duration::from_secs(3));
+    a.tx.send(Command::Shutdown);
+    std::thread::sleep(Duration::from_secs(3));
+    // the same installation, started again
+    let mut cfg = Config::new(a.dir.clone());
+    cfg.discovery = false;
+    cfg.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    cfg.port = port + 2;
+    cfg.lan = Some(Vec::new());
+    let mut r = TestRng::seeded(seed);
+    let plat = Platform {
+        vault: Box::new(InMemoryVault::new(&mut r)),
+        auth: Box::new(NoAuth),
+        power: Arc::new(SimulatedPower::full()),
+        lan_interfaces: Box::new(DefaultLanInterfaces),
+        clock: Arc::new(SystemClock),
+        rng: Box::new(hp_link::rng::OsRng),
+        net: Arc::new(hp_node::preview::OsNet),
+        internet: Arc::new(hp_node::ProductionNet),
+    };
+    let (tx, mut rx) = start(cfg, plat).map_err(|e| format!("start: {e:?}"))?;
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut seen = vec![];
+    let mut ok = false;
+    while Instant::now() < end && !ok {
+        if let Some(e) = rx.recv_timeout(Duration::from_millis(100)) {
+            ok = matches!(e, Event::Started { has_account: true, .. });
+            if let Event::Error { .. } = &e {
+                seen.push(format!("{e:?}"));
+            }
+        }
+    }
+    tx.send(Command::Shutdown);
+    std::thread::sleep(Duration::from_millis(300));
+    if ok { Ok(()) } else { Err(format!("the account does not open: {seen:?}")) }
+}
+
+#[test]
+fn z1_control_a_normal_edit() {
+    assert_eq!(reopens_after(47901, 61, |a, conv, target| { a.tx.send(Command::Edit { conv, target, text: "second".into() }); }), Ok(()));
+}
+
+#[test]
+fn z1_an_edit_to_empty_text() {
+    assert_eq!(reopens_after(47911, 63, |a, conv, target| { a.tx.send(Command::Edit { conv, target, text: String::new() }); }), Ok(()));
+}
+
+#[test]
+fn z1_a_preview_with_an_http_address() {
+    let p = hp_node::api::Preview { url: "http://example.com".into(), title: "t".into(), description: String::new() };
+    assert_eq!(reopens_after(47921, 65, move |a, conv, _| { a.tx.send(Command::SendText { conv, text: "x".into(), reply_to: None, preview: Some(p.clone()) }); }), Ok(()));
+}
+
+/// z1 part 2: an edit to empty text is answered `Invalid`, as `SendText` is, and nothing is sent.
+#[test]
+fn z1_an_empty_edit_is_invalid() {
+    use hp_node::api::ErrorKind;
+    let (mut a, mut b, ca, _) = contacts(47931, 47932, 67);
+    a.tx.send(Command::SendText { conv: ca, text: "first".into(), reply_to: None, preview: None });
+    let m1 = b.wait(60, "Bob receives first", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "first").then_some(item.id) } else { None });
+    let id = a.tx.send(Command::Edit { conv: ca, target: m1, text: String::new() });
+    let (kind, detail) = a.wait(10, "the edit's answer", |e| if let Event::Error { command: Some(c), kind, detail } = e { (*c == id).then(|| (*kind, detail.clone())) } else { None });
+    assert_eq!((kind, detail.as_str()), (ErrorKind::Invalid, "empty text"));
+    // a normal edit after it still arrives, and nothing else changed the message before it
+    a.tx.send(Command::Edit { conv: ca, target: m1, text: "second".into() });
+    b.wait(60, "Bob sees the edit", |e| if let Event::MessageChanged { item, .. } = e { (item.id == m1 && item.text == "second").then_some(()) } else { None });
+    assert!(!b.log.iter().any(|e| matches!(e, Event::MessageChanged { item, .. } if item.id == m1 && item.text.is_empty())), "no empty edit reached Bob");
+}
+
+/// z1 part 2: a link preview `Content::parse` would refuse (an `http://` address) is dropped and
+/// the text goes alone; a valid one still goes with its text.
+#[test]
+fn z1_an_invalid_preview_sends_the_text_only() {
+    use hp_node::api::Preview;
+    let (mut a, mut b, ca, _) = contacts(47941, 47942, 69);
+    let bad = Preview { url: "http://example.com".into(), title: "t".into(), description: String::new() };
+    let id = a.tx.send(Command::SendText { conv: ca, text: "x".into(), reply_to: None, preview: Some(bad) });
+    let got = b.wait(60, "Bob receives x", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "x").then(|| item.preview.clone()) } else { None });
+    assert_eq!(got, None, "sent without the preview");
+    let good = Preview { url: "https://example.com".into(), title: "t".into(), description: String::new() };
+    a.tx.send(Command::SendText { conv: ca, text: "y".into(), reply_to: None, preview: Some(good.clone()) });
+    let got = b.wait(60, "Bob receives y", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "y").then(|| item.preview.clone()) } else { None });
+    assert_eq!(got, Some(good));
+    a.wait(10, "A stored y", |e| matches!(e, Event::MessageChanged { item, .. } if item.text == "y").then_some(()));
+    assert!(!a.log.iter().any(|e| matches!(e, Event::Error { command: Some(c), .. } if *c == id)), "the text went: no error");
+}
+
+/// z1 part 3: an account that already holds an unreadable own message (stored before part 1)
+/// opens again; the row is counted in `Stats`.
+#[test]
+fn z1_an_affected_account_opens_and_counts_the_row() {
+    use hp_wire::session::{ctype, ContentObject};
+    let seed = 71;
+    let (a, mut b, ca, _) = contacts(47951, 47952, seed);
+    a.tx.send(Command::SendText { conv: ca, text: "first".into(), reply_to: None, preview: None });
+    b.wait(60, "Bob receives first", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "first").then_some(()) } else { None });
+    a.tx.send(Command::Shutdown);
+    std::thread::sleep(Duration::from_secs(3));
+    // what an empty edit left before part 1: a stored own object that does not decode
+    {
+        let mut vault = InMemoryVault::new(&mut TestRng::seeded(seed));
+        let store = hp_store::Store::open(&a.dir, &mut vault, &mut NoAuth).unwrap();
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = store.conn().prepare("SELECT message_id, body FROM message").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        let (id, orig) = rows.iter().find_map(|(id, body)| ContentObject::decode(body).ok().filter(|o| o.ctype == ctype::TEXT && o.payload == b"first").map(|o| (id.clone(), o))).unwrap();
+        let bad = ContentObject { ctype: ctype::EDIT, sent_ms: orig.sent_ms, parents: orig.parents.clone(), payload: vec![0; 8] }.encode().unwrap();
+        assert!(ContentObject::decode(&bad).is_err());
+        assert_eq!(store.conn().execute("UPDATE message SET body = ?1 WHERE message_id = ?2", hp_store::sql::params![&bad, &id]).unwrap(), 1);
+    }
+    let mut cfg = Config::new(a.dir.clone());
+    cfg.discovery = false;
+    cfg.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    cfg.port = 47953;
+    cfg.lan = Some(Vec::new());
+    let plat = Platform {
+        vault: Box::new(InMemoryVault::new(&mut TestRng::seeded(seed))),
+        auth: Box::new(NoAuth),
+        power: Arc::new(SimulatedPower::full()),
+        lan_interfaces: Box::new(DefaultLanInterfaces),
+        clock: Arc::new(SystemClock),
+        rng: Box::new(hp_link::rng::OsRng),
+        net: Arc::new(hp_node::preview::OsNet),
+        internet: Arc::new(hp_node::ProductionNet),
+    };
+    let (tx, rx) = start(cfg, plat).unwrap();
+    let mut r = Node { tx, rx, log: Vec::new(), dir: std::env::temp_dir().join(format!("hp-node-z1-unused-{}", std::process::id())) };
+    r.wait(20, "the account opens", |e| matches!(e, Event::Started { has_account: true, .. }).then_some(()));
+    r.tx.send(Command::Stats);
+    let n = r.wait(10, "stats", |e| if let Event::Stats { unreadable_rows, .. } = e { Some(*unreadable_rows) } else { None });
+    assert_eq!(n, 1);
+    assert!(!r.log.iter().any(|e| matches!(e, Event::Error { .. })), "{:?}", r.log);
+}

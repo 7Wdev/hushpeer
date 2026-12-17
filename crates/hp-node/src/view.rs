@@ -85,6 +85,16 @@ fn apply_delete(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], deleter
     Ok(Some(true))
 }
 
+/// The payload of a `TEXT_PREVIEW` of `text` with `p`, or `None` if `Content::parse` would refuse
+/// it (an address that is not `https://`, a field too long, no title and no description): such a
+/// preview is not sent (z1, Stand-in, 2026-12-16).
+pub fn preview_payload(text: &str, p: &Preview) -> Option<Vec<u8>> {
+    let payload = encode_preview(text, p);
+    let c = ContentObject { ctype: ctype::TEXT_PREVIEW, sent_ms: 0, parents: Vec::new(), payload };
+    Content::parse(&c).ok()?;
+    Some(c.payload.clone())
+}
+
 pub fn encode_preview(text: &str, p: &Preview) -> Vec<u8> {
     let mut v = (text.len() as u16).to_be_bytes().to_vec();
     v.extend_from_slice(text.as_bytes());
@@ -473,6 +483,17 @@ mod tests {
         // with her receipts on, a Read receipt applies
         arrive_rr(&mut d, 4, BOB, obj(ctype::READ, T0 + 3, p), 4, true);
         assert_eq!(item(d.store.conn(), &CONV, &[1; 8], &ALICE).unwrap().unwrap().state, Some(Delivery::Read));
+    }
+
+    /// z1 part 2: a preview the receiver (and our own store) would refuse is not built.
+    #[test]
+    fn a_preview_content_parse_refuses_is_not_built() {
+        let p = |url: &str, title: &str| Preview { url: url.into(), title: title.into(), description: String::new() };
+        assert!(preview_payload("x", &p("https://example.com", "t")).is_some());
+        assert!(preview_payload("x", &p("http://example.com", "t")).is_none());
+        assert!(preview_payload("x", &p("https://example.com", "")).is_none(), "no title and no description");
+        assert!(preview_payload("x", &p("https://example.com", &"t".repeat(300))).is_none(), "a title too long");
+        assert!(preview_payload("", &p("https://example.com", "t")).is_none(), "no text");
     }
 
     #[test]

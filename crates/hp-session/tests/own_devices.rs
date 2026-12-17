@@ -177,9 +177,10 @@ fn mailbox_objects_go_to_the_contact_only_and_come_from_contacts_only() {
     assert_eq!(controls(&got), vec![(&A, &E, ctype::MAILBOX_RELEASE, release.payload.clone())]);
     assert!(w.b.graphs.get(&A).is_none_or(|g| g.order().is_empty()));
 
-    // a malformed one is dropped after decryption
+    // a malformed one is dropped after decryption (z1: our own sender refuses it)
     let bad = obj(ctype::MAILBOX_RELEASE, vec![9, 9]);
-    let ev = w.e.send_content(&B, &bad, 11, &mut w.re).unwrap();
+    assert_eq!(w.e.send_content(&B, &bad, 11, &mut w.re).err(), Some(hp_session::SessionError::Malformed));
+    let ev = w.e.send_content_unparsed(&B, &bad, 11, &mut w.re).unwrap();
     let got = w.to(BD, &ev);
     assert_eq!(results(&got), vec!["ok"]);
     assert!(controls(&got).is_empty());

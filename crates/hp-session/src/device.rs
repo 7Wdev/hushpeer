@@ -172,6 +172,9 @@ pub struct Device {
     pub blocked: BTreeSet<[u8; 32]>,
     /// Messages dropped because of the blocklist.
     pub dropped_blocked: u64,
+    /// Message rows whose content did not decode at the last `store::load`, loaded without
+    /// parents (z1; counted so that it is noticed). Not serialised.
+    pub unreadable_rows: u64,
     /// Row changes not yet taken by the driver (M1-review D9): the graph and `seen_envelope` are
     /// stored as rows, not in the `engine_state` blob. Not serialised.
     pub(crate) rows: Vec<RowChange>,
@@ -288,6 +291,7 @@ impl Device {
             decrypted: 0,
             blocked: BTreeSet::new(),
             dropped_blocked: 0,
+            unreadable_rows: 0,
             rows: Vec::new(),
             committed: Committed::default(),
         }
@@ -543,7 +547,22 @@ impl Device {
     /// `conv_peer` = the own `account_id`; nothing else goes to the own account
     /// (`WrongConversation`). A mailbox object (§5.2, §6.1) goes to the peer account's devices
     /// only. Neither enters the message graph.
+    ///
+    /// An object that `Content::parse` refuses is refused (`Malformed`) before anything is stored
+    /// or sent: stored, it would not load at the next start (z1, Stand-in, 2026-12-16).
     pub fn send_content(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        Content::parse(c)?;
+        self.send_parsed(to_account, c, now_ms, rng)
+    }
+
+    /// Tests only: `send_content` without its `Content::parse` check, to put an object a sender
+    /// refuses on the wire and test the receiver's checks.
+    #[cfg(feature = "testkit")]
+    pub fn send_content_unparsed(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        self.send_parsed(to_account, c, now_ms, rng)
+    }
+
+    fn send_parsed(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let me = self.account;
         let own_conv = *to_account == me;
         if own_conv != (c.ctype == ctype::SYNC) {
@@ -638,8 +657,9 @@ impl Device {
     /// M4 §15.15: content object `c` inline in session `sid` only, without the fan-out to the peer
     /// account's known devices (an inviter's link binding goes to the requester's device before
     /// its manifest, and so its device list, has arrived). Stored in the graph as `send_content`
-    /// does.
+    /// does, and refused as there when `Content::parse` refuses it.
     pub fn send_in_session(&mut self, sid: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        Content::parse(c)?;
         let Some(i) = self.sessions.iter().position(|s| &s.id == sid && s.status != Status::Retired && s.ec.cks.is_some()) else { return Err(SessionError::CannotSend) };
         let bytes = c.encode()?;
         let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Inline(zeroize::Zeroizing::new(bytes.clone())) }.encode()?;

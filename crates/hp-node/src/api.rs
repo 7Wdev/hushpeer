@@ -246,6 +246,8 @@ pub enum Event {
     /// `commits`: main-DB commits so far; `busy_us`: engine time spent in iterations (benchmarks).
     /// `own_off_anchor`: bundles for this device that arrived over a link other than its anchors'
     /// while it had anchors (M4 §6.2 tap: a relay inviter's requests must come through its anchor).
-    Stats { outbox: u32, built: u64, flow_sent: u64, commits: u32, busy_us: u64, own_off_anchor: u64 },
+    /// `unreadable_rows`: stored messages whose content did not decode at this start, loaded
+    /// without parents (z1; should stay 0 outside a bug).
+    Stats { outbox: u32, built: u64, flow_sent: u64, commits: u32, busy_us: u64, own_off_anchor: u64, unreadable_rows: u64 },
     Stopped,
 }

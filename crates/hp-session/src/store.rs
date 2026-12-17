@@ -414,13 +414,24 @@ pub fn load(store: &Store, dik: XWingSecretKey, spk_id: u32, spk: XwhSecretKey) 
     }
     {
         let mut st = store.conn().prepare(
-            "SELECT c.peer_account_id, m.message_id, m.sender_account_id, m.sender_device_id, m.body FROM message m JOIN conversation c ON c.conv_id = m.conv_id",
+            "SELECT c.peer_account_id, m.message_id, m.sender_account_id, m.sender_device_id, m.body, m.sent_ms FROM message m JOIN conversation c ON c.conv_id = m.conv_id",
         )?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Vec<u8>>(4)?)))?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Vec<u8>>(4)?, r.get::<_, i64>(5)?)))?;
         for row in rows {
-            let (peer, id, sa, sd, body) = row?;
-            let obj = ContentObject::decode(&body).map_err(|_| StoreError::Corrupt("message body"))?;
-            let node = Node { sent_ms: obj.sent_ms, parents: obj.parents.clone(), sender_account: arr(&sa, "sender_account_id")?, sender_device: arr(&sd, "sender_device_id")?, content: body };
+            let (peer, id, sa, sd, body, sent_ms) = row?;
+            // z1 (orch's ruling, 2026-12-16): one row whose content does not decode (an own object
+            // stored before `send_content` checked it) must not cost the whole account. It loads
+            // without parents, with `sent_ms` from its column, and is counted; the driver traces
+            // the count, never the content. The database is sealed and authenticated, so such a
+            // row can only come from our own code: this hides no tampering.
+            let (sent_ms, parents) = match ContentObject::decode(&body) {
+                Ok(obj) => (obj.sent_ms, obj.parents.clone()),
+                Err(_) => {
+                    d.unreadable_rows += 1;
+                    (sent_ms as u64, Vec::new())
+                }
+            };
+            let node = Node { sent_ms, parents, sender_account: arr(&sa, "sender_account_id")?, sender_device: arr(&sd, "sender_device_id")?, content: body };
             d.restore_message(arr(&peer, "peer_account_id")?, arr(&id, "message_id")?, node);
         }
     }

@@ -19,7 +19,7 @@ use hp_route::{Input as RIn, Output as ROut, PersistChange, RouteEvent, Router, 
 use hp_session::opener::InviteOpener;
 use hp_session::setup::{self, SetupTo};
 use hp_session::store::{self as sstore, OutRow};
-use hp_session::{Device, Event as SEv, Known, NoTrace};
+use hp_session::{Device, Event as SEv, Known, NoTrace, SessionError};
 use hp_store::sql::{params, OptionalExtension};
 use hp_store::{BucketKind, RelayOp, Store};
 use hp_wire::consts::{ENVELOPE_LEN, FRAME_M_PLAIN, POSTAGE_BITS_MSG, RECEIPT_BATCH, TYPING_RESEND, TYPING_TIMEOUT};
@@ -237,6 +237,9 @@ struct Live {
     // per iteration
     out: Vec<OutRow>,
     arrivals: Vec<Arrived>,
+    /// Content objects the session layer refused to send (content type, error); nothing of them
+    /// was stored or sent. `Engine::input` reports them as `Event::Error` (z1).
+    refused: Vec<(u8, SessionError)>,
     extra_fx: Vec<Effect>,
     frames: Vec<(u64, Vec<u8>)>,
     /// Sender-side pacing per link (M3): bundle frames wait for the tokens the receiver's bucket
@@ -638,6 +641,7 @@ impl Engine {
             }
             if !self.crashed {
                 self.commit_and_release();
+                self.report_refused(None);
             }
             self.sim_catch_up();
             self.busy_us += t0.elapsed().saturating_sub(self.sim_slept).as_micros() as u64;
@@ -688,6 +692,10 @@ impl Engine {
                 Device::new(account.account_id, account.device.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*keys.dik.expose_seed())), spk_id, spk)
             }
         };
+        if dev.unreadable_rows > 0 {
+            // z1: counted in `Stats`; the count only, never the content
+            trace(format_args!("{} message rows unreadable: loaded without parents", dev.unreadable_rows));
+        }
         // the previous signed prekey while it is in its grace (M1a §5.4)
         set_held_prekeys(&store, &mut dev);
         let aks = account::own_aks(&store, &account).map_err(|e| format!("aks: {e:?}"))?;
@@ -765,6 +773,7 @@ impl Engine {
             },
             out: Vec::new(),
             arrivals: Vec::new(),
+            refused: Vec::new(),
             extra_fx: Vec::new(),
             frames: Vec::new(),
             pace: HashMap::new(),
@@ -1072,6 +1081,7 @@ impl Engine {
 
     fn input(&mut self, i: EngineInput) {
         let now = self.now();
+        let command = if let EngineInput::Command(id, _) = &i { Some(*id) } else { None };
         match i {
             EngineInput::Command(id, c) => self.command(id, c),
             EngineInput::Link(e) => self.link(e, now),
@@ -1203,6 +1213,17 @@ impl Engine {
                     let _ = self.ev.send(Event::PreviewFailed { url, reason });
                 }
             },
+        }
+        self.report_refused(command);
+    }
+
+    /// z1: a send the session layer refused reaches the user, answering the command that caused
+    /// it (`None` for the node's own sends).
+    fn report_refused(&mut self, command: Option<CommandId>) {
+        if let Some(live) = self.live.as_mut() {
+            for (ct, e) in std::mem::take(&mut live.refused) {
+                err(&self.ev, command, ErrorKind::Invalid, &format!("content type {ct:#04x} not sent: {e:?}"));
+            }
         }
     }
 
@@ -1698,9 +1719,17 @@ impl Engine {
                 if text.is_empty() {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "empty text");
                 }
-                let (ct, payload) = match (reply_to, preview) {
-                    (_, Some(p)) if live.link_previews => (ctype::TEXT_PREVIEW, view::encode_preview(&text, &p)),
-                    (Some(t), _) => {
+                // z1: a preview the receiver would refuse is dropped; the text goes alone
+                let previewed = preview.filter(|_| live.link_previews).and_then(|p| {
+                    let v = view::preview_payload(&text, &p);
+                    if v.is_none() {
+                        trace(format_args!("link preview dropped: not a valid preview"));
+                    }
+                    v
+                });
+                let (ct, payload) = match (reply_to, previewed) {
+                    (_, Some(p)) => (ctype::TEXT_PREVIEW, p),
+                    (Some(t), None) => {
                         let ex = live.excerpt(&conv.0, &t.0);
                         let mut p = t.0.to_vec();
                         p.push(ex.len() as u8);
@@ -1728,6 +1757,10 @@ impl Engine {
                 if !live.own_within(&conv.0, &target.0, now, true) {
                     return err(&self.ev, Some(id), ErrorKind::NotAllowed, "not own, or older than 24 h");
                 }
+                // z1: as `SendText`; to remove a message, `Delete`
+                if text.is_empty() {
+                    return err(&self.ev, Some(id), ErrorKind::Invalid, "empty text");
+                }
                 let mut p = target.0.to_vec();
                 p.extend_from_slice(text.as_bytes());
                 live.send_obj(&peer, ctype::EDIT, p, now, rng);
@@ -1747,8 +1780,8 @@ impl Engine {
                     return err(&self.ev, Some(id), ErrorKind::NotAllowed, "nothing to forward");
                 }
                 // a new message: new sent_ms, parents of the target conversation, no reference
-                let _ = match item.preview {
-                    Some(p) => live.send_obj(&peer, ctype::TEXT_PREVIEW, view::encode_preview(&item.text, &p), now, rng),
+                let _ = match item.preview.and_then(|p| view::preview_payload(&item.text, &p)) {
+                    Some(p) => live.send_obj(&peer, ctype::TEXT_PREVIEW, p, now, rng),
                     None => live.send_obj(&peer, ctype::TEXT, item.text.into_bytes(), now, rng),
                 };
             }
@@ -1810,7 +1843,7 @@ impl Engine {
             }
             Command::Stats => {
                 let outbox: i64 = live.store.conn().query_row("SELECT count(*) FROM outbox", [], |r| r.get(0)).unwrap_or(0);
-                let _ = self.ev.send(Event::Stats { outbox: outbox as u32, built: live.stats_built, flow_sent: live.stats_flow, commits: self.crash_n[0], busy_us: self.busy_us, own_off_anchor: live.own_off_anchor });
+                let _ = self.ev.send(Event::Stats { outbox: outbox as u32, built: live.stats_built, flow_sent: live.stats_flow, commits: self.crash_n[0], busy_us: self.busy_us, own_off_anchor: live.own_off_anchor, unreadable_rows: live.dev.unreadable_rows });
             }
             Command::LoadMessages { conv, limit } => {
                 let items = live.messages(&conv.0, limit);
@@ -2684,7 +2717,12 @@ impl Live {
             Some(s) => self.dev.send_in_session(&s, &c, now, rng),
             None => self.dev.send_content(peer, &c, now, rng),
         };
-        let Ok(evs) = evs else { return };
+        let evs = match evs {
+            Ok(evs) => evs,
+            // a refused object is reported; no session yet is not (the binding is sent later)
+            Err(SessionError::Malformed) => return self.refused.push((ctype::LINK_BINDING, SessionError::Malformed)),
+            Err(_) => return,
+        };
         self.hinted.insert((*peer, l, answer));
         let first = self.out.len();
         self.emit_rows(peer, evs, now);
@@ -2883,7 +2921,15 @@ impl Live {
     fn send_obj(&mut self, peer: &[u8; 32], ct: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> Option<[u8; 8]> {
         let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
         let c = ContentObject { ctype: ct, sent_ms: now, parents, payload };
-        let evs = self.dev.send_content(peer, &c, now, rng).ok()?;
+        let evs = match self.dev.send_content(peer, &c, now, rng) {
+            Ok(evs) => evs,
+            Err(e) => {
+                // nothing was stored or sent (z1: an object `Content::parse` refuses is refused)
+                trace(format_args!("send refused: content type {ct:#04x}, {e:?}"));
+                self.refused.push((ct, e));
+                return None;
+            }
+        };
         self.emit_rows(peer, evs, now)
     }
 
