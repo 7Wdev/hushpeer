@@ -400,6 +400,22 @@ fn repair_memory_rounds_stops_and_due_digests() {
     assert!(m.start_digest(A, 2 * h + 1), "a revoked device is forgotten");
 }
 
+/// §4.4 (orch): a list that never left (its live link went down before it was sent) lifts its
+/// stop, so the next round sends it again; the pace stays, and a list that did go stops again.
+#[test]
+fn a_list_not_sent_lifts_its_stop_but_keeps_its_pace() {
+    let h = SYNC_DIGEST_GAP.as_millis() as u64;
+    let mut m = RepairMemory::default();
+    let (d1, d2) = ([1u8; 16], [2u8; 16]);
+    assert_eq!(m.take_list(A, 3, d1, d2, 0), ListGate::Send);
+    assert_eq!(m.take_list(B, 3, d1, d2, 0), ListGate::Send);
+    m.list_not_sent(A, 3);
+    assert_eq!(m.take_list(A, 3, d1, d2, 1), ListGate::Paced, "the pace stays");
+    assert_eq!(m.take_list(A, 3, d1, d2, h), ListGate::Send, "the stop is lifted: it goes again");
+    assert_eq!(m.take_list(B, 3, d1, d2, h), ListGate::Stopped, "another peer's stop stays");
+    assert_eq!(m.take_list(A, 3, d1, d2, 2 * h), ListGate::Stopped, "this one went: stopped again");
+}
+
 /// Pages buffer per peer and kind until the last arrives, in any order; a bad join drops them.
 #[test]
 fn repair_memory_joins_pages() {

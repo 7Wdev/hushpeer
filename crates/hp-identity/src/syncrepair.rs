@@ -544,6 +544,13 @@ impl RepairMemory {
         ready
     }
 
+    /// A list of `kind` that [`Self::take_list`] let go to `peer` never left: it was for a live
+    /// link that went down before it was sent (§4.4: a list on a live link is never sent another
+    /// way). Its stop is lifted, so the next round sends it again; the pace stays.
+    pub fn list_not_sent(&mut self, peer: [u8; DEVICE_ID_LEN], kind: u8) {
+        self.stop.remove(&(peer, kind));
+    }
+
     /// The daily trigger, being offline past `BUNDLE_MAX_LIFETIME` or a restore: the stops clear
     /// (Q-S4). A link coming up does not.
     pub fn clear_stops(&mut self) {
