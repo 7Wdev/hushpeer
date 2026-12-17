@@ -23,7 +23,7 @@ fn key(i: u8) -> SecretBytes<32> {
 }
 
 fn duty(owner: [u8; 32], i: u8, quota: u64) -> MailboxDuty {
-    MailboxDuty { owner, quota, owner_tag_key: key(i), mbox_key: key(i.wrapping_add(50)), owner_devices: vec![[i; 16], [i.wrapping_add(1); 16]] }
+    MailboxDuty { owner, quota, owner_tag_key: key(i), mbox_key: key(i.wrapping_add(50)), owner_devices: vec![[i; 16], [i.wrapping_add(1); 16]], serving: true }
 }
 
 fn node_with(i: u8, p: RouteParams, duties: Vec<MailboxDuty>) -> Router {
@@ -439,4 +439,80 @@ fn own_listen_tags_leave_out_the_duties_tags_and_the_interest_filter_has_both() 
     up(&mut [&mut s, &mut m], 1, T0, &mut rng);
     let _ = settle(&mut [&mut s, &mut m], 1, T0, &mut rng);
     assert_eq!(s.links_for_tags(&[mbox_tag(5, T0)]), vec![1]);
+}
+
+// ------------------------------------------------- duty tags over time (step 6d, chunk E)
+
+const DAY: u64 = 86_400_000;
+
+/// A bundle for O handed to M over link 1 as a frame from a carrier (not offered by case D: its
+/// tags need not be in M's interest filter).
+fn hand_over(m: &mut Router, b: Bundle, now: u64, rng: &mut TestRng) {
+    m.step(Input::LinkUp { link: 1, frame: FrameSize::S, link_secret: [7; 32], uplink: false, metered: false }, now, rng);
+    let pt = hp_wire::Frame::Bundles(Box::new(b), None).encode(FrameSize::S).unwrap();
+    m.step(Input::Frame { link: 1, plaintext: pt }, now, rng);
+}
+
+fn in_bucket(m: &Router, id: &[u8; 16], owner: [u8; 32]) -> bool {
+    m.stores().held.get(id).is_some_and(|h| h.store == StoreKind::Mailbox(owner))
+}
+
+/// Orch Q-6d-1: the interest filter keeps 4 epochs of each duty's mailbox tag, the current and
+/// the next 3 (a sender puts the current and the next two epochs' tags in slots 1 to 3).
+#[test]
+fn the_duty_tags_are_the_current_and_the_next_three_epochs() {
+    let m = mailbox();
+    let duty = m.duty_tags();
+    assert_eq!(duty.len(), 4);
+    for k in 0..4 {
+        assert!(duty.contains(&mbox_tag(5, T0 + k * DAY)), "epoch +{k}");
+    }
+    assert!(!duty.contains(&mbox_tag(5, T0 - DAY)), "not the previous epoch");
+}
+
+/// Orch's concern on Q-6d-1: the filter only advertises. A carrier that offers a bundle under one
+/// of O's mailbox tags of an old epoch, days later, outside the filter, still has it accepted
+/// into O's bucket while within `MAILBOX_HOLD_EPOCHS`; a tag of a later epoch (a sender's slot 3)
+/// is accepted too. One older than the hold is not O's.
+#[test]
+fn a_bundle_under_an_old_epochs_mailbox_tag_is_accepted_days_later() {
+    let mut rng = TestRng::seeded(12);
+    let mut m = mailbox();
+    let later = T0 + 10 * DAY;
+    m.step(Input::Tick, later, &mut rng);
+    assert!(!m.duty_tags().contains(&mbox_tag(5, T0)), "the old tag is not advertised");
+    let old = bundle([dev_tag(5, T0), mbox_tag(5, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 1, 8, 2, later);
+    let next = bundle([dev_tag(5, later), rand_tag(&mut rng), rand_tag(&mut rng), mbox_tag(5, later + 2 * DAY), rand_tag(&mut rng)], 2, 8, 2, later);
+    let stale = bundle([rand_tag(&mut rng), mbox_tag(5, later - 31 * DAY), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 3, 8, 2, later);
+    let (io, inx, is) = (*old.bundle_id(), *next.bundle_id(), *stale.bundle_id());
+    hand_over(&mut m, old, later, &mut rng);
+    hand_over(&mut m, next, later, &mut rng);
+    hand_over(&mut m, stale, later, &mut rng);
+    assert!(in_bucket(&m, &io, O), "a 10-day-old epoch's tag is O's");
+    assert!(in_bucket(&m, &inx, O), "the epoch after next is O's");
+    assert!(!in_bucket(&m, &is, O), "past the hold it is not O's");
+}
+
+/// §5.4 "Release": a released duty takes no new bundle for O, and still hands over what it holds.
+#[test]
+fn a_released_duty_takes_nothing_new_and_still_hands_over() {
+    let mut rng = TestRng::seeded(13);
+    let mut m = mailbox();
+    let x = to_owner(1, &mut rng, T0);
+    let ix = *x.bundle_id();
+    m.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+    assert!(in_bucket(&m, &ix, O));
+    let mut d = duty(O, 5, MAILBOX_QUOTA_PER_OWNER);
+    d.serving = false;
+    m.step(Input::SetDuties(vec![d]), T0, &mut rng);
+    assert!(m.duty_tags().is_empty(), "not advertised");
+    let y = to_owner(2, &mut rng, T0);
+    let iy = *y.bundle_id();
+    hand_over(&mut m, y, T0, &mut rng);
+    assert!(!in_bucket(&m, &iy, O), "nothing new for a released owner");
+    assert!(in_bucket(&m, &ix, O), "what it holds stays");
+    let mut d5 = Router::new(params(), T0);
+    d5.step(Input::SetSources { own: TagSource { tag_key: key(5), device_id: [5; 16] }, duties: vec![] }, T0, &mut rng);
+    let seen = contact(&mut [&mut m, &mut d5], 2, T0 + 5_000, &mut rng);
+    assert!(sent_by_0(&seen).iter().any(|(id, _)| *id == ix), "handed over: {seen:?}");
 }

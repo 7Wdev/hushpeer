@@ -4634,7 +4634,7 @@ mod anchor_tag_tests {
         let mut rng = TestRng::seeded(3);
         let mut r = Router::new(RouteParams::production(), T0);
         let mbox_key = SecretBytes::from_array([0x55; 32]);
-        let duty = MailboxDuty { owner: [0x0A; 32], quota: MAILBOX_QUOTA_PER_OWNER, owner_tag_key: SecretBytes::from_array([5; 32]), mbox_key: SecretBytes::from_array([0x55; 32]), owner_devices: vec![[5; 16]] };
+        let duty = MailboxDuty { owner: [0x0A; 32], quota: MAILBOX_QUOTA_PER_OWNER, owner_tag_key: SecretBytes::from_array([5; 32]), mbox_key: SecretBytes::from_array([0x55; 32]), owner_devices: vec![[5; 16]], serving: true };
         r.step(Input::SetSources { own: TagSource { tag_key: SecretBytes::from_array([7; 32]), device_id: [7; 16] }, duties: vec![duty] }, T0, &mut rng);
         let e = T0 / 86_400_000;
         let mbox: Vec<[u8; 8]> = (0..4).map(|k| tag(&mbox_key, TagKind::Mailbox, e - k)).collect();

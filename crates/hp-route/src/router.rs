@@ -63,6 +63,10 @@ pub struct MailboxDuty {
     pub owner_tag_key: SecretBytes<32>,
     pub mbox_key: SecretBytes<32>,
     pub owner_devices: Vec<[u8; 16]>,
+    /// `false` once released (M5a §5.4 "Release"): its mailbox tags are neither advertised nor
+    /// accepted, so no new bundle comes for the owner; what its bucket holds is still handed over
+    /// to the owner's devices until acked or expired.
+    pub serving: bool,
 }
 
 /// (h) How long a bundle sent on a link is not offered there again without a newer summary
@@ -536,9 +540,17 @@ impl Router {
         }
         for d in &self.duties {
             let o = d.owner;
+            // M5a §5.4 (orch Q-6d-1): a serving duty accepts a bundle under any of the owner's
+            // mailbox tags from `hold − 1` epochs back to the next `listen − 1` (a sender's slots
+            // 1 to 3 hold the build epoch and the next two), whether or not the interest filter
+            // advertises it; a released one accepts none and only hands over what it holds
+            if d.serving {
+                for ep in e.saturating_sub(hold - 1)..=e.saturating_add(self.p.listen_epochs - 1) {
+                    self.mine.entry(tag(&d.mbox_key, TagKind::Mailbox, ep)).or_insert(Mine::Mailbox(o));
+                }
+            }
             for k in 0..hold {
                 let ep = e.saturating_sub(k);
-                self.mine.entry(tag(&d.mbox_key, TagKind::Mailbox, ep)).or_insert(Mine::Mailbox(o));
                 self.duty_acct.insert(tag(&d.owner_tag_key, TagKind::Account, ep), o);
                 for (i, dev) in d.owner_devices.iter().enumerate() {
                     self.duty_dev.insert(tag(&d.owner_tag_key, TagKind::Device(dev), ep), (o, i));
@@ -623,14 +635,17 @@ impl Router {
         v
     }
 
-    /// M5a §5.4: the mailbox tags of the owners this device serves. They are in the interest
-    /// filter on links only, never registered at anchors.
+    /// M5a §5.4: the mailbox tags of the owners this device serves, for the current epoch and
+    /// the next `TAG_LISTEN_EPOCHS − 1` (orch Q-6d-1: 4 epochs, so the filter keeps its 48-tag
+    /// size; a sender puts the build epoch and the next two in slots 1 to 3). They are in the
+    /// interest filter on links only, never registered at anchors. A released duty has none. The
+    /// filter only advertises: a bundle under an older tag within the hold is still accepted.
     pub fn duty_tags(&self) -> Vec<[u8; 8]> {
         let e = self.tags_epoch;
         let mut v = Vec::new();
-        for d in &self.duties {
+        for d in self.duties.iter().filter(|d| d.serving) {
             for k in 0..self.p.listen_epochs {
-                v.push(tag(&d.mbox_key, TagKind::Mailbox, e.saturating_sub(k)));
+                v.push(tag(&d.mbox_key, TagKind::Mailbox, e.saturating_add(k)));
             }
         }
         v

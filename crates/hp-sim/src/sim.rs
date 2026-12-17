@@ -361,7 +361,7 @@ impl Sim {
             let mut r = Router::new(params.clone(), now);
             let duties: Vec<MailboxDuty> = (0..n)
                 .filter_map(|o| setup.mboxes[o].iter().position(|&m| m == i).map(|k| (o, k)))
-                .map(|(o, k)| MailboxDuty { owner: owner_id(o), quota: hp_wire::consts::MAILBOX_QUOTA_PER_OWNER, owner_tag_key: SecretBytes::from_array(ident[o].tag_key), mbox_key: SecretBytes::from_array(mbox_key(cfg.seed, o, k)), owner_devices: vec![ident[o].device] })
+                .map(|(o, k)| MailboxDuty { owner: owner_id(o), quota: hp_wire::consts::MAILBOX_QUOTA_PER_OWNER, owner_tag_key: SecretBytes::from_array(ident[o].tag_key), mbox_key: SecretBytes::from_array(mbox_key(cfg.seed, o, k)), owner_devices: vec![ident[o].device], serving: true })
                 .collect();
             r.step(Input::SetSources { own: TagSource { tag_key: SecretBytes::from_array(ident[i].tag_key), device_id: ident[i].device }, duties }, now, &mut node.rng);
             node.router = Some(r);
