@@ -572,3 +572,51 @@ fn an_invite_label_over_64_bytes_is_refused() {
     let after: i64 = a.store.conn().query_row("SELECT count(*) FROM invite", [], |r| r.get(0)).unwrap();
     assert_eq!(after, n, "nothing was stored");
 }
+
+/// M5a §7.7 (`identity_pending`; the PC agent's review point B1): the caller's statement runs
+/// inside the transaction that applies a received object, so the two are committed together or
+/// not at all, and it does not run when the object changes nothing.
+#[test]
+fn the_callers_statement_is_committed_with_what_an_object_changes() {
+    use std::cell::Cell;
+    let mut a = Node::new("in-apply-a", 90);
+    let mut b = Node::new("in-apply-b", 91);
+    let own = a.account.account_id;
+    let ran = Cell::new(0);
+    let ok = |_: &hp_store::sql::Transaction<'_>| {
+        ran.set(ran.get() + 1);
+        Ok(())
+    };
+    let fail = |_: &hp_store::sql::Transaction<'_>| Err(hp_store::sql::Error::InvalidQuery);
+    let (_, mbytes) = account::load_manifest(&a.store, &own).unwrap().unwrap();
+    // a failing statement takes the manifest with it
+    assert!(account::accept_manifest_in(&mut b.store, &mbytes, Some(&own), T0, Some(&fail)).is_err());
+    assert!(account::load_manifest(&b.store, &own).unwrap().is_none(), "rolled back with the statement");
+    assert!(matches!(account::accept_manifest_in(&mut b.store, &mbytes, Some(&own), T0, Some(&ok)).unwrap().0, ManifestDecision::Store { .. }));
+    assert_eq!(ran.get(), 1);
+    assert!(account::load_manifest(&b.store, &own).unwrap().is_some());
+    // a duplicate changes nothing: the statement does not run
+    assert_eq!(account::accept_manifest_in(&mut b.store, &mbytes, Some(&own), T0, Some(&ok)).unwrap().0, ManifestDecision::Duplicate);
+    assert_eq!(ran.get(), 1);
+    // the same for a prekey record
+    let rec = account::own_prekey_record(&a.store).unwrap();
+    let spk = |s: &hp_store::Store| s.conn().query_row("SELECT count(*) FROM prekey WHERE account_id = ?1", [&own[..]], |r| r.get::<_, i64>(0)).unwrap();
+    assert!(account::accept_prekey_in(&mut b.store, &own, &rec, T0, Some(&fail)).is_err());
+    assert_eq!(spk(&b.store), 0);
+    assert_eq!(account::accept_prekey_in(&mut b.store, &own, &rec, T0, Some(&ok)).unwrap(), PrekeyOutcome::Store);
+    assert_eq!((ran.get(), spk(&b.store)), (2, 1));
+    assert_ne!(account::accept_prekey_in(&mut b.store, &own, &rec, T0, Some(&ok)).unwrap(), PrekeyOutcome::Store);
+    assert_eq!(ran.get(), 2);
+    // a provisional contact made final, in its last transaction
+    let (_, link, bundle) = invite(&mut a, InviteKind::SingleUse, None);
+    let r = Node::new("in-apply-r", 92);
+    let q = make_request(&link, &bundle, &Req::from_node(&r, "R"), &mut TestRng::seeded(93));
+    let mut op = StubOpener { opened: 0 };
+    assert!(matches!(account::process_request(&mut a.store, &a.account, &q, &mut op, T0, &mut a.rng).unwrap().0, RequestOutcome::AcceptedProvisional { .. }));
+    let rid = r.account.account_id;
+    let (_, rbytes) = account::load_manifest(&r.store, &rid).unwrap().unwrap();
+    assert!(account::confirm_provisional_in(&mut a.store, &rid, &rbytes, T0, Some(&fail)).is_err());
+    assert_eq!(account::contact_state(&a.store, &rid).unwrap(), Some(true), "still provisional");
+    assert_eq!(account::confirm_provisional_in(&mut a.store, &rid, &rbytes, T0, Some(&ok)).unwrap(), Ok(()));
+    assert_eq!((ran.get(), account::contact_state(&a.store, &rid).unwrap()), (3, Some(false)));
+}

@@ -223,8 +223,29 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     Ok(())
 }
 
+/// A statement that the caller adds to the transaction that applies a received object: the
+/// identity op's own transaction (M5a §7.7, `identity_pending`, the main commit and the identity
+/// ops). It runs inside the transaction that stores what the object changes, so it is committed
+/// with that change or not at all. When the object changes nothing (a duplicate, a record not
+/// newer, a refused object) it does not run, and the caller ends the op in a transaction of its
+/// own.
+pub type InApply<'a> = Option<&'a dyn Fn(&Transaction<'_>) -> core::result::Result<(), hp_store::sql::Error>>;
+
+fn in_apply(tx: &Transaction<'_>, then: InApply<'_>) -> Result<()> {
+    if let Some(f) = then {
+        f(tx)?;
+    }
+    Ok(())
+}
+
 /// Verifies and accepts a received (or own) manifest (M1a §5.2, §5.3).
 pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 32]>, now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
+    accept_manifest_in(store, bytes, expected, now_ms, None)
+}
+
+/// As [`accept_manifest`], with `then` in the transaction that stores the manifest (or records
+/// the conflict).
+pub fn accept_manifest_in(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 32]>, now_ms: u64, then: InApply<'_>) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
     let m = verify_manifest(bytes, expected)?;
     let stored = load_manifest(store, &m.account_id)?;
     let d = decide(stored.as_ref().map(|(m, b)| (m, b.as_slice())), &m, bytes)?;
@@ -252,7 +273,7 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
                     }
                     prune_contact_sets(tx, sealer, &m.account_id)?;
                 }
-                Ok(())
+                in_apply(tx, then)
             })?;
             if !removed.is_empty() {
                 store.note_key_deletion();
@@ -265,7 +286,7 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
                     "INSERT OR IGNORE INTO manifest_conflict (account_id, version, bytes, received_ms) VALUES (?1, ?2, ?3, ?4)",
                     params![&m.account_id[..], m.version as i64, bytes, now_ms as i64],
                 )?;
-                Ok(())
+                in_apply(tx, then)
             })?;
             event = Some(IdentityEvent::ManifestConflict { account_id: m.account_id });
         }
@@ -453,6 +474,11 @@ pub fn own_prekey_record(store: &Store) -> Result<Vec<u8>> {
 
 /// Accepts a peer's prekey record (M1a §5.4).
 pub fn accept_prekey(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now_ms: u64) -> Result<PrekeyOutcome> {
+    accept_prekey_in(store, account_id, bytes, now_ms, None)
+}
+
+/// As [`accept_prekey`], with `then` in the transaction that stores the record.
+pub fn accept_prekey_in(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now_ms: u64, then: InApply<'_>) -> Result<PrekeyOutcome> {
     let (m, _) = load_manifest(store, account_id)?.ok_or(IdentityError::UnknownDevice)?;
     let dev = hp_wire::PrekeyRecord::decode(bytes)?.device_id;
     let stored: Option<i64> = store
@@ -467,7 +493,7 @@ pub fn accept_prekey(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now
                  ON CONFLICT (account_id, device_id) DO UPDATE SET spk_id = excluded.spk_id, created_s = excluded.created_s, record = excluded.record",
                 params![&account_id[..], &rec.device_id[..], rec.spk_id, rec.created_at as i64, bytes],
             )?;
-            Ok(())
+            in_apply(tx, then)
         })?;
     }
     Ok(out)
@@ -1096,6 +1122,12 @@ pub fn decline_request(store: &mut Store, request_id: &[u8; 16]) -> Result<()> {
 /// Checks the requester's manifest against its claim (M1a §6.9). On success the contact is final
 /// and the manifest stored; on failure contact and sessions are deleted.
 pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes: &[u8], now_ms: u64) -> Result<core::result::Result<(), IdentityEvent>> {
+    confirm_provisional_in(store, claimed, manifest_bytes, now_ms, None)
+}
+
+/// As [`confirm_provisional`], with `then` in its last transaction: the one that makes the
+/// contact final, or the one that deletes it.
+pub fn confirm_provisional_in(store: &mut Store, claimed: &[u8; 32], manifest_bytes: &[u8], now_ms: u64, then: InApply<'_>) -> Result<core::result::Result<(), IdentityEvent>> {
     let row: Option<(Vec<u8>, Vec<u8>)> = store
         .conn()
         .query_row("SELECT claimed_device_id, claimed_dik_hash FROM contact WHERE account_id = ?1 AND provisional = 1", [&claimed[..]], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1112,22 +1144,22 @@ pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes
                 "UPDATE contact SET provisional = 0, provisional_until_ms = NULL, claimed_device_id = NULL, claimed_dik_hash = NULL WHERE account_id = ?1",
                 [&claimed[..]],
             )?;
-            Ok(())
+            in_apply(tx, then)
         })?;
         Ok(Ok(()))
     } else {
-        drop_contact(store, claimed)?;
+        drop_contact(store, claimed, then)?;
         Ok(Err(IdentityEvent::RequestIdentityMismatch { claimed: *claimed }))
     }
 }
 
-fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
+fn drop_contact(store: &mut Store, account_id: &[u8; 32], then: InApply<'_>) -> Result<()> {
     txn(store, |tx, _| {
         tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
         tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
         tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
         tx.execute("DELETE FROM message WHERE sender_account_id = ?1", [&account_id[..]])?;
-        Ok(())
+        in_apply(tx, then)
     })?;
     store.note_key_deletion();
     Ok(())
@@ -1144,7 +1176,7 @@ pub fn provisional_tick(store: &mut Store, now_ms: u64) -> Result<Vec<[u8; 32]>>
     let mut out = Vec::with_capacity(ids.len());
     for id in &ids {
         let id = arr(id, "account_id")?;
-        drop_contact(store, &id)?;
+        drop_contact(store, &id, None)?;
         out.push(id);
     }
     Ok(out)
