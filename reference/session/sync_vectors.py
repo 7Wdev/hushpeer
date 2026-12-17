@@ -467,6 +467,39 @@ def sc_pending_unblock_target(order):
                             "unblock_names_device": blk_a[1]}
 
 
+def sc_aks_revoked_maker(order):
+    """Ruling on Q-6d-3: an AksUpdate whose maker the current own manifest lists as revoked is
+    refused, even when no kind 7 row is stored. D made a set with the higher pair before it was
+    revoked; B, which holds no kind 7 row, gets D's op and A's op over A's session. Order 0: D's
+    arrives first and is refused, leaving B with no row; then A's is taken. Order 1: A's arrives
+    first and is taken; D's is then refused."""
+    a, b, d = devices("ABD")
+    net = Net([a, b, d])
+    op_d = d.set_aks(9, 9, pat(60, 318), net.now)       # made by D before its revocation
+    for x in (a, b):
+        x.manifest.discard(DEV["D"])
+        x.revoked.add(DEV["D"])
+    net.op(a, 7, ACCT, (3, 5, pat(61, 318)), lose_to="B")
+    r = a.lww[(7, ACCT)]
+    op_a = ("op", 7, ACCT, r["id"][0], r["id"][1], r["val"])
+    assert (7, ACCT) not in b.lww
+    first, second = (op_d, op_a) if order == 0 else (op_a, op_d)
+    net.queue.append((a.dev, b.dev, first))
+    net.run()
+    after_first = b.lww.get((7, ACCT))
+    if order == 0:
+        assert after_first is None, "a revoked maker's set is refused with no row stored"
+    else:
+        assert after_first["id"] == r["id"]
+    net.queue.append((a.dev, b.dev, second))
+    net.run()
+    assert b.lww[(7, ACCT)]["id"] == r["id"] and b.lww[(7, ACCT)]["val"] == r["val"]
+    assert a.lww[(7, ACCT)]["id"] == r["id"]
+    net.link(a, b, 0)
+    return net, [a, b], {"b_row_after_first": 0 if after_first is None else 1,
+                         "b_set_maker": "A", "revoked_pair": "(9, 9)", "current_pair": "(3, 5)"}
+
+
 def main():
     kat = Kat()
     part_bytes(kat)
@@ -504,6 +537,9 @@ def main():
     assert quiet[0] == quiet[1]
     run_both(kat, "paging_and_cut", "2100 lost ConversationSetting ops: a two-page list, 256 re-sent per round, "
              "a digest at the end of each hour", sc_paging_and_cut)
+    run_both(kat, "aks_revoked_maker", "D's AksUpdate (pair (9, 9)), made before D was revoked, and A's (pair "
+             "(3, 5)) reach B, which holds no kind 7 row; order 0: D's first, refused, no row; order 1: A's "
+             "first; in both B keeps A's set (ruling on Q-6d-3)", sc_aks_revoked_maker)
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         f.write("# M5a §4.4 lost-op repair vectors (reference/session/sync_vectors.py)\n\n")
         f.write("\n\n".join(kat.recs) + "\n")

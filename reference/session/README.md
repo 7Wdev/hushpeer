@@ -200,5 +200,5 @@ From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and 
   - lists: short, kind 7, empty, and two pages;
   - every row of the compare table, the kind 7 cases, a crafted collision, the 256 cut;
   - BlockState in all 24 arrival orders: blocks 5 and 7, Unblock 9 naming 7, Unblock 10 naming 5; X stays blocked;
-  - ten scenarios, each in both arrival orders: `lost_update`, `unblock_after_revoke`, `block_newer_than_unblock`, `aks_tie`, `pending_unblock_target`, `orphan_update`, `aks_tie_one_side`, `off_91_days`, `quiet_after_no_change`, `paging_and_cut`.
+  - eleven scenarios, each in both arrival orders: `lost_update`, `unblock_after_revoke`, `block_newer_than_unblock`, `aks_tie`, `pending_unblock_target`, `orphan_update`, `aks_tie_one_side`, `off_91_days`, `quiet_after_no_change`, `paging_and_cut`, `aks_revoked_maker` (a revoked device's set is refused with no kind 7 row stored, Q-6d-3).
 - **Ops of kinds 1–20** appear in the vectors as kind, key and id, not body bytes (Q-S6).

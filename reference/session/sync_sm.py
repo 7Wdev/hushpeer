@@ -172,6 +172,9 @@ class Device:
         _, _, key, counter, dev, (mv, av, s) = op
         if key != self.acct:
             return
+        if dev in self.revoked:                         # ruling on Q-6d-3: refused, row or no row
+            self.ev(now, f"AksUpdate refused: its maker {dev.hex()[:8]} is revoked")
+            return
         new = (mv, av, dev, s)
         cur = self.lww.get((W.K_AKS, key))
         if cur is not None:

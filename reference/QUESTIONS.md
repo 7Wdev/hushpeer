@@ -304,6 +304,11 @@ Source: `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (branch `claude/m5a-spec
   - blocks 5 and 7;
   - C undoes 7 (op 9);
   - A, which never saw 7, undoes 5 (op 10).
+- **Q-6d-3 (orch, 2026-12-17, issue #1):** an `AksUpdate` (kind 7) whose maker the current own manifest lists as revoked is refused, even when no kind 7 row is stored. Before, such a set could be stored on a device with no kind 7 row, until a current device's set replaced it.
+  - Scenario `aks_revoked_maker`, in both orders: D made a set with the higher pair (9, 9) before it was revoked, and A has (3, 5). Both reach B, which holds no kind 7 row.
+    - Order 0: D's set arrives first and is refused, so B holds no row; then A's is taken.
+    - Order 1: A's set arrives first and is taken; D's is then refused.
+  - **A reading:** the refused op still moves B's clock, since the counter check (§4.2) runs before any kind's own rule, as for every other dropped op. The spec doesn't say whether a refused `AksUpdate` should move it.
 - **Known residue (orch):** after more than 90 days, a kind 4 or 11 digest can stay different for good. One device holds a `sync_gone` row, and the other never heard of the contact or invite. Left as it is. `sync_fuzz.py` with `long` shows it: 13 of 1,200 runs, in kinds 4 and 11 only.
 - **Q-S2.** Only an op names a key that can match a `sync_gone` row: an op of kinds 1–3 against `key_hash(4, account_id)`, or of kinds 8–10 against `key_hash(11, invite_tag)`.
   - When such an op is dropped against a gone row with a greater id, the holder sends back the removal under the stored id, built from the op's key.
