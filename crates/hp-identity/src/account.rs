@@ -112,12 +112,14 @@ impl Account {
             let mut a = aks1.encode()?;
             seals.push(s.seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, 1), &a)?);
             a.zeroize();
+            // M5a §4.4: the key of the sync key hashes, made where root_seed is at hand
+            seals.push(crate::syncstore::seal_hash_key(s, rng, &account.account_id, &root)?);
         }
         let mhash = hash(&manifest);
         txn(store, |tx, _| {
             tx.execute(
-                "INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-                params![&account.account_id[..], &account.aik_pub.as_bytes()[..], root_sealed, name, now_ms as i64],
+                "INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms, sync_hash_key_sealed) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+                params![&account.account_id[..], &account.aik_pub.as_bytes()[..], root_sealed, name, now_ms as i64, seals[4]],
             )?;
             tx.execute(
                 "INSERT INTO device_self (id, device_id, dsk_seed_sealed, dik_seed_sealed, created_ms) VALUES (1, ?1, ?2, ?3, ?4)",

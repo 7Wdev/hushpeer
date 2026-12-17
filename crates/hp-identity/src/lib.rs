@@ -12,6 +12,7 @@
 //! - [`mailbox`]: the owner's mailbox choice: presence rings, score, pick, slots (M5a §5.2).
 //! - [`sync`]: own-device sync rules: clock, sender, last writer wins, block against unblock (M5a §4.2).
 //! - [`syncrepair`]: lost sync ops: key hash, digests, lists, what to re-send, pace (M5a §4.4).
+//! - [`syncstore`]: own-device sync and the lost-op repair over the store (M5a §4.2 to §4.4).
 //! - [`names`], [`safety`]: display names and the safety code.
 //! - [`account`]: everything above persisted through `hp-store`.
 
@@ -38,6 +39,7 @@ pub mod safety;
 pub mod sync;
 pub mod syncrepair;
 pub mod syncsm;
+pub mod syncstore;
 pub mod transfer;
 
 pub use account::{Account, IdentityEvent, OpenedSetup, RequestOutcome, SetupKeys, SetupOpener};
