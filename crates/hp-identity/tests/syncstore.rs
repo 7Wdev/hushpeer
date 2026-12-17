@@ -11,14 +11,16 @@ use hp_identity::keys::DeviceKeys;
 use hp_identity::manifest::build_manifest;
 use hp_identity::prekey::create_spk;
 use hp_identity::syncrepair::{RepairMemory, SyncHashKey};
+use hp_identity::mailbox_store::{self, AskOutcome, ChoiceMemory};
 use hp_identity::syncstore::{self, OwnDevices};
 use hp_identity::transfer::export_state;
 use hp_identity::Account;
 use hp_platform::{InMemoryVault, NoAuth};
 use hp_store::sql::{params, OptionalExtension};
-use hp_store::Store;
+use hp_store::{BucketKind, PutPolicy, Store};
+use hp_wire::consts::MAILBOX_QUOTA_PER_OWNER;
 use hp_wire::devrecord::UserText;
-use hp_wire::sync::{sync_kind, OpId, SyncBody, SyncOp};
+use hp_wire::sync::{sync_kind, MailboxAnswer, MailboxAsk, OpId, SyncBody, SyncOp};
 
 const DAY: u64 = 86_400_000;
 const B: [u8; 32] = [0xB; 32];
@@ -327,4 +329,166 @@ fn the_link_transfer_carries_an_unblocks_undoes() {
     assert_eq!(row(&p.n_store), row(&p.e.store));
     assert_eq!(row(&p.n_store).unwrap().2, Some(named));
     assert!(matches!(syncstore::rebuild(p.n_store.conn(), sync_kind::UNBLOCK, &X).unwrap().unwrap().body, SyncBody::Unblock { undoes: u, .. } if u == undoes));
+}
+
+// ------------------------------------------------------------- mailbox kinds 15, 17, 20 (step 6d)
+
+const C: [u8; 32] = [0xC; 32];
+const HOUR: u64 = 3_600_000;
+
+/// [`linked`], with contact C added on both devices.
+fn linked_bc(name: &str, seed: u64) -> Pair {
+    let mut p = linked(name, seed);
+    let set = account::own_aks(&p.e.store, &p.e.account).unwrap();
+    account::add_contact(&mut p.e.store, &C, "Cee", &set, T0, &mut p.e.rng).unwrap();
+    account::add_contact(&mut p.n_store, &C, "Cee", &set, T0, &mut TestRng::seeded(seed + 9)).unwrap();
+    p
+}
+
+/// Sends every op waiting on one device for the other, and forgets them there. `to_n`: E to N.
+fn deliver(p: &mut Pair, to_n: bool, now: u64) -> Vec<syncstore::Answer> {
+    let (oe, on) = (own_e(p), own_n(p));
+    let (from, to_dev) = if to_n { (&p.e.store, on.device) } else { (&p.n_store, oe.device) };
+    let ops: Vec<SyncOp> = syncstore::waiting(from, &to_dev).unwrap().into_iter().filter_map(|w| w.op).collect();
+    let from = if to_n { &p.e.store } else { &p.n_store };
+    from.conn().execute("DELETE FROM sync_pending WHERE to_device = ?1", [&to_dev[..]]).unwrap();
+    let mut rng = TestRng::seeded(now);
+    ops.iter()
+        .map(|op| {
+            let bytes = op.encode().unwrap();
+            if to_n {
+                syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &bytes, None, now, &mut rng).unwrap()
+            } else {
+                syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut RepairMemory::default(), on.device, &bytes, None, now, &mut rng).unwrap()
+            }
+        })
+        .collect()
+}
+
+/// `(slot, account, key)` of each own mailbox row.
+fn mailboxes(store: &Store) -> Vec<(u8, [u8; 32], [u8; 32])> {
+    account::current_mailboxes(store)
+        .unwrap()
+        .iter()
+        .map(|m| (m.slot, m.account_id, *mailbox_store::choice_row(store.conn(), store.sealer(), m.slot).unwrap().key.expose_secret()))
+        .collect()
+}
+
+fn listen_keys(store: &Store) -> i64 {
+    store.conn().query_row("SELECT count(*) FROM mailbox_key_held WHERE mode = 1", [], |r| r.get(0)).unwrap()
+}
+
+/// One device sees `acc` every hour of the day before `now` and chooses.
+fn choose_on(store: &mut Store, own: &OwnDevices, hk: &SyncHashKey, acc: &[u8; 32], now: u64, seed: u64) -> mailbox_store::ChoiceOutcome {
+    for h in now / HOUR - 23..=now / HOUR {
+        mailbox_store::record_seen(store, acc, h * HOUR, true).unwrap();
+    }
+    mailbox_store::choose_now(store, hk, own, &mut ChoiceMemory::default(), now, &mut TestRng::seeded(seed)).unwrap()
+}
+
+#[test]
+fn a_duty_and_its_owners_block_reach_the_other_device() {
+    let mut p = linked_bc("ss-duty", 1000);
+    let oe = own_e(&p);
+    let a = MailboxAsk { slot: 2, key: hp_wire::SecretKey32::from_bytes([7; 32]), quota: 1 };
+    let r = mailbox_store::on_ask(&mut p.e.store, &p.hk, &oe, &B, &a, T0 + 10, u64::MAX, T0 + 10, &mut TestRng::seeded(1)).unwrap();
+    assert_eq!(r, AskOutcome::Answer(MailboxAnswer { slot: 2, accept: true }));
+    let ans = deliver(&mut p, true, T0 + 20);
+    assert!(ans.iter().any(|a| a.mailbox.duties_changed));
+    let d = mailbox_store::duties(&p.n_store).unwrap();
+    assert_eq!((d.len(), d[0].owner, d[0].slot, *d[0].key.expose_secret(), d[0].serving), (1, B, 2, [7; 32], true));
+    // N serves B too, and holds a bundle for it
+    let r = p.n_store.relay();
+    let bucket = r.ensure_bucket(BucketKind::Mailbox, &B, MAILBOX_QUOTA_PER_OWNER).unwrap();
+    r.put(bucket, &[1; 16], 0, T0, T0 + 30 * DAY, &[0u8; 100], PutPolicy::Reject).unwrap();
+    // E blocks B: on N the duty ends and the bucket is deleted
+    syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(B), T0 + 30).unwrap();
+    assert!(mailbox_store::duties(&p.e.store).unwrap().is_empty());
+    let ans = deliver(&mut p, true, T0 + 40);
+    assert!(ans.iter().any(|a| a.effects.contains(&syncstore::Effect::Blocked(B))));
+    assert!(mailbox_store::duties(&p.n_store).unwrap().is_empty());
+    assert!(p.n_store.relay().items(BucketKind::Mailbox).unwrap().is_empty());
+    assert_eq!(p.n_store.relay().kind_used(BucketKind::Mailbox).unwrap(), 0);
+}
+
+#[test]
+fn two_devices_choosing_one_slot_keep_the_newer_ask() {
+    let mut p = linked_bc("ss-choice-new", 1010);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let t = T0 + 30 * HOUR;
+    let e_out = choose_on(&mut p.e.store, &oe, &p.hk, &B, t, 1);
+    let n_out = choose_on(&mut p.n_store, &on, &p.hk, &C, t + 1000, 2);
+    assert_eq!((e_out.asks[0].0, e_out.asks[0].1.slot), (B, 0));
+    assert_eq!((n_out.asks[0].0, n_out.asks[0].1.slot), (C, 0));
+    // E's older row loses on N, which makes its row again
+    let ans = deliver(&mut p, true, t + 2000);
+    assert!(ans.iter().all(|a| a.mailbox.release.is_empty()));
+    assert_eq!(mailboxes(&p.n_store).iter().map(|m| m.1).collect::<Vec<_>>(), vec![C]);
+    // N's row stands on E, which releases B
+    let ans = deliver(&mut p, false, t + 3000);
+    assert!(ans.iter().any(|a| a.mailbox.release == vec![(B, 0)]));
+    assert_eq!(mailboxes(&p.e.store), mailboxes(&p.n_store));
+    assert_eq!(mailboxes(&p.e.store)[0].1, C);
+    assert_eq!(listen_keys(&p.e.store), 1, "B's key is held and listened on");
+    assert!(deliver(&mut p, true, t + 4000).is_empty(), "quiet");
+    assert_eq!(syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap(), syncstore::digest(&p.n_store, &p.hk, &on.account).unwrap());
+}
+
+#[test]
+fn two_devices_asking_for_one_slot_at_once_keep_the_lower_account() {
+    let mut p = linked_bc("ss-choice-tie", 1020);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let t = T0 + 30 * HOUR;
+    choose_on(&mut p.e.store, &oe, &p.hk, &B, t, 1);
+    choose_on(&mut p.n_store, &on, &p.hk, &C, t, 2);
+    let ans = deliver(&mut p, true, t + 1000);
+    assert!(ans.iter().any(|a| a.mailbox.release == vec![(C, 0)]), "B < C: N releases C");
+    deliver(&mut p, false, t + 2000);
+    assert_eq!(mailboxes(&p.e.store), mailboxes(&p.n_store));
+    assert_eq!(mailboxes(&p.e.store)[0].1, B);
+    assert_eq!(listen_keys(&p.n_store), 1);
+    assert_eq!(syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap(), syncstore::digest(&p.n_store, &p.hk, &on.account).unwrap());
+}
+
+#[test]
+fn a_released_mailbox_is_released_on_the_other_device() {
+    let mut p = linked_bc("ss-choice-rel", 1030);
+    let oe = own_e(&p);
+    let t = T0 + 30 * HOUR;
+    choose_on(&mut p.e.store, &oe, &p.hk, &B, t, 1);
+    deliver(&mut p, true, t + 1000);
+    assert_eq!(mailboxes(&p.n_store), mailboxes(&p.e.store));
+    mailbox_store::set_excluded(&mut p.e.store, &p.hk, &oe, &B, true, t + 2000).unwrap();
+    let out = mailbox_store::choose_now(&mut p.e.store, &p.hk, &oe, &mut ChoiceMemory::default(), t + 3000, &mut TestRng::seeded(3)).unwrap();
+    assert_eq!(out.releases, vec![(B, 0)]);
+    let ans = deliver(&mut p, true, t + 4000);
+    assert!(ans.iter().any(|a| a.mailbox.release == vec![(B, 0)]));
+    assert!(mailboxes(&p.n_store).is_empty());
+    assert_eq!(listen_keys(&p.n_store), 1, "the key is held and listened on");
+    assert!(mailbox_store::candidates(&p.n_store, &ChoiceMemory::default(), t + 5000).unwrap().is_empty(), "excluded on N too");
+}
+
+#[test]
+fn presence_rings_from_another_device_are_merged_and_not_stored_as_ops() {
+    let mut p = linked("ss-presence", 1040);
+    let oe = own_e(&p);
+    let h = T0 / HOUR + 50;
+    mailbox_store::record_seen(&mut p.e.store, &B, (h - 3) * HOUR, true).unwrap();
+    mailbox_store::record_met(&mut p.e.store, &B, (h - 3) * HOUR).unwrap();
+    mailbox_store::record_seen(&mut p.n_store, &B, (h - 1) * HOUR, false).unwrap();
+    let rows: i64 = p.e.store.conn().query_row("SELECT count(*) FROM sync_lww", [], |r| r.get(0)).unwrap();
+    let ops = mailbox_store::presence_ops(&mut p.e.store, &oe, h * HOUR).unwrap();
+    assert_eq!(ops.len(), 1);
+    let on = own_n(&p);
+    for op in &ops {
+        syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op.encode().unwrap(), None, h * HOUR, &mut TestRng::seeded(1)).unwrap();
+    }
+    let got = mailbox_store::presence(p.n_store.conn(), &B).unwrap().unwrap();
+    assert_eq!(got.uptime(), 2 * 1000 / 336, "both hours, merged");
+    assert!(got.meet() > 0);
+    assert_eq!(got.internet(), 500);
+    let kind20: i64 = p.n_store.conn().query_row("SELECT count(*) FROM sync_lww WHERE kind = 20", [], |r| r.get(0)).unwrap();
+    assert_eq!(kind20, 0);
+    let after: i64 = p.e.store.conn().query_row("SELECT count(*) FROM sync_lww", [], |r| r.get(0)).unwrap();
+    assert_eq!(after, rows, "no row made on E either");
 }

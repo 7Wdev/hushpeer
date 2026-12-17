@@ -1,0 +1,568 @@
+//! Mailbox duty and the owner's mailbox choice over the store (M5a §5.1, §5.2, §5.4, §5.6, step
+//! 6d): the rules `mailbox_store` keeps for the engine's duty driver, with M4 (the choice matches
+//! ALGORITHMS §10 and replaces an unreachable mailbox) and M5 (a blocked owner's duty ends and its
+//! bucket is deleted).
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::*;
+use hp_crypto::test_rng::TestRng;
+use hp_identity::account;
+use hp_identity::mailbox_store::{self, AnswerOutcome, AskOutcome, ChoiceMemory};
+use hp_identity::syncrepair::SyncHashKey;
+use hp_identity::syncstore::{self, OwnDevices};
+use hp_store::{BucketKind, PutPolicy};
+use hp_wire::consts::{MAILBOXES_MAX, MAILBOX_QUOTA_PER_OWNER};
+use hp_wire::sync::{MailboxAnswer, MailboxAsk, MailboxRelease};
+use hp_wire::SecretKey32;
+
+const HOUR: u64 = 3_600_000;
+const DAY: u64 = 24 * HOUR;
+type Acc = [u8; 32];
+/// `(hour, account, unmetered)`.
+type Seen = (u64, Acc, bool);
+
+/// One device of one account, with its sync hash key and own devices.
+struct Me {
+    n: Node,
+    hk: SyncHashKey,
+    own: OwnDevices,
+}
+
+fn me(name: &str, seed: u64) -> Me {
+    let n = Node::new(name, seed);
+    let hk = syncstore::hash_key(&n.store).unwrap().unwrap();
+    let own = OwnDevices::load(&n.store, &n.account).unwrap();
+    Me { n, hk, own }
+}
+
+/// Adds final contacts `ids`, all with one address key set (the store does not check it against
+/// the account id).
+fn add_contacts(m: &mut Me, ids: &[Acc]) {
+    let name = m.n.dir.file_name().unwrap().to_string_lossy().into_owned();
+    let other = Node::new(&format!("{name}-other"), 7);
+    let set = account::own_aks(&other.store, &other.account).unwrap();
+    for id in ids {
+        account::add_contact(&mut m.n.store, id, "C", &set, T0, &mut m.n.rng).unwrap();
+    }
+}
+
+fn acc(b: u8) -> Acc {
+    [b; 32]
+}
+
+fn key(b: u8) -> SecretKey32 {
+    SecretKey32::from_bytes([b; 32])
+}
+
+fn ask(slot: u8, k: u8, quota: u64) -> MailboxAsk {
+    MailboxAsk { slot, key: key(k), quota }
+}
+
+fn on_ask(m: &mut Me, owner: &Acc, a: &MailboxAsk, sent: u64, cap: u64, now: u64) -> AskOutcome {
+    mailbox_store::on_ask(&mut m.n.store, &m.hk, &m.own, owner, a, sent, cap, now, &mut m.n.rng).unwrap()
+}
+
+fn accept(slot: u8) -> AskOutcome {
+    AskOutcome::Answer(MailboxAnswer { slot, accept: true })
+}
+
+fn full(slot: u8) -> AskOutcome {
+    AskOutcome::Answer(MailboxAnswer { slot, accept: false })
+}
+
+fn lww_rows(m: &Me) -> i64 {
+    m.n.store.conn().query_row("SELECT count(*) FROM sync_lww", [], |r| r.get(0)).unwrap()
+}
+
+fn clock(m: &Me) -> u64 {
+    syncstore::clock(m.n.store.conn()).unwrap().counter()
+}
+
+/// Puts one item of `len` bytes, expiring at `expires`, in `owner`'s mailbox bucket.
+fn put_item(m: &mut Me, owner: &Acc, id: u8, len: usize, now: u64, expires: u64) {
+    let r = m.n.store.relay();
+    let b = r.ensure_bucket(BucketKind::Mailbox, owner, MAILBOX_QUOTA_PER_OWNER).unwrap();
+    r.put(b, &[id; 16], 0, now, expires, &vec![0u8; len], PutPolicy::Reject).unwrap();
+}
+
+// ===================================================================================== mailbox side
+
+#[test]
+fn the_total_cap_is_the_platform_cap_and_never_more_than_a_tenth_of_free_disk() {
+    assert_eq!(mailbox_store::total_cap(1000, 50_000), 1000);
+    assert_eq!(mailbox_store::total_cap(1000, 5_000), 500);
+    assert_eq!(mailbox_store::total_cap(1000, 0), 0);
+    assert_eq!(mailbox_store::total_cap(u64::MAX, u64::MAX), u64::MAX / 10, "no overflow");
+}
+
+#[test]
+fn only_a_final_contact_that_is_not_blocked_is_served() {
+    let mut m = me("mbs-who", 100);
+    let (c, p, b, stranger) = (acc(0xC1), acc(0xC2), acc(0xC3), acc(0xC4));
+    add_contacts(&mut m, &[c, p, b]);
+    m.n.store.conn().execute("UPDATE contact SET provisional = 1 WHERE account_id = ?1", [&p[..]]).unwrap();
+    account::block(&mut m.n.store, &b, 1, T0).unwrap();
+    let own = m.own.account;
+    let cap = u64::MAX;
+    for who in [p, b, stranger, own] {
+        assert_eq!(on_ask(&mut m, &who, &ask(0, 1, 1), T0, cap, T0 + 1), AskOutcome::Ignored);
+    }
+    assert!(mailbox_store::duties(&m.n.store).unwrap().is_empty());
+    assert_eq!(on_ask(&mut m, &c, &ask(0, 1, 1), T0, cap, T0 + 1), accept(0));
+    assert_eq!(mailbox_store::duties(&m.n.store).unwrap().len(), 1);
+}
+
+#[test]
+fn an_ask_is_accepted_with_the_quota_clamped_and_stored_as_a_duty_op() {
+    let mut m = me("mbs-accept", 110);
+    let c = acc(0xC1);
+    add_contacts(&mut m, &[c]);
+    let rows = lww_rows(&m);
+    assert_eq!(on_ask(&mut m, &c, &ask(3, 9, 10 * MAILBOX_QUOTA_PER_OWNER), T0 + 5 * DAY, u64::MAX, T0 + DAY), accept(3));
+    let d = mailbox_store::duties(&m.n.store).unwrap();
+    assert_eq!(d.len(), 1);
+    assert_eq!((d[0].owner, d[0].slot, d[0].serving, d[0].quota), (c, 3, true, MAILBOX_QUOTA_PER_OWNER));
+    assert_eq!(d[0].key.expose_secret(), &[9; 32]);
+    assert_eq!(d[0].last_owner_seen_ms, T0 + DAY);
+    assert_eq!(lww_rows(&m), rows + 1, "a MailboxDuty row in sync_lww");
+    let row = mailbox_store::duty_row(m.n.store.conn(), m.n.store.sealer(), &c).unwrap().unwrap();
+    assert_eq!(row.accepted_ms, T0 + DAY, "a sent time ahead of the clock counts as now");
+    // the key is sealed in the column
+    let sealed: Vec<u8> = m.n.store.conn().query_row("SELECT key_sealed FROM mailbox_duty WHERE owner = ?1", [&c[..]], |r| r.get(0)).unwrap();
+    assert!(!sealed.windows(32).any(|w| w == [9; 32]));
+}
+
+#[test]
+fn at_the_cap_a_new_owner_is_refused_and_a_served_one_keeps_its_place() {
+    let mut m = me("mbs-cap", 120);
+    let (c, d) = (acc(0xC1), acc(0xD1));
+    add_contacts(&mut m, &[c, d]);
+    assert_eq!(on_ask(&mut m, &c, &ask(0, 1, 1), T0, u64::MAX, T0), accept(0));
+    put_item(&mut m, &c, 1, 1000, T0, T0 + 30 * DAY);
+    let used = m.n.store.relay().kind_used(BucketKind::Mailbox).unwrap();
+    // 10 % of the free disk is the cap
+    let cap = mailbox_store::total_cap(u64::MAX, used * 10);
+    assert_eq!(cap, used);
+    assert_eq!(on_ask(&mut m, &d, &ask(1, 2, 1), T0 + 1, cap, T0 + 1), full(1));
+    assert_eq!(mailbox_store::duties(&m.n.store).unwrap().len(), 1);
+    // c asks again with a new key: accepted, at the cap all the same
+    assert_eq!(on_ask(&mut m, &c, &ask(4, 3, 1), T0 + 2, cap, T0 + 2), accept(4));
+    let ds = mailbox_store::duties(&m.n.store).unwrap();
+    assert_eq!((ds[0].slot, *ds[0].key.expose_secret()), (4, [3; 32]));
+    // below the cap again, d is taken
+    let cap = mailbox_store::total_cap(u64::MAX, used * 10 + 10);
+    assert_eq!(on_ask(&mut m, &d, &ask(1, 2, 1), T0 + 3, cap, T0 + 3), accept(1));
+}
+
+#[test]
+fn an_older_ask_changes_nothing_and_the_same_ask_again_makes_no_op() {
+    let mut m = me("mbs-order", 130);
+    let c = acc(0xC1);
+    add_contacts(&mut m, &[c]);
+    assert_eq!(on_ask(&mut m, &c, &ask(0, 1, 1), T0 + 100, u64::MAX, T0 + 200), accept(0));
+    let at = clock(&m);
+    assert_eq!(on_ask(&mut m, &c, &ask(2, 2, 1), T0 + 50, u64::MAX, T0 + 300), AskOutcome::Ignored);
+    assert_eq!(on_ask(&mut m, &c, &ask(0, 1, 1), T0 + 150, u64::MAX, T0 + 300), accept(0));
+    assert_eq!(clock(&m), at, "no op made");
+    let d = mailbox_store::duties(&m.n.store).unwrap();
+    assert_eq!((d[0].slot, *d[0].key.expose_secret()), (0, [1; 32]));
+    // a newer ask moves the slot and the key
+    assert_eq!(on_ask(&mut m, &c, &ask(2, 2, 1), T0 + 250, u64::MAX, T0 + 300), accept(2));
+    let d = mailbox_store::duties(&m.n.store).unwrap();
+    assert_eq!((d[0].slot, *d[0].key.expose_secret()), (2, [2; 32]));
+}
+
+#[test]
+fn a_release_for_the_held_slot_stops_the_duty_and_a_new_ask_takes_it_up() {
+    let mut m = me("mbs-release", 140);
+    let c = acc(0xC1);
+    add_contacts(&mut m, &[c]);
+    on_ask(&mut m, &c, &ask(1, 1, 1), T0, u64::MAX, T0);
+    assert!(!mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 2 }, T0 + 1, &mut m.n.rng).unwrap());
+    assert!(mailbox_store::duties(&m.n.store).unwrap()[0].serving);
+    assert!(mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 1 }, T0 + 2, &mut m.n.rng).unwrap());
+    assert!(!mailbox_store::duties(&m.n.store).unwrap()[0].serving, "released, kept until its bucket is empty");
+    assert!(!mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 1 }, T0 + 3, &mut m.n.rng).unwrap());
+    // even at the cap: a released owner is a new one
+    assert_eq!(on_ask(&mut m, &c, &ask(1, 2, 1), T0 + 4, 0, T0 + 4), full(1));
+    assert_eq!(on_ask(&mut m, &c, &ask(1, 2, 1), T0 + 4, u64::MAX, T0 + 4), accept(1));
+    assert!(mailbox_store::duties(&m.n.store).unwrap()[0].serving);
+}
+
+#[test]
+fn an_owner_unseen_for_sixty_days_is_released_and_a_sighting_is_synced_once_a_day() {
+    let mut m = me("mbs-idle", 150);
+    let c = acc(0xC1);
+    add_contacts(&mut m, &[c]);
+    on_ask(&mut m, &c, &ask(0, 1, 1), T0, u64::MAX, T0);
+    let at = clock(&m);
+    assert!(!mailbox_store::owner_seen(&mut m.n.store, &m.hk, &m.own, &c, T0 + HOUR, &mut m.n.rng).unwrap());
+    assert_eq!(clock(&m), at, "within a day: no op");
+    assert!(mailbox_store::owner_seen(&mut m.n.store, &m.hk, &m.own, &c, T0 + DAY, &mut m.n.rng).unwrap());
+    assert_eq!(mailbox_store::duties(&m.n.store).unwrap()[0].last_owner_seen_ms, T0 + DAY);
+    assert!(!mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, T0 + 60 * DAY, &mut m.n.rng).unwrap());
+    assert!(mailbox_store::duties(&m.n.store).unwrap()[0].serving);
+    assert!(mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, T0 + 61 * DAY, &mut m.n.rng).unwrap());
+    assert!(!mailbox_store::duties(&m.n.store).unwrap()[0].serving, "idle: released");
+    assert!(!mailbox_store::owner_seen(&mut m.n.store, &m.hk, &m.own, &c, T0 + 62 * DAY, &mut m.n.rng).unwrap(), "a released duty stays released");
+}
+
+#[test]
+fn a_released_duty_is_forgotten_once_its_bucket_holds_nothing() {
+    let mut m = me("mbs-forget", 160);
+    let c = acc(0xC1);
+    add_contacts(&mut m, &[c]);
+    on_ask(&mut m, &c, &ask(0, 1, 1), T0, u64::MAX, T0);
+    put_item(&mut m, &c, 1, 100, T0, T0 + 10 * DAY);
+    assert!(!mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, T0 + 20 * DAY, &mut m.n.rng).unwrap(), "serving: kept");
+    mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 0 }, T0 + DAY, &mut m.n.rng).unwrap();
+    assert!(!mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, T0 + 2 * DAY, &mut m.n.rng).unwrap(), "its bundle is still held");
+    assert_eq!(mailbox_store::duties(&m.n.store).unwrap().len(), 1);
+    assert!(mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, T0 + 10 * DAY, &mut m.n.rng).unwrap());
+    assert!(mailbox_store::duties(&m.n.store).unwrap().is_empty());
+    assert_eq!(m.n.store.relay().kind_used(BucketKind::Mailbox).unwrap(), 0);
+    assert!(m.n.store.relay().items(BucketKind::Mailbox).unwrap().is_empty());
+}
+
+/// M5 (M5a §5.4): a blocked owner's duty ends and its bucket is deleted.
+#[test]
+fn m5_a_blocked_owners_duty_ends_and_its_bucket_is_deleted() {
+    let mut m = me("mbs-m5", 170);
+    let (c, d) = (acc(0xC1), acc(0xD1));
+    add_contacts(&mut m, &[c, d]);
+    assert_eq!(on_ask(&mut m, &c, &ask(2, 1, MAILBOX_QUOTA_PER_OWNER), T0, u64::MAX, T0), accept(2));
+    assert_eq!(on_ask(&mut m, &d, &ask(0, 2, MAILBOX_QUOTA_PER_OWNER), T0, u64::MAX, T0), accept(0));
+    put_item(&mut m, &c, 1, 500, T0, T0 + 30 * DAY);
+    put_item(&mut m, &c, 2, 700, T0, T0 + 30 * DAY);
+    put_item(&mut m, &d, 3, 300, T0, T0 + 30 * DAY);
+    let before = m.n.store.relay().kind_used(BucketKind::Mailbox).unwrap();
+    account::block(&mut m.n.store, &c, 1, T0 + HOUR).unwrap();
+    let ds = mailbox_store::duties(&m.n.store).unwrap();
+    assert_eq!(ds.iter().map(|x| x.owner).collect::<Vec<_>>(), vec![d], "c's duty ended");
+    assert!(mailbox_store::duty_row(m.n.store.conn(), m.n.store.sealer(), &c).unwrap().is_none());
+    let items = m.n.store.relay().items(BucketKind::Mailbox).unwrap();
+    assert_eq!(items.len(), 1, "c's bucket is deleted, d's is kept");
+    assert!(m.n.store.relay().kind_used(BucketKind::Mailbox).unwrap() < before);
+    m.n.store.relay().check_invariant().unwrap();
+    // a later ask from c is not answered
+    assert_eq!(on_ask(&mut m, &c, &ask(2, 1, 1), T0 + 2 * HOUR, u64::MAX, T0 + 2 * HOUR), AskOutcome::Ignored);
+}
+
+// ======================================================================================= owner side
+
+/// Feeds `seen` events `(hour, account, unmetered)` and `met` events `(hour, account)` in hour
+/// order.
+fn feed(m: &mut Me, seen: &[Seen], met: &[(u64, Acc)], from: u64, to: u64) {
+    for h in from..=to {
+        for (_, a, u) in seen.iter().filter(|e| e.0 == h) {
+            assert!(mailbox_store::record_seen(&mut m.n.store, a, h * HOUR + 60_000, *u).unwrap());
+        }
+        for (_, a) in met.iter().filter(|e| e.0 == h) {
+            assert!(mailbox_store::record_met(&mut m.n.store, a, h * HOUR + 120_000).unwrap());
+        }
+    }
+}
+
+/// ALGORITHMS §10, computed here from the events alone: `score(c) = 0.5·uptime + 0.3·meet +
+/// 0.2·internet − 0.3·overlap` (in millionths, as the thousandths terms), greedily, up to
+/// `MAILBOXES_MAX`, ties to the lower account id, over the contacts not left out and not silent
+/// for 72 h.
+fn expected_pick(seen: &[Seen], met: &[(u64, Acc)], ids: &[Acc], left_out: &[Acc], now_h: u64) -> Vec<Acc> {
+    let in_ring = |h: u64| h <= now_h && h + 336 > now_h;
+    struct C {
+        id: Acc,
+        hours: BTreeSet<u64>,
+        score: i64,
+    }
+    let mut cs: Vec<C> = Vec::new();
+    for id in ids {
+        if left_out.contains(id) {
+            continue;
+        }
+        let hours: BTreeSet<u64> = seen.iter().filter(|e| e.1 == *id && in_ring(e.0)).map(|e| e.0).collect();
+        if !hours.iter().any(|&h| h + 72 > now_h) {
+            continue; // silent for 72 h
+        }
+        let unmetered: BTreeSet<u64> = seen.iter().filter(|e| e.1 == *id && e.2 && in_ring(e.0)).map(|e| e.0).collect();
+        let meets = met.iter().filter(|e| e.1 == *id && e.0 / 24 + 14 > now_h / 24 && e.0 <= now_h).count() as i64;
+        let n = hours.len() as i64;
+        let uptime = n * 1000 / 336;
+        let meet = (meets * 1000 / 14).min(1000);
+        let internet = if n == 0 { 0 } else { unmetered.len() as i64 * 1000 / n };
+        cs.push(C { id: *id, hours, score: 500 * uptime + 300 * meet + 200 * internet });
+    }
+    cs.sort_by_key(|c| c.id);
+    let mut chosen: Vec<C> = Vec::new();
+    while chosen.len() < MAILBOXES_MAX as usize && !cs.is_empty() {
+        let mut best = (0, i64::MIN);
+        for (i, c) in cs.iter().enumerate() {
+            let overlap = chosen.iter().any(|o| {
+                let and = c.hours.intersection(&o.hours).count();
+                let or = c.hours.union(&o.hours).count();
+                or > 0 && 2 * and > or
+            });
+            let s = c.score - if overlap { 300 * 1000 } else { 0 };
+            if s > best.1 {
+                best = (i, s);
+            }
+        }
+        chosen.push(cs.remove(best.0));
+    }
+    chosen.into_iter().map(|c| c.id).collect()
+}
+
+/// The scripted 14 days of 30 contacts: each is online in a daily window (five clusters by the
+/// window's start, of several lengths), skipping some days, partly unmetered, met a few times.
+/// Contact 7 is the best and excluded, contact 13 is strong and blocked, contact 11 was online a
+/// lot but not in the last 80 hours.
+fn script(ids: &[Acc], from_h: u64, to_h: u64, silent_from: &[(Acc, u64)]) -> (Vec<Seen>, Vec<(u64, Acc)>) {
+    let mut seen = Vec::new();
+    let mut met = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let i = i as u64;
+        let start = (i % 5) * 5;
+        let len = match i {
+            7 | 13 => 20,
+            11 => 22,
+            _ => 2 + (i * 7) % 9,
+        };
+        let skip = 2 + i % 3;
+        for h in from_h..=to_h {
+            let day = h / 24;
+            if silent_from.iter().any(|(a, s)| a == id && h >= *s) {
+                continue;
+            }
+            if (h % 24 + 24 - start) % 24 >= len || (i != 7 && i != 13 && (day + i).is_multiple_of(skip)) {
+                continue;
+            }
+            let unmetered = match i % 3 {
+                0 => true,
+                1 => h % 2 == 0,
+                _ => false,
+            } || i == 7;
+            seen.push((h, *id, unmetered));
+        }
+        let meets = if i == 7 || i == 13 { 14 } else { (i % 4) * 4 };
+        for k in 0..meets {
+            met.push((to_h - 24 * (k % 10) - 2, *id));
+        }
+    }
+    (seen, met)
+}
+
+/// M4 (M5a §5.2, ALGORITHMS §10): 30 contacts with scripted uptime and encounters; the 5 chosen
+/// match the formula, an excluded contact is never chosen, and a mailbox unreachable for 72 h is
+/// replaced.
+#[test]
+fn m4_the_five_chosen_match_the_formula_and_an_unreachable_mailbox_is_replaced() {
+    let mut m = me("mbs-m4", 200);
+    let ids: Vec<Acc> = (0..30u8).map(|i| acc(0x20 + i)).collect();
+    add_contacts(&mut m, &ids);
+    let now_h = T0 / HOUR + 400;
+    let start_h = now_h - 335;
+    let (excluded, blocked, silent) = (ids[7], ids[13], ids[11]);
+    let (seen, met) = script(&ids, start_h, now_h, &[(silent, now_h - 80)]);
+    feed(&mut m, &seen, &met, start_h, now_h);
+    let now = now_h * HOUR + HOUR / 2;
+    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &excluded, true, now).unwrap();
+    account::block(&mut m.n.store, &blocked, 1, now).unwrap();
+
+    let want = expected_pick(&seen, &met, &ids, &[excluded, blocked], now_h);
+    assert_eq!(want.len(), 5);
+    assert!(!want.contains(&silent) && !want.contains(&excluded) && !want.contains(&blocked));
+    // left out, contact 7 would have been chosen: the exclusion is what keeps it out
+    assert!(expected_pick(&seen, &met, &ids, &[blocked], now_h).contains(&excluded));
+
+    assert!(mailbox_store::choice_due(&m.n.store, now).unwrap());
+    let mut mem = ChoiceMemory::default();
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    assert!(out.releases.is_empty());
+    let asked: BTreeSet<Acc> = out.asks.iter().map(|(a, _)| *a).collect();
+    assert_eq!(asked, want.iter().copied().collect::<BTreeSet<_>>(), "the five chosen match ALGORITHMS §10");
+    let slots: BTreeSet<u8> = out.asks.iter().map(|(_, a)| a.slot).collect();
+    assert_eq!(slots, (0..5).collect::<BTreeSet<u8>>());
+    assert!(out.asks.iter().all(|(_, a)| a.quota == MAILBOX_QUOTA_PER_OWNER));
+    assert!(!mailbox_store::choice_due(&m.n.store, now + HOUR).unwrap(), "not again within the day");
+    // all five accept
+    for (a, k) in &out.asks {
+        let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 1000, &mut m.n.rng).unwrap();
+        assert!(matches!(r, AnswerOutcome::Accepted));
+    }
+    assert!(account::current_mailboxes(&m.n.store).unwrap().iter().all(|x| x.active));
+
+    // the best chosen goes silent; 80 hours on, it is replaced
+    let gone = want[0];
+    let later_h = now_h + 80;
+    let (seen2, met2) = script(&ids, start_h, later_h, &[(silent, now_h - 80), (gone, now_h + 1)]);
+    let new_seen: Vec<_> = seen2.iter().filter(|e| e.0 > now_h && e.1 != blocked).copied().collect();
+    feed(&mut m, &new_seen, &[], now_h + 1, later_h);
+    let later = later_h * HOUR + HOUR / 2;
+    assert!(mailbox_store::choice_due(&m.n.store, later).unwrap());
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, later, &mut m.n.rng).unwrap();
+    let want2: BTreeSet<Acc> = expected_pick(&seen2, &met2, &ids, &[excluded, blocked], later_h).into_iter().collect();
+    let cur: BTreeSet<Acc> = want.iter().copied().collect();
+    let released: BTreeSet<Acc> = out.releases.iter().map(|(a, _)| *a).collect();
+    let asked: BTreeSet<Acc> = out.asks.iter().map(|(a, _)| *a).collect();
+    assert!(released.contains(&gone), "the unreachable mailbox is released");
+    assert_eq!(released, cur.difference(&want2).copied().collect());
+    assert_eq!(asked, want2.difference(&cur).copied().collect());
+    assert!(!asked.is_empty(), "another contact takes its place");
+    let gone_slot = out.releases.iter().find(|(a, _)| *a == gone).unwrap().1;
+    assert!(out.asks.iter().any(|(_, a)| a.slot == gone_slot), "in its slot");
+}
+
+/// Six contacts seen every hour of the last day, `ids[i]` with `i` unmetered hours fewer, so the
+/// pick is `ids[0..5]` and `ids[5]` is next.
+fn six(m: &mut Me, now_h: u64) -> Vec<Acc> {
+    let ids: Vec<Acc> = (0..6u8).map(|i| acc(0x60 + i)).collect();
+    add_contacts(m, &ids);
+    for h in now_h - 23..=now_h {
+        for (i, id) in ids.iter().enumerate() {
+            mailbox_store::record_seen(&mut m.n.store, id, h * HOUR, (h % 24) >= i as u64 * 3).unwrap();
+        }
+    }
+    ids
+}
+
+#[test]
+fn a_full_answer_hands_the_slot_to_another_contact_for_the_day() {
+    let mut m = me("mbs-full", 210);
+    let now_h = T0 / HOUR + 100;
+    let ids = six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    let asked: BTreeSet<Acc> = out.asks.iter().map(|(a, _)| *a).collect();
+    assert_eq!(asked, ids[..5].iter().copied().collect());
+    let (a, k) = &out.asks[0];
+    // an answer from another account for that slot is not ours
+    let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, &ids[5], &MailboxAnswer { slot: k.slot, accept: true }, now, &mut m.n.rng).unwrap();
+    assert!(matches!(r, AnswerOutcome::Ignored));
+    let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: false }, now + 1, &mut m.n.rng).unwrap();
+    let AnswerOutcome::Replaced(o) = r else { panic!("full: chosen again") };
+    assert_eq!(o.releases, vec![(*a, k.slot)]);
+    assert_eq!(o.asks.len(), 1);
+    assert_eq!((o.asks[0].0, o.asks[0].1.slot), (ids[5], k.slot));
+    assert!(mem.is_full(a, now + 1));
+    assert!(!mem.is_full(a, now + 1 + DAY), "for the day");
+}
+
+#[test]
+fn an_ask_unanswered_for_seventy_two_hours_counts_as_full() {
+    let mut m = me("mbs-wait", 220);
+    let now_h = T0 / HOUR + 100;
+    let ids = six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    // all but ids[0] accept; all stay seen
+    for (a, k) in out.asks.iter().filter(|(a, _)| *a != ids[0]) {
+        mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 1, &mut m.n.rng).unwrap();
+    }
+    for h in now_h + 1..=now_h + 72 {
+        for id in &ids {
+            mailbox_store::record_seen(&mut m.n.store, id, h * HOUR, true).unwrap();
+        }
+    }
+    let later = (now_h + 72) * HOUR;
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, later, &mut m.n.rng).unwrap();
+    assert_eq!(out.releases.iter().map(|(a, _)| *a).collect::<Vec<_>>(), vec![ids[0]]);
+    assert_eq!(out.asks.iter().map(|(a, _)| *a).collect::<Vec<_>>(), vec![ids[5]]);
+}
+
+#[test]
+fn a_silent_active_mailbox_makes_the_choice_due_within_the_day() {
+    let mut m = me("mbs-due", 230);
+    let now_h = T0 / HOUR + 100;
+    let ids = six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    // five candidates: the choice 60 h on keeps all five
+    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[5], true, now).unwrap();
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    for (a, k) in &out.asks {
+        mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 1, &mut m.n.rng).unwrap();
+    }
+    // ids[1] is not seen again; the others are; the choice runs again 60 h on
+    let feed_others = |m: &mut Me, from: u64, to: u64| {
+        for h in from..=to {
+            for id in ids.iter().filter(|x| **x != ids[1]) {
+                mailbox_store::record_seen(&mut m.n.store, id, h * HOUR, true).unwrap();
+            }
+        }
+    };
+    feed_others(&mut m, now_h + 1, now_h + 60);
+    let mid = (now_h + 60) * HOUR;
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, mid, &mut m.n.rng).unwrap();
+    assert!(out.releases.is_empty() && out.asks.is_empty(), "silent for 60 h is not yet unreachable");
+    feed_others(&mut m, now_h + 61, now_h + 71);
+    assert!(!mailbox_store::choice_due(&m.n.store, (now_h + 71) * HOUR).unwrap());
+    feed_others(&mut m, now_h + 72, now_h + 73);
+    assert!(mailbox_store::choice_due(&m.n.store, (now_h + 73) * HOUR).unwrap(), "silent for 72 h: due before the day is out");
+}
+
+#[test]
+fn an_excluded_contact_is_never_chosen_and_an_excluded_mailbox_is_released() {
+    let mut m = me("mbs-excl", 240);
+    let now_h = T0 / HOUR + 100;
+    let ids = six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[0], true, now).unwrap();
+    assert!(!mailbox_store::candidates(&m.n.store, &mem, now).unwrap().iter().any(|c| c.account_id == ids[0]));
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    assert_eq!(out.asks.iter().map(|(a, _)| *a).collect::<BTreeSet<_>>(), ids[1..].iter().copied().collect());
+    // excluding a current mailbox: the next choice releases it
+    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[0], false, now + 1).unwrap();
+    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[3], true, now + 2).unwrap();
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now + 3, &mut m.n.rng).unwrap();
+    assert_eq!(out.releases.iter().map(|(a, _)| *a).collect::<Vec<_>>(), vec![ids[3]]);
+    assert_eq!(out.asks.iter().map(|(a, _)| *a).collect::<Vec<_>>(), vec![ids[0]]);
+}
+
+#[test]
+fn an_accepted_mailbox_reaches_the_address_key_set_by_a_mailbox_update() {
+    let mut m = me("mbs-update", 250);
+    let now_h = T0 / HOUR + 100;
+    let ids = six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    let before = account::own_aks(&m.n.store, &m.n.account).unwrap();
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    assert!(account::mailbox_update_tick(&mut m.n.store, &m.n.account, now, &mut m.n.rng).unwrap().is_none(), "asked is not active");
+    let (a, k) = &out.asks[0];
+    let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 10, &mut m.n.rng).unwrap();
+    assert!(matches!(r, AnswerOutcome::Accepted));
+    let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 20, &mut m.n.rng).unwrap();
+    assert!(matches!(r, AnswerOutcome::Unchanged));
+    let cur = account::current_mailboxes(&m.n.store).unwrap();
+    let row = cur.iter().find(|x| x.account_id == *a).unwrap();
+    assert!(row.active);
+    assert_eq!(row.since_ms, now + 10, "active since the accept");
+    let rot = account::mailbox_update_tick(&mut m.n.store, &m.n.account, now + 30, &mut m.n.rng).unwrap().expect("a mailbox update");
+    assert!(rot.aks.aks_version > before.aks_version);
+    assert_eq!(rot.aks.mbox_keys.len(), 1);
+    assert_eq!(rot.aks.mbox_keys[0].expose_secret(), k.key.expose_secret());
+    assert_eq!(rot.aks.tag_key.expose_secret(), before.tag_key.expose_secret(), "only the mailbox keys change");
+    assert_eq!(rot.aks.addr_key.expose_secret(), before.addr_key.expose_secret());
+    assert_eq!(account::own_aks(&m.n.store, &m.n.account).unwrap().aks_version, rot.aks.aks_version);
+    assert!(account::mailbox_update_tick(&mut m.n.store, &m.n.account, now + 40, &mut m.n.rng).unwrap().is_none(), "nothing new");
+    let _ = ids;
+}
+
+#[test]
+fn presence_is_kept_only_for_contacts() {
+    let mut m = me("mbs-pres", 260);
+    let c = acc(0xC1);
+    add_contacts(&mut m, &[c]);
+    assert!(!mailbox_store::record_seen(&mut m.n.store, &acc(0xEE), T0, true).unwrap());
+    assert!(mailbox_store::presence(m.n.store.conn(), &acc(0xEE)).unwrap().is_none());
+    assert!(mailbox_store::record_seen(&mut m.n.store, &c, T0, true).unwrap());
+    assert!(mailbox_store::record_met(&mut m.n.store, &c, T0).unwrap());
+    let p = mailbox_store::presence(m.n.store.conn(), &c).unwrap().unwrap();
+    assert!(p.uptime() > 0 && p.meet() > 0 && p.internet() == 1000);
+    let _ = TestRng::seeded(0);
+}
