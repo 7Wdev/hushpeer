@@ -303,6 +303,25 @@ fn an_unblock_made_here_names_the_stored_block() {
     assert!(matches!(syncstore::unblock_body(p.e.store.conn(), &X).unwrap(), Some(SyncBody::Unblock { undoes, account_id }) if undoes == b1 && account_id == X));
 }
 
+/// What rules A and B keep for a contact (M5a §4.5): its rows in the four tables.
+fn forward_rows(s: &Store, acc: &[u8; 32]) -> i64 {
+    ["SELECT count(*) FROM forward_watch WHERE account_id = ?1", "SELECT count(*) FROM forward_offer WHERE account_id = ?1", "SELECT count(*) FROM forward_out WHERE conv_account = ?1", "SELECT count(*) FROM link_contact_device WHERE account_id = ?1"]
+        .iter()
+        .map(|q| s.conn().query_row(q, [&acc[..]], |r| r.get::<_, i64>(0)).unwrap())
+        .sum()
+}
+
+/// Five rows of [`forward_rows`] for `acc`.
+fn put_forward_rows(s: &Store, acc: &[u8; 32]) {
+    let c = s.conn();
+    c.execute("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (zeroblob(16), ?1, zeroblob(16), 1)", [&acc[..]]).unwrap();
+    c.execute("INSERT INTO forward_offer (new_device, account_id, message_id, received_ms) VALUES (zeroblob(16), ?1, zeroblob(8), 1)", [&acc[..]]).unwrap();
+    for k in [1, 2] {
+        c.execute("INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (?1, ?2, zeroblob(16), ?2, zeroblob(8), 9)", params![k, &acc[..]]).unwrap();
+    }
+    c.execute("INSERT INTO link_contact_device (account_id, device_id, until_ms) VALUES (?1, zeroblob(16), 9)", [&acc[..]]).unwrap();
+}
+
 /// B9 (7801677280): a removal or a block of a contact, applied from an own device's op, deletes in
 /// its transaction what rules A and B keep for that contact; another contact's rows stay.
 #[test]
@@ -310,40 +329,39 @@ fn a_removal_or_a_block_drops_the_forwarding_rows_of_the_contact() {
     let mut p = linked("ss-fwd", 950);
     let (oe, on) = (own_e(&p), own_n(&p));
     let c = [0xC; 32];
-    let rows = |s: &Store, acc: &[u8; 32]| -> i64 {
-        ["SELECT count(*) FROM forward_watch WHERE account_id = ?1", "SELECT count(*) FROM forward_offer WHERE account_id = ?1", "SELECT count(*) FROM forward_out WHERE conv_account = ?1", "SELECT count(*) FROM link_contact_device WHERE account_id = ?1"]
-            .iter()
-            .map(|q| s.conn().query_row(q, [&acc[..]], |r| r.get::<_, i64>(0)).unwrap())
-            .sum()
-    };
-    let put = |s: &Store, acc: &[u8; 32]| {
-        let c = s.conn();
-        c.execute("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (zeroblob(16), ?1, zeroblob(16), 1)", [&acc[..]]).unwrap();
-        c.execute("INSERT INTO forward_offer (new_device, account_id, message_id, received_ms) VALUES (zeroblob(16), ?1, zeroblob(8), 1)", [&acc[..]]).unwrap();
-        for k in [1, 2] {
-            c.execute("INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (?1, ?2, zeroblob(16), ?2, zeroblob(8), 9)", params![k, &acc[..]]).unwrap();
-        }
-        c.execute("INSERT INTO link_contact_device (account_id, device_id, until_ms) VALUES (?1, zeroblob(16), 9)", [&acc[..]]).unwrap();
-    };
     for s in [&p.e.store, &p.n_store] {
-        put(s, &B);
-        put(s, &c);
+        put_forward_rows(s, &B);
+        put_forward_rows(s, &c);
     }
     // E removes B; N applies E's op
     syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::ContactRemoved { account_id: B }, T0 + 10).unwrap();
     let rm = syncstore::rebuild(p.e.store.conn(), sync_kind::CONTACT_REMOVED, &B).unwrap().unwrap();
     syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &rm.encode().unwrap(), None, T0 + 20).unwrap();
     for s in [&p.e.store, &p.n_store] {
-        assert_eq!(rows(s, &B), 0, "the removed contact's");
-        assert_eq!(rows(s, &c), 5, "another contact's stay");
+        assert_eq!(forward_rows(s, &B), 0, "the removed contact's");
+        assert_eq!(forward_rows(s, &c), 5, "another contact's stay");
     }
     // a block, made on N and applied on E
     syncstore::make_op(&mut p.n_store, &p.hk, &on, block(c), T0 + 30).unwrap();
     let bl = syncstore::rebuild(p.n_store.conn(), sync_kind::BLOCK, &c).unwrap().unwrap();
     syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut RepairMemory::default(), on.device, &bl.encode().unwrap(), None, T0 + 40).unwrap();
     for s in [&p.e.store, &p.n_store] {
-        assert_eq!(rows(s, &c), 0, "the blocked contact's");
+        assert_eq!(forward_rows(s, &c), 0, "the blocked contact's");
     }
+}
+
+/// B9 with 7b1f882: a block made here by the command's path (`block_with_op`, the block and its op
+/// in one transaction) deletes the blocked contact's forwarding rows in that transaction too.
+#[test]
+fn a_block_with_its_op_drops_the_forwarding_rows_of_the_contact() {
+    let mut p = linked("ss-fwd-op", 960);
+    let c = [0xC; 32];
+    put_forward_rows(&p.e.store, &B);
+    put_forward_rows(&p.e.store, &c);
+    syncstore::block_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &B, 1, T0 + 10).unwrap();
+    assert!(blocked(&p.e.store, &B));
+    assert_eq!(forward_rows(&p.e.store, &B), 0, "the blocked contact's");
+    assert_eq!(forward_rows(&p.e.store, &c), 5, "another contact's stay");
 }
 
 /// §7.3 row 18: a kind 6 row's `undoes`, and a kind 2 row's 48-byte key, go with the link transfer, so N's stored `Unblock`
