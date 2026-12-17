@@ -5581,6 +5581,102 @@ mod repair_tests {
         o.cleanup();
     }
 
+    fn set_ms(s: &Store, k: &str, v: u64) {
+        s.conn().execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, &v.to_be_bytes()[..]]).unwrap();
+    }
+
+    fn get_ms(s: &Store, k: &str) -> u64 {
+        let v: Vec<u8> = s.conn().query_row("SELECT value FROM settings WHERE key = ?1", [k], |r| r.get(0)).unwrap();
+        u64::from_be_bytes(v.try_into().unwrap())
+    }
+
+    /// Stand-in's review of 6b, point 2: a daily digest time stored under a clock a year fast
+    /// does not stop the daily digest for a year, also across a restart: more than a day plus
+    /// `PREKEY_FUTURE_SKEW` ahead, it is due now. Within that it waits.
+    #[test]
+    fn a_daily_digest_time_from_a_fast_clock_is_due_now() {
+        let mut o = linked("rp-fastday", 78);
+        let own = o.e.account_id;
+        let skew = hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64;
+        both_know_b(&mut o);
+        let now = T0 + DAY;
+        set_ms(&o.store_e, "sync_daily_ms", now + DAY + skew);
+        let mut re = Repair::new(&o.store_e, now);
+        assert!(re.step(&mut o.store_e, &o.e, &mut o.dev_e, now, &mut o.rng).evs.is_empty(), "a day plus the skew ahead: it waits");
+        set_ms(&o.store_e, "sync_daily_ms", T0 + 365 * DAY);
+        let mut re = Repair::new(&o.store_e, now);
+        let s = re.step(&mut o.store_e, &o.e, &mut o.dev_e, now, &mut o.rng);
+        let got = o.deliver_n(&s.evs, now);
+        let mut rn = Repair::new(&o.store_n, T0);
+        assert_eq!(hear(&mut rn, &own, got), 1, "one digest to N");
+        assert_eq!(get_ms(&o.store_e, "sync_daily_ms"), now + DAY, "the next a day from now");
+        o.cleanup();
+    }
+
+    /// Stand-in's review of 6b, point 2: a link that went down under a clock a year fast does
+    /// not keep the lists off a mailbox for a year. The seven days start again when the clock is
+    /// right (the time is past the skew ahead), never sooner: a list reaches a mailbox only after
+    /// seven days without a link as this device's clock counts them.
+    #[test]
+    fn a_link_gone_under_a_fast_clock_lets_the_lists_wait_seven_days_from_now() {
+        let mut o = linked("rp-fastlink", 79);
+        let (own, ed, nd) = (o.e.account_id, o.e.device.device_id, o.n.device.device_id);
+        both_know_b(&mut o);
+        let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
+        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: false }, T0 + 1);
+        re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2, &mut o.rng);
+        commit(&mut o.store_e, &mut re);
+        // a link to N comes up and goes down while E's clock runs a year fast
+        let fast = T0 + 365 * DAY;
+        re.own_node(nd, NODE_N, fast);
+        re.link_up(1, NODE_N, fast);
+        re.link_down(1, fast);
+        // the clock is right again
+        let now = T0 + DAY;
+        re.step(&mut o.store_e, &o.e, &mut o.dev_e, now, &mut o.rng);
+        commit(&mut o.store_e, &mut re);
+        // N's own lists wait: its link to E went down just after
+        rn.own_node(ed, NODE_E, now + 1);
+        rn.link_up(1, NODE_E, now + 1);
+        rn.link_down(1, now + 1);
+        // E's lists wait seven days from now: none goes a moment before
+        let lists_of_e = |o: &mut Own, re: &mut Repair, rn: &mut Repair, t: u64| {
+            let sn = rn.step(&mut o.store_n, &o.n, &mut o.dev_n, t, &mut o.rng);
+            commit(&mut o.store_n, rn);
+            let got = o.deliver_e(&sn.evs, t);
+            assert_eq!(hear(re, &own, got), 1, "N's digest");
+            let se = re.step(&mut o.store_e, &o.e, &mut o.dev_e, t, &mut o.rng);
+            commit(&mut o.store_e, re);
+            assert!(se.link.is_empty());
+            lists(&own, &o.deliver_n(&se.evs, t))
+        };
+        assert_eq!(lists_of_e(&mut o, &mut re, &mut rn, now + 7 * DAY - 1), 0, "within the seven days from now");
+        assert!(lists_of_e(&mut o, &mut re, &mut rn, now + 8 * DAY) > 0, "past seven days from now, through a mailbox");
+        o.cleanup();
+    }
+
+    /// Stand-in's review of 6b, point 2: a shrink time set under a clock a year fast does not
+    /// keep old removals out of `sync_gone` for a year.
+    #[test]
+    fn a_shrink_time_from_a_fast_clock_is_due_now() {
+        let mut o = linked("rp-fastshrink", 80);
+        let ed = o.e.device.device_id;
+        both_know_b(&mut o);
+        let mut re = Repair::new(&o.store_e, T0);
+        re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 365 * DAY, &mut o.rng);
+        commit(&mut o.store_e, &mut re);
+        o.store_e
+            .conn()
+            .execute("INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms) VALUES (?1, ?2, 1, ?3, ?4)", params![sync_kind::CONTACT_REMOVED, &X[..], &ed[..], (T0 + DAY) as i64])
+            .unwrap();
+        re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2 * DAY, &mut o.rng);
+        commit(&mut o.store_e, &mut re);
+        assert!(lww(&o.store_e, sync_kind::CONTACT_REMOVED, &X).is_none(), "the old removal shrank");
+        let gone: i64 = o.store_e.conn().query_row("SELECT count(*) FROM sync_gone", [], |r| r.get(0)).unwrap();
+        assert_eq!(gone, 1);
+        o.cleanup();
+    }
+
     /// A start after more than `BUNDLE_MAX_LIFETIME` offline sends a digest at once.
     #[test]
     fn a_start_after_three_days_offline_sends_a_digest() {
@@ -5589,10 +5685,12 @@ mod repair_tests {
         // a device whose clock is 0 sends no digest
         both_know_b(&mut o);
         let set = |s: &Store, k: &str, v: u64| s.conn().execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, &v.to_be_bytes()[..]]).unwrap();
-        set(&o.store_e, "sync_daily_ms", T0 + 30 * DAY);
+        // the daily digest is not due (a time more than a day ahead would be: point 2)
+        set(&o.store_e, "sync_daily_ms", T0 + 3 * DAY);
         set(&o.store_e, "sync_alive_ms", T0);
         let mut re = Repair::new(&o.store_e, T0 + 2 * DAY);
         assert!(re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2 * DAY, &mut o.rng).evs.is_empty(), "two days: no trigger");
+        set(&o.store_e, "sync_daily_ms", T0 + 5 * DAY);
         set(&o.store_e, "sync_alive_ms", T0);
         let mut re = Repair::new(&o.store_e, T0 + 4 * DAY);
         let s = re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 4 * DAY, &mut o.rng);
