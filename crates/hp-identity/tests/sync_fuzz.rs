@@ -144,10 +144,10 @@ fn run(seed: u64, steps: usize, o: &Opts) -> Vec<String> {
         ds[y].link_down(&ids[x]);
     }
     // all links up, nothing lost
-    for x in 0..3 {
-        for y in 0..3 {
+    for (x, d) in ds.iter_mut().enumerate() {
+        for (y, peer) in ids.iter().enumerate() {
             if x != y {
-                let o = ds[x].link_up(ids[y], now).unwrap();
+                let o = d.link_up(*peer, now).unwrap();
                 post(&mut wire, x, o, &ix);
             }
         }
@@ -155,11 +155,11 @@ fn run(seed: u64, steps: usize, o: &Opts) -> Vec<String> {
     deliver(&mut ds, &mut wire, &mut r, false, now);
     for h in 0..24 * o.days {
         now += H;
-        for x in 0..3 {
-            let o = ds[x].tick(now).unwrap();
+        for (x, d) in ds.iter_mut().enumerate() {
+            let o = d.tick(now).unwrap();
             post(&mut wire, x, o, &ix);
             if h % 24 == 0 {
-                let o = ds[x].trigger(now).unwrap();
+                let o = d.trigger(now).unwrap();
                 post(&mut wire, x, o, &ix);
             }
         }

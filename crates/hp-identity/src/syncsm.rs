@@ -50,6 +50,9 @@ pub struct Op {
     pub val: Val,
 }
 
+/// Each entry's bytes, with the key of its `sync_lww` row (`None` for a `sync_gone` row).
+pub type EntrySources = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
 /// What goes between own devices: an op of kinds 1 to 20, or the bytes of a `SyncDigest` or
 /// `SyncList` `SyncOp`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,24 +183,24 @@ impl SyncDevice {
             }
         }
         // a removal guards its key; one held only as sync_gone is sent back (Q-S2, Q-S3, Q-S8)
-        if let (Some(rid), hit) = self.removal_id(kind, &op.key) {
-            if rid > op.id {
-                self.ev(now, format!("op kind {kind} dropped: removed by a newer op"));
-                if let (Some((rk, gid)), Some(s), Some(ok)) = (hit, session, owner_key(kind, &op.key)) {
-                    if self.mem.send_back_once(s, rk, ok) {
-                        out.push((s, Item::Op(Op { kind: rk, key: ok.to_vec(), id: gid, val: Val::Opaque(Vec::new()) })));
-                        self.ev(now, format!("sync_gone hit: removal (kind {rk}) sent back under its stored id"));
-                    }
-                }
-                return out;
+        if let (Some(rid), hit) = self.removal_id(kind, &op.key)
+            && rid > op.id
+        {
+            self.ev(now, format!("op kind {kind} dropped: removed by a newer op"));
+            if let (Some((rk, gid)), Some(s), Some(ok)) = (hit, session, owner_key(kind, &op.key))
+                && self.mem.send_back_once(s, rk, ok)
+            {
+                out.push((s, Item::Op(Op { kind: rk, key: ok.to_vec(), id: gid, val: Val::Opaque(Vec::new()) })));
+                self.ev(now, format!("sync_gone hit: removal (kind {rk}) sent back under its stored id"));
             }
+            return out;
         }
         // what an op needs: no row if it is missing
-        if let (Some(head), Some(ok)) = (needs(kind), owner_key(kind, &op.key)) {
-            if !self.lww.contains_key(&(head, ok.to_vec())) {
-                self.ev(now, format!("op kind {kind} dropped: no contact or invite (no row)"));
-                return out;
-            }
+        if let (Some(head), Some(ok)) = (needs(kind), owner_key(kind, &op.key))
+            && !self.lww.contains_key(&(head, ok.to_vec()))
+        {
+            self.ev(now, format!("op kind {kind} dropped: no contact or invite (no row)"));
+            return out;
         }
         if kind == sync_kind::AKS_UPDATE {
             self.apply_aks(op, now);
@@ -279,8 +282,8 @@ impl SyncDevice {
     // ------------------------------------------------------------------- entries and digests
 
     /// One kind's entries in order, each with its key (`None` for a `sync_gone` row).
-    pub fn entries(&self, kind: u8) -> Result<(Vec<ListEntry>, BTreeMap<Vec<u8>, Option<Vec<u8>>>)> {
-        let mut src: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+    pub fn entries(&self, kind: u8) -> Result<(Vec<ListEntry>, EntrySources)> {
+        let mut src = EntrySources::new();
         let mut list = Vec::new();
         for ((k, key), r) in self.lww.range((kind, Vec::new())..) {
             if *k != kind {

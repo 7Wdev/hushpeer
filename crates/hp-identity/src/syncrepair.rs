@@ -449,6 +449,9 @@ struct Round {
     backs: BTreeSet<(u8, Vec<u8>)>,
 }
 
+/// `(own digest, peer digest)` of one kind.
+type DigestPair = ([u8; SYNC_DIGEST_LEN], [u8; SYNC_DIGEST_LEN]);
+
 /// What a device keeps in memory, per own peer device, for the repair (§4.4), beside the pace:
 /// the stop (Q-S4), the digest due at the end of the hour, the round's once-marks (Q-S8, Q-S11,
 /// Q-S16) and the list pages received so far. It starts empty at every start; a revoked device is
@@ -457,7 +460,7 @@ struct Round {
 pub struct RepairMemory {
     pace: RepairPace,
     /// `(peer, kind)` → `(own digest, peer digest)` when a list of that kind last went to it.
-    stop: BTreeMap<([u8; DEVICE_ID_LEN], u8), ([u8; SYNC_DIGEST_LEN], [u8; SYNC_DIGEST_LEN])>,
+    stop: BTreeMap<([u8; DEVICE_ID_LEN], u8), DigestPair>,
     /// A digest held back by the pace, or due after a cut, goes at this time.
     due: BTreeMap<[u8; DEVICE_ID_LEN], u64>,
     rounds: BTreeMap<[u8; DEVICE_ID_LEN], Round>,
@@ -481,11 +484,11 @@ impl RepairMemory {
     /// sent, a round starts (the once-marks clear) and `true` comes back. Otherwise the trigger is
     /// not lost: one digest is due when the hour ends, and no round starts.
     pub fn start_digest(&mut self, peer: [u8; DEVICE_ID_LEN], now_ms: u64) -> bool {
-        if let Some(&last) = self.pace.digest.get(&peer) {
-            if now_ms < last.saturating_add(gap_ms()) {
-                self.due.insert(peer, last.saturating_add(gap_ms()));
-                return false;
-            }
+        if let Some(&last) = self.pace.digest.get(&peer)
+            && now_ms < last.saturating_add(gap_ms())
+        {
+            self.due.insert(peer, last.saturating_add(gap_ms()));
+            return false;
         }
         self.pace.digest.insert(peer, now_ms);
         self.rounds.insert(peer, Round::default());
