@@ -5245,6 +5245,236 @@ mod publish_tests {
     }
 }
 
+/// Step 6a crash points (orch, before 6a goes to main): a stop between the commit that stores a
+/// new own manifest with its `manifest_publish_pending` mark and the commit of its sends publishes
+/// it at the next start, exactly once. In process, through the engine's own iterations and
+/// commits, with no links and no internet node: a "kill" drops the engine with what it held only
+/// in memory; `CrashAt::MainCommit(1)` stops it dead right after its first main commit, before any
+/// bundle is built (so nothing is minted). The outbox rows and the publish mark are written in one
+/// transaction (`commit_and_release`), so the only stop after the rows is one after the mark too.
+#[cfg(all(test, feature = "crash-points"))]
+mod publish_crash_tests {
+    use super::own_fixture::{b_known, linked, Own, B, BD, T0};
+    use super::{Config, CrashAt, Engine, Platform};
+    use crate::power::{Clock, SimulatedPower};
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_identity::keys::DeviceKeys;
+    use hp_identity::manifest::build_manifest;
+    use hp_identity::prekey::create_spk;
+    use hp_identity::{account, Account};
+    use hp_platform::{KeyVault, NoAuth};
+    use hp_session::{Device, Event as SEv, Known};
+    use hp_store::Store;
+    use hp_wire::session::{ctype, ContentObject};
+    use std::path::Path;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    /// A start of E's engine on its stored state at `now` (as `Engine::run` opens it, without
+    /// links: `after_account` starts the network and is left out).
+    fn start(dir: &Path, vault: Box<dyn KeyVault + Send>, now: u64, seed: u64) -> (Engine, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, _) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        cfg.crash = Some(CrashAt::MainCommit(1));
+        let plat = Platform {
+            vault,
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(TestRng::seeded(seed)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        // contact B has no stored manifest in the fixture: its device as E knows it
+        e.live.as_mut().unwrap().dev.known.push(b_known());
+        (e, rt)
+    }
+
+    /// A kill: the engine goes with what it held only in memory. Returns the vault (the device
+    /// keystore outlives the process).
+    fn kill(e: Engine) -> Box<dyn KeyVault + Send> {
+        let Engine { plat, .. } = e;
+        plat.vault
+    }
+
+    fn pending(s: &Store) -> Option<i64> {
+        s.conn().query_row("SELECT version FROM manifest_publish_pending WHERE id = 1", [], |r| r.get(0)).ok()
+    }
+
+    type Row = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+    fn outbox(s: &Store) -> Vec<Row> {
+        let mut st = s.conn().prepare("SELECT envelope, to_account, to_device FROM outbox ORDER BY out_id").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().flatten().collect()
+    }
+
+    /// The MANIFEST and PREKEY objects that reached each recipient: `b` (contact B's device) as
+    /// messages of its conversation with E, `n` (own device N) as own-conversation control
+    /// objects. A chunk row names the reader account only (`out_rows`: one row per account).
+    #[derive(Default)]
+    struct Got {
+        b: Vec<(u8, Vec<u8>)>,
+        n: Vec<(u8, Vec<u8>)>,
+        to_r: usize,
+    }
+
+    fn deliver(rows: &[Row], (own, n_id, r_id): ([u8; 32], [u8; 16], [u8; 16]), b: &mut Device, n: &mut Device, rng: &mut TestRng, now: u64) -> Got {
+        let mut g = Got::default();
+        for (i, (env, acc, dev)) in rows.iter().enumerate() {
+            let tag = i as u64 + 1;
+            let (acc, dev) = (acc.as_deref(), dev.as_deref());
+            if acc == Some(&own[..]) && dev == Some(&r_id[..]) {
+                g.to_r += 1;
+            }
+            if acc == Some(&B[..]) && dev.is_none_or(|d| d == BD) {
+                for ev in b.deliver(tag, env, now, rng) {
+                    if let SEv::Msg { content, .. } = ev
+                        && let Ok(o) = ContentObject::decode(&content)
+                        && matches!(o.ctype, ctype::MANIFEST | ctype::PREKEY)
+                    {
+                        g.b.push((o.ctype, o.payload.clone()));
+                    }
+                }
+            }
+            if acc == Some(&own[..]) && dev.is_none_or(|d| d == n_id) {
+                for ev in n.deliver(tag, env, now, rng) {
+                    if let SEv::Control { account, ctype: ct, payload, .. } = ev
+                        && account == own
+                        && matches!(ct, ctype::MANIFEST | ctype::PREKEY)
+                    {
+                        g.n.push((ct, payload.0.to_vec()));
+                    }
+                }
+            }
+        }
+        g
+    }
+
+    /// One MANIFEST (version `v`, without R) and one PREKEY per device it lists (E's and N's).
+    fn one_publish(got: &[(u8, Vec<u8>)], v: u64, e_id: [u8; 16], n_id: [u8; 16], r_id: [u8; 16], who: &str) {
+        let manifests: Vec<_> = got.iter().filter(|(c, _)| *c == ctype::MANIFEST).collect();
+        assert_eq!(manifests.len(), 1, "{who}: one MANIFEST");
+        let m = hp_wire::manifest::Manifest::decode(&manifests[0].1).unwrap();
+        assert_eq!(m.version, v, "{who}: the revoking manifest");
+        assert!(!m.devices.iter().any(|d| d.device_id == r_id));
+        let mut recs: Vec<[u8; 16]> = got.iter().filter(|(c, _)| *c == ctype::PREKEY).map(|(_, p)| hp_wire::PrekeyRecord::decode(p).unwrap().device_id).collect();
+        recs.sort();
+        let mut want = vec![e_id, n_id];
+        want.sort();
+        assert_eq!(recs, want, "{who}: the prekey record of each listed device, once");
+    }
+
+    #[test]
+    fn a_crash_between_the_revocation_commit_and_its_sends_publishes_at_the_next_start_exactly_once() {
+        let o = linked("pub-crash", 65);
+        let Own { dirs, mut vault_e, mut store_e, e, mut dev_e, mut store_n, n, mut dev_n, mut rng, .. } = o;
+        let own = e.account_id;
+        let (e_id, n_id) = (e.device.device_id, n.device.device_id);
+        // a third own device R, which E revokes (as in `revoke_tests`)
+        let keys = e.aik(&store_e, &mut vault_e, &mut NoAuth).unwrap();
+        let rk = DeviceKeys::generate(&mut TestRng::seeded(165), &[]);
+        let r_id = rk.device_id;
+        let (r_rec, _) = create_spk(&rk.dsk, r_id, 1, T0 / 1000, &mut rng).unwrap();
+        let r_entry = Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: rk, display_name: String::new() }.device_entry(3);
+        let (cur, _) = account::load_manifest(&store_e, &own).unwrap().unwrap();
+        let mut devs = cur.devices.clone();
+        devs.push(r_entry);
+        let m3 = build_manifest(&keys.aik, devs, vec![], cur.version, 1, &mut rng).unwrap();
+        account::accept_manifest(&mut store_e, &m3, Some(&own), T0).unwrap();
+        account::accept_manifest(&mut store_n, &m3, Some(&own), T0).unwrap();
+        account::accept_prekey(&mut store_e, &own, &r_rec, T0).unwrap();
+        // B's device, knowing E's, with a session from E (the fixture's setup to B was never
+        // delivered)
+        let (spk_id, spk_pub) = dev_e.spk_public();
+        let mut dev_b = Device::new(B, BD, XWingSecretKey::from_seed(SecretBytes::from_array([4; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([5; 32])));
+        dev_b.known = vec![Known { account: own, device_id: e_id, dik_pub: dev_e.dik_public(), spk_id, spk_pub }];
+        dev_e.forget_device(&B, &BD);
+        dev_e.known.push(b_known());
+        let setup = dev_e.setup(&b_known(), None, T0, &mut rng).unwrap();
+        for ev in &setup {
+            if let SEv::Emit { envelope, .. } = ev {
+                dev_b.deliver(1_000, envelope, T0, &mut rng);
+            }
+        }
+        // E's sessions as a running engine keeps them (`engine_state`)
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+        let mut vault: Box<dyn KeyVault + Send> = Box::new(vault_e);
+        let v;
+
+        // start 1: the revocation's one transaction stores the manifest and its mark, the sends
+        // are queued; killed before the iteration's commit
+        let now1 = T0 + 60_000;
+        let (mut eng, rt) = start(&dirs[0], vault, now1, 1);
+        {
+            let live = eng.live.as_mut().unwrap();
+            live.revoke_device(&keys, &r_id, now1, &mut TestRng::seeded(2)).unwrap();
+            v = account::load_manifest(&live.store, &own).unwrap().unwrap().0.version;
+            assert!(!live.out.is_empty() && live.queued_manifest == Some(v), "the publish is queued");
+            assert_eq!(pending(&live.store), Some(v as i64), "the mark is committed with the manifest");
+            assert!(outbox(&live.store).is_empty(), "no send is committed");
+        }
+        vault = kill(eng);
+        drop(rt);
+
+        // start 2: the first tick publishes it; the commit writes its rows and clears the mark,
+        // then the engine dies right after that commit
+        let now2 = T0 + 120_000;
+        let (mut eng, rt) = start(&dirs[0], vault, now2, 3);
+        eng.tick(now2);
+        {
+            let live = eng.live.as_ref().unwrap();
+            assert_eq!(live.queued_manifest, Some(v), "published at the first tick after start");
+            assert_eq!(pending(&live.store), Some(v as i64), "the mark stays until the rows' commit");
+            assert!(outbox(&live.store).is_empty());
+        }
+        eng.commit_and_release();
+        assert!(eng.crashed, "stopped right after the commit");
+        let rows = {
+            let live = eng.live.as_ref().unwrap();
+            assert_eq!(pending(&live.store), None, "the commit that writes the rows clears the mark");
+            outbox(&live.store)
+        };
+        vault = kill(eng);
+        drop(rt);
+        let got = deliver(&rows, (own, n_id, r_id), &mut dev_b, &mut dev_n, &mut rng, now2);
+        one_publish(&got.b, v, e_id, n_id, r_id, "contact B");
+        one_publish(&got.n, v, e_id, n_id, r_id, "own device N");
+        assert_eq!(got.to_r, 0, "the revoked device gets nothing");
+
+        // start 3, after a crash right after the commit of rows and mark (one transaction):
+        // nothing more is published
+        let now3 = T0 + 180_000;
+        let (mut eng, rt) = start(&dirs[0], vault, now3, 4);
+        eng.tick(now3);
+        assert_eq!(eng.live.as_ref().unwrap().queued_manifest, None, "nothing to publish");
+        eng.commit_and_release();
+        let after = outbox(&eng.live.as_ref().unwrap().store);
+        assert_eq!(after.len(), rows.len(), "no new rows");
+        assert_eq!(after, rows);
+        let _ = kill(eng);
+        drop(rt);
+        drop((store_n, dev_n));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// M5a §3.2 in the engine (step 6a): a revocation marks the new manifest and the new address key
 /// set as not yet sent, both go to the contacts and the remaining own devices by those marks, and
 /// the revoked device gets nothing.
