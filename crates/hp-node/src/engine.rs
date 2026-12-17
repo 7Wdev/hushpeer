@@ -354,6 +354,10 @@ struct Live {
     deliver_link: Option<u64>,
     /// Postage threads (all cores; the old-phone model's in tests), for requests.
     mint_threads: usize,
+    /// M5a §4.4 (step 6b): the lost-op repair between own devices.
+    repair: crate::repair::Repair,
+    /// When the repair last ran from the tick (once a second).
+    last_repair_ms: u64,
 }
 
 /// M4 §15.15: an own bundle sent without postage on a bound link is stamped (and then routed as
@@ -733,6 +737,7 @@ impl Engine {
         let read_receipts = setting_bool(&store, "read_receipts", true);
         let link_previews = setting_bool(&store, "link_previews", true);
         let relay_hint = load_relay_hint(&store);
+        let repair = crate::repair::Repair::new(&store, now);
         self.live = Some(Live {
             store,
             account,
@@ -807,6 +812,8 @@ impl Engine {
             stats_flow: 0,
             level: None,
             last_policy_ms: 0,
+            repair,
+            last_repair_ms: 0,
         });
         self.refresh_contacts();
         self.refresh_extra_tags();
@@ -863,11 +870,22 @@ impl Engine {
     fn after_account(&mut self) {
         // M4 §6.6: the backup's keys, derived once from the root seed (needs authentication on a
         // real device)
+        // M5a §4.4: an account made before `sync_hash_key` was kept gets it here, from the same seed
         if let Some(live) = self.live.as_mut()
-            && live.recovery.is_none()
+            && (live.recovery.is_none() || !live.repair.has_key())
         {
             match live.account.root_seed(&live.store, &mut *self.plat.vault, &mut *self.plat.auth) {
-                Ok(seed) => live.recovery = Some(hp_identity::backup::RecoveryKeys::derive(&seed)),
+                Ok(seed) => {
+                    if live.recovery.is_none() {
+                        live.recovery = Some(hp_identity::backup::RecoveryKeys::derive(&seed));
+                    }
+                    if !live.repair.has_key() {
+                        match hp_identity::syncstore::ensure_hash_key(&mut live.store, &mut *self.plat.rng, &seed) {
+                            Ok(k) => live.repair.set_key(k),
+                            Err(e) => trace(format_args!("sync hash key: {e:?}")),
+                        }
+                    }
+                }
                 Err(e) => trace(format_args!("backup keys: {e:?}")),
             }
         }
@@ -1138,6 +1156,13 @@ impl Engine {
                 }
                 // M4 §15.27 lever (d): a direct link to a contact device; its endpoint is kept
                 // (P3: contacts only, 3 per device, 24 h; never traced)
+                // M5a §4.4: an own device's node, for the repair's link trigger (not traced)
+                if let hp_net::node::NetEvent::ContactEndpoint(c) = &e
+                    && let Some(live) = self.live.as_mut()
+                    && c.account == live.account.account_id
+                {
+                    live.repair.own_node(c.device_id, c.node_key, now);
+                }
                 if let hp_net::node::NetEvent::ContactEndpoint(c) = &e
                     && let Some(live) = self.live.as_mut()
                 {
@@ -1271,6 +1296,8 @@ impl Engine {
                     live.handle_router(outs, now, &mut *self.plat.rng);
                 }
                 live.rebind_to(id, now, &mut *self.plat.rng);
+                // M5a §4.4: a link to an own device is the repair's trigger
+                live.repair.link_up(id, peer, now);
                 let _ = self.ev.send(Event::LinkStateChanged { lan_links: self.lan_links.len() as u32 });
             }
             LinkEvent::Down { id, .. } => {
@@ -1280,6 +1307,7 @@ impl Engine {
                 live.pace.remove(&id);
                 live.link_bind.remove(&id);
                 live.link_node.remove(&id);
+                live.repair.link_down(id, now);
                 let lost = live.bound.remove(&id);
                 if lost.is_some() {
                     live.share_bound();
@@ -1485,6 +1513,15 @@ impl Engine {
             live.typing_rx.remove(&p);
             let _ = self.ev.send(Event::Typing { conv: ConvId(conv_of(&p)), on: false });
         }
+        // M5a §4.4: the repair's triggers, waiting ops and digests, once a second
+        if now / 1000 != live.last_repair_ms / 1000 {
+            live.last_repair_ms = now;
+            if live.repair_step(now, &mut *self.plat.rng, &self.ev) {
+                self.refresh_contacts();
+                self.refresh_extra_tags();
+            }
+        }
+        let Some(live) = self.live.as_mut() else { return };
         // the driver tick of M1 D10 (purges, held-back checkpoint), once per second
         if now / 1000 != live.last_policy_ms / 1000 {
             live.dev.tick(now);
@@ -1565,6 +1602,10 @@ impl Engine {
                         {
                             live.restoring = k.lookback_tags(now);
                             live.restore_until_ms = now + RESTORE_SEARCH_MS;
+                        }
+                        // M5a §4.4: a restore sends a digest to every own device
+                        if let Some(live) = self.live.as_mut() {
+                            live.repair.restored();
                         }
                     }
                     Err(e) => err(&self.ev, Some(id), ErrorKind::Storage, &e),
@@ -1683,6 +1724,8 @@ impl Engine {
                 live.dev.block(peer);
                 live.backup_dirty = true;
                 live.contacts.remove(&peer);
+                // M5a §4.2: the own other devices block it too
+                live.repair.made(&mut live.store, &live.account, hp_wire::sync::SyncBody::Block { account_id: peer, blocked_ms: now, source: BLOCK_SOURCE_CONTACT }, now);
                 keys_changed = live.rotate_keys(now, rng);
                 let _ = self.ev.send(Event::Blocked { conv, blocked: true });
             }
@@ -1720,6 +1763,10 @@ impl Engine {
                 // the keys were rotated: talking again needs a new invite (HLD §5.6)
                 live.dev.blocked.remove(&peer);
                 live.backup_dirty = true;
+                // M5a §4.3: the Unblock names the Block stored here; with none, none goes
+                if let Ok(Some(body)) = hp_identity::syncstore::unblock_body(live.store.conn(), &peer) {
+                    live.repair.made(&mut live.store, &live.account, body, now);
+                }
                 let _ = self.ev.send(Event::Blocked { conv, blocked: false });
             }
             Command::SendText { conv, text, reply_to, preview } => {
@@ -1958,6 +2005,7 @@ impl Engine {
         let carried = std::mem::take(&mut live.carried);
         let (sent_spk, sent_aks) = (live.queued_spk.take(), live.queued_aks.take());
         let sent_manifest = live.queued_manifest.take();
+        let sync_sent = live.repair.take_sent();
         let mut fx: Vec<Effect> = std::mem::take(&mut live.extra_fx);
         let own = live.account.account_id;
         let rr = live.read_receipts;
@@ -2016,10 +2064,13 @@ impl Engine {
             account::clear_unsent(tx, sent_spk, sent_aks)?;
             // so is the publish of a new own manifest
             account::clear_published(tx, sent_manifest)?;
+            // and the waiting sync ops that left (M5a §4.4)
+            crate::repair::Repair::clear(tx, &sync_sent)?;
             let _ = own;
             Ok(())
         });
         live.dirty = false;
+        live.repair.committed();
         if let Err(e) = r {
             err(&self.ev, None, ErrorKind::Storage, &format!("commit: {e:?}"));
             return;
@@ -2106,6 +2157,8 @@ impl Engine {
         for op in ops {
             refresh |= live.identity_op(op, now, &mut *self.plat.rng, &self.ev);
         }
+        // M5a §4.4: the own devices' `SYNC`s heard, the waiting ops, the digests
+        refresh |= live.repair_step(now, &mut *self.plat.rng, &self.ev);
         if refresh {
             self.refresh_contacts();
             self.refresh_extra_tags();
@@ -2659,6 +2712,12 @@ fn run_publish(store: &mut Store, account: &Account) -> Option<Publish> {
 /// Sync and mailbox objects are not taken here.
 fn own_direct_op(own: &[u8; 32], account: &[u8; 32], device: [u8; 16], ct: u8, payload: hp_session::ControlPayload) -> Option<IdOp> {
     (account == own && matches!(ct, ctype::MANIFEST | ctype::PREKEY)).then(|| IdOp::Control(*own, ct, payload.0, Some(device)))
+}
+
+/// M5a §4.1, §4.4: a `SYNC` the repair hears: from an own other device only. The session layer
+/// already drops one from anyone else; this is the engine's own check.
+fn own_sync(own: &[u8; 32], account: &[u8; 32], device: [u8; 16], payload: &hp_session::ControlPayload) -> Option<([u8; 16], Vec<u8>)> {
+    (account == own).then(|| (device, payload.0.to_vec()))
 }
 
 /// Whether a prekey record may be applied as `peer`'s: a contact's always (its stored manifest
@@ -3328,8 +3387,16 @@ impl Live {
                 SEv::InviteBundle { sealed } => self.identity.push(IdOp::Bundle(sealed)),
                 SEv::PeerAck { account, .. } => self.identity.push(IdOp::PeerAck(account)),
                 SEv::Control { account, device, ctype: ct, payload, .. } => {
-                    // the own manifest from an own other device (step 6a); the sync and mailbox
-                    // types are 6b's and 6d's
+                    // M5a §4.1, §4.4: a `SYNC` from an own other device goes to the repair (applied
+                    // after the commit); from anyone else it is dropped
+                    if ct == ctype::SYNC {
+                        if let Some((d, p)) = own_sync(&own, &account, device, &payload) {
+                            self.repair.heard(d, p);
+                        }
+                        continue;
+                    }
+                    // the own manifest from an own other device (step 6a); the mailbox types are
+                    // 6d's
                     if let Some(op) = own_direct_op(&own, &account, device, ct, payload) {
                         self.identity.push(op);
                     }
@@ -3349,6 +3416,55 @@ impl Live {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// M5a §4.4: the repair's work (`Repair::step`): its `SYNC`s become outbox rows, and what an
+    /// own device's op changed here reaches the session layer and the app. `true` when the
+    /// contacts changed.
+    fn repair_step(&mut self, now: u64, rng: &mut dyn CryptoRng, ev: &mpsc::UnboundedSender<Event>) -> bool {
+        let step = self.repair.step(&mut self.store, &self.account, &mut self.dev, now, rng);
+        let own = self.account.account_id;
+        if !step.evs.is_empty() {
+            self.emit_rows(&own, step.evs, now);
+        }
+        let mut refresh = false;
+        for f in step.effects {
+            refresh |= self.sync_effect(f, ev);
+        }
+        refresh
+    }
+
+    /// What an own device's op changed in the tables, in memory (as the matching command does
+    /// here, but without rotating keys: the device that made the op rotates them, and the new set
+    /// comes by its own op).
+    fn sync_effect(&mut self, f: hp_identity::syncstore::Effect, ev: &mpsc::UnboundedSender<Event>) -> bool {
+        use hp_identity::syncstore::Effect as S;
+        match f {
+            S::Blocked(acc) => {
+                self.dev.block(acc);
+                self.contacts.remove(&acc);
+                self.backup_dirty = true;
+                let _ = ev.send(Event::Blocked { conv: ConvId(conv_of(&acc)), blocked: true });
+                true
+            }
+            S::Unblocked(acc) => {
+                self.dev.blocked.remove(&acc);
+                self.backup_dirty = true;
+                let _ = ev.send(Event::Blocked { conv: ConvId(conv_of(&acc)), blocked: false });
+                false
+            }
+            S::ContactRemoved(acc) => {
+                forget_account(&mut self.dev, &acc);
+                self.contacts.remove(&acc);
+                self.backup_dirty = true;
+                true
+            }
+            S::ContactChanged(_) => {
+                self.backup_dirty = true;
+                true
+            }
+            S::Other => false,
         }
     }
 
@@ -3441,6 +3557,7 @@ impl Live {
         let queued = queued_bundles(&self.store, &own);
         let r = account::revoke_device(&mut self.store, &self.account, keys, device, now, rng)?;
         self.dev.forget_device(&own, device);
+        self.repair.forget(device);
         drop_queued(&mut self.out, &own, &[*device]);
         let ids: Vec<[u8; 16]> = queued.iter().filter(|(d, _)| d == device).map(|(_, b)| *b).collect();
         if !ids.is_empty() {
@@ -3747,6 +3864,12 @@ impl Live {
                             if let Ok((decision, _)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
                                 forget_removed(&mut self.dev, &peer, &decision);
                                 if let ManifestDecision::Store { removed } = &decision {
+                                    // M5a §4.4: a revoked own device is forgotten by the repair
+                                    if peer == self.account.account_id {
+                                        for d in removed {
+                                            self.repair.forget(d);
+                                        }
+                                    }
                                     // rows an identity op earlier in this batch queued for them,
                                     // not yet in the outbox (Stand-in, issue #1, upkeep point 6)
                                     drop_queued(&mut self.out, &peer, removed);
@@ -5111,6 +5234,21 @@ mod own_fixture {
             out
         }
 
+        /// Delivers to E every envelope of `evs` addressed to E or to every reader.
+        pub fn deliver_e(&mut self, evs: &[SEv], now: u64) -> Vec<SEv> {
+            let (own, ed) = (self.e.account_id, self.e.device.device_id);
+            let mut out = Vec::new();
+            for e in evs {
+                if let SEv::Emit { envelope, to } = e
+                    && to.is_none_or(|t| t.account == own && t.device == ed)
+                {
+                    self.tag += 1;
+                    out.extend(self.dev_e.deliver(self.tag, envelope, now, &mut self.rng));
+                }
+            }
+            out
+        }
+
         pub fn cleanup(self) {
             let dirs = self.dirs.clone();
             drop(self);
@@ -5123,6 +5261,243 @@ mod own_fixture {
     /// The (account, device) of each envelope of `evs` sent to one device.
     pub(super) fn targets(evs: &[SEv]) -> Vec<([u8; 32], [u8; 16])> {
         evs.iter().filter_map(|e| if let SEv::Emit { to: Some(t), .. } = e { Some((t.account, t.device)) } else { None }).collect()
+    }
+}
+
+/// M5a §4.4 (step 6b): the repair as the engine runs it, between two own devices with real
+/// sessions: ops lost on the way are repaired once a link comes up, a waiting `Unblock` is rebuilt
+/// naming the `Block` it undid, and a contact's `SYNC` is never heard.
+#[cfg(test)]
+mod repair_tests {
+    use super::own_fixture::{linked, Own, B, BD, T0};
+    use super::own_sync;
+    use crate::repair::Repair;
+    use hp_identity::account;
+    use hp_identity::syncstore;
+    use hp_session::{ControlPayload, Event as SEv};
+    use hp_store::sql::{params, OptionalExtension};
+    use hp_store::Store;
+    use hp_wire::devrecord::UserText;
+    use hp_wire::session::ctype;
+    use hp_wire::sync::{sync_kind, OpId, SyncBody, SyncOp};
+
+    const X: [u8; 32] = [0x58; 32];
+    const NODE_E: [u8; 32] = [0x45; 32];
+    const NODE_N: [u8; 32] = [0x4E; 32];
+
+    /// The commit that writes a step's rows deletes the waiting rows that left.
+    fn commit(store: &mut Store, r: &mut Repair) {
+        let sent = r.take_sent();
+        store.transaction(|tx, _| Ok(Repair::clear(tx, &sent)?)).unwrap();
+        r.committed();
+    }
+
+    /// What `Live::session_events` passes to the repair.
+    fn hear(r: &mut Repair, own: &[u8; 32], evs: Vec<SEv>) -> usize {
+        let mut n = 0;
+        for e in evs {
+            if let SEv::Control { account, device, ctype: ct, payload, .. } = e
+                && ct == ctype::SYNC
+                && let Some((d, p)) = own_sync(own, &account, device, &payload)
+            {
+                r.heard(d, p);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Steps both devices, delivering what each sends, until neither sends; the number of
+    /// `SYNC`s that arrived.
+    fn run(o: &mut Own, re: &mut Repair, rn: &mut Repair, t: u64) -> usize {
+        let own = o.e.account_id;
+        let mut heard = 0;
+        for _ in 0..50 {
+            let se = re.step(&mut o.store_e, &o.e, &mut o.dev_e, t, &mut o.rng);
+            commit(&mut o.store_e, re);
+            let got = o.deliver_n(&se.evs, t);
+            heard += hear(rn, &own, got);
+            let sn = rn.step(&mut o.store_n, &o.n, &mut o.dev_n, t, &mut o.rng);
+            commit(&mut o.store_n, rn);
+            let got = o.deliver_e(&sn.evs, t);
+            heard += hear(re, &own, got);
+            if se.evs.is_empty() && sn.evs.is_empty() {
+                return heard;
+            }
+        }
+        panic!("the rounds end");
+    }
+
+    /// B is a contact on both devices, added by E's op 1.
+    fn both_know_b(o: &mut Own) {
+        let ed = o.e.device.device_id;
+        o.store_n.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'B', 'b', 0)", params![&B[..]]).unwrap();
+        for s in [&o.store_e, &o.store_n] {
+            s.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET counter = max(counter, 1)", []).unwrap();
+            s.conn().execute("INSERT OR REPLACE INTO sync_lww (kind, key, counter, device_id) VALUES (?1, ?2, 1, ?3)", params![sync_kind::CONTACT_ADDED, &B[..], &ed[..]]).unwrap();
+        }
+    }
+
+    fn nickname(s: &Store) -> Option<String> {
+        s.conn().query_row("SELECT nickname FROM contact WHERE account_id = ?1", [&B[..]], |r| r.get(0)).optional().unwrap().flatten()
+    }
+
+    fn digest(s: &Store, own: &[u8; 32]) -> hp_wire::sync::SyncDigest {
+        let hk = syncstore::hash_key(s).unwrap().unwrap();
+        syncstore::digest(s, &hk, own).unwrap()
+    }
+
+    fn lww(s: &Store, kind: u8, key: &[u8]) -> Option<(OpId, Option<Vec<u8>>)> {
+        s.conn()
+            .query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = ?1 AND key = ?2", params![kind, key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)))
+            .optional()
+            .unwrap()
+            .map(|(c, d, u)| (OpId { counter: c as u64, device_id: d.try_into().unwrap() }, u))
+    }
+
+    fn pending(s: &Store, to: &[u8; 16]) -> usize {
+        syncstore::pending_count(s.conn(), to).unwrap()
+    }
+
+    #[test]
+    fn a_lost_contact_update_and_a_lost_block_converge_once_a_link_comes_up() {
+        let mut o = linked("rp-lost", 71);
+        let (own, ed, nd) = (o.e.account_id, o.e.device.device_id, o.n.device.device_id);
+        both_know_b(&mut o);
+        let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
+        assert!(re.has_key() && rn.has_key(), "linking gave N the hash key");
+        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: true }, T0 + 1);
+        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 1 }, T0 + 2);
+        assert_eq!((nickname(&o.store_e).as_deref(), account::blocked(&o.store_e, &X).unwrap()), (Some("Bee"), true));
+        assert_eq!(pending(&o.store_e, &nd), 2);
+        // both leave E with the next step, and are lost on the way
+        let s = re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 3, &mut o.rng);
+        assert!(!s.evs.is_empty());
+        commit(&mut o.store_e, &mut re);
+        assert_eq!(pending(&o.store_e, &nd), 0, "the commit of their rows deletes the waiting rows");
+        assert_ne!(digest(&o.store_e, &own), digest(&o.store_n, &own));
+        // no trigger yet: nothing goes
+        assert_eq!(run(&mut o, &mut re, &mut rn, T0 + 4), 0);
+        assert_eq!((nickname(&o.store_n), account::blocked(&o.store_n, &X).unwrap()), (None, false));
+        // a link between the two comes up (each learns the other's node, then the link)
+        re.link_up(1, NODE_N, T0 + 10);
+        re.own_node(nd, NODE_N, T0 + 10);
+        rn.own_node(ed, NODE_E, T0 + 10);
+        rn.link_up(1, NODE_E, T0 + 10);
+        assert_eq!((re.wanted(), rn.wanted()), (vec![nd], vec![ed]));
+        assert!(run(&mut o, &mut re, &mut rn, T0 + 10) > 0);
+        assert_eq!(nickname(&o.store_n).as_deref(), Some("Bee"));
+        assert!(account::blocked(&o.store_n, &X).unwrap());
+        assert_eq!(digest(&o.store_e, &own), digest(&o.store_n, &own), "the two devices hold the same");
+        assert_eq!(lww(&o.store_n, sync_kind::BLOCK, &X), lww(&o.store_e, sync_kind::BLOCK, &X), "the Block kept its id");
+        // a second link to the same device is no new trigger
+        re.link_up(2, NODE_N, T0 + 20);
+        assert!(re.wanted().is_empty());
+        assert_eq!(run(&mut o, &mut re, &mut rn, T0 + 20), 0);
+        o.cleanup();
+    }
+
+    #[test]
+    fn a_waiting_unblock_is_rebuilt_naming_the_block_it_undid() {
+        let mut o = linked("rp-unblock", 72);
+        let own = o.e.account_id;
+        let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
+        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 1 }, T0 + 1);
+        let (b1, _) = lww(&o.store_e, sync_kind::BLOCK, &X).unwrap();
+        let body = syncstore::unblock_body(o.store_e.conn(), &X).unwrap().unwrap();
+        re.made(&mut o.store_e, &o.e, body, T0 + 2);
+        let (u1, undoes) = lww(&o.store_e, sync_kind::UNBLOCK, &X).unwrap();
+        assert_eq!(undoes.as_deref(), Some(&[&b1.counter.to_be_bytes()[..], &b1.device_id[..]].concat()[..]));
+        assert!(!account::blocked(&o.store_e, &X).unwrap());
+        // N blocks X again, and its op reaches E before E's waiting ops leave
+        o.store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET counter = excluded.counter", [u1.counter as i64]).unwrap();
+        rn.made(&mut o.store_n, &o.n, SyncBody::Block { account_id: X, blocked_ms: T0 + 3, source: 1 }, T0 + 3);
+        let (b2, _) = lww(&o.store_n, sync_kind::BLOCK, &X).unwrap();
+        assert!(b2 > u1);
+        let sn = rn.step(&mut o.store_n, &o.n, &mut o.dev_n, T0 + 4, &mut o.rng);
+        commit(&mut o.store_n, &mut rn);
+        let got = o.deliver_e(&sn.evs, T0 + 4);
+        assert_eq!(hear(&mut re, &own, got), 1);
+        // E applies N's block, then its waiting ops leave, the Unblock rebuilt from its row
+        let se = re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 5, &mut o.rng);
+        commit(&mut o.store_e, &mut re);
+        assert!(account::blocked(&o.store_e, &X).unwrap(), "N's newer block stands on E");
+        let got = o.deliver_n(&se.evs, T0 + 5);
+        assert_eq!(hear(&mut rn, &own, got), 2, "the Block (now N's) and the Unblock");
+        rn.step(&mut o.store_n, &o.n, &mut o.dev_n, T0 + 6, &mut o.rng);
+        commit(&mut o.store_n, &mut rn);
+        let (id, undoes) = lww(&o.store_n, sync_kind::UNBLOCK, &X).expect("N stored E's Unblock");
+        assert_eq!(id, u1, "with its original id");
+        assert_eq!(undoes.as_deref(), Some(&[&b1.counter.to_be_bytes()[..], &b1.device_id[..]].concat()[..]), "naming b1, not the newer block");
+        assert!(account::blocked(&o.store_n, &X).unwrap(), "an Unblock of b1 does not undo b2");
+        o.cleanup();
+    }
+
+    const DAY: u64 = 86_400_000;
+
+    /// With no live link, the daily digest goes and no list does (a list reaches a mailbox only
+    /// after seven days without a link); seven days on, the lists go and the two converge.
+    #[test]
+    fn without_a_link_the_daily_digest_goes_and_lists_wait_seven_days() {
+        let mut o = linked("rp-daily", 74);
+        let own = o.e.account_id;
+        both_know_b(&mut o);
+        let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
+        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: false }, T0 + 1);
+        re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2, &mut o.rng);
+        commit(&mut o.store_e, &mut re);
+        // a day on: the two digests cross, and nothing else goes
+        assert_eq!(run(&mut o, &mut re, &mut rn, T0 + DAY + 1), 2);
+        assert_eq!(nickname(&o.store_n), None);
+        // within the hour the daily trigger is not due again
+        assert_eq!(run(&mut o, &mut re, &mut rn, T0 + DAY + 2), 0);
+        // eight days on: the lists go (through a mailbox) and the two converge
+        assert!(run(&mut o, &mut re, &mut rn, T0 + 8 * DAY) > 2);
+        assert_eq!(nickname(&o.store_n).as_deref(), Some("Bee"));
+        assert_eq!(digest(&o.store_e, &own), digest(&o.store_n, &own));
+        o.cleanup();
+    }
+
+    /// A start after more than `BUNDLE_MAX_LIFETIME` offline sends a digest at once.
+    #[test]
+    fn a_start_after_three_days_offline_sends_a_digest() {
+        let mut o = linked("rp-offline", 75);
+        let nd = o.n.device.device_id;
+        // a device whose clock is 0 sends no digest
+        both_know_b(&mut o);
+        let set = |s: &Store, k: &str, v: u64| s.conn().execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, &v.to_be_bytes()[..]]).unwrap();
+        set(&o.store_e, "sync_daily_ms", T0 + 30 * DAY);
+        set(&o.store_e, "sync_alive_ms", T0);
+        let mut re = Repair::new(&o.store_e, T0 + 2 * DAY);
+        assert!(re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2 * DAY, &mut o.rng).evs.is_empty(), "two days: no trigger");
+        set(&o.store_e, "sync_alive_ms", T0);
+        let mut re = Repair::new(&o.store_e, T0 + 4 * DAY);
+        let s = re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 4 * DAY, &mut o.rng);
+        let got = o.deliver_n(&s.evs, T0 + 4 * DAY);
+        let mut rn = Repair::new(&o.store_n, T0);
+        assert_eq!(hear(&mut rn, &o.e.account_id.clone(), got), 1, "one digest to N");
+        assert!(!re.wanted().contains(&nd));
+        o.cleanup();
+    }
+
+    #[test]
+    fn a_contacts_sync_is_never_heard() {
+        let mut o = linked("rp-contact", 73);
+        let own = o.e.account_id;
+        let op = SyncOp { id: OpId { counter: 5, device_id: BD }, body: SyncBody::Block { account_id: X, blocked_ms: T0, source: 1 } };
+        let payload = ControlPayload(zeroize::Zeroizing::new(op.encode().unwrap().to_vec()));
+        assert!(own_sync(&own, &B, BD, &payload).is_none(), "a SYNC from a contact goes nowhere");
+        assert!(own_sync(&own, &own, o.n.device.device_id, &payload).is_some());
+        // and one named as from a device outside the own manifest changes nothing either
+        let clock = syncstore::clock(o.store_e.conn()).unwrap();
+        let mut re = Repair::new(&o.store_e, T0);
+        re.heard(BD, payload.0.to_vec());
+        let s = re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 1, &mut o.rng);
+        assert!(s.evs.is_empty() && s.effects.is_empty());
+        assert!(!account::blocked(&o.store_e, &X).unwrap());
+        assert_eq!(syncstore::clock(o.store_e.conn()).unwrap(), clock);
+        assert!(lww(&o.store_e, sync_kind::BLOCK, &X).is_none());
+        o.cleanup();
     }
 }
 
