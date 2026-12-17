@@ -130,6 +130,31 @@ fn a_seen_setup_goes_with_the_prekey_it_named() {
     assert_eq!(seen(&a), Vec::<u8>::new());
 }
 
+/// Stand-in's review of 6a, point 1: after a clock that ran slow, the rotation that gives the
+/// prekey contacts still use its full grace keeps the `seen_setup` rows that may name it as long.
+/// Under the slow clock SPK 2 was made and the rows of setups that named SPK 1 got a deadline a
+/// year back; once the clock is right, SPK 1 opens setups for its full grace, so a replayed setup
+/// naming it must still be known as seen.
+#[test]
+fn a_slow_clock_does_not_forget_the_setups_of_the_prekey_contacts_use() {
+    let mut a = Node::new("up-seen-slow", 433);
+    let skew = hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64;
+    a.store.conn().execute("INSERT INTO seen_setup (setup_id, until_ms) VALUES (?1, 0)", [&[1u8; 16][..]]).unwrap();
+    // the clock runs a year slow: SPK 2 is made under it, dated before SPK 1
+    assert!(account::spk_tick(&mut a.store, &a.account, T0 - 365 * DAY, &mut a.rng).unwrap().is_some());
+    // the clock is right again: contacts ignored SPK 2 and still use SPK 1, which gets its full
+    // grace from now
+    let now = T0 + DAY;
+    assert!(account::spk_tick(&mut a.store, &a.account, now, &mut a.rng).unwrap().is_some());
+    assert!(account::own_spk_secret(&a.store, 1).unwrap().is_some());
+    assert_eq!(seen(&a), vec![1], "the setup that named SPK 1 is forgotten while SPK 1 still opens setups");
+    account::spk_tick(&mut a.store, &a.account, now + 7 * DAY + skew - 1, &mut a.rng).unwrap();
+    assert!(account::own_spk_secret(&a.store, 1).unwrap().is_none(), "SPK 1 went at the end of its grace");
+    assert_eq!(seen(&a), vec![1], "the row outlives SPK 1 by the skew");
+    account::spk_tick(&mut a.store, &a.account, now + 7 * DAY + skew, &mut a.rng).unwrap();
+    assert_eq!(seen(&a), Vec::<u8>::new());
+}
+
 /// The same for a reusable link's prekey after a clock that ran slow (Stand-in's review of the
 /// upkeep, B2): the prekey made under the slow clock is dated before prekey 1, so joiners keep
 /// prekey 1, and it gets its full grace from the rotation after the clock is right again.

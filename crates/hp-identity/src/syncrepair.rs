@@ -285,8 +285,10 @@ pub fn repair_op_id(clock: &SyncClock, device_id: [u8; DEVICE_ID_LEN]) -> Option
 
 /// When this device last sent a digest to each own peer device, and a list of each kind; kept in
 /// memory. At most one digest per peer per `SYNC_DIGEST_GAP`, whatever triggered it, and at most
-/// one list round per kind per peer per `SYNC_DIGEST_GAP` (§4.4). A clock that went back counts
-/// as no time passed.
+/// one list round per kind per peer per `SYNC_DIGEST_GAP` (§4.4). A clock that went back by no
+/// more than `PREKEY_FUTURE_SKEW` counts as no time passed; a time kept more than that ahead of
+/// the clock (it ran fast) counts as due now ([`crate::due::due`], Stand-in's review of 6b,
+/// point 2).
 #[derive(Clone, Debug, Default)]
 pub struct RepairPace {
     digest: BTreeMap<[u8; DEVICE_ID_LEN], u64>,
@@ -298,7 +300,7 @@ fn gap_ms() -> u64 {
 }
 
 fn may(last: Option<&u64>, now_ms: u64) -> bool {
-    last.is_none_or(|&l| now_ms >= l && now_ms - l >= gap_ms())
+    last.is_none_or(|&l| crate::due::due(l, gap_ms(), now_ms))
 }
 
 impl RepairPace {
@@ -415,14 +417,16 @@ pub fn released_mailbox_choice(slot: u8) -> Result<MailboxOwn> {
 /// whichever is first, so an op that cannot drain never blocks the repair. The pace
 /// ([`RepairMemory::start_digest`]) is checked on top.
 pub fn digest_after_pending(pending_rows: usize, link_up_ms: u64, now_ms: u64) -> bool {
-    pending_rows == 0 || now_ms.saturating_sub(link_up_ms) >= gap_ms()
+    pending_rows == 0 || crate::due::due(link_up_ms, gap_ms(), now_ms)
 }
 
 /// How a `SyncList` may reach an own device (§4.4): over a live link to it, never through a
 /// mailbox, so no mailbox counts the owner's contacts by a list's size; through a mailbox only
 /// once there has been no live link to it for `SYNC_LIST_MAILBOX_AFTER` (`no_link_since_ms`: when
 /// the last link to it went down, or when it was linked). The digest has one fixed size and may
-/// always go through a mailbox.
+/// always go through a mailbox. A `no_link_since_ms` more than `PREKEY_FUTURE_SKEW` ahead of the
+/// clock (set under a clock that ran fast) is the caller's to move to now, so the seven days
+/// start again rather than end early (Stand-in's review of 6b, point 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListRoute {
     Link,
@@ -485,7 +489,7 @@ impl RepairMemory {
     /// not lost: one digest is due when the hour ends, and no round starts.
     pub fn start_digest(&mut self, peer: [u8; DEVICE_ID_LEN], now_ms: u64) -> bool {
         if let Some(&last) = self.pace.digest.get(&peer)
-            && now_ms < last.saturating_add(gap_ms())
+            && !crate::due::due(last, gap_ms(), now_ms)
         {
             self.due.insert(peer, last.saturating_add(gap_ms()));
             return false;
@@ -537,11 +541,20 @@ impl RepairMemory {
     /// The peers whose due digest has come, among those `linked` says a link is up to, ascending;
     /// each is taken off the due list (start it with [`Self::start_digest`]).
     pub fn take_due(&mut self, now_ms: u64, mut linked: impl FnMut(&[u8; DEVICE_ID_LEN]) -> bool) -> Vec<[u8; DEVICE_ID_LEN]> {
-        let ready: Vec<[u8; DEVICE_ID_LEN]> = self.due.iter().filter(|&(p, &t)| now_ms >= t && linked(p)).map(|(p, _)| *p).collect();
+        // a due time is at most an hour after the moment it was set; one past that and the skew
+        // ahead of the clock was set under a clock that ran fast and is due now
+        let ready: Vec<[u8; DEVICE_ID_LEN]> = self.due.iter().filter(|&(p, &t)| crate::due::reached(t, gap_ms(), now_ms) && linked(p)).map(|(p, _)| *p).collect();
         for p in &ready {
             self.due.remove(p);
         }
         ready
+    }
+
+    /// A list of `kind` that [`Self::take_list`] let go to `peer` never left: it was for a live
+    /// link that went down before it was sent (§4.4: a list on a live link is never sent another
+    /// way). Its stop is lifted, so the next round sends it again; the pace stays.
+    pub fn list_not_sent(&mut self, peer: [u8; DEVICE_ID_LEN], kind: u8) {
+        self.stop.remove(&(peer, kind));
     }
 
     /// The daily trigger, being offline past `BUNDLE_MAX_LIFETIME` or a restore: the stops clear

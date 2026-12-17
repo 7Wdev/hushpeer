@@ -685,6 +685,9 @@ pub const SYNC_TOMBSTONE: Duration = secs(90 * DAY);
 /// `key_hash` of a lost-op list entry: `BLAKE3-keyed(sync_hash_key, kind ‖ key)[..8]` (M5a §4.4;
 /// orch, 2026-12-16).
 pub const SYNC_KEY_HASH_LEN: usize = 8;
+/// The longest key a `SyncLww` row of the link transfer carries (M5a §7.3 row 18): a
+/// `ContactPrekey` (kind 2) is keyed by `account_id ‖ device_id`, 48 B (orch, Q-M5a-31).
+pub const SYNC_LWW_KEY_MAX: usize = 48;
 /// One kind's digest in a `SyncDigest`: `derive_key(SYNC_DIGEST, kind ‖ entries)[..16]` (M5a §4.4).
 pub const SYNC_DIGEST_LEN: usize = 16;
 /// Entries in one `SyncList` page, 31 × `SYNC_LIST_PAD`; a full page of 32-byte entries is

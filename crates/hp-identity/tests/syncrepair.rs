@@ -5,7 +5,7 @@ use hp_crypto::labels::{SYNC_DIGEST, SYNC_KEY_HASH};
 use hp_crypto::{derive_key, keyed_hash, SecretBytes};
 use hp_identity::sync::SyncClock;
 use hp_identity::syncrepair::*;
-use hp_wire::consts::{SYNC_DIGEST_GAP, SYNC_LIST_MAX, SYNC_RESEND_MAX};
+use hp_wire::consts::{PREKEY_FUTURE_SKEW, SYNC_DIGEST_GAP, SYNC_LIST_MAX, SYNC_RESEND_MAX};
 use hp_wire::sync::{sync_kind, ListEntry, ListStamp, OpId, SyncBody, SyncList, SyncOp};
 
 const A: [u8; 16] = [1; 16];
@@ -262,7 +262,7 @@ fn digests_and_lists_are_paced_per_peer() {
     assert!(!p.take_digest(A, t + gap - 1));
     assert!(p.take_digest(B, t + 1), "another peer has its own pace");
     assert!(p.take_digest(A, t + gap));
-    assert!(!p.take_digest(A, t), "a clock that went back counts as no time passed");
+    assert!(!p.take_digest(A, t + gap - PREKEY_FUTURE_SKEW.as_millis() as u64), "a clock that went back (within the skew) counts as no time passed");
     // lists: one round per kind per peer per hour
     assert!(p.take_list(A, sync_kind::BLOCK, t));
     assert!(!p.take_list(A, sync_kind::BLOCK, t + 5));
@@ -356,6 +356,41 @@ fn digest_timing_and_list_routes() {
     assert_eq!(list_route(false, 1_000, 5), None);
 }
 
+/// Stand-in's review of 6b, point 2: a time kept under a clock that ran fast does not stop the
+/// pace for as long as the clock was ahead (`due::due`): more than `PREKEY_FUTURE_SKEW` ahead of
+/// the clock it counts as due now; within the skew, a clock that went back counts as no time.
+#[test]
+fn a_time_kept_under_a_fast_clock_does_not_stop_the_pace() {
+    let h = SYNC_DIGEST_GAP.as_millis() as u64;
+    let skew = PREKEY_FUTURE_SKEW.as_millis() as u64;
+    let t = 1_770_000_000_000;
+    let fast = t + 365 * 24 * h;
+    let mut p = RepairPace::default();
+    assert!(p.take_digest(A, fast));
+    assert!(!p.take_digest(A, fast - skew), "within the skew: no time passed");
+    assert!(p.take_digest(A, t), "a digest sent under a clock a year fast does not stop the next for a year");
+    assert!(p.take_list(A, sync_kind::BLOCK, fast));
+    assert!(p.take_list(A, sync_kind::BLOCK, t));
+    let mut m = RepairMemory::default();
+    let (d1, d2, d3) = ([1u8; 16], [2u8; 16], [3u8; 16]);
+    assert!(m.start_digest(A, fast));
+    assert!(m.start_digest(A, t), "the round's pace");
+    assert_eq!(m.take_list(A, 3, d1, d2, fast), ListGate::Send);
+    assert_eq!(m.take_list(A, 3, d3, d2, t), ListGate::Send, "the list's pace");
+    // a digest held back under the fast clock is due an hour after it: due now once the clock is
+    // right; one due within the hour (plus the skew) still waits
+    assert!(m.start_digest(B, fast) && !m.start_digest(B, fast + 1));
+    assert_eq!(m.take_due(t, |_| true), vec![B], "a held digest due a year on is due now");
+    assert!(m.start_digest(B, t + h) && !m.start_digest(B, t + h + 1));
+    assert!(m.take_due(t + h + 1, |_| true).is_empty(), "within the hour it waits");
+    assert!(m.start_digest(GONE, fast));
+    m.cut(GONE, t + h + 1);
+    assert_eq!(m.take_due(t + h + 1, |_| true), vec![GONE], "a cut after a digest under the fast clock is due now");
+    // the digest after the pending ops: an hour after the link came up, or now if that is ahead
+    assert!(!digest_after_pending(3, t + skew, t), "within the skew it waits");
+    assert!(digest_after_pending(3, fast, t));
+}
+
 /// Q-S4, Q-S8, Q-S9, Q-S11, Q-S16: what the repair keeps in memory per peer.
 #[test]
 fn repair_memory_rounds_stops_and_due_digests() {
@@ -398,6 +433,22 @@ fn repair_memory_rounds_stops_and_due_digests() {
     assert_eq!(m.take_list(A, 3, d3, d2, 2 * h), ListGate::Send, "the daily trigger clears the stops");
     m.forget(&A);
     assert!(m.start_digest(A, 2 * h + 1), "a revoked device is forgotten");
+}
+
+/// §4.4 (orch): a list that never left (its live link went down before it was sent) lifts its
+/// stop, so the next round sends it again; the pace stays, and a list that did go stops again.
+#[test]
+fn a_list_not_sent_lifts_its_stop_but_keeps_its_pace() {
+    let h = SYNC_DIGEST_GAP.as_millis() as u64;
+    let mut m = RepairMemory::default();
+    let (d1, d2) = ([1u8; 16], [2u8; 16]);
+    assert_eq!(m.take_list(A, 3, d1, d2, 0), ListGate::Send);
+    assert_eq!(m.take_list(B, 3, d1, d2, 0), ListGate::Send);
+    m.list_not_sent(A, 3);
+    assert_eq!(m.take_list(A, 3, d1, d2, 1), ListGate::Paced, "the pace stays");
+    assert_eq!(m.take_list(A, 3, d1, d2, h), ListGate::Send, "the stop is lifted: it goes again");
+    assert_eq!(m.take_list(B, 3, d1, d2, h), ListGate::Stopped, "another peer's stop stays");
+    assert_eq!(m.take_list(A, 3, d1, d2, 2 * h), ListGate::Stopped, "this one went: stopped again");
 }
 
 /// Pages buffer per peer and kind until the last arrives, in any order; a bad join drops them.

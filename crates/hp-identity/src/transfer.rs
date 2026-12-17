@@ -10,6 +10,7 @@ use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::params;
 use hp_store::{seal_value, Store};
 use hp_wire::devrecord::{ContactRow, InviteRow, MailboxDuty, MailboxOwn, OwnAks, Provisional, Setting, StateItem, SyncLww, UserText};
+use hp_wire::sync::OpId;
 use hp_wire::{InviteKind, Manifest, OwnAddressKeySet, PrekeyRecord, SecretKey32};
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
@@ -232,10 +233,17 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
     if let Some(c) = rows(store, "SELECT counter FROM sync_clock WHERE id = 1", |r| r.get::<_, i64>(0))?.pop() {
         out.push(StateItem::SyncClock(c as u64));
     }
-    for (kind, key, counter, dev, until) in rows(store, "SELECT kind, key, counter, device_id, tombstone_until_ms FROM sync_lww ORDER BY kind, key", |r| {
-        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Option<i64>>(4)?))
+    for (kind, key, counter, dev, until, undoes) in rows(store, "SELECT kind, key, counter, device_id, tombstone_until_ms, undoes FROM sync_lww ORDER BY kind, key", |r| {
+        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<Vec<u8>>>(5)?))
     })? {
-        out.push(StateItem::SyncLww(SyncLww { kind, key, counter: counter as u64, device_id: arr(&dev, "device_id")?, tombstone_until_ms: opt_u64(until) }));
+        let undoes = match undoes {
+            Some(u) => {
+                let (c, d) = u.split_at_checked(8).ok_or(IdentityError::Corrupt("sync_lww.undoes"))?;
+                Some(OpId { counter: u64::from_be_bytes(arr(c, "sync_lww.undoes")?), device_id: arr(d, "sync_lww.undoes")? })
+            }
+            None => None,
+        };
+        out.push(StateItem::SyncLww(SyncLww { kind, key, counter: counter as u64, device_id: arr(&dev, "device_id")?, tombstone_until_ms: opt_u64(until), undoes }));
     }
     for (id, until) in rows(store, "SELECT account_id, until_ms FROM sync_tombstone_contact ORDER BY account_id", |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))? {
         out.push(StateItem::SyncTombstone { account_id: arr(&id, "account_id")?, until_ms: until as u64 });
@@ -570,8 +578,15 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
             }
             StateItem::SyncClock(c) => sql.push(("INSERT INTO sync_clock (id, counter) VALUES (1, ?1)".to_string(), vec![i(*c as i64)])),
             StateItem::SyncLww(l) => sql.push((
-                "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms) VALUES (?1, ?2, ?3, ?4, ?5)".to_string(),
-                vec![i(i64::from(l.kind)), b(&l.key), i(l.counter as i64), b(&l.device_id), on(l.tombstone_until_ms)],
+                "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms, undoes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)".to_string(),
+                vec![
+                    i(i64::from(l.kind)),
+                    b(&l.key),
+                    i(l.counter as i64),
+                    b(&l.device_id),
+                    on(l.tombstone_until_ms),
+                    l.undoes.map_or(V::Null, |u| V::Blob([&u.counter.to_be_bytes()[..], &u.device_id[..]].concat())),
+                ],
             )),
             StateItem::SyncTombstone { account_id, until_ms } => sql.push((
                 "INSERT INTO sync_tombstone_contact (account_id, until_ms) VALUES (?1, ?2)".to_string(),
