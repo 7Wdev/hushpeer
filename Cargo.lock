@@ -3885,6 +3885,7 @@ dependencies = [
  "hp-node",
  "hp-platform",
  "hp-route",
+ "hp-session",
  "hp-store",
  "hp-wire",
  "n0-mainline",

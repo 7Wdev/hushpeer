@@ -25,4 +25,7 @@ hp-platform = { workspace = true }
 hp-store = { workspace = true, features = ["insecure-plain-for-tests"] }
 # M5a M6 (app.rs): the 6d/6e seam, read from the stores of running engines
 hp-identity = { workspace = true }
+# M5a step 8 (devices.rs): a second own device linked without 6c's driver, its sessions set up
+# offline as `hp-node`'s own-device tests do
+hp-session = { workspace = true, features = ["store"] }
 tokio = { workspace = true, features = ["test-util"] }
