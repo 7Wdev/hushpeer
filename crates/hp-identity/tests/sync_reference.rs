@@ -857,3 +857,119 @@ fn a_removal_is_sent_back_once_per_key_per_round() {
     assert_eq!(backs(&n), 2);
 }
 
+fn digest_item(by: Dev, counter: u64, d: SyncDigest) -> Item {
+    Item::Bytes(SyncOp { id: OpId { counter, device_id: by }, body: SyncBody::SyncDigest(d) }.encode().unwrap().to_vec())
+}
+
+fn bop(kind: u8, acc: &[u8; 32], named: OpId, id: OpId) -> Op {
+    let val = if kind == 6 { Val::Undoes(named) } else { s("block") };
+    Op { kind, key: block_key(acc, &named).to_vec(), id, val }
+}
+
+/// The reference's rule tests for Q-S17 to Q-S20 (`sync_tests.py`, orch/ref-block-keys), on
+/// `syncsm`: keys, the Cloud helper's case, one user unblock, the pair's 90 days, the marks, and a
+/// re-sent `Block` or `Unblock` of a gone pair.
+#[test]
+fn the_block_rules_match_the_references_tests() {
+    let (a, b, d) = (dev('A'), dev('B'), dev('D'));
+    let yy = acc_x();
+    let one = |me: Dev, man: &[Dev]| SyncDevice::new(me, acct(), root_seed(), man, &[]);
+    // keys
+    let mut q = one(b, &[a, b]);
+    q.recv(a, &Item::Op(Op { kind: 5, key: x(), id: id(5, 'A'), val: s("block") }), T0).unwrap();
+    assert!(!q.blocked(&x()) && q.lww.is_empty(), "a Block with a 32 B key is dropped");
+    q.recv(a, &Item::Op(Op { kind: 5, key: block_key(&yy, &id(4, 'A')).to_vec(), id: id(5, 'A'), val: s("block") }), T0).unwrap();
+    assert!(q.lww.is_empty(), "a Block whose key does not carry its own id is dropped");
+    q.recv(a, &Item::Op(Op { kind: 6, key: block_key(&yy, &id(4, 'A')).to_vec(), id: id(6, 'A'), val: Val::Undoes(id(3, 'A')) }), T0).unwrap();
+    assert!(q.lww.is_empty(), "an Unblock whose key does not carry its undoes is dropped");
+    q.recv(a, &Item::Op(Op { kind: 6, key: block_key(&yy, &id(0, 'A')).to_vec(), id: id(6, 'A'), val: Val::Undoes(id(0, 'A')) }), T0).unwrap();
+    assert!(q.lww.is_empty(), "an Unblock naming counter 0 is dropped");
+    // the Cloud helper's case: B blocks and unblocks; A blocks with a smaller id
+    q.recv(b, &Item::Op(bop(5, &yy, id(9, 'B'), id(9, 'B'))), T0).unwrap();
+    q.recv(b, &Item::Op(bop(6, &yy, id(9, 'B'), id(10, 'B'))), T0).unwrap();
+    q.recv(a, &Item::Op(bop(5, &yy, id(8, 'A'), id(8, 'A'))), T0).unwrap();
+    assert!(q.blocked(&x()), "an older Block (8, A) keeps the account blocked after (9, B) is undone");
+    assert_eq!(q.block_state(&x()).live().copied().collect::<Vec<_>>(), vec![id(8, 'A')]);
+    let mut q2 = one(b, &[a, b]);
+    q2.recv(b, &Item::Op(bop(6, &yy, id(9, 'B'), id(10, 'B'))), T0).unwrap();
+    assert!(!q2.blocked(&x()) && q2.lww.contains_key(&(6, block_key(&yy, &id(9, 'B')).to_vec())), "an Unblock before its Block");
+    q2.recv(b, &Item::Op(bop(5, &yy, id(9, 'B'), id(9, 'B'))), T0).unwrap();
+    assert!(q2.lww.contains_key(&(5, block_key(&yy, &id(9, 'B')).to_vec())) && !q2.blocked(&x()), "its Block arriving later is stored and stays undone");
+    // one user unblock: one Unblock per live Block
+    let mut u = one(a, &[a, b]);
+    u.recv(b, &Item::Op(bop(5, &yy, id(3, 'B'), id(3, 'B'))), T0).unwrap();
+    let mine = u.block(&x(), s("new block"), T0).unwrap().id;
+    let ops = u.unblock(&x(), T0).unwrap();
+    let mut want = vec![id(3, 'B'), mine];
+    want.sort_by_key(|i| block_key(&yy, i));
+    assert_eq!(ops.iter().map(|o| o.val.clone()).collect::<Vec<_>>(), want.into_iter().map(Val::Undoes).collect::<Vec<_>>());
+    assert!(!u.blocked(&x()));
+    // the pair moves to sync_gone 90 days after its Unblock, once B has matched kind 6
+    let k3 = block_key(&yy, &id(3, 'B')).to_vec();
+    let mut g = one(a, &[a, b]);
+    g.recv(b, &Item::Op(bop(5, &yy, id(3, 'B'), id(3, 'B'))), T0).unwrap();
+    g.recv(b, &Item::Op(bop(6, &yy, id(3, 'B'), id(4, 'B'))), T0).unwrap();
+    g.tick(T0 + tomb() - 1).unwrap();
+    assert!(g.lww.contains_key(&(5, k3.clone())) && g.lww.contains_key(&(6, k3.clone())), "kept until 90 days after the Unblock");
+    g.tick(T0 + tomb()).unwrap();
+    assert!(g.lww.contains_key(&(5, k3.clone())) && g.lww.contains_key(&(6, k3.clone())), "Q-S19: kept whole while B is marked");
+    let mut other = g.digests().unwrap();
+    other.digests[DIGEST_KINDS.iter().position(|&k| k == 6).unwrap()] = kind_digest(6, &[]);
+    g.recv(b, &digest_item(b, 5, other), T0 + tomb() + 1).unwrap();
+    g.tick(T0 + tomb() + 1).unwrap();
+    assert!(g.lww.contains_key(&(6, k3.clone())), "a digest from B with another kind 6 digest does not count");
+    let own = g.digests().unwrap();
+    g.recv(b, &digest_item(b, 6, own), T0 + tomb() + 2).unwrap();
+    g.tick(T0 + tomb() + 2).unwrap();
+    assert!(g.lww.is_empty() && g.gone.iter().map(|e| e.0).collect::<std::collections::BTreeSet<u8>>() == std::collections::BTreeSet::from([5, 6]), "after a matching kind 6 digest from B, both move to sync_gone");
+    // marks: one per other device, cleared by a matching kind 6 digest
+    let mut m = one(a, &[a, b, d]);
+    m.recv(b, &Item::Op(bop(6, &yy, id(3, 'B'), id(4, 'B'))), T0).unwrap();
+    let marked = |m: &SyncDevice| -> Vec<Dev> { m.marks.iter().filter(|(_, ks)| ks.contains(&k3)).map(|(d, _)| *d).collect() };
+    assert_eq!(marked(&m), vec![b, d], "a stored Unblock gets a mark for each other device");
+    m.revoke_device(&d);
+    assert_eq!(marked(&m), vec![b], "a revoked device's marks are dropped");
+    let (e5, e6) = ([0xE5; 16], [0xE6; 16]);
+    m.link_device(e5);
+    assert_eq!(marked(&m), vec![b, e5], "a newly linked device gets a mark on every kind 6 row");
+    let own = m.digests().unwrap();
+    m.recv(b, &digest_item(b, 5, own), T0 + 1).unwrap();
+    assert_eq!(marked(&m), vec![e5], "a matching kind 6 digest clears that peer's marks only");
+    m.tick(T0 + tomb()).unwrap();
+    assert!(m.lww.contains_key(&(6, k3.clone())), "90 days over with a mark left: kept whole");
+    m.link_device(e6);
+    let own = m.digests().unwrap();
+    m.recv(e5, &digest_item(e5, 6, own), T0 + 2).unwrap();
+    m.tick(T0 + tomb()).unwrap();
+    assert!(m.lww.contains_key(&(6, k3.clone())) && marked(&m) == vec![e6], "a device linked later than the match still holds a mark");
+    let own = m.digests().unwrap();
+    m.recv(e6, &digest_item(e6, 7, own), T0 + 3).unwrap();
+    m.tick(T0 + tomb()).unwrap();
+    assert!(m.lww.is_empty() && m.gone.iter().all(|e| e.0 == 6) && m.gone.len() == 1, "a lone Unblock with no mark left moves to sync_gone alone (Q-S20)");
+    // beyond the reference's tests, by its rule (Q-S17: an op of kind 5 or 6 whose pair is gone is
+    // dropped): an Unblock of a gone pair with another id is dropped, sends nothing back and
+    // leaves sync_gone as it was (before any send-back of this round)
+    let gone = g.gone.clone();
+    for u in [id(2, 'B'), id(11, 'B')] {
+        assert!(g.recv(b, &Item::Op(bop(6, &yy, id(3, 'B'), u)), T0 + tomb()).unwrap().is_empty(), "{u:?}");
+        assert_eq!(g.gone, gone, "{u:?}");
+    }
+    // a re-sent Block of a gone pair: dropped, its Unblock sent back under its stored id, once per round
+    let d5 = g.digests().unwrap();
+    let back = g.recv(b, &Item::Op(bop(5, &yy, id(3, 'B'), id(3, 'B'))), T0 + tomb()).unwrap();
+    assert!(!g.blocked(&x()) && g.digests().unwrap() == d5);
+    assert_eq!(back.len(), 1);
+    assert!(matches!(&back[0], (p, Item::Op(o)) if *p == b && (o.kind, &o.key, o.id, &o.val) == (6, &k3, id(4, 'B'), &Val::Undoes(id(3, 'B')))));
+    assert!(g.recv(b, &Item::Op(bop(5, &yy, id(3, 'B'), id(3, 'B'))), T0 + tomb()).unwrap().is_empty(), "only once per round");
+    assert!(g.recv(b, &Item::Op(bop(6, &yy, id(3, 'B'), id(4, 'B'))), T0 + tomb()).unwrap().is_empty() && g.lww.is_empty(), "a re-sent Unblock of a gone pair is dropped");
+    // Q-S20: after a lone Unblock shrank, a copy of its Block is dropped by the kind 6 gone row,
+    // its Unblock goes back, and no kind 5 gone row is made
+    let d5 = m.digests().unwrap();
+    let back = m.recv(b, &Item::Op(bop(5, &yy, id(3, 'B'), id(3, 'B'))), T0 + tomb()).unwrap();
+    assert_eq!(back.len(), 1);
+    assert!(!m.blocked(&x()) && m.lww.is_empty() && m.gone.len() == 1 && m.digests().unwrap() == d5, "no kind 5 gone row");
+}
+
+fn tomb() -> u64 {
+    hp_wire::consts::SYNC_TOMBSTONE.as_millis() as u64
+}

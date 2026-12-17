@@ -331,38 +331,35 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody) -> Result
     })
 }
 
-/// A `Block` or `Unblock` from `session` whose `Unblock` is in `sync_gone` (§4.3; orch
-/// 7808670964, Q-S18), as [`crate::syncsm`]: `None` if there is none; otherwise the op is dropped
-/// and what to send back comes (`Some(None)`: nothing). A `Block` is kept as gone with its
-/// `Unblock`, and that `Unblock` goes back under its stored id once per round; an older `Unblock`
-/// is dropped and the stored one goes back the same way; a newer one (another device undid the
-/// same `Block`) takes the gone row's place, which stays gone.
+/// A `Block` or `Unblock` from `session` whose pair is in `sync_gone` (§4.3; Q-S17, Q-S18), as
+/// [`crate::syncsm`]: `None` if it is not; otherwise the op is dropped, whatever its id, and
+/// what to send back comes (`Some(None)`: nothing). `sync_gone` stays as it is. Only a `Block`
+/// whose `Unblock` is gone gets that `Unblock` back, under its stored id, once per round; a lone
+/// `Unblock` left no kind 5 row (Q-S20), so its `Block` is dropped by the kind 6 row alone.
 fn block_gone(tx: &Transaction<'_>, hk: &SyncHashKey, mem: &mut RepairMemory, session: Dev, op: &SyncOp, account: &[u8; ACCOUNT_ID_LEN], key: &[u8]) -> Result<Option<Option<SyncOp>>> {
     let Some((_, named)) = split_block_key(key) else { return Ok(None) };
-    let h6 = hk.key_hash(sync_kind::UNBLOCK, key);
-    let mut st = tx.prepare("SELECT counter, device_id FROM sync_gone WHERE kind = 6 AND key_hash = ?1")?;
-    let rows: Vec<(i64, Vec<u8>)> = st.query_map([&h6[..]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<_, _>>()?;
-    drop(st);
-    let mut gid: Option<OpId> = None;
-    for (c, d) in rows {
-        let id = id_of(c, &d)?;
-        gid = gid.max(Some(id));
+    let gone = |kind: u8| -> Result<Option<OpId>> {
+        let h = hk.key_hash(kind, key);
+        let mut st = tx.prepare("SELECT counter, device_id FROM sync_gone WHERE kind = ?1 AND key_hash = ?2")?;
+        let rows: Vec<(i64, Vec<u8>)> = st.query_map(params![kind, &h[..]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<_, _>>()?;
+        let mut min: Option<OpId> = None;
+        for (c, d) in rows {
+            let id = id_of(c, &d)?;
+            min = Some(min.map_or(id, |m| m.min(id)));
+        }
+        Ok(min)
+    };
+    let is_block = matches!(op.body, SyncBody::Block { .. });
+    let g6 = gone(sync_kind::UNBLOCK)?;
+    if g6.is_none() && gone(if is_block { sync_kind::BLOCK } else { sync_kind::UNBLOCK })?.is_none() {
+        return Ok(None);
     }
-    let Some(gid) = gid else { return Ok(None) };
-    if matches!(op.body, SyncBody::Block { .. }) {
-        let h5 = hk.key_hash(sync_kind::BLOCK, key);
-        tx.execute("INSERT OR IGNORE INTO sync_gone (kind, key_hash, counter, device_id) VALUES (5, ?1, ?2, ?3)", params![&h5[..], op.id.counter as i64, &op.id.device_id[..]])?;
-    } else if op.id > gid {
-        tx.execute("DELETE FROM sync_gone WHERE kind = 6 AND key_hash = ?1 AND counter = ?2 AND device_id = ?3", params![&h6[..], gid.counter as i64, &gid.device_id[..]])?;
-        tx.execute("INSERT OR IGNORE INTO sync_gone (kind, key_hash, counter, device_id) VALUES (6, ?1, ?2, ?3)", params![&h6[..], op.id.counter as i64, &op.id.device_id[..]])?;
-        return Ok(Some(None));
-    } else if op.id == gid {
-        return Ok(Some(None));
+    match g6 {
+        Some(gid) if is_block && mem.send_back_once(session, sync_kind::UNBLOCK, key) => {
+            Ok(Some(Some(SyncOp { id: gid, body: SyncBody::Unblock { undoes: named, account_id: *account } })))
+        }
+        _ => Ok(Some(None)),
     }
-    if !mem.send_back_once(session, sync_kind::UNBLOCK, key) {
-        return Ok(Some(None));
-    }
-    Ok(Some(Some(SyncOp { id: gid, body: SyncBody::Unblock { undoes: named, account_id: *account } })))
 }
 
 /// Applies `op` (§4.2, §4.4). `session` is the own device whose session it came over, `None` for

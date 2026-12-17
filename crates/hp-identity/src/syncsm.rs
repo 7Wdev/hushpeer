@@ -11,8 +11,8 @@
 //! keyed by the `Block` it names. An account is blocked while some `Block` has no `Unblock`
 //! naming it. An `Unblock` row (with its `Block`, if that came) shrinks to `sync_gone` after
 //! `SYNC_TOMBSTONE` once every own other device has shown, by an equal kind 6 digest, that it
-//! holds it (the marks); a `Block` or `Unblock` that arrives for a gone `Unblock` is dropped and
-//! the `Unblock` sent back (Q-S18). An op's body is not modelled beyond what the rules read: an opaque value,
+//! holds it (the marks); a `Block` or `Unblock` that arrives for a gone pair is dropped, and for
+//! a `Block` the `Unblock` is sent back (Q-S18). An op's body is not modelled beyond what the rules read: an opaque value,
 //! the id an `Unblock` names, or an own address key set's version pair and 318 B public encoding.
 //! Driving it (links, time, the triggers) is the caller's; every call returns what to send, as
 //! `(peer, item)`, in order.
@@ -339,32 +339,30 @@ impl SyncDevice {
         self.lww.insert(key, Row { id: op.id, val: op.val.clone(), until: None });
     }
 
-    /// A `Block` or `Unblock` from `session` whose `Unblock` is in `sync_gone` (§4.3; orch
-    /// 7808670964, Q-S18): `None` if there is none. A `Block` is dropped, kept as gone with its
-    /// `Unblock`, and that `Unblock` is sent back under its stored id once per round. An older
-    /// `Unblock` is dropped and the stored one sent back the same way; a newer one (another device
-    /// undid the same `Block`) takes the gone row's place, which stays gone.
+    /// A `Block` or `Unblock` from `session` whose pair is in `sync_gone` (§4.3; Q-S17, Q-S18):
+    /// `None` if it is not. Otherwise the op is dropped, whatever its id, and `sync_gone` stays as
+    /// it is; for a `Block` whose `Unblock` is gone, that `Unblock` is sent back under its stored id
+    /// once per round. A lone `Unblock` left no kind 5 row (Q-S20), so its `Block` is dropped by
+    /// the kind 6 row alone.
     fn block_gone(&mut self, session: Dev, op: &Op, now: u64) -> Option<Vec<(Dev, Item)>> {
         let named = split_block_key(&op.key)?.1;
-        let h6 = self.hk.key_hash(sync_kind::UNBLOCK, &op.key);
-        let gid = self.gone.iter().filter(|(k, h, _)| *k == sync_kind::UNBLOCK && *h == h6).map(|g| g.2).max()?;
-        let mut out = Vec::new();
-        if op.kind == sync_kind::BLOCK {
-            self.gone.insert((sync_kind::BLOCK, self.hk.key_hash(sync_kind::BLOCK, &op.key), op.id));
-            self.ev(now, "Block dropped: its Unblock is gone; kept as gone");
-        } else if op.id > gid {
-            self.gone.remove(&(sync_kind::UNBLOCK, h6, gid));
-            self.gone.insert((sync_kind::UNBLOCK, h6, op.id));
-            self.ev(now, "gone Unblock replaced by a newer one naming the same Block");
-            return Some(out);
-        } else if op.id == gid {
-            return Some(out);
-        } else {
-            self.ev(now, "Unblock dropped: a newer one is gone");
+        let gone = |k: u8| {
+            let h = self.hk.key_hash(k, &op.key);
+            self.gone.iter().filter(|(gk, gh, _)| *gk == k && *gh == h).map(|g| g.2).min()
+        };
+        let g6 = gone(sync_kind::UNBLOCK);
+        if g6.is_none() && gone(op.kind).is_none() {
+            return None;
         }
-        if self.mem.send_back_once(session, sync_kind::UNBLOCK, &op.key) {
-            out.push((session, Item::Op(Op { kind: sync_kind::UNBLOCK, key: op.key.clone(), id: gid, val: Val::Undoes(named) })));
-            self.ev(now, "sync_gone hit: Unblock sent back under its stored id");
+        self.ev(now, format!("op kind {} dropped: its pair is in sync_gone", op.kind));
+        let mut out = Vec::new();
+        if let Some(gid) = g6.filter(|_| op.kind == sync_kind::BLOCK) {
+            if self.mem.send_back_once(session, sync_kind::UNBLOCK, &op.key) {
+                out.push((session, Item::Op(Op { kind: sync_kind::UNBLOCK, key: op.key.clone(), id: gid, val: Val::Undoes(named) })));
+                self.ev(now, "sync_gone hit: Unblock sent back under its stored id");
+            } else {
+                self.ev(now, "sync_gone hit: Unblock already sent back this round");
+            }
         }
         Some(out)
     }

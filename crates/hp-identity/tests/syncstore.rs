@@ -392,6 +392,52 @@ fn an_unblock_shrinks_once_every_own_device_holds_it() {
     assert_eq!(syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap(), before);
 }
 
+/// Q-S17, Q-S18 and Q-S20 as the reference has them: an op of kind 5 or 6 whose pair is in
+/// `sync_gone` is dropped whatever its id, and `sync_gone` stays as it is; only a `Block` gets its
+/// `Unblock` back. After a lone `Unblock` shrank alone, its `Block` is dropped by the kind 6 row,
+/// and no kind 5 gone row is made.
+#[test]
+fn an_op_of_a_gone_pair_is_dropped_and_only_a_block_gets_its_unblock_back() {
+    let mut p = linked("ss-gone-pair", 991);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let nd = on.device;
+    let blk = OpId { counter: 3, device_id: nd };
+    let unb = SyncOp { id: OpId { counter: 5, device_id: nd }, body: SyncBody::Unblock { undoes: blk, account_id: X } };
+    // a lone Unblock on E (its Block never came), held by N too
+    let (mut me, mut mn) = (RepairMemory::default(), RepairMemory::default());
+    syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut me, nd, &unb.encode().unwrap(), None, T0 + 10).unwrap();
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut mn, oe.device, &unb.encode().unwrap(), None, T0 + 10).unwrap();
+    let now = T0 + 91 * DAY;
+    assert!(me.start_digest(nd, now));
+    let d = syncstore::digest_op(&p.e.store, &p.hk, &oe).unwrap().unwrap();
+    exchange(&mut p, vec![(true, d.encode().unwrap().to_vec())], &mut me, &mut mn, now);
+    let dn = syncstore::digest_op(&p.n_store, &p.hk, &on).unwrap().unwrap();
+    exchange(&mut p, vec![(false, dn.encode().unwrap().to_vec())], &mut me, &mut mn, now);
+    assert_eq!(syncstore::shrink(&mut p.e.store, &p.hk, now).unwrap(), 1, "the lone Unblock alone");
+    let gone = |st: &Store| -> Vec<(i64, i64)> {
+        let mut q = st.conn().prepare("SELECT kind, counter FROM sync_gone ORDER BY kind, counter").unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(gone(&p.e.store), vec![(6, 5)]);
+    let before = syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap();
+    // Unblocks of the gone pair with another id: dropped, nothing back, sync_gone as it was
+    let mut mem = RepairMemory::default();
+    for c in [4u64, 9] {
+        let u = SyncOp { id: OpId { counter: c, device_id: nd }, body: SyncBody::Unblock { undoes: blk, account_id: X } };
+        let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, nd, &u.encode().unwrap(), None, now).unwrap();
+        assert!(a.send.is_empty(), "counter {c}");
+        assert_eq!(gone(&p.e.store), vec![(6, 5)], "counter {c}");
+    }
+    // its Block: dropped by the kind 6 row, the Unblock goes back, no kind 5 gone row
+    let b = SyncOp { id: blk, body: block(X) };
+    let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, nd, &b.encode().unwrap(), None, now).unwrap();
+    assert_eq!(a.send.len(), 1);
+    assert!(matches!(a.send[0].body, SyncBody::Unblock { undoes, account_id } if undoes == blk && account_id == X) && a.send[0].id == unb.id);
+    assert!(!blocked(&p.e.store, &X));
+    assert_eq!(gone(&p.e.store), vec![(6, 5)], "no kind 5 gone row (Q-S20)");
+    assert_eq!(syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap(), before);
+}
+
 /// An account made before the sync hash key was kept can still block (orch's ruling, rule 6).
 #[test]
 fn a_block_needs_no_hash_key() {
