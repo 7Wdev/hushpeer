@@ -362,6 +362,11 @@ When a kind 5 op is dropped because its pair is in `sync_gone`, the holder sends
 - **Shrinking.** A pair, or a lone Unblock, shrinks when its 90 days are over and it has no mark left. Until then it stays a full row, so repair can rebuild and re-send the Unblock.
 - **State.** Marks are part of the stored state. A revoked device's marks are dropped (`Device.revoke`), and linking a device adds a mark for it on every kind 6 row that exists then (`Device.add_device`).
 - A device that never reconnects leaves its marks, so the row waits. This is bounded by the account's own devices.
+- **At a device link** (orch, 2026-12-17: (a) plus (c), no wire change). At the commit point N holds exactly E's kind 6 rows. So:
+  - N marks each transferred kind 6 row for every other device in the manifest except E (`Device.load_transfer`);
+  - E adds no mark for N on its existing kind 6 rows (`add_device(..., linked_here=True)`);
+  - any other own device that learns of N adds a mark for N as usual;
+  - rows stored after the commit point get marks for everyone.
 - **Measured:** `long` gives "blocks wrong" 0 of 1,200. What's left is digest-only:
   - kinds 4 and 11, the known residue;
   - kind 5 in 6 runs (5 alone, 1 with kind 4). One device had a lone Unblock, since the Block never reached it, so only its kind 6 row shrank, while the others hold a kind 5 gone entry. Every device agrees on the block state. This follows from Q-S20.

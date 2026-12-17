@@ -214,6 +214,22 @@ m.recv(bytes([0xE6]) * 16, ("bytes", W.encode_op(21, 7, bytes([0xE6]) * 16, W.en
 m.tick(W.SYNC_TOMBSTONE_MS)
 check("a lone Unblock with no mark left and its 90 days over moves to sync_gone",
       not m.lww and {x[0] for x in m.gone} == {6})
+# a link (orch, 2026-12-17): E adds no mark for N on its kind 6 rows; N marks every other device but E
+N0 = bytes([0xE7]) * 16
+e = Device("E", A, acct, root, [A, B])
+e.recv(B, ("op", 6, bk(Y, 3, B), 4, B, (3, B)), 0)
+e.add_device(N0, linked_here=True)
+check("E, linking N, adds no mark for N on its existing kind 6 rows", e.lww[(6, bk(Y, 3, B))]["marks"] == {B})
+n = Device("N", N0, acct, root, [A, B, N0])
+n.load_transfer({k: {"id": r["id"], "val": r["val"], "until": r["until"]} for k, r in e.lww.items()}, e.gone, A)
+check("N marks every other device except E on the transferred kind 6 rows", n.lww[(6, bk(Y, 3, B))]["marks"] == {B})
+e.recv(B, ("op", 6, bk(Y, 5, B), 6, B, (5, B)), 1)
+check("a kind 6 row stored after the commit point gets a mark for N as usual",
+      e.lww[(6, bk(Y, 5, B))]["marks"] == {B, N0})
+c3 = Device("C3", B, acct, root, [A, B])
+c3.recv(A, ("op", 6, bk(Y, 3, B), 4, B, (3, B)), 0)
+c3.add_device(N0)
+check("another own device that learns of N adds a mark for N", N0 in c3.lww[(6, bk(Y, 3, B))]["marks"])
 d5_before = g.digests()[5]
 back = g.recv(B, ("op", 5, bk(Y, 3, B), 3, B, "block"), W.SYNC_TOMBSTONE_MS)
 check("a re-sent Block of a gone pair is dropped; the Unblock is sent back under its stored id",

@@ -256,12 +256,26 @@ class Device:
         for r in self._k6_rows():
             r["marks"].discard(device_id)
 
-    def add_device(self, device_id):
-        """Q-S19: a newly linked device gets a mark on every kind 6 row that exists now."""
+    def add_device(self, device_id, linked_here=False):
+        """Q-S19: a newly linked device gets a mark on every kind 6 row that exists now. The device
+        that linked it (E, at the commit point, linked_here=True) adds none: N holds exactly E's
+        kind 6 rows then (orch, 2026-12-17, (a) plus (c))."""
         self.manifest.add(device_id)
-        if device_id != self.dev:
+        if device_id != self.dev and not linked_here:
             for r in self._k6_rows():
                 r["marks"].add(device_id)
+
+    def load_transfer(self, rows, gone, from_device):
+        """N at the commit point: the sync_lww rows and sync_gone rows of E's state transfer.
+        rows: {(kind, key): {"id", "val", "until"}}. Each kind 6 row is marked for every other
+        device in the manifest except E, whose kind 6 rows N now holds exactly ((a) plus (c))."""
+        for (kind, key), r in rows.items():
+            row = {"id": r["id"], "val": r["val"], "until": r["until"]}
+            if kind == K_UNBLOCK:
+                row["marks"] = set(self.manifest - {self.dev, from_device})
+            self.lww[(kind, key)] = row
+            self.clock = max(self.clock, r["id"][0])
+        self.gone |= set(gone)
 
     def live_blocks(self, account_id):
         """Block keys of the account with no Unblock row, ascending."""
