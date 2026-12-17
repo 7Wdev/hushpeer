@@ -1,0 +1,130 @@
+//! M5a §7.7 `identity_pending` (the PC agent's review point B1, orch's ruling): a received
+//! identity object between the main commit and the identity op that applies it.
+//!
+//! The main commit stores a bundle's envelope as seen; a received `MANIFEST`, `PREKEY` or
+//! `ADDRESS_KEY_SET` (a contact's, or an own other device's) was applied only afterwards, in the
+//! identity op's own transaction. A stop in between lost it for good: the bundle comes again but
+//! is a duplicate. Now the same main commit writes the object here, and the op deletes its row in
+//! the transaction that applies it. Rows left at a start are applied before anything else.
+//! Applying a row twice changes nothing: the versions decide (a manifest not newer is a
+//! duplicate, a record not newer is not stored, a set repeated from the same device is ignored).
+//!
+//! The object is sealed under the column key, as key rows are: an address key set carries keys.
+//! The row key binds the cleartext columns, so a payload cannot be moved to another peer, type or
+//! sender. Nothing here logs.
+
+use hp_store::sql::{params, OptionalExtension, Transaction};
+use hp_store::Store;
+use hp_wire::session::ctype;
+use rand_core::CryptoRng;
+use zeroize::Zeroizing;
+
+const TABLE: &str = "identity_pending";
+const COLUMN: &str = "payload_sealed";
+
+/// Whether a received control object of type `ct` waits here: the types an identity op applies.
+pub(crate) fn waits(ct: u8) -> bool {
+    matches!(ct, ctype::MANIFEST | ctype::PREKEY | ctype::ADDRESS_KEY_SET)
+}
+
+/// `u64_be(id) ‖ peer ‖ u8(ctype) ‖ from_device` (if set).
+fn row_key(id: i64, peer: &[u8; 32], ct: u8, from: Option<&[u8; 16]>) -> Vec<u8> {
+    let mut k = Vec::with_capacity(8 + 32 + 1 + 16);
+    k.extend_from_slice(&(id as u64).to_be_bytes());
+    k.extend_from_slice(peer);
+    k.push(ct);
+    if let Some(d) = from {
+        k.extend_from_slice(d);
+    }
+    k
+}
+
+/// A row for the next main commit, sealed before it: the commit's closure has no randomness.
+pub(crate) struct NewRow {
+    id: i64,
+    peer: [u8; 32],
+    ct: u8,
+    from: Option<[u8; 16]>,
+    sealed: Vec<u8>,
+}
+
+impl NewRow {
+    pub(crate) fn id(&self) -> i64 {
+        self.id
+    }
+}
+
+/// The id after the highest one held (ids keep the order in which the objects arrived).
+pub(crate) fn next_id(store: &Store) -> hp_store::Result<i64> {
+    let max: Option<i64> = store.conn().query_row("SELECT max(id) FROM identity_pending", [], |r| r.get(0)).optional()?.flatten();
+    Ok(max.unwrap_or(0).saturating_add(1))
+}
+
+pub(crate) fn seal(store: &Store, rng: &mut dyn CryptoRng, id: i64, peer: &[u8; 32], ct: u8, from: Option<[u8; 16]>, payload: &[u8]) -> hp_store::Result<NewRow> {
+    let sealed = store.sealer().seal(rng, TABLE, COLUMN, &row_key(id, peer, ct, from.as_ref()), payload)?;
+    Ok(NewRow { id, peer: *peer, ct, from, sealed })
+}
+
+/// Written by the main commit, with the session state that marks the object's envelope seen.
+pub(crate) fn insert(tx: &Transaction<'_>, r: &NewRow) -> Result<(), hp_store::sql::Error> {
+    tx.execute(
+        "INSERT INTO identity_pending (id, peer, ctype, from_device, payload_sealed) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![r.id, &r.peer[..], i64::from(r.ct), r.from.as_ref().map(|d| &d[..]), &r.sealed],
+    )?;
+    Ok(())
+}
+
+/// Deleted in the transaction that applies the object (or, when it changes nothing, in one of
+/// its own).
+pub(crate) fn delete(tx: &Transaction<'_>, id: i64) -> Result<(), hp_store::sql::Error> {
+    tx.execute("DELETE FROM identity_pending WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// One waiting object, opened.
+pub(crate) struct Waiting {
+    pub id: i64,
+    pub peer: [u8; 32],
+    pub ct: u8,
+    pub from: Option<[u8; 16]>,
+    pub payload: Zeroizing<Vec<u8>>,
+}
+
+/// The rows left by a stop, in the order their objects arrived. A row that does not open, or
+/// does not parse, can never be applied: it is deleted.
+pub(crate) fn load(store: &mut Store) -> Vec<Waiting> {
+    type Raw = (i64, Vec<u8>, i64, Option<Vec<u8>>, Vec<u8>);
+    let raw: Vec<Raw> = store
+        .conn()
+        .prepare("SELECT id, peer, ctype, from_device, payload_sealed FROM identity_pending ORDER BY id")
+        .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|it| it.flatten().collect()))
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut bad = Vec::new();
+    for (id, peer, ct, from, sealed) in raw {
+        let peer = <[u8; 32]>::try_from(peer.as_slice()).ok();
+        let ct = u8::try_from(ct).ok().filter(|c| waits(*c));
+        let from = match from {
+            None => Some(None),
+            Some(d) => <[u8; 16]>::try_from(d.as_slice()).ok().map(Some),
+        };
+        let (Some(peer), Some(ct), Some(from)) = (peer, ct, from) else {
+            bad.push(id);
+            continue;
+        };
+        match store.sealer().open(TABLE, COLUMN, &row_key(id, &peer, ct, from.as_ref()), &sealed) {
+            Ok(v) => out.push(Waiting { id, peer, ct, from, payload: Zeroizing::new(v.expose_secret().to_vec()) }),
+            Err(_) => bad.push(id),
+        }
+    }
+    if !bad.is_empty() {
+        let _ = store.transaction(|tx, _| {
+            for id in &bad {
+                delete(tx, *id)?;
+            }
+            Ok(())
+        });
+        store.note_key_deletion();
+    }
+    out
+}
