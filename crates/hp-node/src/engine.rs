@@ -6569,3 +6569,287 @@ mod own_prekey_tests {
         o.cleanup();
     }
 }
+
+/// M5a R1 (orch and the Stand-in's ruling): `RevokeDevice` leaves the engine answering at once
+/// (the AIK signature is made off its thread); the revoking manifest is committed and sent in an
+/// engine step of its own, and the new address key set in the next one; a contact that takes the
+/// manifest refuses the revoked device's messages; a stop between the two steps sends the set at
+/// the next start, exactly once.
+#[cfg(test)]
+mod revoke_step_tests {
+    use super::own_fixture::{b_known, linked, Own, B, BD, T0};
+    use super::{conv_of, forget_removed, Config, Engine, EngineInput, Platform};
+    use crate::api::{Command, ConvId, DeviceId, Event, Secret};
+    use crate::power::{Clock, SimulatedPower};
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_identity::account;
+    use hp_platform::{KeyVault, NoAuth};
+    use hp_session::{Device, Event as SEv, Known};
+    use hp_store::Store;
+    use hp_wire::session::{ctype, ContentObject};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc;
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    type Inputs = mpsc::UnboundedReceiver<EngineInput>;
+    type Events = mpsc::UnboundedReceiver<Event>;
+
+    /// E's engine on its stored state at `now`, without links (as `publish_crash_tests`), with
+    /// its own inputs (the off-thread work's results) and its events.
+    fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64, seed: u64) -> (Engine, tokio::runtime::Runtime, Inputs, Events) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, mer) = mpsc::unbounded_channel();
+        let (ev, evr) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        let plat = Platform {
+            vault,
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(TestRng::seeded(seed)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        // contact B has no stored manifest in the fixture: its device as E knows it
+        e.live.as_mut().unwrap().dev.known.push(b_known());
+        (e, rt, mer, evr)
+    }
+
+    fn kill(e: Engine) -> Box<dyn KeyVault + Send> {
+        let Engine { plat, .. } = e;
+        plat.vault
+    }
+
+    type Row = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+    fn outbox(s: &Store) -> Vec<Row> {
+        let mut st = s.conn().prepare("SELECT envelope, to_account, to_device FROM outbox ORDER BY out_id").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().flatten().collect()
+    }
+
+    /// The identity objects of `rows` that reach contact B's device, by content type, and the
+    /// rows addressed to own device `n`.
+    fn at_b(rows: &[Row], own: &[u8; 32], n: &[u8; 16], b: &mut Device, tag: &mut u64, rng: &mut TestRng, now: u64) -> (Vec<(u8, Vec<u8>)>, usize) {
+        let (mut got, mut to_n) = (Vec::new(), 0);
+        for (env, acc, dev) in rows {
+            let (acc, dev) = (acc.as_deref(), dev.as_deref());
+            if acc == Some(&own[..]) && dev == Some(&n[..]) {
+                to_n += 1;
+            }
+            if acc == Some(&B[..]) && dev.is_none_or(|d| d == BD) {
+                *tag += 1;
+                for ev in b.deliver(*tag, env, now, rng) {
+                    if let SEv::Msg { content, .. } = ev
+                        && let Ok(o) = ContentObject::decode(&content)
+                        && matches!(o.ctype, ctype::MANIFEST | ctype::ADDRESS_KEY_SET)
+                    {
+                        got.push((o.ctype, o.payload.clone()));
+                    }
+                }
+            }
+        }
+        (got, to_n)
+    }
+
+    /// Feeds the engine's own inputs (the off-thread work's results) back to it, one iteration
+    /// each, until `done` holds or `secs` pass; Ticks are left to the caller.
+    fn run_until(eng: &mut Engine, mer: &mut Inputs, evr: &mut Events, secs: u64, mut done: impl FnMut(&Event) -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            while let Ok(e) = evr.try_recv() {
+                if done(&e) {
+                    return true;
+                }
+            }
+            match mer.try_recv() {
+                Ok(EngineInput::Tick) => {}
+                Ok(i) => {
+                    eng.input(i);
+                    eng.commit_and_release();
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        false
+    }
+
+    /// E's engine with sessions to contact B and own device N; B with sessions to E and to N.
+    struct World {
+        o: Own,
+        dev_b: Device,
+        tag: u64,
+    }
+
+    fn world(name: &str, seed: u64) -> World {
+        let mut o = linked(name, seed);
+        let own = o.e.account_id;
+        let (e_id, n_id) = (o.e.device.device_id, o.n.device.device_id);
+        let mut dev_b = Device::new(B, BD, XWingSecretKey::from_seed(SecretBytes::from_array([4; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([5; 32])));
+        let known = |d: &Device, id: [u8; 16]| {
+            let (spk_id, spk_pub) = d.spk_public();
+            Known { account: own, device_id: id, dik_pub: d.dik_public(), spk_id, spk_pub }
+        };
+        dev_b.known = vec![known(&o.dev_e, e_id), known(&o.dev_n, n_id)];
+        // E's session to B (the fixture's setup was never delivered), then N's
+        o.dev_e.forget_device(&B, &BD);
+        o.dev_e.known.push(b_known());
+        let mut tag = 0;
+        for d in [&mut o.dev_e, &mut o.dev_n] {
+            if !d.known.iter().any(|k| k.account == B) {
+                d.known.push(b_known());
+            }
+            for ev in d.setup(&b_known(), None, T0, &mut o.rng).unwrap() {
+                if let SEv::Emit { envelope, .. } = ev {
+                    tag += 1;
+                    dev_b.deliver(tag, &envelope, T0, &mut o.rng);
+                }
+            }
+        }
+        assert!(dev_b.active_session(&own, &e_id).is_some() && dev_b.active_session(&own, &n_id).is_some(), "B holds sessions with E and N");
+        hp_session::store::commit_rows(&mut o.store_e, &mut o.dev_e, &[], T0, &mut o.rng, |_| Ok(())).unwrap();
+        World { o, dev_b, tag }
+    }
+
+    /// N writes `text` to B; whether B reads it.
+    fn n_writes(w: &mut World, text: &str, now: u64) -> bool {
+        let c = ContentObject { ctype: ctype::TEXT, sent_ms: now, parents: vec![], payload: text.as_bytes().to_vec() };
+        let evs = w.o.dev_n.send_content(&B, &c, now, &mut w.o.rng).unwrap();
+        let mut read = false;
+        for ev in evs {
+            if let SEv::Emit { envelope, to } = ev
+                && to.is_none_or(|t| t.account == B)
+            {
+                w.tag += 1;
+                read |= w.dev_b.deliver(w.tag, &envelope, now, &mut w.o.rng).iter().any(|e| matches!(e, SEv::Msg { .. }));
+            }
+        }
+        read
+    }
+
+    #[test]
+    fn revoke_answers_at_once_and_its_manifest_leaves_in_a_step_of_its_own_before_the_new_set() {
+        let mut w = world("rv-step", 93);
+        let own = w.o.e.account_id;
+        let n_id = w.o.n.device.device_id;
+        let now = T0 + 60_000;
+        assert!(n_writes(&mut w, "before", now), "B reads N before the revocation");
+        let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
+        let (old, old_bytes) = account::load_manifest(&w.o.store_e, &own).unwrap().unwrap();
+        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, 3);
+
+        // the command and another one right after it are answered within a short bound, before
+        // the revocation's signature is made
+        let t = Instant::now();
+        eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
+        eng.input(EngineInput::Command(2, Command::LoadMessages { conv: ConvId(conv_of(&B)), limit: 10 }));
+        eng.commit_and_release();
+        let answered = t.elapsed();
+        let mut msgs = false;
+        while let Ok(e) = evr.try_recv() {
+            msgs |= matches!(e, Event::Messages { .. });
+            assert!(!matches!(e, Event::Error { .. }), "{e:?}");
+        }
+        assert!(msgs, "the next command is answered");
+        eprintln!("[r1-node] RevokeDevice and the next command answered in {answered:?}");
+        assert!(answered < Duration::from_secs(2), "the engine answers within 2 s of RevokeDevice: {answered:?}");
+        let live = eng.live.as_ref().unwrap();
+        assert_eq!(account::load_manifest(&live.store, &own).unwrap().unwrap().0.version, old.version, "nothing is stored before the signature");
+        assert!(outbox(&live.store).is_empty());
+
+        // the signature comes back: one step commits the revocation and sends the manifest only
+        let revoked = run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { device, .. } if device.0 == n_id));
+        assert!(revoked, "DeviceRevoked after the signature");
+        eprintln!("[r1-node] DeviceRevoked after {:?}", t.elapsed());
+        let rows_a = outbox(&eng.live.as_ref().unwrap().store);
+        let (got, to_n) = at_b(&rows_a, &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert_eq!(to_n, 0, "N gets nothing");
+        let manifests: Vec<&Vec<u8>> = got.iter().filter(|(c, _)| *c == ctype::MANIFEST).map(|(_, p)| p).collect();
+        assert_eq!(manifests.len(), 1, "the manifest reaches B in the first step");
+        assert!(!got.iter().any(|(c, _)| *c == ctype::ADDRESS_KEY_SET), "the new set waits for the next step");
+        // B takes it as the engine does (M1a §5.3, `forget_removed`) and refuses N from then on
+        let new = hp_identity::manifest::verify_manifest(manifests[0], Some(&own)).unwrap();
+        let d = hp_identity::manifest::decide(Some((&old, &old_bytes)), &new, manifests[0]).unwrap();
+        forget_removed(&mut w.dev_b, &own, &d);
+        assert!(w.dev_b.active_session(&own, &n_id).is_none(), "B dropped N's session");
+        assert!(!n_writes(&mut w, "after", now), "B refuses N's message after the manifest");
+
+        // the next step (the tick the revocation asked for) sends the new set; B's device is put
+        // back into `known` (the key rotation's refresh reloads it from the stored manifests, and
+        // the fixture stores none for B)
+        let live = eng.live.as_mut().unwrap();
+        if !live.dev.known.iter().any(|k| k.account == B) {
+            live.dev.known.push(b_known());
+        }
+        eng.tick(now);
+        eng.commit_and_release();
+        let rows_b = outbox(&eng.live.as_ref().unwrap().store);
+        let (got, to_n) = at_b(&rows_b[rows_a.len()..], &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert_eq!(to_n, 0);
+        assert!(!got.iter().any(|(c, _)| *c == ctype::MANIFEST), "the manifest goes once");
+        let sets: Vec<_> = got.iter().filter(|(c, _)| *c == ctype::ADDRESS_KEY_SET).collect();
+        assert_eq!(sets.len(), 1, "the new set reaches B in the next step");
+        let set = hp_wire::AddressKeySet::decode(&sets[0].1).unwrap();
+        assert_eq!(set.manifest_version, new.version, "the set names the revoking manifest");
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_stop_between_the_manifest_step_and_the_set_step_sends_the_set_at_the_next_start_once() {
+        let mut w = world("rv-stop", 94);
+        let own = w.o.e.account_id;
+        let n_id = w.o.n.device.device_id;
+        let now = T0 + 60_000;
+        let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
+        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, 4);
+        eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
+        eng.commit_and_release();
+        assert!(run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { .. })), "revoked");
+        let rows_a = outbox(&eng.live.as_ref().unwrap().store);
+        // the stop: the set's step never ran
+        let vault = kill(eng);
+        drop(rt);
+        let (got, _) = at_b(&rows_a, &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert!(got.iter().any(|(c, _)| *c == ctype::MANIFEST) && !got.iter().any(|(c, _)| *c == ctype::ADDRESS_KEY_SET));
+
+        // the next start: the first tick sends the set by its mark, and not the manifest again
+        let now2 = now + 60_000;
+        let (mut eng, rt, _mer, _evr) = start(&dirs[0], vault, now2, 5);
+        eng.tick(now2);
+        eng.commit_and_release();
+        let rows_b = outbox(&eng.live.as_ref().unwrap().store);
+        let (got, _) = at_b(&rows_b[rows_a.len()..], &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now2);
+        assert!(!got.iter().any(|(c, _)| *c == ctype::MANIFEST), "the manifest is not sent again");
+        assert_eq!(got.iter().filter(|(c, _)| *c == ctype::ADDRESS_KEY_SET).count(), 1, "the set goes at the first tick");
+        let vault = kill(eng);
+        drop(rt);
+        // and once only
+        let now3 = now2 + 60_000;
+        let (mut eng, rt, _mer, _evr) = start(&dirs[0], vault, now3, 6);
+        eng.tick(now3);
+        eng.commit_and_release();
+        assert_eq!(outbox(&eng.live.as_ref().unwrap().store).len(), rows_b.len(), "nothing more");
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
