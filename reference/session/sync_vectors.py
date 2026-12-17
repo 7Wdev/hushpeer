@@ -165,6 +165,7 @@ class Net:
         self.d = {x.dev: x for x in devices}
         self.queue, self.log = [], []
         self.now = T0
+        self.drop = None         # (frm, to, item) -> True loses an op on its way; None loses nothing
 
     def name(self, dev):
         return self.d[dev].name if dev in self.d else dev.hex()[:8]
@@ -176,6 +177,9 @@ class Net:
     def run(self):
         while self.queue:
             frm, to, item = self.queue.pop(0)
+            if self.drop is not None and item[0] == "op" and self.drop(frm, to, item):
+                self.log.append((self.now, frm, to, ("lost",) + item[1:]))
+                continue
             self.log.append((self.now, frm, to, item))
             if to in self.d:
                 self.push(self.d[to], self.d[to].recv(frm, item, self.now))
@@ -555,6 +559,40 @@ def sc_unblock_waits_for_match(order):
                             "a_pair_in_sync_gone": 1}
 
 
+def sc_late_block_after_shrink(order):
+    """Q-S20 as changed (the Cloud helper's choice, orch 2026-12-17): B blocks X, delivered to A and
+    lost to C; A unblocks it, delivered to B and C. On the links to C every re-sent Block is lost too,
+    so C holds only the Unblock, while every kind 6 digest matches and clears the marks. 91 days later
+    A and B move their pairs to sync_gone and C its lone Unblock: kind 5 differs (C has no gone kind 5
+    row), though X is unblocked everywhere. Then a held copy of B's Block reaches C. C drops it, stores
+    it as a gone kind 5 row, and sends the Unblock back; the kind 5 digests now agree.
+    Order 0: the held copy comes from B; order 1: from A."""
+    a, b, c = devices("ABC")
+    net = Net([a, b, c])
+    held = net.op(b, 5, X, "block (B)", deliver_to="A", lose_to="C")
+    net.op(a, 6, X, key_op_id(held[2]), deliver_to="BC")
+    net.drop = lambda frm, to, it: to == c.dev and it[1] == 5
+    net.link(a, c, 0)
+    net.link(b, c, 0)
+    net.drop = None
+    net.link(a, b, 0)
+    assert not any(x.lww[(6, held[2])]["marks"] for x in (a, b, c)), "every kind 6 digest matched"
+    assert (5, held[2]) not in c.lww, "C never got the Block"
+    for x, y in ((a, b), (a, c), (b, c)):
+        x.link_down(y.dev)
+        y.link_down(x.dev)
+    net.advance(91 * DAY)
+    assert not a.lww and not b.lww and not c.lww
+    assert sorted(g[0] for g in a.gone) == sorted(g[0] for g in b.gone) == [5, 6]
+    assert [g[0] for g in c.gone] == [6] and c.digests()[5] != a.digests()[5]
+    src = b if order == 0 else a
+    net.queue.append((src.dev, c.dev, held))            # the held copy, delivered late
+    net.run()
+    assert sorted(g[0] for g in c.gone) == [5, 6] and c.digests()[5] == a.digests()[5]
+    assert not any(x.blocked(X) for x in (a, b, c))
+    return net, [a, b, c], {"held_copy_from": src.name, "c_gone_kind_5": 1}
+
+
 def main():
     kat = Kat()
     part_bytes(kat)
@@ -602,6 +640,10 @@ def main():
              "whole until each of B and C has matched A's kind 6 digest, so repair re-sends it and X is "
              "unblocked everywhere (Q-S19); order 0: A meets B first; order 1: C first",
              sc_unblock_waits_for_match)
+    run_both(kat, "late_block_after_shrink", "B's Block never reaches C before every pair shrinks; a held "
+             "copy then reaches C, which stores it as a gone kind 5 row and sends the Unblock back, so the "
+             "kind 5 digests agree (Q-S20 as changed); order 0: the copy comes from B; order 1: from A",
+             sc_late_block_after_shrink)
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         f.write("# M5a §4.4 lost-op repair vectors (reference/session/sync_vectors.py)\n\n")
         f.write("\n\n".join(kat.recs) + "\n")
