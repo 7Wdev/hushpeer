@@ -123,3 +123,6 @@ CREATE TABLE link_contact_device (   -- a new device: contact devices of the man
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
 -- Rule B: a routing ack from a device of the conversation's account (a Delivered receipt counts too)
 ALTER TABLE message ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;
+-- B8 (orch, 7804437732): an EDIT whose target this device does not hold is shown in its place, as a
+-- message; the target's id, until the target arrives or a delete of it from the same sender
+ALTER TABLE message ADD COLUMN stand_in_for BLOB CHECK (stand_in_for IS NULL OR length(stand_in_for) = 8);

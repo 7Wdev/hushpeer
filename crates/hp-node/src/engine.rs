@@ -3601,6 +3601,9 @@ impl Live {
             Effect::State { conv, id, state } => {
                 let _ = ev.send(Event::MessageStateChanged { conv: ConvId(*conv), id: MessageId(*id), state: *state });
             }
+            Effect::Removed { conv, id } => {
+                let _ = ev.send(Event::MessageRemoved { conv: ConvId(*conv), id: MessageId(*id) });
+            }
         }
     }
 
@@ -4302,7 +4305,7 @@ impl Live {
     fn messages(&self, conv: &[u8; 16], limit: u32) -> Vec<api::MessageItem> {
         let own = self.account.account_id;
         let ids: Vec<Vec<u8>> = {
-            let Ok(mut st) = self.store.conn().prepare("SELECT message_id FROM message WHERE conv_id = ?1 AND content_type IN (1, 2, 11) ORDER BY graph_pos DESC, sent_ms DESC LIMIT ?2") else { return Vec::new() };
+            let Ok(mut st) = self.store.conn().prepare("SELECT message_id FROM message WHERE conv_id = ?1 AND (content_type IN (1, 2, 11) OR stand_in_for IS NOT NULL) ORDER BY graph_pos DESC, sent_ms DESC LIMIT ?2") else { return Vec::new() };
             st.query_map(params![&conv[..], i64::from(limit)], |r| r.get(0)).map(|it| it.flatten().collect()).unwrap_or_default()
         };
         let mut out: Vec<api::MessageItem> = ids.iter().filter_map(|i| <[u8; 8]>::try_from(i.as_slice()).ok()).filter_map(|i| view::item(self.store.conn(), conv, &i, &own).ok().flatten()).collect();
@@ -6672,6 +6675,61 @@ mod forward_tests {
         assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], T0 + 1).unwrap(), 1);
         account::block(&mut o.store_e, &B, 1, T0 + 2).unwrap();
         assert_eq!(forward_rows(&o.store_e), 0, "waits for a blocked contact");
+        o.cleanup();
+    }
+
+    /// f6: E sends a message, edits it, and B's only phone never fetched either. B moves to a new
+    /// phone: it must get the message (in some form), not only an edit of one it never had.
+    #[test]
+    fn si_f6_an_edited_message_still_reaches_the_new_phone() {
+        let mut o = linked("si-f6", 96);
+        let (own, ed) = (o.e.account_id, o.e.device.device_id);
+        let mut bn = Device::new(B, BN, XWingSecretKey::from_seed(SecretBytes::from_array([6; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([7; 32])));
+        bn.known = vec![known_of(&o.dev_e)];
+        let mut tag = 0;
+        let evs = o.dev_e.send_content(&B, &text(&o.dev_e, &B, "helo", T0), T0, &mut o.rng).unwrap();
+        let id = msgs(&evs, &B)[0];
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &evs, T0).0, T0, &mut o.rng, |_| Ok(())).unwrap();
+        let mut p = id.to_vec();
+        p.extend_from_slice(b"hello");
+        let ev2 = o.dev_e.send_content(&B, &obj(&o.dev_e, &B, ctype::EDIT, p, T0 + 1000), T0 + 1000, &mut o.rng).unwrap();
+        let eid = msgs(&ev2, &B)[0];
+        let content = o.dev_e.graphs[&B].nodes[&eid].content.clone();
+        let a = view::Arrival { conv: conv_of(&B), id: eid, sender: own, own_account: own, content: &content, graph_pos: 1, now_ms: T0 + 1000, read_receipts: true };
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &ev2, T0 + 1000).0, T0 + 1000, &mut o.rng, |tx| view::arrive(tx, &a).map(|_| ())).unwrap();
+        // B's newer manifest: the old phone goes, the new one comes
+        let t = T0 + DAY;
+        o.store_e.conn().execute("DELETE FROM outbox WHERE to_account = ?1", params![&B[..]]).unwrap();
+        o.dev_e.known.push(known_of(&bn));
+        let setup = o.dev_e.setup(&known_of(&bn), None, t, &mut o.rng).unwrap();
+        let mut at = to_dev(&mut bn, &mut tag, &setup, t, &mut o.rng);
+        o.dev_e.forget_device(&B, &BD);
+        forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], t).unwrap();
+        let re = drain_e(&mut o, t);
+        at.extend(to_dev(&mut bn, &mut tag, &re, t, &mut o.rng));
+        let got = msgs(&at, &own);
+        assert!(got.contains(&eid), "control: the edit goes");
+        // orch (7804437732): the original is not sent again (its id is its first content); the new
+        // phone shows the edit as the message, as its commit applies the arrival
+        let dir = std::env::temp_dir().join(format!("hp-node-si-f6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Store::create_plain_for_test(&dir, &mut o.rng).unwrap();
+        let conv = conv_of(&own);
+        s.conn().execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&conv[..], &own[..]]).unwrap();
+        let n = &bn.graphs[&own].nodes[&eid];
+        let sent = ContentObject::decode(&n.content).unwrap().sent_ms as i64;
+        s.conn()
+            .execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+                params![&conv[..], &eid[..], &n.sender_account[..], &n.sender_device[..], sent, t as i64, i64::from(ctype::EDIT), &n.content],
+            )
+            .unwrap();
+        let a = view::Arrival { conv, id: eid, sender: n.sender_account, own_account: B, content: &n.content, graph_pos: 1, now_ms: t, read_receipts: true };
+        s.transaction(|tx, _| view::arrive(tx, &a).map(|_| ())).unwrap();
+        let shown = view::item(s.conn(), &conv, &eid, &B).unwrap();
+        assert!(shown.is_some_and(|i| i.text == "hello" && i.edited && !i.from_me), "the new phone has an edit of a message it never gets");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
         o.cleanup();
     }
 }
