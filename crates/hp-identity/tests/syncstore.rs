@@ -41,6 +41,13 @@ impl Drop for Pair {
     }
 }
 
+/// Randomness for sealing at rest (an applied op may seal a key in the store): a new seed each
+/// call, so no two seals share a nonce.
+fn rng() -> TestRng {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x5eed);
+    TestRng::seeded(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 fn n_keys(seed: u64) -> DeviceKeys {
     DeviceKeys::generate(&mut TestRng::seeded(seed), &[])
 }
@@ -112,9 +119,9 @@ fn exchange(p: &mut Pair, first: Vec<(bool, Vec<u8>)>, mem_e: &mut RepairMemory,
         n += 1;
         assert!(n < 200, "the rounds end");
         let ans = if to_n {
-            syncstore::receive(&mut p.n_store, &p.hk, &on, mem_n, oe.device, &bytes, Some(hp_identity::syncrepair::ListRoute::Link), now, &mut TestRng::seeded(now)).unwrap()
+            syncstore::receive(&mut p.n_store, &p.hk, &on, mem_n, oe.device, &bytes, Some(hp_identity::syncrepair::ListRoute::Link), now, &mut rng()).unwrap()
         } else {
-            syncstore::receive(&mut p.e.store, &p.hk, &oe, mem_e, on.device, &bytes, Some(hp_identity::syncrepair::ListRoute::Link), now, &mut TestRng::seeded(now)).unwrap()
+            syncstore::receive(&mut p.e.store, &p.hk, &oe, mem_e, on.device, &bytes, Some(hp_identity::syncrepair::ListRoute::Link), now, &mut rng()).unwrap()
         };
         queue.extend(ans.send.iter().map(|op| (!to_n, op.encode().unwrap().to_vec())));
     }
@@ -150,8 +157,8 @@ fn the_hash_key_is_made_at_creation_restore_and_linking() {
 fn a_lost_contact_update_and_a_lost_block_are_repaired_by_one_round() {
     let mut p = linked("ss-round", 920);
     let oe = own_e(&p);
-    syncstore::make_op(&mut p.e.store, &p.hk, &oe, update("Bee"), T0 + 10).unwrap();
-    syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(X), T0 + 20).unwrap();
+    syncstore::make_op(&mut p.e.store, &p.hk, &oe, update("Bee"), T0 + 10, &mut rng()).unwrap();
+    syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(X), T0 + 20, &mut rng()).unwrap();
     assert_eq!(nickname(&p.e.store, &B).as_deref(), Some("Bee"));
     assert!(blocked(&p.e.store, &X));
     // both wait for N, in kind order
@@ -176,15 +183,15 @@ fn a_lost_contact_update_and_a_lost_block_are_repaired_by_one_round() {
 fn a_rebuilt_unblock_names_the_stored_block_not_a_newer_one() {
     let mut p = linked("ss-unblock", 930);
     let (oe, on) = (own_e(&p), own_n(&p));
-    let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(X), T0 + 10).unwrap();
-    let (u1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::Unblock { undoes: b1, account_id: X }, T0 + 20).unwrap();
+    let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(X), T0 + 10, &mut rng()).unwrap();
+    let (u1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::Unblock { undoes: b1, account_id: X }, T0 + 20, &mut rng()).unwrap();
     assert!(!blocked(&p.e.store, &X));
     // N blocks X again; its op reaches E before E's waiting ops leave
     p.n_store.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET counter = excluded.counter", [u1.counter as i64]).unwrap();
-    let (b2, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, block(X), T0 + 30).unwrap();
+    let (b2, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, block(X), T0 + 30, &mut rng()).unwrap();
     assert!(b2 > u1);
-    let op = syncstore::rebuild(p.n_store.conn(), sync_kind::BLOCK, &X).unwrap().unwrap();
-    let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut RepairMemory::default(), on.device, &op.encode().unwrap(), None, T0 + 40, &mut TestRng::seeded(1)).unwrap();
+    let op = syncstore::rebuild(&p.n_store, sync_kind::BLOCK, &X).unwrap().unwrap();
+    let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut RepairMemory::default(), on.device, &op.encode().unwrap(), None, T0 + 40, &mut rng()).unwrap();
     assert!(a.send.is_empty());
     assert!(blocked(&p.e.store, &X), "N's newer block stands on E");
     // E's waiting Unblock is rebuilt naming b1, and N stays blocked
@@ -194,7 +201,7 @@ fn a_rebuilt_unblock_names_the_stored_block_not_a_newer_one() {
     assert!(matches!(un.body, SyncBody::Unblock { undoes, .. } if undoes == b1));
     assert_eq!(un.id, u1);
     for o in ops {
-        syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &o.encode().unwrap(), None, T0 + 50, &mut TestRng::seeded(1)).unwrap();
+        syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &o.encode().unwrap(), None, T0 + 50, &mut rng()).unwrap();
     }
     assert!(blocked(&p.n_store, &X), "an unblock of b1 does not undo b2");
 }
@@ -206,34 +213,34 @@ fn an_op_before_its_contact_leaves_no_row_and_a_removal_guards_its_key() {
     let c = [0xC; 32];
     // a ContactUpdate for an account with no ContactAdded row: dropped, no row, no change
     let op = SyncOp { id: OpId { counter: 5, device_id: oe.device }, body: SyncBody::ContactUpdate { account_id: c, nickname: UserText(b"Cee".to_vec()), verified: false } };
-    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op.encode().unwrap(), None, T0, &mut TestRng::seeded(1)).unwrap();
-    assert!(syncstore::rebuild(p.n_store.conn(), sync_kind::CONTACT_UPDATE, &c).unwrap().is_none());
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op.encode().unwrap(), None, T0, &mut rng()).unwrap();
+    assert!(syncstore::rebuild(&p.n_store, sync_kind::CONTACT_UPDATE, &c).unwrap().is_none());
     assert_eq!(syncstore::clock(p.n_store.conn()).unwrap().counter(), 5, "the clock moved all the same");
     // E removes B; N then gets an older ContactUpdate: dropped
-    let old = syncstore::rebuild(p.e.store.conn(), sync_kind::CONTACT_ADDED, &B).unwrap();
+    let old = syncstore::rebuild(&p.e.store, sync_kind::CONTACT_ADDED, &B).unwrap();
     assert!(old.is_none(), "ContactAdded has no body yet");
-    syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::ContactRemoved { account_id: B }, T0 + 10).unwrap();
+    syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::ContactRemoved { account_id: B }, T0 + 10, &mut rng()).unwrap();
     assert_eq!(nickname(&p.e.store, &B), None);
-    let rm = syncstore::rebuild(p.e.store.conn(), sync_kind::CONTACT_REMOVED, &B).unwrap().unwrap();
+    let rm = syncstore::rebuild(&p.e.store, sync_kind::CONTACT_REMOVED, &B).unwrap().unwrap();
     // the removal deleted the kind 1 row on E (lower id), so a ContactUpdate is now orphaned there
-    assert!(syncstore::rebuild(p.e.store.conn(), sync_kind::CONTACT_UPDATE, &B).unwrap().is_none());
-    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &rm.encode().unwrap(), None, T0 + 20, &mut TestRng::seeded(1)).unwrap();
+    assert!(syncstore::rebuild(&p.e.store, sync_kind::CONTACT_UPDATE, &B).unwrap().is_none());
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &rm.encode().unwrap(), None, T0 + 20, &mut rng()).unwrap();
     let n_contacts: i64 = p.n_store.conn().query_row("SELECT count(*) FROM contact WHERE account_id = ?1", [&B[..]], |r| r.get(0)).unwrap();
     assert_eq!(n_contacts, 0, "N removed B");
     let stale = SyncOp { id: OpId { counter: 1, device_id: oe.device }, body: update("Old") };
-    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &stale.encode().unwrap(), None, T0 + 30, &mut TestRng::seeded(1)).unwrap();
-    assert!(syncstore::rebuild(p.n_store.conn(), sync_kind::CONTACT_UPDATE, &B).unwrap().is_none());
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &stale.encode().unwrap(), None, T0 + 30, &mut rng()).unwrap();
+    assert!(syncstore::rebuild(&p.n_store, sync_kind::CONTACT_UPDATE, &B).unwrap().is_none());
     // 90 days on, the removal shrinks to sync_gone; the digest does not change
     let before = syncstore::digest(&p.n_store, &p.hk, &on.account).unwrap();
     assert_eq!(syncstore::shrink(&mut p.n_store, &p.hk, T0 + 91 * DAY).unwrap(), 1);
     assert_eq!(syncstore::digest(&p.n_store, &p.hk, &on.account).unwrap(), before);
     // an old ContactUpdate now hits sync_gone: dropped, and the removal is sent back once
     let mut mem = RepairMemory::default();
-    let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut mem, oe.device, &stale.encode().unwrap(), None, T0 + 92 * DAY, &mut TestRng::seeded(1)).unwrap();
+    let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut mem, oe.device, &stale.encode().unwrap(), None, T0 + 92 * DAY, &mut rng()).unwrap();
     assert_eq!(a.send.len(), 1);
     assert_eq!(a.send[0].id, rm.id);
     assert!(matches!(a.send[0].body, SyncBody::ContactRemoved { account_id } if account_id == B));
-    let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut mem, oe.device, &stale.encode().unwrap(), None, T0 + 92 * DAY, &mut TestRng::seeded(1)).unwrap();
+    let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut mem, oe.device, &stale.encode().unwrap(), None, T0 + 92 * DAY, &mut rng()).unwrap();
     assert!(a.send.is_empty(), "once per key per round");
 }
 
@@ -243,14 +250,14 @@ fn ops_from_a_device_outside_the_own_manifest_change_nothing() {
     let on = own_n(&p);
     let stranger = [0x77; 16];
     let op = SyncOp { id: OpId { counter: 9, device_id: stranger }, body: block(X) };
-    let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), stranger, &op.encode().unwrap(), None, T0, &mut TestRng::seeded(1)).unwrap();
+    let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), stranger, &op.encode().unwrap(), None, T0, &mut rng()).unwrap();
     assert!(a.send.is_empty() && a.effects.is_empty());
     assert!(!blocked(&p.n_store, &X));
     assert_eq!(syncstore::clock(p.n_store.conn()).unwrap().counter(), 1, "the clock did not move");
     // a digest whose header names another device than the session's: dropped
     let oe = own_e(&p);
     let d = syncstore::digest_op(&p.e.store, &p.hk, &oe).unwrap().unwrap();
-    let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), stranger, &d.encode().unwrap(), Some(hp_identity::syncrepair::ListRoute::Link), T0, &mut TestRng::seeded(1)).unwrap();
+    let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), stranger, &d.encode().unwrap(), Some(hp_identity::syncrepair::ListRoute::Link), T0, &mut rng()).unwrap();
     assert!(a.send.is_empty());
 }
 
@@ -259,11 +266,11 @@ fn a_waiting_row_goes_with_the_id_that_left_and_stays_for_a_newer_op() {
     let mut p = linked("ss-wait", 960);
     let oe = own_e(&p);
     let nd = p.n.device.device_id;
-    let (u1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, update("One"), T0 + 10).unwrap();
+    let (u1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, update("One"), T0 + 10, &mut rng()).unwrap();
     let w = syncstore::waiting(&p.e.store, &nd).unwrap();
     assert_eq!((w.len(), w[0].id), (1, Some(u1)));
     // a newer op for the key is made before the commit of the one that left: its row stays
-    let (u2, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, update("Two"), T0 + 20).unwrap();
+    let (u2, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, update("Two"), T0 + 20, &mut rng()).unwrap();
     p.e.store.transaction(|tx, _| Ok(syncstore::clear_waiting(tx, &nd, w[0].kind, &w[0].key, w[0].id)?)).unwrap();
     assert_eq!(syncstore::pending_count(p.e.store.conn(), &nd).unwrap(), 1);
     let w = syncstore::waiting(&p.e.store, &nd).unwrap();
@@ -301,7 +308,7 @@ fn an_unblock_made_here_names_the_stored_block() {
     let mut p = linked("ss-unblock-body", 980);
     let oe = own_e(&p);
     assert!(syncstore::unblock_body(p.e.store.conn(), &X).unwrap().is_none(), "no stored Block, no Unblock");
-    let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(X), T0 + 10).unwrap();
+    let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(X), T0 + 10, &mut rng()).unwrap();
     assert!(matches!(syncstore::unblock_body(p.e.store.conn(), &X).unwrap(), Some(SyncBody::Unblock { undoes, account_id }) if undoes == b1 && account_id == X));
 }
 
@@ -328,7 +335,7 @@ fn the_link_transfer_carries_an_unblocks_undoes() {
     };
     assert_eq!(row(&p.n_store), row(&p.e.store));
     assert_eq!(row(&p.n_store).unwrap().2, Some(named));
-    assert!(matches!(syncstore::rebuild(p.n_store.conn(), sync_kind::UNBLOCK, &X).unwrap().unwrap().body, SyncBody::Unblock { undoes: u, .. } if u == undoes));
+    assert!(matches!(syncstore::rebuild(&p.n_store, sync_kind::UNBLOCK, &X).unwrap().unwrap().body, SyncBody::Unblock { undoes: u, .. } if u == undoes));
 }
 
 // ------------------------------------------------------------- mailbox kinds 15, 17, 20 (step 6d)
@@ -402,7 +409,7 @@ fn a_duty_and_its_owners_block_reach_the_other_device() {
     let bucket = r.ensure_bucket(BucketKind::Mailbox, &B, MAILBOX_QUOTA_PER_OWNER).unwrap();
     r.put(bucket, &[1; 16], 0, T0, T0 + 30 * DAY, &[0u8; 100], PutPolicy::Reject).unwrap();
     // E blocks B: on N the duty ends and the bucket is deleted
-    syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(B), T0 + 30).unwrap();
+    syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(B), T0 + 30, &mut rng()).unwrap();
     assert!(mailbox_store::duties(&p.e.store).unwrap().is_empty());
     let ans = deliver(&mut p, true, T0 + 40);
     assert!(ans.iter().any(|a| a.effects.contains(&syncstore::Effect::Blocked(B))));
@@ -458,7 +465,7 @@ fn a_released_mailbox_is_released_on_the_other_device() {
     choose_on(&mut p.e.store, &oe, &p.hk, &B, t, 1);
     deliver(&mut p, true, t + 1000);
     assert_eq!(mailboxes(&p.n_store), mailboxes(&p.e.store));
-    mailbox_store::set_excluded(&mut p.e.store, &p.hk, &oe, &B, true, t + 2000).unwrap();
+    mailbox_store::set_excluded(&mut p.e.store, &p.hk, &oe, &B, true, t + 2000, &mut rng()).unwrap();
     let out = mailbox_store::choose_now(&mut p.e.store, &p.hk, &oe, &mut ChoiceMemory::default(), t + 3000, &mut TestRng::seeded(3)).unwrap();
     assert_eq!(out.releases, vec![(B, 0)]);
     let ans = deliver(&mut p, true, t + 4000);

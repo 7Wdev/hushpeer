@@ -9,7 +9,8 @@
 //! [`BODY_KINDS`] so far: `ContactUpdate`, `ContactRemoved`, `Block`, `Unblock`, `MailboxChoice`,
 //! `MailboxExclude`, `MailboxDuty` and `DeviceLabel` (the mailbox rows in
 //! [`crate::mailbox_store`]). `MailboxChoice` and `MailboxDuty` carry a key, sealed into their
-//! rows, so they are applied only where an rng is at hand ([`receive`], [`make_sealed_op`]).
+//! rows: applying an op ([`apply_op`], [`make_op`], [`receive`]) takes the store's sealer and an
+//! rng, and rebuilding one ([`rebuild`], [`waiting`]) takes the `Store`.
 //! `ContactPresence` is merged into `contact_presence` and leaves no `sync_lww` row (§4.4: it is
 //! merged, not repaired). An op of any other kind is dropped after the sender and clock checks and
 //! leaves **no** `sync_lww` row, as an op whose contact is missing does (§4.4, "What an op
@@ -55,14 +56,10 @@ pub const BODY_KINDS: [u8; 8] = [
     sync_kind::DEVICE_LABEL,
 ];
 
-/// The kinds whose body carries a key that is sealed into its row: applied and made only with an
-/// rng ([`Sealing`]).
-const SEALED_KINDS: [u8; 2] = [sync_kind::MAILBOX_CHOICE, sync_kind::MAILBOX_DUTY];
-
 /// What a body that carries a key needs to be stored: the store's sealer and an rng.
-pub struct Sealing<'a> {
-    pub sealer: &'a ColumnSealer,
-    pub rng: &'a mut dyn CryptoRng,
+pub(crate) struct Sealing<'a> {
+    pub(crate) sealer: &'a ColumnSealer,
+    pub(crate) rng: &'a mut dyn CryptoRng,
 }
 
 // ------------------------------------------------------------------------------ the hash key
@@ -288,9 +285,9 @@ fn text(t: &UserText) -> Option<String> {
     String::from_utf8(t.0.clone()).ok()
 }
 
-/// The body's effect on the tables, once its `sync_lww` row is stored. `sealing` is `Some` for
-/// the kinds of [`SEALED_KINDS`] (checked by [`apply_op`]).
-fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: Option<&mut Sealing<'_>>, news: &mut MailboxNews, now_ms: u64) -> Result<Option<Effect>> {
+/// The body's effect on the tables, once its `sync_lww` row is stored. `sealing` seals the key
+/// that a `MailboxChoice` or a `MailboxDuty` carries.
+fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: &mut Sealing<'_>, news: &mut MailboxNews, now_ms: u64) -> Result<Option<Effect>> {
     Ok(match body {
         SyncBody::ContactUpdate { account_id, nickname, verified } => {
             let nick = (!nickname.0.is_empty()).then(|| normalize_name(&nickname.0));
@@ -328,13 +325,11 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
             Some(Effect::Other)
         }
         SyncBody::MailboxChoice(m) => {
-            let Some(s) = sealing else { return Ok(None) };
-            *news = mailbox_store::apply_choice(tx, s, m, now_ms)?;
+            *news = mailbox_store::apply_choice(tx, sealing, m, now_ms)?;
             Some(Effect::Other)
         }
         SyncBody::MailboxDuty(d) => {
-            let Some(s) = sealing else { return Ok(None) };
-            *news = mailbox_store::apply_duty(tx, s, d)?;
+            *news = mailbox_store::apply_duty(tx, sealing, d)?;
             Some(Effect::Other)
         }
         SyncBody::DeviceLabel { device_id, label } => {
@@ -355,21 +350,22 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
 /// moves even if a later rule drops the op), the removal guard (with the send-back against
 /// `sync_gone`, once per key per round), what the op needs, last writer wins, the removal's
 /// deletions and the orphan rule, then the body. A dropped op changes no table but the clock.
-/// A body that carries a key (kinds 15, 17) needs `sealing`; without it the op is dropped after
-/// the clock, as one of a kind whose body is not built. A `ContactPresence` is merged
+/// A body that carries a key (kinds 15, 17) is sealed into its row with `sealer` and `rng`. A
+/// `ContactPresence` is merged
 /// ([`mailbox_store::merge_presence`]) and leaves no `sync_lww` row. A `MailboxChoice` that loses
 /// to the slot's row by the rule of §5.2 makes the row's op again here, with a new id, so that
 /// every own device ends with the same row.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_op(
     tx: &Transaction<'_>,
+    sealer: &ColumnSealer,
+    rng: &mut dyn CryptoRng,
     hk: &SyncHashKey,
     own: &OwnDevices,
     mem: &mut RepairMemory,
     session: Option<Dev>,
     op: &SyncOp,
     now_ms: u64,
-    sealing: Option<&mut Sealing<'_>>,
 ) -> Result<Applied> {
     let mut out = Applied::default();
     let kind = op.body.kind();
@@ -390,9 +386,6 @@ pub fn apply_op(
         if p.account_id != own.account {
             mailbox_store::merge_presence(tx, p, now_ms)?;
         }
-        return Ok(out);
-    }
-    if SEALED_KINDS.contains(&kind) && sealing.is_none() {
         return Ok(out);
     }
     let Some(key) = key_of(&op.body) else { return Ok(out) };
@@ -449,7 +442,7 @@ pub fn apply_op(
             }
         }
     }
-    out.effect = apply_body(tx, own, &op.body, sealing, &mut out.mailbox, now_ms)?;
+    out.effect = apply_body(tx, own, &op.body, &mut Sealing { sealer, rng }, &mut out.mailbox, now_ms)?;
     for slot in std::mem::take(&mut out.mailbox.reassert) {
         remake(tx, own, sync_kind::MAILBOX_CHOICE, &[slot])?;
     }
@@ -475,30 +468,16 @@ fn remake(tx: &Transaction<'_>, own: &OwnDevices, kind: u8, key: &[u8]) -> Resul
 
 /// Makes an op here (§4.2, §4.4): a new id from the clock, applied by the rules as any op, and a
 /// `sync_pending` row for each own other device of the current manifest (a newer op for the same
-/// key keeps the one row). Only the kinds of [`BODY_KINDS`], and not those whose body carries a key
-/// ([`make_sealed_op`]).
-pub fn make_op(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, body: SyncBody, now_ms: u64) -> Result<(OpId, Applied)> {
-    make_op_with(store, hk, own, body, now_ms, None)
-}
-
-/// [`make_op`] for every kind of [`BODY_KINDS`], those whose body carries a key (`MailboxChoice`,
-/// `MailboxDuty`) included: the key is sealed into its row with `rng`.
-pub fn make_sealed_op(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, body: SyncBody, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<(OpId, Applied)> {
-    make_op_with(store, hk, own, body, now_ms, Some(rng))
-}
-
-fn make_op_with(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, body: SyncBody, now_ms: u64, rng: Option<&mut dyn CryptoRng>) -> Result<(OpId, Applied)> {
+/// key keeps the one row). Only the kinds of [`BODY_KINDS`]; a key the body carries is sealed into
+/// its row with `rng`.
+pub fn make_op(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, body: SyncBody, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<(OpId, Applied)> {
     let kind = body.kind();
     let key = key_of(&body).filter(|_| BODY_KINDS.contains(&kind)).ok_or(IdentityError::InvalidInput("sync op kind"))?;
-    if SEALED_KINDS.contains(&kind) && rng.is_none() {
-        return Err(IdentityError::InvalidInput("sync op kind needs an rng"));
-    }
     txn(store, |tx, sealer| {
         let mut c = clock(tx)?;
         let id = c.next(own.device)?;
         put_clock(tx, &c)?;
-        let mut sealing = rng.map(|rng| Sealing { sealer, rng });
-        let applied = apply_op(tx, hk, own, &mut RepairMemory::default(), None, &SyncOp { id, body }, now_ms, sealing.as_mut())?;
+        let applied = apply_op(tx, sealer, rng, hk, own, &mut RepairMemory::default(), None, &SyncOp { id, body }, now_ms)?;
         for d in own.others() {
             tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&d[..], kind, &key])?;
         }
@@ -528,16 +507,11 @@ pub fn unblock_body(conn: &Connection, account: &[u8; ACCOUNT_ID_LEN]) -> Result
 /// The op stored at `(kind, key)`, rebuilt from the state at its key now with the id stored in
 /// `sync_lww` (§4.4, re-sending). `None` when there is no row, the kind's body is not built yet,
 /// or the state behind it is gone (a contact a block removed). An `Unblock` names the id stored
-/// with its row, never the `Block` stored now. The kinds whose body carries a key need the sealer
-/// ([`rebuild_with`]); here they are `None`.
-pub fn rebuild(conn: &Connection, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
-    rebuild_with(conn, None, kind, key)
-}
-
-/// [`rebuild`], with the sealer for the kinds whose body carries a key: a `MailboxChoice` is the
-/// slot's `mailbox_own` row, or a released slot's body (§4.4) when the slot has none; a
-/// `MailboxDuty` is the owner's `mailbox_duty` row.
-pub fn rebuild_with(conn: &Connection, sealer: Option<&ColumnSealer>, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
+/// with its row, never the `Block` stored now. A `MailboxChoice` is the slot's `mailbox_own` row,
+/// or a released slot's body (§4.4) when the slot has none; a `MailboxDuty` is the owner's
+/// `mailbox_duty` row (their keys opened with the store's sealer).
+pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
+    let (conn, sealer) = (store.conn(), store.sealer());
     let row: Option<(i64, Vec<u8>, Option<Vec<u8>>)> =
         conn.query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = ?1 AND key = ?2", params![kind, key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     let Some((c, d, undoes)) = row else { return Ok(None) };
@@ -575,11 +549,10 @@ pub fn rebuild_with(conn: &Connection, sealer: Option<&ColumnSealer>, kind: u8, 
             SyncBody::DeviceLabel { device_id, label: UserText(label.unwrap_or_default().into_bytes()) }
         }
         sync_kind::MAILBOX_CHOICE => {
-            let (Some(sealer), [slot]) = (sealer, key) else { return Ok(None) };
+            let [slot] = key else { return Ok(None) };
             SyncBody::MailboxChoice(mailbox_store::choice_row(conn, sealer, *slot)?)
         }
         sync_kind::MAILBOX_DUTY => {
-            let Some(sealer) = sealer else { return Ok(None) };
             let Some(d) = mailbox_store::duty_row(conn, sealer, &acc()?)? else { return Ok(None) };
             SyncBody::MailboxDuty(d)
         }
@@ -603,10 +576,10 @@ pub struct Waiting {
 
 /// The waiting ops for `peer`, in ascending kind order, then by key (§4.4).
 pub fn waiting(store: &Store, peer: &Dev) -> Result<Vec<Waiting>> {
-    let (conn, sealer) = (store.conn(), store.sealer());
+    let conn = store.conn();
     let mut st = conn.prepare("SELECT kind, key FROM sync_pending WHERE to_device = ?1 ORDER BY kind, key")?;
     let rows: Vec<(u8, Vec<u8>)> = st.query_map([&peer[..]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<_, _>>()?;
-    rows.into_iter().map(|(kind, key)| Ok(Waiting { id: lww_id(conn, kind, &key)?, op: rebuild_with(conn, Some(sealer), kind, &key)?, kind, key })).collect()
+    rows.into_iter().map(|(kind, key)| Ok(Waiting { id: lww_id(conn, kind, &key)?, op: rebuild(store, kind, &key)?, kind, key })).collect()
 }
 
 /// How many `sync_pending` rows wait for `peer`.
@@ -708,11 +681,11 @@ fn header(store: &Store, own: &OwnDevices, body: SyncBody) -> Result<Option<Sync
 
 /// Q-S11: a side that sees kind 7 differ re-sends its own set once in that round. The own set is
 /// not rebuilt yet (kind 7 is not in [`BODY_KINDS`]), so nothing goes; the once-mark is kept.
-fn resend_aks(conn: &Connection, own: &OwnDevices, mem: &mut RepairMemory, peer: Dev) -> Result<Vec<SyncOp>> {
-    if lww_id(conn, sync_kind::AKS_UPDATE, &own.account)?.is_none() || !mem.aks_once(peer) {
+fn resend_aks(store: &Store, own: &OwnDevices, mem: &mut RepairMemory, peer: Dev) -> Result<Vec<SyncOp>> {
+    if lww_id(store.conn(), sync_kind::AKS_UPDATE, &own.account)?.is_none() || !mem.aks_once(peer) {
         return Ok(Vec::new());
     }
-    Ok(rebuild(conn, sync_kind::AKS_UPDATE, &own.account)?.into_iter().collect())
+    Ok(rebuild(store, sync_kind::AKS_UPDATE, &own.account)?.into_iter().collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -737,8 +710,8 @@ fn compare_list(store: &Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut Rep
     let mut out = Vec::new();
     for e in &c.resend {
         match src.get(&e.to_bytes()) {
-            Some(Some(_)) if kind == sync_kind::AKS_UPDATE => out.extend(resend_aks(store.conn(), own, mem, peer)?),
-            Some(Some(key)) => out.extend(rebuild_with(store.conn(), Some(store.sealer()), kind, key)?),
+            Some(Some(_)) if kind == sync_kind::AKS_UPDATE => out.extend(resend_aks(store, own, mem, peer)?),
+            Some(Some(key)) => out.extend(rebuild(store, kind, key)?),
             // a sync_gone entry keeps no key: skipped (the send-back covers it)
             _ => {}
         }
@@ -772,7 +745,7 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
     let mut ans = Answer::default();
     let Ok(op) = SyncOp::decode(payload) else { return Ok(ans) };
     if !matches!(op.body, SyncBody::SyncDigest(_) | SyncBody::SyncList(_)) {
-        let a = txn(store, |tx, sealer| apply_op(tx, hk, own, mem, Some(peer), &op, now_ms, Some(&mut Sealing { sealer, rng })))?;
+        let a = txn(store, |tx, sealer| apply_op(tx, sealer, rng, hk, own, mem, Some(peer), &op, now_ms))?;
         ans.send.extend(a.send_back);
         ans.effects.extend(a.effect);
         ans.mailbox = a.mailbox;
@@ -805,7 +778,7 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
             for ((k, a), b) in DIGEST_KINDS.iter().zip(mine.digests.iter()).zip(theirs.digests.iter()) {
                 if a != b {
                     if *k == sync_kind::AKS_UPDATE {
-                        ans.send.extend(resend_aks(store.conn(), own, mem, peer)?);
+                        ans.send.extend(resend_aks(store, own, mem, peer)?);
                     }
                     ans.send.extend(send_list(store, hk, own, mem, peer, *k, (*a, *b), route, now_ms)?);
                 }

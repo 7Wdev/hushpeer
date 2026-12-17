@@ -242,10 +242,10 @@ impl Repair {
     }
 
     /// An op made here, for a command (§4.2): applied and waiting for every own other device.
-    pub fn made(&mut self, store: &mut Store, account: &Account, body: SyncBody, now: u64) {
+    pub fn made(&mut self, store: &mut Store, account: &Account, body: SyncBody, now: u64, rng: &mut dyn CryptoRng) {
         let Some(hk) = self.hk.as_ref() else { return };
         let Ok(own) = OwnDevices::load(store, account) else { return };
-        let _ = syncstore::make_op(store, hk, &own, body, now);
+        let _ = syncstore::make_op(store, hk, &own, body, now, rng);
     }
 
     /// The waiting ops that left in this iteration: the commit that writes their outbox rows

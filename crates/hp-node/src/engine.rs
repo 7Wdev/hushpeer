@@ -1742,7 +1742,7 @@ impl Engine {
                 live.backup_dirty = true;
                 live.contacts.remove(&peer);
                 // M5a §4.2: the own other devices block it too
-                live.repair.made(&mut live.store, &live.account, hp_wire::sync::SyncBody::Block { account_id: peer, blocked_ms: now, source: BLOCK_SOURCE_CONTACT }, now);
+                live.repair.made(&mut live.store, &live.account, hp_wire::sync::SyncBody::Block { account_id: peer, blocked_ms: now, source: BLOCK_SOURCE_CONTACT }, now, rng);
                 keys_changed = live.rotate_keys(now, rng);
                 let _ = self.ev.send(Event::Blocked { conv, blocked: true });
             }
@@ -1782,7 +1782,7 @@ impl Engine {
                 live.backup_dirty = true;
                 // M5a §4.3: the Unblock names the Block stored here; with none, none goes
                 if let Ok(Some(body)) = hp_identity::syncstore::unblock_body(live.store.conn(), &peer) {
-                    live.repair.made(&mut live.store, &live.account, body, now);
+                    live.repair.made(&mut live.store, &live.account, body, now, rng);
                 }
                 let _ = self.ev.send(Event::Blocked { conv, blocked: false });
             }
@@ -5505,8 +5505,8 @@ mod repair_tests {
         both_know_b(&mut o);
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
         assert!(re.has_key() && rn.has_key(), "linking gave N the hash key");
-        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: true }, T0 + 1);
-        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 1 }, T0 + 2);
+        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: true }, T0 + 1, &mut o.rng);
+        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 1 }, T0 + 2, &mut o.rng);
         assert_eq!((nickname(&o.store_e).as_deref(), account::blocked(&o.store_e, &X).unwrap()), (Some("Bee"), true));
         assert_eq!(pending(&o.store_e, &nd), 2);
         // both leave E with the next step, and are lost on the way
@@ -5541,16 +5541,16 @@ mod repair_tests {
         let mut o = linked("rp-unblock", 72);
         let own = o.e.account_id;
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
-        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 1 }, T0 + 1);
+        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 1 }, T0 + 1, &mut o.rng);
         let (b1, _) = lww(&o.store_e, sync_kind::BLOCK, &X).unwrap();
         let body = syncstore::unblock_body(o.store_e.conn(), &X).unwrap().unwrap();
-        re.made(&mut o.store_e, &o.e, body, T0 + 2);
+        re.made(&mut o.store_e, &o.e, body, T0 + 2, &mut o.rng);
         let (u1, undoes) = lww(&o.store_e, sync_kind::UNBLOCK, &X).unwrap();
         assert_eq!(undoes.as_deref(), Some(&[&b1.counter.to_be_bytes()[..], &b1.device_id[..]].concat()[..]));
         assert!(!account::blocked(&o.store_e, &X).unwrap());
         // N blocks X again, and its op reaches E before E's waiting ops leave
         o.store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET counter = excluded.counter", [u1.counter as i64]).unwrap();
-        rn.made(&mut o.store_n, &o.n, SyncBody::Block { account_id: X, blocked_ms: T0 + 3, source: 1 }, T0 + 3);
+        rn.made(&mut o.store_n, &o.n, SyncBody::Block { account_id: X, blocked_ms: T0 + 3, source: 1 }, T0 + 3, &mut o.rng);
         let (b2, _) = lww(&o.store_n, sync_kind::BLOCK, &X).unwrap();
         assert!(b2 > u1);
         let sn = rn.step(&mut o.store_n, &o.n, &mut o.dev_n, T0 + 4, &mut o.rng);
@@ -5582,7 +5582,7 @@ mod repair_tests {
         let own = o.e.account_id;
         both_know_b(&mut o);
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
-        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: false }, T0 + 1);
+        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: false }, T0 + 1, &mut o.rng);
         re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2, &mut o.rng);
         commit(&mut o.store_e, &mut re);
         // a day on: the two digests cross, and nothing else goes
@@ -5607,7 +5607,7 @@ mod repair_tests {
         let (own, ed, nd) = (o.e.account_id, o.e.device.device_id, o.n.device.device_id);
         both_know_b(&mut o);
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
-        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: true }, T0 + 1);
+        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: true }, T0 + 1, &mut o.rng);
         // the op leaves and is lost on the way
         re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2, &mut o.rng);
         commit(&mut o.store_e, &mut re);
@@ -5820,7 +5820,7 @@ mod linkonly_tests {
         let Own { dirs, vault_e, mut store_e, e, mut dev_e, mut store_n, n, mut dev_n, mut rng, .. } = o;
         let (own, ed, nd) = (e.account_id, e.device.device_id, n.device.device_id);
         // E blocked X and the op was lost on the way to N: their block digests differ
-        Repair::new(&store_e, T0).made(&mut store_e, &e, SyncBody::Block { account_id: X, blocked_ms: T0, source: 1 }, T0);
+        Repair::new(&store_e, T0).made(&mut store_e, &e, SyncBody::Block { account_id: X, blocked_ms: T0, source: 1 }, T0, &mut rng);
         store_e.conn().execute("DELETE FROM sync_pending", []).unwrap();
         store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET counter = max(counter, 1)", []).unwrap();
         hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();

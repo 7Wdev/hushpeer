@@ -367,7 +367,7 @@ fn m4_the_five_chosen_match_the_formula_and_an_unreachable_mailbox_is_replaced()
     let (seen, met) = script(&ids, start_h, now_h, &[(silent, now_h - 80)]);
     feed(&mut m, &seen, &met, start_h, now_h);
     let now = now_h * HOUR + HOUR / 2;
-    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &excluded, true, now).unwrap();
+    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &excluded, true, now, &mut m.n.rng).unwrap();
     account::block(&mut m.n.store, &blocked, 1, now).unwrap();
 
     let want = expected_pick(&seen, &met, &ids, &[excluded, blocked], now_h);
@@ -481,7 +481,7 @@ fn a_silent_active_mailbox_makes_the_choice_due_within_the_day() {
     let now = now_h * HOUR;
     let mut mem = ChoiceMemory::default();
     // five candidates: the choice 60 h on keeps all five
-    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[5], true, now).unwrap();
+    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[5], true, now, &mut m.n.rng).unwrap();
     let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
     for (a, k) in &out.asks {
         mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 1, &mut m.n.rng).unwrap();
@@ -511,13 +511,13 @@ fn an_excluded_contact_is_never_chosen_and_an_excluded_mailbox_is_released() {
     let ids = six(&mut m, now_h);
     let now = now_h * HOUR;
     let mut mem = ChoiceMemory::default();
-    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[0], true, now).unwrap();
+    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[0], true, now, &mut m.n.rng).unwrap();
     assert!(!mailbox_store::candidates(&m.n.store, &mem, now).unwrap().iter().any(|c| c.account_id == ids[0]));
     let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
     assert_eq!(out.asks.iter().map(|(a, _)| *a).collect::<BTreeSet<_>>(), ids[1..].iter().copied().collect());
     // excluding a current mailbox: the next choice releases it
-    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[0], false, now + 1).unwrap();
-    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[3], true, now + 2).unwrap();
+    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[0], false, now + 1, &mut m.n.rng).unwrap();
+    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[3], true, now + 2, &mut m.n.rng).unwrap();
     let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now + 3, &mut m.n.rng).unwrap();
     assert_eq!(out.releases.iter().map(|(a, _)| *a).collect::<Vec<_>>(), vec![ids[3]]);
     assert_eq!(out.asks.iter().map(|(a, _)| *a).collect::<Vec<_>>(), vec![ids[0]]);

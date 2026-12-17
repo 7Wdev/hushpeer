@@ -192,7 +192,7 @@ pub(crate) fn apply_duty(tx: &Transaction<'_>, s: &mut Sealing<'_>, d: &MailboxD
 }
 
 fn put_duty(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, d: MailboxDuty, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
-    syncstore::make_sealed_op(store, hk, own, SyncBody::MailboxDuty(d), now_ms, rng)?;
+    syncstore::make_op(store, hk, own, SyncBody::MailboxDuty(d), now_ms, rng)?;
     Ok(())
 }
 
@@ -485,11 +485,11 @@ pub fn choose_now(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &m
     let plan = mailbox::plan(&cur, &picked);
     let asks = account::apply_mailbox_plan(store, &plan, now_ms, rng)?;
     for (slot, _) in &plan.release {
-        syncstore::make_sealed_op(store, hk, own, SyncBody::MailboxChoice(released_mailbox_choice(*slot)?), now_ms, rng)?;
+        syncstore::make_op(store, hk, own, SyncBody::MailboxChoice(released_mailbox_choice(*slot)?), now_ms, rng)?;
     }
     for (acc, ask) in &asks {
         let row = MailboxOwn { slot: ask.slot, account_id: *acc, key: copy_key(&ask.key), state: ASKED, asked_ms: now_ms, listen_until_epoch: None };
-        syncstore::make_sealed_op(store, hk, own, SyncBody::MailboxChoice(row), now_ms, rng)?;
+        syncstore::make_op(store, hk, own, SyncBody::MailboxChoice(row), now_ms, rng)?;
     }
     txn(store, |tx, _| {
         tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![SETTING_CHOICE, &now_ms.to_be_bytes()[..]])?;
@@ -529,15 +529,15 @@ pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mu
         return Ok(AnswerOutcome::Unchanged);
     }
     let active = MailboxOwn { state: ACTIVE, asked_ms: now_ms, ..row };
-    syncstore::make_sealed_op(store, hk, own, SyncBody::MailboxChoice(active), now_ms, rng)?;
+    syncstore::make_op(store, hk, own, SyncBody::MailboxChoice(active), now_ms, rng)?;
     Ok(AnswerOutcome::Accepted)
 }
 
 /// The user's exclusion of `acc` from being a mailbox (`Command::ExcludeMailbox`, §5.1), synced as
 /// `MailboxExclude` (kind 16). An excluded contact is never chosen; one that is a mailbox now is
 /// released by the next choice, which the caller may run at once ([`choose_now`]).
-pub fn set_excluded(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, acc: &Acc, excluded: bool, now_ms: u64) -> Result<()> {
-    syncstore::make_op(store, hk, own, SyncBody::MailboxExclude { account_id: *acc, excluded }, now_ms)?;
+pub fn set_excluded(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, acc: &Acc, excluded: bool, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+    syncstore::make_op(store, hk, own, SyncBody::MailboxExclude { account_id: *acc, excluded }, now_ms, rng)?;
     Ok(())
 }
 
