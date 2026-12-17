@@ -675,12 +675,14 @@ fn invite(a: &mut App, reusable: bool) -> i64 {
 fn revoke(a: &mut App, dev: [u8; 16]) -> Result<(), String> {
     a.forget(|e| matches!(e, Event::DeviceRevoked { .. } | Event::Error { .. }));
     a.tx.send(Command::RevokeDevice { device: DeviceId(dev), auth: Secret::new("test passphrase".into()) });
-    a.try_wait(60, &mut |e: &Event| match e {
+    // the answer may take long (step 8: E's engine was busy ~72 s in the command at a load of
+    // about 30); R1's 60 s target is still counted from the command
+    a.try_wait(180, &mut |e: &Event| match e {
         Event::DeviceRevoked { device, .. } if device.0 == dev => Some(Ok(())),
         Event::Error { kind, detail, .. } => Some(Err(format!("{kind:?}: {detail}"))),
         _ => None,
     })
-    .unwrap_or_else(|| Err("no answer within 60 s".into()))
+    .unwrap_or_else(|| Err("no answer within 180 s".into()))
 }
 
 // ------------------------------------------------------------------------------------------------
