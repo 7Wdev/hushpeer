@@ -211,7 +211,10 @@ pub fn split_block_key(key: &[u8]) -> Option<([u8; ACCOUNT_ID_LEN], OpId)> {
     let (a, rest) = key.split_at_checked(ACCOUNT_ID_LEN)?;
     let (c, d) = rest.split_at_checked(8)?;
     let id = OpId { counter: u64::from_be_bytes(c.try_into().ok()?), device_id: d.try_into().ok()? };
-    Some((a.try_into().ok()?, id)).filter(|_| id.is_valid())
+    if !id.is_valid() {
+        return None;
+    }
+    Some((a.try_into().ok()?, id))
 }
 
 /// `ContactAdded` (§4.2): `ContactRow (251) ‖ manifest_len (4) ‖ manifest ‖ aks_count (1, 1..=2) ‖
