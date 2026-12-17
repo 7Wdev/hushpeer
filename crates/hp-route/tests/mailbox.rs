@@ -1,12 +1,13 @@
-//! M5a §5 (step 6d, the router side): mailbox duty by owner and quota (§5.4, test M3), and own
-//! listen tags apart from the duties' tags (§5.4, §6.4).
+//! M5a §5 (step 6d, the router side): mailbox duty by owner and quota (§5.4, test M3), own
+//! listen tags apart from the duties' tags (§5.4, §6.4), and the Q5 rules for a sender's own
+//! bundle handed to a mailbox (§5.3 items 1–6, test M8).
 
 use hp_crypto::test_rng::TestRng;
 use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
 use hp_route::router::tag_positions;
 use hp_route::store::{StoreKind, ITEM_SIZE};
-use hp_route::{Case, Input, MailboxAnswer, MailboxDuty, Output, PersistChange, RouteEvent, RouteParams, Router, TagSource};
-use hp_wire::consts::MAILBOX_QUOTA_PER_OWNER;
+use hp_route::{mailbox_expiry_ms, Case, Input, MailboxAnswer, MailboxDuty, Output, PersistChange, RouteEvent, RouteParams, Router, TagSource};
+use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, MAILBOX_QUOTA_PER_OWNER, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP};
 use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload};
 
 const T0: u64 = 1_764_000_000_000;
@@ -70,6 +71,11 @@ fn to_owner(seed: u8, rng: &mut TestRng, now: u64) -> Bundle {
     bundle([dev_tag(5, now), mbox_tag(5, now), rand_tag(rng), rand_tag(rng), rand_tag(rng)], seed, 8, 2, now)
 }
 
+/// A bundle for nobody on these links (carried by case R).
+fn stray(seed: u8, rng: &mut TestRng, now: u64) -> Bundle {
+    bundle([rand_tag(rng), rand_tag(rng), rand_tag(rng), rand_tag(rng), rand_tag(rng)], seed, 8, 2, now)
+}
+
 fn up(rs: &mut [&mut Router; 2], l: u64, now: u64, rng: &mut TestRng) {
     for r in rs.iter_mut() {
         r.step(Input::LinkUp { link: l, frame: FrameSize::S, link_secret: [7; 32], uplink: false, metered: false }, now, rng);
@@ -123,6 +129,168 @@ fn contact(rs: &mut [&mut Router; 2], l: u64, now: u64, rng: &mut TestRng) -> Ve
 /// The ids side 0 sent, in order.
 fn sent_by_0(seen: &[(usize, [u8; 16], Case)]) -> Vec<([u8; 16], Case)> {
     seen.iter().filter(|t| t.0 == 0).map(|t| (t.1, t.2)).collect()
+}
+
+// ------------------------------------------------------------------------------------------ M8
+
+/// M8, rule 1 and 6: an own bundle that matches the neighbour only in a mailbox slot is case
+/// `Dm`; alone on the link it is handed over at once (the same instant: no hold, no delay) and
+/// the mailbox keeps it in O's bucket.
+#[test]
+fn m8_alone_on_a_link_an_own_bundle_for_a_mailbox_goes_at_once_by_dm() {
+    let mut rng = TestRng::seeded(1);
+    let (mut s, mut m) = (node(1, vec![]), mailbox());
+    let x = to_owner(1, &mut rng, T0);
+    let id = *x.bundle_id();
+    s.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    let seen = contact(&mut [&mut s, &mut m], 1, T0, &mut rng);
+    assert_eq!(sent_by_0(&seen), vec![(id, Case::Dm)], "the first and only bundle sent, by Dm");
+    assert_eq!(m.stores().held.get(&id).map(|h| h.store), Some(StoreKind::Mailbox(O)), "held in O's bucket");
+}
+
+/// M8, rule 2: in case `Dm` the bundle is not placed by `place_own`: a bundle made while a plan
+/// is queued joins the carried half, not the own half.
+#[test]
+fn m8_dm_is_queued_as_carried_not_placed_by_place_own() {
+    let mut rng = TestRng::seeded(2);
+    let (mut s, mut m) = (node(1, vec![]), mailbox());
+    for i in 0..12u8 {
+        let b = stray(10 + i, &mut rng, T0);
+        s.step(Input::Own { bundle: b, ack_secret: None }, T0, &mut rng);
+        let b = stray(40 + i, &mut rng, T0);
+        s.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+    }
+    let now = T0 + 5_000;
+    up(&mut [&mut s, &mut m], 1, now, &mut rng);
+    let mut seen = Vec::new();
+    for _ in 0..500 {
+        round(&mut [&mut s, &mut m], 1, now, &mut rng, [1, 1000], &mut seen);
+        if sent_by_0(&seen).len() >= 6 {
+            break;
+        }
+    }
+    let (d, own, oth) = s.queued(1);
+    assert!(own > 0 && oth > 0, "a plan is still queued: {d} {own} {oth}");
+    let x = to_owner(1, &mut rng, now);
+    let id = *x.bundle_id();
+    s.step(Input::Own { bundle: x, ack_secret: None }, now, &mut rng);
+    assert_eq!(s.queued(1), (d, own, oth + 1), "queued with the carried bundles");
+    let seen = settle(&mut [&mut s, &mut m], 1, now, &mut rng);
+    assert!(sent_by_0(&seen).contains(&(id, Case::Dm)), "sent by Dm: {:?}", sent_by_0(&seen));
+}
+
+/// M8, rule 2: the place among the carried bundles of its class is a draw from the router's
+/// `Rng`, so it changes from run to run.
+#[test]
+fn m8_dm_takes_a_random_place_among_the_carried_bundles_of_its_class() {
+    let mut places = std::collections::BTreeSet::new();
+    for seed in 0..16u64 {
+        let mut rng = TestRng::seeded(100 + seed);
+        let (mut s, mut m) = (node(1, vec![]), mailbox());
+        // five carried bundles first, so that the link is past its first MBOX_HANDOVER_SKIP
+        for i in 0..5u8 {
+            let b = stray(10 + i, &mut rng, T0);
+            s.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+        }
+        let t1 = T0 + 5_000;
+        up(&mut [&mut s, &mut m], 1, t1, &mut rng);
+        let first = settle(&mut [&mut s, &mut m], 1, t1, &mut rng);
+        assert!(sent_by_0(&first).len() >= MBOX_HANDOVER_SKIP as usize);
+        // six carried bundles for M's own device, queued once their mix delay ends
+        let mut ds = Vec::new();
+        for i in 0..6u8 {
+            let b = bundle([dev_tag(7, t1), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 60 + i, 1, 2, t1);
+            ds.push(*b.bundle_id());
+            s.step(Input::OracleBundle { bundle: b }, t1, &mut rng);
+        }
+        let t2 = t1 + 2_100;
+        s.step(Input::Tick, t2, &mut rng);
+        let x = to_owner(1, &mut rng, t2);
+        let id = *x.bundle_id();
+        s.step(Input::Own { bundle: x, ack_secret: None }, t2, &mut rng);
+        let seen = sent_by_0(&settle(&mut [&mut s, &mut m], 1, t2, &mut rng));
+        let at = seen.iter().position(|t| *t == (id, Case::Dm)).unwrap_or_else(|| panic!("x sent by Dm: {seen:?}"));
+        places.insert(seen[..at].iter().filter(|t| ds.contains(&t.0)).count());
+    }
+    assert!(places.len() >= 3, "a random place among the six: {places:?}");
+}
+
+/// M8, rule 3: while other bundles are queued for the link, the `Dm` bundle is not among the
+/// first `MBOX_HANDOVER_SKIP` (4) bundles sent on it.
+#[test]
+fn m8_on_a_busy_link_dm_is_not_among_the_first_four() {
+    for seed in 0..8u64 {
+        let mut rng = TestRng::seeded(200 + seed);
+        let (mut s, mut m) = (node(1, vec![]), mailbox());
+        for i in 0..10u8 {
+            let b = stray(10 + i, &mut rng, T0);
+            s.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+        }
+        let x = to_owner(1, &mut rng, T0);
+        let id = *x.bundle_id();
+        s.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+        let seen = sent_by_0(&contact(&mut [&mut s, &mut m], 1, T0 + 5_000, &mut rng));
+        let at = seen.iter().position(|t| *t == (id, Case::Dm)).unwrap_or_else(|| panic!("x sent by Dm: {seen:?}"));
+        assert!(at >= MBOX_HANDOVER_SKIP as usize, "seed {seed}: sent {at}th of {}", seen.len());
+        assert_eq!(seen.len(), 11, "everything still goes");
+    }
+}
+
+/// M8, rule 4: once the mailbox device holds the bundle through another carrier (its summary
+/// lists it: orch's "an ack from the mailbox device"), the sender does not hand it over directly.
+/// The carrier's own handover to the mailbox is plain case D.
+#[test]
+fn m8_after_another_carrier_took_a_copy_it_is_not_sent_directly() {
+    let mut rng = TestRng::seeded(4);
+    let (mut s, mut c, mut m) = (node(1, vec![]), node(3, vec![]), mailbox());
+    let x = to_owner(1, &mut rng, T0);
+    let id = *x.bundle_id();
+    s.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    let seen = contact(&mut [&mut s, &mut c], 1, T0, &mut rng);
+    assert!(sent_by_0(&seen).contains(&(id, Case::R)), "carrier C takes a copy");
+    let seen = contact(&mut [&mut c, &mut m], 2, T0 + 5_000, &mut rng);
+    assert!(sent_by_0(&seen).contains(&(id, Case::D)), "C hands its copy to the mailbox by D: {seen:?}");
+    assert!(m.holds(&id));
+    let seen = contact(&mut [&mut s, &mut m], 3, T0 + 10_000, &mut rng);
+    assert!(!sent_by_0(&seen).iter().any(|t| t.0 == id), "no extra direct copy: {seen:?}");
+}
+
+/// M8, rule 5: a mailbox bundle's expiry is its lifetime minus a jitter drawn uniformly from 0
+/// to `MBOX_EXPIRY_JITTER`; never later than without it, never more than 6 h earlier.
+#[test]
+fn m8_a_mailbox_bundles_expiry_has_the_jitter() {
+    let mut rng = TestRng::seeded(5);
+    let life = BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64;
+    let j = MBOX_EXPIRY_JITTER.as_millis() as u64;
+    let base = T0 + life;
+    let v: Vec<u64> = (0..4000).map(|_| mailbox_expiry_ms(base, &mut rng)).collect();
+    assert!(v.iter().all(|e| (base - j..=base).contains(e)), "within [lifetime − 6 h, lifetime]");
+    let (lo, hi) = (*v.iter().min().unwrap(), *v.iter().max().unwrap());
+    assert!(lo < base - j + j / 50 && hi > base - j / 50, "spread over the whole range: {} {}", base - lo, base - hi);
+    let mean = v.iter().map(|e| base - e).sum::<u64>() / v.len() as u64;
+    assert!(mean.abs_diff(j / 2) < j / 20, "uniform: mean {mean}");
+    let mins: std::collections::BTreeSet<u64> = v.iter().map(|e| e / 60_000).collect();
+    assert!(mins.len() > 300, "the minute differs from bundle to bundle");
+    let mut again = TestRng::seeded(5);
+    assert_eq!(mailbox_expiry_ms(base, &mut again), v[0], "a draw from the injected Rng");
+}
+
+/// M8: a match on the owner's device tag is case D as before, delivered at once, own first.
+#[test]
+fn m8_a_match_on_the_owners_device_tag_is_still_delivered_at_once() {
+    let mut rng = TestRng::seeded(6);
+    let mut s = node(1, vec![]);
+    let mut d5 = Router::new(params(), T0);
+    d5.step(Input::SetSources { own: TagSource { tag_key: key(5), device_id: [5; 16] }, duties: vec![] }, T0, &mut rng);
+    for i in 0..10u8 {
+        let b = stray(10 + i, &mut rng, T0);
+        s.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+    }
+    let y = to_owner(1, &mut rng, T0);
+    let id = *y.bundle_id();
+    s.step(Input::Own { bundle: y, ack_secret: None }, T0, &mut rng);
+    let seen = sent_by_0(&contact(&mut [&mut s, &mut d5], 1, T0 + 5_000, &mut rng));
+    assert_eq!(seen.first(), Some(&(id, Case::D)), "{seen:?}");
 }
 
 // ------------------------------------------------------------------------- owner and quota

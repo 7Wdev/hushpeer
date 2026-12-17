@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use hp_crypto::{hash, postage_bits, tag, SecretBytes, TagKind};
 use hp_wire::route::{split, Bloom, Hello, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleKind, Frame, FrameSize};
-use hp_wire::consts::{REFUSED_BATCH, REFUSED_MAX};
+use hp_wire::consts::{MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, REFUSED_BATCH, REFUSED_MAX};
 use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
@@ -25,6 +25,9 @@ pub type OracleLookup<'a> = dyn FnMut(&[u8; 8], &[u8; 16]) -> Vec<u32> + 'a;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Case {
     D,
+    /// M5a §5.3 (Q5): an own bundle that matches the peer only in a mailbox-tag slot, handed to
+    /// that mailbox. Transferred as D; queued as if carried.
+    Dm,
     Dp,
     L,
     G,
@@ -35,7 +38,7 @@ pub enum Case {
 impl Case {
     fn class(self) -> u8 {
         match self {
-            Case::D | Case::Dp => 0,
+            Case::D | Case::Dm | Case::Dp => 0,
             Case::L => 1,
             Case::G => 2,
             Case::R => 3,
@@ -239,6 +242,11 @@ struct Link {
     /// M4c decision 5: the own case-R bundles of this link's last plan (spray copies). An own
     /// bundle queued later goes ahead of them (`place_own`).
     planned_r: BTreeSet<[u8; 16]>,
+    /// M5a §5.3 rule 2: case-`Dm` bundles waiting for their place in `oth_q`, drawn at the next
+    /// pull (`place_dm`).
+    dm_wait: Vec<[u8; 16]>,
+    /// M5a §5.3 rule 3: bundles sent on this link since it came up.
+    bundles_sent: u32,
     next_own: bool,
     requests: usize,
     tokens_milli: u64,
@@ -690,7 +698,7 @@ impl Router {
 
     /// Queued transfers on a link: (contact-step-4 D queue, own plan, others' plan). Diagnostics.
     pub fn queued(&self, link: LinkId) -> (usize, usize, usize) {
-        self.links.get(&link).map(|k| (k.d_queue.len(), k.own_q.len(), k.oth_q.len())).unwrap_or_default()
+        self.links.get(&link).map(|k| (k.d_queue.len(), k.own_q.len(), k.oth_q.len() + k.dm_wait.len())).unwrap_or_default()
     }
 
     /// How many held bundles have a sending case on `link` now, and how many own ones are held.
@@ -1292,6 +1300,8 @@ impl Router {
             d_queue: VecDeque::new(),
             own_q: VecDeque::new(),
             planned_r: BTreeSet::new(),
+            dm_wait: Vec::new(),
+            bundles_sent: 0,
             oth_q: VecDeque::new(),
             next_own: true,
             requests: 0,
@@ -1715,6 +1725,7 @@ impl Router {
             k.own_q.clear();
             k.planned_r.clear();
             k.oth_q.clear();
+            k.dm_wait.clear();
             k.next_own = true;
         }
         if ready {
@@ -1835,8 +1846,11 @@ impl Router {
             if let Some((c, own)) = c
                 && let Some(k) = self.links.get_mut(&link)
                 && !k.own_q.iter().chain(k.oth_q.iter()).any(|(x, _)| *x == id)
+                && !k.dm_wait.contains(&id)
             {
-                if own {
+                if c == Case::Dm {
+                    k.dm_wait.push(id);
+                } else if own {
                     // M4c decision 5: a refused spray copy of the plan goes back at the end, as
                     // before; any other own bundle is placed by `place_own`
                     if late_first && !k.planned_r.contains(&id) {
@@ -1868,8 +1882,12 @@ impl Router {
             if let Some(c) = case
                 && let Some(k) = self.links.get_mut(&l)
                 && !k.own_q.iter().chain(k.oth_q.iter()).any(|(x, _)| *x == id)
+                && !k.dm_wait.contains(&id)
             {
-                if own {
+                if c == Case::Dm {
+                    // M5a §5.3 rule 2: queued as if carried, never by `place_own`
+                    k.dm_wait.push(id);
+                } else if own {
                     if late_first {
                         place_own(k, id, c, held);
                     } else {
@@ -2075,6 +2093,9 @@ impl Router {
             ts.iter().any(|t| f.contains(&positions_with(&salt, t)))
         };
         let for_peer = mine.is_none() && peer_i(&tags) && !from_here;
+        // M5a §5.3 rule 1 (Q5): an own bundle the peer takes only in a mailbox-tag slot (slots
+        // 1–3), not in the recipient's tag (slot 0): the peer is a mailbox of the recipient
+        let dm = for_peer && h.from == From::Own && !peer_i(&tags[..1]);
         // M4 §15.15: for a bundle addressed to the peer (case D), (d') asks only whether the bundle
         // was still in its mix delay when the summary arrived (its eligible time is later), as (d)
         // does for own bundles: this router could not have sent it before that summary. The bound
@@ -2115,6 +2136,11 @@ impl Router {
             && c != Some(on_link)
         {
             return Err(false);
+        }
+        if for_peer && dm {
+            // M5a §5.3 rule 2: not in contact step 4 (it goes in the plan's carried half); and a
+            // bundle without postage goes only to its contact's device (slot 0)
+            return if d_only || direct.is_some() { Err(false) } else { Ok(Case::Dm) };
         }
         if for_peer {
             return Ok(Case::D);
@@ -2274,6 +2300,7 @@ impl Router {
         let mut own: Vec<(SortKey, [u8; 16], Case)> = Vec::new();
         let mut oth = Vec::new();
         let mut held_back = BTreeSet::new();
+        let mut dm = Vec::new();
         for (id, h) in &self.stores.held {
             let c = match self.decide_why(id, h, link, false) {
                 Ok(c) => c,
@@ -2283,6 +2310,11 @@ impl Router {
                 }
                 Err(false) => continue,
             };
+            // M5a §5.3 rule 2: placed among the carried bundles at the pull (`place_dm`)
+            if c == Case::Dm {
+                dm.push(*id);
+                continue;
+            }
             let o = h.from == From::Own;
             let key = (c.class(), order(h), u8::from(!o), -i16::from(h.postage_bits), h.bundle.expiry(), rng.next_u64());
             if o {
@@ -2306,7 +2338,29 @@ impl Router {
             k.planned_r = own.iter().filter(|x| x.2 == Case::R).map(|x| x.1).collect();
             k.own_q = own.into_iter().map(|(_, id, c)| (id, c)).collect();
             k.oth_q = oth.into_iter().map(|(_, id, c)| (id, c)).collect();
+            k.dm_wait = dm;
             k.next_own = true;
+        }
+    }
+
+    /// M5a §5.3 rule 2 (Q5): each waiting case-`Dm` bundle of `link` goes in the carried half
+    /// (`oth_q`) at a random place among the carried bundles of its class (D's), drawn from the
+    /// router's `Rng`: before any one of them or after the last. With none, it goes where its
+    /// class would be, before the first carried bundle of a later class.
+    fn place_dm(&mut self, link: LinkId, rng: &mut dyn CryptoRng) {
+        let Some(k) = self.links.get_mut(&link) else { return };
+        for id in std::mem::take(&mut k.dm_wait) {
+            let class = Case::Dm.class();
+            let same: Vec<usize> = k.oth_q.iter().enumerate().filter(|(_, (_, c))| c.class() == class).map(|(i, _)| i).collect();
+            let at = match same.last() {
+                Some(&last) => {
+                    let n = same.len() as u64 + 1;
+                    let r = (rng.next_u64() % n) as usize;
+                    same.get(r).copied().unwrap_or(last + 1)
+                }
+                None => k.oth_q.iter().position(|(_, c)| c.class() > class).unwrap_or(k.oth_q.len()),
+            };
+            k.oth_q.insert(at, (id, Case::Dm));
         }
     }
 
@@ -2316,7 +2370,11 @@ impl Router {
         if self.plan_needed.remove(&link) {
             self.build_plan(link, rng);
         }
+        self.place_dm(link, rng);
         let mut sent = 0;
+        // M5a §5.3 rule 3: case-`Dm` bundles set aside while the link is in its first
+        // `MBOX_HANDOVER_SKIP` bundles and others are queued, put back first when this pull ends
+        let mut held_dm: VecDeque<[u8; 16]> = VecDeque::new();
         // M4 §6.1: anchor holds that wait for the peer's tokens, with the queue each came from
         // (0: contact step 4, 1: own, 2: others), put back in order when this pull ends
         let mut wait: Vec<(u8, [u8; 16], Case)> = Vec::new();
@@ -2342,13 +2400,25 @@ impl Router {
             // contact step 4, then the plan with own/others alternation
             let next = {
                 let Some(k) = self.links.get_mut(&link) else { return };
-                if let Some(id) = k.d_queue.pop_front() {
+                // M5a §5.3 rule 3: never among the first bundles of a busy link, and at once
+                // when nothing else is queued (no waiting is added)
+                let early = k.bundles_sent < MBOX_HANDOVER_SKIP;
+                let others = !k.d_queue.is_empty() || !k.own_q.is_empty() || k.oth_q.iter().any(|(_, c)| *c != Case::Dm);
+                if !held_dm.is_empty() && (!early || !others) {
+                    held_dm.pop_front().map(|id| (id, false, 2, Case::Dm))
+                } else if let Some(id) = k.d_queue.pop_front() {
                     Some((id, true, 0, Case::D))
                 } else {
                     let pick_own = k.next_own && !k.own_q.is_empty() || k.oth_q.is_empty();
                     let item = if pick_own { k.own_q.pop_front() } else { k.oth_q.pop_front() };
-                    if item.is_some() {
-                        k.next_own = !pick_own;
+                    match item {
+                        Some((id, Case::Dm)) if early && (!k.d_queue.is_empty() || !k.own_q.is_empty() || k.oth_q.iter().any(|(_, c)| *c != Case::Dm)) => {
+                            // set aside; the carried turn is not used up
+                            held_dm.push_back(id);
+                            continue;
+                        }
+                        Some(_) => k.next_own = !pick_own,
+                        None => {}
                     }
                     item.map(|(id, c)| (id, false, if pick_own { 1 } else { 2 }, c))
                 }
@@ -2377,6 +2447,9 @@ impl Router {
                 }
             }
             if let Some(b) = self.send_bundle(link, &id, d_only, now_ms, out) {
+                if let Some(k) = self.links.get_mut(&link) {
+                    k.bundles_sent = k.bundles_sent.saturating_add(1);
+                }
                 match half.take() {
                     Some(a) => sent += push_bundles(out, link, frame, a, Some(b)),
                     None if frame == FrameSize::M => half = Some(b),
@@ -2393,6 +2466,9 @@ impl Router {
             push_bundles(out, link, frame, a, None);
         }
         if let Some(k) = self.links.get_mut(&link) {
+            for id in held_dm.into_iter().rev() {
+                k.oth_q.push_front((id, Case::Dm));
+            }
             for (q, id, c) in wait.into_iter().rev() {
                 match q {
                     0 => k.d_queue.push_front(id),
@@ -2422,7 +2498,7 @@ impl Router {
         let mut b = h.bundle.clone();
         let copies = h.copies;
         let give = match case {
-            Case::D | Case::Dp | Case::G | Case::F => 1,
+            Case::D | Case::Dm | Case::Dp | Case::G | Case::F => 1,
             Case::L => copies,
             Case::R => copies / 2,
         };
@@ -2450,7 +2526,7 @@ impl Router {
         if let Some(h) = self.stores.held.get_mut(id) {
             h.unsent = false;
             match case {
-                Case::D => {
+                Case::D | Case::Dm => {
                     if anchored && defer {
                         delete = true;
                     } else if h.copies > 1 {
@@ -2671,6 +2747,15 @@ fn place_own(k: &mut Link, id: [u8; 16], c: Case, held: &BTreeMap<[u8; 16], Held
 fn order(h: &Held) -> u8 {
     let reserved = matches!(h.store, StoreKind::Reserved(_));
     h.bundle.priority() + if reserved { hp_wire::consts::BUNDLE_PRIORITY_MAX + 1 } else { 0 }
+}
+
+/// M5a §5.3 rule 5 (Q5): the expiry of a bundle that carries mailbox tags, `expiry_ms` (its
+/// making time plus its lifetime) less a jitter drawn uniformly from 0 to `MBOX_EXPIRY_JITTER`;
+/// the bundle's minute is then `expiry / 60 000` as for any bundle. A fresh bundle's expiry does
+/// not show its making time to the minute; nothing waits for it.
+pub fn mailbox_expiry_ms(expiry_ms: u64, rng: &mut dyn CryptoRng) -> u64 {
+    let j = MBOX_EXPIRY_JITTER.as_millis() as u64;
+    expiry_ms.saturating_sub(rng.next_u64() % (j + 1))
 }
 
 pub fn commit_of(secret: &[u8; 16]) -> [u8; 8] {
