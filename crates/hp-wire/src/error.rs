@@ -102,6 +102,8 @@ pub enum Field {
     /// M5a §4.4: a `SyncList` entry's value (a kind 7 version of zero, the wrong stamp for the
     /// kind).
     SyncListEntry,
+    /// M5a §4.4: a non-zero byte in a `SyncList`'s padding.
+    SyncListPad,
     MailboxSlot,
     MailboxAnswer,
     BackupSection,

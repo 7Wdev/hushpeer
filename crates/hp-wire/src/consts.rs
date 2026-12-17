@@ -687,9 +687,15 @@ pub const SYNC_TOMBSTONE: Duration = secs(90 * DAY);
 pub const SYNC_KEY_HASH_LEN: usize = 8;
 /// One kind's digest in a `SyncDigest`: `derive_key(SYNC_DIGEST, kind ‖ entries)[..16]` (M5a §4.4).
 pub const SYNC_DIGEST_LEN: usize = 16;
-/// Entries in one `SyncList` page; a full page of 32-byte entries is 64 035 B as a `SyncOp`, within
-/// one content payload (M5a §4.4).
-pub const SYNC_LIST_MAX: usize = 2_000;
+/// Entries in one `SyncList` page, 31 × `SYNC_LIST_PAD`; a full page of 32-byte entries is
+/// 63 523 B as a `SyncOp`, within one content payload (M5a §4.4; orch, 2026-12-16).
+pub const SYNC_LIST_MAX: usize = 1_984;
+/// Every `SyncList` page but kind 7's is zero padded to a multiple of this many entries, an empty
+/// page included, so a list shows a kind's count only to within 64 (M5a §4.4; orch, 2026-12-16).
+pub const SYNC_LIST_PAD: usize = 64;
+/// A `SyncList` goes only over a live link to that own device, or through a mailbox once there has
+/// been no live link to it for this long (M5a §4.4; orch, 2026-12-16; name provisional).
+pub const SYNC_LIST_MAILBOX_AFTER: Duration = secs(7 * DAY);
 /// The most ops a device re-sends for one `SyncList` round (M5a §4.4; implementation constant,
 /// orch, 2026-12-16).
 pub const SYNC_RESEND_MAX: usize = 256;

@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 use crate::codec::Reader;
 use crate::consts::{
     ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, BACKUP_PIECES_MAX, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX,
-    MAILBOX_QUOTA_PER_OWNER, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN, PREKEY_RECORD_LEN, SYNC_COUNTER_MAX, SYNC_DIGEST_LEN, SYNC_KEY_HASH_LEN, SYNC_LIST_MAX,
+    MAILBOX_QUOTA_PER_OWNER, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN, PREKEY_RECORD_LEN, SYNC_COUNTER_MAX, SYNC_DIGEST_LEN, SYNC_KEY_HASH_LEN, SYNC_LIST_MAX, SYNC_LIST_PAD,
     TAG_LEN,
 };
 use crate::devrecord::{
@@ -254,7 +254,7 @@ pub enum SyncBody {
     /// `count (1) ‖ (kind (1) ‖ digest (16)) × count`, every kind of [`DIGEST_KINDS`] once, in
     /// order (§4.4).
     SyncDigest(SyncDigest),
-    /// `kind (1) ‖ page (1) ‖ pages (1) ‖ n (2) ‖ entry × n` (§4.4).
+    /// `kind (1) ‖ page (1) ‖ pages (1) ‖ n (2) ‖ entry × n ‖ pad` (§4.4).
     SyncList(SyncList),
 }
 
@@ -627,6 +627,13 @@ pub fn list_entries_max(kind: u8) -> usize {
     if kind == sync_kind::AKS_UPDATE { 1 } else { SYNC_LIST_MAX }
 }
 
+/// The entries' room in a page of `kind` holding `n` entries, padding included (§4.4): `n`
+/// rounded up to a multiple of `SYNC_LIST_PAD`, and `SYNC_LIST_PAD` for none, so a page shows a
+/// kind's count only to within 64; `n` for `AksUpdate`, which is never padded.
+pub fn list_padded_entries(kind: u8, n: usize) -> usize {
+    if kind == sync_kind::AKS_UPDATE { n } else { n.div_ceil(SYNC_LIST_PAD).max(1) * SYNC_LIST_PAD }
+}
+
 impl ListEntry {
     /// Appends the entry's bytes: the same bytes in a `SyncList` and in the digest's input.
     pub fn put(&self, v: &mut Vec<u8>) {
@@ -686,7 +693,9 @@ impl ListEntry {
 /// `SyncList` (kind 22, §4.4): page `page` (from 0) of `pages` of one kind's entries, sent for a
 /// kind whose digest differed. Entries are in strictly ascending byte order across the pages
 /// (so no entry twice), every page but the last holds exactly `list_entries_max(kind)` entries,
-/// and the last of several pages is not empty: one list has one encoding. A side that holds a
+/// and the last of several pages is not empty. Zero bytes follow the entries up to the next
+/// multiple of `SYNC_LIST_PAD` entries ([`list_padded_entries`]; kind 7 none), always, over a link
+/// too: one list has one encoding, and its size shows a kind's count only to within 64. A side that holds a
 /// greater entry for a key hash, or one the other lacks, re-sends that op.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncList {
@@ -699,8 +708,9 @@ pub struct SyncList {
 }
 
 impl SyncList {
+    /// The body's length, padding included (§4.4).
     pub fn encoded_len(&self) -> usize {
-        SYNC_LIST_HEADER_LEN + self.entries.len() * list_entry_len(self.kind)
+        SYNC_LIST_HEADER_LEN + list_padded_entries(self.kind, self.entries.len()) * list_entry_len(self.kind)
     }
 
     /// The checks on the header and the count; `base` is the body's offset, for the error.
@@ -746,6 +756,8 @@ impl SyncList {
         for e in &self.entries {
             e.put(v);
         }
+        let pad = (list_padded_entries(self.kind, self.entries.len()) - self.entries.len()) * list_entry_len(self.kind);
+        v.resize(v.len() + pad, 0);
         Ok(())
     }
 
@@ -767,6 +779,13 @@ impl SyncList {
                 return Err(oor(Field::SyncListOrder, at));
             }
             entries.push(e);
+        }
+        // the padding, after the entries (Q-S10): exactly up to the padded length, only zeros
+        let pad_len = (list_padded_entries(kind, n) - n) * list_entry_len(kind);
+        let at = r.offset();
+        let pad = r.bytes(pad_len)?;
+        if let Some(i) = pad.iter().position(|&b| b != 0) {
+            return Err(oor(Field::SyncListPad, at + i));
         }
         Ok(Self { kind, page, pages, entries })
     }

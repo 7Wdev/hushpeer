@@ -302,7 +302,7 @@ fn sync_digest_and_list() {
     // an empty list (a side with no entries of a kind)
     let empty = SyncList { kind: sync_kind::INVITE_REVOKED, page: 0, pages: 1, entries: vec![] };
     let v = golden("sync_list_empty", &SyncOp { id: id(7), body: SyncBody::SyncList(empty.clone()) }.encode().unwrap());
-    assert_eq!(v.len(), SYNC_HEADER_LEN + SYNC_LIST_HEADER_LEN);
+    assert_eq!(v.len(), SYNC_HEADER_LEN + SYNC_LIST_HEADER_LEN + SYNC_LIST_PAD * 32, "an empty page is padded to 64 entries");
     assert_eq!(SyncList::decode(&empty.encode().unwrap()).unwrap(), empty);
     // a full page fits one content payload; page 0 of 2 must be full, the last page not empty
     let full: Vec<ListEntry> = (0..SYNC_LIST_MAX as u32)
@@ -314,7 +314,7 @@ fn sync_digest_and_list() {
         .collect();
     let page0 = SyncList { kind: sync_kind::CONTACT_PREKEY, page: 0, pages: 2, entries: full.clone() };
     let op = SyncOp { id: id(8), body: SyncBody::SyncList(page0.clone()) };
-    assert_eq!(op.encoded_len(), 64_035);
+    assert_eq!(op.encoded_len(), 63_523);
     let v = op.encode().unwrap();
     assert!(v.len() <= SYNC_OP_MAX);
     assert!(SyncOp::decode(&v).is_ok());
@@ -397,10 +397,13 @@ fn sync_list_rejections() {
     assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncLen));
     let mut v = l.clone();
     v[3..5].copy_from_slice(&2u16.to_be_bytes());
-    assert!(SyncList::decode(&v).is_err(), "n below the entries: trailing bytes");
+    assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncListPad), "n below the entries: the third is in the pad");
     let mut v = l.clone();
     v[3..5].copy_from_slice(&4u16.to_be_bytes());
-    assert_eq!(list_err(&v), ErrorKind::Truncated);
+    assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncCounter), "n above the entries: the fourth is zeros");
+    let mut v = l.clone();
+    v[3..5].copy_from_slice(&65u16.to_be_bytes());
+    assert_eq!(list_err(&v), ErrorKind::Truncated, "fewer than n entries' bytes");
     let mut a = aks_list();
     a.entries.push(ListEntry { key_hash: pat(0x99), ..a.entries[0] });
     assert!(a.encode().is_err());
@@ -741,6 +744,79 @@ fn backup_pieces() {
     golden("backup_piece", &small[0].encode().unwrap());
 }
 
+/// `SyncList` padding (§4.4, orch 7788431187): zero bytes after the `n` entries up to the next
+/// multiple of `SYNC_LIST_PAD` entries, always; an empty page to 64; kind 7 unpadded. The parser
+/// requires exactly that length and only zeros.
+#[test]
+fn sync_list_padding() {
+    let padded = |n: usize| SYNC_LIST_HEADER_LEN + n * 32;
+    // three entries: padded to 64
+    let l = list().encode().unwrap();
+    assert_eq!(l.len(), padded(64));
+    assert!(l[SYNC_LIST_HEADER_LEN + 3 * 32..].iter().all(|&b| b == 0));
+    assert_eq!(list().encoded_len(), l.len());
+    // empty: 64 entries of zeros
+    let empty = SyncList { kind: sync_kind::DEVICE_LABEL, page: 0, pages: 1, entries: vec![] };
+    let e = empty.encode().unwrap();
+    assert_eq!(e.len(), padded(64));
+    assert_eq!(SyncList::decode(&e).unwrap(), empty);
+    // kind 7: no pad, 75 B as an op; an empty kind 7 list is 35 B as an op
+    assert_eq!(aks_list().encode().unwrap().len(), SYNC_LIST_HEADER_LEN + 40);
+    assert_eq!(SyncOp { id: id(1), body: SyncBody::SyncList(aks_list()) }.encoded_len(), 75);
+    let e7 = SyncList { kind: sync_kind::AKS_UPDATE, page: 0, pages: 1, entries: vec![] };
+    assert_eq!(SyncOp { id: id(1), body: SyncBody::SyncList(e7.clone()) }.encode().unwrap().len(), 35);
+    assert_eq!(SyncList::decode(&e7.encode().unwrap()).unwrap(), e7);
+    // 64 entries: no extra pad; 65: to 128; a full page (1 984 = 31 × 64): none
+    let many = |n: u32| -> Vec<ListEntry> {
+        (0..n)
+            .map(|i| {
+                let mut h = [0u8; 8];
+                h[4..].copy_from_slice(&i.to_be_bytes());
+                ListEntry { key_hash: h, stamp: ListStamp::Counter(1), device_id: pat(1) }
+            })
+            .collect()
+    };
+    for (n, want) in [(1u32, 64usize), (63, 64), (64, 64), (65, 128), (128, 128), (1_983, 1_984), (1_984, 1_984)] {
+        let x = SyncList { kind: sync_kind::SETTING, page: 0, pages: 1, entries: many(n) };
+        let v = x.encode().unwrap();
+        assert_eq!(v.len(), padded(want), "{n}");
+        assert_eq!(x.encoded_len(), v.len(), "{n}");
+        assert_eq!(SyncList::decode(&v).unwrap(), x, "{n}");
+    }
+    // a page of up to 64 entries is 2 083 B as an op
+    assert_eq!(SyncOp { id: id(1), body: SyncBody::SyncList(list()) }.encode().unwrap().len(), 2_083);
+    // too short: Truncated, also one byte short and with no pad at all
+    for cut in [1usize, 32, 61 * 32] {
+        assert_eq!(list_err(&l[..l.len() - cut]), ErrorKind::Truncated, "{cut}");
+    }
+    assert_eq!(list_err(&l[..SYNC_LIST_HEADER_LEN + 3 * 32]), ErrorKind::Truncated);
+    assert_eq!(list_err(&[sync_kind::DEVICE_LABEL, 0, 1, 0, 0]), ErrorKind::Truncated);
+    // a non-zero pad byte, anywhere in the pad: OutOfRange(SyncListPad)
+    for at in [SYNC_LIST_HEADER_LEN + 3 * 32, SYNC_LIST_HEADER_LEN + 40 * 32 + 7, l.len() - 1] {
+        let mut v = l.clone();
+        v[at] = 1;
+        assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncListPad), "{at}");
+    }
+    let mut v = e.clone();
+    v[SYNC_LIST_HEADER_LEN] = 0x80;
+    assert_eq!(list_err(&v), ErrorKind::OutOfRange(Field::SyncListPad));
+    // one more byte, or one more pad step of zeros: TrailingBytes
+    for extra in [1usize, 64 * 32] {
+        let mut v = l.clone();
+        v.extend(std::iter::repeat_n(0u8, extra));
+        assert_eq!(list_err(&v), ErrorKind::TrailingBytes, "{extra}");
+    }
+    let mut v = aks_list().encode().unwrap();
+    v.push(0);
+    assert_eq!(list_err(&v), ErrorKind::TrailingBytes, "kind 7 has no pad");
+    // inside an op, the same rules (len must match the rest)
+    let op = SyncOp { id: id(2), body: SyncBody::SyncList(list()) }.encode().unwrap().to_vec();
+    let mut v = op.clone();
+    let last = v.len() - 1;
+    v[last] = 9;
+    assert_eq!(op_err(&v), ErrorKind::OutOfRange(Field::SyncListPad));
+}
+
 #[test]
 fn constants() {
     const DAY: u64 = 86_400;
@@ -755,7 +831,10 @@ fn constants() {
     assert_eq!(BACKUP_PIECE_MAX, INVITE_BUNDLE_MAX);
     assert_eq!(SYNC_KEY_HASH_LEN, 8);
     assert_eq!(SYNC_DIGEST_LEN, 16);
-    assert_eq!(SYNC_LIST_MAX, 2_000);
+    assert_eq!(SYNC_LIST_MAX, 1_984);
+    assert_eq!(SYNC_LIST_MAX % SYNC_LIST_PAD, 0);
+    assert_eq!(SYNC_LIST_PAD, 64);
+    assert_eq!(SYNC_LIST_MAILBOX_AFTER, Duration::from_secs(7 * DAY));
     assert_eq!(SYNC_RESEND_MAX, 256);
     assert_eq!(SYNC_DIGEST_EVERY, Duration::from_secs(DAY));
     assert_eq!(SYNC_DIGEST_GAP, Duration::from_secs(3_600));
