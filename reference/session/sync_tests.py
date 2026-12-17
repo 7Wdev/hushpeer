@@ -158,5 +158,15 @@ c.recv(A, ("op", 11, tag, 7, A, "revoked"), 0)
 check("an InviteRevoked with no InviteCreated left deletes newer kind 9 and 10 rows",
       (9, tag) not in c.lww and (10, tag + bytes(4)) not in c.lww and (11, tag) in c.lww)
 
+# ruling on Q-6d-3: an AksUpdate made by a revoked device is refused, even with no kind 7 row stored
+R = bytes([0xD0]) * 16
+r = Device("R", B, acct, root, [A, B], revoked=[R])
+r.recv(A, ("op", 7, acct, 9, R, (9, 9, bytes([1]) * 318)), 0)
+check("a revoked maker's AksUpdate is refused with no kind 7 row stored", (7, acct) not in r.lww)
+r.recv(A, ("op", 7, acct, 10, A, (3, 5, bytes([2]) * 318)), 0)
+check("a current maker's AksUpdate is then taken", r.lww[(7, acct)]["id"] == (10, A))
+r.recv(A, ("op", 7, acct, 11, R, (9, 9, bytes([3]) * 318)), 0)
+check("a revoked maker's AksUpdate does not replace a stored set", r.lww[(7, acct)]["id"] == (10, A))
+
 print("FAILURES:", fails)
 raise SystemExit(1 if fails else 0)

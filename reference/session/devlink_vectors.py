@@ -33,6 +33,9 @@ def state_records():
         r(12, bytes([1, 1])),                         # Setting: read receipts on
         r(12, bytes([3]) + D.u32(0)),                 # Setting: default disappearing off
         r(17, D.u64(7)),                              # SyncClock
+        # SyncLww: a Block of account X (undoes zero) and the Unblock that names it (§7.3 row 18)
+        r(18, D.encode_sync_lww(5, pattern(0x58, 32), 5, pattern(0xE0, 16), 0)),
+        r(18, D.encode_sync_lww(6, pattern(0x58, 32), 6, pattern(0xE0, 16), 0, (5, pattern(0xE0, 16)))),
         r(20, pattern(20, 16) + bytes([11]) + b"work laptop".ljust(32, b"\0") + D.u64(T0)),  # DeviceLabel
     ]
     return recs
