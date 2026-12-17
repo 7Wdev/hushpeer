@@ -59,6 +59,19 @@ pub fn hash_key(store: &Store) -> Result<Option<SyncHashKey>> {
     Ok(Some(SyncHashKey::from_secret(store.sealer().open_array::<32>("account", "sync_hash_key_sealed", &acc, &sealed)?)))
 }
 
+/// The `sync_hash_key` of an account made before it was kept (`None` in its column): made from
+/// `root_seed` and stored, as at creation. An account that has one keeps it.
+pub fn ensure_hash_key(store: &mut Store, rng: &mut dyn CryptoRng, root_seed: &SecretBytes<32>) -> Result<SyncHashKey> {
+    if let Some(k) = hash_key(store)? {
+        return Ok(k);
+    }
+    let acc: Vec<u8> = store.conn().query_row("SELECT account_id FROM account WHERE id = 1", [], |r| r.get(0))?;
+    let acc: [u8; ACCOUNT_ID_LEN] = arr(&acc, "account_id")?;
+    let sealed = seal_hash_key(store.sealer(), rng, &acc, root_seed)?;
+    txn(store, |tx, _| Ok(tx.execute("UPDATE account SET sync_hash_key_sealed = ?1 WHERE id = 1 AND sync_hash_key_sealed IS NULL", [&sealed])?))?;
+    hash_key(store)?.ok_or(IdentityError::Corrupt("sync_hash_key"))
+}
+
 // ------------------------------------------------------------------------------ own devices
 
 /// The own account, this device, and the current own manifest's devices and `revoked` list.
@@ -391,6 +404,12 @@ pub fn make_op(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, body: Sync
     })
 }
 
+/// The body of an `Unblock` of `account` made here (§4.3): it names the `Block` stored at that
+/// key, `None` when there is none (a block made before sync ops were made names no op).
+pub fn unblock_body(conn: &Connection, account: &[u8; ACCOUNT_ID_LEN]) -> Result<Option<SyncBody>> {
+    Ok(lww_id(conn, sync_kind::BLOCK, account)?.map(|undoes| SyncBody::Unblock { undoes, account_id: *account }))
+}
+
 // ---------------------------------------------------------------------------------- rebuilding
 
 /// The op stored at `(kind, key)`, rebuilt from the state at its key now with the id stored in
@@ -441,12 +460,14 @@ pub fn rebuild(conn: &Connection, kind: u8, key: &[u8]) -> Result<Option<SyncOp>
 
 // ------------------------------------------------------------------------- waiting ops
 
-/// One `sync_pending` row for a peer, with its op rebuilt (`None`: the row goes without a send,
-/// Q-S12, or its op cannot be rebuilt).
+/// One `sync_pending` row for a peer, with the id stored at its key now and its op rebuilt
+/// (`None`: the row goes without a send: its key has no `sync_lww` row any more (Q-S12), or its
+/// op cannot be rebuilt now, and the repair brings it once it can).
 #[derive(Debug)]
 pub struct Waiting {
     pub kind: u8,
     pub key: Vec<u8>,
+    pub id: Option<OpId>,
     pub op: Option<SyncOp>,
 }
 
@@ -454,7 +475,7 @@ pub struct Waiting {
 pub fn waiting(conn: &Connection, peer: &Dev) -> Result<Vec<Waiting>> {
     let mut st = conn.prepare("SELECT kind, key FROM sync_pending WHERE to_device = ?1 ORDER BY kind, key")?;
     let rows: Vec<(u8, Vec<u8>)> = st.query_map([&peer[..]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<_, _>>()?;
-    rows.into_iter().map(|(kind, key)| Ok(Waiting { op: rebuild(conn, kind, &key)?, kind, key })).collect()
+    rows.into_iter().map(|(kind, key)| Ok(Waiting { id: lww_id(conn, kind, &key)?, op: rebuild(conn, kind, &key)?, kind, key })).collect()
 }
 
 /// How many `sync_pending` rows wait for `peer`.
@@ -463,15 +484,15 @@ pub fn pending_count(conn: &Connection, peer: &Dev) -> Result<usize> {
     Ok(n.max(0) as usize)
 }
 
-/// The commit that writes a waiting op's `outbox` rows deletes its row (§4.4), unless a newer op
-/// for the key was made meanwhile (its row must still leave). `sent` is the id that went, `None`
-/// for a row that went without a send.
-pub fn clear_waiting(tx: &Transaction<'_>, peer: &Dev, kind: u8, key: &[u8], sent: Option<OpId>) -> core::result::Result<(), hp_store::sql::Error> {
+/// The commit that writes a waiting op's `outbox` rows deletes its row (§4.4), unless the id
+/// stored at its key changed since it was read (`seen`, [`Waiting::id`]): a newer op for the key
+/// was made meanwhile, and its row must still leave.
+pub fn clear_waiting(tx: &Transaction<'_>, peer: &Dev, kind: u8, key: &[u8], seen: Option<OpId>) -> core::result::Result<(), hp_store::sql::Error> {
     let now = tx.query_row("SELECT counter, device_id FROM sync_lww WHERE kind = ?1 AND key = ?2", params![kind, key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))).optional()?;
-    let same = match (now, sent) {
-        (None, _) => true,
+    let same = match (now, seen) {
+        (None, None) => true,
         (Some((c, d)), Some(s)) => c == s.counter as i64 && d == s.device_id,
-        (Some(_), None) => false,
+        _ => false,
     };
     if same {
         tx.execute("DELETE FROM sync_pending WHERE to_device = ?1 AND kind = ?2 AND key = ?3", params![&peer[..], kind, key])?;

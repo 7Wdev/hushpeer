@@ -245,3 +245,54 @@ fn ops_from_a_device_outside_the_own_manifest_change_nothing() {
     let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), stranger, &d.encode().unwrap(), Some(hp_identity::syncrepair::ListRoute::Link), T0).unwrap();
     assert!(a.send.is_empty());
 }
+
+#[test]
+fn a_waiting_row_goes_with_the_id_that_left_and_stays_for_a_newer_op() {
+    let mut p = linked("ss-wait", 960);
+    let oe = own_e(&p);
+    let nd = p.n.device.device_id;
+    let (u1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, update("One"), T0 + 10).unwrap();
+    let w = syncstore::waiting(p.e.store.conn(), &nd).unwrap();
+    assert_eq!((w.len(), w[0].id), (1, Some(u1)));
+    // a newer op for the key is made before the commit of the one that left: its row stays
+    let (u2, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, update("Two"), T0 + 20).unwrap();
+    p.e.store.transaction(|tx, _| Ok(syncstore::clear_waiting(tx, &nd, w[0].kind, &w[0].key, w[0].id)?)).unwrap();
+    assert_eq!(syncstore::pending_count(p.e.store.conn(), &nd).unwrap(), 1);
+    let w = syncstore::waiting(p.e.store.conn(), &nd).unwrap();
+    assert_eq!(w[0].id, Some(u2));
+    assert!(matches!(&w[0].op, Some(SyncOp { id, body: SyncBody::ContactUpdate { nickname, .. } }) if *id == u2 && nickname.0 == b"Two"));
+    p.e.store.transaction(|tx, _| Ok(syncstore::clear_waiting(tx, &nd, w[0].kind, &w[0].key, w[0].id)?)).unwrap();
+    assert_eq!(syncstore::pending_count(p.e.store.conn(), &nd).unwrap(), 0);
+    // a row whose key has no op stored goes without a send (Q-S12)
+    p.e.store.conn().execute("INSERT INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&nd[..], sync_kind::CONTACT_UPDATE, &X[..]]).unwrap();
+    let w = syncstore::waiting(p.e.store.conn(), &nd).unwrap();
+    assert!(w[0].id.is_none() && w[0].op.is_none());
+    p.e.store.transaction(|tx, _| Ok(syncstore::clear_waiting(tx, &nd, w[0].kind, &w[0].key, w[0].id)?)).unwrap();
+    assert_eq!(syncstore::pending_count(p.e.store.conn(), &nd).unwrap(), 0);
+}
+
+#[test]
+fn an_account_without_a_hash_key_gets_one_from_its_root_seed() {
+    let mut e = Node::new("ss-hk-old", 970);
+    let root = e.account.root_seed(&e.store, &mut e.vault, &mut NoAuth).unwrap();
+    e.store.conn().execute("UPDATE account SET sync_hash_key_sealed = NULL", []).unwrap();
+    assert!(syncstore::hash_key(&e.store).unwrap().is_none());
+    let mut rng = TestRng::seeded(971);
+    let k = syncstore::ensure_hash_key(&mut e.store, &mut rng, &root).unwrap();
+    assert_eq!(k.expose_secret(), SyncHashKey::derive(&root).expose_secret());
+    assert_eq!(syncstore::hash_key(&e.store).unwrap().unwrap().expose_secret(), k.expose_secret());
+    // one kept is kept
+    let sealed: Vec<u8> = e.store.conn().query_row("SELECT sync_hash_key_sealed FROM account", [], |r| r.get(0)).unwrap();
+    syncstore::ensure_hash_key(&mut e.store, &mut rng, &root).unwrap();
+    let again: Vec<u8> = e.store.conn().query_row("SELECT sync_hash_key_sealed FROM account", [], |r| r.get(0)).unwrap();
+    assert_eq!(sealed, again);
+}
+
+#[test]
+fn an_unblock_made_here_names_the_stored_block() {
+    let mut p = linked("ss-unblock-body", 980);
+    let oe = own_e(&p);
+    assert!(syncstore::unblock_body(p.e.store.conn(), &X).unwrap().is_none(), "no stored Block, no Unblock");
+    let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(X), T0 + 10).unwrap();
+    assert!(matches!(syncstore::unblock_body(p.e.store.conn(), &X).unwrap(), Some(SyncBody::Unblock { undoes, account_id }) if undoes == b1 && account_id == X));
+}
