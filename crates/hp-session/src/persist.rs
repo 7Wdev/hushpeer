@@ -11,7 +11,7 @@ use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_wire::consts::{CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN};
 use hp_wire::Reader;
 
-use crate::device::{Device, FragState, HeldChunks, PendingPointer};
+use crate::device::{Device, FragState, HeldChunks, HeldSetup, PendingPointer};
 use crate::error::SessionError;
 use crate::state;
 
@@ -274,6 +274,54 @@ pub(crate) mod item {
         r.finish()?;
         Ok(p)
     }
+
+    /// The format of a `held_setup` row (M5a §2.5, §7.7).
+    const HELD_SETUP_VER: u8 = 0x01;
+
+    /// A held setup (sealed in its row): `u8(1) ‖ account ‖ device ‖ object_id ‖ u8(count) ‖
+    /// u64(tag) ‖ u64(arrived_ms) ‖ u8(has_via) ‖ [via] ‖ u16(len) ‖ setup`.
+    pub fn held_setup(h: &HeldSetup) -> Vec<u8> {
+        let mut v = vec![HELD_SETUP_VER];
+        v.extend_from_slice(&h.account);
+        v.extend_from_slice(&h.device);
+        v.extend_from_slice(&h.frags.0);
+        v.push(h.frags.1);
+        v.extend_from_slice(&h.tag.to_be_bytes());
+        v.extend_from_slice(&h.arrived_ms.to_be_bytes());
+        match &h.via {
+            Some(a) => {
+                v.push(1);
+                v.extend_from_slice(a);
+            }
+            None => v.push(0),
+        }
+        v.extend_from_slice(&(h.setup.len() as u16).to_be_bytes());
+        v.extend_from_slice(&h.setup);
+        v
+    }
+
+    /// Reads a held setup; its id is the setup's own (`setup::setup_id`), so a row can name no
+    /// other.
+    pub fn held_setup_from(bytes: &[u8]) -> Result<HeldSetup, SessionError> {
+        let mut r = Reader::new(bytes);
+        if r.u8()? != HELD_SETUP_VER {
+            return Err(SessionError::Malformed);
+        }
+        let account = *r.array::<32>()?;
+        let device = *r.array::<16>()?;
+        let frags = (*r.array::<8>()?, r.u8()?);
+        let tag = r.u64()?;
+        let arrived_ms = r.u64()?;
+        let via = match r.u8()? {
+            0 => None,
+            1 => Some(*r.array::<32>()?),
+            _ => return Err(SessionError::Malformed),
+        };
+        let len = usize::from(r.u16()?);
+        let setup = r.bytes(len)?.to_vec();
+        r.finish()?;
+        Ok(HeldSetup { account, device, setup_id: crate::setup::setup_id(&setup), setup, frags, tag, arrived_ms, via })
+    }
 }
 
 impl Device {
@@ -339,8 +387,8 @@ impl Device {
 
 #[cfg(all(test, feature = "store"))]
 mod tests {
-    use super::item::{pointer, pointer_from};
-    use crate::device::PendingPointer;
+    use super::item::{held_setup, held_setup_from, pointer, pointer_from};
+    use crate::device::{HeldSetup, PendingPointer};
     use hp_crypto::SecretBytes;
 
     fn p(from_peer: bool) -> PendingPointer {
@@ -363,5 +411,29 @@ mod tests {
         assert!(pointer_from(&bad).is_err());
         bad.push(1);
         assert!(pointer_from(&bad).is_err(), "trailing bytes");
+    }
+
+    /// M5a §2.5: a held setup's row reads back as written, its id the setup's own; an unknown
+    /// format, a bad flag, a short setup and trailing bytes are refused.
+    #[test]
+    fn a_held_setup_row_round_trips() {
+        for via in [None, Some([9u8; 32])] {
+            let setup = vec![7u8; 1300];
+            let h = HeldSetup { account: [1; 32], device: [2; 16], setup_id: crate::setup::setup_id(&setup), setup, frags: ([3; 8], 6), tag: 44, arrived_ms: 55, via };
+            let enc = held_setup(&h);
+            let b = held_setup_from(&enc).unwrap();
+            assert_eq!((b.account, b.device, b.setup_id, b.frags, b.tag, b.arrived_ms, b.via), (h.account, h.device, h.setup_id, h.frags, 44, 55, via));
+            assert_eq!(b.setup, h.setup);
+            let mut bad = enc.clone();
+            bad[0] = 2;
+            assert!(held_setup_from(&bad).is_err(), "unknown format");
+            let mut bad = enc.clone();
+            bad[1 + 32 + 16 + 8 + 1 + 8 + 8] = 2;
+            assert!(held_setup_from(&bad).is_err(), "bad via flag");
+            assert!(held_setup_from(&enc[..enc.len() - 1]).is_err(), "short");
+            let mut bad = enc.clone();
+            bad.push(0);
+            assert!(held_setup_from(&bad).is_err(), "trailing bytes");
+        }
     }
 }
