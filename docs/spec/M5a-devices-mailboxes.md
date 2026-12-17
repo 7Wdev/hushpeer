@@ -844,7 +844,7 @@ Names and labels are bytes, as display names in M1a: the receiver normalises the
 | 15 | `MailboxExclude` | `account_id (32)` | 32 |
 | 16 | `MailboxDuty` | `owner (32) ‖ key (32) ‖ slot (1, 0..=4) ‖ accepted_ms (8) ‖ last_owner_seen_ms (8) ‖ state (1: 1 serving, 2 released)` | 82 |
 | 17 | `SyncClock` | `counter (8)`, below `SYNC_COUNTER_MAX` | 8 |
-| 18 | `SyncLww` | `kind (1) ‖ key_len (1, 1..=32) ‖ key ‖ counter (8, below SYNC_COUNTER_MAX) ‖ device_id (16, not zero) ‖ tombstone_until_ms (8)`. *Open, for orch (step 6b):* a kind 6 row also needs its `undoes` (24 B) here, or a new device cannot rebuild the `Unblock` (§4.4); proposed: `undoes (24)` appended, all zero for every other kind, a valid id for kind 6 | 35–66 |
+| 18 | `SyncLww` | `kind (1) ‖ key_len (1, 1..=32) ‖ key ‖ counter (8, below SYNC_COUNTER_MAX) ‖ device_id (16, not zero) ‖ tombstone_until_ms (8) ‖ undoes (24)`. `undoes` is the row's `sync_lww.undoes` (§4.4): `counter (8, BE) ‖ device_id (16)` of the `Block` an `Unblock` names. For kind 6 it is a valid op id (counter 1 to `SYNC_COUNTER_MAX` − 1, device not zero); for every other kind it is all zero. A record breaking either rule (a zero `undoes` on kind 6, a non-zero one on another kind, or a kind 6 `undoes` with a zero counter, a counter at or above `SYNC_COUNTER_MAX` or a zero device) is refused as malformed. Orch's ruling 7794265843: `DEVLINK_VERSION` `0x02` was never released, so the record changed in place, with its golden vectors (`devrec_sync_lww`, `devrec_sync_lww_unblock`) | 59–90 |
 | 19 | `SyncTombstone` | `account_id (32) ‖ until_ms (8)`: a removed contact | 40 |
 | 20 | `DeviceLabel` | `device_id (16, not zero) ‖ label (1 + 32) ‖ last_seen_ms (8)` | 57 |
 | 21 | `End` | `count (4) ‖ hash (32)` | 36 |
