@@ -547,6 +547,65 @@ fn sc_paging_and_cut(order: u64) -> (Net, &'static str) {
     (n, "AB")
 }
 
+/// §4.4, "An Unblock row stores the id it names", on the `sync_pending` path: A blocks X and
+/// unblocks it; before the `Unblock` leaves for C, B blocks X again. A's waiting `Unblock` is
+/// rebuilt naming A's `Block`, so X stays blocked on C. Order 0: C has B's `Block` first; order 1:
+/// it is lost to C and A's round re-sends it.
+fn sc_pending_unblock_target(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    n.op('A', 1, &x(), s("contact X"), "BC", "");
+    n.op('A', 5, &x(), s("block (A)"), "BC", "");
+    let blk_a = n.lww_id('A', 5, &x());
+    let now = n.now;
+    let a = n.at(dev('A'));
+    let unb = a.make(6, &x(), Val::Undoes(blk_a), now).unwrap();
+    a.pending.get_mut(&dev('B')).unwrap().remove(&(6, x()));
+    n.queue.push_back((dev('A'), dev('B'), Item::Op(unb)));
+    n.run();
+    n.op('B', 5, &x(), s("block (B)"), if order == 0 { "AC" } else { "A" }, if order == 0 { "" } else { "C" });
+    assert!(n.at(dev('A')).pending[&dev('C')].contains(&(6, x())) && n.lww_id('A', 5, &x()).device_id == dev('B'));
+    n.link('A', 'C', 0);
+    for d in ['A', 'B', 'C'] {
+        assert!(n.at(dev(d)).blocked(&x()), "{d}");
+    }
+    for (p, q) in [('A', 'B'), ('A', 'C'), ('B', 'C')] {
+        n.unlink(p, q);
+    }
+    n.advance(HOUR);
+    n.link('A', 'B', 0);
+    n.link('A', 'C', 0);
+    n.link('B', 'C', 0);
+    (n, "ABC")
+}
+
+/// Q-6d-3: an `AksUpdate` whose maker the current own manifest lists as revoked is refused, also
+/// with no kind 7 row stored. D made (9, 9) before it was revoked; A makes (3, 5), lost to B. Both
+/// reach B over A's session: order 0, D's first (refused, no row), order 1, A's first.
+fn sc_aks_revoked_maker(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABD", "ABD"));
+    let now = n.now;
+    let op_d = n.at(dev('D')).make(7, &acct(), Val::Aks { manifest_version: 9, aks_version: 9, set: pat(60, 318) }, now).unwrap();
+    for d in ['A', 'B'] {
+        let x = n.at(dev(d));
+        x.manifest.remove(&dev('D'));
+        x.revoked.insert(dev('D'));
+    }
+    let val_a = Val::Aks { manifest_version: 3, aks_version: 5, set: pat(61, 318) };
+    n.op('A', 7, &acct(), val_a.clone(), "", "B");
+    let op_a = Op { kind: 7, key: acct().to_vec(), id: n.lww_id('A', 7, &acct()), val: val_a.clone() };
+    assert_eq!(n.lww_val('B', 7, &acct()), None);
+    let (first, second) = if order == 0 { (op_d, op_a.clone()) } else { (op_a.clone(), op_d) };
+    n.queue.push_back((dev('A'), dev('B'), Item::Op(first)));
+    n.run();
+    let after_first = n.lww_val('B', 7, &acct());
+    assert_eq!(after_first, (order == 1).then(|| val_a.clone()), "order {order}: after the first");
+    n.queue.push_back((dev('A'), dev('B'), Item::Op(second)));
+    n.run();
+    assert_eq!((n.lww_id('B', 7, &acct()), n.lww_val('B', 7, &acct())), (op_a.id, Some(val_a)));
+    n.link('A', 'B', 0);
+    (n, "AB")
+}
+
 fn name(d: &Dev) -> String {
     ["A", "B", "C", "D"].iter().find(|n| dev(n.chars().next().unwrap()) == *d).map_or_else(|| d.iter().take(4).map(|b| format!("{b:02x}")).collect(), |n| n.to_string())
 }
@@ -592,18 +651,37 @@ fn check_scenario(recs: &[Rec], scenario: &str, build: fn(u64) -> (Net, &'static
     assert_eq!(finals[0], finals[1], "{scenario}: both orders end alike");
 }
 
+type Scenario = (&'static str, fn(u64) -> (Net, &'static str));
+
+const SCENARIOS: [Scenario; 11] = [
+    ("lost_update", sc_lost_update),
+    ("unblock_after_revoke", sc_unblock_after_revoke),
+    ("block_newer_than_unblock", sc_block_newer_than_unblock),
+    ("aks_tie", sc_aks_tie),
+    ("pending_unblock_target", sc_pending_unblock_target),
+    ("orphan_update", sc_orphan_update),
+    ("aks_tie_one_side", sc_aks_tie_one_side),
+    ("off_91_days", sc_off_91_days),
+    ("quiet_after_no_change", sc_quiet),
+    ("paging_and_cut", sc_paging_and_cut),
+    ("aks_revoked_maker", sc_aks_revoked_maker),
+];
+
 #[test]
 fn scenarios_match_the_reference_message_for_message() {
     let recs = load();
-    check_scenario(&recs, "lost_update", sc_lost_update);
-    check_scenario(&recs, "unblock_after_revoke", sc_unblock_after_revoke);
-    check_scenario(&recs, "block_newer_than_unblock", sc_block_newer_than_unblock);
-    check_scenario(&recs, "aks_tie", sc_aks_tie);
-    check_scenario(&recs, "orphan_update", sc_orphan_update);
-    check_scenario(&recs, "aks_tie_one_side", sc_aks_tie_one_side);
-    check_scenario(&recs, "off_91_days", sc_off_91_days);
-    check_scenario(&recs, "quiet_after_no_change", sc_quiet);
-    check_scenario(&recs, "paging_and_cut", sc_paging_and_cut);
+    for (name, build) in SCENARIOS {
+        check_scenario(&recs, name, build);
+    }
+}
+
+/// Every scenario of the `.kat` is replayed here: a scenario the reference adds cannot be missed.
+#[test]
+fn every_scenario_of_the_reference_is_replayed() {
+    let mut in_kat: Vec<String> = load().iter().filter(|r| r.has("scenario")).map(|r| r.text("scenario")).collect();
+    in_kat.dedup();
+    let replayed: Vec<String> = SCENARIOS.iter().map(|(n, _)| n.to_string()).collect();
+    assert_eq!(in_kat, replayed);
 }
 
 // ------------------------------------------------------------- beyond the reference's scenarios

@@ -732,3 +732,54 @@ fn lost_aks_mailbox_and_duty_ops_are_repaired_by_one_round() {
     assert_eq!(account::current_mailboxes(&p.n_store).unwrap(), account::current_mailboxes(&p.e.store).unwrap());
     assert_eq!(stored(&p.n_store, sync_kind::MAILBOX_DUTY, &c), stored(&p.e.store, sync_kind::MAILBOX_DUTY, &c));
 }
+
+// ------------------------------------------------- Q-6d-3, Q-6d-4 and the clock (orch, issue #1)
+
+/// N's `sync_lww` rows, in order.
+fn lww_rows(store: &Store) -> Vec<(u8, Vec<u8>, i64, Vec<u8>)> {
+    let mut st = store.conn().prepare("SELECT kind, key, counter, device_id FROM sync_lww ORDER BY kind, key").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+fn n_clock(p: &Pair) -> u64 {
+    syncstore::clock(p.n_store.conn()).unwrap().counter()
+}
+
+/// A set one step above N's, as a revoked device or E may have made it.
+fn higher_set(p: &Pair, up: u64, seed: u64) -> hp_wire::OwnAddressKeySet {
+    let cur = account::own_aks(&p.n_store, &p.n).unwrap();
+    hp_identity::aks::generate(cur.aks_version + up, cur.manifest_version, cur.effective_epoch, true, 0, &mut TestRng::seeded(seed))
+}
+
+/// Q-6d-3: an `AksUpdate` whose maker the current own manifest lists as revoked is refused, also
+/// when no kind 7 row is stored, and the clock still moves (orch, 7800012353).
+#[test]
+fn a_revoked_makers_aks_update_is_refused_with_or_without_a_stored_row() {
+    let mut p = linked("ss-aks-revoked", 1200);
+    let oe = own_e(&p);
+    let r_dev = [0xD0; 16];
+    let mut on = own_n(&p);
+    on.revoked.push(r_dev);
+    let own = on.account;
+    let set_before = account::own_aks_full(&p.n_store, &p.n).unwrap().encode().unwrap();
+    assert!(lww_rows(&p.n_store).iter().all(|r| r.0 != sync_kind::AKS_UPDATE), "no kind 7 row yet");
+    let rows = lww_rows(&p.n_store);
+    let op = SyncOp { id: OpId { counter: 10, device_id: r_dev }, body: SyncBody::AksUpdate(higher_set(&p, 9, 1201)) };
+    let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, T0 + DAY, &mut rng()).unwrap();
+    assert!(a.effects.is_empty() && a.send.is_empty());
+    assert_eq!(lww_rows(&p.n_store), rows, "refused: no kind 7 row");
+    assert_eq!(&account::own_aks_full(&p.n_store, &p.n).unwrap().encode().unwrap()[..], &set_before[..], "the own set is unchanged");
+    assert_eq!(n_clock(&p), 10, "the clock moved");
+    // a current device's set is then taken
+    let op = SyncOp { id: OpId { counter: 11, device_id: oe.device }, body: SyncBody::AksUpdate(higher_set(&p, 3, 1202)) };
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, T0 + DAY, &mut rng()).unwrap();
+    assert_eq!(syncstore::rebuild(&p.n_store, sync_kind::AKS_UPDATE, &own).unwrap().unwrap().id, op.id);
+    // and the revoked maker's higher pair does not replace it
+    let set_now = account::own_aks_full(&p.n_store, &p.n).unwrap().encode().unwrap();
+    let rows = lww_rows(&p.n_store);
+    let late = SyncOp { id: OpId { counter: 20, device_id: r_dev }, body: SyncBody::AksUpdate(higher_set(&p, 9, 1203)) };
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&late), None, T0 + DAY, &mut rng()).unwrap();
+    assert_eq!(lww_rows(&p.n_store), rows);
+    assert_eq!(&account::own_aks_full(&p.n_store, &p.n).unwrap().encode().unwrap()[..], &set_now[..]);
+    assert_eq!(n_clock(&p), 20, "the clock moved");
+}

@@ -400,7 +400,8 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
 /// ([`mailbox_store::merge_presence`]) and leaves no `sync_lww` row. A `MailboxChoice` that loses
 /// to the slot's row by the rule of §5.2 makes the row's op again here, with a new id, so that
 /// every own device ends with the same row. An `AksUpdate` goes by the order of §4.3, never by
-/// the counter ([`aks_wins_here`]).
+/// the counter ([`aks_wins_here`]); one whose maker the current own manifest lists as revoked is
+/// refused, also with no kind 7 row stored (Q-6d-3).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_op(
     tx: &Transaction<'_>,
@@ -456,6 +457,10 @@ pub fn apply_op(
         return Ok(out);
     }
     if let SyncBody::AksUpdate(s) = &op.body {
+        // a revoked maker's set is refused, row or no row (Q-6d-3); the clock has moved
+        if own.revoked.contains(&op.id.device_id) {
+            return Ok(out);
+        }
         // one made here stands: it was just made, above every pair stored (as in `syncsm`)
         if session.is_some() && !aks_wins_here(tx, sealer, own, s, &op.id.device_id)? {
             return Ok(out);
