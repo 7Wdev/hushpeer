@@ -97,3 +97,80 @@ pub(crate) fn checkpoint(c: &Connection) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod first_open_tests {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::*;
+
+    const CHILD: &str = "HP_STORE_FIRST_OPEN_CHILD";
+    const THREADS: usize = 16;
+    /// Processes to start; `HP_FIRST_OPEN_RUNS` sets another number.
+    const RUNS: u32 = 320;
+    const LANES: u32 = 32;
+
+    /// Child half: only a new process has a first open, so the parent starts this test again.
+    #[test]
+    fn child_first_opens_at_once() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let ready = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..THREADS)
+            .map(|i| {
+                let ready = ready.clone();
+                std::thread::spawn(move || {
+                    let path = std::env::temp_dir().join(format!("hp-store-first-{}-{i}.db", std::process::id()));
+                    let key = SecretBytes::from_array([i as u8 + 1; 32]);
+                    // all threads leave this loop within the same microsecond or so
+                    ready.fetch_add(1, Ordering::SeqCst);
+                    while ready.load(Ordering::SeqCst) < THREADS {
+                        std::hint::spin_loop();
+                    }
+                    let failed = open(&path, Some(&key), Sync::Normal, RELAY_CACHE_KIB).err().map(|e| e.to_string());
+                    for end in ["", "-wal", "-shm"] {
+                        let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+                    }
+                    failed
+                })
+            })
+            .collect();
+        let failed: Vec<String> = threads.into_iter().filter_map(|t| t.join().unwrap()).collect();
+        assert!(failed.is_empty(), "{} of {THREADS} first opens failed: {}", failed.len(), failed[0]);
+    }
+
+    /// SQLite sets its "is initialised" flag before SQLCipher's part of the start-up has run, so
+    /// without `start_sqlcipher` a second thread could reach `PRAGMA key` too early.
+    #[test]
+    fn first_opens_from_many_threads_succeed() {
+        let me = std::env::current_exe().unwrap();
+        let runs = std::env::var("HP_FIRST_OPEN_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(RUNS);
+        // the window is short, so keep every core busy: the starting thread is then often
+        // interrupted inside it
+        let workers: Vec<_> = (0..LANES)
+            .map(|_| {
+                let me = me.clone();
+                std::thread::spawn(move || {
+                    let mut bad = Vec::new();
+                    for _ in 0..runs / LANES {
+                        let out = Command::new(&me)
+                            .args(["--exact", "db::first_open_tests::child_first_opens_at_once", "--nocapture", "--test-threads=1"])
+                            .env(CHILD, "1")
+                            .output()
+                            .unwrap();
+                        assert!(String::from_utf8_lossy(&out.stdout).contains("running 1 test"));
+                        if !out.status.success() {
+                            bad.push(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+                        }
+                    }
+                    bad
+                })
+            })
+            .collect();
+        let bad: Vec<String> = workers.into_iter().flat_map(|w| w.join().unwrap()).collect();
+        assert!(bad.is_empty(), "{} of {runs} processes failed; the first:\n{}", bad.len(), bad[0]);
+    }
+}
