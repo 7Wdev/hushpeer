@@ -122,8 +122,10 @@ pub struct ServedDuty {
     pub slot: u8,
     /// `false` once released: the bucket keeps what it holds until expiry and takes nothing new.
     pub serving: bool,
-    /// The bucket's quota: `MAILBOX_QUOTA_PER_OWNER` (the duty row keeps no asked quota; an owner
-    /// asks for that much, `account::apply_mailbox_plan`).
+    /// The bucket's quota: `min(asked, MAILBOX_QUOTA_PER_OWNER)` from the ask this device
+    /// accepted (orch Q-6d-2). The quota is not in the `MailboxDuty` body (kind 17, 82 bytes), so a
+    /// duty that reached this device only by sync has `MAILBOX_QUOTA_PER_OWNER` until the owner's
+    /// ask reaches it (an ask goes to every device of the mailbox account).
     pub quota: u64,
     pub last_owner_seen_ms: u64,
 }
@@ -158,10 +160,17 @@ pub fn duties(store: &Store) -> Result<Vec<ServedDuty>> {
     for o in owners {
         let o: Acc = arr(&o, "mailbox_duty.owner")?;
         if let Some(d) = duty_row(store.conn(), store.sealer(), &o)? {
-            out.push(ServedDuty { owner: o, key: d.key, slot: d.slot, serving: d.state == SERVING, quota: MAILBOX_QUOTA_PER_OWNER, last_owner_seen_ms: d.last_owner_seen_ms });
+            let quota = duty_quota(store.conn(), &o)?;
+            out.push(ServedDuty { owner: o, key: d.key, slot: d.slot, serving: d.state == SERVING, quota, last_owner_seen_ms: d.last_owner_seen_ms });
         }
     }
     Ok(out)
+}
+
+/// The quota kept for `owner`'s bucket (`mailbox_duty.quota`), at most `MAILBOX_QUOTA_PER_OWNER`.
+fn duty_quota(conn: &Connection, owner: &Acc) -> Result<u64> {
+    let q: Option<i64> = conn.query_row("SELECT quota FROM mailbox_duty WHERE owner = ?1", [&owner[..]], |r| r.get(0)).optional()?;
+    Ok(q.map_or(MAILBOX_QUOTA_PER_OWNER, |q| (q.max(0) as u64).min(MAILBOX_QUOTA_PER_OWNER)))
 }
 
 /// Ends the duty for `owner` (a block, §5.6). The caller deletes its bucket after the commit.
@@ -209,22 +218,23 @@ pub enum AskOutcome {
 
 /// A `MailboxAsk` from `owner`, sent at `sent_ms` (§5.4). Accepted unless the mailbox storage is
 /// at `cap` ([`total_cap`]); an owner already served keeps its place and is never refused. The
-/// granted quota is `ask.granted_quota()`. An ask from a served owner that is not older than the
-/// held one replaces its key and slot (module docs); the same key and slot again is answered
-/// without a new op. A released duty is taken up again like a new one.
+/// granted quota, `min(ask.quota, MAILBOX_QUOTA_PER_OWNER)`, is kept in the duty row (orch Q-6d-2).
+/// An ask from a served owner that is not older than the held one replaces its key, slot and
+/// quota (module docs); the same key, slot and quota again is answered without a new op. A released duty is taken up again like a new one.
 #[allow(clippy::too_many_arguments)]
 pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, ask: &MailboxAsk, sent_ms: u64, cap: u64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<AskOutcome> {
     if *owner == own.account || !final_contact(store.conn(), owner)? {
         return Ok(AskOutcome::Ignored);
     }
     let sent = sent_ms.min(now_ms);
+    let quota = ask.quota.min(MAILBOX_QUOTA_PER_OWNER);
     let accept = AskOutcome::Answer(MailboxAnswer { slot: ask.slot, accept: true });
     match duty_row(store.conn(), store.sealer(), owner)? {
         Some(d) if d.state == SERVING => {
             if sent < d.accepted_ms {
                 return Ok(AskOutcome::Ignored);
             }
-            if d.slot == ask.slot && same_key(&d.key, &ask.key) {
+            if d.slot == ask.slot && same_key(&d.key, &ask.key) && duty_quota(store.conn(), owner)? == quota {
                 return Ok(accept);
             }
         }
@@ -236,6 +246,8 @@ pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc
     }
     let d = MailboxDuty { owner: *owner, key: copy_key(&ask.key), slot: ask.slot, accepted_ms: sent, last_owner_seen_ms: now_ms, state: SERVING };
     put_duty(store, hk, own, d, now_ms, rng)?;
+    // orch Q-6d-2: the asked quota, clamped, kept here only (the kind 17 body has no room for it)
+    txn(store, |tx, _| Ok(tx.execute("UPDATE mailbox_duty SET quota = ?2 WHERE owner = ?1", params![&owner[..], quota as i64])?))?;
     Ok(accept)
 }
 

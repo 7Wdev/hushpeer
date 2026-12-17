@@ -135,6 +135,25 @@ fn an_ask_is_accepted_with_the_quota_clamped_and_stored_as_a_duty_op() {
     assert!(!sealed.windows(32).any(|w| w == [9; 32]));
 }
 
+/// Orch Q-6d-2: the duty row keeps the quota the owner asked for, clamped to
+/// `MAILBOX_QUOTA_PER_OWNER`, so each serving device keeps `min(asked, MAILBOX_QUOTA_PER_OWNER)`;
+/// a newer ask from the same owner changes it.
+#[test]
+fn the_duty_keeps_the_asked_quota_clamped_and_a_newer_ask_changes_it() {
+    let mut m = me("mbs-quota", 115);
+    let (c, d) = (acc(0xC1), acc(0xC2));
+    add_contacts(&mut m, &[c, d]);
+    assert_eq!(on_ask(&mut m, &c, &ask(0, 1, 10 << 20), T0, u64::MAX, T0), accept(0));
+    assert_eq!(on_ask(&mut m, &d, &ask(1, 2, 10 * MAILBOX_QUOTA_PER_OWNER), T0, u64::MAX, T0), accept(1));
+    let q = |m: &Me, o: &Acc| mailbox_store::duties(&m.n.store).unwrap().into_iter().find(|x| x.owner == *o).unwrap().quota;
+    assert_eq!(q(&m, &c), 10 << 20, "a smaller ask is kept");
+    assert_eq!(q(&m, &d), MAILBOX_QUOTA_PER_OWNER, "a larger ask is clamped");
+    assert_eq!(on_ask(&mut m, &c, &ask(0, 1, 20 << 20), T0 + HOUR, u64::MAX, T0 + HOUR), accept(0));
+    assert_eq!(q(&m, &c), 20 << 20, "a newer ask with the same slot and key changes the quota");
+    assert_eq!(on_ask(&mut m, &c, &ask(0, 1, 5 << 20), T0, u64::MAX, T0 + 2 * HOUR), AskOutcome::Ignored);
+    assert_eq!(q(&m, &c), 20 << 20, "an older ask does not");
+}
+
 #[test]
 fn at_the_cap_a_new_owner_is_refused_and_a_served_one_keeps_its_place() {
     let mut m = me("mbs-cap", 120);

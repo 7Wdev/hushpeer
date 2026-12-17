@@ -44,6 +44,7 @@ CREATE TABLE mailbox_duty (          -- owners this account serves. row_key = ow
   owner BLOB PRIMARY KEY CHECK (length(owner) = 32),
   key_sealed BLOB NOT NULL, slot INTEGER NOT NULL, accepted_ms INTEGER NOT NULL,
   last_owner_seen_ms INTEGER NOT NULL, state INTEGER NOT NULL,   -- 1 serving, 2 released
+  quota INTEGER NOT NULL DEFAULT 104857600,   -- step 6d (Q-6d-2), in place: min(asked, MAILBOX_QUOTA_PER_OWNER); not synced
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
   account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
