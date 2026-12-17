@@ -1446,7 +1446,7 @@ impl Engine {
         {
             live.last_net_tags_ms = now;
             live.net_tags_now = false;
-            let mine = live.router.listen_tags();
+            let mine = anchor_tags(&live.router);
             if mine != live.net_tags {
                 live.net_tags = mine.clone();
                 n.send(hp_net::node::NetCmd::SetMyTags(hp_net::tagdir::Tags(mine)));
@@ -2910,6 +2910,14 @@ fn known_from_manifest(store: &Store, acc: &[u8; 32]) -> Vec<Known> {
         v.push(Known { account: *acc, device_id: d.device_id, dik_pub: dik, spk_id, spk_pub });
     }
     v
+}
+
+/// M4 §6.1, M5a §5.4 (orch, §6.4): the tags the internet node registers at this device's
+/// anchors (`SetMyTags`). Only this device's own: registering the mailbox tags of an owner it
+/// serves would tell its anchor whose mailbox it is, and the anchor would announce `IH_tag` or
+/// `IH_held` for them (V10). Those tags are in the interest filter on links only.
+fn anchor_tags(router: &Router) -> Vec<[u8; 8]> {
+    router.own_listen_tags()
 }
 
 impl Live {
@@ -4582,6 +4590,36 @@ mod standin_probe {
         }
         assert!(!evs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod anchor_tag_tests {
+    use super::anchor_tags;
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{tag, SecretBytes, TagKind};
+    use hp_route::router::tag_positions;
+    use hp_route::{Input, MailboxDuty, RouteParams, Router, TagSource};
+    use hp_wire::consts::MAILBOX_QUOTA_PER_OWNER;
+
+    const T0: u64 = 1_800_000_000_000;
+
+    /// M5a §5.4, V10 (orch's ruling, §6.4): a device serving an owner never gives the internet
+    /// node that owner's mailbox tags to register at its anchors (so no anchor announces `IH_tag`
+    /// or `IH_held` for them), while its interest filter on links has them.
+    #[test]
+    fn a_mailbox_registers_only_its_own_tags_at_its_anchors() {
+        let mut rng = TestRng::seeded(3);
+        let mut r = Router::new(RouteParams::production(), T0);
+        let mbox_key = SecretBytes::from_array([0x55; 32]);
+        let duty = MailboxDuty { owner: [0x0A; 32], quota: MAILBOX_QUOTA_PER_OWNER, owner_tag_key: SecretBytes::from_array([5; 32]), mbox_key: SecretBytes::from_array([0x55; 32]), owner_devices: vec![[5; 16]] };
+        r.step(Input::SetSources { own: TagSource { tag_key: SecretBytes::from_array([7; 32]), device_id: [7; 16] }, duties: vec![duty] }, T0, &mut rng);
+        let e = T0 / 86_400_000;
+        let mbox: Vec<[u8; 8]> = (0..4).map(|k| tag(&mbox_key, TagKind::Mailbox, e - k)).collect();
+        let anchors = anchor_tags(&r);
+        assert!(anchors.contains(&tag(&SecretBytes::from_array([7; 32]), TagKind::Device(&[7; 16]), e)), "its own tags are registered");
+        assert!(mbox.iter().all(|t| !anchors.contains(t)), "no mailbox tag of the owner goes to the anchors");
+        assert!(mbox.iter().all(|t| r.interest().contains(&tag_positions(t, T0))), "the link interest filter has them");
     }
 }
 

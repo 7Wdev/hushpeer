@@ -589,8 +589,19 @@ impl Router {
         }
     }
 
-    /// The exact current tags this device listens for (spec §3.1), for the oracle registry.
+    /// The exact current tags this device listens for on links (spec §3.1): its own
+    /// (`own_listen_tags`) and its duties' (`duty_tags`). The interest filter, and the simulator's
+    /// oracle registry. Not for anchors: they get `own_listen_tags` only (M5a §5.4).
     pub fn listen_tags(&self) -> Vec<[u8; 8]> {
+        let mut v = self.own_listen_tags();
+        v.extend(self.duty_tags());
+        v
+    }
+
+    /// M5a §5.4 (orch, §6.4): this device's own current tags (device and account tags, and the
+    /// extra tags): the ones registered at its anchors (`SetMyTags`). Never a duty's mailbox tag:
+    /// a mailbox's anchor would learn whose mailbox it is, and announce it in the DHT (V10).
+    pub fn own_listen_tags(&self) -> Vec<[u8; 8]> {
         let e = self.tags_epoch;
         let mut v = Vec::new();
         if let Some(own) = &self.own {
@@ -600,12 +611,20 @@ impl Router {
                 v.push(tag(&own.tag_key, TagKind::Account, ep));
             }
         }
+        v.extend_from_slice(&self.extra);
+        v
+    }
+
+    /// M5a §5.4: the mailbox tags of the owners this device serves. They are in the interest
+    /// filter on links only, never registered at anchors.
+    pub fn duty_tags(&self) -> Vec<[u8; 8]> {
+        let e = self.tags_epoch;
+        let mut v = Vec::new();
         for d in &self.duties {
             for k in 0..self.p.listen_epochs {
                 v.push(tag(&d.mbox_key, TagKind::Mailbox, e.saturating_sub(k)));
             }
         }
-        v.extend_from_slice(&self.extra);
         v
     }
 

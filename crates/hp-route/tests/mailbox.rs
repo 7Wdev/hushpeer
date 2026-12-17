@@ -1,7 +1,9 @@
-//! M5a §5 (step 6d, the router side): mailbox duty by owner and quota (§5.4, test M3).
+//! M5a §5 (step 6d, the router side): mailbox duty by owner and quota (§5.4, test M3), and own
+//! listen tags apart from the duties' tags (§5.4, §6.4).
 
 use hp_crypto::test_rng::TestRng;
 use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
+use hp_route::router::tag_positions;
 use hp_route::store::{StoreKind, ITEM_SIZE};
 use hp_route::{Case, Input, MailboxAnswer, MailboxDuty, Output, PersistChange, RouteEvent, RouteParams, Router, TagSource};
 use hp_wire::consts::MAILBOX_QUOTA_PER_OWNER;
@@ -241,5 +243,32 @@ fn dropping_a_duty_deletes_its_bucket() {
     assert_eq!(m.mailbox_quota(&O), None);
     assert_eq!(m.stores().used_mailbox.get(&O).copied().unwrap_or(0), 0);
     assert!(m.persist_changes().contains(&PersistChange::Remove { id: ix, mailbox: Some(O) }), "removed from relay.db too");
-    assert!(!m.listen_tags().contains(&mbox_tag(5, T0)), "no longer listened for");
+    assert!(!m.duty_tags().contains(&mbox_tag(5, T0)), "no longer listened for");
+}
+
+// ------------------------------------------------------------------- own tags and duty tags
+
+/// §5.4, §6.4 (orch): the tags registered at anchors are this device's own; the duties' mailbox
+/// tags are in the interest filter on links only.
+#[test]
+fn own_listen_tags_leave_out_the_duties_tags_and_the_interest_filter_has_both() {
+    let mut rng = TestRng::seeded(11);
+    let mut m = mailbox();
+    m.step(Input::SetExtraTags(vec![[0x51; 8]]), T0, &mut rng);
+    let own = m.own_listen_tags();
+    let duty = m.duty_tags();
+    assert!(own.contains(&dev_tag(7, T0)) && own.contains(&[0x51; 8]));
+    assert!(duty.contains(&mbox_tag(5, T0)));
+    assert!(own.iter().all(|t| !duty.contains(t)), "no duty tag among the own tags");
+    for t in own.iter().chain(duty.iter()) {
+        assert!(m.interest().contains(&tag_positions(t, T0)), "every tag in the interest filter");
+    }
+    let mut all = own.clone();
+    all.extend(&duty);
+    assert_eq!(m.listen_tags(), all, "listen_tags is still both");
+    // a neighbour sees the mailbox tag in M's interest filter
+    let mut s = node(1, vec![]);
+    up(&mut [&mut s, &mut m], 1, T0, &mut rng);
+    let _ = settle(&mut [&mut s, &mut m], 1, T0, &mut rng);
+    assert_eq!(s.links_for_tags(&[mbox_tag(5, T0)]), vec![1]);
 }
