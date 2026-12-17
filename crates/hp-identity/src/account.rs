@@ -1469,24 +1469,32 @@ pub fn eligible_intro_keys(store: &Store) -> Result<Vec<SecretBytes<32>>> {
 
 /// Blocks an account (M1a §8.5).
 pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
-    txn(store, |tx, _| {
-        tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
-        tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM prekey WHERE account_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM request WHERE requester_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
-        // a blocked account is no mailbox: its slot is freed and it is never asked again (§5.2)
-        tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
-        tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
-        Ok(())
-    })?;
+    txn(store, |tx, _| block_rows(tx, account_id, source, now_ms))?;
     store.note_key_deletion();
     Ok(())
 }
 
+/// [`block`]'s rows, in the caller's transaction (with its sync op: `syncstore::block_with_op`).
+pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
+    tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
+    tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM prekey WHERE account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM request WHERE requester_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
+    // a blocked account is no mailbox: its slot is freed and it is never asked again (§5.2)
+    tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
+    tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
+    Ok(())
+}
+
 pub fn unblock(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
-    txn(store, |tx, _| Ok(tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&account_id[..]])?))?;
+    txn(store, |tx, _| unblock_rows(tx, account_id))
+}
+
+/// [`unblock`]'s rows, in the caller's transaction (with its sync op: `syncstore::unblock_with_op`).
+pub(crate) fn unblock_rows(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&account_id[..]])?;
     Ok(())
 }
 

@@ -1726,14 +1726,14 @@ impl Engine {
                 if peer == live.account.account_id {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "own account");
                 }
-                if let Err(e) = account::block(&mut live.store, &peer, BLOCK_SOURCE_CONTACT, now) {
+                // M5a §4.2: the own other devices block it too, by the op made in the block's own
+                // transaction (Stand-in's review of 6b, point 3)
+                if let Err(e) = hp_identity::syncstore::block_with_op(&mut live.store, live.repair.key(), &live.account, &peer, BLOCK_SOURCE_CONTACT, now) {
                     return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}"));
                 }
                 live.dev.block(peer);
                 live.backup_dirty = true;
                 live.contacts.remove(&peer);
-                // M5a §4.2: the own other devices block it too
-                live.repair.made(&mut live.store, &live.account, hp_wire::sync::SyncBody::Block { account_id: peer, blocked_ms: now, source: BLOCK_SOURCE_CONTACT }, now);
                 keys_changed = live.rotate_keys(now, rng);
                 let _ = self.ev.send(Event::Blocked { conv, blocked: true });
             }
@@ -1765,16 +1765,14 @@ impl Engine {
             },
             Command::Unblock { conv } => {
                 let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
-                if let Err(e) = account::unblock(&mut live.store, &peer) {
+                // M5a §4.3: the Unblock names the Block stored here (with none, none goes), made
+                // in the unblock's own transaction (Stand-in's review of 6b, point 3)
+                if let Err(e) = hp_identity::syncstore::unblock_with_op(&mut live.store, live.repair.key(), &live.account, &peer, now) {
                     return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}"));
                 }
                 // the keys were rotated: talking again needs a new invite (HLD §5.6)
                 live.dev.blocked.remove(&peer);
                 live.backup_dirty = true;
-                // M5a §4.3: the Unblock names the Block stored here; with none, none goes
-                if let Ok(Some(body)) = hp_identity::syncstore::unblock_body(live.store.conn(), &peer) {
-                    live.repair.made(&mut live.store, &live.account, body, now);
-                }
                 let _ = self.ev.send(Event::Blocked { conv, blocked: false });
             }
             Command::SendText { conv, text, reply_to, preview } => {
@@ -5916,6 +5914,141 @@ mod linkonly_tests {
         for d in dirs {
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+}
+
+/// Stand-in's review of 6b, point 3: a block (or unblock) and its sync op are one transaction, so
+/// no stop between them leaves a block the own other devices never learn of; a failure to make
+/// the op is reported and changes nothing. An account whose hash key is not made yet still makes
+/// the op: its rows wait until the repair has the key.
+#[cfg(test)]
+mod block_op_tests {
+    use super::own_fixture::{linked, Own, T0};
+    use super::{conv_of, Config, Engine, Platform};
+    use crate::api::{Command, ConvId, ErrorKind, Event};
+    use crate::power::{Clock, SimulatedPower};
+    use hp_crypto::test_rng::TestRng;
+    use hp_identity::account;
+    use hp_platform::{KeyVault, NoAuth};
+    use hp_store::sql::{params, OptionalExtension};
+    use hp_store::Store;
+    use hp_wire::consts::SYNC_COUNTER_MAX;
+    use hp_wire::sync::sync_kind;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    const X: [u8; 32] = [0x58; 32];
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    /// E's engine on its stored state at `now`, without links, and its events.
+    fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64) -> (Engine, tokio::runtime::Runtime, mpsc::UnboundedReceiver<Event>) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, evr) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        let plat = Platform {
+            vault,
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(TestRng::seeded(8)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        (e, rt, evr)
+    }
+
+    /// E with a conversation with X (not a contact), stored, then its engine started.
+    fn setup(name: &str, seed: u64, prep: impl FnOnce(&Store)) -> (Engine, tokio::runtime::Runtime, mpsc::UnboundedReceiver<Event>, [std::path::PathBuf; 2], [u8; 16]) {
+        let o = linked(name, seed);
+        let Own { dirs, vault_e, mut store_e, mut dev_e, n, mut rng, .. } = o;
+        store_e.conn().execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&conv_of(&X)[..], &X[..]]).unwrap();
+        prep(&store_e);
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e));
+        let (eng, rt, evr) = start(&dirs[0], Box::new(vault_e), T0 + 10);
+        (eng, rt, evr, dirs, n.device.device_id)
+    }
+
+    fn storage_errors(evr: &mut mpsc::UnboundedReceiver<Event>) -> usize {
+        let mut n = 0;
+        while let Ok(e) = evr.try_recv() {
+            n += usize::from(matches!(e, Event::Error { kind: ErrorKind::Storage, .. }));
+        }
+        n
+    }
+
+    fn lww(s: &Store, kind: u8) -> bool {
+        s.conn().query_row("SELECT 1 FROM sync_lww WHERE kind = ?1 AND key = ?2", params![kind, &X[..]], |_| Ok(())).optional().unwrap().is_some()
+    }
+
+    fn pending(s: &Store, to: &[u8; 16], kind: u8) -> bool {
+        s.conn().query_row("SELECT 1 FROM sync_pending WHERE to_device = ?1 AND kind = ?2 AND key = ?3", params![&to[..], kind, &X[..]], |_| Ok(())).optional().unwrap().is_some()
+    }
+
+    fn set_clock(s: &Store, c: u64) {
+        s.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET counter = excluded.counter", [c as i64]).unwrap();
+    }
+
+    fn cleanup(eng: Engine, rt: tokio::runtime::Runtime, dirs: [std::path::PathBuf; 2]) {
+        drop(eng);
+        drop(rt);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_block_whose_op_cannot_be_made_is_refused_and_changes_nothing() {
+        // E's sync clock is at its end: no op can be made
+        let (mut eng, rt, mut evr, dirs, _) = setup("bo-err", 81, |s| set_clock(s, SYNC_COUNTER_MAX - 1));
+        let conv = ConvId(conv_of(&X));
+        eng.command(1, Command::Block { conv });
+        let live = eng.live.as_ref().unwrap();
+        assert_eq!(account::blocked(&live.store, &X).unwrap(), lww(&live.store, sync_kind::BLOCK), "the block and its op go together");
+        assert!(!account::blocked(&live.store, &X).unwrap(), "nothing changed");
+        assert_eq!(storage_errors(&mut evr), 1, "and the failure was reported");
+        // a block that goes; then the clock is at its end, and the unblock cannot make its op
+        set_clock(&eng.live.as_ref().unwrap().store, 5);
+        eng.command(2, Command::Block { conv });
+        assert!(account::blocked(&eng.live.as_ref().unwrap().store, &X).unwrap());
+        assert_eq!(storage_errors(&mut evr), 0);
+        set_clock(&eng.live.as_ref().unwrap().store, SYNC_COUNTER_MAX - 1);
+        eng.command(3, Command::Unblock { conv });
+        let live = eng.live.as_ref().unwrap();
+        assert!(account::blocked(&live.store, &X).unwrap(), "the unblock changed nothing");
+        assert!(!lww(&live.store, sync_kind::UNBLOCK));
+        assert_eq!(storage_errors(&mut evr), 1, "and its failure was reported");
+        cleanup(eng, rt, dirs);
+    }
+
+    #[test]
+    fn without_the_hash_key_a_block_and_an_unblock_still_make_their_ops() {
+        let (mut eng, rt, mut evr, dirs, nd) = setup("bo-nokey", 82, |s| {
+            s.conn().execute("UPDATE account SET sync_hash_key_sealed = NULL WHERE id = 1", []).unwrap();
+        });
+        assert!(!eng.live.as_ref().unwrap().repair.has_key(), "the repair is off until the key is made");
+        let conv = ConvId(conv_of(&X));
+        eng.command(1, Command::Block { conv });
+        let live = eng.live.as_ref().unwrap();
+        assert!(account::blocked(&live.store, &X).unwrap());
+        assert!(lww(&live.store, sync_kind::BLOCK) && pending(&live.store, &nd, sync_kind::BLOCK), "the Block op waits for N");
+        eng.command(2, Command::Unblock { conv });
+        let live = eng.live.as_ref().unwrap();
+        assert!(!account::blocked(&live.store, &X).unwrap());
+        assert!(lww(&live.store, sync_kind::UNBLOCK) && pending(&live.store, &nd, sync_kind::UNBLOCK), "the Unblock op waits for N");
+        assert_eq!(storage_errors(&mut evr), 0);
+        cleanup(eng, rt, dirs);
     }
 }
 

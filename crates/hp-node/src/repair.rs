@@ -137,6 +137,11 @@ impl Repair {
         self.hk = Some(hk);
     }
 
+    /// The hash key, `None` while it is not made (a block's op is made without it).
+    pub fn key(&self) -> Option<&SyncHashKey> {
+        self.hk.as_ref()
+    }
+
     /// A `SYNC` from own device `device` (the session layer gives one only from an own device
     /// of the current manifest; anything else is not passed here).
     pub fn heard(&mut self, device: Dev, payload: Vec<u8>) {
@@ -252,11 +257,12 @@ impl Repair {
         self.node_dev.retain(|_, v| v != d);
     }
 
-    /// An op made here, for a command (§4.2): applied and waiting for every own other device.
+    /// Tests only: an op made here (§4.2), applied and waiting for every own other device. The
+    /// engine makes a command's op in the command's own transaction (`syncstore::block_with_op`).
+    #[cfg(test)]
     pub fn made(&mut self, store: &mut Store, account: &Account, body: SyncBody, now: u64) {
-        let Some(hk) = self.hk.as_ref() else { return };
-        let Ok(own) = OwnDevices::load(store, account) else { return };
-        let _ = syncstore::make_op(store, hk, &own, body, now);
+        let own = OwnDevices::load(store, account).unwrap();
+        syncstore::make_op(store, self.hk.as_ref().unwrap(), &own, body, now).unwrap();
     }
 
     /// The waiting ops that left in this iteration: the commit that writes their outbox rows
