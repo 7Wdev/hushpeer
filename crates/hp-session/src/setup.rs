@@ -221,6 +221,9 @@ pub fn respond(setup: &[u8], keys: &dyn SetupKeysB, psk: Option<&SecretBytes<32>
     respond_or_claim(setup, keys, psk, now_ms, rng, tr)?.map_err(|_| SessionError::UnknownInitiator)
 }
 
+/// An opened setup, or the `(account, device)` that an unknown initiator's identity block claims.
+pub(crate) type OpenedOrClaim = Result<Opened, ([u8; 32], [u8; 16])>;
+
 /// As [`respond`], but a contact-mode setup whose initiator device `keys` does not know gives
 /// `Ok(Err((account, device)))`, the device its identity block claims (M5a §2.5: the caller may
 /// hold it). Only `K1` is derived to read that block, as for the refusal; it is wiped here, and no
@@ -232,7 +235,7 @@ pub(crate) fn respond_or_claim(
     now_ms: u64,
     rng: &mut dyn CryptoRng,
     tr: &mut dyn Trace,
-) -> Result<Result<Opened, ([u8; 32], [u8; 16])>, SessionError> {
+) -> Result<OpenedOrClaim, SessionError> {
     let m = SetupMessage::decode(setup).map_err(|_| SessionError::Malformed)?;
     let psk_b: &[u8] = match (m.mode, psk) {
         (SetupMode::Invite, Some(p)) => p.expose_secret(),
