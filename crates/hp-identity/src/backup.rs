@@ -9,7 +9,8 @@ use hp_crypto::ratchet::{aead_open, aead_seal};
 use hp_crypto::{derive_key, keyed_hash, SecretBytes};
 use hp_store::sql::params;
 use hp_store::Store;
-use hp_wire::backup::{AccountBackupV2, BACKUP_V2_VERSION};
+use hp_wire::backup::{AccountBackupV2, BackupBlock, BackupContact, BackupInvitePrekey, BackupPiece, BACKUP_V2_VERSION};
+use hp_wire::devrecord::{InviteRow, MailboxOwn, Setting, UserText};
 use hp_wire::consts::{BACKUP_FULL_REPOST, BACKUP_PIECES_MAX, BACKUP_V2_MAX, INVITE_BUNDLE_MAX, KEY_ROTATION_BATCH, RECOVERY_LOOKBACK_WEEKS};
 use rand_core::CryptoRng;
 use zeroize::{Zeroize, Zeroizing};
@@ -339,6 +340,215 @@ pub fn contents(store: &Store, account: &Account) -> Result<Backup> {
     // moved out whole, so no unwiped copy is left; `Backup` wipes it on drop
     let own_aks = core::mem::take(&mut *crate::account::own_aks_full(store, account)?.encode()?);
     Ok(Backup { blocked, own_aks, contacts })
+}
+
+// ------------------------------------------------------------------- version 2 (M5a §6.1–§6.3)
+
+fn rows<T>(store: &Store, sql: &str, f: impl FnMut(&hp_store::sql::Row<'_>) -> core::result::Result<T, hp_store::sql::Error>) -> Result<Vec<T>> {
+    let mut st = store.conn().prepare(sql)?;
+    let it = st.query_map([], f)?;
+    Ok(it.collect::<core::result::Result<_, _>>()?)
+}
+
+fn key32(b: &SecretBytes<32>) -> hp_wire::SecretKey32 {
+    hp_wire::SecretKey32::from_bytes(*b.expose_secret())
+}
+
+fn arr32(v: &[u8], what: &'static str) -> Result<[u8; 32]> {
+    <[u8; 32]>::try_from(v).map_err(|_| IdentityError::Corrupt(what))
+}
+
+/// The account-state backup, version 2, as the store holds it now (M5a §6.2), for a post whose
+/// order is `(seq, seq_device)` (its own `BackupPosted` op) made at `now_ms`. Only what §6.2
+/// lists:
+/// - the own address key set, with its `beacon_seed`;
+/// - every final contact, newest-active first (its conversation's last message, else when it was
+///   added): name, nickname, verified flag, newest address key set, device ids from its stored
+///   manifest, `reintro_secret`. A contact with no address key set or no manifest yet (the
+///   identity exchange has not finished) is left out: there is nothing to restore it with;
+/// - the blocklist; the own mailbox assignments;
+/// - **reusable** open invites with their prekey seeds. A single-use invite never goes, nor its
+///   seeds: its secret exists on the device that made it only (§2.5, orch);
+/// - the settings; `manifest_floor`.
+///
+/// Never: messages or any other history (message times only order the contacts), sessions,
+/// device keys, `root_seed`. `fit_v2` then cuts the least active contacts if it is too large.
+pub fn contents_v2(store: &Store, account: &Account, seq: u64, seq_device: [u8; 16], now_ms: u64) -> Result<AccountBackupV2> {
+    let own_aks = crate::account::own_aks_full(store, account)?;
+    // contacts, newest-active first
+    type ContactCols = (Vec<u8>, String, Option<String>, i64, Option<Vec<u8>>);
+    let cs: Vec<ContactCols> = rows(
+        store,
+        "SELECT c.account_id, c.display_name, c.nickname, c.verified, c.reintro_secret_sealed FROM contact c WHERE c.provisional = 0 \
+         ORDER BY coalesce((SELECT max(m.received_ms) FROM message m JOIN conversation v ON m.conv_id = v.conv_id WHERE v.peer_account_id = c.account_id), c.added_ms) DESC, c.account_id",
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let mut contacts = Vec::with_capacity(cs.len());
+    for (id, name, nick, verified, reintro) in cs {
+        let account_id = arr32(&id, "contact account_id")?;
+        let Some(aks) = crate::account::current_aks(store, &account_id)? else { continue };
+        let Some((m, _)) = crate::account::load_manifest(store, &account_id)? else { continue };
+        let device_ids = m.devices.iter().map(|d| d.device_id).collect();
+        let reintro_secret = match reintro {
+            Some(s) => Some(key32(&store.sealer().open_array::<32>("contact", "reintro_secret_sealed", &account_id, &s)?)),
+            None => None,
+        };
+        contacts.push(BackupContact { account_id, name: UserText(name.into_bytes()), nickname: UserText(nick.unwrap_or_default().into_bytes()), verified: verified != 0, aks, device_ids, reintro_secret });
+    }
+    let mut blocks = Vec::new();
+    for (id, ms, source) in rows(store, "SELECT account_id, blocked_ms, source FROM blocklist ORDER BY account_id", |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, u8>(2)?)))? {
+        blocks.push(BackupBlock { account_id: arr32(&id, "blocked account_id")?, blocked_ms: ms.max(0) as u64, source });
+    }
+    let mut mailboxes = Vec::new();
+    for (slot, acc, key, state, asked) in rows(store, "SELECT slot, account_id, key_sealed, state, asked_ms FROM mailbox_own ORDER BY slot", |r| {
+        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, u8>(3)?, r.get::<_, i64>(4)?))
+    })? {
+        let key = key32(&store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[slot], &key)?);
+        mailboxes.push(MailboxOwn { slot, account_id: arr32(&acc, "mailbox account_id")?, key, state, asked_ms: asked.max(0) as u64, listen_until_epoch: None });
+    }
+    // reusable open invites only, with their prekey seeds
+    let mut invites = Vec::new();
+    let mut invite_prekeys = Vec::new();
+    type InviteCols = (i64, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<String>, i64, i64, u8, u8, Option<Vec<u8>>);
+    let iv: Vec<InviteCols> = rows(
+        store,
+        "SELECT invite_id, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, creator_device_id FROM invite WHERE kind = 2 AND state = 1 ORDER BY invite_id",
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+    )?;
+    let opt = |v: Option<i64>| v.filter(|&x| x > 0).map(|x| x as u64);
+    for (iid, seed, tag, access, label, created, expiry, state, min_work, creator) in iv {
+        let rk = (iid as u64).to_be_bytes();
+        let invite_tag: [u8; 8] = tag.as_slice().try_into().map_err(|_| IdentityError::Corrupt("invite_tag"))?;
+        let creator_device_id: [u8; 16] = match creator {
+            Some(c) => c.as_slice().try_into().map_err(|_| IdentityError::Corrupt("creator_device_id"))?,
+            None => account.device.device_id,
+        };
+        let seed = store.sealer().open_array::<32>("invite", "seed_sealed", &rk, &seed)?;
+        let access_key = match access {
+            Some(a) => Some(key32(&store.sealer().open_array::<32>("invite", "access_key_sealed", &rk, &a)?)),
+            None => None,
+        };
+        invites.push(InviteRow {
+            invite_tag,
+            kind: 2,
+            seed: key32(&seed),
+            access_key,
+            label: UserText(label.unwrap_or_default().into_bytes()),
+            created_ms: created.max(0) as u64,
+            expiry_min: u32::try_from(expiry).map_err(|_| IdentityError::Corrupt("invite expiry"))?,
+            state,
+            min_work,
+            creator_device_id,
+        });
+        type PrekeyCols = (u32, i64, Vec<u8>, Option<i64>, Option<i64>);
+        let pks: Vec<PrekeyCols> = rows(
+            store,
+            &format!("SELECT prekey_id, created_s, seed_sealed, superseded_ms, delete_after_ms FROM invite_prekey WHERE invite_id = {iid} ORDER BY prekey_id"),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        for (pid, created_s, sealed, sup, del) in pks {
+            let mut prk = rk.to_vec();
+            prk.extend_from_slice(&pid.to_be_bytes());
+            let sd = store.sealer().open_array::<32>("invite_prekey", "seed_sealed", &prk, &sealed)?;
+            invite_prekeys.push(BackupInvitePrekey { invite_tag, prekey_id: pid, created_s: created_s.max(0) as u64, seed: key32(&sd), superseded_ms: opt(sup), delete_after_ms: opt(del) });
+        }
+    }
+    // settings, as the link transfer reads them
+    let setting = |key: &str| -> Result<Option<Vec<u8>>> { Ok(rows(store, &format!("SELECT value FROM settings WHERE key = '{key}'"), |r| r.get(0))?.pop()) };
+    let mut settings = Vec::new();
+    if let Some(v) = setting("read_receipts")? {
+        settings.push(Setting::ReadReceipts(v.first().is_some_and(|&b| b != 0)));
+    }
+    if let Some(v) = setting("link_previews")? {
+        settings.push(Setting::LinkPreviews(v.first().is_some_and(|&b| b != 0)));
+    }
+    if let Some(v) = setting("disappear_default")? {
+        let s: [u8; 4] = v.as_slice().try_into().map_err(|_| IdentityError::Corrupt("disappear_default"))?;
+        settings.push(Setting::DisappearDefault(u32::from_be_bytes(s)));
+    }
+    settings.push(Setting::DisplayName(UserText(account.display_name.clone().into_bytes())));
+    let manifest_floor = crate::account::load_manifest(store, &account.account_id)?.map_or(0, |(m, _)| m.version);
+    Ok(AccountBackupV2 { seq, seq_device, made_week: week_of(now_ms), own_aks, contacts, blocks, mailboxes, invites, invite_prekeys, settings, manifest_floor, left_out: 0 })
+}
+
+/// One full post to the mailboxes (M5a §6.1): the week whose tags the pieces are under, and each
+/// piece with its `piece_tag`, piece 0 first (one `MailboxBackup` each). `left_out`: contacts that
+/// did not fit.
+pub struct Post {
+    pub week: u32,
+    pub pieces: Vec<([u8; 8], BackupPiece)>,
+    pub left_out: usize,
+}
+
+impl core::fmt::Debug for Post {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Post(week {}, {} pieces, {} left out)", self.week, self.pieces.len(), self.left_out)
+    }
+}
+
+/// Fits `b` (the least active contacts go first), pads it (`AccountBackupV2::encode`), seals it
+/// with no week in the associated data, and cuts it into pieces under `b.made_week`'s tags.
+pub fn build_post(keys: &RecoveryKeys, account_id: &[u8; 32], mut b: AccountBackupV2, rng: &mut dyn CryptoRng) -> Result<Post> {
+    let left_out = fit_v2(&mut b)?;
+    let plain = b.encode()?;
+    let sealed = keys.seal_v2(account_id, &plain, rng);
+    let pieces = BackupPiece::split(&sealed)?;
+    let tags = keys.piece_tags(b.made_week, pieces.len())?;
+    Ok(Post { week: b.made_week, pieces: tags.into_iter().zip(pieces).collect(), left_out })
+}
+
+/// The restore side of one week's pieces (M5a §6.3): piece 0, found under `piece_tag(week, 0)`,
+/// gives the count, and so the tags of the others to fetch from the same holder. Whole, the blob
+/// is joined, opened and offered to the restore's choice. A piece that does not fit (another
+/// count, the wrong index for its tag) is refused; a forged one makes the whole blob fail to open.
+pub struct PieceCollector {
+    week: u32,
+    tags: Vec<[u8; 8]>,
+    got: Vec<Option<BackupPiece>>,
+}
+
+impl core::fmt::Debug for PieceCollector {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "PieceCollector(week {}, {} of {})", self.week, self.got.iter().filter(|p| p.is_some()).count(), self.got.len())
+    }
+}
+
+impl PieceCollector {
+    /// Starts from piece 0 found under week `week`'s first tag; also returns the tags of pieces
+    /// 1 to `count − 1`, to fetch.
+    pub fn start(keys: &RecoveryKeys, week: u32, piece0: BackupPiece) -> Result<(Self, Vec<[u8; 8]>)> {
+        if piece0.index != 0 {
+            return Err(IdentityError::InvalidInput("not piece 0"));
+        }
+        let tags = keys.piece_tags(week, usize::from(piece0.count))?;
+        let rest = tags.get(1..).map(<[[u8; 8]]>::to_vec).unwrap_or_default();
+        let mut got: Vec<Option<BackupPiece>> = (0..tags.len()).map(|_| None).collect();
+        if let Some(first) = got.first_mut() {
+            *first = Some(piece0);
+        }
+        Ok((Self { week, tags, got }, rest))
+    }
+
+    /// A piece fetched by `tag`. `Ok(true)` once every piece is in.
+    pub fn add(&mut self, tag: &[u8; 8], piece: BackupPiece) -> Result<bool> {
+        let i = self.tags.iter().position(|t| t == tag).ok_or(IdentityError::InvalidInput("not a tag of this post"))?;
+        if usize::from(piece.index) != i || usize::from(piece.count) != self.tags.len() {
+            return Err(IdentityError::InvalidInput("a piece that does not fit this post"));
+        }
+        if let Some(slot) = self.got.get_mut(i) {
+            *slot = Some(piece);
+        }
+        Ok(self.got.iter().all(Option::is_some))
+    }
+
+    /// The whole blob, opened and offered to `restore`; `Discarded` if it does not open (a piece
+    /// forged or from another post) or was moved to a week before it was made.
+    pub fn finish(self, keys: &RecoveryKeys, account_id: &[u8; 32], restore: &mut V2Restore) -> V2Offer {
+        let Some(pieces) = self.got.into_iter().collect::<Option<Vec<_>>>() else { return V2Offer::Discarded };
+        let Ok(sealed) = BackupPiece::join(&pieces) else { return V2Offer::Discarded };
+        let Some(plain) = keys.open_v2(account_id, &sealed) else { return V2Offer::Discarded };
+        restore.offer(self.week, &plain)
+    }
 }
 
 /// Restores the blocklist of a backup (M4 §6.6). Accounts already listed keep their entry;
