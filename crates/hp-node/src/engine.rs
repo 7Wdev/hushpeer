@@ -1735,7 +1735,7 @@ impl Engine {
             }
             Command::AnswerRequest { id: rid, accept } => {
                 if !accept {
-                    let _ = account::decline_request(&mut live.store, &rid.0);
+                    let _ = account::decline_request(&mut live.store, &rid.0, now);
                     return;
                 }
                 let reply = account::request_reply_tag(&live.store, &rid.0);
@@ -3552,7 +3552,7 @@ impl Live {
                 let outs = self.router.step(RIn::DropDuty(acc), now, rng);
                 self.handle_router(outs, now, rng);
             }
-            refresh |= self.sync_effect(f, ev);
+            refresh |= self.sync_effect(f, ev, rng);
         }
         // the duties first: a received set below gives the router the same whole set
         self.duty_out(duty, now, rng);
@@ -3592,7 +3592,7 @@ impl Live {
     /// What an own device's op changed in the tables, in memory (as the matching command does
     /// here, but without rotating keys: the device that made the op rotates them, and the new set
     /// comes by its own op).
-    fn sync_effect(&mut self, f: hp_identity::syncstore::Effect, ev: &mpsc::UnboundedSender<Event>) -> bool {
+    fn sync_effect(&mut self, f: hp_identity::syncstore::Effect, ev: &mpsc::UnboundedSender<Event>, rng: &mut dyn CryptoRng) -> bool {
         use hp_identity::syncstore::Effect as S;
         match f {
             S::Blocked(acc) => {
@@ -3623,6 +3623,22 @@ impl Live {
                 self.backup_dirty = true;
                 true
             }
+            // an invite another own device made or changed (opkinds): a reusable one's bundle is
+            // sealed here with this account, and the invite tags are refreshed
+            S::InviteChanged(tag) => {
+                if let Err(e) = account::reseal_invite(&mut self.store, &self.account, &tag, rng) {
+                    trace(format_args!("sync: invite bundle: {e:?}"));
+                }
+                self.backup_dirty = true;
+                true
+            }
+            S::InviteRevoked(_) => {
+                self.store.note_key_deletion();
+                self.backup_dirty = true;
+                true
+            }
+            // a request answered on another own device left the lanes here
+            S::RequestDone(_) => false,
             // the router's sources follow in `repair_step`
             S::AksChanged => {
                 self.backup_dirty = true;

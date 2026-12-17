@@ -530,7 +530,7 @@ pub fn create_invite(store: &mut Store, account: &Account, kind: InviteKind, opt
     let mut pk_rk = rk.to_vec();
     pk_rk.extend_from_slice(&1u32.to_be_bytes());
     let pk_sealed = s.seal(rng, "invite_prekey", "seed_sealed", &pk_rk, pk_seed.expose_secret())?;
-    txn(store, |tx, _| {
+    txn(store, |tx, sealer| {
         tx.execute(
             "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)",
@@ -546,6 +546,8 @@ pub fn create_invite(store: &mut Store, account: &Account, kind: InviteKind, opt
                 params![invite_id, FloodState::new(now_ms).ring_bytes(), (now_ms / 3_600_000) as i64, min_work],
             )?;
         }
+        // M5a §4.1: the other own devices get the link (opkinds)
+        crate::syncstore::invite_made_in(tx, sealer, invite_id, now_ms)?;
         Ok(())
     })?;
     let link = Invite { kind, account_id: account.account_id, seed: InviteSeed::from_bytes(*seed.expose_secret()), expiry: expiry_min, nodes: vec![], hints: Default::default() };
@@ -572,6 +574,23 @@ fn reseal_bundle(store: &mut Store, account: &Account, invite_id: i64, rng: &mut
     let sealed = seal_bundle(&b, &sec.bundle_key, rng)?;
     txn(store, |tx, _| Ok(tx.execute("UPDATE invite SET bundle_sealed = ?1 WHERE invite_id = ?2", params![sealed, invite_id])?))?;
     Ok(())
+}
+
+/// Seals a reusable invite's bundle again with this account (M5a §4.2, opkinds): one another own
+/// device made reaches this device without a bundle, and its prekeys come by their own ops. True
+/// if a bundle was sealed: an open reusable invite with a seed and a prekey held here.
+pub fn reseal_invite(store: &mut Store, account: &Account, invite_tag: &[u8; 8], rng: &mut dyn CryptoRng) -> Result<bool> {
+    let id: Option<i64> = store
+        .conn()
+        .query_row(
+            "SELECT invite_id FROM invite WHERE invite_tag = ?1 AND kind = 2 AND state = 1 AND length(seed_sealed) > 0 AND EXISTS (SELECT 1 FROM invite_prekey p WHERE p.invite_id = invite.invite_id)",
+            [&invite_tag[..]],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else { return Ok(false) };
+    reseal_bundle(store, account, id, rng)?;
+    Ok(true)
 }
 
 /// SQL condition on an `invite` row: something that came through the link is still under way, so
@@ -623,7 +642,7 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
     let reusable: Vec<(i64, u32, i64)> = {
         let mut st = store.conn().prepare(
             "SELECT i.invite_id, p.prekey_id, p.created_s FROM invite i JOIN invite_prekey p ON p.invite_id = i.invite_id \
-             WHERE i.kind = 2 AND i.state = 1 AND p.prekey_id = (SELECT max(prekey_id) FROM invite_prekey q WHERE q.invite_id = i.invite_id)",
+             WHERE i.kind = 2 AND i.state = 1 AND i.creator_device_id IS NULL AND p.prekey_id = (SELECT max(prekey_id) FROM invite_prekey q WHERE q.invite_id = i.invite_id)",
         )?;
         let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         it.collect::<core::result::Result<_, _>>()?
@@ -637,7 +656,7 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
             let mut rk = (invite_id as u64).to_be_bytes().to_vec();
             rk.extend_from_slice(&new_id.to_be_bytes());
             let sealed = store.sealer().seal(rng, "invite_prekey", "seed_sealed", &rk, seed.expose_secret())?;
-            txn(store, |tx, _| {
+            txn(store, |tx, sealer| {
                 tx.execute(
                     "UPDATE invite_prekey SET superseded_ms = ?1, delete_after_ms = ?2 WHERE invite_id = ?3 AND prekey_id = ?4",
                     params![now_ms as i64, (now_ms + ms_of(REUSABLE_PREKEY_GRACE)) as i64, invite_id, pid],
@@ -651,6 +670,8 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
                     "INSERT INTO invite_prekey (invite_id, prekey_id, created_s, pub, seed_sealed) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![invite_id, new_id, secs(now_ms) as i64, &pubk[..], sealed],
                 )?;
+                // M5a §4.1: the new prekey and those it superseded (opkinds)
+                crate::syncstore::invite_rotated_in(tx, sealer, invite_id, now_ms + ms_of(REUSABLE_PREKEY_GRACE), now_ms)?;
                 Ok(())
             })?;
             reseal_bundle(store, account, invite_id, rng)?;
@@ -659,6 +680,8 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
     }
     let graced = txn(store, |tx, _| {
         clamp_deadlines(tx, "invite_prekey", now_ms, ms_of(REUSABLE_PREKEY_GRACE))?;
+        // M5a §4.4: their ops' rows go at the times the ops carry, on every own device alike
+        crate::syncstore::invite_rows_due_in(tx, now_ms)?;
         Ok(tx.execute("DELETE FROM invite_prekey WHERE delete_after_ms IS NOT NULL AND delete_after_ms <= ?1", [now_ms as i64])?)
     })?;
     if expired + graced > 0 {
@@ -673,6 +696,8 @@ pub fn revoke_invite(store: &mut Store, invite_id: i64, now_ms: u64) -> Result<(
         tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [invite_id])?;
         tx.execute("DELETE FROM request WHERE invite_id = ?1", [invite_id])?;
         tx.execute("UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE invite_id = ?1", [invite_id])?;
+        // M5a §4.1: revoked on every own device (opkinds)
+        crate::syncstore::invite_revoked_in(tx, invite_id, now_ms)?;
         Ok(())
     })?;
     store.note_key_deletion();
@@ -860,7 +885,8 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
             return Ok((Dropped("invite not open"), None));
         }
         let dup: i64 = store.conn().query_row("SELECT count(*) FROM request WHERE request_id = ?1", [&request_id[..]], |r| r.get(0))?;
-        if dup > 0 {
+        // one already answered on an own device (M5a §4.2, `RequestDone`) is not stored again
+        if dup > 0 || crate::syncstore::request_done(store.conn(), &request_id)? {
             return Ok((Dropped("duplicate request"), None));
         }
     }
@@ -890,6 +916,8 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
                 params![invite_id, &body.requester_id[..], &dh[..], &request_id[..], &opened.ack, now_ms as i64],
             )?;
             tx.execute("UPDATE invite SET state = 2 WHERE invite_id = ?1", [invite_id])?;
+            // M5a §4.1: the other own devices show it used (opkinds)
+            crate::syncstore::invite_changed_in(tx, seal, invite_id, now_ms)?;
             Ok(sid)
         })?;
         // after the commit: the prekey goes
@@ -1065,14 +1093,21 @@ pub fn accept_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64, rng
     let sid = txn(store, |tx, seal| {
         let sid = create_provisional(tx, seal, rng, &requester, &name, invite_id, &u.device_id, &u.dik_pub, u.ids, &u.session_state, now_ms)?;
         tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])?;
+        // M5a §4.2: it leaves the other own devices' lanes (opkinds)
+        crate::syncstore::request_done_in(tx, request_id, now_ms)?;
         Ok(sid)
     })?;
     Ok((requester, sid, u.session_state))
 }
 
-/// The user declines a stored request.
-pub fn decline_request(store: &mut Store, request_id: &[u8; 16]) -> Result<()> {
-    txn(store, |tx, _| Ok(tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])?))?;
+/// The user declines a stored request. It leaves the other own devices' lanes too (M5a §4.2).
+pub fn decline_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64) -> Result<()> {
+    txn(store, |tx, _| {
+        if tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])? > 0 {
+            crate::syncstore::request_done_in(tx, request_id, now_ms)?;
+        }
+        Ok(())
+    })?;
     store.note_key_deletion();
     Ok(())
 }

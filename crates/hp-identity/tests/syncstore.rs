@@ -874,8 +874,6 @@ fn full_contact(store: &mut Store, d: &Node, now: u64, seed: u64) {
     account::add_contact(store, &d.account.account_id, "Dee", &set, now, &mut TestRng::seeded(seed)).unwrap();
 }
 
-/// What N must hold of contact `acc` to match E: the contact row's final state, its manifest, its
-/// newest set and its prekey records.
 /// A contact as the tests compare it: nickname, verified, and short hashes of its manifest, its
 /// current set and its prekey records.
 type ContactView = (Option<String>, bool, [u8; 4], [u8; 4], Vec<[u8; 4]>);
@@ -1029,4 +1027,192 @@ fn si_r2_control_a_newer_removal_deletes_the_contact() {
     p.n_store.transaction(|tx, sealer| Ok(syncstore::apply_op(tx, sealer, &mut rng(), hk, &own, &mut RepairMemory::default(), Some(ed), &op, T0 + DAY).unwrap())).unwrap();
     let n: i64 = p.n_store.conn().query_row("SELECT count(*) FROM contact WHERE account_id = ?1", [&B[..]], |r| r.get(0)).unwrap();
     assert_eq!(n, 0);
+}
+
+// ---------------------------------------------- kinds 8 to 12: invites and requests (opkinds)
+
+/// An invite as the tests compare it: kind, state, label, expiry, and its prekeys (id, created,
+/// superseded, delete after, a short hash of the public key, made from the seed).
+type InviteView = (i64, i64, Option<String>, i64, Vec<(i64, i64, Option<i64>, Option<i64>, [u8; 4])>);
+
+fn invite_view(store: &Store, tag: &[u8; 8]) -> Option<InviteView> {
+    let h = |b: &[u8]| -> [u8; 4] { hp_crypto::hash(b)[..4].try_into().unwrap() };
+    let row: Option<(i64, i64, i64, Option<String>, i64)> = store
+        .conn()
+        .query_row("SELECT invite_id, kind, state, label, expiry_min FROM invite WHERE invite_tag = ?1", [&tag[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .optional()
+        .unwrap();
+    let (id, kind, state, label, expiry) = row?;
+    let mut st = store.conn().prepare("SELECT prekey_id, created_s, superseded_ms, delete_after_ms, pub FROM invite_prekey WHERE invite_id = ?1 ORDER BY prekey_id").unwrap();
+    let pks = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, h(&r.get::<_, Vec<u8>>(4)?)))).unwrap().map(|r| r.unwrap()).collect();
+    Some((kind, state, label, expiry, pks))
+}
+
+fn tag_of(store: &Store, invite_id: i64) -> [u8; 8] {
+    let t: Vec<u8> = store.conn().query_row("SELECT invite_tag FROM invite WHERE invite_id = ?1", [invite_id], |r| r.get(0)).unwrap();
+    t.try_into().unwrap()
+}
+
+fn kinds_waiting(p: &Pair) -> Vec<u8> {
+    syncstore::waiting(&p.e.store, &p.n.device.device_id).unwrap().iter().map(|x| x.kind).collect()
+}
+
+fn open_tags(store: &Store) -> Vec<[u8; 8]> {
+    account::open_invites(store).unwrap().iter().map(|i| i.1).collect()
+}
+
+#[test]
+fn a_reusable_invite_created_rotated_and_revoked_on_e_shows_on_n() {
+    use hp_wire::InviteKind;
+    let mut p = linked("ss-i-ops", 1300);
+    let opts = account::InviteOptions { label: Some("park"), ..Default::default() };
+    let (iid, _) = account::create_invite(&mut p.e.store, &p.e.account, InviteKind::Reusable, opts, T0 + 10, &mut rng()).unwrap();
+    let tag = tag_of(&p.e.store, iid);
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::INVITE_CREATED, sync_kind::INVITE_PREKEY], "the invite, then its prekey");
+    let eff = drain(&mut p, T0 + 20);
+    assert!(eff.contains(&syncstore::Effect::InviteChanged(tag)));
+    assert!(invite_view(&p.e.store, &tag).is_some());
+    assert_eq!(invite_view(&p.n_store, &tag), invite_view(&p.e.store, &tag));
+    assert_eq!(stored(&p.n_store, sync_kind::INVITE_CREATED, &tag), stored(&p.e.store, sync_kind::INVITE_CREATED, &tag), "the same seed and maker");
+    same_digests(&p);
+    // N answers a reusable link: listened on, and its bundle made with N's account
+    assert!(open_tags(&p.n_store).contains(&tag));
+    assert!(account::reseal_invite(&mut p.n_store, &p.n, &tag, &mut rng()).unwrap());
+    assert!(!account::invite_bundle_sealed(&p.n_store, account::open_invites(&p.n_store).unwrap().iter().find(|i| i.1 == tag).unwrap().0).unwrap().is_empty());
+    // the prekey's rotation: the new prekey and the superseded one
+    let later = T0 + hp_wire::consts::REUSABLE_PREKEY_ROTATION.as_millis() as u64 + 1000;
+    assert!(account::invite_tick(&mut p.e.store, &p.e.account, later, &mut rng()).unwrap());
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::INVITE_PREKEY, sync_kind::INVITE_PREKEY]);
+    drain(&mut p, later + 10);
+    assert_eq!(invite_view(&p.n_store, &tag), invite_view(&p.e.store, &tag));
+    assert_eq!(invite_view(&p.n_store, &tag).unwrap().4.len(), 2, "the old one in its grace");
+    same_digests(&p);
+    // its grace ends on both: the prekey and its op's row go at the time the op carries, with
+    // nothing sent for them (E, the maker, also rotates again then: that goes as ops)
+    let grace = later + hp_wire::consts::REUSABLE_PREKEY_GRACE.as_millis() as u64 + 1000;
+    account::invite_tick(&mut p.e.store, &p.e.account, grace, &mut rng()).unwrap();
+    account::invite_tick(&mut p.n_store, &p.n, grace, &mut rng()).unwrap();
+    let mut first = tag.to_vec();
+    first.extend_from_slice(&1u32.to_be_bytes());
+    for s in [&p.e.store, &p.n_store] {
+        assert!(lww_rows(s).iter().all(|r| !(r.0 == sync_kind::INVITE_PREKEY && r.1 == first)), "the first prekey's row is gone");
+        assert!(invite_view(s, &tag).unwrap().4.iter().all(|k| k.0 != 1), "and the prekey");
+    }
+    assert!(syncstore::waiting(&p.e.store, &p.n.device.device_id).unwrap().iter().all(|x| x.key != first));
+    drain(&mut p, grace + 5);
+    assert_eq!(invite_view(&p.n_store, &tag), invite_view(&p.e.store, &tag));
+    same_digests(&p);
+    // revoke
+    account::revoke_invite(&mut p.e.store, iid, grace + 10).unwrap();
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::INVITE_REVOKED]);
+    let eff = drain(&mut p, grace + 20);
+    assert!(eff.contains(&syncstore::Effect::InviteRevoked(tag)));
+    let v = invite_view(&p.n_store, &tag).unwrap();
+    assert_eq!((v.1, v.4.len()), (4, 0), "revoked, its prekeys gone");
+    assert!(!open_tags(&p.n_store).contains(&tag));
+    same_digests(&p);
+}
+
+#[test]
+fn a_single_use_invite_reaches_n_without_its_prekey_and_its_use_follows() {
+    use hp_wire::InviteKind;
+    let mut p = linked("ss-i-su", 1310);
+    let (iid, link) = account::create_invite(&mut p.e.store, &p.e.account, InviteKind::SingleUse, Default::default(), T0 + 10, &mut rng()).unwrap();
+    let bundle = account::invite_bundle_sealed(&p.e.store, iid).unwrap();
+    let tag = tag_of(&p.e.store, iid);
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::INVITE_CREATED], "a single-use prekey seed never leaves");
+    drain(&mut p, T0 + 20);
+    let v = invite_view(&p.n_store, &tag).unwrap();
+    assert_eq!((v.0, v.1, v.4.len()), (1, 1, 0));
+    assert!(!open_tags(&p.n_store).contains(&tag), "answered only by its maker");
+    let maker: Option<Vec<u8>> = p.n_store.conn().query_row("SELECT creator_device_id FROM invite WHERE invite_tag = ?1", [&tag[..]], |r| r.get(0)).unwrap();
+    assert_eq!(maker.as_deref(), Some(&p.e.account.device.device_id[..]));
+    same_digests(&p);
+    // a prekey op for it is dropped on N, with no row
+    let pk = SyncBody::InvitePrekey { invite_tag: tag, prekey_id: 1, created_s: T0 / 1000, seed: hp_wire::SecretKey32::from_bytes([7; 32]), superseded_ms: None, delete_after_ms: None };
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let op = SyncOp { id: OpId { counter: 90, device_id: oe.device }, body: pk };
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, T0 + 30, &mut rng()).unwrap();
+    assert_eq!(invite_view(&p.n_store, &tag).unwrap().4.len(), 0);
+    assert!(lww_rows(&p.n_store).iter().all(|r| r.0 != sync_kind::INVITE_PREKEY));
+    // used on E: the change reaches N
+    let r = Node::new("ss-i-su-r", 1315);
+    let q = make_request(&link, &bundle, &Req::from_node(&r, "R"), &mut TestRng::seeded(1316));
+    let (out, _) = account::process_request(&mut p.e.store, &p.e.account, &q, &mut StubOpener { opened: 0 }, T0 + 40, &mut rng()).unwrap();
+    assert!(matches!(out, account::RequestOutcome::AcceptedProvisional { .. }), "{out:?}");
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::INVITE_CHANGED]);
+    drain(&mut p, T0 + 50);
+    assert_eq!(invite_view(&p.n_store, &tag).unwrap().1, 2, "used");
+    same_digests(&p);
+}
+
+#[test]
+fn a_request_answered_on_e_leaves_ns_lanes_and_is_not_stored_again() {
+    use hp_wire::InviteKind;
+    let mut p = linked("ss-i-req", 1320);
+    let (iid, link) = account::create_invite(&mut p.e.store, &p.e.account, InviteKind::Reusable, Default::default(), T0 + 10, &mut rng()).unwrap();
+    let bundle = account::invite_bundle_sealed(&p.e.store, iid).unwrap();
+    drain(&mut p, T0 + 20);
+    let n_iid = account::open_invites(&p.n_store).unwrap()[0].0;
+    // one request, heard by both devices (it goes to the invite tag)
+    let r = Node::new("ss-i-req-r", 1325);
+    let q = make_request(&link, &bundle, &Req::from_node(&r, "R"), &mut TestRng::seeded(1326));
+    let stored_on = |store: &mut Store, acc: &Account| match account::process_request(store, acc, &q, &mut StubOpener { opened: 0 }, T0 + 30, &mut rng()).unwrap().0 {
+        account::RequestOutcome::Stored { request_id, .. } => Some(request_id),
+        _ => None,
+    };
+    let rid = stored_on(&mut p.e.store, &p.e.account).expect("stored on E");
+    assert_eq!(stored_on(&mut p.n_store, &p.n), Some(rid), "and on N");
+    let count = |s: &Store| -> i64 { s.conn().query_row("SELECT count(*) FROM request WHERE request_id = ?1", [&rid[..]], |r| r.get(0)).unwrap() };
+    let _ = n_iid;
+    account::decline_request(&mut p.e.store, &rid, T0 + 40).unwrap();
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::REQUEST_DONE]);
+    let eff = drain(&mut p, T0 + 50);
+    assert!(eff.contains(&syncstore::Effect::RequestDone(rid)));
+    assert_eq!(count(&p.n_store), 0, "gone from N's lanes");
+    // the requester sends it again: N does not store it again
+    assert_eq!(stored_on(&mut p.n_store, &p.n), None);
+    assert_eq!(count(&p.n_store), 0);
+}
+
+#[test]
+fn a_lost_invite_and_its_revocation_are_repaired_by_a_round_and_an_older_revocation_keeps_a_newer_invite() {
+    use hp_wire::InviteKind;
+    let mut p = linked("ss-i-rep", 1330);
+    let (iid, _) = account::create_invite(&mut p.e.store, &p.e.account, InviteKind::Reusable, Default::default(), T0 + 10, &mut rng()).unwrap();
+    let tag = tag_of(&p.e.store, iid);
+    p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    round(&mut p, T0 + DAY);
+    same_digests(&p);
+    assert_eq!(invite_view(&p.n_store, &tag), invite_view(&p.e.store, &tag));
+    // an InviteRevoked older than the stored InviteCreated: kept as a row, no effect (as si_r1)
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let old = SyncOp { id: OpId { counter: 1, device_id: oe.device }, body: SyncBody::InviteRevoked { invite_tag: tag } };
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&old), None, T0 + DAY + 10, &mut rng()).unwrap();
+    assert_eq!(invite_view(&p.n_store, &tag).unwrap().1, 1, "still open");
+    assert!(open_tags(&p.n_store).contains(&tag));
+    // revoked on E, lost, repaired
+    account::revoke_invite(&mut p.e.store, iid, T0 + 2 * DAY).unwrap();
+    p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    round(&mut p, T0 + 3 * DAY);
+    same_digests(&p);
+    assert_eq!(invite_view(&p.n_store, &tag).unwrap().1, 4);
+}
+
+#[test]
+fn an_invite_made_before_a_link_reaches_the_new_device_with_its_ops() {
+    use hp_wire::InviteKind;
+    let mut iid = 0;
+    let p = linked_prep("ss-i-link", 1340, |e| {
+        iid = account::create_invite(&mut e.store, &e.account, InviteKind::Reusable, Default::default(), T0 + 10, &mut rng()).unwrap().0;
+    });
+    let tag = tag_of(&p.e.store, iid);
+    assert_eq!(invite_view(&p.n_store, &tag), invite_view(&p.e.store, &tag));
+    same_digests(&p);
+    assert!(stored(&p.e.store, sync_kind::INVITE_CREATED, &tag).is_some());
+    assert_eq!(stored(&p.n_store, sync_kind::INVITE_CREATED, &tag), stored(&p.e.store, sync_kind::INVITE_CREATED, &tag));
+    let mut key = tag.to_vec();
+    key.extend_from_slice(&1u32.to_be_bytes());
+    assert!(stored(&p.e.store, sync_kind::INVITE_PREKEY, &key).is_some());
+    assert_eq!(stored(&p.n_store, sync_kind::INVITE_PREKEY, &key), stored(&p.e.store, sync_kind::INVITE_PREKEY, &key));
 }

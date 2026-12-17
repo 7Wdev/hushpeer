@@ -26,8 +26,8 @@ use std::collections::BTreeMap;
 use hp_crypto::SecretBytes;
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{BucketKind, ColumnSealer, Store};
-use hp_wire::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, SYNC_KEY_HASH_LEN, SYNC_TOMBSTONE};
-use hp_wire::devrecord::UserText;
+use hp_wire::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, INVITE_LIFETIME, SYNC_KEY_HASH_LEN, SYNC_TOMBSTONE, TAG_LEN};
+use hp_wire::devrecord::{InviteRow, UserText};
 use hp_wire::sync::{sync_kind, ListEntry, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
 use hp_wire::{Manifest, SecretKey32};
 use rand_core::CryptoRng;
@@ -46,7 +46,7 @@ pub type Dev = [u8; DEVICE_ID_LEN];
 
 /// The kinds whose bodies the node applies and rebuilds (steps 6b, 6d and opkinds so far). Any
 /// other kind is dropped without a `sync_lww` row (module docs).
-pub const BODY_KINDS: [u8; 11] = [
+pub const BODY_KINDS: [u8; 16] = [
     sync_kind::CONTACT_ADDED,
     sync_kind::CONTACT_PREKEY,
     sync_kind::CONTACT_UPDATE,
@@ -54,6 +54,11 @@ pub const BODY_KINDS: [u8; 11] = [
     sync_kind::BLOCK,
     sync_kind::UNBLOCK,
     sync_kind::AKS_UPDATE,
+    sync_kind::INVITE_CREATED,
+    sync_kind::INVITE_CHANGED,
+    sync_kind::INVITE_PREKEY,
+    sync_kind::INVITE_REVOKED,
+    sync_kind::REQUEST_DONE,
     sync_kind::MAILBOX_CHOICE,
     sync_kind::MAILBOX_EXCLUDE,
     sync_kind::MAILBOX_DUTY,
@@ -204,6 +209,10 @@ pub fn key_of(body: &SyncBody, own: &[u8; ACCOUNT_ID_LEN]) -> Option<Vec<u8>> {
         SyncBody::MailboxChoice(m) => Some(vec![m.slot]),
         SyncBody::MailboxDuty(d) => Some(d.owner.to_vec()),
         SyncBody::DeviceLabel { device_id, .. } => Some(device_id.to_vec()),
+        SyncBody::InviteCreated(r) | SyncBody::InviteChanged(r) => Some(r.invite_tag.to_vec()),
+        SyncBody::InvitePrekey { invite_tag, prekey_id, .. } => Some([&invite_tag[..], &prekey_id.to_be_bytes()[..]].concat()),
+        SyncBody::InviteRevoked { invite_tag } => Some(invite_tag.to_vec()),
+        SyncBody::RequestDone { request_id } => Some(request_id.to_vec()),
         _ => None,
     }
 }
@@ -234,8 +243,39 @@ fn body_ok(body: &SyncBody) -> bool {
         SyncBody::MailboxChoice(m) => m.account_id != [0u8; ACCOUNT_ID_LEN] && !zero(&m.key),
         SyncBody::MailboxDuty(d) => !zero(&d.key),
         SyncBody::ContactAdded(c) => contact_added_ok(c),
+        SyncBody::InviteCreated(r) | SyncBody::InviteChanged(r) => invite_row_ok(r),
+        SyncBody::InvitePrekey { prekey_id, created_s, superseded_ms, delete_after_ms, .. } => {
+            *prekey_id >= 1 && i64::try_from(*created_s).is_ok() && [superseded_ms, delete_after_ms].iter().all(|t| t.is_none_or(|t| i64::try_from(t).is_ok()))
+        }
         _ => true,
     }
+}
+
+/// An invite row holds what kinds 8 and 9 need (opkinds): a known kind, an open or (single-use)
+/// used state, since a link that expired or was revoked has no seed left to send, an access key
+/// only on a reusable link, and the tag its own seed makes, so no op can tie a seed to another
+/// link's tag.
+fn invite_row_ok(r: &InviteRow) -> bool {
+    let seed = SecretBytes::<32>::from_array(*r.seed.expose_secret());
+    matches!((r.kind, r.state), (1, 1 | 2) | (2, 1))
+        && (r.kind == 2 || r.access_key.is_none())
+        && i64::try_from(r.created_ms).is_ok()
+        && crate::invite::InviteSecrets::derive(&seed).invite_tag == r.invite_tag
+}
+
+/// Whether an op that passed the removal guard and what it needs is dropped here with no row
+/// (opkinds): an invite op past a time it carries (the link's expiry, a prekey's
+/// `delete_after_ms`), whose rows every device has deleted at that time (§4.4), and a prekey op
+/// for an invite stored here as single-use (§4.2: its prekey seed never travels).
+fn dropped_here(tx: &Transaction<'_>, body: &SyncBody, now_ms: u64) -> Result<bool> {
+    Ok(match body {
+        SyncBody::InviteCreated(r) | SyncBody::InviteChanged(r) => (r.kind == 1 || r.expiry_min != 0) && u64::from(r.expiry_min) * 60_000 <= now_ms,
+        SyncBody::InvitePrekey { invite_tag, delete_after_ms, .. } => {
+            let kind: Option<i64> = tx.query_row("SELECT kind FROM invite WHERE invite_tag = ?1", [&invite_tag[..]], |r| r.get(0)).optional()?;
+            delete_after_ms.is_some_and(|t| t <= now_ms) || kind != Some(2)
+        }
+        _ => false,
+    })
 }
 
 /// A `ContactAdded` holds what kind 1 needs (opkinds): a final contact (a provisional one is never
@@ -265,6 +305,13 @@ pub enum Effect {
     ContactAdded([u8; ACCOUNT_ID_LEN]),
     /// The contact's nickname or verified flag changed.
     ContactChanged([u8; ACCOUNT_ID_LEN]),
+    /// An invite was stored or changed here, or got a prekey (opkinds): its tags are listened on
+    /// again, and a reusable one's bundle is sealed again here ([`account::reseal_invite`]).
+    InviteChanged([u8; TAG_LEN]),
+    /// The invite was revoked here: its prekeys and stored requests are gone.
+    InviteRevoked([u8; TAG_LEN]),
+    /// A request on a reusable link was answered on another own device and left the lanes here.
+    RequestDone([u8; 16]),
     /// Another own device's address key set stands now (§4.3): the router listens on it.
     AksChanged,
     /// The own mailboxes changed (§5.2): one asked, accepted, keyed again or released.
@@ -392,6 +439,54 @@ fn put_contact(tx: &Transaction<'_>, sealing: &mut Sealing<'_>, c: &hp_wire::syn
     account::prune_contact_sets(tx, sealing.sealer, &acc)
 }
 
+/// Kinds 8 and 9 (opkinds): stores the invite `r`, as the link transfer does (a new local id, its
+/// seed and access key sealed, no bundle: [`account::reseal_invite`] makes a reusable one's
+/// bundle with the account here), or updates the one stored here: its label, and its state, which
+/// only moves on (open, used). A link that expired or was revoked here stays so. Its `min_work`
+/// stays this device's own (each device's flood control sets it).
+fn put_invite(tx: &Transaction<'_>, sealing: &mut Sealing<'_>, own: &OwnDevices, r: &InviteRow, now_ms: u64) -> Result<Option<Effect>> {
+    let label = text(&r.label).filter(|l| !l.is_empty());
+    let here: Option<(i64, i64)> = tx.query_row("SELECT invite_id, state FROM invite WHERE invite_tag = ?1", [&r.invite_tag[..]], |q| Ok((q.get(0)?, q.get(1)?))).optional()?;
+    match here {
+        Some((_, state)) if state >= 3 => return Ok(None),
+        Some((id, _)) => {
+            tx.execute("UPDATE invite SET label = ?1, state = max(state, ?2) WHERE invite_id = ?3", params![label, r.state, id])?;
+        }
+        None => {
+            let id: i64 = tx.query_row("SELECT coalesce(max(invite_id), 0) + 1 FROM invite", [], |q| q.get(0))?;
+            let rk = (id as u64).to_be_bytes();
+            let seed = sealing.sealer.seal(sealing.rng, "invite", "seed_sealed", &rk, r.seed.expose_secret())?;
+            let access = match &r.access_key {
+                Some(k) => Some(sealing.sealer.seal(sealing.rng, "invite", "access_key_sealed", &rk, k.expose_secret())?),
+                None => None,
+            };
+            let creator = (r.creator_device_id != own.device).then_some(&r.creator_device_id[..]);
+            tx.execute(
+                "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed, creator_device_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, x'', ?11)",
+                params![id, r.kind, seed, &r.invite_tag[..], access, label, r.created_ms as i64, r.expiry_min, r.state, r.min_work, creator],
+            )?;
+            if r.kind == 2 {
+                tx.execute(
+                    "INSERT INTO flood_state (invite_id, ring, ring_hour, protected, quiet_hours, min_work_prev, min_work_changed_ms) VALUES (?1, ?2, ?3, 0, 0, ?4, 0)",
+                    params![id, crate::lanes::FloodState::new(now_ms).ring_bytes(), (now_ms / 3_600_000) as i64, r.min_work],
+                )?;
+            }
+        }
+    }
+    Ok(Some(Effect::InviteChanged(r.invite_tag)))
+}
+
+/// Revokes the invite `tag` here, as [`account::revoke_invite`] does. False if none is stored.
+fn revoke_here(tx: &Transaction<'_>, tag: &[u8; TAG_LEN]) -> Result<bool> {
+    let id: Option<i64> = tx.query_row("SELECT invite_id FROM invite WHERE invite_tag = ?1", [&tag[..]], |r| r.get(0)).optional()?;
+    let Some(id) = id else { return Ok(false) };
+    tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [id])?;
+    tx.execute("DELETE FROM request WHERE invite_id = ?1", [id])?;
+    tx.execute("UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE invite_id = ?1", [id])?;
+    Ok(true)
+}
+
 fn text(t: &UserText) -> Option<String> {
     String::from_utf8(t.0.clone()).ok()
 }
@@ -491,6 +586,34 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
             *news = mailbox_store::apply_duty(tx, sealing, d)?;
             Some(if news.duties_changed { Effect::DutyChanged(d.owner) } else { Effect::Other })
         }
+        SyncBody::InviteCreated(r) | SyncBody::InviteChanged(r) => put_invite(tx, sealing, own, r, now_ms)?,
+        SyncBody::InvitePrekey { invite_tag, prekey_id, created_s, seed, superseded_ms, delete_after_ms } => {
+            let here: Option<(i64, i64, i64)> = tx.query_row("SELECT invite_id, kind, state FROM invite WHERE invite_tag = ?1", [&invite_tag[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            // an invite that expired or was revoked here keeps no prekey seed
+            let Some((id, 2, 1)) = here else { return Ok(None) };
+            let s = SecretBytes::<32>::from_array(*seed.expose_secret());
+            let pubk = *hp_crypto::XwhSecretKey::from_seed(account::copy32(&s)).public_key().as_bytes();
+            let mut rk = (id as u64).to_be_bytes().to_vec();
+            rk.extend_from_slice(&prekey_id.to_be_bytes());
+            let sealed = sealing.sealer.seal(sealing.rng, "invite_prekey", "seed_sealed", &rk, s.expose_secret())?;
+            // a newer op for the same id wins whole (the seed too), so every device holds one key
+            tx.execute(
+                "INSERT INTO invite_prekey (invite_id, prekey_id, created_s, pub, seed_sealed, superseded_ms, delete_after_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT (invite_id, prekey_id) DO UPDATE SET created_s = excluded.created_s, pub = excluded.pub, seed_sealed = excluded.seed_sealed, \
+                 superseded_ms = excluded.superseded_ms, delete_after_ms = excluded.delete_after_ms",
+                params![id, prekey_id, *created_s as i64, &pubk[..], sealed, superseded_ms.map(|t| t as i64), delete_after_ms.map(|t| t as i64)],
+            )?;
+            Some(Effect::InviteChanged(*invite_tag))
+        }
+        // as `ContactRemoved`: a revocation has its effect only if no `InviteCreated` is left for
+        // the tag after its deletions
+        SyncBody::InviteRevoked { invite_tag } => {
+            if lww_id(tx, sync_kind::INVITE_CREATED, invite_tag)?.is_some() {
+                return Ok(None);
+            }
+            revoke_here(tx, invite_tag)?.then_some(Effect::InviteRevoked(*invite_tag))
+        }
+        SyncBody::RequestDone { request_id } => (tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])? > 0).then_some(Effect::RequestDone(*request_id)),
         SyncBody::DeviceLabel { device_id, label } => {
             let l = text(label).filter(|s| !s.is_empty());
             if *device_id == own.device {
@@ -570,6 +693,9 @@ pub fn apply_op(
     {
         return Ok(out);
     }
+    if dropped_here(tx, &op.body, now_ms)? {
+        return Ok(out);
+    }
     if let SyncBody::AksUpdate(s) = &op.body {
         // a revoked maker's set is refused, row or no row (Q-6d-3); the clock has moved
         if own.revoked.contains(&op.id.device_id) {
@@ -605,7 +731,13 @@ pub fn apply_op(
 /// `undoes` of an `Unblock`), then a removal's deletions and the orphan rule (§4.4).
 fn put_row(tx: &Transaction<'_>, kind: u8, key: &[u8], op: &SyncOp, now_ms: u64) -> Result<()> {
     let cov = covered(kind);
-    let until = (!cov.is_empty()).then(|| now_ms.saturating_add(SYNC_TOMBSTONE.as_millis() as u64) as i64);
+    // a removal's tombstone; a `RequestDone` is kept as long as a link is (opkinds), so a request
+    // sent again is not stored again ([`request_done`]), and then deleted ([`shrink`])
+    let until = if kind == sync_kind::REQUEST_DONE {
+        Some(now_ms.saturating_add(INVITE_LIFETIME.as_millis() as u64) as i64)
+    } else {
+        (!cov.is_empty()).then(|| now_ms.saturating_add(SYNC_TOMBSTONE.as_millis() as u64) as i64)
+    };
     let undoes = match &op.body {
         SyncBody::Unblock { undoes, .. } => Some(undoes_bytes(undoes)),
         _ => None,
@@ -750,6 +882,95 @@ pub fn remove_contact_with_op(store: &mut Store, account: &Account, contact: &[u
     Ok(())
 }
 
+/// Invite `invite_id` was made here (§4.1), inside its transaction: its `InviteCreated`, and a
+/// reusable one's `InvitePrekey` for each prekey held. Nothing on a store with no own manifest.
+pub(crate) fn invite_made_in(tx: &Transaction<'_>, sealer: &ColumnSealer, invite_id: i64, now_ms: u64) -> Result<()> {
+    let Some(own) = OwnDevices::load_here(tx)? else { return Ok(()) };
+    let tag = invite_tag_of(tx, invite_id)?;
+    if make_from_state_in(tx, sealer, &own, sync_kind::INVITE_CREATED, &tag, now_ms)?.is_some() {
+        invite_prekeys_in(tx, sealer, &own, invite_id, &tag, now_ms, None)?;
+    }
+    Ok(())
+}
+
+/// Invite `invite_id` changed here (it was used), inside that change's transaction: its
+/// `InviteChanged`, made only while its `InviteCreated` is stored (what an op needs).
+pub(crate) fn invite_changed_in(tx: &Transaction<'_>, sealer: &ColumnSealer, invite_id: i64, now_ms: u64) -> Result<()> {
+    let Some(own) = OwnDevices::load_here(tx)? else { return Ok(()) };
+    let tag = invite_tag_of(tx, invite_id)?;
+    make_from_state_in(tx, sealer, &own, sync_kind::INVITE_CHANGED, &tag, now_ms)?;
+    Ok(())
+}
+
+/// A reusable invite's prekeys were rotated here, inside that transaction: an `InvitePrekey` for
+/// the new prekey (no deadline) and for each one the rotation gave the deadline `delete_after_ms`.
+pub(crate) fn invite_rotated_in(tx: &Transaction<'_>, sealer: &ColumnSealer, invite_id: i64, delete_after_ms: u64, now_ms: u64) -> Result<()> {
+    let Some(own) = OwnDevices::load_here(tx)? else { return Ok(()) };
+    let tag = invite_tag_of(tx, invite_id)?;
+    invite_prekeys_in(tx, sealer, &own, invite_id, &tag, now_ms, Some(delete_after_ms))
+}
+
+/// The user revoked invite `invite_id` here, inside that transaction: its `InviteRevoked`.
+pub(crate) fn invite_revoked_in(tx: &Transaction<'_>, invite_id: i64, now_ms: u64) -> Result<()> {
+    let Some(own) = OwnDevices::load_here(tx)? else { return Ok(()) };
+    let tag = invite_tag_of(tx, invite_id)?;
+    make_in(tx, &own, SyncBody::InviteRevoked { invite_tag: tag }, now_ms)?;
+    Ok(())
+}
+
+/// A request on a reusable link was answered here (accepted or declined), inside that
+/// transaction: its `RequestDone`, so the other own devices drop it from their lanes.
+pub(crate) fn request_done_in(tx: &Transaction<'_>, request_id: &[u8; 16], now_ms: u64) -> Result<()> {
+    let Some(own) = OwnDevices::load_here(tx)? else { return Ok(()) };
+    make_in(tx, &own, SyncBody::RequestDone { request_id: *request_id }, now_ms)?;
+    Ok(())
+}
+
+/// Whether request `request_id` was already answered on an own device (a `RequestDone` is kept
+/// for `INVITE_LIFETIME`): the same request sent again is not stored again.
+pub(crate) fn request_done(conn: &Connection, request_id: &[u8; 16]) -> Result<bool> {
+    Ok(lww_id(conn, sync_kind::REQUEST_DONE, request_id)?.is_some())
+}
+
+/// The `sync_lww` rows of invite ops deleted at a time the op carries (§4.4), on every device
+/// alike: kinds 8 to 10 of a link past its expiry, and kind 10 of a prekey past its
+/// `delete_after_ms`. Nothing is sent for them.
+pub(crate) fn invite_rows_due_in(tx: &Transaction<'_>, now_ms: u64) -> Result<()> {
+    let now_min = (now_ms / 60_000) as i64;
+    let mut st = tx.prepare("SELECT invite_tag FROM invite WHERE (kind = 1 OR expiry_min != 0) AND expiry_min <= ?1")?;
+    let tags: Vec<Vec<u8>> = st.query_map([now_min], |r| r.get(0))?.collect::<core::result::Result<_, _>>()?;
+    drop(st);
+    for t in tags {
+        tx.execute("DELETE FROM sync_lww WHERE kind IN (?1, ?2, ?3) AND substr(key, 1, ?4) = ?5", params![sync_kind::INVITE_CREATED, sync_kind::INVITE_CHANGED, sync_kind::INVITE_PREKEY, TAG_LEN as i64, t])?;
+    }
+    let mut st = tx.prepare("SELECT i.invite_tag, p.prekey_id FROM invite_prekey p JOIN invite i ON i.invite_id = p.invite_id WHERE p.delete_after_ms IS NOT NULL AND p.delete_after_ms <= ?1")?;
+    let pks: Vec<(Vec<u8>, u32)> = st.query_map([now_ms.min(i64::MAX as u64) as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<_, _>>()?;
+    drop(st);
+    for (t, pid) in pks {
+        tx.execute("DELETE FROM sync_lww WHERE kind = ?1 AND key = ?2", params![sync_kind::INVITE_PREKEY, [&t[..], &pid.to_be_bytes()[..]].concat()])?;
+    }
+    Ok(())
+}
+
+fn invite_tag_of(conn: &Connection, invite_id: i64) -> Result<[u8; TAG_LEN]> {
+    let t: Vec<u8> = conn.query_row("SELECT invite_tag FROM invite WHERE invite_id = ?1", [invite_id], |r| r.get(0))?;
+    arr(&t, "invite_tag")
+}
+
+/// An `InvitePrekey` for each prekey of `invite_id` not yet past its deadline, or, with `only`,
+/// for those with no deadline or that deadline.
+fn invite_prekeys_in(tx: &Transaction<'_>, sealer: &ColumnSealer, own: &OwnDevices, invite_id: i64, tag: &[u8; TAG_LEN], now_ms: u64, only: Option<u64>) -> Result<()> {
+    let mut st = tx.prepare(
+        "SELECT prekey_id FROM invite_prekey WHERE invite_id = ?1 AND (delete_after_ms IS NULL OR (delete_after_ms > ?2 AND (?3 IS NULL OR delete_after_ms = ?3))) ORDER BY prekey_id",
+    )?;
+    let ids: Vec<u32> = st.query_map(params![invite_id, now_ms.min(i64::MAX as u64) as i64, only.map(|t| t.min(i64::MAX as u64) as i64)], |r| r.get(0))?.collect::<core::result::Result<_, _>>()?;
+    drop(st);
+    for pid in ids {
+        make_from_state_in(tx, sealer, own, sync_kind::INVITE_PREKEY, &[&tag[..], &pid.to_be_bytes()[..]].concat(), now_ms)?;
+    }
+    Ok(())
+}
+
 /// Makes an op here (§4.2, §4.4): a new id from the clock, applied by the rules as any op, and a
 /// `sync_pending` row for each own other device of the current manifest (a newer op for the same
 /// key keeps the one row). Only the kinds of [`BODY_KINDS`]; a key the body carries is sealed into
@@ -811,6 +1032,8 @@ pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
     let acc = || -> Result<[u8; ACCOUNT_ID_LEN]> { arr(key, "sync key") };
     let body = match kind {
         sync_kind::CONTACT_REMOVED => SyncBody::ContactRemoved { account_id: acc()? },
+        sync_kind::INVITE_REVOKED => SyncBody::InviteRevoked { invite_tag: arr(key, "sync key")? },
+        sync_kind::REQUEST_DONE => SyncBody::RequestDone { request_id: arr(key, "sync key")? },
         sync_kind::BLOCK => {
             // an undone block has no blocklist row left; it is re-sent with its id alone
             let r: Option<(i64, u8)> = conn.query_row("SELECT blocked_ms, source FROM blocklist WHERE account_id = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -835,7 +1058,7 @@ pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
             };
             SyncBody::DeviceLabel { device_id, label: UserText(label.unwrap_or_default().into_bytes()) }
         }
-        sync_kind::CONTACT_ADDED | sync_kind::CONTACT_PREKEY | sync_kind::CONTACT_UPDATE => {
+        sync_kind::CONTACT_ADDED | sync_kind::CONTACT_PREKEY | sync_kind::CONTACT_UPDATE | sync_kind::INVITE_CREATED | sync_kind::INVITE_CHANGED | sync_kind::INVITE_PREKEY => {
             let Some(b) = body_at(conn, store.sealer(), kind, key)? else { return Ok(None) };
             b
         }
@@ -936,6 +1159,70 @@ pub(crate) fn body_at(conn: &Connection, sealer: &ColumnSealer, kind: u8, key: &
                 Some(r) => Some(SyncBody::ContactPrekey { account_id: arr(acc, "sync key")?, record: hp_wire::PrekeyRecord::decode(&r)? }),
                 None => None,
             }
+        }
+        sync_kind::INVITE_CREATED | sync_kind::INVITE_CHANGED => {
+            type Cols = (i64, u8, Vec<u8>, Option<Vec<u8>>, Option<String>, i64, i64, u8, u8, Option<Vec<u8>>);
+            let row: Option<Cols> = conn
+                .query_row(
+                    "SELECT invite_id, kind, seed_sealed, access_key_sealed, label, created_ms, expiry_min, state, min_work, creator_device_id FROM invite WHERE invite_tag = ?1",
+                    [key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+                )
+                .optional()?;
+            // a link that expired or was revoked has no seed left: nothing to send
+            let Some((id, k, seed, access, label, created, expiry, state, min_work, creator)) = row.filter(|r| !r.2.is_empty() && matches!(r.7, 1 | 2)) else { return Ok(None) };
+            let rk = (id as u64).to_be_bytes();
+            let seed = sealer.open_array::<32>("invite", "seed_sealed", &rk, &seed)?;
+            let access_key = match access {
+                Some(a) => Some(SecretKey32::from_bytes(*sealer.open_array::<32>("invite", "access_key_sealed", &rk, &a)?.expose_secret())),
+                None => None,
+            };
+            let creator_device_id = match creator {
+                Some(c) => arr(&c, "creator_device_id")?,
+                None => {
+                    let d: Vec<u8> = conn.query_row("SELECT device_id FROM device_self WHERE id = 1", [], |r| r.get(0))?;
+                    arr(&d, "device_id")?
+                }
+            };
+            let r = InviteRow {
+                invite_tag: arr(key, "sync key")?,
+                kind: k,
+                seed: SecretKey32::from_bytes(*seed.expose_secret()),
+                access_key,
+                label: UserText(label.unwrap_or_default().into_bytes()),
+                created_ms: created.max(0) as u64,
+                expiry_min: u32::try_from(expiry).map_err(|_| IdentityError::Corrupt("invite expiry"))?,
+                state,
+                min_work,
+                creator_device_id,
+            };
+            Some(if kind == sync_kind::INVITE_CREATED { SyncBody::InviteCreated(r) } else { SyncBody::InviteChanged(r) })
+        }
+        sync_kind::INVITE_PREKEY => {
+            let (tag, pid) = key.split_at_checked(TAG_LEN).ok_or(IdentityError::Corrupt("sync key"))?;
+            let pid = u32::from_be_bytes(arr(pid, "sync key")?);
+            type Cols = (i64, i64, Vec<u8>, Option<i64>, Option<i64>);
+            // a single-use link's prekey seed never leaves its maker (§4.2)
+            let row: Option<Cols> = conn
+                .query_row(
+                    "SELECT i.invite_id, p.created_s, p.seed_sealed, p.superseded_ms, p.delete_after_ms FROM invite i JOIN invite_prekey p ON p.invite_id = i.invite_id \
+                     WHERE i.invite_tag = ?1 AND i.kind = 2 AND p.prekey_id = ?2",
+                    params![tag, pid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((id, created_s, sealed, sup, del)) = row else { return Ok(None) };
+            let mut rk = (id as u64).to_be_bytes().to_vec();
+            rk.extend_from_slice(&pid.to_be_bytes());
+            let seed = sealer.open_array::<32>("invite_prekey", "seed_sealed", &rk, &sealed)?;
+            Some(SyncBody::InvitePrekey {
+                invite_tag: arr(tag, "sync key")?,
+                prekey_id: pid,
+                created_s: created_s.max(0) as u64,
+                seed: SecretKey32::from_bytes(*seed.expose_secret()),
+                superseded_ms: sup.map(|t| t.max(0) as u64),
+                delete_after_ms: del.map(|t| t.max(0) as u64),
+            })
         }
         _ => None,
     })
@@ -1045,7 +1332,9 @@ pub fn shrink(store: &mut Store, hk: &SyncHashKey, now_ms: u64) -> Result<usize>
             tx.execute("INSERT OR IGNORE INTO sync_gone (kind, key_hash, counter, device_id) VALUES (?1, ?2, ?3, ?4)", params![k, &kh[..], c, d])?;
             tx.execute("DELETE FROM sync_lww WHERE kind = ?1 AND key = ?2", params![k, key])?;
         }
-        Ok(rows.len())
+        // a `RequestDone` past its time just goes (kind 12 is not in the digest)
+        let done = tx.execute("DELETE FROM sync_lww WHERE kind = ?1 AND tombstone_until_ms IS NOT NULL AND tombstone_until_ms <= ?2", params![sync_kind::REQUEST_DONE, now_ms.min(i64::MAX as u64) as i64])?;
+        Ok(rows.len() + done)
     })
 }
 
