@@ -3618,6 +3618,11 @@ impl Live {
                 self.backup_dirty = true;
                 true
             }
+            // a contact added on another own device (opkinds): the contact list is read again
+            S::ContactAdded(_) => {
+                self.backup_dirty = true;
+                true
+            }
             // the router's sources follow in `repair_step`
             S::AksChanged => {
                 self.backup_dirty = true;

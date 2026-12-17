@@ -44,9 +44,11 @@ use crate::syncrepair::{
 
 pub type Dev = [u8; DEVICE_ID_LEN];
 
-/// The kinds whose bodies the node applies and rebuilds (steps 6b and 6d so far). Any other kind
-/// is dropped without a `sync_lww` row (module docs).
-pub const BODY_KINDS: [u8; 9] = [
+/// The kinds whose bodies the node applies and rebuilds (steps 6b, 6d and opkinds so far). Any
+/// other kind is dropped without a `sync_lww` row (module docs).
+pub const BODY_KINDS: [u8; 11] = [
+    sync_kind::CONTACT_ADDED,
+    sync_kind::CONTACT_PREKEY,
     sync_kind::CONTACT_UPDATE,
     sync_kind::CONTACT_REMOVED,
     sync_kind::BLOCK,
@@ -119,6 +121,19 @@ impl OwnDevices {
         Ok(Self { account: account.account_id, device: account.device.device_id, current: m.devices.iter().map(|d| d.device_id).collect(), revoked: m.revoked })
     }
 
+    /// The own devices as this store holds them, with no [`Account`] at hand (an op made inside
+    /// another module's transaction). `None` while the store has no own manifest: no own other
+    /// device can be named, and no op is made.
+    pub(crate) fn load_here(conn: &Connection) -> Result<Option<Self>> {
+        let acc: Option<Vec<u8>> = conn.query_row("SELECT account_id FROM account WHERE id = 1", [], |r| r.get(0)).optional()?;
+        let dev: Option<Vec<u8>> = conn.query_row("SELECT device_id FROM device_self WHERE id = 1", [], |r| r.get(0)).optional()?;
+        let (Some(acc), Some(dev)) = (acc, dev) else { return Ok(None) };
+        let bytes: Option<Vec<u8>> = conn.query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&acc[..]], |r| r.get(0)).optional()?;
+        let Some(bytes) = bytes else { return Ok(None) };
+        let m = Manifest::decode(&bytes)?;
+        Ok(Some(Self { account: arr(&acc, "account_id")?, device: arr(&dev, "device_id")?, current: m.devices.iter().map(|d| d.device_id).collect(), revoked: m.revoked }))
+    }
+
     /// The own other devices of the current manifest, ascending.
     pub fn others(&self) -> Vec<Dev> {
         let mut v: Vec<Dev> = self.current.iter().copied().filter(|d| *d != self.device).collect();
@@ -184,6 +199,8 @@ pub fn key_of(body: &SyncBody, own: &[u8; ACCOUNT_ID_LEN]) -> Option<Vec<u8>> {
             Some(account_id.to_vec())
         }
         SyncBody::MailboxExclude { account_id, .. } => Some(account_id.to_vec()),
+        SyncBody::ContactAdded(c) => Some(c.row.account_id.to_vec()),
+        SyncBody::ContactPrekey { account_id, record } => Some([&account_id[..], &record.device_id[..]].concat()),
         SyncBody::MailboxChoice(m) => Some(vec![m.slot]),
         SyncBody::MailboxDuty(d) => Some(d.owner.to_vec()),
         SyncBody::DeviceLabel { device_id, .. } => Some(device_id.to_vec()),
@@ -197,6 +214,8 @@ fn names_own(body: &SyncBody, own: &[u8; ACCOUNT_ID_LEN]) -> bool {
     matches!(body,
         SyncBody::ContactUpdate { account_id, .. } | SyncBody::ContactRemoved { account_id } | SyncBody::Block { account_id, .. }
             | SyncBody::Unblock { account_id, .. } | SyncBody::MailboxExclude { account_id, .. } if account_id == own)
+        || matches!(body, SyncBody::ContactAdded(c) if c.row.account_id == *own)
+        || matches!(body, SyncBody::ContactPrekey { account_id, .. } if account_id == own)
         || matches!(body, SyncBody::MailboxChoice(m) if m.account_id == *own)
         || matches!(body, SyncBody::MailboxDuty(d) if d.owner == *own)
 }
@@ -214,8 +233,20 @@ fn body_ok(body: &SyncBody) -> bool {
         SyncBody::MailboxChoice(m) if m.state == 3 => m.account_id == [0u8; ACCOUNT_ID_LEN] && zero(&m.key) && m.asked_ms == 0 && m.listen_until_epoch.is_none(),
         SyncBody::MailboxChoice(m) => m.account_id != [0u8; ACCOUNT_ID_LEN] && !zero(&m.key),
         SyncBody::MailboxDuty(d) => !zero(&d.key),
+        SyncBody::ContactAdded(c) => contact_added_ok(c),
         _ => true,
     }
+}
+
+/// A `ContactAdded` holds what kind 1 needs (opkinds): a final contact (a provisional one is never
+/// sent: its manifest is not here yet), its own manifest, signed by its account, and sets whose
+/// versions fit the store.
+fn contact_added_ok(c: &hp_wire::sync::ContactAdded) -> bool {
+    let acc = c.row.account_id;
+    c.row.provisional.is_none()
+        && c.manifest.account_id == acc
+        && c.manifest.encode().is_ok_and(|b| crate::manifest::verify_manifest(&b, Some(&acc)).is_ok())
+        && c.aks.iter().all(|s| i64::try_from(s.aks_version).is_ok() && i64::try_from(s.manifest_version).is_ok())
 }
 
 // ---------------------------------------------------------------------------------- applying
@@ -230,6 +261,8 @@ pub enum Effect {
     Unblocked([u8; ACCOUNT_ID_LEN]),
     /// The contact was removed (its sessions and keys are gone).
     ContactRemoved([u8; ACCOUNT_ID_LEN]),
+    /// The contact was added here, with its manifest and address key sets (opkinds).
+    ContactAdded([u8; ACCOUNT_ID_LEN]),
     /// The contact's nickname or verified flag changed.
     ContactChanged([u8; ACCOUNT_ID_LEN]),
     /// Another own device's address key set stands now (§4.3): the router listens on it.
@@ -311,6 +344,54 @@ fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> R
     Ok(())
 }
 
+/// A `ContactAdded` here (§4.2): the contact's manifest if newer than the one held, its row (a new
+/// contact takes the row's nickname and verified flag; one held keeps its own, which kind 3
+/// decides), and its sets as a link brings them, with no sending device. `origin_invite_tag`
+/// names the invite as this device stores it, if it does.
+fn put_contact(tx: &Transaction<'_>, sealing: &mut Sealing<'_>, c: &hp_wire::sync::ContactAdded, now_ms: u64) -> Result<()> {
+    let acc = c.row.account_id;
+    let mb = c.manifest.encode()?;
+    tx.execute(
+        "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (account_id) DO UPDATE SET version = excluded.version, bytes = excluded.bytes, hash = excluded.hash, received_ms = excluded.received_ms \
+         WHERE excluded.version > manifest.version",
+        params![&acc[..], c.manifest.version as i64, &mb, &hp_crypto::hash(&mb)[..], now_ms as i64],
+    )?;
+    let name = normalize_name(&c.row.display_name.0);
+    let nick = (!c.row.nickname.0.is_empty()).then(|| normalize_name(&c.row.nickname.0));
+    let origin: Option<i64> = match c.row.origin_invite_tag {
+        Some(t) => tx.query_row("SELECT invite_id FROM invite WHERE invite_tag = ?1", [&t[..]], |r| r.get(0)).optional()?,
+        None => None,
+    };
+    let reintro = match &c.row.reintro_secret {
+        Some(k) => Some(sealing.sealer.seal(sealing.rng, "contact", "reintro_secret_sealed", &acc, k.expose_secret())?),
+        None => None,
+    };
+    tx.execute(
+        "INSERT INTO contact (account_id, display_name, name_skeleton, nickname, nickname_skeleton, verified, provisional, origin_invite, added_ms, reintro_secret_sealed) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9) \
+         ON CONFLICT (account_id) DO UPDATE SET display_name = excluded.display_name, name_skeleton = excluded.name_skeleton, provisional = 0, \
+         provisional_until_ms = NULL, claimed_device_id = NULL, claimed_dik_hash = NULL, origin_invite = coalesce(excluded.origin_invite, contact.origin_invite), \
+         reintro_secret_sealed = coalesce(excluded.reintro_secret_sealed, contact.reintro_secret_sealed)",
+        params![&acc[..], name, skeleton(&name), nick, nick.as_deref().map(skeleton), i64::from(c.row.verified), origin, c.row.added_ms as i64, reintro],
+    )?;
+    for set in &c.aks {
+        let (v, mv) = (set.aks_version as i64, set.manifest_version as i64);
+        let held: Option<i64> =
+            tx.query_row("SELECT 1 FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2 AND from_device IS NULL", params![&acc[..], v], |r| r.get(0)).optional()?;
+        if held.is_some() {
+            continue;
+        }
+        let enc = zeroize::Zeroizing::new(set.encode()?);
+        let sealed = sealing.sealer.seal(sealing.rng, "address_key_set", "keys_sealed", &account::aks_row_key(&acc, set.aks_version), &enc)?;
+        tx.execute(
+            "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![&acc[..], v, mv, set.effective_epoch as i64, i64::from(set.intro_key.is_some()), sealed, now_ms as i64],
+        )?;
+    }
+    account::prune_contact_sets(tx, sealing.sealer, &acc)
+}
+
 fn text(t: &UserText) -> Option<String> {
     String::from_utf8(t.0.clone()).ok()
 }
@@ -342,9 +423,42 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
             )?;
             (n > 0).then_some(Effect::ContactChanged(*account_id))
         }
+        // a removal has its effect only if no `ContactAdded` is left for the key after its
+        // deletions: an older removal never deletes a contact added again (Stand-in, si_r1)
         SyncBody::ContactRemoved { account_id } => {
+            if lww_id(tx, sync_kind::CONTACT_ADDED, account_id)?.is_some() {
+                return Ok(None);
+            }
             drop_contact_state(tx, account_id)?;
             Some(Effect::ContactRemoved(*account_id))
+        }
+        SyncBody::ContactAdded(c) => {
+            // a blocked account gets no contact (§4.3): its row is kept, its effect is not
+            if block_state(tx, &c.row.account_id)?.blocked() {
+                return Ok(None);
+            }
+            put_contact(tx, sealing, c, now_ms)?;
+            Some(Effect::ContactAdded(c.row.account_id))
+        }
+        SyncBody::ContactPrekey { account_id, record } => {
+            let m: Option<Vec<u8>> = tx.query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
+            let Some(m) = m else { return Ok(None) };
+            let m = Manifest::decode(&m)?;
+            let stored: Option<i64> =
+                tx.query_row("SELECT created_s FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &record.device_id[..]], |r| r.get(0)).optional()?;
+            let bytes = record.encode();
+            // checked as a record from the contact itself (M1b), against its stored manifest
+            match crate::prekey::verify_prekey(&bytes, &m, stored.map(|s| s.max(0) as u64), now_ms / 1000) {
+                Ok((rec, crate::prekey::PrekeyOutcome::Store)) => {
+                    tx.execute(
+                        "INSERT INTO prekey (account_id, device_id, spk_id, created_s, record) VALUES (?1, ?2, ?3, ?4, ?5) \
+                         ON CONFLICT (account_id, device_id) DO UPDATE SET spk_id = excluded.spk_id, created_s = excluded.created_s, record = excluded.record",
+                        params![&account_id[..], &rec.device_id[..], rec.spk_id, rec.created_at as i64, bytes],
+                    )?;
+                    Some(Effect::Other)
+                }
+                _ => None,
+            }
         }
         SyncBody::Block { account_id, blocked_ms, source } => {
             if block_state(tx, account_id)?.blocked() {
@@ -478,6 +592,18 @@ pub fn apply_op(
     if lww_id(tx, kind, &key)?.is_some_and(|s| s >= op.id) {
         return Ok(out);
     }
+    put_row(tx, kind, &key, op, now_ms)?;
+    out.stored = true;
+    out.effect = apply_body(tx, own, &op.body, &mut Sealing { sealer, rng }, &mut out.mailbox, now_ms)?;
+    for slot in std::mem::take(&mut out.mailbox.reassert) {
+        remake(tx, own, sync_kind::MAILBOX_CHOICE, &[slot])?;
+    }
+    Ok(out)
+}
+
+/// Stores `op` as the newest at `(kind, key)` (its `sync_lww` row, a removal's tombstone and the
+/// `undoes` of an `Unblock`), then a removal's deletions and the orphan rule (§4.4).
+fn put_row(tx: &Transaction<'_>, kind: u8, key: &[u8], op: &SyncOp, now_ms: u64) -> Result<()> {
     let cov = covered(kind);
     let until = (!cov.is_empty()).then(|| now_ms.saturating_add(SYNC_TOMBSTONE.as_millis() as u64) as i64);
     let undoes = match &op.body {
@@ -487,10 +613,9 @@ pub fn apply_op(
     tx.execute(
         "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms, undoes) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
          ON CONFLICT (kind, key) DO UPDATE SET counter = excluded.counter, device_id = excluded.device_id, tombstone_until_ms = excluded.tombstone_until_ms, undoes = excluded.undoes",
-        params![kind, &key, op.id.counter as i64, &op.id.device_id[..], until, undoes],
+        params![kind, key, op.id.counter as i64, &op.id.device_id[..], until, undoes],
     )?;
-    out.stored = true;
-    if let Some(ok) = owner_key(kind, &key).filter(|_| !cov.is_empty()) {
+    if let Some(ok) = owner_key(kind, key).filter(|_| !cov.is_empty()) {
         let mut rows: Vec<(u8, Vec<u8>, OpId)> = Vec::new();
         for k in cov {
             let mut st = tx.prepare("SELECT key, counter, device_id FROM sync_lww WHERE kind = ?1")?;
@@ -508,11 +633,7 @@ pub fn apply_op(
             }
         }
     }
-    out.effect = apply_body(tx, own, &op.body, &mut Sealing { sealer, rng }, &mut out.mailbox, now_ms)?;
-    for slot in std::mem::take(&mut out.mailbox.reassert) {
-        remake(tx, own, sync_kind::MAILBOX_CHOICE, &[slot])?;
-    }
-    Ok(out)
+    Ok(())
 }
 
 /// Makes the op stored at `(kind, key)` again here with a new id from the clock, waiting for every
@@ -529,6 +650,103 @@ fn remake(tx: &Transaction<'_>, own: &OwnDevices, kind: u8, key: &[u8]) -> Resul
     for d in own.others() {
         tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&d[..], kind, key])?;
     }
+    Ok(())
+}
+
+/// Makes the op of a change made here, in the change's own transaction (opkinds; the pattern of
+/// 6b's `block_with_op`): the state is already changed, so the op's body is not applied again; its
+/// `sync_lww` row is stored with a new id from the clock (a removal's deletions included) and a
+/// `sync_pending` row waits for each own other device of the current manifest. A new id is above
+/// every id stored, so no removal can guard it and no hash key is needed. An op that needs a
+/// contact or an invite (kinds 2, 3, 9, 10) is made only while its `sync_lww` row is there.
+/// Returns the new id, `None` when nothing was made.
+pub(crate) fn make_in(tx: &Transaction<'_>, own: &OwnDevices, body: SyncBody, now_ms: u64) -> Result<Option<OpId>> {
+    let kind = body.kind();
+    let key = key_of(&body, &own.account).filter(|_| BODY_KINDS.contains(&kind) && kind != sync_kind::AKS_UPDATE).ok_or(IdentityError::InvalidInput("sync op kind"))?;
+    if names_own(&body, &own.account) {
+        return Err(IdentityError::InvalidInput("sync op names the own account"));
+    }
+    if let (Some(head), Some(ok)) = (needs(kind), owner_key(kind, &key))
+        && lww_id(tx, head, ok)?.is_none()
+    {
+        return Ok(None);
+    }
+    let mut c = clock(tx)?;
+    let id = c.next(own.device)?;
+    put_clock(tx, &c)?;
+    put_row(tx, kind, &key, &SyncOp { id, body }, now_ms)?;
+    for d in own.others() {
+        tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&d[..], kind, &key])?;
+    }
+    Ok(Some(id))
+}
+
+/// [`make_in`] for the op of `(kind, key)`, its body built from the state here now ([`body_at`]).
+/// Nothing is made when the state is not there.
+pub(crate) fn make_from_state_in(tx: &Transaction<'_>, sealer: &ColumnSealer, own: &OwnDevices, kind: u8, key: &[u8], now_ms: u64) -> Result<Option<OpId>> {
+    match body_at(tx, sealer, kind, key)? {
+        Some(b) => make_in(tx, own, b, now_ms),
+        None => Ok(None),
+    }
+}
+
+/// Contact `account` changed here (its manifest, a prekey record or an address key set was
+/// stored, or it became final), inside that change's transaction: once it is complete (final,
+/// with its manifest and a usable set) and no `ContactAdded` is stored for it, its `ContactAdded`
+/// and a `ContactPrekey` for each record held are made; with one stored, a `ContactPrekey` for
+/// `prekey_of` (the device whose record was just stored). Nothing on a store with no own manifest.
+pub(crate) fn contact_changed_in(tx: &Transaction<'_>, sealer: &ColumnSealer, account: &[u8; ACCOUNT_ID_LEN], prekey_of: Option<&Dev>, now_ms: u64) -> Result<()> {
+    let Some(own) = OwnDevices::load_here(tx)? else { return Ok(()) };
+    if *account == own.account {
+        return Ok(());
+    }
+    if lww_id(tx, sync_kind::CONTACT_ADDED, account)?.is_none() {
+        if make_from_state_in(tx, sealer, &own, sync_kind::CONTACT_ADDED, account, now_ms)?.is_none() {
+            return Ok(());
+        }
+        let mut st = tx.prepare("SELECT device_id FROM prekey WHERE account_id = ?1 ORDER BY device_id")?;
+        let devs: Vec<Vec<u8>> = st.query_map([&account[..]], |r| r.get(0))?.collect::<core::result::Result<_, _>>()?;
+        drop(st);
+        for d in devs {
+            make_from_state_in(tx, sealer, &own, sync_kind::CONTACT_PREKEY, &[&account[..], &d[..]].concat(), now_ms)?;
+        }
+    } else if let Some(d) = prekey_of {
+        make_from_state_in(tx, sealer, &own, sync_kind::CONTACT_PREKEY, &[&account[..], &d[..]].concat(), now_ms)?;
+    }
+    Ok(())
+}
+
+/// The user renames or verifies contact `contact` here (§4.1): the contact row and its
+/// `ContactUpdate` in one transaction. `nickname` `None` clears it.
+pub fn update_contact_with_op(store: &mut Store, account: &Account, contact: &[u8; ACCOUNT_ID_LEN], nickname: Option<&str>, verified: bool, now_ms: u64, _rng: &mut dyn CryptoRng) -> Result<()> {
+    if nickname.is_some_and(|n| n.len() > hp_wire::consts::DISPLAY_NAME_MAX) {
+        return Err(IdentityError::InvalidInput("nickname longer than 64 bytes"));
+    }
+    txn(store, |tx, sealer| {
+        let nick = nickname.filter(|n| !n.is_empty()).map(|n| normalize_name(n.as_bytes()));
+        let n = tx.execute(
+            "UPDATE contact SET nickname = ?1, nickname_skeleton = ?2, verified = ?3 WHERE account_id = ?4",
+            params![nick, nick.as_deref().map(skeleton), i64::from(verified), &contact[..]],
+        )?;
+        if n == 0 {
+            return Err(IdentityError::InvalidInput("no such contact"));
+        }
+        let own = OwnDevices::load_conn(tx, account)?;
+        make_from_state_in(tx, sealer, &own, sync_kind::CONTACT_UPDATE, contact, now_ms)?;
+        Ok(())
+    })
+}
+
+/// The user removes contact `contact` here (§4.1): its contact state goes (as on a device that
+/// applies the op) and its `ContactRemoved` is made, in one transaction.
+pub fn remove_contact_with_op(store: &mut Store, account: &Account, contact: &[u8; ACCOUNT_ID_LEN], now_ms: u64, _rng: &mut dyn CryptoRng) -> Result<()> {
+    txn(store, |tx, _| {
+        drop_contact_state(tx, contact)?;
+        let own = OwnDevices::load_conn(tx, account)?;
+        make_in(tx, &own, SyncBody::ContactRemoved { account_id: *contact }, now_ms)?;
+        Ok(())
+    })?;
+    store.note_key_deletion();
     Ok(())
 }
 
@@ -592,11 +810,6 @@ pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
     let id = id_of(c, &d)?;
     let acc = || -> Result<[u8; ACCOUNT_ID_LEN]> { arr(key, "sync key") };
     let body = match kind {
-        sync_kind::CONTACT_UPDATE => {
-            let r: Option<(Option<String>, i64)> = conn.query_row("SELECT nickname, verified FROM contact WHERE account_id = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            let Some((nick, verified)) = r else { return Ok(None) };
-            SyncBody::ContactUpdate { account_id: acc()?, nickname: UserText(nick.unwrap_or_default().into_bytes()), verified: verified != 0 }
-        }
         sync_kind::CONTACT_REMOVED => SyncBody::ContactRemoved { account_id: acc()? },
         sync_kind::BLOCK => {
             // an undone block has no blocklist row left; it is re-sent with its id alone
@@ -621,6 +834,10 @@ pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
                 conn.query_row("SELECT label FROM own_device WHERE device_id = ?1", [key], |r| r.get(0)).optional()?.flatten()
             };
             SyncBody::DeviceLabel { device_id, label: UserText(label.unwrap_or_default().into_bytes()) }
+        }
+        sync_kind::CONTACT_ADDED | sync_kind::CONTACT_PREKEY | sync_kind::CONTACT_UPDATE => {
+            let Some(b) = body_at(conn, store.sealer(), kind, key)? else { return Ok(None) };
+            b
         }
         sync_kind::AKS_UPDATE | sync_kind::MAILBOX_CHOICE | sync_kind::MAILBOX_DUTY => {
             let Some(b) = body_now(store, kind, key)? else { return Ok(None) };
@@ -651,6 +868,75 @@ pub fn body_now(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncBody>>
             Some(SyncBody::MailboxChoice(mailbox_store::choice_row(conn, sealer, slot)?))
         }
         sync_kind::MAILBOX_DUTY => mailbox_store::duty_row(conn, sealer, &arr(key, "sync key")?)?.map(SyncBody::MailboxDuty),
+        _ => None,
+    })
+}
+
+/// The body of an op of the opkinds built from the state at `key` now, on a connection (inside a
+/// transaction too): for [`make_in`] when that state changes here, and for re-sending. `None`
+/// when the state is not there.
+/// - `ContactAdded` (key: `account_id`): a final contact with its manifest and its one or two
+///   newest usable sets, newest first (as the link transfer: of two with one `aks_version`, the
+///   higher pair alone). A provisional contact, or one with no manifest or no usable set, has none.
+/// - `ContactUpdate` (key: `account_id`): the contact's nickname and verified flag.
+/// - `ContactPrekey` (key: `account_id ‖ device_id`): that device's stored record.
+pub(crate) fn body_at(conn: &Connection, sealer: &ColumnSealer, kind: u8, key: &[u8]) -> Result<Option<SyncBody>> {
+    Ok(match kind {
+        sync_kind::CONTACT_ADDED => {
+            let acc: [u8; ACCOUNT_ID_LEN] = arr(key, "sync key")?;
+            type Cols = (String, Option<String>, i64, i64, Option<i64>, i64, Option<Vec<u8>>);
+            let row: Option<Cols> = conn
+                .query_row(
+                    "SELECT display_name, nickname, verified, provisional, origin_invite, added_ms, reintro_secret_sealed FROM contact WHERE account_id = ?1",
+                    [&acc[..]],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                )
+                .optional()?;
+            let Some((name, nick, verified, provisional, origin, added, reintro)) = row else { return Ok(None) };
+            let m: Option<Vec<u8>> = conn.query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&acc[..]], |r| r.get(0)).optional()?;
+            let (Some(m), 0) = (m, provisional) else { return Ok(None) };
+            let mut aks = account::usable_aks_conn(conn, sealer, &acc, 2)?;
+            if let [hi, lo] = aks.as_slice()
+                && hi.aks_version == lo.aks_version
+            {
+                aks.truncate(1);
+            }
+            if aks.is_empty() {
+                return Ok(None);
+            }
+            let origin_invite_tag = match origin {
+                Some(i) => conn.query_row("SELECT invite_tag FROM invite WHERE invite_id = ?1", [i], |r| r.get::<_, Vec<u8>>(0)).optional()?.map(|t| arr(&t, "invite_tag")).transpose()?,
+                None => None,
+            };
+            let reintro_secret = match reintro {
+                Some(s) => Some(SecretKey32::from_bytes(*sealer.open_array::<32>("contact", "reintro_secret_sealed", &acc, &s)?.expose_secret())),
+                None => None,
+            };
+            let row = hp_wire::devrecord::ContactRow {
+                account_id: acc,
+                display_name: UserText(name.into_bytes()),
+                nickname: UserText(nick.unwrap_or_default().into_bytes()),
+                verified: verified != 0,
+                provisional: None,
+                origin_invite_tag,
+                added_ms: added.max(0) as u64,
+                reintro_secret,
+            };
+            Some(SyncBody::ContactAdded(hp_wire::sync::ContactAdded { row, manifest: Manifest::decode(&m)?, aks }))
+        }
+        sync_kind::CONTACT_UPDATE => {
+            let r: Option<(Option<String>, i64)> = conn.query_row("SELECT nickname, verified FROM contact WHERE account_id = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let Some((nick, verified)) = r else { return Ok(None) };
+            Some(SyncBody::ContactUpdate { account_id: arr(key, "sync key")?, nickname: UserText(nick.unwrap_or_default().into_bytes()), verified: verified != 0 })
+        }
+        sync_kind::CONTACT_PREKEY => {
+            let (acc, dev) = key.split_at_checked(ACCOUNT_ID_LEN).ok_or(IdentityError::Corrupt("sync key"))?;
+            let rec: Option<Vec<u8>> = conn.query_row("SELECT record FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![acc, dev], |r| r.get(0)).optional()?;
+            match rec {
+                Some(r) => Some(SyncBody::ContactPrekey { account_id: arr(acc, "sync key")?, record: hp_wire::PrekeyRecord::decode(&r)? }),
+                None => None,
+            }
+        }
         _ => None,
     })
 }

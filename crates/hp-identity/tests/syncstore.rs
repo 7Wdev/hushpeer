@@ -59,6 +59,12 @@ fn linked(name: &str, seed: u64) -> Pair {
 
 /// [`linked`], with `before` run on E's store just before its state is exported.
 fn linked_with(name: &str, seed: u64, before: impl FnOnce(&Store)) -> Pair {
+    linked_prep(name, seed, |e| before(&e.store))
+}
+
+/// [`linked`], with `prep` run on E just before its state is exported (a change made there is
+/// carried by the link transfer).
+fn linked_prep(name: &str, seed: u64, prep: impl FnOnce(&mut Node)) -> Pair {
     let mut e = Node::new(name, seed);
     let keys = e.account.aik(&e.store, &mut e.vault, &mut NoAuth).unwrap();
     let b = Node::new(&format!("{name}-b"), seed + 1);
@@ -73,7 +79,7 @@ fn linked_with(name: &str, seed: u64, before: impl FnOnce(&Store)) -> Pair {
     let devs = vec![e.account.device_entry(1), Account { account_id: e.account.account_id, aik_pub: keys.aik_pub.clone(), device: nk, display_name: String::new() }.device_entry(2)];
     let manifest = build_manifest(&keys.aik, devs, vec![], cur.version, 1, &mut e.rng).unwrap();
     let root = e.account.root_seed(&e.store, &mut e.vault, &mut NoAuth).unwrap();
-    before(&e.store);
+    prep(&mut e);
     let items = export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap();
     let mut rng = TestRng::seeded(seed + 3);
     let n_dir = tmpdir(&format!("{name}-n"));
@@ -853,4 +859,174 @@ fn a_set_that_loses_the_tie_has_its_mailbox_keys_held_as_after_a_rotation() {
     assert_eq!(held(listen_until(e) + 1), (false, true), "then recognised only");
     assert_eq!(held(hold_until(listen_until(e))), (false, true));
     assert_eq!(held(hold_until(listen_until(e)) + 1), (false, false), "until MAILBOX_HOLD_EPOCHS after");
+}
+
+// ------------------------------------------------------- kinds 1 and 2: contacts (opkinds)
+
+/// Contact D made complete in `store`: its manifest, its prekey record and its address key set,
+/// as the identity messages of a join bring them.
+fn full_contact(store: &mut Store, d: &Node, now: u64, seed: u64) {
+    let (_, m) = account::load_manifest(&d.store, &d.account.account_id).unwrap().unwrap();
+    account::accept_manifest(store, &m, Some(&d.account.account_id), now).unwrap();
+    let rec = account::own_prekey_record(&d.store).unwrap();
+    account::accept_prekey(store, &d.account.account_id, &rec, now).unwrap();
+    let set = account::own_aks(&d.store, &d.account).unwrap();
+    account::add_contact(store, &d.account.account_id, "Dee", &set, now, &mut TestRng::seeded(seed)).unwrap();
+}
+
+/// What N must hold of contact `acc` to match E: the contact row's final state, its manifest, its
+/// newest set and its prekey records.
+/// A contact as the tests compare it: nickname, verified, and short hashes of its manifest, its
+/// current set and its prekey records.
+type ContactView = (Option<String>, bool, [u8; 4], [u8; 4], Vec<[u8; 4]>);
+
+fn contact_view(store: &Store, acc: &[u8; 32]) -> Option<ContactView> {
+    let h = |b: &[u8]| -> [u8; 4] { hp_crypto::hash(b)[..4].try_into().unwrap() };
+    let row: Option<(Option<String>, i64)> = store.conn().query_row("SELECT nickname, verified FROM contact WHERE account_id = ?1", [&acc[..]], |r| Ok((r.get(0)?, r.get(1)?))).optional().unwrap();
+    let (nick, verified) = row?;
+    let (_, m) = account::load_manifest(store, acc).unwrap()?;
+    let set = account::current_aks(store, acc).unwrap()?.encode().unwrap();
+    let mut st = store.conn().prepare("SELECT record FROM prekey WHERE account_id = ?1 ORDER BY device_id").unwrap();
+    let recs: Vec<Vec<u8>> = st.query_map([&acc[..]], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    Some((nick, verified != 0, h(&m), h(&set), recs.iter().map(|r| h(r)).collect()))
+}
+
+/// One round of the repair from E: its digest to N, and what follows, until both are quiet.
+fn round(p: &mut Pair, now: u64) {
+    let oe = own_e(p);
+    let (mut me, mut mn) = (RepairMemory::default(), RepairMemory::default());
+    assert!(me.start_digest(p.n.device.device_id, now));
+    let d = syncstore::digest_op(&p.e.store, &p.hk, &oe).unwrap().unwrap();
+    exchange(p, vec![(true, d.encode().unwrap().to_vec())], &mut me, &mut mn, now);
+}
+
+#[test]
+fn a_contact_added_renamed_and_removed_on_e_shows_on_n() {
+    let mut p = linked("ss-c-ops", 1200);
+    let d = Node::new("ss-c-ops-d", 1205);
+    let did = d.account.account_id;
+    full_contact(&mut p.e.store, &d, T0 + 10, 1);
+    let w = syncstore::waiting(&p.e.store, &p.n.device.device_id).unwrap();
+    assert_eq!(w.iter().map(|x| x.kind).collect::<Vec<_>>(), vec![sync_kind::CONTACT_ADDED, sync_kind::CONTACT_PREKEY], "the contact, then its record");
+    let eff = drain(&mut p, T0 + 20);
+    assert!(eff.contains(&syncstore::Effect::ContactAdded(did)));
+    assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), Some(false), "a final contact on N");
+    assert_eq!(contact_view(&p.n_store, &did), contact_view(&p.e.store, &did));
+    same_digests(&p);
+    // rename and verify: one op, in the change's own transaction
+    syncstore::update_contact_with_op(&mut p.e.store, &p.e.account, &did, Some("Dd"), true, T0 + 30, &mut rng()).unwrap();
+    assert_eq!(nickname(&p.e.store, &did).as_deref(), Some("Dd"));
+    drain(&mut p, T0 + 40);
+    assert_eq!(contact_view(&p.n_store, &did), contact_view(&p.e.store, &did));
+    assert_eq!(nickname(&p.n_store, &did).as_deref(), Some("Dd"));
+    same_digests(&p);
+    // remove
+    syncstore::remove_contact_with_op(&mut p.e.store, &p.e.account, &did, T0 + 50, &mut rng()).unwrap();
+    assert_eq!(account::contact_state(&p.e.store, &did).unwrap(), None);
+    let eff = drain(&mut p, T0 + 60);
+    assert!(eff.contains(&syncstore::Effect::ContactRemoved(did)));
+    assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), None);
+    assert_eq!(contact_view(&p.n_store, &did), None);
+    let recs: i64 = p.n_store.conn().query_row("SELECT count(*) FROM prekey WHERE account_id = ?1", [&did[..]], |r| r.get(0)).unwrap();
+    assert_eq!(recs, 0);
+    same_digests(&p);
+}
+
+#[test]
+fn a_lost_contact_and_its_removal_are_repaired_by_a_round() {
+    let mut p = linked("ss-c-rep", 1210);
+    let d = Node::new("ss-c-rep-d", 1215);
+    let did = d.account.account_id;
+    full_contact(&mut p.e.store, &d, T0 + 10, 1);
+    syncstore::update_contact_with_op(&mut p.e.store, &p.e.account, &did, Some("Dd"), false, T0 + 20, &mut rng()).unwrap();
+    // lost: they left, and never arrived
+    p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    round(&mut p, T0 + DAY);
+    same_digests(&p);
+    assert_eq!(contact_view(&p.n_store, &did), contact_view(&p.e.store, &did));
+    assert_eq!(nickname(&p.n_store, &did).as_deref(), Some("Dd"));
+    syncstore::remove_contact_with_op(&mut p.e.store, &p.e.account, &did, T0 + DAY + 10, &mut rng()).unwrap();
+    p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    round(&mut p, T0 + 3 * DAY);
+    same_digests(&p);
+    assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), None);
+}
+
+#[test]
+fn a_contact_added_before_a_link_reaches_the_new_device_with_its_ops() {
+    let d = Node::new("ss-c-link-d", 1225);
+    let did = d.account.account_id;
+    let p = linked_prep("ss-c-link", 1220, |e| {
+        full_contact(&mut e.store, &d, T0 + 10, 1);
+        syncstore::update_contact_with_op(&mut e.store, &e.account, &did, Some("Dd"), true, T0 + 20, &mut rng()).unwrap();
+    });
+    assert_eq!(contact_view(&p.n_store, &did), contact_view(&p.e.store, &did));
+    same_digests(&p);
+    // N holds the ops too, and can send them on as E would
+    for (kind, key) in [(sync_kind::CONTACT_ADDED, did.to_vec()), (sync_kind::CONTACT_UPDATE, did.to_vec())] {
+        assert!(stored(&p.e.store, kind, &key).is_some(), "E rebuilds kind {kind}");
+        assert_eq!(stored(&p.n_store, kind, &key), stored(&p.e.store, kind, &key), "kind {kind}");
+    }
+    let mut key = did.to_vec();
+    key.extend_from_slice(&d.account.device.device_id);
+    assert_eq!(stored(&p.n_store, sync_kind::CONTACT_PREKEY, &key), stored(&p.e.store, sync_kind::CONTACT_PREKEY, &key));
+}
+
+#[test]
+fn a_contact_added_op_that_names_another_accounts_manifest_or_the_own_account_is_dropped() {
+    let mut p = linked("ss-c-bad", 1230);
+    let d = Node::new("ss-c-bad-d", 1235);
+    let did = d.account.account_id;
+    full_contact(&mut p.e.store, &d, T0 + 10, 1);
+    let good = syncstore::rebuild(&p.e.store, sync_kind::CONTACT_ADDED, &did).unwrap().unwrap();
+    let SyncBody::ContactAdded(mut c) = good.body else { panic!() };
+    let (oe, on) = (own_e(&p), own_n(&p));
+    // the own manifest under D's row
+    let (own_m, _) = account::load_manifest(&p.e.store, &oe.account).unwrap().unwrap();
+    c.manifest = own_m;
+    let op = SyncOp { id: OpId { counter: 50, device_id: oe.device }, body: SyncBody::ContactAdded(c) };
+    let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, T0 + 20, &mut rng()).unwrap();
+    assert!(a.effects.is_empty());
+    assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), None);
+    assert!(lww_rows(&p.n_store).iter().all(|r| r.0 != sync_kind::CONTACT_ADDED || r.1 != did), "no row");
+    // a ContactPrekey before its contact: dropped with no row (what an op needs)
+    let mut key = did.to_vec();
+    key.extend_from_slice(&d.account.device.device_id);
+    let pk = syncstore::rebuild(&p.e.store, sync_kind::CONTACT_PREKEY, &key).unwrap().unwrap();
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&pk), None, T0 + 30, &mut rng()).unwrap();
+    let recs: i64 = p.n_store.conn().query_row("SELECT count(*) FROM prekey WHERE account_id = ?1", [&did[..]], |r| r.get(0)).unwrap();
+    assert_eq!(recs, 0);
+    assert!(lww_rows(&p.n_store).iter().all(|r| r.0 != sync_kind::CONTACT_PREKEY));
+}
+
+/// Stand-in: on E the user removes contact B (op 5) and adds it again (op 7) while N is off. Ops
+/// leave in ascending kind order (§4.4), so N gets the `ContactAdded` first and the older
+/// `ContactRemoved` after it. B must stay a contact on N. (`ContactAdded` has no body yet, so its
+/// row is written here.)
+#[test]
+fn si_r1_an_older_removal_does_not_delete_a_contact_added_again() {
+    let mut p = linked("si-r1", 980);
+    let (ed, own) = (p.e.account.device.device_id, own_n(&p));
+    p.n_store.conn().execute("UPDATE sync_lww SET counter = 7 WHERE kind = 1 AND key = ?1", params![&B[..]]).unwrap();
+    let is_contact = |s: &Store| s.conn().query_row("SELECT count(*) FROM contact WHERE account_id = ?1", [&B[..]], |r| r.get::<_, i64>(0)).unwrap() == 1;
+    assert!(is_contact(&p.n_store), "control: N holds B");
+    let op = SyncOp { id: OpId { counter: 5, device_id: ed }, body: SyncBody::ContactRemoved { account_id: B } };
+    let hk = &p.hk;
+    let a = p.n_store.transaction(|tx, sealer| Ok(syncstore::apply_op(tx, sealer, &mut rng(), hk, &own, &mut RepairMemory::default(), Some(ed), &op, T0 + DAY).unwrap())).unwrap();
+    assert!(a.stored, "control: the removal is a row of its own");
+    let added: i64 = p.n_store.conn().query_row("SELECT counter FROM sync_lww WHERE kind = 1 AND key = ?1", [&B[..]], |r| r.get(0)).unwrap();
+    assert_eq!(added, 7, "control: the newer ContactAdded stays, so both devices compare equal and nothing repairs this");
+    assert!(is_contact(&p.n_store), "the older removal deleted the contact that was added again");
+}
+
+/// Control: a removal newer than the `ContactAdded` does delete the contact.
+#[test]
+fn si_r2_control_a_newer_removal_deletes_the_contact() {
+    let mut p = linked("si-r2", 985);
+    let (ed, own) = (p.e.account.device.device_id, own_n(&p));
+    let op = SyncOp { id: OpId { counter: 5, device_id: ed }, body: SyncBody::ContactRemoved { account_id: B } };
+    let hk = &p.hk;
+    p.n_store.transaction(|tx, sealer| Ok(syncstore::apply_op(tx, sealer, &mut rng(), hk, &own, &mut RepairMemory::default(), Some(ed), &op, T0 + DAY).unwrap())).unwrap();
+    let n: i64 = p.n_store.conn().query_row("SELECT count(*) FROM contact WHERE account_id = ?1", [&B[..]], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
 }

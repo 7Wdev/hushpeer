@@ -248,6 +248,8 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
                         drop_unlisted_waiting(tx, &m.account_id, old.version, &m.devices)?;
                     }
                     prune_contact_sets(tx, sealer, &m.account_id)?;
+                    // M5a §4.1 (opkinds): a contact complete now goes to the own other devices
+                    crate::syncstore::contact_changed_in(tx, sealer, &m.account_id, None, now_ms)?;
                 }
                 Ok(())
             })?;
@@ -443,12 +445,14 @@ pub fn accept_prekey(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now
         .optional()?;
     let (rec, out) = verify_prekey(bytes, &m, stored.map(|s| s as u64), secs(now_ms))?;
     if out == PrekeyOutcome::Store {
-        txn(store, |tx, _| {
+        txn(store, |tx, sealer| {
             tx.execute(
                 "INSERT INTO prekey (account_id, device_id, spk_id, created_s, record) VALUES (?1, ?2, ?3, ?4, ?5) \
                  ON CONFLICT (account_id, device_id) DO UPDATE SET spk_id = excluded.spk_id, created_s = excluded.created_s, record = excluded.record",
                 params![&account_id[..], &rec.device_id[..], rec.spk_id, rec.created_at as i64, bytes],
             )?;
+            // M5a §4.1 (opkinds): a contact's record follows it to the own other devices
+            crate::syncstore::contact_changed_in(tx, sealer, account_id, Some(&rec.device_id), now_ms)?;
             Ok(())
         })?;
     }
@@ -1089,11 +1093,12 @@ pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes
     };
     if ok {
         accept_manifest(store, manifest_bytes, Some(claimed), now_ms)?;
-        txn(store, |tx, _| {
+        txn(store, |tx, sealer| {
             tx.execute(
                 "UPDATE contact SET provisional = 0, provisional_until_ms = NULL, claimed_device_id = NULL, claimed_dik_hash = NULL WHERE account_id = ?1",
                 [&claimed[..]],
             )?;
+            crate::syncstore::contact_changed_in(tx, sealer, claimed, None, now_ms)?;
             Ok(())
         })?;
         Ok(Ok(()))
@@ -1219,6 +1224,7 @@ pub fn accept_contact_aks(store: &mut Store, account_id: &[u8; 32], name: &str, 
             params![&account_id[..], v, mv, from, set.effective_epoch as i64, i64::from(set.intro_key.is_some()), sealed, now_ms as i64],
         )?;
         prune_contact_sets(tx, sealer, account_id)?;
+        crate::syncstore::contact_changed_in(tx, sealer, account_id, None, now_ms)?;
         let kept: Option<i64> =
             tx.query_row("SELECT 1 FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2 AND from_device IS ?3", params![&account_id[..], v, from], |r| r.get(0)).optional()?;
         Ok(kept.is_some())
@@ -1252,7 +1258,7 @@ fn drop_unlisted_waiting(tx: &Transaction<'_>, account_id: &[u8; 32], held: u64,
 /// Keeps a contact's two highest usable pairs, one set for each ([`usable_rows`]), and, per
 /// sending device still in the held manifest, its highest waiting set; deletes the rest (step 6a,
 /// [`accept_contact_aks`]).
-fn prune_contact_sets(tx: &Transaction<'_>, sealer: &ColumnSealer, account_id: &[u8; 32]) -> Result<()> {
+pub(crate) fn prune_contact_sets(tx: &Transaction<'_>, sealer: &ColumnSealer, account_id: &[u8; 32]) -> Result<()> {
     let manifest: Option<Vec<u8>> = tx.query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
     let (held, devices): (Option<u64>, Vec<[u8; DEVICE_ID_LEN]>) = match manifest {
         Some(b) => {
@@ -1372,6 +1378,11 @@ pub fn current_aks_version(store: &Store, account_id: &[u8; 32]) -> Result<Optio
 /// `account_id`'s sets of its `n` highest usable pairs, highest first, one for each (step 6a).
 pub fn usable_aks(store: &Store, account_id: &[u8; 32], n: usize) -> Result<Vec<AddressKeySet>> {
     usable_rows(store.conn(), store.sealer(), account_id, n)?.iter().map(|r| open_aks_row(store.conn(), store.sealer(), account_id, r)).collect()
+}
+
+/// [`usable_aks`] on a connection (inside a transaction).
+pub(crate) fn usable_aks_conn(conn: &Connection, sealer: &ColumnSealer, account_id: &[u8; 32], n: usize) -> Result<Vec<AddressKeySet>> {
+    usable_rows(conn, sealer, account_id, n)?.iter().map(|r| open_aks_row(conn, sealer, account_id, r)).collect()
 }
 
 /// `account_id`'s current address key set (the highest usable pair), public part.
