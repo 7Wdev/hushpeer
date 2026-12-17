@@ -6545,4 +6545,32 @@ mod forward_tests {
         assert_eq!(acked, 3);
         o.cleanup();
     }
+
+    /// f1: an active chat, 60 messages a day for 29 of the 30 days after the ack. Every id must have been
+    /// offered to N before the window ends.
+    #[test]
+    fn si_f1_a_busy_chat_offers_every_id_before_the_window_ends() {
+        let mut o = linked("si-f1", 91);
+        let nd = o.n.device.device_id;
+        let _ = start(&mut o, true);
+        o.store_e.conn().execute("UPDATE forward_watch SET acked_ms = ?1", [T0 as i64]).unwrap();
+        let (mut put, mut offered) = (0u32, 0usize);
+        for h in 0..24 * 31u64 {
+            let t = T0 + h * 3_600_000;
+            if h < 24 * 29 {
+                for _ in 0..2 + h % 2 {
+                    put += 1;
+                    let mut id = [0u8; 8];
+                    id[..4].copy_from_slice(&put.to_be_bytes());
+                    o.store_e.conn().execute("INSERT INTO forward_offer (new_device, account_id, message_id, received_ms) VALUES (?1, ?2, ?3, ?4)", params![&nd[..], &B[..], &id[..], t as i64]).unwrap();
+                }
+            }
+            forward::expire(&mut o.store_e, t).unwrap();
+            let due = forward::due_offers(o.store_e.conn(), t, &|d| *d == nd).unwrap();
+            offered += due.iter().map(|d| d.2.len()).sum::<usize>();
+            o.store_e.transaction(|tx, _| forward::offered(tx, &due, t)).unwrap();
+        }
+        assert_eq!(offered as u32, put, "ids offered, of those kept");
+        o.cleanup();
+    }
 }

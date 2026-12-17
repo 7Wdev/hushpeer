@@ -7,9 +7,9 @@
 //! routing ack of the `MANIFEST` object, or a message of it that descends from that object (the
 //! device held the manifest when it wrote, so it wrote to N as well). For
 //! `BUNDLE_MAX_LIFETIME_MAILBOX` after the ack, E keeps the ids it gets from that contact's
-//! devices and offers them to N (`HAVE_IDS`) at most once a day per conversation; N asks back for
-//! what it lacks (`GAP_REQUEST`), and E forwards those. A device that never acknowledges is
-//! forwarded for `SYNC_TOMBSTONE` (orch, 2026-12-16).
+//! devices and offers them to N (`HAVE_IDS`, all of them in one round a day per conversation); N
+//! asks back for what it lacks (`GAP_REQUEST`), and E forwards those. A device that never
+//! acknowledges is forwarded for `SYNC_TOMBSTONE` (orch, 2026-12-16).
 //!
 //! **Rule B** (a contact): when a contact's newer manifest drops a device, this device sends its
 //! own messages in that conversation that no device of that account acknowledged again, unchanged
@@ -207,10 +207,11 @@ pub(crate) fn on_contact_message(store: &mut Store, dev: &Device, peer: &[u8; 32
 /// One offer: (new device, contact, ids).
 pub(crate) type Offer = ([u8; 16], [u8; 32], Vec<[u8; 8]>);
 
-/// Rule A, on E: the offers due now, at most one per (new device, contact) per `HAVE_IDS_EVERY`,
-/// each with up to `HAVE_IDS_MAX` ids, oldest first; the rest wait for the next. Only for new
-/// devices `reachable` says have a session. The caller sends each and passes the ones that went
-/// to [`offered`] in the commit that writes their outbox rows.
+/// Rule A, on E: the offers due now, one round per (new device, contact) per `HAVE_IDS_EVERY`:
+/// every id kept, oldest first, in as many offers of up to `HAVE_IDS_MAX` ids as it takes, so a
+/// busy conversation loses none to the window's end (B5, 7801677280). Only for new devices
+/// `reachable` says have a session. The caller sends each and passes the ones that went to
+/// [`offered`] in the commit that writes their outbox rows.
 pub(crate) fn due_offers(conn: &Connection, now: u64, reachable: &dyn Fn(&[u8; 16]) -> bool) -> Result<Vec<Offer>, StoreError> {
     let pairs: Vec<(Vec<u8>, Vec<u8>, i64)> = {
         let mut st = conn.prepare("SELECT DISTINCT o.new_device, o.account_id, (SELECT max(offered_ms) FROM forward_watch w WHERE w.new_device = o.new_device AND w.account_id = o.account_id) FROM forward_offer o")?;
@@ -223,13 +224,10 @@ pub(crate) fn due_offers(conn: &Connection, now: u64, reachable: &dyn Fn(&[u8; 1
             continue;
         }
         let ids: Vec<[u8; 8]> = {
-            let mut st = conn.prepare("SELECT message_id FROM forward_offer WHERE new_device = ?1 AND account_id = ?2 ORDER BY received_ms, message_id LIMIT ?3")?;
-            st.query_map(params![&n[..], &acc[..], HAVE_IDS_MAX as i64], |r| r.get::<_, Vec<u8>>(0))?.flatten().filter_map(|v| arr::<8>(&v)).collect()
+            let mut st = conn.prepare("SELECT message_id FROM forward_offer WHERE new_device = ?1 AND account_id = ?2 ORDER BY received_ms, message_id")?;
+            st.query_map(params![&n[..], &acc[..]], |r| r.get::<_, Vec<u8>>(0))?.flatten().filter_map(|v| arr::<8>(&v)).collect()
         };
-        if ids.is_empty() {
-            continue;
-        }
-        out.push((n, acc, ids));
+        out.extend(ids.chunks(HAVE_IDS_MAX).map(|c| (n, acc, c.to_vec())));
     }
     Ok(out)
 }
