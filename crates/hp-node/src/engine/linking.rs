@@ -80,6 +80,26 @@ fn api_event(e: DlEvent) -> Option<Event> {
     })
 }
 
+/// Where a link frame goes (the stand-in's point 4).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FrameRoute {
+    /// A `CHANNEL_DEVLINK` control frame's body: to the drivers.
+    Devlink(Vec<u8>),
+    /// Before an account exists, everything else: dropped unanswered, in both directions (the
+    /// node has no router or session layer, and sends nothing but device-link messages).
+    Drop,
+    /// With an account: the engine's usual paths (the router, the net channel, flow frames).
+    Engine,
+}
+
+pub(super) fn frame_route(plain: &[u8], has_account: bool) -> FrameRoute {
+    match Frame::decode(FrameSize::M, plain) {
+        Ok(Frame::Control(body)) if body.first() == Some(&hp_wire::devlink::CHANNEL_DEVLINK) => FrameRoute::Devlink(body),
+        _ if has_account => FrameRoute::Engine,
+        _ => FrameRoute::Drop,
+    }
+}
+
 impl Engine {
     /// The link commands of §8, and the refusals while a link is under way. `true` when `c` was
     /// one of them.
@@ -217,11 +237,11 @@ impl Engine {
                 false
             }
             LinkEvent::Frame { id, plain } => {
-                let Ok(Frame::Control(body)) = Frame::decode(FrameSize::M, &plain[..]) else { return self.live.is_none() };
-                if body.first() != Some(&hp_wire::devlink::CHANNEL_DEVLINK) {
-                    // before an account exists nothing else is answered
-                    return self.live.is_none();
-                }
+                let body = match frame_route(&plain[..], self.live.is_some()) {
+                    FrameRoute::Devlink(b) => b,
+                    FrameRoute::Drop => return true,
+                    FrameRoute::Engine => return false,
+                };
                 let mut outs = Vec::new();
                 if let Some(n) = self.linking.n.as_mut().filter(|n| n.active()) {
                     let store = self.live.as_mut().map(|l| &mut l.store);
@@ -388,6 +408,25 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::devlink::tests::Pair;
+
+    /// The stand-in's point 4: before an account exists, only `CHANNEL_DEVLINK` gets anywhere; a
+    /// route-channel frame, a net-channel frame, a flow frame and an unreadable frame are dropped.
+    /// With an account, device-link frames still go to the drivers and the rest to the engine.
+    #[test]
+    fn before_an_account_only_the_device_link_channel_is_answered() {
+        let enc = |f: Frame| f.encode(FrameSize::M).unwrap();
+        let devlink = hp_wire::devlink::DevlinkPart { msg_type: hp_wire::devlink::msg_type::HELLO, msg_seq: 0, part: 0, parts: 1, data: vec![1, 2, 3] }.encode().unwrap();
+        let route = vec![hp_wire::route::CHANNEL_ROUTE, 1, 0, 0, 0, 0, 0, 1, 9];
+        let net = vec![hp_wire::net::CHANNEL_NET, 1, 0, 0, 0, 0, 0, 1, 9];
+        let frames = [("route", enc(Frame::Control(route))), ("net", enc(Frame::Control(net))), ("flow", enc(Frame::Flow(vec![0; 408]))), ("junk", vec![0xFF; FRAME_M_PLAIN])];
+        for (what, f) in &frames {
+            assert_eq!(frame_route(f, false), FrameRoute::Drop, "{what} before an account");
+            assert_eq!(frame_route(f, true), FrameRoute::Engine, "{what} with an account");
+        }
+        let d = enc(Frame::Control(devlink.clone()));
+        assert_eq!(frame_route(&d, false), FrameRoute::Devlink(devlink.clone()));
+        assert_eq!(frame_route(&d, true), FrameRoute::Devlink(devlink));
+    }
 
     /// The commit-point crash (M5a §2.6, "Crash of E between `Stored` and publishing"): E stops
     /// after its commit transaction, before anything was published. What its next start finds

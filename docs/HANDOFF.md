@@ -696,10 +696,14 @@ The mobile renderer passes the surface configuration required by the locked vers
       4. a removed device with things queued: `ELink::device_removed`, fed by 6a's `RevokeDevice` (`Linking::removed`), ends the copy with no resume and no offer;
       5. expiry while another step needs it: a message expiring after the commit point, before its load, is left out and the copy ends complete.
     - **The stand-in's point 2 through the engine:** `CreateAccount` and a second `JoinWithCode` answer `Busy` during a join.
-    - **Still to do:**
-      - extend `hp-identity/tests/devlink_reference.rs` to drive the drivers (L7);
-      - a dedicated test that a node without an account answers nothing but `CHANNEL_DEVLINK` (point 4: built in `devlink_link_event`, not yet tested on its own);
-      - enable L1 when 6b's rule A and the helper's set-up hold land.
+    - **Committed** by orch as 28c9dca, then rebased onto 6b (`claude/m5a-step6b` 3c4a907); this clone is on 6fdb231, moved by `git reset --keep`.
+      - Gated from scratch there: every test passes except the flaky `pair6` collision in 6a's `aks_pair.rs`, which hit the other test of the pair this time (`versions_past_the_store_range_are_refused`). Orch has told the helper.
+    - **Since then: gated from scratch (`hp-node` 106 passed; the only failure is the `pair6` collision again), uncommitted, handed to orch:**
+      - **L7 through the drivers**, `hp-node/tests/devlink_reference.rs` (new). `hp-identity` cannot depend on `hp-node`, so it lives in `hp-node` and reads the same vector file by path.
+        - For every scenario that starts with a normal handshake, `ELink` and `NLink` run with the reference's draws injected: 17 of 22, 68 messages byte-equal (`Hello`, `Offer`, `Accept`, `Confirm`), and N shows the reference's digits.
+        - The five attack scenarios, and the sealed phase (whose plaintexts are the reference's synthetic state and history), stay with `hp-identity`'s test.
+      - **The stand-in's point 4 as a pure function**, `engine/linking.rs` `frame_route`, with a test: before an account, route, net, flow and unreadable frames are dropped and only `CHANNEL_DEVLINK` reaches the drivers; with an account, the behaviour is unchanged.
+    - **Left:** enable L1 when 6b's rule A and the helper's set-up hold land.
   - **Driver design** (as built in chunk 2b):
     - From the stand-in's review: `Snapshot::take` runs off the engine thread. Messages N gets live during the copy get positions after the copied ones, and positions are rewritten once, at the end. The driver passes `Some(&Finish)` to the import of the commit whose `Commit::last` is set.
     - Two state machines, `ELink` and `NLink`, each `fn on_*(…, now, rng) -> Vec<DlOut>`, where `DlOut` is `Send { link, msg_type, body }` (framed with `hp_wire::devlink::split`/`DevlinkReassembly`), `Event(…)` or `Publish { manifest, prekeys }`.
