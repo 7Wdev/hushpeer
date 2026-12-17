@@ -92,8 +92,15 @@ fn run(seed: u64, n: usize) -> Vec<String> {
     for (i, d) in ds.iter_mut().enumerate() {
         let mut mk = |d: &mut SyncDevice, k: u8, key: &[u8], v: Val, now: &mut u64| {
             *now += 1_000;
-            if let Val::Undoes(b) = v {
-                made.unblocks.push((key.to_vec(), b));
+            if k == sync_kind::UNBLOCK {
+                // the user's unblock: one Unblock for each Block that stands here
+                for op in d.unblock(key, *now).unwrap() {
+                    if let Val::Undoes(b) = op.val {
+                        made.unblocks.push((key.to_vec(), b));
+                    }
+                    ops.push((i, op));
+                }
+                return;
             }
             let op = d.make(k, key, v, *now).unwrap();
             if k == sync_kind::BLOCK {
@@ -109,8 +116,7 @@ fn run(seed: u64, n: usize) -> Vec<String> {
                     continue;
                 }
                 if d.blocked(&acc) {
-                    let b = d.lww[&(sync_kind::BLOCK, acc.to_vec())].id;
-                    mk(d, sync_kind::UNBLOCK, &acc, Val::Undoes(b), &mut now);
+                    mk(d, sync_kind::UNBLOCK, &acc, Val::Opaque(Vec::new()), &mut now);
                 } else {
                     mk(d, sync_kind::BLOCK, &acc, Val::Opaque(vec![i as u8]), &mut now);
                 }

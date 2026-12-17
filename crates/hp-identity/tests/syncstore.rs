@@ -18,7 +18,7 @@ use hp_platform::{InMemoryVault, NoAuth};
 use hp_store::sql::{params, OptionalExtension};
 use hp_store::Store;
 use hp_wire::devrecord::UserText;
-use hp_wire::sync::{sync_kind, OpId, SyncBody, SyncOp};
+use hp_wire::sync::{block_key, sync_kind, OpId, SyncBody, SyncOp};
 
 const DAY: u64 = 86_400_000;
 const B: [u8; 32] = [0xB; 32];
@@ -181,7 +181,7 @@ fn a_rebuilt_unblock_names_the_stored_block_not_a_newer_one() {
     p.n_store.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET counter = excluded.counter", [u1.counter as i64]).unwrap();
     let (b2, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, block(X), T0 + 30).unwrap();
     assert!(b2 > u1);
-    let op = syncstore::rebuild(p.n_store.conn(), sync_kind::BLOCK, &X).unwrap().unwrap();
+    let op = syncstore::rebuild(p.n_store.conn(), sync_kind::BLOCK, &block_key(&X, &b2)).unwrap().unwrap();
     let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut RepairMemory::default(), on.device, &op.encode().unwrap(), None, T0 + 40).unwrap();
     assert!(a.send.is_empty());
     assert!(blocked(&p.e.store, &X), "N's newer block stands on E");
@@ -295,12 +295,111 @@ fn an_account_without_a_hash_key_gets_one_from_its_root_seed() {
 }
 
 #[test]
-fn an_unblock_made_here_names_the_stored_block() {
+fn an_unblock_made_here_names_every_block_that_stands() {
     let mut p = linked("ss-unblock-body", 980);
-    let oe = own_e(&p);
-    assert!(syncstore::unblock_body(p.e.store.conn(), &X).unwrap().is_none(), "no stored Block, no Unblock");
+    let (oe, on) = (own_e(&p), own_n(&p));
+    assert!(syncstore::unblock_bodies(p.e.store.conn(), &X).unwrap().is_empty(), "no stored Block, no Unblock");
     let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(X), T0 + 10).unwrap();
-    assert!(matches!(syncstore::unblock_body(p.e.store.conn(), &X).unwrap(), Some(SyncBody::Unblock { undoes, account_id }) if undoes == b1 && account_id == X));
+    // N blocks X too, and E hears of it
+    p.n_store.conn().execute("UPDATE sync_clock SET counter = ?1", [b1.counter as i64]).unwrap();
+    let (b2, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, block(X), T0 + 20).unwrap();
+    let op = syncstore::rebuild(p.n_store.conn(), sync_kind::BLOCK, &block_key(&X, &b2)).unwrap().unwrap();
+    syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut RepairMemory::default(), on.device, &op.encode().unwrap(), None, T0 + 30).unwrap();
+    let names: Vec<OpId> = syncstore::unblock_bodies(p.e.store.conn(), &X)
+        .unwrap()
+        .into_iter()
+        .map(|b| match b {
+            SyncBody::Unblock { undoes, account_id } if account_id == X => undoes,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(names, vec![b1, b2], "one for each standing Block, oldest first");
+    // the user's unblock: both Unblocks, in the same transaction as the blocklist change
+    syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &X, T0 + 40).unwrap();
+    assert!(!blocked(&p.e.store, &X));
+    let w = syncstore::waiting(p.e.store.conn(), &on.device).unwrap();
+    let un: Vec<OpId> = w.iter().filter_map(|x| x.op.as_ref()).filter_map(|o| match o.body { SyncBody::Unblock { undoes, .. } => Some(undoes), _ => None }).collect();
+    assert_eq!(un, vec![b1, b2]);
+    assert!(syncstore::unblock_bodies(p.e.store.conn(), &X).unwrap().is_empty());
+}
+
+/// The blocklist row shows the newest standing `Block`'s values (orch's ruling, rule 5), and a
+/// `Block` this device had not seen blocks again after an unblock, with the effect that tells the
+/// node (rule 7).
+#[test]
+fn a_block_not_seen_before_an_unblock_blocks_again() {
+    let mut p = linked("ss-reblock", 985);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let mut mem = RepairMemory::default();
+    let (b1, a) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 2 }, T0 + 10).unwrap();
+    let _ = (b1, a);
+    syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &X, T0 + 20).unwrap();
+    assert!(!blocked(&p.e.store, &X));
+    // N, which saw neither, blocks X
+    let (b2, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 3 }, T0 + 15).unwrap();
+    let op = syncstore::rebuild(p.n_store.conn(), sync_kind::BLOCK, &block_key(&X, &b2)).unwrap().unwrap();
+    let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, on.device, &op.encode().unwrap(), None, T0 + 30).unwrap();
+    assert_eq!(a.effects, vec![syncstore::Effect::Blocked(X)]);
+    let row: (i64, u8) = p.e.store.conn().query_row("SELECT blocked_ms, source FROM blocklist WHERE account_id = ?1", [&X[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(row, ((T0 + 2) as i64, 3), "the standing Block's own values");
+    // the same Block again changes nothing and tells nothing
+    let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, on.device, &op.encode().unwrap(), None, T0 + 31).unwrap();
+    assert!(a.effects.is_empty());
+    // a rebuilt Block keeps its own values
+    assert!(matches!(syncstore::rebuild(p.e.store.conn(), sync_kind::BLOCK, &block_key(&X, &b2)).unwrap().unwrap().body, SyncBody::Block { blocked_ms, source: 3, .. } if blocked_ms == T0 + 2));
+}
+
+/// An `Unblock` row shrinks only once its 90 days are over and every own other device has shown an
+/// equal kind 6 digest (Q-S19), and takes its `Block` with it; a `Block` re-sent after that gets its
+/// `Unblock` back under the stored id, once per round (Q-S18).
+#[test]
+fn an_unblock_shrinks_once_every_own_device_holds_it() {
+    let mut p = linked("ss-marks", 987);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(X), T0 + 10).unwrap();
+    syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &X, T0 + 20).unwrap();
+    let marks = |st: &Store| -> i64 { st.conn().query_row("SELECT count(*) FROM sync_mark", [], |r| r.get(0)).unwrap() };
+    assert_eq!(marks(&p.e.store), 1, "N is marked");
+    assert_eq!(syncstore::shrink(&mut p.e.store, &p.hk, T0 + 91 * DAY).unwrap(), 0, "the 90 days are over, the mark is not");
+    // N gets both ops and marks E in turn; their digests cross
+    let (mut me, mut mn) = (RepairMemory::default(), RepairMemory::default());
+    for w in syncstore::waiting(p.e.store.conn(), &on.device).unwrap() {
+        syncstore::receive(&mut p.n_store, &p.hk, &on, &mut mn, oe.device, &w.op.unwrap().encode().unwrap(), None, T0 + 30).unwrap();
+    }
+    assert!(!blocked(&p.n_store, &X));
+    assert_eq!(marks(&p.n_store), 1, "E is marked on N");
+    assert!(me.start_digest(on.device, T0 + 91 * DAY));
+    let d = syncstore::digest_op(&p.e.store, &p.hk, &oe).unwrap().unwrap();
+    exchange(&mut p, vec![(true, d.encode().unwrap().to_vec())], &mut me, &mut mn, T0 + 91 * DAY);
+    assert_eq!(marks(&p.n_store), 0, "N saw E's equal kind 6 digest");
+    let dn = syncstore::digest_op(&p.n_store, &p.hk, &on).unwrap().unwrap();
+    exchange(&mut p, vec![(false, dn.encode().unwrap().to_vec())], &mut me, &mut mn, T0 + 91 * DAY);
+    assert_eq!(marks(&p.e.store), 0);
+    let before = syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap();
+    assert_eq!(syncstore::shrink(&mut p.e.store, &p.hk, T0 + 91 * DAY).unwrap(), 2, "the Unblock and its Block");
+    assert_eq!(syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap(), before, "shrinking changes no digest");
+    let gone: i64 = p.e.store.conn().query_row("SELECT count(*) FROM sync_gone WHERE kind IN (5, 6)", [], |r| r.get(0)).unwrap();
+    assert_eq!(gone, 2);
+    // the old Block, re-sent: dropped, and its Unblock goes back once per round
+    let old = SyncOp { id: b1, body: block(X) };
+    let mut mem = RepairMemory::default();
+    let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, on.device, &old.encode().unwrap(), None, T0 + 92 * DAY).unwrap();
+    assert!(!blocked(&p.e.store, &X));
+    assert_eq!(a.send.len(), 1);
+    assert!(matches!(a.send[0].body, SyncBody::Unblock { undoes, account_id } if undoes == b1 && account_id == X));
+    let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, on.device, &old.encode().unwrap(), None, T0 + 92 * DAY).unwrap();
+    assert!(a.send.is_empty(), "once per round");
+    assert_eq!(syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap(), before);
+}
+
+/// An account made before the sync hash key was kept can still block (orch's ruling, rule 6).
+#[test]
+fn a_block_needs_no_hash_key() {
+    let mut p = linked("ss-block-nohk", 989);
+    syncstore::block_with_op(&mut p.e.store, None, &p.e.account, &X, 1, T0 + 10).unwrap();
+    assert!(blocked(&p.e.store, &X));
+    syncstore::unblock_with_op(&mut p.e.store, None, &p.e.account, &X, T0 + 20).unwrap();
+    assert!(!blocked(&p.e.store, &X));
 }
 
 /// §7.3 row 18: a kind 6 row's `undoes`, and a kind 2 row's 48-byte key, go with the link transfer, so N's stored `Unblock`
@@ -313,7 +412,7 @@ fn the_link_transfer_carries_an_unblocks_undoes() {
         st.conn()
             .execute(
                 "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 3, ?2, ?3)",
-                params![&X[..], &[0x77u8; 16][..], &named],
+                params![&block_key(&X, &undoes)[..], &[0x77u8; 16][..], &named],
             )
             .unwrap();
         // a ContactPrekey row, keyed by account_id ‖ device_id (48 B, Q-M5a-31)
@@ -322,9 +421,30 @@ fn the_link_transfer_carries_an_unblocks_undoes() {
     let prekey = |st: &Store| -> Option<i64> { st.conn().query_row("SELECT counter FROM sync_lww WHERE kind = 2 AND length(key) = 48", [], |r| r.get(0)).optional().unwrap() };
     assert_eq!(prekey(&p.n_store), Some(4), "a 48-byte key goes with the link transfer");
     let row = |st: &Store| -> Option<(i64, Vec<u8>, Option<Vec<u8>>)> {
-        st.conn().query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = 6 AND key = ?1", [&X[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().unwrap()
+        st.conn().query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = 6 AND key = ?1", [&block_key(&X, &undoes)[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().unwrap()
     };
     assert_eq!(row(&p.n_store), row(&p.e.store));
     assert_eq!(row(&p.n_store).unwrap().2, Some(named));
-    assert!(matches!(syncstore::rebuild(p.n_store.conn(), sync_kind::UNBLOCK, &X).unwrap().unwrap().body, SyncBody::Unblock { undoes: u, .. } if u == undoes));
+    assert!(matches!(syncstore::rebuild(p.n_store.conn(), sync_kind::UNBLOCK, &block_key(&X, &undoes)).unwrap().unwrap().body, SyncBody::Unblock { undoes: u, .. } if u == undoes));
+    // N must hear that E holds it before it shrinks, and E that N does (Q-S19)
+    let marked = |st: &Store, d: &[u8; 16]| -> bool {
+        st.conn().query_row("SELECT 1 FROM sync_mark WHERE to_device = ?1 AND key = ?2", params![&d[..], &block_key(&X, &undoes)[..]], |_| Ok(())).optional().unwrap().is_some()
+    };
+    assert!(marked(&p.n_store, &p.e.account.device.device_id));
+    assert!(marked(&p.e.store, &p.n.device.device_id));
+}
+
+/// A `Block` row's `blocked_ms` and `source` are not in its record (§7.3 row 18): N takes those of
+/// the account's blocklist row, which shows the newest standing `Block`'s.
+#[test]
+fn the_link_transfer_gives_a_block_its_blocklist_values() {
+    let b = OpId { counter: 2, device_id: [0x77; 16] };
+    let p = linked_with("ss-transfer-block", 955, |st| {
+        st.conn()
+            .execute("INSERT INTO sync_lww (kind, key, counter, device_id, blocked_ms, source) VALUES (5, ?1, 2, ?2, ?3, 3)", params![&block_key(&X, &b)[..], &[0x77u8; 16][..], (T0 + 7) as i64])
+            .unwrap();
+        st.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 3)", params![&X[..], (T0 + 7) as i64]).unwrap();
+    });
+    assert!(blocked(&p.n_store, &X));
+    assert!(matches!(syncstore::rebuild(p.n_store.conn(), sync_kind::BLOCK, &block_key(&X, &b)).unwrap().unwrap().body, SyncBody::Block { blocked_ms, source: 3, account_id } if blocked_ms == T0 + 7 && account_id == X));
 }

@@ -10,7 +10,7 @@ use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::params;
 use hp_store::{seal_value, Store};
 use hp_wire::devrecord::{ContactRow, InviteRow, MailboxDuty, MailboxOwn, OwnAks, Provisional, Setting, StateItem, SyncLww, UserText};
-use hp_wire::sync::OpId;
+use hp_wire::sync::{split_block_key, sync_kind, OpId};
 use hp_wire::{InviteKind, Manifest, OwnAddressKeySet, PrekeyRecord, SecretKey32};
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
@@ -381,6 +381,18 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
         }
     }
 
+    let blocks: HashMap<[u8; 32], (u64, u8)> = items
+        .iter()
+        .filter_map(|i| match i {
+            StateItem::Block { account_id, blocked_ms, source } => Some((*account_id, (*blocked_ms, *source))),
+            _ => None,
+        })
+        .collect();
+    // the own other devices, each marked for the Unblock rows that come (M5a §4.3, Q-S19)
+    let others: Vec<[u8; hp_wire::consts::DEVICE_ID_LEN]> = crate::account::load_manifest(store, &me)?
+        .map(|(m, _)| m.devices.iter().map(|d| d.device_id).filter(|d| *d != account.device.device_id).collect())
+        .unwrap_or_default();
+
     // sealing, all of it before the transaction
     let mut sql: Vec<(String, Vec<hp_store::sql::Value>)> = Vec::new();
     use hp_store::sql::Value as V;
@@ -577,17 +589,31 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
                 ));
             }
             StateItem::SyncClock(c) => sql.push(("INSERT INTO sync_clock (id, counter) VALUES (1, ?1)".to_string(), vec![i(*c as i64)])),
-            StateItem::SyncLww(l) => sql.push((
-                "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms, undoes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)".to_string(),
-                vec![
-                    i(i64::from(l.kind)),
-                    b(&l.key),
-                    i(l.counter as i64),
-                    b(&l.device_id),
-                    on(l.tombstone_until_ms),
-                    l.undoes.map_or(V::Null, |u| V::Blob([&u.counter.to_be_bytes()[..], &u.device_id[..]].concat())),
-                ],
-            )),
+            StateItem::SyncLww(l) => {
+                // a Block row's blocked_ms and source are not in the record (§7.3 row 18): it takes
+                // those of its account's blocklist row, which shows the newest standing Block's,
+                // or 0 and 1 for a Block undone already (M5a §4.3)
+                let (ms, source) = match split_block_key(&l.key).filter(|_| l.kind == sync_kind::BLOCK) {
+                    Some((acc, _)) => {
+                        let (ms, source) = blocks.get(&acc).copied().unwrap_or((0, 1));
+                        (i(ms as i64), i(i64::from(source)))
+                    }
+                    None => (V::Null, V::Null),
+                };
+                sql.push((
+                    "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms, undoes, blocked_ms, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)".to_string(),
+                    vec![
+                        i(i64::from(l.kind)),
+                        b(&l.key),
+                        i(l.counter as i64),
+                        b(&l.device_id),
+                        on(l.tombstone_until_ms),
+                        l.undoes.map_or(V::Null, |u| V::Blob([&u.counter.to_be_bytes()[..], &u.device_id[..]].concat())),
+                        ms,
+                        source,
+                    ],
+                ));
+            }
             StateItem::SyncTombstone { account_id, until_ms } => sql.push((
                 "INSERT INTO sync_tombstone_contact (account_id, until_ms) VALUES (?1, ?2)".to_string(),
                 vec![b(account_id), i(*until_ms as i64)],
@@ -603,6 +629,9 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
     txn(store, |tx, _| {
         for (q, args) in &sql {
             tx.execute(q, hp_store::sql::params_from_iter(args.iter()))?;
+        }
+        for d in &others {
+            crate::syncstore::mark_linked(tx, d)?;
         }
         Ok(())
     })?;

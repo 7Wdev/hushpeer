@@ -5416,9 +5416,14 @@ mod repair_tests {
         syncstore::digest(s, &hk, own).unwrap()
     }
 
+    /// The row at `key`; for a `Block` or `Unblock`, the newest row of the account `key`.
     fn lww(s: &Store, kind: u8, key: &[u8]) -> Option<(OpId, Option<Vec<u8>>)> {
         s.conn()
-            .query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = ?1 AND key = ?2", params![kind, key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)))
+            .query_row(
+                "SELECT counter, device_id, undoes FROM sync_lww WHERE kind = ?1 AND (key = ?2 OR (kind IN (5, 6) AND substr(key, 1, 32) = ?2)) ORDER BY counter DESC, device_id DESC LIMIT 1",
+                params![kind, key],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)),
+            )
             .optional()
             .unwrap()
             .map(|(c, d, u)| (OpId { counter: c as u64, device_id: d.try_into().unwrap() }, u))
@@ -5473,7 +5478,7 @@ mod repair_tests {
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
         re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 1 }, T0 + 1);
         let (b1, _) = lww(&o.store_e, sync_kind::BLOCK, &X).unwrap();
-        let body = syncstore::unblock_body(o.store_e.conn(), &X).unwrap().unwrap();
+        let body = syncstore::unblock_bodies(o.store_e.conn(), &X).unwrap().pop().unwrap();
         re.made(&mut o.store_e, &o.e, body, T0 + 2);
         let (u1, undoes) = lww(&o.store_e, sync_kind::UNBLOCK, &X).unwrap();
         assert_eq!(undoes.as_deref(), Some(&[&b1.counter.to_be_bytes()[..], &b1.device_id[..]].concat()[..]));
@@ -5988,12 +5993,13 @@ mod block_op_tests {
         n
     }
 
+    // a Block or Unblock row is keyed by its account and the Block's id (M5a §4.3)
     fn lww(s: &Store, kind: u8) -> bool {
-        s.conn().query_row("SELECT 1 FROM sync_lww WHERE kind = ?1 AND key = ?2", params![kind, &X[..]], |_| Ok(())).optional().unwrap().is_some()
+        s.conn().query_row("SELECT 1 FROM sync_lww WHERE kind = ?1 AND substr(key, 1, 32) = ?2", params![kind, &X[..]], |_| Ok(())).optional().unwrap().is_some()
     }
 
     fn pending(s: &Store, to: &[u8; 16], kind: u8) -> bool {
-        s.conn().query_row("SELECT 1 FROM sync_pending WHERE to_device = ?1 AND kind = ?2 AND key = ?3", params![&to[..], kind, &X[..]], |_| Ok(())).optional().unwrap().is_some()
+        s.conn().query_row("SELECT 1 FROM sync_pending WHERE to_device = ?1 AND kind = ?2 AND substr(key, 1, 32) = ?3", params![&to[..], kind, &X[..]], |_| Ok(())).optional().unwrap().is_some()
     }
 
     fn set_clock(s: &Store, c: u64) {

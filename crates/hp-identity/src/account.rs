@@ -220,6 +220,8 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     // so do the sync ops still waiting for it (M5a §4.4; Stand-in's review of 6b, point 4), also
     // only the own account's
     tx.execute("DELETE FROM sync_pending WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
+    // and its marks on the Unblock rows, which no longer wait for it (M5a §4.3, Q-S19)
+    tx.execute("DELETE FROM sync_mark WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     Ok(())
 }
 
@@ -251,6 +253,15 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
                         drop_unlisted_waiting(tx, &m.account_id, old.version, &m.devices)?;
                     }
                     prune_contact_sets(tx, sealer, &m.account_id)?;
+                } else if let Some((old, _)) = &stored {
+                    // an own device linked since: it must show it holds every Unblock row here
+                    // before one shrinks (M5a §4.3, Q-S19)
+                    let me: Option<Vec<u8>> = tx.query_row("SELECT device_id FROM device_self WHERE id = 1", [], |r| r.get(0)).optional()?;
+                    for d in m.devices.iter().filter(|d| !old.devices.iter().any(|o| o.device_id == d.device_id)) {
+                        if me.as_deref() != Some(&d.device_id[..]) {
+                            crate::syncstore::mark_linked(tx, &d.device_id)?;
+                        }
+                    }
                 }
                 Ok(())
             })?;

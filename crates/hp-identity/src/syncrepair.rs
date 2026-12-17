@@ -87,9 +87,13 @@ pub fn aks_entry(hk: &SyncHashKey, own_account: &[u8; ACCOUNT_ID_LEN], manifest_
     entry(hk.key_hash(kind, own_account), ListStamp::Aks { manifest_version, aks_version }, maker, kind)
 }
 
-/// The entry of one `sync_gone` row: a shrunk deletion, as it was before it shrank.
+/// The kinds a `sync_gone` row may hold: the deletions `ContactRemoved` and `InviteRevoked`, and a
+/// `Block` with its `Unblock`, or a lone `Unblock` (§4.3; orch, 7808670964).
+pub const GONE_KINDS: [u8; 4] = [sync_kind::CONTACT_REMOVED, sync_kind::BLOCK, sync_kind::UNBLOCK, sync_kind::INVITE_REVOKED];
+
+/// The entry of one `sync_gone` row: a shrunk row, as it was before it shrank.
 pub fn gone_entry(kind: u8, key_hash: [u8; SYNC_KEY_HASH_LEN], id: OpId) -> Result<ListEntry> {
-    if kind != sync_kind::CONTACT_REMOVED && kind != sync_kind::INVITE_REVOKED {
+    if !GONE_KINDS.contains(&kind) {
         return Err(IdentityError::InvalidInput("sync gone kind"));
     }
     entry(key_hash, ListStamp::Counter(id.counter), id.device_id, kind)

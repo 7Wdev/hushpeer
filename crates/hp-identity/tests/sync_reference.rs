@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use hp_crypto::{sha3_256, SecretBytes};
 use hp_identity::syncrepair::{aks_entry, build_lists, compare, kind_digest, kind_entries, lww_entry, SyncHashKey};
 use hp_identity::syncsm::{Item, Op, SyncDevice, Val};
-use hp_wire::sync::{ListEntry, ListStamp, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
+use hp_wire::sync::{block_key, ListEntry, ListStamp, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
 
 const T0: u64 = 1_766_000_000_000;
 const HOUR: u64 = 3_600_000;
@@ -102,6 +102,10 @@ fn root_seed() -> [u8; 32] {
 
 fn acct() -> [u8; 32] {
     arr(&pat(2, 32))
+}
+
+fn acc_x() -> [u8; 32] {
+    arr(&x())
 }
 
 fn x() -> Vec<u8> {
@@ -253,8 +257,12 @@ fn compare_matches_the_reference_table() {
     assert_eq!((c.resend.len() as u64, u64::from(c.more), u64::from(c.they_hold_newer)), (r.int("resend_count"), r.int("more"), r.int("peer_newer")));
 }
 
+/// Part 6 of the reference, flipped by orch's ruling on the Block keys (rule 8): blocks 5 and 7,
+/// op 9 undoing 7 and op 10 undoing 5. The reference (written before the ruling) keeps X blocked
+/// in all 24 orders; now each `Block` has an `Unblock` naming it, so X is unblocked in all 24. The
+/// ops are rebuilt with the new keys (`block_key`), since the reference's are the old 32-byte ones.
 #[test]
-fn block_state_in_all_24_orders_matches_the_reference() {
+fn block_state_in_all_24_orders_flips_from_the_reference() {
     let recs = load();
     let p = section(&recs, "part", "block_orders", None);
     let ops: Vec<Op> = p
@@ -263,7 +271,13 @@ fn block_state_in_all_24_orders_matches_the_reference() {
         .map(|r| {
             let kind = r.int("op_kind") as u8;
             let val = if kind == 6 { Val::Undoes(OpId { counter: r.int("names_counter"), device_id: arr(&r.hex("names_device")) }) } else { Val::Opaque(b"block".to_vec()) };
-            Op { kind, key: r.hex("op_key"), id: OpId { counter: r.int("op_counter"), device_id: arr(&r.hex("op_device")) }, val }
+            let id = OpId { counter: r.int("op_counter"), device_id: arr(&r.hex("op_device")) };
+            assert_eq!(r.hex("op_key"), x(), "the reference's old key");
+            let key = match &val {
+                Val::Undoes(b) => block_key(&acc_x(), b),
+                _ => block_key(&acc_x(), &id),
+            };
+            Op { kind, key: key.to_vec(), id, val }
         })
         .collect();
     assert_eq!(ops.len(), 4);
@@ -275,7 +289,8 @@ fn block_state_in_all_24_orders_matches_the_reference() {
             let op = &ops[c.to_digit(10).unwrap() as usize];
             assert!(b.recv(op.id.device_id, &Item::Op(op.clone()), T0).unwrap().is_empty());
         }
-        assert_eq!(u64::from(b.blocked(&x())), r.int("x_blocked"), "{}", r.text("arrival"));
+        assert_eq!(r.int("x_blocked"), 1, "the reference's old result");
+        assert!(!b.blocked(&x()), "{}", r.text("arrival"));
     }
 }
 
@@ -322,7 +337,7 @@ impl Net {
         let x = self.at(dev(by));
         let op = x.make(kind, key, val, now).unwrap();
         for p in x.pending.values_mut() {
-            p.remove(&(kind, key.to_vec()));
+            p.remove(&(kind, op.key.clone()));
         }
         for n in deliver.chars() {
             self.queue.push_back((dev(by), dev(n), Item::Op(op.clone())));
@@ -379,8 +394,10 @@ impl Net {
         self.devs.iter().find(|x| x.device_id == dev(d)).unwrap().lww.get(&(kind, key.to_vec())).map(|r| r.val.clone())
     }
 
-    fn lww_id(&self, d: char, kind: u8, key: &[u8]) -> OpId {
-        self.devs.iter().find(|x| x.device_id == dev(d)).unwrap().lww[&(kind, key.to_vec())].id
+    /// The newest `Block` of X stored on `d`.
+    fn block_id(&self, d: char) -> OpId {
+        let x = self.devs.iter().find(|x| x.device_id == dev(d)).unwrap();
+        x.lww.iter().filter(|((k, key), _)| *k == 5 && key.starts_with(&acc_x())).map(|(_, r)| r.id).max().unwrap()
     }
 }
 
@@ -411,7 +428,7 @@ fn sc_lost_update(_order: u64) -> (Net, &'static str) {
 fn sc_unblock_after_revoke(order: u64) -> (Net, &'static str) {
     let mut n = Net::new(devices("ABD", "ABD"));
     n.op('D', 5, &x(), s("block (D)"), "A", "B");
-    let blk = n.lww_id('A', 5, &x());
+    let blk = n.block_id('A');
     n.op('A', 6, &x(), Val::Undoes(blk), "", "BD");
     for d in ['A', 'B'] {
         let x = n.at(dev(d));
@@ -420,7 +437,7 @@ fn sc_unblock_after_revoke(order: u64) -> (Net, &'static str) {
     }
     n.link('A', 'B', order);
     assert!(!n.at(dev('B')).blocked(&x()) && !n.at(dev('A')).blocked(&x()));
-    n.queue.push_back((dev('D'), dev('B'), Item::Op(Op { kind: 5, key: x(), id: id(99, 'D'), val: s("late block (D)") })));
+    n.queue.push_back((dev('D'), dev('B'), Item::Op(Op { kind: 5, key: block_key(&acc_x(), &id(99, 'D')).to_vec(), id: id(99, 'D'), val: s("late block (D)") })));
     n.run();
     assert!(!n.at(dev('B')).blocked(&x()));
     (n, "AB")
@@ -431,7 +448,7 @@ fn sc_block_newer_than_unblock(order: u64) -> (Net, &'static str) {
     let lose5 = if order == 0 { "B" } else { "" };
     let first = if lose5.is_empty() { "CB" } else { "C" };
     n.op('A', 5, &x(), s("block (A)"), first, lose5);
-    let b5 = n.lww_id('A', 5, &x());
+    let b5 = n.block_id('A');
     n.op('A', 6, &x(), Val::Undoes(b5), first, lose5);
     n.op('C', 5, &x(), s("block (C)"), if lose5.is_empty() { "A" } else { "AB" }, if lose5.is_empty() { "B" } else { "" });
     n.link('A', 'B', 0);
@@ -551,6 +568,22 @@ fn name(d: &Dev) -> String {
     ["A", "B", "C", "D"].iter().find(|n| dev(n.chars().next().unwrap()) == *d).map_or_else(|| d.iter().take(4).map(|b| format!("{b:02x}")).collect(), |n| n.to_string())
 }
 
+/// A scenario with `Block` or `Unblock` ops: its messages and digests changed with orch's ruling on
+/// the Block keys (the keys are 56 bytes now, so their key hashes, digests and logged keys
+/// differ from the reference's, written before it). Until the reference follows, it runs on its
+/// own asserts, and both orders must end alike.
+fn check_scenario_without_reference(scenario: &str, build: fn(u64) -> (Net, &'static str)) {
+    let finals: Vec<Vec<SyncDigest>> = [0u64, 1]
+        .into_iter()
+        .map(|order| {
+            let (net, parties) = build(order);
+            assert!(net.converged(parties), "{scenario} order {order}: converged");
+            parties.chars().map(|p| net.digests(p)).collect()
+        })
+        .collect();
+    assert_eq!(finals[0], finals[1], "{scenario}: both orders end alike");
+}
+
 fn check_scenario(recs: &[Rec], scenario: &str, build: fn(u64) -> (Net, &'static str)) {
     let mut finals = Vec::new();
     for order in [0u64, 1] {
@@ -596,8 +629,8 @@ fn check_scenario(recs: &[Rec], scenario: &str, build: fn(u64) -> (Net, &'static
 fn scenarios_match_the_reference_message_for_message() {
     let recs = load();
     check_scenario(&recs, "lost_update", sc_lost_update);
-    check_scenario(&recs, "unblock_after_revoke", sc_unblock_after_revoke);
-    check_scenario(&recs, "block_newer_than_unblock", sc_block_newer_than_unblock);
+    check_scenario_without_reference("unblock_after_revoke", sc_unblock_after_revoke);
+    check_scenario_without_reference("block_newer_than_unblock", sc_block_newer_than_unblock);
     check_scenario(&recs, "aks_tie", sc_aks_tie);
     check_scenario(&recs, "orphan_update", sc_orphan_update);
     check_scenario(&recs, "aks_tie_one_side", sc_aks_tie_one_side);
@@ -618,7 +651,7 @@ fn a_rebuilt_unblock_names_what_the_user_undid() {
         for order in [0u64, 1] {
             let mut n = Net::new(devices("ABC", "ABC"));
             n.op('A', 5, &x(), s("block (A)"), "BC", "");
-            let b5 = n.lww_id('A', 5, &x());
+            let b5 = n.block_id('A');
             // op 6 waits for C (sync_pending), or is lost on its way (repair)
             let now = n.now;
             let u = n.at(dev('A')).make(6, &x(), Val::Undoes(b5), now).unwrap();
