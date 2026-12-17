@@ -162,6 +162,17 @@ impl Engine {
                 let outs = self.linking.e.confirm(*digits, *copy_history, &live.store, &live.account, &mut *self.plat.vault, &mut *self.plat.auth, now);
                 self.dl_outs(outs, now);
             }
+            #[cfg(feature = "sim")]
+            Command::DropDevlinkLink => {
+                let mut ids = self.linking.e.links();
+                ids.extend(self.linking.n.as_ref().and_then(NLink::link));
+                if let Some(m) = self.links.as_ref() {
+                    for id in &ids {
+                        m.close(*id);
+                    }
+                }
+                trace(format_args!("devlink: {} link(s) closed on purpose", ids.len()));
+            }
             Command::CancelLink => {
                 let mut outs = self.linking.e.cancel();
                 if let Some(n) = self.linking.n.as_mut() {

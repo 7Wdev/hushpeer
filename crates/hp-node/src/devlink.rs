@@ -404,6 +404,11 @@ impl ELink {
         Self { txn_records, ..Self::new() }
     }
 
+    /// The links its sessions run on (tests: a drop on purpose).
+    pub fn links(&self) -> Vec<LinkId> {
+        self.pre.iter().map(|p| p.link).chain(self.copies.iter().filter_map(|c| c.link)).collect()
+    }
+
     /// A link session is between its first `Hello` and the commit point.
     pub fn busy(&self) -> bool {
         self.pre.is_some()
@@ -1173,6 +1178,11 @@ impl NLink {
             out.push(DlOut::Dial(*a));
         }
         (n, out)
+    }
+
+    /// The link to E, while one is up (tests: a drop on purpose).
+    pub fn link(&self) -> Option<LinkId> {
+        self.link
     }
 
     /// Whether the link is still under way (the engine refuses `CreateAccount`,

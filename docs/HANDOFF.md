@@ -604,6 +604,32 @@ The mobile renderer passes the surface configuration required by the locked vers
   - **The upkeep on `main` (stand-in, 2026-12-16): gate on `2300e82`.** Windows (`hp-*` crates built from scratch, `HP_CRASH_STRIDE=10`, `hp-netsim` single-threaded): clippy clean on 17 crates; release 571 passed, 0 failed, 17 ignored; debug `hp-wire`/`hp-crypto`/`hp-identity` 290 passed, 0 failed, 1 ignored; the burst tests 3 of 3 and the crash test passed. Linux (Cloud helper): release 571 passed, 0 failed. Migration 8 changed in place (`rotation_unsent`), so a store made with an earlier M5a build must be made again.
   - **Next, before 6a (z1, found by the stand-in; issue #1, comment 7785337892; Cloud helper):** an edit to empty text, or a link preview with an invalid URL, stores a body that does not decode, and then the account does not open at the next start. Fix: refuse such an object when it is sent, tell the user, and let `store::load` pass over one bad row.
   - **Open (from reading, comment 7785596909; proposed for 6b, waits for orch):** a joiner's messages sent before it has the inviter's address key set stay bound to the invite tag (`outbox.tag0`), so they never arrive once the inviter stops listening on that tag.
+- **Step 8, the device link in the simulator (orch's implementor, 2026-12-17; uncommitted, gate running):**
+  - **Results (this PC; contact Bob on Wi-Fi, E and N on the access named; wide-area paths):**
+    - **Link time**, from both confirmations to N's `LinkDone`, no history, 3 runs each:
+
+      | Access | Desktop CPU p50 / max | Budget phone p50 / max |
+      |---|---|---|
+      | Wi-Fi | 0.29 / 0.30 s | 1.19 / 1.19 s |
+      | `lte` | 0.30 / 0.30 s | 1.23 / 1.25 s |
+      | `lte-weak` | 0.30 / 0.30 s | 1.23 / 1.52 s |
+
+      The access barely matters, as expected: the link runs on the LAN. The budget phone's CPU costs about 0.9 s.
+    - **History**, 10 000 messages of 2 KB in 20 conversations (20.2 MB of bodies): desktop 6.56 s (3.1 MB/s, 1 525 messages/s); budget phone 27.08 s (0.7 MB/s, 369 messages/s).
+      - **Both miss D2's ≥ 5 MB/s target in the simulator.** The pure drivers alone reach 5.6 MB/s on this PC (`measure_history_txn_records`), so the engine adds the rest. Not tuned; reported.
+    - **L2:** E exported 10 008 rows (10 000 plus the identity exchange's 8), and N holds every one identically; copied in 3.41 s. The 60 identity objects E sends at its commit point (manifest and prekey records to the 20 contacts) come after the snapshot, by design.
+    - **Resume after a drop** (the link cut right after N is linked): desktop 6.36 s, budget phone 49.01 s; each message once (10 008 rows).
+
+  - `hp-netsim/tests/devlink.rs` (new; `hp-netsim/src` untouched), ignored-by-default tables:
+    - `link_time_table`: from both confirmations to N's `LinkDone`, Wi-Fi, `lte` and `lte-weak` access × desktop or budget-phone CPU;
+    - `history_throughput_table`: MB/s and messages/s for `DL_MSGS` × `DL_BODY` in 20 conversations;
+    - `l2_the_new_device_holds_the_same_history`: 20 conversations, 10 000 messages, row for row;
+    - `resume_after_a_drop_table`: the link cut right after N is linked, resumed to the end, each message once;
+    - L1, ignored until rule A and the set-up hold are in.
+  - **Orch's reading (2026-12-17):** the device link is LAN-only, so it runs on loopback outside hp-netsim's World. CPU profiles (the budget phone, `SimCpu 4, 6.4, 10.1, 32`) shape the link and the copy; network profiles (access on E's and N's hosts, wide-area paths) shape the contact path and L1. E's history is filled between two starts (the same seeded vault reopens the store).
+  - **The knob:** `Command::DropDevlinkLink`, only with `hp-node`'s `sim` feature, closes the device link's link; the `sim` guard in `hp-cli/tests/cli.rs` covers it as is. Accessors `ELink::links()` and `NLink::link()`.
+  - **The left_out follow-up for 6e** is also uncommitted, handed to orch: `contents_v2` counts unbackable contacts in `left_out`, with a test.
+
 - **Step 6e, the backup in the mailboxes (orch's implementor, started 2026-12-17; the pure part first, in this clone on `orch/m5a-6c` at 9d88fe3; gated from scratch, uncommitted, handed to orch):**
   - **Already on `main` before this:** `post_action` (full, retag, wait, the 28-day repost); `V2Restore` (the choice by `(seq, seq_device)`, the `made_week` discard); `fit_v2`; `piece_tags`; `seal_v2`/`open_v2`; `BackupPiece::split`/`join` in `hp-wire`.
   - **Built (`hp-identity/src/backup.rs`, test `hp-identity/tests/backup_post.rs`, 3 tests):**

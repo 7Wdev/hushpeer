@@ -233,6 +233,11 @@ pub enum Command {
     ConfirmLink { digits: u32, copy_history: bool },
     /// M5a §2.6 (either side): stop a link before its commit point.
     CancelLink,
+    /// Tests only (`sim`, the simulator's step 8 tests): closes the link the device link runs on,
+    /// as a drop would, so a resume can be measured. Never in a production build (the `sim`
+    /// guard in `hp-cli`'s tests).
+    #[cfg(feature = "sim")]
+    DropDevlinkLink,
     Shutdown,
 }
 
