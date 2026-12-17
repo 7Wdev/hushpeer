@@ -1,0 +1,469 @@
+//! One own device's sync state and its part in the lost-op repair (M5a §4.2 to §4.4), as a pure
+//! state machine over in-memory tables: the model the node's SQL follows, and the one the tests
+//! replay against the Python reference (`reference/vectors/m5a-sync.kat`) and fuzz.
+//!
+//! The tables mirror the store: `lww` is `sync_lww` (with `undoes` for kind 6 as [`Val::Undoes`]),
+//! `gone` is `sync_gone`, `pending` is `sync_pending`, `clock` is `sync_clock`. The repair's memory
+//! is [`RepairMemory`]. An op's body is not modelled beyond what the rules read: an opaque value,
+//! the id an `Unblock` names, or an own address key set's version pair and 318 B public encoding.
+//! Driving it (links, time, the triggers) is the caller's; every call returns what to send, as
+//! `(peer, item)`, in order.
+//!
+//! What the node adds on top: building and applying the real bodies, the 7-day mailbox path for
+//! lists (here lists go only over a live link), and sending the digest only once the peer's
+//! `sync_pending` rows are gone or an hour after the link came up (here `link_up` sends the
+//! waiting ops first, so they are gone).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use hp_crypto::{hash, SecretBytes};
+use hp_wire::consts::{DEVICE_ID_LEN, SYNC_KEY_HASH_LEN, SYNC_TOMBSTONE};
+use hp_wire::sync::{sync_kind, ListEntry, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
+use subtle::{Choice, ConstantTimeEq, ConstantTimeLess};
+
+use crate::error::{IdentityError, Result};
+use crate::sync::{aks_order, op_sender_ok, sender_ok, AksOrder, BlockState, SyncClock};
+use crate::syncrepair::{
+    aks_entry, build_digest, build_lists, compare, gone_entry, guarded_by, kind_digest, kind_entries, lww_entry, needs, owner_key, removal_deletes,
+    repair_op_id, ListGate, RepairMemory, SyncHashKey,
+};
+
+type Dev = [u8; DEVICE_ID_LEN];
+
+/// What an op carries, as far as the rules read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Val {
+    /// Any body the rules do not read (a removal sent back against `sync_gone` carries none).
+    Opaque(Vec<u8>),
+    /// An `Unblock`: the id of the `Block` it undoes (`sync_lww.undoes`).
+    Undoes(OpId),
+    /// An `AksUpdate`: the set's `(manifest_version, aks_version)` and its 318 B public encoding.
+    Aks { manifest_version: u64, aks_version: u64, set: Vec<u8> },
+}
+
+/// An op of kinds 1 to 20: kind, key, id and value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Op {
+    pub kind: u8,
+    pub key: Vec<u8>,
+    pub id: OpId,
+    pub val: Val,
+}
+
+/// What goes between own devices: an op of kinds 1 to 20, or the bytes of a `SyncDigest` or
+/// `SyncList` `SyncOp`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    Op(Op),
+    Bytes(Vec<u8>),
+}
+
+/// A `sync_lww` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub id: OpId,
+    pub val: Val,
+    /// `tombstone_until_ms`, kinds 4 and 11 only.
+    pub until: Option<u64>,
+}
+
+/// One own device.
+pub struct SyncDevice {
+    pub device_id: Dev,
+    pub account_id: [u8; 32],
+    hk: SyncHashKey,
+    pub clock: SyncClock,
+    /// The current own manifest's devices, and its `revoked` list.
+    pub manifest: BTreeSet<Dev>,
+    pub revoked: BTreeSet<Dev>,
+    pub lww: BTreeMap<(u8, Vec<u8>), Row>,
+    /// `sync_gone`: `(kind, key_hash, id)`.
+    pub gone: BTreeSet<(u8, [u8; SYNC_KEY_HASH_LEN], OpId)>,
+    pub pending: BTreeMap<Dev, BTreeSet<(u8, Vec<u8>)>>,
+    /// Peers a link is up to, with the time it came up.
+    pub links: BTreeMap<Dev, u64>,
+    pub mem: RepairMemory,
+    /// What happened, for a failing test's message.
+    pub events: Vec<(u64, String)>,
+}
+
+fn tombstone_ms() -> u64 {
+    SYNC_TOMBSTONE.as_millis() as u64
+}
+
+/// `a < b` as big-endian numbers, without a branch on their bytes.
+fn ct_less(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut less = Choice::from(0);
+    let mut equal = Choice::from(1);
+    for (x, y) in a.iter().zip(b.iter()) {
+        less |= equal & x.ct_lt(y);
+        equal &= x.ct_eq(y);
+    }
+    less.into()
+}
+
+impl SyncDevice {
+    pub fn new(device_id: Dev, account_id: [u8; 32], root_seed: [u8; 32], manifest: &[Dev], revoked: &[Dev]) -> Self {
+        Self {
+            device_id,
+            account_id,
+            hk: SyncHashKey::derive(&SecretBytes::from_array(root_seed)),
+            clock: SyncClock::default(),
+            manifest: manifest.iter().copied().collect(),
+            revoked: revoked.iter().copied().collect(),
+            lww: BTreeMap::new(),
+            gone: BTreeSet::new(),
+            pending: BTreeMap::new(),
+            links: BTreeMap::new(),
+            mem: RepairMemory::default(),
+            events: Vec::new(),
+        }
+    }
+
+    fn ev(&mut self, now: u64, what: impl Into<String>) {
+        self.events.push((now, what.into()));
+    }
+
+    fn manifest_list(&self) -> Vec<Dev> {
+        self.manifest.iter().copied().collect()
+    }
+
+    // ---------------------------------------------------------------------------- making ops
+
+    /// Makes an op here: a new id, applied locally, and a `sync_pending` row for each own other
+    /// device of the current manifest (a newer op for the same key keeps the one row).
+    pub fn make(&mut self, kind: u8, key: &[u8], val: Val, now: u64) -> Result<Op> {
+        let id = self.clock.next(self.device_id)?;
+        let op = Op { kind, key: key.to_vec(), id, val };
+        let out = self.apply(None, &op, now);
+        debug_assert!(out.is_empty());
+        for d in self.manifest.clone() {
+            if d != self.device_id {
+                self.pending.entry(d).or_default().insert((kind, key.to_vec()));
+            }
+        }
+        Ok(op)
+    }
+
+    // --------------------------------------------------------------------------- applying ops
+
+    /// The newest removal guarding `(kind, key)`: its id, and the `sync_gone` row if that is it.
+    fn removal_id(&self, kind: u8, key: &[u8]) -> (Option<OpId>, Option<(u8, OpId)>) {
+        let (Some(rk), Some(ok)) = (guarded_by(kind), owner_key(kind, key)) else { return (None, None) };
+        let mut best = self.lww.get(&(rk, ok.to_vec())).map(|r| r.id);
+        let mut hit = None;
+        let kh = self.hk.key_hash(rk, ok);
+        for &(gk, gh, gid) in &self.gone {
+            if gk == rk && gh == kh && best.is_none_or(|b| gid > b) {
+                best = Some(gid);
+                hit = Some((gk, gid));
+            }
+        }
+        (best, hit)
+    }
+
+    /// Applies an op that arrived over a session with `session` (`None`: made here). Returns what
+    /// to send at once (a removal sent back against `sync_gone`).
+    fn apply(&mut self, session: Option<Dev>, op: &Op, now: u64) -> Vec<(Dev, Item)> {
+        let mut out = Vec::new();
+        let kind = op.kind;
+        if let Some(s) = session {
+            let man = self.manifest_list();
+            let rev: Vec<Dev> = self.revoked.iter().copied().collect();
+            if !op_sender_ok(&op.id, &s, &man, &rev) {
+                self.ev(now, format!("op kind {kind} dropped: sender"));
+                return out;
+            }
+            if self.clock.observe(op.id.counter).is_err() {
+                self.ev(now, format!("op kind {kind} dropped: counter"));
+                return out;
+            }
+        }
+        // a removal guards its key; one held only as sync_gone is sent back (Q-S2, Q-S3, Q-S8)
+        if let (Some(rid), hit) = self.removal_id(kind, &op.key) {
+            if rid > op.id {
+                self.ev(now, format!("op kind {kind} dropped: removed by a newer op"));
+                if let (Some((rk, gid)), Some(s), Some(ok)) = (hit, session, owner_key(kind, &op.key)) {
+                    if self.mem.send_back_once(s, rk, ok) {
+                        out.push((s, Item::Op(Op { kind: rk, key: ok.to_vec(), id: gid, val: Val::Opaque(Vec::new()) })));
+                        self.ev(now, format!("sync_gone hit: removal (kind {rk}) sent back under its stored id"));
+                    }
+                }
+                return out;
+            }
+        }
+        // what an op needs: no row if it is missing
+        if let (Some(head), Some(ok)) = (needs(kind), owner_key(kind, &op.key)) {
+            if !self.lww.contains_key(&(head, ok.to_vec())) {
+                self.ev(now, format!("op kind {kind} dropped: no contact or invite (no row)"));
+                return out;
+            }
+        }
+        if kind == sync_kind::AKS_UPDATE {
+            self.apply_aks(op, now);
+            return out;
+        }
+        if self.lww.get(&(kind, op.key.clone())).is_some_and(|r| r.id >= op.id) {
+            return out;
+        }
+        let cov = crate::syncrepair::covered(kind);
+        let until = (!cov.is_empty()).then(|| now.saturating_add(tombstone_ms()));
+        self.lww.insert((kind, op.key.clone()), Row { id: op.id, val: op.val.clone(), until });
+        if let Some(ok) = owner_key(kind, &op.key).filter(|_| !cov.is_empty()) {
+            let ok = ok.to_vec();
+            let keys: Vec<(u8, Vec<u8>, OpId)> =
+                self.lww.iter().filter(|((k, key), _)| cov.contains(k) && owner_key(*k, key) == Some(&ok[..])).map(|((k, key), r)| (*k, key.clone(), r.id)).collect();
+            let rows: Vec<(u8, &[u8], OpId)> = keys.iter().map(|(k, key, id)| (*k, &key[..], *id)).collect();
+            let del = removal_deletes(kind, op.id, &rows);
+            for i in del {
+                if let Some((k, key, _)) = keys.get(i) {
+                    self.lww.remove(&(*k, key.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Kind 7: the set that wins by §4.3 (makers in the manifest, the version pair, then the lower
+    /// BLAKE3 of the public encoding); the counter is not used.
+    fn apply_aks(&mut self, op: &Op, now: u64) {
+        let Val::Aks { manifest_version, aks_version, set } = &op.val else { return };
+        if op.key != self.account_id {
+            return;
+        }
+        let key = (sync_kind::AKS_UPDATE, op.key.clone());
+        if let Some(cur) = self.lww.get(&key) {
+            let Val::Aks { manifest_version: cm, aks_version: ca, set: cs } = &cur.val else { return };
+            let wins = match aks_order(((*cm, *ca), cur.id.device_id), ((*manifest_version, *aks_version), op.id.device_id), &self.manifest_list()) {
+                AksOrder::Wins => true,
+                AksOrder::Loses => false,
+                AksOrder::Tie => cur.id.device_id != op.id.device_id && ct_less(&hash(set), &hash(cs)),
+            };
+            if !wins {
+                return;
+            }
+            self.ev(now, format!("own address key set replaced: ({manifest_version}, {aks_version})"));
+        }
+        self.lww.insert(key, Row { id: op.id, val: op.val.clone(), until: None });
+    }
+
+    /// Whether `account` is blocked here (§4.3, block state).
+    pub fn blocked(&self, account: &[u8]) -> bool {
+        let b = self.lww.get(&(sync_kind::BLOCK, account.to_vec())).map(|r| r.id);
+        let u = self.lww.get(&(sync_kind::UNBLOCK, account.to_vec())).and_then(|r| match r.val {
+            Val::Undoes(n) => Some((r.id, n)),
+            _ => None,
+        });
+        BlockState { block: b, unblock: u }.blocked()
+    }
+
+    // ------------------------------------------------------------------------------ shrinking
+
+    /// The clock moves on: removals older than `SYNC_TOMBSTONE` shrink to `sync_gone`, and the
+    /// digests due at the end of the hour go to the peers a link is up to.
+    pub fn tick(&mut self, now: u64) -> Result<Vec<(Dev, Item)>> {
+        let old: Vec<(u8, Vec<u8>, OpId)> = self.lww.iter().filter(|(_, r)| r.until.is_some_and(|u| now >= u)).map(|((k, key), r)| (*k, key.clone(), r.id)).collect();
+        for (k, key, id) in old {
+            self.gone.insert((k, self.hk.key_hash(k, &key), id));
+            self.lww.remove(&(k, key));
+            self.ev(now, format!("kind {k} row older than SYNC_TOMBSTONE shrunk to sync_gone"));
+        }
+        let links = self.links.clone();
+        let mut out = Vec::new();
+        for peer in self.mem.take_due(now, |p| links.contains_key(p)) {
+            out.extend(self.try_digest(peer, now)?);
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------- entries and digests
+
+    /// One kind's entries in order, each with its key (`None` for a `sync_gone` row).
+    pub fn entries(&self, kind: u8) -> Result<(Vec<ListEntry>, BTreeMap<Vec<u8>, Option<Vec<u8>>>)> {
+        let mut src: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        let mut list = Vec::new();
+        for ((k, key), r) in self.lww.range((kind, Vec::new())..) {
+            if *k != kind {
+                break;
+            }
+            let e = if kind == sync_kind::AKS_UPDATE {
+                let Val::Aks { manifest_version, aks_version, .. } = r.val else { return Err(IdentityError::Corrupt("kind 7 row")) };
+                aks_entry(&self.hk, &self.account_id, manifest_version, aks_version, r.id.device_id)?
+            } else {
+                lww_entry(&self.hk, kind, key, r.id)?
+            };
+            src.insert(e.to_bytes(), Some(key.clone()));
+            list.push(e);
+        }
+        for &(k, kh, id) in &self.gone {
+            if k == kind {
+                let e = gone_entry(k, kh, id)?;
+                src.entry(e.to_bytes()).or_insert(None);
+                list.push(e);
+            }
+        }
+        Ok((kind_entries(kind, list)?, src))
+    }
+
+    pub fn digests(&self) -> Result<SyncDigest> {
+        build_digest(|k| Ok(self.entries(k)?.0))
+    }
+
+    // -------------------------------------------------------------------------------- sending
+
+    fn rebuild(&self, kind: u8, key: &[u8]) -> Option<Item> {
+        self.lww.get(&(kind, key.to_vec())).map(|r| Item::Op(Op { kind, key: key.to_vec(), id: r.id, val: r.val.clone() }))
+    }
+
+    fn header_op(&self, body: SyncBody) -> Result<Option<Item>> {
+        let Some(id) = repair_op_id(&self.clock, self.device_id) else { return Ok(None) };
+        Ok(Some(Item::Bytes(SyncOp { id, body }.encode()?.to_vec())))
+    }
+
+    /// A link to `peer` comes up: the waiting ops leave, in ascending kind order then by key (a
+    /// row whose key has no `sync_lww` row any more is dropped without a send), then the digest.
+    pub fn link_up(&mut self, peer: Dev, now: u64) -> Result<Vec<(Dev, Item)>> {
+        self.links.insert(peer, now);
+        let mut out = Vec::new();
+        for (kind, key) in self.pending.remove(&peer).unwrap_or_default() {
+            if let Some(it) = self.rebuild(kind, &key) {
+                out.push((peer, it));
+            }
+        }
+        out.extend(self.try_digest(peer, now)?);
+        Ok(out)
+    }
+
+    pub fn link_down(&mut self, peer: &Dev) {
+        self.links.remove(peer);
+    }
+
+    /// The daily trigger, offline past `BUNDLE_MAX_LIFETIME` or a restore: the stops clear (Q-S4),
+    /// and a digest goes to every peer a link is up to, within the pace.
+    pub fn trigger(&mut self, now: u64) -> Result<Vec<(Dev, Item)>> {
+        self.mem.clear_stops();
+        let mut out = Vec::new();
+        for peer in self.links.keys().copied().collect::<Vec<_>>() {
+            out.extend(self.try_digest(peer, now)?);
+        }
+        Ok(out)
+    }
+
+    fn try_digest(&mut self, peer: Dev, now: u64) -> Result<Vec<(Dev, Item)>> {
+        if self.clock.counter() == 0 {
+            return Ok(Vec::new());
+        }
+        if !self.mem.start_digest(peer, now) {
+            self.ev(now, "digest suppressed; one goes at the end of the hour");
+            return Ok(Vec::new());
+        }
+        let d = self.digests()?;
+        Ok(self.header_op(SyncBody::SyncDigest(d))?.map(|it| (peer, it)).into_iter().collect())
+    }
+
+    /// Q-S11: a side that sees kind 7 differ re-sends its own set once in that round.
+    fn resend_aks(&mut self, peer: Dev, now: u64) -> Vec<(Dev, Item)> {
+        let key = self.account_id.to_vec();
+        if !self.lww.contains_key(&(sync_kind::AKS_UPDATE, key.clone())) || !self.mem.aks_once(peer) {
+            return Vec::new();
+        }
+        self.ev(now, "kind 7 differs: own set re-sent once this round");
+        self.rebuild(sync_kind::AKS_UPDATE, &key).map(|it| (peer, it)).into_iter().collect()
+    }
+
+    fn send_list(&mut self, peer: Dev, kind: u8, own: [u8; 16], theirs: [u8; 16], now: u64) -> Result<Vec<(Dev, Item)>> {
+        if !self.links.contains_key(&peer) {
+            return Ok(Vec::new());
+        }
+        match self.mem.take_list(peer, kind, own, theirs, now) {
+            ListGate::Send => {}
+            ListGate::Paced => {
+                self.ev(now, format!("list kind {kind} not sent: one went within the hour"));
+                return Ok(Vec::new());
+            }
+            ListGate::Stopped => {
+                self.ev(now, format!("list kind {kind} not sent: the last exchange changed nothing"));
+                return Ok(Vec::new());
+            }
+        }
+        let mut out = Vec::new();
+        for l in build_lists(kind, self.entries(kind)?.0)? {
+            if let Some(it) = self.header_op(SyncBody::SyncList(l))? {
+                out.push((peer, it));
+            }
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------------------ receiving
+
+    /// Something arrived from `peer`, over a session with that own device.
+    pub fn recv(&mut self, peer: Dev, item: &Item, now: u64) -> Result<Vec<(Dev, Item)>> {
+        let bytes = match item {
+            Item::Op(op) => return Ok(self.apply(Some(peer), op, now)),
+            Item::Bytes(b) => b,
+        };
+        let Ok(op) = SyncOp::decode(bytes) else {
+            self.ev(now, "message dropped: parse");
+            return Ok(Vec::new());
+        };
+        if !sender_ok(&op.id, &peer, &self.manifest_list()) {
+            self.ev(now, "header dropped: session device or header device");
+            return Ok(Vec::new());
+        }
+        if self.clock.observe(op.id.counter).is_err() {
+            self.ev(now, "header dropped: counter");
+            return Ok(Vec::new());
+        }
+        match op.body {
+            SyncBody::SyncDigest(theirs) => {
+                self.mem.digest_received(peer);
+                let own = self.digests()?;
+                let mut out = Vec::new();
+                for ((k, a), b) in DIGEST_KINDS.iter().zip(own.digests.iter()).zip(theirs.digests.iter()) {
+                    if a != b {
+                        if *k == sync_kind::AKS_UPDATE {
+                            out.extend(self.resend_aks(peer, now));
+                        }
+                        out.extend(self.send_list(peer, *k, *a, *b, now)?);
+                    }
+                }
+                Ok(out)
+            }
+            SyncBody::SyncList(l) => match self.mem.add_page(peer, l) {
+                None => Ok(Vec::new()),
+                Some(Err(e)) => {
+                    self.ev(now, format!("list dropped: {e:?}"));
+                    Ok(Vec::new())
+                }
+                Some(Ok((kind, theirs))) => self.compare_list(peer, kind, &theirs, now),
+            },
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn compare_list(&mut self, peer: Dev, kind: u8, theirs: &[ListEntry], now: u64) -> Result<Vec<(Dev, Item)>> {
+        let (own, src) = self.entries(kind)?;
+        let c = compare(kind, &own, theirs, &self.manifest_list());
+        let mut out = Vec::new();
+        for e in &c.resend {
+            match src.get(&e.to_bytes()) {
+                Some(Some(_)) if kind == sync_kind::AKS_UPDATE => out.extend(self.resend_aks(peer, now)),
+                Some(Some(key)) => {
+                    if let Some(it) = self.rebuild(kind, key) {
+                        out.push((peer, it));
+                    }
+                }
+                _ => self.ev(now, format!("kind {kind}: a sync_gone entry cannot be rebuilt, skipped")),
+            }
+        }
+        if c.more {
+            self.mem.cut(peer, now);
+            self.ev(now, format!("kind {kind}: re-sends cut; a digest goes at the end of the hour"));
+        }
+        if c.they_hold_newer {
+            out.extend(self.send_list(peer, kind, kind_digest(kind, &own), kind_digest(kind, theirs), now)?);
+        }
+        Ok(out)
+    }
+}

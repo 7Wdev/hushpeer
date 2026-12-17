@@ -37,6 +37,7 @@ pub mod reintro;
 pub mod safety;
 pub mod sync;
 pub mod syncrepair;
+pub mod syncsm;
 pub mod transfer;
 
 pub use account::{Account, IdentityEvent, OpenedSetup, RequestOutcome, SetupKeys, SetupOpener};
