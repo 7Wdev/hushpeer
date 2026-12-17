@@ -43,7 +43,10 @@ fn msgs(ev: &[Event]) -> Vec<([u8; 32], [u8; 8], Vec<u8>)> {
     ev.iter().filter_map(|e| if let Event::Msg { conv, id, content, .. } = e { Some((*conv, *id, content.clone())) } else { None }).collect()
 }
 
-fn offers(ev: &[Event]) -> Vec<([u8; 16], [u8; 32], u8, Vec<[u8; 8]>)> {
+/// (device, conversation, content type, ids) of an `Event::Offer`.
+type Offer = ([u8; 16], [u8; 32], u8, Vec<[u8; 8]>);
+
+fn offers(ev: &[Event]) -> Vec<Offer> {
     ev.iter().filter_map(|e| if let Event::Offer { device, conv, ctype, ids } = e { Some((*device, *conv, *ctype, ids.clone())) } else { None }).collect()
 }
 

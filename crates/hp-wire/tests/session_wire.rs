@@ -196,7 +196,7 @@ fn have_ids_vector_and_limits() {
     golden("content_have_ids", &b);
     assert_eq!(ContentObject::decode(&b).unwrap(), c);
     assert_eq!(Content::parse(&c).unwrap(), Content::HaveIds(ids.clone()));
-    let full: Vec<[u8; 8]> = (0..40).map(|i| pat(i)).collect();
+    let full: Vec<[u8; 8]> = (0..40).map(pat).collect();
     let c40 = ContentObject { ctype: ctype::HAVE_IDS, sent_ms: 1, parents: vec![], payload: [&[40u8][..], &full.concat()].concat() };
     assert_eq!(Content::parse(&c40).unwrap(), Content::HaveIds(full.clone()));
     let mut bad: Vec<Vec<u8>> = vec![vec![], vec![0], vec![1], [&[1u8][..], &[7; 9][..]].concat(), [&[2u8][..], &[7; 8][..]].concat()];
