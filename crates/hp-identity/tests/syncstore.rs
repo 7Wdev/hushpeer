@@ -806,7 +806,8 @@ fn every_op_dropped_after_the_counter_check_moves_the_clock() {
     bad_aks.beacon_seed = hp_wire::SecretKey32::from_bytes([0x33; 32]);
     let cases: Vec<(&str, SyncBody)> = vec![
         ("an AksUpdate whose beacon_pub is not its beacon_seed's", SyncBody::AksUpdate(bad_aks)),
-        ("a kind whose body is not built", SyncBody::ConversationSetting { conv_id: [1; 16], peer: B, disappearing_s: 60 }),
+        // kind 14 was this case until opkinds built it; kind 19 is still not built
+        ("a kind whose body is not built", SyncBody::BackupPosted { week: 3, posted_ms: T0 }),
         ("an op naming the own account", SyncBody::ContactRemoved { account_id: on.account }),
         ("an op whose contact is missing", SyncBody::ContactUpdate { account_id: X, nickname: UserText(b"x".to_vec()), verified: false }),
         ("an op a newer removal guards", SyncBody::ContactUpdate { account_id: y, nickname: UserText(b"y".to_vec()), verified: false }),
