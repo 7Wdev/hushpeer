@@ -214,6 +214,17 @@ m.recv(bytes([0xE6]) * 16, ("bytes", W.encode_op(21, 7, bytes([0xE6]) * 16, W.en
 m.tick(W.SYNC_TOMBSTONE_MS)
 check("a lone Unblock with no mark left and its 90 days over moves to sync_gone",
       not m.lww and {x[0] for x in m.gone} == {6})
+# Q-S20 as changed: a Block arriving for a gone lone Unblock becomes a gone kind 5 row
+check("before: the lone Unblock left no kind 5 gone row", {x[0] for x in m.gone} == {6})
+m.recv(B, ("op", 5, bk(Y, 3, B), 3, B, "block"), 4)
+check("a Block for a gone Unblock is stored as a gone kind 5 row, not as a live row",
+      not m.lww and sorted(x[0] for x in m.gone) == [5, 6] and not m.blocked(Y))
+held = Device("H", B, acct, root, [A, B])
+held.gone = {(5, W.key_hash(held.shk, 5, bk(Y, 3, B)), 3, B), (6, W.key_hash(held.shk, 6, bk(Y, 3, B)), 4, B)}
+check("its kind 5 digest then equals a device's that held the pair", m.digests()[5] == held.digests()[5])
+n_before = len(m.gone)
+m.recv(B, ("op", 5, bk(Y, 3, B), 3, B, "block"), 5)
+check("a second copy adds nothing", len(m.gone) == n_before)
 # a link (orch, 2026-12-17): E adds no mark for N on its kind 6 rows; N marks every other device but E
 N0 = bytes([0xE7]) * 16
 e = Device("E", A, acct, root, [A, B])

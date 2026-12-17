@@ -376,8 +376,10 @@ When a kind 5 op is dropped because its pair is in `sync_gone`, the holder sends
   - The pair shrinks only after both B and C have matched A's kind 6 digest.
   - Checked: under the old shrink, both orders fail their first assertion.
 
-### Q-S20. A lone Unblock (ruled by orch, 2026-12-17: as the reference does)
-A lone Unblock moves only its kind 6 row (its key is the named Block's key). It leaves no kind 5 gone row. A later copy of that Block is still dropped, by the kind 6 gone row.
+### Q-S20. A lone Unblock, and a Block that arrives after it is gone (ruled by orch, 2026-12-17; changed the same day)
+- A lone Unblock moves only its kind 6 row (its key is the named Block's key). It leaves no kind 5 gone row.
+- **Changed (the Cloud helper's choice, now the rule):** a Block that arrives for a gone Unblock is stored as a gone kind 5 row instead of being only dropped. Its kind 5 digest then agrees with a device that held the pair. The Unblock is still sent back (Q-S18), and a second copy adds nothing.
+- **Measured:** no vector changes and no fuzz count moves. The kind 5 residue in `long` (5 runs, plus 1 together with kind 4) is a Block that never reached one device before every pair shrank. Nothing re-sends a Block after its pair is gone, so the new rule only applies when a late copy arrives (an old mailbox copy, or a device back after a long time).
 
 ### Q-S21. "Since that Unblock was made" (replaced)
 Orch first ruled that the reference's time compare was the rule: count from when the row was stored here, with each match strictly later. The stand-in's marks (Q-S19) replaced it the same day, because a fast clock could make a stored match look newer than a later Unblock. No time is compared now.

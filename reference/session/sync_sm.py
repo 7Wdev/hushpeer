@@ -146,6 +146,11 @@ class Device:
             g6 = None if local else self._gone_row(K_UNBLOCK, key)   # a fresh op's new id is never gone
             if not local and (g6 is not None or self._gone_row(kind, key) is not None):
                 self.ev(now, f"op kind {kind} dropped: its pair is in sync_gone")
+                if kind == K_BLOCK and g6 is not None and self._gone_row(K_BLOCK, key) is None:
+                    # Q-S20 as changed (the Cloud helper's choice, orch 2026-12-17): stored as a gone
+                    # kind 5 row, so the kind 5 digests agree with devices that held the pair
+                    self.gone.add((K_BLOCK, W.key_hash(self.shk, K_BLOCK, key), counter, dev))
+                    self.ev(now, "Block for a gone Unblock stored as a gone kind 5 row")
                 if kind == K_BLOCK and g6 is not None and session_dev is not None:
                     backs = self._round(session_dev)["backs"]
                     if (K_UNBLOCK, key) in backs:
