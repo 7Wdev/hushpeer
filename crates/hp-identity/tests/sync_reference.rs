@@ -257,12 +257,10 @@ fn compare_matches_the_reference_table() {
     assert_eq!((c.resend.len() as u64, u64::from(c.more), u64::from(c.they_hold_newer)), (r.int("resend_count"), r.int("more"), r.int("peer_newer")));
 }
 
-/// Part 6 of the reference, flipped by orch's ruling on the Block keys (rule 8): blocks 5 and 7,
-/// op 9 undoing 7 and op 10 undoing 5. The reference (written before the ruling) keeps X blocked
-/// in all 24 orders; now each `Block` has an `Unblock` naming it, so X is unblocked in all 24. The
-/// ops are rebuilt with the new keys (`block_key`), since the reference's are the old 32-byte ones.
+/// Part 6 of the reference (§4.3; Q-S17): blocks 5 and 7, op 9 undoing 7 and op 10 undoing 5.
+/// Each `Block` has an `Unblock` naming it, so X is unblocked in all 24 orders.
 #[test]
-fn block_state_in_all_24_orders_flips_from_the_reference() {
+fn block_state_in_all_24_orders_matches_the_reference() {
     let recs = load();
     let p = section(&recs, "part", "block_orders", None);
     let ops: Vec<Op> = p
@@ -272,12 +270,12 @@ fn block_state_in_all_24_orders_flips_from_the_reference() {
             let kind = r.int("op_kind") as u8;
             let val = if kind == 6 { Val::Undoes(OpId { counter: r.int("names_counter"), device_id: arr(&r.hex("names_device")) }) } else { Val::Opaque(b"block".to_vec()) };
             let id = OpId { counter: r.int("op_counter"), device_id: arr(&r.hex("op_device")) };
-            assert_eq!(r.hex("op_key"), x(), "the reference's old key");
             let key = match &val {
                 Val::Undoes(b) => block_key(&acc_x(), b),
                 _ => block_key(&acc_x(), &id),
             };
-            Op { kind, key: key.to_vec(), id, val }
+            assert_eq!(r.hex("op_key"), key, "the Block's key, or the key of the Block it names");
+            Op { kind, key: r.hex("op_key"), id, val }
         })
         .collect();
     assert_eq!(ops.len(), 4);
@@ -289,7 +287,7 @@ fn block_state_in_all_24_orders_flips_from_the_reference() {
             let op = &ops[c.to_digit(10).unwrap() as usize];
             assert!(b.recv(op.id.device_id, &Item::Op(op.clone()), T0).unwrap().is_empty());
         }
-        assert_eq!(r.int("x_blocked"), 1, "the reference's old result");
+        assert_eq!(u64::from(b.blocked(&x())), r.int("x_blocked"), "{}", r.text("arrival"));
         assert!(!b.blocked(&x()), "{}", r.text("arrival"));
     }
 }
@@ -431,9 +429,7 @@ fn sc_unblock_after_revoke(order: u64) -> (Net, &'static str) {
     let blk = n.block_id('A');
     n.op('A', 6, &x(), Val::Undoes(blk), "", "BD");
     for d in ['A', 'B'] {
-        let x = n.at(dev(d));
-        x.manifest.remove(&dev('D'));
-        x.revoked.insert(dev('D'));
+        n.at(dev(d)).revoke_device(&dev('D'));
     }
     n.link('A', 'B', order);
     assert!(!n.at(dev('B')).blocked(&x()) && !n.at(dev('A')).blocked(&x()));
@@ -564,24 +560,106 @@ fn sc_paging_and_cut(order: u64) -> (Net, &'static str) {
     (n, "AB")
 }
 
-fn name(d: &Dev) -> String {
-    ["A", "B", "C", "D"].iter().find(|n| dev(n.chars().next().unwrap()) == *d).map_or_else(|| d.iter().take(4).map(|b| format!("{b:02x}")).collect(), |n| n.to_string())
+/// §4.4, an `Unblock` row stores the id it names, on the `sync_pending` path: A blocks X and
+/// unblocks it; before the `Unblock` leaves for C, B blocks X again. The pending `Unblock` is
+/// rebuilt naming A's `Block`, never B's, so X stays blocked on C. Order 0: C has B's `Block` before
+/// A's link to C; order 1: B's `Block` is lost to C, and A's round re-sends it.
+fn sc_pending_unblock_target(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    n.op('A', 1, &x(), s("contact X"), "BC", "");
+    let blk_a = n.op('A', 5, &x(), s("block (A)"), "BC", "").id;
+    let now = n.now;
+    let unb = n.at(dev('A')).make(6, &x(), Val::Undoes(blk_a), now).unwrap();
+    n.at(dev('A')).pending.get_mut(&dev('B')).unwrap().remove(&(6, unb.key.clone()));
+    n.queue.push_back((dev('A'), dev('B'), Item::Op(unb.clone())));
+    n.run();
+    let (to_c, lose_c) = if order == 0 { ("AC", "") } else { ("A", "C") };
+    n.op('B', 5, &x(), s("block (B)"), to_c, lose_c);
+    assert!(n.at(dev('A')).pending[&dev('C')].contains(&(6, unb.key.clone())));
+    assert_eq!(n.at(dev('A')).block_state(&x()).live().map(|b| b.device_id).collect::<Vec<_>>(), vec![dev('B')]);
+    n.link('A', 'C', 0);
+    let sent: Vec<Op> = n.log.iter().filter_map(|(_, f, t, l)| match l {
+        Logged::Item(Item::Op(op)) if *f == dev('A') && *t == dev('C') => Some(op.clone()),
+        _ => None,
+    }).collect();
+    assert_eq!(sent.iter().filter(|op| op.kind == 6).last().map(|op| op.val.clone()), Some(Val::Undoes(blk_a)), "the rebuilt Unblock names the stored target");
+    if order == 1 {
+        assert!(sent.iter().any(|op| op.kind == 5 && op.id.device_id == dev('B')), "A re-sends B's Block to C in the same round");
+    }
+    for d in ['A', 'B', 'C'] {
+        assert!(n.at(dev(d)).blocked(&x()), "{d}");
+    }
+    for (p, q) in [('A', 'B'), ('A', 'C'), ('B', 'C')] {
+        n.unlink(p, q);
+    }
+    n.advance(HOUR);
+    n.link('A', 'B', 0);
+    n.link('A', 'C', 0);
+    n.link('B', 'C', 0);
+    (n, "ABC")
 }
 
-/// A scenario with `Block` or `Unblock` ops: its messages and digests changed with orch's ruling on
-/// the Block keys (the keys are 56 bytes now, so their key hashes, digests and logged keys
-/// differ from the reference's, written before it). Until the reference follows, it runs on its
-/// own asserts, and both orders must end alike.
-fn check_scenario_without_reference(scenario: &str, build: fn(u64) -> (Net, &'static str)) {
-    let finals: Vec<Vec<SyncDigest>> = [0u64, 1]
-        .into_iter()
-        .map(|order| {
-            let (net, parties) = build(order);
-            assert!(net.converged(parties), "{scenario} order {order}: converged");
-            parties.chars().map(|p| net.digests(p)).collect()
-        })
-        .collect();
-    assert_eq!(finals[0], finals[1], "{scenario}: both orders end alike");
+/// Q-S17: B blocks Y and unblocks it, naming its own `Block`; A blocks Y with a smaller id. A's
+/// `Block` is named by no `Unblock`, so Y ends blocked everywhere. Order 0: C has B's pair first,
+/// and A's `Block` comes by repair; order 1: C has A's `Block` first, and B's pair by repair.
+fn sc_older_block_survives(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    let (c_first, c_late) = if order == 0 { ("C", "") } else { ("", "C") };
+    let blk_a = n.op('A', 5, &y(), s("block (A)"), c_late, &format!("B{c_first}")).id;
+    let blk_b = n.op('B', 5, &y(), s("block (B)"), c_first, &format!("A{c_late}")).id;
+    assert!(blk_a < blk_b, "A's Block has the smaller (counter, device_id)");
+    n.op('B', 6, &y(), Val::Undoes(blk_b), c_first, &format!("A{c_late}"));
+    assert_eq!(n.at(dev('C')).blocked(&y()), order == 1);
+    assert!(!n.at(dev('B')).blocked(&y()));
+    n.link('A', 'B', 0);
+    n.link('A', 'C', 0);
+    n.link('B', 'C', 0);
+    for d in ['A', 'B', 'C'] {
+        let x = n.at(dev(d));
+        assert!(x.blocked(&y()), "{d}");
+        assert_eq!(x.block_state(&y()).live().copied().collect::<Vec<_>>(), vec![blk_a], "{d}");
+    }
+    (n, "ABC")
+}
+
+/// Q-S19: A blocks X (B and C get it) and unblocks it; the `Unblock` is lost to both, and storing
+/// it marked it for B and for C. 91 days later the pair is past `SYNC_TOMBSTONE` but marked, so it
+/// stays whole; repair re-sends the `Unblock`, and X is unblocked everywhere. A digest from each
+/// whose kind 6 equals A's clears that peer's mark; with none left, A's pair moves to `sync_gone`.
+/// Order 0: A meets B first; order 1: C first.
+fn sc_unblock_waits_for_match(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    let blk = n.op('A', 5, &x(), s("block (A)"), "BC", "").id;
+    let unb = n.op('A', 6, &x(), Val::Undoes(blk), "", "BC");
+    let marked = |n: &mut Net| -> String {
+        let a = n.at(dev('A'));
+        "ABC".chars().filter(|d| a.marks.get(&dev(*d)).is_some_and(|m| m.contains(&unb.key))).collect()
+    };
+    n.advance(91 * DAY);
+    assert!(n.lww_val('A', 6, &unb.key).is_some() && n.lww_val('A', 5, &unb.key).is_some(), "past 90 days, kept whole: marks left");
+    assert_eq!(marked(&mut n), "BC");
+    assert!(n.at(dev('B')).blocked(&x()) && n.at(dev('C')).blocked(&x()) && !n.at(dev('A')).blocked(&x()));
+    let (first, second) = if order == 0 { ('B', 'C') } else { ('C', 'B') };
+    n.link('A', first, 0);
+    n.link('A', second, 0);
+    for d in ['A', 'B', 'C'] {
+        assert!(!n.at(dev(d)).blocked(&x()), "{d}");
+    }
+    assert_eq!(marked(&mut n), "BC", "the digests before the repair did not match kind 6");
+    n.unlink('A', 'B');
+    n.unlink('A', 'C');
+    n.advance(2 * HOUR);
+    n.link('A', first, 0);
+    assert_eq!(marked(&mut n), second.to_string(), "one peer's mark cleared; the other's left");
+    n.link('A', second, 0);
+    n.advance(HOUR);
+    assert!(n.lww_val('A', 6, &unb.key).is_none() && n.lww_val('A', 5, &unb.key).is_none(), "both matched: A's pair shrinks");
+    assert!(n.lww_val('B', 6, &unb.key).is_some() && n.lww_val('C', 6, &unb.key).is_some(), "B and C keep theirs for 90 days from their own copy");
+    (n, "ABC")
+}
+
+fn name(d: &Dev) -> String {
+    ["A", "B", "C", "D"].iter().find(|n| dev(n.chars().next().unwrap()) == *d).map_or_else(|| d.iter().take(4).map(|b| format!("{b:02x}")).collect(), |n| n.to_string())
 }
 
 fn check_scenario(recs: &[Rec], scenario: &str, build: fn(u64) -> (Net, &'static str)) {
@@ -629,14 +707,17 @@ fn check_scenario(recs: &[Rec], scenario: &str, build: fn(u64) -> (Net, &'static
 fn scenarios_match_the_reference_message_for_message() {
     let recs = load();
     check_scenario(&recs, "lost_update", sc_lost_update);
-    check_scenario_without_reference("unblock_after_revoke", sc_unblock_after_revoke);
-    check_scenario_without_reference("block_newer_than_unblock", sc_block_newer_than_unblock);
+    check_scenario(&recs, "unblock_after_revoke", sc_unblock_after_revoke);
+    check_scenario(&recs, "block_newer_than_unblock", sc_block_newer_than_unblock);
     check_scenario(&recs, "aks_tie", sc_aks_tie);
+    check_scenario(&recs, "pending_unblock_target", sc_pending_unblock_target);
     check_scenario(&recs, "orphan_update", sc_orphan_update);
     check_scenario(&recs, "aks_tie_one_side", sc_aks_tie_one_side);
     check_scenario(&recs, "off_91_days", sc_off_91_days);
     check_scenario(&recs, "quiet_after_no_change", sc_quiet);
     check_scenario(&recs, "paging_and_cut", sc_paging_and_cut);
+    check_scenario(&recs, "older_block_survives", sc_older_block_survives);
+    check_scenario(&recs, "unblock_waits_for_match", sc_unblock_waits_for_match);
 }
 
 // ------------------------------------------------------------- beyond the reference's scenarios
@@ -750,3 +831,4 @@ fn a_removal_is_sent_back_once_per_key_per_round() {
     n.run();
     assert_eq!(backs(&n), 2);
 }
+
