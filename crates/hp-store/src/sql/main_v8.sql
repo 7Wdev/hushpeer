@@ -81,3 +81,15 @@ INSERT INTO address_key_set_v8 (account_id, aks_version, effective_epoch, listen
 DROP TABLE address_key_set;
 ALTER TABLE address_key_set_v8 RENAME TO address_key_set;
 CREATE UNIQUE INDEX address_key_set_key ON address_key_set (account_id, aks_version, ifnull(from_device, x''));
+-- The main commit and the identity ops (the PC agent's review, issue #1 point B1; orch's ruling,
+-- in place): a received MANIFEST, PREKEY or ADDRESS_KEY_SET (a contact's, or an own other
+-- device's) is written here by the main commit that stores its envelope as seen, and deleted in
+-- the transaction that applies it. Rows left at a start are applied before anything else.
+-- row_key = u64_be(id) ‖ peer ‖ u8(ctype) ‖ from_device (if set).
+CREATE TABLE identity_pending (
+  id INTEGER PRIMARY KEY CHECK (id >= 1),
+  peer BLOB NOT NULL CHECK (length(peer) = 32),
+  ctype INTEGER NOT NULL CHECK (ctype IN (16, 17, 18)),   -- MANIFEST 0x10, PREKEY 0x11, ADDRESS_KEY_SET 0x12
+  from_device BLOB CHECK (from_device IS NULL OR length(from_device) = 16),
+  payload_sealed BLOB NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);

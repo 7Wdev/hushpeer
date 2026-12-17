@@ -278,12 +278,26 @@ mod tests {
         ok("INSERT INTO rotation_unsent (id, spk_id) VALUES (1, 2)").unwrap();
         assert!(ok("INSERT INTO rotation_unsent (id, aks_version) VALUES (2, 3)").is_err());
         ok("UPDATE rotation_unsent SET spk_id = NULL, aks_version = 3 WHERE id = 1").unwrap();
-        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "backup_state", "rotation_unsent"] {
+        // a received identity object that waits between the main commit and its op: one of the
+        // three types, a 32 B peer, a 16 B sender or none
+        ok("INSERT INTO identity_pending (id, peer, ctype, from_device, payload_sealed) VALUES (1, zeroblob(32), 16, NULL, x'01')").unwrap();
+        ok("INSERT INTO identity_pending (id, peer, ctype, from_device, payload_sealed) VALUES (2, zeroblob(32), 18, zeroblob(16), x'01')").unwrap();
+        for bad in [
+            "INSERT INTO identity_pending (id, peer, ctype, payload_sealed) VALUES (3, zeroblob(32), 21, x'01')",
+            "INSERT INTO identity_pending (id, peer, ctype, payload_sealed) VALUES (3, zeroblob(31), 17, x'01')",
+            "INSERT INTO identity_pending (id, peer, ctype, from_device, payload_sealed) VALUES (3, zeroblob(32), 17, zeroblob(15), x'01')",
+            "INSERT INTO identity_pending (id, peer, ctype) VALUES (3, zeroblob(32), 17)",
+            "INSERT INTO identity_pending (id, peer, ctype, payload_sealed) VALUES (0, zeroblob(32), 17, x'01')",
+            "INSERT INTO identity_pending (id, peer, ctype, payload_sealed) VALUES (1, zeroblob(32), 17, x'01')",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "backup_state", "rotation_unsent", "identity_pending"] {
             let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "identity_pending"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
