@@ -34,6 +34,8 @@ use crate::outbound;
 use crate::power::{contribution, router_level, Clock, PowerState};
 use crate::view::{self, Effect};
 
+mod linking;
+
 /// Node configuration.
 pub struct Config {
     pub dir: PathBuf,
@@ -249,6 +251,9 @@ struct Live {
     /// was stored or sent. `Engine::input` reports them as `Event::Error` (z1).
     refused: Vec<(u8, SessionError)>,
     extra_fx: Vec<Effect>,
+    /// M5a §2.5 step 7: own devices a normal-session message came from this iteration (E's
+    /// verdict on a new device).
+    own_seen: Vec<[u8; 16]>,
     frames: Vec<(u64, Vec<u8>)>,
     /// Sender-side pacing per link (M3): bundle frames wait for the tokens the receiver's bucket
     /// grants (TOKEN_BURST, TOKEN_RATE_M), so none is refused; control frames pass at once.
@@ -416,7 +421,18 @@ fn contact_devices(live: &Live) -> Vec<hp_net::node::ContactDevice> {
             devs.push(hp_net::node::ContactDevice { account: *acc, device_id: d.device_id, a: vk.ed25519(), addr_key: SecretBytes::from_array(*aks.addr_key.expose_secret()) });
         }
     }
-    trace(format_args!("net: contacts announced {n_ann}, with address keys {n_aks}, with manifest {n_man}; devices {}", devs.len()));
+    // M5a 6c (orch, for 6b's repair trigger): the own other devices too, from the own manifest
+    // with the own address key set, so a link to one of them counts as a link coming up
+    let own = live.account.account_id;
+    let mut n_own = 0;
+    if let (Ok(aks), Ok(Some((m, _)))) = (account::own_aks(&live.store, &live.account), account::load_manifest(&live.store, &own)) {
+        for d in m.devices.iter().filter(|d| d.device_id != live.account.device.device_id) {
+            let Ok(vk) = hp_crypto::HybridVerifyingKey::from_bytes(&d.dsk_pub) else { continue };
+            devs.push(hp_net::node::ContactDevice { account: own, device_id: d.device_id, a: vk.ed25519(), addr_key: SecretBytes::from_array(*aks.addr_key.expose_secret()) });
+            n_own += 1;
+        }
+    }
+    trace(format_args!("net: contacts announced {n_ann}, with address keys {n_aks}, with manifest {n_man}; devices {} ({n_own} own)", devs.len()));
     devs
 }
 
@@ -524,6 +540,8 @@ pub(crate) struct Engine {
     sim_t0: Option<std::time::Instant>,
     sim_done: std::time::Duration,
     sim_slept: std::time::Duration,
+    /// M5a step 6c: device linking (`engine/linking.rs`).
+    linking: linking::Linking,
 }
 
 /// Stage trace for debugging (`HP_NODE_TRACE=1`): stages and counts only, never keys, tags,
@@ -582,7 +600,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 3], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 3], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default() }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt) and
@@ -617,6 +635,10 @@ impl Engine {
     /// The engine thread: start, then process inputs until `Shutdown`.
     pub(crate) fn run(mut self, mut rx: mpsc::UnboundedReceiver<EngineInput>) {
         let has = self.cfg.dir.join(hp_store::MAIN_DB).exists();
+        // M5a 6c, the stand-in's point 1: a link's temporary directory left by a stop
+        if !has && let Err(e) = Store::remove_leftovers_at(&self.cfg.dir) {
+            trace(format_args!("leftovers not removed: {e:?}"));
+        }
         if has && let Err(e) = self.open_existing() {
             err(&self.ev, None, ErrorKind::Storage, &e);
         }
@@ -802,6 +824,7 @@ impl Engine {
             arrivals: Vec::new(),
             refused: Vec::new(),
             extra_fx: Vec::new(),
+            own_seen: Vec::new(),
             frames: Vec::new(),
             pace: HashMap::new(),
             acks_after: Vec::new(),
@@ -1274,6 +1297,9 @@ impl Engine {
     }
 
     fn link(&mut self, e: LinkEvent, now: u64) {
+        if self.devlink_link_event(&e, now) {
+            return;
+        }
         let Some(live) = self.live.as_mut() else { return };
         match e {
             LinkEvent::Up { id, link_secret, metered, kind, peer, .. } => {
@@ -1381,6 +1407,10 @@ impl Engine {
     }
 
     fn tick(&mut self, now: u64) {
+        self.devlink_tick(now);
+        if self.live.is_none() {
+            return;
+        }
         self.policy(false);
         // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
         let (mut rotated, mut new_epoch, mut flood_changed, mut contacts_dropped) = (false, false, false, false);
@@ -1581,6 +1611,9 @@ impl Engine {
             self.net_poll();
             return;
         }
+        if self.link_command(id, &c, now) {
+            return;
+        }
         if let Command::CreateAccount { display_name } = &c {
             if self.live.is_some() {
                 return err(&self.ev, Some(id), ErrorKind::AlreadyExists, "an account exists");
@@ -1758,6 +1791,8 @@ impl Engine {
                 match live.revoke_device(&keys, &device.0, now, rng) {
                     Ok(()) => {
                         keys_changed = true;
+                        // M5a 6c: a history copy to that device ends (`devlink_tick`)
+                        self.linking.removed.push(device.0);
                         let _ = self.ev.send(Event::DeviceRevoked { device, root_exposed_if_unlocked: true });
                     }
                     Err(hp_identity::IdentityError::InvalidInput(_)) => return err(&self.ev, Some(id), ErrorKind::NotFound, "not a device of this account"),
@@ -3369,6 +3404,11 @@ impl Live {
                         // an own other device's copy: only its prekey record is applied here
                         if let Some(op) = own_copy_op(&own, &sender, &obj) {
                             self.identity.push(op);
+                        }
+                        if let Some(d) = sender_dev
+                            && d != self.account.device.device_id
+                        {
+                            self.own_seen.push(d);
                         }
                         continue;
                     }

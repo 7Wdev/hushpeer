@@ -149,6 +149,41 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// Why a device link failed (M5a §2.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkFailure {
+    Declined,
+    WrongDigits,
+    AuthRefused,
+    Timeout,
+    TooManyDevices,
+    BadAccount,
+    /// Something malformed, unknown or out of order.
+    BadRecord,
+    /// Another device knew the code.
+    CodeSeenTwice,
+    BadCommit,
+    BadMac,
+    Cancelled,
+    Internal,
+    /// N: no answer to the code (expired or used).
+    CodeExpired,
+    /// N: no hint could be reached.
+    Unreachable,
+    /// N: the new store could not be made.
+    Storage,
+    /// N: E never confirmed `Stored` within `HISTORY_RESUME`; nothing is kept.
+    NotConfirmed,
+}
+
+/// A stage of a device link, for progress (M5a §8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkStage {
+    WaitingForDigits,
+    SendingAccount,
+    Storing,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Command {
@@ -186,6 +221,18 @@ pub enum Command {
     /// The app is in the foreground (true) or not (M4: the knock is polled every
     /// `KNOCK_POLL_FAST` in the foreground, unless metered, Paused or in battery saver).
     Foreground(bool),
+    /// M5a §2.1 (E): show a code for linking a new device (`Event::LinkCode`).
+    LinkDevice,
+    /// M5a §2.2 (N, a node without an account): join the account whose code this is, with the
+    /// label the user gives this device. The vault's passphrase is the node's (`NodeOptions`).
+    JoinWithCode { code: Secret, label: String },
+    /// M5a §2.4 (N): accept or decline the account shown (`Event::LinkAccount`).
+    ConfirmJoin { accept: bool },
+    /// M5a §2.4 (E): the six digits shown on the new device, typed on this one; the user
+    /// authentication is the platform's, as for `ShowPhrase`.
+    ConfirmLink { digits: u32, copy_history: bool },
+    /// M5a §2.6 (either side): stop a link before its commit point.
+    CancelLink,
     Shutdown,
 }
 
@@ -289,5 +336,28 @@ pub enum Event {
     /// `unreadable_rows`: stored messages whose content did not decode at this start, loaded
     /// without parents (z1; should stay 0 outside a bug).
     Stats { outbox: u32, built: u64, flow_sent: u64, commits: u32, busy_us: u64, own_off_anchor: u64, unreadable_rows: u64 },
+    /// M5a §2.1 (E): the code to show, in its text form.
+    LinkCode { code: Secret },
+    /// M5a §2.6 (E): the 8th wrong proof in this code's life; the code stays live.
+    LinkCodeAttacked,
+    /// M5a §2.4 (E): wrong digits; `left` tries remain.
+    LinkWrongDigits { left: u32 },
+    /// M5a §2.4 (N): the six digits to show; the user types them on the other device.
+    LinkDigits { digits: u32 },
+    /// M5a §2.4 (N, orch 2026-12-17): the account offered, after E's user typed the digits.
+    LinkAccount { account_name: String, existing_label: String, device_count: u8 },
+    LinkProgress { stage: LinkStage },
+    /// M5a §2.5 (E, the commit point): the new device is in the account, published.
+    DeviceAdded { device: DeviceId, label: String },
+    /// E: the new device confirmed. N: its store is in place and the account opened (then
+    /// `AccountReady`).
+    LinkDone { device: Option<DeviceId> },
+    LinkFailed { reason: LinkFailure },
+    /// The history copy ended; `complete` when every record arrived. On N after a link drop
+    /// that was not resumed, `complete` is false and N stays linked.
+    HistoryCopied { conversations: u32, complete: bool },
+    /// M5a §2.5 step 7 (E): the new device never confirmed; offer the user to remove it
+    /// (`RevokeDevice`, step 6a). `confirmed: true` withdraws the offer.
+    LinkUnconfirmed { device: DeviceId, confirmed: bool },
     Stopped,
 }

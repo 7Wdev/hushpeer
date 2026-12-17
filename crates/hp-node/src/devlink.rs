@@ -80,6 +80,21 @@ const fn ms(d: core::time::Duration) -> u64 {
     d.as_millis() as u64
 }
 
+/// A timer's base after the clock went back: never later than `now`. A wrong clock (a year
+/// ahead or behind, then right) can stretch a timer by at most its own length.
+fn clamp_base(t: &mut u64, now: u64) {
+    if *t > now {
+        *t = now;
+    }
+}
+
+/// A deadline set `span` after some base: never more than `span` past `now`.
+fn clamp_deadline(t: &mut u64, now: u64, span: u64) {
+    if *t > now.saturating_add(span) {
+        *t = now.saturating_add(span);
+    }
+}
+
 /// N waits this long for a link to each hint before it tries the next: half of
 /// `LINK_OFFER_TIMEOUT`, which is the QUIC connect timeout and then the same again for E's answer
 /// (its doc in `consts.rs`).
@@ -324,6 +339,8 @@ struct EPre {
 /// E after its commit point: one history copy, its resume keeper and the verdict on N.
 struct ECopy {
     id: u64,
+    /// N: the own account and the new device (never a device id alone).
+    account: [u8; 32],
     device: [u8; 16],
     link: Option<LinkId>,
     sess: Option<Session>,
@@ -746,6 +763,7 @@ impl ELink {
         self.next_copy += 1;
         let mut c = ECopy {
             id,
+            account: me,
             device,
             link: Some(p.link),
             sess: Some(sess),
@@ -934,11 +952,30 @@ impl ELink {
         frames(&mut self.wires, link, &offer, out);
     }
 
-    /// A message from device `device` opened in a normal session: N's confirmation (§2.5 step 7).
-    pub fn seen_device(&mut self, device: &[u8; 16]) -> Vec<DlOut> {
+    /// A message from `account`'s device `device` opened in a normal session: N's confirmation
+    /// (§2.5 step 7). The account is checked too: a contact can list any device id.
+    pub fn seen_device(&mut self, account: &[u8; 32], device: &[u8; 16]) -> Vec<DlOut> {
         let mut out = Vec::new();
-        for c in self.copies.iter_mut().filter(|c| c.device == *device) {
+        for c in self.copies.iter_mut().filter(|c| c.account == *account && c.device == *device) {
             Self::confirm_n(c, &mut out);
+        }
+        out
+    }
+
+    /// `account`'s device `device` was removed (`RevokeDevice`, 6a): a copy to it ends at once,
+    /// with a sealed `Abort` if its session is up; no resume, no offer to remove it.
+    pub fn device_removed(&mut self, account: &[u8; 32], device: &[u8; 16]) -> Vec<DlOut> {
+        let mut out = Vec::new();
+        for c in self.copies.iter_mut().filter(|c| c.account == *account && c.device == *device) {
+            if let Some(link) = c.link {
+                abort_on(&mut self.wires, link, c.sess.as_mut(), AbortReason::Cancelled, &mut out);
+            }
+            c.sess = None;
+            c.link = None;
+            c.over = true;
+            // removed: nothing more to decide about it
+            c.confirmed = true;
+            c.offered = false;
         }
         out
     }
@@ -963,6 +1000,17 @@ impl ELink {
     /// Timers: the code's life, the confirmation and idle timeouts, the resume windows.
     pub fn tick(&mut self, now: u64) -> Vec<DlOut> {
         let mut out = Vec::new();
+        if let Some((_, _, ends)) = self.code.as_mut() {
+            clamp_deadline(ends, now, ms(LINK_CODE_LIFETIME));
+        }
+        if let Some(p) = self.pre.as_mut() {
+            clamp_base(&mut p.hello_ms, now);
+            clamp_base(&mut p.last_ms, now);
+        }
+        for c in self.copies.iter_mut() {
+            clamp_base(&mut c.last_ms, now);
+            clamp_deadline(&mut c.until_ms, now, ms(HISTORY_RESUME));
+        }
         if self.pre.is_none()
             && let Some((_, _, ends)) = self.code.as_ref()
             && now >= *ends
@@ -1543,6 +1591,17 @@ impl NLink {
     /// Timers.
     pub fn tick(&mut self, now: u64) -> Vec<DlOut> {
         let mut out = Vec::new();
+        clamp_base(&mut self.hello_ms, now);
+        clamp_base(&mut self.last_ms, now);
+        clamp_deadline(&mut self.resume_until, now, ms(HISTORY_RESUME));
+        if let Some((_, until)) = self.redial.as_mut() {
+            clamp_deadline(until, now, HINT_DIAL_MS);
+        }
+        match &mut self.stage {
+            NStage::Dialing { until, .. } => clamp_deadline(until, now, HINT_DIAL_MS),
+            NStage::Offer { until } => clamp_deadline(until, now, ms(LINK_OFFER_TIMEOUT)),
+            _ => {}
+        }
         match self.stage {
             NStage::Dialing { next, until } if now >= until => {
                 if let Some(a) = self.hints.get(next) {
@@ -1594,4 +1653,4 @@ impl NLink {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

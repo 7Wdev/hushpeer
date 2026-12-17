@@ -1,0 +1,172 @@
+//! M5a step 6c through the engine: a node without an account joins an account by its code, over
+//! loopback (§2), with the history copied; the contact's next message then reaches the new device
+//! too (L1, one contact).
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hp_crypto::test_rng::TestRng;
+use hp_node::api::{Command, ConvId, Event, Secret};
+use hp_node::power::{SimulatedPower, SystemClock};
+use hp_node::{start, CommandSender, Config, EventReceiver, Platform};
+use hp_platform::{DefaultLanInterfaces, InMemoryVault, NoAuth};
+
+struct Node {
+    tx: CommandSender,
+    rx: EventReceiver,
+    log: Vec<Event>,
+    dir: PathBuf,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.tx.send(Command::Shutdown);
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn node(name: &str, port: u16, peers: &[u16], seed: u64) -> Node {
+    let dir = std::env::temp_dir().join(format!("hp-node-link-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = Config::new(dir.clone());
+    cfg.discovery = false;
+    cfg.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    cfg.port = port;
+    cfg.label = name.to_string();
+    cfg.lan = Some(Vec::new());
+    cfg.rotation = Duration::from_secs(3600);
+    for p in peers {
+        cfg.peers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *p));
+    }
+    let mut r = TestRng::seeded(seed);
+    let plat = Platform {
+        vault: Box::new(InMemoryVault::new(&mut r)),
+        auth: Box::new(NoAuth),
+        power: Arc::new(SimulatedPower::full()),
+        lan_interfaces: Box::new(DefaultLanInterfaces),
+        clock: Arc::new(SystemClock),
+        rng: Box::new(hp_link::rng::OsRng),
+        net: Arc::new(hp_node::preview::OsNet),
+        internet: Arc::new(hp_node::ProductionNet),
+    };
+    let (tx, rx) = start(cfg, plat).unwrap();
+    Node { tx, rx, log: Vec::new(), dir }
+}
+
+impl Node {
+    fn wait<T>(&mut self, secs: u64, what: &str, mut f: impl FnMut(&Event) -> Option<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(secs);
+        for e in &self.log {
+            if let Some(t) = f(e) {
+                return t;
+            }
+        }
+        while Instant::now() < end {
+            if let Some(e) = self.rx.recv_timeout(Duration::from_millis(100)) {
+                let hit = f(&e);
+                self.log.push(e);
+                if let Some(t) = hit {
+                    return t;
+                }
+            }
+        }
+        panic!("timeout waiting for {what}; log: {:#?}", self.log.iter().rev().take(20).collect::<Vec<_>>());
+    }
+}
+
+/// Alice and Bob are contacts with one message between them; Alice's account gets a second
+/// device, N, by code, with the history. With `l1`, Bob then writes, and N must receive it too.
+fn join(l1: bool, ports: u16, seed: u64) {
+    let mut a = node(&format!("a{ports}"), ports, &[], seed);
+    let mut b = node(&format!("b{ports}"), ports + 1, &[ports], seed + 1);
+    a.tx.send(Command::CreateAccount { display_name: "Alice".into() });
+    b.tx.send(Command::CreateAccount { display_name: "Bob".into() });
+    a.wait(30, "Alice ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    b.wait(30, "Bob ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link });
+    let conv_b: ConvId = b.wait(400, "contact on Bob's side", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
+    a.wait(400, "contact on Alice's side", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
+    b.tx.send(Command::SendText { conv: conv_b, text: "before the link".into(), reply_to: None, preview: None });
+    a.wait(60, "Alice receives", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "before the link").then_some(()) } else { None });
+
+    // the new device: no account, joins by code
+    // N knows Bob's address as a peer (a LAN neighbour); it dials it only once its account is open
+    let mut n = node(&format!("n{ports}"), ports + 2, &[ports + 1], seed + 2);
+    n.wait(30, "N started", |e| matches!(e, Event::Started { has_account: false, .. }).then_some(()));
+    let t0 = Instant::now();
+    a.tx.send(Command::LinkDevice);
+    let code: Secret = a.wait(30, "the code", |e| if let Event::LinkCode { code } = e { Some(code.clone()) } else { None });
+    n.tx.send(Command::JoinWithCode { code: code.clone(), label: "phone".into() });
+    // the stand-in's point 2: while the link is under way, no account is made another way
+    n.tx.send(Command::CreateAccount { display_name: "Mallory".into() });
+    n.tx.send(Command::JoinWithCode { code, label: "again".into() });
+    for what in ["CreateAccount", "a second JoinWithCode"] {
+        n.wait(30, what, |e| matches!(e, Event::Error { kind: hp_node::api::ErrorKind::Busy, .. }).then_some(()));
+        let i = n.log.iter().position(|e| matches!(e, Event::Error { kind: hp_node::api::ErrorKind::Busy, .. })).unwrap();
+        n.log.remove(i);
+    }
+    let digits = n.wait(60, "digits on N", |e| if let Event::LinkDigits { digits } = e { Some(*digits) } else { None });
+    a.tx.send(Command::ConfirmLink { digits, copy_history: true });
+    let name = n.wait(60, "the account on N", |e| if let Event::LinkAccount { account_name, .. } = e { Some(account_name.clone()) } else { None });
+    assert_eq!(name, "Alice");
+    n.tx.send(Command::ConfirmJoin { accept: true });
+    a.wait(60, "device added on E", |e| matches!(e, Event::DeviceAdded { .. }).then_some(()));
+    n.wait(60, "N's account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    n.wait(60, "history on N", |e| matches!(e, Event::HistoryCopied { complete: true, .. }).then_some(()));
+    a.wait(60, "N confirmed on E", |e| matches!(e, Event::LinkDone { device: Some(_) }).then_some(()));
+    eprintln!("linked with history in {:.1} s", t0.elapsed().as_secs_f64());
+    // the copied conversation is on N
+    n.tx.send(Command::ListConversations);
+    let convs = n.wait(30, "N's conversations", |e| if let Event::Conversations(v) = e { Some(v.clone()) } else { None });
+    assert_eq!(convs.len(), 1, "{convs:?}");
+    n.tx.send(Command::LoadMessages { conv: convs[0].conv, limit: 10 });
+    let msgs = n.wait(30, "N's messages", |e| if let Event::Messages { items, .. } = e { Some(items.clone()) } else { None });
+    assert!(msgs.iter().any(|m| m.text == "before the link"), "{msgs:?}");
+    assert!(!a.log.iter().any(|e| matches!(e, Event::LinkFailed { .. })));
+    if !l1 {
+        return;
+    }
+    // L1: Bob's next message reaches both of Alice's devices (he has the published manifest and
+    // N's prekey record; N's only link is to E, which carries for it)
+    let t1 = Instant::now();
+    b.tx.send(Command::SendText { conv: conv_b, text: "after the link".into(), reply_to: None, preview: None });
+    a.wait(60, "E receives", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "after the link").then_some(()) } else { None });
+    n.wait(90, "N receives", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "after the link").then_some(()) } else { None });
+    eprintln!("Bob's message on N after {:.1} s", t1.elapsed().as_secs_f64());
+}
+
+#[test]
+fn a_new_device_joins_by_code_with_history() {
+    join(false, 47301, 31);
+}
+
+/// L1, one contact: Bob's next message reaches N. Needs 6b's rule A (E forwards to N what a
+/// contact sends between N's commit point and that device's ack of the new manifest) and the
+/// helper's set-up hold in `hp-session` (N's set-up can reach Bob before the manifest listing N,
+/// and is refused there as `UnknownInitiator`). Enabled when both land (orch, 2026-12-17).
+#[test]
+#[ignore = "needs 6b rule A and the set-up hold"]
+fn l1_the_contacts_next_message_reaches_the_new_device() {
+    join(true, 47311, 41);
+}
+
+/// The stand-in's point 1: a join stopped after `Stored` leaves `<dir>.creating-<hex>`; the next
+/// start without an account removes it, and the node starts with no account.
+#[test]
+fn a_leftover_temporary_directory_is_removed_at_the_next_start() {
+    let dir = std::env::temp_dir().join(format!("hp-node-link-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let leftover = PathBuf::from(format!("{}.creating-00112233445566ff", dir.display()));
+    std::fs::create_dir_all(leftover.join("inner")).unwrap();
+    std::fs::write(leftover.join("main.db"), b"half written").unwrap();
+    let mut n = node("left", 47321, &[], 51);
+    assert_eq!(n.dir, dir);
+    n.wait(30, "started", |e| matches!(e, Event::Started { has_account: false, .. }).then_some(()));
+    assert!(!leftover.exists(), "removed at start");
+    assert!(!dir.join(hp_store::MAIN_DB).exists());
+}

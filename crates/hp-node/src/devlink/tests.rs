@@ -41,11 +41,11 @@ enum Cut {
     AcksAfter(usize),
 }
 
-struct Pair {
-    e: ELink,
-    n: NLink,
-    es: Store,
-    ea: Account,
+pub(crate) struct Pair {
+    pub(crate) e: ELink,
+    pub(crate) n: NLink,
+    pub(crate) es: Store,
+    pub(crate) ea: Account,
     evault: InMemoryVault,
     ns: Option<Store>,
     nvault: InMemoryVault,
@@ -60,13 +60,20 @@ struct Pair {
     reachable: bool,
     to_n: VecDeque<Vec<u8>>,
     to_e: VecDeque<Vec<u8>>,
-    e_ev: Vec<DlEvent>,
+    pub(crate) e_ev: Vec<DlEvent>,
     n_ev: Vec<DlEvent>,
-    published: usize,
+    pub(crate) published: usize,
     nodes: usize,
     cut: Cut,
     /// E restarts (a fresh driver, nothing in memory) when the cut takes the link down.
     restart_e: bool,
+    /// N cannot reach E again after the cut.
+    gone_after_cut: bool,
+    /// A wrong clock at the drop: E's and N's time then, ahead by this much.
+    e_skew: u64,
+    n_skew: u64,
+    /// E's oldest message expires once the first history reached N (it is loaded last).
+    expire_oldest: bool,
     history_in: usize,
     acks_in: usize,
 }
@@ -98,7 +105,7 @@ fn e_side(msgs: u32, body: usize) -> (Store, Account, InMemoryVault, TestRng) {
 }
 
 impl Pair {
-    fn new(msgs: u32, body: usize, txn: u32) -> Self {
+    pub(crate) fn new(msgs: u32, body: usize, txn: u32) -> Self {
         let (es, ea, evault, mut rng) = e_side(msgs, body);
         let mut e = ELink::with_txn(txn);
         let listen: Vec<SocketAddr> = vec!["127.0.0.1:4000".parse().unwrap()];
@@ -130,6 +137,10 @@ impl Pair {
             nodes: 0,
             cut: Cut::None,
             restart_e: false,
+            gone_after_cut: false,
+            e_skew: 0,
+            n_skew: 0,
+            expire_oldest: false,
             history_in: 0,
             acks_in: 0,
         };
@@ -190,9 +201,9 @@ impl Pair {
         let Some((el, nl)) = self.up.take() else { return };
         self.to_e.clear();
         self.to_n.clear();
-        let out = self.e.on_link_down(el, self.now);
+        let out = self.e.on_link_down(el, self.now + self.e_skew);
         self.on_e_out(out);
-        let out = self.n.on_link_down(nl, self.now);
+        let out = self.n.on_link_down(nl, self.now + self.n_skew);
         self.on_n_out(out);
     }
 
@@ -214,11 +225,17 @@ impl Pair {
                 self.on_n_out(out);
                 if history {
                     self.history_in += 1;
+                    if self.expire_oldest && self.history_in == 1 {
+                        self.es.conn().execute("UPDATE message SET expires_ms = ?1 WHERE message_id = ?2", params![self.now as i64, &1u64.to_be_bytes()[..]]).unwrap();
+                    }
                     if self.cut == Cut::AfterHistory(self.history_in) {
                         self.cut = Cut::None;
                         self.down();
                         if self.restart_e {
                             self.e = ELink::new();
+                        }
+                        if self.gone_after_cut {
+                            self.reachable = false;
                         }
                     }
                 }
@@ -250,7 +267,7 @@ impl Pair {
     }
 
     /// The user steps: digits typed on E, the join accepted on N.
-    fn confirm(&mut self, copy_history: bool) {
+    pub(crate) fn confirm(&mut self, copy_history: bool) {
         self.run();
         let d = self.n_ev.iter().find_map(|e| if let DlEvent::Digits(d) = e { Some(*d) } else { None }).expect("N shows the digits");
         let out = self.e.confirm(d, copy_history, &self.es, &self.ea, &mut self.evault, &mut NoAuth, self.now);
@@ -403,7 +420,10 @@ fn a_lost_final_ack_offers_removal_until_n_shows_up() {
     p.reachable = false;
     p.wait(ms(HISTORY_RESUME) + 2_000);
     let device = p.e_ev.iter().find_map(|e| if let DlEvent::OfferRemove { device } = e { Some(*device) } else { None }).expect("the offer");
-    let out = p.e.seen_device(&device);
+    // a device id alone confirms nothing: another account's device with the same id
+    let out = p.e.seen_device(&[0xEE; 32], &device);
+    assert!(out.is_empty(), "never a device id alone");
+    let out = p.e.seen_device(&p.ea.account_id, &device);
     p.on_e_out(out);
     assert!(p.e_ev.contains(&DlEvent::OfferWithdrawn { device }));
     assert!(p.e_ev.contains(&DlEvent::LinkDone { device }));
@@ -438,4 +458,111 @@ fn wrong_proofs_are_counted_and_the_real_n_still_links() {
     assert_eq!(p.e_ev.iter().filter(|e| **e == DlEvent::CodeAttacked).count(), 1);
     p.confirm(true);
     assert!(p.n_ev.contains(&DlEvent::Linked));
+}
+
+/// Step 6 (§2.7): `HISTORY_TXN_RECORDS` at 500 against 5 000, measured through both drivers
+/// (E's loads, sealing, framing, N's opening, commits and acks). Ignored by default; run with
+/// `--ignored --nocapture`; `N` sets the message count (default 50 000), `BODY` the text size.
+#[test]
+#[ignore]
+fn measure_history_txn_records() {
+    let count: u32 = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(50_000);
+    let body: usize = std::env::var("BODY").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    for txn in [500u32, 5_000, 500, 5_000] {
+        let mut p = Pair::new(count, body, txn);
+        let bytes: i64 = p.es.conn().query_row("SELECT sum(length(body)) FROM message", [], |r| r.get(0)).unwrap();
+        let t = std::time::Instant::now();
+        p.confirm(true);
+        let s = t.elapsed().as_secs_f64();
+        assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })));
+        assert_eq!(p.n_messages(), i64::from(count));
+        println!("PROBE txn {txn}: {count} messages, {:.1} MB of bodies, {s:.2} s from the digits, {:.1} MB/s, {:.0} messages/s", bytes as f64 / 1e6, bytes as f64 / 1e6 / s, f64::from(count) / s);
+    }
+}
+
+const YEAR: u64 = 365 * 86_400_000;
+
+/// Recurring bug 1, a wrong clock: N's clock is a year ahead when `Stored` is lost with the link,
+/// then right. N still deletes its directory within `HISTORY_RESUME` of the right time, not a year
+/// later.
+#[test]
+fn n_clock_a_year_ahead_at_the_drop_then_right() {
+    let mut p = Pair::new(3, 10, HISTORY_TXN_RECORDS);
+    p.cut = Cut::Stored;
+    p.n_skew = YEAR;
+    p.confirm(true);
+    assert_eq!(p.e_devices(), 1);
+    p.wait(ms(HISTORY_RESUME) + 5_000);
+    assert!(p.n_ev.contains(&DlEvent::Failed(Failure::NotConfirmed)), "{:?}", p.n_ev);
+    assert!(!p.ndir.exists() && creating(&p.ndir) == 0);
+}
+
+/// Recurring bug 1 on E: its clock is a year ahead when the link drops before the final ack, then
+/// right. E still offers to remove the unconfirmed device within `HISTORY_RESUME`.
+#[test]
+fn e_clock_a_year_ahead_at_the_drop_then_right() {
+    let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
+    p.cut = Cut::AcksAfter(0);
+    p.confirm(false);
+    p.e_skew = YEAR;
+    p.down();
+    p.reachable = false;
+    p.wait(ms(HISTORY_RESUME) + 5_000);
+    assert!(p.e_ev.iter().any(|e| matches!(e, DlEvent::OfferRemove { .. })), "{:?}", p.e_ev);
+}
+
+/// Recurring bug 1, the other way: the clock a year behind at the drop, then right. Nothing waits
+/// a year either; the window ends at once at the right time, as it would have long passed.
+#[test]
+fn n_clock_a_year_behind_at_the_drop_then_right() {
+    let mut p = Pair::new(3, 10, HISTORY_TXN_RECORDS);
+    p.cut = Cut::Stored;
+    p.n_skew = 0u64.wrapping_sub(YEAR);
+    p.confirm(true);
+    p.wait(ms(HISTORY_RESUME) + 5_000);
+    assert!(p.n_ev.contains(&DlEvent::Failed(Failure::NotConfirmed)), "{:?}", p.n_ev);
+    assert!(!p.ndir.exists() && creating(&p.ndir) == 0);
+}
+
+/// Recurring bug 2, a stop between two commits: N stops after `Stored`, before E's confirmation.
+/// Its temporary directory is all that is left, and the next start without an account removes
+/// it (`Store::remove_leftovers_at`, run by the engine at every such start).
+#[test]
+fn n_stopped_after_stored_leaves_nothing_after_its_next_start() {
+    let mut p = Pair::new(3, 10, HISTORY_TXN_RECORDS);
+    p.cut = Cut::Stored;
+    p.confirm(true);
+    assert_eq!(creating(&p.ndir), 1);
+    // the stop: N's driver is gone with its pending store
+    p.n = NLink::start(&tmp("other"), "hushpeer-link:x", p.now).0;
+    hp_store::Store::remove_leftovers_at(&p.ndir).unwrap();
+    assert!(!p.ndir.exists() && creating(&p.ndir) == 0);
+}
+
+/// Recurring bug 4, a removed device with things queued: N is revoked while its copy waits for a
+/// resume. The copy ends, and E offers nothing about a device the user already removed.
+#[test]
+fn a_removed_device_s_copy_ends_without_an_offer() {
+    let mut p = Pair::new(400, 2_000, 50);
+    p.cut = Cut::AfterHistory(2);
+    p.gone_after_cut = true;
+    p.confirm(true);
+    let device = p.e_ev.iter().find_map(|e| if let DlEvent::DeviceAdded { device, .. } = e { Some(*device) } else { None }).unwrap();
+    let out = p.e.device_removed(&p.ea.account_id, &device);
+    p.on_e_out(out);
+    p.wait(ms(HISTORY_RESUME) + 5_000);
+    assert!(!p.e_ev.iter().any(|e| matches!(e, DlEvent::OfferRemove { .. })), "{:?}", p.e_ev);
+    assert!(p.e.copies.is_empty(), "nothing is kept for it");
+}
+
+/// Recurring bug 5, expiry while another step needs it: a message expires after the commit point,
+/// before its turn to be loaded. It is not sent, and the copy still ends complete.
+#[test]
+fn a_message_expiring_during_the_copy_is_left_out() {
+    // more than E's 4 MiB window, so the oldest message is loaded only after N's first acks
+    let mut p = Pair::new(200, 30_000, 500);
+    p.expire_oldest = true;
+    p.confirm(true);
+    assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })), "{:?}", p.n_ev);
+    assert_eq!(p.n_messages(), 199);
 }

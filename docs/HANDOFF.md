@@ -627,7 +627,7 @@ The mobile renderer passes the surface configuration required by the locked vers
     - `Snapshot::take` leaves out a conversation with no contact row (new test).
     - `prepare_cached` throughout.
     - **Speed (a6, 200 000 messages, 57 MB, this PC, two runs):** snapshot 0.75 s; E loads 3.2 s; N imports 3.0 s.
-  - **Chunk 2b, the drivers: built and gated from scratch (clippy clean on all 18 `hp-*` crates, every test passes; `hp-node` 68), uncommitted, handed to orch.** Files: `hp-node/src/devlink.rs` (new), `hp-node/src/devlink/tests.rs` (new), `hp-node/src/lib.rs` (`pub mod devlink;`). `engine.rs` is not touched yet.
+  - **Chunk 2b, the drivers: committed (orch).** Orch confirmed both choices: the private dial constant (`LINK_OFFER_TIMEOUT / 2` per hint), and two events, the digits and the account; the Cloud helper adds `LinkAccount` to §8. The stand-in is reviewing. Files: `hp-node/src/devlink.rs` (new), `hp-node/src/devlink/tests.rs` (new), `hp-node/src/lib.rs` (`pub mod devlink;`). `engine.rs` is not touched yet.
     - **`ELink` and `NLink`:** inputs are frames, link up and down, user commands and ticks; outputs are `DlOut`:
       - frames to send and `DlEvent`s;
       - `Dial` (N), `WantSnapshot` (E, so the snapshot runs off the engine thread) and `Publish` (E, after the commit point);
@@ -635,7 +635,7 @@ The mobile renderer passes the surface configuration required by the locked vers
     - Framing per link: `msg_seq` out and reassembly in.
     - The `Hello` rate is a rolling second per link.
     - **E's commit point**, in one transaction: the manifest, `manifest_publish_pending`, N's prekey row and N's label in `own_device`.
-    - N dials each hint for `LINK_OFFER_TIMEOUT / 2`. **To confirm with orch:** this derivation is mine, from the constant's doc.
+    - N dials each hint for `LINK_OFFER_TIMEOUT / 2` (orch confirmed).
     - N's resume window opens at a drop of a working session. An unanswered resume attempt does not restart it.
     - **`DlEvent` differs from §8's events.** The digits (at `Confirm`) and the account (at `AccountHello`) are two events, because the account arrives only after E's user typed the digits. Step 7 maps them to `api::Event`.
     - **9 tests, two real stores:**
@@ -648,14 +648,58 @@ The mobile renderer passes the surface configuration required by the locked vers
       - 60 KB records at 500 and 5 000 (L8);
       - 8 wrong proofs, then the real N links.
     - **Two bugs found by these tests, fixed:** E's pump loaded units only once per call (a stall at large records); E reset a link's reassembly after the `ResumeHello` had been counted.
-  - **Still for chunk 3:**
-    - the pre-account mode;
-    - `engine.rs` hooks (route `CHANNEL_DEVLINK`, ticks, `Publish` fan-out with N's prekey, `Ready` → `load`, `Nodes` → `restore_message` and the position rewrite, `seen_device`);
-    - API commands and events (§8);
-    - the five recurring bugs as tests;
-    - a crash test at the commit point;
-    - the `HISTORY_TXN_RECORDS` 500 vs 5 000 measurement;
-    - extending `devlink_reference.rs`.
+  - **Chunk 3, in progress, uncommitted, not gated** (posted on issue #1, 2026-12-17). Backup of the work: the implementor's scratchpad `c3-wip/` (tracked.patch, linking.rs, device_link.rs).
+    - **Built:**
+      - `api.rs`: `LinkDevice`, `JoinWithCode { code: Secret, label }`, `ConfirmJoin`, `ConfirmLink { digits, copy_history }` and `CancelLink`, with their events (`LinkCode`, `LinkDigits`, `LinkAccount`, `LinkProgress`, `DeviceAdded`, `LinkDone`, `LinkFailed`, `HistoryCopied`, `LinkUnconfirmed`, `LinkCodeAttacked`, `LinkWrongDigits`).
+      - `engine/linking.rs`: the glue.
+      - `engine.rs` hooks:
+        - the leftover sweep at a start without an account;
+        - `link_command` ahead of `CreateAccount` (refuses `CreateAccount`, `RestoreAccount` and a second `JoinWithCode` while N's link is under way);
+        - `devlink_link_event` at the top of `link()`: `CHANNEL_DEVLINK` frames go to the drivers, and nothing else is answered without an account;
+        - `devlink_tick` at the top of `tick()`;
+        - `Live::own_seen` from `session_events`, for E's verdict.
+      - A node without an account starts the link manager with discovery off at `JoinWithCode`.
+    - **Deviations from §8, to record in the spec:** no `passphrase` in `JoinWithCode` and no `auth` in `ConfirmLink`. The vault passphrase and the user authentication are the platform's (`NodeOptions.passphrase`, `FixedAuth`), as for `ShowPhrase`.
+    - **Test `tests/device_link.rs`:** the join through the engine works: code, digits, account, history, `AccountReady` on N, `LinkDone` on E, the copied messages listed on N; 0.3 s on loopback. **Bob's next message reaches E but not N (L1 fails).** The cause is still to find. The likely one: §2.5 step 6, N opening sessions with E and each own device over the link, is not built.
+    - **Rebased onto 6a** (orch, `ed85ddf`, on `claude/m5a-step6a` 5ac13fc; this clone moved by a path-limited stash and `git reset --keep`, conflicts in `api.rs` and `engine.rs` resolved by hand).
+      - 6a's `Secret` (`with_secret`) and `DeviceId` are used.
+      - E's publish now calls 6a's `Live::publish_manifest`, which sends the manifest with every listed device's prekey record to contacts and own devices.
+    - **§2.5 step 6 is built** (`open_link_sessions`): once N's account is open, N runs `Device::setup` (M1b contact mode) for every known device without a session, own devices first. N also dials the node's configured peers then, never before the account.
+    - **L1 fails: a race, waiting on orch.** The trace of `tests/device_link.rs`:
+      - E publishes at 5.09 s; N sets up its sessions at 5.12 s;
+      - N's set-up reaches Bob at 5.80 s, and Bob refuses it (`UnknownInitiator`);
+      - E's new manifest reaches Bob only at 17.26 s;
+      - nothing sends the set-up again, so Bob's fan-out never has a session with N.
+      - The L1 test is `#[ignore]` with this reason; the join test passes.
+      - Orch decided both: (a) the helper holds the refused set-up in `hp-session` until the manifest lists the device; (b) N re-sends with backoff.
+      - **Orch's ruling after the findings below:** (b) is dropped. (a) is the fix. The message gap is covered by rule A (6b, the helper): E forwards to N what a contact device sends between N's commit point and that device's ack of the new manifest, plus 30 days of HAVE_IDS/GAP_REQUEST. L1 stays as written and is `#[ignore = "needs 6b rule A and the set-up hold"]` until both land.
+      - **(b) was built, tested and reverted** (copy in the implementor's scratchpad `c3-wip/retry-attempt/`). Three findings, reported to orch, waiting for its answer:
+        1. the same set-up again is dropped as seen (`dup`), so only a fresh `Device::setup` can work;
+        2. a contact never answers a set-up until it sends in that session, so N cannot tell when to stop, and every fresh set-up after the manifest arrives opens another session at the contact;
+        3. a contact's message sent before its session with N exists skips N for good (`NoSession`), so L1's message is lost either way. Open question: E forwards such messages to N, or L1 means "after N's sessions are up".
+    - **`HISTORY_TXN_RECORDS` measured** (ignored test `measure_history_txn_records`, both drivers in-process, two runs each):
+      - 50 000 × 100 B: about 3 700 messages/s (0.4 MB/s) at 500 and at 5 000;
+      - 10 000 × 2 KB: 5.6–5.7 MB/s at both.
+      - The two cannot be told apart, so it stays 500; `consts.rs` is untouched.
+    - **Known gaps:**
+      - E's snapshot runs on the engine thread (the store has one connection);
+      - N's LAN discovery stays off until its next start;
+      - own devices get the new manifest and N's prekey by 6a's path.
+  - **Chunk 3, built since: gated from scratch, uncommitted, handed to orch for the rebase onto 6b** (`claude/m5a-step6b` 3c4a907).
+    - **Gate:** clippy clean on all 18 crates; every test passes except one flaky 6a test, `hp-identity` `aks_pair.rs` `a_set_naming_the_revoking_manifest_is_deleted_by_it`. It and the test at line 182 both use `setup("pair6", …)`, and in parallel they collide on one temporary directory (`Store(AlreadyExists)`); alone it passes 3/3. Reported to orch; it's the helper's file.
+    - **For 6b (orch):** `contact_devices` now gives `hp-net` the own other devices too (own manifest, own address key set), and E calls `net_sync` after its commit point.
+    - **6b changes §7.3's `SyncLww`** (a 24 B `undoes`), so chunk 3 is re-gated after the rebase.
+    - **The five recurring bugs**, as driver tests (`devlink/tests.rs`), with their fixes:
+      1. a wrong clock: every timer base is clamped to now and every deadline to within its span. Tests: N's clock a year ahead and a year behind at the drop, E's a year ahead, then right; each decides within `HISTORY_RESUME`;
+      2. a stop between two commits: N stopped after `Stored` leaves only its temporary directory, which the next start removes (driver test, and the engine test `a_leftover_temporary_directory_is_removed_at_the_next_start`); E stopped after its commit point (`a_stop_after_the_commit_point_publishes_at_the_next_start`, in `engine/linking.rs`: 6a's `run_publish` finds the manifest listing N with N's prekey record);
+      3. never a device id alone: `ELink::seen_device(account, device)`; another account's device with N's id confirms nothing;
+      4. a removed device with things queued: `ELink::device_removed`, fed by 6a's `RevokeDevice` (`Linking::removed`), ends the copy with no resume and no offer;
+      5. expiry while another step needs it: a message expiring after the commit point, before its load, is left out and the copy ends complete.
+    - **The stand-in's point 2 through the engine:** `CreateAccount` and a second `JoinWithCode` answer `Busy` during a join.
+    - **Still to do:**
+      - extend `hp-identity/tests/devlink_reference.rs` to drive the drivers (L7);
+      - a dedicated test that a node without an account answers nothing but `CHANNEL_DEVLINK` (point 4: built in `devlink_link_event`, not yet tested on its own);
+      - enable L1 when 6b's rule A and the helper's set-up hold land.
   - **Driver design** (as built in chunk 2b):
     - From the stand-in's review: `Snapshot::take` runs off the engine thread. Messages N gets live during the copy get positions after the copied ones, and positions are rewritten once, at the end. The driver passes `Some(&Finish)` to the import of the commit whose `Commit::last` is set.
     - Two state machines, `ELink` and `NLink`, each `fn on_*(…, now, rng) -> Vec<DlOut>`, where `DlOut` is `Send { link, msg_type, body }` (framed with `hp_wire::devlink::split`/`DevlinkReassembly`), `Event(…)` or `Publish { manifest, prekeys }`.
