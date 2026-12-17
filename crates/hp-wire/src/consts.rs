@@ -710,6 +710,10 @@ pub const HAVE_IDS_MAX: usize = 40;
 /// often, for `BUNDLE_MAX_LIFETIME_MAILBOX` after a contact device acknowledged the new manifest
 /// (M5a §4.5 rule A; implementation constant).
 pub const HAVE_IDS_EVERY: Duration = secs(DAY);
+/// The most of its own unacknowledged messages a device sends again to a contact's remaining
+/// devices when the contact's newer manifest drops a device (M5a §4.5 rule B; implementation
+/// constant).
+pub const RULE_B_RESEND_MAX: usize = 500;
 /// A sender's own bundle for an owner's mailbox is not among the first this many bundles sent on a
 /// busy link (M5a §5.3 rule 3; ordering only, never adds waiting).
 pub const MBOX_HANDOVER_SKIP: u32 = 4;

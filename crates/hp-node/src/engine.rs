@@ -358,6 +358,13 @@ struct Live {
     repair: crate::repair::Repair,
     /// When the repair last ran from the tick (once a second).
     last_repair_ms: u64,
+    /// M5a §4.5 (step 6b): the `forward_out` rows sent this iteration; the commit that writes
+    /// their outbox rows clears them.
+    fwd_sent: Vec<crate::forward::Out>,
+    /// The offers of ids sent this iteration (M5a §4.5); the commit records them.
+    offers_sent: Vec<crate::forward::Offer>,
+    /// Gap requests to own devices that answer an offer, sent at the next step with a CSPRNG.
+    gaps_out: Vec<crate::forward::Offer>,
 }
 
 /// M4 §15.15: an own bundle sent without postage on a bound link is stamped (and then routed as
@@ -814,6 +821,9 @@ impl Engine {
             last_policy_ms: 0,
             repair,
             last_repair_ms: 0,
+            fwd_sent: Vec::new(),
+            offers_sent: Vec::new(),
+            gaps_out: Vec::new(),
         });
         self.refresh_contacts();
         self.refresh_extra_tags();
@@ -955,6 +965,7 @@ impl Engine {
     }
 
     fn refresh_contacts(&mut self) {
+        let now = self.now();
         let Some(live) = self.live.as_mut() else { return };
         let rows: Vec<(Vec<u8>, String, i64)> = {
             let Ok(mut st) = live.store.conn().prepare("SELECT account_id, display_name, provisional FROM contact") else { return };
@@ -986,6 +997,7 @@ impl Engine {
             }
         }
         live.dev.known = known_devices(&live.store, &live.account.account_id, &live.dev);
+        live.dev.link_devices = crate::forward::link_devices(live.store.conn(), now);
         self.net_sync();
     }
 
@@ -1378,6 +1390,8 @@ impl Engine {
                 // first tick after start: the address key set and prekey records sent below name it
                 live.publish_manifest(now, &mut *self.plat.rng);
                 rotated = live.rotate_keys(now, &mut *self.plat.rng);
+                // M5a §4.5 rule A: the offers of ids that are due, and the windows that ended
+                live.forward_offers(now, &mut *self.plat.rng);
                 // M4 §6.3: the flood detectors' time (protected mode is entered on a burst and left
                 // after 72 quiet hours); a changed min_work resealed a bundle, cached again below
                 let works = |s: &hp_store::Store| -> Vec<(i64, i64)> { s.conn().prepare("SELECT invite_id, min_work FROM invite WHERE state IN (1, 2) ORDER BY invite_id").and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect())).unwrap_or_default() };
@@ -1516,11 +1530,14 @@ impl Engine {
         // M5a §4.4: the repair's triggers, waiting ops and digests, once a second
         if now / 1000 != live.last_repair_ms / 1000 {
             live.last_repair_ms = now;
+            // M5a §4.5: forwards and re-sends whose session exists
+            live.forward_step(now, &mut *self.plat.rng);
             if live.repair_step(now, &mut *self.plat.rng, &self.ev) {
                 self.refresh_contacts();
                 self.refresh_extra_tags();
             }
         }
+
         let Some(live) = self.live.as_mut() else { return };
         // the driver tick of M1 D10 (purges, held-back checkpoint), once per second
         if now / 1000 != live.last_policy_ms / 1000 {
@@ -2006,6 +2023,8 @@ impl Engine {
         let (sent_spk, sent_aks) = (live.queued_spk.take(), live.queued_aks.take());
         let sent_manifest = live.queued_manifest.take();
         let sync_sent = live.repair.take_sent();
+        let fwd_sent = std::mem::take(&mut live.fwd_sent);
+        let offers_sent = std::mem::take(&mut live.offers_sent);
         let mut fx: Vec<Effect> = std::mem::take(&mut live.extra_fx);
         let own = live.account.account_id;
         let rr = live.read_receipts;
@@ -2046,6 +2065,8 @@ impl Engine {
                 }
             }
             for bid in &purged {
+                // M5a §4.5: a routing ack, read before its rows go
+                crate::forward::purged(tx, bid, now)?;
                 tx.execute("DELETE FROM outbox WHERE bundle_id = ?1", [&bid[..]])?;
             }
             for bid in &carried {
@@ -2066,6 +2087,9 @@ impl Engine {
             account::clear_published(tx, sent_manifest)?;
             // and the waiting sync ops that left (M5a §4.4)
             crate::repair::Repair::clear(tx, &sync_sent)?;
+            // and the forwards and re-sends that left (M5a §4.5)
+            crate::forward::clear(tx, &fwd_sent)?;
+            crate::forward::offered(tx, &offers_sent, now)?;
             let _ = own;
             Ok(())
         });
@@ -3304,6 +3328,7 @@ impl Live {
                     }
                     // events go to the API through the commit's effects; typing uses no channel
                     self.pending_session(evs, now);
+                    self.send_gaps(now, rng);
                     self.deliver_link = None;
                 }
                 ROut::Event(RouteEvent::Transfer { bundle_id, link, .. }) => {
@@ -3371,6 +3396,14 @@ impl Live {
                         let r = self.receipts.entry(conv).or_insert((now, Vec::new()));
                         r.1.push(id);
                     }
+                    // M5a §4.5 rule A: a contact's message from its own device (not a re-send or a
+                    // forward), for a new own device that may not have it
+                    if from_peer
+                        && sender == conv
+                        && let Some(d) = sender_dev
+                    {
+                        let _ = crate::forward::on_contact_message(&mut self.store, &self.dev, &conv, &d, &id, now);
+                    }
                     self.arrivals.push(Arrived { conv: c, id, sender, graph_pos: pos, content });
                 }
                 SEv::Ack { tag: Some(t), ack } => {
@@ -3401,6 +3434,7 @@ impl Live {
                         self.identity.push(op);
                     }
                 }
+                SEv::Offer { device, conv, ctype: ct, ids } => self.offer(device, conv, ct, &ids, now),
                 SEv::Ephemeral { account, content, .. } => {
                     if let Ok(o) = ContentObject::decode(&content)
                         && o.ctype == ctype::TYPING
@@ -3416,6 +3450,85 @@ impl Live {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// M5a §4.5 rule A: an offer of ids (`HAVE_IDS`, on the new device) or a gap request
+    /// (`GAP_REQUEST`, on the device that forwards) from own device `device` about contact
+    /// `conv`'s conversation. Taken only from a current own device; the session layer passes
+    /// neither from a contact.
+    fn offer(&mut self, device: [u8; 16], conv: [u8; 32], ct: u8, ids: &[[u8; 8]], now: u64) {
+        let current = own_sender_current(&self.store, &self.account, Some(device));
+        if !current || device == self.account.device.device_id || self.dev.blocked.contains(&conv) {
+            return;
+        }
+        match ct {
+            ctype::HAVE_IDS => {
+                let lack = crate::forward::lacking(&self.dev, &conv, ids);
+                if !lack.is_empty() {
+                    self.gaps_out.push((device, conv, lack));
+                }
+            }
+            ctype::GAP_REQUEST => {
+                let n = crate::forward::answer_gap(&mut self.store, &self.dev, &device, current, &conv, ids, now).unwrap_or(0);
+                self.dirty |= n > 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// The gap requests that answer offers (`offer`): to the own device that offered.
+    fn send_gaps(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let own = self.account.account_id;
+        for (device, conv, ids) in std::mem::take(&mut self.gaps_out) {
+            let c = crate::forward::offer_object(ctype::GAP_REQUEST, &ids, now);
+            if let Ok(evs) = self.dev.send_offer_to(&device, &conv, &c, now, rng) {
+                self.emit_rows(&own, evs, now);
+            }
+        }
+    }
+
+    /// M5a §4.5 rule A: the offers of ids that are due (`forward::due_offers`), to new own
+    /// devices with a session, and the upkeep of the windows that ended.
+    fn forward_offers(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let _ = crate::forward::expire(&mut self.store, now);
+        let own = self.account.account_id;
+        let with_session: BTreeSet<[u8; 16]> = self.dev.sessions.iter().filter(|s| s.peer_account == own).map(|s| s.peer_device).collect();
+        let Ok(due) = crate::forward::due_offers(self.store.conn(), now, &|d| with_session.contains(d)) else { return };
+        for (n, peer, ids) in due {
+            let c = crate::forward::offer_object(ctype::HAVE_IDS, &ids, now);
+            if let Ok(evs) = self.dev.send_offer_to(&n, &peer, &c, now, rng)
+                && evs.iter().any(|e| matches!(e, SEv::Emit { to: Some(_), .. }))
+            {
+                self.emit_rows(&own, evs, now);
+                self.offers_sent.push((n, peer, ids));
+            }
+        }
+    }
+
+    /// M5a §4.5: the forwards (rule A) and re-sends (rule B) whose session exists. A row whose
+    /// message is no longer held, or that the session layer refuses, can never go and leaves with
+    /// the next commit, as the rows sent do.
+    fn forward_step(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        self.send_gaps(now, rng);
+        let own = self.account.account_id;
+        for (o, evs) in crate::forward::send_ready(self.store.conn(), &mut self.dev, &self.fwd_sent, now, rng) {
+            match evs {
+                Some(evs) if o.kind == crate::forward::KIND_FORWARD => {
+                    self.emit_rows(&own, evs, now);
+                }
+                Some(evs) => {
+                    // the re-sent message keeps its id: its routing ack marks it acknowledged
+                    let (mut rows, _) = out_rows(&o.conv, &own, &evs, now);
+                    for r in rows.iter_mut().filter(|r| r.to_account == Some(o.conv)) {
+                        r.message_id = Some(o.id);
+                    }
+                    self.out.extend(rows);
+                }
+                None => {}
+            }
+            self.fwd_sent.push(o);
+            self.dirty = true;
         }
     }
 
@@ -3558,6 +3671,7 @@ impl Live {
         let r = account::revoke_device(&mut self.store, &self.account, keys, device, now, rng)?;
         self.dev.forget_device(&own, device);
         self.repair.forget(device);
+        let _ = crate::forward::forget(&mut self.store, &own, device);
         drop_queued(&mut self.out, &own, &[*device]);
         let ids: Vec<[u8; 16]> = queued.iter().filter(|(d, _)| d == device).map(|(_, b)| *b).collect();
         if !ids.is_empty() {
@@ -3590,8 +3704,22 @@ impl Live {
             return;
         }
         let own = self.account.account_id;
+        // M5a §4.5 rule A: a new own device in it (a link's commit point) gets the messages of
+        // each contact device that has not yet acknowledged this manifest
+        let news = crate::forward::new_own_devices(self.store.conn(), &self.account.device.device_id, &p.manifest, now);
+        if !news.is_empty() {
+            let contacts: Vec<([u8; 32], Vec<[u8; 16]>)> = p.to.iter().map(|a| (*a, self.dev.known.iter().filter(|k| &k.account == a).map(|k| k.device_id).collect())).collect();
+            for n in &news {
+                let _ = crate::forward::start(&mut self.store, n, &contacts, now);
+            }
+        }
         for acc in p.to.iter().chain(std::iter::once(&own)) {
-            self.send_obj(acc, ctype::MANIFEST, p.manifest.clone(), now, rng);
+            let mid = self.send_obj(acc, ctype::MANIFEST, p.manifest.clone(), now, rng);
+            if acc != &own
+                && let Some(m) = mid
+            {
+                let _ = crate::forward::manifest_sent(&mut self.store, acc, &m);
+            }
             for rec in &p.prekeys {
                 self.send_obj(acc, ctype::PREKEY, rec.clone(), now, rng);
             }
@@ -3865,10 +3993,22 @@ impl Live {
                                 forget_removed(&mut self.dev, &peer, &decision);
                                 if let ManifestDecision::Store { removed } = &decision {
                                     // M5a §4.4: a revoked own device is forgotten by the repair
-                                    if peer == self.account.account_id {
+                                    let own = self.account.account_id;
+                                    if peer == own {
                                         for d in removed {
                                             self.repair.forget(d);
+                                            let _ = crate::forward::forget(&mut self.store, &own, d);
                                         }
+                                    } else if !removed.is_empty() {
+                                        // M5a §4.5 rule B: what no device of the contact
+                                        // acknowledged goes again to the devices it keeps; on a
+                                        // new device, a forward may still name the dropped ones
+                                        let own_device = self.account.device.device_id;
+                                        let remaining: Vec<[u8; 16]> = known_from_manifest(&self.store, &peer).iter().map(|k| k.device_id).collect();
+                                        let _ = crate::forward::queue_resends(&mut self.store, &own, &own_device, &peer, &conv_of(&peer), &remaining, now);
+                                        let added = crate::forward::own_added_ms(&self.store, &own, &own_device);
+                                        let _ = crate::forward::note_dropped(&mut self.store, added, &peer, removed, now);
+                                        self.dev.link_devices = crate::forward::link_devices(self.store.conn(), now);
                                     }
                                     // rows an identity op earlier in this batch queued for them,
                                     // not yet in the outbox (Stand-in, issue #1, upkeep point 6)
@@ -6015,6 +6155,394 @@ mod own_prekey_tests {
         let rec = o.n_rec.clone();
         assert_eq!(send_own_record(&mut o, rec, T0 + 1_000), 1);
         assert_eq!(spk_of(&o.store_n, &own, &o.n.device.device_id), None, "N's prekeys are its own (own_spk)");
+        o.cleanup();
+    }
+}
+
+/// M5a §4.5 (step 6b): rule A between an existing device E and a new own device N, and rule B on
+/// a contact, as the engine runs them (`Live::session_events`, `offer`, `forward_step`,
+/// `forward_offers`), with real sessions.
+#[cfg(test)]
+mod forward_tests {
+    use super::own_fixture::{b_known, linked, targets, Own, B, BD, T0};
+    use super::{conv_of, out_rows, own_sender_current};
+    use crate::forward;
+    use crate::view;
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_identity::account;
+    use hp_session::store as sstore;
+    use hp_session::{Device, Event as SEv, Known};
+    use hp_store::sql::params;
+    use hp_store::Store;
+    use hp_wire::session::{ctype, ContentObject};
+
+    const DAY: u64 = 86_400_000;
+    /// Contact B's new phone (rule B).
+    const BN: [u8; 16] = [6; 16];
+
+    /// Contact B's device `BD`, with the keys E knows it by (`b_known`).
+    fn b_dev() -> Device {
+        Device::new(B, BD, XWingSecretKey::from_seed(SecretBytes::from_array([4; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([5; 32])))
+    }
+
+    fn known_of(d: &Device) -> Known {
+        let (spk_id, spk_pub) = d.spk_public();
+        Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
+    }
+
+    /// A content object from `d` to `peer`, after everything `d` holds there.
+    fn obj(d: &Device, peer: &[u8; 32], ct: u8, payload: Vec<u8>, t: u64) -> ContentObject {
+        ContentObject { ctype: ct, sent_ms: t, parents: d.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default(), payload }
+    }
+
+    fn text(d: &Device, peer: &[u8; 32], w: &str, t: u64) -> ContentObject {
+        obj(d, peer, ctype::TEXT, w.as_bytes().to_vec(), t)
+    }
+
+    /// Delivers to `d` every envelope of `evs` addressed to it or to every reader.
+    fn to_dev(d: &mut Device, tag: &mut u64, evs: &[SEv], now: u64, rng: &mut TestRng) -> Vec<SEv> {
+        let (acc, id) = (d.account, d.device_id);
+        let mut out = Vec::new();
+        for e in evs {
+            if let SEv::Emit { envelope, to } = e
+                && to.is_none_or(|t| t.account == acc && t.device == id)
+            {
+                *tag += 1;
+                out.extend(d.deliver(*tag, envelope, now, rng));
+            }
+        }
+        out
+    }
+
+    /// The ids of the messages of conversation `conv` among `evs`.
+    fn msgs(evs: &[SEv], conv: &[u8; 32]) -> Vec<[u8; 8]> {
+        evs.iter().filter_map(|e| if let SEv::Msg { conv: c, id, .. } = e { (c == conv).then_some(*id) } else { None }).collect()
+    }
+
+    /// What `Live::session_events` and `Live::offer` do on E with these events.
+    fn e_hears(o: &mut Own, evs: &[SEv], now: u64) {
+        for e in evs {
+            match e {
+                SEv::Msg { conv, id, from_peer: true, .. } => {
+                    let sd = o.dev_e.graphs.get(conv).and_then(|g| g.nodes.get(id)).filter(|n| n.sender_account == *conv).map(|n| n.sender_device);
+                    if let Some(d) = sd {
+                        forward::on_contact_message(&mut o.store_e, &o.dev_e, conv, &d, id, now).unwrap();
+                    }
+                }
+                SEv::Offer { device, conv, ctype: ct, ids } if *ct == ctype::GAP_REQUEST => {
+                    let cur = own_sender_current(&o.store_e, &o.e, Some(*device));
+                    forward::answer_gap(&mut o.store_e, &o.dev_e, device, cur, conv, ids, now).unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// What `Live::offer` and `Live::send_gaps` do on N with these events: a gap request for each
+    /// offer's ids that N lacks.
+    fn n_answers(o: &mut Own, evs: &[SEv], now: u64) -> Vec<SEv> {
+        let mut out = Vec::new();
+        for e in evs {
+            if let SEv::Offer { device, conv, ctype: ct, ids } = e
+                && *ct == ctype::HAVE_IDS
+                && own_sender_current(&o.store_n, &o.n, Some(*device))
+            {
+                let lack = forward::lacking(&o.dev_n, conv, ids);
+                if !lack.is_empty() {
+                    out.extend(o.dev_n.send_offer_to(device, conv, &forward::offer_object(ctype::GAP_REQUEST, &lack, now), now, &mut o.rng).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// What `Live::forward_step` and the commit do on E: the rows that can go, sent, their outbox
+    /// rows written (a re-sent message names its id) and the rows cleared.
+    fn drain_e(o: &mut Own, now: u64) -> Vec<SEv> {
+        let own = o.e.account_id;
+        let sent = forward::send_ready(o.store_e.conn(), &mut o.dev_e, &[], now, &mut o.rng);
+        let outs: Vec<forward::Out> = sent.iter().map(|(x, _)| x.clone()).collect();
+        let mut rows = Vec::new();
+        let mut evs = Vec::new();
+        for (x, e) in sent {
+            let Some(e) = e else { continue };
+            let peer = if x.kind == forward::KIND_FORWARD { own } else { x.conv };
+            let (mut r, _) = out_rows(&peer, &own, &e, now);
+            if x.kind == forward::KIND_RESEND {
+                for r in r.iter_mut().filter(|r| r.to_account == Some(x.conv)) {
+                    r.message_id = Some(x.id);
+                }
+            }
+            rows.extend(r);
+            evs.extend(e);
+        }
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &rows, now, &mut o.rng, |tx| forward::clear(tx, &outs)).unwrap();
+        evs
+    }
+
+    /// The devices the envelopes of `evs` go to, each once.
+    fn devices(evs: &[SEv]) -> Vec<([u8; 32], [u8; 16])> {
+        let mut v = targets(evs);
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    fn forward_rows(s: &Store) -> i64 {
+        s.conn().query_row("SELECT count(*) FROM forward_out", [], |r| r.get(0)).unwrap()
+    }
+
+    /// E and B talk before the link; then E's commit point starts forwarding to N and E sends B
+    /// the manifest naming N (delivered to B only if `b_gets_it`). Returns B and the delivery tag.
+    fn start(o: &mut Own, b_gets_it: bool) -> (Device, u64) {
+        let own = o.e.account_id;
+        let nd = o.n.device.device_id;
+        let mut b = b_dev();
+        b.known = vec![known_of(&o.dev_e)];
+        o.dev_n.known.push(b_known());
+        let mut tag = 0;
+        let setup = o.dev_e.setup(&b_known(), None, T0, &mut o.rng).unwrap();
+        to_dev(&mut b, &mut tag, &setup, T0, &mut o.rng);
+        let hello = o.dev_e.send_content(&B, &text(&o.dev_e, &B, "hello", T0), T0, &mut o.rng).unwrap();
+        to_dev(&mut b, &mut tag, &hello, T0, &mut o.rng);
+        o.deliver_n(&hello, T0);
+        forward::start(&mut o.store_e, &nd, &[(B, vec![BD])], T0).unwrap();
+        let (_, mb) = account::load_manifest(&o.store_e, &own).unwrap().unwrap();
+        let m = o.dev_e.send_content(&B, &obj(&o.dev_e, &B, ctype::MANIFEST, mb, T0 + 1), T0 + 1, &mut o.rng).unwrap();
+        let mid = msgs(&m, &B)[0];
+        forward::manifest_sent(&mut o.store_e, &B, &mid).unwrap();
+        o.deliver_n(&m, T0 + 1);
+        if b_gets_it {
+            to_dev(&mut b, &mut tag, &m, T0 + 1, &mut o.rng);
+            assert!(b.graphs[&own].nodes.contains_key(&mid));
+        }
+        (b, tag)
+    }
+
+    /// Required test (rule A): a contact offline through the whole link writes to E days later,
+    /// still holding the old manifest; E forwards it and N gets it once, under B's own id.
+    #[test]
+    fn a_contact_offline_through_the_link_writes_to_e_days_later_and_n_gets_it_once() {
+        let mut o = linked("fwd-late", 71);
+        let own = o.e.account_id;
+        let nd = o.n.device.device_id;
+        let (mut b, _) = start(&mut o, false);
+        let t = T0 + 3 * DAY;
+        let sent = b.send_content(&own, &text(&b, &own, "are you there", t), t, &mut o.rng).unwrap();
+        assert_eq!(devices(&sent), vec![(own, o.e.device.device_id)], "B knows only E");
+        let id = msgs(&sent, &own)[0];
+        let got = o.deliver_e(&sent, t);
+        assert_eq!(msgs(&got, &B), vec![id]);
+        e_hears(&mut o, &got, t);
+        assert_eq!(forward::watches(o.store_e.conn(), &nd).get(&(B, BD)), Some(&None), "B has not acknowledged the manifest");
+        assert_eq!(forward_rows(&o.store_e), 1, "the forward waits in the store until it goes");
+        let fwd = drain_e(&mut o, t);
+        assert_eq!(devices(&fwd), vec![(own, nd)]);
+        let at_n = o.deliver_n(&fwd, t);
+        assert_eq!(msgs(&at_n, &B), vec![id]);
+        let n = &o.dev_n.graphs[&B].nodes[&id];
+        assert_eq!((n.sender_account, n.sender_device), (B, BD), "authored by the contact's device");
+        let content = n.content.clone();
+        // it goes once, and a second forward of it is a duplicate at N
+        assert_eq!(forward_rows(&o.store_e), 0);
+        assert!(drain_e(&mut o, t + 1).is_empty());
+        let again = o.dev_e.forward_to(&nd, &B, &BD, &content, t + 2, &mut o.rng).unwrap();
+        assert!(msgs(&o.deliver_n(&again, t + 2), &B).is_empty());
+        o.cleanup();
+    }
+
+    /// Required test (rule A): after B acknowledged the manifest (its message descends from it), a
+    /// message that reaches only E is offered to N (`HAVE_IDS`, once a day), N asks for it
+    /// (`GAP_REQUEST`) and gets it once.
+    #[test]
+    fn a_message_reaching_e_after_the_ack_reaches_n_once_by_offer_and_gap_request() {
+        let mut o = linked("fwd-offer", 72);
+        let own = o.e.account_id;
+        let nd = o.n.device.device_id;
+        let (mut b, _) = start(&mut o, true);
+        let t = T0 + 60_000;
+        // B holds the manifest but its copy to N is lost: here B writes to E only
+        let sent = b.send_content(&own, &text(&b, &own, "seen it", t), t, &mut o.rng).unwrap();
+        let id = msgs(&sent, &own)[0];
+        let got = o.deliver_e(&sent, t);
+        e_hears(&mut o, &got, t);
+        assert_eq!(forward::watches(o.store_e.conn(), &nd).get(&(B, BD)), Some(&Some(t)), "acknowledged by descent");
+        assert!(drain_e(&mut o, t).is_empty(), "after the ack nothing is forwarded at once");
+        let with = |d: &[u8; 16]| *d == nd;
+        let due = forward::due_offers(o.store_e.conn(), t, &with).unwrap();
+        assert_eq!(due, vec![(nd, B, vec![id])]);
+        let offer = o.dev_e.send_offer_to(&nd, &B, &forward::offer_object(ctype::HAVE_IDS, &due[0].2, t), t, &mut o.rng).unwrap();
+        o.store_e.transaction(|tx, _| forward::offered(tx, &due, t)).unwrap();
+        let at_n = o.deliver_n(&offer, t);
+        assert!(msgs(&at_n, &B).is_empty(), "an offer never enters the graph");
+        let gap = n_answers(&mut o, &at_n, t);
+        let at_e = o.deliver_e(&gap, t);
+        assert!(at_e.iter().any(|e| matches!(e, SEv::Offer { ctype: ctype::GAP_REQUEST, .. })));
+        assert!(msgs(&at_e, &B).is_empty(), "a gap request between own devices never enters the graph");
+        e_hears(&mut o, &at_e, t);
+        let fwd = drain_e(&mut o, t);
+        let at_n = o.deliver_n(&fwd, t);
+        assert_eq!(msgs(&at_n, &B), vec![id]);
+        assert!(drain_e(&mut o, t + 1).is_empty());
+        // a later message the same day waits for the next day's offer
+        let t2 = t + 3_600_000;
+        let sent = b.send_content(&own, &text(&b, &own, "later", t2), t2, &mut o.rng).unwrap();
+        let id2 = msgs(&sent, &own)[0];
+        let got = o.deliver_e(&sent, t2);
+        e_hears(&mut o, &got, t2);
+        assert!(forward::due_offers(o.store_e.conn(), t2, &with).unwrap().is_empty(), "one offer a day");
+        assert_eq!(forward::due_offers(o.store_e.conn(), t + DAY, &with).unwrap(), vec![(nd, B, vec![id2])]);
+        // an offer of what N holds asks for nothing
+        let offer = o.dev_e.send_offer_to(&nd, &B, &forward::offer_object(ctype::HAVE_IDS, &[id], t2), t2, &mut o.rng).unwrap();
+        let at_n = o.deliver_n(&offer, t2);
+        assert!(n_answers(&mut o, &at_n, t2).is_empty());
+        o.cleanup();
+    }
+
+    /// Required test (rule A): a contact's `GAP_REQUEST` to E is ignored: nothing is forwarded or
+    /// re-sent for it, whatever it lists.
+    #[test]
+    fn a_contacts_gap_request_to_e_is_ignored() {
+        let mut o = linked("fwd-gap", 73);
+        let own = o.e.account_id;
+        let nd = o.n.device.device_id;
+        let (mut b, _) = start(&mut o, false);
+        let t = T0 + DAY;
+        let sent = b.send_content(&own, &text(&b, &own, "one", t), t, &mut o.rng).unwrap();
+        let id = msgs(&sent, &own)[0];
+        let got = o.deliver_e(&sent, t);
+        e_hears(&mut o, &got, t);
+        assert_eq!(devices(&drain_e(&mut o, t)), vec![(own, nd)]);
+        // B asks E for its message, as an own device would
+        let gr = obj(&b, &own, ctype::GAP_REQUEST, [vec![1], id.to_vec()].concat(), t + 1);
+        let sent = b.send_content(&own, &gr, t + 1, &mut o.rng).unwrap();
+        let got = o.deliver_e(&sent, t + 1);
+        assert!(!got.is_empty());
+        assert!(!got.iter().any(|e| matches!(e, SEv::Offer { .. })), "a contact's gap request is no offer");
+        e_hears(&mut o, &got, t + 1);
+        assert_eq!(forward_rows(&o.store_e), 0);
+        assert!(drain_e(&mut o, t + 1).is_empty());
+        // and even passed on as one, from a device that is no current own device, or that no
+        // forwarding watches, it is answered with nothing
+        assert!(!own_sender_current(&o.store_e, &o.e, Some(BD)));
+        assert_eq!(forward::answer_gap(&mut o.store_e, &o.dev_e, &BD, false, &B, &[id], t + 1).unwrap(), 0);
+        assert_eq!(forward::answer_gap(&mut o.store_e, &o.dev_e, &BD, true, &B, &[id], t + 1).unwrap(), 0);
+        assert_eq!(forward_rows(&o.store_e), 0);
+        o.cleanup();
+    }
+
+    /// Required test (rule A, orch): a forwarded edit or delete of N's own message is never
+    /// applied: the forward keeps the contact as the sender, and only a message's sender edits it.
+    #[test]
+    fn a_forwarded_edit_of_ns_own_message_is_never_applied() {
+        let mut o = linked("fwd-edit", 74);
+        let own = o.e.account_id;
+        let (mut b, _) = start(&mut o, false);
+        // N's own message to B, stored on N
+        let mine = text(&o.dev_n, &B, "mine", T0 + 5);
+        let ev = o.dev_n.send_content(&B, &mine, T0 + 5, &mut o.rng).unwrap();
+        let nid = msgs(&ev, &B)[0];
+        sstore::commit_rows(&mut o.store_n, &mut o.dev_n, &[], T0 + 5, &mut o.rng, |_| Ok(())).unwrap();
+        let body = |s: &Store| -> (Vec<u8>, i64, i64) {
+            s.conn().query_row("SELECT body, edited, deleted FROM message WHERE message_id = ?1", params![&nid[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+        };
+        let before = body(&o.store_n);
+        // B writes an edit and a delete naming N's message; E forwards both
+        let t = T0 + 60_000;
+        let mut fwd = Vec::new();
+        for (ct, p) in [(ctype::EDIT, [nid.to_vec(), b"not yours".to_vec()].concat()), (ctype::DELETE, nid.to_vec())] {
+            let sent = b.send_content(&own, &obj(&b, &own, ct, p, t), t, &mut o.rng).unwrap();
+            let got = o.deliver_e(&sent, t);
+            e_hears(&mut o, &got, t);
+            fwd.extend(drain_e(&mut o, t));
+        }
+        let at_n = o.deliver_n(&fwd, t);
+        let ids = msgs(&at_n, &B);
+        assert_eq!(ids.len(), 2, "both arrive, as the contact's");
+        // the commit applies arrivals as the engine does
+        let arrivals: Vec<([u8; 8], [u8; 32], Vec<u8>)> = ids.iter().map(|i| { let n = &o.dev_n.graphs[&B].nodes[i]; (*i, n.sender_account, n.content.clone()) }).collect();
+        assert!(arrivals.iter().all(|(_, s, _)| *s == B));
+        sstore::commit_rows(&mut o.store_n, &mut o.dev_n, &[], t, &mut o.rng, |tx| {
+            for (i, s, c) in &arrivals {
+                view::arrive(tx, &view::Arrival { conv: conv_of(&B), id: *i, sender: *s, own_account: own, content: c, graph_pos: 0, now_ms: t, read_receipts: true })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(body(&o.store_n), before, "N's message is neither edited nor deleted");
+        o.cleanup();
+    }
+
+    /// The own outbox rows to a device.
+    fn queued_for(s: &Store, d: &[u8; 16]) -> i64 {
+        s.conn().query_row("SELECT count(*) FROM outbox WHERE to_device = ?1", params![&d[..]], |r| r.get(0)).unwrap()
+    }
+
+    /// A routing ack of every row to `d` (its bundle purged well before its expiry).
+    fn ack_all(s: &mut Store, d: &[u8; 16], now: u64) {
+        let bid = [0xAC; 16];
+        s.transaction(|tx, _| {
+            tx.execute("UPDATE outbox SET bundle_id = ?1 WHERE to_device = ?2", params![&bid[..], &d[..]])?;
+            forward::purged(tx, &bid, now)?;
+            tx.execute("DELETE FROM outbox WHERE bundle_id = ?1", params![&bid[..]])?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Required test (rule B): B moves to a new phone. E (here the contact) sent two messages
+    /// while B had only its old phone, which never fetched them; a third went to both phones and
+    /// the new one acknowledged it. When B's manifest drops the old phone, E sends the two again,
+    /// unchanged, to the new phone, and each message reaches it exactly once.
+    #[test]
+    fn moving_to_a_new_phone_messages_queued_for_the_old_one_reach_the_new_one_exactly_once() {
+        let mut o = linked("rule-b", 75);
+        let own = o.e.account_id;
+        let ed = o.e.device.device_id;
+        let mut bn = Device::new(B, BN, XWingSecretKey::from_seed(SecretBytes::from_array([6; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([7; 32])));
+        bn.known = vec![known_of(&o.dev_e)];
+        let mut tag = 0;
+        let mut ids = Vec::new();
+        let mut rows = Vec::new();
+        for (i, w) in ["one", "two"].iter().enumerate() {
+            let t = T0 + i as u64;
+            let evs = o.dev_e.send_content(&B, &text(&o.dev_e, &B, w, t), t, &mut o.rng).unwrap();
+            ids.push(msgs(&evs, &B)[0]);
+            rows.extend(out_rows(&B, &own, &evs, t).0);
+        }
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &rows, T0 + 2, &mut o.rng, |_| Ok(())).unwrap();
+        assert_eq!(queued_for(&o.store_e, &BD), 2, "queued for the old phone");
+        // B's newer manifest adds the new phone: E sets up with it, and the third goes to both
+        o.dev_e.known.push(known_of(&bn));
+        let setup = o.dev_e.setup(&known_of(&bn), None, T0 + 3, &mut o.rng).unwrap();
+        let mut at_bn = to_dev(&mut bn, &mut tag, &setup, T0 + 3, &mut o.rng);
+        let t = T0 + 10;
+        let evs = o.dev_e.send_content(&B, &text(&o.dev_e, &B, "three", t), t, &mut o.rng).unwrap();
+        ids.push(msgs(&evs, &B)[0]);
+        assert!(targets(&evs).contains(&(B, BN)) && targets(&evs).contains(&(B, BD)));
+        at_bn.extend(to_dev(&mut bn, &mut tag, &evs, t, &mut o.rng));
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &evs, t).0, t, &mut o.rng, |_| Ok(())).unwrap();
+        ack_all(&mut o.store_e, &BN, t + 1);
+        // B's next manifest drops the old phone: its rows go (`accept_manifest`), its sessions too
+        let t = T0 + DAY;
+        o.store_e.conn().execute("DELETE FROM outbox WHERE to_account = ?1 AND to_device = ?2", params![&B[..], &BD[..]]).unwrap();
+        o.dev_e.forget_device(&B, &BD);
+        assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], t).unwrap(), 2, "the third was acknowledged");
+        let re = drain_e(&mut o, t);
+        assert_eq!(devices(&re), vec![(B, BN)]);
+        at_bn.extend(to_dev(&mut bn, &mut tag, &re, t, &mut o.rng));
+        for id in &ids {
+            assert_eq!(msgs(&at_bn, &own).iter().filter(|x| *x == id).count(), 1, "each message once");
+            assert_eq!(bn.graphs[&own].nodes[id].sender_device, ed, "unchanged: E's own message and id");
+        }
+        // while the re-sent rows wait, and once the new phone acknowledged them, nothing goes again
+        assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], t + 1).unwrap(), 0);
+        assert!(drain_e(&mut o, t + 1).is_empty());
+        ack_all(&mut o.store_e, &BN, t + 2);
+        assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], t + 3).unwrap(), 0);
+        let acked: i64 = o.store_e.conn().query_row("SELECT count(*) FROM message WHERE acked = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(acked, 3);
         o.cleanup();
     }
 }

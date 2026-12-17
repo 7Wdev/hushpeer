@@ -282,8 +282,26 @@ mod tests {
             let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
+        // §4.5 (step 6b): the forwarding tables' keys and checks, and a message's ack mark
+        ok("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(16), 1)").unwrap();
+        assert!(ok("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(16), 2)").is_err());
+        ok("UPDATE forward_watch SET manifest_msg = zeroblob(8), acked_ms = 3").unwrap();
+        assert!(ok("UPDATE forward_watch SET manifest_msg = zeroblob(7)").is_err());
+        ok("INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (1, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(8), 9)").unwrap();
+        for bad in [
+            "INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (3, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(8), 9)",
+            "INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (1, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(8), 10)",
+            "INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (2, zeroblob(32), zeroblob(15), zeroblob(32), zeroblob(8), 9)",
+            "INSERT INTO forward_offer (new_device, account_id, message_id, received_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(9), 1)",
+            "INSERT INTO forward_device (device_id, since_ms) VALUES (zeroblob(15), 1)",
+            "INSERT INTO link_contact_device (account_id, device_id, until_ms) VALUES (zeroblob(31), zeroblob(16), 1)",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        let acked: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('message') WHERE name = 'acked' AND dflt_value = '0'", [], |r| r.get(0)).unwrap();
+        assert_eq!(acked, 1, "a message starts as not acked");
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_offer", "forward_out", "link_contact_device"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
