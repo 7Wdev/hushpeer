@@ -365,7 +365,8 @@ fn arr32(v: &[u8], what: &'static str) -> Result<[u8; 32]> {
 /// - every final contact, newest-active first (its conversation's last message, else when it was
 ///   added): name, nickname, verified flag, newest address key set, device ids from its stored
 ///   manifest, `reintro_secret`. A contact with no address key set or no manifest yet (the
-///   identity exchange has not finished) is left out: there is nothing to restore it with;
+///   identity exchange has not finished) cannot be restored and is not in the blob; it is counted
+///   in `left_out`, so the user is told it was not backed up (orch);
 /// - the blocklist; the own mailbox assignments;
 /// - **reusable** open invites with their prekey seeds. A single-use invite never goes, nor its
 ///   seeds: its secret exists on the device that made it only (§2.5, orch);
@@ -384,10 +385,13 @@ pub fn contents_v2(store: &Store, account: &Account, seq: u64, seq_device: [u8; 
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let mut contacts = Vec::with_capacity(cs.len());
+    let mut left_out = 0u32;
     for (id, name, nick, verified, reintro) in cs {
         let account_id = arr32(&id, "contact account_id")?;
-        let Some(aks) = crate::account::current_aks(store, &account_id)? else { continue };
-        let Some((m, _)) = crate::account::load_manifest(store, &account_id)? else { continue };
+        let (Some(aks), Some((m, _))) = (crate::account::current_aks(store, &account_id)?, crate::account::load_manifest(store, &account_id)?) else {
+            left_out = left_out.saturating_add(1);
+            continue;
+        };
         let device_ids = m.devices.iter().map(|d| d.device_id).collect();
         let reintro_secret = match reintro {
             Some(s) => Some(key32(&store.sealer().open_array::<32>("contact", "reintro_secret_sealed", &account_id, &s)?)),
@@ -468,7 +472,7 @@ pub fn contents_v2(store: &Store, account: &Account, seq: u64, seq_device: [u8; 
     }
     settings.push(Setting::DisplayName(UserText(account.display_name.clone().into_bytes())));
     let manifest_floor = crate::account::load_manifest(store, &account.account_id)?.map_or(0, |(m, _)| m.version);
-    Ok(AccountBackupV2 { seq, seq_device, made_week: week_of(now_ms), own_aks, contacts, blocks, mailboxes, invites, invite_prekeys, settings, manifest_floor, left_out: 0 })
+    Ok(AccountBackupV2 { seq, seq_device, made_week: week_of(now_ms), own_aks, contacts, blocks, mailboxes, invites, invite_prekeys, settings, manifest_floor, left_out })
 }
 
 /// One full post to the mailboxes (M5a §6.1): the week whose tags the pieces are under, and each

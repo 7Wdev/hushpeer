@@ -79,6 +79,30 @@ fn the_backup_holds_what_the_spec_lists_and_never_a_single_use_invite() {
     assert_eq!(b.left_out, 0);
 }
 
+/// A contact whose identity exchange has not finished (no manifest yet) cannot be restored: it is
+/// not in the blob, and it is counted in `left_out`, never skipped silently (orch).
+#[test]
+fn a_contact_without_a_manifest_is_counted_as_left_out() {
+    let (mut a, _, _) = alice("bp-left", 831);
+    let fresh = Node::new("bp-left-new", 834);
+    let set = account::own_aks(&fresh.store, &fresh.account).unwrap();
+    account::add_contact(&mut a.store, &fresh.account.account_id, "New", &set, T0, &mut a.rng).unwrap();
+    let b = contents_v2(&a.store, &a.account, 7, [3; 16], T0).unwrap();
+    assert_eq!(b.contacts.len(), 2);
+    assert!(!b.contacts.iter().any(|c| c.account_id == fresh.account.account_id));
+    assert_eq!(b.left_out, 1);
+    // and fitting adds to it
+    let k = keys(&mut a);
+    let post = build_post(&k, &a.account.account_id, b, &mut TestRng::seeded(4)).unwrap();
+    let (mut c, _) = PieceCollector::start(&k, post.week, post.pieces[0].1.clone()).unwrap();
+    for (tag, p) in &post.pieces[1..] {
+        c.add(tag, p.clone()).unwrap();
+    }
+    let mut r = V2Restore::default();
+    assert_eq!(c.finish(&k, &a.account.account_id, &mut r), V2Offer::Kept);
+    assert_eq!(r.best().unwrap().left_out, 1);
+}
+
 /// Store → post → pieces → pieces fetched by tag, in any order → the restore's blob: the same
 /// backup. A retag to a later week keeps it whole (no week in the seal).
 #[test]
@@ -169,7 +193,7 @@ fn pieces_that_do_not_fit_are_refused_and_a_forged_one_fails_the_week() {
     assert_eq!(c.finish(&k, &me, &mut r), V2Offer::Kept);
     let got = r.best().unwrap();
     assert_eq!(got.left_out as usize, post.left_out);
-    assert_eq!(got.contacts.len() + post.left_out, 1_402);
+    assert_eq!(got.contacts.len() + got.left_out as usize, 1_402);
     // not piece 0
     assert!(PieceCollector::start(&k, post.week, post.pieces[1].1.clone()).is_err());
 }
