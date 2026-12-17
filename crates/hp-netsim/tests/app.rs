@@ -91,6 +91,14 @@ impl App {
         Self::open(name, world, store, host, false, false, seed, dir, clock, old_phone(name))
     }
 
+    /// As `start_with_clock`, relay or not (M5a §9.2 M1, M2: one clock that every engine shares
+    /// and the test moves forward).
+    pub fn start_clocked(name: &str, world: &World, store: &SimDhtStore, host: HostId, relay: bool, seed: u64, clock: Arc<dyn Clock>) -> Self {
+        let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self::open(name, world, store, host, relay, false, seed, dir, clock, old_phone(name))
+    }
+
     /// As `start`, for a node that looks for no anchors (tests of the tag directory).
     pub fn start_unanchored(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64) -> Self {
         let dir = std::env::temp_dir().join(format!("hp-netsim-{name}-{}", std::process::id()));
@@ -1487,4 +1495,345 @@ fn m6_recovery_from_the_mailboxes() {
         a2.wait(300, &format!("{name}'s message at A2"), |e| matches!(e, Event::MessageReceived { conv, item } if *conv == conv_at_a && item.text == to_a).then_some(()));
     }
     eprintln!("[m6] held at the mailboxes: {held:?} pieces; restore {found:.2} s");
+}
+
+// ------------------------------------------------------------------------------------------------
+// M5a §9.2 M1 and M2: delivery from a mailbox after the owner was away 48 h. Every engine shares
+// one clock (`OffsetClock`), which the test moves forward by a day twice while the owner is away;
+// the simulated network and the runtimes keep real time. Run with
+//   cargo test -p hp-netsim --test app mailbox_ -- --ignored --nocapture --test-threads 1
+
+const DAY_MS: u64 = 86_400_000;
+
+/// A and `peer` become contacts through a single-use invite of A's; returns the conversation at
+/// `peer` and at A. Earlier events in A's log are dropped first (`wait` reads the log too).
+fn befriend(a: &mut App, peer: &mut App, a_name: &str, peer_name: &str) -> (ConvId, ConvId) {
+    a.log.clear();
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    peer.tx.send(Command::OpenInvite { link });
+    let at_peer = peer.conv_named(120, a_name);
+    let at_a = a.conv_named(60, peer_name);
+    (at_peer, at_a)
+}
+
+/// `inviter` makes one reusable link; every joiner opens it at once, and `inviter` accepts each
+/// request; returns when every joiner has `inviter` (named `name`) as a contact.
+fn join_reusable(inviter: &mut App, joiners: &mut [&mut App], name: &str) {
+    inviter.log.clear();
+    inviter.tx.send(Command::CreateInvite { reusable: true });
+    let link = inviter.wait(30, "a reusable invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    inviter.wait(60, "the invite cached at the anchor", |e| matches!(e, Event::NetStage { stage } if stage == "InviteCached").then_some(()));
+    for j in joiners.iter_mut() {
+        j.tx.send(Command::OpenInvite { link: link.clone() });
+    }
+    for _ in 0..joiners.len() {
+        let req = inviter.wait(900, "a request at the inviter", |e| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+        inviter.log.retain(|e| !matches!(e, Event::ContactRequest { id, .. } if *id == req));
+        inviter.tx.send(Command::AnswerRequest { id: req, accept: true });
+    }
+    for j in joiners.iter_mut() {
+        j.conv_named(1200, name);
+    }
+}
+
+/// Polls `app`'s store every 2 s for `secs` until `f` gives a value (as `until_store`, without
+/// the panic).
+fn poll_store<T>(app: &mut App, secs: u64, mut f: impl FnMut(&mut Store) -> Option<T>) -> Option<T> {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(t) = app.peek(&mut f) {
+            return Some(t);
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        while let Some(e) = app.rx.recv_timeout(Duration::from_millis(100)) {
+            app.log.push(e);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// The bundles a mailbox holds in `owner`'s bucket (relay store, kind 3).
+fn held_for(s: &mut Store, owner: &[u8; 32]) -> usize {
+    s.relay().items(hp_store::BucketKind::Mailbox).map(|v| v.iter().filter(|(o, _, _)| o.as_slice() == owner).count()).unwrap_or(0)
+}
+
+/// What each store holds now, for the log: bundles in `owner`'s mailbox bucket at M, in the hold
+/// buckets (kind 1) at the anchors, and carried for strangers (kind 4) at M and the anchors.
+fn holdings(m: &App, anchors: &[&App], owner: &[u8; 32]) -> String {
+    let n = |a: &App, k: hp_store::BucketKind| a.peek(|st| st.relay().items(k).map(|v| v.len()).unwrap_or(0));
+    let mut out = format!("M mailbox {} carried {}", m.peek(|st| held_for(st, owner)), n(m, hp_store::BucketKind::Carried));
+    for (i, a) in anchors.iter().enumerate() {
+        out += &format!("; R{} hold {} carried {}", i + 1, n(a, hp_store::BucketKind::Hold), n(a, hp_store::BucketKind::Carried));
+    }
+    out
+}
+
+/// Of `kind`'s items at `a`, how many carry one of `tags` in slots 1 to 3 (for the log).
+fn tagged(a: &App, kind: hp_store::BucketKind, tags: &[[u8; 8]]) -> usize {
+    a.peek(|st| {
+        let v = st.relay().items(kind).unwrap_or_default();
+        v.iter().filter(|(_, _, b)| b.len() > 7 && hp_wire::Bundle::decode(&b[7..]).is_ok_and(|x| x.tags()[1..4].iter().any(|t| tags.contains(t)))).count()
+    })
+}
+
+/// M5a §9.2 **M1** (`different_anchor` false) and **M2** (true). The owner O has one mailbox, M
+/// (its contact; O's only contact when it chooses, so M is the one chosen). Three contacts S1-S3
+/// write to O; they are M's contacts too, since over the internet a sender reaches a mailbox only
+/// on a link, and links join contacts (and anchors). O goes away; the senders send 100 messages,
+/// the clock moves a day, they send 100 more, and they leave once M holds them all (so only the
+/// mailbox and the relays' carried copies can deliver; asserted below: M held them all); the
+/// clock moves another day; O returns.
+/// Pass: ≥ 99 % of the messages within 60 s ⚑ of the return, the rest later; none lost or shown
+/// twice. M2: O returns unable to reach R1 (`World::block`) and anchors at R2, which started
+/// while O was away, so the messages can come only from M, over the M4 contact race; and no
+/// `IH_held` or `IH_tag` in the DHT is announced for a mailbox tag of O (V10).
+fn mailbox_delivery(tag: &str, different_anchor: bool) {
+    const MSGS: usize = 200;
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let clock = Arc::new(OffsetClock(std::sync::atomic::AtomicU64::new(0)));
+    let shared: Arc<dyn Clock> = clock.clone();
+    let base: u8 = if different_anchor { 80 } else { 70 };
+    let hr1 = world.add_host(Ipv4Addr::new(203, 0, 113, base), None);
+    let hr2 = world.add_host(Ipv4Addr::new(203, 0, 113, base + 1), None);
+    let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
+    let (ho, hm) = (nat(base), nat(base + 1));
+    let hs = [nat(base + 2), nat(base + 3), nat(base + 4)];
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let start = |name: &str, h: HostId, relay: bool, seed: u64| App::start_clocked(&format!("{tag}-{name}"), &world, &store, h, relay, seed, shared.clone());
+    let mut r1 = start("r1", hr1, true, 9);
+    let mut o = start("o", ho, false, 1);
+    let mut m = start("m", hm, false, 2);
+    let mut s: Vec<App> = hs.iter().enumerate().map(|(i, h)| start(&format!("s{}", i + 1), *h, false, 3 + i as u64)).collect();
+    accounts(&mut [&mut r1, &mut o, &mut m], &["R1", "O", "M"]);
+    for (i, x) in s.iter_mut().enumerate() {
+        accounts(&mut [x], &[["S1", "S2", "S3"][i]]);
+    }
+    o.wait(120, "O registered at R1", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+    let acc = |a: &App| a.peek(|st| hp_identity::Account::load(st).expect("account").account_id);
+    let (o_id, m_id) = (acc(&o), acc(&m));
+
+    // 1. Every contact is made first, before the clock moves: the internet nodes keep the system
+    //    clock (`hp_net::node`), so an invite made after a move mixes two clocks a day apart (a
+    //    sender's contact with O then did not form). O, M and the senders are contacts, and so
+    //    are M and the senders.
+    //    Each inviter makes one reusable link that its joiners open at once (O's: M and the
+    //    senders; M's: the senders), and answers each request. A device that has joined one
+    //    single-use invite did not get a second single-use contact within 400 s here
+    //    (`second_single_use_join`, reported for orch); a second join through a reusable link
+    //    works, and joins run at once this way.
+    let t_setup = Instant::now();
+    let s_ids: Vec<[u8; 32]> = s.iter().map(acc).collect();
+    {
+        let mut joiners: Vec<&mut App> = vec![&mut m];
+        joiners.extend(s.iter_mut());
+        join_reusable(&mut o, &mut joiners, "O");
+    }
+    eprintln!("[{tag}] O's four contacts made in {:.1} s", t_setup.elapsed().as_secs_f64());
+    {
+        let mut joiners: Vec<&mut App> = s.iter_mut().collect();
+        join_reusable(&mut m, &mut joiners, "M");
+    }
+    let conv_o: Vec<ConvId> = s.iter_mut().map(|x| x.conv_named(10, "O")).collect();
+    eprintln!("[{tag}] every contact made in {:.1} s", t_setup.elapsed().as_secs_f64());
+
+    // 2. O excludes the senders from being its mailboxes (§5.1), so that M is its only one. The
+    //    engine has no command for it yet (`ExcludeMailbox`, spec §5.1 and §8): while O is
+    //    stopped, the test makes the change as that command would (`set_excluded`, the kind 16
+    //    op, on O's single device).
+    let o_saved = o.stop();
+    o_saved.peek(|st| {
+        let a = hp_identity::Account::load(st).expect("O's account");
+        let hk = hp_identity::syncstore::hash_key(st).expect("hash key").expect("O's sync hash key");
+        let own = hp_identity::syncstore::OwnDevices::load(st, &a).expect("O's devices");
+        let mut r = TestRng::seeded(77);
+        for x in &s_ids {
+            hp_identity::mailbox_store::set_excluded(st, &hk, &own, x, true, clock.now_ms(), &mut r).expect("exclude a sender");
+        }
+    });
+    let mut o = App::reopen(o_saved);
+    o.wait(30, "O started again", |e| matches!(e, Event::Started { .. }).then_some(()));
+
+    // 3. O's choice ran when its account was new (no contacts) and runs again a day after that
+    //    (`MAILBOX_CHOICE_EVERY`, kept across restarts), so the clock moves a day: at the engine's
+    //    next minute check M is the only candidate, and accepts.
+    clock.0.fetch_add(DAY_MS + 60_000, std::sync::atomic::Ordering::Relaxed);
+    let t_choice = Instant::now();
+    o.until_store(300, "M accepted as O's mailbox", |st| {
+        let v = hp_identity::account::current_mailboxes(st).ok()?;
+        (v.len() == 1 && v[0].active && v[0].account_id == m_id).then_some(())
+    });
+    eprintln!("[{tag}] M accepted as O's mailbox {:.1} s after the day passed", t_choice.elapsed().as_secs_f64());
+
+    // 4. O's address key set takes M's key (a mailbox update, batched with rotations: at most one
+    //    per `KEY_ROTATION_BATCH`, 1 h; the clock moves past it if needed), and the senders get it.
+    let mbox_key = |st: &mut Store| -> Option<[u8; 32]> {
+        let a = hp_identity::Account::load(st).ok()?;
+        hp_identity::account::own_aks(st, &a).ok()?.mbox_keys.first().map(|k| *k.expose_secret())
+    };
+    let key = match poll_store(&mut o, 90, mbox_key) {
+        Some(k) => k,
+        None => {
+            eprintln!("[{tag}] no mailbox update within 90 s: the clock moves past the 1 h batch");
+            clock.0.fetch_add(61 * 60_000, std::sync::atomic::Ordering::Relaxed);
+            o.until_store(180, "M's key in O's address key set", mbox_key)
+        }
+    };
+    eprintln!("[{tag}] M's key is in O's address key set");
+    for x in s.iter_mut() {
+        x.until_store(600, "O's set with its mailbox key at a sender", |st| (hp_identity::account::current_aks(st, &o_id).ok()??.mbox_keys.len() == 1).then_some(()));
+    }
+    eprintln!("[{tag}] the senders have O's set with M's key");
+
+    // 5. O goes away. In M2 a second relay starts meanwhile.
+    let o_saved = o.stop();
+    let mut r2 = different_anchor.then(|| {
+        let mut r = start("r2", hr2, true, 10);
+        accounts(&mut [&mut r], &["R2"]);
+        r
+    });
+
+    // 6. 200 messages in two halves, a day apart; each half has 300 s to reach M before the next
+    //    step. If it does not, the log says what M, the senders and the relays hold.
+    let text = |k: usize| format!("{tag} message {k}");
+    let half = MSGS / 2;
+    let t_send = Instant::now();
+    let mut m_all = true;
+    for k in 0..MSGS {
+        if k == half {
+            let got = poll_store(&mut m, 300, |st| (held_for(st, &o_id) >= half).then_some(()));
+            m_all &= got.is_some();
+            let anchors: Vec<&App> = std::iter::once(&r1).chain(r2.as_ref()).collect();
+            eprintln!("[{tag}] first half sent, {:.1} s after the first send (M has all of it: {}): {}", t_send.elapsed().as_secs_f64(), got.is_some(), holdings(&m, &anchors, &o_id));
+            if got.is_none() {
+                // why not: M's duty for O, and the key it serves under
+                let why = m.peek(|st| {
+                    let d: Vec<(bool, bool, bool)> = hp_identity::mailbox_store::duties(st).map(|v| v.iter().map(|d| (d.owner == o_id, d.serving, *d.key.expose_secret() == key)).collect()).unwrap_or_default();
+                    let aks = hp_identity::account::current_aks(st, &o_id).ok().flatten().map(|a| a.mbox_keys.iter().any(|k| *k.expose_secret() == key));
+                    format!("duties (for O, serving, O's key) {d:?}; O's set at M has the key: {aks:?}")
+                });
+                eprintln!("[{tag}] at M: {why}");
+                let e = clock.now_ms() / DAY_MS;
+                let k = hp_crypto::SecretBytes::from_array(key);
+                let mt: Vec<[u8; 8]> = (e.saturating_sub(3)..=e + 3).map(|ep| hp_crypto::tag(&k, hp_crypto::TagKind::Mailbox, ep)).collect();
+                let out = s[0].peek(|st| {
+                    let mut q = st.conn().prepare("SELECT bundle FROM outbox WHERE to_account = ?1").unwrap();
+                    let rows: Vec<Option<Vec<u8>>> = q.query_map([&o_id[..]], |r| r.get(0)).unwrap().flatten().collect();
+                    let built: Vec<Vec<u8>> = rows.iter().flatten().cloned().collect();
+                    let with = built.iter().filter(|b| hp_wire::Bundle::decode(b).is_ok_and(|x| x.tags()[1..4].iter().any(|t| mt.contains(t)))).count();
+                    (rows.len(), built.len(), with)
+                });
+                eprintln!("[{tag}] S1's outbox to O (rows, built, with a mailbox tag of O): {out:?}; carried with a mailbox tag of O: M {}, R1 {}", tagged(&m, hp_store::BucketKind::Carried, &mt), tagged(&r1, hp_store::BucketKind::Carried, &mt));
+            }
+            clock.0.fetch_add(DAY_MS, std::sync::atomic::Ordering::Relaxed);
+        }
+        let i = k % 3;
+        s[i].tx.send(Command::SendText { conv: conv_o[i], text: text(k), reply_to: None, preview: None });
+    }
+    // The senders leave once M holds every message, or after 300 s (the anchors may hold them
+    // instead: then the log says so, and the asserts below decide).
+    let got = poll_store(&mut m, 300, |st| (held_for(st, &o_id) >= MSGS).then_some(()));
+    m_all &= got.is_some();
+    let anchors: Vec<&App> = std::iter::once(&r1).chain(r2.as_ref()).collect();
+    eprintln!("[{tag}] all sent, {:.1} s after the first send (M has all: {}): {}", t_send.elapsed().as_secs_f64(), got.is_some(), holdings(&m, &anchors, &o_id));
+    std::thread::sleep(Duration::from_secs(5));
+    let senders: Vec<Stopped> = s.into_iter().map(App::stop).collect();
+    clock.0.fetch_add(DAY_MS, std::sync::atomic::Ordering::Relaxed);
+
+    // 7. O returns, 48 h after it left.
+    if different_anchor {
+        world.block(ho, hr1);
+    }
+    let t = Instant::now();
+    let mut o = App::reopen(o_saved);
+    let mut at: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    let mut shown = 0usize;
+    let end = Instant::now() + Duration::from_secs(300);
+    while at.len() < MSGS && Instant::now() < end {
+        if let Some(e) = o.rx.recv_timeout(Duration::from_millis(100)) {
+            if let Event::MessageReceived { item, .. } = &e
+                && item.text.starts_with(&format!("{tag} message "))
+            {
+                shown += 1;
+                at.entry(item.text.clone()).or_insert(t.elapsed().as_secs_f64());
+            }
+            o.log.push(e);
+        }
+    }
+    let times: Vec<f64> = at.values().copied().collect();
+    let within = times.iter().filter(|&&x| x <= 60.0).count();
+    let what = if different_anchor { "M2: from the mailbox, through another anchor" } else { "M1: from the mailbox" };
+    if !times.is_empty() {
+        report(&format!("{what}, after the return"), &times, "≥ 99 % within 60 s");
+    }
+    let anchors: Vec<&App> = std::iter::once(&r1).chain(r2.as_ref()).collect();
+    eprintln!("[{tag}] {} of {MSGS} received ({within} within 60 s), {shown} shown, in {:.1} s; left: {}", at.len(), t.elapsed().as_secs_f64(), holdings(&m, &anchors, &o_id));
+
+    let missing: Vec<usize> = (0..MSGS).filter(|k| !at.contains_key(&text(*k))).collect();
+    if !missing.is_empty() {
+        eprintln!("[{tag}] not received: {} (first {:?}, last {:?})", missing.len(), missing.first(), missing.last());
+    }
+
+    // V10: no anchor or mailbox announced a mailbox tag of O, for any epoch of the run
+    if different_anchor {
+        let now_e = clock.now_ms() / DAY_MS;
+        let k = hp_crypto::SecretBytes::from_array(key);
+        for ep in now_e.saturating_sub(4)..=now_e + 4 {
+            let t = hp_crypto::tag(&k, hp_crypto::TagKind::Mailbox, ep);
+            assert_eq!(store.announced(&hp_net::tagdir::held_infohash(&t)), 0, "V10: an IH_held for a mailbox tag of O is announced");
+            assert_eq!(store.announced(&hp_net::tagdir::tag_infohash(&t)), 0, "V10: an IH_tag for a mailbox tag of O is announced");
+        }
+    }
+    assert!(m_all, "the mailbox M held every message before O returned");
+    assert_eq!(at.len(), MSGS, "none lost: every message reaches O");
+    assert_eq!(shown, MSGS, "no message shown twice");
+    assert!(within * 100 >= MSGS * 99, "≥ 99 % within 60 s of the return: {within} of {MSGS}");
+    for x in senders {
+        let _ = std::fs::remove_dir_all(&x.dir);
+    }
+    drop((r1, r2.take(), m));
+}
+
+#[test]
+#[ignore = "heavy: about 20 min in a debug build; run as the comment above says"]
+fn mailbox_m1_the_owner_collects_from_its_mailbox_after_48_hours() {
+    mailbox_delivery("m1", false);
+}
+
+#[test]
+#[ignore = "heavy: about 20 min in a debug build; run as the comment above says"]
+fn mailbox_m2_the_owner_returns_through_another_anchor_and_collects_from_its_mailbox() {
+    mailbox_delivery("m2", true);
+}
+
+/// Found while writing M1 (reported for orch, not fixed here): B joins A through a single-use
+/// link, then C's single-use link. The first contact forms (about 60 s in a debug build on a
+/// loaded machine); the second does not within 400 s. B fetches C's bundle and builds its
+/// request (24 fragments), and they link, but no contact forms. A second join through a reusable
+/// link works (342 s in the same conditions).
+#[test]
+#[ignore = "reproducer of an open finding: fails"]
+fn second_single_use_join() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr1 = world.add_host(Ipv4Addr::new(203, 0, 113, 99), None);
+    let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
+    let (ha, hb, hc) = (nat(91), nat(92), nat(93));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut r1 = App::start("sj-r1", &world, &store, hr1, true, 9);
+    let mut a = App::start("sj-a", &world, &store, ha, false, 1);
+    let mut b = App::start("sj-b", &world, &store, hb, false, 2);
+    let mut c = App::start("sj-c", &world, &store, hc, false, 3);
+    accounts(&mut [&mut r1, &mut a, &mut b, &mut c], &["R1", "A", "B", "C"]);
+    befriend(&mut a, &mut b, "A", "B");
+    c.tx.send(Command::CreateInvite { reusable: false });
+    let link = c.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link });
+    b.conv_named(400, "C");
+    c.conv_named(60, "B");
 }
