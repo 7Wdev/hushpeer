@@ -1790,6 +1790,27 @@ impl Engine {
                     Err(e) => return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}")),
                 }
             }
+            // M5a §8: the current own manifest's devices, with the synced labels
+            Command::ListOwnDevices => {
+                let items = live.own_devices();
+                let _ = self.ev.send(Event::OwnDevices { items });
+            }
+            // M5a §5.1: who may be this account's mailbox; the duty this device serves is not
+            // touched (D17)
+            Command::ExcludeMailbox { conv, excluded } => {
+                let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                if peer == live.account.account_id {
+                    return err(&self.ev, Some(id), ErrorKind::Invalid, "own account");
+                }
+                match live.duty.exclude(&mut live.store, &live.account, live.repair.hash_key(), &peer, excluded, now, rng) {
+                    Ok(out) => live.duty_out(out, now, rng),
+                    Err(()) => return err(&self.ev, Some(id), ErrorKind::Storage, "mailbox exclusion"),
+                }
+            }
+            Command::ListMailboxes => {
+                let (mine, serving, used_bytes) = live.mailboxes();
+                let _ = self.ev.send(Event::Mailboxes { mine, serving, used_bytes });
+            }
             Command::ShowPhrase => match live.account.phrase(&live.store, &mut *self.plat.vault, &mut *self.plat.auth) {
                 Ok(m) => {
                     let _ = self.ev.send(Event::Phrase(crate::api::Phrase::new(m.expose_secret().to_string())));
@@ -2811,6 +2832,16 @@ fn own_sender_current(store: &Store, account: &Account, from: Option<[u8; 16]>) 
     account::load_manifest(store, &account.account_id).ok().flatten().is_some_and(|(m, _)| m.devices.iter().any(|x| x.device_id == d))
 }
 
+/// The devices of `account`'s stored manifest, in its order.
+fn own_device_ids(store: &Store, account: &[u8; 32]) -> Vec<[u8; 16]> {
+    account::load_manifest(store, account).ok().flatten().map(|(m, _)| m.devices.iter().map(|d| d.device_id).collect()).unwrap_or_default()
+}
+
+/// An own device's label as synced (`own_device`), empty when none is known here.
+fn own_device_label(store: &Store, device: &[u8; 16]) -> String {
+    store.conn().query_row("SELECT label FROM own_device WHERE device_id = ?1", [&device[..]], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten().unwrap_or_default()
+}
+
 /// Whether an own manifest sent straight to this device may be applied (M1a §5.3 still decides
 /// whether it is newer): from a current own device, and still listing this device. A manifest
 /// that drops this device is the account beacon watch's to report (§3.6), never applied here.
@@ -3741,6 +3772,41 @@ impl Live {
         Ok(())
     }
 
+    /// M5a §8 (`Event::OwnDevices`): the devices of the current own manifest in its order, each
+    /// with its label (`own_device`, synced) and when it was last heard from: a `SYNC` since this
+    /// start, else the time stored at the link. Nothing for this device itself.
+    fn own_devices(&self) -> Vec<api::OwnDeviceItem> {
+        let me = self.account.device.device_id;
+        let Ok(Some((m, _))) = account::load_manifest(&self.store, &self.account.account_id) else { return Vec::new() };
+        m.devices
+            .iter()
+            .map(|d| {
+                let row: Option<(Option<String>, Option<i64>)> =
+                    self.store.conn().query_row("SELECT label, last_seen_ms FROM own_device WHERE device_id = ?1", [&d.device_id[..]], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten();
+                let (label, stored) = row.unwrap_or((None, None));
+                let this_device = d.device_id == me;
+                let stored = stored.and_then(|t| u64::try_from(t).ok());
+                let heard = self.duty.last_heard(&d.device_id);
+                let last_seen_ms = if this_device { None } else { heard.max(stored) };
+                api::OwnDeviceItem { device: api::DeviceId(d.device_id), label: label.unwrap_or_default(), this_device, last_seen_ms }
+            })
+            .collect()
+    }
+
+    /// M5a §8 (`Event::Mailboxes`): this account's own mailboxes (asked and active, in slot order),
+    /// the owners this device serves (released ones not counted), and the bytes its mailbox
+    /// buckets hold.
+    fn mailboxes(&mut self) -> (Vec<api::MailboxItem>, u32, u64) {
+        let mine = account::current_mailboxes(&self.store)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| api::MailboxItem { conv: ConvId(conv_of(&m.account_id)), state: if m.active { api::MailboxState::Active } else { api::MailboxState::Asked } })
+            .collect();
+        let serving = hp_identity::mailbox_store::duties(&self.store).map_or(0, |d| d.iter().filter(|x| x.serving).count());
+        let used = self.store.relay().kind_used(BucketKind::Mailbox).unwrap_or(0);
+        (mine, u32::try_from(serving).unwrap_or(u32::MAX), used)
+    }
+
     /// M5a §5.2, §6.1 (the 6d/6e seam, issue #1, 7797045695): this account's mailboxes changed
     /// (one accepted, released or replaced, or a new key after a rotation): the backup is posted
     /// again, as for any other change of its contents.
@@ -4136,6 +4202,7 @@ impl Live {
                             // deletes the outbox rows of the devices it drops, and the router
                             // drops their bundles (Stand-in's review of step 5, finding 2)
                             let queued = queued_bundles(&self.store, &peer);
+                            let before: Vec<[u8; 16]> = if peer == self.account.account_id { own_device_ids(&self.store, &peer) } else { Vec::new() };
                             if let Ok((decision, _)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
                                 forget_removed(&mut self.dev, &peer, &decision);
                                 if let ManifestDecision::Store { removed } = &decision {
@@ -4143,6 +4210,12 @@ impl Live {
                                     if peer == self.account.account_id {
                                         for d in removed {
                                             self.repair.forget(d);
+                                            // M5a §8: another own device revoked it
+                                            let _ = ev.send(Event::DeviceRevoked { device: api::DeviceId(*d), root_exposed_if_unlocked: true });
+                                        }
+                                        // M5a §8: a device another own device linked
+                                        for d in own_device_ids(&self.store, &peer).into_iter().filter(|d| !before.contains(d)) {
+                                            let _ = ev.send(Event::DeviceAdded { device: api::DeviceId(d), label: own_device_label(&self.store, &d) });
                                         }
                                     }
                                     // rows an identity op earlier in this batch queued for them,
@@ -6681,8 +6754,8 @@ mod duty_tests {
     use hp_wire::sync::{MailboxAnswer, MailboxAsk};
     use hp_wire::SecretKey32;
 
-    const T0: u64 = 1_800_000_000_000;
-    const HOUR: u64 = 3_600_000;
+    pub(super) const T0: u64 = 1_800_000_000_000;
+    pub(super) const HOUR: u64 = 3_600_000;
 
     struct At(u64);
     impl Clock for At {
@@ -6691,12 +6764,12 @@ mod duty_tests {
         }
     }
 
-    struct Eng {
-        e: Engine,
+    pub(super) struct Eng {
+        pub e: Engine,
         _rt: tokio::runtime::Runtime,
         dir: PathBuf,
-        ev: mpsc::UnboundedSender<Event>,
-        _evr: mpsc::UnboundedReceiver<Event>,
+        pub ev: mpsc::UnboundedSender<Event>,
+        pub evr: mpsc::UnboundedReceiver<Event>,
     }
 
     impl Drop for Eng {
@@ -6706,14 +6779,14 @@ mod duty_tests {
     }
 
     impl Eng {
-        fn id(&self) -> [u8; 32] {
+        pub fn id(&self) -> [u8; 32] {
             self.e.live.as_ref().unwrap().account.account_id
         }
-        fn set(&self) -> AddressKeySet {
+        pub fn set(&self) -> AddressKeySet {
             let live = self.e.live.as_ref().unwrap();
             account::own_aks(&live.store, &live.account).unwrap()
         }
-        fn add(&mut self, id: &[u8; 32], set: &AddressKeySet) {
+        pub fn add(&mut self, id: &[u8; 32], set: &AddressKeySet) {
             let live = self.e.live.as_mut().unwrap();
             account::add_contact(&mut live.store, id, "C", set, T0, &mut *self.e.plat.rng).unwrap();
         }
@@ -6723,16 +6796,16 @@ mod duty_tests {
             live.identity_op(IdOp::Mailbox(*from, ct, now, zeroize::Zeroizing::new(payload)), now, &mut *self.e.plat.rng, &self.ev);
         }
         /// The driver's decision for one mailbox object, as data.
-        fn on_control(&mut self, from: &[u8; 32], ct: u8, payload: &[u8], now: u64) -> crate::duty::Out {
+        pub fn on_control(&mut self, from: &[u8; 32], ct: u8, payload: &[u8], now: u64) -> crate::duty::Out {
             let live = self.e.live.as_mut().unwrap();
             live.duty.on_control(&mut live.store, &live.account, live.repair.hash_key(), from, ct, now, payload, now, &mut *self.e.plat.rng)
         }
-        fn duty_tags(&self) -> usize {
+        pub fn duty_tags(&self) -> usize {
             self.e.live.as_ref().unwrap().router.duty_tags().len()
         }
     }
 
-    fn engine(name: &str, seed: u64) -> Eng {
+    pub(super) fn engine(name: &str, seed: u64) -> Eng {
         let dir = std::env::temp_dir().join(format!("hp-node-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut rng = TestRng::seeded(seed);
@@ -6755,15 +6828,15 @@ mod duty_tests {
         };
         let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev.clone());
         e.open_existing().unwrap();
-        Eng { e, _rt: rt, dir, ev, _evr: evr }
+        Eng { e, _rt: rt, dir, ev, evr }
     }
 
-    fn ask(slot: u8, k: u8, quota: u64) -> Vec<u8> {
+    pub(super) fn ask(slot: u8, k: u8, quota: u64) -> Vec<u8> {
         MailboxAsk { slot, key: SecretKey32::from_bytes([k; 32]), quota }.encode().unwrap().to_vec()
     }
 
     /// `m` serves owner `b` (a contact) under mailbox key `[5; 32]`.
-    fn serving(name: &str, seed: u64) -> (Eng, [u8; 32]) {
+    pub(super) fn serving(name: &str, seed: u64) -> (Eng, [u8; 32]) {
         let mut m = engine(name, seed);
         let b = engine(&format!("{name}-b"), seed + 10);
         let (bid, bset) = (b.id(), b.set());
@@ -6955,5 +7028,188 @@ mod duty_tests {
         let out = o.on_control(&mid, ctype::MAILBOX_ANSWER, &full, now + 1);
         let again: Vec<(&[u8; 32], u8)> = out.sends.iter().filter(|s| s.ctype == ctype::MAILBOX_ASK).map(|s| (&s.to, MailboxAsk::decode(&s.payload).unwrap().slot)).collect();
         assert_eq!(again, vec![(&others[4], slot)]);
+    }
+}
+
+/// M5a §8 (step 7): the own-device and mailbox commands and events of `hp-api`, over real
+/// engines' `Live`s.
+#[cfg(test)]
+mod api_tests {
+    use super::duty_tests::{engine, Eng, HOUR, T0};
+    use super::*;
+    use hp_crypto::test_rng::TestRng;
+    use hp_identity::keys::DeviceKeys;
+    use hp_identity::mailbox_store;
+    use hp_identity::manifest::build_manifest;
+    use hp_platform::NoAuth;
+    use hp_wire::sync::MailboxAnswer;
+
+    fn events(m: &mut Eng) -> Vec<Event> {
+        let mut v = Vec::new();
+        while let Ok(e) = m.evr.try_recv() {
+            v.push(e);
+        }
+        v
+    }
+
+    /// The own manifest with `add` added and `drop` dropped (and revoked), signed with the AIK.
+    fn own_manifest(m: &mut Eng, add: &[[u8; 16]], drop: &[[u8; 16]]) -> Vec<u8> {
+        let live = m.e.live.as_ref().unwrap();
+        let own = live.account.account_id;
+        let keys = live.account.aik(&live.store, &mut *m.e.plat.vault, &mut NoAuth).unwrap();
+        let (cur, _) = account::load_manifest(&live.store, &own).unwrap().unwrap();
+        let mut devs: Vec<_> = cur.devices.iter().filter(|d| !drop.contains(&d.device_id)).cloned().collect();
+        for (i, d) in add.iter().enumerate() {
+            let mut k = DeviceKeys::generate(&mut TestRng::seeded(900 + i as u64), &[]);
+            k.device_id = *d;
+            devs.push(Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: k, display_name: String::new() }.device_entry(5));
+        }
+        let mut revoked = cur.revoked.clone();
+        revoked.extend_from_slice(drop);
+        build_manifest(&keys.aik, devs, revoked, cur.version, 1, &mut TestRng::seeded(77)).unwrap()
+    }
+
+    /// An own manifest that reaches this device straight from own device `from`.
+    fn deliver_own(m: &mut Eng, bytes: Vec<u8>, from: [u8; 16], now: u64) {
+        let own = m.id();
+        let live = m.e.live.as_mut().unwrap();
+        live.identity_op(IdOp::Control(own, ctype::MANIFEST, zeroize::Zeroizing::new(bytes), Some(from)), now, &mut *m.e.plat.rng, &m.ev);
+    }
+
+    fn own_devices(m: &mut Eng) -> Vec<api::OwnDeviceItem> {
+        m.e.command(1, Command::ListOwnDevices);
+        events(m).into_iter().find_map(|e| if let Event::OwnDevices { items } = e { Some(items) } else { None }).expect("OwnDevices")
+    }
+
+    fn mailboxes(m: &mut Eng) -> (Vec<api::MailboxItem>, u32, u64) {
+        m.e.command(1, Command::ListMailboxes);
+        events(m).into_iter().find_map(|e| if let Event::Mailboxes { mine, serving, used_bytes } = e { Some((mine, serving, used_bytes)) } else { None }).expect("Mailboxes")
+    }
+
+    /// `ListOwnDevices`: every device of the current own manifest, in its order, this one marked,
+    /// with the synced label and when it was last heard from.
+    #[test]
+    fn list_own_devices_shows_the_manifest_with_labels_and_last_seen() {
+        let mut m = engine("api-own", 301);
+        let me = m.e.live.as_ref().unwrap().account.device.device_id;
+        let items = own_devices(&mut m);
+        assert_eq!(items, vec![api::OwnDeviceItem { device: api::DeviceId(me), label: String::new(), this_device: true, last_seen_ms: None }]);
+        // a second own device N, with its label (a `DeviceLabel` op) and a time stored at the link
+        let n = [0x4E; 16];
+        let bytes = own_manifest(&mut m, &[n], &[]);
+        let own = m.id();
+        let live = m.e.live.as_mut().unwrap();
+        account::accept_manifest(&mut live.store, &bytes, Some(&own), T0).unwrap();
+        live.store.conn().execute("INSERT INTO own_device (device_id, label, last_seen_ms) VALUES (?1, 'laptop', ?2)", params![&n[..], (T0 + 5) as i64]).unwrap();
+        let items = own_devices(&mut m);
+        assert_eq!(items.len(), 2);
+        let of_n = |items: &[api::OwnDeviceItem]| items.iter().find(|i| i.device.0 == n).cloned().expect("N listed");
+        assert_eq!(of_n(&items), api::OwnDeviceItem { device: api::DeviceId(n), label: "laptop".into(), this_device: false, last_seen_ms: Some(T0 + 5) });
+        assert!(items.iter().any(|i| i.this_device && i.device.0 == me));
+        // a `SYNC` heard from N since then moves it on
+        m.e.live.as_mut().unwrap().duty.heard_from(n, T0 + 9_000);
+        assert_eq!(of_n(&own_devices(&mut m)).last_seen_ms, Some(T0 + 9_000));
+    }
+
+    /// `DeviceAdded` and `DeviceRevoked` for an own manifest from another own device: a device it
+    /// adds and one it drops. A contact's manifest raises neither.
+    #[test]
+    fn an_own_manifest_from_another_own_device_raises_device_added_and_revoked() {
+        let mut m = engine("api-added", 303);
+        let own = m.id();
+        let n = [0x4E; 16];
+        let bytes = own_manifest(&mut m, &[n], &[]);
+        account::accept_manifest(&mut m.e.live.as_mut().unwrap().store, &bytes, Some(&own), T0).unwrap();
+        events(&mut m);
+        // N links R (6c's work on N) and sends the new manifest; R's label is already synced
+        let r = [0x52; 16];
+        m.e.live.as_ref().unwrap().store.conn().execute("INSERT INTO own_device (device_id, label) VALUES (?1, 'tablet')", params![&r[..]]).unwrap();
+        let with_r = own_manifest(&mut m, &[r], &[]);
+        deliver_own(&mut m, with_r.clone(), n, T0 + 1_000);
+        let ev = events(&mut m);
+        assert_eq!(ev.iter().filter(|e| matches!(e, Event::DeviceAdded { .. })).count(), 1, "{ev:?}");
+        assert!(ev.contains(&Event::DeviceAdded { device: api::DeviceId(r), label: "tablet".into() }), "{ev:?}");
+        assert!(!ev.iter().any(|e| matches!(e, Event::DeviceRevoked { .. })));
+        // the same manifest again: nothing new
+        deliver_own(&mut m, with_r, n, T0 + 2_000);
+        assert!(!events(&mut m).iter().any(|e| matches!(e, Event::DeviceAdded { .. } | Event::DeviceRevoked { .. })));
+        // N revokes R
+        let without_r = own_manifest(&mut m, &[], &[r]);
+        deliver_own(&mut m, without_r, n, T0 + 3_000);
+        let ev = events(&mut m);
+        assert!(ev.contains(&Event::DeviceRevoked { device: api::DeviceId(r), root_exposed_if_unlocked: true }), "{ev:?}");
+        assert!(!ev.iter().any(|e| matches!(e, Event::DeviceAdded { .. })));
+        assert_eq!(own_devices(&mut m).len(), 2);
+    }
+
+    /// `ExcludeMailbox`: the exclusion is stored and synced (`MailboxExclude`, kind 16) and taken
+    /// back; a conversation that is not a contact's is `NotFound`. A current mailbox excluded on the
+    /// device that runs the choice is released at once and another contact is asked.
+    #[test]
+    fn exclude_mailbox_releases_a_current_mailbox_and_is_synced() {
+        let mut o = engine("api-ex-o", 305);
+        let mb = engine("api-ex-m", 315);
+        let (mid, mset) = (mb.id(), mb.set());
+        let other = [0x61; 32];
+        o.add(&mid, &mset);
+        o.add(&other, &mset);
+        o.e.refresh_contacts();
+        // both seen over the last day; the choice asks both, `mb` accepts
+        // at the engine's own clock (T0), as the command runs then
+        let now_h = T0 / HOUR;
+        let now = T0;
+        {
+            let live = o.e.live.as_mut().unwrap();
+            for h in now_h - 23..=now_h {
+                for id in [mid, other] {
+                    mailbox_store::record_seen(&mut live.store, &id, h * HOUR, true).unwrap();
+                }
+            }
+            let out = live.duty.tick(&mut live.store, &live.account, live.repair.hash_key(), || None, now, &mut *o.e.plat.rng);
+            assert_eq!(out.sends.iter().filter(|s| s.ctype == ctype::MAILBOX_ASK).count(), 2);
+        }
+        let slot = account::current_mailboxes(&o.e.live.as_ref().unwrap().store).unwrap().iter().find(|x| x.account_id == mid).unwrap().slot;
+        let acc = MailboxAnswer { slot, accept: true }.encode().unwrap().to_vec();
+        o.on_control(&mid, ctype::MAILBOX_ANSWER, &acc, now);
+        let (mine, _, _) = mailboxes(&mut o);
+        assert!(mine.contains(&api::MailboxItem { conv: ConvId(conv_of(&mid)), state: api::MailboxState::Active }), "{mine:?}");
+        assert!(mine.contains(&api::MailboxItem { conv: ConvId(conv_of(&other)), state: api::MailboxState::Asked }), "{mine:?}");
+
+        let excluded = |o: &Eng| o.e.live.as_ref().unwrap().store.conn().query_row("SELECT count(*) FROM mailbox_exclude WHERE account_id = ?1", [&mid[..]], |r| r.get::<_, i64>(0)).unwrap();
+        let ops = |o: &Eng| o.e.live.as_ref().unwrap().store.conn().query_row("SELECT count(*) FROM sync_lww WHERE kind = ?1", [hp_wire::sync::sync_kind::MAILBOX_EXCLUDE], |r| r.get::<_, i64>(0)).unwrap();
+        o.e.command(7, Command::ExcludeMailbox { conv: ConvId(conv_of(&mid)), excluded: true });
+        assert!(!events(&mut o).iter().any(|e| matches!(e, Event::Error { .. })));
+        assert_eq!((excluded(&o), ops(&o)), (1, 1), "stored, with its sync op");
+        let cur = account::current_mailboxes(&o.e.live.as_ref().unwrap().store).unwrap();
+        assert!(!cur.iter().any(|x| x.account_id == mid), "released at once");
+        assert!(cur.iter().any(|x| x.account_id == other));
+        o.e.command(8, Command::ExcludeMailbox { conv: ConvId(conv_of(&mid)), excluded: false });
+        assert_eq!(excluded(&o), 0, "taken back");
+        o.e.command(9, Command::ExcludeMailbox { conv: ConvId([0x77; 16]), excluded: true });
+        assert!(events(&mut o).iter().any(|e| matches!(e, Event::Error { command: Some(9), kind: ErrorKind::NotFound, .. })));
+    }
+
+    /// `ListMailboxes` on a mailbox: no own mailboxes yet, one owner served, the bytes it holds.
+    #[test]
+    fn list_mailboxes_counts_the_owners_served_and_their_bytes() {
+        let (mut m, b) = super::duty_tests::serving("api-mbox", 307);
+        assert_eq!(mailboxes(&mut m), (vec![], 1, 0));
+        let live = m.e.live.as_mut().unwrap();
+        let r = live.store.relay();
+        let bucket = r.ensure_bucket(BucketKind::Mailbox, &b, 1 << 20).unwrap();
+        r.put(bucket, &[9; 16], 0, T0, T0 + HOUR, &[0u8; 3_000], hp_store::PutPolicy::Reject).unwrap();
+        let used = r.kind_used(BucketKind::Mailbox).unwrap();
+        assert!(used >= 3_000);
+        assert_eq!(mailboxes(&mut m), (vec![], 1, used));
+    }
+
+    /// Leave (`RevokeDevice` of this device, §3.4) is not built: `NotYet`, and nothing changes.
+    #[test]
+    fn revoking_this_device_is_not_yet() {
+        let mut m = engine("api-leave", 309);
+        let me = m.e.live.as_ref().unwrap().account.device.device_id;
+        m.e.command(3, Command::RevokeDevice { device: api::DeviceId(me), auth: api::Secret::new("x".into()) });
+        assert!(events(&mut m).iter().any(|e| matches!(e, Event::Error { command: Some(3), kind: ErrorKind::NotYet, .. })));
+        assert_eq!(own_devices(&mut m).len(), 1);
     }
 }

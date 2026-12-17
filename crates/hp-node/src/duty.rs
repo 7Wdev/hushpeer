@@ -151,6 +151,32 @@ impl Driver {
         self.heard.insert(d, now);
     }
 
+    /// When a `SYNC` was last heard from own device `d` since this start (`Event::OwnDevices`).
+    pub fn last_heard(&self, d: &[u8; 16]) -> Option<u64> {
+        self.heard.get(d).copied()
+    }
+
+    /// The user's exclusion of contact `acc` from this account's own mailboxes
+    /// (`Command::ExcludeMailbox`, §5.1), synced as `MailboxExclude` (kind 16). An excluded contact
+    /// that is a mailbox now is released at once when this device runs the choice; otherwise the
+    /// chooser releases it at its next choice. `Err` when the exclusion could not be stored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exclude(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, acc: &Acc, excluded: bool, now: u64, rng: &mut dyn CryptoRng) -> Result<Out, ()> {
+        let mut out = Out::default();
+        let Some(hk) = hk else { return Err(()) };
+        let own = OwnDevices::load(store, account).map_err(|_| ())?;
+        mailbox_store::set_excluded(store, hk, &own, acc, excluded, now, rng).map_err(|_| ())?;
+        let current = account::current_mailboxes(store).map_err(|_| ())?;
+        if excluded
+            && current.iter().any(|m| m.account_id == *acc)
+            && self.chooser(&own, now)
+            && let Ok(c) = mailbox_store::choose_now(store, hk, &own, &mut self.mem, now, rng)
+        {
+            out.choice(c);
+        }
+        Ok(out)
+    }
+
     /// Whether this device runs the choice (§5.2): the lowest device id among this one and the own
     /// devices of the current manifest heard from in the last 24 h.
     fn chooser(&self, own: &OwnDevices, now: u64) -> bool {
