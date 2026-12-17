@@ -1739,6 +1739,7 @@ impl Engine {
                     return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}"));
                 }
                 live.dev.block(peer);
+                live.dev.link_devices.retain(|(a, _)| *a != peer);
                 live.backup_dirty = true;
                 live.contacts.remove(&peer);
                 // M5a §4.2: the own other devices block it too
@@ -2559,6 +2560,8 @@ fn forget_account(dev: &mut Device, account: &[u8; 32]) {
     for d in devs {
         dev.forget_device(account, &d);
     }
+    // M5a §4.5 (B9): `link_contact_device` lost its rows with the contact's
+    dev.link_devices.retain(|(a, _)| a != account);
 }
 
 /// The device's signed prekeys from the store (M1a §5.4): the newest, and every earlier one whose
@@ -3555,6 +3558,8 @@ impl Live {
         match f {
             S::Blocked(acc) => {
                 self.dev.block(acc);
+                // M5a §4.5 (B9): its rows went with the op; the devices a forward may name too
+                self.dev.link_devices.retain(|(a, _)| *a != acc);
                 self.contacts.remove(&acc);
                 self.backup_dirty = true;
                 let _ = ev.send(Event::Blocked { conv: ConvId(conv_of(&acc)), blocked: true });
@@ -6652,6 +6657,21 @@ mod forward_tests {
         assert_eq!(forward::watches(o.store_e.conn(), &nd).len(), 1, "the window goes on");
         let days: i64 = o.store_e.conn().query_row("SELECT days FROM forward_watch", [], |r| r.get(0)).unwrap();
         assert_eq!(days, 2, "the day after the ack and the fast tick");
+        o.cleanup();
+    }
+
+    /// f5: E blocks B while messages wait to be sent again to B's new phone: none may be left to
+    /// go once B is a contact again.
+    #[test]
+    fn si_f5_a_block_drops_what_waits_for_the_blocked_contact() {
+        let mut o = linked("si-f5", 95);
+        let (own, ed) = (o.e.account_id, o.e.device.device_id);
+        let evs = o.dev_e.send_content(&B, &text(&o.dev_e, &B, "one", T0), T0, &mut o.rng).unwrap();
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &evs, T0).0, T0, &mut o.rng, |_| Ok(())).unwrap();
+        o.store_e.conn().execute("DELETE FROM outbox", []).unwrap();
+        assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], T0 + 1).unwrap(), 1);
+        account::block(&mut o.store_e, &B, 1, T0 + 2).unwrap();
+        assert_eq!(forward_rows(&o.store_e), 0, "waits for a blocked contact");
         o.cleanup();
     }
 }
