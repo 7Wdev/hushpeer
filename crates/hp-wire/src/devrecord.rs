@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::codec::Reader;
 use crate::consts::{
     ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DEVLINK_SEALED_PLAIN_MAX, DISPLAY_NAME_MAX,
-    INVITE_LABEL_MAX, MAILBOXES_MAX, PREKEY_RECORD_LEN, REACTION_EMOJI_MAX, SYNC_COUNTER_MAX, TAG_LEN,
+    INVITE_LABEL_MAX, MAILBOXES_MAX, PREKEY_RECORD_LEN, REACTION_EMOJI_MAX, SYNC_COUNTER_MAX, SYNC_LWW_KEY_MAX, TAG_LEN,
 };
 use crate::devlink::{history_kind, state_kind, Record};
 use crate::sync::{sync_kind, OpId};
@@ -307,7 +307,7 @@ pub enum Setting {
 pub struct SyncLww {
     /// The `SyncOp` kind.
     pub kind: u8,
-    /// 1..=32 B.
+    /// 1..=`SYNC_LWW_KEY_MAX` (48) B.
     pub key: Vec<u8>,
     pub counter: u64,
     pub device_id: [u8; DEVICE_ID_LEN],
@@ -697,7 +697,7 @@ impl StateItem {
                 v.extend_from_slice(&c.to_be_bytes());
             }
             Self::SyncLww(l) => {
-                if l.key.is_empty() || l.key.len() > 32 || l.counter >= SYNC_COUNTER_MAX || !undoes_fits(l.kind, l.undoes.as_ref()) {
+                if !(1..=sync_kind::CONTACT_PRESENCE).contains(&l.kind) || l.key.is_empty() || l.key.len() > SYNC_LWW_KEY_MAX || l.counter >= SYNC_COUNTER_MAX || !undoes_fits(l.kind, l.undoes.as_ref()) {
                     return Err(bad(1));
                 }
                 v.push(l.kind);
@@ -772,10 +772,14 @@ impl StateItem {
                 Self::SyncClock(c)
             }
             SYNC_LWW => {
+                let k_at = r.offset();
                 let kind = r.u8()?;
+                if !(1..=sync_kind::CONTACT_PRESENCE).contains(&kind) {
+                    return Err(bad(k_at));
+                }
                 let at = r.offset();
                 let n = usize::from(r.u8()?);
-                if n == 0 || n > 32 {
+                if n == 0 || n > SYNC_LWW_KEY_MAX {
                     return Err(bad(at));
                 }
                 let key = r.bytes(n)?.to_vec();

@@ -303,7 +303,7 @@ fn an_unblock_made_here_names_the_stored_block() {
     assert!(matches!(syncstore::unblock_body(p.e.store.conn(), &X).unwrap(), Some(SyncBody::Unblock { undoes, account_id }) if undoes == b1 && account_id == X));
 }
 
-/// §7.3 row 18: a kind 6 row's `undoes` goes with the link transfer, so N's stored `Unblock`
+/// §7.3 row 18: a kind 6 row's `undoes`, and a kind 2 row's 48-byte key, go with the link transfer, so N's stored `Unblock`
 /// names the same `Block` as E's (and passes N's CHECK on `undoes`).
 #[test]
 fn the_link_transfer_carries_an_unblocks_undoes() {
@@ -316,7 +316,11 @@ fn the_link_transfer_carries_an_unblocks_undoes() {
                 params![&X[..], &[0x77u8; 16][..], &named],
             )
             .unwrap();
+        // a ContactPrekey row, keyed by account_id ‖ device_id (48 B, Q-M5a-31)
+        st.conn().execute("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (2, ?1, 4, ?2)", params![&[0x22u8; 48][..], &[0x77u8; 16][..]]).unwrap();
     });
+    let prekey = |st: &Store| -> Option<i64> { st.conn().query_row("SELECT counter FROM sync_lww WHERE kind = 2 AND length(key) = 48", [], |r| r.get(0)).optional().unwrap() };
+    assert_eq!(prekey(&p.n_store), Some(4), "a 48-byte key goes with the link transfer");
     let row = |st: &Store| -> Option<(i64, Vec<u8>, Option<Vec<u8>>)> {
         st.conn().query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = 6 AND key = ?1", [&X[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().unwrap()
     };

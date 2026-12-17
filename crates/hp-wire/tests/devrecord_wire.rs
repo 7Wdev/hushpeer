@@ -99,6 +99,10 @@ fn states() -> Vec<(&'static str, StateItem)> {
             StateItem::SyncLww(SyncLww { kind: 4, key: pat::<32>(0x40).to_vec(), counter: 99, device_id: pat(0x4B), tombstone_until_ms: Some(1_770_000_000_009), undoes: None }),
         ),
         (
+            "devrec_sync_lww_prekey",
+            StateItem::SyncLww(SyncLww { kind: 2, key: pat::<48>(0x42).to_vec(), counter: 101, device_id: pat(0x4E), tombstone_until_ms: None, undoes: None }),
+        ),
+        (
             "devrec_sync_lww_unblock",
             StateItem::SyncLww(SyncLww { kind: 6, key: pat::<32>(0x41).to_vec(), counter: 100, device_id: pat(0x4C), tombstone_until_ms: None, undoes: Some(OpId { counter: 98, device_id: pat(0x4D) }) }),
         ),
@@ -301,7 +305,7 @@ fn state_rejections() {
     assert!(StateItem::SyncClock(SYNC_COUNTER_MAX).to_record().is_err());
     let lww = SyncLww { kind: 1, key: vec![7], counter: 1, device_id: pat(1), tombstone_until_ms: None, undoes: None };
     let l = body(StateItem::SyncLww(lww.clone()));
-    for n in [0u8, 33] {
+    for n in [0u8, 49] {
         let mut v = l.clone();
         v[1] = n;
         assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "{n}");
@@ -313,7 +317,16 @@ fn state_rejections() {
     v[11..27].fill(0);
     assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::Device));
     assert!(StateItem::SyncLww(SyncLww { key: vec![], ..lww.clone() }).to_record().is_err());
-    assert!(StateItem::SyncLww(SyncLww { key: vec![0; 33], ..lww.clone() }).to_record().is_err());
+    assert!(StateItem::SyncLww(SyncLww { key: vec![0; 49], ..lww.clone() }).to_record().is_err());
+    // kinds 1..=20 only (Q-M5a-30); a 48-byte key (a ContactPrekey, Q-M5a-31) goes
+    for k in [0u8, 21, 22, 255] {
+        let mut v = l.clone();
+        v[0] = k;
+        assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "kind {k}");
+        assert!(StateItem::SyncLww(SyncLww { kind: k, ..lww.clone() }).to_record().is_err());
+    }
+    let wide = SyncLww { kind: 2, key: vec![0x22; SYNC_LWW_KEY_MAX], ..lww.clone() };
+    assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_LWW, body(StateItem::SyncLww(wide.clone())))).unwrap(), StateItem::SyncLww(x) if x == wide));
     // `undoes` (§7.3 row 18): 24 B after the tombstone, present exactly for kind 6
     assert_eq!(l.len(), 3 + 8 + 16 + 8 + 24);
     let mut v = l.clone();
