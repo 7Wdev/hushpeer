@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use hp_api::{Command, CommandSender, Delivery, Event, EventReceiver, NodeOptions};
+use hp_api::{Command, CommandSender, ConvId, Delivery, DeviceId, ErrorKind, Event, EventReceiver, NodeOptions, Secret};
 
 struct N {
     tx: CommandSender,
@@ -128,6 +128,34 @@ fn a_wrong_passphrase_does_not_open_the_account() {
             n.stop();
         }
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// M5a §8 (step 7): the own-device and mailbox commands through the API alone, on a new
+/// account: one own device (this one), no mailboxes yet and none served. Revoking another device
+/// with a wrong passphrase (§3.5) is `NotAllowed`; revoking this one (leave) is not built yet.
+#[test]
+fn own_devices_and_mailboxes_through_the_api() {
+    let d = tmp("own");
+    let mut a = start(&d, 47175, None);
+    a.wait(30, "Started", |e| matches!(e, Event::Started { .. }).then_some(()));
+    a.tx.send(Command::CreateAccount { display_name: "Alice".into() });
+    a.wait(60, "AccountReady", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    a.tx.send(Command::ListOwnDevices);
+    let items = a.wait(30, "OwnDevices", |e| if let Event::OwnDevices { items } = e { Some(items.clone()) } else { None });
+    assert_eq!(items.len(), 1);
+    assert!(items[0].this_device && items[0].last_seen_ms.is_none());
+    let me = items[0].device;
+    a.tx.send(Command::ListMailboxes);
+    let m = a.wait(30, "Mailboxes", |e| if let Event::Mailboxes { mine, serving, used_bytes } = e { Some((mine.clone(), *serving, *used_bytes)) } else { None });
+    assert_eq!(m, (vec![], 0, 0));
+    let c = a.tx.send(Command::RevokeDevice { device: DeviceId([0xEE; 16]), auth: Secret::new("a different passphrase".into()) });
+    a.wait(60, "NotAllowed", |e| matches!(e, Event::Error { command: Some(x), kind: ErrorKind::NotAllowed, .. } if *x == c).then_some(()));
+    let c = a.tx.send(Command::RevokeDevice { device: me, auth: Secret::new("headless test passphrase".into()) });
+    a.wait(30, "NotYet", |e| matches!(e, Event::Error { command: Some(x), kind: ErrorKind::NotYet, .. } if *x == c).then_some(()));
+    let c = a.tx.send(Command::ExcludeMailbox { conv: ConvId([0x77; 16]), excluded: true });
+    a.wait(30, "NotFound", |e| matches!(e, Event::Error { command: Some(x), kind: ErrorKind::NotFound, .. } if *x == c).then_some(()));
+    a.stop();
     let _ = std::fs::remove_dir_all(&d);
 }
 
