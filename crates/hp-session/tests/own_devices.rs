@@ -126,6 +126,25 @@ fn a_sync_reaches_own_devices_only_and_never_a_graph() {
 }
 
 #[test]
+fn a_sync_sent_to_one_own_device_reaches_that_device_alone() {
+    let mut w = World::new();
+    // a third own device M, known to E, with no session yet
+    w.e.known.push(known(&dev(4, A)));
+    let c = sync_block();
+    let all = w.e.send_content(&A, &c, 10, &mut w.re).unwrap();
+    assert!(all.iter().any(|e| matches!(e, Event::NoSession { to } if to.device == [4; 16])), "send_content goes to every own device");
+    let ev = w.e.send_sync_to(&N, &c, 10, &mut w.re).unwrap();
+    assert!(!ev.iter().any(|e| matches!(e, Event::NoSession { .. })), "M is not asked");
+    let out = emits(&ev);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].1, Some(N));
+    assert_eq!(controls(&w.to(N, &ev)), vec![(&A, &E, ctype::SYNC, c.payload.clone())]);
+    assert!(w.e.send_sync_to(&[9; 16], &c, 10, &mut w.re).unwrap().is_empty(), "an unknown device gets nothing");
+    let not_sync = obj(ctype::MANIFEST, vec![]);
+    assert_eq!(w.e.send_sync_to(&N, &not_sync, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+}
+
+#[test]
 fn a_large_sync_goes_by_pointer_to_own_devices() {
     let mut w = World::new();
     let c = obj(ctype::SYNC, unhex(include_str!("../../hp-wire/tests/vectors/sync_contact_added.hex")));

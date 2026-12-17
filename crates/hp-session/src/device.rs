@@ -571,17 +571,29 @@ impl Device {
     /// or sent: stored, it would not load at the next start (z1, Stand-in, 2026-12-16).
     pub fn send_content(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         Content::parse(c)?;
-        self.send_parsed(to_account, c, now_ms, rng)
+        self.send_parsed(to_account, c, None, now_ms, rng)
+    }
+
+    /// M5a §4.4: a `SYNC` to own device `device` only (a repair round's digest, list or rebuilt
+    /// ops go to the one device in that round, not to every own device). Anything but a `SYNC` is
+    /// refused (`WrongConversation`); a device not known gets nothing.
+    pub fn send_sync_to(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if c.ctype != ctype::SYNC {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        let me = self.account;
+        self.send_parsed(&me, c, Some(*device), now_ms, rng)
     }
 
     /// Tests only: `send_content` without its `Content::parse` check, to put an object a sender
     /// refuses on the wire and test the receiver's checks.
     #[cfg(feature = "testkit")]
     pub fn send_content_unparsed(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
-        self.send_parsed(to_account, c, now_ms, rng)
+        self.send_parsed(to_account, c, None, now_ms, rng)
     }
 
-    fn send_parsed(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+    fn send_parsed(&mut self, to_account: &[u8; 32], c: &ContentObject, only: Option<[u8; 16]>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let me = self.account;
         let own_conv = *to_account == me;
         if if own_conv { !own_conv_type(c.ctype) } else { c.ctype == ctype::SYNC } {
@@ -607,6 +619,7 @@ impl Device {
             .known
             .iter()
             .filter(|k| (&k.account == to_account || (k.account == me && !(control && !own_conv))) && k.device_id != self.device_id)
+            .filter(|k| only.is_none_or(|d| d == k.device_id))
             .map(|k| (k.account, k.device_id))
             .collect();
         recips.sort();
