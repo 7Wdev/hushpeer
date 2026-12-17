@@ -599,6 +599,30 @@ fn sc_pending_unblock_target(order: u64) -> (Net, &'static str) {
     (n, "ABC")
 }
 
+/// Q-6d-3: an `AksUpdate` whose maker is revoked is refused, even with no kind 7 row stored. D made
+/// a set with the higher pair before its revocation; B, with no kind 7 row, gets D's op and A's
+/// over A's session. Order 0: D's first, refused, no row; order 1: A's first. B keeps A's set.
+fn sc_aks_revoked_maker(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABD", "ABD"));
+    let now = n.now;
+    let op_d = n.at(dev('D')).make(7, &acct(), Val::Aks { manifest_version: 9, aks_version: 9, set: pat(60, 318) }, now).unwrap();
+    for d in ['A', 'B'] {
+        n.at(dev(d)).revoke_device(&dev('D'));
+    }
+    let op_a = n.op('A', 7, &acct(), aks(pat(61, 318)), "", "B");
+    assert!(n.lww_val('B', 7, &acct()).is_none());
+    let (first, second) = if order == 0 { (op_d, op_a.clone()) } else { (op_a.clone(), op_d) };
+    n.queue.push_back((dev('A'), dev('B'), Item::Op(first)));
+    n.run();
+    let after_first = n.at(dev('B')).lww.get(&(7, acct().to_vec())).map(|r| r.id);
+    assert_eq!(after_first, (order == 1).then_some(op_a.id), "a revoked maker's set is refused with no row stored");
+    n.queue.push_back((dev('A'), dev('B'), Item::Op(second)));
+    n.run();
+    assert_eq!(n.at(dev('B')).lww.get(&(7, acct().to_vec())).map(|r| (r.id, r.val.clone())), Some((op_a.id, op_a.val.clone())));
+    n.link('A', 'B', 0);
+    (n, "AB")
+}
+
 /// Q-S17: B blocks Y and unblocks it, naming its own `Block`; A blocks Y with a smaller id. A's
 /// `Block` is named by no `Unblock`, so Y ends blocked everywhere. Order 0: C has B's pair first,
 /// and A's `Block` comes by repair; order 1: C has A's `Block` first, and B's pair by repair.
@@ -716,6 +740,7 @@ fn scenarios_match_the_reference_message_for_message() {
     check_scenario(&recs, "off_91_days", sc_off_91_days);
     check_scenario(&recs, "quiet_after_no_change", sc_quiet);
     check_scenario(&recs, "paging_and_cut", sc_paging_and_cut);
+    check_scenario(&recs, "aks_revoked_maker", sc_aks_revoked_maker);
     check_scenario(&recs, "older_block_survives", sc_older_block_survives);
     check_scenario(&recs, "unblock_waits_for_match", sc_unblock_waits_for_match);
 }

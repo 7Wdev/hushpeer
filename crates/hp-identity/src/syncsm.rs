@@ -318,6 +318,11 @@ impl SyncDevice {
         if op.key != self.account_id {
             return;
         }
+        // orch's ruling on Q-6d-3: a revoked maker's set is refused, whether a row is stored or not
+        if self.revoked.contains(&op.id.device_id) {
+            self.ev(now, "AksUpdate refused: its maker is revoked");
+            return;
+        }
         let key = (sync_kind::AKS_UPDATE, op.key.clone());
         if let Some(cur) = self.lww.get(&key) {
             let Val::Aks { manifest_version: cm, aks_version: ca, set: cs } = &cur.val else { return };
