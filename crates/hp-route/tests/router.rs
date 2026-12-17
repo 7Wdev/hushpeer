@@ -6,6 +6,7 @@ use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
 use hp_route::{commit_of, Case, Input, MailboxDuty, Output, RouteEvent, RouteParams, Router, Served, TagSource};
 use hp_route::store::ITEM_SIZE;
 use hp_route::filter::{bloom_build, bloom_test, link_salt};
+use hp_wire::consts::MAILBOX_QUOTA_PER_OWNER;
 use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload, SymbolPayload};
 
 const T0: u64 = 1_764_000_000_000;
@@ -248,7 +249,7 @@ fn own_and_relay_alternate_starting_with_own() {
 fn mailbox_hands_per_device_bundles_only_to_the_addressed_device() {
     let mut rng = TestRng::seeded(6);
     // owner account 5 with devices 5 and 6 (same tag_key 5); mailbox node 7 serves it
-    let duty = MailboxDuty { owner_tag_key: key(5), mbox_key: SecretBytes::from_array([55; 32]), owner_devices: vec![[5; 16], [6; 16]] };
+    let duty = MailboxDuty { owner: [5; 32], quota: MAILBOX_QUOTA_PER_OWNER, owner_tag_key: key(5), mbox_key: SecretBytes::from_array([55; 32]), owner_devices: vec![[5; 16], [6; 16]] };
     let mut mbox = node(7, vec![duty]);
     let mbox_tag = tag(&SecretBytes::from_array([55; 32]), TagKind::Mailbox, T0 / 86_400_000);
     let to5 = tag(&key(5), TagKind::Device(&[5; 16]), T0 / 86_400_000);
@@ -272,7 +273,7 @@ fn mailbox_hands_per_device_bundles_only_to_the_addressed_device() {
 #[test]
 fn interest_filter_size() {
     let mut rng = TestRng::seeded(7);
-    let duties: Vec<MailboxDuty> = (0..10u8).map(|i| MailboxDuty { owner_tag_key: key(100 + i), mbox_key: key(200 + i), owner_devices: vec![[100 + i; 16]] }).collect();
+    let duties: Vec<MailboxDuty> = (0..10u8).map(|i| MailboxDuty { owner: [100 + i; 32], quota: MAILBOX_QUOTA_PER_OWNER, owner_tag_key: key(100 + i), mbox_key: key(200 + i), owner_devices: vec![[100 + i; 16]] }).collect();
     let r = {
         let mut r = Router::new(params(), T0);
         r.step(Input::SetSources { own: TagSource { tag_key: key(1), device_id: [1; 16] }, duties }, T0, &mut rng);

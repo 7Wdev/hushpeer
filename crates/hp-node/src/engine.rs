@@ -741,8 +741,9 @@ impl Engine {
             router.step(RIn::Restore { blob, mailbox: None }, now, &mut *self.plat.rng);
         }
         for (owner, _, blob) in mailbox {
-            let o = <[u8; 8]>::try_from(owner.as_slice()).ok().map(|b| u64::from_be_bytes(b) as usize);
-            router.step(RIn::Restore { blob, mailbox: o }, now, &mut *self.plat.rng);
+            // M5a §5.4: a mailbox bucket's owner is the served account's id
+            let Ok(o) = <[u8; 32]>::try_from(owner.as_slice()) else { continue };
+            router.step(RIn::Restore { blob, mailbox: Some(o) }, now, &mut *self.plat.rng);
         }
         if restored > 0 {
             trace(format_args!("{restored} relay bundles restored"));
@@ -2913,7 +2914,7 @@ fn known_from_manifest(store: &Store, acc: &[u8; 32]) -> Vec<Known> {
 
 impl Live {
     /// Writes the router's relay-store changes in one relay transaction (M3 spec §5.2). Buckets:
-    /// `Carried` for relay copies, `Mailbox` with the owner index (u64 BE) for mailbox copies.
+    /// `Carried` for relay copies, `Mailbox` with the owner's account id for mailbox copies (M5a §5.4).
     fn router_has_changes(&self) -> bool {
         self.router.persist_pending()
     }
@@ -2927,7 +2928,7 @@ impl Live {
         let item = 7 + 480 + hp_wire::consts::RELAY_ITEM_OVERHEAD;
         let relay = self.store.relay();
         let carried = relay.ensure_bucket(BucketKind::Carried, b"", (q.relay / 480 + 1) * item)?;
-        let mut buckets: HashMap<Option<usize>, i64> = HashMap::new();
+        let mut buckets: HashMap<Option<[u8; 32]>, i64> = HashMap::new();
         buckets.insert(None, carried);
         for c in &changes {
             let m = match c {
@@ -2936,7 +2937,9 @@ impl Live {
             if let Some(o) = m
                 && !buckets.contains_key(&m)
             {
-                let b = relay.ensure_bucket(BucketKind::Mailbox, &(o as u64).to_be_bytes(), (q.mailbox_owner / 480 + 1) * item)?;
+                // M5a §5.4: the owner's bucket, under its account id, with the owner's quota
+                let quota = self.router.mailbox_quota(&o).unwrap_or(q.mailbox_owner);
+                let b = relay.ensure_bucket(BucketKind::Mailbox, &o, (quota / 480 + 1) * item)?;
                 buckets.insert(m, b);
             }
         }

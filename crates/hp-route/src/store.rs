@@ -10,8 +10,8 @@ use hp_wire::{Bundle, BundleKind};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StoreKind {
     Own,
-    /// Mailbox duty for owner index `o` (index into the router's duties).
-    Mailbox(usize),
+    /// Mailbox duty for the owner account `o` (M5a §5.4: its bucket, kind 3 in `relay.db`).
+    Mailbox([u8; 32]),
     Relay,
     /// M4 §6.1, §6.3 (orch's review, finding 3): held by an anchor for its client `c` on one of
     /// the client's served tags, within `ANCHOR_HOLD_QUOTA` per client, outside the relay quota.
@@ -139,11 +139,15 @@ pub struct Stores {
     reserved_by_tag: BTreeMap<[u8; 8], BTreeSet<(TagKey, [u8; 16])>>,
     /// M4 §6.1: `Anchor` holds by client, in eviction order (spec §10.2, as the relay store).
     anchor_keys: BTreeMap<u64, BTreeSet<(EvictKey, [u8; 16])>>,
-    mailbox_keys: BTreeMap<usize, BTreeSet<(EvictKey, [u8; 16])>>,
+    mailbox_keys: BTreeMap<[u8; 32], BTreeSet<(EvictKey, [u8; 16])>>,
     pub used_own: u64,
     pub used_relay: u64,
-    pub used_mailbox: BTreeMap<usize, u64>,
+    /// Bytes per mailbox owner (M5a §5.4); an owner holding nothing has no entry.
+    pub used_mailbox: BTreeMap<[u8; 32], u64>,
     pub used_mailbox_total: u64,
+    /// M5a §5.4: each served owner's quota, `min(asked, Quotas::mailbox_owner)` (the router sets
+    /// them from its duties). An owner without one has `Quotas::mailbox_owner`.
+    pub mailbox_quotas: BTreeMap<[u8; 32], u64>,
     /// M4 §6.1: bytes of `Anchor` holds per client.
     pub used_anchor: BTreeMap<u64, u64>,
     /// M4 §6.1, §6.3: the anchor's quotas (the router sets them from its parameters).
@@ -203,10 +207,16 @@ impl Stores {
             StoreKind::Mailbox(o) => {
                 if let Some(u) = self.used_mailbox.get_mut(&o) {
                     *u -= ITEM_SIZE;
+                    if *u == 0 {
+                        self.used_mailbox.remove(&o);
+                    }
                 }
                 self.used_mailbox_total -= ITEM_SIZE;
                 if let Some(k) = self.mailbox_keys.get_mut(&o) {
                     k.remove(&(h.key(), *id));
+                    if k.is_empty() {
+                        self.mailbox_keys.remove(&o);
+                    }
                 }
             }
             StoreKind::Anchor(c) => {
@@ -255,8 +265,9 @@ impl Stores {
                 }
             }
             StoreKind::Mailbox(o) => {
+                let quota = self.mailbox_quota(&o, q);
                 loop {
-                    let over_owner = self.used_mailbox.get(&o).copied().unwrap_or(0) + ITEM_SIZE > q.mailbox_owner;
+                    let over_owner = self.used_mailbox.get(&o).copied().unwrap_or(0) + ITEM_SIZE > quota;
                     let over_total = self.used_mailbox_total + ITEM_SIZE > q.mailbox_total;
                     if !over_owner && !over_total {
                         break;
@@ -293,6 +304,29 @@ impl Stores {
         self.index(id, &h);
         self.held.insert(id, h);
         Admit::Stored
+    }
+
+    /// M5a §5.4: the quota of the mailbox owner `o`, never above `q.mailbox_owner`.
+    pub fn mailbox_quota(&self, o: &[u8; 32], q: &Quotas) -> u64 {
+        self.mailbox_quotas.get(o).map_or(q.mailbox_owner, |x| (*x).min(q.mailbox_owner))
+    }
+
+    /// M5a §5.4: evicts the owner's lowest bundles until its bucket is within its quota (after the
+    /// quota was lowered). Returns the evicted ids.
+    pub fn trim_mailbox(&mut self, o: &[u8; 32], q: &Quotas) -> Vec<[u8; 16]> {
+        let quota = self.mailbox_quota(o, q);
+        let mut ev = Vec::new();
+        while self.used_mailbox.get(o).copied().unwrap_or(0) > quota {
+            let Some(&(_, lid)) = self.mailbox_keys.get(o).and_then(|k| k.iter().next()) else { break };
+            self.remove(&lid);
+            ev.push(lid);
+        }
+        ev
+    }
+
+    /// The ids held for the mailbox owner `o`.
+    pub fn mailbox_ids(&self, o: &[u8; 32]) -> Vec<[u8; 16]> {
+        self.mailbox_keys.get(o).map(|k| k.iter().map(|(_, id)| *id).collect()).unwrap_or_default()
     }
 
     /// Bytes held on the reserved invite tag `tag` (M4 §6.3).
@@ -334,7 +368,7 @@ impl Stores {
         self.used_own <= q.own
             && self.used_relay <= q.relay
             && self.used_mailbox_total <= q.mailbox_total
-            && self.used_mailbox.values().all(|&u| u <= q.mailbox_owner)
+            && self.used_mailbox.iter().all(|(o, &u)| u <= self.mailbox_quota(o, q))
             && self.used_anchor.values().all(|&u| u <= self.anchor_quotas.client)
             && self.reserved_by_tag.values().all(|s| s.len() as u64 * ITEM_SIZE <= self.anchor_quotas.tag)
     }
