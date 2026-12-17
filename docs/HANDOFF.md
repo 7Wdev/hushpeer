@@ -613,7 +613,7 @@ The mobile renderer passes the surface configuration required by the locked vers
     - `hp-node/src/linkhistory.rs`: E's snapshot (one transaction; the id list fixed at the commit point), the load rules, `fresh` for a resume, and N's `Importer`. The importer is idempotent, never overwrites newer state, does not revive a removed or blocked contact, applies held edits, and returns graph nodes for `Device::restore_message`. 7 tests.
     - `view::apply_held`, factored out of `arrive` unchanged.
   - **Committed** (orch, rebased onto the upkeep on `main`, tip `5ddd558`): chunk 2a (`bb95aa3`) and the fixes from the stand-in's second review (y1, running counts, `edited`; `5ddd558`). The rebased tip is gated from scratch: clippy clean on all 18 `hp-*` crates, every test passes.
-  - **The stand-in's review of chunk 2a (issue #1, 2026-12-16 22:07Z): fixed and gated from scratch (clippy clean on all 18 `hp-*` crates, every test passes; `hp-node` 59), uncommitted, handed to orch.** Its tests a1 to a6 are in `linkhistory/tests.rs`; a1 to a5 failed first.
+  - **The stand-in's review of chunk 2a (issue #1, 2026-12-16 22:07Z): fixed, gated from scratch and committed (`c3ffc56`).** Orch accepted the one difference: copied edits whose target was copied are not replayed. Its tests a1 to a6 are in `linkhistory/tests.rs`; a1 to a5 failed first.
     - Files: `hp-node/src/linkhistory.rs`, `linkhistory/tests.rs`, `view.rs`.
     - **(a4, a4b) Reactions:** a copied reaction is written with `INSERT OR IGNORE` and `graph_pos = -1`, so a reaction N gets live always wins: positions of E's graph and N's can't be compared. The row-compare test no longer compares the reaction's `graph_pos`.
     - **(a2, a5) N's last commit** (`Importer::import(tx, items, Some(&Finish))`) runs one more pass in the same transaction:
@@ -627,7 +627,36 @@ The mobile renderer passes the surface configuration required by the locked vers
     - `Snapshot::take` leaves out a conversation with no contact row (new test).
     - `prepare_cached` throughout.
     - **Speed (a6, 200 000 messages, 57 MB, this PC, two runs):** snapshot 0.75 s; E loads 3.2 s; N imports 3.0 s.
-  - **Driver design** (`hp-node/src/devlink.rs`, not started):
+  - **Chunk 2b, the drivers: built and gated from scratch (clippy clean on all 18 `hp-*` crates, every test passes; `hp-node` 68), uncommitted, handed to orch.** Files: `hp-node/src/devlink.rs` (new), `hp-node/src/devlink/tests.rs` (new), `hp-node/src/lib.rs` (`pub mod devlink;`). `engine.rs` is not touched yet.
+    - **`ELink` and `NLink`:** inputs are frames, link up and down, user commands and ticks; outputs are `DlOut`:
+      - frames to send and `DlEvent`s;
+      - `Dial` (N), `WantSnapshot` (E, so the snapshot runs off the engine thread) and `Publish` (E, after the commit point);
+      - `Ready(store, account)` (N, after the rename), `Nodes` and `Effects` (N's imports).
+    - Framing per link: `msg_seq` out and reassembly in.
+    - The `Hello` rate is a rolling second per link.
+    - **E's commit point**, in one transaction: the manifest, `manifest_publish_pending`, N's prekey row and N's label in `own_device`.
+    - N dials each hint for `LINK_OFFER_TIMEOUT / 2`. **To confirm with orch:** this derivation is mine, from the constant's doc.
+    - N's resume window opens at a drop of a working session. An unanswered resume attempt does not restart it.
+    - **`DlEvent` differs from §8's events.** The digits (at `Confirm`) and the account (at `AccountHello`) are two events, because the account arrives only after E's user typed the digits. Step 7 maps them to `api::Event`.
+    - **9 tests, two real stores:**
+      - a whole link with history, and one without;
+      - three wrong digits;
+      - `Stored` lost (L6): nothing published, N deletes its directory after `HISTORY_RESUME`;
+      - a drop during the history (L5): complete, no duplicates;
+      - E restarted after its commit point: N ends linked, the copy incomplete;
+      - the final ack lost: the offer to remove, withdrawn by `seen_device`;
+      - 60 KB records at 500 and 5 000 (L8);
+      - 8 wrong proofs, then the real N links.
+    - **Two bugs found by these tests, fixed:** E's pump loaded units only once per call (a stall at large records); E reset a link's reassembly after the `ResumeHello` had been counted.
+  - **Still for chunk 3:**
+    - the pre-account mode;
+    - `engine.rs` hooks (route `CHANNEL_DEVLINK`, ticks, `Publish` fan-out with N's prekey, `Ready` → `load`, `Nodes` → `restore_message` and the position rewrite, `seen_device`);
+    - API commands and events (§8);
+    - the five recurring bugs as tests;
+    - a crash test at the commit point;
+    - the `HISTORY_TXN_RECORDS` 500 vs 5 000 measurement;
+    - extending `devlink_reference.rs`.
+  - **Driver design** (as built in chunk 2b):
     - From the stand-in's review: `Snapshot::take` runs off the engine thread. Messages N gets live during the copy get positions after the copied ones, and positions are rewritten once, at the end. The driver passes `Some(&Finish)` to the import of the commit whose `Commit::last` is set.
     - Two state machines, `ELink` and `NLink`, each `fn on_*(…, now, rng) -> Vec<DlOut>`, where `DlOut` is `Send { link, msg_type, body }` (framed with `hp_wire::devlink::split`/`DevlinkReassembly`), `Event(…)` or `Publish { manifest, prekeys }`.
     - Store, account, vault and auth are passed in explicitly; time and randomness are injected.
@@ -638,7 +667,9 @@ The mobile renderer passes the surface configuration required by the locked vers
     - **N's order:** `Joiner`, digits shown, `ConfirmJoin`, `DeviceOffer` (`DeviceKeys::generate` and `create_spk`), `StateReader`, `create_from_link_pending`, `Stored`.
       - It finalizes on `HistoryRecords`, `HistoryEnd` or `ResumeOffer`, and abandons on an `Abort` before that.
       - It imports with `linkhistory::Importer` and adds the nodes with `restore_message`, re-dials within `HISTORY_RESUME`, and deletes its directory if nothing confirms.
-    - **Open, to check with the helper:** who consumes `manifest_publish_pending` at start (only `hp-identity` writes it today), and N's prekey record in E's fan-out.
+    - **Answered by the Cloud helper (issue #1, 2026-12-16 22:46Z):**
+      - The helper's 6a publishes a pending manifest (`manifest_publish_pending`) at every start and clears the row in the same transaction, with a crash test. 6c writes the row in E's commit-point transaction and relies on that.
+      - 6c sends N's prekey record together with the manifest, to the final contacts and to E's other own devices. 6a adds the direct own-device path: an own device takes a PREKEY object from its own session, checked against the own manifest.
   - **To do, in order:**
     2. the E and N drivers in `hp-node/src/devlink.rs`;
     3. the pre-account mode (only `CHANNEL_DEVLINK`, the leftover sweep at every start with no account, and `CreateAccount`, `RestoreAccount` and a second `JoinWithCode` refused while a link runs);

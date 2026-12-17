@@ -1,0 +1,441 @@
+//! E's and N's drivers against each other, with real stores and vaults: a whole link with and
+//! without history, wrong digits, `Stored` lost (L6), a drop and a resume (L5), E restarted after
+//! its commit point, the final ack lost and the verdict, a large history at both transaction
+//! sizes (L8).
+
+use std::collections::VecDeque;
+
+use hp_crypto::test_rng::TestRng;
+use hp_platform::{InMemoryVault, NoAuth};
+use hp_store::sql::params;
+use hp_wire::session::{ctype, ContentObject};
+
+use super::*;
+
+const T0: u64 = 1_800_000_000_000;
+const BOB: [u8; 32] = [0xB0; 32];
+
+fn tmp(name: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let k = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("hp-node-devlink-{name}-{k}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// Leftovers of N's temporary directory beside `dir`.
+fn creating(dir: &Path) -> usize {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str())) else { return 0 };
+    std::fs::read_dir(parent).map(|r| r.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{name}.creating-"))).count()).unwrap_or(0)
+}
+
+/// What a test does to the traffic.
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    None,
+    /// Drop N's `Stored` and take the link down.
+    Stored,
+    /// Take the link down after this many history messages reached N.
+    AfterHistory(usize),
+    /// Lose every frame from N after this many history acks reached E (the final ack among them).
+    AcksAfter(usize),
+}
+
+struct Pair {
+    e: ELink,
+    n: NLink,
+    es: Store,
+    ea: Account,
+    evault: InMemoryVault,
+    ns: Option<Store>,
+    nvault: InMemoryVault,
+    rng: TestRng,
+    ndir: PathBuf,
+    now: u64,
+    /// The link's ids on E and on N, while it is up.
+    up: Option<(u64, u64)>,
+    next_id: u64,
+    dials: usize,
+    /// N reaches E when it dials (false: E has gone, or is unreachable).
+    reachable: bool,
+    to_n: VecDeque<Vec<u8>>,
+    to_e: VecDeque<Vec<u8>>,
+    e_ev: Vec<DlEvent>,
+    n_ev: Vec<DlEvent>,
+    published: usize,
+    nodes: usize,
+    cut: Cut,
+    /// E restarts (a fresh driver, nothing in memory) when the cut takes the link down.
+    restart_e: bool,
+    history_in: usize,
+    acks_in: usize,
+}
+
+/// E's store: Alice, with Bob as a contact and `msgs` messages from him.
+fn e_side(msgs: u32, body: usize) -> (Store, Account, InMemoryVault, TestRng) {
+    let mut rng = TestRng::seeded(7);
+    let mut vault = InMemoryVault::new(&mut rng);
+    let (store, acc) = Account::create(&tmp("e"), &mut vault, &mut NoAuth, &mut rng, T0, "Alice").unwrap();
+    let c = hp_session::store::conv_id(&BOB);
+    store.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'Bob', 'bob', 1)", [&BOB[..]]).unwrap();
+    store.conn().execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&c[..], &BOB[..]]).unwrap();
+    for i in 0..msgs {
+        let id = (u64::from(i) + 1).to_be_bytes();
+        let parents = if i == 0 { vec![] } else { vec![u64::from(i).to_be_bytes()] };
+        let b = ContentObject { ctype: ctype::TEXT, sent_ms: T0 + u64::from(i), parents: parents.clone(), payload: vec![b'x'; body] }.encode().unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6, 1, 2, ?7)",
+                params![&c[..], &id[..], &BOB[..], &[7u8; 16][..], (T0 + u64::from(i)) as i64, b, i64::from(i)],
+            )
+            .unwrap();
+        for p in parents {
+            store.conn().execute("INSERT INTO message_parent (conv_id, message_id, parent_id) VALUES (?1, ?2, ?3)", params![&c[..], &id[..], &p[..]]).unwrap();
+        }
+    }
+    (store, acc, vault, rng)
+}
+
+impl Pair {
+    fn new(msgs: u32, body: usize, txn: u32) -> Self {
+        let (es, ea, evault, mut rng) = e_side(msgs, body);
+        let mut e = ELink::with_txn(txn);
+        let listen: Vec<SocketAddr> = vec!["127.0.0.1:4000".parse().unwrap()];
+        let out = e.start(&listen, T0, &mut rng).unwrap();
+        let Some(DlOut::Event(DlEvent::Code(text))) = out.into_iter().next() else { panic!("a code") };
+        let ndir = tmp("n");
+        let (n, nout) = NLink::with_txn(&ndir, &text, T0, txn);
+        let nvault = InMemoryVault::new(&mut rng);
+        let mut p = Pair {
+            e,
+            n,
+            es,
+            ea,
+            evault,
+            ns: None,
+            nvault,
+            rng,
+            ndir,
+            now: T0,
+            up: None,
+            next_id: 1,
+            dials: 0,
+            reachable: true,
+            to_n: VecDeque::new(),
+            to_e: VecDeque::new(),
+            e_ev: Vec::new(),
+            n_ev: Vec::new(),
+            published: 0,
+            nodes: 0,
+            cut: Cut::None,
+            restart_e: false,
+            history_in: 0,
+            acks_in: 0,
+        };
+        p.on_n_out(nout);
+        p
+    }
+
+    fn on_e_out(&mut self, outs: Vec<DlOut>) {
+        for o in outs {
+            match o {
+                DlOut::Frame { link, body } => {
+                    if self.up.is_some_and(|(el, _)| el == link) {
+                        self.to_n.push_back(body);
+                    }
+                }
+                DlOut::Event(e) => self.e_ev.push(e),
+                DlOut::WantSnapshot { copy } => {
+                    let snap = self.es.transaction(|tx, _| Snapshot::take(tx)).unwrap();
+                    let more = self.e.on_snapshot(copy, snap, &mut self.es, self.now);
+                    self.on_e_out(more);
+                }
+                DlOut::Publish { prekey } => {
+                    assert!(!prekey.is_empty());
+                    self.published += 1;
+                }
+                other => panic!("E does not ask for {other:?}"),
+            }
+        }
+    }
+
+    fn on_n_out(&mut self, outs: Vec<DlOut>) {
+        for o in outs {
+            match o {
+                DlOut::Frame { link, body } => {
+                    if self.up.is_some_and(|(_, nl)| nl == link) {
+                        self.to_e.push_back(body);
+                    }
+                }
+                DlOut::Event(e) => self.n_ev.push(e),
+                DlOut::Dial(_) => self.dials += 1,
+                DlOut::Ready(s, _) => self.ns = Some(*s),
+                DlOut::Nodes(v) => self.nodes += v.len(),
+                DlOut::Effects(_) => {}
+                other => panic!("N does not ask for {other:?}"),
+            }
+        }
+    }
+
+    fn connect(&mut self) {
+        let (el, nl) = (self.next_id, self.next_id + 100);
+        self.next_id += 1;
+        self.up = Some((el, nl));
+        let out = self.n.on_link_up(nl, self.now, &mut self.rng);
+        self.on_n_out(out);
+    }
+
+    fn down(&mut self) {
+        let Some((el, nl)) = self.up.take() else { return };
+        self.to_e.clear();
+        self.to_n.clear();
+        let out = self.e.on_link_down(el, self.now);
+        self.on_e_out(out);
+        let out = self.n.on_link_down(nl, self.now);
+        self.on_n_out(out);
+    }
+
+    /// Delivers until nothing moves.
+    fn run(&mut self) {
+        for _ in 0..1_000_000 {
+            if self.up.is_none() && self.dials > 0 {
+                self.dials = 0;
+                if self.reachable {
+                    self.connect();
+                }
+            }
+            if let Some(b) = self.to_n.pop_front() {
+                let Some((_, nl)) = self.up else { continue };
+                // what kind of message, for the cuts: the part header's type, then its first byte
+                let sealed = b.get(1) == Some(&msg_type::SEALED);
+                let out = self.n.on_frame(nl, &b, self.ns.as_mut(), &mut self.nvault, &mut NoAuth, self.now, &mut self.rng);
+                let history = sealed && out.iter().any(|o| matches!(o, DlOut::Nodes(_)) || matches!(o, DlOut::Event(DlEvent::Linked)));
+                self.on_n_out(out);
+                if history {
+                    self.history_in += 1;
+                    if self.cut == Cut::AfterHistory(self.history_in) {
+                        self.cut = Cut::None;
+                        self.down();
+                        if self.restart_e {
+                            self.e = ELink::new();
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(b) = self.to_e.pop_front() {
+                let Some((el, _)) = self.up else { continue };
+                if self.cut == Cut::Stored && self.e_ev.contains(&DlEvent::SendingAccount) && !self.e_ev.iter().any(|e| matches!(e, DlEvent::DeviceAdded { .. })) && self.n.stage_is_stored_sent() {
+                    // N's `Stored` is lost with the link
+                    self.cut = Cut::None;
+                    self.down();
+                    continue;
+                }
+                if let Cut::AcksAfter(k) = self.cut
+                    && self.e.copies.first().is_some_and(|c| c.sender.is_some())
+                {
+                    if self.acks_in >= k {
+                        continue;
+                    }
+                    self.acks_in += 1;
+                }
+                let out = self.e.on_frame(el, &b, &mut self.es, &self.ea, self.now, &mut self.rng);
+                self.on_e_out(out);
+                continue;
+            }
+            return;
+        }
+        panic!("no end");
+    }
+
+    /// The user steps: digits typed on E, the join accepted on N.
+    fn confirm(&mut self, copy_history: bool) {
+        self.run();
+        let d = self.n_ev.iter().find_map(|e| if let DlEvent::Digits(d) = e { Some(*d) } else { None }).expect("N shows the digits");
+        let out = self.e.confirm(d, copy_history, &self.es, &self.ea, &mut self.evault, &mut NoAuth, self.now);
+        self.on_e_out(out);
+        self.run();
+        assert!(self.n_ev.iter().any(|e| matches!(e, DlEvent::Account { name, .. } if name == "Alice")), "N shows the account: {:?}", self.n_ev);
+        let out = self.n.answer(true, "phone", self.now, &mut self.rng);
+        self.on_n_out(out);
+        self.run();
+    }
+
+    fn wait(&mut self, ms_: u64) {
+        let end = self.now + ms_;
+        while self.now < end {
+            self.now = (self.now + 1_000).min(end);
+            let out = self.e.tick(self.now);
+            self.on_e_out(out);
+            let out = self.n.tick(self.now);
+            self.on_n_out(out);
+            self.run();
+        }
+    }
+
+    fn n_messages(&self) -> i64 {
+        self.ns.as_ref().map_or(0, |s| s.conn().query_row("SELECT count(*) FROM message", [], |r| r.get(0)).unwrap())
+    }
+
+    fn e_devices(&self) -> usize {
+        account::load_manifest(&self.es, &self.ea.account_id).unwrap().unwrap().0.devices.len()
+    }
+}
+
+impl NLink {
+    fn stage_is_stored_sent(&self) -> bool {
+        matches!(self.stage, NStage::StoredSent)
+    }
+}
+
+#[test]
+fn a_whole_link_with_history() {
+    let mut p = Pair::new(30, 100, HISTORY_TXN_RECORDS);
+    p.confirm(true);
+    assert!(p.n_ev.contains(&DlEvent::Linked), "{:?}", p.n_ev);
+    assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, conversations: 1 })), "{:?}", p.n_ev);
+    assert!(p.e_ev.iter().any(|e| matches!(e, DlEvent::DeviceAdded { label, .. } if label == "phone")));
+    assert!(p.e_ev.iter().any(|e| matches!(e, DlEvent::LinkDone { .. })));
+    assert!(p.e_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })), "{:?}", p.e_ev);
+    assert_eq!(p.published, 1);
+    assert_eq!(p.e_devices(), 2);
+    let pending: i64 = p.es.conn().query_row("SELECT count(*) FROM manifest_publish_pending", [], |r| r.get(0)).unwrap();
+    assert_eq!(pending, 1, "the next start publishes if the publish did not go out");
+    assert_eq!(p.n_messages(), 30);
+    assert_eq!(p.nodes, 30);
+    assert!(p.ndir.exists() && creating(&p.ndir) == 0, "renamed into place");
+    // N's account is E's, with both devices
+    let ns = p.ns.as_ref().unwrap();
+    let acc = Account::load(ns).unwrap();
+    assert_eq!(acc.account_id, p.ea.account_id);
+    assert_eq!(account::load_manifest(ns, &acc.account_id).unwrap().unwrap().0.devices.len(), 2);
+    assert!(!p.n.active());
+}
+
+#[test]
+fn a_link_without_history_ends_with_history_end_zero() {
+    let mut p = Pair::new(5, 100, HISTORY_TXN_RECORDS);
+    p.confirm(false);
+    assert!(p.n_ev.contains(&DlEvent::Linked));
+    assert_eq!(p.n_messages(), 0);
+    assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, conversations: 0 })));
+    assert!(p.e_ev.iter().any(|e| matches!(e, DlEvent::LinkDone { .. })));
+}
+
+#[test]
+fn three_wrong_digits_abort_and_nothing_is_published() {
+    let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+    p.run();
+    let d = p.n_ev.iter().find_map(|e| if let DlEvent::Digits(d) = e { Some(*d) } else { None }).unwrap();
+    for i in 0..3 {
+        let out = p.e.confirm((d + 1 + i) % 1_000_000, true, &p.es, &p.ea, &mut p.evault, &mut NoAuth, p.now);
+        p.on_e_out(out);
+        p.run();
+    }
+    assert!(p.e_ev.contains(&DlEvent::WrongDigits { left: 2 }));
+    assert!(p.e_ev.contains(&DlEvent::Failed(Failure::Aborted(AbortReason::WrongDigits))));
+    assert!(p.n_ev.contains(&DlEvent::Failed(Failure::Aborted(AbortReason::WrongDigits))), "{:?}", p.n_ev);
+    // the right digits now: refused, the code is burned
+    let out = p.e.confirm(d, true, &p.es, &p.ea, &mut p.evault, &mut NoAuth, p.now);
+    assert!(out.is_empty());
+    assert_eq!((p.published, p.e_devices()), (0, 1));
+    assert!(!p.ndir.exists() && creating(&p.ndir) == 0);
+}
+
+/// L6: `Stored` is lost with the link. E never published; N re-dials, its `ResumeHello` gets no
+/// answer (E has no keeper), and after `HISTORY_RESUME` N deletes its directory.
+#[test]
+fn stored_lost_leaves_no_half_linked_n() {
+    let mut p = Pair::new(3, 10, HISTORY_TXN_RECORDS);
+    p.cut = Cut::Stored;
+    p.confirm(true);
+    assert_eq!((p.published, p.e_devices()), (0, 1), "nothing published before Stored");
+    assert!(p.e_ev.iter().any(|e| matches!(e, DlEvent::Failed(_))));
+    assert!(creating(&p.ndir) == 1 && !p.ndir.exists(), "N waits, not renamed");
+    p.wait(ms(HISTORY_RESUME) + 2_000);
+    assert!(p.n_ev.contains(&DlEvent::Failed(Failure::NotConfirmed)), "{:?}", p.n_ev);
+    assert!(!p.ndir.exists() && creating(&p.ndir) == 0, "deleted");
+}
+
+/// L5: the link drops half way through the history; N resumes and the copy is complete, with no
+/// duplicates.
+#[test]
+fn a_drop_during_the_history_resumes_and_completes() {
+    let mut p = Pair::new(400, 2_000, 50);
+    p.cut = Cut::AfterHistory(4);
+    p.confirm(true);
+    assert!(p.n_ev.contains(&DlEvent::Linked));
+    p.wait(5_000);
+    assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })), "{:?}", p.n_ev);
+    assert_eq!(p.n_messages(), 400);
+    assert_eq!(p.nodes, 400, "each message once");
+    assert!(p.e_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })));
+    assert!(!p.e_ev.iter().any(|e| matches!(e, DlEvent::OfferRemove { .. })));
+}
+
+/// orch, 6c: E's keeper lives in memory only. After E restarts, N's `ResumeHello` gets no answer,
+/// and N, already renamed, ends linked with the copy incomplete; E's new driver holds nothing.
+#[test]
+fn after_e_restarts_n_ends_linked_with_the_copy_incomplete() {
+    let mut p = Pair::new(400, 2_000, 50);
+    p.cut = Cut::AfterHistory(3);
+    p.restart_e = true;
+    p.confirm(true);
+    p.wait(ms(HISTORY_RESUME) + 2_000);
+    assert!(p.n_ev.contains(&DlEvent::Linked), "renamed before the drop");
+    assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: false, .. })), "{:?}", p.n_ev);
+    let got = p.n_messages();
+    assert!(got > 0 && got < 400, "{got}");
+    assert!(p.ndir.exists() && creating(&p.ndir) == 0);
+    assert_eq!(p.e_devices(), 2, "E's publish stands");
+}
+
+/// §2.5 step 7: the final ack is lost; E offers to remove N at the end of the window, and
+/// withdraws the offer when a normal-session message from N arrives.
+#[test]
+fn a_lost_final_ack_offers_removal_until_n_shows_up() {
+    let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
+    p.cut = Cut::AcksAfter(0);
+    p.confirm(false);
+    assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })), "N is done");
+    p.down();
+    p.reachable = false;
+    p.wait(ms(HISTORY_RESUME) + 2_000);
+    let device = p.e_ev.iter().find_map(|e| if let DlEvent::OfferRemove { device } = e { Some(*device) } else { None }).expect("the offer");
+    let out = p.e.seen_device(&device);
+    p.on_e_out(out);
+    assert!(p.e_ev.contains(&DlEvent::OfferWithdrawn { device }));
+    assert!(p.e_ev.contains(&DlEvent::LinkDone { device }));
+}
+
+/// L8: records of about 60 KB at both transaction sizes; N acknowledges at 2 MiB of encodings, so
+/// the copy never stalls.
+#[test]
+fn large_records_reach_the_end_at_both_transaction_sizes() {
+    for txn in [500, 5_000] {
+        let mut p = Pair::new(80, 60_000, txn);
+        p.confirm(true);
+        assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })), "txn {txn}: {:?}", p.n_ev);
+        assert_eq!(p.n_messages(), 80);
+    }
+}
+
+/// A wrong proof is counted, never answered, and the 8th shows `CodeAttacked`; the real N still
+/// links (L4). Hellos past the rate are dropped unchecked.
+#[test]
+fn wrong_proofs_are_counted_and_the_real_n_still_links() {
+    let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+    let junk = DevlinkPart { msg_type: msg_type::HELLO, msg_seq: 0, part: 0, parts: 1, data: vec![hp_wire::consts::DEVLINK_VERSION; 1_265] };
+    for k in 0..8u64 {
+        // a fresh link each, one Hello a second: all checked
+        p.now += 1_000;
+        let w = DevlinkPart { msg_seq: 0, ..junk.clone() }.encode().unwrap();
+        let out = p.e.on_frame(500 + k, &w, &mut p.es, &p.ea, p.now, &mut p.rng);
+        assert!(out.iter().all(|o| !matches!(o, DlOut::Frame { .. })), "no answer");
+        p.on_e_out(out);
+    }
+    assert_eq!(p.e_ev.iter().filter(|e| **e == DlEvent::CodeAttacked).count(), 1);
+    p.confirm(true);
+    assert!(p.n_ev.contains(&DlEvent::Linked));
+}
