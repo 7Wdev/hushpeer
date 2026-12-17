@@ -763,6 +763,29 @@ V10 holds: nobody announces `IH_held` for a mailbox tag or a contact address. An
 
 *Cost to an account in normal use:* one DHT put per 6 h epoch, and one object at the anchors (about 23 KB for one device), remade when a prekey record rotates (`SPK_ROTATION`, 7 days).
 
+### 6.4 The interface between steps 6d and 6e (agreed on issue #1, 7797045695)
+
+Step 6d (mailbox duty, §5 and §6.3 steps 2 to 6) and step 6e (backup posting, §6.1 and §6.2, and the restore lookup, §6.3 step 1) are built in parallel against this seam. The names are orch's; the types are as built on `claude/m5a-step6d`.
+
+| Where | Item | State |
+|---|---|---|
+| `hp-identity::account` | `current_mailboxes(&Store) -> Result<Vec<OwnMailbox>>`, `OwnMailbox { slot: u8, account_id: [u8; 32], active: bool, since_ms: u64 }`: the `mailbox_own` rows, asked and active, in slot order, never a blocked account's. `since_ms` is `asked_ms`; 6d's `accept` sets it to the accept's time. | built |
+| `hp-identity::account` | `begin_restore_v2(store, account, keys, &AccountBackupV2, now_ms, rng) -> Result<RestoredV2>`: the first blob that opened, a thin wrapper of `restore_v2` (a fresh store only). | built |
+| `hp-identity::account` | `replace_restore_v2(..)`, same arguments: a later blob with a greater `(seq, seq_device)` replaces the restore whole, the user's own changes since on top. | stub: `IdentityError::NotYet`, changes nothing (6e) |
+| `hp-store::RelayStore` | `store_piece(owner, quota, week, index, &tag, bytes, now_ms, expires_ms) -> Result<PieceOutcome>`: the owner's bucket of kind 5 (`Recovery`, relay migration 2), the piece filed under its `piece_tag` in `item.tag`. The newest week only: a later week drops the older pieces, the same piece of the same week is replaced, an older week is `Stale`; over the quota or the cap is `Rejected` and changes nothing. One transaction. | built |
+| `hp-store::RelayStore` | `retag_pieces(owner, from_week, to_week, &[tag], expires_ms) -> Result<bool>`: moves exactly the held pieces `0..n` of `from_week` to `to_week` under the new tags and renews their hold; anything else changes nothing (§6.1). | built |
+| `hp-store::RelayStore` | `piece_by_tag(&tag, now_ms) -> Result<Option<Vec<u8>>>`: the unexpired piece under `tag` in any recovery bucket (a restorer's fetch by tag). | built |
+| `hp-node` `Live` | `on_mailboxes_changed()`: the backup is posted again (`backup_dirty`). | built |
+| `hp-node` `Live` | `send_to_mailbox(&OwnMailbox, ctype, payload, now, rng) -> Result<(), MailboxSendError>`: a `MailboxBackup` or `MailboxBackupRetag` to every device of the mailbox. | stub: `MailboxSendError::NotYet`, sends nothing (6d) |
+
+Orch's rulings that go with it:
+- An anchor registration carries only this device's own tags, never the mailbox tags of an owner it serves (§5.4). *For 6d:* `Router::listen_tags` also lists the duties' mailbox tags, and the engine gives that list to the internet node as its tags (`SetMyTags`); 6d gives the node the own tags only.
+- A mailbox has "taken a copy" of a piece once a device of the mailbox account acknowledges it.
+- A newer backup replaces the older one whole (§6.1), at the restorer and at the mailbox.
+- A BEP-44 put (the beacon) uses `seq` = the highest seen + 1.
+
+Test M6 (§9.2) is written against this seam: `hp-netsim` `tests/app.rs` `m6_recovery_from_the_mailboxes`, `#[ignore]` until 6d and 6e are in.
+
 ---
 
 ## 7. Storage and wire
