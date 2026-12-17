@@ -227,6 +227,14 @@ struct Contact {
     announced: bool,
 }
 
+/// Why [`Live::send_to_mailbox`] sent nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code, reason = "returned by the 6d/6e seam"))]
+enum MailboxSendError {
+    /// The mailbox driver is not built yet (M5a 6d).
+    NotYet,
+}
+
 /// A loaded account.
 struct Live {
     store: Store,
@@ -3622,6 +3630,25 @@ impl Live {
         Ok(())
     }
 
+    /// M5a §5.2, §6.1 (the 6d/6e seam, issue #1, 7797045695): this account's mailboxes changed
+    /// (one accepted, released or replaced, or a new key after a rotation): the backup is posted
+    /// again, as for any other change of its contents.
+    #[cfg_attr(not(test), allow(dead_code, reason = "called by 6d's mailbox driver"))]
+    fn on_mailboxes_changed(&mut self) {
+        self.backup_dirty = true;
+    }
+
+    /// M5a §6.1 (the 6d/6e seam): sends one content object of type `ctype` (a `MailboxBackup`
+    /// piece or a `MailboxBackupRetag`) to the mailbox `mbox`, to every device of that contact.
+    /// A copy counts as taken only once a device of the mailbox acknowledges it (orch's ruling).
+    ///
+    /// **Not built yet (6d):** returns [`MailboxSendError::NotYet`]; nothing is stored or sent.
+    #[cfg_attr(not(test), allow(dead_code, reason = "called by 6e's backup posting"))]
+    fn send_to_mailbox(&mut self, mbox: &account::OwnMailbox, ctype: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> Result<(), MailboxSendError> {
+        let _ = (mbox, ctype, payload, now, rng);
+        Err(MailboxSendError::NotYet)
+    }
+
     /// M5a §2.5 step 5, §2.6, §3.2 step 6: publishes the own manifest marked as not yet published
     /// (`run_publish`): to every final contact in its session, with the prekey records of the
     /// devices it lists, and the same straight to the own other devices in the own conversation.
@@ -6336,5 +6363,68 @@ mod own_prekey_tests {
         assert_eq!(send_own_record(&mut o, rec, T0 + 1_000), 1);
         assert_eq!(spk_of(&o.store_n, &own, &o.n.device.device_id), None, "N's prekeys are its own (own_spk)");
         o.cleanup();
+    }
+}
+
+/// The 6d/6e seam of `Live` (issue #1, 7797045695): a change of the mailboxes marks the backup to
+/// post again; a send to a mailbox is not built yet and sends nothing.
+#[cfg(test)]
+mod mailbox_seam_tests {
+    use super::*;
+    use crate::power::SimulatedPower;
+    use hp_crypto::test_rng::TestRng;
+    use hp_platform::{InMemoryVault, NoAuth};
+
+    const T0: u64 = 1_800_000_000_000;
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    fn engine(name: &str) -> (Engine, tokio::runtime::Runtime, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hp-node-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rng = TestRng::seeded(91);
+        let mut vault = InMemoryVault::new(&mut rng);
+        drop(Account::create(&dir, &mut vault, &mut NoAuth, &mut rng, T0, "E").unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, _) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.clone());
+        cfg.discovery = false;
+        let plat = Platform {
+            vault: Box::new(vault),
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(T0)),
+            rng: Box::new(TestRng::seeded(92)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        (e, rt, dir)
+    }
+
+    #[test]
+    fn a_change_of_the_mailboxes_marks_the_backup_and_a_mailbox_send_is_not_yet_built() {
+        let (mut eng, rt, dir) = engine("mbox-seam");
+        let live = eng.live.as_mut().unwrap();
+        live.backup_dirty = false;
+        live.on_mailboxes_changed();
+        assert!(live.backup_dirty, "the backup is posted again");
+        let mbox = account::OwnMailbox { slot: 0, account_id: [0xB; 32], active: true, since_ms: T0 };
+        let out = live.out.len();
+        let got = live.send_to_mailbox(&mbox, ctype::MAILBOX_BACKUP, vec![1, 2, 3], T0, &mut *eng.plat.rng);
+        assert_eq!(got, Err(MailboxSendError::NotYet));
+        let live = eng.live.as_ref().unwrap();
+        assert_eq!(live.out.len(), out, "nothing queued");
+        drop(eng);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

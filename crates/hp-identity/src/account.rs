@@ -1653,6 +1653,36 @@ pub fn apply_mailbox_plan(store: &mut Store, plan: &crate::mailbox::SlotPlan, no
     Ok(asks)
 }
 
+/// One of this account's own mailboxes (`mailbox_own`, M5a §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnMailbox {
+    pub slot: u8,
+    /// The contact account that is (or is asked to be) the mailbox.
+    pub account_id: [u8; 32],
+    /// Accepted (state 2); `false` while it is only asked (state 1).
+    pub active: bool,
+    /// The row's `asked_ms`: when it was asked, or asked again with a new key (rotation,
+    /// revocation, restore). *For 6d:* the `accept` that makes a row active sets it to the time
+    /// of the accept.
+    pub since_ms: u64,
+}
+
+/// This account's mailboxes now, asked and active, in slot order; a blocked account's row is
+/// never listed (its row is deleted by the block). A read, for the backup posting (6e) and the
+/// sender's choice of mailbox tags (6d).
+pub fn current_mailboxes(store: &Store) -> Result<Vec<OwnMailbox>> {
+    let rows: Vec<(u8, Vec<u8>, u8, i64)> = {
+        let mut st = store.conn().prepare(
+            "SELECT slot, account_id, state, asked_ms FROM mailbox_own WHERE state IN (1, 2) AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY slot",
+        )?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    rows.into_iter()
+        .map(|(slot, acc, state, since)| Ok(OwnMailbox { slot, account_id: arr(&acc, "account_id")?, active: state == 2, since_ms: u64::try_from(since).unwrap_or(0) }))
+        .collect()
+}
+
 /// The asked (1) and active (2) mailboxes, in slot order, of accounts not blocked.
 fn mailbox_rows(store: &Store) -> Result<Vec<(u8, [u8; 32], u8)>> {
     let rows: Vec<(u8, Vec<u8>, u8)> = {
@@ -2203,6 +2233,24 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     })?;
     store.checkpoint(now_ms)?;
     Ok(RestoredV2 { manifest, old_aks_version: v, old_listen_until_epoch: old_until, aks: new.set, contacts: order, mailbox_asks, left_out: backup.left_out })
+}
+
+/// M5a §6.3 step 1, the first version 2 blob that opened: the restore starts from it at once.
+/// A thin wrapper of [`restore_v2`] (a fresh store only), so that 6e's restore calls one name for
+/// the start and [`replace_restore_v2`] for a later, newer blob.
+pub fn begin_restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, backup: &hp_wire::backup::AccountBackupV2, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<RestoredV2> {
+    restore_v2(store, account, keys, backup, now_ms, rng)
+}
+
+/// M5a §6.1, §6.3 step 1: a blob found later with a greater `(seq, seq_device)` replaces the one
+/// the restore started from, whole, not entry by entry (removals and unblocks in it win too); the
+/// user's own changes since the restore stay on top.
+///
+/// **Not built yet (6e):** returns [`IdentityError::NotYet`] and changes nothing. The caller
+/// keeps the restore it began; `backup::V2Restore` already decides which blob wins.
+pub fn replace_restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, backup: &hp_wire::backup::AccountBackupV2, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<RestoredV2> {
+    let _ = (store, account, keys, backup, now_ms, rng);
+    Err(IdentityError::NotYet("replace_restore_v2 (M5a 6e)"))
 }
 
 /// Same-name check of M1a §9.3: the contact (or own account) whose name or nickname has the same
