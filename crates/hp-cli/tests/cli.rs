@@ -98,6 +98,74 @@ fn two_cli_nodes_chat() {
     a.wait(60, "MessageReceived", |v| v["item"]["text"] == "hello from b");
 }
 
+/// M5a §8 (step 7): the own-device and mailbox commands as JSON lines on one node, and nothing
+/// secret on stderr: a `RevokeDevice` passphrase (§3.5) never shows there or on stdout.
+#[test]
+fn own_devices_and_mailboxes_as_json_lines() {
+    let dir = std::env::temp_dir().join(format!("hp-cli-test-own-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hp-cli"))
+        .args(["run", "--passphrase-stdin", "--no-discovery", "--port", "47135", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hp-cli");
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(stdin, "correct horse battery staple").expect("passphrase");
+    let out = child.stdout.take().expect("stdout");
+    let (tx, rx) = channel::<Value>();
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let all = lines.clone();
+    std::thread::spawn(move || {
+        for l in BufReader::new(out).lines() {
+            let Ok(l) = l else { break };
+            all.lock().expect("lines").push_str(&l);
+            let v: Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {l}"));
+            if tx.send(v).is_err() {
+                break;
+            }
+        }
+    });
+    let wait = |ev: &str| -> Value {
+        let end = Instant::now() + Duration::from_secs(60);
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            if let Ok(v) = rx.recv_timeout(left)
+                && v["ev"] == ev
+            {
+                return v;
+            }
+        }
+        panic!("timeout waiting for {ev}");
+    };
+    let mut send = |v: Value| writeln!(stdin, "{v}").expect("write command");
+    wait("Started");
+    send(json!({"cmd": "CreateAccount", "display_name": "Alice"}));
+    wait("AccountReady");
+    send(json!({"cmd": "ListOwnDevices"}));
+    let v = wait("OwnDevices");
+    let items = v["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{v}");
+    assert_eq!((&items[0]["this_device"], &items[0]["label"], &items[0]["last_seen_ms"]), (&json!(true), &json!(""), &Value::Null), "{v}");
+    assert_eq!(items[0]["device"].as_str().map(str::len), Some(32), "{v}");
+    send(json!({"cmd": "ListMailboxes"}));
+    assert_eq!(wait("Mailboxes"), json!({"ev": "Mailboxes", "mine": [], "serving": 0, "used_bytes": 0}));
+    send(json!({"cmd": "ExcludeMailbox", "conv": "77777777777777777777777777777777", "excluded": true}));
+    assert_eq!(wait("Error")["kind"], "NotFound");
+    send(json!({"cmd": "RevokeDevice", "device": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "auth": "a secret test passphrase"}));
+    assert_eq!(wait("Error")["kind"], "NotAllowed");
+    send(json!({"cmd": "Shutdown"}));
+    wait("Stopped");
+    let status = child.wait_with_output().expect("hp-cli exits");
+    let err = String::from_utf8_lossy(&status.stderr);
+    for secret in ["a secret test passphrase", "correct horse battery staple"] {
+        assert!(!err.contains(secret), "stderr shows a passphrase");
+        assert!(!lines.lock().expect("lines").contains(secret), "stdout shows a passphrase");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// D17 (M3 spec §5.8): no `hp-api` command and no `hp-cli` option disables relaying, carrying or
 /// mailbox duty. `--sim-power` only simulates the device's state and is exempt.
 #[test]

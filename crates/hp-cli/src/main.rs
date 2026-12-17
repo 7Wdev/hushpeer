@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 mod friend;
-use hp_api::{Command, ConvId, Delivery, DeviceId, Event, MessageId, MessageItem, NodeOptions, PowerSnapshot, RequestId, Secret, Setting, SimulatedPower};
+use hp_api::{Command, ConvId, Delivery, DeviceId, Event, MailboxState, MessageId, MessageItem, NodeOptions, PowerSnapshot, RequestId, Secret, Setting, SimulatedPower};
 use serde_json::{json, Value};
 
 #[derive(Parser)]
@@ -119,6 +119,13 @@ fn state(d: Delivery) -> &'static str {
     }
 }
 
+fn mailbox_state(m: MailboxState) -> &'static str {
+    match m {
+        MailboxState::Asked => "asked",
+        MailboxState::Active => "active",
+    }
+}
+
 fn event(e: &Event) -> Value {
     match e {
         Event::Started { api_version, node_version, has_account } => json!({"ev": "Started", "api_version": api_version, "node_version": node_version, "has_account": has_account}),
@@ -142,6 +149,10 @@ fn event(e: &Event) -> Value {
             json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent, "commits": commits, "busy_us": busy_us, "own_off_anchor": own_off_anchor, "unreadable_rows": unreadable_rows})
         }
         Event::DeviceRevoked { device, root_exposed_if_unlocked } => json!({"ev": "DeviceRevoked", "device": device.to_string(), "root_exposed_if_unlocked": root_exposed_if_unlocked}),
+        Event::DeviceAdded { device, label } => json!({"ev": "DeviceAdded", "device": device.to_string(), "label": label}),
+        Event::Left => json!({"ev": "Left"}),
+        Event::OwnDevices { items } => json!({"ev": "OwnDevices", "items": items.iter().map(|d| json!({"device": d.device.to_string(), "label": d.label, "this_device": d.this_device, "last_seen_ms": d.last_seen_ms})).collect::<Vec<_>>()}),
+        Event::Mailboxes { mine, serving, used_bytes } => json!({"ev": "Mailboxes", "mine": mine.iter().map(|m| json!({"conv": m.conv.to_string(), "state": mailbox_state(m.state)})).collect::<Vec<_>>(), "serving": serving, "used_bytes": used_bytes}),
         Event::Stopped => json!({"ev": "Stopped"}),
         other => json!({"ev": format!("{other:?}")}),
     }
@@ -198,6 +209,10 @@ fn command(v: &Value) -> Result<Command, String> {
         // M5a §3.5: the command's own passphrase, from its `auth` field (tests only, until the
         // platform vaults); never printed
         "RevokeDevice" => Command::RevokeDevice { device: DeviceId::parse(s(v, "device")?).ok_or("bad id in device")?, auth: Secret::new(s(v, "auth")?.to_string()) },
+        // M5a §8: `device` = this device's id to leave (not built yet: `NotYet`)
+        "ListOwnDevices" => Command::ListOwnDevices,
+        "ExcludeMailbox" => Command::ExcludeMailbox { conv: conv(v, "conv")?, excluded: b(v, "excluded")? },
+        "ListMailboxes" => Command::ListMailboxes,
         "Stats" => Command::Stats,
         "Shutdown" => Command::Shutdown,
         "Foreground" => Command::Foreground(b(v, "on")?),
@@ -312,4 +327,58 @@ fn main() {
         }
     }
     eprintln!("hp-cli: stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hp_api::{MailboxItem, OwnDeviceItem};
+
+    const D: &str = "0102030405060708090a0b0c0d0e0f10";
+    const C: &str = "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf";
+
+    fn cmd(v: Value) -> Command {
+        command(&v).unwrap()
+    }
+
+    /// M5a §8 (step 7): the own-device and mailbox commands as JSON lines.
+    #[test]
+    fn step7_commands_parse() {
+        assert_eq!(cmd(json!({"cmd": "ListOwnDevices"})), Command::ListOwnDevices);
+        assert_eq!(cmd(json!({"cmd": "ListMailboxes"})), Command::ListMailboxes);
+        let conv = ConvId::parse(C).unwrap();
+        assert_eq!(cmd(json!({"cmd": "ExcludeMailbox", "conv": C, "excluded": true})), Command::ExcludeMailbox { conv, excluded: true });
+        assert_eq!(cmd(json!({"cmd": "ExcludeMailbox", "conv": C, "excluded": false})), Command::ExcludeMailbox { conv, excluded: false });
+        assert!(command(&json!({"cmd": "ExcludeMailbox", "conv": C})).is_err(), "excluded is required");
+        assert!(command(&json!({"cmd": "ExcludeMailbox", "conv": "zz", "excluded": true})).is_err());
+        // RevokeDevice of this device (leave) is the same command; its passphrase never shows
+        let c = cmd(json!({"cmd": "RevokeDevice", "device": D, "auth": "a test passphrase"}));
+        assert!(matches!(&c, Command::RevokeDevice { device, .. } if device.to_string() == D));
+        assert!(!format!("{c:?}").contains("passphrase"));
+    }
+
+    /// M5a §8 (step 7): the events as JSON lines.
+    #[test]
+    fn step7_events_print() {
+        let device = DeviceId::parse(D).unwrap();
+        let conv = ConvId::parse(C).unwrap();
+        let e = Event::OwnDevices {
+            items: vec![
+                OwnDeviceItem { device, label: "laptop".into(), this_device: true, last_seen_ms: None },
+                OwnDeviceItem { device, label: String::new(), this_device: false, last_seen_ms: Some(7) },
+            ],
+        };
+        assert_eq!(
+            event(&e),
+            json!({"ev": "OwnDevices", "items": [
+                {"device": D, "label": "laptop", "this_device": true, "last_seen_ms": null},
+                {"device": D, "label": "", "this_device": false, "last_seen_ms": 7},
+            ]})
+        );
+        let e = Event::Mailboxes { mine: vec![MailboxItem { conv, state: MailboxState::Active }, MailboxItem { conv, state: MailboxState::Asked }], serving: 2, used_bytes: 4096 };
+        assert_eq!(event(&e), json!({"ev": "Mailboxes", "mine": [{"conv": C, "state": "active"}, {"conv": C, "state": "asked"}], "serving": 2, "used_bytes": 4096}));
+        assert_eq!(event(&Event::DeviceAdded { device, label: "tablet".into() }), json!({"ev": "DeviceAdded", "device": D, "label": "tablet"}));
+        assert_eq!(event(&Event::DeviceRevoked { device, root_exposed_if_unlocked: true }), json!({"ev": "DeviceRevoked", "device": D, "root_exposed_if_unlocked": true}));
+        assert_eq!(event(&Event::Left), json!({"ev": "Left"}));
+    }
 }
