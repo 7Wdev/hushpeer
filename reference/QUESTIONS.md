@@ -276,6 +276,11 @@ Source: `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (branch `claude/m5a-spec
 - **Q-S1.** Applying `ContactRemoved` (or `InviteRevoked`) deletes that key's `sync_lww` rows of kinds 1–3 (or 8–10). The reference deletes only rows with a lower op id, so a contact added again by a newer op is kept.
   - **Amended by orch on 2026-12-17,** after the Stand-in's fuzz found a row left with no contact behind it. If no kind 1 (or kind 8) row is left for the key after a removal, its kind 2 and 3 (or 9 and 10) rows are deleted too, whatever their ids.
   - Smallest case: scenario `orphan_update`, an update (3, B) against a removal (3, A), where B's device id is the higher. Without the rule, kind 3 differs for good; with it, the scenario converges.
+- **The stored Unblock target on the `sync_pending` path (orch, 2026-12-17):** scenario `pending_unblock_target`, in both orders.
+  - A blocks X and unblocks it; before the Unblock leaves for C, B blocks X again.
+  - The rebuilt Unblock names A's Block (the stored target), and X ends blocked everywhere.
+  - Checked: a rebuild that named the Block stored at the key now leaves X unblocked on C in both orders.
+- **Q-S11 wording (orch, 2026-12-17):** the narrower reading is the rule. A peer's kind 7 list triggers the once-re-send only when the comparison says to re-send; the spec text is being changed to say so.
 - **BlockState (orch, 2026-12-17):** the newest `Unblock` decides, and it undoes only the Block it names. This was already the reference's rule. The vector in part 6 of the .kat gives the Stand-in's case in all 24 arrival orders, and X is blocked in every one:
   - blocks 5 and 7;
   - C undoes 7 (op 9);

@@ -429,6 +429,44 @@ def part_block_orders(kat):
     assert results == {True}
 
 
+def sc_pending_unblock_target(order):
+    """§4.4 'An Unblock row stores the id it names', on the sync_pending path: A blocks X and unblocks
+    it (naming A's Block); before the Unblock leaves for C, B blocks X again. A's pending Unblock is
+    rebuilt with the stored target, A's Block, never B's newer Block, so C does not unblock X.
+    Order 0: C has B's Block before A's link to C comes up. Order 1: B's Block is lost to C; on the
+    link from A, the pending Unblock arrives first (C's newest Block is still A's, so for a moment X is
+    unblocked on C), then A's digest round re-sends B's Block with B's id, and X is blocked again."""
+    a, b, c = devices("ABC")
+    net = Net([a, b, c])
+    net.op(a, 1, X, "contact X", deliver_to="BC")
+    net.op(a, 5, X, "block (A)", deliver_to="BC")
+    blk_a = a.lww[(5, X)]["id"]
+    unb = a.make(6, X, blk_a, net.now)                 # waits in A's sync_pending for C
+    for d in (DEV["B"],):
+        a.pending[d].discard((6, X))
+    net.queue.append((a.dev, DEV["B"], unb))
+    net.run()
+    net.op(b, 5, X, "block (B)", deliver_to="A" + ("C" if order == 0 else ""), lose_to="" if order == 0 else "C")
+    assert (6, X) in a.pending[DEV["C"]] and a.lww[(5, X)]["id"][1] == DEV["B"]
+    net.link(a, c, 0)                                  # A's pending Unblock leaves for C, rebuilt
+    sent = [it for (_, frm, to, it) in net.log if it[0] == "op" and it[1] == 6 and frm == a.dev and to == c.dev]
+    assert sent and sent[-1][5] == blk_a, "the rebuilt Unblock names the stored target"
+    if order == 1:
+        resent = [it for (_, frm, to, it) in net.log if it[0] == "op" and it[1] == 5 and frm == a.dev
+                  and to == c.dev and it[4] == DEV["B"]]
+        assert resent, "A re-sends B's Block to C in the same round"
+    assert a.blocked(X) and b.blocked(X) and c.blocked(X)
+    for x, y in ((a, b), (a, c), (b, c)):
+        x.link_down(y.dev)
+        y.link_down(x.dev)
+    net.advance(HOUR)
+    net.link(a, b, 0)
+    net.link(a, c, 0)
+    net.link(b, c, 0)
+    return net, [a, b, c], {"x_blocked_on_C": int(c.blocked(X)), "unblock_names_counter": blk_a[0],
+                            "unblock_names_device": blk_a[1]}
+
+
 def main():
     kat = Kat()
     part_bytes(kat)
@@ -443,6 +481,10 @@ def main():
              "and 6; order 1: B lost 7; X stays blocked", sc_block_newer_than_unblock)
     run_both(kat, "aks_tie", "A and B make sets with equal (manifest_version, aks_version); each re-sends its "
              "set once; both keep the lower BLAKE3", sc_aks_tie)
+    run_both(kat, "pending_unblock_target", "A blocks X and unblocks it; before the Unblock leaves for C, B "
+             "blocks X again; A's pending Unblock is rebuilt naming A's Block (the stored target), so X ends "
+             "blocked on every device; order 0: C has B's Block first; order 1: B's Block is lost to C and A's "
+             "round re-sends it right after the pending Unblock", sc_pending_unblock_target)
     run_both(kat, "orphan_update", "an update (3, B) against a removal (3, A) of contact X, B's device id the "
              "higher: the removal deletes the kind 3 row whatever its id, since no kind 1 row is left",
              sc_orphan_update)
