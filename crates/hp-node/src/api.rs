@@ -181,6 +181,15 @@ pub enum Command {
     /// alone (§3.5); a wrong one gives `Error { NotAllowed }` and changes nothing. Revoking this
     /// device itself ("leave", §3.4) is not built yet (`NotYet`).
     RevokeDevice { device: DeviceId, auth: Secret },
+    /// M5a §8: the devices of the own account's current manifest (`Event::OwnDevices`).
+    ListOwnDevices,
+    /// M5a §5.1: the user's choice of whether the contact of `conv` may be one of this account's
+    /// own mailboxes. It concerns only who holds this account's bundles: what this device holds
+    /// for that contact stays as it is (D17). Synced to the own other devices.
+    ExcludeMailbox { conv: ConvId, excluded: bool },
+    /// M5a §8: this account's own mailboxes and the duty this device serves (`Event::Mailboxes`).
+    /// A read: duty has no command (D17).
+    ListMailboxes,
     /// Diagnostics (tests): counts only.
     Stats,
     /// The app is in the foreground (true) or not (M4: the knock is polled every
@@ -207,6 +216,34 @@ pub struct MessageItem {
     /// (emoji, count, includes mine)
     pub reactions: Vec<(String, u32, bool)>,
     pub expires_ms: Option<u64>,
+}
+
+/// One device of the own account (M5a §8, `Event::OwnDevices`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnDeviceItem {
+    pub device: DeviceId,
+    /// The user's label (§2.8, synced between own devices); empty when none is known here.
+    pub label: String,
+    pub this_device: bool,
+    /// When this device last heard from it (a `SYNC`, or as stored at the link), in ms; `None`
+    /// for this device itself and for one not heard from since this device's start.
+    pub last_seen_ms: Option<u64>,
+}
+
+/// The state of one of this account's own mailboxes (M5a §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailboxState {
+    /// Asked, no answer yet.
+    Asked,
+    /// Accepted: its key is (or is about to be) in the address key set.
+    Active,
+}
+
+/// One of this account's own mailboxes: a contact that holds this account's bundles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailboxItem {
+    pub conv: ConvId,
+    pub state: MailboxState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,7 +299,20 @@ pub enum Event {
     Phrase(Phrase),
     /// M5a §3.2, §3.3: an own device was revoked. A device whose vault was open to someone can
     /// still sign a newer manifest (`root_exposed_if_unlocked`, always true): the UI says so.
+    /// Also raised when an own manifest from another own device drops `device`.
     DeviceRevoked { device: DeviceId, root_exposed_if_unlocked: bool },
+    /// M5a §8: an own manifest from another own device lists a device this one did not have.
+    /// `label` is empty until the label's sync op arrives (`ListOwnDevices` shows it then).
+    DeviceAdded { device: DeviceId, label: String },
+    /// M5a §3.4: this device left the account and erased its keys ("leave"). Not raised yet:
+    /// leave is not built (`RevokeDevice` of this device gives `NotYet`).
+    Left,
+    /// The answer to `ListOwnDevices`, in the manifest's order.
+    OwnDevices { items: Vec<OwnDeviceItem> },
+    /// The answer to `ListMailboxes`: this account's own mailboxes (`mine`, in slot order), how
+    /// many owners this device serves as a mailbox (`serving`), and the bytes it holds for all the
+    /// owners it serves or still holds for (`used_bytes`).
+    Mailboxes { mine: Vec<MailboxItem>, serving: u32, used_bytes: u64 },
     /// M4 §6.6: a restored account found its backup; `blocked` accounts are blocked again.
     BackupRestored { blocked: u32 },
     Conversations(Vec<ConversationItem>),

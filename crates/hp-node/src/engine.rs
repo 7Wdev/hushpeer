@@ -6840,9 +6840,13 @@ mod duty_tests {
             | Command::ListConversations
             | Command::LoadMessages { .. }
             | Command::RevokeDevice { .. }
+            | Command::ListOwnDevices
+            | Command::ListMailboxes
             | Command::Stats
             | Command::Foreground(_)
             | Command::Shutdown => false,
+            // M5a §5.1: who may hold this account's bundles, never what this device serves
+            Command::ExcludeMailbox { .. } => false,
         }
     }
 
@@ -6858,8 +6862,18 @@ mod duty_tests {
         ];
         let mut cmds: Vec<Command> = settings.into_iter().map(Command::SetSetting).collect();
         cmds.extend([Command::Foreground(false), Command::Foreground(true), Command::Stats, Command::ListConversations]);
-        assert!(cmds.iter().all(|c| !turns_duty_off(c)));
         let (mut m, b) = serving("duty-m7", 105);
+        m.e.refresh_contacts();
+        // step 7: the mailbox and own-device commands; excluding the served owner from this
+        // account's own mailboxes leaves the duty to it as it is
+        cmds.extend([
+            Command::ListOwnDevices,
+            Command::ListMailboxes,
+            Command::ExcludeMailbox { conv: ConvId(conv_of(&b)), excluded: true },
+            Command::ExcludeMailbox { conv: ConvId(conv_of(&b)), excluded: false },
+            Command::RevokeDevice { device: api::DeviceId([0xEE; 16]), auth: api::Secret::new("not this one".into()) },
+        ]);
+        assert!(cmds.iter().all(|c| !turns_duty_off(c)));
         for (i, c) in cmds.into_iter().enumerate() {
             m.e.command(i as u64 + 1, c);
             assert_eq!(m.duty_tags(), 4, "command {i}");
