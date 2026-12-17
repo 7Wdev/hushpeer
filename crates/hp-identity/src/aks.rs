@@ -8,7 +8,8 @@ use subtle::ConstantTimeEq;
 
 /// A fresh own address key set: random `tag_key`, `addr_key`, `intro_key` (when permitted),
 /// `mbox_count` mailbox keys and `beacon_seed`, with `beacon_pub` made from that seed (M5a §6.3).
-pub fn generate(aks_version: u64, effective_epoch: u64, intro_permitted: bool, mbox_count: usize, rng: &mut dyn CryptoRng) -> OwnAddressKeySet {
+/// `manifest_version` is the own manifest's version when the set is made (M5a §7.4).
+pub fn generate(aks_version: u64, manifest_version: u64, effective_epoch: u64, intro_permitted: bool, mbox_count: usize, rng: &mut dyn CryptoRng) -> OwnAddressKeySet {
     let mut k = || {
         let mut b = [0u8; 32];
         rng.fill_bytes(&mut b);
@@ -20,7 +21,7 @@ pub fn generate(aks_version: u64, effective_epoch: u64, intro_permitted: bool, m
     let mbox_keys = (0..mbox_count).map(|_| k()).collect();
     let beacon_seed = k();
     let beacon_pub = beacon_pub(&beacon_seed);
-    OwnAddressKeySet { set: AddressKeySet { aks_version, effective_epoch, tag_key, addr_key, intro_key, mbox_keys, beacon_pub }, beacon_seed }
+    OwnAddressKeySet { set: AddressKeySet { aks_version, manifest_version, effective_epoch, tag_key, addr_key, intro_key, mbox_keys, beacon_pub }, beacon_seed }
 }
 
 /// The seed of the account beacon key `BK`: `derive_key(IDENTITY_BEACON, beacon_seed)` (M5a §6.3).
@@ -45,6 +46,21 @@ pub fn check_own(own: &OwnAddressKeySet) -> bool {
 /// `None` only at `u64::MAX`.
 pub fn next_version(prev: u64, now_ms: u64) -> Option<u64> {
     Some(prev.checked_add(1)?.max(now_ms / 1000))
+}
+
+/// The version of a new own set made under own manifest `new_manifest_version`, after the current
+/// set `(cur_manifest_version, cur_version)` (step 6a, orch's ruling 1). Under the same manifest
+/// it is [`next_version`]. When the manifest has moved since the current set (a revocation, a
+/// device added), sets already rank above every earlier one by the manifest version, so the
+/// version starts again from `now_s`: a version planted far ahead (a clock that once ran fast, or
+/// a stolen device's maximum) cannot make it overflow and block the rotation. It never repeats
+/// `cur_version`. `None` only where [`next_version`] gives `None`.
+pub fn next_version_after(cur_version: u64, cur_manifest_version: u64, new_manifest_version: u64, now_ms: u64) -> Option<u64> {
+    if new_manifest_version > cur_manifest_version {
+        let v = (now_ms / 1000).max(1);
+        return Some(if v == cur_version { v + 1 } else { v });
+    }
+    next_version(cur_version, now_ms)
 }
 
 /// Tag epoch of a Unix time in milliseconds (HLD §8.1, 24 h).
@@ -124,11 +140,11 @@ mod tests {
     #[test]
     fn the_beacon_key_comes_from_the_seed() {
         let mut rng = hp_crypto::test_rng::TestRng::seeded(9);
-        let own = generate(1, 1, true, 0, &mut rng);
+        let own = generate(1, 1, 1, true, 0, &mut rng);
         assert!(check_own(&own));
         assert_ne!(own.set.beacon_pub, [0; 32]);
         assert_eq!(own.set.beacon_pub, beacon_pub(&own.beacon_seed), "deterministic");
-        let other = generate(1, 1, true, 0, &mut rng);
+        let other = generate(1, 1, 1, true, 0, &mut rng);
         assert_ne!(other.set.beacon_pub, own.set.beacon_pub, "a fresh seed per set");
         // a beacon_pub that is not the seed's key is caught
         let wrong = OwnAddressKeySet { set: AddressKeySet { beacon_pub: other.set.beacon_pub, ..own.set }, beacon_seed: own.beacon_seed };

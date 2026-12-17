@@ -5,13 +5,17 @@
 //! Every rule here only refuses or orders; none can make a device accept what M1a/M1b would
 //! refuse from the contact itself.
 
+use hp_crypto::hash;
 use hp_wire::consts::{DEVICE_ID_LEN, SYNC_COUNTER_JUMP, SYNC_COUNTER_MAX, SYNC_TOMBSTONE};
 use hp_wire::sync::OpId;
+use hp_wire::AddressKeySet;
+use subtle::{Choice, ConstantTimeEq, ConstantTimeLess};
+use zeroize::Zeroize;
 
 use crate::error::{IdentityError, Result};
 
-/// This device's sync clock: the highest counter it has made or accepted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// This device's sync clock: the highest counter it has made or accepted (0 on a new account).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyncClock {
     highest: u64,
 }
@@ -69,57 +73,141 @@ pub fn sender_ok(op: &OpId, session_device: &[u8; DEVICE_ID_LEN], own_devices: &
     op.device_id == *session_device && own_devices.contains(session_device)
 }
 
+/// The sender rule for an op of kinds 1 to 20 from step 6b on, re-sent ops included (§4.4,
+/// "Re-sending"; orch, 7768363794): the session's device must be in the current own manifest, as
+/// for any op; the op's `device_id` is that device, or, for an op re-sent with its original id, a
+/// device of the current own manifest or of its `revoked` list. Anything else is dropped. A
+/// `SyncDigest` or `SyncList` header keeps the stricter [`sender_ok`].
+pub fn op_sender_ok(op: &OpId, session_device: &[u8; DEVICE_ID_LEN], own_devices: &[[u8; DEVICE_ID_LEN]], revoked: &[[u8; DEVICE_ID_LEN]]) -> bool {
+    own_devices.contains(session_device) && (op.device_id == *session_device || own_devices.contains(&op.device_id) || revoked.contains(&op.device_id))
+}
+
+impl SyncClock {
+    /// [`Self::accept`] with the sender rule of [`op_sender_ok`], for ops of kinds 1 to 20.
+    pub fn accept_op(&mut self, op: &OpId, session_device: &[u8; DEVICE_ID_LEN], own_devices: &[[u8; DEVICE_ID_LEN]], revoked: &[[u8; DEVICE_ID_LEN]]) -> Result<()> {
+        if !op_sender_ok(op, session_device, own_devices, revoked) {
+            return Err(IdentityError::SyncRefused);
+        }
+        self.observe(op.counter)
+    }
+}
+
 /// Last writer wins per key: the op applies only if its id is above the one stored for the key.
 /// An op seen twice does not apply twice.
 pub fn lww_wins(stored: Option<OpId>, op: OpId) -> bool {
     stored.is_none_or(|s| op > s)
 }
 
-/// Whether one account is blocked, from the `Block` and `Unblock` ops seen (§4.2, block wins).
+/// Whether one account is blocked, from its stored `Block` and `Unblock` (§4.3, block state; orch,
+/// 2026-12-16, after the Stand-in's fuzz).
 ///
-/// The account is blocked when a `Block` is known and no `Unblock` named exactly the newest one.
-/// A block made without knowledge of an unblock, or after it, therefore stands; an unblock made
-/// without knowledge of a newer block does nothing. *Provisional, for orch:* an `Unblock` that
-/// arrives before the `Block` it names is kept (as the highest op id any unblock named) rather
-/// than dropped, so ops in any order give the same state; it can only ever undo that exact block.
+/// Each of the two is the newest op of its kind by last writer wins (§4.2). The newest `Unblock`
+/// decides, and it undoes only the `Block` it names: the account is blocked when a `Block` is
+/// stored and the stored `Unblock` does not name exactly that `Block`'s id. So a `Block` newer
+/// than the one the newest `Unblock` names stands, in any order of arrival, and an `Unblock` that
+/// arrives before the `Block` it names is kept and takes effect once that `Block` is the stored
+/// one. When devices disagree this errs on the side of blocked, and all end in the same state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlockState {
-    /// The newest `Block` op.
-    pub newest_block: Option<OpId>,
-    /// The highest block op id any `Unblock` named.
-    pub undone: Option<OpId>,
+    /// The stored `Block` op (the newest by its id).
+    pub block: Option<OpId>,
+    /// The stored `Unblock` op (the newest by its id) and the `Block` id it names
+    /// (`sync_lww.undoes`).
+    pub unblock: Option<(OpId, OpId)>,
 }
 
 impl BlockState {
+    /// A `Block` op: stored if its id is above the stored one's.
     pub fn on_block(&mut self, id: OpId) {
-        self.newest_block = self.newest_block.max(Some(id));
+        if lww_wins(self.block, id) {
+            self.block = Some(id);
+        }
     }
 
-    pub fn on_unblock(&mut self, undoes: OpId) {
-        self.undone = self.undone.max(Some(undoes));
+    /// An `Unblock` op with id `id` naming the `Block` `undoes`: stored if its id is above the
+    /// stored `Unblock`'s.
+    pub fn on_unblock(&mut self, id: OpId, undoes: OpId) {
+        if lww_wins(self.unblock.map(|u| u.0), id) {
+            self.unblock = Some((id, undoes));
+        }
     }
 
     pub fn blocked(&self) -> bool {
-        self.newest_block.is_some() && self.newest_block != self.undone
+        self.block.is_some_and(|b| self.unblock.is_none_or(|(_, undoes)| undoes != b))
     }
 }
 
-/// The address key set across devices (§4.3): a higher `aks_version` wins; on equal versions the
-/// set made by the lower `device_id` wins. Whether `new` replaces `stored`; the same set twice
-/// does not. The sync counter is not used.
+/// How a new own address key set compares with the stored one before their bytes are looked at
+/// (§4.3; step 6a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AksOrder {
+    /// The new set wins.
+    Wins,
+    /// The stored set stays.
+    Loses,
+    /// Both makers are current and the pairs are equal: the sets decide ([`aks_tie_wins`]).
+    Tie,
+}
+
+/// The address key set across devices (§4.3; step 6a), on what a `SyncList` entry shows: the
+/// higher `(manifest_version, aks_version)` pair wins (orch's ruling 1, 2026-12-16); equal pairs
+/// are a [`AksOrder::Tie`], which the sets' bytes decide. The sync counter is not used.
 ///
 /// `own_devices` is the current own manifest's device list. A set made by a device no longer in
 /// it never wins, and a stored set made by such a device loses to any set from a current device,
-/// whatever the versions: the revoked device knows its own set, so on a tie its lower
-/// `device_id` must not beat the revoker's (Stand-in's review of step 3).
-pub fn aks_wins(stored: (u64, [u8; DEVICE_ID_LEN]), new: (u64, [u8; DEVICE_ID_LEN]), own_devices: &[[u8; DEVICE_ID_LEN]]) -> bool {
+/// whatever the versions: the revoked device knows its own set and could make one that wins a
+/// tie (Stand-in's review of step 3).
+pub fn aks_order(stored: ((u64, u64), [u8; DEVICE_ID_LEN]), new: ((u64, u64), [u8; DEVICE_ID_LEN]), own_devices: &[[u8; DEVICE_ID_LEN]]) -> AksOrder {
     if !own_devices.contains(&new.1) {
-        return false;
+        return AksOrder::Loses;
     }
     if !own_devices.contains(&stored.1) {
-        return true;
+        return AksOrder::Wins;
     }
-    new.0 > stored.0 || (new.0 == stored.0 && new.1 < stored.1)
+    match new.0.cmp(&stored.0) {
+        core::cmp::Ordering::Greater => AksOrder::Wins,
+        core::cmp::Ordering::Less => AksOrder::Loses,
+        core::cmp::Ordering::Equal => AksOrder::Tie,
+    }
+}
+
+/// Whether own set `new` (made by device `new.1`) replaces the stored one ([`aks_order`]); on
+/// equal pairs, whether it has the lower BLAKE3 of its 318 B encoding ([`aks_tie_wins`]), the
+/// rule a contact uses too (orch, 7778263408). The same set twice does not. Pass the public
+/// [`AddressKeySet`], never the own form with its `beacon_seed`, so that contacts and own
+/// devices hash the same bytes (7778289952).
+pub fn aks_wins(stored: (&AddressKeySet, [u8; DEVICE_ID_LEN]), new: (&AddressKeySet, [u8; DEVICE_ID_LEN]), own_devices: &[[u8; DEVICE_ID_LEN]]) -> Result<bool> {
+    let pair = |s: &AddressKeySet| (s.manifest_version, s.aks_version);
+    Ok(match aks_order((pair(stored.0), stored.1), (pair(new.0), new.1), own_devices) {
+        AksOrder::Wins => true,
+        AksOrder::Loses => false,
+        AksOrder::Tie => aks_tie_wins(stored.0, new.0)?,
+    })
+}
+
+/// Two sets with the same `(manifest_version, aks_version)` from current devices of one account
+/// (orch's tie rule, 7778263408 and 7778322560): whether `new` has the lower BLAKE3 of its 318 B
+/// `AddressKeySet` encoding than `stored`, so that every own device and every contact picks the
+/// same one without knowing which device made which. Equal bytes: false. The hashes are made
+/// from secret keys: they are compared here in constant time, and never logged, stored or sent.
+pub fn aks_tie_wins(stored: &AddressKeySet, new: &AddressKeySet) -> Result<bool> {
+    let mut hs = hash(&stored.encode()?);
+    let mut hn = hash(&new.encode()?);
+    let lower = ct_less(&hn, &hs);
+    hs.zeroize();
+    hn.zeroize();
+    Ok(lower)
+}
+
+/// `a < b` as big-endian numbers, without a branch on their bytes.
+fn ct_less(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut less = Choice::from(0);
+    let mut equal = Choice::from(1);
+    for (x, y) in a.iter().zip(b.iter()) {
+        less |= equal & x.ct_lt(y);
+        equal &= x.ct_eq(y);
+    }
+    less.into()
 }
 
 /// Until when a removed contact's tombstone keeps older ops from bringing it back.

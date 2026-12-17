@@ -21,14 +21,14 @@ fn contact(n: u8, nick: &[u8], reintro: bool, rng: &mut hp_crypto::test_rng::Tes
         name: UserText(b"Contact".to_vec()),
         nickname: UserText(nick.to_vec()),
         verified: n % 2 == 1,
-        aks: hp_identity::aks::generate(3, 100, true, 2, rng).set,
+        aks: hp_identity::aks::generate(3, 1, 100, true, 2, rng).set,
         device_ids: vec![[n; 16], [n + 1; 16]],
         reintro_secret: reintro.then(|| SecretKey32::from_bytes([n + 50; 32])),
     }
 }
 
 fn mailbox(slot: u8, state: u8, key: u8) -> MailboxOwn {
-    MailboxOwn { slot, account_id: [slot + 30; 32], key: SecretKey32::from_bytes([key; 32]), state, asked_ms: 1, listen_until_epoch: (state == 3).then_some(hp_identity::aks::tag_epoch(T0) + 20) }
+    MailboxOwn { slot, account_id: [slot + 30; 32], key: SecretKey32::from_bytes([key; 32]), state, asked_ms: 1, listen_until_epoch: None }
 }
 
 fn backup(floor: u64, rng: &mut hp_crypto::test_rng::TestRng) -> AccountBackupV2 {
@@ -38,10 +38,10 @@ fn backup(floor: u64, rng: &mut hp_crypto::test_rng::TestRng) -> AccountBackupV2
         seq: 9,
         seq_device: [4; 16],
         made_week: 2900,
-        own_aks: hp_identity::aks::generate(5, 200, true, 1, rng),
+        own_aks: hp_identity::aks::generate(5, 1, 200, true, 1, rng),
         contacts: vec![contact(1, b"Nick", true, rng), contact(3, b"", false, rng)],
         blocks: vec![BackupBlock { account_id: [9; 32], blocked_ms: 55, source: 1 }],
-        mailboxes: vec![mailbox(0, 3, 40), mailbox(1, 2, 41), mailbox(3, 1, 43)],
+        mailboxes: vec![mailbox(1, 2, 41), mailbox(3, 1, 43)],
         invites: vec![InviteRow {
             invite_tag: tag,
             kind: 2,
@@ -107,13 +107,11 @@ fn a_v2_backup_restores_contacts_keys_mailboxes_invites_and_settings() {
         *r.store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[slot], &s).unwrap().expose_secret()
     };
     assert_eq!(&key_of(3), out.mailbox_asks[1].1.key.expose_secret());
-    // the released one's key is held and listened on until its end; its slot is free (§5.2)
     assert_eq!(count(&r, "SELECT count(*) FROM mailbox_own WHERE slot = 0"), 0);
     let held = account::held_mailbox_keys(&r.store, hp_identity::aks::tag_epoch(now)).unwrap();
-    assert!(held.listen.iter().any(|k| k.expose_secret() == &[40; 32]));
-    assert_eq!(count(&r, "SELECT listen_until_epoch FROM mailbox_key_held WHERE mode = 1"), hp_identity::aks::tag_epoch(T0) as i64 + 20);
+    assert!(held.listen.is_empty(), "a backup holds no released mailbox");
     // the backup's set 5 is superseded: its mailbox key is held, recognise only
-    assert_eq!(held.recognise.len(), 1 + b.own_aks.set.mbox_keys.len());
+    assert_eq!(held.recognise.len(), b.own_aks.set.mbox_keys.len());
     // contacts: address key sets, names, nickname, verified, reintro_secret; ids in backup order
     assert_eq!(out.contacts, vec![([1; 32], vec![[1; 16], [2; 16]]), ([3; 32], vec![[3; 16], [4; 16]])]);
     for c in &b.contacts {
@@ -154,6 +152,10 @@ fn a_restore_needs_a_fresh_store_and_a_sound_backup_and_changes_nothing_when_ref
     // the same mailbox slot twice
     let mut bad = backup(0, &mut r.rng);
     bad.mailboxes.push(mailbox(1, 2, 49));
+    assert!(matches!(account::restore_v2(&mut r.store, &r.account, &keys, &bad, T0, &mut r.rng), Err(IdentityError::Corrupt(_))));
+    // a released mailbox row (state 3): no device writes one into a backup (orch, 2026-12-16)
+    let mut bad = backup(0, &mut r.rng);
+    bad.mailboxes.push(MailboxOwn { listen_until_epoch: Some(5), ..mailbox(0, 3, 40) });
     assert!(matches!(account::restore_v2(&mut r.store, &r.account, &keys, &bad, T0, &mut r.rng), Err(IdentityError::Corrupt(_))));
     // the same contact twice: the transaction rolls back
     let mut bad = backup(0, &mut r.rng);

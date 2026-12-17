@@ -7,6 +7,7 @@ use common::*;
 use hp_wire::consts::*;
 use hp_wire::devlink::{history_kind, state_kind, Record};
 use hp_wire::devrecord::*;
+use hp_wire::sync::OpId;
 use hp_wire::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use hp_wire::{ErrorKind, Field};
 use zeroize::Zeroizing;
@@ -18,6 +19,7 @@ fn sk(seed: u8) -> SecretKey32 {
 fn aks(v: u64) -> AddressKeySet {
     AddressKeySet {
         aks_version: v,
+        manifest_version: 7,
         effective_epoch: 20_420 + v,
         tag_key: sk(20),
         addr_key: sk(21),
@@ -94,7 +96,15 @@ fn states() -> Vec<(&'static str, StateItem)> {
         ("devrec_sync_clock", StateItem::SyncClock(SYNC_COUNTER_MAX - 1)),
         (
             "devrec_sync_lww",
-            StateItem::SyncLww(SyncLww { kind: 4, key: pat::<32>(0x40).to_vec(), counter: 99, device_id: pat(0x4B), tombstone_until_ms: Some(1_770_000_000_009) }),
+            StateItem::SyncLww(SyncLww { kind: 4, key: pat::<32>(0x40).to_vec(), counter: 99, device_id: pat(0x4B), tombstone_until_ms: Some(1_770_000_000_009), undoes: None }),
+        ),
+        (
+            "devrec_sync_lww_prekey",
+            StateItem::SyncLww(SyncLww { kind: 2, key: pat::<48>(0x42).to_vec(), counter: 101, device_id: pat(0x4E), tombstone_until_ms: None, undoes: None }),
+        ),
+        (
+            "devrec_sync_lww_unblock",
+            StateItem::SyncLww(SyncLww { kind: 6, key: pat::<32>(0x41).to_vec(), counter: 100, device_id: pat(0x4C), tombstone_until_ms: None, undoes: Some(OpId { counter: 98, device_id: pat(0x4D) }) }),
         ),
         ("devrec_sync_tombstone", StateItem::SyncTombstone { account_id: pat(0x4C), until_ms: 1_770_000_000_010 }),
         ("devrec_device_label", StateItem::DeviceLabel { device_id: pat(0x4D), label: UserText(b"work laptop".to_vec()), last_seen_ms: Some(1_770_000_000_011) }),
@@ -293,9 +303,9 @@ fn state_rejections() {
     // the sync clock and counters stay below 2^63; keys are 1..=32 bytes
     assert_eq!(state_err(state_kind::SYNC_CLOCK, &SYNC_COUNTER_MAX.to_be_bytes()), ErrorKind::OutOfRange(Field::DevlinkValue));
     assert!(StateItem::SyncClock(SYNC_COUNTER_MAX).to_record().is_err());
-    let lww = SyncLww { kind: 1, key: vec![7], counter: 1, device_id: pat(1), tombstone_until_ms: None };
+    let lww = SyncLww { kind: 1, key: vec![7], counter: 1, device_id: pat(1), tombstone_until_ms: None, undoes: None };
     let l = body(StateItem::SyncLww(lww.clone()));
-    for n in [0u8, 33] {
+    for n in [0u8, 49] {
         let mut v = l.clone();
         v[1] = n;
         assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "{n}");
@@ -307,7 +317,40 @@ fn state_rejections() {
     v[11..27].fill(0);
     assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::Device));
     assert!(StateItem::SyncLww(SyncLww { key: vec![], ..lww.clone() }).to_record().is_err());
-    assert!(StateItem::SyncLww(SyncLww { key: vec![0; 33], ..lww }).to_record().is_err());
+    assert!(StateItem::SyncLww(SyncLww { key: vec![0; 49], ..lww.clone() }).to_record().is_err());
+    // kinds 1..=20 only (Q-M5a-30); a 48-byte key (a ContactPrekey, Q-M5a-31) goes
+    for k in [0u8, 21, 22, 255] {
+        let mut v = l.clone();
+        v[0] = k;
+        assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "kind {k}");
+        assert!(StateItem::SyncLww(SyncLww { kind: k, ..lww.clone() }).to_record().is_err());
+    }
+    let wide = SyncLww { kind: 2, key: vec![0x22; SYNC_LWW_KEY_MAX], ..lww.clone() };
+    assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_LWW, body(StateItem::SyncLww(wide.clone())))).unwrap(), StateItem::SyncLww(x) if x == wide));
+    // `undoes` (§7.3 row 18): 24 B after the tombstone, present exactly for kind 6
+    assert_eq!(l.len(), 3 + 8 + 16 + 8 + 24);
+    let mut v = l.clone();
+    v[35..43].copy_from_slice(&5u64.to_be_bytes());
+    v[43..59].fill(9);
+    assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "undoes on kind 1");
+    let un = SyncLww { kind: 6, undoes: Some(OpId { counter: 5, device_id: pat(9) }), ..lww.clone() };
+    let u = body(StateItem::SyncLww(un.clone()));
+    assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_LWW, u.clone())).unwrap(), StateItem::SyncLww(x) if x == un));
+    let mut v = u.clone();
+    v[35..59].fill(0);
+    assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "kind 6 without undoes");
+    let mut v = u.clone();
+    v[35..43].fill(0);
+    assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "undoes counter 0");
+    let mut v = u.clone();
+    v[35..43].copy_from_slice(&SYNC_COUNTER_MAX.to_be_bytes());
+    assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "undoes counter max");
+    let mut v = u;
+    v[43..59].fill(0);
+    assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "undoes device 0");
+    assert!(StateItem::SyncLww(SyncLww { undoes: None, ..un.clone() }).to_record().is_err());
+    assert!(StateItem::SyncLww(SyncLww { kind: 1, ..un }).to_record().is_err());
+    assert!(StateItem::SyncLww(SyncLww { undoes: Some(OpId { counter: 0, device_id: pat(9) }), kind: 6, ..lww }).to_record().is_err());
     // labels, padding, the AKS inside and the conversation id
     assert!(StateItem::DeviceLabel { device_id: pat(1), label: UserText(vec![b'x'; DEVICE_LABEL_MAX + 1]), last_seen_ms: None }.to_record().is_err());
     assert_eq!(state_err(state_kind::DEVICE_LABEL, &[0; 16 + 33 + 8]), ErrorKind::OutOfRange(Field::Device));

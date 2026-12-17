@@ -47,6 +47,8 @@ pub enum Field {
     IntroKey,
     /// M5a §6.1: an `AccountBackupV2.seq` of zero or at least `SYNC_COUNTER_MAX`.
     BackupSeq,
+    /// M5a §7.4: a zero `manifest_version` in an address key set.
+    AksManifestVersion,
     /// M5a §7.4: an all-zero `beacon_pub` in an address key set.
     BeaconPub,
     /// M5a §7.4: an all-zero `beacon_seed` in an own address key set.
@@ -93,6 +95,15 @@ pub enum Field {
     SyncKind,
     SyncCounter,
     SyncLen,
+    /// M5a §4.4: a `SyncList`'s `page` or `pages`, or a page that is not full but not the last.
+    SyncListPage,
+    /// M5a §4.4: `SyncList` entries not in strictly ascending order.
+    SyncListOrder,
+    /// M5a §4.4: a `SyncList` entry's value (a kind 7 version of zero, the wrong stamp for the
+    /// kind).
+    SyncListEntry,
+    /// M5a §4.4: a non-zero byte in a `SyncList`'s padding.
+    SyncListPad,
     MailboxSlot,
     MailboxAnswer,
     BackupSection,

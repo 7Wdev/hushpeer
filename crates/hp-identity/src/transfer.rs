@@ -10,6 +10,7 @@ use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::params;
 use hp_store::{seal_value, Store};
 use hp_wire::devrecord::{ContactRow, InviteRow, MailboxDuty, MailboxOwn, OwnAks, Provisional, Setting, StateItem, SyncLww, UserText};
+use hp_wire::sync::OpId;
 use hp_wire::{InviteKind, Manifest, OwnAddressKeySet, PrekeyRecord, SecretKey32};
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
@@ -64,7 +65,7 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
         let rec = prekeys.get(d).ok_or(IdentityError::InvalidInput("no prekey record for an own device"))?;
         out.push(StateItem::OwnPrekey(PrekeyRecord::decode(rec)?));
     }
-    let own: Vec<(i64, Option<i64>)> = rows(store, &format!("SELECT aks_version, listen_until_epoch FROM address_key_set WHERE account_id = x'{}' ORDER BY aks_version", hex(&me)), |r| {
+    let own: Vec<(i64, Option<i64>)> = rows(store, &format!("SELECT aks_version, listen_until_epoch FROM address_key_set WHERE account_id = x'{}' ORDER BY manifest_version, aks_version", hex(&me)), |r| {
         Ok((r.get(0)?, r.get(1)?))
     })?;
     for (v, until) in own {
@@ -116,9 +117,17 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
         for rec in rows(store, &format!("SELECT record FROM prekey WHERE account_id = x'{}' ORDER BY device_id", hex(&account_id)), |r| r.get::<_, Vec<u8>>(0))? {
             out.push(StateItem::ContactPrekey { account_id, record: PrekeyRecord::decode(&rec)? });
         }
-        let vs: Vec<i64> = rows(store, &format!("SELECT aks_version FROM address_key_set WHERE account_id = x'{}' ORDER BY aks_version DESC LIMIT 2", hex(&account_id)), |r| r.get(0))?;
-        for v in vs.into_iter().rev() {
-            let set = crate::account::load_aks(store, &account_id, v as u64)?.ok_or(IdentityError::Corrupt("contact address key set"))?;
+        // the sets of the two highest usable pairs by (manifest_version, aks_version); a set
+        // waiting on a newer manifest stays behind (its sender is known only to this device). The
+        // new device stores them without a sender, keyed by version alone: of two pairs with one
+        // version, only the higher goes.
+        let mut sets = crate::account::usable_aks(store, &account_id, 2)?;
+        if let [hi, lo] = sets.as_slice()
+            && hi.aks_version == lo.aks_version
+        {
+            sets.truncate(1);
+        }
+        for set in sets.into_iter().rev() {
             out.push(StateItem::ContactAks { account_id, set });
         }
     }
@@ -203,11 +212,11 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
     }
 
     // mailboxes, both sides
-    for (slot, acc, key, state, asked, until) in rows(store, "SELECT slot, account_id, key_sealed, state, asked_ms, listen_until_epoch FROM mailbox_own ORDER BY slot", |r| {
-        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, u8>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<i64>>(5)?))
+    for (slot, acc, key, state, asked) in rows(store, "SELECT slot, account_id, key_sealed, state, asked_ms FROM mailbox_own ORDER BY slot", |r| {
+        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, u8>(3)?, r.get::<_, i64>(4)?))
     })? {
         let key = key32(&store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[slot], &key)?);
-        out.push(StateItem::MailboxOwn(MailboxOwn { slot, account_id: arr(&acc, "account_id")?, key, state, asked_ms: asked as u64, listen_until_epoch: opt_u64(until) }));
+        out.push(StateItem::MailboxOwn(MailboxOwn { slot, account_id: arr(&acc, "account_id")?, key, state, asked_ms: asked as u64, listen_until_epoch: None }));
     }
     for id in rows(store, "SELECT account_id FROM mailbox_exclude ORDER BY account_id", |r| r.get::<_, Vec<u8>>(0))? {
         out.push(StateItem::MailboxExclude(arr(&id, "account_id")?));
@@ -224,10 +233,17 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
     if let Some(c) = rows(store, "SELECT counter FROM sync_clock WHERE id = 1", |r| r.get::<_, i64>(0))?.pop() {
         out.push(StateItem::SyncClock(c as u64));
     }
-    for (kind, key, counter, dev, until) in rows(store, "SELECT kind, key, counter, device_id, tombstone_until_ms FROM sync_lww ORDER BY kind, key", |r| {
-        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Option<i64>>(4)?))
+    for (kind, key, counter, dev, until, undoes) in rows(store, "SELECT kind, key, counter, device_id, tombstone_until_ms, undoes FROM sync_lww ORDER BY kind, key", |r| {
+        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<Vec<u8>>>(5)?))
     })? {
-        out.push(StateItem::SyncLww(SyncLww { kind, key, counter: counter as u64, device_id: arr(&dev, "device_id")?, tombstone_until_ms: opt_u64(until) }));
+        let undoes = match undoes {
+            Some(u) => {
+                let (c, d) = u.split_at_checked(8).ok_or(IdentityError::Corrupt("sync_lww.undoes"))?;
+                Some(OpId { counter: u64::from_be_bytes(arr(c, "sync_lww.undoes")?), device_id: arr(d, "sync_lww.undoes")? })
+            }
+            None => None,
+        };
+        out.push(StateItem::SyncLww(SyncLww { kind, key, counter: counter as u64, device_id: arr(&dev, "device_id")?, tombstone_until_ms: opt_u64(until), undoes }));
     }
     for (id, until) in rows(store, "SELECT account_id, until_ms FROM sync_tombstone_contact ORDER BY account_id", |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))? {
         out.push(StateItem::SyncTombstone { account_id: arr(&id, "account_id")?, until_ms: until as u64 });
@@ -315,11 +331,13 @@ impl Account {
         let dsk_sealed = store.sealer().seal(rng, "device_self", "dsk_seed_sealed", &account.device.device_id, account.device.dsk_seed.expose_secret())?;
         let dik_sealed = store.sealer().seal(rng, "device_self", "dik_seed_sealed", &account.device.device_id, account.device.dik.expose_seed())?;
         let spk_sealed = store.sealer().seal(rng, "own_spk", "seed_sealed", &spk.spk_id.to_be_bytes(), spk_seed.expose_secret())?;
+        // M5a §4.4: the same sync_hash_key as every own device, from the root seed
+        let hk_sealed = crate::syncstore::seal_hash_key(store.sealer(), rng, &account.account_id, &root)?;
         let me_id = account.account_id;
         txn(store, |tx, _| {
             tx.execute(
-                "INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-                params![&me_id[..], &account.aik_pub.as_bytes()[..], root_sealed, account.display_name, now_ms as i64],
+                "INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms, sync_hash_key_sealed) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+                params![&me_id[..], &account.aik_pub.as_bytes()[..], root_sealed, account.display_name, now_ms as i64, hk_sealed],
             )?;
             tx.execute(
                 "INSERT INTO device_self (id, device_id, dsk_seed_sealed, dik_seed_sealed, created_ms) VALUES (1, ?1, ?2, ?3, ?4)",
@@ -445,15 +463,19 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
                 if !crate::aks::check_own(&set) {
                     return Err(IdentityError::Corrupt("own address key set: beacon key"));
                 }
+                if i64::try_from(set.set.aks_version).is_err() || i64::try_from(set.set.manifest_version).is_err() {
+                    return Err(IdentityError::Corrupt("own address key set: version"));
+                }
                 let mut e = set.encode()?;
                 let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&me, set.set.aks_version), &e)?;
                 e.zeroize();
                 sql.push((
-                    "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                    "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
                         .to_string(),
                     vec![
                         b(&me),
                         i(set.set.aks_version as i64),
+                        i(set.set.manifest_version as i64),
                         i(set.set.effective_epoch as i64),
                         on(o.listen_until_epoch),
                         i(i64::from(set.set.intro_key.is_some())),
@@ -507,12 +529,15 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
                 vec![b(account_id), b(&record.device_id), i(i64::from(record.spk_id)), i(record.created_at as i64), b(&record.encode())],
             )),
             StateItem::ContactAks { account_id, set } => {
+                if i64::try_from(set.aks_version).is_err() || i64::try_from(set.manifest_version).is_err() {
+                    return Err(IdentityError::Corrupt("contact address key set: version"));
+                }
                 let mut e = set.encode()?;
                 let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(account_id, set.aks_version), &e)?;
                 e.zeroize();
                 sql.push((
-                    "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)".to_string(),
-                    vec![b(account_id), i(set.aks_version as i64), i(set.effective_epoch as i64), i(i64::from(set.intro_key.is_some())), V::Blob(sealed), i(now_ms as i64)],
+                    "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)".to_string(),
+                    vec![b(account_id), i(set.aks_version as i64), i(set.manifest_version as i64), i(set.effective_epoch as i64), i(i64::from(set.intro_key.is_some())), V::Blob(sealed), i(now_ms as i64)],
                 ));
             }
             StateItem::Block { account_id, blocked_ms, source } => sql.push((
@@ -532,14 +557,15 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
                 "INSERT INTO conversation (conv_id, kind, peer_account_id, disappearing_s) VALUES (?1, 1, ?2, ?3)".to_string(),
                 vec![b(conv_id), b(peer), i(i64::from(*disappearing_s))],
             )),
-            // held mailbox keys (a released mailbox's, state 3) stay on the device that holds them
-            // (§5.2): what a mailbox holds under them was sealed for the devices of that time
+            // held mailbox keys stay on the device that holds them (§5.2): what a mailbox holds
+            // under them was sealed for the devices of that time. No device sends a released row
+            // (state 3, only in the `MailboxChoice` sync op); one read here is dropped.
             StateItem::MailboxOwn(m) if m.state == 3 => {}
             StateItem::MailboxOwn(m) => {
                 let sealed = store.sealer().seal(rng, "mailbox_own", "key_sealed", &[m.slot], m.key.expose_secret())?;
                 sql.push((
-                    "INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms, listen_until_epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6)".to_string(),
-                    vec![i(i64::from(m.slot)), b(&m.account_id), V::Blob(sealed), i(i64::from(m.state)), i(m.asked_ms as i64), on(m.listen_until_epoch)],
+                    "INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, ?4, ?5)".to_string(),
+                    vec![i(i64::from(m.slot)), b(&m.account_id), V::Blob(sealed), i(i64::from(m.state)), i(m.asked_ms as i64)],
                 ));
             }
             StateItem::MailboxExclude(id) => sql.push(("INSERT INTO mailbox_exclude (account_id) VALUES (?1)".to_string(), vec![b(id)])),
@@ -552,8 +578,15 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
             }
             StateItem::SyncClock(c) => sql.push(("INSERT INTO sync_clock (id, counter) VALUES (1, ?1)".to_string(), vec![i(*c as i64)])),
             StateItem::SyncLww(l) => sql.push((
-                "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms) VALUES (?1, ?2, ?3, ?4, ?5)".to_string(),
-                vec![i(i64::from(l.kind)), b(&l.key), i(l.counter as i64), b(&l.device_id), on(l.tombstone_until_ms)],
+                "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms, undoes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)".to_string(),
+                vec![
+                    i(i64::from(l.kind)),
+                    b(&l.key),
+                    i(l.counter as i64),
+                    b(&l.device_id),
+                    on(l.tombstone_until_ms),
+                    l.undoes.map_or(V::Null, |u| V::Blob([&u.counter.to_be_bytes()[..], &u.device_id[..]].concat())),
+                ],
             )),
             StateItem::SyncTombstone { account_id, until_ms } => sql.push((
                 "INSERT INTO sync_tombstone_contact (account_id, until_ms) VALUES (?1, ?2)".to_string(),

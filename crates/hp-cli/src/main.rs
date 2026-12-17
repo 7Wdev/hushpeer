@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 mod friend;
-use hp_api::{Command, ConvId, Delivery, Event, MessageId, MessageItem, NodeOptions, PowerSnapshot, RequestId, Setting, SimulatedPower};
+use hp_api::{Command, ConvId, Delivery, DeviceId, Event, MessageId, MessageItem, NodeOptions, PowerSnapshot, RequestId, Secret, Setting, SimulatedPower};
 use serde_json::{json, Value};
 
 #[derive(Parser)]
@@ -141,6 +141,7 @@ fn event(e: &Event) -> Value {
         Event::Stats { outbox, built, flow_sent, commits, busy_us, own_off_anchor, unreadable_rows } => {
             json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent, "commits": commits, "busy_us": busy_us, "own_off_anchor": own_off_anchor, "unreadable_rows": unreadable_rows})
         }
+        Event::DeviceRevoked { device, root_exposed_if_unlocked } => json!({"ev": "DeviceRevoked", "device": device.to_string(), "root_exposed_if_unlocked": root_exposed_if_unlocked}),
         Event::Stopped => json!({"ev": "Stopped"}),
         other => json!({"ev": format!("{other:?}")}),
     }
@@ -194,6 +195,9 @@ fn command(v: &Value) -> Result<Command, String> {
         "FetchPreview" => Command::FetchPreview { url: s(v, "url")?.to_string() },
         "ListConversations" => Command::ListConversations,
         "LoadMessages" => Command::LoadMessages { conv: conv(v, "conv")?, limit: v.get("limit").and_then(Value::as_u64).unwrap_or(100) as u32 },
+        // M5a §3.5: the command's own passphrase, from its `auth` field (tests only, until the
+        // platform vaults); never printed
+        "RevokeDevice" => Command::RevokeDevice { device: DeviceId::parse(s(v, "device")?).ok_or("bad id in device")?, auth: Secret::new(s(v, "auth")?.to_string()) },
         "Stats" => Command::Stats,
         "Shutdown" => Command::Shutdown,
         "Foreground" => Command::Foreground(b(v, "on")?),

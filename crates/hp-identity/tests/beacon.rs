@@ -54,7 +54,7 @@ fn beacon_seals_per_epoch_and_key() {
 #[test]
 fn the_blinded_beacon_key_is_found_from_the_address_key_set_only() {
     let mut rng = TestRng::seeded(2);
-    let own = hp_identity::aks::generate(1, 1, true, 0, &mut rng);
+    let own = hp_identity::aks::generate(1, 1, 1, true, 0, &mut rng);
     let e = beacon_epoch(NOW_S);
     let signer = beacon_signer(&own.beacon_seed, &own.set.addr_key, e);
     let look = beacon_lookup_key(&own.set.beacon_pub, &own.set.addr_key, e).unwrap();

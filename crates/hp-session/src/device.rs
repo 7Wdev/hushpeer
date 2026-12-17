@@ -52,7 +52,13 @@ pub enum Event {
     /// `direct`: the content came inline from the session's own peer device. False for a C6
     /// re-send (whose `orig_device` is only a claim of the same account) and for content
     /// reassembled from a pointer. M4 §15.34: a link binding counts only when direct.
-    Msg { conv: [u8; 32], id: [u8; 8], content: Vec<u8>, direct: bool },
+    ///
+    /// `from_peer`: the content came from the session's own peer device, inline or by a pointer
+    /// that itself arrived without `orig_device` (the pointer carries the content's hash, so the
+    /// reassembled content is the peer's as surely as inline content). False for a C6 re-send.
+    /// M5a step 6a (A1): what names a contact's address key set's sending device, which is
+    /// larger than one ratchet body and so always comes by a pointer.
+    Msg { conv: [u8; 32], id: [u8; 8], content: Vec<u8>, direct: bool, from_peer: bool },
     NoSession { to: To },
     /// Routing ack secret of a ratchet envelope (M2 spec §4.2). `tag = None`: the envelope of the
     /// preceding `Emit` (sender); `Some(t)`: the envelope delivered with tag `t` (recipient). Not a
@@ -72,7 +78,10 @@ pub enum Event {
     /// An ephemeral content object (typing; M3 V6): never stored. Not a transcript record.
     Ephemeral { account: [u8; 32], device: [u8; 16], content: Vec<u8> },
     /// M5a §4.1, §5.2, §6.1: a `SYNC` op from an own device, or a mailbox object from a contact,
-    /// that passed the receive rules and its parser. Never put in the message graph, never
+    /// that passed the receive rules and its parser. Also the account's own manifest or a prekey
+    /// record that an own other device sent straight to own devices in the own conversation
+    /// (§2.5 step 5, §3.2 step 6, step 6a): `account` is then the own account and `device` the
+    /// session's peer device, never a claimed `orig_device`. Never put in the message graph, never
     /// persisted here: the node applies it through `hp-identity`. `sent_ms` is the content
     /// object's, so the node can order two objects for one key that arrive out of order (step 6d).
     /// Not a transcript record.
@@ -104,6 +113,12 @@ pub fn is_control(ct: u8) -> bool {
     (ctype::SYNC..=ctype::MAILBOX_BACKUP_RETAG).contains(&ct)
 }
 
+/// The types the own conversation carries (M5a §4.1): a `SYNC` op, and the account's own
+/// `MANIFEST` and `PREKEY` records sent to own other devices (§2.5 step 5, §3.2 step 6, step 6a).
+pub fn own_conv_type(ct: u8) -> bool {
+    matches!(ct, ctype::SYNC | ctype::MANIFEST | ctype::PREKEY)
+}
+
 struct Rec<'a>(&'a mut Vec<Event>);
 impl Trace for Rec<'_> {
     fn key(&mut self, name: &str, v: &[u8]) {
@@ -133,6 +148,9 @@ pub(crate) struct PendingPointer {
     pub(crate) sender_account: [u8; 32],
     pub(crate) sender_device: [u8; 16],
     pub(crate) conv: [u8; 32],
+    /// The pointer itself arrived without `orig_device`, from the session's own peer device
+    /// (`Event::Msg::from_peer`; step 6a, A1).
+    pub(crate) from_peer: bool,
 }
 
 pub struct Device {
@@ -544,34 +562,48 @@ impl Device {
     /// `send` of a content object to an account (M1b §7.2).
     ///
     /// M5a §4.1: a `SYNC` goes to the own account only, and reaches own other devices with
-    /// `conv_peer` = the own `account_id`; nothing else goes to the own account
-    /// (`WrongConversation`). A mailbox object (§5.2, §6.1) goes to the peer account's devices
+    /// `conv_peer` = the own `account_id`. The account's own `MANIFEST` and `PREKEY` objects may go
+    /// there too, to own other devices only (§2.5 step 5, §3.2 step 6, step 6a); nothing else goes
+    /// to the own account (`WrongConversation`). A mailbox object (§5.2, §6.1) goes to the peer account's devices
     /// only. Neither enters the message graph.
     ///
     /// An object that `Content::parse` refuses is refused (`Malformed`) before anything is stored
     /// or sent: stored, it would not load at the next start (z1, Stand-in, 2026-12-16).
     pub fn send_content(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         Content::parse(c)?;
-        self.send_parsed(to_account, c, now_ms, rng)
+        self.send_parsed(to_account, c, None, now_ms, rng)
+    }
+
+    /// M5a §4.4: a `SYNC` to own device `device` only (a repair round's digest, list or rebuilt
+    /// ops go to the one device in that round, not to every own device). Anything but a `SYNC` is
+    /// refused (`WrongConversation`); a device not known gets nothing.
+    pub fn send_sync_to(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if c.ctype != ctype::SYNC {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        let me = self.account;
+        self.send_parsed(&me, c, Some(*device), now_ms, rng)
     }
 
     /// Tests only: `send_content` without its `Content::parse` check, to put an object a sender
     /// refuses on the wire and test the receiver's checks.
     #[cfg(feature = "testkit")]
     pub fn send_content_unparsed(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
-        self.send_parsed(to_account, c, now_ms, rng)
+        self.send_parsed(to_account, c, None, now_ms, rng)
     }
 
-    fn send_parsed(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+    fn send_parsed(&mut self, to_account: &[u8; 32], c: &ContentObject, only: Option<[u8; 16]>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let me = self.account;
         let own_conv = *to_account == me;
-        if own_conv != (c.ctype == ctype::SYNC) {
+        if if own_conv { !own_conv_type(c.ctype) } else { c.ctype == ctype::SYNC } {
             return Err(SessionError::WrongConversation);
         }
         let control = is_control(c.ctype);
         let mut ev = Vec::new();
         let bytes = zeroize::Zeroizing::new(c.encode()?);
-        if !control {
+        // nothing in the own conversation enters the message graph
+        if !control && !own_conv {
             let id = message_id(&self.account, &self.device_id, &bytes);
             let g = self.graphs.entry(*to_account).or_default();
             let node = Node { sent_ms: c.sent_ms, parents: c.parents.clone(), sender_account: self.account, sender_device: self.device_id, content: bytes.to_vec() };
@@ -579,7 +611,7 @@ impl Device {
                 self.changed.insert(*to_account);
                 self.rows.push(RowChange::Message { conv: *to_account, id, node });
             }
-            ev.push(Event::Msg { conv: *to_account, id, content: bytes.to_vec(), direct: true });
+            ev.push(Event::Msg { conv: *to_account, id, content: bytes.to_vec(), direct: true, from_peer: true });
         }
         // recipients: the peer account's devices, then own other devices (not for a mailbox
         // object, which own devices learn by `SYNC`), by (account, device)
@@ -587,6 +619,7 @@ impl Device {
             .known
             .iter()
             .filter(|k| (&k.account == to_account || (k.account == me && !(control && !own_conv))) && k.device_id != self.device_id)
+            .filter(|k| only.is_none_or(|d| d == k.device_id))
             .map(|k| (k.account, k.device_id))
             .collect();
         recips.sort();
@@ -674,7 +707,7 @@ impl Device {
             self.changed.insert(to_account);
             self.rows.push(RowChange::Message { conv: to_account, id, node });
         }
-        ev.push(Event::Msg { conv: to_account, id, content: bytes, direct: true });
+        ev.push(Event::Msg { conv: to_account, id, content: bytes, direct: true, from_peer: true });
         let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
         ev.push(Event::Emit { envelope: env, to: Some(To { account: to_account, device: dev }) });
         ev.push(Event::Ack { tag: None, ack });
@@ -952,15 +985,16 @@ impl Device {
             Some(d) => (d, *acc), // C6: re-sent messages keep the original sender of the same account
             None => (*dev, *acc),
         };
-        // M4 §15.34: from the session's own peer device, not a re-send claiming another device
-        let direct = m.orig_device.is_none();
+        // M4 §15.34: from the session's own peer device, not a re-send claiming another device;
+        // inline content is then `direct` too, a pointer's content only `from_peer` (step 6a, A1)
+        let from_peer = m.orig_device.is_none();
         match m.body {
-            DmBody::Inline(c) => self.deliver_content(conv, sender_account, sender_device, c, direct, ev),
-            DmBody::Setup(Some(c)) => self.deliver_content(conv, sender_account, sender_device, zeroize::Zeroizing::new(c), direct, ev),
+            DmBody::Inline(c) => self.deliver_content(conv, sender_account, sender_device, c, from_peer, from_peer, ev),
+            DmBody::Setup(Some(c)) => self.deliver_content(conv, sender_account, sender_device, zeroize::Zeroizing::new(c), from_peer, from_peer, ev),
             DmBody::Pointer { ck, content_hash, content_len, count } => {
                 let k = SecretBytes::from_array(*ck.expose_secret());
                 let cid = *derive_key::<16>(&SESSION_CONTENT_ID, k.expose_secret()).expose_secret();
-                self.pointers.insert(cid, PendingPointer { ck: k, content_hash, content_len, count, sender_account, sender_device, conv });
+                self.pointers.insert(cid, PendingPointer { ck: k, content_hash, content_len, count, sender_account, sender_device, conv, from_peer });
                 self.try_content(cid, ev);
             }
             DmBody::Ack | DmBody::Setup(None) | DmBody::Ephemeral(_) => {}
@@ -992,12 +1026,13 @@ impl Device {
         if hash(&obj) != p.content_hash {
             return;
         }
-        // pointer content is never `direct` (a link binding is small and always inline)
-        self.deliver_content(p.conv, p.sender_account, p.sender_device, zeroize::Zeroizing::new(obj), false, ev);
+        // pointer content is never `direct` (a link binding is small and always inline), but it
+        // is `from_peer` when the pointer was (step 6a, A1)
+        self.deliver_content(p.conv, p.sender_account, p.sender_device, zeroize::Zeroizing::new(obj), false, p.from_peer, ev);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: zeroize::Zeroizing<Vec<u8>>, direct: bool, ev: &mut Vec<Event>) {
+    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: zeroize::Zeroizing<Vec<u8>>, direct: bool, from_peer: bool, ev: &mut Vec<Event>) {
         let Ok(mut obj) = ContentObject::decode(&c) else { return };
         // ephemeral types never enter the graph (M3 §6.2)
         if obj.ctype == ctype::TYPING {
@@ -1015,7 +1050,12 @@ impl Device {
             return;
         }
         if own_conv {
-            // nothing but a `SYNC` lives in the own conversation
+            // nothing but a `SYNC` lives in the own conversation; the account's own manifest and
+            // prekey records pass through it to the node from the session's own peer device (an
+            // own device, step 6a), and never enter the graph
+            if own_sender && from_peer && own_conv_type(obj.ctype) && Content::parse(&obj).is_ok() {
+                ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, sent_ms: obj.sent_ms, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
+            }
             return;
         }
         let c = c.to_vec();
@@ -1025,7 +1065,7 @@ impl Device {
         if g.add(id, node.clone()) {
             self.rows.push(RowChange::Message { conv, id, node });
             self.changed.insert(conv);
-            ev.push(Event::Msg { conv, id, content: c, direct });
+            ev.push(Event::Msg { conv, id, content: c, direct, from_peer });
         }
     }
 }

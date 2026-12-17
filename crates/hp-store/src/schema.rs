@@ -175,13 +175,43 @@ mod tests {
         c.execute("INSERT INTO device_self (id, device_id, dsk_seed_sealed, dik_seed_sealed, created_ms) VALUES (1, ?1, x'01', x'02', 3)", [&[5u8; 16][..]])
             .unwrap();
         c.execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'b', 'b', 4)", [&[6u8; 32][..]]).unwrap();
+        c.execute(
+            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, 3, 1, 1, x'01', 4)",
+            [&[6u8; 32][..]],
+        )
+        .unwrap();
+        c.execute("INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms) VALUES (1, ?1, zeroblob(2016), x'03', 'a', 5)", [&[7u8; 32][..]])
+            .unwrap();
         assert_eq!(migrate(&mut c, Db::Main).unwrap(), 8);
+        // step 6a: a set stored before ranks with manifest version 0 and no sending device
+        let (mv, from): (i64, Option<Vec<u8>>) = c.query_row("SELECT manifest_version, from_device FROM address_key_set", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((mv, from), (0, None));
+        let kept: (Vec<u8>, i64, i64, Vec<u8>, i64) =
+            c.query_row("SELECT account_id, aks_version, effective_epoch, keys_sealed, received_ms FROM address_key_set", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
+        assert_eq!(kept, (vec![6u8; 32], 3, 1, vec![1u8], 4), "the rebuilt table keeps its rows");
+        assert!(c
+            .execute("UPDATE address_key_set SET from_device = zeroblob(15)", [])
+            .is_err());
+        c.execute("UPDATE address_key_set SET from_device = zeroblob(16)", []).unwrap();
+        // A2: a contact's sets are keyed by (account, version, sending device); a row without a
+        // sender by (account, version)
+        let set = |v: i64, from: &str| c.execute(&format!("INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms, from_device) VALUES (zeroblob(32), {v}, 1, 1, x'01', 4, {from})"), []);
+        set(9, "NULL").unwrap();
+        assert!(set(9, "NULL").is_err(), "a row without a sender, keyed by version");
+        set(9, "zeroblob(16)").unwrap();
+        set(9, "x'01010101010101010101010101010101'").unwrap();
+        assert!(set(9, "zeroblob(16)").is_err(), "the same version from the same device");
+        set(10, "zeroblob(16)").unwrap();
+        c.execute("DELETE FROM address_key_set WHERE account_id = zeroblob(32)", []).unwrap();
         assert_eq!(version(&c).unwrap(), 8);
         let (dev, label): (Vec<u8>, Option<String>) = c.query_row("SELECT device_id, label FROM device_self", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((dev, label), (vec![5u8; 16], None));
         let (name, sealed): (String, Option<Vec<u8>>) =
             c.query_row("SELECT display_name, reintro_secret_sealed FROM contact", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((name.as_str(), sealed), ("b", None));
+        // §4.4: an account made before migration 8 has no sync_hash_key yet
+        let (acc, hk): (Vec<u8>, Option<Vec<u8>>) = c.query_row("SELECT account_id, sync_hash_key_sealed FROM account", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((acc, hk), (vec![7u8; 32], None));
         let ok = |sql: &str| c.execute(sql, []).map(|_| ()).map_err(|e| format!("{sql}: {e}"));
         // the CHECKs of the new tables
         ok("INSERT INTO own_device (device_id, label) VALUES (zeroblob(16), 'phone')").unwrap();
@@ -191,8 +221,56 @@ mod tests {
         ok("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, x'aa', 1, zeroblob(16))").unwrap();
         assert!(ok("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, x'aa', 2, zeroblob(16))").is_err());
         assert!(ok("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, x'bb', 1, zeroblob(8))").is_err());
+        // §4.4: an Unblock row keeps the id of the Block it names (24 B), kind 6 only and always
+        ok("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, x'aa', 3, zeroblob(16), zeroblob(24))").unwrap();
+        let undoes: Vec<u8> = c.query_row("SELECT undoes FROM sync_lww WHERE kind = 6", [], |r| r.get(0)).unwrap();
+        assert_eq!(undoes, vec![0u8; 24]);
+        for bad in [
+            "INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (6, x'bb', 1, zeroblob(16))",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, x'cc', 1, zeroblob(16), zeroblob(23))",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, x'dd', 1, zeroblob(16), zeroblob(25))",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (5, x'ee', 1, zeroblob(16), zeroblob(24))",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (1, x'ff', 1, zeroblob(16), zeroblob(24))",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        // §4.4: an op still to leave for an own device, one row per (device, kind, key), no op
+        // bytes; kinds 21 and 22 are never stored
+        ok("INSERT INTO sync_pending (to_device, kind, key) VALUES (zeroblob(16), 20, x'aa')").unwrap();
+        ok("INSERT INTO sync_pending (to_device, kind, key) VALUES (zeroblob(16), 1, x'aa')").unwrap();
+        assert!(ok("INSERT INTO sync_pending (to_device, kind, key) VALUES (zeroblob(16), 1, x'aa')").is_err());
+        for bad in [
+            "INSERT INTO sync_pending (to_device, kind, key) VALUES (zeroblob(15), 2, x'aa')",
+            "INSERT INTO sync_pending (to_device, kind, key) VALUES (zeroblob(16), 0, x'aa')",
+            "INSERT INTO sync_pending (to_device, kind, key) VALUES (zeroblob(16), 21, x'aa')",
+            "INSERT INTO sync_pending (to_device, kind, key) VALUES (zeroblob(16), 22, x'aa')",
+            "INSERT INTO sync_pending (to_device, kind, key) VALUES (zeroblob(16), 2, x'')",
+            "INSERT INTO sync_pending (to_device, kind, key) VALUES (zeroblob(16), 2, NULL)",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        // §4.4: a shrunk deletion (ContactRemoved or InviteRevoked) kept for good; two keys that
+        // share a key_hash keep two rows
+        ok("INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (4, x'0102030405060708', 9, zeroblob(16))").unwrap();
+        ok("INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (4, x'0102030405060708', 10, zeroblob(16))").unwrap();
+        ok("INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (11, x'0102030405060708', 9, zeroblob(16))").unwrap();
+        assert!(ok("INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (4, x'0102030405060708', 9, zeroblob(16))").is_err());
+        for bad in [
+            "INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (1, x'0102030405060708', 1, zeroblob(16))",
+            "INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (7, x'0102030405060708', 1, zeroblob(16))",
+            "INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (4, x'01020304050607', 1, zeroblob(16))",
+            "INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (4, zeroblob(32), 1, zeroblob(16))",
+            "INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (4, x'0102030405060708', 0, zeroblob(16))",
+            "INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (4, x'0102030405060708', -1, zeroblob(16))",
+            "INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (4, x'0102030405060708', 1, zeroblob(15))",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        let n: i64 = c.query_row("SELECT count(*) FROM sync_gone WHERE key_hash = x'0102030405060708'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
         ok("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (4, zeroblob(32), x'01', 1, 0)").unwrap();
         assert!(ok("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (5, zeroblob(32), x'01', 1, 0)").is_err());
+        assert!(ok("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (3, zeroblob(32), x'01', 3, 0)").is_err(), "no released row");
         ok("INSERT INTO mailbox_duty (owner, key_sealed, slot, accepted_ms, last_owner_seen_ms, state) VALUES (zeroblob(32), x'01', 0, 0, 0, 1)").unwrap();
         ok("INSERT INTO contact_presence (account_id, hours, meets, unmetered, ring_hour) VALUES (zeroblob(32), zeroblob(42), zeroblob(14), zeroblob(42), 0)").unwrap();
         assert!(ok("INSERT INTO contact_presence (account_id, hours, meets, unmetered, ring_hour) VALUES (zeroblob(32), zeroblob(41), zeroblob(14), zeroblob(42), 0)").is_err());
@@ -205,7 +283,7 @@ mod tests {
             assert_eq!(n, 1, "{t}");
         }
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }

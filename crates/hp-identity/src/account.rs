@@ -5,10 +5,10 @@ use std::path::Path;
 
 use hp_crypto::{hash, mnemonic_from_seed, seed_from_mnemonic, AikPublicKey, Mnemonic, SecretBytes, XwhSecretKey};
 use hp_platform::{KeyVault, UserAuth};
-use hp_store::sql::{params, OptionalExtension, Transaction};
+use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{open_value, seal_value, ColumnSealer, Store};
 use hp_wire::consts::{
-    AKS_HELD_MAX, DEVICE_ID_LEN, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
+    AKS_HELD_KEYS_MAX, DEVICE_ID_LEN, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
     REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
@@ -97,7 +97,7 @@ impl Account {
         let account = Account { account_id: keys.account_id, aik_pub: keys.aik_pub.clone(), device, display_name: name.clone() };
         let manifest = build_manifest(&keys.aik, vec![account.device_entry(secs(now_ms))], vec![], 0, secs(now_ms), rng)?;
         let (spk_record, spk_seed) = create_spk(&account.device.dsk, account.device.device_id, 1, secs(now_ms), rng)?;
-        let aks1 = aks::generate(1, aks::tag_epoch(now_ms), true, 0, rng);
+        let aks1 = aks::generate(1, Manifest::decode(&manifest)?.version, aks::tag_epoch(now_ms), true, 0, rng);
         let auk = copy32(pending.auk());
         let root_sealed = seal_value(&auk, rng, "account", "root_seed_sealed", &account.account_id, root.expose_secret())?;
         let store = pending.store();
@@ -108,16 +108,18 @@ impl Account {
             seals.push(s.seal(rng, "device_self", "dik_seed_sealed", &account.device.device_id, account.device.dik.expose_seed())?);
             seals.push(s.seal(rng, "own_spk", "seed_sealed", &1u32.to_be_bytes(), spk_seed.expose_secret())?);
             // An own row seals the own set with its `beacon_seed` (M5a §7.4); a contact's row holds
-            // the 310-byte set.
+            // the 318-byte set.
             let mut a = aks1.encode()?;
             seals.push(s.seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, 1), &a)?);
             a.zeroize();
+            // M5a §4.4: the key of the sync key hashes, made where root_seed is at hand
+            seals.push(crate::syncstore::seal_hash_key(s, rng, &account.account_id, &root)?);
         }
         let mhash = hash(&manifest);
         txn(store, |tx, _| {
             tx.execute(
-                "INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-                params![&account.account_id[..], &account.aik_pub.as_bytes()[..], root_sealed, name, now_ms as i64],
+                "INSERT INTO account (id, account_id, aik_pub, root_seed_sealed, display_name, created_ms, sync_hash_key_sealed) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+                params![&account.account_id[..], &account.aik_pub.as_bytes()[..], root_sealed, name, now_ms as i64, seals[4]],
             )?;
             tx.execute(
                 "INSERT INTO device_self (id, device_id, dsk_seed_sealed, dik_seed_sealed, created_ms) VALUES (1, ?1, ?2, ?3, ?4)",
@@ -129,8 +131,8 @@ impl Account {
             )?;
             tx.execute("INSERT INTO own_spk (spk_id, created_s, record, seed_sealed) VALUES (1, ?1, ?2, ?3)", params![secs(now_ms) as i64, &spk_record[..], seals[2]])?;
             tx.execute(
-                "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, 1, ?2, 1, ?3, ?4)",
-                params![&account.account_id[..], aks1.set.effective_epoch as i64, seals[3], now_ms as i64],
+                "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, 1, ?2, ?3, 1, ?4, ?5)",
+                params![&account.account_id[..], aks1.set.manifest_version as i64, aks1.set.effective_epoch as i64, seals[3], now_ms as i64],
             )?;
             tx.execute("INSERT INTO rotation_state (id) VALUES (1)", [])?;
             Ok(())
@@ -180,8 +182,18 @@ impl Account {
 }
 
 pub(crate) fn aks_row_key(account_id: &[u8; 32], version: u64) -> Vec<u8> {
+    aks_row_key_from(account_id, version, None)
+}
+
+/// The row key of an `address_key_set` row: `account_id ‖ u64_be(aks_version)`, then the sending
+/// device of a contact's set stored with one (step 6a, A2: such sets are keyed by sending device
+/// too, so two rows can share a version and each must open only in its own row).
+pub(crate) fn aks_row_key_from(account_id: &[u8; 32], version: u64, from: Option<&[u8; DEVICE_ID_LEN]>) -> Vec<u8> {
     let mut k = account_id.to_vec();
     k.extend_from_slice(&version.to_be_bytes());
+    if let Some(d) = from {
+        k.extend_from_slice(d);
+    }
     k
 }
 
@@ -205,6 +217,9 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     // an own device's label and last sight go with it (M5a §3.2), and only the own account's: a
     // contact knows our device ids from our manifest and could list and drop one of them
     tx.execute("DELETE FROM own_device WHERE device_id = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
+    // so do the sync ops still waiting for it (M5a §4.4; Stand-in's review of 6b, point 4), also
+    // only the own account's
+    tx.execute("DELETE FROM sync_pending WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     Ok(())
 }
 
@@ -217,7 +232,7 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
     match &d {
         ManifestDecision::Store { removed } => {
             let h = hash(bytes);
-            txn(store, |tx, _| {
+            txn(store, |tx, sealer| {
                 tx.execute(
                     "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
                      ON CONFLICT (account_id) DO UPDATE SET version = excluded.version, bytes = excluded.bytes, hash = excluded.hash, received_ms = excluded.received_ms",
@@ -225,6 +240,17 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
                 )?;
                 for dev in removed {
                     delete_device_state(tx, &m.account_id, dev)?;
+                }
+                // a contact's sets that waited on a newer manifest than the one held until now go
+                // when this manifest does not list their sender, also those its version reaches:
+                // the version only makes a set usable once its sender is still listed (step 6a);
+                // the rest of the waiting sets that it reaches become usable
+                let own: Option<Vec<u8>> = tx.query_row("SELECT account_id FROM account WHERE id = 1", [], |r| r.get(0)).optional()?;
+                if own.as_deref() != Some(&m.account_id[..]) {
+                    if let Some((old, _)) = &stored {
+                        drop_unlisted_waiting(tx, &m.account_id, old.version, &m.devices)?;
+                    }
+                    prune_contact_sets(tx, sealer, &m.account_id)?;
                 }
                 Ok(())
             })?;
@@ -269,13 +295,37 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
                     "UPDATE own_spk SET superseded_ms = ?1, delete_after_ms = ?2 WHERE spk_id = ?3",
                     params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, id],
                 )?;
-                tx.execute(
-                    "UPDATE own_spk SET superseded_ms = coalesce(superseded_ms, ?1), delete_after_ms = ?2 \
-                     WHERE spk_id = (SELECT spk_id FROM own_spk WHERE created_s <= ?3 ORDER BY created_s DESC, spk_id DESC LIMIT 1)",
-                    params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, latest_not_ahead_s(now_ms)],
-                )?;
+                let used: Option<u32> = tx
+                    .query_row("SELECT spk_id FROM own_spk WHERE created_s <= ?1 ORDER BY created_s DESC, spk_id DESC LIMIT 1", [latest_not_ahead_s(now_ms)], |r| r.get(0))
+                    .optional()?;
+                if let Some(used) = used {
+                    tx.execute(
+                        "UPDATE own_spk SET superseded_ms = coalesce(superseded_ms, ?1), delete_after_ms = ?2 WHERE spk_id = ?3",
+                        params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, used],
+                    )?;
+                    // Stand-in's review of 6a, point 1: an older prekey that peers still use (the
+                    // clock ran slow) opens setups for its full grace from now, so the rows of
+                    // the setups that may name it last as long, plus the skew. A row does not
+                    // say which prekey its setup named, so every row with a deadline is kept so
+                    // long; none is kept shorter.
+                    if used != id {
+                        tx.execute(
+                            "UPDATE seen_setup SET until_ms = max(until_ms, ?1) WHERE until_ms > 0",
+                            [(now_ms + ms_of(SPK_GRACE) + hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64) as i64],
+                        )?;
+                    }
+                }
                 tx.execute("INSERT INTO own_spk (spk_id, created_s, record, seed_sealed) VALUES (?1, ?2, ?3, ?4)", params![new_id, secs(now_ms) as i64, &rec[..], sealed])?;
                 mark_unsent(tx, "spk_id", i64::from(new_id))?;
+                // M1b C3: a setup accepted until now named the prekey just superseded or the one
+                // before it (the session layer opens no other), so its `seen_setup` row may go
+                // once this prekey is deleted, plus the skew. A row written later (`until_ms` 0)
+                // may name the new prekey and waits for the next rotation. Every error here
+                // keeps a row longer, never shorter.
+                tx.execute(
+                    "UPDATE seen_setup SET until_ms = ?1 WHERE until_ms = 0",
+                    [(now_ms + ms_of(SPK_GRACE) + hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64) as i64],
+                )?;
                 Ok(())
             })?;
             out = Some(rec.to_vec());
@@ -283,6 +333,7 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
     }
     let n = txn(store, |tx, _| {
         clamp_deadlines(tx, "own_spk", now_ms, ms_of(SPK_GRACE))?;
+        tx.execute("DELETE FROM seen_setup WHERE until_ms > 0 AND until_ms <= ?1", [now_ms as i64])?;
         Ok(tx.execute("DELETE FROM own_spk WHERE delete_after_ms IS NOT NULL AND delete_after_ms <= ?1", [now_ms as i64])?)
     })?;
     if n > 0 {
@@ -348,6 +399,30 @@ pub fn clear_unsent(tx: &Transaction<'_>, spk_id: Option<u32>, aks_version: Opti
     }
     if let Some(v) = aks_version.and_then(|v| i64::try_from(v).ok()) {
         tx.execute("UPDATE rotation_unsent SET aks_version = NULL WHERE id = 1 AND aks_version = ?1", [v])?;
+    }
+    Ok(())
+}
+
+/// The own manifest that a link, a revocation or a restore stored and marked as not yet published
+/// (`manifest_publish_pending`, M5a §2.6, §3.2), with its version, if it is still the current one.
+/// A mark naming another version (a newer manifest replaced it, which is published by its own
+/// mark) is never sent; it is cleared here.
+pub fn unpublished_manifest(store: &mut Store, account: &Account) -> Result<Option<(u64, Vec<u8>)>> {
+    let mark: Option<i64> = store.conn().query_row("SELECT version FROM manifest_publish_pending WHERE id = 1", [], |r| r.get(0)).optional()?;
+    let Some(mark) = mark else { return Ok(None) };
+    let (cur, bytes) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
+    if i64::try_from(cur.version).ok() == Some(mark) {
+        return Ok(Some((cur.version, bytes)));
+    }
+    txn(store, |tx, _| Ok(tx.execute("DELETE FROM manifest_publish_pending WHERE id = 1 AND version = ?1", [mark])?))?;
+    Ok(None)
+}
+
+/// Clears the `manifest_publish_pending` mark of exactly the manifest `version` that was sent, in
+/// the transaction that writes its outbox rows. A mark that a newer manifest set meanwhile stays.
+pub fn clear_published(tx: &Transaction<'_>, version: Option<u64>) -> core::result::Result<(), hp_store::sql::Error> {
+    if let Some(v) = version.and_then(|v| i64::try_from(v).ok()) {
+        tx.execute("DELETE FROM manifest_publish_pending WHERE id = 1 AND version = ?1", [v])?;
     }
     Ok(())
 }
@@ -1085,44 +1160,255 @@ pub fn contact_state(store: &Store, account_id: &[u8; 32]) -> Result<Option<bool
 
 // ------------------------------------------------------------- contacts, address key sets, blocking
 
+/// How a contact's address key set was taken (step 6a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AksOutcome {
+    /// Stored and usable: it names a manifest no newer than the one held for the contact.
+    Stored,
+    /// Stored, waiting for the manifest it names; used once that manifest arrives, deleted if a
+    /// manifest arrives that no longer lists the device that sent it.
+    Waiting,
+    /// Not stored: its version repeats one stored from the same sending device, or it ranks below
+    /// the sets kept.
+    Ignored,
+    /// Not stored: it names a newer manifest, and its sending device is not known.
+    Dropped,
+}
+
+/// Which stored sets count for an account: those that name a manifest no newer than the one held
+/// for it, or all of them while none is held (step 6a). The SQL condition on `a`, an
+/// `address_key_set` row.
+const USABLE: &str = "a.manifest_version <= coalesce((SELECT m.version FROM manifest m WHERE m.account_id = a.account_id), 9223372036854775807)";
+
 /// Adds a final contact with its address key set (M1 harness and tests; in the product this follows
-/// the manifest exchange of §6.9 inside the session).
+/// the manifest exchange of §6.9 inside the session). No sending device is known, so a set that
+/// names a newer manifest than the one held is dropped ([`accept_contact_aks`]).
 pub fn add_contact(store: &mut Store, account_id: &[u8; 32], name: &str, set: &AddressKeySet, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+    accept_contact_aks(store, account_id, name, set, None, now_ms, rng).map(|_| ())
+}
+
+/// Takes a contact's address key set, sent by its device `from_device` (`None` when not known:
+/// only content that came from the session's own peer device, inline or by a pointer, names it),
+/// and adds the contact if it is new (step 6a; the gap in Cloud helper's 7778160678 on orch's
+/// ruling 1; Stand-in's A1 and A2 in 7778249499).
+///
+/// - Sets rank by `(manifest_version, aks_version)`. The set is not signed, so its
+///   `manifest_version` is its sender's claim: a set that names a newer manifest than the one
+///   held waits, kept with its sender, and only while a known device sent it. When a manifest
+///   arrives, waiting sets whose sender it does not list are deleted ([`accept_manifest`]), so a
+///   revoked device's set never becomes usable later. Any current device may deliver the
+///   account's set, not only the one that made it.
+/// - Sets are stored per `(sending device, aks_version)`: a set that repeats a version stored
+///   from the same sending device is ignored, never written over it, but one from another device
+///   is kept beside it, so a guess sent ahead by a device that is later dropped cannot hide the
+///   real set with the same pair (A2).
+/// - At most one waiting set per sending device (the higher pair), so no device can push out
+///   another's; the two highest usable pairs are kept (§8.3), one set for each.
+/// - Versions above `i64::MAX` are refused: the store could not rank them.
+pub fn accept_contact_aks(store: &mut Store, account_id: &[u8; 32], name: &str, set: &AddressKeySet, from_device: Option<[u8; DEVICE_ID_LEN]>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<AksOutcome> {
+    let (Ok(v), Ok(mv)) = (i64::try_from(set.aks_version), i64::try_from(set.manifest_version)) else {
+        return Err(IdentityError::InvalidInput("address key set version past the store's range"));
+    };
+    let held: Option<i64> = store.conn().query_row("SELECT version FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
+    let waits = held.is_some_and(|h| mv > h);
+    if waits && from_device.is_none() {
+        return Ok(AksOutcome::Dropped);
+    }
+    let from = from_device.as_ref().map(|d| &d[..]);
+    let repeated: Option<i64> = store
+        .conn()
+        .query_row("SELECT 1 FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2 AND from_device IS ?3", params![&account_id[..], v, from], |r| r.get(0))
+        .optional()?;
+    if repeated.is_some() {
+        return Ok(AksOutcome::Ignored);
+    }
     let n = normalize_name(name.as_bytes());
     let mut enc = set.encode()?;
-    let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(account_id, set.aks_version), &enc)?;
+    let sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key_from(account_id, set.aks_version, from_device.as_ref()), &enc)?;
     enc.zeroize();
-    txn(store, |tx, _| {
+    let kept = txn(store, |tx, sealer| {
         tx.execute(
             "INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (account_id) DO NOTHING",
             params![&account_id[..], n, skeleton(&n), now_ms as i64],
         )?;
         tx.execute(
-            "INSERT OR REPLACE INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![&account_id[..], set.aks_version as i64, set.effective_epoch as i64, i64::from(set.intro_key.is_some()), sealed, now_ms as i64],
+            "INSERT INTO address_key_set (account_id, aks_version, manifest_version, from_device, effective_epoch, intro_permitted, keys_sealed, received_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![&account_id[..], v, mv, from, set.effective_epoch as i64, i64::from(set.intro_key.is_some()), sealed, now_ms as i64],
         )?;
-        // keep the newest two versions of a contact's set (§8.3), by rank: versions can jump
-        // (`aks::next_version`), so `max - 1` would delete the previous set at once
-        tx.execute(
-            "DELETE FROM address_key_set WHERE account_id = ?1 AND aks_version NOT IN \
-             (SELECT aks_version FROM address_key_set WHERE account_id = ?1 ORDER BY aks_version DESC LIMIT 2)",
-            [&account_id[..]],
-        )?;
-        Ok(())
+        prune_contact_sets(tx, sealer, account_id)?;
+        let kept: Option<i64> =
+            tx.query_row("SELECT 1 FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2 AND from_device IS ?3", params![&account_id[..], v, from], |r| r.get(0)).optional()?;
+        Ok(kept.is_some())
     })?;
+    Ok(match (kept, waits) {
+        (false, _) => AksOutcome::Ignored,
+        (true, true) => AksOutcome::Waiting,
+        (true, false) => AksOutcome::Stored,
+    })
+}
+
+/// Deletes `account_id`'s sets that waited on a manifest newer than `held` (the version held until
+/// now) and whose sending device `devices` (the new manifest's) does not list (step 6a). A waiting
+/// row always has a sender; one without is deleted too.
+fn drop_unlisted_waiting(tx: &Transaction<'_>, account_id: &[u8; 32], held: u64, devices: &[DeviceEntry]) -> Result<()> {
+    let Ok(held) = i64::try_from(held) else { return Ok(()) };
+    let rows: Vec<(i64, Option<Vec<u8>>)> = {
+        let mut st = tx.prepare("SELECT rowid, from_device FROM address_key_set WHERE account_id = ?1 AND manifest_version > ?2")?;
+        let it = st.query_map(params![&account_id[..], held], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    for (row, from) in rows {
+        let listed = from.is_some_and(|d| devices.iter().any(|x| x.device_id[..] == d[..]));
+        if !listed {
+            tx.execute("DELETE FROM address_key_set WHERE rowid = ?1", [row])?;
+        }
+    }
     Ok(())
 }
 
-/// The sealed row of address key set `version` of `account_id`.
+/// Keeps a contact's two highest usable pairs, one set for each ([`usable_rows`]), and, per
+/// sending device still in the held manifest, its highest waiting set; deletes the rest (step 6a,
+/// [`accept_contact_aks`]).
+fn prune_contact_sets(tx: &Transaction<'_>, sealer: &ColumnSealer, account_id: &[u8; 32]) -> Result<()> {
+    let manifest: Option<Vec<u8>> = tx.query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
+    let (held, devices): (Option<u64>, Vec<[u8; DEVICE_ID_LEN]>) = match manifest {
+        Some(b) => {
+            let m = Manifest::decode(&b)?;
+            (Some(m.version), m.devices.iter().map(|d| d.device_id).collect())
+        }
+        None => (None, Vec::new()),
+    };
+    let keep_usable = usable_rows(tx, sealer, account_id, 2)?;
+    let rows: Vec<(i64, i64, Option<Vec<u8>>)> = {
+        let mut st = tx.prepare("SELECT rowid, manifest_version, from_device FROM address_key_set WHERE account_id = ?1 ORDER BY manifest_version DESC, aks_version DESC, rowid")?;
+        let it = st.query_map([&account_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut waiting_from: Vec<Vec<u8>> = Vec::new();
+    for (row, mv, from) in rows {
+        let waits = held.is_some_and(|h| mv as u64 > h);
+        let keep = if !waits {
+            keep_usable.iter().any(|u| u.rowid == row)
+        } else {
+            match from {
+                Some(d) if devices.iter().any(|x| x[..] == d[..]) && !waiting_from.contains(&d) => {
+                    waiting_from.push(d);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !keep {
+            tx.execute("DELETE FROM address_key_set WHERE rowid = ?1", [row])?;
+        }
+    }
+    Ok(())
+}
+
+/// One stored set: its row, version, `(manifest_version, aks_version)` pair and sending device.
+struct AksRow {
+    rowid: i64,
+    pair: (u64, u64),
+    from: Option<[u8; DEVICE_ID_LEN]>,
+}
+
+impl AksRow {
+    fn version(&self) -> u64 {
+        self.pair.1
+    }
+}
+
+/// `account_id`'s `n` highest usable pairs, highest first, one row for each (step 6a). Sets of a
+/// contact are keyed by sending device too (A2), so two rows can share a pair; then the set with
+/// the lower BLAKE3 of its 318 B encoding stands for it, as on own devices (orch's tie rule,
+/// `sync::aks_tie_wins`), and of two equal sets the one stored first.
+fn usable_rows(conn: &Connection, sealer: &ColumnSealer, account_id: &[u8; 32], n: usize) -> Result<Vec<AksRow>> {
+    let rows: Vec<(i64, i64, i64, Option<Vec<u8>>)> = {
+        let mut st = conn.prepare(&format!(
+            "SELECT a.rowid, a.manifest_version, a.aks_version, a.from_device FROM address_key_set a WHERE a.account_id = ?1 AND {USABLE} ORDER BY a.manifest_version DESC, a.aks_version DESC, a.rowid"
+        ))?;
+        let it = st.query_map([&account_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut out: Vec<AksRow> = Vec::new();
+    // the set of the last row in `out`, opened only once its pair is held twice
+    let mut best: Option<AddressKeySet> = None;
+    for (rowid, mv, v, from) in rows {
+        let pair = (mv as u64, v as u64);
+        let from = match from {
+            Some(d) => Some(arr(&d, "address_key_set.from_device")?),
+            None => None,
+        };
+        let row = AksRow { rowid, pair, from };
+        if let Some(last) = out.last_mut()
+            && last.pair == pair
+        {
+            let held = match best.take() {
+                Some(b) => b,
+                None => open_aks_row(conn, sealer, account_id, last)?,
+            };
+            let set = open_aks_row(conn, sealer, account_id, &row)?;
+            if crate::sync::aks_tie_wins(&held, &set)? {
+                *last = row;
+                best = Some(set);
+            } else {
+                best = Some(held);
+            }
+            continue;
+        }
+        if out.len() == n {
+            break;
+        }
+        best = None;
+        out.push(row);
+    }
+    Ok(out)
+}
+
+/// The public set of one `address_key_set` row (an own row gives its public part).
+fn open_aks_row(conn: &Connection, sealer: &ColumnSealer, account_id: &[u8; 32], row: &AksRow) -> Result<AddressKeySet> {
+    let s: Vec<u8> = conn.query_row("SELECT keys_sealed FROM address_key_set WHERE rowid = ?1", [row.rowid], |r| r.get(0))?;
+    let v = sealer.open("address_key_set", "keys_sealed", &aks_row_key_from(account_id, row.version(), row.from.as_ref()), &s)?;
+    if v.expose_secret().len() == OWN_ADDRESS_KEY_SET_LEN {
+        return Ok(OwnAddressKeySet::decode(v.expose_secret())?.set);
+    }
+    let set = AddressKeySet::decode(v.expose_secret())?;
+    if (set.manifest_version, set.aks_version) != row.pair {
+        return Err(IdentityError::Corrupt("address key set: versions"));
+    }
+    Ok(set)
+}
+
+/// The version of `account_id`'s current address key set: the highest `(manifest_version,
+/// aks_version)` pair among its usable sets (step 6a: a contact's set that waits for its manifest
+/// is not used yet). `None` if it has none.
+pub fn current_aks_version(store: &Store, account_id: &[u8; 32]) -> Result<Option<u64>> {
+    Ok(usable_rows(store.conn(), store.sealer(), account_id, 1)?.first().map(AksRow::version))
+}
+
+/// `account_id`'s sets of its `n` highest usable pairs, highest first, one for each (step 6a).
+pub fn usable_aks(store: &Store, account_id: &[u8; 32], n: usize) -> Result<Vec<AddressKeySet>> {
+    usable_rows(store.conn(), store.sealer(), account_id, n)?.iter().map(|r| open_aks_row(store.conn(), store.sealer(), account_id, r)).collect()
+}
+
+/// `account_id`'s current address key set (the highest usable pair), public part.
+pub fn current_aks(store: &Store, account_id: &[u8; 32]) -> Result<Option<AddressKeySet>> {
+    Ok(usable_aks(store, account_id, 1)?.pop())
+}
+
+/// The sealed row of address key set `version` of `account_id` stored without a sending device.
 fn aks_sealed(store: &Store, account_id: &[u8; 32], version: u64) -> Result<Option<Vec<u8>>> {
     Ok(store
         .conn()
-        .query_row("SELECT keys_sealed FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2", params![&account_id[..], version as i64], |r| r.get(0))
+        .query_row("SELECT keys_sealed FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2 AND from_device IS NULL", params![&account_id[..], version as i64], |r| r.get(0))
         .optional()?)
 }
 
-/// Address key set `version` of `account_id`. An own row (M5a §7.4: the set with its
-/// `beacon_seed`) gives only the public set.
+/// Address key set `version` of `account_id`, as stored without a sending device: an own set
+/// (M5a §7.4: the set with its `beacon_seed`; only the public set is given), or a contact's set
+/// from a link, a backup or [`add_contact`]. A contact's set stored with its sending device is
+/// read through [`current_aks`] and [`usable_aks`].
 pub fn load_aks(store: &Store, account_id: &[u8; 32], version: u64) -> Result<Option<AddressKeySet>> {
     let Some(s) = aks_sealed(store, account_id, version)? else { return Ok(None) };
     let v = store.sealer().open("address_key_set", "keys_sealed", &aks_row_key(account_id, version), &s)?;
@@ -1139,8 +1425,8 @@ pub fn own_aks(store: &Store, account: &Account) -> Result<AddressKeySet> {
 
 /// The current own address key set with its `beacon_seed` (M5a §7.4).
 pub fn own_aks_full(store: &Store, account: &Account) -> Result<OwnAddressKeySet> {
-    let v: i64 = store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = ?1", [&account.account_id[..]], |r| r.get(0))?;
-    load_own_aks(store, &account.account_id, v as u64)?.ok_or(IdentityError::Corrupt("own address key set"))
+    let v = current_aks_version(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own address key set"))?;
+    load_own_aks(store, &account.account_id, v)?.ok_or(IdentityError::Corrupt("own address key set"))
 }
 
 /// An own address key set version with its `beacon_seed`, `None` if that version is gone.
@@ -1157,22 +1443,23 @@ pub fn load_own_aks(store: &Store, account_id: &[u8; 32], version: u64) -> Resul
     Ok(Some(own))
 }
 
-/// Intro keys of every final contact that permits mutual-contact proofs (newest two versions).
+/// Intro keys of every final contact that permits mutual-contact proofs (its two highest usable
+/// pairs, [`usable_aks`]).
 fn contact_intro_keys(store: &Store, _now_ms: u64) -> Result<Vec<([u8; 32], SecretBytes<32>)>> {
-    let rows: Vec<(Vec<u8>, i64)> = {
-        let mut st = store.conn().prepare(
-            "SELECT a.account_id, a.aks_version FROM address_key_set a JOIN contact c ON c.account_id = a.account_id WHERE c.provisional = 0 AND a.intro_permitted = 1",
-        )?;
-        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let ids: Vec<Vec<u8>> = {
+        let mut st = store.conn().prepare(&format!(
+            "SELECT DISTINCT a.account_id FROM address_key_set a JOIN contact c ON c.account_id = a.account_id WHERE c.provisional = 0 AND a.intro_permitted = 1 AND {USABLE} ORDER BY a.account_id"
+        ))?;
+        let it = st.query_map([], |r| r.get(0))?;
         it.collect::<core::result::Result<_, _>>()?
     };
     let mut out = Vec::new();
-    for (id, v) in rows {
+    for id in ids {
         let id: [u8; 32] = arr(&id, "account_id")?;
-        if let Some(set) = load_aks(store, &id, v as u64)?
-            && let Some(k) = &set.intro_key
-        {
-            out.push((id, SecretBytes::from_array(*k.expose_secret())));
+        for set in usable_aks(store, &id, 2)? {
+            if let Some(k) = &set.intro_key {
+                out.push((id, SecretBytes::from_array(*k.expose_secret())));
+            }
         }
     }
     Ok(out)
@@ -1185,24 +1472,32 @@ pub fn eligible_intro_keys(store: &Store) -> Result<Vec<SecretBytes<32>>> {
 
 /// Blocks an account (M1a §8.5).
 pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
-    txn(store, |tx, _| {
-        tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
-        tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM prekey WHERE account_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM request WHERE requester_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
-        // a blocked account is no mailbox: its slot is freed and it is never asked again (§5.2)
-        tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
-        tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
-        Ok(())
-    })?;
+    txn(store, |tx, _| block_rows(tx, account_id, source, now_ms))?;
     store.note_key_deletion();
     Ok(())
 }
 
+/// [`block`]'s rows, in the caller's transaction (with its sync op: `syncstore::block_with_op`).
+pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
+    tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
+    tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM prekey WHERE account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM request WHERE requester_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
+    // a blocked account is no mailbox: its slot is freed and it is never asked again (§5.2)
+    tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
+    tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
+    Ok(())
+}
+
 pub fn unblock(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
-    txn(store, |tx, _| Ok(tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&account_id[..]])?))?;
+    txn(store, |tx, _| unblock_rows(tx, account_id))
+}
+
+/// [`unblock`]'s rows, in the caller's transaction (with its sync op: `syncstore::unblock_with_op`).
+pub(crate) fn unblock_rows(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&account_id[..]])?;
     Ok(())
 }
 
@@ -1245,7 +1540,7 @@ fn insert_held(tx: &Transaction<'_>, h: &HeldSeal, mode: i64, listen_until: Opti
 }
 
 /// Held keys at `epoch` (§5.2): a listen row whose listening ended becomes recognise only from the
-/// epoch after; rows past their hold go; beyond `MAILBOXES_MAX` listen rows and `AKS_HELD_MAX`
+/// epoch after; rows past their hold go; beyond `MAILBOXES_MAX` listen rows and `AKS_HELD_KEYS_MAX`
 /// recognise-only rows, the oldest go. Returns how many rows went.
 fn prune_held(tx: &Transaction<'_>, epoch: u64) -> Result<usize> {
     let e = epoch as i64;
@@ -1254,7 +1549,7 @@ fn prune_held(tx: &Transaction<'_>, epoch: u64) -> Result<usize> {
         params![HELD_RECOGNISE, HELD_LISTEN, e],
     )?;
     let mut n = tx.execute("DELETE FROM mailbox_key_held WHERE hold_until_epoch < ?1", [e])?;
-    for (mode, cap) in [(HELD_LISTEN, i64::from(MAILBOXES_MAX)), (HELD_RECOGNISE, AKS_HELD_MAX as i64)] {
+    for (mode, cap) in [(HELD_LISTEN, i64::from(MAILBOXES_MAX)), (HELD_RECOGNISE, AKS_HELD_KEYS_MAX as i64)] {
         n += tx.execute(
             "DELETE FROM mailbox_key_held WHERE mode = ?1 AND id NOT IN (SELECT id FROM mailbox_key_held WHERE mode = ?1 ORDER BY since_epoch DESC, id DESC LIMIT ?2)",
             params![mode, cap],
@@ -1458,8 +1753,9 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
     }
     let cur = own_aks(store, account)?;
     let rows = mailbox_rows(store)?;
-    let next = aks::next_version(cur.aks_version, now_ms).ok_or(IdentityError::Corrupt("address key set version"))?;
-    let mut new = aks::generate(next, epoch, cur.intro_key.is_some(), 0, rng);
+    let (manifest, _) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
+    let next = aks::next_version_after(cur.aks_version, cur.manifest_version, manifest.version, now_ms).ok_or(IdentityError::Corrupt("address key set version"))?;
+    let mut new = aks::generate(next, manifest.version, epoch, cur.intro_key.is_some(), 0, rng);
     let (mbox_seals, mailbox_asks) = new_mailbox_keys(store, &rows, &mut new, rng)?;
     let held = seal_old_set_keys(store, &cur, &mut next_held_id(store)?, rng)?;
     let mut enc = new.encode()?;
@@ -1477,8 +1773,8 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
         shorten_listening(tx, epoch)?;
         supersede_own_set(tx, &account.account_id, &cur, &held, epoch)?;
         tx.execute(
-            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![&account.account_id[..], new.set.aks_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), sealed, now_ms as i64],
+            "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![&account.account_id[..], new.set.aks_version as i64, new.set.manifest_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), sealed, now_ms as i64],
         )?;
         tx.execute(
             "UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1",
@@ -1525,6 +1821,8 @@ pub struct Revocation {
 /// Revokes another own device (M5a §3.2) in one transaction: the manifest without it, an address
 /// key set rotated at once with new keys for every mailbox, every open invite revoked, and the
 /// device's sessions, skipped keys and prekey record deleted. The caller sends what it returns.
+/// The manifest carries its `manifest_publish_pending` mark and the set its `rotation_unsent`
+/// mark, so both still go out after a stop before the commit of their sends (step 6a).
 ///
 /// `keys` is the AIK, unlocked with the command's own passphrase (§3.2 step 1, §3.5). Revoking
 /// this device itself is the "leave" path of §3.4 (crypto-erase), not this function.
@@ -1552,8 +1850,10 @@ pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, d
     let rows = mailbox_rows(store)?;
     let epoch = aks::tag_epoch(now_ms);
     let old = own_aks(store, account)?;
-    let next = aks::next_version(old.aks_version, now_ms).ok_or(IdentityError::Corrupt("address key set version"))?;
-    let mut new = aks::generate(next, epoch, old.intro_key.is_some(), 0, rng);
+    // the manifest moved, so the version starts again from now_s (step 6a): a version planted far
+    // ahead by the revoked device cannot hold it up
+    let next = aks::next_version_after(old.aks_version, old.manifest_version, version, now_ms).ok_or(IdentityError::Corrupt("address key set version"))?;
+    let mut new = aks::generate(next, version, epoch, old.intro_key.is_some(), 0, rng);
     let (mbox_seals, mailbox_asks) = new_mailbox_keys(store, &rows, &mut new, rng)?;
     let held = seal_old_set_keys(store, &old, &mut next_held_id(store)?, rng)?;
     let mut enc = new.encode()?;
@@ -1597,11 +1897,14 @@ pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, d
         shorten_listening(tx, epoch)?;
         supersede_own_set(tx, &account.account_id, &old, &held, epoch)?;
         tx.execute(
-            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![&account.account_id[..], new.set.aks_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), aks_sealed, now_ms as i64],
+            "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![&account.account_id[..], new.set.aks_version as i64, new.set.manifest_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), aks_sealed, now_ms as i64],
         )?;
         // the rotation of a pending block is folded in
         tx.execute("UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1", [now_ms as i64])?;
+        // the new set is sent by the B4 path (`unsent_aks`), as a rotation's: a stop before the
+        // commit of its sends must not leave the contacts on the set the revoked device knows
+        mark_unsent(tx, "aks_version", new.set.aks_version as i64)?;
         store_mailbox_keys(tx, &mbox_seals, now_ms)?;
         for (id, ..) in &open {
             tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [id])?;
@@ -1674,13 +1977,19 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
         return Err(IdentityError::Corrupt("backup: own address key set"));
     }
     let v = backup.own_aks.set.aks_version;
-    // max(v + 1, now_s): contacts may hold a version made after this backup (M1a A2)
-    let next_v = aks::next_version(v, now_ms).ok_or(IdentityError::Corrupt("backup: address key set version"))?;
+    let backup_mv = backup.own_aks.set.manifest_version;
+    if i64::try_from(v).is_err() || i64::try_from(backup_mv).is_err() {
+        return Err(IdentityError::Corrupt("backup: address key set version"));
+    }
 
     // the manifest, above the floor
     let (cur, _) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
     let manifest = build_manifest(&keys.aik, cur.devices.clone(), cur.revoked.clone(), cur.version.max(backup.manifest_floor), secs(now_ms), rng)?;
     let version = Manifest::decode(&manifest)?.version;
+    // a set made after this backup names a manifest no newer than the one it was made under, and
+    // the new manifest is above the floor: when the manifest moved the version starts again from
+    // now_s, else `max(v + 1, now_s)` (M1a A2; step 6a)
+    let next_v = aks::next_version_after(v, backup_mv, version, now_ms).ok_or(IdentityError::Corrupt("backup: address key set version"))?;
     let mhash = hash(&manifest);
 
     // own sets: v kept for listening, the next one new (mailbox keys new, as in §3.2 step 3)
@@ -1688,6 +1997,10 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     let old_until = aks::tag_epoch(now_ms + ms_of(RESTORE_BEACON_HOLD));
     let mut slots = [false; 5];
     for m in &backup.mailboxes {
+        // no device ever wrote a released row (state 3) into a backup (orch, 2026-12-16)
+        if !matches!(m.state, 1 | 2) {
+            return Err(IdentityError::Corrupt("backup: mailbox state"));
+        }
         let seen = slots.get_mut(usize::from(m.slot)).ok_or(IdentityError::Corrupt("backup: mailbox slot"))?;
         if core::mem::replace(seen, true) {
             return Err(IdentityError::Corrupt("backup: mailbox slot twice"));
@@ -1696,7 +2009,7 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     let blocked = |a: &[u8; 32]| backup.blocks.iter().any(|b| &b.account_id == a);
     let rows: Vec<(u8, [u8; 32], u8)> =
         backup.mailboxes.iter().filter(|m| matches!(m.state, 1 | 2) && !blocked(&m.account_id)).map(|m| (m.slot, m.account_id, m.state)).collect();
-    let mut new = aks::generate(next_v, epoch, backup.own_aks.set.intro_key.is_some(), 0, rng);
+    let mut new = aks::generate(next_v, version, epoch, backup.own_aks.set.intro_key.is_some(), 0, rng);
     let (seals, mailbox_asks) = new_mailbox_keys(store, &rows, &mut new, rng)?;
     let mut enc = backup.own_aks.encode()?;
     let old_sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, v), &enc)?;
@@ -1705,17 +2018,12 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     let new_sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, next_v), &enc)?;
     enc.zeroize();
 
-    // mailboxes: asked and active ones with the new keys; a released one's key is held and
-    // listened on until its end (§5.2), its slot free; a blocked account's slot is left free
+    // mailboxes: asked and active ones with the new keys; a blocked account's slot is left free
     let mut mbox = Vec::with_capacity(backup.mailboxes.len());
-    let mut released = Vec::new();
     let mut next = next_held_id(store)?;
     for m in &backup.mailboxes {
         if let Some((_, s)) = seals.iter().find(|(slot, _)| *slot == m.slot) {
             mbox.push((m.slot, m.account_id, s.clone(), m.state));
-        } else if m.state == 3 && !blocked(&m.account_id) {
-            let until = m.listen_until_epoch.unwrap_or_else(|| aks::release_until(epoch));
-            released.push((seal_held(store, &mut next, m.key.expose_secret(), rng)?, until));
         }
     }
     // the backup's set `v` is superseded now: its mailbox keys are held recognise only (§5.2)
@@ -1728,6 +2036,7 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
         nick: Option<String>,
         verified: bool,
         aks_v: u64,
+        aks_mv: u64,
         aks_epoch: u64,
         intro: bool,
         aks: Vec<u8>,
@@ -1754,6 +2063,7 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
             nick,
             verified: c.verified,
             aks_v: c.aks.aks_version,
+            aks_mv: c.aks.manifest_version,
             aks_epoch: c.aks.effective_epoch,
             intro: c.aks.intro_key.is_some(),
             aks,
@@ -1848,10 +2158,11 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
         // the set made by `Account::restore` was never sent: the backup's replaces it
         tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account.account_id[..]])?;
         tx.execute(
-            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 &account.account_id[..],
                 v as i64,
+                backup_mv as i64,
                 backup.own_aks.set.effective_epoch as i64,
                 old_until as i64,
                 i64::from(backup.own_aks.set.intro_key.is_some()),
@@ -1862,13 +2173,10 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
         for h in &held_v {
             insert_held(tx, h, HELD_RECOGNISE, None, aks::hold_until(old_until), epoch)?;
         }
-        for (h, until) in &released {
-            insert_held(tx, h, HELD_LISTEN, Some(*until), *until, epoch)?;
-        }
         prune_held(tx, epoch)?;
         tx.execute(
-            "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![&account.account_id[..], next_v as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), new_sealed, now_ms as i64],
+            "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![&account.account_id[..], next_v as i64, version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), new_sealed, now_ms as i64],
         )?;
         tx.execute("UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1", [now_ms as i64])?;
         for (slot, acc, sealed, state) in &mbox {
@@ -1890,8 +2198,8 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
                 return Err(IdentityError::Corrupt("backup: contact twice"));
             }
             tx.execute(
-                "INSERT INTO address_key_set (account_id, aks_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![&c.id[..], c.aks_v as i64, c.aks_epoch as i64, i64::from(c.intro), c.aks, now_ms as i64],
+                "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![&c.id[..], c.aks_v as i64, c.aks_mv as i64, c.aks_epoch as i64, i64::from(c.intro), c.aks, now_ms as i64],
             )?;
         }
         for (i, inv) in invites.iter().enumerate() {

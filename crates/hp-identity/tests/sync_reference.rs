@@ -1,0 +1,719 @@
+//! Rust ≡ Python for the lost-op repair (M5a §4.3, §4.4, §7.4): replays
+//! `reference/vectors/m5a-sync.kat`, written by the independent Python reference
+//! (`reference/session/sync_*.py`) from the spec and orch's rulings alone.
+//!
+//! - parts 1 to 3: `key_hash`, the digests, the `SyncDigest` and `SyncList` bytes (padding and
+//!   paging included), built here from the same inputs;
+//! - part 4: every row of §4.4's comparison table, the kind 7 order, a forced key hash collision
+//!   and the 256 cut;
+//! - part 6: block state in all 24 arrival orders (§4.3);
+//! - the scenarios, each in both arrival orders: the same scenario is run on `syncsm::SyncDevice`,
+//!   and every message must be the reference's, in the same order (ops by kind, key and id,
+//!   Q-S6; `SyncDigest` and `SyncList` byte for byte, or by SHA3-256 above 4 096 B), with the same
+//!   final digests and clocks.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use hp_crypto::{sha3_256, SecretBytes};
+use hp_identity::syncrepair::{aks_entry, build_lists, compare, kind_digest, kind_entries, lww_entry, SyncHashKey};
+use hp_identity::syncsm::{Item, Op, SyncDevice, Val};
+use hp_wire::sync::{ListEntry, ListStamp, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
+
+const T0: u64 = 1_766_000_000_000;
+const HOUR: u64 = 3_600_000;
+const DAY: u64 = 24 * HOUR;
+
+type Dev = [u8; 16];
+
+// -------------------------------------------------------------------------------- the KAT file
+
+fn unhex(s: &str) -> Vec<u8> {
+    assert_eq!(s.len() % 2, 0, "{s}");
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+struct Rec {
+    comment: String,
+    kv: Vec<(String, String)>,
+}
+
+impl Rec {
+    fn has(&self, k: &str) -> bool {
+        self.kv.iter().any(|(a, _)| a == k)
+    }
+    fn raw(&self, k: &str) -> &str {
+        &self.kv.iter().find(|(a, _)| a == k).unwrap_or_else(|| panic!("no {k} in {:?}", self.comment)).1
+    }
+    fn hex(&self, k: &str) -> Vec<u8> {
+        unhex(self.raw(k))
+    }
+    fn int(&self, k: &str) -> u64 {
+        self.raw(k).strip_prefix("int:").unwrap().parse().unwrap()
+    }
+    fn text(&self, k: &str) -> String {
+        self.raw(k).strip_prefix("text:").unwrap().to_string()
+    }
+}
+
+fn load() -> Vec<Rec> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference/vectors/m5a-sync.kat");
+    let text = std::fs::read_to_string(path).expect("the reference's vectors").replace('\r', "");
+    text.split("\n\n")
+        .map(|r| {
+            let mut comment = String::new();
+            let mut kv = Vec::new();
+            for l in r.lines() {
+                if let Some(c) = l.strip_prefix("# ") {
+                    comment = c.to_string();
+                } else if let Some((k, v)) = l.split_once(" = ") {
+                    kv.push((k.to_string(), v.to_string()));
+                } else if let Some(k) = l.strip_suffix(" =") {
+                    kv.push((k.to_string(), String::new()));
+                }
+            }
+            Rec { comment, kv }
+        })
+        .collect()
+}
+
+/// The records of one section: from the record with `key = text:value` to the next section.
+fn section<'a>(recs: &'a [Rec], key: &str, value: &str, order: Option<u64>) -> &'a [Rec] {
+    let start = recs
+        .iter()
+        .position(|r| r.has(key) && r.text(key) == value && order.is_none_or(|o| r.int("order") == o))
+        .unwrap_or_else(|| panic!("no section {key} {value}"));
+    let len = recs[start + 1..].iter().position(|r| r.has("part") || r.has("scenario")).unwrap_or(recs.len() - start - 1);
+    &recs[start + 1..start + 1 + len]
+}
+
+// ---------------------------------------------------------------------------- the reference's inputs
+
+fn pat(tag: u64, n: usize) -> Vec<u8> {
+    (0..n as u64).map(|i| ((tag * 37 + i * 11 + 1) % 256) as u8).collect()
+}
+
+fn arr<const N: usize>(v: &[u8]) -> [u8; N] {
+    v.try_into().unwrap()
+}
+
+fn root_seed() -> [u8; 32] {
+    arr(&pat(1, 32))
+}
+
+fn acct() -> [u8; 32] {
+    arr(&pat(2, 32))
+}
+
+fn x() -> Vec<u8> {
+    pat(3, 32)
+}
+
+fn y() -> Vec<u8> {
+    pat(4, 32)
+}
+
+fn dev(n: char) -> Dev {
+    let i = "ABCD".find(n).unwrap() as u8;
+    let mut d = [0u8; 16];
+    d[0] = 0xA0 + i;
+    d[1..].copy_from_slice(&pat(10 + u64::from(i), 15));
+    d
+}
+
+fn hk() -> SyncHashKey {
+    SyncHashKey::derive(&SecretBytes::from_array(root_seed()))
+}
+
+fn id(counter: u64, d: char) -> OpId {
+    OpId { counter, device_id: dev(d) }
+}
+
+fn entry_of(kind: u8, b: &[u8]) -> ListEntry {
+    if kind == 7 {
+        ListEntry {
+            key_hash: arr(&b[..8]),
+            stamp: ListStamp::Aks { manifest_version: u64::from_be_bytes(arr(&b[8..16])), aks_version: u64::from_be_bytes(arr(&b[16..24])) },
+            device_id: arr(&b[24..40]),
+        }
+    } else {
+        ListEntry { key_hash: arr(&b[..8]), stamp: ListStamp::Counter(u64::from_be_bytes(arr(&b[8..16]))), device_id: arr(&b[16..32]) }
+    }
+}
+
+fn entries_of(kind: u8, b: &[u8]) -> Vec<ListEntry> {
+    b.chunks(if kind == 7 { 40 } else { 32 }).map(|c| entry_of(kind, c)).collect()
+}
+
+fn join(es: &[ListEntry]) -> Vec<u8> {
+    es.iter().flat_map(ListEntry::to_bytes).collect()
+}
+
+fn list_op(body: SyncBody) -> Vec<u8> {
+    SyncOp { id: id(41, 'A'), body }.encode().unwrap().to_vec()
+}
+
+// ---------------------------------------------------------------------------- parts 1 to 4, and 6
+
+#[test]
+fn key_hash_digests_and_list_bytes_match_the_reference() {
+    let recs = load();
+    let hk = hk();
+    // part 1
+    let p = section(&recs, "part", "key_hash", None);
+    assert_eq!(p[0].hex("root_seed"), root_seed());
+    assert_eq!(p[0].hex("sync_hash_key"), hk.expose_secret());
+    let mut n = 0;
+    for r in p.iter().filter(|r| r.has("key_hash")) {
+        assert_eq!(hk.key_hash(r.int("kind") as u8, &r.hex("key")).to_vec(), r.hex("key_hash"), "kind {}", r.int("kind"));
+        n += 1;
+    }
+    assert_eq!(n, 17);
+    let r = p.iter().find(|r| r.has("kind_a")).unwrap();
+    assert_eq!(hk.key_hash(1, &x()).to_vec(), r.hex("key_hash_a"));
+    assert_eq!(hk.key_hash(3, &x()).to_vec(), r.hex("key_hash_b"));
+    // part 2
+    let p = section(&recs, "part", "digest", None);
+    let mut empty = BTreeMap::new();
+    for r in p.iter().filter(|r| r.has("empty_digest")) {
+        let k = r.int("kind") as u8;
+        assert_eq!(kind_digest(k, &[]).to_vec(), r.hex("empty_digest"), "kind {k}");
+        empty.insert(k, ());
+    }
+    assert_eq!(empty.len(), 17);
+    let ents3 = kind_entries(
+        3,
+        [(x(), 5, 'A'), (y(), 9, 'B'), (pat(7, 32), 2, 'A'), (x(), 5, 'A')].iter().map(|(k, c, d)| lww_entry(&hk, 3, k, id(*c, *d)).unwrap()).collect(),
+    )
+    .unwrap();
+    let r = p.iter().find(|r| r.has("entries")).unwrap();
+    assert_eq!(join(&ents3), r.hex("entries"));
+    assert_eq!(kind_digest(3, &ents3).to_vec(), r.hex("digest"));
+    let mut digests = [[0u8; 16]; 17];
+    for (k, d) in DIGEST_KINDS.iter().zip(digests.iter_mut()) {
+        *d = kind_digest(*k, if *k == 3 { &ents3 } else { &[] });
+    }
+    let d = SyncDigest { digests };
+    let r = p.iter().find(|r| r.has("body")).unwrap();
+    assert_eq!(d.encode(), r.hex("body"));
+    assert_eq!(list_op(SyncBody::SyncDigest(d)), r.hex("op"));
+    // part 3
+    let p = section(&recs, "part", "list", None);
+    let small: Vec<&Rec> = p.iter().filter(|r| r.has("page") && !r.has("pages")).collect();
+    let e7 = aks_entry(&hk, &acct(), 3, 5, dev('B')).unwrap();
+    for (r, (kind, es)) in small.iter().zip([(3u8, ents3.clone()), (7, vec![e7]), (18, vec![])]) {
+        let pages = build_lists(kind, es).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].encode().unwrap(), r.hex("page"), "{}", r.comment);
+        assert_eq!(list_op(SyncBody::SyncList(pages[0].clone())), r.hex("op"), "{}", r.comment);
+    }
+    let big = kind_entries(14, (0..1985u64).map(|i| {
+        let mut key = pat(100 + i % 200, 15);
+        key.push((i / 200) as u8);
+        lww_entry(&hk, 14, &key, id(1 + i, 'A')).unwrap()
+    }).collect())
+    .unwrap();
+    let pages = build_lists(14, big.clone()).unwrap();
+    let recs3: Vec<&Rec> = p.iter().filter(|r| r.has("pages")).collect();
+    assert_eq!(pages.len(), recs3.len());
+    for (pg, r) in pages.iter().zip(recs3) {
+        assert_eq!((u64::from(pg.page), u64::from(pg.pages), pg.entries.len() as u64), (r.int("page"), r.int("pages"), r.int("n")));
+        let op = list_op(SyncBody::SyncList(pg.clone()));
+        if r.has("op") {
+            assert_eq!(op, r.hex("op"));
+        } else {
+            assert_eq!((op.len() as u64, sha3_256(&op).to_vec()), (r.int("op_len"), r.hex("op_sha3")));
+        }
+    }
+    let r = p.iter().find(|r| r.has("entries_sha3")).unwrap();
+    assert_eq!(sha3_256(&join(&big)).to_vec(), r.hex("entries_sha3"));
+    assert_eq!(kind_digest(14, &big).to_vec(), r.hex("digest"));
+}
+
+#[test]
+fn compare_matches_the_reference_table() {
+    let recs = load();
+    let p = section(&recs, "part", "compare", None);
+    let mut n = 0;
+    for r in p.iter().filter(|r| r.has("own")) {
+        let kind = r.int("kind") as u8;
+        let man: Vec<Dev> = r.hex("manifest").chunks(16).map(arr).collect();
+        let c = compare(kind, &entries_of(kind, &r.hex("own")), &entries_of(kind, &r.hex("peer")), &man);
+        assert_eq!(join(&c.resend), r.hex("resend"), "{}", r.comment);
+        assert_eq!((u64::from(c.more), u64::from(c.they_hold_newer)), (r.int("more"), r.int("peer_newer")), "{}", r.comment);
+        n += 1;
+    }
+    assert_eq!(n, 17);
+    // 300 own entries the peer lacks
+    let hk = hk();
+    let r = p.iter().find(|r| r.has("own_sha3")).unwrap();
+    let own = kind_entries(3, (0..300u64).map(|i| lww_entry(&hk, 3, &pat(200 + i, 32), id(1 + i, 'A')).unwrap()).collect()).unwrap();
+    assert_eq!(sha3_256(&join(&own)).to_vec(), r.hex("own_sha3"));
+    let c = compare(3, &own, &[], &[dev('A'), dev('B')]);
+    assert_eq!(sha3_256(&join(&c.resend)).to_vec(), r.hex("resend_sha3"));
+    assert_eq!((c.resend.len() as u64, u64::from(c.more), u64::from(c.they_hold_newer)), (r.int("resend_count"), r.int("more"), r.int("peer_newer")));
+}
+
+#[test]
+fn block_state_in_all_24_orders_matches_the_reference() {
+    let recs = load();
+    let p = section(&recs, "part", "block_orders", None);
+    let ops: Vec<Op> = p
+        .iter()
+        .filter(|r| r.has("op_kind"))
+        .map(|r| {
+            let kind = r.int("op_kind") as u8;
+            let val = if kind == 6 { Val::Undoes(OpId { counter: r.int("names_counter"), device_id: arr(&r.hex("names_device")) }) } else { Val::Opaque(b"block".to_vec()) };
+            Op { kind, key: r.hex("op_key"), id: OpId { counter: r.int("op_counter"), device_id: arr(&r.hex("op_device")) }, val }
+        })
+        .collect();
+    assert_eq!(ops.len(), 4);
+    let arrivals: Vec<&Rec> = p.iter().filter(|r| r.has("arrival")).collect();
+    assert_eq!(arrivals.len(), 24);
+    for r in arrivals {
+        let mut b = SyncDevice::new(dev('B'), acct(), root_seed(), &[dev('A'), dev('B'), dev('C')], &[]);
+        for c in r.text("arrival").chars() {
+            let op = &ops[c.to_digit(10).unwrap() as usize];
+            assert!(b.recv(op.id.device_id, &Item::Op(op.clone()), T0).unwrap().is_empty());
+        }
+        assert_eq!(u64::from(b.blocked(&x())), r.int("x_blocked"), "{}", r.text("arrival"));
+    }
+}
+
+// ---------------------------------------------------------------------------------- the scenarios
+
+enum Logged {
+    Item(Item),
+    Lost(Op),
+}
+
+struct Net {
+    devs: Vec<SyncDevice>,
+    queue: VecDeque<(Dev, Dev, Item)>,
+    log: Vec<(u64, Dev, Dev, Logged)>,
+    now: u64,
+}
+
+impl Net {
+    fn new(devs: Vec<SyncDevice>) -> Self {
+        Self { devs, queue: VecDeque::new(), log: Vec::new(), now: T0 }
+    }
+
+    fn at(&mut self, d: Dev) -> &mut SyncDevice {
+        self.devs.iter_mut().find(|x| x.device_id == d).unwrap()
+    }
+
+    fn push(&mut self, from: Dev, outs: Vec<(Dev, Item)>) {
+        for (to, it) in outs {
+            self.queue.push_back((from, to, it));
+        }
+    }
+
+    fn run(&mut self) {
+        while let Some((from, to, it)) = self.queue.pop_front() {
+            let now = self.now;
+            let outs = if self.devs.iter().any(|x| x.device_id == to) { self.at(to).recv(from, &it, now).unwrap() } else { Vec::new() };
+            self.log.push((now, from, to, Logged::Item(it)));
+            self.push(to, outs);
+        }
+    }
+
+    fn op(&mut self, by: char, kind: u8, key: &[u8], val: Val, deliver: &str, lose: &str) -> Op {
+        let now = self.now;
+        let x = self.at(dev(by));
+        let op = x.make(kind, key, val, now).unwrap();
+        for p in x.pending.values_mut() {
+            p.remove(&(kind, key.to_vec()));
+        }
+        for n in deliver.chars() {
+            self.queue.push_back((dev(by), dev(n), Item::Op(op.clone())));
+        }
+        for n in lose.chars() {
+            self.log.push((now, dev(by), dev(n), Logged::Lost(op.clone())));
+        }
+        self.run();
+        op
+    }
+
+    fn link(&mut self, a: char, b: char, order: u64) {
+        let (f, s) = if order == 0 { (a, b) } else { (b, a) };
+        let now = self.now;
+        let o = self.at(dev(f)).link_up(dev(s), now).unwrap();
+        self.push(dev(f), o);
+        let o = self.at(dev(s)).link_up(dev(f), now).unwrap();
+        self.push(dev(s), o);
+        self.run();
+    }
+
+    fn unlink(&mut self, a: char, b: char) {
+        self.at(dev(a)).link_down(&dev(b));
+        self.at(dev(b)).link_down(&dev(a));
+    }
+
+    fn trigger(&mut self, d: char) {
+        let now = self.now;
+        let o = self.at(dev(d)).trigger(now).unwrap();
+        self.push(dev(d), o);
+    }
+
+    fn advance(&mut self, ms: u64) {
+        self.now += ms;
+        let now = self.now;
+        for i in 0..self.devs.len() {
+            let o = self.devs[i].tick(now).unwrap();
+            let from = self.devs[i].device_id;
+            self.push(from, o);
+        }
+        self.run();
+    }
+
+    fn digests(&self, d: char) -> SyncDigest {
+        self.devs.iter().find(|x| x.device_id == dev(d)).unwrap().digests().unwrap()
+    }
+
+    fn converged(&self, names: &str) -> bool {
+        let ds: Vec<SyncDigest> = names.chars().map(|n| self.digests(n)).collect();
+        ds.iter().all(|d| *d == ds[0])
+    }
+
+    fn lww_val(&self, d: char, kind: u8, key: &[u8]) -> Option<Val> {
+        self.devs.iter().find(|x| x.device_id == dev(d)).unwrap().lww.get(&(kind, key.to_vec())).map(|r| r.val.clone())
+    }
+
+    fn lww_id(&self, d: char, kind: u8, key: &[u8]) -> OpId {
+        self.devs.iter().find(|x| x.device_id == dev(d)).unwrap().lww[&(kind, key.to_vec())].id
+    }
+}
+
+fn devices(names: &str, manifest: &str) -> Vec<SyncDevice> {
+    let man: Vec<Dev> = manifest.chars().map(dev).collect();
+    names.chars().map(|n| SyncDevice::new(dev(n), acct(), root_seed(), &man, &[])).collect()
+}
+
+fn s(v: &str) -> Val {
+    Val::Opaque(v.as_bytes().to_vec())
+}
+
+fn aks(set: Vec<u8>) -> Val {
+    Val::Aks { manifest_version: 3, aks_version: 5, set }
+}
+
+fn sc_lost_update(_order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("AB", "AB"));
+    n.op('A', 1, &x(), s("contact X"), "B", "");
+    n.op('A', 3, &x(), s("nickname 1"), "", "B");
+    n.op('B', 18, &dev('B'), s("label phone"), "", "A");
+    n.link('A', 'B', _order);
+    assert_eq!(n.lww_val('B', 3, &x()), Some(s("nickname 1")));
+    assert_eq!(n.lww_val('A', 18, &dev('B')), Some(s("label phone")));
+    (n, "AB")
+}
+
+fn sc_unblock_after_revoke(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABD", "ABD"));
+    n.op('D', 5, &x(), s("block (D)"), "A", "B");
+    let blk = n.lww_id('A', 5, &x());
+    n.op('A', 6, &x(), Val::Undoes(blk), "", "BD");
+    for d in ['A', 'B'] {
+        let x = n.at(dev(d));
+        x.manifest.remove(&dev('D'));
+        x.revoked.insert(dev('D'));
+    }
+    n.link('A', 'B', order);
+    assert!(!n.at(dev('B')).blocked(&x()) && !n.at(dev('A')).blocked(&x()));
+    n.queue.push_back((dev('D'), dev('B'), Item::Op(Op { kind: 5, key: x(), id: id(99, 'D'), val: s("late block (D)") })));
+    n.run();
+    assert!(!n.at(dev('B')).blocked(&x()));
+    (n, "AB")
+}
+
+fn sc_block_newer_than_unblock(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    let lose5 = if order == 0 { "B" } else { "" };
+    let first = if lose5.is_empty() { "CB" } else { "C" };
+    n.op('A', 5, &x(), s("block (A)"), first, lose5);
+    let b5 = n.lww_id('A', 5, &x());
+    n.op('A', 6, &x(), Val::Undoes(b5), first, lose5);
+    n.op('C', 5, &x(), s("block (C)"), if lose5.is_empty() { "A" } else { "AB" }, if lose5.is_empty() { "B" } else { "" });
+    n.link('A', 'B', 0);
+    for d in ['A', 'B', 'C'] {
+        assert!(n.at(dev(d)).blocked(&x()), "{d}");
+    }
+    (n, "AB")
+}
+
+fn tie_winner(sa: &[u8], sb: &[u8]) -> Vec<u8> {
+    if hp_crypto::hash(sa) < hp_crypto::hash(sb) { sa.to_vec() } else { sb.to_vec() }
+}
+
+fn sc_aks_tie(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("AB", "AB"));
+    n.op('A', 1, &x(), s("contact X"), "B", "");
+    let (sa, sb) = (pat(50, 318), pat(51, 318));
+    n.op('A', 7, &acct(), aks(sa.clone()), "", "B");
+    n.op('B', 7, &acct(), aks(sb.clone()), "", "A");
+    n.link('A', 'B', order);
+    let w = tie_winner(&sa, &sb);
+    assert_eq!(n.lww_val('A', 7, &acct()), Some(aks(w.clone())));
+    assert_eq!(n.lww_val('B', 7, &acct()), Some(aks(w)));
+    (n, "AB")
+}
+
+fn sc_orphan_update(order: u64) -> (Net, &'static str) {
+    assert!(dev('B') > dev('A'));
+    let mut n = Net::new(devices("AB", "AB"));
+    n.op('A', 1, &x(), s("contact X"), "B", "");
+    n.op('A', 18, &dev('A'), s("label"), "B", "");
+    n.op('B', 3, &x(), s("nickname (B)"), "", "A");
+    n.op('A', 4, &x(), s("removed (A)"), "", "B");
+    n.link('A', 'B', order);
+    for d in ['A', 'B'] {
+        assert!(!n.at(dev(d)).lww.keys().any(|(k, key)| [1, 2, 3].contains(k) && key[..32] == x()[..]), "{d}");
+    }
+    (n, "AB")
+}
+
+fn sc_aks_tie_one_side(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("AB", "AB"));
+    n.op('A', 1, &x(), s("contact X"), "B", "");
+    n.link('A', 'B', 0);
+    n.advance(2 * HOUR);
+    let (sa, sb) = (pat(50, 318), pat(51, 318));
+    n.op('A', 7, &acct(), aks(sa.clone()), "", "B");
+    n.op('B', 7, &acct(), aks(sb.clone()), "", "A");
+    n.advance(DAY);
+    n.trigger(if order == 0 { 'A' } else { 'B' });
+    n.run();
+    let w = tie_winner(&sa, &sb);
+    assert_eq!(n.lww_val('A', 7, &acct()), Some(aks(w.clone())));
+    assert_eq!(n.lww_val('B', 7, &acct()), Some(aks(w)));
+    (n, "AB")
+}
+
+fn sc_off_91_days(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("AB", "AB"));
+    n.op('A', 1, &x(), s("contact X"), "B", "");
+    n.op('A', 3, &x(), s("nickname"), "B", "");
+    n.op('A', 4, &x(), s("removed"), "", "B");
+    n.advance(91 * DAY);
+    assert!(!n.at(dev('A')).gone.is_empty() && n.lww_val('A', 4, &x()).is_none());
+    n.trigger('B');
+    n.link('A', 'B', order);
+    assert!(n.lww_val('B', 1, &x()).is_none() && n.lww_val('B', 4, &x()).is_some());
+    (n, "AB")
+}
+
+fn sc_quiet(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("AB", "AB"));
+    n.op('A', 1, &x(), s("contact X"), "", "B");
+    n.op('A', 4, &x(), s("removed"), "", "B");
+    n.op('A', 18, &dev('A'), s("label"), "B", "");
+    n.advance(91 * DAY);
+    n.link('A', 'B', order);
+    n.unlink('A', 'B');
+    n.advance(HOUR);
+    n.link('A', 'B', order);
+    n.advance(DAY);
+    n.trigger('A');
+    n.trigger('B');
+    n.run();
+    n.advance(HOUR);
+    n.unlink('A', 'B');
+    n.link('A', 'B', order);
+    n.op('B', 4, &y(), s("removed (B)"), "", "A");
+    n.advance(HOUR);
+    n.unlink('A', 'B');
+    n.link('A', 'B', order);
+    let (da, db) = (n.digests('A'), n.digests('B'));
+    for (i, k) in DIGEST_KINDS.iter().enumerate() {
+        assert_eq!(da.digests[i] == db.digests[i], *k != 4, "kind {k}");
+    }
+    (n, "AB")
+}
+
+fn sc_paging_and_cut(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("AB", "AB"));
+    for i in 0..2100u64 {
+        let mut key = pat(300 + i % 250, 15);
+        key.push((i / 250) as u8);
+        n.op('A', 14, &key, Val::Opaque(format!("timer {i}").into_bytes()), "", "B");
+    }
+    n.link('A', 'B', order);
+    let mut rounds = 0;
+    while !n.converged("AB") && rounds < 20 {
+        n.advance(HOUR);
+        rounds += 1;
+    }
+    assert_eq!(n.at(dev('B')).lww.keys().filter(|(k, _)| *k == 14).count(), 2100);
+    (n, "AB")
+}
+
+fn name(d: &Dev) -> String {
+    ["A", "B", "C", "D"].iter().find(|n| dev(n.chars().next().unwrap()) == *d).map_or_else(|| d.iter().take(4).map(|b| format!("{b:02x}")).collect(), |n| n.to_string())
+}
+
+fn check_scenario(recs: &[Rec], scenario: &str, build: fn(u64) -> (Net, &'static str)) {
+    let mut finals = Vec::new();
+    for order in [0u64, 1] {
+        let (net, parties) = build(order);
+        let want = section(recs, "scenario", scenario, Some(order));
+        let steps: Vec<&Rec> = want.iter().filter(|r| r.has("step")).collect();
+        assert_eq!(net.log.len(), steps.len(), "{scenario} order {order}: messages");
+        for (i, ((t, from, to, got), r)) in net.log.iter().zip(steps).enumerate() {
+            let at = format!("{scenario} order {order} step {i}");
+            assert_eq!(r.int("step"), i as u64, "{at}");
+            assert_eq!((t - T0, name(from), name(to)), (r.int("t_ms"), r.text("frm"), r.text("to")), "{at}");
+            match got {
+                Logged::Item(Item::Bytes(b)) if r.has("message") => assert_eq!(*b, r.hex("message"), "{at}"),
+                Logged::Item(Item::Bytes(b)) => assert_eq!((b.len() as u64, sha3_256(b).to_vec()), (r.int("message_len"), r.hex("message_sha3")), "{at}"),
+                Logged::Item(Item::Op(op)) | Logged::Lost(op) => {
+                    let lost = matches!(got, Logged::Lost(_));
+                    assert_eq!(
+                        (u64::from(op.kind), op.key.clone(), op.id.counter, op.id.device_id.to_vec(), u64::from(lost)),
+                        (r.int("op_kind"), r.hex("op_key"), r.int("op_counter"), r.hex("op_device"), r.int("lost")),
+                        "{at}"
+                    );
+                }
+            }
+        }
+        let mut fin = Vec::new();
+        for p in parties.chars() {
+            let d = net.digests(p);
+            let mine: Vec<&Rec> = want.iter().filter(|r| r.has("final_kind") && r.text("party") == p.to_string()).collect();
+            assert_eq!(mine.len(), 17);
+            for r in mine {
+                assert_eq!(d.get(r.int("final_kind") as u8).unwrap().to_vec(), r.hex("final_digest"), "{scenario} order {order} {p} kind {}", r.int("final_kind"));
+            }
+            let c = want.iter().find(|r| r.has("final_clock") && r.text("party") == p.to_string()).unwrap();
+            assert_eq!(net.devs.iter().find(|x| x.device_id == dev(p)).unwrap().clock.counter(), c.int("final_clock"), "{scenario} {p} clock");
+            fin.push(d);
+        }
+        finals.push(fin);
+    }
+    assert_eq!(finals[0], finals[1], "{scenario}: both orders end alike");
+}
+
+#[test]
+fn scenarios_match_the_reference_message_for_message() {
+    let recs = load();
+    check_scenario(&recs, "lost_update", sc_lost_update);
+    check_scenario(&recs, "unblock_after_revoke", sc_unblock_after_revoke);
+    check_scenario(&recs, "block_newer_than_unblock", sc_block_newer_than_unblock);
+    check_scenario(&recs, "aks_tie", sc_aks_tie);
+    check_scenario(&recs, "orphan_update", sc_orphan_update);
+    check_scenario(&recs, "aks_tie_one_side", sc_aks_tie_one_side);
+    check_scenario(&recs, "off_91_days", sc_off_91_days);
+    check_scenario(&recs, "quiet_after_no_change", sc_quiet);
+    check_scenario(&recs, "paging_and_cut", sc_paging_and_cut);
+}
+
+// ------------------------------------------------------------- beyond the reference's scenarios
+
+/// §4.4, the special kinds (the Stand-in's review, orch 7788362695): A blocks X (op 5) and
+/// unblocks (op 6, naming 5); before op 6 leaves for C, B blocks X again (op 7). A rebuilt
+/// `Unblock` names the stored `undoes`, never the `Block` stored at its key now, so C keeps X
+/// blocked: on the `sync_pending` path and on the repair path, in both orders of arrival at C.
+#[test]
+fn a_rebuilt_unblock_names_what_the_user_undid() {
+    for repair in [false, true] {
+        for order in [0u64, 1] {
+            let mut n = Net::new(devices("ABC", "ABC"));
+            n.op('A', 5, &x(), s("block (A)"), "BC", "");
+            let b5 = n.lww_id('A', 5, &x());
+            // op 6 waits for C (sync_pending), or is lost on its way (repair)
+            let now = n.now;
+            let u = n.at(dev('A')).make(6, &x(), Val::Undoes(b5), now).unwrap();
+            assert_eq!(n.at(dev('A')).pending[&dev('C')].iter().filter(|(k, _)| *k == 6).count(), 1);
+            if repair {
+                n.at(dev('A')).pending.clear();
+                n.log.push((n.now, dev('A'), dev('C'), Logged::Lost(u.clone())));
+            }
+            let late_block = |n: &mut Net| {
+                n.op('B', 5, &x(), s("block (B)"), "AC", "");
+            };
+            if order == 0 {
+                late_block(&mut n);
+                n.link('A', 'C', 0);
+            } else {
+                n.link('A', 'C', 0);
+                late_block(&mut n);
+            }
+            if repair {
+                n.advance(DAY);
+                n.trigger('A');
+                n.run();
+            }
+            let sent: Vec<&Op> = n.log.iter().filter_map(|(_, f, t, l)| match l {
+                Logged::Item(Item::Op(op)) if *f == dev('A') && *t == dev('C') && op.kind == 6 => Some(op),
+                _ => None,
+            }).collect();
+            assert!(!sent.is_empty(), "repair {repair} order {order}: the Unblock reached C");
+            for op in sent {
+                assert_eq!((op.id, &op.val), (u.id, &Val::Undoes(b5)), "repair {repair} order {order}: rebuilt with its id and the stored undoes");
+            }
+            for d in ['A', 'B', 'C'] {
+                assert!(n.at(dev(d)).blocked(&x()), "repair {repair} order {order}: {d} keeps the newer block");
+            }
+            assert!(n.converged("AC") || !repair, "repair {repair} order {order}: A and C converge");
+        }
+    }
+}
+
+/// §4.4, "What an op needs" and the order: an op dropped for a missing contact or invite leaves
+/// no `sync_lww` row, so the digests differ and a round brings it again; waiting ops leave in
+/// ascending kind order, so a `ContactAdded` goes before its `ContactPrekey`.
+#[test]
+fn an_op_before_what_it_needs_leaves_no_row_and_waiting_ops_go_in_kind_order() {
+    let mut n = Net::new(devices("AB", "AB"));
+    let mut key2 = x();
+    key2.extend_from_slice(&dev('C'));
+    n.op('A', 1, &x(), s("contact X"), "", "B");
+    n.op('A', 2, &key2, s("prekey"), "B", "");
+    n.op('A', 10, &[pat(5, 8), 7u32.to_be_bytes().to_vec()].concat(), s("invite prekey"), "B", "");
+    assert!(n.at(dev('B')).lww.is_empty(), "no row for an op whose contact or invite is missing");
+    assert_ne!(n.digests('A'), n.digests('B'));
+    n.link('A', 'B', 0);
+    assert!(n.converged("AB"));
+    assert!(n.lww_val('B', 2, &key2).is_some());
+    // the pending path: made out of kind order, the waiting ops leave in kind order, then by key
+    let mut n = Net::new(devices("AB", "AB"));
+    let now = n.now;
+    let ik = [pat(5, 8), 7u32.to_be_bytes().to_vec()].concat();
+    for (k, key) in [(8u8, pat(5, 8)), (1, x()), (10, ik), (2, key2.clone()), (1, y())] {
+        n.at(dev('A')).make(k, &key, s("v"), now).unwrap();
+    }
+    n.link('A', 'B', 0);
+    let sent: Vec<(u8, Vec<u8>)> = n.log.iter().filter_map(|(_, f, _, l)| match l {
+        Logged::Item(Item::Op(op)) if *f == dev('A') => Some((op.kind, op.key.clone())),
+        _ => None,
+    }).collect();
+    let mut want = sent.clone();
+    want.sort();
+    assert_eq!(sent.iter().map(|(k, _)| *k).collect::<Vec<_>>(), vec![1, 1, 2, 8, 10]);
+    assert_eq!(sent, want);
+    assert!(n.converged("AB"));
+}
+
+/// Q-S8: a device that drops ops of one key against its `sync_gone` row sends the removal back
+/// once per round, however many ops of that key come; a new round may send it again.
+#[test]
+fn a_removal_is_sent_back_once_per_key_per_round() {
+    let mut n = Net::new(devices("AB", "AB"));
+    n.op('A', 1, &x(), s("contact X"), "B", "");
+    n.op('A', 3, &x(), s("nickname"), "B", "");
+    n.op('A', 4, &x(), s("removed"), "", "B");
+    n.advance(91 * DAY);
+    let backs = |n: &Net| n.log.iter().filter(|(_, f, _, l)| *f == dev('A') && matches!(l, Logged::Item(Item::Op(op)) if op.kind == 4)).count();
+    // B's two ops of X (ContactAdded, ContactUpdate) reach A without a round
+    for k in [1u8, 3] {
+        let row = n.at(dev('B')).lww[&(k, x())].clone();
+        n.queue.push_back((dev('B'), dev('A'), Item::Op(Op { kind: k, key: x(), id: row.id, val: row.val })));
+    }
+    n.run();
+    assert_eq!(backs(&n), 1, "one send-back for the key");
+    assert!(n.lww_val('B', 1, &x()).is_none() && n.lww_val('B', 3, &x()).is_none(), "the old removal wins on B");
+    // a new round starts when a digest is sent: the mark clears
+    n.link('A', 'B', 0);
+    n.queue.push_back((dev('B'), dev('A'), Item::Op(Op { kind: 1, key: x(), id: OpId { counter: 1, device_id: dev('A') }, val: s("contact X") })));
+    n.run();
+    assert_eq!(backs(&n), 2);
+}

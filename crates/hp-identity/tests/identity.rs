@@ -256,7 +256,7 @@ fn reusable_requests_need_confirmation_and_revocation_ends_them() {
 
 /// Gives `a` and `b` a common contact `c` (same address key set on both sides).
 fn share_contact(a: &mut Node, b: &mut Node, c_id: [u8; 32], rng: &mut TestRng) {
-    let set = aks::generate(1, 1, true, 0, rng).set;
+    let set = aks::generate(1, 1, 1, true, 0, rng).set;
     let enc = set.encode().unwrap();
     account::add_contact(&mut a.store, &c_id, "Carol", &hp_wire::AddressKeySet::decode(&enc).unwrap(), T0, rng).unwrap();
     account::add_contact(&mut b.store, &c_id, "Carol", &hp_wire::AddressKeySet::decode(&enc).unwrap(), T0, rng).unwrap();
@@ -476,7 +476,7 @@ fn flood_enters_protected_mode_and_raises_min_work() {
 fn same_name_label() {
     let mut inv = Node::new("names", 110);
     let mut rng = TestRng::seeded(111);
-    let set = aks::generate(1, 1, true, 0, &mut rng).set;
+    let set = aks::generate(1, 1, 1, true, 0, &mut rng).set;
     account::add_contact(&mut inv.store, &[0x11; 32], "PayPal", &set, T0, &mut rng).unwrap();
     assert_eq!(account::same_name_as(&inv.store, "names", "PayPaI").unwrap(), Some(account::SameName::Contact([0x11; 32])));
     assert_eq!(account::same_name_as(&inv.store, "names", "na\u{200B}mes").unwrap(), Some(account::SameName::Own));
@@ -490,7 +490,7 @@ fn blocking_rotates_keys_once_per_hour_and_drops_requests() {
     let mut me = Node::new("block", 120);
     let mut rng = TestRng::seeded(121);
     for i in 1..=4u8 {
-        let set = aks::generate(1, 1, true, 0, &mut rng).set;
+        let set = aks::generate(1, 1, 1, true, 0, &mut rng).set;
         account::add_contact(&mut me.store, &[i; 32], &format!("C{i}"), &set, T0, &mut rng).unwrap();
     }
     let before = account::own_aks(&me.store, &me.account).unwrap();

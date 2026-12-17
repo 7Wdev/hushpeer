@@ -51,8 +51,8 @@ fn revocation_replaces_keys_links_and_sessions_in_one_go() {
     account::add_contact(&mut a.store, &b.account.account_id, "b", &set_b, T0, &mut a.rng).unwrap();
     account::add_contact(&mut a.store, &c.account.account_id, "c", &set_c, T0, &mut a.rng).unwrap();
     account::block(&mut a.store, &c.account.account_id, 1, T0).unwrap();
-    // mailboxes: slots 0 and 3 active, 2 asked, 4 released
-    for (slot, state, who) in [(0u8, 2u8, [10u8; 32]), (2, 1, [12; 32]), (3, 2, [13; 32]), (4, 3, [14; 32])] {
+    // mailboxes: slots 0 and 3 active, 2 asked, 4 free (a released key lives in mailbox_key_held)
+    for (slot, state, who) in [(0u8, 2u8, [10u8; 32]), (2, 1, [12; 32]), (3, 2, [13; 32])] {
         a.store
             .conn()
             .execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, x'01', ?3, 5)", params![slot, &who[..], state])
@@ -91,6 +91,10 @@ fn revocation_replaces_keys_links_and_sessions_in_one_go() {
     assert_eq!(m.revoked, vec![dev2.device_id]);
     assert_eq!(account::load_manifest(&a.store, &me).unwrap().unwrap().1, r.manifest);
     assert_eq!(count(&a, "SELECT version FROM manifest_publish_pending WHERE id = 1"), m.version as i64);
+    // step 6a: the new set is marked as not yet sent in the same transaction (upkeep B4), so a
+    // stop before the commit of its sends still gets it to every contact
+    assert_eq!(count(&a, "SELECT aks_version FROM rotation_unsent WHERE id = 1"), r.aks.aks_version as i64);
+    assert_eq!(account::unsent_aks(&mut a.store, &a.account).unwrap().map(|s| s.aks_version), Some(r.aks.aks_version));
     // the address key set: rotated at once, one mailbox key per active slot, the old set listened on
     assert_eq!(r.aks.aks_version, hp_identity::aks::next_version(old.aks_version, now).unwrap(), "max(v + 1, now_s)");
     assert_eq!(account::own_aks(&a.store, &a.account).unwrap().aks_version, r.aks.aks_version);
@@ -101,7 +105,7 @@ fn revocation_replaces_keys_links_and_sessions_in_one_go() {
     assert_eq!(count(&a, &q), 1);
     // the notice: contacts that are not blocked
     assert_eq!(r.notify, vec![b.account.account_id]);
-    // mailboxes: every asked or active slot gets a new key and a new ask; released stays
+    // mailboxes: every asked or active slot gets a new key and a new ask; a free slot stays free
     let slots: Vec<u8> = r.mailbox_asks.iter().map(|(_, ask)| ask.slot).collect();
     assert_eq!(slots, vec![0, 2, 3]);
     assert_eq!(r.mailbox_asks[0].0, [10; 32]);
@@ -114,7 +118,7 @@ fn revocation_replaces_keys_links_and_sessions_in_one_go() {
         assert_eq!(k.expose_secret(), ask.key.expose_secret());
         assert_eq!(ask.quota, hp_wire::consts::MAILBOX_QUOTA_PER_OWNER);
     }
-    assert_eq!(count(&a, "SELECT count(*) FROM mailbox_own WHERE slot = 4 AND key_sealed = x'01'"), 1);
+    assert_eq!(count(&a, "SELECT count(*) FROM mailbox_own WHERE slot = 4"), 0);
     assert_eq!(count(&a, "SELECT asked_ms FROM mailbox_own WHERE slot = 2"), now as i64);
     assert_eq!(count(&a, "SELECT asked_ms FROM mailbox_own WHERE slot = 0"), 5);
     // invites: all open links revoked, reusable ones listed for replacing
@@ -170,14 +174,17 @@ fn an_old_sets_mailbox_keys_are_held_not_listened_on_and_the_hold_is_bounded() {
     const DAY: u64 = 86_400_000;
     let mut a = node_with("rv-h", 60, &[entry(61)], vec![]);
     let me = a.account.account_id;
-    a.store.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (0, ?1, x'01', 2, 5)", params![&[10u8; 32][..]]).unwrap();
-    // a set with one mailbox key, then a rotation every hour (a block each time)
+    // all five mailboxes, so every set holds `MAILBOXES_MAX` mailbox keys
+    for slot in 0..hp_wire::consts::MAILBOXES_MAX as u8 {
+        a.store.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, x'01', 2, 5)", params![slot, &[10 + slot; 32][..]]).unwrap();
+    }
+    // a rotation every hour (a block each time)
     let mut versions = Vec::new();
     for h in 0..(hp_wire::consts::AKS_HELD_MAX as u64 + 6) {
         let now = T0 + h * 3_600_000;
         account::block(&mut a.store, &[h as u8 + 100; 32], 1, now).unwrap();
         if let Some(r) = account::rotation_tick(&mut a.store, &a.account, now, &mut a.rng).unwrap() {
-            assert_eq!(r.aks.mbox_keys.len(), 1);
+            assert_eq!(r.aks.mbox_keys.len(), hp_wire::consts::MAILBOXES_MAX as usize);
             versions.push(r.aks.aks_version);
         }
     }
@@ -191,13 +198,13 @@ fn an_old_sets_mailbox_keys_are_held_not_listened_on_and_the_hold_is_bounded() {
     assert_eq!(listened, 1, "only the set superseded today is listened on");
     assert_eq!(old, 0, "an old set goes when its listening ends (M1a §8.3); only its mailbox keys are held");
     let held = count(&a, "SELECT count(*) FROM mailbox_key_held WHERE mode = 2");
-    assert_eq!(held as usize, hp_wire::consts::AKS_HELD_MAX, "the hold is bounded");
+    assert_eq!(held as usize, hp_wire::consts::AKS_HELD_KEYS_MAX, "the hold is bounded: 32 sets' worth of keys (orch)");
     // the oldest went first: the rows left are the newest ones
     let first: i64 = count(&a, "SELECT min(id) FROM mailbox_key_held");
     let last: i64 = count(&a, "SELECT max(id) FROM mailbox_key_held");
     assert_eq!(last - first + 1, held, "the oldest held keys went first");
-    // the first set was made before the mailbox, so it had no mailbox key; every later one had one
-    assert_eq!(versions.len(), last as usize, "one held key per superseded set that had one");
+    // the first set was made before the mailboxes, so it had no mailbox key; every later one had five
+    assert_eq!(versions.len() * hp_wire::consts::MAILBOXES_MAX as usize, last as usize, "five held keys per superseded set that had them");
     assert!(account::held_mailbox_keys(&a.store, epoch as u64).unwrap().listen.is_empty(), "none of them is listened on");
     // 40 days later every held key is gone (the hold is MAILBOX_HOLD_EPOCHS after the listening)
     let much_later = later + 40 * DAY;
@@ -209,4 +216,32 @@ fn an_old_sets_mailbox_keys_are_held_not_listened_on_and_the_hold_is_bounded() {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Stand-in's review of 6b, point 4: a revoked own device's `sync_pending` rows go with it, as
+/// its label does; a contact's manifest that drops a device with the id of an own device
+/// (contacts know our device ids from our manifest) leaves that device's rows.
+#[test]
+fn a_revoked_devices_waiting_ops_go_with_it() {
+    let (dev2, dev3) = (entry(62), entry(63));
+    let mut a = node_with("rv-pend", 64, &[dev2.clone(), dev3.clone()], vec![]);
+    let keys = a.account.aik(&a.store, &mut a.vault, &mut NoAuth).unwrap();
+    for d in [&dev2, &dev3] {
+        a.store.conn().execute("INSERT INTO sync_pending (to_device, kind, key) VALUES (?1, 5, ?2)", params![&d.device_id[..], &[0x58u8; 32][..]]).unwrap();
+    }
+    let waiting = |a: &Node, d: &DeviceEntry| a.store.conn().query_row("SELECT count(*) FROM sync_pending WHERE to_device = ?1", [&d.device_id[..]], |r| r.get::<_, i64>(0)).unwrap();
+    // a contact lists a device with dev3's id, then drops it
+    let mut c = Node::new("rv-pend-c", 65);
+    let ckeys = c.account.aik(&c.store, &mut c.vault, &mut NoAuth).unwrap();
+    let (cur, _) = account::load_manifest(&c.store, &c.account.account_id).unwrap().unwrap();
+    let fake = DeviceEntry { device_id: dev3.device_id, ..entry(66) };
+    let m1 = build_manifest(&ckeys.aik, vec![c.account.device_entry(1), fake], vec![], cur.version, 1, &mut c.rng).unwrap();
+    let v1 = hp_wire::Manifest::decode(&m1).unwrap().version;
+    let m2 = build_manifest(&ckeys.aik, vec![c.account.device_entry(1)], vec![], v1, 2, &mut c.rng).unwrap();
+    account::accept_manifest(&mut a.store, &m1, Some(&c.account.account_id), T0).unwrap();
+    account::accept_manifest(&mut a.store, &m2, Some(&c.account.account_id), T0).unwrap();
+    assert_eq!(waiting(&a, &dev3), 1, "a contact's manifest deleted an own device's waiting op");
+    account::revoke_device(&mut a.store, &a.account, &keys, &dev2.device_id, T0 + 10_000_000, &mut a.rng).unwrap();
+    assert_eq!(waiting(&a, &dev2), 0, "the revoked device's waiting ops go with it");
+    assert_eq!(waiting(&a, &dev3), 1, "another device's stay");
 }

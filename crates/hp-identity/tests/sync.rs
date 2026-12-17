@@ -1,6 +1,9 @@
 //! Own-device sync rules (M5a §4.2, §4.3).
 
-use hp_identity::sync::{aks_wins, lww_wins, sender_ok, tombstone_until_ms, BlockState, SyncClock};
+use hp_crypto::hash;
+use hp_crypto::test_rng::TestRng;
+use hp_identity::aks;
+use hp_identity::sync::{aks_order, aks_tie_wins, aks_wins, lww_wins, op_sender_ok, sender_ok, tombstone_until_ms, AksOrder, BlockState, SyncClock};
 use hp_wire::consts::{SYNC_COUNTER_JUMP, SYNC_COUNTER_MAX};
 use hp_wire::sync::OpId;
 
@@ -78,7 +81,8 @@ fn last_writer_wins_in_any_order() {
 #[derive(Clone, Copy)]
 enum Op {
     Block(OpId),
-    Unblock(OpId),
+    /// The `Unblock`'s own id, and the `Block` it names.
+    Unblock(OpId, OpId),
 }
 
 fn blocked_after(ops: &[Op]) -> bool {
@@ -86,7 +90,7 @@ fn blocked_after(ops: &[Op]) -> bool {
     for op in ops {
         match *op {
             Op::Block(i) => s.on_block(i),
-            Op::Unblock(u) => s.on_unblock(u),
+            Op::Unblock(own, undoes) => s.on_unblock(own, undoes),
         }
     }
     s.blocked()
@@ -97,44 +101,103 @@ fn block_wins_over_a_concurrent_unblock_in_every_order() {
     let b1 = id(5, A);
     let b2 = id(6, B);
     // B blocks again while A, not knowing of it, unblocks b1.
-    let ops = [Op::Block(b1), Op::Unblock(b1), Op::Block(b2)];
+    let ops = [Op::Block(b1), Op::Unblock(id(6, A), b1), Op::Block(b2)];
     for p in permutations(&ops) {
         assert!(blocked_after(&p), "a block made without knowledge of the unblock stands");
     }
     // Unblocking the newest block unblocks, in every order.
-    let ops = [Op::Block(b1), Op::Block(b2), Op::Unblock(b2)];
+    let ops = [Op::Block(b1), Op::Block(b2), Op::Unblock(id(7, B), b2)];
     for p in permutations(&ops) {
         assert!(!blocked_after(&p));
     }
     // Block, unblock, block again.
     let b3 = id(9, A);
-    let ops = [Op::Block(b1), Op::Unblock(b1), Op::Block(b3)];
+    let ops = [Op::Block(b1), Op::Unblock(id(6, A), b1), Op::Block(b3)];
     for p in permutations(&ops) {
         assert!(blocked_after(&p));
     }
     assert!(!blocked_after(&[]));
-    assert!(!blocked_after(&[Op::Unblock(b1)]), "an unblock alone blocks nothing");
+    assert!(!blocked_after(&[Op::Unblock(id(6, A), b1)]), "an unblock alone blocks nothing");
+}
+
+/// §4.3 block state (orch 7788670091, the Stand-in's case): the newest `Unblock` decides, and it
+/// undoes only the `Block` it names. Blocks 5 (A) and 7 (C); C undoes 7 (op 9); A, which never saw
+/// 7, undoes 5 (op 10). Op 10 is the newest `Unblock`, it names 5, and 7 is the stored `Block`:
+/// X stays blocked in all 24 orders of arrival.
+#[test]
+fn the_newest_unblock_decides_in_all_24_orders() {
+    const C: [u8; 16] = [4; 16];
+    let ops = [Op::Block(id(5, A)), Op::Block(id(7, C)), Op::Unblock(id(9, C), id(7, C)), Op::Unblock(id(10, A), id(5, A))];
+    let all = permutations(&ops);
+    assert_eq!(all.len(), 24);
+    for p in all {
+        assert!(blocked_after(&p), "a newer Block than the one the newest Unblock names stands");
+    }
+    // the same ops without the late unblock of 5: op 9 names the stored block, X is unblocked
+    for p in permutations(&ops[..3]) {
+        assert!(!blocked_after(&p));
+    }
+    // an Unblock that arrives before the Block it names takes effect once that Block is stored
+    let mut s = BlockState::default();
+    s.on_unblock(id(8, A), id(5, A));
+    assert!(!s.blocked());
+    s.on_block(id(5, A));
+    assert!(!s.blocked());
+    // an older Unblock does not replace the stored one
+    s.on_unblock(id(6, B), id(3, B));
+    assert_eq!(s.unblock, Some((id(8, A), id(5, A))));
+    assert!(!s.blocked());
 }
 
 #[test]
-fn the_newer_address_key_set_wins_and_ties_go_to_the_lower_device() {
+fn the_newer_address_key_set_wins_and_ties_go_to_the_lower_hash() {
     let both = [A, B];
-    assert!(aks_wins((3, B), (4, B), &both));
-    assert!(!aks_wins((4, A), (3, A), &both));
-    assert!(aks_wins((4, B), (4, A), &both), "equal versions: the lower device_id");
-    assert!(!aks_wins((4, A), (4, B), &both));
-    assert!(!aks_wins((4, A), (4, A), &both), "the same set twice");
+    assert_eq!(aks_order(((7, 3), B), ((7, 4), B), &both), AksOrder::Wins);
+    assert_eq!(aks_order(((7, 4), A), ((7, 3), A), &both), AksOrder::Loses);
+    // equal pairs: the sets decide, not the makers (orch's tie rule, 7778263408)
+    assert_eq!(aks_order(((7, 4), B), ((7, 4), A), &both), AksOrder::Tie);
+    assert_eq!(aks_order(((7, 4), A), ((7, 4), B), &both), AksOrder::Tie);
+    let mut rng = TestRng::seeded(5);
+    let x = aks::generate(4, 7, 1, true, 0, &mut rng).set;
+    let y = aks::generate(4, 7, 1, true, 0, &mut rng).set;
+    let lower_y = hash(&y.encode().unwrap()) < hash(&x.encode().unwrap());
+    for (mx, my) in [(A, B), (B, A)] {
+        assert_eq!(aks_wins((&x, mx), (&y, my), &both).unwrap(), lower_y, "the lower BLAKE3 of the 318 B set, whoever made it");
+        assert_eq!(aks_wins((&y, my), (&x, mx), &both).unwrap(), !lower_y);
+    }
+    assert_eq!(aks_tie_wins(&x, &y).unwrap(), lower_y);
+    assert!(!aks_wins((&x, A), (&x, A), &both).unwrap(), "the same set twice");
+    assert!(!aks_wins((&x, A), (&x, B), &both).unwrap(), "the same set from another maker");
+    assert!(!aks_tie_wins(&x, &x).unwrap());
+    // the pair still ranks first
+    let z = aks::generate(5, 7, 1, true, 0, &mut rng).set;
+    assert!(aks_wins((&x, A), (&z, B), &both).unwrap());
+    assert!(!aks_wins((&z, B), (&x, A), &both).unwrap());
 }
 
 #[test]
 fn a_set_from_a_device_no_longer_in_the_own_manifest_always_loses() {
     // A (the lower id) was revoked; B is the only device left
     let left = [B];
-    assert!(!aks_wins((4, B), (4, A), &left), "on a tie the revoked device's lower id does not win");
-    assert!(!aks_wins((4, B), (9, A), &left), "nor with a higher version");
-    assert!(aks_wins((9, A), (4, B), &left), "a stored set of the revoked device loses to the revoker's");
-    assert!(aks_wins((4, A), (4, B), &left));
-    assert!(!aks_wins((4, A), (5, A), &left), "one revoked set never replaces another");
+    assert_eq!(aks_order(((7, 4), B), ((7, 4), A), &left), AksOrder::Loses, "on a tie the revoked device's set does not win");
+    assert_eq!(aks_order(((7, 4), B), ((7, 9), A), &left), AksOrder::Loses, "nor with a higher version");
+    assert_eq!(aks_order(((7, 9), A), ((7, 4), B), &left), AksOrder::Wins, "a stored set of the revoked device loses to the revoker's");
+    assert_eq!(aks_order(((7, 4), A), ((7, 4), B), &left), AksOrder::Wins);
+    assert_eq!(aks_order(((7, 4), A), ((7, 5), A), &left), AksOrder::Loses, "one revoked set never replaces another");
+    // whatever the sets' hashes
+    let mut rng = TestRng::seeded(6);
+    let x = aks::generate(4, 7, 1, true, 0, &mut rng).set;
+    let y = aks::generate(4, 7, 1, true, 0, &mut rng).set;
+    assert!(!aks_wins((&x, B), (&y, A), &left).unwrap() && !aks_wins((&y, B), (&x, A), &left).unwrap());
+    assert!(aks_wins((&x, A), (&y, B), &left).unwrap() && aks_wins((&y, A), (&x, B), &left).unwrap());
+}
+
+#[test]
+fn the_manifest_version_ranks_first() {
+    let both = [A, B];
+    assert_eq!(aks_order(((7, u64::MAX), A), ((8, 1), B), &both), AksOrder::Wins, "a newer manifest beats any version under an older one");
+    assert_eq!(aks_order(((8, 1), B), ((7, u64::MAX), A), &both), AksOrder::Loses);
+    assert_eq!(aks_order(((8, 5), B), ((8, 5), A), &both), AksOrder::Tie, "equal pairs: the sets decide");
 }
 
 #[test]
@@ -157,4 +220,26 @@ fn permutations<T: Copy>(v: &[T]) -> Vec<Vec<T>> {
         }
     }
     out
+}
+
+/// §4.4, "Re-sending" (orch 7768363794): the session's device must be current; the op's maker is
+/// that device, or, for a re-sent op, a current device or one of the manifest's revoked list.
+#[test]
+fn a_re_sent_op_may_carry_another_makers_id() {
+    let own = [A, B];
+    let revoked = [GONE];
+    let stranger = [7u8; 16];
+    assert!(op_sender_ok(&id(5, A), &A, &own, &revoked));
+    assert!(op_sender_ok(&id(5, B), &A, &own, &revoked), "a current device's op re-sent by A");
+    assert!(op_sender_ok(&id(5, GONE), &A, &own, &revoked), "a revoked device's op re-sent by A");
+    assert!(!op_sender_ok(&id(5, stranger), &A, &own, &revoked), "a maker in neither list");
+    assert!(!op_sender_ok(&id(5, A), &GONE, &own, &revoked), "never over a revoked device's session");
+    assert!(!op_sender_ok(&id(5, GONE), &GONE, &own, &revoked));
+    // the header rule stays strict
+    assert!(!sender_ok(&id(5, B), &A, &own));
+    let mut c = SyncClock::new(1).unwrap();
+    assert!(c.accept_op(&id(5, stranger), &A, &own, &revoked).is_err());
+    assert_eq!(c.counter(), 1, "a refused op does not move the clock");
+    c.accept_op(&id(5, GONE), &A, &own, &revoked).unwrap();
+    assert_eq!(c.counter(), 5);
 }

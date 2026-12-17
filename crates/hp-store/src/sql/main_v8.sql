@@ -1,5 +1,6 @@
 -- Migration 8 (docs/spec/M5a-devices-mailboxes.md §7.7): multi-device, sync, mailboxes, backup v2
--- and the account-beacon restore (§6.3). Additive only: a store at 7 opens and migrates.
+-- and the account-beacon restore (§6.3). Additive but for address_key_set, rebuilt with its rows (step
+-- 6a): a store at 7 opens and migrates.
 ALTER TABLE device_self ADD COLUMN label TEXT;
 ALTER TABLE contact ADD COLUMN reintro_secret_sealed BLOB;   -- §6.3; NULL for contacts made before migration 8
 ALTER TABLE invite ADD COLUMN creator_device_id BLOB CHECK (creator_device_id IS NULL OR length(creator_device_id) = 16);  -- §4.2: NULL = this device; a single-use invite is answered only by its creator
@@ -11,14 +12,26 @@ CREATE TABLE sync_clock (id INTEGER PRIMARY KEY CHECK (id = 1), counter INTEGER 
 CREATE TABLE sync_lww (              -- newest op applied per key (§4.2)
   kind INTEGER NOT NULL, key BLOB NOT NULL, counter INTEGER NOT NULL,
   device_id BLOB NOT NULL CHECK (length(device_id) = 16), tombstone_until_ms INTEGER,
-  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key));
+  undoes BLOB,                       -- §4.4 (step 6b, in place): kind 6 only, the named Block's counter (8, BE) ‖ device_id (16)
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key),
+  CHECK ((kind = 6) = (undoes IS NOT NULL)), CHECK (undoes IS NULL OR length(undoes) = 24));
+ALTER TABLE account ADD COLUMN sync_hash_key_sealed BLOB;  -- §4.4: 32 B sync_hash_key, sealed under the device key; made at creation, linking and restore
+CREATE TABLE sync_pending (          -- §4.4: an op that has not yet left for an own device; no op bytes
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),
+  kind INTEGER NOT NULL CHECK (kind BETWEEN 1 AND 20), key BLOB NOT NULL CHECK (length(key) >= 1),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_device, kind, key));
+CREATE TABLE sync_gone (             -- §4.4: a deletion older than SYNC_TOMBSTONE, shrunk to key_hash and op id, kept for good
+  kind INTEGER NOT NULL CHECK (kind IN (4, 11)),   -- ContactRemoved, InviteRevoked
+  key_hash BLOB NOT NULL CHECK (length(key_hash) = 8), counter INTEGER NOT NULL CHECK (counter >= 1),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key_hash, counter, device_id));
 CREATE TABLE manifest_publish_pending (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(slot)
   slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 4),
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
-  key_sealed BLOB NOT NULL, state INTEGER NOT NULL,   -- 1 asked, 2 active (a released key moves to mailbox_key_held)
-  asked_ms INTEGER NOT NULL, listen_until_epoch INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+  key_sealed BLOB NOT NULL, state INTEGER NOT NULL CHECK (state IN (1, 2)),   -- 1 asked, 2 active (a released key moves to mailbox_key_held)
+  asked_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_key_held (      -- own mailbox keys kept after a release or a rotation (§5.2). row_key = u64(id)
   id INTEGER PRIMARY KEY, key_sealed BLOB NOT NULL,
   mode INTEGER NOT NULL CHECK (mode IN (1, 2)),   -- 1 listen (a released mailbox's key), 2 recognise only
@@ -46,3 +59,25 @@ CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contact
   spk_id INTEGER,                          -- that writes the outbox rows; while set, the upkeep sends again
   aks_version INTEGER,
   ver INTEGER NOT NULL DEFAULT 1);
+-- Step 6a (orch's ruling 1, 2026-12-16): sets rank by (manifest_version, aks_version). A contact's
+-- set that names a newer manifest than the contact holds waits for it, kept with the device that
+-- sent it (own rows: NULL); a waiting set whose sender a newer manifest drops is deleted. A
+-- contact's sets are keyed by sending device as well as version (A2, 7778249499), so a guessed
+-- duplicate from a device that is later dropped cannot hide the real set with the same pair; a
+-- row without a sender (own sets; a contact's set from a link, a backup or before migration 8) is
+-- keyed by version alone. row_key = account_id ‖ u64_be(aks_version) ‖ from_device (if set).
+CREATE TABLE address_key_set_v8 (
+  account_id      BLOB NOT NULL,
+  aks_version     INTEGER NOT NULL,
+  effective_epoch INTEGER NOT NULL,
+  listen_until_epoch INTEGER,
+  intro_permitted INTEGER NOT NULL,
+  keys_sealed     BLOB NOT NULL,
+  received_ms     INTEGER NOT NULL,
+  manifest_version INTEGER NOT NULL DEFAULT 0,
+  from_device     BLOB CHECK (from_device IS NULL OR length(from_device) = 16));
+INSERT INTO address_key_set_v8 (account_id, aks_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms)
+  SELECT account_id, aks_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms FROM address_key_set;
+DROP TABLE address_key_set;
+ALTER TABLE address_key_set_v8 RENAME TO address_key_set;
+CREATE UNIQUE INDEX address_key_set_key ON address_key_set (account_id, aks_version, ifnull(from_device, x''));

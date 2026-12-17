@@ -6,7 +6,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::codec::{Reader, Writer};
 use crate::consts::{
-    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, AKS_FMT_V2, AEAD_TAG_LEN, AIK_PUBLIC_KEY_LEN, CONTACT_REQUEST_HEADER_LEN, CONTACT_REQUEST_POSTAGE_OFFSET,
+    ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, AKS_FMT_V3, AEAD_TAG_LEN, AIK_PUBLIC_KEY_LEN, CONTACT_REQUEST_HEADER_LEN, CONTACT_REQUEST_POSTAGE_OFFSET,
     CONTACT_REQUEST_WORK_NONCE_OFFSET, DEVICE_ID_LEN, DISPLAY_NAME_MAX, INTRO_TOKENS,
     INTRO_TOKEN_LEN, INVITE_BUNDLE_LEN, INVITE_BUNDLE_SEALED_LEN, INVITE_MBOX_EPOCHS, INVITE_MBOX_SLOTS,
     OBJECT_FMT_V1, OWN_ADDRESS_KEY_SET_LEN, REQUEST_BODY_LEN, REQUEST_WORK_BASE, REQUEST_WORK_MAX, SETUP_MAX_LEN, SUITE_V2, TAG_LEN,
@@ -463,12 +463,17 @@ impl RequestBody {
 
 // ---------------------------------------------------------------------------- address key set
 
-/// Address key set (M1a spec §8.4; M5a §7.4: `beacon_pub` added), 310 B. Holds secrets: not
-/// `Clone`.
+/// Address key set (M1a spec §8.4; M5a §7.4: `beacon_pub` and `manifest_version` added), 318 B.
+/// Holds secrets: not `Clone`.
 #[derive(Debug)]
 pub struct AddressKeySet {
     /// ≥ 1.
     pub aks_version: u64,
+    /// The version of the own manifest its maker held when it made the set, ≥ 1. Sets compare by
+    /// `(manifest_version, aks_version)` (orch's ruling 1, 2026-12-16): a revocation raises the
+    /// manifest version, so the revoker's set beats every set the revoked device made. The set is
+    /// not signed, so this is its sender's claim; `hp-identity` decides when to believe it.
+    pub manifest_version: u64,
     pub effective_epoch: u64,
     pub tag_key: SecretKey32,
     pub addr_key: SecretKey32,
@@ -485,13 +490,16 @@ impl AddressKeySet {
     /// Offset of `beacon_pub` in the encoding.
     pub const BEACON_PUB_OFFSET: usize = ADDRESS_KEY_SET_LEN - 2 - 32;
 
-    /// The 310-byte encoding. Secret: it holds every key of the set.
+    /// The 318-byte encoding. Secret: it holds every key of the set.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         if self.aks_version == 0 {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::AksVersion), 2));
         }
+        if self.manifest_version == 0 {
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::AksManifestVersion), 10));
+        }
         if self.mbox_keys.len() > INVITE_MBOX_SLOTS {
-            return Err(WireError::new(ErrorKind::OutOfRange(Field::MailboxCount), 115));
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::MailboxCount), 123));
         }
         if self.beacon_pub == [0u8; 32] {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::BeaconPub), Self::BEACON_PUB_OFFSET));
@@ -499,8 +507,9 @@ impl AddressKeySet {
         let mut out = Zeroizing::new(vec![0u8; ADDRESS_KEY_SET_LEN]);
         let mut w = Writer::new(&mut out);
         w.u8(SUITE_V2)?;
-        w.u8(AKS_FMT_V2)?;
+        w.u8(AKS_FMT_V3)?;
         w.u64(self.aks_version)?;
+        w.u64(self.manifest_version)?;
         w.u64(self.effective_epoch)?;
         w.bytes(self.tag_key.expose_secret())?;
         w.bytes(self.addr_key.expose_secret())?;
@@ -525,13 +534,18 @@ impl AddressKeySet {
         if r.u8()? != SUITE_V2 {
             return Err(WireError::new(ErrorKind::UnknownSuite, 0));
         }
-        if r.u8()? != AKS_FMT_V2 {
+        if r.u8()? != AKS_FMT_V3 {
             return Err(WireError::new(ErrorKind::UnknownFormat, 1));
         }
         let v_at = r.offset();
         let aks_version = r.u64()?;
         if aks_version == 0 {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::AksVersion), v_at));
+        }
+        let m_at = r.offset();
+        let manifest_version = r.u64()?;
+        if manifest_version == 0 {
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::AksManifestVersion), m_at));
         }
         let effective_epoch = r.u64()?;
         let tag_key = SecretKey32(*r.array::<32>()?);
@@ -571,12 +585,12 @@ impl AddressKeySet {
         }
         r.zeros(2, ErrorKind::PaddingNonZero)?;
         r.finish()?;
-        Ok(Self { aks_version, effective_epoch, tag_key, addr_key, intro_key, mbox_keys, beacon_pub })
+        Ok(Self { aks_version, manifest_version, effective_epoch, tag_key, addr_key, intro_key, mbox_keys, beacon_pub })
     }
 }
 
-/// The account's own address key set as own devices hold it (M5a §7.4): `AddressKeySet (310) ‖
-/// beacon_seed (32)`, 342 B. It travels in `OwnAks`, `AksUpdate`, the link transfer and backup
+/// The account's own address key set as own devices hold it (M5a §7.4): `AddressKeySet (318) ‖
+/// beacon_seed (32)`, 350 B. It travels in `OwnAks`, `AksUpdate`, the link transfer and backup
 /// section 1, never to a contact. `beacon_seed` is non-zero. Whether `beacon_pub` is the key made
 /// from `beacon_seed` is checked by `hp-identity`, which has the curve (`aks::check_own`).
 #[derive(Debug)]
@@ -586,7 +600,7 @@ pub struct OwnAddressKeySet {
 }
 
 impl OwnAddressKeySet {
-    /// The 342-byte encoding. Secret.
+    /// The 350-byte encoding. Secret.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         if self.beacon_seed.expose_secret() == &[0u8; 32] {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::BeaconSeed), ADDRESS_KEY_SET_LEN));

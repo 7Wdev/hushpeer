@@ -12,6 +12,7 @@ mod gpu_gate;
 pub mod outbound;
 pub mod power;
 pub mod preview;
+mod repair;
 pub mod view;
 
 use std::sync::atomic::{AtomicU64, Ordering};

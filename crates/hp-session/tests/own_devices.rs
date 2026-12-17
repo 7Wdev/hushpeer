@@ -126,6 +126,25 @@ fn a_sync_reaches_own_devices_only_and_never_a_graph() {
 }
 
 #[test]
+fn a_sync_sent_to_one_own_device_reaches_that_device_alone() {
+    let mut w = World::new();
+    // a third own device M, known to E, with no session yet
+    w.e.known.push(known(&dev(4, A)));
+    let c = sync_block();
+    let all = w.e.send_content(&A, &c, 10, &mut w.re).unwrap();
+    assert!(all.iter().any(|e| matches!(e, Event::NoSession { to } if to.device == [4; 16])), "send_content goes to every own device");
+    let ev = w.e.send_sync_to(&N, &c, 10, &mut w.re).unwrap();
+    assert!(!ev.iter().any(|e| matches!(e, Event::NoSession { .. })), "M is not asked");
+    let out = emits(&ev);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].1, Some(N));
+    assert_eq!(controls(&w.to(N, &ev)), vec![(&A, &E, ctype::SYNC, c.payload.clone())]);
+    assert!(w.e.send_sync_to(&[9; 16], &c, 10, &mut w.re).unwrap().is_empty(), "an unknown device gets nothing");
+    let not_sync = obj(ctype::MANIFEST, vec![]);
+    assert_eq!(w.e.send_sync_to(&N, &not_sync, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+}
+
+#[test]
 fn a_large_sync_goes_by_pointer_to_own_devices() {
     let mut w = World::new();
     let c = obj(ctype::SYNC, unhex(include_str!("../../hp-wire/tests/vectors/sync_contact_added.hex")));
@@ -148,6 +167,41 @@ fn the_wrong_conversation_is_refused_when_sending() {
     assert_eq!(w.e.send_content(&A, &text, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
     let release = obj(ctype::MAILBOX_RELEASE, vec![0]);
     assert_eq!(w.e.send_content(&A, &release, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+    let set = obj(ctype::ADDRESS_KEY_SET, vec![0; 318]);
+    assert_eq!(w.e.send_content(&A, &set, 10, &mut w.re).err(), Some(SessionError::WrongConversation), "the own set goes by `SYNC`");
+}
+
+/// Step 6a: the account's own manifest and prekey records go straight to own other devices in
+/// the own conversation (M5a §2.5 step 5, §3.2 step 6), inline or by pointer, and never enter a
+/// graph: N gets each as a control object named with E, the session's own peer device.
+#[test]
+fn own_manifest_and_prekey_records_reach_own_devices_only_and_never_a_graph() {
+    let mut w = World::new();
+    for (ct, len) in [(ctype::MANIFEST, 300), (ctype::MANIFEST, 6_000), (ctype::PREKEY, 300)] {
+        let c = obj(ct, vec![ct; len]);
+        let ev = w.e.send_content(&A, &c, 10, &mut w.re).unwrap();
+        assert_eq!(msgs(&ev), 0, "the sender keeps no message");
+        assert!(emits(&ev).iter().all(|(_, to)| to.is_none() || *to == Some(N)), "only the own other device");
+        let got = w.to(N, &ev);
+        assert_eq!(controls(&got), vec![(&A, &E, ct, c.payload.clone())]);
+        assert_eq!(msgs(&got), 0);
+    }
+    assert!(!w.e.graphs.contains_key(&A) && !w.n.graphs.contains_key(&A), "no own-conversation graph");
+}
+
+/// A contact's prekey record sent to the account is the contact's, in its own conversation: it
+/// never comes up as an own record.
+#[test]
+fn a_contacts_prekey_record_is_never_an_own_control_object() {
+    let mut w = World::new();
+    let hi = obj(ctype::TEXT, b"hi".to_vec());
+    let ev = w.e.send_content(&B, &hi, 10, &mut w.re).unwrap();
+    let _ = w.to(BD, &ev);
+    let pk = obj(ctype::PREKEY, vec![7; 300]);
+    let ev = w.b.send_content(&A, &pk, 11, &mut w.rb).unwrap();
+    let got = w.to(E, &ev);
+    assert!(controls(&got).is_empty());
+    assert!(got.iter().any(|e| matches!(e, Event::Msg { conv, .. } if *conv == B)), "in B's conversation");
 }
 
 #[test]

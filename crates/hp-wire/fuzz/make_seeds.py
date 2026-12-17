@@ -50,6 +50,10 @@ SEEDS = {
 # mailbox_msg: the target reads the ctype first (M5a §7.4).
 MAILBOX_MSG_SEEDS = [("mbox_ask.hex", 0x16), ("mbox_answer_accept.hex", 0x17), ("mbox_answer_full.hex", 0x17), ("mbox_release.hex", 0x18), ("mbox_backup.hex", 0x19), ("mbox_backup_retag.hex", 0x1A)]
 
+# sync_digest, sync_list: the body alone, after the 30-byte `SyncOp` header (M5a §4.4, §7.4).
+SYNC_HEADER_LEN = 30
+SYNC_BODY_SEEDS = {"sync_digest": ["sync_digest.hex"], "sync_list": ["sync_list*.hex"]}
+
 # reintro_notice: the target reads one byte first (even sealed, odd plaintext; M5a §6.3, §7.4).
 REINTRO_NOTICE_SEEDS = [("reintro_notice.hex", 0), ("reintro_notice_plain_min.hex", 1), ("reintro_notice_plain_max.hex", 1)]
 
@@ -142,6 +146,20 @@ def main():
             with open(os.path.join(out, "seed-" + name), "wb") as f:
                 f.write(data)
         print(f"{target}: {len(seeds)} seeds")
+    for target, patterns in SYNC_BODY_SEEDS.items():
+        out = os.path.join(HERE, "corpus", target)
+        os.makedirs(out, exist_ok=True)
+        n = 0
+        for pat in patterns:
+            for path in sorted(glob.glob(os.path.join(VEC, pat))):
+                with open(path, encoding="utf-8") as f:
+                    data = bytes.fromhex("".join(f.read().split()))
+                with open(os.path.join(out, "seed-" + os.path.basename(path)), "wb") as f:
+                    f.write(data[SYNC_HEADER_LEN:])
+                n += 1
+        print(f"{target}: {n} seeds")
+        if n == 0:
+            raise SystemExit(f"no seeds for {target}")
     # devlink_record: `list (0 state, 1 history) ‖ kind ‖ body` from the framed record vectors
     # (`kind ‖ ver ‖ len (4) ‖ body`).
     out = os.path.join(HERE, "corpus", "devlink_record")

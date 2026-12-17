@@ -35,6 +35,7 @@ The brief also binds D2 (QR device-to-device transfer), D3 (full multi-device in
 | V9 | §5.4: linking "connects directly" (no transport named) | **LAN only in M5a** (no internet path for linking; the owner, Q2). For M6 the owner allows linking over Bluetooth (BLE, inside HLink) for the account state, **without history**. | Both devices are in the same place to show and read the code. An internet path needs a rendezvous through the DHT or an anchor, which would show third parties a fresh, short-lived identity at the moment of a link. |
 | V10 | §7.4: whoever holds bundles for a tag announces `IH_held` for it | A mailbox **does not** announce `IH_held` for the owner's mailbox tags. The owner reaches its mailboxes by the M4 contact race (they are its contacts). A mailbox announces `IH_held` only for the owner's **recovery tag** (§6.1), which only the owner can compute, from `root_seed`. *For the owner, Q8.* | Every contact of the owner holds all of its mailbox keys (M1a §8.4), so it can compute the mailbox tags, look up `IH_held` in the DHT and get the mailbox device's own address: a device of another contact, possibly a stranger to it, often a phone at home. HLD §7.4's rule for own tags (announce through a relay, never from one's own address) shows the intent. |
 | V11 | §5.1, §7.2, §8.1: the address key set holds `tag_key`, `addr_key`, `intro_key` and the mailbox keys; presence is per device; the account tag carries content chunks only | **The account beacon (§6.3):** the address key set gains `beacon_pub` (and takes format 0x02, §7.4). Every account publishes one more BEP-44 item per epoch, signed by a new account-level key `BK`, which is not the AIK and can only publish a pointer. Its manifest object is cached at its anchors. A `ReintroNotice` (one bundle) is addressed like a chunk, to the account tag and the mailbox tags. *Approved by the owner (Q9, 2026-12-12).* | The owner's 10-minute restore target for a full backup on 2018 chips. A push that needs a stamp per contact device cannot meet it at the slow end; a pull that contacts start on demand can, with no stamp on its path. |
+| V12 | §6.4: a device can "request gaps from any device that has them (the peer's or its own)"; M1b §8 rule 4 sends a gap request to the peer's devices and to own other devices | **No gap requests towards contacts** (§4.5): a gap request goes only between own devices, and a `GAP_REQUEST` from a contact is ignored. *Step 6b; orch, 2026-12-16.* | Each answer names older parents, so a restored account (with a stolen phrase, say) could ask its contacts for a whole conversation, step by step. |
 
 Nothing else in the HLD changes. The manifest, the prekey record, the bundle, the invite bundle and the HLink design stay as they are.
 
@@ -298,7 +299,7 @@ Sync bundles are addressed to the receiving own device's device tag and up to 3 
 - **Overflow:** a received op whose `counter` is `SYNC_COUNTER_MAX` (2⁶³) or more, or more than `SYNC_COUNTER_JUMP` (2³²) above the highest counter this device has seen, is refused and dropped, and the clock does not move. A device never makes an op past `SYNC_COUNTER_MAX`. So no own device, faulty or not, can push the clock to `u64::MAX`.
 - **Sender:** a `SyncOp` is accepted only from a session with a device in the **current** own manifest, and only if the op's `device_id` is that device. Ops from a revoked device, even ones that arrive late, are dropped.
 - **Last writer wins** per object key: an op is applied only if its `(counter, device_id)` is greater than the one stored for that key (`sync_lww`, §7.7). Ops can arrive in any order and more than once.
-- **Block wins over a concurrent unblock** (security first): an `Unblock` names the op id of the `Block` it undoes and applies only if that is the newest `Block` op stored for that account. An unblock made without knowledge of a newer block therefore does nothing.
+- **Block wins over a concurrent unblock** (security first): an `Unblock` names the op id of the `Block` it undoes, and it undoes only that `Block` (§4.3, block state). An unblock made without knowledge of a newer block therefore does nothing.
 - **Contact removal** is a tombstone kept for 90 days, so an older `ContactUpdate` arriving late does not bring the contact back.
 
 | Op (`kind`) | Key | Effect on the receiving device |
@@ -324,9 +325,158 @@ Sync bundles are addressed to the receiving own device's device tag and up to 3 
 
 **Single-use invites** are answered only by the device that created them; the other devices store them so they can show and revoke them. Two devices both answering one single-use invite would make two contacts out of one link. Reusable invites are answered by any device; `RequestDone` removes the request from the other devices' lanes.
 
-### 4.3 The address key set across devices
+### 4.3 The address key set and block state across devices
 
 The address key set is one per account. Any device may start a rotation (block, revocation, intro toggle) or a mailbox update. When two devices rotate concurrently, the higher `aks_version` wins on every device; on equal versions, the set from the lower `device_id` wins, and the other device keeps listening on its set for `AKS_OLD_LISTEN` epochs like any old set (no message to it is lost). Only the winning set is sent to contacts; a device whose set lost sends nothing more for it. A set made by a device that is no longer in the current own manifest never wins, and a stored set made by such a device loses to any set from a current device, whatever the versions (§3.3).
+
+**Block state** (orch, 2026-12-16, after the Stand-in's fuzz; step 6b, not yet on main). Per account, the stored `Block` (kind 5) and the stored `Unblock` (kind 6) are each the newest op of their kind, by last writer wins (§4.2). The newest `Unblock` decides, and it undoes only the `Block` it names. So the account is blocked when a `Block` is stored and the stored `Unblock` does not name exactly that `Block`'s `(counter, device_id)`.
+- If a newer `Block` exists than the one the newest `Unblock` names, the account stays blocked. This holds whatever order the ops arrive in: an `Unblock` that arrives before the `Block` it names is stored, and it takes effect once that `Block` is the stored one.
+- **Example:** blocks 5 and 7. One device undoes 7 (op 9). Another, which never saw 7, undoes 5 (op 10). Op 10 is the newest `Unblock`, it names 5, and 7 is the stored `Block`, so the account is blocked, in all 24 orders of arrival.
+- *On `main`, `hp-identity::sync::BlockState` keeps the highest id any `Unblock` named, and calls that account unblocked. 6b changes it to this rule, with the example above as a test in all 24 orders.*
+- **Security:** when devices disagree, this errs on the side of blocked, and all devices end in the same state. The cost is that the user may have to unblock once more.
+
+### 4.4 Lost ops (step 6b; not yet on main)
+
+*Step 6b's design (issue #1, orch's rulings of 2026-12-16), written down before its code reaches `main`, so that an independent implementation can be built from this text alone. The pure rules are `hp-identity::syncrepair` and `hp-wire::sync` on the step 6 branch; the node's part (when to send, `sync_pending`, rebuilding ops) is `hp-identity::syncstore` and `hp-node::repair`, with op bodies built so far for kinds 3 to 6, 16 and 18 (an op of another kind is dropped with no `sync_lww` row, so the repair brings it once its body is built). Kind 7 leans on step 6a, also not yet on `main`: the address key set format `0x03` with its `manifest_version` (§7.4), and the `(manifest_version, aks_version)` order with ties to the lower BLAKE3 of the set, which replaces §4.3's tie to the lower `device_id`. Golden vectors (`sync_digest`, `sync_list`, `sync_list_aks`, `sync_list_empty`) come with the code. An independent Python reference, built from this text and orch's rulings, is on `main`: `reference/session/sync_*.py`, with `reference/vectors/m5a-sync.kat`; its readings are `reference/QUESTIONS.md` Q-S1 to Q-S16, and this text follows them. 6b's Rust is diffed against its `.kat`.*
+
+`SYNC` ops have no parents, so a gap request never asks for one. Two parts repair a lost op: an op waits until it has left, and own devices compare what they hold when they meet. Both work from the state, so nothing new is kept at rest but device ids, kinds, keys and keyed hashes.
+
+**Nothing here is random** (orch's point 7). There is no nonce, salt or random draw. Every byte below follows from the stored state, the sync clock, the time and the peer's messages, so two implementations given the same inputs make the same bytes.
+
+**An op waits until it has left** (`sync_pending (to_device, kind, key)`, §7.7).
+- Making an op adds a row for each own other device of the current manifest; a newer op for the same `(kind, key)` keeps the one row. A command's op is made in the same transaction as the command's own change (a `Block` with the blocklist row, an `Unblock` with its removal), so no stop leaves a change the other devices never learn of; if the op cannot be made, nothing changes and the command fails. A `Block` or `Unblock` is made even before `sync_hash_key` exists (an older account whose key the next unlock makes): only a kind a removal guards needs the key, and its rows wait until the repair has it (the Stand-in's review of 6b, point 3).
+- A revoked own device's rows go with it, as its `own_device` row does; a contact's manifest never deletes them (point 4).
+- When a session to that device can send, the op is rebuilt from the state at its key with the id stored in `sync_lww`, sent, and the row deleted in the same transaction as the session state. No op bytes are stored. An `Unblock` names the id stored with its row (the special kinds, below).
+- **Order:** a device's waiting ops for one peer leave in ascending kind order, then by key, so a `ContactAdded` goes before its `ContactPrekey` and an `InviteCreated` before its `InvitePrekey`. Lists and re-sent ops go in ascending kind order too.
+- A row whose key no longer has a `sync_lww` row (a removal deleted it meanwhile, below) is deleted without a send (Q-S12).
+- **A released mailbox** (orch's ruling 7788362695, with 7788431187). A `sync_lww` row of kind 15 for a slot with no `mailbox_own` row means that slot was released. Its rebuilt `MailboxChoice` is the own mailbox row (§7.3) with that `slot`, state 3, and the account all zeros and the key always zeros (the held key has no slot, so it cannot be named). `asked_ms` and `listen_until_epoch` are zeros as well. The receiver applies it by last writer wins, and moves the key from its own `mailbox_own` row for that slot to a held listen row, as at a release made there (§5.2). With no such row, it only stores the `sync_lww` row.
+- Kinds 21 and 22 never get a row (the table's `CHECK` allows kinds 1 to 20).
+
+**The key hash** (orch's point 1).
+- `sync_hash_key = derive_key(SYNC_KEY_HASH, root_seed)`: BLAKE3 in key-derivation mode with the context string `hushpeer/v1/sync/key-hash`, over the 32 B `root_seed`, 32 B of output. It is made where `root_seed` is at hand anyway (account creation, linking on the new device, restore), so every own device has the same key and it is never sent. It is stored sealed under the device key in `account.sync_hash_key_sealed` (§7.7).
+- `key_hash(kind, key) = BLAKE3-keyed(sync_hash_key, kind ‖ key)[..8]`: BLAKE3 in keyed mode with `sync_hash_key` as the key, over one byte `kind` followed by the key's bytes, with no length in between (each kind's key has a fixed length, below); the first 8 bytes of the output (`SYNC_KEY_HASH_LEN`). With the kind inside, one key has unrelated hashes in different kinds.
+- A key hash is never logged or printed (`ListEntry`'s `Debug` leaves it out).
+- **The key bytes** are §4.2's keys, each field as it is in the op's body, integers big-endian. *`syncstore::key_of` builds the keys of the kinds whose bodies are built (6b); this table is §4.2's Key column written as bytes.*
+
+| kind | Key | Bytes |
+|---|---|---|
+| 1 `ContactAdded`, 3 `ContactUpdate`, 4 `ContactRemoved`, 5 `Block`, 6 `Unblock` | the contact's `account_id` | 32 |
+| 2 `ContactPrekey` | `account_id ‖ device_id` (the record's device) | 48 |
+| 7 `AksUpdate` | the own `account_id` | 32 |
+| 8 `InviteCreated`, 9 `InviteChanged`, 11 `InviteRevoked` | `invite_tag` | 8 |
+| 10 `InvitePrekey` | `invite_tag ‖ prekey_id (4)` | 12 |
+| 13 `Setting` | the setting id (§7.3) | 1 |
+| 14 `ConversationSetting` | `conv_id` | 16 |
+| 15 `MailboxChoice` | `slot` | 1 |
+| 16 `MailboxExclude` | the excluded `account_id` | 32 |
+| 17 `MailboxDuty` | the owner's `account_id` | 32 |
+| 18 `DeviceLabel` | `device_id` | 16 |
+| 12, 19, 20 | `request_id` (16), `week` (4), `account_id` (32): kept in `sync_lww` and `sync_pending`, never hashed | — |
+
+**Entries** (orch's point 2). A device has one entry per key it holds, for each kind of `DIGEST_KINDS`: kinds 1 to 11 and 13 to 18, 17 kinds, in ascending order. Integers here and in both bodies below are big-endian, as everywhere in `hp-wire`.
+- **Kinds other than 7**, from a `sync_lww` row `(kind, key, counter, device_id)`: `key_hash(kind, key) (8) ‖ counter (8) ‖ device_id (16)`, 32 B. The counter and device are the stored op's id; `device_id` is the device that made the op.
+- **Kinds 4 and 11**, also from a `sync_gone` row: `key_hash (8) ‖ counter (8) ‖ device_id (16)` as stored. It is byte for byte the entry of the `sync_lww` row it replaced, so shrinking a deletion never changes a digest.
+- **Kind 7**, at most one entry: for the own set that stands (§4.3), `key_hash(7, own account_id) (8) ‖ manifest_version (8) ‖ aks_version (8) ‖ device_id (16)`, 40 B. The set's version pair stands in place of the counter, and `device_id` is the device that made the set. The `AksUpdate` op's own counter is not listed.
+- **Every entry:** `counter` in `1..SYNC_COUNTER_MAX`; for kind 7, both versions at least 1; `device_id` not all zero. A stored row that breaks this, or a second kind 7 entry, is a corrupt store, and no digest or list is made.
+- **Order:** one kind's entries sorted by their bytes, ascending (unsigned, byte by byte), so by `key_hash`, then the counter or the pair, then `device_id`. An exact repeat is kept once. Two different entries may share a `key_hash` when two keys of one kind collide.
+
+**`SyncDigest` (kind 21)** (orch's point 3).
+- `digest(kind) = derive_key(SYNC_DIGEST, kind ‖ e₁ ‖ … ‖ eₙ)[..16]`: BLAKE3 in key-derivation mode with the context string `hushpeer/v1/sync/digest`, over one byte `kind` and that kind's entries in the order above, joined with no count or length; the first 16 bytes of the output (`SYNC_DIGEST_LEN`). A kind with no entries is hashed over the byte `kind` alone, so each kind has its own empty digest.
+- **Body:** `count (1) = 17 ‖ (kind (1) ‖ digest (16)) × 17`, every kind of `DIGEST_KINDS` exactly once, in ascending order: 290 B, 320 B as a `SyncOp`. One size, one encoding.
+- **Parser:** a `count` other than 17 is `OutOfRange(SyncLen)`; a kind byte that is not the one due at its place (left out, swapped, repeated, or not a digest kind) is `OutOfRange(SyncKind)`; a short body is `Truncated` and an extra byte `TrailingBytes` (in a `SyncOp`, `len` must equal the rest: `OutOfRange(SyncLen)`).
+
+**`SyncList` (kind 22)** (orch's point 2).
+- **Body:** `kind (1) ‖ page (1) ‖ pages (1) ‖ n (2) ‖ entry × n ‖ pad`, with entries as above: 32 B each, 40 B for kind 7.
+- **Padding** (the Stand-in, orch 7788431187): `pad` is zero bytes after the `n` entries, up to the next multiple of `SYNC_LIST_PAD` (64) entries of that kind's size. An empty page is padded to 64 entries too, so it does not show that there are none. Kind 7 is not padded, since it has at most one entry. The padding is always there, over a link too, so each list has one encoding. It costs at most 63 entries, 2 016 B, per page.
+- **Pages:** a kind's sorted entries are cut into pages of `SYNC_LIST_MAX` (1 984, which is 31 × 64) entries, or 1 for kind 7. Page `i` (numbered from 0) holds entries `i × max` to `(i + 1) × max − 1`. A kind with no entries is one empty page (`page = 0`, `pages = 1`, `n = 0`). A list of more than 255 pages (more than 505 920 entries of one kind) is never made. A sender has at most one kind 7 entry, so its kind 7 list is one page.
+- **Parser,** in this order:
+  - `kind` not in `DIGEST_KINDS`: `OutOfRange(SyncKind)`;
+  - `pages = 0` or `page ≥ pages`: `OutOfRange(SyncListPage)`;
+  - `n` above the kind's page size (1 984; 1 for kind 7): `OutOfRange(SyncLen)`;
+  - a page that is not the last with `n` below the page size, or the last of several pages (`pages > 1`) with `n = 0`: `OutOfRange(SyncListPage)`;
+  - fewer than `n` entries' bytes left: `Truncated`, before any entry is read;
+  - for each entry: a counter of 0 or at least `SYNC_COUNTER_MAX` is `OutOfRange(SyncCounter)`; a kind 7 version of 0 is `OutOfRange(SyncListEntry)`; an all-zero `device_id` is `OutOfRange(Device)`; an entry not strictly above the one before it (an exact repeat included) is `OutOfRange(SyncListOrder)`. Not `Duplicate` or `NotSorted`: one rule covers both.
+  - the padding, after the entries are read (Q-S10): the body must be exactly `5 + padded(n) × entry size` bytes long, where `padded(n)` is `n` rounded up to a multiple of 64, and 64 for `n = 0` (kind 7: `n`). Too short is `Truncated`; a non-zero byte in the pad is `OutOfRange(SyncListPad)`, a new name; then any byte beyond is `TrailingBytes`.
+- **Sizes:** the header is 5 B. A full page (1 984 entries, no pad) is 63 493 B, 63 523 B as a `SyncOp`, within one content payload (65 535 B). A page of up to 64 entries, an empty one included, is 2 053 B, 2 083 B as a `SyncOp`. A kind 7 page is 75 B as a `SyncOp`, an empty kind 7 list 35 B.
+- **Joining** (`hp-identity`): the pages of one list may arrive in any order. The receiver needs every page from 0 to `pages − 1` exactly once, all of the same `kind` and the same `pages`, and the entries strictly ascending across the pages too. Otherwise the whole list is dropped (`InvalidInput("sync list pages")`, or `InvalidInput("sync list order")` for an entry out of order across pages). Neither the parser nor the join refuses a kind 7 list of several one-entry pages; no sender makes one, and the comparison below treats it as a shared key hash.
+
+**Comparing two lists** (orch's point 4). A device that holds the peer's whole list of one kind compares it with its own entries of that kind (`syncrepair::compare`). It finds which of its own ops to re-send, and whether the peer holds something newer.
+
+*Greater* (`entry_greater`), for two entries `a` and `b` under one key hash:
+- **Every kind but 7:** `a` is greater if `(counter, device_id)` of `a` is greater: the counter as a number, then `device_id` byte by byte. The makers' manifest standing does not matter: an op keeps its maker's id.
+- **Kind 7** (§4.3, `sync::aks_order`), with the device ids of the current own manifest: if `a`'s maker is not in it, `a` is not greater. Otherwise, if `b`'s maker is not in it, `a` is greater. Otherwise the greater `(manifest_version, aks_version)` pair is greater, compared as numbers, `manifest_version` first. On equal pairs, `a` is greater if its maker differs from `b`'s (see the special kinds below), and not greater if it is the same maker.
+
+*The table*, per key hash, from the point of view of the device that compares (it is the same rule on both sides, for both orders of arrival):
+
+| Under one key hash | It re-sends | It marks "the peer holds newer" |
+|---|---|---|
+| one entry each, its own greater | its own op | no |
+| one entry each, the peer's greater | nothing | yes |
+| one entry each, neither greater (the same entry; kind 7: one maker, or both makers gone) | nothing | no |
+| only its own entry | its own op | no |
+| only the peer's entry | nothing | yes |
+| more than one entry on either side (two keys share the hash) | each of its own entries that the peer does not hold exactly | yes, if the peer holds an entry it does not hold exactly |
+
+- **Deleted:** a deletion (`ContactRemoved`, `InviteRevoked`) is an op like any other in the table, whether its row is still in `sync_lww` or shrunk to `sync_gone`. The ops it overrides (a `ContactAdded` or `InviteCreated` for the same key) are in other kinds, so they are compared there; a deletion's effect comes from the usual receive rules.
+- **The output:** the entries to re-send, sorted by their bytes ascending and cut to the lowest `SYNC_RESEND_MAX` (256), with a flag that more were due; the rest wait for a later round. Then the "peer holds newer" mark.
+
+**The rounds, and when** (orch's point 3).
+- **Triggers:** a device sends its `SyncDigest` to an own device when a link to that device comes up, once a day (`SYNC_DIGEST_EVERY`), and after being offline longer than `BUNDLE_MAX_LIFETIME` or after a restore. "A link comes up" is meant: M1b sessions outlive links, so a session coming up is not a trigger (the Stand-in, orch 7788362695).
+- **Pending ops first** (orch 7788362695): the digest to a peer goes once no `sync_pending` row is left for that peer, or `SYNC_DIGEST_GAP` (1 h) after the link to it came up, whichever is first, so an op that cannot drain never blocks the repair. Otherwise the digests would often differ only because the waiting ops had not landed yet, and whole lists would go out for nothing.
+- **Coalescing:** at most one digest per peer device per `SYNC_DIGEST_GAP` (1 h), whatever triggered it. A trigger within the hour is not lost: it sends one digest when the hour ends, at `last digest to that peer + SYNC_DIGEST_GAP`, the first moment the pace allows (Q-S9), if a link to that peer is up then. However many triggers came within the hour, one digest goes. Sending a list counts the same way, per peer device and per kind: at most one list of a kind to a peer per hour. A send is allowed if none was recorded for that peer (and kind), or if `now_ms ≥ last + SYNC_DIGEST_GAP`. A clock that went back by up to `PREKEY_FUTURE_SKEW` counts as no time passed; a recorded time more than `PREKEY_FUTURE_SKEW` ahead of the clock (it ran fast) counts as due now (`hp_identity::due`). The same holds for the hour after a link came up (pending ops first), a held or cut digest's due time (due now once more than an hour plus the skew ahead), and the daily trigger's stored time `sync_daily_ms` (due now once more than a day plus the skew ahead, also across a restart) (the Stand-in's review of 6b, point 2). The record is kept in memory only (`RepairPace`): it starts empty at every start, and a revoked device's entries are forgotten.
+- **A round** starts, per peer, when a device sends a `SyncDigest` to that peer or receives one from it (Q-S16). The once-marks of a round (the kind 7 re-send and the send-backs of `sync_gone`) are cleared then. A digest held back by the pace starts no round. So a round of A's and one of B's that overlap on one link can each re-send once.
+  1. A sends its digest to B.
+  2. B makes its own digest. For each kind whose 16 bytes differ, in ascending kind order, B sends A its whole list of that kind, every page, if the pace and the stop allow. If kind 7 differs, B also re-sends its own set once (Q-S11).
+  3. A joins the pages and compares. It re-sends the ops the table names. If it marked "the peer holds newer", it sends B its own list of that kind, if the pace and the stop allow.
+  4. B compares that list with its own entries in turn and re-sends the ops the table names.
+- **Lists go only over a live link** to that own device (the Stand-in, orch 7788362695), never through a mailbox, so no mailbox counts the owner's contacts by the size of a list. A list that the round calls for while no link to that device is up is not sent. The digest has one fixed size, so it may always go through a mailbox.
+  - **Link-only** (orch's ruling, 2026-12-17): a list on the live-link route never falls back to a mailbox. It is never a bundle: its session messages and content chunks go as `Flow` frames on that link alone (the newest live link to that device), outside the router, so it is never offered to a carrier nor held for a mailbox. They leave after the commit that stores the session state they were sealed with, and are dropped if the link goes down first. A list dropped so never left, so its stop (below) is lifted; the pace stays, and the next round sends it again. The seven-day path below is the only way a list reaches a mailbox. Digests and re-sent ops keep the ordinary path.
+  - **Two own devices that are never online together:** once a device has had no live link to that own device for `SYNC_LIST_MAILBOX_AFTER` (7 days), a list to it may go through a mailbox. Lists are always padded (above), so a mailbox sees a kind's count only to within 64 entries, at a few extra chunks.
+  - **Security:** a list reaches a mailbox only after 7 days without a link, and always padded, so it shows a kind's count only to within 64 entries, coarser than the backup's about 40 (§6.2).
+  - **A clock that ran fast:** a time the last link went down (or the run started) more than `PREKEY_FUTURE_SKEW` ahead of the clock becomes now, so the seven days start again rather than end early (point 2).
+  - **At each start** the seven days restart (a device that never saw a link to that own device counts from the start of this run), and so does the repair's memory (the pace, the stops, the due digests, the rounds). Acceptable for M5a (orch, 2026-12-17), since the daily digest still runs: a device restarted more often than every seven days sends no list through a mailbox, and two own devices that are never online together then converge only through the ops each makes and the digests.
+- **The cut:** when a comparison cut its re-sends at `SYNC_RESEND_MAX`, the device sends one digest to that peer when the hour ends, at `max(now, last digest to that peer + SYNC_DIGEST_GAP)` (Q-S9), so the rest goes in the next round without waiting for the daily trigger. The limit of one digest per hour stays.
+- **The header:** a `SyncDigest` or `SyncList` is a `SyncOp` whose `counter` is the sender's clock as it stands, not advanced, and whose `device_id` is the sender's own. A device whose clock is 0 sends neither (it has made and seen no op, and a counter of 0 cannot be encoded). The receiver runs the usual checks of §4.2 on the header (`SyncClock::accept`): the session's device is in the current own manifest and is the header's `device_id`, then the counter checks. A refused header drops the message. An accepted one moves the receiver's clock to the header's counter, as any accepted op does. Nothing else is stored: no `sync_lww` row, no `sync_pending` row.
+
+**Re-sending.**
+- A re-sent op carries **its original id** (the `counter` and `device_id` stored in `sync_lww`). It is never minted again. Its body is rebuilt from the state at its key now.
+- **Sender** (orch, 7768363794): the session's device must be in the current own manifest, as for any op. A re-sent op's `device_id` may differ from the session's device: it must then be in the current own manifest or in that manifest's `revoked` list, and is otherwise dropped. *On the step 6 branch, `sync::sender_ok` still requires the op's `device_id` to be the session's device; 6b widens it so.*
+- The receiver then applies the op by the usual rules (§4.2: the counter checks, last writer wins, block wins, tombstones), so a re-sent op that is no longer newest changes nothing.
+- **An entry that cannot be rebuilt:** a `sync_gone` row keeps no key, so a list alone cannot re-send its op, and the entry is skipped. Two rules cover it (orch's rulings 7788289776, Q-S2, Q-S3, Q-S8):
+  - **The send-back.** Only an op can name a key against `sync_gone`, since a list carries `key_hash(kind, key)` and a gone row holds `key_hash(4 or 11, key)`. When a device drops an op of kinds 1 to 3 (8 to 10) because a `sync_gone` row has the greater id (the rule above), the peer has just handed it the key. It sends back the matching `ContactRemoved` (`InviteRevoked`) under the gone row's `(counter, device_id)`, with a body built from the op's key, so the old removal wins there too. It goes at once on that session, outside `SYNC_RESEND_MAX`, `sync_pending` and the pacing; its id may be a revoked device's, which the sender rule allows. At most one send-back per key per round (below): a second dropped op for the same key in that round sends nothing. It is bounded by what the peer sends, since only an incoming op starts it. A kind 4 (11) list entry equal to the gone entry needs nothing.
+  - **The stop** (Q-S4), as a backstop: per (peer, kind), a device remembers the pair (own digest, peer digest) from when it last sent that peer a list of that kind, and sends no list of that kind while the pair is unchanged. A local change alters the own digest, so it ends the stop by itself. The daily trigger, being offline past `BUNDLE_MAX_LIFETIME` and a restore clear the memory; a link coming up does not. A list for a live link that was dropped before it left (above, link-only) lifts its own stop. It is kept in memory only.
+  - So a device off for 91 days loses the removed contact after one exchange, and the rounds then stop (scenario `off_91_days`).
+- **Known residue** (the Stand-in, orch 7788670091): after more than 90 days, a kind 4 or 11 digest can differ for good, when one device holds a `sync_gone` row and another never heard of that contact or link. It is harmless: the stop above limits it to about one small list a day. Letting a list create the gone row was tried and made more runs fail, so it is left as it is.
+
+**Applying ops, as the repair needs them** (orch's rulings Q-S1, Q-S13 and 7788670091; 6b: `syncstore::apply_op`).
+- **A removal** (`ContactRemoved`, `InviteRevoked`) that is applied deletes that key's `sync_lww` rows of kinds 1 to 3 (or 8 to 10) with a lower op id. A contact or link added again later, by a newer op, is kept.
+- **Orphan rows:** after a removal is applied, if no kind 1 row is left for that `account_id`, its kind 2 and 3 rows are deleted too, whatever their ids. The same goes for `InviteRevoked`, with kind 8 as the row to check and kinds 9 and 10 as the rows to delete. Without this, a concurrent `ContactUpdate` with a higher id than the removal would stay with no contact behind it, and kind 3 would differ for good (the Stand-in's fuzz; scenario `orphan_update`).
+- **What an op needs:** kinds 2 and 3 need a kind 1 row for the account, and kinds 9 and 10 a kind 8 row for the invite. Kinds 5 and 6 need none, since a block can name a requester who is not a contact. An op dropped because its contact or invite is missing leaves **no** `sync_lww` row; otherwise the digests would match and it would never be repaired.
+- **A removal guards its key:** an op of kinds 1 to 3 (or 8 to 10) is dropped if the newest removal of its key, a kind 4 (or 11) row in `sync_lww` or a `sync_gone` row under `key_hash(4, account_id)` (or `key_hash(11, invite_tag)`), has a greater op id.
+
+**The special kinds** (orch's point 5).
+- **`Block` and `Unblock` are never minted again.** An `Unblock` names the `(counter, device_id)` of the `Block` it undoes, and undoes only that `Block` (§4.3, block state). A `Block` minted again with a new id would be named by no `Unblock`, so a block the user had undone would come back. Re-sent with its original id, it is the same op, and the stored `Unblock` still names it. A `Block` made by a device that has since been revoked keeps that device's id, which the sender rule above allows.
+- **An `Unblock` row stores the id it names** (the Stand-in's review, orch's ruling 7788362695): the `sync_lww` row of kind 6 keeps the named `Block`'s `(counter, device_id)` in its `undoes` column (§7.7). A rebuilt `Unblock`, on the `sync_pending` path and in a re-send alike, names that stored id, never the `Block` stored at its key now. Otherwise this could happen: A blocks X (op 5) and unblocks (op 6, naming 5); before op 6 leaves for C, B blocks X again (op 7); an `Unblock` rebuilt from the stored `Block` would name 7, and C would unblock X. Tested in both orders of arrival, on both paths. **Security:** this closes a way to lose a block; a rebuilt `Unblock` can only name what the user actually undid.
+- **Kind 7 (`AksUpdate`)** is compared by the set's `(manifest_version, aks_version)` pair and its maker, never by the counter.
+  - The set's maker must be in the current own manifest. A set made by a device no longer in it never wins, and loses to any set from a current device, whatever the versions.
+  - **Equal pairs from two different current makers:** a list carries no set bytes, so neither side can tell which set wins. Each side counts its own entry as greater. A side that sees a differing kind 7 digest, or a peer's kind 7 list that the comparison says to re-send (its own entry is greater, or only it has one; orch 7791405273), re-sends its own set once in that round, whether or not it marked "the peer holds newer" (Q-S11), so a round that only one side starts converges too (scenario `aks_tie_one_side`). The receiver of a set ranks the two sets by the lower BLAKE3 of their 318 B `AddressKeySet` encodings (the public form, never the own form with `beacon_seed`; `sync::aks_wins`, `aks_tie_wins`, compared in constant time). Afterwards both devices hold the winner, and their kind 7 entries match.
+  - The re-sent op is the stored `AksUpdate` with its original id and the own set as its body. The `device_id` of a kind 7 entry is that op's `device_id`, so the maker survives the repair (Q-S15).
+- **Deletions are kept for good.** A `ContactRemoved` or `InviteRevoked` older than `SYNC_TOMBSTONE` (90 days) shrinks to `sync_gone (kind, key_hash, counter, device_id)`, with the key left out. It shrinks when `now_ms ≥ tombstone_until_ms`, which is the time it was applied plus `SYNC_TOMBSTONE`, on each device's own clock (Q-S14). The table holds kinds 4 and 11 only, and it is the clear mark of a shrunk row, so its `key_hash` is never read as an 8 B invite tag. Two keys that share a `key_hash` keep two rows. A `ContactAdded`, `ContactPrekey` or `ContactUpdate` is dropped if `key_hash(4, its account_id)` has a `sync_gone` row with a greater op id, and an `InviteCreated`, `InviteChanged` or `InvitePrekey` likewise against `key_hash(11, its invite_tag)` (6b; no code yet), and the removal is sent back (above). So a device that was off longer cannot bring the contact or the link back, while a contact added again later, by a newer op, is kept.
+- **Kinds 12, 19 and 20 are not in the digest**, and a list of them is refused by the parser. `RequestDone` and `BackupPosted` expire, so one device would keep re-sending what another has just deleted. `ContactPresence` is merged rather than last-writer-wins and is sent daily, so digests would almost never match. Losing one of them does little harm. Rows of the other kinds are deleted only at a time written in the op itself (such as an invite prekey's `delete_after_ms`), so all devices drop them together.
+
+**Edge rules** (orch's point 6).
+- **Revoked devices:** a `SyncDigest` or `SyncList` over a session with a device not in the current own manifest, or whose header names another device, is dropped. In a list, an entry of any kind but 7 made by a revoked device counts like any other, since an op keeps its maker's id. A kind 7 entry by such a maker never wins. Its re-sent op is taken by the sender rule above (a maker in the `revoked` list), and one whose maker is in neither list is dropped. `RepairPace` forgets a revoked device.
+- **Counters:** a list entry's counter must be in `1..SYNC_COUNTER_MAX`, or the page is refused (`OutOfRange(SyncCounter)`). The comparison does not apply `SYNC_COUNTER_JUMP`. A re-sent op meets every counter check of §4.2 when it arrives, so an op more than `SYNC_COUNTER_JUMP` above the receiver's clock is dropped there, and the clock does not move. A device never makes an op, or a header, at or past `SYNC_COUNTER_MAX`.
+- **Duplicates:** an entry repeated within a page, or out of order there, is `OutOfRange(SyncListOrder)`, and the page is dropped. Across pages, a repeated or misordered entry or a page received twice makes the join drop the whole list. A device's own exact repeats are removed before it digests or lists.
+- **Shared key hashes:** the last row of the table. The side that notices re-sends each op under that hash that the peer does not hold, and each side applies what arrives by the usual rules, so the newest op for each key wins on both.
+
+**What the keyed hash protects:** a copied disk or a locked device shows nothing about removed contacts or revoked links. Someone who opens the vault can test a known `account_id` against the hashes, because the running device must be able to do so too.
+
+### 4.5 Messages that reach only one own device (step 6b; not yet on main)
+
+**No gap requests towards contacts** (a deviation from M1b §8 rule 4 and HLD §6.4, §0 V12; orch's ruling of 2026-12-16, 7783238366). M1b §8 rule 4 sends a gap request for missing parents to the peer's devices as well as to own other devices. M5a does not build it towards contacts: a gap request goes only between own devices, and a `GAP_REQUEST` from a contact is ignored, with a test. The reason: each answer names older parents, so someone who restores an account (with a stolen phrase, say) could ask its contacts for a whole conversation, step by step. Rule 4 is not built today (nothing writes `graph_gap`), so nothing is exposed now.
+
+The messages that a contact sends only to the existing device while a new one is linked, and those queued for a device that is removed, reach the account's other devices by two other rules that orch approved on 2026-12-16 (7783238366, 7783376974): A, the existing device forwards them, and B, undelivered messages follow the account. They come with step 6b and are the Cloud helper's to specify, with their wire format; this spec does not specify them yet.
 
 ---
 
@@ -696,7 +846,7 @@ Names and labels are bytes, as display names in M1a: the receiver normalises the
 | 15 | `MailboxExclude` | `account_id (32)` | 32 |
 | 16 | `MailboxDuty` | `owner (32) ‖ key (32) ‖ slot (1, 0..=4) ‖ accepted_ms (8) ‖ last_owner_seen_ms (8) ‖ state (1: 1 serving, 2 released)` | 82 |
 | 17 | `SyncClock` | `counter (8)`, below `SYNC_COUNTER_MAX` | 8 |
-| 18 | `SyncLww` | `kind (1) ‖ key_len (1, 1..=32) ‖ key ‖ counter (8, below SYNC_COUNTER_MAX) ‖ device_id (16, not zero) ‖ tombstone_until_ms (8)` | 35–66 |
+| 18 | `SyncLww` | `kind (1, 1..=20) ‖ key_len (1, 1..=48) ‖ key ‖ counter (8, below SYNC_COUNTER_MAX) ‖ device_id (16, not zero) ‖ tombstone_until_ms (8) ‖ undoes (24)`. `undoes` is the row's `sync_lww.undoes` (§4.4): `counter (8, BE) ‖ device_id (16)` of the `Block` an `Unblock` names. For kind 6 it is a valid op id (counter 1 to `SYNC_COUNTER_MAX` − 1, device not zero); for every other kind it is all zero. A record breaking either rule (a zero `undoes` on kind 6, a non-zero one on another kind, or a kind 6 `undoes` with a zero counter, a counter at or above `SYNC_COUNTER_MAX` or a zero device) is refused as malformed. Orch's ruling 7794265843: `DEVLINK_VERSION` `0x02` was never released, so the record changed in place, with its golden vectors (`devrec_sync_lww`, `devrec_sync_lww_unblock`). The kind is an op kind, 1 (`ContactAdded`) to 20 (`ContactPresence`), never a repair message's 21 or 22 (Q-M5a-30). `key_len` goes to 48 (`SYNC_LWW_KEY_MAX`), so that a `ContactPrekey` row, keyed by `account_id ‖ device_id` (§4.2), goes with the transfer; the key is never shortened (orch's ruling on Q-M5a-31, vector `devrec_sync_lww_prekey`) | 59–106 |
 | 19 | `SyncTombstone` | `account_id (32) ‖ until_ms (8)`: a removed contact | 40 |
 | 20 | `DeviceLabel` | `device_id (16, not zero) ‖ label (1 + 32) ‖ last_seen_ms (8)` | 57 |
 | 21 | `End` | `count (4) ‖ hash (32)` | 36 |
@@ -720,14 +870,14 @@ The receiver checks that each message's `MessageMore` pieces follow it, in order
 
 | Code | Name | Body (ver `0x01`) | Sent to |
 |---|---|---|---|
-| `0x15` | `SYNC` | `SyncOp`: `ver ‖ kind (1) ‖ counter (8) ‖ device_id (16) ‖ len (4) ‖ body`; for `Unblock`, the body starts with the undone op's `(counter, device_id)` | own other devices only |
+| `0x15` | `SYNC` | `SyncOp`: `ver ‖ kind (1) ‖ counter (8) ‖ device_id (16) ‖ len (4) ‖ body`; for `Unblock`, the body starts with the undone op's `(counter, device_id)`. From step 6b (not yet on main) `ver` is `0x02`, which kinds 21 and 22 need; `ver = 0x01` was never released and is then refused (`UnknownVersion`) | own other devices only |
 | `0x16` | `MAILBOX_ASK` | `slot (1) ‖ key (32, non-zero) ‖ quota (8)`; a `quota` above `MAILBOX_QUOTA_PER_OWNER` is clamped (§5.4) | every device of the chosen contact |
 | `0x17` | `MAILBOX_ANSWER` | `slot (1) ‖ answer (1: 1 accept, 2 full)` | every device of the owner |
 | `0x18` | `MAILBOX_RELEASE` | `slot (1)` | every device of the mailbox |
 | `0x19` | `MAILBOX_BACKUP` | `week (4) ‖ piece_tag (8) ‖ len (2) ‖ BackupPiece` (§6.1) | every device of each mailbox |
 | `0x1A` | `MAILBOX_BACKUP_RETAG` | `from_week (4) ‖ to_week (4) ‖ count (1, 1..=BACKUP_PIECES_MAX) ‖ piece_tag (8) × count`, with `to_week > from_week` and distinct tags (§6.1) | every device of each mailbox |
 
-A content payload is at most 65 535 B (u16), Pointer content included, so every body above fits one: the largest `SyncOp` is a `ContactAdded` with 8 devices and two address key sets, 40 499 B.
+A content payload is at most 65 535 B (u16), Pointer content included, so every body above fits one: the largest `SyncOp` is a full `SyncList` page, 63 523 B (step 6b); the largest other is a `ContactAdded` with 8 devices and two address key sets, 40 499 B (40 515 B with step 6a's set format `0x03`).
 
 **`SyncOp` bodies** (`hp-wire::sync`; each reuses the matching state record layout of §7.3, so a field means the same in a link transfer and in a sync op; *provisional, for orch*):
 
@@ -752,8 +902,10 @@ A content payload is at most 65 535 B (u16), Pointer content included, so every 
 | 18 | `DeviceLabel` | `device_id (16) ‖ label (1 + 32)` |
 | 19 | `BackupPosted` | `week (4) ‖ posted_ms (8)` |
 | 20 | `ContactPresence` | `account_id (32) ‖ hours (42) ‖ meets (14) ‖ unmetered (42) ‖ ring_hour (8)` |
+| 21 | `SyncDigest` (§4.4; step 6b, not yet on main) | `count (1) = 17 ‖ (kind (1) ‖ digest (16)) × count`: every kind of `DIGEST_KINDS` (1–11, 13–18) exactly once, in ascending order; 290 B. The header's `counter` is the sender's clock as it stands. Never stored |
+| 22 | `SyncList` (§4.4; step 6b, not yet on main) | `kind (1, a digest kind) ‖ page (1) ‖ pages (1, ≥ 1, > page) ‖ n (2) ‖ entry × n ‖ pad`; an entry is `key_hash (8) ‖ counter (8, 1..SYNC_COUNTER_MAX) ‖ device_id (16, non-zero)`, for kind 7 `key_hash (8) ‖ manifest_version (8, ≥ 1) ‖ aks_version (8, ≥ 1) ‖ device_id (16, non-zero)`; entries strictly ascending by their bytes (a repeat is `OutOfRange(SyncListOrder)`); every page but the last holds exactly `SYNC_LIST_MAX` (1 984) entries (kind 7: one), and the last of several is not empty; `pad` is zero bytes up to the next multiple of 64 entries (an empty page to 64; kind 7 none), checked exactly. A full page is 63 523 B as an op. Sent only over a live link, or through a mailbox after 7 days without one. Never stored |
 
-The parser checks `ver`, the kind, `1 ≤ counter < SYNC_COUNTER_MAX`, a non-zero `device_id`, `len` equal to the rest, and each body's own rules; it rejects trailing bytes. The receiver rules that need state (§4.2) are `hp-identity`'s.
+The parser checks `ver`, the kind (1 to 20; to 22 from step 6b), `1 ≤ counter < SYNC_COUNTER_MAX`, a non-zero `device_id`, `len` equal to the rest, and each body's own rules; it rejects trailing bytes. The receiver rules that need state (§4.2) are `hp-identity`'s.
 
 - **`BackupPiece`** (§6.1): `ver (1) = 0x02 ‖ index (1) ‖ count (1, 1..=BACKUP_PIECES_MAX) ‖ data`, at most `BACKUP_PIECE_MAX`. Every piece but the last is full (`BACKUP_PIECE_DATA_MAX` = 7 197 B of data); the last is not empty. Joining refuses a missing, repeated or mismatched piece.
 
@@ -805,6 +957,14 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 | `SYNC_TOMBSTONE` | 90 d | implementation |
 | `SYNC_COUNTER_MAX` | 2⁶³ | implementation |
 | `SYNC_COUNTER_JUMP` | 2³² | implementation |
+| `SYNC_KEY_HASH_LEN` | 8 B (§4.4; step 6b) | implementation |
+| `SYNC_DIGEST_LEN` | 16 B (§4.4; step 6b) | implementation |
+| `SYNC_LIST_MAX` | 1 984 entries per `SyncList` page, 31 × 64 (§4.4; step 6b) | implementation (orch, 2026-12-16) |
+| `SYNC_LIST_PAD` | 64 entries: every `SyncList` page except kind 7's is padded to a multiple of it (§4.4; step 6b) | implementation (orch, 2026-12-16) |
+| `SYNC_LIST_MAILBOX_AFTER` | 7 d without a live link before a list may go through a mailbox (§4.4; step 6b; name provisional) | implementation (orch, 2026-12-16) |
+| `SYNC_RESEND_MAX` | 256 ops re-sent per round (§4.4; step 6b) | implementation (orch, 2026-12-16) |
+| `SYNC_DIGEST_EVERY` | 1 day (§4.4; step 6b) | implementation (orch, 2026-12-16) |
+| `SYNC_DIGEST_GAP` | 1 h: one digest per peer device, one list round per kind per peer (§4.4; step 6b) | implementation (orch, 2026-12-16) |
 | `MBOX_HANDOVER_SKIP` | 4 bundles (ordering only; never adds waiting) | implementation (Q5 rules) |
 | `MBOX_EXPIRY_JITTER` | 6 h | implementation (Q5 rules) |
 | `DEVICE_LABEL_MAX` | 32 B | implementation |
@@ -819,7 +979,7 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 
 ### 7.6 New labels (`hp_crypto::labels`)
 
-`hushpeer/v1/devlink/commit`, `…/devlink/hello`, `…/devlink/key`, `…/devlink/mac-n`, `…/devlink/mac-e`, `…/devlink/seal-en`, `…/devlink/seal-ne`, `…/devlink/sas`, `…/devlink/resume`, `…/devlink/resume-id`, `…/devlink/resume-key`, `hushpeer/v1/identity/reintroduce`, `hushpeer/v1/identity/reintro-secret`, `hushpeer/v1/identity/backup-piece` (§6.1), `hushpeer/v1/identity/beacon`, `…/identity/beacon-blind`, `…/identity/beacon-seal`, `…/identity/manifest-object`, `…/identity/reintro-link` (§6.3). Each is added to `labels::ALL` and to the label uniqueness test.
+`hushpeer/v1/devlink/commit`, `…/devlink/hello`, `…/devlink/key`, `…/devlink/mac-n`, `…/devlink/mac-e`, `…/devlink/seal-en`, `…/devlink/seal-ne`, `…/devlink/sas`, `…/devlink/resume`, `…/devlink/resume-id`, `…/devlink/resume-key`, `hushpeer/v1/identity/reintroduce`, `hushpeer/v1/identity/reintro-secret`, `hushpeer/v1/identity/backup-piece` (§6.1), `hushpeer/v1/identity/beacon`, `…/identity/beacon-blind`, `…/identity/beacon-seal`, `…/identity/manifest-object`, `…/identity/reintro-link` (§6.3), `hushpeer/v1/sync/key-hash` (`SYNC_KEY_HASH`), `…/sync/digest` (`SYNC_DIGEST`) (§4.4; step 6b). Each is added to `labels::ALL` and to the label uniqueness test.
 
 ### 7.7 Migrations
 
@@ -836,7 +996,20 @@ CREATE TABLE sync_clock (id INTEGER PRIMARY KEY CHECK (id = 1), counter INTEGER 
 CREATE TABLE sync_lww (              -- newest op applied per key (§4.2)
   kind INTEGER NOT NULL, key BLOB NOT NULL, counter INTEGER NOT NULL,
   device_id BLOB NOT NULL CHECK (length(device_id) = 16), tombstone_until_ms INTEGER,
-  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key));
+  undoes BLOB,                       -- step 6b (§4.4), in place: kind 6 only, the named Block's counter (8, BE) ‖ device_id (16)
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key),
+  CHECK ((kind = 6) = (undoes IS NOT NULL)), CHECK (undoes IS NULL OR length(undoes) = 24));
+-- step 6b (§4.4; not yet on main), in migration 8 in place:
+ALTER TABLE account ADD COLUMN sync_hash_key_sealed BLOB;  -- 32 B sync_hash_key, sealed under the device key; made at creation, linking and restore
+CREATE TABLE sync_pending (          -- an op that has not yet left for an own device; no op bytes
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),
+  kind INTEGER NOT NULL CHECK (kind BETWEEN 1 AND 20), key BLOB NOT NULL CHECK (length(key) >= 1),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_device, kind, key));
+CREATE TABLE sync_gone (             -- a deletion older than SYNC_TOMBSTONE, shrunk to key_hash and op id, kept for good
+  kind INTEGER NOT NULL CHECK (kind IN (4, 11)),   -- ContactRemoved, InviteRevoked
+  key_hash BLOB NOT NULL CHECK (length(key_hash) = 8), counter INTEGER NOT NULL CHECK (counter >= 1),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key_hash, counter, device_id));
 CREATE TABLE manifest_publish_pending (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(slot)
@@ -883,7 +1056,7 @@ Both migrations are additive. A store at migration 7 opens and migrates; a store
 
 **Commands:**
 - `LinkDevice` (E) → `Event::LinkCode { code }`.
-- `JoinWithCode { code, label, passphrase }` (N, a node with no account; `passphrase` is N's new vault passphrase, an `api::Secret`) → `Event::LinkDigits { digits, account_name, existing_label }`.
+- `JoinWithCode { code, label, passphrase }` (N, a node with no account; `passphrase` is N's new vault passphrase, an `api::Secret`) → `Event::LinkDigits { digits }` at `Confirm`, then `Event::LinkAccount { account_name, existing_label, device_count }` at `AccountHello`, since E sends the account only after its user types the digits (orch, 2026-12-17).
 - `ConfirmJoin { accept }` (N).
 - `ConfirmLink { digits, copy_history, auth }` (E).
 - `CancelLink` (either).
@@ -892,7 +1065,7 @@ Both migrations are additive. A store at migration 7 opens and migrates; a store
 - `ExcludeMailbox { conv, excluded }`.
 - `ListMailboxes` → `Event::Mailboxes { mine: [{ conv, state }], serving: count, used_bytes }` (read-only; there is no command that changes duty).
 
-**Events:** `LinkProgress { stage, percent }` (stages: connecting, waiting for digits, sending account, storing, history), `LinkDone { device }`, `LinkFailed { reason }`, `DeviceAdded { device, label }`, `DeviceRevoked { device, root_exposed_if_unlocked }`, `Left`, `HistoryCopied { conversations, complete }`.
+**Events:** `LinkProgress { stage, percent }` (stages: connecting, waiting for digits, sending account, storing, history), `LinkDone { device }`, `LinkFailed { reason }`, `LinkAccount { account_name, existing_label, device_count }` (N, above), `DeviceAdded { device, label }`, `DeviceRevoked { device, root_exposed_if_unlocked }`, `Left`, `HistoryCopied { conversations, complete }`.
 
 **`hp-cli`:** the same commands as JSON lines on stdin (as today), `LinkCode` printed on stdout, and `hp-cli run --join-code <code>` for scripts. Nothing prints the digits, codes or passphrases to stderr. The digits go to stdout only, where the test script reads them over adb.
 
@@ -981,7 +1154,8 @@ Both post on issue #1 before starting anything new and before every push. Each s
 - New secrets in memory (`sk_E`, `sk_N`, `ss_1`, `ss_2`, `prk`, the sealing keys, `root_seed` in transit, mailbox keys) are `Zeroize`/`ZeroizeOnDrop`, never `Clone` or `Debug`.
 - The digits, the code, passphrases, keys and tags are never logged.
 - Revocation cannot keep out a device whose vault the attacker can open (§3.3). This is a property of the HLD's shared root, stated, not fixed. Own devices now at least see such a change: each watches its own beacon and raises an alert that offers revocation (§3.6, R4).
-- The privacy costs added by M5a: §5.5 (what a mailbox learns, with its two residuals), §2.9 (what the LAN sees during a link). A mailbox never announces the owner's mailbox tags in the DHT (V10), a `ReintroNotice` and the reintroduction handshake open only for the two accounts, and the beacon only for holders of the address key set (§6.3), and a sender's own bundle reaches a mailbox only under the rules that hide the sender (§5.3).
+- The privacy costs added by M5a: §5.5 (what a mailbox learns, with its two residuals), §2.9 (what the LAN sees during a link). A `SyncList` goes only over a live link to the own device, or through a mailbox after 7 days without one, always padded to 64 entries (§4.4).
+- Own-device sync keeps blocks and removals: a rebuilt `Unblock` names only the `Block` the user undid, devices that disagree end blocked (§4.3), and a removal older than 90 days is sent back to a device that still holds the key (§4.4). A mailbox never announces the owner's mailbox tags in the DHT (V10), a `ReintroNotice` and the reintroduction handshake open only for the two accounts, and the beacon only for holders of the address key set (§6.3), and a sender's own bundle reaches a mailbox only under the rules that hide the sender (§5.3).
 - The device-link session never reuses a key and nonce pair, also across a resume (§2.7, §7.2), and no account detail reaches N before the digits are typed on E (§2.4).
 - **Path choice** (the owner, 2026-12-12: "always be smart and choose the fastest most secure and effiecient path"). Every M5a path choice uses orch's algorithms in `docs/ALGORITHMS.md`, not ad-hoc rules: §15 the scheduler (class and path for each item, re-planned on every link change), §7 leg selection, §9 the connection race, §4 the forwarding decision and §8 unmetered first. That covers own-device sync (a direct link to the own device first, then live paths, then bundles and mailboxes), the mailbox handover, the backup posting, the history copy (the device link, the direct LAN path) and the restore lookup. Where a choice is not covered, the fastest path that lowers no security or privacy is chosen, the reason is stated, and it is marked *provisional, for orch*. Fastest never means a weaker path.
 

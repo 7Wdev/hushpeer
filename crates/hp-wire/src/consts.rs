@@ -262,6 +262,9 @@ pub const AKS_OLD_LISTEN: u32 = TAG_LISTEN_EPOCHS;
 /// or revocation ended early): at most this many; the oldest goes first. They are never listened
 /// on. (Orch, 2026-12-16.)
 pub const AKS_HELD_MAX: usize = 32;
+/// `mailbox_key_held` mode 2 rows: `AKS_HELD_MAX` sets' worth, each with up to `MAILBOXES_MAX`
+/// mailbox keys (160). At the cap the oldest row goes first. (Orch, 2026-12-16.)
+pub const AKS_HELD_KEYS_MAX: usize = AKS_HELD_MAX * MAILBOXES_MAX as usize;
 /// Accepted clock skew for a received prekey record's `created_at` (M1a spec §5.4).
 pub const PREKEY_FUTURE_SKEW: Duration = secs(10 * MIN);
 /// Longest session setup message inside a contact request (M1a spec §6.4).
@@ -431,9 +434,10 @@ pub const DISPLAY_NAME_MAX: usize = 64;
 pub const SUITE_V2: u8 = 0x02;
 /// Format version of every key-carrying object in M0.
 pub const OBJECT_FMT_V1: u8 = 0x01;
-/// Format version of `AddressKeySet` since M5a Q9 added `beacon_pub` (278 → 310 B; M5a §7.4,
-/// V11). Format 1 (278 B) is refused; it was never released.
-pub const AKS_FMT_V2: u8 = 0x02;
+/// Format version of `AddressKeySet` since M5a step 6a added `manifest_version` (310 → 318 B;
+/// orch's ruling 1 of 2026-12-16, M5a §7.4). Formats 1 (278 B, before `beacon_pub`) and 2 (310 B,
+/// before `manifest_version`) are refused; neither was released.
+pub const AKS_FMT_V3: u8 = 0x03;
 /// `ver` of the link frame (spec §6.1).
 pub const FRAME_VER: u8 = 0x01;
 /// `ver` of the bundle (spec §6.2).
@@ -563,8 +567,9 @@ pub const CONTACT_REQUEST_WORK_NONCE_OFFSET: usize = 12;
 pub const CONTACT_REQUEST_POSTAGE_OFFSET: usize = 20;
 /// Request body (M1a spec §6.6, C1).
 pub const REQUEST_BODY_LEN: usize = 912;
-/// Address key set payload (M1a spec §8.4; M5a §7.4 adds `beacon_pub`, 278 → 310).
-pub const ADDRESS_KEY_SET_LEN: usize = 310;
+/// Address key set payload (M1a spec §8.4; M5a §7.4 adds `beacon_pub`, 278 → 310, and
+/// `manifest_version`, 310 → 318).
+pub const ADDRESS_KEY_SET_LEN: usize = 318;
 /// The own address key set: `AddressKeySet ‖ beacon_seed (32)` (M5a §7.4).
 pub const OWN_ADDRESS_KEY_SET_LEN: usize = ADDRESS_KEY_SET_LEN + 32;
 /// Wrapped-key blob of the software vaults (M1a spec §2.2).
@@ -619,6 +624,9 @@ pub const HISTORY_RESUME: Duration = secs(5 * MIN);
 pub const HISTORY_TXN_RECORDS: u32 = 500;
 /// E sends at most this far past the last acknowledged history record.
 pub const HISTORY_AHEAD_MAX: usize = 4 << 20;
+/// Messages per conversation per round of the history copy (§2.7): first each conversation's
+/// newest `HISTORY_TAIL`, newest first, then the rest round-robin in batches of this size.
+pub const HISTORY_TAIL: usize = 50;
 /// A device label (§2.8): normalised UTF-8, never in a manifest.
 pub const DEVICE_LABEL_MAX: usize = 32;
 /// `nonce_N`, `nonce_E`, `nonce_N'`, `nonce_E'`.
@@ -674,6 +682,31 @@ pub const BACKUP_PIECES_MAX: usize = BACKUP_V2_SEALED_MAX.div_ceil(BACKUP_PIECE_
 pub const BACKUP_FULL_REPOST: Duration = secs(28 * DAY);
 /// A removed contact's tombstone on own devices (M5a §4.2).
 pub const SYNC_TOMBSTONE: Duration = secs(90 * DAY);
+/// `key_hash` of a lost-op list entry: `BLAKE3-keyed(sync_hash_key, kind ‖ key)[..8]` (M5a §4.4;
+/// orch, 2026-12-16).
+pub const SYNC_KEY_HASH_LEN: usize = 8;
+/// The longest key a `SyncLww` row of the link transfer carries (M5a §7.3 row 18): a
+/// `ContactPrekey` (kind 2) is keyed by `account_id ‖ device_id`, 48 B (orch, Q-M5a-31).
+pub const SYNC_LWW_KEY_MAX: usize = 48;
+/// One kind's digest in a `SyncDigest`: `derive_key(SYNC_DIGEST, kind ‖ entries)[..16]` (M5a §4.4).
+pub const SYNC_DIGEST_LEN: usize = 16;
+/// Entries in one `SyncList` page, 31 × `SYNC_LIST_PAD`; a full page of 32-byte entries is
+/// 63 523 B as a `SyncOp`, within one content payload (M5a §4.4; orch, 2026-12-16).
+pub const SYNC_LIST_MAX: usize = 1_984;
+/// Every `SyncList` page but kind 7's is zero padded to a multiple of this many entries, an empty
+/// page included, so a list shows a kind's count only to within 64 (M5a §4.4; orch, 2026-12-16).
+pub const SYNC_LIST_PAD: usize = 64;
+/// A `SyncList` goes only over a live link to that own device, or through a mailbox once there has
+/// been no live link to it for this long (M5a §4.4; orch, 2026-12-16; name provisional).
+pub const SYNC_LIST_MAILBOX_AFTER: Duration = secs(7 * DAY);
+/// The most ops a device re-sends for one `SyncList` round (M5a §4.4; implementation constant,
+/// orch, 2026-12-16).
+pub const SYNC_RESEND_MAX: usize = 256;
+/// A device sends each own device a `SyncDigest` at least this often (M5a §4.4).
+pub const SYNC_DIGEST_EVERY: Duration = secs(DAY);
+/// At most one `SyncDigest` per own peer device per this long, whatever triggered it; also at most
+/// one `SyncList` round per kind per peer per this long (M5a §4.4).
+pub const SYNC_DIGEST_GAP: Duration = secs(HOUR);
 /// A sender's own bundle for an owner's mailbox is not among the first this many bundles sent on a
 /// busy link (M5a §5.3 rule 3; ordering only, never adds waiting).
 pub const MBOX_HANDOVER_SKIP: u32 = 4;
@@ -720,6 +753,8 @@ const _: () = assert!(1 + 8 + 4 + DEVLINK_SEALED_CT_MAX <= DEVLINK_MSG_MAX);
 const _: () = assert!(BACKUP_V2_MAX.is_multiple_of(BACKUP_V2_STEP));
 // Every backup piece's index and count fit one byte.
 const _: () = assert!(BACKUP_PIECES_MAX <= 255);
+// Every round of the history copy moves each conversation on (§2.7).
+const _: () = assert!(HISTORY_TAIL >= 1);
 // A `ReintroNotice` is one fragment (M5a §7.4).
 const _: () = assert!(REINTRO_NOTICE_LEN <= FRAGMENT_DATA_LEN);
 // The sealed beacon fits a BEP-44 value (1 000 B).
@@ -769,7 +804,7 @@ mod tests {
         // reserved invite tag (M4c D7, Q2)
         assert_eq!(INVITE_TAG_QUOTA / (24 * (BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD)), 18);
         assert_eq!(REQUEST_BODY_LEN, 2 + ACCOUNT_ID_LEN + 1 + DISPLAY_NAME_MAX + 8 + 1 + 32 + 1 + INTRO_TOKENS as usize * INTRO_TOKEN_LEN + 3);
-        assert_eq!(ADDRESS_KEY_SET_LEN, 2 + 8 + 8 + 32 + 32 + 1 + 32 + 1 + INVITE_MBOX_SLOTS * 32 + 32 + 2);
+        assert_eq!(ADDRESS_KEY_SET_LEN, 2 + 8 + 8 + 8 + 32 + 32 + 1 + 32 + 1 + INVITE_MBOX_SLOTS * 32 + 32 + 2);
         assert_eq!(10 + RATCHET_HEADER_LEN + 16 + RATCHET_BODY_LEN + 16, ENVELOPE_LEN);
         assert_eq!(15 + FRAGMENT_DATA_LEN, ENVELOPE_LEN);
         assert_eq!(22 + CONTENT_CHUNK_DATA_LEN + 16, ENVELOPE_LEN);
