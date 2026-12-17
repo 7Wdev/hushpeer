@@ -996,10 +996,15 @@ impl Engine {
         // opens once an accepted manifest lists it (every manifest accepted comes through here)
         if live.dev.held_setups() > 0 {
             let now = self.plat.clock.now_ms();
+            let before = live.dev.held_setups();
             let opened = live.dev.open_held_setups(now, &mut *self.plat.rng);
+            // a setup that left the hold, opened or not, changes its row (and, if it did not
+            // open, its fragments' seen_envelope rows): commit
+            if !opened.is_empty() || live.dev.held_setups() != before {
+                live.dirty = true;
+            }
             if !opened.is_empty() {
                 live.pending_session(opened, now);
-                live.dirty = true;
             }
         }
         self.net_sync();
@@ -3317,7 +3322,11 @@ impl Live {
                     if let Ok(Envelope::Fragment(f)) = Envelope::decode(&envelope[..]) {
                         self.frag_bundle.insert((f.object_id, f.index), bundle_id);
                     }
-                    let evs = self.dev.deliver(tag, &envelope[..], now, rng);
+                    // M5a §2.5 (orch, 7808670964): a setup held from this bundle counts against the
+                    // share of the account of the bound link it came on; none when no bound link
+                    // brought it (another node's, a mailbox's)
+                    let via = rl.and_then(|l| self.bound.get(&l).copied());
+                    let evs = self.dev.deliver_from(tag, &envelope[..], now, rng, via);
                     self.dirty = true;
                     // answer the router for every delivered bundle (after the commit): consumed
                     // ones with their ack secret (or none: chunks, fragments), failed ones are kept
