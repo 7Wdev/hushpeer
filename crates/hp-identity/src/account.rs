@@ -217,6 +217,9 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     // an own device's label and last sight go with it (M5a §3.2), and only the own account's: a
     // contact knows our device ids from our manifest and could list and drop one of them
     tx.execute("DELETE FROM own_device WHERE device_id = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
+    // so do the sync ops still waiting for it (M5a §4.4; Stand-in's review of 6b, point 4), also
+    // only the own account's
+    tx.execute("DELETE FROM sync_pending WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     Ok(())
 }
 

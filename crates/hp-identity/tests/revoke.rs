@@ -217,3 +217,31 @@ fn an_old_sets_mailbox_keys_are_held_not_listened_on_and_the_hold_is_bounded() {
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+
+/// Stand-in's review of 6b, point 4: a revoked own device's `sync_pending` rows go with it, as
+/// its label does; a contact's manifest that drops a device with the id of an own device
+/// (contacts know our device ids from our manifest) leaves that device's rows.
+#[test]
+fn a_revoked_devices_waiting_ops_go_with_it() {
+    let (dev2, dev3) = (entry(62), entry(63));
+    let mut a = node_with("rv-pend", 64, &[dev2.clone(), dev3.clone()], vec![]);
+    let keys = a.account.aik(&a.store, &mut a.vault, &mut NoAuth).unwrap();
+    for d in [&dev2, &dev3] {
+        a.store.conn().execute("INSERT INTO sync_pending (to_device, kind, key) VALUES (?1, 5, ?2)", params![&d.device_id[..], &[0x58u8; 32][..]]).unwrap();
+    }
+    let waiting = |a: &Node, d: &DeviceEntry| a.store.conn().query_row("SELECT count(*) FROM sync_pending WHERE to_device = ?1", [&d.device_id[..]], |r| r.get::<_, i64>(0)).unwrap();
+    // a contact lists a device with dev3's id, then drops it
+    let mut c = Node::new("rv-pend-c", 65);
+    let ckeys = c.account.aik(&c.store, &mut c.vault, &mut NoAuth).unwrap();
+    let (cur, _) = account::load_manifest(&c.store, &c.account.account_id).unwrap().unwrap();
+    let fake = DeviceEntry { device_id: dev3.device_id, ..entry(66) };
+    let m1 = build_manifest(&ckeys.aik, vec![c.account.device_entry(1), fake], vec![], cur.version, 1, &mut c.rng).unwrap();
+    let v1 = hp_wire::Manifest::decode(&m1).unwrap().version;
+    let m2 = build_manifest(&ckeys.aik, vec![c.account.device_entry(1)], vec![], v1, 2, &mut c.rng).unwrap();
+    account::accept_manifest(&mut a.store, &m1, Some(&c.account.account_id), T0).unwrap();
+    account::accept_manifest(&mut a.store, &m2, Some(&c.account.account_id), T0).unwrap();
+    assert_eq!(waiting(&a, &dev3), 1, "a contact's manifest deleted an own device's waiting op");
+    account::revoke_device(&mut a.store, &a.account, &keys, &dev2.device_id, T0 + 10_000_000, &mut a.rng).unwrap();
+    assert_eq!(waiting(&a, &dev2), 0, "the revoked device's waiting ops go with it");
+    assert_eq!(waiting(&a, &dev3), 1, "another device's stay");
+}
