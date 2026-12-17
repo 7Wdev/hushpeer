@@ -23,4 +23,6 @@ hp-route = { workspace = true }
 rand_core = { workspace = true }
 hp-platform = { workspace = true }
 hp-store = { workspace = true, features = ["insecure-plain-for-tests"] }
+# M5a M6 (app.rs): the 6d/6e seam, read from the stores of running engines
+hp-identity = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
