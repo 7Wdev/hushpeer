@@ -620,10 +620,15 @@ pub const LINK_SAS_DIGITS: u32 = 6;
 pub const LINK_DIGIT_TRIES: u32 = 3;
 /// How long N may resume an interrupted history copy (§2.7).
 pub const HISTORY_RESUME: Duration = secs(5 * MIN);
-/// Completed setups held per known account (a contact, or the own account) whose claimed device
-/// the account's manifest does not list yet (M5a §2.5, orch's ruling on the L1 race). Each is held
-/// for at most `HISTORY_RESUME`; a further one drops that account's oldest. Implementation.
-pub const SETUP_HOLD_MAX: u32 = 4;
+/// Completed setups held in all whose claimed device of a known account (a contact, or the own
+/// account) that account's manifest does not list yet (M5a §2.5, orch's rulings on the L1 race and
+/// on issue #1, 7808489675 and 7808579486). One per (account, claimed device), each for at most
+/// `HISTORY_RESUME`; when full, a new setup is not held and nothing held goes. Implementation.
+pub const SETUP_HOLD_MAX: u32 = 64;
+/// Of those, held at most per account of the bound link that brought the setup's last fragment
+/// (orch, 7808579486 and 7808670964); a setup with no known sender counts only against
+/// `SETUP_HOLD_MAX`. Implementation.
+pub const SETUP_HOLD_PER_SENDER: u32 = 16;
 /// History records per transaction on N, each acknowledged by `HistoryAck`.
 pub const HISTORY_TXN_RECORDS: u32 = 500;
 /// E sends at most this far past the last acknowledged history record.

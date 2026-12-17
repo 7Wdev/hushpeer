@@ -194,6 +194,8 @@ pub struct Device {
     /// Setups held until their account's manifest lists the claimed device (M5a §2.5): at most
     /// `SETUP_HOLD_MAX` per account, each for at most `HISTORY_RESUME`. Not serialised.
     pub(crate) held_setups: Vec<HeldSetup>,
+    /// The account of the bound link the envelope being delivered came on (`deliver_from`).
+    pub(crate) via: Option<[u8; 32]>,
     pub(crate) hints: HashMap<[u8; 8], [u8; 16]>,
     pub(crate) held: Vec<(u64, [u8; ENVELOPE_LEN], u64)>,
     pub(crate) fragments: BTreeMap<[u8; 8], FragState>,
@@ -320,6 +322,7 @@ impl Device {
             seen_env: BTreeMap::new(),
             seen_setup: BTreeSet::new(),
             held_setups: Vec::new(),
+            via: None,
             hints: HashMap::new(),
             held: Vec::new(),
             fragments: BTreeMap::new(),
@@ -832,7 +835,16 @@ impl Device {
     /// was consumed (decrypted, held, or stored as a fragment or chunk); one that failed may be
     /// delivered again (§6.3, build clarification).
     pub fn deliver(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
+        self.deliver_from(tag, env, now_ms, rng, None)
+    }
+
+    /// `deliver` of an envelope that came on a link bound to a contact or own device of account
+    /// `from` (M5a §2.5: a setup held from it counts against that account's share of the hold).
+    /// `None`: no bound link brought it (another node, a mailbox, the LAN before binding).
+    pub fn deliver_from(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, from: Option<[u8; 32]>) -> Vec<Event> {
+        self.via = from;
         let ev = self.deliver_inner(tag, env, now_ms, rng);
+        self.via = None;
         let consumed = ev.iter().any(|e| matches!(e, Event::Recv { tag: t, result } if *t == tag && matches!(*result, "ok" | "held")));
         if consumed {
             let mut h = [0u8; 16];
