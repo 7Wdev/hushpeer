@@ -4266,17 +4266,20 @@ mod binding_tests {
 
 #[cfg(test)]
 mod direct_link_tests {
-    use super::{direct_link_for, direct_link_now, REBIND_MS};
+    use super::{direct_link_for, direct_link_now, direct_links_for, direct_row_due, DevKey, REBIND_MS, STAMP_LATER_MS};
     use std::collections::{BTreeMap, HashMap};
+
+    const E: [u8; 16] = [0xE; 16];
+    const N: [u8; 16] = [0x4E; 16];
 
     /// The stall of the stand-in's IW comparison (2026-12-09): the inviter's bound link was lost
     /// just before its identity bundles were built. They are built for the lost link while the
     /// replacement is awaited, not minted; after the wait, or with no lost link, they are minted.
     #[test]
     fn rows_built_while_a_lost_bound_link_awaits_its_replacement_go_without_postage() {
-        let (a, b) = ([1u8; 32], [2u8; 32]);
-        let mut bound: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
-        let mut lost: HashMap<u64, ([u8; 32], u64)> = HashMap::new();
+        let (a, b) = (([1u8; 32], E), ([2u8; 32], E));
+        let mut bound: BTreeMap<u64, DevKey> = BTreeMap::new();
+        let mut lost: HashMap<u64, (DevKey, u64)> = HashMap::new();
         // nothing bound, nothing lost: minted
         assert_eq!(direct_link_for(&bound, &lost, &a, 1_000), None);
         // bound: on that link
@@ -4295,13 +4298,13 @@ mod direct_link_tests {
         bound.insert(11, a);
         assert_eq!(direct_link_for(&bound, &lost, &a, 1_000), Some(11));
         // another contact's links never count
-        assert_eq!(direct_link_for(&bound, &lost, &[3u8; 32], 1_000), None);
+        assert_eq!(direct_link_for(&bound, &lost, &([3u8; 32], E), 1_000), None);
     }
 
     #[test]
     fn a_bundle_built_for_a_lost_bound_link_goes_to_the_contacts_other_bound_link() {
-        let (a, b) = ([1u8; 32], [2u8; 32]);
-        let mut bound: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
+        let (a, b) = (([1u8; 32], E), ([2u8; 32], E));
+        let mut bound: BTreeMap<u64, DevKey> = BTreeMap::new();
         bound.insert(7, a);
         // still bound: unchanged
         assert_eq!(direct_link_now(&bound, &a, 7), 7);
@@ -4313,6 +4316,81 @@ mod direct_link_tests {
         bound.insert(12, a);
         bound.insert(11, a);
         assert_eq!(direct_link_now(&bound, &a, 7), 11);
+    }
+
+    /// Issue #1, 7808478619 point 3 (orch, 7808489675): with a link bound to contact A's device E
+    /// and another to A's device N, each device's rows go without postage on that device's own
+    /// link. Before, the links were kept per account: N's row went on E's link, E refused it, and
+    /// N's copy waited `STAMP_LATER_MS` (20 s) for its postage.
+    #[test]
+    fn a_two_device_contacts_rows_each_go_on_their_own_devices_bound_link() {
+        let a = [1u8; 32];
+        let mut bound: BTreeMap<u64, DevKey> = BTreeMap::new();
+        let lost: HashMap<u64, (DevKey, u64)> = HashMap::new();
+        bound.insert(7, (a, E));
+        bound.insert(8, (a, N));
+        assert_eq!(direct_links_for(&bound, &lost, &a, Some(E), &[E, N], 1_000), vec![7]);
+        assert_eq!(direct_links_for(&bound, &lost, &a, Some(N), &[E, N], 1_000), vec![8]);
+        // only E's link is up: N's row is stamped at once, never sent on E's link
+        bound.remove(&8);
+        assert_eq!(direct_links_for(&bound, &lost, &a, Some(N), &[E, N], 1_000), Vec::<u64>::new());
+        assert_eq!(direct_links_for(&bound, &lost, &a, Some(E), &[E, N], 1_000), vec![7]);
+        // N's replacement link takes N's rows only
+        bound.insert(9, (a, N));
+        assert_eq!(direct_link_now(&bound, &(a, N), 8), 9);
+        assert_eq!(direct_link_now(&bound, &(a, E), 8), 7, "a lost link of N's never goes to E's");
+    }
+
+    /// Content chunks go to the account tag: on each bound link of the account's listed devices,
+    /// or, when a listed device has no bound link, stamped at once (one bundle reaches them all).
+    #[test]
+    fn chunks_go_on_each_bound_link_of_the_account_or_are_stamped_at_once() {
+        let a = [1u8; 32];
+        let mut bound: BTreeMap<u64, DevKey> = BTreeMap::new();
+        let mut lost: HashMap<u64, (DevKey, u64)> = HashMap::new();
+        bound.insert(7, (a, E));
+        bound.insert(8, (a, N));
+        bound.insert(3, ([2u8; 32], E));
+        assert_eq!(direct_links_for(&bound, &lost, &a, None, &[E, N], 1_000), vec![7, 8]);
+        // a third listed device with no bound link: stamped at once
+        assert_eq!(direct_links_for(&bound, &lost, &a, None, &[E, N, [0x33; 16]], 1_000), Vec::<u64>::new());
+        // no listed device: stamped
+        assert_eq!(direct_links_for(&bound, &lost, &a, None, &[], 1_000), Vec::<u64>::new());
+        // N's link went down just now: built for it while its replacement is awaited
+        bound.remove(&8);
+        lost.insert(8, ((a, N), 1_000));
+        assert_eq!(direct_links_for(&bound, &lost, &a, None, &[E, N], 1_500), vec![7, 8]);
+        assert_eq!(direct_links_for(&bound, &lost, &a, None, &[E, N], 1_000 + REBIND_MS), Vec::<u64>::new());
+    }
+
+    /// Orch's ruling 3 (7808337845; 7808489675): an own device's rows on a live link bound to
+    /// that own device go without postage, as a contact's do; chunks to the own account tag too.
+    #[test]
+    fn an_own_devices_rows_go_without_postage_on_its_bound_link() {
+        let own = [9u8; 32];
+        let mut bound: BTreeMap<u64, DevKey> = BTreeMap::new();
+        let lost: HashMap<u64, (DevKey, u64)> = HashMap::new();
+        bound.insert(4, (own, N));
+        assert_eq!(direct_links_for(&bound, &lost, &own, Some(N), &[N], 1_000), vec![4]);
+        assert_eq!(direct_links_for(&bound, &lost, &own, None, &[N], 1_000), vec![4]);
+        assert_eq!(direct_links_for(&bound, &lost, &own, Some(E), &[N, E], 1_000), Vec::<u64>::new());
+    }
+
+    /// A row sent without postage is stamped when one of its links is lost for good (its device
+    /// then needs the stamped copy) or after `STAMP_LATER_MS`; not while a lost link waits.
+    #[test]
+    fn a_row_on_several_links_is_stamped_when_one_is_lost_for_good() {
+        let a = [1u8; 32];
+        let mut bound: BTreeMap<u64, DevKey> = BTreeMap::new();
+        let mut lost: HashMap<u64, (DevKey, u64)> = HashMap::new();
+        bound.insert(7, (a, E));
+        bound.insert(8, (a, N));
+        assert!(!direct_row_due(&[7, 8], 1_000, &bound, &lost, 2_000));
+        assert!(direct_row_due(&[7, 8], 1_000, &bound, &lost, 1_000 + STAMP_LATER_MS));
+        bound.remove(&8);
+        lost.insert(8, ((a, N), 2_000));
+        assert!(!direct_row_due(&[7, 8], 1_000, &bound, &lost, 2_000 + REBIND_MS - 1), "waits for N's replacement");
+        assert!(direct_row_due(&[7, 8], 1_000, &bound, &lost, 2_000 + REBIND_MS));
     }
 }
 
