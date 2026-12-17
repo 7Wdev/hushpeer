@@ -7,6 +7,7 @@
 
 pub mod api;
 mod endpoints;
+mod duty;
 mod engine;
 mod gpu_gate;
 pub mod outbound;

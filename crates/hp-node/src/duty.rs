@@ -1,0 +1,372 @@
+//! M5a §5 (step 6d, chunk E): the engine's mailbox duty driver. The rules and the rows are
+//! `hp_identity::mailbox_store`'s; this module decides when they run and turns what they decide
+//! into the sends, the sync ops and the router's duties that the engine (`Live`) carries out.
+//!
+//! **Owner side.** The choice runs on the own device that `mailbox::chooser` names, when
+//! `choice_due` says so; its `MailboxAsk`s and `MailboxRelease`s go to every device of each contact
+//! (the session layer sends a mailbox object to every device of the peer account). An answer goes
+//! to `on_answer`; an accepted key reaches the address key set by `account::mailbox_update_tick`,
+//! whose new set gets its `AksUpdate` op (kind 7). A rotation, a revocation or a restore makes new
+//! mailbox keys: their `AksUpdate`, a `MailboxChoice` op (kind 15) per asked slot, and the asks.
+//! Contacts are seen (`record_seen`, at most once an hour each) when one of their devices answers or
+//! a link binds to it, and met (`record_met`) when that link is a LAN link (V8); the rings go to the
+//! own other devices once a day (`presence_ops`, kind 20, not stored).
+//!
+//! **Mailbox side.** An ask goes to `on_ask` with the total cap (the platform's, at most 10 % of the
+//! free disk read every `MAILBOX_FREE_DISK_EVERY`); the answer goes back to every device of the
+//! owner. `on_release`, `owner_seen` and `duty_tick` keep the duties. The router always gets the
+//! whole duty set ([`router_duties`], orch Q-6d-5), a released duty included (`serving = false`:
+//! it takes nothing new and still hands over what it holds).
+//!
+//! **Sender side.** [`mailbox_tags`]: slots 1 to 3 of a bundle for an account with mailboxes hold
+//! mailbox tags of up to 3 of its mailboxes, of the build epoch and the next two.
+//!
+//! Nothing here logs: account ids, keys and tags stay out of every trace.
+
+use std::collections::BTreeMap;
+
+use hp_crypto::{tag, SecretBytes, TagKind};
+use hp_identity::due::due;
+use hp_identity::mailbox_store::{self, AnswerOutcome, AskOutcome, ChoiceMemory, ChoiceOutcome, MailboxNews};
+use hp_identity::syncrepair::SyncHashKey;
+use hp_identity::syncstore::{self, OwnDevices};
+use hp_identity::{account, mailbox, Account};
+use hp_store::Store;
+use hp_wire::consts::{MAILBOX_CHOICE_EVERY, MAILBOX_FREE_DISK_EVERY};
+use hp_wire::session::ctype;
+use hp_wire::sync::{sync_kind, MailboxAnswer, MailboxAsk, MailboxRelease, SyncOp};
+use hp_wire::SecretKey32;
+use rand_core::CryptoRng;
+use zeroize::Zeroizing;
+
+type Acc = [u8; 32];
+
+const HOUR_MS: u64 = 3_600_000;
+/// `settings` key: when the presence rings last went to the own other devices (u64 BE, ms).
+const SETTING_PRESENCE: &str = "mailbox_presence_ms";
+
+fn ms(d: core::time::Duration) -> u64 {
+    d.as_millis() as u64
+}
+
+/// One mailbox object to send to every device of `to` (`Live::send_obj`).
+pub(crate) struct Send {
+    pub to: Acc,
+    pub ctype: u8,
+    pub payload: Zeroizing<Vec<u8>>,
+}
+
+/// What the driver decided, for the engine.
+#[derive(Default)]
+pub(crate) struct Out {
+    pub sends: Vec<Send>,
+    /// `ContactPresence` ops: a `SYNC` to the own other devices each, not stored here.
+    pub own_sync: Vec<SyncOp>,
+    /// The served owners changed: the router gets the whole duty set again.
+    pub duties: bool,
+    /// The own mailboxes changed (`Live::on_mailboxes_changed`).
+    pub mailboxes: bool,
+}
+
+impl Out {
+    fn ask(&mut self, to: Acc, a: &MailboxAsk) {
+        if let Ok(p) = a.encode() {
+            self.sends.push(Send { to, ctype: ctype::MAILBOX_ASK, payload: p });
+        }
+    }
+
+    fn release(&mut self, to: Acc, slot: u8) {
+        if let Ok(p) = (MailboxRelease { slot }).encode() {
+            self.sends.push(Send { to, ctype: ctype::MAILBOX_RELEASE, payload: Zeroizing::new(p.to_vec()) });
+        }
+    }
+
+    fn answer(&mut self, to: Acc, a: MailboxAnswer) {
+        if let Ok(p) = a.encode() {
+            self.sends.push(Send { to, ctype: ctype::MAILBOX_ANSWER, payload: Zeroizing::new(p.to_vec()) });
+        }
+    }
+
+    fn choice(&mut self, c: ChoiceOutcome) {
+        for (acc, slot) in c.releases {
+            self.release(acc, slot);
+            self.mailboxes = true;
+        }
+        for (acc, a) in c.asks {
+            self.ask(acc, &a);
+            self.mailboxes = true;
+        }
+    }
+
+    /// What another own device's mailbox op changed here (`Answer::mailbox`).
+    pub fn news(&mut self, n: MailboxNews) {
+        for (acc, slot) in n.release {
+            self.release(acc, slot);
+        }
+        for (acc, a) in n.ask {
+            self.ask(acc, &a);
+        }
+        self.duties |= n.duties_changed;
+        self.mailboxes |= n.mailboxes_changed;
+    }
+}
+
+/// The driver's memory for one loaded account. Only the presence time is kept across a restart
+/// (`settings`); the rest starts again empty (a contact full today may be asked once more, as
+/// `ChoiceMemory` says).
+pub(crate) struct Driver {
+    mem: ChoiceMemory,
+    /// Own other devices → when a `SYNC` was last heard from one (the choice's "saw the newest
+    /// sync op in the last 24 h", as this device can tell it).
+    heard: BTreeMap<[u8; 16], u64>,
+    platform_cap: u64,
+    cap: u64,
+    disk_ms: Option<u64>,
+    presence_ms: u64,
+    /// Contacts → the hour they were last recorded as seen, and whether unmetered (one write an
+    /// hour each).
+    seen_hour: BTreeMap<Acc, (u64, bool)>,
+}
+
+impl Driver {
+    /// `platform_cap`: `MAILBOX_TOTAL_CAP_PHONE` or `MAILBOX_TOTAL_CAP_DESKTOP`.
+    pub fn new(store: &Store, platform_cap: u64) -> Driver {
+        let presence_ms = store
+            .conn()
+            .query_row("SELECT value FROM settings WHERE key = ?1", [SETTING_PRESENCE], |r| r.get::<_, Vec<u8>>(0))
+            .ok()
+            .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
+            .map_or(0, u64::from_be_bytes);
+        Driver { mem: ChoiceMemory::default(), heard: BTreeMap::new(), platform_cap, cap: platform_cap, disk_ms: None, presence_ms, seen_hour: BTreeMap::new() }
+    }
+
+    /// The mailbox storage's total cap now (`mailbox_store::total_cap`).
+    #[cfg(test)]
+    pub fn cap(&self) -> u64 {
+        self.cap
+    }
+
+    /// A `SYNC` was heard from own device `d`.
+    pub fn heard_from(&mut self, d: [u8; 16], now: u64) {
+        self.heard.insert(d, now);
+    }
+
+    /// Whether this device runs the choice (§5.2): the lowest device id among this one and the own
+    /// devices of the current manifest heard from in the last 24 h.
+    fn chooser(&self, own: &OwnDevices, now: u64) -> bool {
+        let mut seen: Vec<([u8; 16], u64)> = self.heard.iter().filter(|(d, _)| own.current.contains(d)).map(|(d, t)| (*d, *t)).collect();
+        seen.push((own.device, now));
+        mailbox::chooser(&seen, now) == Some(own.device)
+    }
+
+    /// The driver's timers, with the engine's rotation check (once a minute): the free disk (every
+    /// `MAILBOX_FREE_DISK_EVERY`, `free_disk` is called only then; `None`: unknown, the platform
+    /// cap alone), the duties' timers, the choice, the mailbox update and the daily presence ops.
+    /// Runs before the rotation, so a mailbox update's set goes out with the same check.
+    pub fn tick(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, free_disk: impl FnOnce() -> Option<u64>, now: u64, rng: &mut dyn CryptoRng) -> Out {
+        let mut out = Out::default();
+        if self.disk_ms.is_none_or(|t| due(t, ms(MAILBOX_FREE_DISK_EVERY), now)) {
+            self.disk_ms = Some(now);
+            self.cap = free_disk().map_or(self.platform_cap, |f| mailbox_store::total_cap(self.platform_cap, f));
+        }
+        let Some(hk) = hk else { return out };
+        let Ok(own) = OwnDevices::load(store, account) else { return out };
+        // mailbox side: idle owners released, empty released duties forgotten
+        out.duties |= mailbox_store::duty_tick(store, hk, &own, now, rng).unwrap_or(false);
+        // owner side: the choice
+        if self.chooser(&own, now)
+            && mailbox_store::choice_due(store, now).unwrap_or(false)
+            && let Ok(c) = mailbox_store::choose_now(store, hk, &own, &mut self.mem, now, rng)
+        {
+            out.choice(c);
+        }
+        // an accepted or released mailbox reaches the address key set (V6, batched)
+        if let Ok(Some(_)) = account::mailbox_update_tick(store, account, now, rng) {
+            own_set_op(store, account, hk, &own, now, rng);
+            out.mailboxes = true;
+        }
+        // the presence rings, once a day, to the own other devices
+        if !own.others().is_empty() && due(self.presence_ms, ms(MAILBOX_CHOICE_EVERY), now) {
+            if let Ok(ops) = mailbox_store::presence_ops(store, &own, now) {
+                out.own_sync.extend(ops);
+            }
+            self.presence_ms = now;
+            let _ = store.transaction(|tx, _| Ok(tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", hp_store::sql::params![SETTING_PRESENCE, &now.to_be_bytes()[..]])?));
+        }
+        out
+    }
+
+    /// A new own address key set made here with new mailbox keys (a rotation, a revocation, a
+    /// restore): its `AksUpdate` op (kind 7), a `MailboxChoice` op (kind 15) for each slot asked
+    /// again, and the `MailboxAsk`s to the mailboxes.
+    pub fn after_set(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, asks: Vec<(Acc, MailboxAsk)>, now: u64, rng: &mut dyn CryptoRng) -> Out {
+        let mut out = Out::default();
+        if let Some(hk) = hk
+            && let Ok(own) = OwnDevices::load(store, account)
+        {
+            own_set_op(store, account, hk, &own, now, rng);
+            for (_, a) in &asks {
+                if let Ok(Some(body)) = syncstore::body_now(store, sync_kind::MAILBOX_CHOICE, &[a.slot]) {
+                    let _ = syncstore::make_op(store, hk, &own, body, now, rng);
+                }
+            }
+        }
+        out.mailboxes = !asks.is_empty();
+        for (acc, a) in &asks {
+            out.ask(*acc, a);
+        }
+        out
+    }
+
+    /// A mailbox object (`MailboxAsk`, `MailboxAnswer`, `MailboxRelease`) from contact `from`, sent
+    /// at `sent_ms`. The session layer took it only from a contact, in its own conversation, and
+    /// parsed it; `mailbox_store` decides whether `from` may ask (a final contact, not blocked).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_control(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, from: &Acc, ct: u8, sent_ms: u64, payload: &[u8], now: u64, rng: &mut dyn CryptoRng) -> Out {
+        let mut out = Out::default();
+        let (Some(hk), Ok(own)) = (hk, OwnDevices::load(store, account)) else { return out };
+        match ct {
+            ctype::MAILBOX_ASK => {
+                let Ok(a) = MailboxAsk::decode(payload) else { return out };
+                if let Ok(AskOutcome::Answer(ans)) = mailbox_store::on_ask(store, hk, &own, from, &a, sent_ms, self.cap, now, rng) {
+                    out.duties |= ans.accept;
+                    out.answer(*from, ans);
+                }
+            }
+            ctype::MAILBOX_ANSWER => {
+                let Ok(a) = MailboxAnswer::decode(payload) else { return out };
+                match mailbox_store::on_answer(store, hk, &own, &mut self.mem, from, &a, now, rng) {
+                    Ok(AnswerOutcome::Accepted) => out.mailboxes = true,
+                    Ok(AnswerOutcome::Replaced(c)) => out.choice(c),
+                    _ => {}
+                }
+            }
+            ctype::MAILBOX_RELEASE => {
+                let Ok(r) = MailboxRelease::decode(payload) else { return out };
+                out.duties |= mailbox_store::on_release(store, hk, &own, from, &r, now, rng).unwrap_or(false);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// A device of contact `acc` answered or was seen (`unmetered`: over an unmetered internet
+    /// link), or met on a LAN link (`met`, V8: once per link that binds to it). Its presence ring
+    /// takes the hour once; if this account serves `acc`, the duty's sighting moves on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seen(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, acc: &Acc, unmetered: bool, met: bool, now: u64, rng: &mut dyn CryptoRng) {
+        if *acc == account.account_id {
+            return;
+        }
+        if met {
+            let _ = mailbox_store::record_met(store, acc, now);
+        }
+        let hour = now / HOUR_MS;
+        // one write an hour, and one more if the hour's first sighting was not unmetered
+        if self.seen_hour.get(acc).is_some_and(|&(h, u)| h == hour && (u || !unmetered)) {
+            return;
+        }
+        self.seen_hour.insert(*acc, (hour, unmetered));
+        let _ = mailbox_store::record_seen(store, acc, now, unmetered);
+        if let Some(hk) = hk
+            && let Ok(own) = OwnDevices::load(store, account)
+        {
+            let _ = mailbox_store::owner_seen(store, hk, &own, acc, now, rng);
+        }
+    }
+}
+
+/// The `AksUpdate` op (kind 7) for the own set that stands here, just made.
+fn own_set_op(store: &mut Store, account: &Account, hk: &SyncHashKey, own: &OwnDevices, now: u64, rng: &mut dyn CryptoRng) {
+    if let Ok(Some(body)) = syncstore::body_now(store, sync_kind::AKS_UPDATE, &account.account_id) {
+        let _ = syncstore::make_op(store, hk, own, body, now, rng);
+    }
+}
+
+/// The router's duties (orch Q-6d-5: always the whole set): every served owner, serving or
+/// released, with its bucket's quota, its current tag key and the devices of its manifest. An
+/// owner whose address key set is not known here is left out (it cannot be handed over to).
+pub(crate) fn router_duties(store: &Store) -> Vec<hp_route::MailboxDuty> {
+    let Ok(duties) = mailbox_store::duties(store) else { return Vec::new() };
+    let mut out = Vec::with_capacity(duties.len());
+    for d in duties {
+        let Ok(Some(set)) = account::current_aks(store, &d.owner) else { continue };
+        let devices = account::load_manifest(store, &d.owner).ok().flatten().map(|(m, _)| m.devices.iter().map(|x| x.device_id).collect()).unwrap_or_default();
+        out.push(hp_route::MailboxDuty {
+            owner: d.owner,
+            quota: d.quota,
+            owner_tag_key: SecretBytes::from_array(*set.tag_key.expose_secret()),
+            mbox_key: SecretBytes::from_array(*d.key.expose_secret()),
+            owner_devices: devices,
+            serving: d.serving,
+        });
+    }
+    out
+}
+
+/// M5a §5.3 (HLD §8.4, D5): the mailbox tags for slots 1 to 3 of a bundle built now for an account
+/// whose current set has the mailbox keys `keys`: up to 3 of its mailboxes, drawn per bundle, the
+/// first under the build epoch's tag and the next under the next two epochs' (a mailbox listens
+/// for the current epoch and the next 3, and accepts back to `MAILBOX_HOLD_EPOCHS`). With fewer
+/// than 3 mailboxes, they take the slots again in turn. Empty when it has none.
+pub(crate) fn mailbox_tags(keys: &[SecretKey32], now: u64, rng: &mut dyn CryptoRng) -> Vec<[u8; 8]> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let mut idx: Vec<usize> = (0..keys.len()).collect();
+    // a partial Fisher-Yates draw of up to 3 distinct mailboxes
+    let n = idx.len().min(3);
+    for i in 0..n {
+        let j = i + (rng.next_u64() % (idx.len() - i) as u64) as usize;
+        idx.swap(i, j);
+    }
+    let e = crate::outbound::epoch_of(now);
+    (0..3u64)
+        .filter_map(|k| {
+            let i = *idx.get(k as usize % n)?;
+            let key = keys.get(i)?;
+            Some(tag(&SecretBytes::from_array(*key.expose_secret()), TagKind::Mailbox, e + k))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hp_crypto::test_rng::TestRng;
+
+    const T0: u64 = 1_800_000_000_000;
+    const DAY: u64 = 86_400_000;
+
+    fn keys(n: u8) -> Vec<SecretKey32> {
+        (0..n).map(|i| SecretKey32::from_bytes([i + 1; 32])).collect()
+    }
+
+    fn mtag(i: u8, epoch: u64) -> [u8; 8] {
+        tag(&SecretBytes::from_array([i + 1; 32]), TagKind::Mailbox, epoch)
+    }
+
+    /// §5.3: three distinct mailboxes when there are 5, under the build epoch and the next two.
+    #[test]
+    fn three_of_five_mailboxes_under_this_epoch_and_the_next_two() {
+        let mut rng = TestRng::seeded(1);
+        let e = T0 / DAY;
+        let mut picked = std::collections::BTreeSet::new();
+        for _ in 0..50 {
+            let t = mailbox_tags(&keys(5), T0, &mut rng);
+            assert_eq!(t.len(), 3);
+            let who: Vec<u8> = t.iter().enumerate().map(|(k, x)| (0..5).find(|i| mtag(*i, e + k as u64) == *x).expect("a mailbox tag of epoch e + k")).collect();
+            assert!(who[0] != who[1] && who[1] != who[2] && who[0] != who[2], "distinct: {who:?}");
+            picked.extend(who);
+        }
+        assert_eq!(picked.len(), 5, "every mailbox is drawn over 50 bundles");
+    }
+
+    #[test]
+    fn one_mailbox_takes_every_slot_and_none_takes_none() {
+        let mut rng = TestRng::seeded(2);
+        let e = T0 / DAY;
+        assert_eq!(mailbox_tags(&keys(1), T0, &mut rng), vec![mtag(0, e), mtag(0, e + 1), mtag(0, e + 2)]);
+        assert!(mailbox_tags(&[], T0, &mut rng).is_empty());
+    }
+}
