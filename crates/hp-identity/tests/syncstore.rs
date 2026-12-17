@@ -819,3 +819,38 @@ fn every_op_dropped_after_the_counter_check_moves_the_clock() {
     assert_eq!(&account::own_aks_full(&p.n_store, &p.n).unwrap().encode().unwrap()[..], &set_before[..]);
     assert!(nickname(&p.n_store, &B).is_none() || nickname(&p.n_store, &B) == nickname(&p.e.store, &B));
 }
+
+/// Q-6d-4 (orch, issue #1): a set that loses the tie at its own pair and is replaced has its
+/// mailbox keys held as after a rotation: listened on until `AKS_OLD_LISTEN` ends, then recognised
+/// for `MAILBOX_HOLD_EPOCHS` more. The set itself goes (one own set per version).
+#[test]
+fn a_set_that_loses_the_tie_has_its_mailbox_keys_held_as_after_a_rotation() {
+    use hp_identity::aks::{hold_until, listen_until, tag_epoch};
+    let mut p = linked("ss-aks-tie-held", 1220);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let cur = account::own_aks(&p.n_store, &p.n).unwrap();
+    let mut r = TestRng::seeded(1221);
+    let pair = (cur.manifest_version, cur.aks_version + 100);
+    let mk = |r: &mut TestRng| hp_identity::aks::generate(pair.1, pair.0, cur.effective_epoch, true, 2, r);
+    let h = |s: &hp_wire::OwnAddressKeySet| hp_crypto::hash(&s.set.encode().unwrap());
+    let (s1, s2) = (mk(&mut r), mk(&mut r));
+    let ((lose, lose_dev), (win, win_dev)) = if h(&s1) < h(&s2) { ((s2, on.device), (s1, oe.device)) } else { ((s1, oe.device), (s2, on.device)) };
+    let lose_keys: Vec<[u8; 32]> = lose.set.mbox_keys.iter().map(|k| *k.expose_secret()).collect();
+    let now = T0 + DAY;
+    for (c, d, s) in [(10, lose_dev, &lose), (11, win_dev, &win)] {
+        let op = SyncOp { id: OpId { counter: c, device_id: d }, body: SyncBody::AksUpdate(hp_wire::OwnAddressKeySet::decode(&s.encode().unwrap()).unwrap()) };
+        syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, now, &mut rng()).unwrap();
+    }
+    assert_eq!(h(&account::own_aks_full(&p.n_store, &p.n).unwrap()), h(&win), "the lower hash stands");
+    let held = |e: u64| {
+        let k = account::held_mailbox_keys(&p.n_store, e).unwrap();
+        let has = |v: &[hp_wire::SecretKey32]| lose_keys.iter().all(|x| v.iter().any(|k| k.expose_secret() == x));
+        (has(&k.listen), has(&k.recognise))
+    };
+    let e = tag_epoch(now);
+    assert_eq!(held(e), (true, true), "listened on at once");
+    assert_eq!(held(listen_until(e)), (true, true), "until AKS_OLD_LISTEN ends");
+    assert_eq!(held(listen_until(e) + 1), (false, true), "then recognised only");
+    assert_eq!(held(hold_until(listen_until(e))), (false, true));
+    assert_eq!(held(hold_until(listen_until(e)) + 1), (false, false), "until MAILBOX_HOLD_EPOCHS after");
+}

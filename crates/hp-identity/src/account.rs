@@ -1817,7 +1817,9 @@ fn open_own_row(sealer: &ColumnSealer, account_id: &[u8; 32], version: u64, seal
 /// to contacts for a set that lost (its `rotation_unsent` mark goes). Two cases a rotation here
 /// never meets:
 /// - another own set at `new`'s version (a tie that set lost): the store keeps one own set per
-///   version, so it goes; its mailbox keys are held recognise only.
+///   version, so it goes; its mailbox keys are held as after a rotation (Q-6d-4): listened on
+///   until `AKS_OLD_LISTEN` ends (or its own listening, if it was already superseded), then
+///   recognise only for `MAILBOX_HOLD_EPOCHS` more.
 /// - an own set with a higher `(manifest_version, aks_version)` pair (made by a device no longer
 ///   in the manifest, or here without an op): it goes, so that `new` is the current set.
 ///
@@ -1852,7 +1854,14 @@ pub(crate) fn put_own_set_tx(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &
             continue;
         }
         let gone = rv == v || (rmv, rv) > (mv, v);
-        if gone || listen.is_none() {
+        if rv == v && (rmv, rv) <= (mv, v) {
+            // a set that lost at new's version (Q-6d-4): its mailbox keys are listened on as the
+            // set would have been, then recognised
+            let lu = listen.map_or(until, |l| (l.max(0) as u64).min(until));
+            for k in &old.mbox_keys {
+                hold_tx(tx, sealer, rng, &mut next, k.expose_secret(), HELD_LISTEN, Some(lu), aks::hold_until(lu), epoch)?;
+            }
+        } else if gone || listen.is_none() {
             for k in &old.mbox_keys {
                 hold_tx(tx, sealer, rng, &mut next, k.expose_secret(), HELD_RECOGNISE, None, aks::hold_until(until), epoch)?;
             }
