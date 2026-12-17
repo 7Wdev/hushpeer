@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Once;
 
 use hp_crypto::SecretBytes;
 use rusqlite::{Connection, ErrorCode};
@@ -36,9 +37,19 @@ fn is_not_a_db(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == ErrorCode::NotADatabase)
 }
 
+/// Runs SQLite's one-time start-up to its end on one thread; the others wait here. SQLite sets
+/// its "is initialised" flag before SQLCipher's part of the start-up has run, so a second thread
+/// could reach `PRAGMA key` in between and be refused. A failed start-up is not hidden: the key
+/// is then refused by every open, as before.
+fn start_sqlcipher() {
+    static START: Once = Once::new();
+    START.call_once(|| drop(Connection::open_in_memory()));
+}
+
 /// Opens `path` with `key` (`None` only in tests: an unencrypted database with the same
 /// settings, M1a spec Q7). Every pragma that reports a value is read back.
 pub(crate) fn open(path: &Path, key: Option<&SecretBytes<32>>, sync: Sync, cache_kib: i64) -> Result<Connection> {
+    start_sqlcipher();
     let c = Connection::open(path)?;
     if let Some(k) = key {
         // Raw 256-bit key, no PBKDF2 (M1a spec §2.4 statement 1). The SQL text lives in a
