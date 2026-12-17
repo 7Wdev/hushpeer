@@ -24,7 +24,7 @@ use crate::codec::Reader;
 use crate::consts::{
     ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, BACKUP_PIECES_MAX, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX,
     MAILBOX_QUOTA_PER_OWNER, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN, PREKEY_RECORD_LEN, SYNC_COUNTER_MAX, SYNC_DIGEST_LEN, SYNC_KEY_HASH_LEN, SYNC_LIST_MAX, SYNC_LIST_PAD,
-    TAG_LEN,
+    SYNC_BLOCK_KEY_LEN, TAG_LEN,
 };
 use crate::devrecord::{
     get_aks, get_invite_prekey, get_own_aks, get_prekey, nonzero_id, put_aks, put_own_aks, put_invite_prekey, read_padded, secret, write_padded, ContactRow,
@@ -182,6 +182,36 @@ impl OpId {
     fn get(r: &mut Reader<'_>) -> Result<Self> {
         Ok(Self { counter: counter(r)?, device_id: nonzero_id(r, Field::Device)? })
     }
+
+    /// Whether this is a valid op id: `counter` in `1..SYNC_COUNTER_MAX`, `device_id` not zero.
+    pub fn is_valid(&self) -> bool {
+        self.check().is_ok()
+    }
+}
+
+/// The key of a `Block`'s `sync_lww` row, and of the `Unblock` row that names that `Block`
+/// (§4.4; orch, 7808384432): `account_id ‖ counter (8, BE) ‖ device_id`, the `Block`'s own op id.
+/// So each `Block` is a row of its own, and each `Unblock` is keyed by what it undoes.
+pub fn block_key(account_id: &[u8; ACCOUNT_ID_LEN], block: &OpId) -> [u8; SYNC_BLOCK_KEY_LEN] {
+    let mut k = [0u8; SYNC_BLOCK_KEY_LEN];
+    let (a, rest) = k.split_at_mut(ACCOUNT_ID_LEN);
+    let (c, d) = rest.split_at_mut(8);
+    a.copy_from_slice(account_id);
+    c.copy_from_slice(&block.counter.to_be_bytes());
+    d.copy_from_slice(&block.device_id);
+    k
+}
+
+/// The account and the `Block`'s op id of a [`block_key`]; `None` for a key of another length or
+/// one whose op id is not valid.
+pub fn split_block_key(key: &[u8]) -> Option<([u8; ACCOUNT_ID_LEN], OpId)> {
+    if key.len() != SYNC_BLOCK_KEY_LEN {
+        return None;
+    }
+    let (a, rest) = key.split_at_checked(ACCOUNT_ID_LEN)?;
+    let (c, d) = rest.split_at_checked(8)?;
+    let id = OpId { counter: u64::from_be_bytes(c.try_into().ok()?), device_id: d.try_into().ok()? };
+    Some((a.try_into().ok()?, id)).filter(|_| id.is_valid())
 }
 
 /// `ContactAdded` (§4.2): `ContactRow (251) ‖ manifest_len (4) ‖ manifest ‖ aks_count (1, 1..=2) ‖

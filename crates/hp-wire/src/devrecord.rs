@@ -307,7 +307,8 @@ pub enum Setting {
 pub struct SyncLww {
     /// The `SyncOp` kind.
     pub kind: u8,
-    /// 1..=`SYNC_LWW_KEY_MAX` (48) B.
+    /// 1..=`SYNC_LWW_KEY_MAX` (56) B; for kinds 5 and 6 exactly a `block_key` (56 B) naming the
+    /// row's own op id (kind 5) or its `undoes` (kind 6).
     pub key: Vec<u8>,
     pub counter: u64,
     pub device_id: [u8; DEVICE_ID_LEN],
@@ -324,6 +325,21 @@ fn undoes_fits(kind: u8, undoes: Option<&OpId>) -> bool {
         Some(u) => kind == sync_kind::UNBLOCK && u.counter != 0 && u.counter < SYNC_COUNTER_MAX && u.device_id != [0; DEVICE_ID_LEN],
         None => kind != sync_kind::UNBLOCK,
     }
+}
+
+/// The key of a kind 5 or 6 row is a [`crate::sync::block_key`] (§4.4; orch, 7808384432): for
+/// a `Block` it names the row's own op id, for an `Unblock` the `Block` in its `undoes`. Other
+/// kinds: any key.
+fn block_key_fits(l: &SyncLww) -> bool {
+    let named = match l.kind {
+        sync_kind::BLOCK => OpId { counter: l.counter, device_id: l.device_id },
+        sync_kind::UNBLOCK => match l.undoes {
+            Some(u) => u,
+            None => return false,
+        },
+        _ => return true,
+    };
+    crate::sync::split_block_key(&l.key).is_some_and(|(_, id)| id == named)
 }
 
 impl InviteRow {
@@ -697,7 +713,7 @@ impl StateItem {
                 v.extend_from_slice(&c.to_be_bytes());
             }
             Self::SyncLww(l) => {
-                if !(1..=sync_kind::CONTACT_PRESENCE).contains(&l.kind) || l.key.is_empty() || l.key.len() > SYNC_LWW_KEY_MAX || l.counter >= SYNC_COUNTER_MAX || !undoes_fits(l.kind, l.undoes.as_ref()) {
+                if !(1..=sync_kind::CONTACT_PRESENCE).contains(&l.kind) || l.key.is_empty() || l.key.len() > SYNC_LWW_KEY_MAX || l.counter >= SYNC_COUNTER_MAX || !undoes_fits(l.kind, l.undoes.as_ref()) || !block_key_fits(l) {
                     return Err(bad(1));
                 }
                 v.push(l.kind);
@@ -796,7 +812,11 @@ impl StateItem {
                 if !undoes_fits(kind, undoes.as_ref()) {
                     return Err(bad(u_at));
                 }
-                Self::SyncLww(SyncLww { kind, key, counter, device_id, tombstone_until_ms, undoes })
+                let l = SyncLww { kind, key, counter, device_id, tombstone_until_ms, undoes };
+                if !block_key_fits(&l) {
+                    return Err(bad(at));
+                }
+                Self::SyncLww(l)
             }
             SYNC_TOMBSTONE => Self::SyncTombstone { account_id: *r.array()?, until_ms: r.u64()? },
             DEVICE_LABEL => Self::DeviceLabel {
