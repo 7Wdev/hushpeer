@@ -469,6 +469,14 @@ fn direct_link_for(bound: &BTreeMap<u64, [u8; 32]>, lost_bound: &HashMap<u64, ([
     lost_bound.iter().filter(|(_, (a, t))| a == acc && now < t.saturating_add(REBIND_MS)).max_by_key(|(l, (_, t))| (*t, **l)).map(|(l, _)| *l)
 }
 
+/// An outbox row's expiry from its `expiry_ms` column (0: the usual lifetime from its
+/// `created_ms`, the commit's time), and whether the row is of the usual lifetime (M5a §5.3: a
+/// bundle to an account then carries mailbox tags).
+fn row_expiry(expiry_ms: i64, created_ms: u64) -> (u64, bool) {
+    let expiry = if expiry_ms > 0 { expiry_ms as u64 } else { created_ms + outbound::LIFETIME_MS };
+    (expiry, expiry >= created_ms.saturating_add(outbound::LIFETIME_MS))
+}
+
 /// M4 §15.15: how long the direct rows of a bound link that went down wait for a replacement link
 /// to the same device to be bound (crossing dials retire the older of two links 5 s after the
 /// newer came up, `hp-link` `ROTATE_OVERLAP`) before they are stamped instead.
@@ -2315,13 +2323,13 @@ impl Engine {
             };
             let Some(tag0) = tag0 else { continue };
             let ack = ack.and_then(|s| live.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
-            let expiry = if expiry > 0 { expiry as u64 } else { created as u64 + outbound::LIFETIME_MS };
             // M5a §5.3 (HLD §8.4): a bundle to an account, of the usual lifetime, carries up to 3
             // of its mailbox tags in slots 1 to 3 and the mailbox lifetime, less the expiry jitter
             // (rule 5). A row of a shorter lifetime, or addressed to a stored tag, carries none.
             let created_ms = created.max(0) as u64;
+            let (expiry, usual) = row_expiry(expiry, created_ms);
             let mbox = match to_acc_id {
-                Some(a) if addressed && expiry >= created_ms.saturating_add(outbound::LIFETIME_MS) => account::current_aks(&live.store, &a).ok().flatten().map(|set| crate::duty::mailbox_tags(&set.mbox_keys, now, &mut *self.plat.rng)).unwrap_or_default(),
+                Some(a) if addressed && usual => account::current_aks(&live.store, &a).ok().flatten().map(|set| crate::duty::mailbox_tags(&set.mbox_keys, now, &mut *self.plat.rng)).unwrap_or_default(),
                 _ => Vec::new(),
             };
             let expiry = if mbox.is_empty() { expiry } else { hp_route::mailbox_expiry_ms(created_ms.saturating_add(BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64), &mut *self.plat.rng) };
@@ -2687,7 +2695,7 @@ fn address_of(store: &Store, account: &Account, contacts: &BTreeMap<[u8; 32], Co
 /// recipient (a content chunk, `to = None`) goes to the account tag of each account that got a
 /// device envelope in this send, the peer and, for a `self_sync` copy, the own account (M5a
 /// §4.1): one row each, since a bundle carries one recipient tag and never both accounts' tags.
-fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutRow>, Option<[u8; 8]>) {
+fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv]) -> (Vec<OutRow>, Option<[u8; 8]>) {
     let conv = conv_of(peer);
     // the accounts whose devices got the pointer (only the peer and the own account can be)
     let mut readers: Vec<[u8; 32]> = Vec::new();
@@ -2724,7 +2732,11 @@ fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutR
                         message_id: if to_acc == *own { None } else { mid },
                         ack_secret: ack,
                         tag0: None,
-                        expiry_ms: now + outbound::LIFETIME_MS,
+                        // 0: the usual lifetime from the row's `created_ms` (`row_expiry`).
+                        // `now + LIFETIME_MS` here was earlier than `created_ms + LIFETIME_MS`
+                        // whenever the commit came a millisecond after the send, and the row then
+                        // counted as of a shorter lifetime: no mailbox tag (M5a step 8, M1, M2)
+                        expiry_ms: 0,
                     });
                 }
             }
@@ -3072,7 +3084,7 @@ impl Live {
         };
         self.hinted.insert((*peer, l, answer));
         let first = self.out.len();
-        self.emit_rows(peer, evs, now);
+        self.emit_rows(peer, evs);
         let n = self.out.len() - first;
         for r in &self.out[first..] {
             self.must_stamp.insert(h16(&r.envelope));
@@ -3280,12 +3292,12 @@ impl Live {
                 return None;
             }
         };
-        self.emit_rows(peer, evs, now)
+        self.emit_rows(peer, evs)
     }
 
     /// The session's events of a send to `peer`: its envelopes become outbox rows of this
     /// iteration, its message an arrival.
-    fn emit_rows(&mut self, peer: &[u8; 32], evs: Vec<SEv>, now: u64) -> Option<[u8; 8]> {
+    fn emit_rows(&mut self, peer: &[u8; 32], evs: Vec<SEv>) -> Option<[u8; 8]> {
         self.dirty = true;
         let conv = conv_of(peer);
         for e in &evs {
@@ -3294,7 +3306,7 @@ impl Live {
                 self.arrivals.push(Arrived { conv, id: *id, sender: self.account.account_id, graph_pos: pos, content: content.clone() });
             }
         }
-        let (rows, mid) = out_rows(peer, &self.account.account_id, &evs, now);
+        let (rows, mid) = out_rows(peer, &self.account.account_id, &evs);
         self.out.extend(rows);
         mid
     }
@@ -3529,10 +3541,10 @@ impl Live {
         let step = self.repair.step(&mut self.store, &self.account, &mut self.dev, now, rng);
         let own = self.account.account_id;
         if !step.evs.is_empty() {
-            self.emit_rows(&own, step.evs, now);
+            self.emit_rows(&own, step.evs);
         }
         for (link, evs) in step.link {
-            self.link_only(link, evs, now);
+            self.link_only(link, evs);
         }
         let mut refresh = false;
         let mut aks = false;
@@ -3567,7 +3579,7 @@ impl Live {
     /// M5a §4.4: one send of a `SyncList` on a live link: its session messages and content chunks
     /// become `Flow` frames for that link alone (`sync_frames`, sent after the commit). Anything
     /// else of the send (a setup sent again with it) is an ordinary outbox row, as any setup.
-    fn link_only(&mut self, link: u64, evs: Vec<SEv>, now: u64) {
+    fn link_only(&mut self, link: u64, evs: Vec<SEv>) {
         self.dirty = true;
         let mut rest = Vec::new();
         for e in evs {
@@ -3583,7 +3595,7 @@ impl Live {
         }
         if !rest.is_empty() {
             let own = self.account.account_id;
-            self.emit_rows(&own, rest, now);
+            self.emit_rows(&own, rest);
         }
     }
 
@@ -3775,7 +3787,7 @@ impl Live {
         match self.dev.send_content(peer, &c, now, rng) {
             Ok(evs) => {
                 let any = evs.iter().any(|e| matches!(e, SEv::Emit { .. }));
-                self.emit_rows(peer, evs, now);
+                self.emit_rows(peer, evs);
                 any
             }
             Err(e) => {
@@ -5076,7 +5088,7 @@ mod standin_probe2 {
 
 #[cfg(test)]
 mod own_delivery_tests {
-    use super::{address_of, apply_prekey, conv_of, known_devices, out_rows, own_copy_op, run_upkeep, set_held_prekeys, Contact, IdOp};
+    use super::{address_of, apply_prekey, conv_of, known_devices, out_rows, outbound, own_copy_op, row_expiry, run_upkeep, set_held_prekeys, Contact, IdOp};
     use hp_identity::keys::DeviceKeys;
     use hp_identity::manifest::build_manifest;
     use hp_identity::prekey::create_spk;
@@ -5150,12 +5162,29 @@ mod own_delivery_tests {
     #[test]
     fn a_send_has_one_row_per_device_and_only_the_contacts_name_the_message() {
         let evs = send_to_b(10);
-        let (rows, mid) = out_rows(&B, &A, &evs, T0);
+        let (rows, mid) = out_rows(&B, &A, &evs);
         let ratchet: Vec<_> = rows.iter().filter(|r| r.to_device.is_some()).map(|r| (r.to_account.unwrap()[0], r.to_device.unwrap()[0], r.message_id)).collect();
         assert!(ratchet.contains(&(0xB, 3, mid)), "{ratchet:?}");
         assert!(ratchet.contains(&(0xA, 2, None)), "{ratchet:?}");
         assert!(mid.is_some());
         assert!(rows.iter().all(|r| r.conv_id == Some(conv_of(&B))));
+    }
+
+    /// M5a step 8 (tests M1 and M2): a send's rows are of the usual lifetime, so `build_pending`
+    /// puts the contact's mailbox tags in them, also when the commit (the rows' `created_ms`)
+    /// comes a moment after the send. They carried none whenever it came a millisecond later.
+    #[test]
+    fn a_sends_rows_keep_the_usual_lifetime_when_committed_a_moment_later() {
+        let evs = send_to_b(10);
+        let (rows, _) = out_rows(&B, &A, &evs);
+        assert!(!rows.is_empty());
+        for r in &rows {
+            assert!(row_expiry(r.expiry_ms as i64, T0).1, "committed at once");
+            assert!(row_expiry(r.expiry_ms as i64, T0 + 5).1, "committed 5 ms later");
+            assert_eq!(row_expiry(r.expiry_ms as i64, T0 + 5).0, T0 + 5 + outbound::LIFETIME_MS);
+        }
+        // a row of a shorter lifetime carries none
+        assert!(!row_expiry((T0 + 3_600_000) as i64, T0).1);
     }
 
     /// Step 6 (Stand-in, issue #1): a long message's chunks went only to the contact's account
@@ -5165,7 +5194,7 @@ mod own_delivery_tests {
     #[test]
     fn a_long_messages_chunks_go_to_the_contact_and_to_own_devices() {
         let evs = send_to_b(2_000);
-        let (rows, mid) = out_rows(&B, &A, &evs, T0);
+        let (rows, mid) = out_rows(&B, &A, &evs);
         let chunks: Vec<_> = rows.iter().filter(|r| r.to_device.is_none()).collect();
         let n = evs.iter().filter(|e| matches!(e, SEv::Emit { to: None, .. })).count();
         assert!(n > 1, "the message goes by pointer and chunks");
@@ -5189,7 +5218,7 @@ mod own_delivery_tests {
         a1.known = vec![known(&b1, B, 3)];
         a1.setup(&a1.known[0].clone(), None, T0, &mut rng).unwrap();
         let evs = a1.send_content(&B, &ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: vec![b'x'; 2_000] }, T0, &mut rng).unwrap();
-        let (rows, _) = out_rows(&B, &A, &evs, T0);
+        let (rows, _) = out_rows(&B, &A, &evs);
         assert!(rows.iter().any(|r| r.to_device.is_none()));
         assert!(rows.iter().all(|r| r.to_account == Some(B)));
     }
@@ -5259,7 +5288,7 @@ mod own_delivery_tests {
         assert_eq!(to, vec![B]);
         // as `Live::upkeep` sends it (`send_obj`)
         let evs = dev_e.send_content(&B, &ContentObject { ctype: ctype::PREKEY, sent_ms: now, parents: vec![], payload: rec }, now, &mut rng).unwrap();
-        let (rows, _) = out_rows(&B, &own, &evs, now);
+        let (rows, _) = out_rows(&B, &own, &evs);
         let mut got = Vec::new();
         for r in rows.iter().filter(|r| r.to_account == Some(own)) {
             assert!(r.to_device.is_none() || r.to_device == Some(n.device.device_id));
