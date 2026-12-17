@@ -992,6 +992,16 @@ impl Engine {
             }
         }
         live.dev.known = known_devices(&live.store, &live.account.account_id, &live.dev);
+        // M5a §2.5: a setup held because its account's manifest did not list the device yet
+        // opens once an accepted manifest lists it (every manifest accepted comes through here)
+        if live.dev.held_setups() > 0 {
+            let now = self.plat.clock.now_ms();
+            let opened = live.dev.open_held_setups(now, &mut *self.plat.rng);
+            if !opened.is_empty() {
+                live.pending_session(opened, now);
+                live.dirty = true;
+            }
+        }
         self.net_sync();
     }
 
