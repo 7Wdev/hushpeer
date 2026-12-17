@@ -497,6 +497,11 @@ Daily, and when a chosen mailbox has had no device reachable for 72 h, one own d
   - **A block or a revocation** (any rotation that one of them starts) ends every listen row's listening at `AKS_OLD_LISTEN` epochs from then at the latest; the row then counts as recognise-only until its own end.
   - Held keys are not sent to a new device (§2.5) and are not in the backup: what a mailbox holds under them was sealed for the devices of that time. A version 2 backup's released mailbox rows (state 3, §7.3) become listen rows on restore.
 - **Rate:** mailbox updates are batched with rotations, at most one per `KEY_ROTATION_BATCH`.
+- **Store rules (step 6d, `hp-identity::mailbox_store`; decided where this section was open, provisional for orch):**
+  - The choice runs every `MAILBOX_CHOICE_EVERY` (1 day) after the last one on this device, and earlier when an asked row is `MAILBOX_ANSWER_WAIT` (72 h) old or an active mailbox has no hour seen in the last `MAILBOX_UNREACHABLE` (72 h). A contact silent for `MAILBOX_UNREACHABLE` is not a candidate, so the choice replaces such a mailbox. A `full` answer, or an ask unanswered for `MAILBOX_ANSWER_WAIT`, keeps that contact out for `MAILBOX_FULL_FOR` (1 day), in memory only (after a restart it may be asked once more); a `full` answer runs the choice again at once.
+  - Each slot the choice changes gets a `MailboxChoice` op (kind 15): an asked row (state 1, `asked_ms` = now), or a released slot's body (state 3, §4.4). `accept` makes the row active with `asked_ms` = the accept's time (§6.4's `since_ms`); its key reaches the address key set by a mailbox update (a new set version with the same tag, address, intro and beacon keys and the active slots' keys), batched with rotations.
+  - Two own devices' rows for one slot naming different accounts: the newer `asked_ms` stands, a tie to the lower account id (orch's ruling). A device that receives the losing row does not store it and makes its own row again with a new op id, so every own device ends on the same row by last writer wins. The device that took the winning row releases the other account's key into a listen row and sends it `MailboxRelease`. Rows naming the same account: last writer wins (orch's ruling); when the key differs, the mailbox is asked again with the kept key. One account in two slots: the row with the older `asked_ms` goes (a tie: the higher slot).
+  - Presence (kind 20) is sent once a day per contact with rings and merged by OR (`Presence::merge_received`); it has no `sync_lww` row and is not repaired by §4.4.
 
 ### 5.3 Senders
 
@@ -535,6 +540,11 @@ On `MailboxAsk` from a contact (not blocked, not provisional):
 - **Contribution (§7.4):** mailbox duty follows the table: full in the full and hold-only states; "hold what is stored, no transfers" below 20 % battery, in battery saver or when throttled (no handover and no new bundles accepted, but nothing is dropped); suspended means nothing runs. There is no other switch.
 - **Built (step 6d, router side).** The relay-store mailbox buckets are keyed by the owner's account id (`MailboxDuty.owner`). A bucket's quota is `min(quota, MAILBOX_QUOTA_PER_OWNER)`, and a lower quota trims the bucket at once (lowest key first, as ALGORITHMS §6). `Router::mailbox_ask` answers `full` only for an owner it does not serve yet, when one more item would pass `MAILBOX_TOTAL_CAP`. An owner it already serves gets the accept. Bundles restored from `relay.db` stay in their owner's bucket before the duties are set, and the duties then trim them. Dropping a duty deletes its bucket. The node registers only `Router::own_listen_tags` at its anchors; `Router::duty_tags` go only into the link interest filter. Open: the duty tags are listened for over `TAG_LISTEN_EPOCHS` (4) epochs, not `MAILBOX_HOLD_EPOCHS`, because an existing router test pins the interest filter at 48 tags. Orch to rule.
 - **Release:** on `MailboxRelease`, the device stops accepting new bundles for the owner and keeps what it holds until expiry. An owner not seen for `MAILBOX_OWNER_IDLE` (60 d) is released by the mailbox itself (it frees space for others).
+- **Store rules (step 6d, `hp-identity::mailbox_store`; decided where this section was open, provisional for orch):**
+  - "At `MAILBOX_TOTAL_CAP`" means the bytes held in every owner bucket (kind 3) reach `min(platform cap, MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT of the free disk)`; the free disk is read every `MAILBOX_FREE_DISK_EVERY` (1 h). An owner already served is never refused, and a released one asks like a new one.
+  - A duty's `accepted_ms` is the accepted ask's `sent_ms`, never later than the mailbox's clock. An ask from a served owner replaces the slot and key only if its `sent_ms` (so bounded) is not older; the same slot and key again is accepted with no new op. The duty row keeps no quota: every device serving the owner uses `MAILBOX_QUOTA_PER_OWNER` (owners ask for that much).
+  - A sighting of the owner moves `last_owner_seen_ms`, and a `MailboxDuty` op carries it to the other own devices at most once per `MAILBOX_SEEN_SYNC_EVERY` (1 day), so none releases the owner as idle. A `MailboxRelease` naming another slot than the held one changes nothing. A released duty is deleted, with its bucket, once the bucket holds nothing unexpired; each own device does that by its own bucket.
+  - A block of the owner, made here or synced (`Block`), deletes the duty and the owner's bucket at once (test M5).
 
 ### 5.5 What a mailbox learns
 
@@ -998,6 +1008,12 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 | `SYNC_DIGEST_GAP` | 1 h: one digest per peer device, one list round per kind per peer (§4.4; step 6b) | implementation (orch, 2026-12-16) |
 | `MBOX_HANDOVER_SKIP` | 4 bundles (ordering only; never adds waiting) | implementation (Q5 rules) |
 | `MBOX_EXPIRY_JITTER` | 6 h | implementation (Q5 rules) |
+| `MAILBOX_CHOICE_EVERY` | 1 day (§5.2; step 6d) | implementation |
+| `MAILBOX_ANSWER_WAIT` | 72 h: an unanswered ask counts as `full` (§5.2) | implementation |
+| `MAILBOX_UNREACHABLE` | 72 h: a silent contact is not chosen, a silent mailbox is replaced (§5.2, ALGORITHMS §10) | implementation |
+| `MAILBOX_FULL_FOR` | 1 day: a `full` contact is not chosen again (§5.2; step 6d) | implementation |
+| `MAILBOX_SEEN_SYNC_EVERY` | 1 day: a duty's newest owner sighting goes to own devices (§5.4; step 6d) | implementation |
+| `MAILBOX_FREE_DISK_EVERY` | 1 h: the free disk is read for the mailbox cap (§5.4; step 6d) | implementation |
 | `DEVICE_LABEL_MAX` | 32 B | implementation |
 | `INVITE_LABEL_MAX` | 64 B (an invite's label in a state record) | implementation |
 | `REACTION_EMOJI_MAX` | 255 B (a reaction in a history record) | implementation |
