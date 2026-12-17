@@ -4187,7 +4187,15 @@ impl Live {
                             // deletes the outbox rows of the devices it drops, and the router
                             // drops their bundles (Stand-in's review of step 5, finding 2)
                             let queued = queued_bundles(&self.store, &peer);
-                            if let Ok((decision, _)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
+                            if let Ok((decision, ev)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
+                                // M5a §3.2 step 4: an own manifest that removes a device closed the
+                                // links it made and this device's own (each with its sync op);
+                                // the invite tags are refreshed after this op, the backup goes
+                                // again. No app event yet (step 7), as for the revoker's links.
+                                if let Some(account::IdentityEvent::LinksClosed { revoked_invites, replaced_links }) = &ev {
+                                    trace(format_args!("own manifest: {} single-use and {} reusable links closed", revoked_invites.len(), replaced_links.len()));
+                                    self.backup_dirty = true;
+                                }
                                 forget_removed(&mut self.dev, &peer, &decision);
                                 if let ManifestDecision::Store { removed } = &decision {
                                     // M5a §4.4: a revoked own device is forgotten by the repair
