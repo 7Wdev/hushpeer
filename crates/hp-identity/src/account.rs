@@ -292,11 +292,26 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
                     "UPDATE own_spk SET superseded_ms = ?1, delete_after_ms = ?2 WHERE spk_id = ?3",
                     params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, id],
                 )?;
-                tx.execute(
-                    "UPDATE own_spk SET superseded_ms = coalesce(superseded_ms, ?1), delete_after_ms = ?2 \
-                     WHERE spk_id = (SELECT spk_id FROM own_spk WHERE created_s <= ?3 ORDER BY created_s DESC, spk_id DESC LIMIT 1)",
-                    params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, latest_not_ahead_s(now_ms)],
-                )?;
+                let used: Option<u32> = tx
+                    .query_row("SELECT spk_id FROM own_spk WHERE created_s <= ?1 ORDER BY created_s DESC, spk_id DESC LIMIT 1", [latest_not_ahead_s(now_ms)], |r| r.get(0))
+                    .optional()?;
+                if let Some(used) = used {
+                    tx.execute(
+                        "UPDATE own_spk SET superseded_ms = coalesce(superseded_ms, ?1), delete_after_ms = ?2 WHERE spk_id = ?3",
+                        params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, used],
+                    )?;
+                    // Stand-in's review of 6a, point 1: an older prekey that peers still use (the
+                    // clock ran slow) opens setups for its full grace from now, so the rows of
+                    // the setups that may name it last as long, plus the skew. A row does not
+                    // say which prekey its setup named, so every row with a deadline is kept so
+                    // long; none is kept shorter.
+                    if used != id {
+                        tx.execute(
+                            "UPDATE seen_setup SET until_ms = max(until_ms, ?1) WHERE until_ms > 0",
+                            [(now_ms + ms_of(SPK_GRACE) + hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64) as i64],
+                        )?;
+                    }
+                }
                 tx.execute("INSERT INTO own_spk (spk_id, created_s, record, seed_sealed) VALUES (?1, ?2, ?3, ?4)", params![new_id, secs(now_ms) as i64, &rec[..], sealed])?;
                 mark_unsent(tx, "spk_id", i64::from(new_id))?;
                 // M1b C3: a setup accepted until now named the prekey just superseded or the one
