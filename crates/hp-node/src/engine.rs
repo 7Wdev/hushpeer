@@ -1941,21 +1941,34 @@ impl Engine {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "timer");
                 }
                 live.send_obj(&peer, ctype::DISAPPEARING, seconds.to_be_bytes().to_vec(), now, rng);
+                // M5a §4.1: the timer and its op for the other own devices, in one transaction
+                if let Err(e) = hp_identity::syncstore::set_disappearing_with_op(&mut live.store, &conv.0, &peer, seconds, now) {
+                    err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}"));
+                }
             }
+            // M5a §4.1: the setting and its op for the other own devices, in one transaction; the
+            // account's name is the account row's (opkinds), and the `display_name` row is kept
             Command::SetSetting(s) => {
-                let (k, v) = match s {
+                use hp_wire::devrecord::{Setting as W, UserText};
+                let w = match s {
                     api::Setting::ReadReceipts(b) => {
                         live.read_receipts = b;
-                        ("read_receipts", vec![u8::from(b)])
+                        W::ReadReceipts(b)
                     }
                     api::Setting::LinkPreviews(b) => {
                         live.link_previews = b;
-                        ("link_previews", vec![u8::from(b)])
+                        W::LinkPreviews(b)
                     }
-                    api::Setting::DisappearDefault(s) => ("disappear_default", s.to_be_bytes().to_vec()),
-                    api::Setting::DisplayName(n) => ("display_name", n.into_bytes()),
+                    api::Setting::DisappearDefault(s) => W::DisappearDefault(s),
+                    api::Setting::DisplayName(n) => {
+                        let _ = live.store.transaction(|tx, _| Ok(tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('display_name', ?1)", [n.as_bytes()])?));
+                        W::DisplayName(UserText(n.into_bytes()))
+                    }
                 };
-                let _ = live.store.transaction(|tx, _| Ok(tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, v])?));
+                match hp_identity::syncstore::set_setting_with_op(&mut live.store, w, now) {
+                    Ok(()) => live.reload_settings(),
+                    Err(e) => err(&self.ev, Some(id), ErrorKind::Invalid, &format!("{e:?}")),
+                }
             }
             Command::ListConversations => {
                 let _ = self.ev.send(Event::Conversations(live.conversations()));
@@ -3592,6 +3605,16 @@ impl Live {
     /// What an own device's op changed in the tables, in memory (as the matching command does
     /// here, but without rotating keys: the device that made the op rotates them, and the new set
     /// comes by its own op).
+    /// The settings read again from the store (one changed here or on another own device): read
+    /// receipts, link previews and the account's name.
+    fn reload_settings(&mut self) {
+        self.read_receipts = setting_bool(&self.store, "read_receipts", self.read_receipts);
+        self.link_previews = setting_bool(&self.store, "link_previews", self.link_previews);
+        if let Ok(n) = self.store.conn().query_row("SELECT display_name FROM account WHERE id = 1", [], |r| r.get::<_, String>(0)) {
+            self.account.display_name = n;
+        }
+    }
+
     fn sync_effect(&mut self, f: hp_identity::syncstore::Effect, ev: &mpsc::UnboundedSender<Event>, rng: &mut dyn CryptoRng) -> bool {
         use hp_identity::syncstore::Effect as S;
         match f {
@@ -3639,6 +3662,15 @@ impl Live {
             }
             // a request answered on another own device left the lanes here
             S::RequestDone(_) => false,
+            S::SettingChanged => {
+                self.reload_settings();
+                self.backup_dirty = true;
+                false
+            }
+            S::ConversationChanged(_) => {
+                self.backup_dirty = true;
+                false
+            }
             // the router's sources follow in `repair_step`
             S::AksChanged => {
                 self.backup_dirty = true;

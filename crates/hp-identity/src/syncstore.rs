@@ -6,10 +6,11 @@
 //! `SyncDigest` and `SyncList`, shrinking old removals to `sync_gone`, and `sync_hash_key`.
 //!
 //! **Bodies.** An op's body is applied to, and rebuilt from, the tables only for the kinds of
-//! [`BODY_KINDS`] so far: `ContactUpdate`, `ContactRemoved`, `Block`, `Unblock`, `AksUpdate`,
-//! `MailboxChoice`, `MailboxExclude`, `MailboxDuty` and `DeviceLabel` (steps 6b and 6d; the mailbox
-//! rows in [`crate::mailbox_store`]; [`body_now`] builds the bodies of kinds 7, 15 and 17 from
-//! the state here). `MailboxChoice` and `MailboxDuty` carry a key, sealed into their
+//! [`BODY_KINDS`] so far: `ContactAdded`, `ContactPrekey`, `ContactUpdate`, `ContactRemoved`,
+//! `Block`, `Unblock`, `AksUpdate`, the invite kinds 8 to 11, `RequestDone`, `Setting`,
+//! `ConversationSetting`, `MailboxChoice`, `MailboxExclude`, `MailboxDuty` and `DeviceLabel`
+//! (steps 6b, 6d and opkinds; the mailbox rows in [`crate::mailbox_store`]; `body_at` builds
+//! kinds 1 to 3, 8 to 10, 13 and 14 from the state here, [`body_now`] kinds 7, 15 and 17). `MailboxChoice` and `MailboxDuty` carry a key, sealed into their
 //! rows: applying an op ([`apply_op`], [`make_op`], [`receive`]) takes the store's sealer and an
 //! rng, and rebuilding one ([`rebuild`], [`waiting`]) takes the `Store`.
 //! `ContactPresence` is merged into `contact_presence` and leaves no `sync_lww` row (§4.4: it is
@@ -27,7 +28,7 @@ use hp_crypto::SecretBytes;
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{BucketKind, ColumnSealer, Store};
 use hp_wire::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, INVITE_LIFETIME, SYNC_KEY_HASH_LEN, SYNC_TOMBSTONE, TAG_LEN};
-use hp_wire::devrecord::{InviteRow, UserText};
+use hp_wire::devrecord::{InviteRow, Setting, UserText};
 use hp_wire::sync::{sync_kind, ListEntry, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
 use hp_wire::{Manifest, SecretKey32};
 use rand_core::CryptoRng;
@@ -46,7 +47,7 @@ pub type Dev = [u8; DEVICE_ID_LEN];
 
 /// The kinds whose bodies the node applies and rebuilds (steps 6b, 6d and opkinds so far). Any
 /// other kind is dropped without a `sync_lww` row (module docs).
-pub const BODY_KINDS: [u8; 16] = [
+pub const BODY_KINDS: [u8; 18] = [
     sync_kind::CONTACT_ADDED,
     sync_kind::CONTACT_PREKEY,
     sync_kind::CONTACT_UPDATE,
@@ -59,6 +60,8 @@ pub const BODY_KINDS: [u8; 16] = [
     sync_kind::INVITE_PREKEY,
     sync_kind::INVITE_REVOKED,
     sync_kind::REQUEST_DONE,
+    sync_kind::SETTING,
+    sync_kind::CONVERSATION_SETTING,
     sync_kind::MAILBOX_CHOICE,
     sync_kind::MAILBOX_EXCLUDE,
     sync_kind::MAILBOX_DUTY,
@@ -213,6 +216,8 @@ pub fn key_of(body: &SyncBody, own: &[u8; ACCOUNT_ID_LEN]) -> Option<Vec<u8>> {
         SyncBody::InvitePrekey { invite_tag, prekey_id, .. } => Some([&invite_tag[..], &prekey_id.to_be_bytes()[..]].concat()),
         SyncBody::InviteRevoked { invite_tag } => Some(invite_tag.to_vec()),
         SyncBody::RequestDone { request_id } => Some(request_id.to_vec()),
+        SyncBody::Setting(s) => Some(vec![setting_id(s)?]),
+        SyncBody::ConversationSetting { conv_id, .. } => Some(conv_id.to_vec()),
         _ => None,
     }
 }
@@ -227,6 +232,46 @@ fn names_own(body: &SyncBody, own: &[u8; ACCOUNT_ID_LEN]) -> bool {
         || matches!(body, SyncBody::ContactPrekey { account_id, .. } if account_id == own)
         || matches!(body, SyncBody::MailboxChoice(m) if m.account_id == *own)
         || matches!(body, SyncBody::MailboxDuty(d) if d.owner == *own)
+        || matches!(body, SyncBody::ConversationSetting { peer, .. } if peer == own)
+}
+
+/// A setting's id, its first byte on the wire (§7.3).
+fn setting_id(s: &Setting) -> Option<u8> {
+    let mut v = Vec::new();
+    s.encode_into(&mut v).ok()?;
+    v.first().copied()
+}
+
+/// The `settings` row hp-node reads for a setting, with its value; `None` for the account's
+/// name, which is the `account` row's.
+fn setting_row(s: &Setting) -> Option<(&'static str, Vec<u8>)> {
+    match s {
+        Setting::ReadReceipts(b) => Some(("read_receipts", vec![u8::from(*b)])),
+        Setting::LinkPreviews(b) => Some(("link_previews", vec![u8::from(*b)])),
+        Setting::DisappearDefault(secs) => Some(("disappear_default", secs.to_be_bytes().to_vec())),
+        Setting::DisplayName(_) => None,
+    }
+}
+
+/// The settings held here, as the link transfer reads them: each `settings` row hp-node reads,
+/// and the account's name.
+fn settings_here(conn: &Connection) -> Result<Vec<Setting>> {
+    let row = |k: &str| -> Result<Option<Vec<u8>>> { Ok(conn.query_row("SELECT value FROM settings WHERE key = ?1", [k], |r| r.get(0)).optional()?) };
+    let mut out = Vec::new();
+    if let Some(v) = row("read_receipts")? {
+        out.push(Setting::ReadReceipts(v.first().is_some_and(|&b| b != 0)));
+    }
+    if let Some(v) = row("link_previews")? {
+        out.push(Setting::LinkPreviews(v.first().is_some_and(|&b| b != 0)));
+    }
+    if let Some(v) = row("disappear_default")? {
+        out.push(Setting::DisappearDefault(u32::from_be_bytes(arr(&v, "disappear_default")?)));
+    }
+    let name: Option<String> = conn.query_row("SELECT display_name FROM account WHERE id = 1", [], |r| r.get(0)).optional()?;
+    if let Some(n) = name {
+        out.push(Setting::DisplayName(UserText(n.into_bytes())));
+    }
+    Ok(out)
 }
 
 /// Whether a body of step 6d's kinds holds what its kind needs; one that does not is dropped
@@ -312,6 +357,11 @@ pub enum Effect {
     InviteRevoked([u8; TAG_LEN]),
     /// A request on a reusable link was answered on another own device and left the lanes here.
     RequestDone([u8; 16]),
+    /// A setting changed (read receipts, link previews, the default timer, the account's name):
+    /// the node reads them again.
+    SettingChanged,
+    /// A conversation's disappearing timer changed.
+    ConversationChanged([u8; 16]),
     /// Another own device's address key set stands now (§4.3): the router listens on it.
     AksChanged,
     /// The own mailboxes changed (§5.2): one asked, accepted, keyed again or released.
@@ -477,6 +527,17 @@ fn put_invite(tx: &Transaction<'_>, sealing: &mut Sealing<'_>, own: &OwnDevices,
     Ok(Some(Effect::InviteChanged(r.invite_tag)))
 }
 
+/// Kind 14: a one-to-one conversation's timer (0 = off), its row made if there is none yet (as
+/// the link transfer makes it).
+fn put_timer(tx: &Transaction<'_>, conv_id: &[u8; 16], peer: &[u8; ACCOUNT_ID_LEN], disappearing_s: u32) -> Result<()> {
+    let d = (disappearing_s != 0).then_some(i64::from(disappearing_s));
+    tx.execute(
+        "INSERT INTO conversation (conv_id, kind, peer_account_id, disappearing_s) VALUES (?1, 1, ?2, ?3) ON CONFLICT (conv_id) DO UPDATE SET disappearing_s = excluded.disappearing_s",
+        params![&conv_id[..], &peer[..], d],
+    )?;
+    Ok(())
+}
+
 /// Revokes the invite `tag` here, as [`account::revoke_invite`] does. False if none is stored.
 fn revoke_here(tx: &Transaction<'_>, tag: &[u8; TAG_LEN]) -> Result<bool> {
     let id: Option<i64> = tx.query_row("SELECT invite_id FROM invite WHERE invite_tag = ?1", [&tag[..]], |r| r.get(0)).optional()?;
@@ -612,6 +673,22 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
                 return Ok(None);
             }
             revoke_here(tx, invite_tag)?.then_some(Effect::InviteRevoked(*invite_tag))
+        }
+        SyncBody::Setting(st) => {
+            match (setting_row(st), st) {
+                (Some((k, v)), _) => {
+                    tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, v])?;
+                }
+                (None, Setting::DisplayName(n)) => {
+                    tx.execute("UPDATE account SET display_name = ?1 WHERE id = 1", [normalize_name(&n.0)])?;
+                }
+                (None, _) => return Ok(None),
+            }
+            Some(Effect::SettingChanged)
+        }
+        SyncBody::ConversationSetting { conv_id, peer, disappearing_s } => {
+            put_timer(tx, conv_id, peer, *disappearing_s)?;
+            Some(Effect::ConversationChanged(*conv_id))
         }
         SyncBody::RequestDone { request_id } => (tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])? > 0).then_some(Effect::RequestDone(*request_id)),
         SyncBody::DeviceLabel { device_id, label } => {
@@ -882,6 +959,49 @@ pub fn remove_contact_with_op(store: &mut Store, account: &Account, contact: &[u
     Ok(())
 }
 
+/// The user changes a setting here (§4.1): its row (the account's name: the `account` row) and its
+/// `Setting` op in one transaction. A name longer than the wire allows is refused.
+pub fn set_setting_with_op(store: &mut Store, setting: Setting, now_ms: u64) -> Result<()> {
+    if let Setting::DisplayName(n) = &setting
+        && n.0.len() > hp_wire::consts::DISPLAY_NAME_MAX
+    {
+        return Err(IdentityError::InvalidInput("display name longer than the wire allows"));
+    }
+    txn(store, |tx, _| {
+        match (setting_row(&setting), &setting) {
+            (Some((k, v)), _) => {
+                tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, v])?;
+            }
+            (None, Setting::DisplayName(n)) => {
+                tx.execute("UPDATE account SET display_name = ?1 WHERE id = 1", [normalize_name(&n.0)])?;
+            }
+            (None, _) => return Err(IdentityError::InvalidInput("setting")),
+        }
+        if let Some(own) = OwnDevices::load_here(tx)? {
+            make_in(tx, &own, SyncBody::Setting(setting), now_ms)?;
+        }
+        Ok(())
+    })
+}
+
+/// The user sets a one-to-one conversation's disappearing timer here (§4.1; 0 = off): the
+/// conversation row and its `ConversationSetting` op in one transaction. The peer still gets
+/// `DISAPPEARING`, sent by the node as before. A conversation with the own account is refused.
+pub fn set_disappearing_with_op(store: &mut Store, conv_id: &[u8; 16], peer: &[u8; ACCOUNT_ID_LEN], disappearing_s: u32, now_ms: u64) -> Result<()> {
+    txn(store, |tx, _| {
+        let own = OwnDevices::load_here(tx)?;
+        let me: Option<Vec<u8>> = tx.query_row("SELECT account_id FROM account WHERE id = 1", [], |r| r.get(0)).optional()?;
+        if me.as_deref() == Some(&peer[..]) {
+            return Err(IdentityError::InvalidInput("own account"));
+        }
+        put_timer(tx, conv_id, peer, disappearing_s)?;
+        if let Some(own) = own {
+            make_in(tx, &own, SyncBody::ConversationSetting { conv_id: *conv_id, peer: *peer, disappearing_s }, now_ms)?;
+        }
+        Ok(())
+    })
+}
+
 /// Invite `invite_id` was made here (§4.1), inside its transaction: its `InviteCreated`, and a
 /// reusable one's `InvitePrekey` for each prekey held. Nothing on a store with no own manifest.
 pub(crate) fn invite_made_in(tx: &Transaction<'_>, sealer: &ColumnSealer, invite_id: i64, now_ms: u64) -> Result<()> {
@@ -1058,7 +1178,14 @@ pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
             };
             SyncBody::DeviceLabel { device_id, label: UserText(label.unwrap_or_default().into_bytes()) }
         }
-        sync_kind::CONTACT_ADDED | sync_kind::CONTACT_PREKEY | sync_kind::CONTACT_UPDATE | sync_kind::INVITE_CREATED | sync_kind::INVITE_CHANGED | sync_kind::INVITE_PREKEY => {
+        sync_kind::CONTACT_ADDED
+        | sync_kind::CONTACT_PREKEY
+        | sync_kind::CONTACT_UPDATE
+        | sync_kind::INVITE_CREATED
+        | sync_kind::INVITE_CHANGED
+        | sync_kind::INVITE_PREKEY
+        | sync_kind::SETTING
+        | sync_kind::CONVERSATION_SETTING => {
             let Some(b) = body_at(conn, store.sealer(), kind, key)? else { return Ok(None) };
             b
         }
@@ -1197,6 +1324,19 @@ pub(crate) fn body_at(conn: &Connection, sealer: &ColumnSealer, kind: u8, key: &
                 creator_device_id,
             };
             Some(if kind == sync_kind::INVITE_CREATED { SyncBody::InviteCreated(r) } else { SyncBody::InviteChanged(r) })
+        }
+        sync_kind::SETTING => settings_here(conn)?.into_iter().find(|s| setting_id(s).is_some_and(|id| key == [id])).map(SyncBody::Setting),
+        sync_kind::CONVERSATION_SETTING => {
+            let row: Option<(Option<Vec<u8>>, Option<i64>)> =
+                conn.query_row("SELECT peer_account_id, disappearing_s FROM conversation WHERE conv_id = ?1 AND kind = 1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            match row {
+                Some((Some(peer), d)) => Some(SyncBody::ConversationSetting {
+                    conv_id: arr(key, "sync key")?,
+                    peer: arr(&peer, "peer_account_id")?,
+                    disappearing_s: u32::try_from(d.unwrap_or(0)).map_err(|_| IdentityError::Corrupt("disappearing_s"))?,
+                }),
+                _ => None,
+            }
         }
         sync_kind::INVITE_PREKEY => {
             let (tag, pid) = key.split_at_checked(TAG_LEN).ok_or(IdentityError::Corrupt("sync key"))?;

@@ -1216,3 +1216,77 @@ fn an_invite_made_before_a_link_reaches_the_new_device_with_its_ops() {
     assert!(stored(&p.e.store, sync_kind::INVITE_PREKEY, &key).is_some());
     assert_eq!(stored(&p.n_store, sync_kind::INVITE_PREKEY, &key), stored(&p.e.store, sync_kind::INVITE_PREKEY, &key));
 }
+
+// -------------------------------------------------- kinds 13 and 14: settings (opkinds)
+
+/// The settings as the tests compare them: the `settings` rows hp-node reads, the account's name
+/// and each one-to-one conversation's timer.
+type SettingsView = (Vec<(String, Vec<u8>)>, String, Vec<(Vec<u8>, Option<i64>)>);
+
+fn settings_view(store: &Store) -> SettingsView {
+    let mut st = store.conn().prepare("SELECT key, value FROM settings WHERE key IN ('read_receipts', 'link_previews', 'disappear_default') ORDER BY key").unwrap();
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+    let name: String = store.conn().query_row("SELECT display_name FROM account WHERE id = 1", [], |r| r.get(0)).unwrap();
+    let mut st = store.conn().prepare("SELECT conv_id, disappearing_s FROM conversation WHERE kind = 1 ORDER BY conv_id").unwrap();
+    let convs = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+    (rows, name, convs)
+}
+
+fn set_all(store: &mut Store, now: u64) {
+    use hp_wire::devrecord::Setting;
+    for s in [Setting::ReadReceipts(false), Setting::LinkPreviews(true), Setting::DisappearDefault(86_400), Setting::DisplayName(UserText(b"Eve two".to_vec()))] {
+        syncstore::set_setting_with_op(store, s, now).unwrap();
+    }
+}
+
+const CONV_B: [u8; 16] = [0xCB; 16];
+
+#[test]
+fn settings_and_a_conversation_timer_changed_on_e_show_on_n() {
+    let mut p = linked("ss-s-ops", 1400);
+    set_all(&mut p.e.store, T0 + 10);
+    assert_eq!(settings_view(&p.e.store).1, "Eve two");
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::SETTING; 4]);
+    let eff = drain(&mut p, T0 + 20);
+    assert!(eff.contains(&syncstore::Effect::SettingChanged));
+    assert_eq!(settings_view(&p.n_store), settings_view(&p.e.store));
+    same_digests(&p);
+    syncstore::set_disappearing_with_op(&mut p.e.store, &CONV_B, &B, 3600, T0 + 30).unwrap();
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::CONVERSATION_SETTING]);
+    let eff = drain(&mut p, T0 + 40);
+    assert!(eff.contains(&syncstore::Effect::ConversationChanged(CONV_B)));
+    assert_eq!(settings_view(&p.n_store).2, vec![(CONV_B.to_vec(), Some(3600))]);
+    // off again
+    syncstore::set_disappearing_with_op(&mut p.e.store, &CONV_B, &B, 0, T0 + 50).unwrap();
+    drain(&mut p, T0 + 60);
+    assert_eq!(settings_view(&p.n_store), settings_view(&p.e.store));
+    assert_eq!(settings_view(&p.n_store).2, vec![(CONV_B.to_vec(), None)]);
+    same_digests(&p);
+    // a timer for the own account is refused
+    let own = p.e.account.account_id;
+    assert!(syncstore::set_disappearing_with_op(&mut p.e.store, &[0xEE; 16], &own, 3600, T0 + 70).is_err());
+}
+
+#[test]
+fn lost_settings_are_repaired_by_a_round_and_reach_a_new_device_by_the_link() {
+    let mut p = linked("ss-s-rep", 1410);
+    set_all(&mut p.e.store, T0 + 10);
+    syncstore::set_disappearing_with_op(&mut p.e.store, &CONV_B, &B, 7200, T0 + 20).unwrap();
+    p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    round(&mut p, T0 + DAY);
+    same_digests(&p);
+    assert_eq!(settings_view(&p.n_store), settings_view(&p.e.store));
+    let q = linked_prep("ss-s-link", 1420, |e| {
+        set_all(&mut e.store, T0 + 10);
+        // the node's account in memory follows its name (hp-node does this with the op)
+        e.account.display_name = "Eve two".to_string();
+        syncstore::set_disappearing_with_op(&mut e.store, &CONV_B, &B, 7200, T0 + 20).unwrap();
+    });
+    assert_eq!(settings_view(&q.n_store), settings_view(&q.e.store));
+    same_digests(&q);
+    for key in [&[1u8][..], &[2], &[3], &[4]] {
+        assert!(stored(&q.e.store, sync_kind::SETTING, key).is_some());
+        assert_eq!(stored(&q.n_store, sync_kind::SETTING, key), stored(&q.e.store, sync_kind::SETTING, key));
+    }
+    assert_eq!(stored(&q.n_store, sync_kind::CONVERSATION_SETTING, &CONV_B), stored(&q.e.store, sync_kind::CONVERSATION_SETTING, &CONV_B));
+}
