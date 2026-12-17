@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use hp_identity::due;
 use hp_identity::syncrepair::{digest_after_pending, list_route, ListRoute, RepairMemory, SyncHashKey};
 use hp_identity::mailbox_store::MailboxNews;
 use hp_identity::syncstore::{self, Dev, Effect, OwnDevices};
@@ -145,6 +146,11 @@ impl Repair {
         self.hk = Some(hk);
     }
 
+    /// The hash key, `None` while it is not made (a block's op is made without it).
+    pub fn key(&self) -> Option<&SyncHashKey> {
+        self.hk.as_ref()
+    }
+
     /// A `SYNC` from own device `device` (the session layer gives one only from an own device
     /// of the current manifest; anything else is not passed here).
     pub fn heard(&mut self, device: Dev, payload: Vec<u8>) {
@@ -236,6 +242,16 @@ impl Repair {
         self.links.get(d).and_then(|l| l.iter().max_by_key(|(id, at)| (**at, **id)).map(|(id, _)| *id))
     }
 
+    /// A time that the last link went down (or this run started) more than `PREKEY_FUTURE_SKEW`
+    /// ahead of the clock was set under a clock that ran fast: it becomes now.
+    fn clamp_link_gone(&mut self, now: u64) {
+        for t in self.link_gone.values_mut().chain(std::iter::once(&mut self.started_ms)) {
+            if due::ahead(*t, now) {
+                *t = now;
+            }
+        }
+    }
+
     fn route(&self, d: &Dev, now: u64) -> syncstore::Route {
         list_route(self.linked(d), self.link_gone.get(d).copied().unwrap_or(self.started_ms), now)
     }
@@ -250,11 +266,12 @@ impl Repair {
         self.node_dev.retain(|_, v| v != d);
     }
 
-    /// An op made here, for a command (§4.2): applied and waiting for every own other device.
+    /// Tests only: an op made here (§4.2), applied and waiting for every own other device. The
+    /// engine makes a command's op in the command's own transaction (`syncstore::block_with_op`).
+    #[cfg(test)]
     pub fn made(&mut self, store: &mut Store, account: &Account, body: SyncBody, now: u64, rng: &mut dyn CryptoRng) {
-        let Some(hk) = self.hk.as_ref() else { return };
-        let Ok(own) = OwnDevices::load(store, account) else { return };
-        let _ = syncstore::make_op(store, hk, &own, body, now, rng);
+        let own = OwnDevices::load(store, account).unwrap();
+        syncstore::make_op(store, self.hk.as_ref().unwrap(), &own, body, now, rng).unwrap();
     }
 
     /// The waiting ops that left in this iteration: the commit that writes their outbox rows
@@ -287,6 +304,10 @@ impl Repair {
     /// that may go.
     pub fn step(&mut self, store: &mut Store, account: &Account, dev: &mut Device, now: u64, rng: &mut dyn CryptoRng) -> Step {
         let mut out = Step::default();
+        // a time set under a clock that ran fast (Stand-in's review of 6b, point 2): a "next"
+        // time past its period and the skew ahead is due now; a link that went down "ahead"
+        // went down now, so the seven days before a list may reach a mailbox start again
+        self.clamp_link_gone(now);
         let Some(hk) = self.hk.as_ref() else {
             self.inbox.clear();
             return out;
@@ -297,7 +318,7 @@ impl Repair {
         };
         let others = own.others();
         // the triggers of time: the daily digest, and having been offline past BUNDLE_MAX_LIFETIME
-        if now >= self.daily_ms {
+        if due::reached(self.daily_ms, ms(SYNC_DIGEST_EVERY), now) {
             self.all = true;
             self.daily_ms = now.saturating_add(ms(SYNC_DIGEST_EVERY));
             set_setting_u64(store, SETTING_DAILY, self.daily_ms);
@@ -315,7 +336,7 @@ impl Repair {
                 self.wanted.entry(*d).or_insert(now);
             }
         }
-        if now >= self.shrink_ms {
+        if due::reached(self.shrink_ms, SHRINK_EVERY_MS, now) {
             self.shrink_ms = now.saturating_add(SHRINK_EVERY_MS);
             let _ = syncstore::shrink(store, hk, now);
         }

@@ -19,6 +19,14 @@ pub fn due(since_ms: u64, period_ms: u64, now_ms: u64) -> bool {
     now_ms >= since_ms.saturating_add(period_ms) || ahead(since_ms, now_ms)
 }
 
+/// Whether a time `at_ms`, set to at most `period_ms` after the moment it was set, has come: the
+/// clock reached it, or it lies more than `period_ms` plus `PREKEY_FUTURE_SKEW` ahead of the clock
+/// (set under a clock that ran fast). For a stored "next due" time (Stand-in's review of 6b,
+/// point 2), where [`due`] takes the time something last happened.
+pub fn reached(at_ms: u64, period_ms: u64, now_ms: u64) -> bool {
+    now_ms >= at_ms || ahead(at_ms, now_ms.saturating_add(period_ms))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -31,5 +39,15 @@ mod tests {
         assert!(!due(now + skew, h, now), "within the skew it waits");
         assert!(due(now + skew + 1, h, now), "past the skew it is due now");
         assert!(due(u64::MAX, h, now));
+    }
+
+    #[test]
+    fn a_next_time_more_than_its_period_ahead_has_come() {
+        let (h, skew) = (3_600_000, PREKEY_FUTURE_SKEW.as_millis() as u64);
+        let now = 1_000 * h;
+        assert!(reached(now, h, now) && !reached(now + 1, h, now), "the clock reached it");
+        assert!(!reached(now + h + skew, h, now), "within the period plus the skew it waits");
+        assert!(reached(now + h + skew + 1, h, now), "past them it has come");
+        assert!(reached(u64::MAX, h, now));
     }
 }
