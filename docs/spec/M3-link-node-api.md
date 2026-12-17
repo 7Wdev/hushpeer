@@ -356,6 +356,7 @@ loop:
   - Rows committed with `bundle IS NULL` are rebuilt at start. The new bundle has a new `bundle_id` and postage, but the same envelope, and receivers drop duplicates by envelope hash.
   - Rows with a bundle are re-fed to the router as `Own`.
   - The relay DB is re-fed as `Restore`.
+  - A received manifest, prekey record or address key set is written by the main commit to `identity_pending` and applied after it, by its identity op, which deletes the row in its own transaction; rows a stop left are applied at the start, before anything else (M5a §7.7; crash point `BeforeIdentityOp`).
 
 ### 5.3 Sending and the outbox (V9)
 

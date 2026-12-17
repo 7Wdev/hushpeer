@@ -1042,9 +1042,23 @@ CREATE TABLE sync_tombstone_contact (account_id BLOB PRIMARY KEY CHECK (length(a
 CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contacts is not yet in the outbox
   id INTEGER PRIMARY KEY CHECK (id = 1),
   spk_id INTEGER, aks_version INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+-- the main commit and the identity ops (review point B1, orch's ruling; in place). row_key = u64_be(id) ‖ peer ‖ u8(ctype) ‖ from_device (if set)
+CREATE TABLE identity_pending (
+  id INTEGER PRIMARY KEY CHECK (id >= 1),
+  peer BLOB NOT NULL CHECK (length(peer) = 32),
+  ctype INTEGER NOT NULL CHECK (ctype IN (16, 17, 18)),   -- MANIFEST, PREKEY, ADDRESS_KEY_SET
+  from_device BLOB CHECK (from_device IS NULL OR length(from_device) = 16),
+  payload_sealed BLOB NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 ```
 
 `rotation_unsent` (the upkeep, reviewer's point B4, added in place): `spk_tick` and `rotation_tick` set the new prekey's id or set's version in the rotation's own transaction, and the commit that writes the notices' `outbox` rows clears exactly that value. While a value is set, the upkeep sends the record or set again to every final contact, so a stop between the two commits loses nothing. A value that no longer names the newest prekey or the current own set (a newer rotation, a revocation or a restore came since) is never sent and is cleared.
+
+`identity_pending` (the PC agent's review of step 6, point B1, issue #1 comment 7801677280; orch's ruling 7804116956; added in place). The engine's main commit (M3 §5.2) stores a bundle's session state, which marks its envelope as seen; a received `MANIFEST`, `PREKEY` or `ADDRESS_KEY_SET` was applied only after it, by the identity op in its own transaction. A stop in between lost the object for good: the bundle came again but was a duplicate, so a contact's revocation (a stolen device kept in its stored manifest), prekey record or address key set, or an own other device's manifest or record (step 6a), stayed unapplied until the next one. Now:
+- The main commit writes each such object (a contact's, or an own other device's from the own conversation) to `identity_pending`, with the peer account, the type and the sending device the op is given (§4.3's rule for sets; step 6a's for own records). The object is sealed under the column key (M1a §2.3), as key rows are: a set carries keys. The row key binds the cleartext columns. Ids rise in arrival order.
+- Each op deletes its row in the transaction that applies the object: for a manifest the one that stores it, or that makes a provisional contact final or deletes it (M1a §6.9); for a prekey record the one that stores it; for a set the one that ends the join (`joining` state 4), so a stop after the set is stored and before the join's end applies it again. An object that changes nothing (a duplicate, a record not newer, an own manifest from a device not in the own manifest) has its row deleted in a transaction of its own. A row that does not open is deleted.
+- At every start, before anything else (before the links, the ticks and the publish of §2.6), the rows left are applied in id order, by the same ops.
+- Applying an object twice changes nothing: the versions decide (a manifest not newer is a duplicate, M1a §5.3; a record not newer is not stored, §5.4; a set repeated from the same sending device is ignored, §4.3).
+- `SYNC` is not kept here: the digests repair a lost op (§4.4). Not covered: what an op sends after it applies (the inviter's own identity once a provisional contact is final) is committed by the next main commit, so a stop between the two still loses those sends.
 
 **Relay store, migration 2:** `ALTER TABLE item ADD COLUMN tag BLOB` (the tag an owner bucket's item was accepted for, to re-derive, and to answer `IH_held` for a recovery tag only, V10), bucket kind `5` = a recovery backup held for an owner, and `ALTER TABLE bucket ADD COLUMN ver INTEGER NOT NULL DEFAULT 1`.
 
