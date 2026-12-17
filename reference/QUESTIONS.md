@@ -132,6 +132,25 @@ Orch ruled on 2026-12-16 (from the Stand-in's deadlock find): N commits and send
 - **Reference does:** N counts record encodings (`kind ‖ ver ‖ len ‖ body`) record by record, and acknowledges right after the record that brings the count to 2 MiB or more (`>=`). The count restarts at 0 after every ack and after a link drop.
 - Scenario `history_large_messages` (201 records of about 60 KB): the acks fall at 36, 71, 106, 141 and 176, then the final 201.
 
+## Q-M5a-30. SyncLww `undoes`: what the reference checks (a reading)
+
+Orch passed on the layout on 2026-12-17 (the Cloud helper, issue #1, 05:32Z; not on main yet): `undoes (24)` = `counter (8, BE) ‖ device_id (16)`, appended after `tombstone_until_ms`. Kind 6 carries a valid id; every other kind carries zeros. `DEVLINK_VERSION` stays `0x02`.
+
+- **Reference does:** `parse_sync_lww` refuses each of these with `BadRecord`:
+  - a zero `undoes` on kind 6, or a non-zero one (even one byte) on any other kind;
+  - on kind 6, an `undoes` counter of 0 or `≥ SYNC_COUNTER_MAX`, or a zero `undoes` device;
+  - a row counter outside `1..SYNC_COUNTER_MAX`, a zero `device_id`, `key_len` outside `1..=32`, or a length that is not exactly the rest (so the old 35–66 B layout is refused).
+- N checks every `SyncLww` record as it arrives in the state stream. Other record bodies stay unchecked (synthetic, `hp-identity`'s).
+- **The reading:** §7.3 says "the parser checks the kind" without a range for the op kind inside `SyncLww`. The reference takes 1..=20 (the op kinds). It does not check `key_len` against each kind's key size, and it sets no rule on `tombstone_until_ms`.
+- The new size of row 18 is 59–90 B; §7.3 should replace "35–66".
+
+## Q-M5a-31. A `ContactPrekey` key does not fit `SyncLww` (a gap)
+
+§4.2 keys `ContactPrekey` (kind 2) by `account_id, device_id`, which is 48 B (`reference/session/sync_wire.py` uses 48). §7.3 row 18 limits `key_len` to `1..=32`. So a kind 2 `sync_lww` row cannot be sent in a link transfer.
+
+- **Reference does:** follows §7.3 (refuses `key_len` 33 and above) and puts no kind 2 row in the vectors.
+- **The spec needs to say** either `key_len 1..=48` (row 18 then 59–106 B) or a kind 2 key of at most 32 B. This changes the sync vectors only if the kind 2 key changes.
+
 ## Q-M5a-27. Resume after the code is used: §2.2 contradicts §2.7 (a gap)
 
 §2.2 says "E accepts device-link messages only while it has a live code. Otherwise the channel's messages are dropped without an answer." §2.1 says one code is good for one session. So after the commit point E has no live code, but §2.7's resume needs E to answer a `ResumeHello` on a new link.

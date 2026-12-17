@@ -110,6 +110,48 @@ check("records carry ver 0x02", D.record(1, b"x")[1] == 0x02)
 check("the sealed AD starts with 0x02", D.ad(D.DIR_EN, 0, bytes(32))[0] == 0x02)
 check("LinkCode stays ver 0x01", good[0] == 0x01)
 
+# SyncLww undoes (§7.3 row 18): 24 B after tombstone_until_ms
+X, DEV = bytes([0x58]) * 32, bytes([0xE0]) * 16
+blk = D.encode_sync_lww(5, X, 5, DEV, 0)
+unb = D.encode_sync_lww(6, X, 6, DEV, 0, (5, DEV))
+check("a SyncLww body with a 32 B key is 90 B", len(blk) == 90 and len(unb) == 90)
+check("a SyncLww body with a 1 B key is 59 B", len(D.encode_sync_lww(13, b"\x01", 1, DEV, 0)) == 59)
+check("a Block row parses, undoes zero", D.parse_sync_lww(blk) == (5, X, 5, DEV, 0, None))
+check("an Unblock row parses and names its Block", D.parse_sync_lww(unb) == (6, X, 6, DEV, 0, (5, DEV)))
+check("undoes is the last 24 B", unb[-24:] == D.u64(5) + DEV and blk[-24:] == bytes(24))
+
+
+def lww_rejects(body, why):
+    try:
+        D.parse_sync_lww(body)
+        check(f"SyncLww {why} is refused", False)
+    except D.Abort as a:
+        check(f"SyncLww {why} is refused with BadRecord", a.reason == D.BAD_RECORD)
+
+
+lww_rejects(unb[:-24] + bytes(24), "zero undoes on kind 6")
+lww_rejects(blk[:-24] + D.u64(5) + DEV, "non-zero undoes on kind 5")
+lww_rejects(D.encode_sync_lww(1, X, 5, DEV, 0)[:-1] + b"\x01", "one non-zero undoes byte on kind 1")
+lww_rejects(unb[:-24] + D.u64(0) + DEV, "kind 6 undoes counter 0")
+lww_rejects(unb[:-24] + D.u64(D.SYNC_COUNTER_MAX) + DEV, "kind 6 undoes counter SYNC_COUNTER_MAX")
+lww_rejects(unb[:-24] + D.u64(2 ** 64 - 1) + DEV, "kind 6 undoes counter u64 max")
+lww_rejects(unb[:-24] + D.u64(5) + bytes(16), "kind 6 undoes zero device")
+check("kind 6 undoes counter SYNC_COUNTER_MAX - 1 is accepted",
+      D.parse_sync_lww(unb[:-24] + D.u64(D.SYNC_COUNTER_MAX - 1) + DEV)[5] == (D.SYNC_COUNTER_MAX - 1, DEV))
+lww_rejects(blk[:-24], "without undoes (the old 66 B layout)")
+lww_rejects(blk + b"\x00", "with a trailing byte")
+lww_rejects(D.encode_sync_lww(5, X, 0, DEV, 0), "counter 0")
+lww_rejects(D.encode_sync_lww(5, X, D.SYNC_COUNTER_MAX, DEV, 0), "counter SYNC_COUNTER_MAX")
+lww_rejects(D.encode_sync_lww(5, X, 5, bytes(16), 0), "zero device_id")
+lww_rejects(D.encode_sync_lww(5, bytes(33), 5, DEV, 0), "key_len 33")
+lww_rejects(b"\x05\x00" + bytes(56), "key_len 0")
+lww_rejects(D.encode_sync_lww(21, X, 5, DEV, 0), "kind 21")
+try:
+    D.check_record_body(D.record(18, unb[:-24] + bytes(24)))
+    check("N's state check refuses a bad SyncLww record", False)
+except D.Abort as a:
+    check("N's state check refuses a bad SyncLww record with BadRecord", a.reason == D.BAD_RECORD)
+
 # resume keys never repeat the original keys
 rs = prims.derive(D.L_RESUME, bytes([9]) * 32, 32)
 k1 = D.resume_keys(rs, bytes(16), bytes(16))[0]

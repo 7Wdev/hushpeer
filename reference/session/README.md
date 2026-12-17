@@ -154,6 +154,7 @@ From `docs/spec/M5a-devices-mailboxes.md` §2.1–§2.7 and §7.2–§7.3 only:
   - The digit try limit, the timeouts, aborts (plain before keys, sealed after), `CodeSeenTwice` and the `Hello` rate limit with `CodeAttacked`.
   - The commit point, the history copy with acknowledgements, and resume.
   - State and history record bodies are synthetic: right kinds, sizes and framing. Their meaning is `hp-identity`'s.
+  - The exception is `SyncLww` (row 18), which N checks as it arrives (`parse_sync_lww`, Q-M5a-30), including its 24 B `undoes`. The synthetic state carries two rows: a Block of one account (`undoes` zero) and the Unblock that names it.
 - **Updated 2026-12-16 to orch's rulings** (see `reference/QUESTIONS.md`, M5a): `DEVLINK_VERSION` `0x02`, `HistoryEnd` (`0x0B`) closing every link, the rename and resume-entry rules, `ResumeHello` replacing a live session, and the BadMac/BadRecord split.
 - **Only half of N's confirmation is modelled.** After publishing, the spec counts N as confirmed on a `HistoryAck`, or on any message from N that opens in a normal session (outside the device link). The reference has no normal sessions, so it models only the `HistoryAck` half. Its "offer to remove" verdicts assume no such message arrived.
 - **`devlink_vectors.py`** writes `../vectors/m5a-devlink.kat` (6.4 MB, deterministic) with 22 scenarios. They are the 13 below, plus:
@@ -172,7 +173,7 @@ From `docs/spec/M5a-devices-mailboxes.md` §2.1–§2.7 and §7.2–§7.3 only:
   - `drop_before_stored`.
 
   Every message is written as `msg_type ‖ body`. Sealed messages come with counter, nonce, associated data and plaintext; messages over 4 KiB are given as SHA3-256 and length. Every derived key, every drawn input and every event is written too.
-- **`devlink_tests.py`**: 24 rejection tests (the link-code rules, counters, sizes, versions). All pass.
+- **`devlink_tests.py`**: 54 tests (the link-code rules, counters, sizes, versions, and the `SyncLww` rules with each malformed `undoes`). All pass.
 - **The 18 readings** the spec left open (numbered Q-M5a-1 to Q-M5a-27, with gaps) are in `reference/QUESTIONS.md`. Two are gaps: resume after the code is used (Q-M5a-27), and no end-of-history marker (Q-M5a-6).
 
 ## M5a lost-op repair (§4.4)
