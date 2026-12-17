@@ -434,7 +434,7 @@ impl Device {
     /// an accepted request. Returns the envelope.
     pub fn send_ack(&mut self, sid: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Option<[u8; ENVELOPE_LEN]>, SessionError> {
         let Some(i) = self.sessions.iter().position(|s| s.id == *sid) else { return Ok(None) };
-        let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode()?;
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }.encode()?;
         let mut ev = Vec::new();
         let (env, _ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
         self.reindex(*sid);
@@ -627,7 +627,7 @@ impl Device {
         let dm_for = |acc: &[u8; 32], body: DmBody| -> DeviceMessage {
             // to an own device, `self_sync = 1` with the conversation named (the own account for
             // a `SYNC`, M5a §4.1)
-            DeviceMessage { conv_peer: (*acc == me).then_some(*to_account), orig_device: None, body }
+            DeviceMessage { conv_peer: (*acc == me).then_some(*to_account), orig_device: None, forward: false, body }
         };
         let mut with_session = Vec::new();
         for (acc, dev) in &recips {
@@ -695,7 +695,7 @@ impl Device {
         Content::parse(c)?;
         let Some(i) = self.sessions.iter().position(|s| &s.id == sid && s.status != Status::Retired && s.ec.cks.is_some()) else { return Err(SessionError::CannotSend) };
         let bytes = c.encode()?;
-        let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Inline(zeroize::Zeroizing::new(bytes.clone())) }.encode()?;
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Inline(zeroize::Zeroizing::new(bytes.clone())) }.encode()?;
         if !self.sessions[i].fits(dm.len()) {
             return Err(SessionError::TooLarge);
         }
@@ -724,7 +724,7 @@ impl Device {
             return Ok(ev);
         }
         let bytes = c.encode()?;
-        let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ephemeral(bytes) }.encode()?;
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ephemeral(bytes) }.encode()?;
         let devs: Vec<[u8; 16]> = self.known.iter().filter(|k| &k.account == to_account).map(|k| k.device_id).collect();
         for dev in devs {
             let Some(i) = self.active(to_account, &dev) else { continue };

@@ -173,7 +173,7 @@ pub fn initiate_full(
         spqr,
     };
     // 12: F
-    let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Setup(first_content) }.encode()?;
+    let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Setup(first_content) }.encode()?;
     let f = sess.encrypt(&dm, now_ms, rng, tr)?;
     let msg = SetupMessage {
         mode: to.mode,

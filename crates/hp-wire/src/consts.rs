@@ -704,6 +704,12 @@ pub const SYNC_DIGEST_EVERY: Duration = secs(DAY);
 /// At most one `SyncDigest` per own peer device per this long, whatever triggered it; also at most
 /// one `SyncList` round per kind per peer per this long (M5a §4.4).
 pub const SYNC_DIGEST_GAP: Duration = secs(HOUR);
+/// Ids in one `HAVE_IDS` offer (M5a §4.5 rule A), as many as a `GAP_REQUEST` can ask back.
+pub const HAVE_IDS_MAX: usize = 40;
+/// An own device offers a newly linked own device the ids of one conversation at most this
+/// often, for `BUNDLE_MAX_LIFETIME_MAILBOX` after a contact device acknowledged the new manifest
+/// (M5a §4.5 rule A; implementation constant).
+pub const HAVE_IDS_EVERY: Duration = secs(DAY);
 /// A sender's own bundle for an owner's mailbox is not among the first this many bundles sent on a
 /// busy link (M5a §5.3 rule 3; ordering only, never adds waiting).
 pub const MBOX_HANDOVER_SKIP: u32 = 4;

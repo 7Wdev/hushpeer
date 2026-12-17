@@ -5113,7 +5113,7 @@ mod aks_sender_tests {
         assert!(chunks.iter().all(|c| matches!(Envelope::decode(c), Ok(Envelope::Chunk(_)))));
         let count = chunks.len() as u16;
         let body = DmBody::Pointer { ck: hp_wire::SecretKey32::from_bytes(ck), content_hash: hp_crypto::hash(&bytes), content_len: bytes.len() as u32, count };
-        let dm = DeviceMessage { conv_peer: None, orig_device: Some([0x77; 16]), body }.encode().unwrap();
+        let dm = DeviceMessage { conv_peer: None, orig_device: Some([0x77; 16]), forward: false, body }.encode().unwrap();
         let i = b1.sessions.iter().position(|s| s.peer_device == a1.device_id).unwrap();
         let env = b1.sessions[i].encrypt(&dm, T0, &mut rng, &mut NoTrace).unwrap();
         let mut got = Vec::new();

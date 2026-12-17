@@ -118,7 +118,7 @@ fn message_keys_are_never_reused() {
     let mut sa: Session = a.sessions.remove(0);
     let mut sb: Session = b.sessions.remove(0);
     let mut seen = Mks(HashSet::new(), 0);
-    let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode().unwrap();
+    let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }.encode().unwrap();
     for i in 0..500u64 {
         let e = sa.encrypt(&dm, i, &mut ra, &mut seen).unwrap();
         let r = match hp_wire::session::Envelope::decode(&e).unwrap() {
@@ -155,7 +155,7 @@ fn skipped_keys_are_capped_per_session_oldest_first() {
     }
     let mut sa: Session = a.sessions.remove(0);
     let mut sb: Session = b.sessions.remove(0);
-    let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode().unwrap();
+    let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }.encode().unwrap();
     let ratchet = |e: &[u8; 408]| match Envelope::decode(e).unwrap() {
         Envelope::Ratchet(r) => r,
         _ => unreachable!(),
@@ -199,7 +199,7 @@ fn a_re_sent_message_is_not_direct_so_its_link_binding_binds_nothing() {
     let mut sa: Session = a.sessions.remove(0);
     let binding = |v: u8| ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 5, parents: vec![], payload: [&[0u8][..], &[v; 16][..]].concat() }.encode().unwrap();
     let mut direct_of = |orig: Option<[u8; 16]>, v: u8, tag: u64| -> Vec<bool> {
-        let dm = DeviceMessage { conv_peer: None, orig_device: orig, body: DmBody::Inline(zeroize::Zeroizing::new(binding(v))) }.encode().unwrap();
+        let dm = DeviceMessage { conv_peer: None, orig_device: orig, forward: false, body: DmBody::Inline(zeroize::Zeroizing::new(binding(v))) }.encode().unwrap();
         let e = sa.encrypt(&dm, 10 + tag, &mut ra, &mut hp_session::NoTrace).unwrap();
         b.deliver(100 + tag, &e, 10 + tag, &mut rb).into_iter().filter_map(|x| if let Event::Msg { direct, .. } = x { Some(direct) } else { None }).collect()
     };

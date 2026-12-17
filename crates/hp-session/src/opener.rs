@@ -46,7 +46,7 @@ impl SetupOpener for InviteOpener<'_> {
         let o = setup::respond(setup_bytes, &Keys { k: keys }, Some(keys.psk), self.now_ms, self.rng, &mut NoTrace).ok()?;
         let body = o.body?;
         let mut s = o.session;
-        let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode().ok()?;
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }.encode().ok()?;
         let ack = s.encrypt(&dm, self.now_ms, self.rng, &mut NoTrace).ok()?;
         Some(OpenedSetup { device_id: o.initiator_device, dik_pub: o.initiator_dik, body, session_state: state::encode(&s), ack: ack.to_vec(), session_id: s.id, setup_id: s.setup_id })
     }
