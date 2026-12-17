@@ -512,6 +512,15 @@ Unchanged from HLD §8.4: a sender puts the recipient device's tag plus up to 3 
 6. **No timing defences in M5a** (the owner, 2026-12-12: "random delays will be introduced in the mixnet part not now"). No random delay and no fixed hold is added to a handover. Timing defences (random delays, cover traffic) belong to the mixnet, milestone M8.
 7. **What stays.** Paths and mailboxes vary: a sender meets one of up to 5 mailboxes, through whichever carriers are near, and the owner's anchors (`IH_tag`, then held) and the sender's own resends still deliver.
 
+**Built (step 6d, router side, `hp-route`).** How the rules above map to the router:
+
+- Rule 1: `Case::Dm` (class 0) is chosen when the node's own bundle matches the peer's interest filter, but not in its first tag slot (the recipient device's tag). A match on the device tag stays case D.
+- Rule 2: a `Dm` bundle never enters contact step 4 or `place_own`. It waits in the link's list and is placed into the carried queue at a random index among the class-0 carried entries, or before the first later-class entry when there are none.
+- Rule 3: "the first 4" counts bundles sent on the link since it came up. A `Dm` bundle that comes up for sending too early, while other bundles are queued, is set aside without using the carried turn. It goes as soon as 4 bundles have been sent or nothing else is queued.
+- Rule 4: "another carrier has already taken a copy" means the mailbox device acked `x`: its summary vector lists `x` (orch's ruling). The existing summary-vector filter already drops `x` then, so no new code was needed. Test M8 keeps this as a guard.
+- Rule 5: the jitter is `hp_route::mailbox_expiry_ms` (a draw from the node's `Rng`). The sender's use of it, with the mailbox tags in slots 1 to 3, is wired by the node, not the router.
+- Rule 6: no delays or holds are added.
+
 Test M8 (§9.2) checks the rules. M9 measures what a mailbox can still guess, as the baseline that milestone M8 must improve.
 
 ### 5.4 Serving (mailbox side)
@@ -524,6 +533,7 @@ On `MailboxAsk` from a contact (not blocked, not provisional):
 - **Handover:** when a link to a device of the owner is up (any link: LAN, internet contact link, relayed), the router offers the held bundles whose tags are in that device's interest filter, as for any delivery (ALGORITHMS §3–§4). Over the internet the two are contacts, so the M4 contact race links them. The mailbox **does not** announce `IH_held` for the owner's mailbox tags (V10, Q8): every contact of the owner can compute them and would learn the mailbox device's address from the DHT.
 - **Acks** from any owner device delete the bundle on every mailbox device that holds it (the ack is carried like any ack).
 - **Contribution (§7.4):** mailbox duty follows the table: full in the full and hold-only states; "hold what is stored, no transfers" below 20 % battery, in battery saver or when throttled (no handover and no new bundles accepted, but nothing is dropped); suspended means nothing runs. There is no other switch.
+- **Built (step 6d, router side).** The relay-store mailbox buckets are keyed by the owner's account id (`MailboxDuty.owner`). A bucket's quota is `min(quota, MAILBOX_QUOTA_PER_OWNER)`, and a lower quota trims the bucket at once (lowest key first, as ALGORITHMS §6). `Router::mailbox_ask` answers `full` only for an owner it does not serve yet, when one more item would pass `MAILBOX_TOTAL_CAP`. An owner it already serves gets the accept. Bundles restored from `relay.db` stay in their owner's bucket before the duties are set, and the duties then trim them. Dropping a duty deletes its bucket. The node registers only `Router::own_listen_tags` at its anchors; `Router::duty_tags` go only into the link interest filter. Open: the duty tags are listened for over `TAG_LISTEN_EPOCHS` (4) epochs, not `MAILBOX_HOLD_EPOCHS`, because an existing router test pins the interest filter at 48 tags. Orch to rule.
 - **Release:** on `MailboxRelease`, the device stops accepting new bundles for the owner and keeps what it holds until expiry. An owner not seen for `MAILBOX_OWNER_IDLE` (60 d) is released by the mailbox itself (it frees space for others).
 
 ### 5.5 What a mailbox learns
