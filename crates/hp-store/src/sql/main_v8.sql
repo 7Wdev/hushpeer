@@ -81,3 +81,12 @@ INSERT INTO address_key_set_v8 (account_id, aks_version, effective_epoch, listen
 DROP TABLE address_key_set;
 ALTER TABLE address_key_set_v8 RENAME TO address_key_set;
 CREATE UNIQUE INDEX address_key_set_key ON address_key_set (account_id, aks_version, ifnull(from_device, x''));
+-- §2.5 step 6 (orch, issue #1, 7808478619 and 7808579486): a completed setup held until its
+-- account's manifest lists the claimed device, so the hold survives a restart. At most
+-- SETUP_HOLD_MAX rows; each goes when it opens, after HISTORY_RESUME, or when its account or
+-- device goes. setup_sealed: the setup's bytes, claimed account and device, fragment object id
+-- and count, arrival and the sending link's account, sealed under the device key. row_key = setup_id.
+CREATE TABLE held_setup (
+  setup_id BLOB PRIMARY KEY CHECK (length(setup_id) = 16),
+  setup_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
