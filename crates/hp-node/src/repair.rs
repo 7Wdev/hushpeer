@@ -5,13 +5,14 @@
 //! and the answers to an own device's `SYNC`.
 //!
 //! Everything here goes to one own device at a time (`Device::send_sync_to`) and comes from the
-//! own account only: a `SYNC` from anyone else never reaches [`Repair::heard`].
+//! own account only: a `SYNC` from anyone else never reaches [`Repair::heard`]. A list on a live
+//! link goes on that link only ([`Step::link`]), never as a bundle.
 //!
 //! Nothing here logs: device ids, keys and key hashes stay out of every trace.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use hp_identity::syncrepair::{digest_after_pending, list_route, RepairMemory, SyncHashKey};
+use hp_identity::syncrepair::{digest_after_pending, list_route, ListRoute, RepairMemory, SyncHashKey};
 use hp_identity::syncstore::{self, Dev, Effect, OwnDevices};
 use hp_identity::Account;
 use hp_session::{Device, Event as SEv};
@@ -49,7 +50,13 @@ pub(crate) struct Sent {
 /// The events to send (all in the own conversation) and what changed here.
 #[derive(Default)]
 pub(crate) struct Step {
+    /// Sends that become outbox rows (bundles: carried, or held for a mailbox, like any).
     pub evs: Vec<SEv>,
+    /// §4.4: the `SyncList`s on a live link, each send's events with that link. They go as `Flow`
+    /// frames on that link only, after the commit, and are dropped if it goes down first: never
+    /// an outbox row, so never offered to a carrier nor held for a mailbox. The next round sends
+    /// the list again.
+    pub link: Vec<(u64, Vec<SEv>)>,
     pub effects: Vec<Effect>,
 }
 
@@ -76,6 +83,9 @@ pub(crate) struct Repair {
     /// Own devices whose waiting ops are in this iteration's outbox rows: not drained again until
     /// the commit that writes them.
     draining: BTreeSet<Dev>,
+    /// The lists in [`Step::link`] not released yet: (link, own device, kind). A list whose link
+    /// goes down first never leaves, so its stop is lifted ([`RepairMemory::list_not_sent`]).
+    held: Vec<(u64, Dev, u8)>,
     alive_ms: u64,
     daily_ms: u64,
     shrink_ms: u64,
@@ -111,6 +121,7 @@ impl Repair {
             inbox: Vec::new(),
             sent: Vec::new(),
             draining: BTreeSet::new(),
+            held: Vec::new(),
             alive_ms: alive.unwrap_or(0),
             daily_ms: daily,
             shrink_ms: 0,
@@ -181,6 +192,24 @@ impl Repair {
             self.links.remove(&d);
             self.link_gone.insert(d, now);
         }
+        // the lists held for this link are dropped with it (the engine drops their frames)
+        let mem = &mut self.mem;
+        self.held.retain(|(l, d, k)| {
+            if *l == link {
+                mem.list_not_sent(*d, *k);
+            }
+            *l != link
+        });
+    }
+
+    /// The lists of [`Step::link`] so far: released after a commit (`sent`), or dropped with it
+    /// when it failed (their stops are lifted).
+    pub fn lists_released(&mut self, sent: bool) {
+        for (_, d, k) in std::mem::take(&mut self.held) {
+            if !sent {
+                self.mem.list_not_sent(d, k);
+            }
+        }
     }
 
     fn linked(&self, d: &Dev) -> bool {
@@ -190,6 +219,12 @@ impl Repair {
     /// When the live link to `d` came up (the earliest still up).
     fn up_since(&self, d: &Dev) -> Option<u64> {
         self.links.get(d).and_then(|l| l.values().min().copied())
+    }
+
+    /// The live link to `d` a list goes on: the newest (two links to one device are crossing
+    /// dials, and the older is the one retired).
+    fn list_link(&self, d: &Dev) -> Option<u64> {
+        self.links.get(d).and_then(|l| l.iter().max_by_key(|(id, at)| (**at, **id)).map(|(id, _)| *id))
     }
 
     fn route(&self, d: &Dev, now: u64) -> syncstore::Route {
@@ -202,6 +237,7 @@ impl Repair {
         self.links.remove(d);
         self.link_gone.remove(d);
         self.wanted.remove(d);
+        self.held.retain(|(_, x, _)| x != d);
         self.node_dev.retain(|_, v| v != d);
     }
 
@@ -280,8 +316,28 @@ impl Repair {
             let Ok(a) = syncstore::receive(store, hk, &own, &mut self.mem, peer, &payload, route, now) else { continue };
             out.effects.extend(a.effects);
             for op in &a.send {
-                if let Some(evs) = Self::send(dev, &peer, op, now, rng) {
-                    out.evs.extend(evs);
+                // a list on the live-link route goes on that link only, never as a bundle (orch:
+                // the seven-day path is the only way a list reaches a mailbox); with no link to
+                // name, it is not sent
+                let link = match &op.body {
+                    SyncBody::SyncList(list) if route == Some(ListRoute::Link) => match self.list_link(&peer) {
+                        Some(l) => Some((l, list.kind)),
+                        None => {
+                            self.mem.list_not_sent(peer, list.kind);
+                            continue;
+                        }
+                    },
+                    _ => None,
+                };
+                match (Self::send(dev, &peer, op, now, rng), link) {
+                    (Some(evs), Some((l, kind))) => {
+                        self.held.push((l, peer, kind));
+                        out.link.push((l, evs));
+                    }
+                    (Some(evs), None) => out.evs.extend(evs),
+                    // not sent: its stop is lifted, as for one dropped with its link
+                    (None, Some((_, kind))) => self.mem.list_not_sent(peer, kind),
+                    (None, None) => {}
                 }
             }
         }

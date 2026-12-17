@@ -358,6 +358,11 @@ struct Live {
     repair: crate::repair::Repair,
     /// When the repair last ran from the tick (once a second).
     last_repair_ms: u64,
+    /// M5a §4.4: the `Flow` frames of `SyncList`s on a live link (`repair::Step::link`), held
+    /// until the commit that stores the session state they were sealed with, then sent on their
+    /// link only. A link that goes down first takes its frames with it: they never become outbox
+    /// rows, so no carrier or mailbox ever gets them.
+    sync_frames: Vec<(u64, Vec<u8>)>,
 }
 
 /// M4 §15.15: an own bundle sent without postage on a bound link is stamped (and then routed as
@@ -814,6 +819,7 @@ impl Engine {
             last_policy_ms: 0,
             repair,
             last_repair_ms: 0,
+            sync_frames: Vec::new(),
         });
         self.refresh_contacts();
         self.refresh_extra_tags();
@@ -1308,6 +1314,8 @@ impl Engine {
                 live.link_bind.remove(&id);
                 live.link_node.remove(&id);
                 live.repair.link_down(id, now);
+                // M5a §4.4: a list for this link not sent yet is dropped (the next round re-sends)
+                live.sync_frames.retain(|(l, _)| *l != id);
                 let lost = live.bound.remove(&id);
                 if lost.is_some() {
                     live.share_bound();
@@ -2006,6 +2014,8 @@ impl Engine {
         let (sent_spk, sent_aks) = (live.queued_spk.take(), live.queued_aks.take());
         let sent_manifest = live.queued_manifest.take();
         let sync_sent = live.repair.take_sent();
+        // released only once the commit has stored the session state they were sealed with
+        let sync_frames = std::mem::take(&mut live.sync_frames);
         let mut fx: Vec<Effect> = std::mem::take(&mut live.extra_fx);
         let own = live.account.account_id;
         let rr = live.read_receipts;
@@ -2072,6 +2082,8 @@ impl Engine {
         live.dirty = false;
         live.repair.committed();
         if let Err(e) = r {
+            // the lists on a live link go with the session state they were sealed with
+            live.repair.lists_released(false);
             err(&self.ev, None, ErrorKind::Storage, &format!("commit: {e:?}"));
             return;
         }
@@ -2085,10 +2097,14 @@ impl Engine {
         let Some(live) = self.live.as_mut() else { return };
         // ONE transaction on the relay DB: the router's store changes (M3 spec §5.2)
         if let Err(e) = live.persist_relay(now) {
+            live.repair.lists_released(false);
             err(&self.ev, None, ErrorKind::Storage, &format!("relay commit: {e:?}"));
             return;
         }
         // release
+        live.repair.lists_released(true);
+        live.stats_flow += sync_frames.len() as u64;
+        live.frames.extend(sync_frames);
         for (b, ack) in std::mem::take(&mut live.own_after) {
             let outs = live.router.step(RIn::Own { bundle: b, ack_secret: ack }, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
@@ -3428,11 +3444,37 @@ impl Live {
         if !step.evs.is_empty() {
             self.emit_rows(&own, step.evs, now);
         }
+        for (link, evs) in step.link {
+            self.link_only(link, evs, now);
+        }
         let mut refresh = false;
         for f in step.effects {
             refresh |= self.sync_effect(f, ev);
         }
         refresh
+    }
+
+    /// M5a §4.4: one send of a `SyncList` on a live link: its session messages and content chunks
+    /// become `Flow` frames for that link alone (`sync_frames`, sent after the commit). Anything
+    /// else of the send (a setup sent again with it) is an ordinary outbox row, as any setup.
+    fn link_only(&mut self, link: u64, evs: Vec<SEv>, now: u64) {
+        self.dirty = true;
+        let mut rest = Vec::new();
+        for e in evs {
+            match e {
+                SEv::Emit { envelope, .. } if matches!(Envelope::decode(&envelope[..]), Ok(Envelope::Ratchet(_)) | Ok(Envelope::Chunk(_))) => {
+                    if let Ok(pt) = Frame::Flow(envelope.to_vec()).encode(FrameSize::M) {
+                        self.sync_frames.push((link, pt));
+                    }
+                }
+                e @ SEv::Emit { .. } => rest.push(e),
+                _ => {}
+            }
+        }
+        if !rest.is_empty() {
+            let own = self.account.account_id;
+            self.emit_rows(&own, rest, now);
+        }
     }
 
     /// What an own device's op changed in the tables, in memory (as the matching command does
@@ -5285,11 +5327,13 @@ mod repair_tests {
     const NODE_E: [u8; 32] = [0x45; 32];
     const NODE_N: [u8; 32] = [0x4E; 32];
 
-    /// The commit that writes a step's rows deletes the waiting rows that left.
+    /// The commit that writes a step's rows deletes the waiting rows that left, and releases its
+    /// lists for a live link.
     fn commit(store: &mut Store, r: &mut Repair) {
         let sent = r.take_sent();
         store.transaction(|tx, _| Ok(Repair::clear(tx, &sent)?)).unwrap();
         r.committed();
+        r.lists_released(true);
     }
 
     /// What `Live::session_events` passes to the repair.
@@ -5307,25 +5351,52 @@ mod repair_tests {
         n
     }
 
-    /// Steps both devices, delivering what each sends, until neither sends; the number of
-    /// `SYNC`s that arrived.
-    fn run(o: &mut Own, re: &mut Repair, rn: &mut Repair, t: u64) -> usize {
+    /// The `SyncList`s among the own `SYNC`s of `got`.
+    fn lists(own: &[u8; 32], got: &[SEv]) -> usize {
+        got.iter()
+            .filter(|e| matches!(e, SEv::Control { account, ctype: ct, payload, .. } if account == own && *ct == ctype::SYNC && matches!(SyncOp::decode(&payload.0).map(|o| o.body), Ok(SyncBody::SyncList(_)))))
+            .count()
+    }
+
+    /// What the steps sent: `SYNC`s heard, lists that came as bundles, lists that came on a link,
+    /// and of those, E's.
+    #[derive(Default)]
+    struct Got(usize, usize, usize, usize);
+
+    /// One side's step delivered to the other: its bundles, and its sends on a live link (the
+    /// test's links carry what they are given).
+    fn both_ways(got: &mut Got, own: &[u8; 32], to: &mut Repair, bundles: Vec<SEv>, link: Vec<SEv>) {
+        got.1 += lists(own, &bundles);
+        got.2 += lists(own, &link);
+        got.0 += hear(to, own, bundles) + hear(to, own, link);
+    }
+
+    /// Steps both devices, delivering what each sends, until neither sends.
+    fn run_counting(o: &mut Own, re: &mut Repair, rn: &mut Repair, t: u64) -> Got {
         let own = o.e.account_id;
-        let mut heard = 0;
+        let mut got = Got::default();
         for _ in 0..50 {
             let se = re.step(&mut o.store_e, &o.e, &mut o.dev_e, t, &mut o.rng);
             commit(&mut o.store_e, re);
-            let got = o.deliver_n(&se.evs, t);
-            heard += hear(rn, &own, got);
+            let b = o.deliver_n(&se.evs, t);
+            let l: Vec<SEv> = se.link.iter().flat_map(|(_, e)| o.deliver_n(e, t)).collect();
+            got.3 += lists(&own, &l);
+            both_ways(&mut got, &own, rn, b, l);
             let sn = rn.step(&mut o.store_n, &o.n, &mut o.dev_n, t, &mut o.rng);
             commit(&mut o.store_n, rn);
-            let got = o.deliver_e(&sn.evs, t);
-            heard += hear(re, &own, got);
-            if se.evs.is_empty() && sn.evs.is_empty() {
-                return heard;
+            let b = o.deliver_e(&sn.evs, t);
+            let l: Vec<SEv> = sn.link.iter().flat_map(|(_, e)| o.deliver_e(e, t)).collect();
+            both_ways(&mut got, &own, re, b, l);
+            if se.evs.is_empty() && sn.evs.is_empty() && se.link.is_empty() && sn.link.is_empty() {
+                return got;
             }
         }
         panic!("the rounds end");
+    }
+
+    /// As `run_counting`: the number of `SYNC`s that arrived.
+    fn run(o: &mut Own, re: &mut Repair, rn: &mut Repair, t: u64) -> usize {
+        run_counting(o, re, rn, t).0
     }
 
     /// B is a contact on both devices, added by E's op 1.
@@ -5451,10 +5522,62 @@ mod repair_tests {
         assert_eq!(nickname(&o.store_n), None);
         // within the hour the daily trigger is not due again
         assert_eq!(run(&mut o, &mut re, &mut rn, T0 + DAY + 2), 0);
-        // eight days on: the lists go (through a mailbox) and the two converge
-        assert!(run(&mut o, &mut re, &mut rn, T0 + 8 * DAY) > 2);
+        // eight days on: the lists go (through a mailbox: as bundles) and the two converge
+        let got = run_counting(&mut o, &mut re, &mut rn, T0 + 8 * DAY);
+        assert!(got.0 > 2 && got.1 > 0 && got.2 == 0, "the lists went as bundles");
         assert_eq!(nickname(&o.store_n).as_deref(), Some("Bee"));
         assert_eq!(digest(&o.store_e, &own), digest(&o.store_n, &own));
+        o.cleanup();
+    }
+
+    /// §4.4 (orch): a list on a live link goes on that link only, never as a bundle that a
+    /// carrier or a mailbox could hold. One whose link drops before it is sent is lost, and
+    /// nothing sends it any other way; the next round sends it again once a link is back.
+    #[test]
+    fn a_list_on_a_live_link_goes_on_that_link_only_and_the_next_round_sends_it_again() {
+        let mut o = linked("rp-linkonly", 76);
+        let (own, ed, nd) = (o.e.account_id, o.e.device.device_id, o.n.device.device_id);
+        both_know_b(&mut o);
+        let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
+        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: true }, T0 + 1);
+        // the op leaves and is lost on the way
+        re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2, &mut o.rng);
+        commit(&mut o.store_e, &mut re);
+        // link 1 comes up; N's digest reaches E
+        re.link_up(1, NODE_N, T0 + 10);
+        re.own_node(nd, NODE_N, T0 + 10);
+        rn.own_node(ed, NODE_E, T0 + 10);
+        rn.link_up(1, NODE_E, T0 + 10);
+        let sn = rn.step(&mut o.store_n, &o.n, &mut o.dev_n, T0 + 10, &mut o.rng);
+        commit(&mut o.store_n, &mut rn);
+        let got = o.deliver_e(&sn.evs, T0 + 10);
+        assert_eq!(hear(&mut re, &own, got), 1, "N's digest");
+        // E answers with its list: on link 1 only, none as a bundle
+        let se = re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 11, &mut o.rng);
+        let bundles = o.deliver_n(&se.evs, T0 + 11);
+        assert_eq!(lists(&own, &bundles), 0, "no list goes as a bundle while a link is up");
+        assert!(!se.link.is_empty() && se.link.iter().all(|(l, _)| *l == 1), "the list goes on link 1");
+        // link 1 drops before the commit releases the list: it is lost, and nothing sends it
+        // another way
+        re.link_down(1, T0 + 12);
+        rn.link_down(1, T0 + 12);
+        commit(&mut o.store_e, &mut re);
+        for t in [T0 + 13, T0 + 60_000] {
+            let se = re.step(&mut o.store_e, &o.e, &mut o.dev_e, t, &mut o.rng);
+            commit(&mut o.store_e, &mut re);
+            assert!(se.link.is_empty());
+            assert_eq!(lists(&own, &o.deliver_n(&se.evs, t)), 0, "never as a bundle");
+        }
+        assert_eq!(nickname(&o.store_n), None);
+        // an hour on, a link is back: the next round sends the list again, on that link
+        let t = T0 + 2 * 3_600_000;
+        re.link_up(2, NODE_N, t);
+        rn.link_up(2, NODE_E, t);
+        let got = run_counting(&mut o, &mut re, &mut rn, t);
+        assert!(got.3 > 0, "E's list went again, on the link");
+        assert_eq!(got.1, 0, "and never as a bundle");
+        assert_eq!(nickname(&o.store_n).as_deref(), Some("Bee"));
+        assert_eq!(digest(&o.store_e, &own), digest(&o.store_n, &own), "the two devices hold the same");
         o.cleanup();
     }
 
@@ -5498,6 +5621,203 @@ mod repair_tests {
         assert_eq!(syncstore::clock(o.store_e.conn()).unwrap(), clock);
         assert!(lww(&o.store_e, sync_kind::BLOCK, &X).is_none());
         o.cleanup();
+    }
+}
+
+/// M5a §4.4 (orch): a `SyncList` on a live link goes on that link only, through the engine: held
+/// for the commit, then a `Flow` frame on that link; never an outbox row, so never carried nor
+/// held for a mailbox. In process, with E's engine and N as a bare device, no sockets: the test
+/// plays the links.
+#[cfg(test)]
+mod linkonly_tests {
+    use super::own_fixture::{linked, Own, T0};
+    use super::{Config, Engine, Platform};
+    use crate::power::{Clock, SimulatedPower};
+    use crate::repair::Repair;
+    use hp_crypto::test_rng::TestRng;
+    use hp_identity::syncstore;
+    use hp_link::{LinkEvent, LinkKind};
+    use hp_platform::{KeyVault, NoAuth};
+    use hp_session::store::OutRow;
+    use hp_session::{Device, Event as SEv};
+    use hp_store::Store;
+    use hp_wire::session::ctype;
+    use hp_wire::sync::{SyncBody, SyncOp};
+    use hp_wire::{Frame, FrameSize};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    const NODE_E: [u8; 32] = [0x45; 32];
+    const NODE_N: [u8; 32] = [0x4E; 32];
+    const HOUR: u64 = 3_600_000;
+    const X: [u8; 32] = [0x58; 32];
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    /// E's engine on its stored state at `now`, without links (as `publish_crash_tests`).
+    fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64) -> (Engine, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, _) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        let plat = Platform {
+            vault,
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(TestRng::seeded(7)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        (e, rt)
+    }
+
+    fn up(eng: &mut Engine, id: u64, now: u64) {
+        eng.link(LinkEvent::Up { id, peer: NODE_N, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: LinkKind::Lan }, now);
+    }
+
+    /// The `SyncList`s among the own `SYNC`s of `got`; the `SYNC`s go to N's repair.
+    fn hear_n(rn: &mut Repair, own: &[u8; 32], got: Vec<SEv>) -> usize {
+        let mut n = 0;
+        for e in got {
+            if let SEv::Control { account, device, ctype: ct, payload, .. } = e
+                && ct == ctype::SYNC
+                && let Some((d, p)) = super::own_sync(own, &account, device, &payload)
+            {
+                n += usize::from(matches!(SyncOp::decode(&p).map(|o| o.body), Ok(SyncBody::SyncList(_))));
+                rn.heard(d, p);
+            }
+        }
+        n
+    }
+
+    /// E's outbox rows of this iteration, delivered to N: the lists among them.
+    fn rows_to_n(eng: &mut Engine, dev_n: &mut Device, rn: &mut Repair, rng: &mut TestRng, now: u64) -> usize {
+        let live = eng.live.as_mut().unwrap();
+        let (own, nd) = (live.account.account_id, dev_n.device_id);
+        let rows: Vec<OutRow> = std::mem::take(&mut live.out);
+        let mut got = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            if r.to_account == Some(own) && r.to_device.is_none_or(|d| d == nd) {
+                got.extend(dev_n.deliver(now * 1000 + i as u64, &r.envelope, now, rng));
+            }
+        }
+        hear_n(rn, &own, got)
+    }
+
+    /// E's held `Flow` frames, sent on their link and delivered to N: the lists among them.
+    fn frames_to_n(frames: &[(u64, Vec<u8>)], own: &[u8; 32], dev_n: &mut Device, rn: &mut Repair, rng: &mut TestRng, now: u64) -> usize {
+        let mut got = Vec::new();
+        for (i, (_, pt)) in frames.iter().enumerate() {
+            let Ok(Frame::Flow(env)) = Frame::decode(FrameSize::M, pt) else { panic!("a Flow frame") };
+            got.extend(dev_n.deliver(now * 1000 + 500 + i as u64, &env, now, rng));
+        }
+        hear_n(rn, own, got)
+    }
+
+    /// N's sends delivered to E's engine, as its link or the router would.
+    fn to_e(eng: &mut Engine, evs: &[SEv], now: u64) {
+        let ev = eng.ev.clone();
+        let live = eng.live.as_mut().unwrap();
+        let (own, ed) = (live.account.account_id, live.account.device.device_id);
+        for e in evs {
+            if let SEv::Emit { envelope, to } = e
+                && to.is_none_or(|t| t.account == own && t.device == ed)
+            {
+                let tag = live.next_tag;
+                live.next_tag += 1;
+                let out = live.dev.deliver(tag, envelope, now, &mut *eng.plat.rng);
+                live.session_events(out, &ev, now);
+            }
+        }
+    }
+
+    fn digest(s: &Store, own: &[u8; 32]) -> hp_wire::sync::SyncDigest {
+        let hk = syncstore::hash_key(s).unwrap().unwrap();
+        syncstore::digest(s, &hk, own).unwrap()
+    }
+
+    #[test]
+    fn a_list_whose_link_drops_mid_send_is_never_carried_and_goes_again_on_the_next_link() {
+        let o = linked("lo-drop", 77);
+        let Own { dirs, vault_e, mut store_e, e, mut dev_e, mut store_n, n, mut dev_n, mut rng, .. } = o;
+        let (own, ed, nd) = (e.account_id, e.device.device_id, n.device.device_id);
+        // E blocked X and the op was lost on the way to N: their block digests differ
+        Repair::new(&store_e, T0).made(&mut store_e, &e, SyncBody::Block { account_id: X, blocked_ms: T0, source: 1 }, T0);
+        store_e.conn().execute("DELETE FROM sync_pending", []).unwrap();
+        store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET counter = max(counter, 1)", []).unwrap();
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e));
+        let mut rn = Repair::new(&store_n, T0);
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
+        assert_ne!(digest(&eng.live.as_ref().unwrap().store, &own), digest(&store_n, &own));
+
+        // link 7 comes up; N's digest reaches E, and E answers with its list
+        up(&mut eng, 7, now);
+        eng.live.as_mut().unwrap().repair.own_node(nd, NODE_N, now);
+        rn.own_node(ed, NODE_E, now);
+        rn.link_up(7, NODE_E, now);
+        let sn = rn.step(&mut store_n, &n, &mut dev_n, now, &mut rng);
+        to_e(&mut eng, &sn.evs, now);
+        let ev = eng.ev.clone();
+        eng.live.as_mut().unwrap().repair_step(now, &mut *eng.plat.rng, &ev);
+        assert_eq!(rows_to_n(&mut eng, &mut dev_n, &mut rn, &mut rng, now), 0, "no list in the outbox: no carrier or mailbox can get it");
+        let live = eng.live.as_ref().unwrap();
+        assert!(!live.sync_frames.is_empty() && live.sync_frames.iter().all(|(l, _)| *l == 7), "the list is held for link 7");
+        // link 7 drops before the commit releases it: dropped, nothing goes, nothing is stored
+        eng.link(LinkEvent::Down { id: 7, reason: None }, now + 1);
+        rn.link_down(7, now + 1);
+        assert!(eng.live.as_ref().unwrap().sync_frames.is_empty(), "dropped with its link");
+        let flow = eng.live.as_ref().unwrap().stats_flow;
+        eng.commit_and_release();
+        let live = eng.live.as_ref().unwrap();
+        assert_eq!(live.stats_flow, flow, "no Flow frame left");
+        let rows: i64 = live.store.conn().query_row("SELECT count(*) FROM outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "nothing in the outbox");
+        assert_ne!(digest(&live.store, &own), digest(&store_n, &own));
+
+        // two hours on, link 8 comes up: the next round sends the list again, on link 8 only
+        let now = now + 2 * HOUR;
+        up(&mut eng, 8, now);
+        rn.link_up(8, NODE_E, now);
+        let (mut by_link, mut by_bundle) = (0, 0);
+        for _ in 0..8 {
+            let sn = rn.step(&mut store_n, &n, &mut dev_n, now, &mut rng);
+            to_e(&mut eng, &sn.evs, now);
+            for (_, evs) in &sn.link {
+                to_e(&mut eng, evs, now);
+            }
+            eng.live.as_mut().unwrap().repair_step(now, &mut *eng.plat.rng, &ev);
+            by_bundle += rows_to_n(&mut eng, &mut dev_n, &mut rn, &mut rng, now);
+            let frames = eng.live.as_ref().unwrap().sync_frames.clone();
+            assert!(frames.iter().all(|(l, _)| *l == 8));
+            // the commit releases them, and the link carries them to N
+            let flow = eng.live.as_ref().unwrap().stats_flow;
+            eng.commit_and_release();
+            assert_eq!(eng.live.as_ref().unwrap().stats_flow, flow + frames.len() as u64, "released after the commit");
+            by_link += frames_to_n(&frames, &own, &mut dev_n, &mut rn, &mut rng, now);
+        }
+        assert!(by_link > 0, "the list went again, on link 8");
+        assert_eq!(by_bundle, 0, "never as a bundle");
+        let live = eng.live.as_ref().unwrap();
+        assert_eq!(digest(&live.store, &own), digest(&store_n, &own), "the two devices hold the same");
+        assert!(hp_identity::account::blocked(&store_n, &X).unwrap());
+        drop(eng);
+        drop(rt);
+        drop((store_n, dev_n));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
 
