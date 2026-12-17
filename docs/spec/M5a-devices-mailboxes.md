@@ -1119,6 +1119,13 @@ Both migrations are additive. A store at migration 7 opens and migrates; a store
 
 **Events:** `LinkProgress { stage, percent }` (stages: connecting, waiting for digits, sending account, storing, history), `LinkDone { device }`, `LinkFailed { reason }`, `LinkAccount { account_name, existing_label, device_count }` (N, above), `DeviceAdded { device, label }`, `DeviceRevoked { device, root_exposed_if_unlocked }`, `Left`, `HistoryCopied { conversations, complete }`.
 
+**Built (step 7, the part without the device-link driver; Cloud helper, branch `claude/m5a-step7`).** *Provisional, for orch*, where this section is open:
+- `OwnDevices` items are `{ device, label, this_device, last_seen_ms }`, in the manifest's order (ascending device id). `label` is the synced `own_device` label, empty when none is known. `last_seen_ms` is when this device last heard a `SYNC` from that device since its start, else the time stored at the link; `None` for this device and for a device not heard from.
+- `Mailboxes.mine` lists the asked and active own mailboxes in slot order (`state`: `asked` or `active`); released ones, still listened on, are not listed, and nor are excluded contacts. `serving` counts the owners served now (a released duty that still holds bundles is not counted); `used_bytes` is every mailbox bucket's bytes, released duties' included.
+- `ExcludeMailbox`: `NotFound` for a conversation that is not a contact's, `Invalid` for the own account. A current mailbox excluded on the device that runs the choice (§5.2) is released at once and another contact is asked; on another own device it is released at the chooser's next choice (within `MAILBOX_CHOICE_EVERY`).
+- `DeviceAdded` and `DeviceRevoked` are also raised when an own manifest from another own device adds or drops a device (6c raises `DeviceAdded` on E at a link's commit). `DeviceAdded`'s label is empty when the label's sync op has not arrived yet.
+- `Left` is defined, but leave (§3.4) is not built: `RevokeDevice` of this device gives `NotYet`. Leave needs the vault without both slots (`VaultFile` refuses an empty blob today) and an order in which the leaving device's manifest and sends leave before its keys are erased.
+
 **`hp-cli`:** the same commands as JSON lines on stdin (as today), `LinkCode` printed on stdout, and `hp-cli run --join-code <code>` for scripts. Nothing prints the digits, codes or passphrases to stderr. The digits go to stdout only, where the test script reads them over adb.
 
 ---
