@@ -186,6 +186,7 @@ impl Device {
                 conv: *r.array::<32>()?,
                 // the M1 blob does not carry it: such a pointer counts as not from the peer
                 from_peer: false,
+                forwarded: false,
             };
             d.pointers.insert(cid, p);
         }
@@ -234,8 +235,9 @@ pub(crate) mod item {
         v
     }
 
-    /// Secret: holds the content key. Ends with `u8(from_peer)` (step 6a, A1); a row written
-    /// before has no such byte and reads as not from the peer.
+    /// Secret: holds the content key. Ends with a byte: 1 from the peer (step 6a, A1), 2 a
+    /// forward (M5a §4.5), else 0; a row written before step 6a has no such byte and reads as not
+    /// from the peer.
     pub fn pointer(p: &PendingPointer) -> zeroize::Zeroizing<Vec<u8>> {
         let mut v = zeroize::Zeroizing::new(Vec::with_capacity(POINTER_LEN_V1 + 1));
         v.extend_from_slice(p.ck.expose_secret());
@@ -245,7 +247,8 @@ pub(crate) mod item {
         v.extend_from_slice(&p.sender_account);
         v.extend_from_slice(&p.sender_device);
         v.extend_from_slice(&p.conv);
-        v.push(u8::from(p.from_peer));
+        // 0 not from the peer, 1 from the peer, 2 forwarded (M5a §4.5; never from the peer)
+        v.push(if p.forwarded { 2 } else { u8::from(p.from_peer) });
         v
     }
 
@@ -263,13 +266,15 @@ pub(crate) mod item {
             sender_device: *r.array::<16>()?,
             conv: *r.array::<32>()?,
             from_peer: false,
+            forwarded: false,
         };
         if bytes.len() > POINTER_LEN_V1 {
-            p.from_peer = match r.u8()? {
-                0 => false,
-                1 => true,
+            match r.u8()? {
+                0 => {}
+                1 => p.from_peer = true,
+                2 => p.forwarded = true,
                 _ => return Err(SessionError::Malformed),
-            };
+            }
         }
         r.finish()?;
         Ok(p)
@@ -344,7 +349,7 @@ mod tests {
     use hp_crypto::SecretBytes;
 
     fn p(from_peer: bool) -> PendingPointer {
-        PendingPointer { ck: SecretBytes::from_array([1; 32]), content_hash: [2; 32], content_len: 318, count: 1, sender_account: [3; 32], sender_device: [4; 16], conv: [5; 32], from_peer }
+        PendingPointer { ck: SecretBytes::from_array([1; 32]), content_hash: [2; 32], content_len: 318, count: 1, sender_account: [3; 32], sender_device: [4; 16], conv: [5; 32], from_peer, forwarded: false }
     }
 
     /// Step 6a (A1): a pending pointer row keeps whether the pointer came from the session's own
@@ -358,8 +363,12 @@ mod tests {
         }
         let enc = pointer(&p(true));
         assert!(!pointer_from(&enc[..enc.len() - 1]).unwrap().from_peer, "a row from before step 6a");
+        // M5a §4.5: a forwarded pointer keeps that it was forwarded, and is never from the peer
+        let fwd = PendingPointer { forwarded: true, ..p(false) };
+        let back = pointer_from(&pointer(&fwd)).unwrap();
+        assert!(back.forwarded && !back.from_peer);
         let mut bad = enc.to_vec();
-        *bad.last_mut().unwrap() = 2;
+        *bad.last_mut().unwrap() = 3;
         assert!(pointer_from(&bad).is_err());
         bad.push(1);
         assert!(pointer_from(&bad).is_err(), "trailing bytes");
