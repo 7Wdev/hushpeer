@@ -289,3 +289,131 @@ fn the_repair_header_is_the_clock_as_it_stands() {
     r.accept(&id(41, A), &A, &[A, B]).unwrap();
     assert_eq!(r.counter(), 41);
 }
+
+/// Q-S1 and the orphan rule (§4.4): a removal deletes its key's covered rows with a lower id; with
+/// no head row left, the rest of kinds 2 and 3 (9 and 10) go whatever their ids.
+#[test]
+fn a_removal_deletes_its_rows_and_the_orphans() {
+    let x = [5u8; 32];
+    let mut k2 = x.to_vec();
+    k2.extend_from_slice(&A);
+    // the Stand-in's case: an update (3, B) higher than the removal (3, A), the contact gone
+    let rows: Vec<(u8, &[u8], OpId)> = vec![(1, &x, id(1, A)), (2, &k2, id(2, A)), (3, &x, id(3, B))];
+    assert_eq!(removal_deletes(sync_kind::CONTACT_REMOVED, id(3, A), &rows), vec![0, 1, 2]);
+    // a contact added again by a newer op stays, with its newer rows
+    let rows: Vec<(u8, &[u8], OpId)> = vec![(1, &x, id(9, B)), (2, &k2, id(2, A)), (3, &x, id(10, A))];
+    assert_eq!(removal_deletes(sync_kind::CONTACT_REMOVED, id(5, A), &rows), vec![1]);
+    // InviteRevoked: kind 8 checked, 9 and 10 deleted
+    let t = [7u8; 8];
+    let mut k10 = t.to_vec();
+    k10.extend_from_slice(&3u32.to_be_bytes());
+    let rows: Vec<(u8, &[u8], OpId)> = vec![(9, &t, id(8, B)), (10, &k10, id(9, B))];
+    assert_eq!(removal_deletes(sync_kind::INVITE_REVOKED, id(4, A), &rows), vec![0, 1]);
+    let rows: Vec<(u8, &[u8], OpId)> = vec![(8, &t, id(6, B)), (9, &t, id(8, B))];
+    assert_eq!(removal_deletes(sync_kind::INVITE_REVOKED, id(4, A), &rows), Vec::<usize>::new());
+    assert!(removal_deletes(sync_kind::BLOCK, id(4, A), &rows).is_empty());
+    // the tables of what an op needs and what guards it
+    assert_eq!(owner_key(2, &k2), Some(&x[..]));
+    assert_eq!(owner_key(10, &k10), Some(&t[..]));
+    assert_eq!(owner_key(5, &x), None);
+    assert_eq!((needs(2), needs(3), needs(9), needs(10), needs(5), needs(6), needs(1)), (Some(1), Some(1), Some(8), Some(8), None, None, None));
+    for k in [1u8, 2, 3] {
+        assert_eq!(guarded_by(k), Some(4));
+    }
+    for k in [8u8, 9, 10] {
+        assert_eq!(guarded_by(k), Some(11));
+    }
+    assert_eq!(guarded_by(5), None);
+}
+
+/// Orch 7788362695 and 7788431187: a released slot is rebuilt as state 3 with the account, the key
+/// and the times all zero; it encodes and parses as a `MailboxChoice`.
+#[test]
+fn a_released_mailbox_is_rebuilt_with_zeros() {
+    let m = released_mailbox_choice(2).unwrap();
+    assert_eq!((m.slot, m.state, m.account_id, *m.key.expose_secret(), m.asked_ms, m.listen_until_epoch), (2, 3, [0; 32], [0; 32], 0, None));
+    let op = SyncOp { id: id(4, A), body: SyncBody::MailboxChoice(m) }.encode().unwrap();
+    match SyncOp::decode(&op).unwrap().body {
+        SyncBody::MailboxChoice(b) => assert_eq!((b.slot, b.state, b.account_id), (2, 3, [0; 32])),
+        b => panic!("{b:?}"),
+    }
+    assert!(released_mailbox_choice(5).is_err());
+}
+
+/// Orch 7788362695 points 5 and 6: the digest waits for the pending ops, an hour at most; a list
+/// goes over a live link, or through a mailbox after 7 days without one.
+#[test]
+fn digest_timing_and_list_routes() {
+    let h = SYNC_DIGEST_GAP.as_millis() as u64;
+    assert!(digest_after_pending(0, 1_000, 1_000));
+    assert!(!digest_after_pending(3, 1_000, 1_000 + h - 1));
+    assert!(digest_after_pending(3, 1_000, 1_000 + h));
+    assert!(!digest_after_pending(3, 1_000, 10), "a clock that went back counts as no time");
+    let week = 7 * 24 * h;
+    assert_eq!(list_route(true, 0, 0), Some(ListRoute::Link));
+    assert_eq!(list_route(false, 1_000, 1_000 + week - 1), None);
+    assert_eq!(list_route(false, 1_000, 1_000 + week), Some(ListRoute::Mailbox));
+    assert_eq!(list_route(false, 1_000, 5), None);
+}
+
+/// Q-S4, Q-S8, Q-S9, Q-S11, Q-S16: what the repair keeps in memory per peer.
+#[test]
+fn repair_memory_rounds_stops_and_due_digests() {
+    let h = SYNC_DIGEST_GAP.as_millis() as u64;
+    let mut m = RepairMemory::default();
+    // a digest starts a round; one within the hour is held and due at its end
+    assert!(m.start_digest(A, 0));
+    assert!(m.aks_once(A));
+    assert!(!m.aks_once(A), "once per round");
+    assert!(m.send_back_once(A, 4, &[5; 32]));
+    assert!(!m.send_back_once(A, 4, &[5; 32]));
+    assert!(m.send_back_once(A, 4, &[6; 32]), "per key");
+    assert!(m.send_back_once(B, 4, &[5; 32]), "per peer");
+    assert!(!m.start_digest(A, 10));
+    assert!(!m.aks_once(A), "a held digest starts no round");
+    assert!(m.take_due(h - 1, |_| true).is_empty());
+    assert!(m.take_due(h, |_| false).is_empty(), "only over a link");
+    assert_eq!(m.take_due(h, |_| true), vec![A]);
+    assert!(m.take_due(h, |_| true).is_empty(), "taken off");
+    // a received digest starts a round too
+    m.digest_received(A);
+    assert!(m.aks_once(A));
+    assert!(m.send_back_once(A, 4, &[5; 32]));
+    // the cut: due at max(now, last digest + 1 h)
+    m.cut(A, 100);
+    assert!(m.take_due(h - 1, |_| true).is_empty());
+    assert_eq!(m.take_due(h, |_| true), vec![A]);
+    m.cut(B, 500);
+    assert_eq!(m.take_due(500 + h, |_| true), vec![B], "no digest yet: now + 1 h");
+    // lists: the pace, then the stop on an unchanged pair of digests
+    let (d1, d2, d3) = ([1u8; 16], [2u8; 16], [3u8; 16]);
+    assert_eq!(m.take_list(A, 3, d1, d2, 0), ListGate::Send);
+    assert_eq!(m.take_list(A, 3, d1, d3, 1), ListGate::Paced);
+    assert_eq!(m.take_list(A, 3, d1, d2, h), ListGate::Stopped);
+    assert_eq!(m.take_list(A, 3, d3, d2, h), ListGate::Send, "a local change ends the stop");
+    assert_eq!(m.take_list(A, 4, d3, d2, h), ListGate::Send, "per kind");
+    assert_eq!(m.take_list(A, 12, d3, d2, h), ListGate::Paced, "not a digest kind");
+    assert_eq!(m.take_list(A, 3, d3, d2, 2 * h), ListGate::Stopped);
+    m.clear_stops();
+    assert_eq!(m.take_list(A, 3, d3, d2, 2 * h), ListGate::Send, "the daily trigger clears the stops");
+    m.forget(&A);
+    assert!(m.start_digest(A, 2 * h + 1), "a revoked device is forgotten");
+}
+
+/// Pages buffer per peer and kind until the last arrives, in any order; a bad join drops them.
+#[test]
+fn repair_memory_joins_pages() {
+    let mut m = RepairMemory::default();
+    let n = SYNC_LIST_MAX + 1;
+    let es: Vec<ListEntry> = (0..n as u32).map(|i| ListEntry { key_hash: [0, 0, 0, 0, (i >> 24) as u8, (i >> 16) as u8, (i >> 8) as u8, i as u8], ..e(0, 1, A) }).collect();
+    let pages = build_lists(sync_kind::SETTING, es.clone()).unwrap();
+    assert_eq!(pages.len(), 2);
+    assert!(m.add_page(A, pages[1].clone()).is_none());
+    let (k, got) = m.add_page(A, pages[0].clone()).unwrap().unwrap();
+    assert_eq!((k, got), (sync_kind::SETTING, es));
+    // the same page twice is refused, and the buffer is emptied
+    assert!(m.add_page(B, pages[0].clone()).is_none());
+    assert!(m.add_page(B, pages[0].clone()).unwrap().is_err());
+    assert!(m.add_page(B, pages[1].clone()).is_none());
+    let _ = SyncList::decode(&pages[0].encode().unwrap()).unwrap();
+}

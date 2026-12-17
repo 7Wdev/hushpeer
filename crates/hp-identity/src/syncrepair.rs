@@ -24,8 +24,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hp_crypto::labels::{SYNC_DIGEST, SYNC_KEY_HASH};
 use hp_crypto::{derive_key, keyed_hash, SecretBytes};
-use hp_wire::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, SYNC_DIGEST_GAP, SYNC_DIGEST_LEN, SYNC_KEY_HASH_LEN, SYNC_RESEND_MAX};
+use hp_wire::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, MAILBOXES_MAX, SYNC_DIGEST_GAP, SYNC_DIGEST_LEN, SYNC_KEY_HASH_LEN, SYNC_LIST_MAILBOX_AFTER, SYNC_RESEND_MAX};
+use hp_wire::devrecord::MailboxOwn;
 use hp_wire::sync::{in_digest, list_entries_max, sync_kind, ListEntry, ListStamp, OpId, SyncDigest, SyncList, DIGEST_KINDS};
+use hp_wire::SecretKey32;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{IdentityError, Result};
@@ -322,5 +324,250 @@ impl RepairPace {
     pub fn forget(&mut self, peer: &[u8; DEVICE_ID_LEN]) {
         self.digest.remove(peer);
         self.list.retain(|(p, _), _| p != peer);
+    }
+}
+
+// --------------------------------------------------------------------- applying ops (§4.4)
+
+/// The contact's `account_id` or the `invite_tag` that a key of `kind` belongs to: the first 32 B
+/// of a key of kinds 1 to 4, the first 8 B of kinds 8 to 11; `None` for other kinds or a key too
+/// short.
+pub fn owner_key(kind: u8, key: &[u8]) -> Option<&[u8]> {
+    use sync_kind::*;
+    match kind {
+        CONTACT_ADDED | CONTACT_PREKEY | CONTACT_UPDATE | CONTACT_REMOVED => key.get(..ACCOUNT_ID_LEN),
+        INVITE_CREATED | INVITE_CHANGED | INVITE_PREKEY | INVITE_REVOKED => key.get(..hp_wire::consts::TAG_LEN),
+        _ => None,
+    }
+}
+
+/// The kind whose row an op of `kind` needs for its owner key (§4.4, "What an op needs"):
+/// `ContactAdded` for kinds 2 and 3, `InviteCreated` for kinds 9 and 10. An op dropped for a
+/// missing row leaves **no** `sync_lww` row, so the digests differ and the repair brings it again.
+/// Kinds 5 and 6 need none: a block can name a requester who is not a contact.
+pub fn needs(kind: u8) -> Option<u8> {
+    use sync_kind::*;
+    match kind {
+        CONTACT_PREKEY | CONTACT_UPDATE => Some(CONTACT_ADDED),
+        INVITE_CHANGED | INVITE_PREKEY => Some(INVITE_CREATED),
+        _ => None,
+    }
+}
+
+/// The removal that guards an op of `kind` (§4.4, "A removal guards its key"): `ContactRemoved`
+/// for kinds 1 to 3, `InviteRevoked` for kinds 8 to 10. Such an op is dropped when that key's
+/// newest removal, in `sync_lww` or `sync_gone`, has a greater op id.
+pub fn guarded_by(kind: u8) -> Option<u8> {
+    use sync_kind::*;
+    match kind {
+        CONTACT_ADDED | CONTACT_PREKEY | CONTACT_UPDATE => Some(CONTACT_REMOVED),
+        INVITE_CREATED | INVITE_CHANGED | INVITE_PREKEY => Some(INVITE_REVOKED),
+        _ => None,
+    }
+}
+
+/// The kinds a removal covers, the head first (Q-S1 and the orphan rule): an applied
+/// `ContactRemoved` deletes that account's rows of kinds 1 to 3 with a lower op id, and then, if
+/// no kind 1 row is left, its kind 2 and 3 rows whatever their ids; `InviteRevoked` likewise with
+/// 8 checked and 9 and 10 deleted. Empty for other kinds.
+pub fn covered(removal: u8) -> &'static [u8] {
+    use sync_kind::*;
+    match removal {
+        CONTACT_REMOVED => &[CONTACT_ADDED, CONTACT_PREKEY, CONTACT_UPDATE],
+        INVITE_REVOKED => &[INVITE_CREATED, INVITE_CHANGED, INVITE_PREKEY],
+        _ => &[],
+    }
+}
+
+/// Which `sync_lww` rows an applied removal deletes (Q-S1 and the orphan rule, §4.4). `rows` are
+/// the stored rows `(kind, key, id)` whose owner key is the removal's; the answer is the indexes
+/// of `rows` to delete: first those of a covered kind with a lower id than `removal_id`, then, if
+/// no row of the head kind (1 or 8) is left, the rest of kinds 2 and 3 (9 and 10) whatever their
+/// ids.
+pub fn removal_deletes(removal: u8, removal_id: OpId, rows: &[(u8, &[u8], OpId)]) -> Vec<usize> {
+    let cov = covered(removal);
+    let Some((&head, tail)) = cov.split_first() else { return Vec::new() };
+    let mut del: Vec<usize> = rows.iter().enumerate().filter(|(_, (k, _, id))| cov.contains(k) && *id < removal_id).map(|(i, _)| i).collect();
+    let head_left = rows.iter().enumerate().any(|(i, (k, _, _))| *k == head && !del.contains(&i));
+    if !head_left {
+        let more: Vec<usize> = rows.iter().enumerate().filter(|(i, (k, _, _))| tail.contains(k) && !del.contains(i)).map(|(i, _)| i).collect();
+        del.extend(more);
+        del.sort_unstable();
+    }
+    del
+}
+
+/// The `MailboxChoice` body rebuilt for a released slot (orch 7788362695, 7788431187): a kind 15
+/// `sync_lww` row whose slot has no `mailbox_own` row was released. State 3, the account and the
+/// key all zeros (the held key has no slot, so it cannot be named; the receiver moves the key of
+/// its own row for that slot), `asked_ms` and `listen_until_epoch` zero.
+pub fn released_mailbox_choice(slot: u8) -> Result<MailboxOwn> {
+    if u32::from(slot) >= MAILBOXES_MAX {
+        return Err(IdentityError::InvalidInput("mailbox slot"));
+    }
+    Ok(MailboxOwn { slot, account_id: [0; ACCOUNT_ID_LEN], key: SecretKey32::from_bytes([0; 32]), state: 3, asked_ms: 0, listen_until_epoch: None })
+}
+
+// ------------------------------------------------------------------- the rounds (§4.4)
+
+/// Whether the digest to a peer may go, as far as the waiting ops go (orch 7788362695): once no
+/// `sync_pending` row is left for that peer, or `SYNC_DIGEST_GAP` after the link to it came up,
+/// whichever is first, so an op that cannot drain never blocks the repair. The pace
+/// ([`RepairMemory::start_digest`]) is checked on top.
+pub fn digest_after_pending(pending_rows: usize, link_up_ms: u64, now_ms: u64) -> bool {
+    pending_rows == 0 || now_ms.saturating_sub(link_up_ms) >= gap_ms()
+}
+
+/// How a `SyncList` may reach an own device (§4.4): over a live link to it, never through a
+/// mailbox, so no mailbox counts the owner's contacts by a list's size; through a mailbox only
+/// once there has been no live link to it for `SYNC_LIST_MAILBOX_AFTER` (`no_link_since_ms`: when
+/// the last link to it went down, or when it was linked). The digest has one fixed size and may
+/// always go through a mailbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListRoute {
+    Link,
+    Mailbox,
+}
+
+pub fn list_route(live_link: bool, no_link_since_ms: u64, now_ms: u64) -> Option<ListRoute> {
+    if live_link {
+        Some(ListRoute::Link)
+    } else if now_ms.saturating_sub(no_link_since_ms) >= SYNC_LIST_MAILBOX_AFTER.as_millis() as u64 {
+        Some(ListRoute::Mailbox)
+    } else {
+        None
+    }
+}
+
+/// The once-marks of one round with one peer (Q-S16): cleared when a `SyncDigest` is sent to it or
+/// received from it.
+#[derive(Clone, Debug, Default)]
+struct Round {
+    /// The own kind 7 set was re-sent (Q-S11).
+    aks: bool,
+    /// `(removal kind, owner key)` sent back against `sync_gone` (Q-S8).
+    backs: BTreeSet<(u8, Vec<u8>)>,
+}
+
+/// What a device keeps in memory, per own peer device, for the repair (§4.4), beside the pace:
+/// the stop (Q-S4), the digest due at the end of the hour, the round's once-marks (Q-S8, Q-S11,
+/// Q-S16) and the list pages received so far. It starts empty at every start; a revoked device is
+/// forgotten. Nothing here is stored.
+#[derive(Clone, Debug, Default)]
+pub struct RepairMemory {
+    pace: RepairPace,
+    /// `(peer, kind)` → `(own digest, peer digest)` when a list of that kind last went to it.
+    stop: BTreeMap<([u8; DEVICE_ID_LEN], u8), ([u8; SYNC_DIGEST_LEN], [u8; SYNC_DIGEST_LEN])>,
+    /// A digest held back by the pace, or due after a cut, goes at this time.
+    due: BTreeMap<[u8; DEVICE_ID_LEN], u64>,
+    rounds: BTreeMap<[u8; DEVICE_ID_LEN], Round>,
+    pages: BTreeMap<([u8; DEVICE_ID_LEN], u8), Vec<SyncList>>,
+}
+
+/// What [`RepairMemory::take_list`] decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListGate {
+    /// Send it; it is recorded for the pace and the stop.
+    Send,
+    /// One went to that peer within the hour.
+    Paced,
+    /// The last list of that kind to that peer was sent with the same pair of digests (Q-S4).
+    Stopped,
+}
+
+impl RepairMemory {
+    /// A trigger wants a digest to `peer` now (a link came up, the daily trigger, offline past
+    /// `BUNDLE_MAX_LIFETIME`, a restore, the end of the hour). If the pace allows, it counts as
+    /// sent, a round starts (the once-marks clear) and `true` comes back. Otherwise the trigger is
+    /// not lost: one digest is due when the hour ends, and no round starts.
+    pub fn start_digest(&mut self, peer: [u8; DEVICE_ID_LEN], now_ms: u64) -> bool {
+        if let Some(&last) = self.pace.digest.get(&peer) {
+            if now_ms < last.saturating_add(gap_ms()) {
+                self.due.insert(peer, last.saturating_add(gap_ms()));
+                return false;
+            }
+        }
+        self.pace.digest.insert(peer, now_ms);
+        self.rounds.insert(peer, Round::default());
+        true
+    }
+
+    /// A digest from `peer` was accepted: a round starts.
+    pub fn digest_received(&mut self, peer: [u8; DEVICE_ID_LEN]) {
+        self.rounds.insert(peer, Round::default());
+    }
+
+    /// Whether a list of `kind` may go to `peer` now, given the two digests of that kind. The
+    /// caller checks the route first ([`list_route`]). On [`ListGate::Send`] it counts as sent.
+    pub fn take_list(&mut self, peer: [u8; DEVICE_ID_LEN], kind: u8, own: [u8; SYNC_DIGEST_LEN], theirs: [u8; SYNC_DIGEST_LEN], now_ms: u64) -> ListGate {
+        if !in_digest(kind) || !may(self.pace.list.get(&(peer, kind)), now_ms) {
+            return ListGate::Paced;
+        }
+        if self.stop.get(&(peer, kind)) == Some(&(own, theirs)) {
+            return ListGate::Stopped;
+        }
+        self.pace.list.insert((peer, kind), now_ms);
+        self.stop.insert((peer, kind), (own, theirs));
+        ListGate::Send
+    }
+
+    /// Whether the own kind 7 set may be re-sent to `peer` in this round (Q-S11): once.
+    pub fn aks_once(&mut self, peer: [u8; DEVICE_ID_LEN]) -> bool {
+        let r = self.rounds.entry(peer).or_default();
+        !core::mem::replace(&mut r.aks, true)
+    }
+
+    /// Whether the removal of `owner_key` (kind 4 or 11) may be sent back to `peer` against
+    /// `sync_gone` in this round (Q-S8): once per key per round.
+    pub fn send_back_once(&mut self, peer: [u8; DEVICE_ID_LEN], removal: u8, owner_key: &[u8]) -> bool {
+        self.rounds.entry(peer).or_default().backs.insert((removal, owner_key.to_vec()))
+    }
+
+    /// A comparison cut its re-sends at `SYNC_RESEND_MAX`: one digest is due when the hour ends,
+    /// at `max(now, last digest + SYNC_DIGEST_GAP)` (Q-S9), with `now` for the last digest if
+    /// none was sent.
+    pub fn cut(&mut self, peer: [u8; DEVICE_ID_LEN], now_ms: u64) {
+        let last = self.pace.digest.get(&peer).copied().unwrap_or(now_ms);
+        self.due.insert(peer, now_ms.max(last.saturating_add(gap_ms())));
+    }
+
+    /// The peers whose due digest has come, among those `linked` says a link is up to, ascending;
+    /// each is taken off the due list (start it with [`Self::start_digest`]).
+    pub fn take_due(&mut self, now_ms: u64, mut linked: impl FnMut(&[u8; DEVICE_ID_LEN]) -> bool) -> Vec<[u8; DEVICE_ID_LEN]> {
+        let ready: Vec<[u8; DEVICE_ID_LEN]> = self.due.iter().filter(|&(p, &t)| now_ms >= t && linked(p)).map(|(p, _)| *p).collect();
+        for p in &ready {
+            self.due.remove(p);
+        }
+        ready
+    }
+
+    /// The daily trigger, being offline past `BUNDLE_MAX_LIFETIME` or a restore: the stops clear
+    /// (Q-S4). A link coming up does not.
+    pub fn clear_stops(&mut self) {
+        self.stop.clear();
+    }
+
+    /// One page of a peer's list arrived (already parsed). When as many pages as it says have come
+    /// for that kind, they are joined ([`join_pages`]) and the whole list comes back, or the join's
+    /// refusal; the buffer is emptied either way.
+    pub fn add_page(&mut self, peer: [u8; DEVICE_ID_LEN], page: SyncList) -> Option<Result<(u8, Vec<ListEntry>)>> {
+        let kind = page.kind;
+        let want = usize::from(page.pages);
+        let buf = self.pages.entry((peer, kind)).or_default();
+        buf.push(page);
+        if buf.len() < want {
+            return None;
+        }
+        let buf = self.pages.remove(&(peer, kind)).unwrap_or_default();
+        Some(join_pages(kind, &buf).map(|e| (kind, e)))
+    }
+
+    /// Forgets a revoked device.
+    pub fn forget(&mut self, peer: &[u8; DEVICE_ID_LEN]) {
+        self.pace.forget(peer);
+        self.stop.retain(|(p, _), _| p != peer);
+        self.due.remove(peer);
+        self.rounds.remove(peer);
+        self.pages.retain(|(p, _), _| p != peer);
     }
 }
