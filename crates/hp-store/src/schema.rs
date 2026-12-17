@@ -221,6 +221,19 @@ mod tests {
         ok("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, x'aa', 1, zeroblob(16))").unwrap();
         assert!(ok("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, x'aa', 2, zeroblob(16))").is_err());
         assert!(ok("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, x'bb', 1, zeroblob(8))").is_err());
+        // §4.4: an Unblock row keeps the id of the Block it names (24 B), kind 6 only and always
+        ok("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, x'aa', 3, zeroblob(16), zeroblob(24))").unwrap();
+        let undoes: Vec<u8> = c.query_row("SELECT undoes FROM sync_lww WHERE kind = 6", [], |r| r.get(0)).unwrap();
+        assert_eq!(undoes, vec![0u8; 24]);
+        for bad in [
+            "INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (6, x'bb', 1, zeroblob(16))",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, x'cc', 1, zeroblob(16), zeroblob(23))",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, x'dd', 1, zeroblob(16), zeroblob(25))",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (5, x'ee', 1, zeroblob(16), zeroblob(24))",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (1, x'ff', 1, zeroblob(16), zeroblob(24))",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
         // §4.4: an op still to leave for an own device, one row per (device, kind, key), no op
         // bytes; kinds 21 and 22 are never stored
         ok("INSERT INTO sync_pending (to_device, kind, key) VALUES (zeroblob(16), 20, x'aa')").unwrap();

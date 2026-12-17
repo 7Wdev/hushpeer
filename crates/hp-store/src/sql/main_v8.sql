@@ -12,7 +12,9 @@ CREATE TABLE sync_clock (id INTEGER PRIMARY KEY CHECK (id = 1), counter INTEGER 
 CREATE TABLE sync_lww (              -- newest op applied per key (§4.2)
   kind INTEGER NOT NULL, key BLOB NOT NULL, counter INTEGER NOT NULL,
   device_id BLOB NOT NULL CHECK (length(device_id) = 16), tombstone_until_ms INTEGER,
-  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key));
+  undoes BLOB,                       -- §4.4 (step 6b, in place): kind 6 only, the named Block's counter (8, BE) ‖ device_id (16)
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key),
+  CHECK ((kind = 6) = (undoes IS NOT NULL)), CHECK (undoes IS NULL OR length(undoes) = 24));
 ALTER TABLE account ADD COLUMN sync_hash_key_sealed BLOB;  -- §4.4: 32 B sync_hash_key, sealed under the device key; made at creation, linking and restore
 CREATE TABLE sync_pending (          -- §4.4: an op that has not yet left for an own device; no op bytes
   to_device BLOB NOT NULL CHECK (length(to_device) = 16),
