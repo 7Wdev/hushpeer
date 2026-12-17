@@ -10,6 +10,9 @@
 //! devices and offers them to N (`HAVE_IDS`, all of them in one round a day per conversation); N
 //! asks back for what it lacks (`GAP_REQUEST`), and E forwards those. A device that never
 //! acknowledges is forwarded for `SYNC_TOMBSTONE` (orch, 2026-12-16).
+//! Both windows count upkeep days, not the time since a stored date: at most one a day, so
+//! neither a clock that runs fast for a while nor a link made under a slow clock ends them early
+//! (B7, 7801677280).
 //!
 //! **Rule B** (a contact): when a contact's newer manifest drops a device, this device sends its
 //! own messages in that conversation that no device of that account acknowledged again, unchanged
@@ -33,6 +36,13 @@ use hp_wire::session::ContentObject;
 
 fn ms(d: std::time::Duration) -> u64 {
     d.as_millis() as u64
+}
+
+/// One day, in ms: the upkeep counts at most one a day (B7).
+const DAY_MS: u64 = 86_400_000;
+
+fn days(d: std::time::Duration) -> i64 {
+    (ms(d) / DAY_MS) as i64
 }
 
 /// A purge of an own bundle counts as its routing ack only if it comes this long before the row's
@@ -118,7 +128,7 @@ pub(crate) fn purged(tx: &Transaction<'_>, bundle_id: &[u8; 16], now: u64) -> Re
         }
         tx.execute("UPDATE message SET acked = 1 WHERE conv_id = ?1 AND message_id = ?2", params![&conv, &mid])?;
         if let Some(dev) = dev {
-            tx.execute("UPDATE forward_watch SET acked_ms = ?1 WHERE account_id = ?2 AND device_id = ?3 AND manifest_msg = ?4 AND acked_ms IS NULL", params![now as i64, &acc, &dev, &mid])?;
+            tx.execute("UPDATE forward_watch SET acked_ms = ?1, days = 0 WHERE account_id = ?2 AND device_id = ?3 AND manifest_msg = ?4 AND acked_ms IS NULL", params![now as i64, &acc, &dev, &mid])?;
         }
     }
     Ok(())
@@ -168,36 +178,37 @@ pub(crate) fn on_contact_message(store: &mut Store, dev: &Device, peer: &[u8; 32
         let Some(n) = arr::<16>(&n) else { continue };
         let row: Option<(i64, Option<Vec<u8>>, Option<i64>)> = store
             .conn()
-            .query_row("SELECT since_ms, manifest_msg, acked_ms FROM forward_watch WHERE new_device = ?1 AND account_id = ?2 AND device_id = ?3", params![&n[..], &peer[..], &device[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_row("SELECT days, manifest_msg, acked_ms FROM forward_watch WHERE new_device = ?1 AND account_id = ?2 AND device_id = ?3", params![&n[..], &peer[..], &device[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
         rows.push((n, row));
     }
     store.transaction(|tx, _| {
         for (n, row) in &rows {
-            let (mut acked, mmsg) = match row {
-                Some((_, m, a)) => (a.map(|a| a.max(0) as u64), m.as_deref().and_then(arr::<8>)),
+            // (acked, upkeep days since the ack, the manifest object)
+            let (mut acked, mut seen, mmsg) = match row {
+                Some((d, m, a)) => (a.is_some(), *d, m.as_deref().and_then(arr::<8>)),
                 None => {
                     // a device the contact added since the start: watched from now
                     let mmsg: Option<Vec<u8>> = tx.query_row("SELECT manifest_msg FROM forward_watch WHERE new_device = ?1 AND account_id = ?2 LIMIT 1", params![&n[..], &peer[..]], |r| r.get(0)).optional()?.flatten();
                     tx.execute("INSERT OR IGNORE INTO forward_watch (new_device, account_id, device_id, since_ms, manifest_msg) VALUES (?1, ?2, ?3, ?4, ?5)", params![&n[..], &peer[..], &device[..], now as i64, mmsg])?;
-                    (None, mmsg.as_deref().and_then(arr::<8>))
+                    (false, 0, mmsg.as_deref().and_then(arr::<8>))
                 }
             };
-            if acked.is_none() && mmsg.is_some_and(|m| descends(dev, peer, id, &m)) {
-                tx.execute("UPDATE forward_watch SET acked_ms = ?1 WHERE new_device = ?2 AND account_id = ?3 AND device_id = ?4", params![now as i64, &n[..], &peer[..], &device[..]])?;
-                acked = Some(now);
+            if !acked && mmsg.is_some_and(|m| descends(dev, peer, id, &m)) {
+                tx.execute("UPDATE forward_watch SET acked_ms = ?1, days = 0 WHERE new_device = ?2 AND account_id = ?3 AND device_id = ?4", params![now as i64, &n[..], &peer[..], &device[..]])?;
+                (acked, seen) = (true, 0);
             }
             match acked {
-                None => {
+                false => {
                     tx.execute(
                         "INSERT OR IGNORE INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                         params![KIND_FORWARD, &dev.account[..], &n[..], &peer[..], &id[..], now.saturating_add(ms(BUNDLE_MAX_LIFETIME_MAILBOX)) as i64],
                     )?;
                 }
-                Some(a) if now < a.saturating_add(ms(BUNDLE_MAX_LIFETIME_MAILBOX)) => {
+                true if seen < days(BUNDLE_MAX_LIFETIME_MAILBOX) => {
                     tx.execute("INSERT OR IGNORE INTO forward_offer (new_device, account_id, message_id, received_ms) VALUES (?1, ?2, ?3, ?4)", params![&n[..], &peer[..], &id[..], now as i64])?;
                 }
-                Some(_) => {}
+                true => {}
             }
         }
         Ok(())
@@ -220,7 +231,9 @@ pub(crate) fn due_offers(conn: &Connection, now: u64, reachable: &dyn Fn(&[u8; 1
     let mut out = Vec::new();
     for (n, acc, last) in pairs {
         let (Some(n), Some(acc)) = (arr::<16>(&n), arr::<32>(&acc)) else { continue };
-        if !reachable(&n) || now < (last.max(0) as u64).saturating_add(ms(HAVE_IDS_EVERY)) {
+        // a last offer later than now (made while the clock ran fast) holds nothing back (B7)
+        let last = last.max(0) as u64;
+        if !reachable(&n) || (last <= now && now < last.saturating_add(ms(HAVE_IDS_EVERY))) {
             continue;
         }
         let ids: Vec<[u8; 8]> = {
@@ -388,13 +401,30 @@ pub(crate) fn clear(tx: &Transaction<'_>, sent: &[Out]) -> Result<(), StoreError
     Ok(())
 }
 
-/// Upkeep (with the offers): watches past their window, their offers, and rows past their time go.
+/// Upkeep (with the offers): a day counted on every watch, at most one a day (B7): the first tick
+/// a day after the one that last counted; a clock read earlier than that tick moves it back and
+/// counts nothing. Then the watches past their window, their offers, and rows past their time go.
 pub(crate) fn expire(store: &mut Store, now: u64) -> Result<(), StoreError> {
-    let win = ms(BUNDLE_MAX_LIFETIME_MAILBOX) as i64;
-    let tomb = ms(SYNC_TOMBSTONE) as i64;
     let now = now as i64;
     store.transaction(|tx, _| {
-        tx.execute("DELETE FROM forward_watch WHERE (acked_ms IS NOT NULL AND acked_ms + ?1 < ?3) OR (acked_ms IS NULL AND since_ms + ?2 < ?3)", params![win, tomb, now])?;
+        let last: Option<i64> = tx.query_row("SELECT last_ms FROM forward_day WHERE id = 1", [], |r| r.get(0)).optional()?;
+        match last {
+            None => {
+                tx.execute("INSERT INTO forward_day (id, last_ms) VALUES (1, ?1)", [now])?;
+            }
+            Some(l) if now < l => {
+                tx.execute("UPDATE forward_day SET last_ms = ?1 WHERE id = 1", [now])?;
+            }
+            Some(l) if now >= l.saturating_add(DAY_MS as i64) => {
+                tx.execute("UPDATE forward_day SET last_ms = ?1 WHERE id = 1", [now])?;
+                tx.execute("UPDATE forward_watch SET days = days + 1", [])?;
+            }
+            Some(_) => {}
+        }
+        tx.execute(
+            "DELETE FROM forward_watch WHERE (acked_ms IS NOT NULL AND days >= ?1) OR (acked_ms IS NULL AND days >= ?2)",
+            params![days(BUNDLE_MAX_LIFETIME_MAILBOX), days(SYNC_TOMBSTONE)],
+        )?;
         tx.execute("DELETE FROM forward_offer WHERE NOT EXISTS (SELECT 1 FROM forward_watch w WHERE w.new_device = forward_offer.new_device AND w.account_id = forward_offer.account_id)", [])?;
         tx.execute("DELETE FROM link_contact_device WHERE until_ms < ?1", [now])?;
         tx.execute("DELETE FROM forward_out WHERE until_ms < ?1", [now])?;

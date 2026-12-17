@@ -95,9 +95,14 @@ CREATE TABLE forward_watch (         -- per new own device and contact device
   device_id BLOB NOT NULL CHECK (length(device_id) = 16),
   since_ms INTEGER NOT NULL,
   manifest_msg BLOB CHECK (manifest_msg IS NULL OR length(manifest_msg) = 8),   -- the MANIFEST object sent to that contact
-  acked_ms INTEGER,                  -- NULL: forward at once; else offer ids until acked_ms + BUNDLE_MAX_LIFETIME_MAILBOX
+  acked_ms INTEGER,                  -- NULL: forward at once; else offer ids for BUNDLE_MAX_LIFETIME_MAILBOX after the ack
   offered_ms INTEGER NOT NULL DEFAULT 0,   -- the last HAVE_IDS for this conversation (every row of the account)
+  days INTEGER NOT NULL DEFAULT 0,   -- B7: upkeep days counted since the start, or since the ack; the window ends
+                                     -- at SYNC_TOMBSTONE (no ack) or BUNDLE_MAX_LIFETIME_MAILBOX (after it), in days
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (new_device, account_id, device_id));
+CREATE TABLE forward_day (           -- B7: the upkeep tick that last counted a day; at most one a day, none
+  id INTEGER PRIMARY KEY CHECK (id = 1),   -- while the clock reads earlier than it (it then moves back)
+  last_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE forward_offer (         -- ids got from a contact after its ack, not yet offered
   new_device BLOB NOT NULL CHECK (length(new_device) = 16),
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),

@@ -294,6 +294,7 @@ mod tests {
             "INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (2, zeroblob(32), zeroblob(15), zeroblob(32), zeroblob(8), 9)",
             "INSERT INTO forward_offer (new_device, account_id, message_id, received_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(9), 1)",
             "INSERT INTO forward_device (device_id, since_ms) VALUES (zeroblob(15), 1)",
+            "INSERT INTO forward_day (id, last_ms) VALUES (2, 1)",
             "INSERT INTO link_contact_device (account_id, device_id, until_ms) VALUES (zeroblob(31), zeroblob(16), 1)",
         ] {
             assert!(ok(bad).is_err(), "{bad}");
@@ -301,7 +302,7 @@ mod tests {
         let acked: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('message') WHERE name = 'acked' AND dflt_value = '0'", [], |r| r.get(0)).unwrap();
         assert_eq!(acked, 1, "a message starts as not acked");
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_offer", "forward_out", "link_contact_device"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "link_contact_device"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }

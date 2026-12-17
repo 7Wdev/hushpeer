@@ -6592,4 +6592,66 @@ mod forward_tests {
         assert_eq!(forward::round(&mut o.store_e, t, &|d| *d == nd).unwrap(), vec![(nd, B, vec![id])], "offered once before it goes");
         o.cleanup();
     }
+
+    /// f3: the clock runs a year fast for one tick, then is right again. B has not acknowledged
+    /// the manifest: its messages must still be forwarded to N.
+    #[test]
+    fn si_f3_one_fast_tick_does_not_end_the_forwarding() {
+        let mut o = linked("si-f3", 93);
+        let own = o.e.account_id;
+        let (mut b, _) = start(&mut o, false);
+        forward::expire(&mut o.store_e, T0 + 365 * DAY).unwrap();
+        let t = T0 + 3_600_000;
+        let sent = b.send_content(&own, &text(&b, &own, "are you there", t), t, &mut o.rng).unwrap();
+        let got = o.deliver_e(&sent, t);
+        e_hears(&mut o, &got, t);
+        assert_eq!(forward_rows(&o.store_e), 1, "B knows only E, so E must forward it");
+        o.cleanup();
+    }
+
+    /// f4: the link is made under a clock a year slow; then the clock is right.
+    #[test]
+    fn si_f4_a_link_made_under_a_slow_clock_still_forwards() {
+        let mut o = linked("si-f4", 94);
+        let own = o.e.account_id;
+        let (mut b, _) = start(&mut o, false);
+        o.store_e.conn().execute("UPDATE forward_watch SET since_ms = ?1", [(T0 - 365 * DAY) as i64]).unwrap();
+        forward::expire(&mut o.store_e, T0 + 60_000).unwrap();
+        let t = T0 + 3_600_000;
+        let sent = b.send_content(&own, &text(&b, &own, "are you there", t), t, &mut o.rng).unwrap();
+        let got = o.deliver_e(&sent, t);
+        e_hears(&mut o, &got, t);
+        assert_eq!(forward_rows(&o.store_e), 1, "B knows only E, so E must forward it");
+        o.cleanup();
+    }
+
+    /// B7 (7801677280): the windows count upkeep days, at most one a day. A tick a year fast
+    /// counts one day and no more, and the day's offers go on once the clock is right again.
+    #[test]
+    fn a_fast_tick_counts_one_day_and_the_offers_go_on() {
+        let mut o = linked("fwd-days", 97);
+        let nd = o.n.device.device_id;
+        let _ = start(&mut o, false);
+        o.store_e.conn().execute("UPDATE forward_watch SET acked_ms = ?1", [T0 as i64]).unwrap();
+        let with = |d: &[u8; 16]| *d == nd;
+        let keep = |o: &mut Own, i: u8, t: u64| {
+            o.store_e.conn().execute("INSERT INTO forward_offer (new_device, account_id, message_id, received_ms) VALUES (?1, ?2, ?3, ?4)", params![&nd[..], &B[..], &[i; 8][..], t as i64]).unwrap();
+        };
+        let round = |o: &mut Own, t: u64| -> Vec<[u8; 8]> {
+            let due = forward::round(&mut o.store_e, t, &with).unwrap();
+            o.store_e.transaction(|tx, _| forward::offered(tx, &due, t)).unwrap();
+            due.into_iter().flat_map(|d| d.2).collect()
+        };
+        assert!(round(&mut o, T0).is_empty());
+        keep(&mut o, 1, T0 + 3_600_000);
+        assert_eq!(round(&mut o, T0 + DAY), vec![[1; 8]]);
+        keep(&mut o, 2, T0 + DAY + 3_600_000);
+        assert_eq!(round(&mut o, T0 + 365 * DAY), vec![[2; 8]], "a fast tick offers what is due");
+        keep(&mut o, 3, T0 + DAY + 7_200_000);
+        assert_eq!(round(&mut o, T0 + 2 * DAY), vec![[3; 8]], "the clock is right again: the day's offer goes");
+        assert_eq!(forward::watches(o.store_e.conn(), &nd).len(), 1, "the window goes on");
+        let days: i64 = o.store_e.conn().query_row("SELECT days FROM forward_watch", [], |r| r.get(0)).unwrap();
+        assert_eq!(days, 2, "the day after the ack and the fast tick");
+        o.cleanup();
+    }
 }
