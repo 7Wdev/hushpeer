@@ -573,6 +573,7 @@ class N(Party):
             return out
         if self.phase == "wait_state" and t == I_STATE:
             for r in parse_records(plain):
+                check_record_body(r)
                 self.state_recs.append(r)
                 if r[0] == STATE_END:
                     before = self.state_recs[:-1]
