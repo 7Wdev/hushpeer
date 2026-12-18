@@ -292,6 +292,20 @@ mod tests {
         ] {
             assert!(ok(bad).is_err(), "{bad}");
         }
+        // a contact request and a peer's acknowledgement (op 1, 2) carry no type and no sender; an
+        // applied row names the sends that wait for the main commit
+        ok("INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (3, 1, zeroblob(32), 0, x'01')").unwrap();
+        ok("INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed, sends) VALUES (4, 2, zeroblob(32), 0, x'', 3)").unwrap();
+        ok("UPDATE identity_pending SET sends = 4 WHERE id = 3").unwrap();
+        for bad in [
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 3, zeroblob(32), 0, x'01')",
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 1, zeroblob(32), 16, x'01')",
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 0, zeroblob(32), 0, x'01')",
+            "INSERT INTO identity_pending (id, op, peer, ctype, from_device, payload_sealed) VALUES (5, 2, zeroblob(32), 0, zeroblob(16), x'01')",
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed, sends) VALUES (5, 1, zeroblob(32), 0, x'01', 8)",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
         for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "backup_state", "rotation_unsent", "identity_pending"] {
             let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");

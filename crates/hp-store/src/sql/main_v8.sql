@@ -81,15 +81,20 @@ INSERT INTO address_key_set_v8 (account_id, aks_version, effective_epoch, listen
 DROP TABLE address_key_set;
 ALTER TABLE address_key_set_v8 RENAME TO address_key_set;
 CREATE UNIQUE INDEX address_key_set_key ON address_key_set (account_id, aks_version, ifnull(from_device, x''));
--- The main commit and the identity ops (the PC agent's review, issue #1 point B1; orch's ruling,
+-- The main commit and the identity ops (the PC agent's review, issue #1 point B1; orch's rulings,
 -- in place): a received MANIFEST, PREKEY or ADDRESS_KEY_SET (a contact's, or an own other
--- device's) is written here by the main commit that stores its envelope as seen, and deleted in
--- the transaction that applies it. Rows left at a start are applied before anything else.
--- row_key = u64_be(id) ‖ peer ‖ u8(ctype) ‖ from_device (if set).
+-- device's), a contact request or a peer's acknowledgement is written here by the main commit
+-- that stores its envelope as seen. The transaction that applies it deletes the row, or, when
+-- the op sends something (orch's ruling 7812318125), sets `sends`; the next main commit, which
+-- writes those sends to the outbox, deletes it. At a start, rows with `sends` = 0 are applied
+-- and the others' sends are made again, before anything else.
+-- row_key = u64_be(id) ‖ u8(op) ‖ peer ‖ u8(ctype) ‖ from_device (if set).
 CREATE TABLE identity_pending (
   id INTEGER PRIMARY KEY CHECK (id >= 1),
-  peer BLOB NOT NULL CHECK (length(peer) = 32),
-  ctype INTEGER NOT NULL CHECK (ctype IN (16, 17, 18)),   -- MANIFEST 0x10, PREKEY 0x11, ADDRESS_KEY_SET 0x12
-  from_device BLOB CHECK (from_device IS NULL OR length(from_device) = 16),
+  op INTEGER NOT NULL DEFAULT 0 CHECK (op IN (0, 1, 2)),   -- 0 a control object, 1 a contact request, 2 a peer's acknowledgement
+  peer BLOB NOT NULL CHECK (length(peer) = 32),            -- op 1: zeros (the requester is a claim inside the request)
+  ctype INTEGER NOT NULL CHECK ((op = 0 AND ctype IN (16, 17, 18)) OR (op != 0 AND ctype = 0)),   -- MANIFEST 0x10, PREKEY 0x11, ADDRESS_KEY_SET 0x12
+  from_device BLOB CHECK (from_device IS NULL OR (op = 0 AND length(from_device) = 16)),
   payload_sealed BLOB NOT NULL,
+  sends INTEGER NOT NULL DEFAULT 0 CHECK (sends BETWEEN 0 AND 7),   -- applied; waiting for the main commit: 1 the own identity to peer, 2 peer's join queue, 4 the request's acknowledgement
   ver INTEGER NOT NULL DEFAULT 1);
