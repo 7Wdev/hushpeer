@@ -171,7 +171,65 @@ pub(crate) enum EngineInput {
     /// `None` when the build failed).
     FirstRequestBuilt([u8; 32], u64, Option<Vec<u8>>),
     Net(hp_net::node::NetEvent),
+    /// M5a §3.2, R1: a revoking manifest signed off the engine thread, for the command that asked.
+    RevocationSigned(CommandId, RevokeSigned),
 }
+
+/// M5a §3.2, R1: the AIK's signature of a revoking manifest, made off the engine thread
+/// (`sign_revocation`); the commit (`Live::commit_revocation`) checks it again.
+pub(crate) struct RevokeSigned {
+    device: [u8; 16],
+    /// The hash of the stored own manifest it was signed from (`account::revocation_base`).
+    base: [u8; 32],
+    result: Result<Vec<u8>, RevokeSignError>,
+}
+
+pub(crate) enum RevokeSignError {
+    /// The command's passphrase opened a root seed of another account.
+    Auth,
+    Identity(hp_identity::IdentityError),
+}
+
+/// M5a §3.2, R1: the randomness of an AIK signature made off the engine thread, drawn from the
+/// engine's own generator before the job starts (randomness is injected, HLD §15), and wiped on
+/// drop. A signature draws 48 B (`AikSigningKey::sign`); a draw past the buffer aborts, as `OsRng`
+/// does when the system generator fails: continuing without randomness is never acceptable.
+struct Drawn {
+    buf: zeroize::Zeroizing<[u8; Drawn::LEN]>,
+    at: usize,
+}
+
+impl Drawn {
+    const LEN: usize = 96;
+
+    fn from(rng: &mut dyn CryptoRng) -> Self {
+        let mut buf = zeroize::Zeroizing::new([0u8; Self::LEN]);
+        rng.fill_bytes(&mut buf[..]);
+        Self { buf, at: 0 }
+    }
+}
+
+impl rand_core::TryRng for Drawn {
+    type Error = core::convert::Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        let Some(src) = self.at.checked_add(dst.len()).and_then(|end| self.buf.get(self.at..end)) else { std::process::abort() };
+        dst.copy_from_slice(src);
+        self.at += dst.len();
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for Drawn {}
 
 /// M4 §6.3: a sent request due for a re-send (`Live::due_resends`).
 struct Resend {
@@ -294,6 +352,15 @@ struct Live {
     /// those rows clears its `manifest_publish_pending` mark, and until then it is not queued a
     /// second time.
     queued_manifest: Option<u64>,
+    /// M5a §3.2, R1: the own device whose revoking manifest is being signed off the engine thread
+    /// (one revocation at a time).
+    revoking: Option<[u8; 16]>,
+    /// M5a §3.2, R1: a revocation committed in this iteration: its new address key set is sent
+    /// only after the commit of the manifest's sends (`aks_held`), at the next tick
+    /// (`aks_after_revoke`), so the manifest leaves in an engine step of its own. Its
+    /// `rotation_unsent` mark sends it after a stop in between.
+    aks_held: bool,
+    aks_after_revoke: bool,
     /// M4 §6.3: inviters whose request is being rebuilt for a re-send.
     resending: BTreeSet<[u8; 32]>,
     /// M4 §6.3: first requests being built off the engine thread, by inviter (one at a time per
@@ -568,6 +635,53 @@ fn conv_of(peer: &[u8; 32]) -> [u8; 16] {
     sstore::conv_id(peer)
 }
 
+/// M5a §3.2, R1: a revocation's signature, to be made off the engine thread.
+struct RevokeJob {
+    id: CommandId,
+    device: [u8; 16],
+    base: [u8; 32],
+    /// The own manifest it is made from (public).
+    cur: hp_wire::Manifest,
+    own: [u8; 32],
+    now_s: u64,
+    rng: Drawn,
+}
+
+/// M5a §3.2, R1: the AIK from `root` (the account slot opened with the command's own passphrase
+/// on the engine thread) and its signature of the manifest that revokes `job.device`, made on a
+/// blocking thread: the SLH-DSA signature and key are most of a revocation's time (about 66 s of
+/// the engine's 67 s in a debug build, R1 on `main`). The root seed and the AIK are wiped on drop
+/// on that thread; only the signed manifest (public) comes back. Under the old-phone model the
+/// thread takes the modelled time too.
+fn sign_revocation(rt: &tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, sim: Option<SimCpu>, root: SecretBytes<32>, job: RevokeJob) {
+    let RevokeJob { id, device, base, cur, own, now_s, mut rng } = job;
+    rt.spawn_blocking(move || {
+        let t = std::time::Instant::now();
+        let keys = hp_identity::keys::AccountKeys::derive(&root);
+        drop(root);
+        let result = if keys.account_id != own {
+            Err(RevokeSignError::Auth)
+        } else {
+            hp_identity::manifest::revoke_device(&keys.aik, &cur, &device, now_s, &mut rng).map_err(RevokeSignError::Identity)
+        };
+        drop((keys, rng));
+        if let Some(c) = sim {
+            std::thread::sleep(t.elapsed().mul_f64((c.slowdown - 1.0).max(0.0)));
+        }
+        let _ = me.send(EngineInput::RevocationSigned(id, RevokeSigned { device, base, result }));
+    });
+}
+
+/// M5a §3.2: a revocation's error, answering its command.
+fn revoke_error(ev: &mpsc::UnboundedSender<Event>, id: CommandId, e: hp_identity::IdentityError) {
+    match e {
+        hp_identity::IdentityError::InvalidInput(_) => err(ev, Some(id), ErrorKind::NotFound, "not a device of this account"),
+        hp_identity::IdentityError::TooManyRevoked => err(ev, Some(id), ErrorKind::Invalid, "the manifest's revoked list is full"),
+        hp_identity::IdentityError::StaleVersion { .. } => err(ev, Some(id), ErrorKind::Busy, "the own manifest changed during the revocation: revoke again"),
+        e => err(ev, Some(id), ErrorKind::Storage, &format!("{e:?}")),
+    }
+}
+
 fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind, detail: &str) {
     let _ = ev.send(Event::Error { command: id, kind, detail: detail.to_string() });
 }
@@ -761,6 +875,9 @@ impl Engine {
             queued_spk: None,
             queued_aks: None,
             queued_manifest: None,
+            revoking: None,
+            aks_held: false,
+            aks_after_revoke: false,
             resending: BTreeSet::new(),
             pending_requests: BTreeMap::new(),
             request_jobs: Vec::new(),
@@ -1243,6 +1360,7 @@ impl Engine {
                     live.stamped(row, id, nonce, now, &mut *self.plat.rng);
                 }
             }
+            EngineInput::RevocationSigned(id, s) => self.revocation_signed(id, s, now),
             EngineInput::Preview(r) => match r {
                 Ok((url, title, description)) => {
                     let _ = self.ev.send(Event::PreviewReady { url, title, description });
@@ -1377,6 +1495,11 @@ impl Engine {
         // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
         let (mut rotated, mut new_epoch, mut flood_changed, mut contacts_dropped) = (false, false, false, false);
         if let Some(live) = self.live.as_mut() {
+            // M5a §3.2, R1: a revocation's new address key set, in the step after its manifest's
+            if live.aks_after_revoke && !live.aks_held {
+                live.aks_after_revoke = false;
+                rotated |= live.rotate_keys(now, &mut *self.plat.rng);
+            }
             // M4 §15.21: first messages still queued go as soon as they can
             live.flush_join_queues(now, &mut *self.plat.rng);
             if now >= live.rotation_checked_ms.saturating_add(ROTATION_CHECK_MS) {
@@ -1737,25 +1860,30 @@ impl Engine {
                 keys_changed = live.rotate_keys(now, rng);
                 let _ = self.ev.send(Event::Blocked { conv, blocked: true });
             }
-            // M5a §3.2, §3.5: the command's own passphrase unlocks the account slot for it alone
+            // M5a §3.2, §3.5: the command's own passphrase unlocks the account slot for it alone.
+            // R1: the AIK and its signature of the revoking manifest are made off the engine
+            // thread (`sign_revocation`), so the engine answers meanwhile; the commit and the
+            // manifest's sends follow in the step that takes the signature (`revocation_signed`)
             Command::RevokeDevice { device, auth } => {
                 if device.0 == live.account.device.device_id {
                     return err(&self.ev, Some(id), ErrorKind::NotYet, "revoking this device (leave) is not built yet");
                 }
+                if live.revoking.is_some() {
+                    return err(&self.ev, Some(id), ErrorKind::Busy, "a revocation is under way");
+                }
                 let mut a = auth.with_secret(hp_platform::FixedAuth::new);
-                let keys = match live.account.aik(&live.store, &mut *self.plat.vault, &mut a) {
+                let root = match live.account.root_seed(&live.store, &mut *self.plat.vault, &mut a) {
                     Ok(k) => k,
                     Err(_) => return err(&self.ev, Some(id), ErrorKind::NotAllowed, "user authentication failed"),
                 };
-                match live.revoke_device(&keys, &device.0, now, rng) {
-                    Ok(()) => {
-                        keys_changed = true;
-                        let _ = self.ev.send(Event::DeviceRevoked { device, root_exposed_if_unlocked: true });
-                    }
-                    Err(hp_identity::IdentityError::InvalidInput(_)) => return err(&self.ev, Some(id), ErrorKind::NotFound, "not a device of this account"),
-                    Err(hp_identity::IdentityError::TooManyRevoked) => return err(&self.ev, Some(id), ErrorKind::Invalid, "the manifest's revoked list is full"),
-                    Err(e) => return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}")),
-                }
+                let (cur, base) = match account::revocation_base(&live.store, &live.account, &device.0) {
+                    Ok(b) => b,
+                    Err(e) => return revoke_error(&self.ev, id, e),
+                };
+                live.revoking = Some(device.0);
+                let job = RevokeJob { id, device: device.0, base, cur, own: live.account.account_id, now_s: now / 1000, rng: Drawn::from(rng) };
+                sign_revocation(&self.rt, self.me.clone(), self.cfg.sim_cpu, root, job);
+                return;
             }
             Command::ShowPhrase => match live.account.phrase(&live.store, &mut *self.plat.vault, &mut *self.plat.auth) {
                 Ok(m) => {
@@ -2079,6 +2207,8 @@ impl Engine {
         });
         live.dirty = false;
         live.repair.committed();
+        // M5a §3.2, R1: a revocation's manifest has had its commit; its set may go now
+        live.aks_held = false;
         if let Err(e) = r {
             // the lists on a live link go with the session state they were sealed with
             live.repair.lists_released(false);
@@ -2183,6 +2313,33 @@ impl Engine {
             && (!live.out.is_empty() || live.dirty)
         {
             let _ = self.me.send(EngineInput::Tick);
+        }
+    }
+
+    /// M5a §3.2, R1: the revoking manifest signed off the engine thread: the revocation's one
+    /// transaction (it checks the manifest again, and that the own manifest did not change
+    /// meanwhile), then the manifest's sends, in this step; the new address key set's at the next
+    /// tick. Nothing was stored before this: a stop while the signature was made leaves no
+    /// revocation, and none was reported. A signature that comes back to an account closed or
+    /// opened again meanwhile is dropped, its command answered.
+    fn revocation_signed(&mut self, id: CommandId, s: RevokeSigned, now: u64) {
+        let Some(live) = self.live.as_mut().filter(|l| l.revoking == Some(s.device)) else {
+            return err(&self.ev, Some(id), ErrorKind::Busy, "the revocation was abandoned: revoke again");
+        };
+        live.revoking = None;
+        let manifest = match s.result {
+            Ok(m) => m,
+            Err(RevokeSignError::Auth) => return err(&self.ev, Some(id), ErrorKind::NotAllowed, "user authentication failed"),
+            Err(RevokeSignError::Identity(e)) => return revoke_error(&self.ev, id, e),
+        };
+        live.dirty = true;
+        match live.commit_revocation(&s.device, &s.base, &manifest, now, &mut *self.plat.rng) {
+            Ok(()) => {
+                let _ = self.ev.send(Event::DeviceRevoked { device: api::DeviceId(s.device), root_exposed_if_unlocked: true });
+                self.after_key_rotation();
+                let _ = self.me.send(EngineInput::Tick);
+            }
+            Err(e) => revoke_error(&self.ev, id, e),
         }
     }
 
@@ -3587,15 +3744,25 @@ impl Live {
         self.dirty = true;
     }
 
-    /// M5a §3.2: revokes own device `device` in one transaction (`account::revoke_device`), then
+    /// M5a §3.2 in one step, the signature made here (tests: the engine signs off its thread).
+    #[cfg(all(test, feature = "crash-points"))]
+    fn revoke_device(&mut self, keys: &hp_identity::keys::AccountKeys, device: &[u8; 16], now: u64, rng: &mut dyn CryptoRng) -> Result<(), hp_identity::IdentityError> {
+        let (cur, base) = account::revocation_base(&self.store, &self.account, device)?;
+        let m = hp_identity::manifest::revoke_device(&keys.aik, &cur, device, now / 1000, rng)?;
+        self.commit_revocation(device, &base, &m, now, rng)
+    }
+
+    /// M5a §3.2: revokes own device `device` in one transaction (`account::commit_revocation`,
+    /// with `manifest` signed off the engine thread from the own manifest of hash `base`), then
     /// the sends of step 6. Its sessions, its rows not yet committed and its bundles already built
     /// go, as for a contact's manifest that drops a device, so it gets nothing more. The new
-    /// manifest and address key set go by their marks (`publish_manifest`, then `rotate_keys`), so
-    /// a stop before this iteration's commit still sends them at the next start.
-    fn revoke_device(&mut self, keys: &hp_identity::keys::AccountKeys, device: &[u8; 16], now: u64, rng: &mut dyn CryptoRng) -> Result<(), hp_identity::IdentityError> {
+    /// manifest goes now, by its mark (`publish_manifest`), in an engine step of its own; the new
+    /// address key set by its mark at the next tick, after this step's commit (R1: the manifest
+    /// first). A stop before either commit still sends them at the next start.
+    fn commit_revocation(&mut self, device: &[u8; 16], base: &[u8; 32], manifest: &[u8], now: u64, rng: &mut dyn CryptoRng) -> Result<(), hp_identity::IdentityError> {
         let own = self.account.account_id;
         let queued = queued_bundles(&self.store, &own);
-        let r = account::revoke_device(&mut self.store, &self.account, keys, device, now, rng)?;
+        let r = account::commit_revocation(&mut self.store, &self.account, device, base, manifest, now, rng)?;
         self.dev.forget_device(&own, device);
         self.repair.forget(device);
         drop_queued(&mut self.out, &own, &[*device]);
@@ -3611,7 +3778,8 @@ impl Live {
         // §3.2: the backup is posted again
         self.backup_dirty = true;
         self.publish_manifest(now, rng);
-        self.rotate_keys(now, rng);
+        self.aks_held = true;
+        self.aks_after_revoke = true;
         if !r.mailbox_asks.is_empty() {
             // *Provisional, for orch:* the mailboxes' new keys go with 6d (as `rotate_keys`'s)
             trace(format_args!("revocation: {} mailbox asks wait for 6d", r.mailbox_asks.len()));
@@ -3677,6 +3845,10 @@ impl Live {
     /// and the router listens on the new tags at once (the previous set's tags stay as extra tags
     /// until `AKS_OLD_LISTEN` has passed, `old_own_tags`). True if a rotation ran.
     fn rotate_keys(&mut self, now: u64, rng: &mut dyn CryptoRng) -> bool {
+        // M5a §3.2, R1: not in the step whose commit writes a revocation's manifest sends
+        if self.aks_held {
+            return false;
+        }
         let k = run_rotation(&mut self.store, &self.account, now, rng);
         // a set made now, or one made before a stop and never sent (its mark is still set)
         if let Some((set, to)) = &k.unsent
@@ -6851,5 +7023,26 @@ mod revoke_step_tests {
         for d in dirs {
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    /// The randomness drawn for a revocation's signature off the engine thread covers it, with
+    /// room to spare (`Drawn` aborts past its buffer rather than sign without randomness).
+    #[test]
+    fn the_randomness_drawn_for_a_revocations_signature_covers_it() {
+        use hp_identity::keys::{AccountKeys, DeviceKeys};
+        let keys = AccountKeys::derive(&SecretBytes::from_array([7; 32]));
+        let mut rng = TestRng::seeded(1);
+        let entry = |s: u64| {
+            let d = DeviceKeys::generate(&mut TestRng::seeded(s), &[]);
+            hp_wire::DeviceEntry { device_id: d.device_id, dsk_pub: Box::new(*d.dsk.verifying_key().as_bytes()), dik_pub: Box::new(*d.dik.public_key().as_bytes()), added_at: 1 }
+        };
+        let (a, b) = (entry(1), entry(2));
+        let cur = hp_identity::manifest::build_manifest(&keys.aik, vec![a, b.clone()], vec![], 0, 1, &mut rng).unwrap();
+        let cur = hp_wire::Manifest::decode(&cur).unwrap();
+        let mut d = super::Drawn::from(&mut rng);
+        let m = hp_identity::manifest::revoke_device(&keys.aik, &cur, &b.device_id, 2, &mut d).unwrap();
+        assert!(hp_identity::manifest::verify_manifest(&m, None).is_ok());
+        eprintln!("[r1-node] a revocation's signature drew {} of {} bytes", d.at, super::Drawn::LEN);
+        assert!(d.at * 2 <= super::Drawn::LEN, "{} of {}", d.at, super::Drawn::LEN);
     }
 }
