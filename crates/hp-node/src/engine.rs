@@ -1498,7 +1498,7 @@ impl Engine {
             // M5a §3.2, R1: a revocation's new address key set, in the step after its manifest's
             if live.aks_after_revoke && !live.aks_held {
                 live.aks_after_revoke = false;
-                rotated |= live.rotate_keys(now, &mut *self.plat.rng);
+                rotated = live.rotate_keys(now, &mut *self.plat.rng);
             }
             // M4 §15.21: first messages still queued go as soon as they can
             live.flush_join_queues(now, &mut *self.plat.rng);
@@ -6974,6 +6974,42 @@ mod revoke_step_tests {
         assert_eq!(sets.len(), 1, "the new set reaches B in the next step");
         let set = hp_wire::AddressKeySet::decode(&sets[0].1).unwrap();
         assert_eq!(set.manifest_version, new.version, "the set names the revoking manifest");
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The set step's tick also runs a rotation that became due meanwhile (a `Block` in the
+    /// manifest step's batch, its rotation held) and the minute's rotation check: the rotation
+    /// that ran is followed by the contacts' view, the old set's tags and presence, though the
+    /// second call in the same tick has nothing to rotate.
+    #[test]
+    fn a_rotation_run_at_the_set_step_is_followed_up_when_the_rotation_check_is_due_in_the_same_tick() {
+        let mut w = world("rv-follow", 95);
+        let n_id = w.o.n.device.device_id;
+        let now = T0 + 60_000;
+        let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
+        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, 7);
+        eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
+        eng.commit_and_release();
+        assert!(run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { .. })), "revoked");
+        let live = eng.live.as_mut().unwrap();
+        assert!(live.aks_after_revoke, "the set waits for the next tick");
+        assert!(live.contacts.contains_key(&B), "B is a contact");
+        // a rotation pending and due (as a `Block`'s, held in the manifest step), and the
+        // minute's rotation check due in the same tick
+        live.store.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = ?1 WHERE id = 1", [now as i64]).unwrap();
+        live.rotation_checked_ms = 0;
+        // the contacts' view as it was before the rotation; the follow-up reloads it
+        live.contacts.remove(&B);
+        eng.tick(now);
+        eng.commit_and_release();
+        let live = eng.live.as_ref().unwrap();
+        assert!(!live.aks_after_revoke);
+        assert!(live.contacts.contains_key(&B), "the rotation that ran in this tick was followed up");
         let _ = kill(eng);
         drop(rt);
         drop(w);
