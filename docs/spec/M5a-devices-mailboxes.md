@@ -1042,13 +1042,16 @@ CREATE TABLE sync_tombstone_contact (account_id BLOB PRIMARY KEY CHECK (length(a
 CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contacts is not yet in the outbox
   id INTEGER PRIMARY KEY CHECK (id = 1),
   spk_id INTEGER, aks_version INTEGER, ver INTEGER NOT NULL DEFAULT 1);
--- the main commit and the identity ops (review point B1, orch's ruling; in place). row_key = u64_be(id) ‖ peer ‖ u8(ctype) ‖ from_device (if set)
+-- the main commit and the identity ops (review point B1, orch's rulings; in place). row_key = u64_be(id) ‖ u8(op) ‖ peer ‖ u8(ctype) ‖ from_device (if set)
 CREATE TABLE identity_pending (
   id INTEGER PRIMARY KEY CHECK (id >= 1),
-  peer BLOB NOT NULL CHECK (length(peer) = 32),
-  ctype INTEGER NOT NULL CHECK (ctype IN (16, 17, 18)),   -- MANIFEST, PREKEY, ADDRESS_KEY_SET
-  from_device BLOB CHECK (from_device IS NULL OR length(from_device) = 16),
-  payload_sealed BLOB NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+  op INTEGER NOT NULL DEFAULT 0 CHECK (op IN (0, 1, 2)),   -- 0 a control object, 1 a contact request, 2 a peer's acknowledgement
+  peer BLOB NOT NULL CHECK (length(peer) = 32),            -- op 1: zeros
+  ctype INTEGER NOT NULL CHECK ((op = 0 AND ctype IN (16, 17, 18)) OR (op != 0 AND ctype = 0)),   -- MANIFEST, PREKEY, ADDRESS_KEY_SET
+  from_device BLOB CHECK (from_device IS NULL OR (op = 0 AND length(from_device) = 16)),
+  payload_sealed BLOB NOT NULL,
+  sends INTEGER NOT NULL DEFAULT 0 CHECK (sends BETWEEN 0 AND 7),   -- 1 own identity, 2 join queue, 4 the request's acknowledgement
+  ver INTEGER NOT NULL DEFAULT 1);
 ```
 
 `rotation_unsent` (the upkeep, reviewer's point B4, added in place): `spk_tick` and `rotation_tick` set the new prekey's id or set's version in the rotation's own transaction, and the commit that writes the notices' `outbox` rows clears exactly that value. While a value is set, the upkeep sends the record or set again to every final contact, so a stop between the two commits loses nothing. A value that no longer names the newest prekey or the current own set (a newer rotation, a revocation or a restore came since) is never sent and is cleared.
@@ -1058,7 +1061,9 @@ CREATE TABLE identity_pending (
 - Each op deletes its row in the transaction that applies the object: for a manifest the one that stores it, or that makes a provisional contact final or deletes it (M1a §6.9); for a prekey record the one that stores it; for a set the one that ends the join (`joining` state 4), so a stop after the set is stored and before the join's end applies it again. An object that changes nothing (a duplicate, a record not newer, an own manifest from a device not in the own manifest) has its row deleted in a transaction of its own. A row that does not open is deleted.
 - At every start, before anything else (before the links, the ticks and the publish of §2.6), the rows left are applied in id order, by the same ops.
 - Applying an object twice changes nothing: the versions decide (a manifest not newer is a duplicate, M1a §5.3; a record not newer is not stored, §5.4; a set repeated from the same sending device is ignored, §4.3).
-- `SYNC` is not kept here: the digests repair a lost op (§4.4). Not covered: what an op sends after it applies (the inviter's own identity once a provisional contact is final) is committed by the next main commit, so a stop between the two still loses those sends.
+- `SYNC` is not kept here: the digests repair a lost op (§4.4).
+- Contact requests and peers' acknowledgements (orch's ruling 7812318125) wait here too: `op` 1 holds a received single-use request (its `peer` is zeros, the requester being a claim inside it), `op` 2 a peer's acknowledgement of this device's request (no payload); `ctype` is 0 and `from_device` NULL for both. A request is accepted in the transaction that stores its acceptance (`process_request_in`); one seen again is answered by its stored acknowledgement, and an acknowledgement of a join already past state 2 changes nothing.
+- The sends an op makes (orch's ruling 7812318125) go out after a stop, once in effect. An op that sends something does not delete its row: the transaction that applies it sets `sends` (1 the own identity to the peer, for a provisional contact made final or a join acknowledged; 2 the joiner's queued first messages, at the acknowledgement or the join's end; 4 the acknowledgement of an accepted request, with its session and route), and the next main commit, which writes the sends to the outbox, deletes the row; a queued first message leaves `join_queue` in that same commit. At a start, a row with `sends` set is not applied again: its sends are made again, each only while what called for it still holds (the contact final or the join past state 2; the request's acceptance stored), for the next main commit. A failed main commit leaves the marks, so the sends are made again at the next start. Crash points `BeforeJoinOp(n)` (before a waiting request or acknowledgement) and `AfterIdentityOp(n)` (after an op that left sends waiting).
 
 **Relay store, migration 2:** `ALTER TABLE item ADD COLUMN tag BLOB` (the tag an owner bucket's item was accepted for, to re-derive, and to answer `IH_held` for a recovery tag only, V10), bucket kind `5` = a recovery backup held for an owner, and `ALTER TABLE bucket ADD COLUMN ver INTEGER NOT NULL DEFAULT 1`.
 
