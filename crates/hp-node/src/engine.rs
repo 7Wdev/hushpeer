@@ -7025,6 +7025,133 @@ mod revoke_step_tests {
         }
     }
 
+    /// One revocation at a time: a second `RevokeDevice` while one is signed gets `Busy`. An own
+    /// manifest that changes while the signature is made makes the revocation fail cleanly (the
+    /// command answered, nothing stored, never the stale manifest committed), and a stop while
+    /// the signature is made leaves no revocation: the next start revokes anew.
+    #[test]
+    fn a_second_revoke_while_signing_is_busy_and_a_manifest_change_or_a_stop_meanwhile_leaves_no_revocation() {
+        use crate::api::ErrorKind;
+        let mut w = world("rv-busy", 95);
+        let own = w.o.e.account_id;
+        let n_id = w.o.n.device.device_id;
+        let now = T0 + 60_000;
+        let keys = w.o.e.aik(&w.o.store_e, &mut w.o.vault_e, &mut NoAuth).unwrap();
+        let (old, _) = account::load_manifest(&w.o.store_e, &own).unwrap().unwrap();
+        let newer = hp_identity::manifest::build_manifest(&keys.aik, old.devices.clone(), old.revoked.clone(), old.version, now / 1000, &mut w.o.rng).unwrap();
+        let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
+        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, 7);
+        let revoke = |eng: &mut Engine, id| {
+            eng.input(EngineInput::Command(id, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
+            eng.commit_and_release();
+        };
+        let errors = |evr: &mut Events| {
+            let mut v = Vec::new();
+            while let Ok(e) = evr.try_recv() {
+                assert!(!matches!(e, Event::DeviceRevoked { .. }), "{e:?}");
+                if let Event::Error { command, kind, .. } = e {
+                    v.push((command, kind));
+                }
+            }
+            v
+        };
+        revoke(&mut eng, 1);
+        revoke(&mut eng, 2);
+        assert_eq!(errors(&mut evr), vec![(Some(2), ErrorKind::Busy)], "the second revocation is refused while the first is signed");
+
+        // a newer own manifest (still listing N) is stored before the signature comes back
+        account::accept_manifest(&mut eng.live.as_mut().unwrap().store, &newer, Some(&own), now).unwrap();
+        let failed = run_until(&mut eng, &mut mer, &mut evr, 900, |e| {
+            assert!(!matches!(e, Event::DeviceRevoked { .. }), "{e:?}");
+            matches!(e, Event::Error { command: Some(1), kind: ErrorKind::Busy, .. })
+        });
+        assert!(failed, "the revocation signed from the older manifest fails, answering its command");
+        let stored = |eng: &Engine| account::load_manifest(&eng.live.as_ref().unwrap().store, &own).unwrap().unwrap();
+        let (m, bytes) = stored(&eng);
+        assert_eq!(bytes, newer, "the stale revocation is not committed");
+        assert!(m.devices.iter().any(|d| d.device_id == n_id));
+        assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "nothing is sent");
+        assert!(eng.live.as_ref().unwrap().revoking.is_none(), "the next revocation may start");
+
+        // a stop while the next one is signed: nothing is stored, and the next start revokes anew
+        revoke(&mut eng, 3);
+        assert!(errors(&mut evr).is_empty());
+        let vault = kill(eng);
+        drop(rt);
+        let now2 = now + 60_000;
+        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], vault, now2, 8);
+        let (m, _) = stored(&eng);
+        assert!(m.version == newer_version(&newer) && m.devices.iter().any(|d| d.device_id == n_id), "no revocation after the stop");
+        revoke(&mut eng, 4);
+        assert!(run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { device, .. } if device.0 == n_id)), "revoked at the next start");
+        assert!(!stored(&eng).0.devices.iter().any(|d| d.device_id == n_id));
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The crash point right after the commit of the revocation's manifest step
+    /// (`CrashAt::MainCommit`, before anything of that step is released): the next start sends
+    /// the committed manifest rows and, at its first tick, the new address key set, once; the
+    /// manifest is not published again and the revoked device gets nothing.
+    #[cfg(feature = "crash-points")]
+    #[test]
+    fn a_crash_right_after_the_revocation_manifests_commit_sends_the_set_at_the_next_start_once() {
+        let mut w = world("rv-crash", 96);
+        let own = w.o.e.account_id;
+        let n_id = w.o.n.device.device_id;
+        let now = T0 + 60_000;
+        let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
+        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, 9);
+        eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
+        eng.commit_and_release();
+        assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "nothing is sent before the signature");
+        // the crash point at the next main commit: the step that takes the signature
+        eng.cfg.crash = Some(super::CrashAt::MainCommit(eng.crash_n[0] + 1));
+        assert!(run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { .. })), "revoked");
+        // the step that took the signature: its commit ran, then the crash point
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !eng.crashed && Instant::now() < deadline {
+            let _ = run_until(&mut eng, &mut mer, &mut evr, 1, |_| false);
+        }
+        assert!(eng.crashed, "stopped right after the manifest step's commit");
+        let rows_a = outbox(&eng.live.as_ref().unwrap().store);
+        let vault = kill(eng);
+        drop(rt);
+        let (got, to_n) = at_b(&rows_a, &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert_eq!(to_n, 0, "N gets nothing");
+        assert_eq!(got.iter().filter(|(c, _)| *c == ctype::MANIFEST).count(), 1, "the manifest's rows are committed");
+        assert!(!got.iter().any(|(c, _)| *c == ctype::ADDRESS_KEY_SET), "the set is not");
+
+        // the next start: the first tick sends the set, not the manifest again; then nothing more
+        let now2 = now + 60_000;
+        let (mut eng, rt, _mer, _evr) = start(&dirs[0], vault, now2, 10);
+        eng.tick(now2);
+        eng.commit_and_release();
+        let rows_b = outbox(&eng.live.as_ref().unwrap().store);
+        let (got, to_n) = at_b(&rows_b[rows_a.len()..], &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now2);
+        assert_eq!(to_n, 0);
+        assert!(!got.iter().any(|(c, _)| *c == ctype::MANIFEST), "the manifest is not sent again");
+        assert_eq!(got.iter().filter(|(c, _)| *c == ctype::ADDRESS_KEY_SET).count(), 1, "the set goes at the first tick");
+        let now3 = now2 + 60_000;
+        eng.tick(now3);
+        eng.commit_and_release();
+        assert_eq!(outbox(&eng.live.as_ref().unwrap().store).len(), rows_b.len(), "once");
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    fn newer_version(m: &[u8]) -> u64 {
+        hp_wire::Manifest::decode(m).unwrap().version
+    }
+
     /// The randomness drawn for a revocation's signature off the engine thread covers it, with
     /// room to spare (`Drawn` aborts past its buffer rather than sign without randomness).
     #[test]
