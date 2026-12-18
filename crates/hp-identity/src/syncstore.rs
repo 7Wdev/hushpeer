@@ -331,11 +331,11 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody) -> Result
     })
 }
 
-/// A `Block` or `Unblock` from `session` whose pair is in `sync_gone` (§4.3; Q-S17, Q-S18), as
-/// [`crate::syncsm`]: `None` if it is not; otherwise the op is dropped, whatever its id, and
-/// what to send back comes (`Some(None)`: nothing). `sync_gone` stays as it is. Only a `Block`
-/// whose `Unblock` is gone gets that `Unblock` back, under its stored id, once per round; a lone
-/// `Unblock` left no kind 5 row (Q-S20), so its `Block` is dropped by the kind 6 row alone.
+/// A `Block` or `Unblock` from `session` whose pair is in `sync_gone` (§4.3; Q-S17, Q-S18,
+/// Q-S20), as [`crate::syncsm`]: `None` if it is not; otherwise the op is dropped, whatever its
+/// id, and what to send back comes (`Some(None)`: nothing). Only a `Block` whose `Unblock` is
+/// gone gets that `Unblock` back, under its stored id, once per round, and is kept as a gone
+/// kind 5 row if there is none (a lone `Unblock` left none); an `Unblock` changes nothing.
 fn block_gone(tx: &Transaction<'_>, hk: &SyncHashKey, mem: &mut RepairMemory, session: Dev, op: &SyncOp, account: &[u8; ACCOUNT_ID_LEN], key: &[u8]) -> Result<Option<Option<SyncOp>>> {
     let Some((_, named)) = split_block_key(key) else { return Ok(None) };
     let gone = |kind: u8| -> Result<Option<OpId>> {
@@ -351,8 +351,15 @@ fn block_gone(tx: &Transaction<'_>, hk: &SyncHashKey, mem: &mut RepairMemory, se
     };
     let is_block = matches!(op.body, SyncBody::Block { .. });
     let g6 = gone(sync_kind::UNBLOCK)?;
-    if g6.is_none() && gone(if is_block { sync_kind::BLOCK } else { sync_kind::UNBLOCK })?.is_none() {
+    let g5 = if is_block { gone(sync_kind::BLOCK)? } else { None };
+    if g6.is_none() && g5.is_none() {
         return Ok(None);
+    }
+    if is_block && g6.is_some() && g5.is_none() {
+        // Q-S20 as changed (orch, 2026-12-17): kept as a gone kind 5 row, so the kind 5 digests
+        // agree with a device that held the pair
+        let h5 = hk.key_hash(sync_kind::BLOCK, key);
+        tx.execute("INSERT OR IGNORE INTO sync_gone (kind, key_hash, counter, device_id) VALUES (5, ?1, ?2, ?3)", params![&h5[..], op.id.counter as i64, &op.id.device_id[..]])?;
     }
     match g6 {
         Some(gid) if is_block && mem.send_back_once(session, sync_kind::UNBLOCK, key) => {

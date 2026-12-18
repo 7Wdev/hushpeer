@@ -12,7 +12,7 @@
 //! naming it. An `Unblock` row (with its `Block`, if that came) shrinks to `sync_gone` after
 //! `SYNC_TOMBSTONE` once every own other device has shown, by an equal kind 6 digest, that it
 //! holds it (the marks); a `Block` or `Unblock` that arrives for a gone pair is dropped, and for
-//! a `Block` the `Unblock` is sent back (Q-S18). An op's body is not modelled beyond what the rules read: an opaque value,
+//! a `Block` the `Unblock` is sent back (Q-S18) and the `Block` kept as gone (Q-S20). An op's body is not modelled beyond what the rules read: an opaque value,
 //! the id an `Unblock` names, or an own address key set's version pair and 318 B public encoding.
 //! Driving it (links, time, the triggers) is the caller's; every call returns what to send, as
 //! `(peer, item)`, in order.
@@ -339,11 +339,10 @@ impl SyncDevice {
         self.lww.insert(key, Row { id: op.id, val: op.val.clone(), until: None });
     }
 
-    /// A `Block` or `Unblock` from `session` whose pair is in `sync_gone` (§4.3; Q-S17, Q-S18):
-    /// `None` if it is not. Otherwise the op is dropped, whatever its id, and `sync_gone` stays as
-    /// it is; for a `Block` whose `Unblock` is gone, that `Unblock` is sent back under its stored id
-    /// once per round. A lone `Unblock` left no kind 5 row (Q-S20), so its `Block` is dropped by
-    /// the kind 6 row alone.
+    /// A `Block` or `Unblock` from `session` whose pair is in `sync_gone` (§4.3; Q-S17, Q-S18,
+    /// Q-S20): `None` if it is not. Otherwise the op is dropped, whatever its id. For a `Block`
+    /// whose `Unblock` is gone, that `Unblock` is sent back under its stored id once per round, and
+    /// the `Block` is kept as a gone kind 5 row if there is none (a lone `Unblock` left none).
     fn block_gone(&mut self, session: Dev, op: &Op, now: u64) -> Option<Vec<(Dev, Item)>> {
         let named = split_block_key(&op.key)?.1;
         let gone = |k: u8| {
@@ -351,10 +350,17 @@ impl SyncDevice {
             self.gone.iter().filter(|(gk, gh, _)| *gk == k && *gh == h).map(|g| g.2).min()
         };
         let g6 = gone(sync_kind::UNBLOCK);
-        if g6.is_none() && gone(op.kind).is_none() {
+        let g5 = gone(sync_kind::BLOCK);
+        if g6.is_none() && (if op.kind == sync_kind::BLOCK { g5 } else { None }).is_none() {
             return None;
         }
         self.ev(now, format!("op kind {} dropped: its pair is in sync_gone", op.kind));
+        if op.kind == sync_kind::BLOCK && g6.is_some() && g5.is_none() {
+            // Q-S20 as changed (orch, 2026-12-17): kept as a gone kind 5 row, so the kind 5
+            // digests agree with a device that held the pair
+            self.gone.insert((sync_kind::BLOCK, self.hk.key_hash(sync_kind::BLOCK, &op.key), op.id));
+            self.ev(now, "Block for a gone Unblock stored as a gone kind 5 row");
+        }
         let mut out = Vec::new();
         if let Some(gid) = g6.filter(|_| op.kind == sync_kind::BLOCK) {
             if self.mem.send_back_once(session, sync_kind::UNBLOCK, &op.key) {

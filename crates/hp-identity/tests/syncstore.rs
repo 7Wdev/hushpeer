@@ -393,9 +393,9 @@ fn an_unblock_shrinks_once_every_own_device_holds_it() {
 }
 
 /// Q-S17, Q-S18 and Q-S20 as the reference has them: an op of kind 5 or 6 whose pair is in
-/// `sync_gone` is dropped whatever its id, and `sync_gone` stays as it is; only a `Block` gets its
-/// `Unblock` back. After a lone `Unblock` shrank alone, its `Block` is dropped by the kind 6 row,
-/// and no kind 5 gone row is made.
+/// `sync_gone` is dropped whatever its id; only a `Block` gets its `Unblock` back. After a lone
+/// `Unblock` shrank alone, its `Block` is dropped as a live row and kept as a gone kind 5 row
+/// (Q-S20 as changed); an `Unblock` leaves `sync_gone` as it is.
 #[test]
 fn an_op_of_a_gone_pair_is_dropped_and_only_a_block_gets_its_unblock_back() {
     let mut p = linked("ss-gone-pair", 991);
@@ -428,14 +428,21 @@ fn an_op_of_a_gone_pair_is_dropped_and_only_a_block_gets_its_unblock_back() {
         assert!(a.send.is_empty(), "counter {c}");
         assert_eq!(gone(&p.e.store), vec![(6, 5)], "counter {c}");
     }
-    // its Block: dropped by the kind 6 row, the Unblock goes back, no kind 5 gone row
+    // its Block: dropped as a live row, the Unblock goes back, and it is kept as a gone kind 5
+    // row (Q-S20 as changed, orch 2026-12-17), so kind 5 agrees with a device that held the pair
     let b = SyncOp { id: blk, body: block(X) };
     let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, nd, &b.encode().unwrap(), None, now).unwrap();
     assert_eq!(a.send.len(), 1);
     assert!(matches!(a.send[0].body, SyncBody::Unblock { undoes, account_id } if undoes == blk && account_id == X) && a.send[0].id == unb.id);
     assert!(!blocked(&p.e.store, &X));
-    assert_eq!(gone(&p.e.store), vec![(6, 5)], "no kind 5 gone row (Q-S20)");
-    assert_eq!(syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap(), before);
+    assert_eq!(gone(&p.e.store), vec![(5, 3), (6, 5)], "a gone kind 5 row (Q-S20 as changed)");
+    let after = syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap();
+    assert_eq!(after.get(6), before.get(6));
+    assert_ne!(after.get(5), before.get(5));
+    // a second copy adds nothing
+    syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, nd, &b.encode().unwrap(), None, now + 1).unwrap();
+    assert_eq!(gone(&p.e.store), vec![(5, 3), (6, 5)]);
+    assert_eq!(syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap(), after);
 }
 
 /// An account made before the sync hash key was kept can still block (orch's ruling, rule 6).
