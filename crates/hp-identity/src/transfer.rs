@@ -10,7 +10,7 @@ use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::params;
 use hp_store::{seal_value, Store};
 use hp_wire::devrecord::{ContactRow, InviteRow, MailboxDuty, MailboxOwn, OwnAks, Provisional, Setting, StateItem, SyncLww, UserText};
-use hp_wire::sync::{split_block_key, sync_kind, OpId};
+use hp_wire::sync::{sync_kind, OpId};
 use hp_wire::{InviteKind, Manifest, OwnAddressKeySet, PrekeyRecord, SecretKey32};
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
@@ -233,8 +233,9 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
     if let Some(c) = rows(store, "SELECT counter FROM sync_clock WHERE id = 1", |r| r.get::<_, i64>(0))?.pop() {
         out.push(StateItem::SyncClock(c as u64));
     }
-    for (kind, key, counter, dev, until, undoes) in rows(store, "SELECT kind, key, counter, device_id, tombstone_until_ms, undoes FROM sync_lww ORDER BY kind, key", |r| {
-        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<Vec<u8>>>(5)?))
+    type LwwRow = (u8, Vec<u8>, i64, Vec<u8>, Option<i64>, Option<Vec<u8>>, Option<i64>, Option<u8>);
+    for (kind, key, counter, dev, until, undoes, blocked_ms, source) in rows(store, "SELECT kind, key, counter, device_id, tombstone_until_ms, undoes, blocked_ms, source FROM sync_lww ORDER BY kind, key", |r| {
+        Ok::<LwwRow, _>((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
     })? {
         let undoes = match undoes {
             Some(u) => {
@@ -243,7 +244,10 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
             }
             None => None,
         };
-        out.push(StateItem::SyncLww(SyncLww { kind, key, counter: counter as u64, device_id: arr(&dev, "device_id")?, tombstone_until_ms: opt_u64(until), undoes }));
+        // a Block row's own blocked_ms and source go with it (§7.3 row 18), zero for other kinds
+        let blocked_ms = u64::try_from(blocked_ms.unwrap_or(0)).map_err(|_| IdentityError::Corrupt("sync_lww.blocked_ms"))?;
+        let source = source.unwrap_or(0);
+        out.push(StateItem::SyncLww(SyncLww { kind, key, counter: counter as u64, device_id: arr(&dev, "device_id")?, tombstone_until_ms: opt_u64(until), undoes, blocked_ms, source }));
     }
     for (id, until) in rows(store, "SELECT account_id, until_ms FROM sync_tombstone_contact ORDER BY account_id", |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))? {
         out.push(StateItem::SyncTombstone { account_id: arr(&id, "account_id")?, until_ms: until as u64 });
@@ -388,13 +392,6 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
         }
     }
 
-    let blocks: HashMap<[u8; 32], (u64, u8)> = items
-        .iter()
-        .filter_map(|i| match i {
-            StateItem::Block { account_id, blocked_ms, source } => Some((*account_id, (*blocked_ms, *source))),
-            _ => None,
-        })
-        .collect();
     // the own other devices but E, each marked for the Unblock rows that come (M5a §4.3, Q-S19):
     // at the commit point this device holds exactly E's kind 6 rows (orch, 2026-12-17)
     let others: Vec<[u8; hp_wire::consts::DEVICE_ID_LEN]> = crate::account::load_manifest(store, &me)?
@@ -598,15 +595,12 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
             }
             StateItem::SyncClock(c) => sql.push(("INSERT INTO sync_clock (id, counter) VALUES (1, ?1)".to_string(), vec![i(*c as i64)])),
             StateItem::SyncLww(l) => {
-                // a Block row's blocked_ms and source are not in the record (§7.3 row 18): it takes
-                // those of its account's blocklist row, which shows the newest standing Block's,
-                // or 0 and 1 for a Block undone already (M5a §4.3)
-                let (ms, source) = match split_block_key(&l.key).filter(|_| l.kind == sync_kind::BLOCK) {
-                    Some((acc, _)) => {
-                        let (ms, source) = blocks.get(&acc).copied().unwrap_or((0, 1));
-                        (i(ms as i64), i(i64::from(source)))
-                    }
-                    None => (V::Null, V::Null),
+                // a Block row's own blocked_ms and source come with its record (§7.3 row 18;
+                // orch, 2026-12-17): never taken from elsewhere
+                let (ms, source) = if l.kind == sync_kind::BLOCK {
+                    (i(i64::try_from(l.blocked_ms).map_err(|_| IdentityError::InvalidInput("sync_lww blocked_ms"))?), i(i64::from(l.source)))
+                } else {
+                    (V::Null, V::Null)
                 };
                 sql.push((
                     "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms, undoes, blocked_ms, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)".to_string(),

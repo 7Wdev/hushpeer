@@ -555,17 +555,28 @@ fn link_time_marks_follow_the_commit_point() {
     assert_eq!(marks(&p.n_store, &k(8)), sorted(vec![d, ed]));
 }
 
-/// A `Block` row's `blocked_ms` and `source` are not in its record (§7.3 row 18): N takes those of
-/// the account's blocklist row, which shows the newest standing `Block`'s.
+/// A `Block` row's own `blocked_ms` and `source` go in its record (§7.3 row 18; orch,
+/// 2026-12-17), so N never invents them: with b1 (ms 100, source 2) and b2 (ms 200, source 3)
+/// both standing, N holds 100 on b1 and 200 on b2 (the reviewer's case: N took the blocklist's 200
+/// for both), and an undone Block keeps its own values too.
 #[test]
-fn the_link_transfer_gives_a_block_its_blocklist_values() {
-    let b = OpId { counter: 2, device_id: [0x77; 16] };
+fn the_link_transfer_carries_each_blocks_own_values() {
+    let dv = [0x77u8; 16];
+    let (b1, b2, b3) = (OpId { counter: 2, device_id: dv }, OpId { counter: 3, device_id: dv }, OpId { counter: 4, device_id: dv });
     let p = linked_with("ss-transfer-block", 955, |st| {
-        st.conn()
-            .execute("INSERT INTO sync_lww (kind, key, counter, device_id, blocked_ms, source) VALUES (5, ?1, 2, ?2, ?3, 3)", params![&block_key(&X, &b)[..], &[0x77u8; 16][..], (T0 + 7) as i64])
-            .unwrap();
-        st.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 3)", params![&X[..], (T0 + 7) as i64]).unwrap();
+        for (b, ms, source) in [(b1, 100i64, 2u8), (b2, 200, 3), (b3, 50, 1)] {
+            st.conn()
+                .execute("INSERT INTO sync_lww (kind, key, counter, device_id, blocked_ms, source) VALUES (5, ?1, ?2, ?3, ?4, ?5)", params![&block_key(&X, &b)[..], b.counter as i64, &dv[..], ms, source])
+                .unwrap();
+        }
+        // b3 is undone
+        let named = [&b3.counter.to_be_bytes()[..], &dv[..]].concat();
+        st.conn().execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 5, ?2, ?3)", params![&block_key(&X, &b3)[..], &dv[..], &named]).unwrap();
+        st.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 200, 3)", params![&X[..]]).unwrap();
     });
     assert!(blocked(&p.n_store, &X));
-    assert!(matches!(syncstore::rebuild(p.n_store.conn(), sync_kind::BLOCK, &block_key(&X, &b)).unwrap().unwrap().body, SyncBody::Block { blocked_ms, source: 3, account_id } if blocked_ms == T0 + 7 && account_id == X));
+    let body = |b: &OpId| syncstore::rebuild(p.n_store.conn(), sync_kind::BLOCK, &block_key(&X, b)).unwrap().unwrap().body;
+    assert!(matches!(body(&b1), SyncBody::Block { blocked_ms: 100, source: 2, account_id } if account_id == X));
+    assert!(matches!(body(&b2), SyncBody::Block { blocked_ms: 200, source: 3, account_id } if account_id == X));
+    assert!(matches!(body(&b3), SyncBody::Block { blocked_ms: 50, source: 1, account_id } if account_id == X));
 }

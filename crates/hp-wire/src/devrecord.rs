@@ -317,6 +317,11 @@ pub struct SyncLww {
     /// `counter (8, BE) ‖ device_id (16)`. It is present exactly for kind 6 (`Unblock`) and all
     /// zero for every other kind; anything else is refused.
     pub undoes: Option<OpId>,
+    /// A `Block` row's own `blocked_ms` and `source` (§4.3; orch, 2026-12-17), so a new device
+    /// never invents them. On the wire, `blocked_ms (8) ‖ source (1)` after `undoes`: for kind 5
+    /// `source` is 1 to 3; for every other kind both are zero, and anything else is refused.
+    pub blocked_ms: u64,
+    pub source: u8,
 }
 
 /// `SyncLww.undoes` is a valid op id for kind 6 and absent for every other kind.
@@ -325,6 +330,12 @@ fn undoes_fits(kind: u8, undoes: Option<&OpId>) -> bool {
         Some(u) => kind == sync_kind::UNBLOCK && u.counter != 0 && u.counter < SYNC_COUNTER_MAX && u.device_id != [0; DEVICE_ID_LEN],
         None => kind != sync_kind::UNBLOCK,
     }
+}
+
+/// `SyncLww.blocked_ms` and `source` are a `Block`'s (source 1 to 3) for kind 5 and zero for every
+/// other kind.
+fn block_body_fits(kind: u8, blocked_ms: u64, source: u8) -> bool {
+    if kind == sync_kind::BLOCK { (1..=3).contains(&source) } else { blocked_ms == 0 && source == 0 }
 }
 
 /// The key of a kind 5 or 6 row is a [`crate::sync::block_key`] (§4.4; orch, 7808384432): for
@@ -564,7 +575,8 @@ pub enum StateItem {
     MailboxDuty(MailboxDuty),
     /// `counter (8)`, below `SYNC_COUNTER_MAX`.
     SyncClock(u64),
-    /// `kind (1) ‖ key_len (1) ‖ key ‖ counter (8) ‖ device_id (16) ‖ tombstone_until_ms (8)`.
+    /// `kind (1) ‖ key_len (1) ‖ key ‖ counter (8) ‖ device_id (16) ‖ tombstone_until_ms (8) ‖
+    /// undoes (24) ‖ blocked_ms (8) ‖ source (1)`.
     SyncLww(SyncLww),
     /// `account_id (32) ‖ until_ms (8)`: a removed contact's tombstone.
     SyncTombstone { account_id: [u8; ACCOUNT_ID_LEN], until_ms: u64 },
@@ -655,7 +667,7 @@ impl StateItem {
             Self::MailboxExclude(_) => ACCOUNT_ID_LEN,
             Self::MailboxDuty(_) => MAILBOX_ROW_LEN,
             Self::SyncClock(_) => 8,
-            Self::SyncLww(l) => 2 + l.key.len() + 8 + DEVICE_ID_LEN + 8 + 8 + DEVICE_ID_LEN,
+            Self::SyncLww(l) => 2 + l.key.len() + 8 + DEVICE_ID_LEN + 8 + 8 + DEVICE_ID_LEN + 8 + 1,
             Self::SyncTombstone { .. } => ACCOUNT_ID_LEN + 8,
             Self::DeviceLabel { .. } => DEVICE_ID_LEN + 1 + DEVICE_LABEL_MAX + 8,
             Self::End { .. } => 4 + 32,
@@ -713,7 +725,7 @@ impl StateItem {
                 v.extend_from_slice(&c.to_be_bytes());
             }
             Self::SyncLww(l) => {
-                if !(1..=sync_kind::CONTACT_PRESENCE).contains(&l.kind) || l.key.is_empty() || l.key.len() > SYNC_LWW_KEY_MAX || l.counter >= SYNC_COUNTER_MAX || !undoes_fits(l.kind, l.undoes.as_ref()) || !block_key_fits(l) {
+                if !(1..=sync_kind::CONTACT_PRESENCE).contains(&l.kind) || l.key.is_empty() || l.key.len() > SYNC_LWW_KEY_MAX || l.counter >= SYNC_COUNTER_MAX || !undoes_fits(l.kind, l.undoes.as_ref()) || !block_key_fits(l) || !block_body_fits(l.kind, l.blocked_ms, l.source) {
                     return Err(bad(1));
                 }
                 v.push(l.kind);
@@ -725,6 +737,8 @@ impl StateItem {
                 let u = l.undoes.unwrap_or(OpId { counter: 0, device_id: [0; DEVICE_ID_LEN] });
                 v.extend_from_slice(&u.counter.to_be_bytes());
                 v.extend_from_slice(&u.device_id);
+                v.extend_from_slice(&l.blocked_ms.to_be_bytes());
+                v.push(l.source);
             }
             Self::SyncTombstone { account_id, until_ms } => {
                 v.extend_from_slice(account_id);
@@ -812,7 +826,13 @@ impl StateItem {
                 if !undoes_fits(kind, undoes.as_ref()) {
                     return Err(bad(u_at));
                 }
-                let l = SyncLww { kind, key, counter, device_id, tombstone_until_ms, undoes };
+                let b_at = r.offset();
+                let blocked_ms = r.u64()?;
+                let source = r.u8()?;
+                if !block_body_fits(kind, blocked_ms, source) {
+                    return Err(bad(b_at));
+                }
+                let l = SyncLww { kind, key, counter, device_id, tombstone_until_ms, undoes, blocked_ms, source };
                 if !block_key_fits(&l) {
                     return Err(bad(at));
                 }
