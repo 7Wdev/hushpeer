@@ -337,8 +337,10 @@ fn ds_link_at_the_revoker_ends_closed_without_its_seed_in_both_orders() {
         receive(&mut t.e.store, &oe, &t.hk, dd, first, T0 + 100);
         receive(&mut t.e.store, &oe, &t.hk, dd, second, T0 + 110);
         for tag in [sc.ld.1, sc.ld1.1] {
-            let v = link_view(&t.e.store, &tag);
-            assert!(v.is_none_or(|v| v == (4, false, false, 0)), "closed or never stored, no seed: {v:?} (created first: {created_first})");
+            // created first: stored, then closed; revoked first: the removal guards the tag, so
+            // the link is never stored
+            let want = created_first.then_some((4, false, false, 0));
+            assert_eq!(link_view(&t.e.store, &tag), want, "closed or never stored, no seed (created first: {created_first})");
             assert!(!open_tags(&t.e.store).contains(&tag));
         }
         // E learns S's link only as revoked; the digests agree
@@ -391,4 +393,43 @@ fn an_invite_op_whose_maker_is_revoked_is_stored_revoked_without_its_seeds() {
     receive(&mut t.d.store, &on_d, &t.hk, ed, &[changed], T0 + 60);
     assert_eq!(link_view(&t.d.store, &ls), Some((4, false, false, 0)));
     assert!(!open_tags(&t.d.store).contains(&ls));
+}
+
+/// Ruling B in the other order at the revoker: S's link (with an access word and a prekey)
+/// reached E before E revoked S. The revocation closes it with no seed, access key or prekey
+/// seed and its `InviteRevoked` waits for D, not S; S's ops sent again after it (over D's
+/// session, after a stop) open nothing and store no seed.
+#[test]
+fn a_revoked_makers_link_held_before_the_revocation_is_closed_and_stays_closed() {
+    let mut t = trio("rl-p", 2600);
+    let (ed, dd, sd) = (t.e.account.device.device_id, t.d.dev(), t.s.dev());
+    let opts = InviteOptions { label: Some("s"), access_word: Some("otter"), expiry_min: 0 };
+    let (s_iid, _) = account::create_invite(&mut t.s.store, &t.s.account, InviteKind::Reusable, opts, T0 + 10, &mut rng()).unwrap();
+    let ls = tag_of(&t.s.store, s_iid);
+    let s_ops = waiting_ops(&t.s.store, &ed);
+    assert_eq!(s_ops.iter().map(|o| o.body.kind()).collect::<Vec<_>>(), vec![sync_kind::INVITE_CREATED, sync_kind::INVITE_PREKEY]);
+    // the op first: E holds S's link open, with its seeds
+    let oe = own_e(&t);
+    let eff = receive(&mut t.e.store, &oe, &t.hk, sd, &s_ops, T0 + 20);
+    assert!(eff.contains(&Effect::InviteChanged(ls)), "{eff:?}");
+    let v = link_view(&t.e.store, &ls).unwrap();
+    assert_eq!((v.0, v.1, v.2), (1, true, true), "open at E with its seed and access key");
+    assert!(v.3 > 0, "and its prekey seed");
+    t.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    // then the manifest: E revokes S
+    let (_, r) = revoke_s(&mut t, T0 + 30);
+    assert_eq!(r.replaced_links.iter().map(|l| l.invite_id).collect::<Vec<_>>(), vec![id_of(&t.e.store, &ls)], "reported to be replaced");
+    assert_eq!(link_view(&t.e.store, &ls), Some((4, false, false, 0)), "closed, its seeds gone");
+    assert!(!open_tags(&t.e.store).contains(&ls));
+    assert!(waiting_keys(&t.e.store, &dd).contains(&revoked_key(&ls)), "its InviteRevoked waits for D");
+    assert!(waiting_keys(&t.e.store, &sd).is_empty(), "nothing waits for S");
+    // a stop, then S's ops again, re-sent by D: nothing opens, no seed is stored
+    t.e.store = Store::open(&t.e.dir, &mut t.e.vault, &mut NoAuth).unwrap();
+    t.e.account = Account::load(&t.e.store).unwrap();
+    let oe = own_e(&t);
+    assert!(oe.revoked.contains(&sd));
+    let eff = receive(&mut t.e.store, &oe, &t.hk, dd, &s_ops, T0 + 40);
+    assert!(!eff.contains(&Effect::InviteChanged(ls)), "{eff:?}");
+    assert_eq!(link_view(&t.e.store, &ls), Some((4, false, false, 0)));
+    assert!(!open_tags(&t.e.store).contains(&ls));
 }
