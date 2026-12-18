@@ -241,6 +241,15 @@ A device label is a short user-given name ("work laptop"), normalised by M1a §9
 
 `hp-node` re-posts the backup (§6) after a revocation.
 
+**Engine order (R1; ruling of orch and the Stand-in on the project issue, 2026-12-17).** The AIK's SLH-DSA signature is most of a revocation's time (about 4 s of a debug build's engine time unloaded, over 60 s under load), and while the engine was busy with it contacts kept their sessions with the revoked device. `hp-node` therefore runs the steps above in this order, none left out:
+
+1. *Command step* (engine thread): unlock the account slot with the command's own `auth` (step 1, the root seed only), take the current own manifest and the hash of its stored bytes (`account::revocation_base`; this device itself and a device not listed are refused here), draw the signature's randomness from the engine's injected generator, and hand the root seed, the manifest and that randomness to a blocking thread. The engine answers other commands meanwhile. Nothing is stored and nothing is sent in this step.
+2. *Off the engine thread:* derive the AIK, sign the revoking manifest (step 2), wipe the root seed, the AIK and the randomness; only the signed manifest (public) comes back (`EngineInput::RevocationSigned`).
+3. *Manifest step* (the engine step that takes it): steps 3 to 5 in one transaction (`account::commit_revocation`), which first checks that the stored own manifest still hashes to the base and that the signed one verifies as this account's and is exactly the revocation of that device; then the revoked device's sessions, queued rows and built bundles go, and the manifest (with the prekey records, by its `manifest_publish_pending` mark) is queued to every contact and own device. Only the manifest's sends are released by this step's commit; `Event::DeviceRevoked` answers the command. The revoked device can read nothing sent after this commit.
+4. *Set step* (the next tick): the new address key set goes to the contacts by its `rotation_unsent` mark, naming the revoking manifest; the router listens on the new tags.
+
+One revocation at a time: a second `RevokeDevice` while one is being signed gets `Error { Busy }`. If the own manifest changed while the signature was made (an own device's newer manifest arrived), the commit refuses it (`StaleVersion`, nothing changed) and the command gets `Error { Busy }` ("revoke again"); a stale manifest is never committed. A stop during step 2 leaves no revocation (nothing was stored; the user revokes again). A stop between steps 3 and 4 sends the set at the first tick of the next start, once, and not the manifest again (`hp-node` tests `revoke_step_tests`, crash point `MainCommit` right after step 3's commit).
+
 ### 3.3 What a revoked device can still do
 
 Stated plainly, because the root of the account is shared by every device (HLD §5.1, §5.4):
