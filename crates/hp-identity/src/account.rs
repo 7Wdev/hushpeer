@@ -859,6 +859,14 @@ fn create_provisional(tx: &Transaction<'_>, seal: &ColumnSealer, rng: &mut dyn C
 
 /// Inviter side of M1a §6.5–§6.8 and §7.
 pub fn process_request(store: &mut Store, account: &Account, request: &[u8], opener: &mut dyn SetupOpener, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<(RequestOutcome, Option<IdentityEvent>)> {
+    process_request_in(store, account, request, opener, now_ms, rng, None)
+}
+
+/// As [`process_request`], with `then` in the transaction that accepts a single-use request (the
+/// provisional contact, its session and the used invite; M5a §7.7). It runs for nothing else: a
+/// single-use request seen again changes nothing, and a reusable one is stored in a transaction
+/// of its own and is a duplicate when it comes again.
+pub fn process_request_in(store: &mut Store, account: &Account, request: &[u8], opener: &mut dyn SetupOpener, now_ms: u64, rng: &mut dyn CryptoRng, then: InApply<'_>) -> Result<(RequestOutcome, Option<IdentityEvent>)> {
     use RequestOutcome::*;
     // 1. outer object and invite
     let Ok(req) = ContactRequest::decode(request) else { return Ok((Dropped("malformed"), None)) };
@@ -930,6 +938,7 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
                 params![invite_id, &body.requester_id[..], &dh[..], &request_id[..], &opened.ack, now_ms as i64],
             )?;
             tx.execute("UPDATE invite SET state = 2 WHERE invite_id = ?1", [invite_id])?;
+            in_apply(tx, then)?;
             Ok(sid)
         })?;
         // after the commit: the prekey goes

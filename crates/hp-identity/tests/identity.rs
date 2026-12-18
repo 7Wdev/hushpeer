@@ -620,3 +620,34 @@ fn the_callers_statement_is_committed_with_what_an_object_changes() {
     assert_eq!(account::confirm_provisional_in(&mut a.store, &rid, &rbytes, T0, Some(&ok)).unwrap(), Ok(()));
     assert_eq!((ran.get(), account::contact_state(&a.store, &rid).unwrap()), (3, Some(false)));
 }
+
+/// M5a §7.7 (orch's ruling 7812318125: a contact request waits in `identity_pending` too): the
+/// caller's statement runs in the transaction that accepts a single-use request, and not for the
+/// same request again (its acknowledgement is re-sent) nor for one refused.
+#[test]
+fn the_callers_statement_is_committed_with_an_accepted_request() {
+    use std::cell::Cell;
+    let mut a = Node::new("in-req-a", 94);
+    let ran = Cell::new(0);
+    let ok = |_: &hp_store::sql::Transaction<'_>| {
+        ran.set(ran.get() + 1);
+        Ok(())
+    };
+    let fail = |_: &hp_store::sql::Transaction<'_>| Err(hp_store::sql::Error::InvalidQuery);
+    let (_, link, bundle) = invite(&mut a, InviteKind::SingleUse, None);
+    let r = Node::new("in-req-r", 95);
+    let rid = r.account.account_id;
+    let q = make_request(&link, &bundle, &Req::from_node(&r, "R"), &mut TestRng::seeded(96));
+    let mut op = StubOpener { opened: 0 };
+    // a failing statement takes the provisional contact and the used invite with it
+    assert!(account::process_request_in(&mut a.store, &a.account, &q, &mut op, T0, &mut a.rng, Some(&fail)).is_err());
+    assert_eq!(account::contact_state(&a.store, &rid).unwrap(), None, "rolled back with the statement");
+    let ack = match account::process_request_in(&mut a.store, &a.account, &q, &mut op, T0, &mut a.rng, Some(&ok)).unwrap().0 {
+        RequestOutcome::AcceptedProvisional { ack, .. } => ack,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((ran.get(), account::contact_state(&a.store, &rid).unwrap()), (1, Some(true)));
+    // the same request again changes nothing: the statement does not run
+    assert_eq!(account::process_request_in(&mut a.store, &a.account, &q, &mut op, T0, &mut a.rng, Some(&ok)).unwrap().0, RequestOutcome::ResendAck(ack));
+    assert_eq!(ran.get(), 1);
+}
