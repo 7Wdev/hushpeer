@@ -186,12 +186,12 @@ fn case(k: usize, who: usize, at: CrashAt, ca: ConvId, cc: ConvId) -> (String, b
 }
 
 /// M5a §7.7 (the PC agent's review point B1): a stop between the main commit and an identity op,
-/// during a join. A fresh chain; A invites C, and node `who` (A or C) stops before its `k`-th
-/// waiting identity op (the other side's manifest, prekey record and address key set, in that
-/// order). After the restart, which applies what waited, both hold the other as a contact and a
+/// during a join. A fresh chain; A invites C, and node `who` (A or C) stops at `at`: before its
+/// `k`-th waiting control op (the other side's manifest, prekey record and address key set, in
+/// that order), before its `k`-th waiting request or ack, or (orch's ruling 7812318125) after
+/// its `k`-th op that left sends waiting, before the commit that carries them. After the restart, which applies what waited, both hold the other as a contact and a
 /// message from A reaches C.
-fn join_case(i: usize, who: usize, k: u32) -> (String, bool) {
-    let at = CrashAt::BeforeIdentityOp(k);
+fn join_case(i: usize, who: usize, at: CrashAt) -> (String, bool) {
     let dirs: Vec<PathBuf> = (0..3).map(|j| base().join(format!("join{i}-{j}"))).collect();
     for d in &dirs {
         let _ = std::fs::remove_dir_all(d);
@@ -280,9 +280,23 @@ fn crash_points_through_the_engine() {
         all &= ok;
     }
     // M5a §7.7: the joiner C before A's manifest and before A's set; the inviter A before C's
-    // manifest (the provisional contact's confirmation) and before C's prekey record
-    for (i, (who, k)) in [(2, 1), (2, 3), (0, 1), (0, 2)].into_iter().enumerate() {
-        let (line, ok) = join_case(i, who, k);
+    // manifest (the provisional contact's confirmation) and before C's prekey record. Orch's
+    // ruling 7812318125: the inviter A before C's request and the joiner C before A's ack; A
+    // after accepting C's request (its ack not yet in the outbox), A after making C final (its
+    // identity not yet in the outbox), C after A's ack (its identity not yet in the outbox)
+    let joins = [
+        (2, CrashAt::BeforeIdentityOp(1)),
+        (2, CrashAt::BeforeIdentityOp(3)),
+        (0, CrashAt::BeforeIdentityOp(1)),
+        (0, CrashAt::BeforeIdentityOp(2)),
+        (0, CrashAt::BeforeJoinOp(1)),
+        (2, CrashAt::BeforeJoinOp(1)),
+        (0, CrashAt::AfterIdentityOp(1)),
+        (0, CrashAt::AfterIdentityOp(2)),
+        (2, CrashAt::AfterIdentityOp(1)),
+    ];
+    for (i, (who, at)) in joins.into_iter().enumerate() {
+        let (line, ok) = join_case(i, who, at);
         eprintln!("{} {line}", if ok { "PASS" } else { "FAIL" });
         all &= ok;
     }
