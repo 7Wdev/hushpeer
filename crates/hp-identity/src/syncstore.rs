@@ -517,17 +517,22 @@ pub fn block_with_op(store: &mut Store, hk: Option<&SyncHashKey>, account: &Acco
 /// The user unblocks `blocked` here (M5a §4.3): the blocklist row goes and one `Unblock` is made
 /// for each `Block` that stands here (orch's ruling, rule 2), all in one transaction, as
 /// [`block_with_op`]. With no `Block` standing (a block made before sync ops were made) no op goes.
-pub fn unblock_with_op(store: &mut Store, hk: Option<&SyncHashKey>, account: &Account, blocked: &[u8; ACCOUNT_ID_LEN], now_ms: u64) -> Result<()> {
+/// Returns the ops' effects: one `Unblocked` when a `Block` stood, none otherwise.
+pub fn unblock_with_op(store: &mut Store, hk: Option<&SyncHashKey>, account: &Account, blocked: &[u8; ACCOUNT_ID_LEN], now_ms: u64) -> Result<Vec<Effect>> {
     txn(store, |tx, _| {
-        crate::account::unblock_rows(tx, blocked)?;
+        // the ops first, while the row stands: an `Unblock` that leaves another `Block` standing
+        // then only updates the row, and the last one deletes it (no stray `Blocked` on the way)
         let bodies = unblock_bodies(tx, blocked)?;
+        let mut effects = Vec::new();
         if !bodies.is_empty() {
             let own = OwnDevices::load_conn(tx, account)?;
             for body in bodies {
-                make_op_in(tx, hk, &own, body, now_ms)?;
+                effects.extend(make_op_in(tx, hk, &own, body, now_ms)?.1.effect);
             }
         }
-        Ok(())
+        // a block made before sync ops were made has no `Block` row: its blocklist row goes here
+        crate::account::unblock_rows(tx, blocked)?;
+        Ok(effects)
     })
 }
 

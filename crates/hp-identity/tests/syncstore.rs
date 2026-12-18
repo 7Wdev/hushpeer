@@ -24,6 +24,7 @@ use hp_wire::sync::{block_key, sync_kind, OpId, SyncBody, SyncOp};
 const DAY: u64 = 86_400_000;
 const B: [u8; 32] = [0xB; 32];
 const X: [u8; 32] = [0x5; 32];
+const Y: [u8; 32] = [0x6; 32];
 
 /// E and N, linked: one account, two devices of its manifest.
 struct Pair {
@@ -348,6 +349,27 @@ fn an_unblock_made_here_names_every_block_that_stands() {
     let un: Vec<OpId> = w.iter().filter_map(|x| x.op.as_ref()).filter_map(|o| match o.body { SyncBody::Unblock { undoes, .. } => Some(undoes), _ => None }).collect();
     assert_eq!(un, vec![b1, b2]);
     assert!(syncstore::unblock_bodies(p.e.store.conn(), &X).unwrap().is_empty());
+}
+
+/// A local unblock with two `Block`s standing tells the node once that the account is unblocked:
+/// the first `Unblock` leaves the other `Block` standing and the row as it is, so the account is
+/// not blocked again on the way (no stray `Blocked`, no second pass over its contact rows).
+#[test]
+fn a_local_unblock_of_two_blocks_tells_only_unblocked() {
+    let mut p = linked("ss-unblock-two", 981);
+    let oe = own_e(&p);
+    let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 2 }, T0 + 10).unwrap();
+    let (b2, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 3 }, T0 + 11).unwrap();
+    assert!(b1 < b2 && blocked(&p.e.store, &X));
+    let effects = syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &X, T0 + 20).unwrap();
+    assert_eq!(effects, vec![syncstore::Effect::Unblocked(X)]);
+    assert!(!blocked(&p.e.store, &X));
+    assert!(syncstore::unblock_bodies(p.e.store.conn(), &X).unwrap().is_empty());
+    // with no Block standing (a block made before sync ops were made) the row goes and nothing is told
+    account::block(&mut p.e.store, &Y, 1, T0 + 30).unwrap();
+    assert!(blocked(&p.e.store, &Y));
+    assert!(syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &Y, T0 + 40).unwrap().is_empty());
+    assert!(!blocked(&p.e.store, &Y));
 }
 
 /// The blocklist row shows the newest standing `Block`'s values (orch's ruling, rule 5), and a
