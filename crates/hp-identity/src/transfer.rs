@@ -273,7 +273,9 @@ impl Account {
     /// (`spk_record`, `spk_seed`) are the ones N sent in its `DeviceOffer`.
     ///
     /// The root seed must give the manifest's `account_id`, else `WrongAccountId` (`BadAccount`
-    /// on the link), and the manifest must list `device` with its keys.
+    /// on the link), and the manifest must list `device` with its keys. `linked_by` is E's
+    /// `device_id`, another device of the manifest: the transferred `Unblock` rows are marked for
+    /// every other own device but E (M5a §4.3, orch 2026-12-17).
     ///
     /// Invites (§4.2): N stores every open one, so it can show and revoke it, with the device
     /// that made it. Reusable ones are answered by N too (their bundles are sealed for N);
@@ -289,6 +291,7 @@ impl Account {
         spk_record: &[u8],
         spk_seed: &SecretBytes<32>,
         items: Vec<StateItem>,
+        linked_by: &[u8; hp_wire::consts::DEVICE_ID_LEN],
     ) -> Result<(Store, Account)> {
         // the own part first, checked before anything is written
         let mut it = items.into_iter();
@@ -307,6 +310,10 @@ impl Account {
         let me = manifest.devices.iter().find(|d| d.device_id == account.device.device_id).ok_or(IdentityError::InvalidInput("this device is not in the manifest"))?;
         if account.device_entry(me.added_at) != *me {
             return Err(IdentityError::InvalidInput("this device's keys are not the manifest's"));
+        }
+        // E, the device that linked this one, is another device of the manifest
+        if *linked_by == account.device.device_id || !manifest.devices.iter().any(|d| d.device_id == *linked_by) {
+            return Err(IdentityError::InvalidInput("the linking device is not another device of the manifest"));
         }
         let spk = PrekeyRecord::decode(spk_record)?;
         if spk.device_id != account.device.device_id {
@@ -354,14 +361,14 @@ impl Account {
             tx.execute("INSERT INTO rotation_state (id) VALUES (1)", [])?;
             Ok(())
         })?;
-        import(store, &account, rest, now_ms, rng)?;
+        import(store, &account, rest, linked_by, now_ms, rng)?;
         let store = pending.finalize()?;
         Ok((store, account))
     }
 }
 
 /// Seals and writes the rest of the stream (after the root seed and the manifest).
-fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by: &[u8; hp_wire::consts::DEVICE_ID_LEN], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
     let me = account.account_id;
     // invites first, so contacts can point at the new ids
     let mut invite_ids: HashMap<[u8; 8], i64> = HashMap::new();
@@ -388,9 +395,10 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
             _ => None,
         })
         .collect();
-    // the own other devices, each marked for the Unblock rows that come (M5a §4.3, Q-S19)
+    // the own other devices but E, each marked for the Unblock rows that come (M5a §4.3, Q-S19):
+    // at the commit point this device holds exactly E's kind 6 rows (orch, 2026-12-17)
     let others: Vec<[u8; hp_wire::consts::DEVICE_ID_LEN]> = crate::account::load_manifest(store, &me)?
-        .map(|(m, _)| m.devices.iter().map(|d| d.device_id).filter(|d| *d != account.device.device_id).collect())
+        .map(|(m, _)| m.devices.iter().map(|d| d.device_id).filter(|d| *d != account.device.device_id && d != linked_by).collect())
         .unwrap_or_default();
 
     // sealing, all of it before the transaction

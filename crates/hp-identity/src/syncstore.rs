@@ -23,13 +23,13 @@
 //!
 //! Nothing here logs: key hashes, keys and account ids stay out of every trace.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hp_crypto::SecretBytes;
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{ColumnSealer, Store};
 use hp_wire::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, SYNC_KEY_HASH_LEN, SYNC_TOMBSTONE};
-use hp_wire::devrecord::UserText;
+use hp_wire::devrecord::{StateItem, UserText};
 use hp_wire::sync::{block_key, split_block_key, sync_kind, ListEntry, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
 use hp_wire::Manifest;
 use rand_core::CryptoRng;
@@ -714,11 +714,34 @@ pub fn shrink(store: &mut Store, hk: &SyncHashKey, now_ms: u64) -> Result<usize>
     })
 }
 
-/// Own device `device` was linked (§2.5): it is marked for every `Unblock` row here, which it must
-/// show it holds before the row may shrink (Q-S19). In the transaction that adds
-/// it to the own manifest.
+/// Own device `device` was linked by another own device (§2.5): it is marked for every `Unblock`
+/// row here, which it must show it holds before the row may shrink (Q-S19). In the transaction
+/// that adds it to the own manifest. On the new device itself, for each other own device but the
+/// one that linked it ([`crate::transfer`]).
 pub fn mark_linked(tx: &Transaction<'_>, device: &Dev) -> Result<()> {
     tx.execute("INSERT OR IGNORE INTO sync_mark (to_device, key) SELECT ?1, key FROM sync_lww WHERE kind = 6", [&device[..]])?;
+    Ok(())
+}
+
+/// Own device `device` (N) was linked by this one (E), at the commit point (§2.5, §4.3; orch,
+/// 2026-12-17): N holds exactly the `Unblock` rows of `sent`, the state stream E sent it, so it is
+/// marked only on a row whose key and id are not among them (one stored or replaced here since
+/// the export).
+pub fn mark_linked_here(tx: &Transaction<'_>, device: &Dev, sent: &[StateItem]) -> Result<()> {
+    let held: BTreeSet<(&[u8], i64, &[u8])> = sent
+        .iter()
+        .filter_map(|i| match i {
+            StateItem::SyncLww(l) if l.kind == sync_kind::UNBLOCK => Some((&l.key[..], l.counter as i64, &l.device_id[..])),
+            _ => None,
+        })
+        .collect();
+    let mut st = tx.prepare("SELECT key, counter, device_id FROM sync_lww WHERE kind = 6")?;
+    let rows: Vec<(Vec<u8>, i64, Vec<u8>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<core::result::Result<_, _>>()?;
+    for (key, c, d) in rows {
+        if !held.contains(&(&key[..], c, &d[..])) {
+            tx.execute("INSERT OR IGNORE INTO sync_mark (to_device, key) VALUES (?1, ?2)", params![&device[..], &key])?;
+        }
+    }
     Ok(())
 }
 

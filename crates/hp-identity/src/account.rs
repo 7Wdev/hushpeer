@@ -12,6 +12,7 @@ use hp_wire::consts::{
     REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
+use hp_wire::devrecord::StateItem;
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
@@ -227,6 +228,30 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
 
 /// Verifies and accepts a received (or own) manifest (M1a §5.2, §5.3).
 pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 32]>, now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
+    accept_manifest_in(store, bytes, expected, None, now_ms)
+}
+
+/// E at a link's commit point (M5a §2.5 step 5): accepts the new own manifest, which adds
+/// `linked` (N), as [`accept_manifest`], except that N is marked only on the `Unblock` rows it did
+/// not get in `sent`, the state stream E sent it (orch, 2026-12-17: N holds exactly E's kind 6
+/// rows then, so E adds no mark for N on them; a row stored or replaced here since the export is
+/// marked). Refused if the manifest is not the own account's or does not list N.
+pub fn accept_linked_manifest(store: &mut Store, bytes: &[u8], linked: &[u8; DEVICE_ID_LEN], sent: &[StateItem], now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
+    let own: Vec<u8> = store.conn().query_row("SELECT account_id FROM account WHERE id = 1", [], |r| r.get(0))?;
+    let own: [u8; 32] = arr(&own, "account_id")?;
+    if !verify_manifest(bytes, Some(&own))?.devices.iter().any(|d| d.device_id == *linked) {
+        return Err(IdentityError::InvalidInput("the manifest does not list the linked device"));
+    }
+    accept_manifest_in(store, bytes, Some(&own), Some((linked, sent)), now_ms)
+}
+
+fn accept_manifest_in(
+    store: &mut Store,
+    bytes: &[u8],
+    expected: Option<&[u8; 32]>,
+    linked: Option<(&[u8; DEVICE_ID_LEN], &[StateItem])>,
+    now_ms: u64,
+) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
     let m = verify_manifest(bytes, expected)?;
     let stored = load_manifest(store, &m.account_id)?;
     let d = decide(stored.as_ref().map(|(m, b)| (m, b.as_slice())), &m, bytes)?;
@@ -258,8 +283,11 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
                     // before one shrinks (M5a §4.3, Q-S19)
                     let me: Option<Vec<u8>> = tx.query_row("SELECT device_id FROM device_self WHERE id = 1", [], |r| r.get(0)).optional()?;
                     for d in m.devices.iter().filter(|d| !old.devices.iter().any(|o| o.device_id == d.device_id)) {
-                        if me.as_deref() != Some(&d.device_id[..]) {
-                            crate::syncstore::mark_linked(tx, &d.device_id)?;
+                        match linked {
+                            _ if me.as_deref() == Some(&d.device_id[..]) => {}
+                            // E, linking N: N holds the rows it got (orch, 2026-12-17)
+                            Some((n, sent)) if *n == d.device_id => crate::syncstore::mark_linked_here(tx, n, sent)?,
+                            _ => crate::syncstore::mark_linked(tx, &d.device_id)?,
                         }
                     }
                 }

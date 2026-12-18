@@ -1031,6 +1031,24 @@ fn the_block_rules_match_the_references_tests() {
     let before = m.gone.clone();
     m.recv(b, &Item::Op(bop(5, &yy, id(3, 'B'), id(3, 'B'))), T0 + tomb() + 1).unwrap();
     assert_eq!(m.gone, before, "a second copy adds nothing");
+    // a link (orch, 2026-12-17): E adds no mark for N on its kind 6 rows; N marks every other
+    // device but E
+    let n0 = [0xE7; 16];
+    let marked = |m: &SyncDevice, key: &[u8]| -> Vec<Dev> { m.marks.iter().filter(|(_, ks)| ks.contains(key)).map(|(d, _)| *d).collect() };
+    let mut e = one(a, &[a, b]);
+    e.recv(b, &Item::Op(bop(6, &yy, id(3, 'B'), id(4, 'B'))), T0).unwrap();
+    e.link_device_here(n0);
+    assert_eq!(marked(&e, &k3), vec![b], "E, linking N, adds no mark for N on its existing kind 6 rows");
+    let mut n = one(n0, &[a, b, n0]);
+    n.load_transfer(e.lww.clone(), e.gone.clone(), a).unwrap();
+    assert_eq!(marked(&n, &k3), vec![b], "N marks every other device except E on the transferred kind 6 rows");
+    let k5 = block_key(&yy, &id(5, 'B')).to_vec();
+    e.recv(b, &Item::Op(bop(6, &yy, id(5, 'B'), id(6, 'B'))), T0 + 1).unwrap();
+    assert_eq!(marked(&e, &k5), vec![b, n0], "a kind 6 row stored after the commit point gets a mark for N as usual");
+    let mut c3 = one(b, &[a, b]);
+    c3.recv(a, &Item::Op(bop(6, &yy, id(3, 'B'), id(4, 'B'))), T0).unwrap();
+    c3.link_device(n0);
+    assert!(marked(&c3, &k3).contains(&n0), "another own device that learns of N adds a mark for N");
 }
 
 fn tomb() -> u64 {

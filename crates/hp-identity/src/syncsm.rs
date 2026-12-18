@@ -196,6 +196,34 @@ impl SyncDevice {
         self.marks.entry(dev).or_default().extend(keys);
     }
 
+    /// Own device `dev` is linked by this device (E, at the commit point, §2.5): it is in the
+    /// manifest, and it gets **no** mark, since it holds exactly this device's kind 6 rows then
+    /// (orch, 2026-12-17). Rows stored later mark it as any other own device.
+    pub fn link_device_here(&mut self, dev: Dev) {
+        self.manifest.insert(dev);
+    }
+
+    /// This device (N) at the link's commit point: the `sync_lww` and `sync_gone` rows of the
+    /// state transfer from `from` (E). Each `Unblock` row is marked for every other device of the
+    /// manifest except E, whose kind 6 rows N now holds exactly (orch, 2026-12-17). The clock
+    /// reaches the highest counter among the rows.
+    pub fn load_transfer(&mut self, rows: BTreeMap<(u8, Vec<u8>), Row>, gone: BTreeSet<(u8, [u8; SYNC_KEY_HASH_LEN], OpId)>, from: Dev) -> Result<()> {
+        let others: Vec<Dev> = self.manifest.iter().copied().filter(|d| *d != self.device_id && *d != from).collect();
+        let mut top = self.clock.counter();
+        for ((kind, key), row) in rows {
+            top = top.max(row.id.counter);
+            if kind == sync_kind::UNBLOCK {
+                for d in &others {
+                    self.marks.entry(*d).or_default().insert(key.clone());
+                }
+            }
+            self.lww.insert((kind, key), row);
+        }
+        self.clock = SyncClock::new(top)?;
+        self.gone.extend(gone);
+        Ok(())
+    }
+
     /// Own device `dev` is revoked: it leaves the manifest for the `revoked` list, and its
     /// `sync_pending` rows, its marks and the repair's memory of it go.
     pub fn revoke_device(&mut self, dev: &Dev) {

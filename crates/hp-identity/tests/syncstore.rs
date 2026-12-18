@@ -50,6 +50,14 @@ fn linked(name: &str, seed: u64) -> Pair {
 
 /// [`linked`], with `before` run on E's store just before its state is exported.
 fn linked_with(name: &str, seed: u64, before: impl FnOnce(&Store)) -> Pair {
+    link_full(name, seed, false, before, |_| {}).0
+}
+
+/// E (and with `with_d` a third own device D, in E's manifest only) linked to N: `before` runs on
+/// E's store just before its state is exported, `between` after the export and before E's commit
+/// point. E commits with [`account::accept_linked_manifest`], N imports with E as the device that
+/// linked it. Returns D's id too.
+fn link_full(name: &str, seed: u64, with_d: bool, before: impl FnOnce(&Store), between: impl FnOnce(&mut Node)) -> (Pair, Option<[u8; 16]>) {
     let mut e = Node::new(name, seed);
     let keys = e.account.aik(&e.store, &mut e.vault, &mut NoAuth).unwrap();
     let b = Node::new(&format!("{name}-b"), seed + 1);
@@ -58,22 +66,40 @@ fn linked_with(name: &str, seed: u64, before: impl FnOnce(&Store)) -> Pair {
     // the ContactAdded that a sync-aware device made when B was added
     e.store.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 1)", []).unwrap();
     e.store.conn().execute("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, ?1, 1, ?2)", params![&B[..], &e.account.device.device_id[..]]).unwrap();
+    let own = e.account.account_id;
+    let entry = |k: DeviceKeys| Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: k, display_name: String::new() }.device_entry(2);
+    let mut devs = vec![e.account.device_entry(1)];
+    let d = with_d.then(|| {
+        let dk = n_keys(seed + 5);
+        let id = dk.device_id;
+        let (d_rec, _) = create_spk(&dk.dsk, id, 1, T0 / 1000, &mut e.rng).unwrap();
+        devs.push(entry(dk));
+        let (cur, _) = account::load_manifest(&e.store, &own).unwrap().unwrap();
+        let m = build_manifest(&keys.aik, devs.clone(), vec![], cur.version, 1, &mut e.rng).unwrap();
+        account::accept_manifest(&mut e.store, &m, Some(&own), T0).unwrap();
+        account::accept_prekey(&mut e.store, &own, &d_rec, T0).unwrap();
+        id
+    });
     let nk = n_keys(seed + 2);
     let (spk_record, spk_seed) = create_spk(&nk.dsk, nk.device_id, 1, T0 / 1000, &mut e.rng).unwrap();
-    let (cur, _) = account::load_manifest(&e.store, &e.account.account_id).unwrap().unwrap();
-    let devs = vec![e.account.device_entry(1), Account { account_id: e.account.account_id, aik_pub: keys.aik_pub.clone(), device: nk, display_name: String::new() }.device_entry(2)];
+    let (cur, _) = account::load_manifest(&e.store, &own).unwrap().unwrap();
+    let n_id = nk.device_id;
+    devs.push(entry(nk));
     let manifest = build_manifest(&keys.aik, devs, vec![], cur.version, 1, &mut e.rng).unwrap();
     let root = e.account.root_seed(&e.store, &mut e.vault, &mut NoAuth).unwrap();
     before(&e.store);
     let items = export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap();
+    // what E keeps of the stream it sent (StateItem is not Clone: it holds secrets)
+    let sent = export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap();
     let mut rng = TestRng::seeded(seed + 3);
     let n_dir = tmpdir(&format!("{name}-n"));
     let mut vault = InMemoryVault::new(&mut rng);
-    let (n_store, n) = Account::create_from_link(&n_dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(seed + 2), &spk_record, &spk_seed, items).unwrap();
-    let own = e.account.account_id;
-    account::accept_manifest(&mut e.store, &manifest, Some(&own), T0).unwrap();
+    let e_id = e.account.device.device_id;
+    let (n_store, n) = Account::create_from_link(&n_dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(seed + 2), &spk_record, &spk_seed, items, &e_id).unwrap();
+    between(&mut e);
+    account::accept_linked_manifest(&mut e.store, &manifest, &n_id, &sent, T0).unwrap();
     let hk = SyncHashKey::derive(&root);
-    Pair { e, n_store, n, n_dir, hk }
+    (Pair { e, n_store, n, n_dir, hk }, d)
 }
 
 fn own_e(p: &Pair) -> OwnDevices {
@@ -479,12 +505,54 @@ fn the_link_transfer_carries_an_unblocks_undoes() {
     assert_eq!(row(&p.n_store), row(&p.e.store));
     assert_eq!(row(&p.n_store).unwrap().2, Some(named));
     assert!(matches!(syncstore::rebuild(p.n_store.conn(), sync_kind::UNBLOCK, &block_key(&X, &undoes)).unwrap().unwrap().body, SyncBody::Unblock { undoes: u, .. } if u == undoes));
-    // N must hear that E holds it before it shrinks, and E that N does (Q-S19)
+    // at the commit point N holds exactly E's kind 6 rows, so neither marks the other (orch,
+    // 2026-12-17; the link-time marks are tested below)
     let marked = |st: &Store, d: &[u8; 16]| -> bool {
         st.conn().query_row("SELECT 1 FROM sync_mark WHERE to_device = ?1 AND key = ?2", params![&d[..], &block_key(&X, &undoes)[..]], |_| Ok(())).optional().unwrap().is_some()
     };
-    assert!(marked(&p.n_store, &p.e.account.device.device_id));
-    assert!(marked(&p.e.store, &p.n.device.device_id));
+    assert!(!marked(&p.n_store, &p.e.account.device.device_id));
+    assert!(!marked(&p.e.store, &p.n.device.device_id));
+}
+
+/// Link-time marks (orch, 2026-12-17; M5a §4.3): at the link's commit point N holds exactly E's
+/// kind 6 rows. So N marks each transferred `Unblock` row for every other own device but E; E
+/// adds no mark for N on the rows N got; a row E stored after the export (N lacks it) and every
+/// row stored after the commit point are marked for N as usual; an own device that learns of N
+/// from the manifest marks N on every row.
+#[test]
+fn link_time_marks_follow_the_commit_point() {
+    let k = |c: u64| block_key(&X, &OpId { counter: c, device_id: [0x77; 16] });
+    let unblock = |st: &Store, c: u64| {
+        let named = [&c.to_be_bytes()[..], &[0x77u8; 16][..]].concat();
+        st.conn()
+            .execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, ?2, ?3, ?4)", params![&k(c)[..], (c + 1) as i64, &[0x77u8; 16][..], &named])
+            .unwrap();
+    };
+    let (mut p, d) = link_full("ss-link-marks", 962, true, |st| unblock(st, 2), |e| unblock(&e.store, 4));
+    let d = d.unwrap();
+    let (ed, nd) = (p.e.account.device.device_id, p.n.device.device_id);
+    let marks = |st: &Store, key: &[u8]| -> Vec<Vec<u8>> {
+        let mut q = st.conn().prepare("SELECT to_device FROM sync_mark WHERE key = ?1 ORDER BY to_device").unwrap();
+        q.query_map([key], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    let sorted = |mut v: Vec<[u8; 16]>| -> Vec<Vec<u8>> {
+        v.sort_unstable();
+        v.into_iter().map(|x| x.to_vec()).collect()
+    };
+    assert_eq!(marks(&p.n_store, &k(2)), sorted(vec![d]), "N marks D but not E on a transferred row");
+    assert!(marks(&p.e.store, &k(2)).iter().all(|x| x[..] != nd[..]), "E adds no mark for N on a row N got");
+    assert_eq!(marks(&p.e.store, &k(4)), sorted(vec![nd]), "a row E stored after the export is marked for N");
+    // after the commit point: a new Unblock on E is marked for every other own device
+    let on = own_e(&p);
+    let mut mem = RepairMemory::default();
+    let u = SyncOp { id: OpId { counter: 9, device_id: d }, body: SyncBody::Unblock { undoes: OpId { counter: 6, device_id: [0x77; 16] }, account_id: X } };
+    syncstore::receive(&mut p.e.store, &p.hk, &on, &mut mem, d, &u.encode().unwrap(), None, T0 + 1).unwrap();
+    assert_eq!(marks(&p.e.store, &k(6)), sorted(vec![d, nd]), "a row stored after the commit point is marked for D and N");
+    // N marks E on a row it stores after the commit point
+    let on = own_n(&p);
+    let u = SyncOp { id: OpId { counter: 11, device_id: d }, body: SyncBody::Unblock { undoes: OpId { counter: 8, device_id: [0x77; 16] }, account_id: X } };
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut mem, d, &u.encode().unwrap(), None, T0 + 1).unwrap();
+    assert_eq!(marks(&p.n_store, &k(8)), sorted(vec![d, ed]));
 }
 
 /// A `Block` row's `blocked_ms` and `source` are not in its record (§7.3 row 18): N takes those of
