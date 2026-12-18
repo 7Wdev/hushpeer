@@ -132,6 +132,25 @@ Orch ruled on 2026-12-16 (from the Stand-in's deadlock find): N commits and send
 - **Reference does:** N counts record encodings (`kind ‖ ver ‖ len ‖ body`) record by record, and acknowledges right after the record that brings the count to 2 MiB or more (`>=`). The count restarts at 0 after every ack and after a link drop.
 - Scenario `history_large_messages` (201 records of about 60 KB): the acks fall at 36, 71, 106, 141 and 176, then the final 201.
 
+## Q-M5a-30. SyncLww `undoes`: what the reference checks (a reading)
+
+Orch passed on the layout on 2026-12-17 (the Cloud helper, issue #1, 05:32Z; not on main yet): `undoes (24)` = `counter (8, BE) ‖ device_id (16)`, appended after `tombstone_until_ms`. Kind 6 carries a valid id; every other kind carries zeros. `DEVLINK_VERSION` stays `0x02`.
+
+- **Reference does:** `parse_sync_lww` refuses each of these with `BadRecord`:
+  - a zero `undoes` on kind 6, or a non-zero one (even one byte) on any other kind;
+  - on kind 6, an `undoes` counter of 0 or `≥ SYNC_COUNTER_MAX`, or a zero `undoes` device;
+  - a row counter outside `1..SYNC_COUNTER_MAX`, a zero `device_id`, `key_len` outside `1..=32`, or a length that is not exactly the rest (so the old 35–66 B layout is refused).
+- N checks every `SyncLww` record as it arrives in the state stream. Other record bodies stay unchecked (synthetic, `hp-identity`'s).
+- **The reading:** §7.3 says "the parser checks the kind" without a range for the op kind inside `SyncLww`. The reference takes 1..=20 (the op kinds). It does not check `key_len` against each kind's key size, and it sets no rule on `tombstone_until_ms`.
+- The new size of row 18 is 59–90 B; §7.3 should replace "35–66".
+
+## Q-M5a-31. A `ContactPrekey` key does not fit `SyncLww` (a gap)
+
+§4.2 keys `ContactPrekey` (kind 2) by `account_id, device_id`, which is 48 B (`reference/session/sync_wire.py` uses 48). §7.3 row 18 limits `key_len` to `1..=32`. So a kind 2 `sync_lww` row cannot be sent in a link transfer.
+
+- **Reference does:** follows §7.3 (refuses `key_len` 33 and above) and puts no kind 2 row in the vectors.
+- **The spec needs to say** either `key_len 1..=48` (row 18 then 59–106 B) or a kind 2 key of at most 32 B. This changes the sync vectors only if the kind 2 key changes.
+
 ## Q-M5a-27. Resume after the code is used: §2.2 contradicts §2.7 (a gap)
 
 §2.2 says "E accepts device-link messages only while it has a live code. Otherwise the channel's messages are dropped without an answer." §2.1 says one code is good for one session. So after the commit point E has no live code, but §2.7's resume needs E to answer a `ResumeHello` on a new link.
@@ -276,10 +295,20 @@ Source: `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (branch `claude/m5a-spec
 - **Q-S1.** Applying `ContactRemoved` (or `InviteRevoked`) deletes that key's `sync_lww` rows of kinds 1–3 (or 8–10). The reference deletes only rows with a lower op id, so a contact added again by a newer op is kept.
   - **Amended by orch on 2026-12-17,** after the Stand-in's fuzz found a row left with no contact behind it. If no kind 1 (or kind 8) row is left for the key after a removal, its kind 2 and 3 (or 9 and 10) rows are deleted too, whatever their ids.
   - Smallest case: scenario `orphan_update`, an update (3, B) against a removal (3, A), where B's device id is the higher. Without the rule, kind 3 differs for good; with it, the scenario converges.
+- **The stored Unblock target on the `sync_pending` path (orch, 2026-12-17):** scenario `pending_unblock_target`, in both orders.
+  - A blocks X and unblocks it; before the Unblock leaves for C, B blocks X again.
+  - The rebuilt Unblock names A's Block (the stored target), and X ends blocked everywhere.
+  - Checked: a rebuild that named the Block stored at the key now leaves X unblocked on C in both orders.
+- **Q-S11 wording (orch, 2026-12-17):** the narrower reading is the rule. A peer's kind 7 list triggers the once-re-send only when the comparison says to re-send; the spec text is being changed to say so.
 - **BlockState (orch, 2026-12-17):** the newest `Unblock` decides, and it undoes only the Block it names. This was already the reference's rule. The vector in part 6 of the .kat gives the Stand-in's case in all 24 arrival orders, and X is blocked in every one:
   - blocks 5 and 7;
   - C undoes 7 (op 9);
   - A, which never saw 7, undoes 5 (op 10).
+- **Q-6d-3 (orch, 2026-12-17, issue #1):** an `AksUpdate` (kind 7) whose maker the current own manifest lists as revoked is refused, even when no kind 7 row is stored. Before, such a set could be stored on a device with no kind 7 row, until a current device's set replaced it.
+  - Scenario `aks_revoked_maker`, in both orders: D made a set with the higher pair (9, 9) before it was revoked, and A has (3, 5). Both reach B, which holds no kind 7 row.
+    - Order 0: D's set arrives first and is refused, so B holds no row; then A's is taken.
+    - Order 1: A's set arrives first and is taken; D's is then refused.
+  - **A reading:** the refused op still moves B's clock, since the counter check (§4.2) runs before any kind's own rule, as for every other dropped op. The spec doesn't say whether a refused `AksUpdate` should move it.
 - **Known residue (orch):** after more than 90 days, a kind 4 or 11 digest can stay different for good. One device holds a `sync_gone` row, and the other never heard of the contact or invite. Left as it is. `sync_fuzz.py` with `long` shows it: 13 of 1,200 runs, in kinds 4 and 11 only.
 - **Q-S2.** Only an op names a key that can match a `sync_gone` row: an op of kinds 1–3 against `key_hash(4, account_id)`, or of kinds 8–10 against `key_hash(11, invite_tag)`.
   - When such an op is dropped against a gone row with a greater id, the holder sends back the removal under the stored id, built from the op's key.

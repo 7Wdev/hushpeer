@@ -262,8 +262,10 @@ pub struct Applied {
 type Guard = (Option<OpId>, Option<(u8, OpId)>);
 
 /// The newest removal guarding `(kind, key)`: its id, and the `sync_gone` row's id if that is it.
-fn removal_id(conn: &Connection, hk: &SyncHashKey, kind: u8, key: &[u8]) -> Result<Guard> {
+fn removal_id(conn: &Connection, hk: Option<&SyncHashKey>, kind: u8, key: &[u8]) -> Result<Guard> {
     let (Some(rk), Some(ok)) = (guarded_by(kind), owner_key(kind, key)) else { return Ok((None, None)) };
+    // a guarded kind is checked against `sync_gone`, whose rows are keyed by the hash key
+    let hk = hk.ok_or(IdentityError::InvalidInput("sync hash key"))?;
     let mut best = lww_id(conn, rk, ok)?;
     let mut hit = None;
     let kh = hk.key_hash(rk, ok);
@@ -414,6 +416,22 @@ pub fn apply_op(
     op: &SyncOp,
     now_ms: u64,
 ) -> Result<Applied> {
+    apply_op_in(tx, sealer, rng, Some(hk), own, mem, session, op, now_ms)
+}
+
+/// [`apply_op`], with the hash key needed only for a kind a removal guards.
+#[allow(clippy::too_many_arguments)]
+fn apply_op_in(
+    tx: &Transaction<'_>,
+    sealer: &ColumnSealer,
+    rng: &mut dyn CryptoRng,
+    hk: Option<&SyncHashKey>,
+    own: &OwnDevices,
+    mem: &mut RepairMemory,
+    session: Option<Dev>,
+    op: &SyncOp,
+    now_ms: u64,
+) -> Result<Applied> {
     let mut out = Applied::default();
     let kind = op.body.kind();
     if !(sync_kind::CONTACT_ADDED..=sync_kind::CONTACT_PRESENCE).contains(&kind) {
@@ -539,23 +557,59 @@ fn remake(tx: &Transaction<'_>, own: &OwnDevices, kind: u8, key: &[u8]) -> Resul
 /// `AksUpdate` is made only for the own set that stands here, just made (a rotation, a revocation,
 /// a mailbox update): it stands, as in `syncsm`, where a new set's pair is above every stored one.
 pub fn make_op(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, body: SyncBody, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<(OpId, Applied)> {
-    let kind = body.kind();
-    let key = key_of(&body, &own.account).filter(|_| BODY_KINDS.contains(&kind)).ok_or(IdentityError::InvalidInput("sync op kind"))?;
     if let SyncBody::AksUpdate(s) = &body {
         let cur = current_aks(store, &own.account)?.ok_or(IdentityError::Corrupt("own address key set"))?;
         if !bool::from(subtle::ConstantTimeEq::ct_eq(&cur.encode()?[..], &s.set.encode()?[..])) {
             return Err(IdentityError::InvalidInput("sync op: not the own set that stands"));
         }
     }
+    txn(store, |tx, sealer| make_op_in(tx, sealer, rng, Some(hk), own, body, now_ms))
+}
+
+/// [`make_op`] in the caller's transaction. The hash key is needed only for a kind a removal
+/// guards (kinds 1 to 3, 8 to 10): a `Block` or `Unblock` is made without it.
+fn make_op_in(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, hk: Option<&SyncHashKey>, own: &OwnDevices, body: SyncBody, now_ms: u64) -> Result<(OpId, Applied)> {
+    let kind = body.kind();
+    let key = key_of(&body, &own.account).filter(|_| BODY_KINDS.contains(&kind)).ok_or(IdentityError::InvalidInput("sync op kind"))?;
+    let mut c = clock(tx)?;
+    let id = c.next(own.device)?;
+    put_clock(tx, &c)?;
+    let applied = apply_op_in(tx, sealer, rng, hk, own, &mut RepairMemory::default(), None, &SyncOp { id, body }, now_ms)?;
+    for d in own.others() {
+        tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&d[..], kind, &key])?;
+    }
+    Ok((id, applied))
+}
+
+/// The user blocks `blocked` here (M1a §8.5, M5a §4.2): `account::block`'s rows and the `Block`
+/// op for the own other devices in one transaction (Stand-in's review of 6b, point 3), so no stop
+/// leaves a block that they never learn of; on any error nothing is stored. With no hash key yet
+/// (`hk` `None`: an account made before it was kept, whose key the next unlock makes), the op is
+/// made all the same: its `sync_pending` rows wait until the repair has the key. A blocked
+/// owner's mailbox duty ends in the same transaction and its bucket is deleted after (§5.6).
+pub fn block_with_op(store: &mut Store, hk: Option<&SyncHashKey>, account: &Account, blocked: &[u8; ACCOUNT_ID_LEN], source: u8, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
     txn(store, |tx, sealer| {
-        let mut c = clock(tx)?;
-        let id = c.next(own.device)?;
-        put_clock(tx, &c)?;
-        let applied = apply_op(tx, sealer, rng, hk, own, &mut RepairMemory::default(), None, &SyncOp { id, body }, now_ms)?;
-        for d in own.others() {
-            tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&d[..], kind, &key])?;
+        crate::account::block_rows(tx, blocked, source, now_ms)?;
+        let own = OwnDevices::load_conn(tx, account)?;
+        make_op_in(tx, sealer, rng, hk, &own, SyncBody::Block { account_id: *blocked, blocked_ms: now_ms, source }, now_ms)?;
+        Ok(())
+    })?;
+    store.relay().drop_bucket(BucketKind::Mailbox, blocked)?;
+    store.note_key_deletion();
+    Ok(())
+}
+
+/// The user unblocks `blocked` here (M5a §4.3): the blocklist row goes and the `Unblock` naming
+/// the `Block` stored here is made, in one transaction, as [`block_with_op`]. With no `Block`
+/// stored (a block made before sync ops were made) no op goes.
+pub fn unblock_with_op(store: &mut Store, hk: Option<&SyncHashKey>, account: &Account, blocked: &[u8; ACCOUNT_ID_LEN], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+    txn(store, |tx, sealer| {
+        crate::account::unblock_rows(tx, blocked)?;
+        if let Some(body) = unblock_body(tx, blocked)? {
+            let own = OwnDevices::load_conn(tx, account)?;
+            make_op_in(tx, sealer, rng, hk, &own, body, now_ms)?;
         }
-        Ok((id, applied))
+        Ok(())
     })
 }
 

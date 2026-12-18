@@ -49,6 +49,7 @@ DEVLINK_SEALED_PLAIN_MAX = 60 * 1024
 DEVLINK_SEALED_CT_MAX = DEVLINK_SEALED_PLAIN_MAX + 16
 DEVLINK_STATE_PAD_STEP = 64 * 1024
 DEVICE_LABEL_MAX = 32
+SYNC_COUNTER_MAX = 1 << 63
 
 # message types (§7.2)
 HELLO, OFFER, ACCEPT, CONFIRM, ABORT, SEALED, RESUME_HELLO, RESUME_OFFER = range(1, 9)
@@ -288,6 +289,62 @@ def parse_records(plain):
     if o != len(plain):
         raise Abort(BAD_RECORD, "trailing bytes")
     return out
+
+
+REC_SYNC_LWW = 18
+K_UNBLOCK = 6
+
+
+def encode_sync_lww(kind, key, counter, device_id, tombstone_until_ms, undoes=None):
+    """§7.3 row 18: kind (1) ‖ key_len (1) ‖ key ‖ counter (8) ‖ device_id (16) ‖
+    tombstone_until_ms (8) ‖ undoes (24) = counter (8, BE) ‖ device_id (16). `undoes` is the stored
+    Block op id of an Unblock row (kind 6), all zeros for every other kind."""
+    u = bytes(24) if undoes is None else u64(undoes[0]) + undoes[1]
+    return u8(kind) + u8(len(key)) + key + u64(counter) + device_id + u64(tombstone_until_ms) + u
+
+
+def parse_sync_lww(body):
+    """Checks a SyncLww body (§7.3 row 18); a malformed one aborts the link with BadRecord.
+    READING (Q-M5a-30): the op kind is checked as 1..=20; key_len as the table says, 1..=32."""
+    if len(body) < 2:
+        raise Abort(BAD_RECORD, "SyncLww short")
+    kind, kl = body[0], body[1]
+    if not 1 <= kind <= 20:
+        raise Abort(BAD_RECORD, "SyncLww kind")
+    if not 1 <= kl <= 32:
+        raise Abort(BAD_RECORD, "SyncLww key_len")
+    if len(body) != 2 + kl + 8 + 16 + 8 + 24:
+        raise Abort(BAD_RECORD, "SyncLww length")
+    o = 2 + kl
+    key = body[2:o]
+    counter = int.from_bytes(body[o:o + 8], "big")
+    dev = body[o + 8:o + 24]
+    tomb = int.from_bytes(body[o + 24:o + 32], "big")
+    u = body[o + 32:o + 56]
+    if not 1 <= counter < SYNC_COUNTER_MAX:
+        raise Abort(BAD_RECORD, "SyncLww counter")
+    if dev == bytes(16):
+        raise Abort(BAD_RECORD, "SyncLww device_id")
+    if kind != K_UNBLOCK:
+        if u != bytes(24):
+            raise Abort(BAD_RECORD, "SyncLww undoes not zero on a kind other than 6")
+        undoes = None
+    else:
+        if u == bytes(24):
+            raise Abort(BAD_RECORD, "SyncLww undoes zero on kind 6")
+        uc, ud = int.from_bytes(u[:8], "big"), u[8:]
+        if not 1 <= uc < SYNC_COUNTER_MAX:
+            raise Abort(BAD_RECORD, "SyncLww undoes counter")
+        if ud == bytes(16):
+            raise Abort(BAD_RECORD, "SyncLww undoes device_id")
+        undoes = (uc, ud)
+    return kind, key, counter, dev, tomb, undoes
+
+
+def check_record_body(rec):
+    """The body rules this reference checks on N: SyncLww only (the rest are hp-identity's)."""
+    if rec[0] == REC_SYNC_LWW:
+        parse_sync_lww(rec[6:])
 
 
 STATE_END, STATE_PADDING = 21, 0xFF
