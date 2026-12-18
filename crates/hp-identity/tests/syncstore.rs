@@ -6,8 +6,9 @@ mod common;
 
 use common::*;
 use hp_crypto::test_rng::TestRng;
+use hp_crypto::SecretBytes;
 use hp_identity::account;
-use hp_identity::keys::DeviceKeys;
+use hp_identity::keys::{AccountKeys, DeviceKeys};
 use hp_identity::manifest::build_manifest;
 use hp_identity::prekey::create_spk;
 use hp_identity::syncrepair::{RepairMemory, SyncHashKey};
@@ -579,4 +580,155 @@ fn the_link_transfer_carries_each_blocks_own_values() {
     assert!(matches!(body(&b1), SyncBody::Block { blocked_ms: 100, source: 2, account_id } if account_id == X));
     assert!(matches!(body(&b2), SyncBody::Block { blocked_ms: 200, source: 3, account_id } if account_id == X));
     assert!(matches!(body(&b3), SyncBody::Block { blocked_ms: 50, source: 1, account_id } if account_id == X));
+}
+
+/// One own device of the sync_gone transfer test: its store, account and repair memory.
+struct Dev3 {
+    store: Store,
+    account: Account,
+    mem: RepairMemory,
+    _dir: Option<std::path::PathBuf>,
+}
+
+impl Drop for Dev3 {
+    fn drop(&mut self) {
+        if let Some(d) = &self._dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+impl Dev3 {
+    fn own(&self) -> OwnDevices {
+        OwnDevices::load(&self.store, &self.account).unwrap()
+    }
+
+    fn id(&self) -> [u8; 16] {
+        self.account.device.device_id
+    }
+}
+
+/// E links a new device (seed `seed`): the manifest grows by it, E commits with
+/// `accept_linked_manifest` and stores its prekey record, and every device of `others` accepts
+/// the new manifest and the record.
+fn link_new(e: &mut Dev3, keys: &AccountKeys, root: &SecretBytes<32>, rng: &mut TestRng, name: &str, seed: u64, others: &mut [&mut Dev3]) -> Dev3 {
+    let own = e.account.account_id;
+    let nk = n_keys(seed);
+    let n_id = nk.device_id;
+    let (spk_record, spk_seed) = create_spk(&nk.dsk, n_id, 1, T0 / 1000, rng).unwrap();
+    let (cur, _) = account::load_manifest(&e.store, &own).unwrap().unwrap();
+    let mut devs = cur.devices.clone();
+    devs.push(Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: nk, display_name: String::new() }.device_entry(cur.version + 1));
+    let manifest = build_manifest(&keys.aik, devs, vec![], cur.version, 1, rng).unwrap();
+    let items = export_state(&e.store, &e.account, root, &manifest, &spk_record).unwrap();
+    let sent = export_state(&e.store, &e.account, root, &manifest, &spk_record).unwrap();
+    let dir = tmpdir(name);
+    let mut vault = InMemoryVault::new(rng);
+    let e_id = e.id();
+    let (store, account) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, rng, T0, n_keys(seed), &spk_record, &spk_seed, items, &e_id).unwrap();
+    account::accept_linked_manifest(&mut e.store, &manifest, &n_id, &sent, T0).unwrap();
+    account::accept_prekey(&mut e.store, &own, &spk_record, T0).unwrap();
+    for o in others.iter_mut() {
+        account::accept_manifest(&mut o.store, &manifest, Some(&own), T0).unwrap();
+        account::accept_prekey(&mut o.store, &own, &spk_record, T0).unwrap();
+    }
+    Dev3 { store, account, mem: RepairMemory::default(), _dir: Some(dir) }
+}
+
+/// `from` sends its `SyncDigest` to `to` (the receiving side clears its marks for `from` when
+/// their kind 6 digests match). No lists go (no route): the ops already went.
+fn digest_to(hk: &SyncHashKey, from: &mut Dev3, to: &mut Dev3, now: u64) {
+    from.mem.start_digest(to.id(), now);
+    let d = syncstore::digest_op(&from.store, hk, &from.own()).unwrap().unwrap();
+    let (own, peer) = (to.own(), from.id());
+    syncstore::receive(&mut to.store, hk, &own, &mut to.mem, peer, &d.encode().unwrap(), None, now).unwrap();
+}
+
+/// The op at `(kind, key)` on `from`, rebuilt and delivered to `to`.
+fn deliver(hk: &SyncHashKey, from: &Dev3, to: &mut Dev3, kind: u8, key: &[u8], now: u64) {
+    let op = syncstore::rebuild(from.store.conn(), kind, key).unwrap().unwrap();
+    let (own, peer) = (to.own(), from.id());
+    syncstore::receive(&mut to.store, hk, &own, &mut to.mem, peer, &op.encode().unwrap(), None, now).unwrap();
+}
+
+/// The keys of the `Block` (kind 5) rows of `X` on `d`.
+fn block_keys(d: &Dev3) -> Vec<Vec<u8>> {
+    let mut q = d.store.conn().prepare("SELECT key FROM sync_lww WHERE kind = 5 ORDER BY key").unwrap();
+    q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+fn mark_count(d: &Dev3) -> i64 {
+    d.store.conn().query_row("SELECT count(*) FROM sync_mark", [], |r| r.get(0)).unwrap()
+}
+
+/// `sync_gone` in the link transfer (orch, 2026-12-17; §7.3): A and B shrink a Block/Unblock pair;
+/// C, linked afterwards, gets the gone rows (and the gone kind 4 and 11 rows), so its kind 4, 5, 6
+/// and 11 digests equal A's. A then makes a new pair: all three kind 6 digests match, every mark
+/// clears, and the pair shrinks on all three after 90 days. Without the record C's kind 6 digest
+/// differs and the marks for C never clear.
+#[test]
+fn a_new_device_gets_sync_gone_and_its_digests_match() {
+    let mut rng = TestRng::seeded(970);
+    let a_dir = tmpdir("ss-gone-a");
+    let mut vault = InMemoryVault::new(&mut rng);
+    let (store, account) = Account::create(&a_dir, &mut vault, &mut NoAuth, &mut rng, T0, "A").unwrap();
+    let keys = account.aik(&store, &mut vault, &mut NoAuth).unwrap();
+    let root = account.root_seed(&store, &mut vault, &mut NoAuth).unwrap();
+    let mut av = Dev3 { store, account, mem: RepairMemory::default(), _dir: Some(a_dir) };
+    let a_id = av.id();
+    let hk = SyncHashKey::derive(&root);
+    let mut b = link_new(&mut av, &keys, &root, &mut rng, "ss-gone-b", 972, &mut []);
+    // the first pair, held by A and B, shrinks on both
+    syncstore::block_with_op(&mut av.store, Some(&hk), &av.account, &X, 1, T0 + 10).unwrap();
+    let k1 = block_keys(&av).pop().unwrap();
+    syncstore::unblock_with_op(&mut av.store, Some(&hk), &av.account, &X, T0 + 20).unwrap();
+    deliver(&hk, &av, &mut b, 5, &k1, T0 + 30);
+    deliver(&hk, &av, &mut b, 6, &k1, T0 + 30);
+    digest_to(&hk, &mut av, &mut b, T0 + 40);
+    digest_to(&hk, &mut b, &mut av, T0 + 40);
+    assert_eq!((mark_count(&av), mark_count(&b)), (0, 0));
+    let later = T0 + 91 * DAY;
+    assert_eq!(syncstore::shrink(&mut av.store, &hk, later).unwrap(), 2);
+    assert_eq!(syncstore::shrink(&mut b.store, &hk, later).unwrap(), 2);
+    // A and B also hold gone removals (kinds 4 and 11)
+    for x in [&av, &b] {
+        for (k, c) in [(4u8, 3i64), (11, 4)] {
+            x.store.conn().execute("INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (?1, ?2, ?3, ?4)", params![k, &[k; 8][..], c, &a_id[..]]).unwrap();
+        }
+    }
+    // C is linked by A
+    let mut c = link_new(&mut av, &keys, &root, &mut rng, "ss-gone-c", 974, &mut [&mut b]);
+    let d = |x: &Dev3| syncstore::digest(&x.store, &hk, &x.account.account_id).unwrap();
+    for k in [4u8, 5, 6, 11] {
+        assert_eq!(d(&c).get(k), d(&av).get(k), "kind {k}: C's digest equals A's after the link");
+    }
+    // A makes a new pair; it reaches B and C
+    let now = later + 10;
+    syncstore::block_with_op(&mut av.store, Some(&hk), &av.account, &X, 1, now).unwrap();
+    let k2 = block_keys(&av).pop().unwrap();
+    syncstore::unblock_with_op(&mut av.store, Some(&hk), &av.account, &X, now).unwrap();
+    for x in [&mut b, &mut c] {
+        deliver(&hk, &av, x, 5, &k2, now);
+        deliver(&hk, &av, x, 6, &k2, now);
+    }
+    assert_eq!(d(&b).get(6), d(&av).get(6));
+    assert_eq!(d(&c).get(6), d(&av).get(6), "all three kind 6 digests match");
+    // every pair of devices compares: every mark clears
+    let t = now + 3_600_000;
+    digest_to(&hk, &mut av, &mut b, t);
+    digest_to(&hk, &mut b, &mut av, t);
+    digest_to(&hk, &mut av, &mut c, t);
+    digest_to(&hk, &mut c, &mut av, t);
+    digest_to(&hk, &mut b, &mut c, t);
+    digest_to(&hk, &mut c, &mut b, t);
+    assert_eq!((mark_count(&av), mark_count(&b), mark_count(&c)), (0, 0, 0), "every mark cleared");
+    // and the new pair shrinks on all three after 90 days
+    let end = now + 91 * DAY;
+    for x in [&mut av, &mut b, &mut c] {
+        assert_eq!(syncstore::shrink(&mut x.store, &hk, end).unwrap(), 2);
+    }
+    for k in [4u8, 5, 6, 11] {
+        assert_eq!(d(&c).get(k), d(&av).get(k), "kind {k}");
+        assert_eq!(d(&b).get(k), d(&av).get(k), "kind {k}");
+    }
 }

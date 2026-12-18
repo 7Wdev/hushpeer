@@ -9,7 +9,7 @@ use hp_crypto::{hash, SecretBytes, XwhSecretKey};
 use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::params;
 use hp_store::{seal_value, Store};
-use hp_wire::devrecord::{ContactRow, InviteRow, MailboxDuty, MailboxOwn, OwnAks, Provisional, Setting, StateItem, SyncLww, UserText};
+use hp_wire::devrecord::{ContactRow, InviteRow, MailboxDuty, MailboxOwn, OwnAks, Provisional, Setting, StateItem, SyncGone, SyncLww, UserText};
 use hp_wire::sync::{sync_kind, OpId};
 use hp_wire::{InviteKind, Manifest, OwnAddressKeySet, PrekeyRecord, SecretKey32};
 use rand_core::CryptoRng;
@@ -248,6 +248,14 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
         let blocked_ms = u64::try_from(blocked_ms.unwrap_or(0)).map_err(|_| IdentityError::Corrupt("sync_lww.blocked_ms"))?;
         let source = source.unwrap_or(0);
         out.push(StateItem::SyncLww(SyncLww { kind, key, counter: counter as u64, device_id: arr(&dev, "device_id")?, tombstone_until_ms: opt_u64(until), undoes, blocked_ms, source }));
+    }
+    // sync_gone (orch, 2026-12-17; §7.3): N derives the same sync_hash_key, so the rows stay
+    // valid, and its kind 4, 5, 6 and 11 digests equal E's
+    for (kind, kh, counter, dev) in rows(store, "SELECT kind, key_hash, counter, device_id FROM sync_gone ORDER BY kind, key_hash, counter, device_id", |r| {
+        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?))
+    })? {
+        let counter = u64::try_from(counter).map_err(|_| IdentityError::Corrupt("sync_gone.counter"))?;
+        out.push(StateItem::SyncGone(SyncGone { kind, key_hash: arr(&kh, "sync_gone.key_hash")?, counter, device_id: arr(&dev, "device_id")? }));
     }
     for (id, until) in rows(store, "SELECT account_id, until_ms FROM sync_tombstone_contact ORDER BY account_id", |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))? {
         out.push(StateItem::SyncTombstone { account_id: arr(&id, "account_id")?, until_ms: until as u64 });
@@ -616,6 +624,10 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
                     ],
                 ));
             }
+            StateItem::SyncGone(g) => sql.push((
+                "INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (?1, ?2, ?3, ?4)".to_string(),
+                vec![i(i64::from(g.kind)), b(&g.key_hash), i(g.counter as i64), b(&g.device_id)],
+            )),
             StateItem::SyncTombstone { account_id, until_ms } => sql.push((
                 "INSERT INTO sync_tombstone_contact (account_id, until_ms) VALUES (?1, ?2)".to_string(),
                 vec![b(account_id), i(*until_ms as i64)],

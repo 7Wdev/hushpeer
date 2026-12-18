@@ -128,6 +128,7 @@ fn states() -> Vec<(&'static str, StateItem)> {
                 source: 2,
             }),
         ),
+        ("devrec_sync_gone", StateItem::SyncGone(SyncGone { kind: 6, key_hash: pat(0x4F), counter: 102, device_id: pat(0x50) })),
         ("devrec_sync_tombstone", StateItem::SyncTombstone { account_id: pat(0x4C), until_ms: 1_770_000_000_010 }),
         ("devrec_device_label", StateItem::DeviceLabel { device_id: pat(0x4D), label: UserText(b"work laptop".to_vec()), last_seen_ms: Some(1_770_000_000_011) }),
         ("devrec_end", StateItem::End { count: 41, hash: pat(0x4E) }),
@@ -189,6 +190,7 @@ fn state_golden_and_round_trips() {
     let all = states();
     let kinds: std::collections::BTreeSet<u8> = all.iter().map(|(_, s)| s.kind()).collect();
     let mut want: std::collections::BTreeSet<u8> = (state_kind::ROOT_SEED..=state_kind::END).collect();
+    want.insert(state_kind::SYNC_GONE);
     want.insert(state_kind::PADDING);
     assert_eq!(kinds, want, "every state kind has a vector");
     for (name, item) in all {
@@ -248,7 +250,7 @@ fn state_rejections() {
     let body = |s: StateItem| s.to_record().unwrap().body.to_vec();
     // unknown kinds
     assert_eq!(state_err(0, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
-    assert_eq!(state_err(22, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
+    assert_eq!(state_err(23, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
     // contact: unknown flag, padding past the name, zeroed fields that must be zero, a zero secret
     let c = body(StateItem::Contact(contact(false)));
     let flag_at = 32 + 65 + 65;
@@ -420,6 +422,39 @@ fn state_rejections() {
     assert!(StateItem::from_record(&rec(state_kind::SYNC_LWW, v)).is_err(), "no source");
     let zero_ms = SyncLww { blocked_ms: 0, ..bl };
     assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_LWW, body(StateItem::SyncLww(zero_ms.clone())))).unwrap(), StateItem::SyncLww(x) if x == zero_ms));
+    // a sync_gone row (kind 22; orch, 2026-12-17): kind (1) ‖ key_hash (8) ‖ counter (8) ‖
+    // device_id (16), 33 B; kinds 4, 5, 6 and 11; counter 1..SYNC_COUNTER_MAX; device not zero
+    let gone = SyncGone { kind: 5, key_hash: pat(3), counter: 9, device_id: pat(4) };
+    let g = body(StateItem::SyncGone(gone.clone()));
+    assert_eq!(g.len(), SYNC_GONE_LEN);
+    assert_eq!(SYNC_GONE_LEN, 33);
+    assert_eq!((g[0], &g[1..9], &g[9..17], &g[17..]), (5, &pat::<8>(3)[..], &9u64.to_be_bytes()[..], &pat::<16>(4)[..]));
+    for k in [4u8, 5, 6, 11] {
+        let x = SyncGone { kind: k, ..gone.clone() };
+        assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_GONE, body(StateItem::SyncGone(x.clone())))).unwrap(), StateItem::SyncGone(y) if y == x));
+    }
+    for k in [0u8, 1, 3, 7, 10, 12, 20, 21, 22, 255] {
+        let mut v = g.clone();
+        v[0] = k;
+        assert_eq!(state_err(state_kind::SYNC_GONE, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "gone kind {k}");
+        assert!(StateItem::SyncGone(SyncGone { kind: k, ..gone.clone() }).to_record().is_err());
+    }
+    for c in [0u64, SYNC_COUNTER_MAX, u64::MAX] {
+        let mut v = g.clone();
+        v[9..17].copy_from_slice(&c.to_be_bytes());
+        assert_eq!(state_err(state_kind::SYNC_GONE, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "counter {c}");
+        assert!(StateItem::SyncGone(SyncGone { counter: c, ..gone.clone() }).to_record().is_err());
+    }
+    let mut v = g.clone();
+    v[17..].fill(0);
+    assert_eq!(state_err(state_kind::SYNC_GONE, &v), ErrorKind::OutOfRange(Field::Device));
+    assert!(StateItem::SyncGone(SyncGone { device_id: [0; 16], ..gone.clone() }).to_record().is_err());
+    assert_eq!(state_err(state_kind::SYNC_GONE, &g[..32]), ErrorKind::Truncated);
+    let mut v = g.clone();
+    v.push(0);
+    assert!(StateItem::from_record(&rec(state_kind::SYNC_GONE, v)).is_err(), "trailing byte");
+    let dbg = format!("{:?}", StateItem::SyncGone(SyncGone { key_hash: [0xAB; 8], ..gone }));
+    assert!(!dbg.contains("171, 171, 171"), "the key hash is not printed: {dbg}");
     // labels, padding, the AKS inside and the conversation id
     assert!(StateItem::DeviceLabel { device_id: pat(1), label: UserText(vec![b'x'; DEVICE_LABEL_MAX + 1]), last_seen_ms: None }.to_record().is_err());
     assert_eq!(state_err(state_kind::DEVICE_LABEL, &[0; 16 + 33 + 8]), ErrorKind::OutOfRange(Field::Device));

@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::codec::Reader;
 use crate::consts::{
     ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DEVLINK_SEALED_PLAIN_MAX, DISPLAY_NAME_MAX,
-    INVITE_LABEL_MAX, MAILBOXES_MAX, PREKEY_RECORD_LEN, REACTION_EMOJI_MAX, SYNC_COUNTER_MAX, SYNC_LWW_KEY_MAX, TAG_LEN,
+    INVITE_LABEL_MAX, MAILBOXES_MAX, PREKEY_RECORD_LEN, REACTION_EMOJI_MAX, SYNC_COUNTER_MAX, SYNC_KEY_HASH_LEN, SYNC_LWW_KEY_MAX, TAG_LEN,
 };
 use crate::devlink::{history_kind, state_kind, Record};
 use crate::sync::{sync_kind, OpId};
@@ -324,6 +324,32 @@ pub struct SyncLww {
     pub source: u8,
 }
 
+/// A `sync_gone` row (§4.4, §7.3; orch, 2026-12-17): a deletion, or a `Block` and its `Unblock`,
+/// shrunk to its key hash and op id. On the wire `kind (1) ‖ key_hash (8) ‖ counter (8) ‖
+/// device_id (16)`, 33 B. `kind` is 4, 5, 6 or 11, the counter 1 to `SYNC_COUNTER_MAX` − 1, the
+/// device not zero. `Debug` leaves the key hash out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SyncGone {
+    pub kind: u8,
+    pub key_hash: [u8; SYNC_KEY_HASH_LEN],
+    pub counter: u64,
+    pub device_id: [u8; DEVICE_ID_LEN],
+}
+
+impl core::fmt::Debug for SyncGone {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SyncGone").field("kind", &self.kind).field("counter", &self.counter).field("device_id", &self.device_id).finish_non_exhaustive()
+    }
+}
+
+/// `SyncGone`'s body length.
+pub const SYNC_GONE_LEN: usize = 1 + SYNC_KEY_HASH_LEN + 8 + DEVICE_ID_LEN;
+
+/// The kinds a `sync_gone` row may have (§4.4): `ContactRemoved`, `Block`, `Unblock`, `InviteRevoked`.
+fn gone_kind(kind: u8) -> bool {
+    matches!(kind, sync_kind::CONTACT_REMOVED | sync_kind::BLOCK | sync_kind::UNBLOCK | sync_kind::INVITE_REVOKED)
+}
+
 /// `SyncLww.undoes` is a valid op id for kind 6 and absent for every other kind.
 fn undoes_fits(kind: u8, undoes: Option<&OpId>) -> bool {
     match undoes {
@@ -578,6 +604,9 @@ pub enum StateItem {
     /// `kind (1) ‖ key_len (1) ‖ key ‖ counter (8) ‖ device_id (16) ‖ tombstone_until_ms (8) ‖
     /// undoes (24) ‖ blocked_ms (8) ‖ source (1)`.
     SyncLww(SyncLww),
+    /// `kind (1) ‖ key_hash (8) ‖ counter (8) ‖ device_id (16)`: a `sync_gone` row (kind 22,
+    /// after the `SyncLww` rows in the stream).
+    SyncGone(SyncGone),
     /// `account_id (32) ‖ until_ms (8)`: a removed contact's tombstone.
     SyncTombstone { account_id: [u8; ACCOUNT_ID_LEN], until_ms: u64 },
     /// `device_id (16) ‖ label (1 + 32) ‖ last_seen_ms (8)`.
@@ -641,6 +670,7 @@ impl StateItem {
             Self::MailboxDuty(_) => MAILBOX_DUTY,
             Self::SyncClock(_) => SYNC_CLOCK,
             Self::SyncLww(_) => SYNC_LWW,
+            Self::SyncGone(_) => SYNC_GONE,
             Self::SyncTombstone { .. } => SYNC_TOMBSTONE,
             Self::DeviceLabel { .. } => DEVICE_LABEL,
             Self::End { .. } => END,
@@ -668,6 +698,7 @@ impl StateItem {
             Self::MailboxDuty(_) => MAILBOX_ROW_LEN,
             Self::SyncClock(_) => 8,
             Self::SyncLww(l) => 2 + l.key.len() + 8 + DEVICE_ID_LEN + 8 + 8 + DEVICE_ID_LEN + 8 + 1,
+            Self::SyncGone(_) => SYNC_GONE_LEN,
             Self::SyncTombstone { .. } => ACCOUNT_ID_LEN + 8,
             Self::DeviceLabel { .. } => DEVICE_ID_LEN + 1 + DEVICE_LABEL_MAX + 8,
             Self::End { .. } => 4 + 32,
@@ -739,6 +770,15 @@ impl StateItem {
                 v.extend_from_slice(&u.device_id);
                 v.extend_from_slice(&l.blocked_ms.to_be_bytes());
                 v.push(l.source);
+            }
+            Self::SyncGone(g) => {
+                if !gone_kind(g.kind) || g.counter == 0 || g.counter >= SYNC_COUNTER_MAX || g.device_id == [0; DEVICE_ID_LEN] {
+                    return Err(bad(0));
+                }
+                v.push(g.kind);
+                v.extend_from_slice(&g.key_hash);
+                v.extend_from_slice(&g.counter.to_be_bytes());
+                v.extend_from_slice(&g.device_id);
             }
             Self::SyncTombstone { account_id, until_ms } => {
                 v.extend_from_slice(account_id);
@@ -837,6 +877,20 @@ impl StateItem {
                     return Err(bad(at));
                 }
                 Self::SyncLww(l)
+            }
+            SYNC_GONE => {
+                let k_at = r.offset();
+                let kind = r.u8()?;
+                if !gone_kind(kind) {
+                    return Err(bad(k_at));
+                }
+                let key_hash = *r.array()?;
+                let c_at = r.offset();
+                let counter = r.u64()?;
+                if counter == 0 || counter >= SYNC_COUNTER_MAX {
+                    return Err(bad(c_at));
+                }
+                Self::SyncGone(SyncGone { kind, key_hash, counter, device_id: nonzero_id(r, Field::Device)? })
             }
             SYNC_TOMBSTONE => Self::SyncTombstone { account_id: *r.array()?, until_ms: r.u64()? },
             DEVICE_LABEL => Self::DeviceLabel {
