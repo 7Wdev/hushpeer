@@ -1498,7 +1498,7 @@ impl Engine {
             // M5a §3.2, R1: a revocation's new address key set, in the step after its manifest's
             if live.aks_after_revoke && !live.aks_held {
                 live.aks_after_revoke = false;
-                rotated = live.rotate_keys(now, &mut *self.plat.rng);
+                rotated |= live.rotate_keys(now, &mut *self.plat.rng);
             }
             // M4 §15.21: first messages still queued go as soon as they can
             live.flush_join_queues(now, &mut *self.plat.rng);
@@ -1508,7 +1508,7 @@ impl Engine {
                 // commit point or a revocation and the commit of its sends) goes first, at the
                 // first tick after start: the address key set and prekey records sent below name it
                 live.publish_manifest(now, &mut *self.plat.rng);
-                rotated = live.rotate_keys(now, &mut *self.plat.rng);
+                rotated |= live.rotate_keys(now, &mut *self.plat.rng);
                 // M4 §6.3: the flood detectors' time (protected mode is entered on a burst and left
                 // after 72 quiet hours); a changed min_work resealed a bundle, cached again below
                 let works = |s: &hp_store::Store| -> Vec<(i64, i64)> { s.conn().prepare("SELECT invite_id, min_work FROM invite WHERE state IN (1, 2) ORDER BY invite_id").and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect())).unwrap_or_default() };
