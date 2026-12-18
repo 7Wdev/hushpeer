@@ -151,6 +151,28 @@ Orch passed on the layout on 2026-12-17 (the Cloud helper, issue #1, 05:32Z; not
 - **Reference does:** follows §7.3 (refuses `key_len` 33 and above) and puts no kind 2 row in the vectors.
 - **The spec needs to say** either `key_len 1..=48` (row 18 then 59–106 B) or a kind 2 key of at most 32 B. This changes the sync vectors only if the kind 2 key changes.
 
+## Q-M5a-32. SyncLww grows to 68–123 B, and SyncGone (row 22) is new (orch, 2026-12-18)
+
+The §7.3 bytes passed on by orch:
+- **Row 18** is `… ‖ undoes (24) ‖ blocked_ms (8) ‖ source (1)`, with `key_len` 1..=56 (Q-S17; this replaces the 48 of Q-M5a-31).
+  - A kind 5 row carries its own `blocked_ms` and a `source` of 1–3.
+  - Every other kind carries zeros.
+- **Row 22 `SyncGone`** is 33 B: `kind (1: 4, 5, 6, 11) ‖ key_hash (8) ‖ counter (8, 1..SYNC_COUNTER_MAX−1) ‖ device_id (16, not zero)`. The rows come right after the `SyncLww` rows, sorted by kind, key_hash, counter, then device_id.
+- **Reference does:** `parse_sync_lww`, `parse_sync_gone` and `StateOrder` refuse every break with `BadRecord`.
+  - Any `blocked_ms` is accepted on kind 5, 0 included; the rule names only `source`.
+- **Vectors:** the synthetic state carries five sync records:
+  - a ContactPrekey row (48 B key);
+  - a Block row and the Unblock that names it (56 B keys);
+  - two SyncGone rows (kinds 4 and 6).
+  
+  The named vectors `devrec_sync_lww_prekey`, `devrec_sync_lww_block`, `devrec_sync_lww_unblock` and `devrec_sync_gone` are at the end of the .kat.
+- **The reading,** where "right after, sorted" leaves room:
+  - the order is strict, so a repeated SyncGone row is malformed;
+  - the SyncGone rows form one unbroken run, which starts at the record after the last SyncLww row when there are SyncLww rows;
+  - no SyncLww or SyncGone row may follow the run;
+  - with no SyncLww rows, the run may stand anywhere in the stream.
+- The 33 B body is laid out in sort order, big-endian, so byte order is the sort order.
+
 ## Q-M5a-27. Resume after the code is used: §2.2 contradicts §2.7 (a gap)
 
 §2.2 says "E accepts device-link messages only while it has a live code. Otherwise the channel's messages are dropped without an answer." §2.1 says one code is good for one session. So after the commit point E has no live code, but §2.7's resume needs E to answer a `ResumeHello` on a new link.
