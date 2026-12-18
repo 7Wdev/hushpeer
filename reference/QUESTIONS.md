@@ -172,6 +172,8 @@ The §7.3 bytes passed on by orch:
   - no SyncLww or SyncGone row may follow the run;
   - with no SyncLww rows, the run may stand anywhere in the stream.
 - The 33 B body is laid out in sort order, big-endian, so byte order is the sort order.
+- **Cross vectors** (orch, 2026-12-18) are built from the Rust side's inputs, with `pat(seed, n)`: byte i = `rotl8(((i·31) + seed) mod 256, 3) XOR (i >> 8)`. Bodies are compared; the framing stays `ver 0x02`, since the Rust golden files' `0x01` is being raised as a test-file mistake.
+  - All four match byte for byte: `devrec_sync_lww_block`, `devrec_sync_lww_unblock`, `devrec_sync_gone` and `devrec_sync_lww_prekey` (115 B).
 
 ## Q-M5a-27. Resume after the code is used: §2.2 contradicts §2.7 (a gap)
 

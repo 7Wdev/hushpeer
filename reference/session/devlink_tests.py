@@ -224,6 +224,19 @@ check("a SyncLww row after the SyncGone rows is refused", not order_ok([L, G(4, 
 check("a second run of SyncGone rows is refused", not order_ok([L, G(4, KH, 2), OTHER, G(5, KH, 2)]))
 check("SyncGone rows with no SyncLww rows are accepted", order_ok([OTHER, G(4, KH, 2), G(5, KH, 2), END]))
 
+# cross vectors from the Rust side's inputs (orch, 2026-12-18): bodies only (its golden files frame
+# them with ver 0x01, which orch raised as a test-file mistake; the spec says 0x02)
+import devlink_vectors as DV  # noqa: E402
+RUST = {
+    "devrec_sync_lww_block": "05380a03fbf4ede6dfd0c9c2bbb4ada69f9089827b746d665f5049423b342d261f1000000000000000626a635c554e4738312a231c150e07fff000000000000000626a635c554e4738312a231c150e07fff000000000000000000000000000000000000000000000000000000000000000000000019c1c38a40d02",
+    "devrec_sync_lww_unblock": "06380a03fbf4ede6dfd0c9c2bbb4ada69f9089827b746d665f5049423b342d261f1000000000000000626a635c554e4738312a231c150e07fff00000000000000064625b544d463f3029221b140d06fef7e80000019c1c38a40c00000000000000626a635c554e4738312a231c150e07fff0000000000000000000",
+    "devrec_sync_gone": "067a736c655e5748410000000000000066827b746d665f5049423b342d261f1009",
+}
+RUST["devrec_sync_lww_prekey"] = "0230120b04fcf5eee7d8d1cac3bcb5aea798918a837c756e6758514a433c352e2718110a03fbf4ede6dfd0c9c2bbb4ada69f0000000000000065726b645d564f4039322b241d160f00f80000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+cb = DV.cross_bodies()
+for name, hx in RUST.items():
+    check(f"cross vector {name}: the body equals the Rust side's", cb[name][1].hex() == hx)
+
 # resume keys never repeat the original keys
 rs = prims.derive(D.L_RESUME, bytes([9]) * 32, 32)
 k1 = D.resume_keys(rs, bytes(16), bytes(16))[0]

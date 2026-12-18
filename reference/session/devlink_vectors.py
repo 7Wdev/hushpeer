@@ -70,6 +70,32 @@ def part_records(kat):
         kat.add(None, name=name, record_kind=kind, body_len=len(body), record=D.record(kind, body))
 
 
+def pat_x(seed, n):
+    """The Rust side's input pattern: byte i = rotl8(((i·31) + seed) mod 256, 3) XOR (i >> 8)."""
+    rot = lambda x: ((x << 3) | (x >> 5)) & 0xFF   # noqa: E731
+    return bytes(rot(((i * 31) + seed) % 256) ^ (i >> 8) for i in range(n))
+
+
+def cross_bodies():
+    """The four record vectors built from the Rust side's inputs (orch, 2026-12-18)."""
+    key = pat_x(0x41, 32) + D.u64(98) + pat_x(0x4D, 16)
+    return {
+        "devrec_sync_lww_block": (18, D.encode_sync_lww(5, key, 98, pat_x(0x4D, 16), 0, None, (1770000000013, 2))),
+        "devrec_sync_lww_unblock": (18, D.encode_sync_lww(6, key, 100, pat_x(0x4C, 16), 1770000000012,
+                                                          (98, pat_x(0x4D, 16)))),
+        "devrec_sync_gone": (22, D.encode_sync_gone(6, pat_x(0x4F, 8), 102, pat_x(0x50, 16))),
+        "devrec_sync_lww_prekey": (18, D.encode_sync_lww(2, pat_x(0x42, 48), 101, pat_x(0x4E, 16), 0)),
+    }
+
+
+def part_cross(kat):
+    kat.add("===== cross record vectors from the Rust side's inputs (pat: rotl8(((i*31)+seed) mod 256, 3) "
+            "xor (i >> 8)); bodies compared, framing ver 0x02", part="cross_records")
+    for name, (kind, body) in cross_bodies().items():
+        D.check_record_body(D.record(kind, body))
+        kat.add(None, name=name, record_kind=kind, body_len=len(body), body=body, record=D.record(kind, body))
+
+
 def history_records(n_conv=3, per_conv=400, body_len=400):
     recs = []
     for c in range(n_conv):
@@ -517,6 +543,7 @@ def main():
     s_n_abort_after_renamed(kat)
     s_history_large_messages(kat)
     part_records(kat)
+    part_cross(kat)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         f.write("# M5a device-link vectors of the Python reference (docs/spec/M5a-devices-mailboxes.md §2, §7.2-§7.3).\n"
