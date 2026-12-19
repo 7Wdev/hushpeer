@@ -89,12 +89,13 @@ struct Order {
     ended: bool,
 }
 
-/// A kind's place in the table; `Padding` sits between `DeviceLabel` and `End`.
+/// A kind's place in the table; `Padding` sits between `DeviceLabel` and `End`, and `SyncGone`
+/// (kind 22) just after `SyncLww`.
 fn rank(kind: u8) -> u16 {
-    if kind == k::PADDING {
-        u16::from(k::DEVICE_LABEL) * 2 + 1
-    } else {
-        u16::from(kind) * 2
+    match kind {
+        k::PADDING => u16::from(k::DEVICE_LABEL) * 2 + 1,
+        k::SYNC_GONE => u16::from(k::SYNC_LWW) * 2 + 1,
+        _ => u16::from(kind) * 2,
     }
 }
 

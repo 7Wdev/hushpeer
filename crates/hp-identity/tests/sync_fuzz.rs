@@ -102,8 +102,7 @@ fn run(seed: u64, steps: usize, o: &Opts) -> Vec<String> {
             4 if have => drop(d.make(4, &a, v, now).unwrap()),
             5 if !d.blocked(&a) => drop(d.make(5, &a, v, now).unwrap()),
             6 if d.blocked(&a) => {
-                let b = d.lww[&(5, a.clone())].id;
-                drop(d.make(6, &a, Val::Undoes(b), now).unwrap());
+                drop(d.unblock(&a, now).unwrap());
             }
             2 if have => {
                 let mut key = a.clone();

@@ -67,7 +67,7 @@ fn own() -> Vec<StateItem> {
 }
 
 /// A full account: own part, two contacts (one with every record), a block, an invite with
-/// its prekey, settings, the clock and a device label.
+/// its prekey, settings, the clock, a sync_lww and a sync_gone row and a device label.
 fn account() -> Vec<StateItem> {
     let a = manifest_account();
     let mut b = a;
@@ -78,7 +78,7 @@ fn account() -> Vec<StateItem> {
     v.extend([vector("devrec_block"), vector("devrec_invite_single"), invite_prekey(invite_tag()), invite_prekey(invite_tag())]);
     v.extend([vector("devrec_setting_receipts"), vector("devrec_setting_name"), vector("devrec_conversation_setting")]);
     v.extend([vector("devrec_mailbox_own"), vector("devrec_mailbox_exclude"), vector("devrec_mailbox_duty")]);
-    v.extend([vector("devrec_sync_clock"), vector("devrec_sync_lww"), vector("devrec_sync_tombstone"), vector("devrec_device_label")]);
+    v.extend([vector("devrec_sync_clock"), vector("devrec_sync_lww"), vector("devrec_sync_gone"), vector("devrec_sync_tombstone"), vector("devrec_device_label")]);
     v
 }
 
@@ -237,6 +237,16 @@ fn the_reader_refuses_order_and_group_breaks() {
     let mut v = own();
     v.extend([StateItem::Padding(4), vector("devrec_device_label")]);
     cases.push(("a record after padding", v));
+    // a sync_gone row (kind 22) comes just after the SyncLww rows (§7.3)
+    let mut v = own();
+    v.extend([vector("devrec_sync_gone"), vector("devrec_sync_lww")]);
+    cases.push(("sync_gone before sync_lww", v));
+    let mut v = own();
+    v.extend([vector("devrec_sync_tombstone"), vector("devrec_sync_gone")]);
+    cases.push(("sync_gone after a contact tombstone", v));
+    let mut v = own();
+    v.extend([vector("devrec_sync_gone"), vector("devrec_sync_clock")]);
+    cases.push(("sync_gone before the clock", v));
     for (name, items) in cases {
         assert!(read(&with_end(&items)).is_some(), "{name}");
     }

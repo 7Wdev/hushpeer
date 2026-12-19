@@ -685,9 +685,15 @@ pub const SYNC_TOMBSTONE: Duration = secs(90 * DAY);
 /// `key_hash` of a lost-op list entry: `BLAKE3-keyed(sync_hash_key, kind ‖ key)[..8]` (M5a §4.4;
 /// orch, 2026-12-16).
 pub const SYNC_KEY_HASH_LEN: usize = 8;
-/// The longest key a `SyncLww` row of the link transfer carries (M5a §7.3 row 18): a
-/// `ContactPrekey` (kind 2) is keyed by `account_id ‖ device_id`, 48 B (orch, Q-M5a-31).
-pub const SYNC_LWW_KEY_MAX: usize = 48;
+/// The key of a `Block` (kind 5) row, and of the `Unblock` (kind 6) row that names it:
+/// `account_id ‖ counter (8, BE) ‖ device_id` of the `Block`'s op id, so each `Block` has a row of
+/// its own (M5a §4.4; orch, 7808384432).
+pub const SYNC_BLOCK_KEY_LEN: usize = ACCOUNT_ID_LEN + 8 + DEVICE_ID_LEN;
+/// The longest key a `SyncLww` row of the link transfer carries (M5a §7.3 row 18): a `Block` or
+/// `Unblock` row's, 56 B (`SYNC_BLOCK_KEY_LEN`; orch, 7808384432); before that a `ContactPrekey`'s
+/// (kind 2), `account_id ‖ device_id`, 48 B (orch, Q-M5a-31). An implementation constant.
+pub const SYNC_LWW_KEY_MAX: usize = 56;
+const _: () = assert!(SYNC_LWW_KEY_MAX == SYNC_BLOCK_KEY_LEN);
 /// One kind's digest in a `SyncDigest`: `derive_key(SYNC_DIGEST, kind ‖ entries)[..16]` (M5a §4.4).
 pub const SYNC_DIGEST_LEN: usize = 16;
 /// Entries in one `SyncList` page, 31 × `SYNC_LIST_PAD`; a full page of 32-byte entries is

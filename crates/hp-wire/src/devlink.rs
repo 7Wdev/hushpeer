@@ -93,6 +93,9 @@ pub mod state_kind {
     pub const SYNC_TOMBSTONE: u8 = 19;
     pub const DEVICE_LABEL: u8 = 20;
     pub const END: u8 = 21;
+    /// A `sync_gone` row (orch, 2026-12-17). Numbered after `End` so no kind before it moves,
+    /// but it comes in the stream just after the `SyncLww` rows (§7.3).
+    pub const SYNC_GONE: u8 = 22;
     /// A body of zero bytes, any length (the stream's 64 KiB steps).
     pub const PADDING: u8 = 0xFF;
 }
@@ -496,7 +499,7 @@ enum RecordList {
 impl RecordList {
     fn kind_ok(self, k: u8) -> bool {
         match self {
-            Self::State => (state_kind::ROOT_SEED..=state_kind::END).contains(&k) || k == state_kind::PADDING,
+            Self::State => (state_kind::ROOT_SEED..=state_kind::SYNC_GONE).contains(&k) || k == state_kind::PADDING,
             Self::History => (history_kind::CONVERSATION..=history_kind::PARENT_EDGE).contains(&k),
         }
     }
