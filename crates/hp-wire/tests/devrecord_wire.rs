@@ -167,7 +167,7 @@ fn histories() -> Vec<(&'static str, HistoryItem)> {
 
 /// A record's bytes in the stream framing: `kind ‖ ver ‖ len ‖ body`.
 fn framed(r: &Record) -> Vec<u8> {
-    let mut v = vec![r.kind, 1];
+    let mut v = vec![r.kind, DEVLINK_VERSION];
     v.extend_from_slice(&(r.body.len() as u32).to_be_bytes());
     v.extend_from_slice(&r.body);
     v
