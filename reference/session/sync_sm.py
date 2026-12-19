@@ -12,8 +12,12 @@ Rulings folded in (orch, 2026-12-16/17; Q-S1..Q-S7 and the six that followed):
 - the stop after an exchange that changes nothing: per (peer, kind) the pair (own digest, peer
   digest) of the last list sent; no list while it is unchanged; cleared by the daily trigger, an
   offline past BUNDLE_MAX_LIFETIME and a restore (Q-S4);
-- the Unblock row stores the id of the Block it names; X is blocked while the newest Block is not
-  the one the stored Unblock names;
+- Q-S17 (orch, 2026-12-17, replacing the BlockState ruling): one row per Block, keyed
+  account_id ‖ counter ‖ device_id (56 B), and one per Unblock, keyed account_id ‖ the id it
+  undoes (56 B, so the same key as its Block). An Unblock cancels only the Block it names; X is
+  blocked while any Block row of X has no Unblock row. One user unblock makes one Unblock per live
+  Block. 90 days after its Unblock, the pair moves to sync_gone; blocked_ms and source are the
+  newest live Block's;
 - pending ops, lists and re-sends in ascending kind order; an op dropped for a missing contact or
   invite leaves no row;
 - a suppressed digest trigger, or a 256-op cut, sends one digest at the end of the hour;
@@ -29,6 +33,16 @@ from sync_repair import compare
 NEEDS = {2: 1, 3: 1, 9: 8, 10: 8}
 REMOVAL_OF = {1: 4, 2: 4, 3: 4, 8: 11, 9: 11, 10: 11}
 COVERED_BY = {4: (1, 2, 3), 11: (8, 9, 10)}
+K_BLOCK, K_UNBLOCK = 5, 6
+
+
+def block_key(account_id, op_id):
+    """Q-S17: the 56 B key of a Block row, and of the Unblock that names that Block."""
+    return account_id + W.u64(op_id[0]) + op_id[1]
+
+
+def key_op_id(key):
+    return int.from_bytes(key[32:40], "big"), key[40:56]
 
 
 def owner_key(kind, key):
@@ -65,6 +79,10 @@ class Device:
         if self.clock + 1 >= W.SYNC_COUNTER_MAX:
             raise ValueError("clock exhausted")
         self.clock += 1
+        if kind == K_BLOCK and len(key) == 32:             # Q-S17: the key carries the Block's own id
+            key = block_key(key, (self.clock, self.dev))
+        elif kind == K_UNBLOCK and len(key) == 32:         # and an Unblock's, the id it undoes
+            key = block_key(key, val)
         op = ("op", kind, key, self.clock, self.dev, val)
         out = self._apply(None, op, now, local=True)
         assert not out
@@ -74,6 +92,10 @@ class Device:
 
     def set_aks(self, mv, av, set318, now):
         return self.make(W.K_AKS, self.acct, (mv, av, set318), now)
+
+    def unblock(self, account_id, now):
+        """Q-S17 Q2: one user unblock makes one Unblock per live Block, in ascending key order."""
+        return [self.make(K_UNBLOCK, account_id, key_op_id(k), now) for k in self.live_blocks(account_id)]
 
     # --- applying ops (§4.2 with §4.4's additions) -----------------------------------------------
     def _sender_ok(self, session_dev, op_dev):
@@ -116,6 +138,28 @@ class Device:
                 self.ev(now, f"op kind {kind} dropped: counter")
                 return out
         oid = (counter, dev)
+        if kind in (K_BLOCK, K_UNBLOCK):
+            bad = self._block_op_bad(kind, key, counter, dev, val)
+            if bad:
+                self.ev(now, f"op kind {kind} dropped: {bad}")
+                return out
+            g6 = None if local else self._gone_row(K_UNBLOCK, key)   # a fresh op's new id is never gone
+            if not local and (g6 is not None or self._gone_row(kind, key) is not None):
+                self.ev(now, f"op kind {kind} dropped: its pair is in sync_gone")
+                if kind == K_BLOCK and g6 is not None and self._gone_row(K_BLOCK, key) is None:
+                    # Q-S20 as changed (the Cloud helper's choice, orch 2026-12-17): stored as a gone
+                    # kind 5 row, so the kind 5 digests agree with devices that held the pair
+                    self.gone.add((K_BLOCK, W.key_hash(self.shk, K_BLOCK, key), counter, dev))
+                    self.ev(now, "Block for a gone Unblock stored as a gone kind 5 row")
+                if kind == K_BLOCK and g6 is not None and session_dev is not None:
+                    backs = self._round(session_dev)["backs"]
+                    if (K_UNBLOCK, key) in backs:
+                        self.ev(now, "sync_gone hit: Unblock already sent back this round")
+                    else:                                  # READING (Q-S18): as Q-S2, for the pair
+                        backs.add((K_UNBLOCK, key))
+                        out.append((session_dev, ("op", K_UNBLOCK, key, g6[2], g6[3], key_op_id(key))))
+                        self.ev(now, "sync_gone hit: Unblock sent back under its stored id")
+                return out
         if kind in REMOVAL_OF:
             rid, gone_hit = self._removal_id(kind, key)
             if rid is not None and rid > oid:
@@ -139,8 +183,10 @@ class Device:
         cur = self.lww.get((kind, key))
         if cur is not None and cur["id"] >= oid:
             return out                                   # not newer: nothing changes
-        until = now + W.SYNC_TOMBSTONE_MS if kind in COVERED_BY else None
+        until = now + W.SYNC_TOMBSTONE_MS if kind in COVERED_BY or kind == K_UNBLOCK else None
         self.lww[(kind, key)] = {"id": oid, "val": val, "until": until}
+        if kind == K_UNBLOCK:                              # Q-S19 (stand-in's revision): one mark per other device
+            self.lww[(kind, key)]["marks"] = set(self.manifest - {self.dev})
         if kind in COVERED_BY:
             ok = owner_key(kind, key)
             for (k2, key2) in list(self.lww):
@@ -184,18 +230,92 @@ class Device:
             self.ev(now, f"own address key set replaced: ({mv}, {av}) by {dev.hex()[:8]}")
         self.lww[(W.K_AKS, key)] = {"id": (counter, dev), "val": (mv, av, s), "until": None}
 
+    def _block_op_bad(self, kind, key, counter, dev, val):
+        if len(key) != 56:
+            return "key not 56 B"
+        if kind == K_BLOCK:
+            return None if key[32:] == W.u64(counter) + dev else "Block key does not carry its id"
+        if not (isinstance(val, tuple) and len(val) == 2 and 1 <= val[0] < W.SYNC_COUNTER_MAX
+                and len(val[1]) == 16 and val[1] != bytes(16)):
+            return "undoes not a valid id"
+        return None if key[32:] == W.u64(val[0]) + val[1] else "Unblock key does not carry undoes"
+
+    def _gone_row(self, kind, key):
+        kh = W.key_hash(self.shk, kind, key)
+        for g in sorted(self.gone):
+            if g[0] == kind and g[1] == kh:
+                return g
+        return None
+
+    def _unblock_seen_by_all(self, row):
+        """Q-S19 (the stand-in's revision, orch 2026-12-17): no mark is left on the Unblock row."""
+        return not row["marks"]
+
+    def _k6_rows(self):
+        return [r for (k, _), r in self.lww.items() if k == K_UNBLOCK]
+
+    def revoke(self, device_id):
+        """Q-S19: a revoked device leaves the manifest, and its marks are dropped."""
+        self.manifest.discard(device_id)
+        self.revoked.add(device_id)
+        for r in self._k6_rows():
+            r["marks"].discard(device_id)
+
+    def add_device(self, device_id, linked_here=False):
+        """Q-S19: a newly linked device gets a mark on every kind 6 row that exists now. The device
+        that linked it (E, at the commit point, linked_here=True) adds none: N holds exactly E's
+        kind 6 rows then (orch, 2026-12-17, (a) plus (c))."""
+        self.manifest.add(device_id)
+        if device_id != self.dev and not linked_here:
+            for r in self._k6_rows():
+                r["marks"].add(device_id)
+
+    def load_transfer(self, rows, gone, from_device):
+        """N at the commit point: the sync_lww rows and sync_gone rows of E's state transfer.
+        rows: {(kind, key): {"id", "val", "until"}}. Each kind 6 row is marked for every other
+        device in the manifest except E, whose kind 6 rows N now holds exactly ((a) plus (c))."""
+        for (kind, key), r in rows.items():
+            row = {"id": r["id"], "val": r["val"], "until": r["until"]}
+            if kind == K_UNBLOCK:
+                row["marks"] = set(self.manifest - {self.dev, from_device})
+            self.lww[(kind, key)] = row
+            self.clock = max(self.clock, r["id"][0])
+        self.gone |= set(gone)
+
+    def live_blocks(self, account_id):
+        """Block keys of the account with no Unblock row, ascending."""
+        return sorted(k for (kind, k) in self.lww
+                      if kind == K_BLOCK and k[:32] == account_id and (K_UNBLOCK, k) not in self.lww)
+
     def blocked(self, account_id):
-        b = self.lww.get((5, account_id))
-        u = self.lww.get((6, account_id))
-        return b is not None and not (u is not None and u["val"] == b["id"])
+        """Q-S17: blocked while any Block row of the account has no Unblock naming it."""
+        return bool(self.live_blocks(account_id))
+
+    def block_info(self, account_id):
+        """Q-S17 Q5: blocked_ms and source come from the newest live Block (its value here)."""
+        live = self.live_blocks(account_id)
+        if not live:
+            return None
+        newest = max(live, key=lambda k: self.lww[(K_BLOCK, k)]["id"])
+        return self.lww[(K_BLOCK, newest)]["val"]
 
     # --- shrinking --------------------------------------------------------------------------------
     def tick(self, now):
         for (k, key), r in list(self.lww.items()):
+            if (k, key) not in self.lww:
+                continue                                   # the Block of a pair shrunk above
             if k in COVERED_BY and r["until"] is not None and now >= r["until"]:
                 self.gone.add((k, W.key_hash(self.shk, k, key), r["id"][0], r["id"][1]))
                 del self.lww[(k, key)]
                 self.ev(now, f"kind {k} row older than SYNC_TOMBSTONE shrunk to sync_gone")
+            elif k == K_UNBLOCK and r["until"] is not None and now >= r["until"]:
+                if not self._unblock_seen_by_all(r):
+                    continue                               # Q-S19: kept whole, so repair can re-send it
+                for k2 in (K_BLOCK, K_UNBLOCK):          # Q-S17 Q3: the pair moves together
+                    r2 = self.lww.pop((k2, key), None)
+                    if r2 is not None:
+                        self.gone.add((k2, W.key_hash(self.shk, k2, key), r2["id"][0], r2["id"][1]))
+                self.ev(now, "Block/Unblock pair 90 days after its Unblock shrunk to sync_gone")
         out = []
         for peer, t in sorted(self.due_digest.items()):
             if now >= t and peer in self.links:
@@ -310,6 +430,9 @@ class Device:
             peer_d = W.parse_digest_body(body)
             self._new_round(peer)
             own = self.digests()
+            if own[K_UNBLOCK] == peer_d[K_UNBLOCK]:          # Q-S19: equal at the moment they are compared
+                for r in self._k6_rows():
+                    r["marks"].discard(peer)
             out = []
             for k in W.DIGEST_KINDS:
                 if own[k] != peer_d[k]:
