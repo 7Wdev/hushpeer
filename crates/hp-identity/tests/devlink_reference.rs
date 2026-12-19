@@ -17,6 +17,8 @@ use hp_identity::devlink::*;
 use hp_identity::devstate::{pack, pad_bodies};
 use hp_identity::IdentityError;
 use hp_wire::consts::{DEVLINK_RECORD_HEADER_LEN, DEVLINK_SEALED_PLAIN_MAX, DEVLINK_STATE_PAD_STEP, LINK_CODE_LIFETIME};
+use hp_wire::devrecord::StateItem;
+use hp_wire::consts::DEVLINK_VERSION;
 use hp_wire::devlink::{history_kind, inner_type, msg_type, sealed_ad, sealed_nonce, state_kind, AbortReason, Dir, LinkCode, LinkHint, Record, SealedInner};
 use rand_core::{TryCryptoRng, TryRng};
 use zeroize::Zeroizing;
@@ -170,6 +172,10 @@ fn load() -> Vec<Scenario> {
             Some(b) => Want::Bytes(unhex(b)),
             None => Want::Hash(int(len) as usize, unhex(kv[hash])),
         };
+        // the record vectors at the end of the file are read by `the_references_record_vectors_parse`
+        if kv.contains_key("part") {
+            break;
+        }
         if kv.contains_key("scenario") {
             out.push(Scenario { name: text("scenario"), ..Default::default() });
             continue;
@@ -496,4 +502,34 @@ fn the_state_stream_is_packed_and_padded_alike() {
         checked += 1;
     }
     assert!(checked >= 3, "{checked}");
+}
+
+/// The reference's record vectors (§7.3 rows 18 and 22): each framed record is `kind ‖
+/// DEVLINK_VERSION ‖ len ‖ body`, Rust parses its body as a `StateItem` of that kind, and encodes
+/// it back to the same bytes. A trailing byte is refused.
+#[test]
+fn the_references_record_vectors_parse() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference/vectors/m5a-devlink.kat");
+    let text = std::fs::read_to_string(path).expect("the reference's vectors").replace('\r', "");
+    let part = text.split("\npart = text:records\n").nth(1).expect("the record vectors");
+    let mut n = 0;
+    for rec in part.split("\n\n") {
+        let kv: HashMap<&str, &str> = rec.lines().filter_map(|l| l.split_once(" = ")).collect();
+        let Some(r) = kv.get("record") else { continue };
+        let name = kv["name"];
+        let b = unhex(r);
+        let kind: u8 = kv["record_kind"].strip_prefix("int:").unwrap().parse().unwrap();
+        let len: usize = kv["body_len"].strip_prefix("int:").unwrap().parse().unwrap();
+        assert_eq!((b[0], b[1]), (kind, DEVLINK_VERSION), "{name}: kind and ver");
+        assert_eq!(u32::from_be_bytes(b[2..6].try_into().unwrap()) as usize, len, "{name}: len");
+        let body = b[DEVLINK_RECORD_HEADER_LEN..].to_vec();
+        assert_eq!(body.len(), len, "{name}: body");
+        let item = StateItem::from_record(&Record { kind, body: Zeroizing::new(body.clone()) }).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(item.to_record().unwrap().body.to_vec(), body, "{name}: round trip");
+        let mut t = body.clone();
+        t.push(0);
+        assert!(StateItem::from_record(&Record { kind, body: Zeroizing::new(t) }).is_err(), "{name}: trailing byte");
+        n += 1;
+    }
+    assert!(n >= 8, "{n} record vectors");
 }
