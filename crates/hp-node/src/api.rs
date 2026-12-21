@@ -293,5 +293,6 @@ pub enum Event {
     /// `unreadable_rows`: stored messages whose content did not decode at this start, loaded
     /// without parents (z1; should stay 0 outside a bug).
     Stats { outbox: u32, built: u64, flow_sent: u64, commits: u32, busy_us: u64, own_off_anchor: u64, unreadable_rows: u64 },
+    /// The answer to `Shutdown`, and the last event: the links and the account's databases are closed.
     Stopped,
 }

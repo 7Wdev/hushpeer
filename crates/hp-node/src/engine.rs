@@ -730,7 +730,9 @@ impl Engine {
         if let Some(l) = &self.links {
             l.shutdown();
         }
-        if let Some(live) = self.live.as_mut() {
+        // the account goes here, not with the engine after `Stopped`: its databases are closed (and
+        // its keys wiped) when the node reports that it stopped
+        if let Some(mut live) = self.live.take() {
             let now = self.plat.clock.now_ms();
             let _ = sstore::background(&mut live.store, now);
         }
