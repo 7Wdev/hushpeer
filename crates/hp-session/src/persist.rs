@@ -11,7 +11,7 @@ use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_wire::consts::{CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN};
 use hp_wire::Reader;
 
-use crate::device::{Device, FragState, HeldChunks, HeldSetup, PendingPointer};
+use crate::device::{Device, FragState, HeldChunks, PendingPointer};
 use crate::error::SessionError;
 use crate::state;
 
@@ -211,6 +211,7 @@ const REST_VER: u8 = 0x04;
 #[cfg(feature = "store")]
 pub(crate) mod item {
     use super::*;
+    use crate::device::HeldSetup;
 
     pub fn fragment(f: &FragState) -> Vec<u8> {
         let mut v = vec![f.obj, f.count];

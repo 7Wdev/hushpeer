@@ -543,8 +543,8 @@ fn a_removal_or_a_block_drops_the_forwarding_rows_of_the_contact() {
         assert_eq!(forward_rows(s, &c), 5, "another contact's stay");
     }
     // a block, made on N and applied on E
-    syncstore::make_op(&mut p.n_store, &p.hk, &on, block(c), T0 + 30).unwrap();
-    let bl = syncstore::rebuild(p.n_store.conn(), sync_kind::BLOCK, &c).unwrap().unwrap();
+    let (id, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, block(c), T0 + 30).unwrap();
+    let bl = syncstore::rebuild(p.n_store.conn(), sync_kind::BLOCK, &block_key(&c, &id)).unwrap().unwrap();
     syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut RepairMemory::default(), on.device, &bl.encode().unwrap(), None, T0 + 40).unwrap();
     for s in [&p.e.store, &p.n_store] {
         assert_eq!(forward_rows(s, &c), 0, "the blocked contact's");
