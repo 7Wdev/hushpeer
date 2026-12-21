@@ -5474,7 +5474,7 @@ mod own_delivery_tests {
         let manifest = build_manifest(&keys.aik, vec![e.device_entry(1), n_entry], vec![], cur.version, 1, &mut rng).unwrap();
         let items = export_state(&store_e, &e, &root, &manifest, &n_rec).unwrap();
         let mut vault_n = InMemoryVault::new(&mut rng);
-        let (mut store_n, n) = Account::create_from_link(&dir_n, &mut vault_n, &mut NoAuth, &mut rng, T0, n_keys(), &n_rec, &n_seed, items, &e.device.device_id).unwrap();
+        let (mut store_n, n) = Account::create_from_link(&dir_n, &mut vault_n, &mut NoAuth, &mut rng, T0, n_keys(), &n_rec, &n_seed, items).unwrap();
         assert_eq!(spk_of(&store_n, &own, &e.device.device_id), Some(1));
 
         let mut dev_e = device_of(&store_e, &e);
@@ -5741,7 +5741,7 @@ mod own_fixture {
         let manifest = build_manifest(&keys.aik, vec![e.device_entry(1), n_entry], vec![], cur.version, 1, &mut rng).unwrap();
         let items = export_state(&store_e, &e, &root, &manifest, &n_rec).unwrap();
         let mut vault_n = InMemoryVault::new(&mut rng);
-        let (store_n, n) = Account::create_from_link(&dirs[1], &mut vault_n, &mut NoAuth, &mut rng, T0, n_keys(), &n_rec, &n_seed, items, &e.device.device_id).unwrap();
+        let (store_n, n) = Account::create_from_link(&dirs[1], &mut vault_n, &mut NoAuth, &mut rng, T0, n_keys(), &n_rec, &n_seed, items).unwrap();
         account::accept_manifest(&mut store_e, &manifest, Some(&own), T0).unwrap();
         account::accept_prekey(&mut store_e, &own, &n_rec, T0).unwrap();
         store_e.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'B', 'b', 0)", params![&B[..]]).unwrap();
