@@ -7184,6 +7184,100 @@ mod revoke_step_tests {
         }
     }
 
+    /// Orch's ruling on R1: a storage error at the commit of the revocation's manifest step (a
+    /// temporary trigger on the outbox makes every insert fail) keeps the new address key set
+    /// held. The next ticks retry the commit and send nothing while it fails; the command is told
+    /// once that the revocation is pending, and `DeviceRevoked` comes only with the commit that
+    /// queues the manifest. No address key set leaves before the manifest, never in its step.
+    /// Storage works again at the first tick after the failed step, or after `failing` more ticks.
+    fn failed_manifest_commit(name: &str, seed: u64, failing: usize) {
+        use crate::api::ErrorKind;
+        let mut w = world(name, seed);
+        let own = w.o.e.account_id;
+        let n_id = w.o.n.device.device_id;
+        let now = T0 + 60_000;
+        let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
+        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, seed);
+        eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
+        eng.commit_and_release();
+        let end = Instant::now() + Duration::from_secs(900);
+        let signed = loop {
+            match mer.try_recv() {
+                Ok(i @ EngineInput::RevocationSigned(..)) => break i,
+                Ok(_) => {}
+                Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => panic!("no signature: {e:?}"),
+            }
+        };
+        let fail = "CREATE TEMP TRIGGER rv_fail BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'injected storage error'); END";
+        eng.live.as_ref().unwrap().store.conn().execute_batch(fail).unwrap();
+        // the minute's rotation check stays off: the retry is the next tick's own
+        eng.live.as_mut().unwrap().rotation_checked_ms = now;
+        let mut evs: Vec<Event> = Vec::new();
+        fn drain(evr: &mut Events, evs: &mut Vec<Event>) {
+            while let Ok(e) = evr.try_recv() {
+                evs.push(e);
+            }
+        }
+        // the manifest step: the revocation's own transaction is stored, the commit of its sends fails
+        eng.input(signed);
+        eng.commit_and_release();
+        assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "nothing committed");
+        // B's device back into `known` (the key rotation's refresh reloads it from the stored
+        // manifests, and the fixture stores none for B), so that anything sent to B would reach it
+        let live = eng.live.as_mut().unwrap();
+        if !live.dev.known.iter().any(|k| k.account == B) {
+            live.dev.known.push(b_known());
+        }
+        // the commit keeps failing for a few ticks: nothing goes, the set stays held
+        for _ in 0..failing {
+            eng.tick(now);
+            eng.commit_and_release();
+            assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "nothing committed while the commit fails");
+        }
+        drain(&mut evr, &mut evs);
+        // storage works again: the next tick's commit queues the manifest, and only the manifest
+        eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER rv_fail").unwrap();
+        eng.tick(now);
+        eng.commit_and_release();
+        let rows_a = outbox(&eng.live.as_ref().unwrap().store);
+        let (got, to_n) = at_b(&rows_a, &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert_eq!(to_n, 0, "N gets nothing");
+        assert!(!got.iter().any(|(c, _)| *c == ctype::ADDRESS_KEY_SET), "no address key set before the manifest, nor in its step");
+        assert_eq!(got.iter().filter(|(c, _)| *c == ctype::MANIFEST).count(), 1, "the manifest reaches B by the retried commit");
+        // the command: told once that the revocation is pending, then `DeviceRevoked` with the commit
+        let pending = evs.iter().filter(|e| matches!(e, Event::Error { command: Some(1), kind: ErrorKind::Storage, .. })).count();
+        assert_eq!(pending, 1, "the command is told once that the revocation is pending: {evs:?}");
+        assert!(!evs.iter().any(|e| matches!(e, Event::DeviceRevoked { .. })), "no DeviceRevoked while the manifest's commit fails");
+        let mut after = Vec::new();
+        drain(&mut evr, &mut after);
+        assert!(after.iter().any(|e| matches!(e, Event::DeviceRevoked { device, .. } if device.0 == n_id)), "DeviceRevoked with the commit: {after:?}");
+        // the next tick sends the set, naming the revoking manifest, and not the manifest again
+        eng.tick(now);
+        eng.commit_and_release();
+        let rows_b = outbox(&eng.live.as_ref().unwrap().store);
+        let (got, to_n) = at_b(&rows_b[rows_a.len()..], &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert_eq!(to_n, 0);
+        assert!(!got.iter().any(|(c, _)| *c == ctype::MANIFEST), "the manifest goes once");
+        assert_eq!(got.iter().filter(|(c, _)| *c == ctype::ADDRESS_KEY_SET).count(), 1, "the set goes in the step after the manifest's");
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_failed_commit_of_the_revocations_manifest_step_holds_the_set_until_the_manifest_is_committed() {
+        failed_manifest_commit("rv-fail", 97, 0);
+    }
+
+    #[test]
+    fn a_revocations_manifest_commit_that_keeps_failing_sends_nothing_until_it_succeeds() {
+        failed_manifest_commit("rv-fail3", 98, 3);
+    }
+
     fn newer_version(m: &[u8]) -> u64 {
         hp_wire::Manifest::decode(m).unwrap().version
     }
