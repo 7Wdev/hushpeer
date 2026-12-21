@@ -7607,6 +7607,48 @@ mod revoke_step_tests {
         }
     }
 
+    /// M5a §3.2 with §4.5 rule A (main's `Live::revoke_device` called `forward::forget`; R1 moved
+    /// it to `commit_revocation`): after a revocation nothing waits to be forwarded to the revoked
+    /// device: its watch, its ids to offer and its forwards go; a rule-B re-send to a contact stays.
+    #[test]
+    fn a_revocation_leaves_nothing_waiting_to_be_forwarded_to_the_revoked_device() {
+        let mut w = world("rv-fwd", 99);
+        let own = w.o.e.account_id;
+        let n_id = w.o.n.device.device_id;
+        let now = T0 + 60_000;
+        // rule A to N, as a link's commit point starts it, with an id to offer and a forward
+        // waiting; and a rule-B re-send to contact B
+        crate::forward::start(&mut w.o.store_e, &n_id, &[(B, vec![BD])], T0).unwrap();
+        let c = w.o.store_e.conn();
+        c.execute("INSERT INTO forward_offer (new_device, account_id, message_id, received_ms) VALUES (?1, ?2, ?3, ?4)", hp_store::sql::params![&n_id[..], &B[..], &[7u8; 8][..], T0 as i64]).unwrap();
+        let until = (now + 86_400_000) as i64;
+        c.execute("INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (1, ?1, ?2, ?3, ?4, ?5)", hp_store::sql::params![&own[..], &n_id[..], &B[..], &[7u8; 8][..], until]).unwrap();
+        c.execute("INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (2, ?1, ?2, ?1, ?3, ?4)", hp_store::sql::params![&B[..], &BD[..], &[8u8; 8][..], until]).unwrap();
+        let count = |s: &Store, sql: &str| -> i64 { s.conn().query_row(sql, hp_store::sql::params![&n_id[..]], |r| r.get(0)).unwrap() };
+        let (watch, offer, out) = ("SELECT count(*) FROM forward_watch WHERE new_device = ?1", "SELECT count(*) FROM forward_offer WHERE new_device = ?1", "SELECT count(*) FROM forward_out WHERE to_device = ?1");
+        assert!(count(&w.o.store_e, watch) == 1 && count(&w.o.store_e, offer) == 1 && count(&w.o.store_e, out) == 1, "rule A waits for N");
+        let keys = w.o.e.aik(&w.o.store_e, &mut w.o.vault_e, &mut NoAuth).unwrap();
+        let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
+        let (mut eng, rt, _mer, _evr) = start(&dirs[0], Box::new(vault), now, 3);
+        {
+            let live = eng.live.as_mut().unwrap();
+            let (cur, base) = account::revocation_base(&live.store, &live.account, &n_id).unwrap();
+            let m = hp_identity::manifest::revoke_device(&keys.aik, &cur, &n_id, now / 1000, &mut TestRng::seeded(2)).unwrap();
+            live.commit_revocation(&n_id, &base, &m, now, &mut TestRng::seeded(3)).unwrap();
+        }
+        eng.commit_and_release();
+        let s = &eng.live.as_ref().unwrap().store;
+        assert_eq!((count(s, watch), count(s, offer), count(s, out)), (0, 0, 0), "nothing waits to be forwarded to the revoked device");
+        let to_b: i64 = s.conn().query_row("SELECT count(*) FROM forward_out WHERE kind = 2 AND to_device = ?1", hp_store::sql::params![&BD[..]], |r| r.get(0)).unwrap();
+        assert_eq!(to_b, 1, "a re-send to a contact stays");
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
     #[test]
     fn a_failed_commit_of_the_revocations_manifest_step_holds_the_set_until_the_manifest_is_committed() {
         failed_manifest_commit("rv-fail", 97, 0);
