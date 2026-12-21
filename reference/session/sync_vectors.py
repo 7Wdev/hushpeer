@@ -20,7 +20,7 @@ import os
 import prims
 import sync_wire as W
 from sync_repair import compare, entry_greater
-from sync_sm import Device
+from sync_sm import Device, block_key, key_op_id
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.normpath(os.path.join(HERE, "..", "vectors", "m5a-sync.kat"))
@@ -64,7 +64,7 @@ class Kat:
 # ---- 1-3: bytes ---------------------------------------------------------------------------------
 
 def sample_keys():
-    return {1: (X,), 2: (X, DEV["C"]), 3: (X,), 4: (X,), 5: (X,), 6: (X,), 7: (ACCT,), 8: (pat(5, 8),),
+    return {1: (X,), 2: (X, DEV["C"]), 3: (X,), 4: (X,), 5: (X, 5, DEV["A"]), 6: (X, 5, DEV["A"]), 7: (ACCT,), 8: (pat(5, 8),),
             9: (pat(5, 8),), 10: (pat(5, 8), 7), 11: (pat(5, 8),), 13: (2,), 14: (pat(6, 16),), 15: (3,),
             16: (Y,), 17: (Y,), 18: (DEV["B"],)}
 
@@ -165,6 +165,7 @@ class Net:
         self.d = {x.dev: x for x in devices}
         self.queue, self.log = [], []
         self.now = T0
+        self.drop = None         # (frm, to, item) -> True loses an op on its way; None loses nothing
 
     def name(self, dev):
         return self.d[dev].name if dev in self.d else dev.hex()[:8]
@@ -176,6 +177,9 @@ class Net:
     def run(self):
         while self.queue:
             frm, to, item = self.queue.pop(0)
+            if self.drop is not None and item[0] == "op" and self.drop(frm, to, item):
+                self.log.append((self.now, frm, to, ("lost",) + item[1:]))
+                continue
             self.log.append((self.now, frm, to, item))
             if to in self.d:
                 self.push(self.d[to], self.d[to].recv(frm, item, self.now))
@@ -185,7 +189,7 @@ class Net:
         deliver_to, lost to lose_to."""
         op = x.make(kind, key, val, self.now)
         for d in x.pending:
-            x.pending[d].discard((kind, key))
+            x.pending[d].discard((kind, op[2]))         # op[2]: the stored key (56 B for kinds 5, 6)
         for n in deliver_to:
             self.queue.append((x.dev, DEV[n], op))
         for n in lose_to:
@@ -262,16 +266,14 @@ def sc_lost_update(order):
 def sc_unblock_after_revoke(order):
     a, b, d = devices("ABD")
     net = Net([a, b, d])
-    net.op(d, 5, X, "block (D)", deliver_to="A", lose_to="B")
-    blk = a.lww[(5, X)]["id"]
+    blk = key_op_id(net.op(d, 5, X, "block (D)", deliver_to="A", lose_to="B")[2])
     net.op(a, 6, X, blk, lose_to="BD")
     for x in (a, b):                                     # D is revoked
-        x.manifest.discard(DEV["D"])
-        x.revoked.add(DEV["D"])
+        x.revoke(DEV["D"])
     net.link(a, b, order)
     assert not b.blocked(X) and not a.blocked(X)
     # control: an op over D's own session is dropped, since D is not in the manifest
-    net.queue.append((DEV["D"], DEV["B"], ("op", 5, X, 99, DEV["D"], "late block (D)")))
+    net.queue.append((DEV["D"], DEV["B"], ("op", 5, block_key(X, (99, DEV["D"])), 99, DEV["D"], "late block (D)")))
     net.run()
     assert not b.blocked(X)
     return net, [a, b], {"x_blocked_on_B": int(b.blocked(X))}
@@ -282,8 +284,8 @@ def sc_block_newer_than_unblock(order):
     a, b, c = devices("ABC")
     net = Net([a, b, c])
     lose5 = "B" if order == 0 else ""
-    net.op(a, 5, X, "block (A)", deliver_to="C" + ("" if lose5 else "B"), lose_to=lose5)
-    net.op(a, 6, X, a.lww[(5, X)]["id"], deliver_to="C" + ("" if lose5 else "B"), lose_to=lose5)
+    blk = key_op_id(net.op(a, 5, X, "block (A)", deliver_to="C" + ("" if lose5 else "B"), lose_to=lose5)[2])
+    net.op(a, 6, X, blk, deliver_to="C" + ("" if lose5 else "B"), lose_to=lose5)
     net.op(c, 5, X, "block (C)", deliver_to="A" + ("B" if lose5 else ""), lose_to="" if lose5 else "B")
     net.link(a, b, 0)
     assert a.blocked(X) and b.blocked(X) and c.blocked(X)
@@ -410,12 +412,14 @@ def sc_orphan_update(order):
 
 def part_block_orders(kat):
     """The stand-in's BlockState case, in all 24 arrival orders on a device that receives the four
-    ops: blocks 5 (A) and 7 (C); C undoes 7 (op 9); A, which never saw 7, undoes 5 (op 10). The newest
-    Unblock (10) names 5, and the newest Block is 7: X stays blocked."""
+    ops: blocks 5 (A) and 7 (C); C undoes 7 (op 9); A, which never saw 7, undoes 5 (op 10). Q-S17
+    (orch, 2026-12-17, replacing the morning's ruling): each Unblock cancels the Block it names, so
+    both Blocks are undone and X ends unblocked in every order."""
     import itertools
-    kat.add("===== part 6: BlockState, all 24 arrival orders (orch ruling 2026-12-17)", part="block_orders")
-    ops = [("op", 5, X, 5, DEV["A"], "block"), ("op", 5, X, 7, DEV["C"], "block"),
-           ("op", 6, X, 9, DEV["C"], (7, DEV["C"])), ("op", 6, X, 10, DEV["A"], (5, DEV["A"]))]
+    kat.add("===== part 6: block state, all 24 arrival orders (Q-S17, orch 2026-12-17)", part="block_orders")
+    b5, b7 = block_key(X, (5, DEV["A"])), block_key(X, (7, DEV["C"]))
+    ops = [("op", 5, b5, 5, DEV["A"], "block"), ("op", 5, b7, 7, DEV["C"], "block"),
+           ("op", 6, b7, 9, DEV["C"], (7, DEV["C"])), ("op", 6, b5, 10, DEV["A"], (5, DEV["A"]))]
     for i, (_, kind, key, c, d, val) in enumerate(ops):
         kat.add(None, op=i, op_kind=kind, op_key=key, op_counter=c, op_device=d,
                 **({"names_counter": val[0], "names_device": val[1]} if kind == 6 else {}))
@@ -426,7 +430,7 @@ def part_block_orders(kat):
             b.recv(ops[i][4], ops[i], T0)
         results.add(b.blocked(X))
         kat.add(None, arrival="".join(str(i) for i in perm), x_blocked=int(b.blocked(X)))
-    assert results == {True}
+    assert results == {False}
 
 
 def sc_pending_unblock_target(order):
@@ -435,19 +439,19 @@ def sc_pending_unblock_target(order):
     rebuilt with the stored target, A's Block, never B's newer Block, so C does not unblock X.
     Order 0: C has B's Block before A's link to C comes up. Order 1: B's Block is lost to C; on the
     link from A, the pending Unblock arrives first (C's newest Block is still A's, so for a moment X is
-    unblocked on C), then A's digest round re-sends B's Block with B's id, and X is blocked again."""
+    unblocked on C), then A's digest round re-sends B's Block with B's id, and X is blocked again.
+    Q-S17: C's only Block then is A's, which the Unblock names; B's Block is a row of its own."""
     a, b, c = devices("ABC")
     net = Net([a, b, c])
     net.op(a, 1, X, "contact X", deliver_to="BC")
-    net.op(a, 5, X, "block (A)", deliver_to="BC")
-    blk_a = a.lww[(5, X)]["id"]
+    blk_a = key_op_id(net.op(a, 5, X, "block (A)", deliver_to="BC")[2])
     unb = a.make(6, X, blk_a, net.now)                 # waits in A's sync_pending for C
     for d in (DEV["B"],):
-        a.pending[d].discard((6, X))
+        a.pending[d].discard((6, unb[2]))
     net.queue.append((a.dev, DEV["B"], unb))
     net.run()
     net.op(b, 5, X, "block (B)", deliver_to="A" + ("C" if order == 0 else ""), lose_to="" if order == 0 else "C")
-    assert (6, X) in a.pending[DEV["C"]] and a.lww[(5, X)]["id"][1] == DEV["B"]
+    assert (6, unb[2]) in a.pending[DEV["C"]] and [key_op_id(k)[1] for k in a.live_blocks(X)] == [DEV["B"]]
     net.link(a, c, 0)                                  # A's pending Unblock leaves for C, rebuilt
     sent = [it for (_, frm, to, it) in net.log if it[0] == "op" and it[1] == 6 and frm == a.dev and to == c.dev]
     assert sent and sent[-1][5] == blk_a, "the rebuilt Unblock names the stored target"
@@ -477,8 +481,7 @@ def sc_aks_revoked_maker(order):
     net = Net([a, b, d])
     op_d = d.set_aks(9, 9, pat(60, 318), net.now)       # made by D before its revocation
     for x in (a, b):
-        x.manifest.discard(DEV["D"])
-        x.revoked.add(DEV["D"])
+        x.revoke(DEV["D"])
     net.op(a, 7, ACCT, (3, 5, pat(61, 318)), lose_to="B")
     r = a.lww[(7, ACCT)]
     op_a = ("op", 7, ACCT, r["id"][0], r["id"][1], r["val"])
@@ -498,6 +501,96 @@ def sc_aks_revoked_maker(order):
     net.link(a, b, 0)
     return net, [a, b], {"b_row_after_first": 0 if after_first is None else 1,
                          "b_set_maker": "A", "revoked_pair": "(9, 9)", "current_pair": "(3, 5)"}
+
+
+def sc_older_block_survives(order):
+    """Q-S17, the Cloud helper's case: B (device 1) blocks Y and unblocks it, naming its own Block,
+    while A (device 0) blocks Y with a smaller id. A's Block is named by no Unblock, so Y ends blocked
+    on every device. Order 0: C has B's Block and Unblock first, and A's Block comes by repair.
+    Order 1: C has A's Block first, and B's pair comes by repair."""
+    a, b, c = devices("ABC")
+    net = Net([a, b, c])
+    blk_a = key_op_id(net.op(a, 5, Y, "block (A)", deliver_to="C" if order == 1 else "",
+                             lose_to="B" + ("" if order == 1 else "C"))[2])
+    blk_b = key_op_id(net.op(b, 5, Y, "block (B)", deliver_to="C" if order == 0 else "",
+                             lose_to="A" + ("" if order == 0 else "C"))[2])
+    assert blk_a < blk_b, "A's Block has the smaller (counter, device_id)"
+    net.op(b, 6, Y, blk_b, deliver_to="C" if order == 0 else "", lose_to="A" + ("" if order == 0 else "C"))
+    assert c.blocked(Y) == (order == 1) and not b.blocked(Y)
+    net.link(a, b, 0)
+    net.link(a, c, 0)
+    net.link(b, c, 0)
+    assert a.blocked(Y) and b.blocked(Y) and c.blocked(Y)
+    assert all([key_op_id(k) for k in x.live_blocks(Y)] == [blk_a] for x in (a, b, c))
+    return net, [a, b, c], {"y_blocked_everywhere": 1, "live_block_counter": blk_a[0], "live_block_device": blk_a[1]}
+
+
+def sc_unblock_waits_for_match(order):
+    """Q-S19 (the stand-in's revision, orch 2026-12-17): A blocks X (B and C get it) and unblocks it;
+    the Unblock is lost to both. Storing it put a mark for B and for C on A's row. 91 days later the
+    pair is past SYNC_TOMBSTONE but keeps both marks, so it stays whole; repair rebuilds and
+    re-sends the Unblock, and X is unblocked everywhere. A digest from each whose kind 6 equals A's
+    clears that peer's mark; with no mark left, A's pair moves to sync_gone.
+    Order 0: A meets B first; order 1: A meets C first."""
+    a, b, c = devices("ABC")
+    net = Net([a, b, c])
+    blk = key_op_id(net.op(a, 5, X, "block (A)", deliver_to="BC")[2])
+    unb = net.op(a, 6, X, blk, lose_to="BC")
+    net.advance(91 * DAY)
+    assert (6, unb[2]) in a.lww and (5, unb[2]) in a.lww, "past 90 days, kept whole: marks left"
+    assert a.lww[(6, unb[2])]["marks"] == {DEV["B"], DEV["C"]}
+    assert b.blocked(X) and c.blocked(X) and not a.blocked(X)
+    first, second = (b, c) if order == 0 else (c, b)
+    net.link(a, first, 0)
+    net.link(a, second, 0)
+    assert not a.blocked(X) and not b.blocked(X) and not c.blocked(X)
+    assert a.lww[(6, unb[2])]["marks"] == {DEV["B"], DEV["C"]}, "the digests before the repair did not match kind 6"
+    for x in (b, c):
+        a.link_down(x.dev)
+        x.link_down(a.dev)
+    net.advance(2 * HOUR)
+    net.link(a, first, 0)
+    assert a.lww[(6, unb[2])]["marks"] == {second.dev}, "one peer's mark cleared; the other's left"
+    net.link(a, second, 0)
+    net.advance(HOUR)
+    assert (6, unb[2]) not in a.lww and (5, unb[2]) not in a.lww, "both matched: A's pair shrinks"
+    assert (6, unb[2]) in b.lww and (6, unb[2]) in c.lww, "B and C keep theirs for 90 days from their own copy"
+    return net, [a, b, c], {"x_blocked_anywhere": int(any(x.blocked(X) for x in (a, b, c))),
+                            "a_pair_in_sync_gone": 1}
+
+
+def sc_late_block_after_shrink(order):
+    """Q-S20 as changed (the Cloud helper's choice, orch 2026-12-17): B blocks X, delivered to A and
+    lost to C; A unblocks it, delivered to B and C. On the links to C every re-sent Block is lost too,
+    so C holds only the Unblock, while every kind 6 digest matches and clears the marks. 91 days later
+    A and B move their pairs to sync_gone and C its lone Unblock: kind 5 differs (C has no gone kind 5
+    row), though X is unblocked everywhere. Then a held copy of B's Block reaches C. C drops it, stores
+    it as a gone kind 5 row, and sends the Unblock back; the kind 5 digests now agree.
+    Order 0: the held copy comes from B; order 1: from A."""
+    a, b, c = devices("ABC")
+    net = Net([a, b, c])
+    held = net.op(b, 5, X, "block (B)", deliver_to="A", lose_to="C")
+    net.op(a, 6, X, key_op_id(held[2]), deliver_to="BC")
+    net.drop = lambda frm, to, it: to == c.dev and it[1] == 5
+    net.link(a, c, 0)
+    net.link(b, c, 0)
+    net.drop = None
+    net.link(a, b, 0)
+    assert not any(x.lww[(6, held[2])]["marks"] for x in (a, b, c)), "every kind 6 digest matched"
+    assert (5, held[2]) not in c.lww, "C never got the Block"
+    for x, y in ((a, b), (a, c), (b, c)):
+        x.link_down(y.dev)
+        y.link_down(x.dev)
+    net.advance(91 * DAY)
+    assert not a.lww and not b.lww and not c.lww
+    assert sorted(g[0] for g in a.gone) == sorted(g[0] for g in b.gone) == [5, 6]
+    assert [g[0] for g in c.gone] == [6] and c.digests()[5] != a.digests()[5]
+    src = b if order == 0 else a
+    net.queue.append((src.dev, c.dev, held))            # the held copy, delivered late
+    net.run()
+    assert sorted(g[0] for g in c.gone) == [5, 6] and c.digests()[5] == a.digests()[5]
+    assert not any(x.blocked(X) for x in (a, b, c))
+    return net, [a, b, c], {"held_copy_from": src.name, "c_gone_kind_5": 1}
 
 
 def main():
@@ -540,6 +633,17 @@ def main():
     run_both(kat, "aks_revoked_maker", "D's AksUpdate (pair (9, 9)), made before D was revoked, and A's (pair "
              "(3, 5)) reach B, which holds no kind 7 row; order 0: D's first, refused, no row; order 1: A's "
              "first; in both B keeps A's set (ruling on Q-6d-3)", sc_aks_revoked_maker)
+    run_both(kat, "older_block_survives", "B blocks Y and unblocks it, naming its own Block; A blocks Y "
+             "with a smaller id; Y ends blocked on A, B and C (Q-S17); order 0: C has B's pair first; "
+             "order 1: C has A's Block first", sc_older_block_survives)
+    run_both(kat, "unblock_waits_for_match", "A's Unblock is lost to B and C; 91 days later A's pair stays "
+             "whole until each of B and C has matched A's kind 6 digest, so repair re-sends it and X is "
+             "unblocked everywhere (Q-S19); order 0: A meets B first; order 1: C first",
+             sc_unblock_waits_for_match)
+    run_both(kat, "late_block_after_shrink", "B's Block never reaches C before every pair shrinks; a held "
+             "copy then reaches C, which stores it as a gone kind 5 row and sends the Unblock back, so the "
+             "kind 5 digests agree (Q-S20 as changed); order 0: the copy comes from B; order 1: from A",
+             sc_late_block_after_shrink)
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         f.write("# M5a §4.4 lost-op repair vectors (reference/session/sync_vectors.py)\n\n")
         f.write("\n\n".join(kat.recs) + "\n")

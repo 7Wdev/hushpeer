@@ -5,7 +5,13 @@ Usage: python sync_fuzz.py SEEDS [-] [long|small] [LINES]. BLAKE2b stands in for
 Taken from the Stand-in's comment on issue #1 (2026-12-16 23:03Z). The one change (orch's ruling):
 the orphan rule is now built into sync_sm.Device._apply, so the monkeypatch and its "orphan" switch
 are gone. The second argument is kept, so the Stand-in's command lines still work, and is ignored.
-Known residue (orch): with gaps over 90 days ("long"), a kind 4 or 11 digest can stay different."""
+Known residue (orch): with gaps over 90 days ("long"), a kind 4 or 11 digest can stay different.
+
+Q-S17 (orch, 2026-12-17): an Unblock cancels only the Block it names. Each run also checks that
+every device ends blocked exactly where some Block made in the run is named by no Unblock made in
+it ("blocks wrong"). `python sync_fuzz.py orders N` runs the random-order property: N op sets
+(the Cloud helper's case first), each delivered to a fresh device in a random order, and the
+device's block state must be the one the ops say."""
 import hashlib, random, sys
 import sync_wire as W
 from sync_sm import Device
@@ -17,6 +23,7 @@ OWN = b"\x99" * 32
 
 
 import sync_repair
+from sync_sm import block_key, key_op_id
 INV = [bytes([0x40 + i]) * 8 for i in range(3)]
 
 
@@ -46,6 +53,8 @@ def run(seed, steps=40, loss=0.3, kinds="all", days=6, gaps=(60_000, H // 2, 2 *
                 log.append(f"     {frm.hex()[:2]}->{to.hex()[:2]} {name(it)}")
             post(to, ds[to].recv(frm, it, now))
 
+    made = []
+
     def name(op):
         v = op[5]
         return f"kind {op[1]} key {op[2][:1].hex()} id ({op[3]},{op[4].hex()[:2]})" + (f" names ({v[0]},{v[1].hex()[:2]})" if op[1] == 6 else "")
@@ -66,7 +75,11 @@ def run(seed, steps=40, loss=0.3, kinds="all", days=6, gaps=(60_000, H // 2, 2 *
         elif k == 5 and not d.blocked(a):
             op = d.make(5, a, None, now)
         elif k == 6 and d.blocked(a):
-            op = d.make(6, a, d.lww[(5, a)]["id"], now)
+            ops = d.unblock(a, now)                 # Q-S17: one Unblock per live Block
+            made.extend(ops)
+            for o in ops[:-1]:
+                log.append(f"MAKE {d.name} {name(o)}")
+            op = ops[-1]
         elif k == 2 and have:
             op = d.make(2, a + r.choice(ids), r.randrange(99), now)
         elif k == 7:
@@ -82,6 +95,8 @@ def run(seed, steps=40, loss=0.3, kinds="all", days=6, gaps=(60_000, H // 2, 2 *
             op = d.make(13, b"\x01", r.randrange(99), now)
         if op:
             log.append(f"MAKE {d.name} {name(op)}")
+            if op[1] == 5:
+                made.append(op)                     # kind 6 ops were added with their batch
         x, y = r.sample(ids, 2)                     # a link between two devices comes up, then goes
         post(x, ds[x].link_up(y, now)); post(y, ds[y].link_up(x, now))
         deliver(True)
@@ -110,10 +125,63 @@ def run(seed, steps=40, loss=0.3, kinds="all", days=6, gaps=(60_000, H // 2, 2 *
         bad.append(f"blocks differ {bl}")
     if len(set(co)) > 1:
         bad.append(f"contacts differ {co}")
+    want = tuple(expected_blocked(made, a) for a in ACC)
+    if any(b != want for b in bl):
+        bad.append(f"blocks wrong {bl} want {want}")
     return bad, log
 
 
+def expected_blocked(ops, account):
+    """Q-S17: blocked while some Block of the account is named by no Unblock."""
+    blocks = {o[2] for o in ops if o[1] == 5 and o[2][:32] == account}
+    undone = {o[2] for o in ops if o[1] == 6 and o[2][:32] == account}
+    return bool(blocks - undone)
+
+
+def order_property(n, seed=0):
+    """N op sets, each delivered to a fresh device in one random order; set 0 is the Cloud helper's
+    case: device 1 blocks Y and unblocks it, naming its own Block, while device 0 blocks Y with a
+    smaller id. Returns the failures."""
+    r = random.Random(seed)
+    ids = [bytes([0xA0 + i]) * 16 for i in range(3)]
+    y = ACC[0]
+    fails = []
+    for i in range(n):
+        if i == 0:
+            ops = [("op", 5, block_key(y, (5, ids[1])), 5, ids[1], "b"),
+                   ("op", 6, block_key(y, (5, ids[1])), 6, ids[1], (5, ids[1])),
+                   ("op", 5, block_key(y, (4, ids[0])), 4, ids[0], "b")]
+        else:                                       # devices that each see a random part of the others
+            ds = [Device(x.hex()[:2], x, OWN, b"\x07" * 32, ids) for x in ids]
+            ops = []
+            for _ in range(r.randrange(2, 9)):
+                d = r.choice(ds)
+                for o in r.sample(ops, r.randrange(len(ops) + 1)):
+                    if o[4] != d.dev:
+                        d.recv(o[4], o, 0)
+                if d.blocked(y) and r.random() < 0.5:
+                    ops += d.unblock(y, 0)
+                else:
+                    ops.append(d.make(5, y, "b", 0))
+        want = expected_blocked(ops, y)
+        order = ops[:]
+        r.shuffle(order)
+        f = Device("F", b"\xF0" * 16, OWN, b"\x07" * 32, ids)
+        for o in order:
+            f.recv(o[4], o, 0)
+        if f.blocked(y) != want:
+            fails.append((i, [(o[1], o[3], o[4].hex()[:2]) for o in order], want))
+    return fails
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "orders":
+        n = int(sys.argv[2]) if len(sys.argv) > 2 else 800
+        fails = order_property(n)
+        print("orders", n, "failures", len(fails))
+        for f in fails[:5]:
+            print("---", f)
+        raise SystemExit(1 if fails else 0)
     n = int(sys.argv[1])
     OPT = {}
     if len(sys.argv) > 3:

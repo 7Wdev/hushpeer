@@ -222,15 +222,24 @@ mod tests {
         assert!(ok("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, x'aa', 2, zeroblob(16))").is_err());
         assert!(ok("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, x'bb', 1, zeroblob(8))").is_err());
         // §4.4: an Unblock row keeps the id of the Block it names (24 B), kind 6 only and always
-        ok("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, x'aa', 3, zeroblob(16), zeroblob(24))").unwrap();
+        ok("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, zeroblob(56), 3, zeroblob(16), zeroblob(24))").unwrap();
         let undoes: Vec<u8> = c.query_row("SELECT undoes FROM sync_lww WHERE kind = 6", [], |r| r.get(0)).unwrap();
         assert_eq!(undoes, vec![0u8; 24]);
+        // §4.3 (orch 7808384432): one row per Block, keyed by its op id after the account, with
+        // its blocked_ms and source; an Unblock keyed by the Block it names
+        ok("INSERT INTO sync_lww (kind, key, counter, device_id, blocked_ms, source) VALUES (5, zeroblob(56), 3, zeroblob(16), 7, 3)").unwrap();
         for bad in [
             "INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (6, x'bb', 1, zeroblob(16))",
             "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, x'cc', 1, zeroblob(16), zeroblob(23))",
             "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, x'dd', 1, zeroblob(16), zeroblob(25))",
             "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (5, x'ee', 1, zeroblob(16), zeroblob(24))",
             "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (1, x'ff', 1, zeroblob(16), zeroblob(24))",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, zeroblob(32), 4, zeroblob(16), zeroblob(24))",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, blocked_ms, source) VALUES (5, zeroblob(32), 4, zeroblob(16), 7, 3)",
+            "INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (5, x'01', 4, zeroblob(16))",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, blocked_ms) VALUES (5, x'02', 4, zeroblob(16), 7)",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, blocked_ms, source) VALUES (5, x'03', 4, zeroblob(16), 7, 4)",
+            "INSERT INTO sync_lww (kind, key, counter, device_id, blocked_ms, source) VALUES (1, x'04', 4, zeroblob(16), 7, 3)",
         ] {
             assert!(ok(bad).is_err(), "{bad}");
         }
@@ -268,6 +277,14 @@ mod tests {
         }
         let n: i64 = c.query_row("SELECT count(*) FROM sync_gone WHERE key_hash = x'0102030405060708'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 3);
+        // §4.3 (orch 7808670964): a Block and its Unblock, or a lone Unblock, shrink too
+        ok("INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (5, x'0102030405060708', 9, zeroblob(16))").unwrap();
+        ok("INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (6, x'0102030405060708', 9, zeroblob(16))").unwrap();
+        // Q-S19: an Unblock row an own device has not yet shown it holds
+        ok("INSERT INTO sync_mark (to_device, key) VALUES (zeroblob(16), zeroblob(56))").unwrap();
+        assert!(ok("INSERT INTO sync_mark (to_device, key) VALUES (zeroblob(16), zeroblob(56))").is_err());
+        assert!(ok("INSERT INTO sync_mark (to_device, key) VALUES (zeroblob(15), x'01')").is_err());
+        assert!(ok("INSERT INTO sync_mark (to_device, key) VALUES (zeroblob(16), zeroblob(32))").is_err());
         ok("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (4, zeroblob(32), x'01', 1, 0)").unwrap();
         assert!(ok("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (5, zeroblob(32), x'01', 1, 0)").is_err());
         assert!(ok("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (3, zeroblob(32), x'01', 3, 0)").is_err(), "no released row");
@@ -311,7 +328,7 @@ mod tests {
             assert_eq!(n, 1, "{t}");
         }
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "identity_pending"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "identity_pending"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }

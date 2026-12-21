@@ -3,8 +3,16 @@
 //! replay against the Python reference (`reference/vectors/m5a-sync.kat`) and fuzz.
 //!
 //! The tables mirror the store: `lww` is `sync_lww` (with `undoes` for kind 6 as [`Val::Undoes`]),
-//! `gone` is `sync_gone`, `pending` is `sync_pending`, `clock` is `sync_clock`. The repair's memory
-//! is [`RepairMemory`]. An op's body is not modelled beyond what the rules read: an opaque value,
+//! `gone` is `sync_gone`, `pending` is `sync_pending`, `marks` is `sync_mark`, `clock` is
+//! `sync_clock`. The repair's memory is [`RepairMemory`].
+//!
+//! `Block` and `Unblock` (§4.3; orch's ruling on the Block keys, 7808384432 and 7808670964): each
+//! `Block` is a row of its own, keyed by `block_key(account, its id)`, and each `Unblock` a row
+//! keyed by the `Block` it names. An account is blocked while some `Block` has no `Unblock`
+//! naming it. An `Unblock` row (with its `Block`, if that came) shrinks to `sync_gone` after
+//! `SYNC_TOMBSTONE` once every own other device has shown, by an equal kind 6 digest, that it
+//! holds it (the marks); a `Block` or `Unblock` that arrives for a gone pair is dropped, and for
+//! a `Block` the `Unblock` is sent back (Q-S18) and the `Block` kept as gone (Q-S20). An op's body is not modelled beyond what the rules read: an opaque value,
 //! the id an `Unblock` names, or an own address key set's version pair and 318 B public encoding.
 //! Driving it (links, time, the triggers) is the caller's; every call returns what to send, as
 //! `(peer, item)`, in order.
@@ -17,8 +25,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hp_crypto::{hash, SecretBytes};
-use hp_wire::consts::{DEVICE_ID_LEN, SYNC_KEY_HASH_LEN, SYNC_TOMBSTONE};
-use hp_wire::sync::{sync_kind, ListEntry, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
+use hp_wire::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, SYNC_KEY_HASH_LEN, SYNC_TOMBSTONE};
+use hp_wire::sync::{block_key, split_block_key, sync_kind, ListEntry, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
 use subtle::{Choice, ConstantTimeEq, ConstantTimeLess};
 
 use crate::error::{IdentityError, Result};
@@ -66,7 +74,7 @@ pub enum Item {
 pub struct Row {
     pub id: OpId,
     pub val: Val,
-    /// `tombstone_until_ms`, kinds 4 and 11 only.
+    /// `tombstone_until_ms`: kinds 4, 6 and 11 only.
     pub until: Option<u64>,
 }
 
@@ -83,6 +91,9 @@ pub struct SyncDevice {
     /// `sync_gone`: `(kind, key_hash, id)`.
     pub gone: BTreeSet<(u8, [u8; SYNC_KEY_HASH_LEN], OpId)>,
     pub pending: BTreeMap<Dev, BTreeSet<(u8, Vec<u8>)>>,
+    /// `sync_mark`: per own other device, the keys of the `Unblock` rows it has not yet shown it
+    /// holds (Q-S19). Such a row does not shrink.
+    pub marks: BTreeMap<Dev, BTreeSet<Vec<u8>>>,
     /// Peers a link is up to, with the time it came up.
     pub links: BTreeMap<Dev, u64>,
     pub mem: RepairMemory,
@@ -117,6 +128,7 @@ impl SyncDevice {
             lww: BTreeMap::new(),
             gone: BTreeSet::new(),
             pending: BTreeMap::new(),
+            marks: BTreeMap::new(),
             links: BTreeMap::new(),
             mem: RepairMemory::default(),
             events: Vec::new(),
@@ -134,18 +146,92 @@ impl SyncDevice {
     // ---------------------------------------------------------------------------- making ops
 
     /// Makes an op here: a new id, applied locally, and a `sync_pending` row for each own other
-    /// device of the current manifest (a newer op for the same key keeps the one row).
+    /// device of the current manifest (a newer op for the same key keeps the one row). For a
+    /// `Block` or an `Unblock`, `key` is the account: the op's key is the `block_key` of the new
+    /// `Block`'s id, or of the `Block` the `Unblock` names ([`Self::block`], [`Self::unblock`]).
     pub fn make(&mut self, kind: u8, key: &[u8], val: Val, now: u64) -> Result<Op> {
+        let account = || -> Result<[u8; ACCOUNT_ID_LEN]> { key.try_into().map_err(|_| IdentityError::InvalidInput("sync block account")) };
+        let named = match (kind, &val) {
+            (sync_kind::BLOCK, _) => Some((account()?, None)),
+            (sync_kind::UNBLOCK, Val::Undoes(b)) => Some((account()?, Some(*b))),
+            (sync_kind::UNBLOCK, _) => return Err(IdentityError::InvalidInput("sync unblock")),
+            _ => None,
+        };
         let id = self.clock.next(self.device_id)?;
-        let op = Op { kind, key: key.to_vec(), id, val };
+        let key = match named {
+            Some((acc, b)) => block_key(&acc, &b.unwrap_or(id)).to_vec(),
+            None => key.to_vec(),
+        };
+        let op = Op { kind, key, id, val };
         let out = self.apply(None, &op, now);
         debug_assert!(out.is_empty());
         for d in self.manifest.clone() {
             if d != self.device_id {
-                self.pending.entry(d).or_default().insert((kind, key.to_vec()));
+                self.pending.entry(d).or_default().insert((kind, op.key.clone()));
             }
         }
         Ok(op)
+    }
+
+    /// The user blocks `account` here: one new `Block` (§4.3).
+    pub fn block(&mut self, account: &[u8], val: Val, now: u64) -> Result<Op> {
+        self.make(sync_kind::BLOCK, account, val, now)
+    }
+
+    /// The user unblocks `account` here: one `Unblock` for each `Block` that stands on this device
+    /// (orch, 7808489675 point 2), oldest first. None if none stands.
+    pub fn unblock(&mut self, account: &[u8], now: u64) -> Result<Vec<Op>> {
+        let live: Vec<OpId> = self.block_state(account).live().copied().collect();
+        live.into_iter().map(|b| self.make(sync_kind::UNBLOCK, account, Val::Undoes(b), now)).collect()
+    }
+
+    /// Own device `dev` is linked (§2.5): it is in the manifest, and it is marked for every
+    /// `Unblock` row here, which it must show it holds before the row may shrink (Q-S19).
+    pub fn link_device(&mut self, dev: Dev) {
+        self.manifest.insert(dev);
+        if dev == self.device_id {
+            return;
+        }
+        let keys: Vec<Vec<u8>> = self.lww.keys().filter(|(k, _)| *k == sync_kind::UNBLOCK).map(|(_, key)| key.clone()).collect();
+        self.marks.entry(dev).or_default().extend(keys);
+    }
+
+    /// Own device `dev` is linked by this device (E, at the commit point, §2.5): it is in the
+    /// manifest, and it gets **no** mark, since it holds exactly this device's kind 6 rows then
+    /// (orch, 2026-12-17). Rows stored later mark it as any other own device.
+    pub fn link_device_here(&mut self, dev: Dev) {
+        self.manifest.insert(dev);
+    }
+
+    /// This device (N) at the link's commit point: the `sync_lww` and `sync_gone` rows of the
+    /// state transfer from `from` (E). Each `Unblock` row is marked for every other device of the
+    /// manifest except E, whose kind 6 rows N now holds exactly (orch, 2026-12-17). The clock
+    /// reaches the highest counter among the rows.
+    pub fn load_transfer(&mut self, rows: BTreeMap<(u8, Vec<u8>), Row>, gone: BTreeSet<(u8, [u8; SYNC_KEY_HASH_LEN], OpId)>, from: Dev) -> Result<()> {
+        let others: Vec<Dev> = self.manifest.iter().copied().filter(|d| *d != self.device_id && *d != from).collect();
+        let mut top = self.clock.counter();
+        for ((kind, key), row) in rows {
+            top = top.max(row.id.counter);
+            if kind == sync_kind::UNBLOCK {
+                for d in &others {
+                    self.marks.entry(*d).or_default().insert(key.clone());
+                }
+            }
+            self.lww.insert((kind, key), row);
+        }
+        self.clock = SyncClock::new(top)?;
+        self.gone.extend(gone);
+        Ok(())
+    }
+
+    /// Own device `dev` is revoked: it leaves the manifest for the `revoked` list, and its
+    /// `sync_pending` rows, its marks and the repair's memory of it go.
+    pub fn revoke_device(&mut self, dev: &Dev) {
+        self.manifest.remove(dev);
+        self.revoked.insert(*dev);
+        self.pending.remove(dev);
+        self.marks.remove(dev);
+        self.mem.forget(dev);
     }
 
     // --------------------------------------------------------------------------- applying ops
@@ -182,6 +268,24 @@ impl SyncDevice {
                 return out;
             }
         }
+        // a Block's key names its own id, an Unblock's the Block it undoes (§4.4)
+        if kind == sync_kind::BLOCK || kind == sync_kind::UNBLOCK {
+            let fits = match (split_block_key(&op.key), &op.val) {
+                (Some((_, named)), Val::Undoes(u)) => kind == sync_kind::UNBLOCK && *u == named,
+                (Some((_, named)), _) => kind == sync_kind::BLOCK && named == op.id,
+                (None, _) => false,
+            };
+            if !fits {
+                self.ev(now, format!("op kind {kind} dropped: key"));
+                return out;
+            }
+            // a Block or Unblock made here is new: it cannot be gone (orch 7808489675 point 6)
+            if let Some(s) = session
+                && let Some(o) = self.block_gone(s, op, now)
+            {
+                return o;
+            }
+        }
         // a removal guards its key; one held only as sync_gone is sent back (Q-S2, Q-S3, Q-S8)
         if let (Some(rid), hit) = self.removal_id(kind, &op.key)
             && rid > op.id
@@ -210,8 +314,16 @@ impl SyncDevice {
             return out;
         }
         let cov = crate::syncrepair::covered(kind);
-        let until = (!cov.is_empty()).then(|| now.saturating_add(tombstone_ms()));
+        let until = (!cov.is_empty() || kind == sync_kind::UNBLOCK).then(|| now.saturating_add(tombstone_ms()));
         self.lww.insert((kind, op.key.clone()), Row { id: op.id, val: op.val.clone(), until });
+        if kind == sync_kind::UNBLOCK {
+            // Q-S19: every own other device must show it holds this row before it shrinks
+            for d in self.manifest_list() {
+                if d != self.device_id {
+                    self.marks.entry(d).or_default().insert(op.key.clone());
+                }
+            }
+        }
         if let Some(ok) = owner_key(kind, &op.key).filter(|_| !cov.is_empty()) {
             let ok = ok.to_vec();
             let keys: Vec<(u8, Vec<u8>, OpId)> =
@@ -234,6 +346,11 @@ impl SyncDevice {
         if op.key != self.account_id {
             return;
         }
+        // orch's ruling on Q-6d-3: a revoked maker's set is refused, whether a row is stored or not
+        if self.revoked.contains(&op.id.device_id) {
+            self.ev(now, "AksUpdate refused: its maker is revoked");
+            return;
+        }
         let key = (sync_kind::AKS_UPDATE, op.key.clone());
         if let Some(cur) = self.lww.get(&key) {
             let Val::Aks { manifest_version: cm, aks_version: ca, set: cs } = &cur.val else { return };
@@ -250,14 +367,57 @@ impl SyncDevice {
         self.lww.insert(key, Row { id: op.id, val: op.val.clone(), until: None });
     }
 
+    /// A `Block` or `Unblock` from `session` whose pair is in `sync_gone` (§4.3; Q-S17, Q-S18,
+    /// Q-S20): `None` if it is not. Otherwise the op is dropped, whatever its id. For a `Block`
+    /// whose `Unblock` is gone, that `Unblock` is sent back under its stored id once per round, and
+    /// the `Block` is kept as a gone kind 5 row if there is none (a lone `Unblock` left none).
+    fn block_gone(&mut self, session: Dev, op: &Op, now: u64) -> Option<Vec<(Dev, Item)>> {
+        let named = split_block_key(&op.key)?.1;
+        let gone = |k: u8| {
+            let h = self.hk.key_hash(k, &op.key);
+            self.gone.iter().filter(|(gk, gh, _)| *gk == k && *gh == h).map(|g| g.2).min()
+        };
+        let g6 = gone(sync_kind::UNBLOCK);
+        let g5 = gone(sync_kind::BLOCK);
+        if g6.is_none() && (if op.kind == sync_kind::BLOCK { g5 } else { None }).is_none() {
+            return None;
+        }
+        self.ev(now, format!("op kind {} dropped: its pair is in sync_gone", op.kind));
+        if op.kind == sync_kind::BLOCK && g6.is_some() && g5.is_none() {
+            // Q-S20 as changed (orch, 2026-12-17): kept as a gone kind 5 row, so the kind 5
+            // digests agree with a device that held the pair
+            self.gone.insert((sync_kind::BLOCK, self.hk.key_hash(sync_kind::BLOCK, &op.key), op.id));
+            self.ev(now, "Block for a gone Unblock stored as a gone kind 5 row");
+        }
+        let mut out = Vec::new();
+        if let Some(gid) = g6.filter(|_| op.kind == sync_kind::BLOCK) {
+            if self.mem.send_back_once(session, sync_kind::UNBLOCK, &op.key) {
+                out.push((session, Item::Op(Op { kind: sync_kind::UNBLOCK, key: op.key.clone(), id: gid, val: Val::Undoes(named) })));
+                self.ev(now, "sync_gone hit: Unblock sent back under its stored id");
+            } else {
+                self.ev(now, "sync_gone hit: Unblock already sent back this round");
+            }
+        }
+        Some(out)
+    }
+
+    /// The stored `Block` and `Unblock` rows of `account` (§4.3, block state).
+    pub fn block_state(&self, account: &[u8]) -> BlockState {
+        let mut st = BlockState::default();
+        for ((k, key), r) in self.lww.range((sync_kind::BLOCK, Vec::new())..(sync_kind::AKS_UPDATE, Vec::new())) {
+            let Some(named) = split_block_key(key).filter(|(a, _)| a[..] == *account).map(|(_, n)| n) else { continue };
+            match (*k, &r.val) {
+                (sync_kind::BLOCK, _) => st.on_block(r.id),
+                (sync_kind::UNBLOCK, Val::Undoes(_)) => st.on_unblock(r.id, named),
+                _ => {}
+            }
+        }
+        st
+    }
+
     /// Whether `account` is blocked here (§4.3, block state).
     pub fn blocked(&self, account: &[u8]) -> bool {
-        let b = self.lww.get(&(sync_kind::BLOCK, account.to_vec())).map(|r| r.id);
-        let u = self.lww.get(&(sync_kind::UNBLOCK, account.to_vec())).and_then(|r| match r.val {
-            Val::Undoes(n) => Some((r.id, n)),
-            _ => None,
-        });
-        BlockState { block: b, unblock: u }.blocked()
+        self.block_state(account).blocked()
     }
 
     // ------------------------------------------------------------------------------ shrinking
@@ -267,6 +427,16 @@ impl SyncDevice {
     pub fn tick(&mut self, now: u64) -> Result<Vec<(Dev, Item)>> {
         let old: Vec<(u8, Vec<u8>, OpId)> = self.lww.iter().filter(|(_, r)| r.until.is_some_and(|u| now >= u)).map(|((k, key), r)| (*k, key.clone(), r.id)).collect();
         for (k, key, id) in old {
+            if k == sync_kind::UNBLOCK {
+                // Q-S19: not while a current own device is still marked for it; the Block it
+                // names goes with it, if it came (Q-S20)
+                if self.marks.iter().any(|(d, m)| self.manifest.contains(d) && m.contains(&key)) {
+                    continue;
+                }
+                if let Some(b) = self.lww.remove(&(sync_kind::BLOCK, key.clone())) {
+                    self.gone.insert((sync_kind::BLOCK, self.hk.key_hash(sync_kind::BLOCK, &key), b.id));
+                }
+            }
             self.gone.insert((k, self.hk.key_hash(k, &key), id));
             self.lww.remove(&(k, key));
             self.ev(now, format!("kind {k} row older than SYNC_TOMBSTONE shrunk to sync_gone"));
@@ -422,6 +592,10 @@ impl SyncDevice {
             SyncBody::SyncDigest(theirs) => {
                 self.mem.digest_received(peer);
                 let own = self.digests()?;
+                // Q-S19: the peer holds every Unblock row this device holds
+                if own.get(sync_kind::UNBLOCK).is_some() && own.get(sync_kind::UNBLOCK) == theirs.get(sync_kind::UNBLOCK) {
+                    self.marks.remove(&peer);
+                }
                 let mut out = Vec::new();
                 for ((k, a), b) in DIGEST_KINDS.iter().zip(own.digests.iter()).zip(theirs.digests.iter()) {
                     if a != b {
